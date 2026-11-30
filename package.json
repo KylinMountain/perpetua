@@ -23,6 +23,7 @@
     "dist",
     "docs",
     "deploy",
+    "integrations",
     "README.md",
     "THIRD_PARTY_NOTICES.md"
   ]

@@ -33,7 +33,8 @@ const usage = `perpetual COMMAND
   daemon [HTTP_PORT]
 
 Environment: PERPETUAL_DB, PERPETUAL_API_TOKEN, PERPETUAL_WORKERS,
-PERPETUAL_DSH_BIN, PERPETUAL_CODEX_BIN, PERPETUAL_CLAUDE_BIN, PERPETUAL_ACP_BIN`;
+PERPETUAL_DSH_BIN, PERPETUAL_CODEX_BIN, PERPETUAL_CLAUDE_BIN, PERPETUAL_ACP_BIN,
+PERPETUAL_DSH_BRIDGE_PROJECT, PERPETUAL_DSH_BRIDGE_TOKEN`;
 
 function numberArg(value: string | undefined, field: string, min = 0, max = Number.MAX_SAFE_INTEGER) {
   if (!value || !/^\d+$/.test(value)) throw new Error(`Invalid ${field}`);
@@ -52,7 +53,14 @@ async function daemon(store: Store, port: string | undefined): Promise<void> {
   let server: ReturnType<typeof http> | undefined;
   try {
     if (port !== undefined) {
-      server = http(store, required(process.env.PERPETUAL_API_TOKEN, 'API token'), numberArg(port, 'port', 0, 65535));
+      const bridgeProject = process.env.PERPETUAL_DSH_BRIDGE_PROJECT;
+      const bridgeToken = process.env.PERPETUAL_DSH_BRIDGE_TOKEN;
+      const bridge = bridgeProject !== undefined || bridgeToken !== undefined ? {
+        projectId: required(bridgeProject, 'DSH bridge project', 128),
+        token: required(bridgeToken, 'DSH bridge token'),
+      } : undefined;
+      server = http(store, required(process.env.PERPETUAL_API_TOKEN, 'API token'),
+        numberArg(port, 'port', 0, 65535), bridge);
       await once(server, 'listening');
       print({kind: 'daemon.listening', address: server.address()});
     }

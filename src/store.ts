@@ -152,6 +152,11 @@ export class Store {
     });
   }
 
+  taskForEvent(source: string, eventId: string): {taskId: string; status: string} | undefined {
+    return this.get(`SELECT t.id AS taskId,t.status FROM inbox i JOIN tasks t ON t.id=i.taskId
+      WHERE i.source=? AND i.eventId=?`, source, eventId);
+  }
+
   submit(source: string, eventId: string, input: unknown): string {
     required(source, 'source', 128);
     required(eventId, 'event ID', 128);

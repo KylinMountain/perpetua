@@ -76,6 +76,24 @@ PERPETUAL_TEST_DSH_BIN=/absolute/path/to/dsh pnpm test
 
 测试会用临时配置和本机模拟模型端点，通过 DSH headless 和 DSH ACP 写入文件并核验。另设 `PERPETUAL_TEST_CLAUDE_BIN=/absolute/path/to/claude` 可验证经过工具授权的 Claude Code。
 
+## DSH Cordis 桥
+
+先注册目标项目，再启动带 HTTP 端口的 daemon。为 daemon 设置 `PERPETUAL_DSH_BRIDGE_PROJECT` 和 `PERPETUAL_DSH_BRIDGE_TOKEN`。桥令牌需至少 24 个字符，并与 `PERPETUAL_API_TOKEN` 分开。DSH profile 只需要桥令牌。
+
+本地构建或安装后的 Perpetual 包包含 `integrations/dsh-bridge/index.mjs`。在 DSH 的本地 patch 中加上以下配置，按 daemon 端口和安装位置修改。
+
+```yaml
+- insert:
+    - id: perpetual-dsh-bridge
+      name: /absolute/path/to/perpetual/integrations/dsh-bridge/index.mjs
+      config:
+        origin: http://127.0.0.1:4317
+```
+
+在支持这些工具的 DSH 会话中，`perpetual_propose` 接收稳定的 `eventId` 和任务规格，返回任务 ID 和待审批状态。任务规格中的项目和任务 ID 由服务端分配。重复调用 `perpetual_status` 可查询同一事件的状态。桥只接受回环地址和最多 32 KiB 的提案。团队仍使用原来的审批入口。
+
+原 Super Agent Bundle 可同载，保留其原生 Ticket 和会话权限边界。若要复现同载测试，先构建 [固定版本的 Super Agent](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4)，再用 `PERPETUAL_TEST_DSH_BIN=/absolute/path/to/dsh PERPETUAL_TEST_SUPERAGENT_DIR=/absolute/path/to/superagent pnpm test` 运行。
+
 ## 安装、浏览器和远程运维
 
 ```sh

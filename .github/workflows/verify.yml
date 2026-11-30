@@ -15,13 +15,22 @@ jobs:
           node-version: '24'
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Build pinned DSH Super Agent bundle
+        run: |
+          superagent="$RUNNER_TEMP/dsh-superagent"
+          git init "$superagent"
+          git -C "$superagent" fetch --depth=1 https://github.com/deepseek-ai/dsh-superagent-prototype.git 8c32a9dc5d72c033816c6a8110b37f40cf94fba4
+          git -C "$superagent" checkout --detach FETCH_HEAD
+          pnpm --dir "$superagent" install --frozen-lockfile --ignore-scripts
+          pnpm --dir "$superagent" build
       - name: Test runtime and real adapter CLIs with a local provider
         run: |
           npm install --prefix "$RUNNER_TEMP/dsh" --ignore-scripts --no-save @deepseek-ai/dsh@0.2.1-alpha.2
           npm install --prefix "$RUNNER_TEMP/claude" --ignore-scripts --no-save @anthropic-ai/claude-code@2.1.332
           node "$RUNNER_TEMP/claude/node_modules/@anthropic-ai/claude-code/install.cjs"
           PERPETUAL_TEST_DSH_BIN="$RUNNER_TEMP/dsh/node_modules/.bin/dsh" \
-          PERPETUAL_TEST_CLAUDE_BIN="$RUNNER_TEMP/claude/node_modules/.bin/claude" pnpm test
+          PERPETUAL_TEST_CLAUDE_BIN="$RUNNER_TEMP/claude/node_modules/.bin/claude" \
+          PERPETUAL_TEST_SUPERAGENT_DIR="$RUNNER_TEMP/dsh-superagent" pnpm test
   linux-desktop:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

@@ -29,4 +29,4 @@ DSH package declares Node ^22.19.0 or >=24, pnpm 11.7.0, DSH ^0.2.1-alpha.2, Cor
 
 ## Remaining verification
 
-Read full launch handler, session lifecycle, policy implementation, transaction/afterCommit implementation and upstream tests. Run DSH bundle against independent daemon and demonstrate event delivery, session start, cancellation and recovery. Review transitive dependencies and preserve notices before any source extraction. P0.1 static call-chain baseline delivered; runtime verification and extraction approval remain open.
+Read full launch handler, session lifecycle, policy implementation, transaction/afterCommit implementation and upstream tests. [P0.5 experiment](dsh-integration.md) has verified the authenticated proposal/status boundary and co-mount. Validate the original Ticket handoff, external source delivery and production DSH session recovery before enabling them. Review transitive dependencies and preserve notices before any source extraction. P0.1 static call-chain baseline delivered; runtime verification and extraction approval remain open.
