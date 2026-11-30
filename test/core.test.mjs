@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
@@ -31,6 +31,26 @@ function setup(t, clock) {
   t.after(() => { store.close(); rmSync(root, {recursive: true, force: true}); });
   return {root, db, workspace, store};
 }
+
+test('ACP cancellation reaches the agent and preserves the unresolved reservation', {timeout: 10_000}, async t => {
+  const {store, workspace} = setup(t);
+  store.submit('user','cancel-acp',task('cancel-acp',{adapter:'acp',prompt:'Hold for ACP cancellation'}));
+  store.authorize('cancel-acp',realNow()+60_000);
+  const adapters = configuredAdapters({PERPETUAL_ACP_BIN:fileURLToPath(new URL('./fixtures/acp.mjs',import.meta.url))});
+  const controller = new AbortController();
+  const running = new Runner(store, adapters).once(controller.signal);
+  try {
+    for (let i=0;i<100 && !existsSync(join(workspace,'ready.txt'));i++) await sleep(20);
+    assert(existsSync(join(workspace,'ready.txt')));
+  } finally {
+    controller.abort();
+    await running;
+  }
+  assert.equal(readFileSync(join(workspace,'cancelled.txt'),'utf8'),'session/cancel');
+  assert.equal(store.task('cancel-acp').status,'unknown');
+  assert.equal(store.report().projects[0].committedUnits,2);
+  assert.equal(store.report().dispatches[0].sessionRef,'fixture-session');
+});
 
 test('dispatch settlement uses the persisted task and reservation even if the worker snapshot differs', t => {
   const {store} = setup(t);
