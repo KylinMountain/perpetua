@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
+import { createServer } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { Store } from '../dist/store.js';
@@ -447,6 +448,62 @@ test('closing a goal fences its planning and execution without stopping its proj
     assert.throws(()=>reopened.submitPlanningWake(waiting,stale.claimToken,[task('stale')]),/expired/);
     assert.equal(reopened.claimPlanningWake(1_000),undefined);
   } finally { reopened.close(); }
+});
+
+test('report delivery retries across daemon restart with the same idempotency key', {timeout: 12_000}, async t => {
+  const start = Date.now();
+  let time = start - 2_000;
+  const {store, db} = setup(t, () => time);
+  store.scheduleReports(1_000);
+  time = start;
+  store.reportIfDue();
+  store.scheduleReports(0);
+  const deliveries = [];
+  const receiver = createServer(async (req,res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    deliveries.push({key:req.headers['idempotency-key'], body:JSON.parse(body)});
+    res.writeHead(deliveries.length===1 ? 503 : 204).end();
+  });
+  receiver.listen(0,'127.0.0.1');
+  await once(receiver,'listening');
+  const workers = [];
+  t.after(async () => {
+    for (const worker of workers) {
+      if (worker.exitCode !== null || worker.signalCode !== null) continue;
+      const done = once(worker,'exit');
+      worker.kill('SIGTERM');
+      await done;
+    }
+    receiver.closeAllConnections();
+    await new Promise(done=>receiver.close(done));
+  });
+  const cli = fileURLToPath(new URL('../dist/cli.js',import.meta.url));
+  const env = {...process.env, PERPETUAL_DB:db,
+    PERPETUAL_REPORT_WEBHOOK_URL:`http://127.0.0.1:${receiver.address().port}/reports`};
+  const launch = () => {
+    const child = spawn(process.execPath,[cli,'daemon'],{env,stdio:['ignore','ignore','inherit']});
+    workers.push(child);
+    return child;
+  };
+  async function waitForEvent(kind) {
+    for (let i=0;i<140;i++) {
+      if (store.events().some(event=>event.kind===kind)) return;
+      await sleep(50);
+    }
+    assert.fail('Missing ' + kind);
+  }
+  const first = launch();
+  await waitForEvent('report.delivery_failed');
+  const closed = once(first,'exit');
+  first.kill('SIGTERM');
+  await closed;
+  launch();
+  await waitForEvent('report.delivered');
+  assert.equal(deliveries.length,2);
+  assert(deliveries[0].key);
+  assert.deepEqual(deliveries[0],deliveries[1]);
+  assert.deepEqual({...store.report().reportDelivery},{delivered:1,pending:0,exhausted:0});
 });
 
 test('portfolio reservation and periodic report use shared persistent state', t => {

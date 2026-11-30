@@ -63,3 +63,9 @@ This verifies tracked patch whitespace and conflict markers. It does not exercis
 ### Closing a goal
 
 Run `perpetual goal-close ID REASON` to end a goal. Closure is recorded in the audit log and exposed by `perpetual report`. It invalidates uncommitted planning claims, cancels queued work for that goal, and requests cancellation of its active dispatches. Work already completed and usage records are retained. Other goals and standalone tasks in the same project continue. Start a new goal ID to resume work with a new scope.
+
+### Scheduled report delivery
+
+Configure `PERPETUAL_REPORT_WEBHOOK_URL` on the daemon host to send scheduled portfolio reports to an HTTPS receiver. Loopback HTTP is supported for local receivers. If needed, set `PERPETUAL_REPORT_WEBHOOK_TOKEN` for bearer authentication. Set a cadence with `perpetual report-interval SECONDS`.
+
+Each generated report is queued in the same database transaction as its audit event. The dispatcher retries on failure or lease expiry, with a maximum of five attempts. Retries use the same `Idempotency-Key` header. Configure the receiver to deduplicate on that key. The report command shows pending, delivered, and exhausted counts. This slice delivers portfolio reports. Owner decision routing and quiet-hour policy remain separate.
