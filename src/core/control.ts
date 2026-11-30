@@ -46,15 +46,40 @@ function cursor(url: URL): number {
   return Number(after);
 }
 
-export function controlServer(governance: Governance, config: { ownerId: string; token: string }) {
+type BridgeConfig = { token: string; sourceId: string; projectId: string };
+
+function respondToObservation(response: ServerResponse, result: ReturnType<Governance['ingestSourceEvent']>) {
+  const status = result.state === 'denied' ? (result.reason === 'invalid_observation_time' ? 400 : 403)
+    : result.state === 'gap' || result.state === 'conflict' ? 409 : 200;
+  return json(response, status, result);
+}
+
+export function controlServer(governance: Governance, config: { ownerId: string; token: string; dsh?: BridgeConfig }) {
+  if (config.dsh && (config.dsh.token === config.token || !/^[\x21-\x7e]{24,}$/.test(config.dsh.token))) {
+    throw new Error('The DSH bridge requires a separate token of at least 24 visible ASCII characters');
+  }
   const expected = hash(`Bearer ${config.token}`);
+  const expectedBridge = config.dsh && hash(`Bearer ${config.dsh.token}`);
   return createServer(async (request, response) => {
-    if (!timingSafeEqual(expected, hash(request.headers.authorization ?? ''))) {
-      request.resume();
-      return json(response, 401, { error: 'unauthorized' });
-    }
     try {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+      const bridgeRoute = url.pathname === '/v1/integrations/dsh/source';
+      const requiredCredential = bridgeRoute ? expectedBridge : expected;
+      if (!requiredCredential || !timingSafeEqual(requiredCredential, hash(request.headers.authorization ?? ''))) {
+        request.resume();
+        return json(response, 401, { error: 'unauthorized' });
+      }
+      if (bridgeRoute && config.dsh) {
+        const { sourceId, projectId } = config.dsh;
+        if (request.method === 'GET') {
+          const state = governance.dshSourceStatus(config.ownerId, sourceId, projectId);
+          return state ? json(response, 200, { state: 'ready', ...state }) : json(response, 403, { state: 'denied' });
+        }
+        if (request.method === 'POST') {
+          return respondToObservation(response, governance.ingestSourceEvent(config.ownerId, sourceId, await body(request), projectId));
+        }
+        return json(response, 405, { error: 'method_not_allowed' });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/commands') {
         const decision = governance.command(config.ownerId, await body(request));
         return json(response, 200, decision);
@@ -62,9 +87,7 @@ export function controlServer(governance: Governance, config: { ownerId: string;
       const sourceEvent = /^\/v1\/fixture-sources\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/events$/.exec(url.pathname);
       if (request.method === 'POST' && sourceEvent) {
         const result = governance.ingestSourceEvent(config.ownerId, sourceEvent[1], await body(request));
-        const status = result.state === 'denied' ? (result.reason === 'invalid_observation_time' ? 400 : 403)
-          : result.state === 'gap' || result.state === 'conflict' ? 409 : 200;
-        return json(response, status, result);
+        return respondToObservation(response, result);
       }
       if (request.method === 'GET') {
         switch (url.pathname) {

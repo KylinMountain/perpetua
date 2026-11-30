@@ -10,6 +10,20 @@ type Receipt =
   | { state: 'conflict'; cursor: number; reason: 'event_id_conflict' | 'sequence_conflict' }
   | { state: 'denied'; reason: 'source_not_granted' | 'invalid_observation_time' };
 
+function sourceGrants(db: DatabaseSync, ownerId: string, sourceId: string) {
+  return db.prepare(`SELECT g.project_id,g.max_age_ms FROM fixture_source_grants g
+    JOIN projects p ON p.owner_id=g.owner_id AND p.id=g.project_id
+    WHERE g.owner_id=? AND g.source_id=? AND p.state IN ('active','paused') ORDER BY g.project_id`).all(ownerId, sourceId);
+}
+
+export function exclusiveFixtureSourceStatus(db: DatabaseSync, ownerId: string, sourceId: string, projectId: string) {
+  const grants = sourceGrants(db, ownerId, sourceId);
+  if (grants.length !== 1 || grants[0].project_id !== projectId) return;
+  return db.prepare(`SELECT cursor,
+    CASE WHEN highest_sequence>cursor THEN highest_sequence END AS replayThrough
+    FROM fixture_sources WHERE owner_id=? AND id=?`).get(ownerId, sourceId);
+}
+
 export function setFixtureSourceGrant(db: DatabaseSync, scope: ProjectScope, sourceId: string, maxAgeMs: number) {
   db.prepare('INSERT INTO fixture_sources (owner_id,id) VALUES (?,?) ON CONFLICT(owner_id,id) DO NOTHING')
     .run(scope.ownerId, sourceId);
@@ -25,14 +39,12 @@ export function revokeFixtureSourceGrant(db: DatabaseSync, scope: ProjectScope, 
 }
 
 export function ingestFixtureSource(db: DatabaseSync, ownerId: string, sourceId: string, event: FixtureSourceEvent,
-  now: number, observe: (scope: ProjectScope) => void): Receipt {
+  now: number, observe: (scope: ProjectScope) => void, exclusiveProjectId?: string): Receipt {
   const source = db.prepare('SELECT cursor, highest_sequence FROM fixture_sources WHERE owner_id=? AND id=?')
     .get(ownerId, sourceId);
-  const grants = db.prepare(`SELECT g.project_id, g.max_age_ms FROM fixture_source_grants g
-    JOIN projects p ON p.owner_id=g.owner_id AND p.id=g.project_id
-    WHERE g.owner_id=? AND g.source_id=? AND p.state IN ('active','paused') ORDER BY g.project_id`)
-    .all(ownerId, sourceId);
-  if (!source || !grants.length) return { state: 'denied', reason: 'source_not_granted' };
+  const grants = sourceGrants(db, ownerId, sourceId);
+  if (!source || !grants.length || (exclusiveProjectId !== undefined
+    && (grants.length !== 1 || grants[0].project_id !== exclusiveProjectId))) return { state: 'denied', reason: 'source_not_granted' };
 
   const cursor = Number(source.cursor);
   const digest = createHash('sha256').update(JSON.stringify(event)).digest('hex');

@@ -58,6 +58,8 @@ Use `employee reports [AFTER_SEQUENCE]` to read fixture measurement reports in o
 
 Use `GrantFixtureSource` to authorize a local fixture feed per project, then `employee ingest SOURCE_ID EVENT_JSON` to submit synthetic observations. `employee schema fixture-source-event` prints the event contract. When `employee sources` reports a replay watermark, resend events in order starting after the committed cursor, through `replayThrough`. `employee observations` shows captured observations with project scope and freshness.
 
+To submit observations from DSH, configure `PERPETUA_DSH_BRIDGE_SOURCE`, `PERPETUA_DSH_BRIDGE_PROJECT` and a separate `PERPETUA_DSH_BRIDGE_TOKEN` on the Employee daemon. Grant that source to the configured project alone. Load `integrations/dsh-employee-bridge/index.mjs` in the DSH profile with its `origin` set to the daemon's loopback HTTP address and pass the bridge token to DSH. The native tools are `perpetua_observe` and `perpetua_source_status`; the Owner token stays with the control client.
+
 The built-in local fixture node uses two execution slots by default. Set `PERPETUA_LOCAL_SLOTS` when starting the daemon to choose 1–16 slots. `PERPETUA_LOCAL_PROJECTS` can limit the node to a comma-separated list of project IDs owned by the daemon's configured owner. `employee status` shows the capacity and which dispatches await a safe release. The local driver runs only the built-in simulated tasks.
 
 ### Existing runtime walkthroughs

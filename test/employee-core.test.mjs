@@ -141,6 +141,8 @@ test('employee CLI and authenticated daemon preserve state across process death 
     ...process.env, PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite'),
     PERPETUA_OWNER_ID: 'owner', PERPETUA_CONTROL_TOKEN: 'fixture-token',
     PERPETUA_LOCAL_SLOTS: '1', PERPETUA_LOCAL_PROJECTS: 'garden',
+    PERPETUA_DSH_BRIDGE_TOKEN: 'separate-daemon-test-bridge-token',
+    PERPETUA_DSH_BRIDGE_SOURCE: 'dsh-fixture', PERPETUA_DSH_BRIDGE_PROJECT: 'garden',
   };
   const childProcesses = new Set();
   t.after(async () => {
@@ -281,6 +283,12 @@ test('employee CLI and authenticated daemon preserve state across process death 
   assert.ok(briefs.length);
   const briefHistory = await exec(process.execPath, ['dist/cli.js', 'employee', 'briefs'], { env: authorized(second.port) });
   assert.equal(JSON.parse(briefHistory.stdout).briefs[0].id, briefs[0].id);
+  await post(command('GrantFixtureSource', 'daemon-dsh-grant', { sourceId: 'dsh-fixture', maxAgeMs: 10_000 },
+    { expectedVersion: project.version }));
+  const bridge = await fetch(`${secondEndpoint}/integrations/dsh/source`, {
+    headers: { Authorization: 'Bearer ' + env.PERPETUA_DSH_BRIDGE_TOKEN },
+  });
+  assert.deepEqual(await bridge.json(), { state: 'ready', cursor: 0, replayThrough: null });
   second.child.kill('SIGTERM');
   assert.equal(await second.closed, 0);
 });

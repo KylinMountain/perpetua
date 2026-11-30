@@ -6,7 +6,7 @@ import type {
 } from './domain.js';
 import type { Storage } from './storage.js';
 import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
-import { fixtureObservations, fixtureSources, ingestFixtureSource, planObservationsCurrent, planningObservations,
+import { exclusiveFixtureSourceStatus, fixtureObservations, fixtureSources, ingestFixtureSource, planObservationsCurrent, planningObservations,
   revokeFixtureSourceGrant, setFixtureSourceGrant } from './fixture-sources.js';
 import { acceptsLocalTask, holdLocalPlacement, isFreshLocalOffer, localFixtureNode,
   localFixtureNodeId, localPlacement, placedCapacity, setLocalPlacementState } from './local-placement.js';
@@ -186,7 +186,11 @@ export class Governance {
     return fixtureObservations(this.storage.db, ownerId, after, this.clock.now(), limit);
   }
 
-  ingestSourceEvent(actorId: string, source: string, raw: unknown) {
+  dshSourceStatus(ownerId: string, sourceId: string, projectId: string) {
+    return exclusiveFixtureSourceStatus(this.storage.db, ownerId, sourceId, projectId);
+  }
+
+  ingestSourceEvent(actorId: string, source: string, raw: unknown, exclusiveProjectId?: string) {
     const ownerId = id.parse(actorId);
     const sourceId = id.parse(source);
     const event = fixtureSourceEventSchema.parse(raw);
@@ -195,7 +199,7 @@ export class Governance {
       return ingestFixtureSource(this.storage.db, ownerId, sourceId, event, now, scope => {
         this.recordEvent(scope, 'observation.received', event.eventId, { sourceId, sourceSequence: event.sequence }, now);
         this.wake(scope, now, 'observation_received');
-      });
+      }, exclusiveProjectId);
     });
   }
 
