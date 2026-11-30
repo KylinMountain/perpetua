@@ -16,6 +16,9 @@ const usage = `perpetual COMMAND
 
   project add ID WORKSPACE BUDGET_UNITS
   project pause|resume ID
+  goal-start ID PROJECT_ID TITLE CRITERIA
+  goal-wake-claim [LEASE_SECONDS]
+  goal-wake-submit WAKE_ID CLAIM_TOKEN PLAN_JSON
   portfolio-budget BUDGET_UNITS
   submit SOURCE EVENT_ID TASK_JSON
   plan SOURCE EVENT_ID PLAN_JSON
@@ -109,6 +112,16 @@ async function main([command, ...args]: string[]): Promise<void> {
         break;
       case 'portfolio-budget':
         store.setPortfolioBudget(numberArg(a, 'budget'));
+        break;
+      case 'goal-start':
+        print({wakeId: store.startGoal(a, b, c, d)});
+        break;
+      case 'goal-wake-claim':
+        print(store.claimPlanningWake(numberArg(a ?? '60', 'lease seconds', 1, 300) * 1000) ?? null);
+        break;
+      case 'goal-wake-submit':
+        print({taskIds: store.submitPlanningWake(numberArg(a, 'wake ID', 1), b,
+          JSON.parse(readFileSync(required(c, 'plan JSON path'), 'utf8')))});
         break;
       case 'submit':
         print({taskId: store.submit(a, b, JSON.parse(readFileSync(required(c, 'task JSON path'), 'utf8')))});

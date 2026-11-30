@@ -311,6 +311,58 @@ test('plans wait for verified prerequisites and failed runs can be retried throu
   }
 });
 
+test('goal wakes survive restart and accept exactly one proposed plan per claim', async t => {
+  let now = 10_000;
+  const {store, db, workspace} = setup(t, () => now);
+  const wakeId = store.startGoal('goal', 'project', 'Verify execution', 'Both rounds leave evidence');
+  assert.equal(store.startGoal('goal', 'project', 'Verify execution', 'Both rounds leave evidence'), wakeId);
+  assert.throws(() => store.startGoal('goal', 'project', 'Verify execution', 'Changed'), /different details/);
+  const lostClaim = store.claimPlanningWake(1_000);
+  const restarted = new Store(db, () => now);
+  try {
+    assert.equal(restarted.claimPlanningWake(1_000), undefined);
+    now += 1_000;
+    const start = restarted.claimPlanningWake(1_000);
+    assert.equal(start.id, wakeId);
+    assert.notEqual(start.claimToken, lostClaim.claimToken);
+    assert.throws(() => store.submitPlanningWake(wakeId, lostClaim.claimToken, [task('stale')]), /expired/);
+    store.addProject('other', workspace, 4);
+    assert.throws(() => restarted.submitPlanningWake(wakeId, start.claimToken,
+      [task('wrong', {projectId: 'other'})]), /claimed goal and project/);
+    assert.throws(() => store.task('wrong'), /Unknown task/);
+    const first = [task('first-round')];
+    assert.deepEqual(restarted.submitPlanningWake(wakeId, start.claimToken, first), ['first-round']);
+    assert.deepEqual(store.submitPlanningWake(wakeId, start.claimToken, first), ['first-round']);
+    assert.throws(() => store.submitPlanningWake(wakeId, start.claimToken, [task('different')]), /Conflicting/);
+    assert.equal(store.claim('worker', ['fake']), undefined);
+    store.authorizePlan('goal-planner', String(wakeId), now + 60_000);
+    assert(await new Runner(store, configuredAdapters({})).once(new AbortController().signal));
+    assert.equal(store.task('first-round').status, 'completed');
+  } finally {
+    restarted.close();
+  }
+  const nextProcess = new Store(db, () => now);
+  try {
+    const next = nextProcess.claimPlanningWake(1_000);
+    const event = store.events().find(event => event.kind === 'plan.completed');
+    assert.equal(next.goalId, 'goal');
+    assert.equal(next.eventSequence, event.sequence);
+    assert.equal(store.claimPlanningWake(1_000), undefined);
+    store.setProjectPause('project', true);
+    assert.equal(store.claimPlanningWake(1_000), undefined);
+    store.setProjectPause('project', false);
+    assert.throws(() => nextProcess.submitPlanningWake(next.id, next.claimToken, [task('stale-next')]), /expired/);
+    const resumed = store.claimPlanningWake(1_000);
+    assert.equal(resumed.id, next.id);
+    nextProcess.submitPlanningWake(resumed.id, resumed.claimToken, [task('second-round')]);
+    assert.equal(nextProcess.task('second-round').status, 'proposed');
+    assert.equal(store.claim('worker', ['fake']), undefined);
+    assert.equal(store.claimPlanningWake(1_000), undefined);
+  } finally {
+    nextProcess.close();
+  }
+});
+
 test('portfolio reservation and periodic report use shared persistent state', t => {
   let time = 100;
   const {store, db, root} = setup(t, () => time);

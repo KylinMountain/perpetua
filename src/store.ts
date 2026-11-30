@@ -6,6 +6,9 @@ import type { SQLInputValue } from 'node:sqlite';
 import type { AdapterName, Dispatch, Project, Result, Task, TaskSpec } from './model.js';
 import { integer, required, taskSpec } from './model.js';
 
+type Goal = {id: string; projectId: string; title: string; criteria: string};
+type PlanningWake = {id: number; goalId: string; trigger: string; eventSequence: number | null};
+
 export class Store {
   private readonly db: DatabaseSync;
 
@@ -14,8 +17,8 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
     this.transaction(() => {
       const { user_version } = this.get<{user_version: number}>('PRAGMA user_version')!;
-      if (user_version === 3) return;
-      if (user_version !== 0 && user_version !== 1 && user_version !== 2) throw new Error('Unsupported Perpetual database version');
+      if (user_version === 4) return;
+      if (user_version < 0 || user_version > 4) throw new Error('Unsupported Perpetual database version');
       if (user_version === 0) this.db.exec(`
         CREATE TABLE projects (
           id TEXT PRIMARY KEY, workspace TEXT NOT NULL, limitUnits INTEGER NOT NULL,
@@ -83,13 +86,30 @@ export class Store {
           FOREIGN KEY (source,eventId) REFERENCES inbox(source,eventId), PRIMARY KEY(source,eventId)
         ) STRICT;
       `);
-      this.db.exec(`
+      if (user_version < 3) this.db.exec(`
         CREATE TABLE confirmed_usage (
           dispatchId TEXT PRIMARY KEY REFERENCES dispatches(id),
           provider TEXT NOT NULL, receiptId TEXT NOT NULL, usedUnits INTEGER NOT NULL CHECK(usedUnits>=0),
           UNIQUE(provider,receiptId)
         ) STRICT;
-        PRAGMA user_version = 3;
+      `);
+      this.db.exec(`
+        CREATE TABLE goals (
+          id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES projects(id),
+          title TEXT NOT NULL, criteria TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE planning_wakes (
+          id INTEGER PRIMARY KEY, goalId TEXT NOT NULL REFERENCES goals(id), trigger TEXT NOT NULL,
+          eventSequence INTEGER REFERENCES events(sequence), claimToken TEXT, leaseUntil INTEGER,
+          completedAt INTEGER, UNIQUE(goalId, trigger)
+        ) STRICT;
+        CREATE INDEX planning_wakes_pending ON planning_wakes(goalId, leaseUntil) WHERE completedAt IS NULL;
+        CREATE TABLE goal_plans (
+          source TEXT NOT NULL, eventId TEXT NOT NULL, goalId TEXT NOT NULL REFERENCES goals(id),
+          wakeId INTEGER NOT NULL UNIQUE REFERENCES planning_wakes(id),
+          FOREIGN KEY (source,eventId) REFERENCES inbox(source,eventId), PRIMARY KEY(source,eventId)
+        ) STRICT;
+        PRAGMA user_version = 4;
       `);
     });
   }
@@ -116,9 +136,84 @@ export class Store {
     }
   }
 
-  private event(kind: string, entity: string, detail: unknown): void {
-    this.run('INSERT INTO events(at,kind,entity,detail) VALUES (?,?,?,?)',
-      this.now(), kind, entity, JSON.stringify(detail));
+  private event(kind: string, entity: string, detail: unknown): number {
+    return this.get<{sequence: number}>(
+      'INSERT INTO events(at,kind,entity,detail) VALUES (?,?,?,?) RETURNING sequence',
+      this.now(), kind, entity, JSON.stringify(detail))!.sequence;
+  }
+
+  startGoal(id: string, projectId: string, title: string, criteria: string): number {
+    const goal = {
+      id: required(id, 'goal ID', 128),
+      projectId: required(projectId, 'project ID', 128),
+      title: required(title, 'goal title', 1024),
+      criteria: required(criteria, 'goal criteria', 8000),
+    };
+    return this.transaction(() => {
+      const existing = this.get<Goal>('SELECT * FROM goals WHERE id=?', goal.id);
+      if (existing && (existing.projectId !== goal.projectId ||
+        existing.title !== goal.title || existing.criteria !== goal.criteria)) {
+        throw new Error('Goal ID already exists with different details');
+      }
+      if (!existing) {
+        this.run('INSERT INTO goals VALUES (?,?,?,?)', goal.id, goal.projectId, goal.title, goal.criteria);
+        this.event('goal.started', goal.id, { projectId: goal.projectId });
+      }
+      this.enqueuePlanningWake(goal.id, 'start', null);
+      return this.get<{id: number}>('SELECT id FROM planning_wakes WHERE goalId=? AND trigger=?', goal.id, 'start')!.id;
+    });
+  }
+
+  private enqueuePlanningWake(goalId: string, trigger: string, eventSequence: number | null): void {
+    this.run(`INSERT INTO planning_wakes(goalId,trigger,eventSequence) VALUES (?,?,?)
+      ON CONFLICT(goalId,trigger) DO NOTHING`, goalId, trigger, eventSequence);
+  }
+
+  claimPlanningWake(leaseMs: number) {
+    integer(leaseMs, 'planning lease', 1_000, 300_000);
+    return this.transaction(() => {
+      const now = this.now();
+      const wake = this.get<PlanningWake & Omit<Goal, 'id'>>(`
+        SELECT w.id, w.goalId, w.trigger, w.eventSequence, g.projectId, g.title, g.criteria
+        FROM planning_wakes w JOIN goals g ON g.id=w.goalId JOIN projects p ON p.id=g.projectId
+        WHERE w.completedAt IS NULL AND (w.leaseUntil IS NULL OR w.leaseUntil<=?) AND p.paused=0
+          AND NOT EXISTS (SELECT 1 FROM planning_wakes active WHERE active.goalId=w.goalId
+            AND active.completedAt IS NULL AND active.leaseUntil>?)
+        ORDER BY w.id LIMIT 1`, now, now);
+      if (!wake) return undefined;
+      const claimToken = randomUUID();
+      const leaseUntil = now + leaseMs;
+      this.run('UPDATE planning_wakes SET claimToken=?,leaseUntil=? WHERE id=?', claimToken, leaseUntil, wake.id);
+      return {...wake, claimToken, leaseUntil};
+    });
+  }
+
+  submitPlanningWake(id: number, claimToken: string, input: unknown): string[] {
+    integer(id, 'planning wake ID', 1);
+    required(claimToken, 'planning claim token', 128);
+    return this.transaction(() => {
+      const wake = this.get<{goalId: string; projectId: string; title: string; completedAt: number | null}>(`
+        SELECT w.goalId,g.projectId,g.title,w.completedAt FROM planning_wakes w
+        JOIN goals g ON g.id=w.goalId JOIN projects p ON p.id=g.projectId
+        WHERE w.id=? AND w.claimToken=?
+          AND (w.completedAt IS NOT NULL OR (w.leaseUntil>? AND p.paused=0))`, id, claimToken, this.now());
+      if (!wake) throw new Error('Planning claim is expired, replaced, or paused');
+      const source = 'goal-planner';
+      const eventId = String(id);
+      if (wake.completedAt === null && this.get('SELECT eventId FROM inbox WHERE source=? AND eventId=?', source, eventId)) {
+        throw new Error('Planning wake conflicts with an existing plan');
+      }
+      const taskIds = this.savePlan(source, eventId, input);
+      if (wake.completedAt === null) {
+        if (this.plan(source, eventId).some(task => task.projectId !== wake.projectId || task.goal !== wake.title)) {
+          throw new Error('Plan must belong to the claimed goal and project');
+        }
+        this.run('INSERT INTO goal_plans VALUES (?,?,?,?)', source, eventId, wake.goalId, id);
+        this.run('UPDATE planning_wakes SET completedAt=? WHERE id=?', this.now(), id);
+        this.event('goal.plan.proposed', wake.goalId, { wakeId: id, source, eventId });
+      }
+      return taskIds;
+    });
   }
 
   project(id: string): Project {
@@ -148,6 +243,9 @@ export class Store {
     this.transaction(() => {
       if (Boolean(this.project(id).paused) === paused) return;
       this.run('UPDATE projects SET paused=?, policyVersion=policyVersion+1 WHERE id=?', Number(paused), id);
+      if (paused) this.run(`UPDATE planning_wakes SET claimToken=NULL, leaseUntil=NULL
+        WHERE completedAt IS NULL AND claimToken IS NOT NULL
+          AND goalId IN (SELECT id FROM goals WHERE projectId=?)`, id);
       this.event('project.policy', id, { paused });
     });
   }
@@ -185,6 +283,10 @@ export class Store {
   }
 
   submitPlan(source: string, eventId: string, input: unknown, inputDigest?: string): string[] {
+    return this.transaction(() => this.savePlan(source, eventId, input, inputDigest));
+  }
+
+  private savePlan(source: string, eventId: string, input: unknown, inputDigest?: string): string[] {
     required(source, 'source', 128);
     required(eventId, 'event ID', 128);
     if (!Array.isArray(input) || input.length === 0 || input.length > 100) throw new Error('Expected 1–100 plan tasks');
@@ -205,25 +307,23 @@ export class Store {
       known.add(spec.id);
     }
     const digest = createHash('sha256').update(JSON.stringify(entries)).digest('hex');
-    return this.transaction(() => {
-      const existing = this.get<{digest: string}>('SELECT digest FROM inbox WHERE source=? AND eventId=?', source, eventId);
-      if (existing) {
-        if (inputDigest !== undefined) return this.previousProposal(source, eventId, inputDigest)!.map(task => task.id);
-        if (existing.digest !== digest) throw new Error('Conflicting duplicate event');
-        return [...known];
-      }
-      for (const {spec, after} of entries) {
-        this.insertTask(spec);
-        for (const id of after) this.run('INSERT INTO task_dependencies VALUES (?,?)', spec.id, id);
-        this.event('task.proposed', spec.id, { source, eventId, after });
-      }
-      this.run('INSERT INTO inbox VALUES (?,?,?,?)', source, eventId, digest, entries[0].spec.id);
-      for (const [position, {spec}] of entries.entries()) {
-        this.run('INSERT INTO plan_members VALUES (?,?,?,?)', source, eventId, spec.id, position);
-      }
-      if (inputDigest !== undefined) this.run('INSERT INTO planner_inputs VALUES (?,?,?)', source, eventId, inputDigest);
+    const existing = this.get<{digest: string}>('SELECT digest FROM inbox WHERE source=? AND eventId=?', source, eventId);
+    if (existing) {
+      if (inputDigest !== undefined) return this.previousProposal(source, eventId, inputDigest)!.map(task => task.id);
+      if (existing.digest !== digest) throw new Error('Conflicting duplicate event');
       return [...known];
-    });
+    }
+    for (const {spec, after} of entries) {
+      this.insertTask(spec);
+      for (const id of after) this.run('INSERT INTO task_dependencies VALUES (?,?)', spec.id, id);
+      this.event('task.proposed', spec.id, { source, eventId, after });
+    }
+    this.run('INSERT INTO inbox VALUES (?,?,?,?)', source, eventId, digest, entries[0].spec.id);
+    for (const [position, {spec}] of entries.entries()) {
+      this.run('INSERT INTO plan_members VALUES (?,?,?,?)', source, eventId, spec.id, position);
+    }
+    if (inputDigest !== undefined) this.run('INSERT INTO planner_inputs VALUES (?,?,?)', source, eventId, inputDigest);
+    return [...known];
   }
 
   plan(source: string, eventId: string): Array<Task & {after: string[]}> {
@@ -437,9 +537,14 @@ export class Store {
               WHERE pending.source=member.source AND pending.eventId=member.eventId
                 AND task.status<>'completed'
             )`, task.id);
-        if (plan) this.event('plan.completed', plan.eventId, {
-          ...plan, projectId: task.projectId, lastTaskId: task.id, lastDispatchId: dispatch.id,
-        });
+        if (plan) {
+          const sequence = this.event('plan.completed', plan.eventId, {
+            ...plan, projectId: task.projectId, lastTaskId: task.id, lastDispatchId: dispatch.id,
+          });
+          const linked = this.get<{goalId: string}>(
+            'SELECT goalId FROM goal_plans WHERE source=? AND eventId=?', plan.source, plan.eventId);
+          if (linked) this.enqueuePlanningWake(linked.goalId, 'plan:' + sequence, sequence);
+        }
       }
       return true;
     });
