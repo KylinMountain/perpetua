@@ -172,7 +172,8 @@ test('database upgrade reconstructs the existing plan membership and retains que
   store.authorize('one',Date.now()+60_000);
   store.close();
   const old = new DatabaseSync(db);
-  old.exec(`DROP TABLE report_outbox; DROP TABLE goal_plans; DROP TABLE planning_wakes; DROP TABLE goals;
+  old.exec(`DROP TABLE mandate_tasks; DROP TABLE goal_mandates; DROP TABLE report_outbox;
+    DROP TABLE goal_plans; DROP TABLE planning_wakes; DROP TABLE goals;
     DROP TABLE plan_members; DROP TABLE planner_inputs; DROP TABLE confirmed_usage; PRAGMA user_version=1;`);
   old.close();
   const upgraded = new Store(db);
