@@ -4,7 +4,7 @@ The Always-On Super Agent — Keep your ideas moving forward.
 
 面向个人与小团队的长期目标驱动 Agent 治理系统。DSH Native, Runtime Agnostic, Daemon First, TypeScript First, Rust Where Necessary.
 
-当前阶段：P0，设计基线；尚无运行实现。
+P0 的设计与集成验证已完成。实验代码和后续运行实现见 [路线图](docs/08-roadmap.md)。
 
 ## 文档
 - [docs/00-vision.md](docs/00-vision.md)
