@@ -52,6 +52,28 @@ test('ACP cancellation reaches the agent and preserves the unresolved reservatio
   assert.equal(store.report().dispatches[0].sessionRef,'fixture-session');
 });
 
+for (const [adapter, variable] of [
+  ['codex-acp', 'PERPETUAL_CODEX_ACP_BIN'],
+  ['claude-acp', 'PERPETUAL_CLAUDE_ACP_BIN'],
+]) {
+  test(`${adapter} dispatch uses the approved ACP backend and records its session`, async t => {
+    const {store} = setup(t);
+    store.submit('user', adapter, task(adapter, {
+      adapter, evidencePath: 'proof.txt', expectedSha256: digest('from acp'),
+    }));
+    store.authorize(adapter, realNow() + 60_000);
+    const fixture = fileURLToPath(new URL('./fixtures/acp.mjs', import.meta.url));
+    const legacy = adapter.replace('-acp', '');
+    const adapters = configuredAdapters({[variable]: fixture});
+    assert.equal(adapters.has(legacy), false);
+    assert.equal(await new Runner(store, adapters).once(new AbortController().signal), true);
+    assert.equal(store.task(adapter).status, 'completed');
+    const [dispatch] = store.report().dispatches;
+    assert.equal(dispatch.adapter, adapter);
+    assert.equal(dispatch.sessionRef, 'fixture-session');
+  });
+}
+
 test('dispatch settlement uses the persisted task and reservation even if the worker snapshot differs', t => {
   const {store} = setup(t);
   store.submit('user', 'active', task('active', {reserveUnits: 6}));
