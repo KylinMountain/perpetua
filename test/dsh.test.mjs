@@ -126,3 +126,73 @@ child.once('exit', (code, signal) => { process.exitCode = signal ? 1 : (code ?? 
   assert(receivedToolResult);
   assert.equal(readFileSync(join(ws,'proof.txt'),'utf8'), content);
 }
+
+test('cancelling a real DSH turn preserves the session and prevents replay after worker restart', {
+  skip: !process.env.PERPETUAL_TEST_DSH_BIN || process.platform === 'win32', timeout: 20_000,
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(),'perpetual-cancel-dsh-')));
+  const workspace = join(root,'workspace');
+  const db = join(root,'state.sqlite');
+  mkdirSync(workspace);
+  let contacted;
+  const requestStarted = new Promise(resolve => { contacted = resolve; });
+  const provider = createServer((req, res) => {
+    req.resume();
+    contacted();
+    res.writeHead(200, {'content-type':'text/event-stream'});
+    res.flushHeaders();
+  });
+  provider.listen(0,'127.0.0.1');
+  await once(provider,'listening');
+  const store = new Store(db);
+  const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+  const env = {
+    ...process.env, PERPETUAL_DSH_BIN:process.env.PERPETUAL_TEST_DSH_BIN,
+    PERPETUAL_DB:db, DSH_HOME:join(root,'dsh'),
+    DEEPSEEK_API_KEY:'fixture-key-only',
+    DEEPSEEK_BASE_URL:'http://127.0.0.1:' + provider.address().port,
+  };
+  for (const name of ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy']) delete env[name];
+  const children = [];
+  function run() {
+    const child = spawn(process.execPath, [cli,'run-once'], {env, stdio:['ignore','pipe','inherit']});
+    const exited = once(child,'exit');
+    child.stdout.resume();
+    children.push({child,exited});
+    return {child,exited};
+  }
+  t.after(async () => {
+    for (const {child,exited} of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+      await exited;
+    }
+    provider.closeAllConnections();
+    await new Promise(resolve => provider.close(resolve));
+    store.close();
+    rmSync(root,{recursive:true,force:true});
+  });
+
+  store.addProject('fixture',workspace,2);
+  store.submit('test','cancel-real-dsh',{
+    id:'cancel-task', projectId:'fixture', goal:'Verify cancellation',
+    prompt:'Start a turn', evidencePath:'proof.txt', adapter:'dsh', reserveUnits:1,
+    expectedSha256:createHash('sha256').update(content).digest('hex'), timeoutMs:10_000,
+  });
+  store.authorize('cancel-task', Date.now()+30_000);
+  const first = run();
+  await Promise.race([
+    requestStarted,
+    first.exited.then(() => {throw new Error('DSH exited before contacting the fixture provider');}),
+  ]);
+  assert.equal(store.task('cancel-task').status,'running');
+  store.cancel('cancel-task');
+  assert.deepEqual(await first.exited,[0,null]);
+  assert.equal(store.task('cancel-task').status,'unknown');
+  const [dispatch] = store.report().dispatches;
+  assert.match(dispatch.sessionRef, /^session-/);
+  assert.equal(store.report().projects[0].committedUnits,1);
+
+  assert.deepEqual(await run().exited,[0,null]);
+  assert.equal(store.report().dispatches.length,1);
+  assert.equal(store.task('cancel-task').status,'unknown');
+});
