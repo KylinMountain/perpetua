@@ -36,7 +36,7 @@ export function configurePlanningWorker(store: Store, env = process.env) {
           artifacts: catalog.get(wake.goalId)![wake.round],
         }, env, signal);
         signal.throwIfAborted();
-        store.submitPlanningWake(wake.id, wake.claimToken, plan);
+        store.submitPlanningWake(wake.id, wake.claimToken, plan, true);
       } catch {
         if (!signal.aborted) {
           store.recordPlanningFailure(wake.id, wake.claimToken);

@@ -4,7 +4,7 @@ import { sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import type { AdapterName, Dispatch, Project, Result, Task, TaskSpec } from './model.js';
-import { integer, required, taskSpec } from './model.js';
+import { adapterName, integer, required, taskSpec } from './model.js';
 
 type Goal = {id: string; projectId: string; title: string; criteria: string};
 type PlanningWake = {id: number; goalId: string; trigger: string; eventSequence: number | null};
@@ -17,8 +17,8 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
     this.transaction(() => {
       const { user_version } = this.get<{user_version: number}>('PRAGMA user_version')!;
-      if (user_version === 6) return;
-      if (user_version < 0 || user_version > 6) throw new Error('Unsupported Perpetual database version');
+      if (user_version === 7) return;
+      if (user_version < 0 || user_version > 7) throw new Error('Unsupported Perpetual database version');
       if (user_version === 0) this.db.exec(`
         CREATE TABLE projects (
           id TEXT PRIMARY KEY, workspace TEXT NOT NULL, limitUnits INTEGER NOT NULL,
@@ -113,7 +113,7 @@ export class Store {
       if (user_version < 5) this.db.exec(`
         ALTER TABLE goals ADD COLUMN closedAt INTEGER;
       `);
-      this.db.exec(`
+      if (user_version < 6) this.db.exec(`
         CREATE TABLE report_outbox (
           sequence INTEGER PRIMARY KEY REFERENCES events(sequence), deliveryKey TEXT NOT NULL UNIQUE,
           attempts INTEGER NOT NULL DEFAULT 0, nextAttemptAt INTEGER NOT NULL,
@@ -121,7 +121,18 @@ export class Store {
         ) STRICT;
         CREATE INDEX report_outbox_pending ON report_outbox(nextAttemptAt)
           WHERE deliveredAt IS NULL AND attempts<5;
-        PRAGMA user_version = 6;
+      `);
+      this.db.exec(`
+        CREATE TABLE goal_mandates (
+          goalId TEXT PRIMARY KEY REFERENCES goals(id), grantId TEXT NOT NULL UNIQUE, adapter TEXT NOT NULL,
+          limitUnits INTEGER NOT NULL, expiresAt INTEGER NOT NULL, policyVersion INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE mandate_tasks (
+          taskId TEXT PRIMARY KEY REFERENCES tasks(id), grantId TEXT NOT NULL,
+          reservedUnits INTEGER NOT NULL, override INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        CREATE INDEX mandate_task_grant ON mandate_tasks(grantId);
+        PRAGMA user_version = 7;
       `);
     });
   }
@@ -238,7 +249,57 @@ export class Store {
     });
   }
 
-  submitPlanningWake(id: number, claimToken: string, input: unknown): string[] {
+  grantGoalMandate(goalId: string, adapter: string, limitUnits: number, expiresAt: number): void {
+    required(goalId, 'goal ID', 128);
+    const executor = adapterName(adapter);
+    integer(limitUnits, 'mandate reservation limit', 0, 1_000_000_000);
+    integer(expiresAt, 'mandate expiry', this.now() + 1);
+    this.transaction(() => {
+      const goal = this.get<{projectId: string; closedAt: number | null}>(
+        'SELECT projectId,closedAt FROM goals WHERE id=?', goalId);
+      if (!goal || goal.closedAt !== null) throw new Error('Mandate requires an open goal');
+      const project = this.project(goal.projectId);
+      if (project.paused) throw new Error('Cannot grant a mandate for a paused project');
+      const grantId = randomUUID();
+      this.run(`INSERT INTO goal_mandates VALUES (?,?,?,?,?,?)
+        ON CONFLICT(goalId) DO UPDATE SET grantId=excluded.grantId, adapter=excluded.adapter,
+        limitUnits=excluded.limitUnits, expiresAt=excluded.expiresAt, policyVersion=excluded.policyVersion`,
+      goalId, grantId, executor, limitUnits, expiresAt, project.policyVersion);
+      this.event('goal.mandate.granted', goalId, {grantId, adapter:executor, limitUnits, expiresAt});
+    });
+  }
+
+  revokeGoalMandate(goalId: string): void {
+    required(goalId, 'goal ID', 128);
+    this.transaction(() => {
+      const grant = this.get<{grantId: string}>('DELETE FROM goal_mandates WHERE goalId=? RETURNING grantId', goalId);
+      if (grant) this.event('goal.mandate.revoked', goalId, grant);
+    });
+  }
+
+  private autoAuthorizePlan(goalId: string, tasks: Task[]): void {
+    const grant = this.get<{grantId: string; adapter: string; limitUnits: number; expiresAt: number}>(`
+      SELECT grantId,adapter,limitUnits,expiresAt FROM goal_mandates WHERE goalId=? AND expiresAt>?
+        AND policyVersion=(SELECT policyVersion FROM projects WHERE id=?)`, goalId, this.now(), tasks[0].projectId);
+    if (!grant || tasks.some(task => task.adapter !== grant.adapter || task.dueAt >= grant.expiresAt)) return;
+    const {units} = this.get<{units: number}>(`
+      SELECT coalesce(sum(reservedUnits),0) AS units FROM mandate_tasks WHERE grantId=?`, grant.grantId)!;
+    if (units + tasks.reduce((sum, task) => sum + task.reserveUnits, 0) > grant.limitUnits) return;
+    for (const task of tasks) {
+      this.authorizeLocked(task, grant.expiresAt);
+      this.run('INSERT INTO mandate_tasks(taskId,grantId,reservedUnits) VALUES (?,?,?)',
+        task.id, grant.grantId, task.reserveUnits);
+    }
+    this.event('goal.mandate.applied', goalId, {grantId:grant.grantId, taskIds:tasks.map(task=>task.id)});
+  }
+
+  private mandateAllows(taskId: string): boolean {
+    return !this.get(`SELECT 1 FROM mandate_tasks mt WHERE mt.taskId=? AND mt.override=0
+      AND NOT EXISTS (SELECT 1 FROM goal_mandates gm WHERE gm.grantId=mt.grantId AND gm.expiresAt>?)`,
+    taskId, this.now());
+  }
+
+  submitPlanningWake(id: number, claimToken: string, input: unknown, automatic = false): string[] {
     integer(id, 'planning wake ID', 1);
     required(claimToken, 'planning claim token', 128);
     return this.transaction(() => {
@@ -255,12 +316,14 @@ export class Store {
       }
       const taskIds = this.savePlan(source, eventId, input);
       if (wake.completedAt === null) {
-        if (this.plan(source, eventId).some(task => task.projectId !== wake.projectId || task.goal !== wake.title)) {
+        const tasks = this.plan(source, eventId);
+        if (tasks.some(task => task.projectId !== wake.projectId || task.goal !== wake.title)) {
           throw new Error('Plan must belong to the claimed goal and project');
         }
         this.run('INSERT INTO goal_plans VALUES (?,?,?,?)', source, eventId, wake.goalId, id);
         this.run('UPDATE planning_wakes SET completedAt=? WHERE id=?', this.now(), id);
         this.event('goal.plan.proposed', wake.goalId, { wakeId: id, source, eventId });
+        if (automatic) this.autoAuthorizePlan(wake.goalId, tasks);
       }
       return taskIds;
     });
@@ -480,6 +543,7 @@ export class Store {
     }
     this.run(`UPDATE tasks SET status='queued',policyVersion=?,approvedUntil=? WHERE id=?`,
       project.policyVersion, until, task.id);
+    this.run('UPDATE mandate_tasks SET override=1 WHERE taskId=?', task.id);
     this.event('task.authorized', task.id, { until, policyVersion: project.policyVersion });
   }
 
@@ -547,6 +611,7 @@ export class Store {
   }
 
   private admissionBlock(task: Task, project: Project, portfolio: number | null): string | undefined {
+    if (!this.mandateAllows(task.id)) return 'Goal mandate expired or revoked';
     if (project.paused || task.policyVersion !== project.policyVersion || !task.approvedUntil ||
       task.approvedUntil <= this.now()) return 'Approval expired or project policy changed';
     if (this.exposure(project.id) + task.reserveUnits > project.limitUnits) return 'Project budget exceeded';
@@ -563,6 +628,7 @@ export class Store {
       const task = this.task(row.taskId);
       const project = this.project(task.projectId);
       if (row.cancelRequested || project.paused || project.policyVersion !== task.policyVersion ||
+        !this.mandateAllows(task.id) ||
         (task.approvedUntil ?? 0) <= this.now()) return 'cancel';
       return 'owned';
     });
@@ -601,6 +667,7 @@ export class Store {
       const task = this.task(row.taskId);
       const project = this.project(task.projectId);
       const stillAuthorized = !row.cancelRequested && !project.paused &&
+        this.mandateAllows(task.id) &&
         project.policyVersion === task.policyVersion && (task.approvedUntil ?? 0) > this.now();
       const used = result.status === 'unknown' ? null : result.usedUnits;
       if (used !== null) integer(used, 'usedUnits', 0, 1_000_000_000);

@@ -506,6 +506,39 @@ test('report delivery retries across daemon restart with the same idempotency ke
   assert.deepEqual({...store.report().reportDelivery},{delivered:1,pending:0,exhausted:0});
 });
 
+test('goal mandate queues in-scope work and fences dispatch when revoked', t => {
+  let now = 10_000;
+  const {store, db} = setup(t, () => now);
+  store.startGoal('goal','project','Verify execution','Fixture');
+  store.grantGoalMandate('goal','fake',3,now+60_000);
+  const first = store.claimPlanningWake(1_000);
+  store.submitPlanningWake(first.id,first.claimToken,[task('first')],true);
+  const dispatch = store.claim('runner',['fake']);
+  assert.equal(dispatch.taskId,'first');
+  assert(store.finish(dispatch,{status:'succeeded',usedUnits:0,detail:'Fixture'},
+    {path:'first.txt',sha256:digest('exact bytes')}));
+  const next = store.claimPlanningWake(1_000);
+  store.submitPlanningWake(next.id,next.claimToken,[task('over-limit')],true);
+  assert.equal(store.task('over-limit').status,'proposed');
+  assert.equal(store.claim('runner',['fake']),undefined);
+  store.startGoal('other','project','Verify execution','Fixture');
+  store.grantGoalMandate('other','fake',2,now+60_000);
+  const other = store.claimPlanningWake(1_000);
+  store.submitPlanningWake(other.id,other.claimToken,[task('other')],true);
+  const active = store.claim('runner',['fake']);
+  assert.equal(active.taskId,'other');
+  store.revokeGoalMandate('other');
+  const reopened = new Store(db, () => now);
+  try {
+    assert.equal(reopened.observe(active),'cancel');
+    assert(reopened.finish(active,{status:'succeeded',usedUnits:0,detail:'Late fixture'},
+      {path:'other.txt',sha256:digest('exact bytes')}));
+    assert.equal(reopened.task('other').status,'cancelled');
+    reopened.authorize('over-limit',now+60_000);
+    assert.equal(reopened.claim('runner',['fake']).taskId,'over-limit');
+  } finally { reopened.close(); }
+});
+
 test('portfolio reservation and periodic report use shared persistent state', t => {
   let time = 100;
   const {store, db, root} = setup(t, () => time);

@@ -69,3 +69,9 @@ Run `perpetual goal-close ID REASON` to end a goal. Closure is recorded in the a
 Configure `PERPETUAL_REPORT_WEBHOOK_URL` on the daemon host to send scheduled portfolio reports to an HTTPS receiver. Loopback HTTP is supported for local receivers. If needed, set `PERPETUAL_REPORT_WEBHOOK_TOKEN` for bearer authentication. Set a cadence with `perpetual report-interval SECONDS`.
 
 Each generated report is queued in the same database transaction as its audit event. The dispatcher retries on failure or lease expiry, with a maximum of five attempts. Retries use the same `Idempotency-Key` header. Configure the receiver to deduplicate on that key. The report command shows pending, delivered, and exhausted counts. This slice delivers portfolio reports. Owner decision routing and quiet-hour policy remain separate.
+
+### Standing authorization for a goal
+
+On a trusted host, `perpetual goal-grant ID ADAPTER RESERVATION_LIMIT TTL_SECONDS` authorizes future automatic plans for one goal. The entire plan must use the named adapter, fit within the cumulative reservation ceiling for that grant, and be due before it expires. The normal project and portfolio checks still apply when work is claimed. A plan outside the mandate remains proposed for a decision. Manual submissions still require explicit approval.
+
+`perpetual goal-revoke ID` invalidates the grant and prevents new claims under it. Workers check the mandate while running and again at settlement. Regranting replaces the previous grant. Its ceiling counts reserved units allocated to plans. It is not a guarantee of actual provider billing.

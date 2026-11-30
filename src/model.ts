@@ -66,6 +66,11 @@ export function required(value: unknown, field: string, max = 4096): string {
 
 export function taskSpec(input: unknown): TaskSpec {
   const spec = parseTaskInput(input);
-  if (!adapterNames.some(name => name === spec.adapter)) throw new Error('Unsupported adapter');
-  return { ...spec, adapter: spec.adapter as AdapterName };
+  return { ...spec, adapter: adapterName(spec.adapter) };
+}
+
+export function adapterName(value: unknown): AdapterName {
+  const adapter = adapterNames.find(name => name === value);
+  if (!adapter) throw new Error('Unsupported adapter');
+  return adapter;
 }
