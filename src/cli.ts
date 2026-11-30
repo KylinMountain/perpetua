@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { once } from 'node:events';
 import { configuredAdapters } from './adapter.js';
+import { employee } from './core/entry.js';
 import { configuredGitChecks } from './engineering-check.js';
 import { http } from './http.js';
 import { integer, required } from './model.js';
@@ -17,6 +18,7 @@ import { Store } from './store.js';
 
 const usage = `perpetual COMMAND
 
+  employee start|command|status|audit|events
   project add ID WORKSPACE BUDGET_UNITS
   project pause|resume ID
   goal-start ID PROJECT_ID TITLE CRITERIA
@@ -117,6 +119,7 @@ async function main([command, ...args]: string[]): Promise<void> {
     process.stdout.write(usage + '\n');
     return;
   }
+  if (command === 'employee') return employee(args);
   const path = resolve(process.env.PERPETUAL_DB ?? join(homedir(), '.perpetual', 'state.sqlite'));
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const store = new Store(path);

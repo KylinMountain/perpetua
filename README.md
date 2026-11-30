@@ -18,6 +18,33 @@ pnpm build
 pnpm start --help
 ```
 
+### Personal AI employee core
+
+The new core starts an authenticated daemon on `127.0.0.1`. Set `PERPETUA_CONTROL_TOKEN` in the daemon and client environments, then start the service and submit a project command from another terminal.
+
+```sh
+pnpm start employee start
+pnpm start employee command create-project.json
+pnpm start employee status
+pnpm start employee audit
+```
+
+```json
+{
+  "version": 1,
+  "commandId": "create-research-1",
+  "projectId": "research",
+  "type": "CreateProject",
+  "payload": { "title": "Research", "workspace": "/absolute/path/to/project" }
+}
+```
+
+The default database is `~/.perpetua/employee.sqlite`. Set `PERPETUA_EMPLOYEE_DB` to select an employee database, and `PERPETUA_CONTROL_PORT` to change the default port (7431). The daemon binds the token to `PERPETUA_OWNER_ID`, which defaults to `owner`. After creation, owner commands include the latest project `expectedVersion` returned by the control API. Each `commandId` is unique per authenticated owner.
+
+This milestone covers project and goal setup, mandates, budgets, and durable wakeups. Planning and execution for the new core are tracked in the [implementation roadmap](docs/08-roadmap.md).
+
+### Existing runtime walkthroughs
+
 Follow the [runtime walkthrough](docs/p1-core.md) to register a project and complete a local fixture task. See [model planning and DSH](docs/p2-dsh.md) to configure a planner and connect a DSH profile.
 
 See [execution backends](docs/p3-adapters.md) for Codex, Claude Code, and ACP, [portfolio operations](docs/p4-portfolio.md) for budgets and usage receipts, and [web and desktop setup](docs/p5-desktop.md) for installation and remote access.

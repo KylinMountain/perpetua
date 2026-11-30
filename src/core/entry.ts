@@ -1,0 +1,100 @@
+import { once } from 'node:events';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { controlServer } from './control.js';
+import { id } from './domain.js';
+import { Governance } from './governance.js';
+import { Storage } from './storage.js';
+
+const usage = `perpetual employee start [PORT]
+perpetual employee command COMMAND_JSON
+perpetual employee status
+perpetual employee audit|events [AFTER_SEQUENCE]
+
+Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT`;
+
+function portNumber(value: string): number {
+  if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
+  return Number(value);
+}
+
+function print(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n'); }
+
+async function start(path: string, port: number, ownerId: string, token: string): Promise<void> {
+  const directory = dirname(path);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  // SQLite's OS lock is released even when the owning process dies without cleanup.
+  const lock = new DatabaseSync(join(directory, '.employee-daemon-lock.sqlite'));
+  let storage: Storage | undefined;
+  let server: ReturnType<typeof controlServer> | undefined;
+  let stopping = false;
+  const stop = () => {
+    stopping = true;
+    server?.close();
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    try {
+      lock.exec('BEGIN EXCLUSIVE');
+    } catch (error) {
+      throw new Error('Could not acquire the employee data directory lock', { cause: error });
+    }
+    storage = await Storage.open(path);
+    if (stopping) return;
+    server = controlServer(new Governance(storage), { ownerId, token });
+    server.listen(port, '127.0.0.1');
+    await once(server, 'listening');
+    const closed = once(server, 'close');
+    print({ kind: 'employee.listening', address: server.address() });
+    if (stopping) server.close();
+    await closed;
+  } finally {
+    process.removeListener('SIGINT', stop);
+    process.removeListener('SIGTERM', stop);
+    storage?.close();
+    lock.close();
+  }
+}
+
+export async function employee([action, argument]: string[]): Promise<void> {
+  if (!action || action === 'help' || action === '--help') {
+    process.stdout.write(usage + '\n');
+    return;
+  }
+  const token = process.env.PERPETUA_CONTROL_TOKEN;
+  if (!token || /[^\x21-\x7e]/.test(token)) throw new Error('PERPETUA_CONTROL_TOKEN must be a nonempty visible ASCII token');
+  const port = portNumber((action === 'start' ? argument : undefined) ?? process.env.PERPETUA_CONTROL_PORT ?? '7431');
+  if (action === 'start') {
+    const path = resolve(process.env.PERPETUA_EMPLOYEE_DB ?? join(homedir(), '.perpetua', 'employee.sqlite'));
+    await start(path, port, id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner'), token);
+    return;
+  }
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  let route: string;
+  let request: RequestInit = { headers };
+  switch (action) {
+    case 'command':
+      if (!argument) throw new Error('Specify a command JSON file');
+      route = 'commands';
+      request = {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: readFileSync(argument, 'utf8'),
+      };
+      break;
+    case 'status':
+      route = 'status';
+      break;
+    case 'audit':
+    case 'events':
+      route = `${action}?after=${encodeURIComponent(argument ?? '0')}`;
+      break;
+    default:
+      throw new Error('Unknown employee command. Run perpetual employee --help.');
+  }
+  const response = await fetch(`http://127.0.0.1:${port}/v1/${route}`, { ...request, signal: AbortSignal.timeout(10_000) });
+  const result = await response.json();
+  print(result);
+  if (!response.ok || result.verdict === 'deny') process.exitCode = 1;
+}

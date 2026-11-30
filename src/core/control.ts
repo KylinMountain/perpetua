@@ -1,0 +1,85 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { ZodError } from 'zod';
+import { CommandConflict } from './governance.js';
+import type { Governance } from './governance.js';
+
+const maxBodyBytes = 128 * 1024;
+const hash = (text: string) => createHash('sha256').update(text).digest();
+
+class RequestError extends Error {
+  constructor(readonly status: number, readonly code: string) { super(code); }
+}
+
+function json(response: ServerResponse, status: number, body: unknown): void {
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  response.end(JSON.stringify(body));
+}
+
+async function body(request: IncomingMessage): Promise<unknown> {
+  if (request.headers['content-type']?.split(';', 1)[0].trim() !== 'application/json') {
+    throw new RequestError(415, 'expected_json');
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    const buffer = Buffer.from(chunk);
+    size += buffer.length;
+    if (size > maxBodyBytes) {
+      request.resume();
+      throw new RequestError(413, 'request_too_large');
+    }
+    chunks.push(buffer);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new RequestError(400, 'invalid_json');
+  }
+}
+
+function cursor(url: URL): number {
+  const after = url.searchParams.get('after') ?? '0';
+  if (!/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))) throw new RequestError(400, 'invalid_cursor');
+  return Number(after);
+}
+
+export function controlServer(governance: Governance, config: { ownerId: string; token: string }) {
+  const expected = hash(`Bearer ${config.token}`);
+  return createServer(async (request, response) => {
+    if (!timingSafeEqual(expected, hash(request.headers.authorization ?? ''))) {
+      request.resume();
+      return json(response, 401, { error: 'unauthorized' });
+    }
+    try {
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+      if (request.method === 'POST' && url.pathname === '/v1/commands') {
+        const decision = governance.command(config.ownerId, await body(request));
+        return json(response, 200, decision);
+      }
+      if (request.method === 'GET') {
+        switch (url.pathname) {
+          case '/v1/status':
+            return json(response, 200, { projects: governance.status(config.ownerId) });
+          case '/v1/audit':
+            return json(response, 200, { decisions: governance.audit(config.ownerId, cursor(url)) });
+          case '/v1/events':
+            return json(response, 200, { events: governance.events(config.ownerId, cursor(url)) });
+        }
+      }
+      json(response, 404, { error: 'not_found' });
+    } catch (error) {
+      if (error instanceof RequestError) return json(response, error.status, { error: error.code });
+      if (error instanceof CommandConflict) return json(response, 409, { error: error.message });
+      if (error instanceof ZodError) {
+        return json(response, 400, {
+          error: 'invalid_command',
+          issues: error.issues.map(issue => ({ path: issue.path, code: issue.code })),
+        });
+      }
+      process.stderr.write('Perpetua control command failed\n');
+      json(response, 500, { error: 'internal_error' });
+    }
+  });
+}
