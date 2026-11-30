@@ -17,8 +17,8 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
     this.transaction(() => {
       const { user_version } = this.get<{user_version: number}>('PRAGMA user_version')!;
-      if (user_version === 5) return;
-      if (user_version < 0 || user_version > 5) throw new Error('Unsupported Perpetual database version');
+      if (user_version === 6) return;
+      if (user_version < 0 || user_version > 6) throw new Error('Unsupported Perpetual database version');
       if (user_version === 0) this.db.exec(`
         CREATE TABLE projects (
           id TEXT PRIMARY KEY, workspace TEXT NOT NULL, limitUnits INTEGER NOT NULL,
@@ -110,9 +110,18 @@ export class Store {
           FOREIGN KEY (source,eventId) REFERENCES inbox(source,eventId), PRIMARY KEY(source,eventId)
         ) STRICT;
       `);
-      this.db.exec(`
+      if (user_version < 5) this.db.exec(`
         ALTER TABLE goals ADD COLUMN closedAt INTEGER;
-        PRAGMA user_version = 5;
+      `);
+      this.db.exec(`
+        CREATE TABLE report_outbox (
+          sequence INTEGER PRIMARY KEY REFERENCES events(sequence), deliveryKey TEXT NOT NULL UNIQUE,
+          attempts INTEGER NOT NULL DEFAULT 0, nextAttemptAt INTEGER NOT NULL,
+          claimToken TEXT, leaseUntil INTEGER, deliveredAt INTEGER
+        ) STRICT;
+        CREATE INDEX report_outbox_pending ON report_outbox(nextAttemptAt)
+          WHERE deliveredAt IS NULL AND attempts<5;
+        PRAGMA user_version = 6;
       `);
     });
   }
@@ -413,7 +422,42 @@ export class Store {
       if (!due(schedule)) return;
       this.run('UPDATE settings SET nextReportAt=? WHERE id=1', this.now() + schedule.reportInterval);
       const tasks = this.db.prepare('SELECT projectId,status,count(*) AS count FROM tasks GROUP BY projectId,status').all();
-      this.event('report.generated', 'portfolio', { scheduledAt: schedule.nextReportAt, tasks, committedUnits: this.exposure() });
+      const sequence = this.event('report.generated', 'portfolio', {
+        scheduledAt: schedule.nextReportAt, tasks, committedUnits: this.exposure(),
+      });
+      this.run('INSERT INTO report_outbox(sequence,deliveryKey,nextAttemptAt) VALUES (?,?,?)',
+        sequence, randomUUID(), this.now());
+    });
+  }
+
+  claimReportDelivery() {
+    return this.transaction(() => {
+      const now = this.now();
+      const report = this.get<{sequence: number; deliveryKey: string; detail: string}>(`
+        SELECT o.sequence,o.deliveryKey,e.detail FROM report_outbox o JOIN events e ON e.sequence=o.sequence
+        WHERE o.deliveredAt IS NULL AND o.attempts<5 AND o.nextAttemptAt<=?
+          AND (o.leaseUntil IS NULL OR o.leaseUntil<=?)
+        ORDER BY o.sequence LIMIT 1`, now, now);
+      if (!report) return undefined;
+      const claimToken = randomUUID();
+      this.run('UPDATE report_outbox SET attempts=attempts+1,claimToken=?,leaseUntil=? WHERE sequence=?',
+        claimToken, now + 30_000, report.sequence);
+      return {...report, claimToken};
+    });
+  }
+
+  settleReportDelivery(sequence: number, claimToken: string, delivered: boolean): boolean {
+    return this.transaction(() => {
+      const now = this.now();
+      const current = this.get<{attempts: number}>(`SELECT attempts FROM report_outbox
+        WHERE sequence=? AND claimToken=? AND deliveredAt IS NULL AND leaseUntil>?`, sequence, claimToken, now);
+      if (!current) return false;
+      this.run(`UPDATE report_outbox SET claimToken=NULL,leaseUntil=NULL,deliveredAt=?,nextAttemptAt=?
+        WHERE sequence=?`, delivered ? now : null, now + 1000 * 2 ** current.attempts, sequence);
+      this.event(delivered ? 'report.delivered' : 'report.delivery_failed', String(sequence), {
+        attempts: current.attempts, exhausted: !delivered && current.attempts >= 5,
+      });
+      return true;
     });
   }
 
@@ -670,6 +714,11 @@ export class Store {
       const report = {
         projects,
         goals: this.db.prepare('SELECT id,projectId,title,criteria,closedAt FROM goals ORDER BY id').all(),
+        reportDelivery: this.get(`SELECT
+          count(*) FILTER (WHERE deliveredAt IS NOT NULL) AS delivered,
+          count(*) FILTER (WHERE deliveredAt IS NULL AND (attempts<5 OR leaseUntil>?)) AS pending,
+          count(*) FILTER (WHERE deliveredAt IS NULL AND attempts>=5 AND (leaseUntil IS NULL OR leaseUntil<=?)) AS exhausted
+          FROM report_outbox`, this.now(), this.now()),
         portfolio: { ...this.get('SELECT limitUnits FROM settings WHERE id=1') as object, committedUnits: this.exposure() },
         tasks: this.db.prepare('SELECT id,projectId,goal,adapter,dueAt,status FROM tasks ORDER BY id').all(),
         dispatches: this.db.prepare(`SELECT d.id,d.taskId,d.adapter,d.status,d.usedUnits,d.reserveUnits,d.sessionRef,
