@@ -72,3 +72,6 @@
 - A5、A6、A18 的本地故障边界已有实测。崩溃发生在启动授权前时，恢复保留 Dispatch 与 operation ID，换用新的 lease，并拒绝旧领取。领取后撤权会取消未启动的 Dispatch 并释放预留。启动后结果未落库则记 unknown 并保留敞口。v3→v4 实测保留已结算 Dispatch、Evaluation 和 Outcome，迁移前备份可用旧版本打开。`pnpm test` 最新通过 42 项，跳过 6 项真实 Adapter 测试。
 - A17、A46 的环境实验在 Darwin 27.0 arm64 上执行 `pnpm build` 和 `node --test test/probes/isolation.test.mjs`，2 项通过。macOS 沙箱实验确认合成隔离文件拒绝读写、符号链接和子进程访问受限、网络连接受阻。试验用 profile 只保护明示的临时路径，产品 Reference Monitor 尚需实现并针对 Worker、MCP、凭据和外部动作验收。
 - A40、A45、A54 的协议探针在本机上完成实际 mTLS 握手，验证无证书拒绝、证书与消息主体绑定、摘要不符拒绝，以及身份轮换后旧证书和旧 incarnation 的结果拒绝。节点事件 schema 可用 `node dist/cli.js employee schema node-event` 导出。真实远端、生产协议状态、网络分区和旧备份灾备切换仍待验证。
+- A2、A30 的本地模拟路径通过。通过认证 daemon 提交发布方案和精确摘要后，沿现有 Task、Dispatch 和验收路径产生回执，随后在测量窗口成熟后由同一调度器读取合成指标并兑现承诺。待批准的渠道不会阻塞同项目的独立任务或其他项目。
+- A52、A53 的本地故障与时间窗口子场景通过。同一内容修订在两个模拟渠道分别审批、发布和测量。第二个 MeasurementSpec 写入失败时，回执、承诺和唤醒一起回滚，重启后复验原产物且不重新发布，重复确认不重复结算。覆盖多窗口、逾期和补测，晚到数据的更正及报告修订仍待验证。参见 [新内核测试](../test/employee-core.test.mjs)。
+- 模拟运营切片的 `pnpm test` 通过 44 项，跳过 6 项真实 Adapter 测试。用 v4 代码生成的临时数据库实测升级至 v5，项目、目标和待处理唤醒仍可读取，旧代码可打开迁移前快照。

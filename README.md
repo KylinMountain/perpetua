@@ -46,6 +46,8 @@ Use `CaptureIdea` to record an idea and `ConfirmCharter` to activate the project
 
 A goal with `criteria: { "kind": "fixtureValue", "expected": "verified-record" }` can use an explicit `fixture.write` mandate. The daemon writes an artifact in its data directory and independently verifies it before recording an outcome. An accepted artifact can fulfill a commitment. Closing an achievement goal requires an explicit `VerifyOutcome` command against a matching outcome. The [implementation roadmap](docs/08-roadmap.md) tracks validation and real backend integration.
 
+To exercise simulated operations, use `ProposeFixturePublication` with an active goal, content revision, fixture channel and measurement windows. `employee status` shows the exact digest to send with `ApproveFixturePublication`. A publication and each measurement window use one project budget unit. `fixture.receipts.v1` measures the local synthetic receipt. Review the published receipt, measurement commitments and verified values in `employee status`.
+
 ### Existing runtime walkthroughs
 
 Follow the [runtime walkthrough](docs/p1-core.md) to register a project and complete a local fixture task. See [model planning and DSH](docs/p2-dsh.md) to configure a planner and connect a DSH profile.

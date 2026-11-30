@@ -312,6 +312,73 @@ const migrations = [
     OR (OLD.state='running' AND NEW.state IN ('succeeded','failed','cancelled','unknown'))
   ) BEGIN SELECT RAISE(ABORT, 'invalid dispatch transition'); END;
   `,
+  `
+  DROP INDEX task_active_goal_version;
+  CREATE UNIQUE INDEX task_active_goal_version ON tasks(owner_id, project_id, goal_id, goal_version)
+    WHERE state!='cancelled' AND json_extract(criteria, '$.kind')='fixtureValue';
+
+  CREATE TABLE content_revisions (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, id TEXT NOT NULL,
+    body TEXT NOT NULL, digest TEXT NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id, project_id, id),
+    FOREIGN KEY(owner_id, project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  CREATE TRIGGER content_revision_immutable BEFORE UPDATE ON content_revisions
+    BEGIN SELECT RAISE(ABORT, 'content revision is immutable'); END;
+
+  CREATE TABLE publications (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, id TEXT NOT NULL,
+    goal_id TEXT NOT NULL, goal_version INTEGER NOT NULL, revision_id TEXT NOT NULL, channel_id TEXT NOT NULL,
+    charter_revision INTEGER NOT NULL, digest TEXT NOT NULL, expires_at INTEGER NOT NULL,
+    windows TEXT NOT NULL CHECK(json_valid(windows)), created_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('proposed','authorized','publishing','published','unknown','cancelled')),
+    task_id TEXT UNIQUE,
+    PRIMARY KEY(owner_id, project_id, id),
+    FOREIGN KEY(owner_id, project_id, goal_id) REFERENCES goals(owner_id,project_id,id),
+    FOREIGN KEY(owner_id, project_id, revision_id) REFERENCES content_revisions(owner_id,project_id,id),
+    FOREIGN KEY(owner_id, project_id, task_id) REFERENCES tasks(owner_id,project_id,id)
+  ) STRICT;
+  CREATE TRIGGER publication_state_guard BEFORE UPDATE OF state ON publications
+  WHEN OLD.state<>NEW.state AND NOT (
+    (OLD.state='proposed' AND NEW.state IN ('authorized','cancelled'))
+    OR (OLD.state='authorized' AND NEW.state IN ('publishing','cancelled'))
+    OR (OLD.state='publishing' AND NEW.state IN ('published','unknown'))
+  ) BEGIN SELECT RAISE(ABORT, 'invalid publication transition'); END;
+
+  CREATE TABLE publication_receipts (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, publication_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL, external_id TEXT NOT NULL, published_at INTEGER NOT NULL,
+    evaluation_id TEXT NOT NULL UNIQUE,
+    PRIMARY KEY(owner_id, project_id, publication_id),
+    UNIQUE(owner_id, channel_id, external_id),
+    FOREIGN KEY(owner_id, project_id, publication_id) REFERENCES publications(owner_id,project_id,id),
+    FOREIGN KEY(owner_id, project_id, evaluation_id) REFERENCES evaluations(owner_id,project_id,id)
+  ) STRICT;
+  CREATE TRIGGER publication_requires_receipt BEFORE UPDATE OF state ON publications
+  WHEN NEW.state='published' AND NOT EXISTS (
+    SELECT 1 FROM publication_receipts r JOIN evaluations e ON e.id=r.evaluation_id
+      WHERE r.owner_id=NEW.owner_id AND r.project_id=NEW.project_id AND r.publication_id=NEW.id
+        AND r.channel_id=NEW.channel_id AND e.task_id=NEW.task_id AND e.verdict='accepted'
+  ) BEGIN SELECT RAISE(ABORT, 'publication requires a verified receipt'); END;
+
+  CREATE TABLE measurement_specs (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, commitment_id TEXT NOT NULL, publication_id TEXT NOT NULL,
+    metric_version TEXT NOT NULL, window_end INTEGER NOT NULL, retry_deadline INTEGER NOT NULL, task_id TEXT UNIQUE,
+    PRIMARY KEY(owner_id, project_id, commitment_id),
+    UNIQUE(owner_id, project_id, publication_id, metric_version, window_end),
+    FOREIGN KEY(owner_id, project_id, commitment_id) REFERENCES commitments(owner_id,project_id,id),
+    FOREIGN KEY(owner_id, project_id, publication_id) REFERENCES publication_receipts(owner_id,project_id,publication_id),
+    FOREIGN KEY(owner_id, project_id, task_id) REFERENCES tasks(owner_id,project_id,id)
+  ) STRICT;
+  CREATE INDEX measurements_due ON measurement_specs(owner_id, project_id, window_end);
+  CREATE TABLE fixture_metric_observations (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, commitment_id TEXT NOT NULL,
+    evaluation_id TEXT NOT NULL UNIQUE, value INTEGER NOT NULL CHECK(value=1), observed_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id, project_id, commitment_id),
+    FOREIGN KEY(owner_id, project_id, commitment_id) REFERENCES measurement_specs(owner_id,project_id,commitment_id),
+    FOREIGN KEY(owner_id, project_id, evaluation_id) REFERENCES evaluations(owner_id,project_id,id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

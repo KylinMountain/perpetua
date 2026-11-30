@@ -5,6 +5,7 @@ const title = z.string().min(1).max(160).regex(/\S/).trim();
 const description = z.string().min(1).max(8_000).regex(/\S/).trim();
 const nat = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const positive = nat.min(1);
+const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 export const fixtureAction = 'fixture.write';
 const goalKindSchema = z.enum(['achievement', 'maintenance', 'growth', 'research', 'recurring', 'exploratory']);
 
@@ -19,6 +20,9 @@ const goalInput = z.strictObject({
 });
 const charterInput = z.strictObject({ purpose: description, reportIntervalMs: positive });
 const projectInput = z.strictObject({ title, workspace: description });
+const measurementWindow = z.strictObject({
+  metricVersion: z.literal('fixture.receipts.v1'), windowMs: positive, dueAfterMs: nat, retryAfterMs: nat,
+});
 const request = z.strictObject({ commandId: id, projectId: id, version: z.literal(1) });
 const existing = request.extend({ expectedVersion: positive });
 export const ownerCommandSchema = z.discriminatedUnion('type', [
@@ -32,6 +36,12 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('ActivateCharter'), payload: charterInput }),
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
   existing.extend({ type: z.literal('VerifyOutcome'), payload: z.strictObject({ goalId: id, outcomeId: id }) }),
+  existing.extend({ type: z.literal('ProposeFixturePublication'), payload: z.strictObject({
+    publicationId: id, goalId: id, revisionId: id, content: z.string().min(1).max(8_000).regex(/\S/), channelId: id,
+    expiresAt: positive, windows: z.array(measurementWindow).min(1).max(8),
+  }) }),
+  existing.extend({ type: z.literal('ApproveFixturePublication'), payload: z.strictObject({ publicationId: id, digest: sha256 }) }),
+  existing.extend({ type: z.literal('CancelFixturePublication'), payload: z.strictObject({ publicationId: id }) }),
   existing.extend({ type: z.literal('SetBudget'), payload: z.strictObject({ units: nat }) }),
   existing.extend({ type: z.literal('UpdatePriority'), payload: z.strictObject({ priority: nat.max(3) }) }),
   existing.extend({ type: z.literal('GrantMandate'), payload: z.strictObject({
@@ -48,6 +58,12 @@ export function ownerCommandJsonSchema() {
 
 export type OwnerCommand = z.infer<typeof ownerCommandSchema>;
 export type Criterion = z.infer<typeof criterionSchema>;
+export type MeasurementWindow = z.infer<typeof measurementWindow>;
+export type PublicationReceipt = { channelId: string; revisionDigest: string; externalId: string; publishedAt: number };
+export type MeasurementRequest = PublicationReceipt & { windowEnd: number; metricVersion: 'fixture.receipts.v1' };
+export type MetricReceipt = MeasurementRequest & { value: 1; observedAt: number };
+export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId: string; revisionDigest: string }
+  | { kind: 'fixtureMeasurement'; request: MeasurementRequest };
 export type Clock = { now(): number };
 
 export type Decision = {
@@ -107,6 +123,8 @@ export type Execution = ProjectScope & {
   epoch: number;
   leaseOwner: string;
   instruction: string;
+  publication?: { channelId: string; revisionDigest: string };
+  measurement?: MeasurementRequest;
 };
 
 export type ExecutionResult =
@@ -117,11 +135,11 @@ export type VerificationInput = ProjectScope & {
   taskId: string;
   dispatchId: string;
   artifactRef: string;
-  criteria: Criterion;
+  criteria: TaskCriterion;
 };
 
 export type VerificationResult =
-  | { verdict: 'accepted'; evidenceHash: string }
+  | { verdict: 'accepted'; evidenceHash: string; publication?: PublicationReceipt; metric?: MetricReceipt }
   | { verdict: 'failed'; reason: 'artifact_missing' | 'invalid_artifact' | 'criteria_mismatch'; evidenceHash?: string };
 
 export const systemClock: Clock = { now: Date.now };

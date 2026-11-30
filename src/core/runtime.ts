@@ -3,8 +3,8 @@ import { constants } from 'node:fs';
 import { mkdir, open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { id } from './domain.js';
-import type { Execution, ExecutionResult, Goal, Plan, VerificationInput, VerificationResult } from './domain.js';
+import { id, systemClock } from './domain.js';
+import type { Clock, Execution, ExecutionResult, Goal, MetricReceipt, Plan, PublicationReceipt, VerificationInput, VerificationResult } from './domain.js';
 import type { Governance } from './governance.js';
 
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[] };
@@ -13,6 +13,31 @@ type Adapter = { start(execution: Execution): Promise<ExecutionResult> };
 type Verifier = { verify(input: VerificationInput): Promise<VerificationResult> };
 
 const maxArtifactBytes = 65_536;
+type FixtureArtifact = { value?: unknown; publication?: PublicationReceipt; metric?: MetricReceipt };
+
+async function readFixture(directory: string, ref: string) {
+  const file = await open(join(directory, id.parse(ref)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error('Fixture artifact is not a regular file');
+    const buffer = Buffer.alloc(maxArtifactBytes + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset > maxArtifactBytes) throw new Error('Fixture artifact is too large');
+    const data = buffer.subarray(0, offset);
+    return { data, artifact: JSON.parse(data.toString('utf8')) as FixtureArtifact | null };
+  } finally {
+    await file.close();
+  }
+}
+
+function samePublication(actual: PublicationReceipt | undefined, expected: PublicationReceipt): boolean {
+  return actual?.channelId === expected.channelId && actual.revisionDigest === expected.revisionDigest
+    && actual.externalId === expected.externalId && actual.publishedAt === expected.publishedAt;
+}
 
 export const fixturePlanner: Planner = async ({ goals, authorizedGoalIds }) => {
   const goal = goals.find(candidate => authorizedGoalIds.includes(candidate.id));
@@ -25,13 +50,22 @@ export const fixturePlanner: Planner = async ({ goals, authorizedGoalIds }) => {
 };
 
 export class FixtureAdapter implements Adapter {
-  constructor(private readonly directory: string) {}
+  constructor(private readonly directory: string, private readonly clock: Clock = systemClock) {}
 
   async start(execution: Execution): Promise<ExecutionResult> {
     const ref = id.parse(execution.operationId);
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
-    await writeFile(join(this.directory, ref), JSON.stringify({ value: execution.instruction }), { flag: 'wx', mode: 0o600 });
+    const artifact = execution.publication
+      ? { publication: { ...execution.publication, externalId: ref, publishedAt: this.clock.now() } }
+      : execution.measurement ? await this.readMetric(execution.measurement) : { value: execution.instruction };
+    await writeFile(join(this.directory, ref), JSON.stringify(artifact), { flag: 'wx', mode: 0o600 });
     return { state: 'succeeded', artifactRef: ref, used: 1 };
+  }
+
+  private async readMetric(request: NonNullable<Execution['measurement']>): Promise<FixtureArtifact> {
+    const { artifact } = await readFixture(this.directory, request.externalId);
+    if (!samePublication(artifact?.publication, request)) throw new Error('Simulated channel did not confirm the publication');
+    return { metric: { ...request, value: 1, observedAt: this.clock.now() } };
   }
 }
 
@@ -40,27 +74,25 @@ export class FixtureVerifier implements Verifier {
 
   async verify(input: VerificationInput): Promise<VerificationResult> {
     try {
-      const file = await open(join(this.directory, id.parse(input.artifactRef)),
-        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      try {
-        if (!(await file.stat()).isFile()) return { verdict: 'failed', reason: 'invalid_artifact' };
-        const buffer = Buffer.alloc(maxArtifactBytes + 1);
-        let offset = 0;
-        while (offset < buffer.length) {
-          const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
-          if (!bytesRead) break;
-          offset += bytesRead;
-        }
-        if (offset > maxArtifactBytes) return { verdict: 'failed', reason: 'invalid_artifact' };
-        const data = buffer.subarray(0, offset);
-        const evidenceHash = createHash('sha256').update(data).digest('hex');
-        const value = JSON.parse(data.toString('utf8'))?.value as unknown;
-        return value === input.criteria.expected
-          ? { verdict: 'accepted', evidenceHash }
-          : { verdict: 'failed', reason: 'criteria_mismatch', evidenceHash };
-      } finally {
-        await file.close();
+      const { data, artifact } = await readFixture(this.directory, input.artifactRef);
+      const evidenceHash = createHash('sha256').update(data).digest('hex');
+      const mismatch = { verdict: 'failed' as const, reason: 'criteria_mismatch' as const, evidenceHash };
+      if (input.criteria.kind === 'fixturePublication') {
+        const publication = artifact?.publication;
+        return publication?.channelId === input.criteria.channelId && publication.revisionDigest === input.criteria.revisionDigest
+          && publication.externalId === input.artifactRef && Number.isSafeInteger(publication.publishedAt)
+          ? { verdict: 'accepted', evidenceHash, publication } : mismatch;
       }
+      if (input.criteria.kind === 'fixtureMeasurement') {
+        const request = input.criteria.request;
+        const metric = artifact?.metric;
+        const source = await readFixture(this.directory, request.externalId);
+        return metric && samePublication(metric, request) && samePublication(source.artifact?.publication, request)
+          && metric.metricVersion === request.metricVersion && metric.windowEnd === request.windowEnd
+          && metric.value === 1 && Number.isSafeInteger(metric.observedAt) && metric.observedAt >= request.windowEnd
+          ? { verdict: 'accepted', evidenceHash, metric } : mismatch;
+      }
+      return artifact?.value === input.criteria.expected ? { verdict: 'accepted', evidenceHash } : mismatch;
     } catch (error) {
       return {
         verdict: 'failed',

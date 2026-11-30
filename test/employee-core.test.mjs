@@ -104,7 +104,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4]);
+      .map(row => row.version), [1, 2, 3, 4, 5]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -122,7 +122,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (5, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (6, 0)');
   } finally {
     reopened.close();
   }
@@ -201,6 +201,28 @@ test('employee CLI and authenticated daemon preserve state across process death 
   }
   assert.deepEqual(project.tasks.map(item => item.state), ['accepted']);
   assert.equal(project.outcomes.length, 1);
+  const post = async input => {
+    const response = await fetch(`${secondEndpoint}/commands`, { method: 'POST', headers, body: JSON.stringify(input) });
+    const result = await response.json();
+    assert.equal(result.verdict, 'allow', JSON.stringify(result));
+    return result.entityVersion;
+  };
+  const budgetVersion = await post(command('SetBudget', 'publication-budget', { units: 3 }, { expectedVersion: project.version }));
+  const proposalVersion = await post(command('ProposeFixturePublication', 'cli-publication', {
+    ...samplePublication, goalId: 'records', expiresAt: Date.now() + 60_000,
+    windows: [{ metricVersion: 'fixture.receipts.v1', windowMs: 1, dueAfterMs: 3_000, retryAfterMs: 5_000 }],
+  }, { expectedVersion: budgetVersion }));
+  const proposal = (await (await fetch(`${secondEndpoint}/status`, { headers })).json()).projects[0].publications[0];
+  await post(command('ApproveFixturePublication', 'cli-approve-publication',
+    { publicationId: proposal.id, digest: proposal.digest }, { expectedVersion: proposalVersion }));
+  for (let poll = 0; poll < 60; poll++) {
+    project = (await (await fetch(`${secondEndpoint}/status`, { headers })).json()).projects[0];
+    if (project.commitments[0]?.state === 'fulfilled') break;
+    await delay(50);
+  }
+  assert.equal(project.publications[0].state, 'published');
+  assert.equal(project.commitments[0]?.metricValue, 1);
+  assert.equal(project.committedUnits, 3);
   second.child.kill('SIGTERM');
   assert.equal(await second.closed, 0);
 });
@@ -511,4 +533,136 @@ test('the exported command JSON Schema describes the same strict supported comma
   assert.ok(confirm.properties.payload.required.includes('commitment'));
   assert.ok(schema.oneOf.every(item => !item.properties.actor && !item.properties.role));
   assert.equal(schema.oneOf.some(item => item.properties.type.const === 'PublishContent'), false);
+});
+
+const samplePublication = {
+  publicationId: 'pub-a', goalId: 'growth', revisionId: 'release-v1', content: 'Local synthetic announcement',
+  channelId: 'fixture-a', expiresAt: 2_000,
+  windows: [
+    { metricVersion: 'fixture.receipts.v1', windowMs: 100, dueAfterMs: 40, retryAfterMs: 80 },
+    { metricVersion: 'fixture.receipts.v1', windowMs: 200, dueAfterMs: 50, retryAfterMs: 100 },
+  ],
+};
+
+test('each fixture channel requires its own approval while unrelated work continues', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const artifacts = tempdir(t);
+  let now = 1_000;
+  const clock = { now: () => now };
+  const kernel = new Governance(storage, clock);
+  let version = setup(kernel, 'garden', now, ['growth', 'unrelated'], ['unrelated'], 7);
+  setup(kernel, 'studio', now, ['other']);
+  const send = (type, commandId, payload) => {
+    const result = kernel.command('owner', command(type, commandId, payload, { expectedVersion: version }));
+    version = result.entityVersion;
+    return result;
+  };
+  const runtime = new Runtime(kernel, fixturePlanner, new FixtureAdapter(artifacts, clock), new FixtureVerifier(artifacts));
+  assert.equal(send('ProposeFixturePublication', 'proposal-a', samplePublication).verdict, 'allow');
+  assert.equal(send('ProposeFixturePublication', 'proposal-b',
+    { ...samplePublication, publicationId: 'pub-b', channelId: 'fixture-b' }).verdict, 'allow');
+  assert.equal(send('ProposeFixturePublication', 'proposal-c',
+    { ...samplePublication, publicationId: 'pub-c', channelId: 'fixture-c' }).verdict, 'allow');
+  for (let step = 0; step < 25 && await runtime.tick(); step++) assert.ok(step < 24);
+  let [garden, studio] = kernel.status('owner');
+  assert.equal(garden.outcomes.length, 1);
+  assert.equal(studio.outcomes.length, 1);
+  assert.deepEqual(garden.publications.map(item => item.state), ['proposed', 'proposed', 'proposed']);
+  assert.equal(garden.commitments.length, 0);
+  const [a, b, c] = garden.publications;
+  assert.notEqual(a.digest, b.digest);
+  assert.equal(send('ApproveFixturePublication', 'wrong-channel', { publicationId: b.id, digest: a.digest }).reason,
+    'publication_digest_mismatch');
+  assert.equal(send('ApproveFixturePublication', 'approve-a', { publicationId: a.id, digest: a.digest }).verdict, 'allow');
+  assert.equal(await runtime.tick(), true);
+  assert.equal(await runtime.tick(), true);
+  garden = kernel.status('owner')[0];
+  assert.deepEqual(garden.publications.map(item => item.state), ['published', 'proposed', 'proposed']);
+  assert.deepEqual(garden.commitments.map(item => [item.publicationId, item.windowEnd, item.dueAt, item.retryDeadline]), [
+    ['pub-a', 1_100, 1_140, 1_180], ['pub-a', 1_200, 1_250, 1_300],
+  ]);
+  for (let step = 0; step < 10 && await runtime.tick(); step++) assert.ok(step < 9);
+  assert.equal(kernel.status('owner')[0].wake.dueAt, 1_100);
+  assert.equal(send('ApproveFixturePublication', 'approve-b', { publicationId: b.id, digest: b.digest }).verdict, 'allow');
+  assert.equal(await runtime.tick(), true);
+  assert.equal(await runtime.tick(), true);
+  garden = kernel.status('owner')[0];
+  assert.deepEqual(garden.publications.map(item => item.state), ['published', 'published', 'proposed']);
+  assert.notEqual(garden.publications[0].externalId, garden.publications[1].externalId);
+  assert.equal(send('ApproveFixturePublication', 'approve-c', { publicationId: c.id, digest: c.digest }).verdict, 'allow');
+  const claim = kernel.claimExecution();
+  assert.equal(claim.publication.channelId, 'fixture-c');
+  assert.equal(send('CancelFixturePublication', 'cancel-c', { publicationId: c.id }).verdict, 'allow');
+  assert.equal(kernel.authorizeExecution(claim), false);
+  assert.equal(kernel.status('owner')[0].publications[2].state, 'cancelled');
+  now += 150;
+  assert.equal(kernel.status('owner')[0].commitments[0].state, 'overdue');
+  for (let step = 0; step < 10 && await runtime.tick(); step++) assert.ok(step < 9);
+  garden = kernel.status('owner')[0];
+  assert.deepEqual(garden.commitments.map(item => [item.state, item.metricValue, item.observedAt]), [
+    ['fulfilled', 1, 1_150], ['fulfilled', 1, 1_150], ['pending', null, null], ['pending', null, null],
+  ]);
+  now = 1_205;
+  for (let step = 0; step < 10 && await runtime.tick(); step++) assert.ok(step < 9);
+  assert.deepEqual(kernel.status('owner')[0].commitments.map(item => [item.state, item.metricValue, item.observedAt]), [
+    ['fulfilled', 1, 1_150], ['fulfilled', 1, 1_150], ['fulfilled', 1, 1_205], ['fulfilled', 1, 1_205],
+  ]);
+  assert.equal(kernel.events('owner', 0).filter(event => event.type === 'measurement.recorded').length, 4);
+  assert.equal(kernel.status('owner')[0].committedUnits, 7);
+});
+
+test('a publication confirmation fault rolls back receipt, commitments and wakeup and recovers without republishing', async t => {
+  const directory = tempdir(t);
+  const path = join(directory, 'employee.sqlite');
+  const artifacts = join(directory, 'artifacts');
+  const clock = { now: () => 1_000 };
+  const worker = new FixtureAdapter(artifacts, clock);
+  const verifier = new FixtureVerifier(artifacts);
+  const initial = await Storage.open(path);
+  let verification, verified;
+  try {
+    const kernel = new Governance(initial, clock);
+    const version = setup(kernel, 'garden', 1_000, ['growth'], [], 2);
+    assert.equal(kernel.command('owner', command('ProposeFixturePublication', 'proposal', samplePublication,
+      { expectedVersion: version })).verdict, 'allow');
+    const proposed = kernel.status('owner')[0].publications[0];
+    assert.equal(kernel.command('owner', command('ApproveFixturePublication', 'approve',
+      { publicationId: proposed.id, digest: proposed.digest }, { expectedVersion: version + 1 })).verdict, 'allow');
+    const runtime = new Runtime(kernel, fixturePlanner, worker, verifier);
+    assert.equal(await runtime.tick(), true);
+    verification = kernel.nextVerification();
+    verified = await verifier.verify(verification);
+    assert.equal(verified.verdict, 'accepted');
+    const before = kernel.status('owner')[0].wake;
+    initial.db.exec(`CREATE TRIGGER fail_second_measurement BEFORE INSERT ON measurement_specs
+      WHEN (SELECT count(*) FROM measurement_specs)=1
+      BEGIN SELECT RAISE(ABORT, 'injected measurement failure'); END`);
+    assert.throws(() => kernel.submitVerification(verification, verified), /injected measurement failure/);
+    assert.deepEqual(kernel.status('owner')[0].wake, before);
+    assert.deepEqual(kernel.status('owner')[0].commitments, []);
+    assert.equal(initial.db.prepare('SELECT count(*) AS count FROM publication_receipts').get().count, 0);
+    assert.equal(initial.db.prepare('SELECT count(*) AS count FROM evaluations').get().count, 0);
+    assert.equal(kernel.status('owner')[0].publications[0].state, 'publishing');
+    initial.db.exec('DROP TRIGGER fail_second_measurement');
+  } finally {
+    initial.close();
+  }
+  const reopened = await Storage.open(path);
+  t.after(() => reopened.close());
+  const kernel = new Governance(reopened, clock);
+  kernel.recover();
+  let started = 0;
+  const recovery = new Runtime(kernel, fixturePlanner, { start: async input => { started++; return worker.start(input); } }, verifier);
+  assert.equal(await recovery.tick(), true);
+  const project = kernel.status('owner')[0];
+  assert.equal(project.publications[0].state, 'published');
+  assert.equal(project.publications[0].externalId, verification.artifactRef);
+  assert.equal(project.commitments.length, 2);
+  assert.equal(project.outcomes.length, 0);
+  assert.equal(project.committedUnits, 1);
+  assert.equal(started, 0);
+  assert.equal(kernel.submitVerification(verification, verified), false);
+  assert.equal(kernel.events('owner', 0).filter(event => event.type === 'publication.confirmed').length, 1);
+  assert.equal(reopened.db.prepare('SELECT count(*) AS count FROM dispatches').get().count, 1);
 });
