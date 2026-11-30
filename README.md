@@ -1,20 +1,32 @@
-# Perpetual
+<img src="docs/assets/perpetua-mark.png" alt="Perpetua wave mark" width="76" height="76" />
 
-The Always-On Super Agent — Keep your ideas moving forward.
+# Perpetua
 
-面向个人与小团队的长期目标驱动 Agent 治理系统。DSH Native, Runtime Agnostic, Daemon First, TypeScript First, Rust Where Necessary.
+*Your ideas never stop moving.*
 
-使用 [运行内核](docs/p1-core.md) 的示例启动项目。模型运行、用量对账和各平台状态见 [路线图](docs/08-roadmap.md)，桌面安装见 [Web 与桌面](docs/p5-desktop.md)。
+Perpetua is an always-on, goal-driven agent governance system for individuals and small teams. Give it a goal, approve a plan, and let a standalone daemon run approved work within your permissions and budgets. The daemon records what happened and verifies evidence before marking a task complete.
 
-## 文档
-- [docs/00-vision.md](docs/00-vision.md)
-- [docs/01-requirements.md](docs/01-requirements.md)
-- [docs/02-reference-research.md](docs/02-reference-research.md)
-- [docs/03-architecture.md](docs/03-architecture.md)
-- [docs/04-domain-model.md](docs/04-domain-model.md)
-- [docs/05-governance.md](docs/05-governance.md)
-- [docs/06-runtime.md](docs/06-runtime.md)
-- [docs/07-agent-adapters.md](docs/07-agent-adapters.md)
-- [docs/08-roadmap.md](docs/08-roadmap.md)
-- [docs/09-license-review.md](docs/09-license-review.md)
-- [docs/adr/001-stack.md](docs/adr/001-stack.md)
+Perpetua integrates with DeepSeek Harness (DSH) and keeps the execution backend configurable. The initial P0–P5 implementation includes the runtime core, governed planning, multiple execution backends, portfolio budgets, and web and desktop dashboards. See the [roadmap](docs/08-roadmap.md) for validation status and remaining work.
+
+## Getting started
+
+Use Node.js 24 or later and pnpm 11.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+pnpm start --help
+```
+
+Follow the [runtime walkthrough](docs/p1-core.md) to register a project and complete a local fixture task. See [model planning and DSH](docs/p2-dsh.md) to configure a planner and connect a DSH profile.
+
+See [execution backends](docs/p3-adapters.md) for Codex, Claude Code, and ACP, [portfolio operations](docs/p4-portfolio.md) for budgets and usage receipts, and [web and desktop setup](docs/p5-desktop.md) for installation and remote access.
+
+## Documentation
+
+- [Vision](docs/00-vision.md) and [requirements](docs/01-requirements.md)
+- [Architecture](docs/03-architecture.md) and [domain model](docs/04-domain-model.md)
+- [Governance](docs/05-governance.md), [runtime](docs/06-runtime.md), and [agent adapters](docs/07-agent-adapters.md)
+- [Roadmap](docs/08-roadmap.md), [reference research](docs/02-reference-research.md), and [license review](docs/09-license-review.md)
+
+Most design notes and walkthroughs are currently in Chinese.
