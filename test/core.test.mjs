@@ -352,3 +352,41 @@ test('confirmed usage is idempotent, updates budget exposure, and cannot settle 
     assert.equal(second.report().projects[0].committedUnits,10);
   } finally { second.close(); }
 });
+
+test('independent daemon authorizes the HTTP dashboard, runs after client disconnect, and restarts', {timeout: 20_000}, async t => {
+  const {db, store} = setup(t);
+  const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+  const token = 'a-test-dashboard-token-of-adequate-length';
+  const env = {...process.env, PERPETUAL_DB: db, PERPETUAL_API_TOKEN: token, PERPETUAL_WORKERS: '2'};
+  async function startDaemon() {
+    const child = spawn(process.execPath, [cli, 'daemon', '0'], {env, stdio: ['ignore','pipe','inherit']});
+    const lines = createInterface({input: child.stdout});
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGTERM');
+        await once(child, 'exit');
+      }
+    });
+    const started = await Promise.race([
+      once(lines, 'line').then(([line]) => JSON.parse(line)),
+      once(child, 'exit').then(([code]) => {throw new Error('Daemon exited ' + code);}),
+    ]);
+    lines.close();
+    return {child, url: `http://127.0.0.1:${started.address.port}`};
+  }
+  const {child, url} = await startDaemon();
+  const headers = {Authorization: 'Bearer ' + token};
+  assert.equal((await fetch(url + '/api/report')).status, 401);
+  assert.match(await (await fetch(url)).text(), /<title>Perpetua<\/title>/);
+  assert.deepEqual((await (await fetch(url + '/api/report', {headers})).json()).tasks, []);
+  store.submit('user', 'after-client', task('after-client'));
+  execFileSync(process.execPath, [cli, 'authorize', 'after-client', '60'], {env});
+  for (let index = 0; index < 50 && store.task('after-client').status !== 'completed'; index++) await sleep(50);
+  assert.equal(store.task('after-client').status, 'completed');
+  const exiting = once(child, 'exit');
+  child.kill('SIGTERM');
+  assert.deepEqual(await exiting, [0, null]);
+  const restarted = await startDaemon();
+  const report = await (await fetch(restarted.url + '/api/report', {headers})).json();
+  assert.equal(report.tasks[0].status, 'completed');
+});

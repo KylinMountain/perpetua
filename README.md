@@ -6,7 +6,7 @@
 
 Perpetua is an always-on, goal-driven agent governance system for individuals and small teams. Give it a goal, approve a plan, and let a standalone daemon run approved work within your permissions and budgets. The daemon records what happened and verifies evidence before marking a task complete.
 
-Perpetua integrates with DeepSeek Harness (DSH) and keeps the execution backend configurable. The current main branch includes the runtime core, governed model planning, and the DSH integration. See the [roadmap](docs/08-roadmap.md) for later stages.
+Perpetua integrates with DeepSeek Harness (DSH) and keeps the execution backend configurable. The initial P0–P5 implementation includes the runtime core, governed planning, multiple execution backends, portfolio budgets, and web and desktop dashboards. See the [roadmap](docs/08-roadmap.md) for validation status and remaining work.
 
 ## Getting started
 
@@ -19,6 +19,8 @@ pnpm start --help
 ```
 
 Follow the [runtime walkthrough](docs/p1-core.md) to register a project and complete a local fixture task. See [model planning and DSH](docs/p2-dsh.md) to configure a planner and connect a DSH profile.
+
+See [execution backends](docs/p3-adapters.md) for Codex, Claude Code, and ACP, [portfolio operations](docs/p4-portfolio.md) for budgets and usage receipts, and [web and desktop setup](docs/p5-desktop.md) for installation and remote access.
 
 ## Documentation
 

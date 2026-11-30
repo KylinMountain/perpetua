@@ -1,0 +1,92 @@
+name: Desktop P5
+'on':
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+      - name: Install Tauri build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev xvfb xauth dbus-x11
+      - name: Compile the independent desktop window
+        working-directory: desktop
+        run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle
+      - name: Install and upgrade the native Debian package
+        working-directory: desktop
+        run: |
+          target=$(cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 | jq -r .target_directory)
+          pnpm dlx @tauri-apps/cli@2.13.0 bundle --bundles deb
+          initial=$(find "$target/release/bundle/deb" -name '*_0.1.0_*.deb' -print -quit)
+          test -n "$initial"
+          package=$(dpkg-deb -f "$initial" Package)
+          sudo dpkg -i "$initial"
+          dpkg-query --show "$package" | grep -F '0.1.0'
+          pnpm dlx @tauri-apps/cli@2.13.0 bundle --bundles deb --config '{"version":"0.1.1"}'
+          upgrade=$(find "$target/release/bundle/deb" -name '*_0.1.1_*.deb' -print -quit)
+          test -n "$upgrade"
+          sudo dpkg -i "$upgrade"
+          dpkg-query --show "$package" | grep -F '0.1.1'
+          executable=$(dpkg -L "$package" | awk '/^\/usr\/bin\/[^/]+$/ { print; exit }')
+          test -x "$executable"
+          printf 'PERPETUAL_DESKTOP_EXECUTABLE=%s\n' "$executable" >> "$GITHUB_ENV"
+      - name: Open and close the native window while the daemon keeps serving
+        working-directory: desktop
+        run: |
+          pnpm --dir .. install --frozen-lockfile --ignore-scripts
+          pnpm --dir .. build
+          # Xvfb has no physical GPU. WebKitGTK may otherwise leave the Tauri window blank.
+          GDK_BACKEND=x11 WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+            xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- bash -euo pipefail -c '
+            export PERPETUAL_DB="$RUNNER_TEMP/desktop-state.sqlite"
+            export PERPETUAL_API_TOKEN=perpetual-native-window-test-token
+            node ../dist/cli.js daemon 4317 &
+            daemon=$!
+            trap "kill $daemon" EXIT
+            for attempt in {1..40}; do
+              if curl -fsS http://127.0.0.1:4317/ >/dev/null 2>&1; then break; fi
+              sleep 0.25
+            done
+            desktop_log="$RUNNER_TEMP/perpetual-desktop.log"
+            "$PERPETUAL_DESKTOP_EXECUTABLE" >"$desktop_log" 2>&1 &
+            desktop=$!
+            trap "kill $desktop $daemon 2>/dev/null || true" EXIT
+            for attempt in {1..80}; do
+              if grep -Fxq "Perpetual dashboard loaded" "$desktop_log"; then break; fi
+              if ! kill -0 "$desktop"; then cat "$desktop_log"; exit 1; fi
+              sleep 0.25
+            done
+            cat "$desktop_log"
+            grep -Fxq "Perpetual dashboard loaded" "$desktop_log"
+            kill -TERM "$desktop"
+            status=0
+            wait "$desktop" || status=$?
+            test "$status" -eq 0 || test "$status" -eq 143
+            curl -fsS -H "Authorization: Bearer $PERPETUAL_API_TOKEN" http://127.0.0.1:4317/api/report | jq -e ".tasks == []"
+          '
+  native-build:
+    name: Tauri compile (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-15, windows-latest]
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+      - name: Compile native window
+        working-directory: desktop
+        run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle
