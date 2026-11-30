@@ -105,7 +105,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -123,7 +123,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (11, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (12, 0)');
   } finally {
     reopened.close();
   }
@@ -270,6 +270,17 @@ test('employee CLI and authenticated daemon preserve state across process death 
   assert.equal(recurring?.state, 'fulfilled');
   assert.equal(recurring.dueAt - recurring.commitmentWindowStart, 60_000);
   assert.equal(project.goals.find(item => item.id === 'cadence').state, 'active');
+  const inbox = await exec(process.execPath, ['dist/cli.js', 'employee', 'inbox'], { env: authorized(second.port) });
+  assert.deepEqual(JSON.parse(inbox.stdout).pendingDecisions, []);
+  let briefs;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    briefs = (await (await fetch(`${secondEndpoint}/briefs`, { headers })).json()).briefs;
+    if (briefs.length) break;
+    await delay(50);
+  }
+  assert.ok(briefs.length);
+  const briefHistory = await exec(process.execPath, ['dist/cli.js', 'employee', 'briefs'], { env: authorized(second.port) });
+  assert.equal(JSON.parse(briefHistory.stdout).briefs[0].id, briefs[0].id);
   second.child.kill('SIGTERM');
   assert.equal(await second.closed, 0);
 });
@@ -959,6 +970,12 @@ test('late fixture corrections are scoped, append report versions atomically and
     assert.equal(kernel.events('owner', 0).filter(event => event.type === 'measurement.report_corrected').length, 2);
     assert.throws(() => storage.db.exec('UPDATE fixture_metric_revisions SET value=0'), /metric revision is immutable/);
     assert.throws(() => storage.db.exec('DELETE FROM fixture_measurement_reports'), /measurement report is immutable/);
+    now = 61_000;
+    assert.equal(kernel.produceDueBrief(), true);
+    const [brief] = kernel.briefs('owner', 0);
+    assert.deepEqual(brief.snapshot.measurementUpdates.map(item => [item.reportId, item.quality, item.value]),
+      history.map(item => [item.id, item.quality, item.value]));
+    assert.deepEqual(brief.snapshot.fulfilledCommitments.map(item => item.commitmentId), [firstWindow.id]);
   } finally {
     storage.close();
   }
@@ -1316,4 +1333,119 @@ test('an expired recurring claim does not launch or fulfill a prior window with 
   for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
   assert.deepEqual(kernel.status('owner')[0].commitments.map(item => [item.dueAt, item.state]),
     [[1_100, 'overdue'], [1_200, 'fulfilled'], [1_400, 'fulfilled']]);
+});
+
+test('Owner inbox separates pending decisions and risks from immutable periodic briefs', async t => {
+  const directory = tempdir(t);
+  const path = join(directory, 'employee.sqlite');
+  const artifacts = join(directory, 'artifacts');
+  let now = 1_000;
+  const clock = { now: () => now };
+  let storage = await Storage.open(path);
+  try {
+    let kernel = new Governance(storage, clock);
+    let version = setup(kernel, 'garden', now, ['growth'], ['growth'], 5);
+    const send = (type, id, payload) => {
+      const result = kernel.command('owner', command(type, id, payload, { expectedVersion: version }));
+      assert.equal(result.verdict, 'allow', result.reason);
+      version = result.entityVersion;
+    };
+    send('ActivateCharter', 'brief-interval', activate.payload);
+    const runtime = new Runtime(kernel, fixturePlanner, new FixtureAdapter(artifacts, clock), new FixtureVerifier(artifacts));
+    for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+    assert.equal(kernel.status('owner')[0].outcomes.length, 1);
+    send('SetGoal', 'overdue-records', {
+      ...goal.payload, kind: 'maintenance', recurrence: { periodMs: 100 },
+    });
+    send('ProposeFixturePublication', 'brief-awaiting', { ...samplePublication, expiresAt: 10_000 });
+    send('ProposeFixturePublication', 'brief-unknown', {
+      ...samplePublication, publicationId: 'pub-b', channelId: 'fixture-b', expiresAt: 10_000,
+    });
+    const pending = kernel.status('owner')[0].publications.find(item => item.id === 'pub-b');
+    send('ApproveFixturePublication', 'brief-authorize-unknown', { publicationId: pending.id, digest: pending.digest });
+    const execution = kernel.claimExecution();
+    assert.equal(kernel.authorizeExecution(execution), true);
+    assert.equal(kernel.submitExecution(execution, { state: 'unknown' }), true);
+    assert.equal(kernel.command('owner', command('CaptureIdea', 'brief-idea', {
+      ideaId: 'pending-idea', text: 'Research an additional topic',
+    })).verdict, 'allow');
+    assert.equal(kernel.produceDueBrief(), false);
+
+    now = 2_000;
+    const inbox = kernel.inbox('owner');
+    assert.deepEqual(inbox.ideas.map(item => item.id), ['pending-idea']);
+    assert.deepEqual(inbox.pendingDecisions.map(item => item.publicationId), ['pub-a']);
+    assert.equal(inbox.pendingDecisions[0].state, 'awaiting_owner');
+    assert.equal(inbox.risks.unknownDispatches[0].dispatchId, execution.dispatchId);
+    assert.equal(inbox.risks.unknownPublications[0].publicationId, 'pub-b');
+    assert.equal(inbox.risks.overdueCommitments.length, 1);
+    assert.deepEqual(kernel.inbox('other'), {
+      ideas: [], pendingDecisions: [], latestBriefs: [],
+      risks: { unknownDispatches: [], unknownPublications: [], overdueCommitments: [] },
+    });
+    const events = kernel.events('owner', 0).length;
+    storage.db.exec(`CREATE TRIGGER fail_brief_notification BEFORE INSERT ON outbox
+      WHEN NEW.type='owner.brief_available' BEGIN SELECT RAISE(ABORT, 'injected brief failure'); END`);
+    assert.throws(() => kernel.produceDueBrief(), /injected brief failure/);
+    assert.deepEqual(kernel.briefs('owner', 0), []);
+    assert.equal(kernel.status('owner')[0].nextBriefAt, 2_000);
+    assert.equal(kernel.events('owner', 0).length, events);
+    storage.db.exec('DROP TRIGGER fail_brief_notification');
+    assert.equal(kernel.produceDueBrief(), true);
+    assert.equal(kernel.produceDueBrief(), false);
+    const [first] = kernel.briefs('owner', 0);
+    assert.equal(first.scheduledAt, 2_000);
+    assert.equal(first.snapshot.verifiedOutputs.length, 1);
+    assert.equal(first.snapshot.outcomes.length, 1);
+    assert.deepEqual(first.snapshot.pendingDecisions, JSON.parse(JSON.stringify(inbox.pendingDecisions)));
+    assert.deepEqual(first.snapshot.risks, JSON.parse(JSON.stringify(inbox.risks)));
+    assert.deepEqual(first.snapshot.pendingCommitments, []);
+    assert.equal(kernel.inbox('owner').latestBriefs[0].id, first.id);
+    assert.deepEqual(first.snapshot.budget, { limitUnits: 5, settledUnits: 1, heldUnits: 0, unknownUnits: 1 });
+    assert.equal(kernel.status('owner')[0].publications[0].state, 'proposed');
+    assert.equal(kernel.events('owner', 0).filter(event => event.type === 'owner.brief_available').length, 1);
+    assert.throws(() => storage.db.exec("UPDATE project_briefs SET snapshot='{}'"), /project brief is immutable/);
+    assert.throws(() => storage.db.exec('DELETE FROM project_briefs'), /project brief is immutable/);
+
+    send('CancelFixturePublication', 'dismiss-pending', { publicationId: 'pub-a' });
+    assert.deepEqual(kernel.inbox('owner').pendingDecisions, []);
+    storage.close();
+    now = 5_750;
+    storage = await Storage.open(path);
+    kernel = new Governance(storage, clock);
+    kernel.recover();
+    assert.equal(kernel.produceDueBrief(), true);
+    assert.equal(kernel.produceDueBrief(), false);
+    const history = kernel.briefs('owner', 0);
+    assert.deepEqual(history[0], first);
+    assert.equal(history[1].scheduledAt, 5_000);
+    assert.equal(history[1].skippedWindows, 2);
+    assert.deepEqual(history[1].snapshot.pendingDecisions, []);
+    assert.deepEqual(history[1].snapshot.verifiedOutputs, []);
+    assert.deepEqual(kernel.briefs('owner', first.sequence), history.slice(1));
+    assert.deepEqual(kernel.briefs('other', 0), []);
+  } finally {
+    storage.close();
+  }
+});
+
+test('briefs use event sequence so evidence committed at the previous report timestamp appears once', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const artifacts = tempdir(t);
+  let now = 1_000;
+  const clock = { now: () => now };
+  const kernel = new Governance(storage, clock);
+  setup(kernel, 'garden', now, ['goal']);
+  now = 61_000;
+  assert.equal(kernel.produceDueBrief(), true);
+  const runtime = new Runtime(kernel, fixturePlanner, new FixtureAdapter(artifacts, clock), new FixtureVerifier(artifacts));
+  for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+  now = 121_000;
+  assert.equal(await runtime.tick(), true);
+  now = 181_000;
+  assert.equal(await runtime.tick(), true);
+  const briefs = kernel.briefs('owner', 0);
+  assert.deepEqual(briefs.map(item => item.snapshot.verifiedOutputs.length), [0, 1, 0]);
+  assert.equal(briefs[1].snapshot.verifiedOutputs[0].recordedAt, briefs[0].capturedAt);
 });

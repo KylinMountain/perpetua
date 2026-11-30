@@ -72,6 +72,8 @@ export function controlServer(governance: Governance, config: { ownerId: string;
             return json(response, 200, { projects: governance.status(config.ownerId), localNode: governance.localCapacity() });
           case '/v1/ideas':
             return json(response, 200, { ideas: governance.ideas(config.ownerId) });
+          case '/v1/inbox':
+            return json(response, 200, governance.inbox(config.ownerId));
           case '/v1/schema/owner-command':
             return json(response, 200, ownerCommandJsonSchema());
           case '/v1/schema/fixture-source-event':
@@ -86,6 +88,8 @@ export function controlServer(governance: Governance, config: { ownerId: string;
             return json(response, 200, { events: governance.events(config.ownerId, cursor(url)) });
           case '/v1/reports':
             return json(response, 200, { reports: governance.reports(config.ownerId, cursor(url)) });
+          case '/v1/briefs':
+            return json(response, 200, { briefs: governance.briefs(config.ownerId, cursor(url)) });
         }
       }
       json(response, 404, { error: 'not_found' });

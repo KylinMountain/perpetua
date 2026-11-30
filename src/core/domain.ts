@@ -7,6 +7,7 @@ const nat = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const positive = nat.min(1);
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 export const fixtureAction = 'fixture.write';
+export const fixturePublicationUnits = 1;
 const goalKindSchema = z.enum(['achievement', 'maintenance', 'growth', 'research', 'recurring', 'exploratory']);
 
 export const criterionSchema = z.strictObject({

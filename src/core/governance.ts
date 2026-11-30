@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { fixtureAction, fixtureSourceEventSchema, id, ownerCommandSchema, systemClock, timeAfter } from './domain.js';
+import { fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, ownerCommandSchema, systemClock, timeAfter } from './domain.js';
 import type {
   Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
@@ -12,6 +12,8 @@ import { acceptsLocalTask, holdLocalPlacement, isFreshLocalOffer, localFixtureNo
   localFixtureNodeId, localPlacement, placedCapacity, setLocalPlacementState } from './local-placement.js';
 import type { LocalNode } from './local-placement.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
+import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
+  projectBriefs, scheduleProjectBrief } from './owner-reports.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -42,7 +44,6 @@ type MeasurementRow = MeasurementRequest & {
 type Outcome = Pick<Decision, 'verdict' | 'reason' | 'entityVersion'> & { unchanged?: true };
 const leaseMs = 30_000;
 const agingMs = 3_600_000;
-const fixturePublicationUnits = 1;
 const publicationRecheckDelays = [1_000, 5_000];
 
 export class CommandConflict extends Error {}
@@ -103,6 +104,8 @@ export class Governance {
       const scope = { ownerId, projectId: row.id };
       const budget = db.prepare('SELECT limit_units FROM budget_accounts WHERE owner_id=? AND project_id=?')
         .get(ownerId, row.id);
+      const brief = db.prepare('SELECT next_at FROM project_brief_schedule WHERE owner_id=? AND project_id=?')
+        .get(ownerId, row.id);
       const wake = db.prepare('SELECT due_at, generation, reasons FROM wakeups WHERE owner_id=? AND project_id=? AND pending=1')
         .get(ownerId, row.id);
       const tasks = db.prepare(`SELECT t.id, t.goal_id AS goalId, t.goal_version AS goalVersion,
@@ -155,6 +158,7 @@ export class Governance {
           state: goal.achieved ? 'achieved' : row.state === 'draft' ? 'proposed' : row.state,
         })),
         budgetUnits: budget?.limit_units ?? null, committedUnits: this.exposure(scope), tasks, outcomes,
+        nextBriefAt: brief?.next_at ?? null,
         wake: wake ? { dueAt: wake.due_at, generation: wake.generation, reasons: JSON.parse(String(wake.reasons)) } : null,
       };
     });
@@ -821,6 +825,30 @@ export class Governance {
     return fixtureMeasurementReports(this.storage.db, ownerId, after, limit);
   }
 
+  briefs(ownerId: string, after: number, limit = 100) {
+    return projectBriefs(this.storage.db, ownerId, after, limit);
+  }
+
+  inbox(ownerId: string) {
+    const now = this.clock.now();
+    return {
+      ideas: this.ideas(ownerId).filter(idea => idea.convertedProjectId === null),
+      pendingDecisions: pendingOwnerDecisions(this.storage.db, ownerId, now),
+      risks: ownerRiskSnapshot(this.storage.db, ownerId, now),
+      latestBriefs: latestProjectBriefs(this.storage.db, ownerId),
+    };
+  }
+
+  produceDueBrief(): boolean {
+    return this.storage.transaction(() => {
+      const now = this.clock.now();
+      const result = produceProjectBrief(this.storage.db, now);
+      if (!result) return false;
+      this.recordEvent(result, 'owner.brief_available', result.briefId, { briefId: result.briefId, scheduledAt: result.scheduledAt }, now);
+      return true;
+    });
+  }
+
   audit(ownerId: string, after: number, limit = 100) {
     return this.storage.db.prepare(`SELECT rowid AS sequence, id AS decisionId, command_id AS commandId,
       project_id AS projectId, type, digest, verdict, reason, entity_version AS entityVersion, recorded_at AS recordedAt
@@ -1064,6 +1092,7 @@ export class Governance {
         generation=responsibilities.generation+1, updated_at=excluded.updated_at`).run(now, now, ownerId, projectId);
     db.prepare(`UPDATE projects SET state='active', purpose=?, report_interval_ms=? WHERE owner_id=? AND id=?`)
       .run(data.purpose, data.reportIntervalMs, ownerId, projectId);
+    scheduleProjectBrief(db, scope, data.reportIntervalMs, now);
     this.cancelQueuedForGoal(scope, null, 'charter_changed', now);
   }
 

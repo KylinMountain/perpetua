@@ -14,11 +14,11 @@ import { Storage } from './storage.js';
 const usage = `perpetual employee start [PORT]
 perpetual employee command COMMAND_JSON
 perpetual employee status
-perpetual employee ideas
+perpetual employee ideas|inbox
 perpetual employee schema [owner-command|node-event|fixture-source-event]
 perpetual employee sources
 perpetual employee ingest SOURCE_ID EVENT_JSON
-perpetual employee audit|events|reports|observations [AFTER_SEQUENCE]
+perpetual employee audit|events|reports|briefs|observations [AFTER_SEQUENCE]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS`;
@@ -121,12 +121,14 @@ export async function employee([action, argument, eventPath]: string[]): Promise
       break;
     case 'status':
     case 'ideas':
+    case 'inbox':
     case 'sources':
       route = action;
       break;
     case 'audit':
     case 'events':
     case 'reports':
+    case 'briefs':
     case 'observations':
       route = `${action}?after=${encodeURIComponent(argument ?? '0')}`;
       break;

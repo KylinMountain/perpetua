@@ -603,6 +603,38 @@ const migrations = [
     FOREIGN KEY(owner_id,project_id,task_id) REFERENCES tasks(owner_id,project_id,id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE project_brief_schedule (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    interval_ms INTEGER NOT NULL CHECK(interval_ms>0),
+    next_at INTEGER NOT NULL, last_event_sequence INTEGER NOT NULL DEFAULT 0 CHECK(last_event_sequence>=0),
+    PRIMARY KEY(owner_id,project_id),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  CREATE INDEX project_brief_schedule_due ON project_brief_schedule(next_at);
+  CREATE INDEX outbox_project_cursor ON outbox(owner_id,project_id,sequence);
+  INSERT INTO project_brief_schedule (owner_id,project_id,interval_ms,next_at)
+    SELECT owner_id,id,report_interval_ms,min(updated_at+report_interval_ms,9007199254740991)
+    FROM projects WHERE state IN ('active','paused') AND report_interval_ms IS NOT NULL;
+
+  CREATE TABLE project_briefs (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE, owner_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    scheduled_at INTEGER NOT NULL, captured_at INTEGER NOT NULL,
+    from_event_sequence INTEGER NOT NULL, through_event_sequence INTEGER NOT NULL,
+    skipped_windows INTEGER NOT NULL CHECK(skipped_windows>=0),
+    snapshot TEXT NOT NULL CHECK(json_valid(snapshot)),
+    CHECK(through_event_sequence>=from_event_sequence),
+    UNIQUE(owner_id,project_id,scheduled_at),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  CREATE INDEX project_briefs_by_owner ON project_briefs(owner_id,sequence);
+  CREATE INDEX project_briefs_latest ON project_briefs(owner_id,project_id,sequence DESC);
+  CREATE TRIGGER project_brief_immutable BEFORE UPDATE ON project_briefs
+    BEGIN SELECT RAISE(ABORT, 'project brief is immutable'); END;
+  CREATE TRIGGER project_brief_retained BEFORE DELETE ON project_briefs
+    BEGIN SELECT RAISE(ABORT, 'project brief is immutable'); END;
+  `,
 ];
 
 export class Storage {
