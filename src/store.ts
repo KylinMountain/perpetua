@@ -426,6 +426,21 @@ export class Store {
         status === 'unknown' ? null : row.reserveUnits), result.sessionRef ?? null, dispatch.id);
       this.run('UPDATE tasks SET status=? WHERE id=?', status, row.taskId);
       this.event('dispatch.finished', dispatch.id, { taskId: row.taskId, status, result, proof });
+      if (status === 'completed') {
+        const plan = this.get<{source: string; eventId: string}>(`
+          SELECT member.source, member.eventId
+          FROM plan_members member
+          WHERE member.taskId=?
+            AND NOT EXISTS (
+              SELECT 1 FROM plan_members pending
+              JOIN tasks task ON task.id=pending.taskId
+              WHERE pending.source=member.source AND pending.eventId=member.eventId
+                AND task.status<>'completed'
+            )`, task.id);
+        if (plan) this.event('plan.completed', plan.eventId, {
+          ...plan, projectId: task.projectId, lastTaskId: task.id, lastDispatchId: dispatch.id,
+        });
+      }
       return true;
     });
   }
