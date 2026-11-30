@@ -7,7 +7,7 @@ fn main() {
         .setup(|app| {
             let url = "http://127.0.0.1:4317/".parse()?;
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-                .title("Perpetual")
+                .title("Perpetua")
                 .visible(true)
                 .inner_size(1024.0, 720.0)
                 .min_inner_size(420.0, 400.0)

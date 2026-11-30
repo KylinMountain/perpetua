@@ -17,4 +17,6 @@ Linux 可将 [systemd 用户服务](../deploy/perpetual.service) 放在 `~/.conf
 
 ### 桌面壳
 
+The desktop window and browser dashboard share the same language selector. The initial language follows the WebView or browser locale. Choose **English** or **简体中文** in the header to save your preference on that client.
+
 桌面端连接本机 4317 端口，先独立启动 daemon。在安装 [Tauri 先决条件](https://v2.tauri.app/start/prerequisites/) 后，从 `desktop/` 运行 `pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle`。在 Debian 或 Ubuntu 上，可接着运行 `pnpm dlx @tauri-apps/cli@2.13.0 bundle --bundles deb` 并安装生成的 `.deb`。桌面代码只创建窗口，没有原生命令权限。原生构建、安装与升级，以及退出后 daemon 存活的验证由 Linux 工作流执行。macOS 和 Windows 工作流编译原生窗口，两平台的安装与升级验证需在对应主机上执行。

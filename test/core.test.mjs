@@ -377,7 +377,7 @@ test('independent daemon authorizes the HTTP dashboard, runs after client discon
   const {child, url} = await startDaemon();
   const headers = {Authorization: 'Bearer ' + token};
   assert.equal((await fetch(url + '/api/report')).status, 401);
-  assert.match(await (await fetch(url)).text(), /Perpetual/);
+  assert.match(await (await fetch(url)).text(), /<title>Perpetua<\/title>/);
   assert.deepEqual((await (await fetch(url + '/api/report', {headers})).json()).tasks, []);
   store.submit('user', 'after-client', task('after-client'));
   execFileSync(process.execPath, [cli, 'authorize', 'after-client', '60'], {env});
