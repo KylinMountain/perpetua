@@ -17,7 +17,7 @@ A durable decision request identifies the exact proposal, alternatives, recommen
 
 ## Portfolio resource and attention limits
 
-First filter for authority, dependencies, conflicts, and budget. Rank remaining candidates by owner priority, time sensitivity, expected contribution, and waiting time, while preventing eligible projects from starving. Record why work is selected, deferred, or suppressed. Apply separate limits for planning and execution where needed.
+The kernel classifies candidates as eligible, decision required, or denied. The portfolio ranks eligible work by owner priority, time sensitivity, expected contribution, and waiting time. It allocates review and execution capacity and records selection and deferral reasons. The kernel rechecks authority, dependencies, conflicts, and hard limits at admission. Decision requests remain visible within the attention policy while unrelated eligible work proceeds.
 
 Reserve scarce resources before launch and settle recorded usage afterward. Count unresolved effects conservatively and distinguish billed, estimated, reserved, and unknown usage. Enforce project and portfolio caps, concurrency, timeout, and retry limits. Use conservative estimates or defer when a provider quota cannot be established. A shared cap can constrain several projects even when none is waiting for approval.
 
