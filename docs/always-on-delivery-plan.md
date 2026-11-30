@@ -1,0 +1,33 @@
+# Always-on delivery plan
+
+## Baseline
+
+The P0 research notes cite [Building always-on agents](https://claude.com/resources/articles/building-always-on-agents) and [Effective harnesses for long-running agents](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents). The first describes the wake and delivery cycle. The second describes progress records and work that can be independently checked across sessions. The tables below distinguish current behavior from planned work.
+
+| Primitive | Current behavior | Pilot requirement |
+| --- | --- | --- |
+| Event inbox | Submissions deduplicate by source and event ID. The daemon claims authorized execution tasks. PR #8 adds an atomic `plan.completed` event. | A separate planning inbox with claim state, wake deduplication, and replay after restart. |
+| Timers | Task due times and periodic reports persist. Neither creates a planning run. | Store goal follow-ups separately. A due occurrence inserts one inbox item and advances the schedule in one transaction. |
+| Memory | Project, task, dispatch, and event records persist. The planner does not load outcomes from earlier rounds. | Supply bounded goal context with owner instructions, open work, and references to verified outcomes. Start new runs from those records. |
+| Permissions | Per-task and per-plan approval, policy version checks, and budget reservations. | A revocable goal-level mandate with explicit scope and expiry. Decisions that require the owner persist and re-enter the inbox on reply. |
+| Outbox | Reports and audit events are stored. There is no delivery dispatcher or delivery acknowledgment. | A durable outbox with retryable delivery to the first configured channel. Coalesce routine updates and surface decisions individually. |
+
+## Delivery order
+
+| Stage | Deliverable | Acceptance |
+| --- | --- | --- |
+| P6a · Goal and wake queue | Persist a goal, its project and success criteria. Route an explicit start event and verified plan completion to the same durable planning inbox. | Concurrent workers cannot claim the same wake. Replayed completion and restart do not create duplicate proposals. A wake can produce a proposal without granting execution rights. |
+| P6b · Outcome-driven planning and evidence | Let the planner read verified evidence by reference. Add one independently controlled engineering check alongside the existing known-hash artifact check. | On a real repository, successful and failed verification both produce retained outcomes. The next planner run can explain its proposal using the actual outcome. Use an operator-defined check and retain its exit status, output and revision. |
+| P7 · Bounded delegation | Reuse approval and reservations for a time-limited, project-scoped mandate. Add persisted owner decisions, a follow-up timer, and a completion condition. | An authorized next step can run without another approval. Out-of-scope work waits while independent authorized work proceeds. Revocation and budget exhaustion stop new dispatches. Restart between two real cycles without duplicating work. |
+| P8 · Delivery and sustained use | Add one delivery channel and its durable outbox, a daily digest and visible decision requests. | Retry a failed delivery without duplicating a delivered message where the channel supports idempotency. Run the single-project pilot for seven days and record outcome, intervention, duplicate-run and notification counts. |
+
+### Planning inbox contract for P6a
+
+- Start with one project, one goal, and a single active planning claim per goal. Keep planning claims separate from execution leases and approval decisions.
+- Use the goal ID and stable trigger identity as the deduplication key. Verified completion uses its event sequence. A scheduled occurrence uses its timer ID and scheduled time.
+- Persist a proposed plan and acknowledge its wake atomically. Planning retries can repeat a model request if the process exits before commit. Persisted proposals are idempotent. The execution worker still requires approval and budget.
+- Each run leaves references to its wake, proposals, evidence and decisions. Pause, completed goals, approval waits and unresolved external effects have explicit states. A process restart never assumes a prior external action was harmless to repeat.
+
+Use Perpetua itself as the pilot. Delegate an improvement to the install-and-start workflow within a bounded workspace. The first round produces a testable change. After restart, the next round uses the result to select the next improvement or close the goal. Record the reason for each decision and show where owner intervention was needed.
+
+Paperclip is a reference for wake queues, issue continuation and approval wakeups. The pilot uses Perpetua's existing SQLite store and adapters. Broad connectors, multi-agent orchestration, and background memory curation (dreaming) follow evidence from the single-project pilot.
