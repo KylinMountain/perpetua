@@ -348,7 +348,13 @@ test('goal wakes survive restart and accept exactly one proposed plan per claim'
     assert.equal(next.goalId, 'goal');
     assert.equal(next.eventSequence, event.sequence);
     assert.equal(store.claimPlanningWake(1_000), undefined);
-    nextProcess.submitPlanningWake(next.id, next.claimToken, [task('second-round')]);
+    store.setProjectPause('project', true);
+    assert.equal(store.claimPlanningWake(1_000), undefined);
+    store.setProjectPause('project', false);
+    assert.throws(() => nextProcess.submitPlanningWake(next.id, next.claimToken, [task('stale-next')]), /expired/);
+    const resumed = store.claimPlanningWake(1_000);
+    assert.equal(resumed.id, next.id);
+    nextProcess.submitPlanningWake(resumed.id, resumed.claimToken, [task('second-round')]);
     assert.equal(nextProcess.task('second-round').status, 'proposed');
     assert.equal(store.claim('worker', ['fake']), undefined);
     assert.equal(store.claimPlanningWake(1_000), undefined);

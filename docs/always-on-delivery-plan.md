@@ -44,6 +44,6 @@ perpetual show-plan goal-planner WAKE_ID
 perpetual authorize-plan goal-planner WAKE_ID 1800
 ```
 
-A claim leases the wake for the specified time. An expired claim can be replaced by another process, and its old token cannot commit a proposal. A successfully submitted plan and its wake acknowledgment commit together. Replaying the same submission returns the same task IDs. Completing the approved plan enqueues the next wake in the same transaction as the verification event.
+A claim leases the wake for the specified time. An expired claim can be replaced by another process, and its old token cannot commit a proposal. Pausing a project releases its unfinished planning claims. Resuming the project makes those wakes claimable again. A successfully submitted plan and its wake acknowledgment commit together. Replaying the same submission returns the same task IDs. Completing the approved plan enqueues the next wake in the same transaction as the verification event.
 
 The queue accepts structured proposals through this CLI. This slice does not start a model automatically, run an independent engineering verifier, or grant standing authorization.

@@ -243,6 +243,9 @@ export class Store {
     this.transaction(() => {
       if (Boolean(this.project(id).paused) === paused) return;
       this.run('UPDATE projects SET paused=?, policyVersion=policyVersion+1 WHERE id=?', Number(paused), id);
+      if (paused) this.run(`UPDATE planning_wakes SET claimToken=NULL, leaseUntil=NULL
+        WHERE completedAt IS NULL AND claimToken IS NOT NULL
+          AND goalId IN (SELECT id FROM goals WHERE projectId=?)`, id);
       this.event('project.policy', id, { paused });
     });
   }
