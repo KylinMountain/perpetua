@@ -1,6 +1,8 @@
-# Perpetual
+<img src="docs/assets/perpetua-mark.png" alt="Perpetua 的青色波浪图标" width="76" height="76" />
 
-The Always-On Super Agent — Keep your ideas moving forward.
+# Perpetua
+
+*Your ideas never stop moving.*
 
 面向个人与小团队的长期目标驱动 Agent 治理系统。DSH Native, Runtime Agnostic, Daemon First, TypeScript First, Rust Where Necessary.
 
