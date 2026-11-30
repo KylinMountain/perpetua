@@ -1,9 +1,32 @@
-# 治理
+# Governance
 
-模型提议，内核裁决。默认拒绝未授权操作。策略版本化，审批绑定具体命令、参数摘要、授权范围与有效期。授权变化后重新检查。
+The governance kernel turns proposals into auditable decisions using persisted inputs, policy, and time. The model may rank options and explain evidence. It cannot issue authority, set its own budgets, or mark its own work verified.
 
-预算维度：金额、token、订阅额度、并发、时间、人工注意力。启动前事务性预留，结束后结算；未知额度不得假装精确，采用保守上限或阻塞。限制重试次数与运行时间。不可逆发布、付款、权限升级等默认人工审批。
+## Decision delegation
 
-证据验收：先定义规则，再执行；独立验证测试、产物或指标。模型评价仅作辅助。审计记录关联目标、命令、策略、审批、执行与证据。
+| Decision | Default authority |
+| --- | --- |
+| Set or materially change a goal, its success criteria, or portfolio priorities | Human Owner |
+| Choose among reversible actions within a delegated goal, workspace, operations, risk, and cost limits | Perpetua under an active mandate |
+| Publish externally, spend outside limits, expand access, or make material or irreversible commitments | Human Owner unless expressly covered by an applicable policy and grant |
+| Wait, choose another eligible goal, or reopen an assessment after new evidence | Perpetua within the existing mandate and project state |
 
-安全边界：工作目录不是沙箱；首版仅允许可信本地环境和明确授权的工作区，不宣称强隔离。
+A proposal describes the action, target, expected effect, evidence requirement, resource estimate, and scope. Match it against the current grant, policy version, expiry, and any action-specific approval. Deny unauthorized operations and preserve the reason. Recheck authority before launch and while active, and fence stale results at settlement. Revocation prevents new actions and requests cancellation within its scope. Reconcile effects already initiated.
+
+A durable decision request identifies the exact proposal, alternatives, recommendation, expiry, and dependency affected. Silence grants no permission. Continue independently admissible work, and reconsider the request on new evidence, scope changes, expiry, or reply. A reply is valid only for its bound proposal and active policy.
+
+## Portfolio resource and attention limits
+
+First filter for authority, dependencies, conflicts, and budget. Rank remaining candidates by owner priority, time sensitivity, expected contribution, and waiting time, while preventing eligible projects from starving. Record why work is selected, deferred, or suppressed. Apply separate limits for planning and execution where needed.
+
+Reserve scarce resources before launch and settle recorded usage afterward. Count unresolved effects conservatively and distinguish billed, estimated, reserved, and unknown usage. Enforce project and portfolio caps, concurrency, timeout, and retry limits. Use conservative estimates or defer when a provider quota cannot be established. A shared cap can constrain several projects even when none is waiting for approval.
+
+Treat owner attention as scarce. Deduplicate requests about the same decision, batch routine decisions and progress into the owner's digest, respect quiet hours and an interruption allowance, and reserve immediate delivery for explicit urgent classes. When the allowance is exhausted, leave decisions queued and visible. Attention policy never replaces an action's approval.
+
+## Outcome evidence and trust
+
+Define checkable evidence before dispatch. Verify it independently of the executing agent where feasible, against a known input or revision and a recorded verifier. Evaluate the goal gap separately. A verified artifact proves only what the verifier establishes. Record failures, unknowns, and results that make no goal contribution so they can inform the next assessment. Keep proposal, policy, grant, decision, reservation, dispatch, and outcome references in the audit trail.
+
+A workspace path scopes work in the trusted-host model. Isolation and control of network, credentials, and tools depend on the actual adapter and environment. A prompt cannot enforce these boundaries.
+
+The current grant binds the durable goal and project policy to one adapter, an expiry, and a cumulative allocation ceiling for automatic catalog plans. It does not encode a general action or risk policy or cap actual provider billing. Explicit task and plan approvals remain available. See the [pilot instructions](always-on-delivery-plan.md) and [evidence audit](personal-employee-gap.md).

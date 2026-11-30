@@ -1,6 +1,8 @@
-# Always-on delivery plan
+# Bounded goal pilot and delivery record
 
-## Baseline
+The historical baseline and P6–P8 schedule below are superseded by the [product roadmap](08-roadmap.md) and [acceptance criteria](acceptance-criteria.md). Keep them as an audit record. The walkthroughs describe bounded capabilities available in the repository. See the [implementation audit](personal-employee-gap.md) for current limits.
+
+## Historical baseline
 
 The P0 research notes cite [Building always-on agents](https://claude.com/resources/articles/building-always-on-agents) and [Effective harnesses for long-running agents](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents). The first describes the wake and delivery cycle. The second describes progress records and work that can be independently checked across sessions. The tables below distinguish current behavior from planned work.
 
@@ -12,7 +14,7 @@ The P0 research notes cite [Building always-on agents](https://claude.com/resour
 | Permissions | Per-task and per-plan approval, policy version checks, and budget reservations. | A revocable goal-level mandate with explicit scope and expiry. Decisions that require the owner persist and re-enter the inbox on reply. |
 | Outbox | Reports and audit events are stored. There is no delivery dispatcher or delivery acknowledgment. | A durable outbox with retryable delivery to the first configured channel. Coalesce routine updates and surface decisions individually. |
 
-## Delivery order
+## Historical delivery order
 
 | Stage | Deliverable | Acceptance |
 | --- | --- | --- |
@@ -21,7 +23,7 @@ The P0 research notes cite [Building always-on agents](https://claude.com/resour
 | P7 · Bounded delegation | Reuse approval and reservations for a time-limited, project-scoped mandate. Add persisted owner decisions, a follow-up timer, and a completion condition. | An authorized next step can run without another approval. Out-of-scope work waits while independent authorized work proceeds. Revocation and budget exhaustion stop new dispatches. Restart between two real cycles without duplicating work. |
 | P8 · Delivery and sustained use | Add one delivery channel and its durable outbox, a daily digest and visible decision requests. | Retry a failed delivery without duplicating a delivered message where the channel supports idempotency. Run the single-project pilot for seven days and record outcome, intervention, duplicate-run and notification counts. |
 
-### Planning inbox contract for P6a
+### Historical planning inbox contract for P6a
 
 - Start with one project, one goal, and a single active planning claim per goal. Keep planning claims separate from execution leases and approval decisions.
 - Use the goal ID and stable trigger identity as the deduplication key. Verified completion uses its event sequence. A scheduled occurrence uses its timer ID and scheduled time.
@@ -32,9 +34,11 @@ Use Perpetua itself as the pilot. Delegate an improvement to the install-and-sta
 
 Paperclip is a reference for wake queues, issue continuation and approval wakeups. The pilot uses Perpetua's existing SQLite store and adapters. Broad connectors, multi-agent orchestration, and background memory curation (dreaming) follow evidence from the single-project pilot.
 
-### Exercising the P6a queue
+## Current pilot walkthroughs
 
-The operator or a future planner process can claim a wake through the CLI. Start with an existing project. The goal title is the `goal` field of every submitted task, and the project ID is its `projectId`.
+### Exercising the manual goal queue
+
+The operator can claim a wake through the CLI. Start with an existing project. The goal title is the `goal` field of every submitted task, and the project ID is its `projectId`.
 
 ```sh
 perpetual goal-start install project "Improve installation" "A clean checkout can build and start"
@@ -46,17 +50,17 @@ perpetual authorize-plan goal-planner WAKE_ID 1800
 
 A claim leases the wake for the specified time. An expired claim can be replaced by another process, and its old token cannot commit a proposal. Pausing a project releases its unfinished planning claims. Resuming the project makes those wakes claimable again. A successfully submitted plan and its wake acknowledgment commit together. Replaying the same submission returns the same task IDs. Completing the approved plan enqueues the next wake in the same transaction as the verification event.
 
-The queue accepts structured proposals through this CLI. This slice does not start a model automatically, run an independent engineering verifier, or grant standing authorization.
+The manual queue accepts structured proposals and requires explicit approval. The following sections describe the separate automatic planning, engineering check, and mandate options.
 
 ### Automatic planning with a bounded catalog
 
 Set `PERPETUAL_PLANNING_CATALOG` to an operator-maintained JSON file and configure the existing planner URL and model. Start the daemon with that environment. The file maps a goal ID to an ordered list of rounds. Each round is an array of the artifact specifications already accepted by the planner. Use distinct task IDs and evidence paths for successive rounds.
 
-The daemon automatically claims eligible wakes and proposes a plan. It passes the previous verified plan completion record to the model, together with the goal and the operator's artifact boundaries. New completion records include the final plan members' task IDs, paths, and verified SHA-256 hashes. Each plan remains proposed until explicitly approved. Wakes without a configured round remain available for manual handling. After three recorded planning failures, the daemon leaves the wake for manual handling. A crashed worker releases its wake by lease expiry.
+The daemon automatically claims eligible wakes and proposes a plan. It passes the previous verified plan completion record to the model, together with the goal and the operator's artifact boundaries. New completion records include the final plan members' task IDs, paths, and verified SHA-256 hashes. Without a covering goal mandate each plan remains proposed until explicitly approved. See standing authorization below. Wakes without a configured round remain available for manual handling. After three recorded planning failures, the daemon leaves the wake for manual handling. A crashed worker releases its wake by lease expiry.
 
 ### Independent Git patch check
 
-Set `PERPETUAL_GIT_CHECK_PROJECTS` to a JSON array of project IDs on the trusted worker host. Both the daemon and `run-once` apply the check to those repository workspaces. A matching artifact is followed by an independent `git diff --check` against the recorded base commit. An unavailable or unsuccessful check blocks completion. The dispatch audit records status, exit code and bounded output. An accepted completion carries the final task's check status and base revision into subsequent planning.
+Set `PERPETUAL_GIT_CHECK_PROJECTS` to a JSON array of project IDs on the trusted worker host. Both the daemon and `run-once` apply the check to those repository workspaces. A matching artifact is followed by an independent `git diff --check` against the workspace HEAD at the time of the check. An unavailable or unsuccessful check blocks completion. The dispatch audit records status, exit code and bounded output. An accepted completion carries the final task's check status and checked revision into subsequent planning.
 
 This verifies tracked patch whitespace and conflict markers. It does not exercise a project's test suite, check untracked source files, or establish execution isolation. A failed check is visible for review and does not emit a successful completion wake.
 

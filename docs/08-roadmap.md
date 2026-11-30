@@ -1,26 +1,23 @@
-# 路线图
+# Roadmap
 
-## P0 验收
+Product milestone gates follow the [acceptance criteria](acceptance-criteria.md). The earlier P0–P5 milestones record research and supporting infrastructure. Read the [source and test audit](personal-employee-gap.md) before interpreting an earlier milestone as a product acceptance result.
 
-| 子项 | 交付 |
-|---|---|
-| P0.1 DSH | [源码、许可及调用链审计](research/dsh.md) |
-| P0.2 Paperclip | [事件唤醒、执行前复核、预算与 adapter 审计](research/paperclip.md) |
-| P0.3 Always-On | [持久事件、定时器和恢复设计](research/always-on.md) |
-| P0.4 复用 | [复用边界](research/reuse.md)与 [技术决策](adr/001-stack.md) |
-| P0.5 DSH 集成 | [真实 CLI、Cordis 桥与原 Bundle 同载实验](research/dsh-integration.md) |
-| P0.6 工程初始化 | [验证分支的 TypeScript、pnpm 工作区和 CI](https://github.com/KylinMountain/perpetual/tree/8cb43934e1d1e6cbb020b7cc43d7774be21217cc) |
+## Current foundation
 
-P0 的设计和实验结论在本分支归档。可运行的实验、工程初始化及其后续功能保存在上述固定提交，供 P1–P5 分阶段合入。
+| Milestone | Retained result and limits |
+| --- | --- |
+| P0 | [DSH](research/dsh.md) and [Paperclip](research/paperclip.md) source audits, [always-on research](research/always-on.md), [reuse analysis](research/reuse.md), and a [pinned DSH integration experiment](research/dsh-integration.md). The workspace and CI are in this repository. |
+| P1 | [Runtime core](p1-core.md) for durable task intake, approval, reservations, fake execution, verification, and recovery. |
+| P2–P3 | [DSH](p2-dsh.md), [Codex, Claude Code, and ACP](p3-adapters.md), and bounded model proposal. Fixture and live-provider evidence differ by backend. |
+| P4–P5 | [Shared budgets, receipts, and reports](p4-portfolio.md) and [Web/Desktop operation](p5-desktop.md). Budget aggregation and status views are foundations for portfolio stewardship. |
+| Goal pilot | Goal start and closure, durable wakes, catalog-based continuation, revocable mandates, independent Git patch check, and durable scheduled webhook delivery. See the [runbook](always-on-delivery-plan.md). |
 
-## 后续验收
+## Product delivery gates
 
-| 阶段 | 目标 |
-|---|---|
-| P1 | [运行内核与验收](p1-core.md)。SQLite WAL、确定性审批、事件去重、预算预留、Fake adapter、证据校验及故障恢复。 |
-| P2 | [真实 DSH 执行、目标规划与 Cordis 接入](p2-dsh.md)已通过模拟提供方验证。正式模型、原 Ticket 交接与工程测试证据待验。 |
-| P3 | [Codex、Claude、ACP 与跨执行器重试](p3-adapters.md)。Claude Code 和 DSH ACP 已通过本地模型模拟，真实 Codex 执行仍待验。 |
-| P4 | [多项目、组合预算、用量凭据与周期报告](p4-portfolio.md)。外部账单自动同步与通知渠道待接。 |
-| P5 | [Web、桌面与远程运维](p5-desktop.md)。Linux 安装及升级已有验收，macOS 和 Windows 原生编译纳入 CI，安装及升级仍待验。 |
+| Gate | Deliverable | Exit evidence |
+| --- | --- | --- |
+| A. Two-project stewardship | Use the existing store, worker, and fake adapter. Persist goal reviews, observations, gap and stall assessments, project memory references, and plan-or-wait decisions. Choose an action from observations and goal criteria. Schedule across two independent projects from the first slice. | S1, S3–S5, and the proposal-wait portion of S2 with controlled time. One goal advances during owner silence and during another project's proposal wait. Gate B completes the decision-request behavior in S2. New evidence changes the chosen action. Repeated failure or zero useful work produces a bounded response. |
+| B. Delegation, recovery, and owner attention | Extend existing admission rules and reservations with scoped action policy and durable decision requests. Add attention limits and executive reporting over verified changes. Reuse the outbox, and preserve goal context across runtime and adapter changes. | S2 and S6–S9 with injected faults. Verify policy and budget boundaries, progress for unaffected work, restart continuity, decision deduplication, and summaries that trace to evidence. |
+| C. Controlled real work | Use a disposable repository with owner-approved scope and an independent engineering verifier. Pair it with a second project to exercise an approval boundary. Run the same contracts with configured DSH, Codex, or Claude adapters as their validation permits. | S10 with two evidence-backed review cycles, a restart, and a retained trace. Label each real adapter and provider actually exercised. |
 
-P1–P5 首版及剩余验收见 [实现草稿 PR](https://github.com/KylinMountain/perpetual/pull/1)。
+A longer soak can measure stability, costs, and interruption rates once these gates pass. It is optional for initial acceptance. P6–P8 planning in the [pilot record](always-on-delivery-plan.md#historical-delivery-order) is superseded by these product gates.

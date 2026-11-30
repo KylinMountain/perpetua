@@ -1,6 +1,6 @@
 # P0.5 DSH 集成实验
 
-实验代码和测试固定于 [8cb4393](https://github.com/KylinMountain/perpetual/tree/8cb43934e1d1e6cbb020b7cc43d7774be21217cc)，运行时检查见 [GitHub Actions](https://github.com/KylinMountain/perpetual/actions/runs/46349457119/job/141619367885)。
+实验代码和测试固定于 [8cb4393](https://github.com/KylinMountain/perpetua/tree/8cb43934e1d1e6cbb020b7cc43d7774be21217cc)，运行时检查见 [GitHub Actions](https://github.com/KylinMountain/perpetua/actions/runs/46349457119/job/141619367885)。
 
 | 验收项 | 结果 |
 |---|---|

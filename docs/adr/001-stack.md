@@ -1,9 +1,9 @@
-# ADR-001：TypeScript First, Daemon First
+# ADR-001 — TypeScript First, Daemon First
 
-状态：已采纳。Node 24、SQLite WAL、独立 daemon 和 DSH 接入边界已通过 [P0 集成实验](../research/dsh-integration.md)。
+**Status:** Accepted. The [P0 experiment](../research/dsh-integration.md) is historical evidence. The [current architecture](../03-architecture.md) defines product responsibilities.
 
-TypeScript / Node.js / pnpm workspace 为核心；SQLite WAL 为本地存储；React 为共享 UI；Tauri 2 + Rust 为未来桌面壳。Rust supervisor/sandbox 按实际需求引入，不提前重写业务层。
+Use TypeScript, Node.js 24, and pnpm for the governing daemon and adapters. Use local SQLite WAL for transactional state and audit. Keep DSH Native integration at the ingress and execution boundaries. Keep the daemon independent of the DSH runtime, provider, and user interface. The steady-state daemon runs as a supervised OS service or independent process.
 
-原因：DSH 集成与 Paperclip 候选复用效率；业务主要为 I/O 与状态治理。代价：Node 进程打包、原生依赖、跨平台升级需验证。Daemon 独立于 Tauri sidecar 生命周期，采用 OS 服务或独立进程管理；关闭窗口不停止工作。
+This stack fits an I/O and state-driven workload and lets the project integrate with the existing TypeScript DSH tools. The current dashboard is served by the daemon and the Tauri 2 Rust shell opens it. The initial shared React UI proposal is superseded by this arrangement. Introduce native supervision, isolation, or packaging code when a concrete requirement merits it.
 
-待验证：DSH Bundle API、Node 打包、SQLite 驱动、macOS/Windows/Linux 服务生命周期、IPC 鉴权。
+See [desktop and service setup](../p5-desktop.md) for platform verification limits. Native installs and upgrades on macOS and Windows, and any stronger process isolation, require their own evidence.
