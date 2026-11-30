@@ -389,6 +389,35 @@ test('automatic planning stops retrying a failing wake and leaves manual recover
   }
 });
 
+test('configured Git check rejects whitespace errors independently of a matching artifact', async t => {
+  const {store, workspace} = setup(t);
+  execFileSync('git', ['init', '-q', workspace]);
+  const tracked = join(workspace, 'tracked.txt');
+  writeFileSync(tracked, 'initial\n');
+  execFileSync('git', ['add', 'tracked.txt'], {cwd:workspace});
+  execFileSync('git', ['-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+    'commit','-q','-m','Baseline'], {cwd:workspace});
+  const revision = execFileSync('git',['rev-parse','HEAD'],{cwd:workspace, encoding:'utf8'}).trim();
+  const runner = new Runner(store, configuredAdapters({}), new Set(['project']));
+  for (const [id, change, expected] of [
+    ['bad', 'bad \n', 'failed'],
+    ['good', 'good\n', 'completed'],
+  ]) {
+    writeFileSync(tracked, change);
+    store.submitPlan('user',id,[task(id)]);
+    store.authorizePlan('user',id,Date.now()+60_000);
+    assert(await runner.once(new AbortController().signal));
+    assert.equal(store.task(id).status,expected);
+  }
+  const events = store.events();
+  const checks = events.filter(e=>e.kind==='dispatch.finished').map(e=>JSON.parse(e.detail).result.engineeringCheck);
+  assert.deepEqual(checks.map(check=>[check.status,check.revision]),[['failed',revision],['passed',revision]]);
+  assert.match(checks[0].output,/trailing whitespace/);
+  const completed = events.filter(e=>e.kind==='plan.completed');
+  assert.deepEqual(completed.map(e=>e.entity),['good']);
+  assert.deepEqual(JSON.parse(completed[0].detail).engineeringCheck,{kind:'git-diff-check',revision,status:'passed'});
+});
+
 test('portfolio reservation and periodic report use shared persistent state', t => {
   let time = 100;
   const {store, db, root} = setup(t, () => time);

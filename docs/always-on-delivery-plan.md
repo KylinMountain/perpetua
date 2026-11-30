@@ -53,3 +53,9 @@ The queue accepts structured proposals through this CLI. This slice does not sta
 Set `PERPETUAL_PLANNING_CATALOG` to an operator-maintained JSON file and configure the existing planner URL and model. Start the daemon with that environment. The file maps a goal ID to an ordered list of rounds. Each round is an array of the artifact specifications already accepted by the planner. Use distinct task IDs and evidence paths for successive rounds.
 
 The daemon automatically claims eligible wakes and proposes a plan. It passes the previous verified plan completion record to the model, together with the goal and the operator's artifact boundaries. New completion records include the final plan members' task IDs, paths, and verified SHA-256 hashes. Each plan remains proposed until explicitly approved. Wakes without a configured round remain available for manual handling. After three recorded planning failures, the daemon leaves the wake for manual handling. A crashed worker releases its wake by lease expiry.
+
+### Independent Git patch check
+
+Set `PERPETUAL_GIT_CHECK_PROJECTS` to a JSON array of project IDs on the trusted worker host. Both the daemon and `run-once` apply the check to those repository workspaces. A matching artifact is followed by an independent `git diff --check` against the recorded base commit. An unavailable or unsuccessful check blocks completion. The dispatch audit records status, exit code and bounded output. An accepted completion carries the final task's check status and base revision into subsequent planning.
+
+This verifies tracked patch whitespace and conflict markers. It does not exercise a project's test suite, check untracked source files, or establish execution isolation. A failed check is visible for review and does not emit a successful completion wake.

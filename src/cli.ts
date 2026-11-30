@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { once } from 'node:events';
 import { configuredAdapters } from './adapter.js';
+import { configuredGitChecks } from './engineering-check.js';
 import { http } from './http.js';
 import { integer, required } from './model.js';
 import { propose } from './planner.js';
@@ -38,6 +39,7 @@ const usage = `perpetual COMMAND
   daemon [HTTP_PORT]
 
 Environment: PERPETUAL_DB, PERPETUAL_API_TOKEN, PERPETUAL_WORKERS, PERPETUAL_PLANNING_CATALOG,
+PERPETUAL_GIT_CHECK_PROJECTS,
 PERPETUAL_DSH_BIN, PERPETUAL_CODEX_BIN, PERPETUAL_CLAUDE_BIN, PERPETUAL_ACP_BIN,
 PERPETUAL_CODEX_ACP_BIN, PERPETUAL_CLAUDE_ACP_BIN,
 PERPETUAL_DSH_BRIDGE_PROJECT, PERPETUAL_DSH_BRIDGE_TOKEN`;
@@ -51,6 +53,7 @@ function print(value: unknown) { process.stdout.write(JSON.stringify(value) + '\
 
 async function daemon(store: Store, port: string | undefined): Promise<void> {
   const adapters = configuredAdapters();
+  const gitChecks = configuredGitChecks();
   const planningWorker = configurePlanningWorker(store);
   const count = numberArg(process.env.PERPETUAL_WORKERS ?? '1', 'worker count', 1, 16);
   const controller = new AbortController();
@@ -74,7 +77,7 @@ async function daemon(store: Store, port: string | undefined): Promise<void> {
       print({kind: 'daemon.ready', workers: count});
     }
     const workers = Array.from({length: count}, async () => {
-      const runner = new Runner(store, adapters);
+      const runner = new Runner(store, adapters, gitChecks);
       try {
         while (!controller.signal.aborted) {
           store.reportIfDue();
@@ -189,7 +192,7 @@ async function main([command, ...args]: string[]): Promise<void> {
         process.once('SIGINT', stop);
         process.once('SIGTERM', stop);
         try {
-          print({claimed: await new Runner(store, configuredAdapters()).once(controller.signal)});
+          print({claimed: await new Runner(store, configuredAdapters(), configuredGitChecks()).once(controller.signal)});
         } finally {
           process.removeListener('SIGINT', stop);
           process.removeListener('SIGTERM', stop);

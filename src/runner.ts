@@ -3,11 +3,13 @@ import { realpath } from 'node:fs/promises';
 import type { Adapter, AdapterName, Result } from './model.js';
 import { checkNewEvidence, verify } from './adapter.js';
 import { Store } from './store.js';
+import { checkGitDiff } from './engineering-check.js';
 
 export class Runner {
   private readonly owner = randomUUID();
 
-  constructor(private readonly store: Store, private readonly adapters: ReadonlyMap<AdapterName, Adapter>) {}
+  constructor(private readonly store: Store, private readonly adapters: ReadonlyMap<AdapterName, Adapter>,
+    private readonly gitChecks: ReadonlySet<string> = new Set()) {}
 
   async once(shutdown: AbortSignal): Promise<boolean> {
     if (shutdown.aborted) return false;
@@ -47,6 +49,15 @@ export class Runner {
             proof = await verify(task, dispatch);
           } catch {
             result = { ...result, status: 'failed', detail: 'Evidence could not be read safely' };
+          }
+        }
+        if (result.status === 'succeeded' && proof?.sha256 === task.expectedSha256 &&
+          this.gitChecks.has(dispatch.projectId)) {
+          const engineeringCheck = await checkGitDiff(dispatch.workspace, current);
+          result = {...result, engineeringCheck};
+          if (engineeringCheck.status !== 'passed') {
+            result = {...result, status: current.aborted ? 'cancelled' : 'failed',
+              detail: 'Independent Git diff check did not pass'};
           }
         }
       }
