@@ -22,6 +22,7 @@
   "files": [
     "dist",
     "docs",
+    "integrations",
     "README.md",
     "THIRD_PARTY_NOTICES.md"
   ],

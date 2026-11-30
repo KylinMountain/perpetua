@@ -64,6 +64,6 @@ export function required(value: unknown, field: string, max = 4096): string {
 
 export function taskSpec(input: unknown): TaskSpec {
   const spec = parseTaskInput(input);
-  if (spec.adapter !== 'fake') throw new Error('Only the fake adapter is enabled');
-  return { ...spec, adapter: spec.adapter };
+  if (!['fake', 'dsh'].includes(spec.adapter)) throw new Error('Unsupported adapter');
+  return { ...spec, adapter: spec.adapter as AdapterName };
 }

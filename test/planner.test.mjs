@@ -1,0 +1,107 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { Store } from '../dist/store.js';
+
+const sha = input => createHash('sha256').update(input).digest('hex');
+
+test('model proposes a plan within fixed boundaries, and one explicit approval starts the plan', {timeout: 20_000}, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'perpetual-plan-'));
+  const db = join(root, 'state.sqlite');
+  const ws = join(root, 'workspace');
+  mkdirSync(ws);
+  const store = new Store(db);
+  store.addProject('fixture', ws, 5);
+  let requests = 0;
+  const server = createServer(async (req, res) => {
+    let input = '';
+    for await (const chunk of req) input += chunk;
+    requests++;
+    assert.equal(req.url, '/v1/chat/completions');
+    assert.equal(JSON.parse(input).model, 'fixture-model');
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({choices: [{message: {content: JSON.stringify({tasks: [
+      {id: 'step-1', prompt: 'first', after: [], adapter: 'claude', reserveUnits: 3},
+      {id: 'step-2', prompt: 'second', after: ['step-1'], evidencePath: '../ignored.txt'},
+    ]})}}]}));
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(done => server.close(done));
+    store.close();
+    rmSync(root,{recursive:true, force:true});
+  });
+  const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+  const env = {
+    ...process.env, PERPETUAL_DB: db, PERPETUAL_PLANNER_MODEL: 'fixture-model',
+    PERPETUAL_PLANNER_URL: `http://127.0.0.1:${server.address().port}/v1/chat/completions`,
+  };
+  const file = join(root, 'goal.json');
+  const goal = {
+    projectId: 'fixture', goal: 'Two bounded steps', brief: 'First before second',
+    artifacts: ['first', 'second'].map((content, i) => ({
+      id: 'step-' + (i+1), evidencePath: content + '.txt', expectedSha256: sha(content), adapter: 'fake', reserveUnits: 0,
+    })),
+  };
+  writeFileSync(file, JSON.stringify(goal));
+  async function run(...args) {
+    const child = spawn(process.execPath, [cli,...args], {env, stdio:['ignore','pipe','pipe']});
+    const collect = async stream => {
+      let data = '';
+      for await (const chunk of stream) data += chunk;
+      return data;
+    };
+    const result = once(child, 'exit');
+    const [out, err, [code]] = await Promise.all([collect(child.stdout), collect(child.stderr), result]);
+    return {out,err,code};
+  }
+
+  assert.deepEqual(JSON.parse((await run('propose','planner','one',file)).out).taskIds, ['step-1','step-2']);
+  assert.equal((await run('propose','planner','one',file)).code, 0);
+  assert.equal(requests, 1);
+  assert.equal(store.claim('before-approval',['fake']), undefined);
+  writeFileSync(file, JSON.stringify({...goal, brief: 'changed'}));
+  const conflict = await run('propose','planner','one',file);
+  assert.equal(conflict.code, 1);
+  assert.match(conflict.err, /Conflicting duplicate/);
+  const review = JSON.parse((await run('show-plan','planner','one')).out);
+  assert.equal(review[0].adapter, 'fake');
+  assert.equal(review[0].reserveUnits, 0);
+  assert.equal(review[1].evidencePath, 'second.txt');
+  assert.deepEqual(review[1].after, ['step-1']);
+  assert.equal((await run('authorize-plan','planner','one','60')).code, 0);
+  assert.equal((await run('run-once')).code, 0);
+  assert.equal((await run('run-once')).code, 0);
+  assert.deepEqual(store.plan('planner','one').map(task => task.status), ['completed','completed']);
+});
+
+test('database upgrade reconstructs the existing plan membership and retains queued tasks', t => {
+  const root = mkdtempSync(join(tmpdir(), 'perpetual-upgrade-'));
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  const db = join(root,'state.sqlite');
+  const store = new Store(db);
+  store.addProject('p', root, 1);
+  const first = {id:'one',projectId:'p',goal:'g',prompt:'hi',evidencePath:'one.txt',expectedSha256:sha('hi'),adapter:'fake',reserveUnits:0};
+  store.submitPlan('source','event',[first,{...first,id:'two',evidencePath:'two.txt',after:['one']}]);
+  store.authorize('one',Date.now()+60_000);
+  store.close();
+  const old = new DatabaseSync(db);
+  old.exec('DROP TABLE plan_members; DROP TABLE planner_inputs; PRAGMA user_version=1;');
+  old.close();
+  const upgraded = new Store(db);
+  try {
+    assert.deepEqual(upgraded.plan('source','event').map(({id,status,after}) => ({id,status,after})), [
+      {id:'one',status:'queued',after:[]},{id:'two',status:'proposed',after:['one']},
+    ]);
+  } finally { upgraded.close(); }
+});

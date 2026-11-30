@@ -1,0 +1,30 @@
+name: DSH P2
+'on':
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dsh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Build pinned DSH Super Agent bundle
+        run: |
+          superagent="$RUNNER_TEMP/dsh-superagent"
+          git init "$superagent"
+          git -C "$superagent" fetch --depth=1 https://github.com/deepseek-ai/dsh-superagent-prototype.git 8c32a9dc5d72c033816c6a8110b37f40cf94fba4
+          git -C "$superagent" checkout --detach FETCH_HEAD
+          pnpm --dir "$superagent" install --frozen-lockfile --ignore-scripts
+          pnpm --dir "$superagent" build
+      - name: Verify the real DSH executable and Cordis bridge
+        run: |
+          npm install --prefix "$RUNNER_TEMP/dsh" --ignore-scripts --no-save @deepseek-ai/dsh@0.2.1-alpha.2
+          PERPETUAL_TEST_DSH_BIN="$RUNNER_TEMP/dsh/node_modules/.bin/dsh" \
+          PERPETUAL_TEST_SUPERAGENT_DIR="$RUNNER_TEMP/dsh-superagent" pnpm test
