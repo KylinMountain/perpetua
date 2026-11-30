@@ -204,3 +204,28 @@ test('an abruptly killed worker leaves a durable unknown dispatch for reconcilia
     reopened.close();
   }
 });
+
+test('plans wait for verified prerequisites and failed runs can be retried through another adapter', async t => {
+  const {store} = setup(t);
+  const input = [
+    task('a', {adapter: 'codex', evidencePath: 'proof.txt', expectedSha256: digest('from acp')}),
+    task('b', {after: ['a']}),
+  ];
+  assert.deepEqual(store.submitPlan('user', 'plan', input), ['a', 'b']);
+  assert.deepEqual(store.submitPlan('user', 'plan', input), ['a', 'b']);
+  assert.throws(() => store.submitPlan('user', 'different', input.toReversed()), /dependencies listed/);
+  for (const id of ['a','b']) store.authorize(id, realNow() + 60_000);
+  const adapters = configuredAdapters({PERPETUAL_ACP_BIN: fileURLToPath(new URL('./fixtures/acp.mjs', import.meta.url))});
+  adapters.set('codex', {execute: async () => ({status: 'failed', usedUnits: 0, detail: 'fixture failure'})});
+  const runner = new Runner(store, adapters);
+  const signal = new AbortController().signal;
+  assert(await runner.once(signal));
+  assert.equal(store.task('a').status, 'failed');
+  assert.equal(await runner.once(signal), false);
+  store.retry('a', 'a2', 'acp', 2);
+  store.authorize('a2', realNow() + 60_000);
+  assert(await runner.once(signal));
+  assert.equal(store.task('a2').status, 'completed');
+  assert(await runner.once(signal));
+  assert.equal(store.task('b').status, 'completed');
+});

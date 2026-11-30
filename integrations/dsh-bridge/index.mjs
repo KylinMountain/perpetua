@@ -43,7 +43,7 @@ export function apply(ctx, config) {
       eventId: text,
       task: object({
         goal: text, prompt: text, evidencePath: text, expectedSha256: text,
-        adapter: {type: 'string', enum: ['fake', 'dsh']},
+        adapter: {type: 'string', enum: ['fake', 'dsh', 'codex', 'claude', 'acp']},
         reserveUnits: integer, timeoutMs: integer, dueAt: integer,
       }, ['goal', 'prompt', 'evidencePath', 'expectedSha256', 'adapter', 'reserveUnits']),
     }, ['eventId', 'task']),

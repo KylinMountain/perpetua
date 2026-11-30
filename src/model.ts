@@ -46,7 +46,7 @@ export interface Adapter {
   execute(task: Task, dispatch: Dispatch, signal: AbortSignal, recordSession: (id: string) => void): Promise<Result>;
 }
 
-const adapters = new Set<string>(['fake', 'dsh']);
+const adapters = new Set<string>(['fake', 'dsh', 'codex', 'claude', 'acp']);
 
 export function integer(value: unknown, field: string, min = 0, max = Number.MAX_SAFE_INTEGER): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
