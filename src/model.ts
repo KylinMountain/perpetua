@@ -1,4 +1,5 @@
 import { parseTaskInput } from './validation.js';
+import type { EngineeringCheck } from './engineering-check.js';
 
 const adapterNames = ['fake', 'dsh', 'codex', 'claude', 'acp', 'codex-acp', 'claude-acp'] as const;
 export type AdapterName = (typeof adapterNames)[number];
@@ -43,7 +44,7 @@ export interface Dispatch {
 }
 
 export type Result = ({ status: 'succeeded' | 'failed' | 'cancelled'; usedUnits: number | null; detail: string }
-  | { status: 'unknown'; detail: string }) & { sessionRef?: string };
+  | { status: 'unknown'; detail: string }) & { sessionRef?: string; engineeringCheck?: EngineeringCheck };
 
 export interface Adapter {
   execute(task: Task, dispatch: Dispatch, signal: AbortSignal, recordSession: (id: string) => void): Promise<Result>;
