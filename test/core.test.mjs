@@ -273,7 +273,7 @@ test('an abruptly killed worker leaves a durable unknown dispatch for reconcilia
 });
 
 test('plans wait for verified prerequisites and failed runs can be retried through another adapter', async t => {
-  const {store} = setup(t);
+  const {store, db} = setup(t);
   const input = [
     task('a', {adapter: 'codex', evidencePath: 'proof.txt', expectedSha256: digest('from acp')}),
     task('b', {after: ['a']}),
@@ -293,8 +293,22 @@ test('plans wait for verified prerequisites and failed runs can be retried throu
   store.authorize('a2', realNow() + 60_000);
   assert(await runner.once(signal));
   assert.equal(store.task('a2').status, 'completed');
+  assert(!store.events().some(event => event.kind === 'plan.completed'));
   assert(await runner.once(signal));
   assert.equal(store.task('b').status, 'completed');
+  const reopened = new Store(db);
+  try {
+    assert.equal(await new Runner(reopened, adapters).once(signal), false);
+    const completed = reopened.events().filter(event => event.kind === 'plan.completed');
+    assert.equal(completed.length, 1);
+    assert.equal(completed[0].entity, 'plan');
+    const lastDispatchId = reopened.report().dispatches.find(dispatch => dispatch.taskId === 'b').id;
+    assert.deepEqual(JSON.parse(completed[0].detail), {
+      source: 'user', eventId: 'plan', projectId: 'project', lastTaskId: 'b', lastDispatchId,
+    });
+  } finally {
+    reopened.close();
+  }
 });
 
 test('portfolio reservation and periodic report use shared persistent state', t => {
