@@ -32,6 +32,22 @@ function setup(t, clock) {
   return {root, db, workspace, store};
 }
 
+test('dispatch settlement uses the persisted task and reservation even if the worker snapshot differs', t => {
+  const {store} = setup(t);
+  store.submit('user', 'active', task('active', {reserveUnits: 6}));
+  store.submit('user', 'other', task('other'));
+  store.authorize('active', realNow() + 60_000);
+  const dispatch = store.claim('worker', ['fake']);
+  const stale = {...dispatch, taskId: 'other', reserveUnits: 0};
+
+  assert.equal(store.observe(stale), 'owned');
+  assert.equal(store.finish(stale, {status:'failed', usedUnits:null, detail:'No authoritative usage yet'}), true);
+  assert.equal(store.task('active').status, 'failed');
+  assert.equal(store.task('other').status, 'proposed');
+  assert.equal(store.report().projects[0].committedUnits, 6);
+  assert.equal(store.finish(dispatch, {status:'failed', usedUnits:0, detail:'Repeated settlement'}), false);
+});
+
 test('duplicate event preserves the same task and cannot overwrite approved parameters', async t => {
   const {store} = setup(t);
   assert.equal(store.submit('user', 'one', task('a')), 'a');
