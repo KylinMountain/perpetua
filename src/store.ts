@@ -17,8 +17,8 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
     this.transaction(() => {
       const { user_version } = this.get<{user_version: number}>('PRAGMA user_version')!;
-      if (user_version === 4) return;
-      if (user_version < 0 || user_version > 4) throw new Error('Unsupported Perpetual database version');
+      if (user_version === 5) return;
+      if (user_version < 0 || user_version > 5) throw new Error('Unsupported Perpetual database version');
       if (user_version === 0) this.db.exec(`
         CREATE TABLE projects (
           id TEXT PRIMARY KEY, workspace TEXT NOT NULL, limitUnits INTEGER NOT NULL,
@@ -93,7 +93,7 @@ export class Store {
           UNIQUE(provider,receiptId)
         ) STRICT;
       `);
-      this.db.exec(`
+      if (user_version < 4) this.db.exec(`
         CREATE TABLE goals (
           id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES projects(id),
           title TEXT NOT NULL, criteria TEXT NOT NULL
@@ -109,7 +109,10 @@ export class Store {
           wakeId INTEGER NOT NULL UNIQUE REFERENCES planning_wakes(id),
           FOREIGN KEY (source,eventId) REFERENCES inbox(source,eventId), PRIMARY KEY(source,eventId)
         ) STRICT;
-        PRAGMA user_version = 4;
+      `);
+      this.db.exec(`
+        ALTER TABLE goals ADD COLUMN closedAt INTEGER;
+        PRAGMA user_version = 5;
       `);
     });
   }
@@ -156,7 +159,8 @@ export class Store {
         throw new Error('Goal ID already exists with different details');
       }
       if (!existing) {
-        this.run('INSERT INTO goals VALUES (?,?,?,?)', goal.id, goal.projectId, goal.title, goal.criteria);
+        this.run('INSERT INTO goals(id,projectId,title,criteria) VALUES (?,?,?,?)',
+          goal.id, goal.projectId, goal.title, goal.criteria);
         this.event('goal.started', goal.id, { projectId: goal.projectId });
       }
       this.enqueuePlanningWake(goal.id, 'start', null);
@@ -167,6 +171,24 @@ export class Store {
   private enqueuePlanningWake(goalId: string, trigger: string, eventSequence: number | null): void {
     this.run(`INSERT INTO planning_wakes(goalId,trigger,eventSequence) VALUES (?,?,?)
       ON CONFLICT(goalId,trigger) DO NOTHING`, goalId, trigger, eventSequence);
+  }
+
+  closeGoal(id: string, reason: string): void {
+    required(id, 'goal ID', 128);
+    required(reason, 'closure reason', 4096);
+    this.transaction(() => {
+      const goal = this.get<{closedAt: number | null}>('SELECT closedAt FROM goals WHERE id=?', id);
+      if (!goal) throw new Error('Unknown goal');
+      if (goal.closedAt !== null) return;
+      this.run('UPDATE goals SET closedAt=? WHERE id=?', this.now(), id);
+      this.run('UPDATE planning_wakes SET claimToken=NULL, leaseUntil=NULL WHERE goalId=? AND completedAt IS NULL', id);
+      const goalTasks = `SELECT pm.taskId FROM plan_members pm
+        JOIN goal_plans gp ON gp.source=pm.source AND gp.eventId=pm.eventId WHERE gp.goalId=?`;
+      this.run(`UPDATE dispatches SET cancelRequested=1 WHERE status='running' AND taskId IN (${goalTasks})`, id);
+      this.run(`UPDATE tasks SET status='cancelled' WHERE status IN ('proposed','queued','blocked')
+        AND id IN (${goalTasks})`, id);
+      this.event('goal.closed', id, {reason});
+    });
   }
 
   claimPlanningWake(leaseMs: number, availableRounds?: Readonly<Record<string, number>>) {
@@ -180,7 +202,7 @@ export class Store {
           e.detail AS previousOutcome
         FROM planning_wakes w JOIN goals g ON g.id=w.goalId JOIN projects p ON p.id=g.projectId
         LEFT JOIN events e ON e.sequence=w.eventSequence AND e.kind='plan.completed'
-        WHERE w.completedAt IS NULL AND (w.leaseUntil IS NULL OR w.leaseUntil<=?) AND p.paused=0
+        WHERE w.completedAt IS NULL AND (w.leaseUntil IS NULL OR w.leaseUntil<=?) AND p.paused=0 AND g.closedAt IS NULL
           AND NOT EXISTS (SELECT 1 FROM planning_wakes active WHERE active.goalId=w.goalId
             AND active.completedAt IS NULL AND active.leaseUntil>?)
           AND (? IS NULL OR (
@@ -215,7 +237,7 @@ export class Store {
         SELECT w.goalId,g.projectId,g.title,w.completedAt FROM planning_wakes w
         JOIN goals g ON g.id=w.goalId JOIN projects p ON p.id=g.projectId
         WHERE w.id=? AND w.claimToken=?
-          AND (w.completedAt IS NOT NULL OR (w.leaseUntil>? AND p.paused=0))`, id, claimToken, this.now());
+          AND (w.completedAt IS NOT NULL OR (w.leaseUntil>? AND p.paused=0 AND g.closedAt IS NULL))`, id, claimToken, this.now());
       if (!wake) throw new Error('Planning claim is expired, replaced, or paused');
       const source = 'goal-planner';
       const eventId = String(id);
@@ -418,10 +440,13 @@ export class Store {
   }
 
   retry(id: string, newId: string, adapter: string, reserveUnits: number): string {
-    const task = this.task(id);
-    if (!['failed','cancelled'].includes(task.status)) throw new Error('Only a settled failed or cancelled task can be retried');
-    const spec = taskSpec({ ...task, id: newId, adapter, reserveUnits, dueAt: 0 });
     return this.transaction(() => {
+      const task = this.task(id);
+      if (!['failed','cancelled'].includes(task.status)) throw new Error('Only a settled failed or cancelled task can be retried');
+      if (this.get(`SELECT g.id FROM plan_members pm JOIN goal_plans gp
+        ON gp.source=pm.source AND gp.eventId=pm.eventId JOIN goals g ON g.id=gp.goalId
+        WHERE pm.taskId=? AND g.closedAt IS NOT NULL`, id)) throw new Error('Cannot retry work for a closed goal');
+      const spec = taskSpec({ ...task, id: newId, adapter, reserveUnits, dueAt: 0 });
       this.insertTask(spec);
       this.run('INSERT INTO task_retries VALUES (?,?)', id, newId);
       this.run('INSERT INTO task_dependencies SELECT ?,prerequisiteId FROM task_dependencies WHERE taskId=?', newId, id);
@@ -644,6 +669,7 @@ export class Store {
         .map(project => ({ ...project, committedUnits: this.exposure(project.id) }));
       const report = {
         projects,
+        goals: this.db.prepare('SELECT id,projectId,title,criteria,closedAt FROM goals ORDER BY id').all(),
         portfolio: { ...this.get('SELECT limitUnits FROM settings WHERE id=1') as object, committedUnits: this.exposure() },
         tasks: this.db.prepare('SELECT id,projectId,goal,adapter,dueAt,status FROM tasks ORDER BY id').all(),
         dispatches: this.db.prepare(`SELECT d.id,d.taskId,d.adapter,d.status,d.usedUnits,d.reserveUnits,d.sessionRef,

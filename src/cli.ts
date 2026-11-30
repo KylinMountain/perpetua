@@ -19,6 +19,7 @@ const usage = `perpetual COMMAND
   project add ID WORKSPACE BUDGET_UNITS
   project pause|resume ID
   goal-start ID PROJECT_ID TITLE CRITERIA
+  goal-close ID REASON
   goal-wake-claim [LEASE_SECONDS]
   goal-wake-submit WAKE_ID CLAIM_TOKEN PLAN_JSON
   portfolio-budget BUDGET_UNITS
@@ -125,6 +126,9 @@ async function main([command, ...args]: string[]): Promise<void> {
         break;
       case 'goal-start':
         print({wakeId: store.startGoal(a, b, c, d)});
+        break;
+      case 'goal-close':
+        store.closeGoal(a, b);
         break;
       case 'goal-wake-claim':
         print(store.claimPlanningWake(numberArg(a ?? '60', 'lease seconds', 1, 300) * 1000) ?? null);
