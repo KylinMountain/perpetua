@@ -34,7 +34,7 @@ jobs:
       - name: Install Tauri build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev xvfb xauth
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev xvfb xauth dbus-x11
       - name: Compile the independent desktop window
         working-directory: desktop
         run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle
@@ -61,7 +61,9 @@ jobs:
         run: |
           pnpm --dir .. install --frozen-lockfile --ignore-scripts
           pnpm --dir .. build
-          GDK_BACKEND=x11 xvfb-run -a bash -euo pipefail -c '
+          # Xvfb has no physical GPU. WebKitGTK may otherwise leave the Tauri window blank.
+          GDK_BACKEND=x11 WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+            xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- bash -euo pipefail -c '
             export PERPETUAL_DB="$RUNNER_TEMP/desktop-state.sqlite"
             export PERPETUAL_API_TOKEN=perpetual-native-window-test-token
             node ../dist/cli.js daemon 4317 &
