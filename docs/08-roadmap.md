@@ -1,8 +1,18 @@
 # Roadmap
 
-Product milestone gates follow the [acceptance criteria](acceptance-criteria.md). The earlier P0–P5 milestones record research and supporting infrastructure. Read the [source and test audit](personal-employee-gap.md) before interpreting an earlier milestone as a product acceptance result.
+The destination is the [product goal](00-vision.md#product-goal). The owner hands over ongoing responsibility for several projects and returns to verified progress and the decisions that require their judgment. The [portfolio handoff](acceptance-criteria.md#portfolio-handoff) is the product acceptance. The gates below are steps toward that outcome.
 
-## Current foundation
+## Delivery gates
+
+| Gate | Deliverable | Exit evidence |
+| --- | --- | --- |
+| A. Two-project stewardship | Assess goal gaps and stalls, record useful observations and outcomes, choose a next action or deliberate wait, and allocate capacity across two independent projects. | S1, S3–S5, and the proposal-wait portion of S2 with controlled time. An authorized goal advances during owner silence and another project's proposal wait. New evidence changes the selected action. Repeated failure or zero useful work produces a bounded response. |
+| B. Delegation, continuity, and owner attention | Complete the decision lifecycle, enforce delegated action scope and portfolio resource limits, preserve project memory across runtime and executor changes, and deliver executive reports within the attention policy. | S2 and S6–S9 with injected faults. Verify policy and budget boundaries, progress for unaffected work, recovery and memory continuity, decision deduplication, and evidence-backed reporting. |
+| C. Product acceptance on controlled real work | Exercise the whole portfolio handoff. Use a disposable repository with owner-approved scope and an independent verifier, and a second project with a genuine approval boundary. Exercise configured DSH, Codex, or Claude adapters within their validated scope. | S10 and an integrated handoff trace spanning owner silence, verified progress, the pending decision, restart and executor change, and an executive report. Record which adapters and providers were exercised. |
+
+The team can reuse or revise existing components according to how well they serve these behaviors. A longer soak can measure stability, costs, and interruptions after the initial functional acceptance.
+
+## Retained implementation and research
 
 | Milestone | Retained result and limits |
 | --- | --- |
@@ -12,12 +22,4 @@ Product milestone gates follow the [acceptance criteria](acceptance-criteria.md)
 | P4–P5 | [Shared budgets, receipts, and reports](p4-portfolio.md) and [Web/Desktop operation](p5-desktop.md). Budget aggregation and status views are foundations for portfolio stewardship. |
 | Goal pilot | Goal start and closure, durable wakes, catalog-based continuation, revocable mandates, independent Git patch check, and durable scheduled webhook delivery. See the [runbook](always-on-delivery-plan.md). |
 
-## Product delivery gates
-
-| Gate | Deliverable | Exit evidence |
-| --- | --- | --- |
-| A. Two-project stewardship | Use the existing store, worker, and fake adapter. Persist goal reviews, observations, gap and stall assessments, project memory references, and plan-or-wait decisions. Choose an action from observations and goal criteria. Schedule across two independent projects from the first slice. | S1, S3–S5, and the proposal-wait portion of S2 with controlled time. One goal advances during owner silence and during another project's proposal wait. Gate B completes the decision-request behavior in S2. New evidence changes the chosen action. Repeated failure or zero useful work produces a bounded response. |
-| B. Delegation, recovery, and owner attention | Extend existing admission rules and reservations with scoped action policy and durable decision requests. Add attention limits and executive reporting over verified changes. Reuse the outbox, and preserve goal context across runtime and adapter changes. | S2 and S6–S9 with injected faults. Verify policy and budget boundaries, progress for unaffected work, restart continuity, decision deduplication, and summaries that trace to evidence. |
-| C. Controlled real work | Use a disposable repository with owner-approved scope and an independent engineering verifier. Pair it with a second project to exercise an approval boundary. Run the same contracts with configured DSH, Codex, or Claude adapters as their validation permits. | S10 with two evidence-backed review cycles, a restart, and a retained trace. Label each real adapter and provider actually exercised. |
-
-A longer soak can measure stability, costs, and interruption rates once these gates pass. It is optional for initial acceptance. P6–P8 planning in the [pilot record](always-on-delivery-plan.md#historical-delivery-order) is superseded by these product gates.
+The [implementation audit](personal-employee-gap.md) records the source and test evidence for this foundation. P6–P8 planning in the [pilot record](always-on-delivery-plan.md#historical-delivery-order) is superseded by the delivery gates above.

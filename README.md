@@ -4,9 +4,11 @@
 
 Perpetua is a personal AI employee for keeping several projects moving when the owner's attention shifts. The Human Owner sets strategy, goals and limits, and makes key decisions. Perpetua is responsible for noticing what needs work, choosing a useful next step, delegating execution, checking the outcome, and reporting what changed. Authorized work should continue between owner interactions. An approval request should hold only the work that depends on it.
 
-The daemon already supports durable goals and planning wakes, catalog-based automatic planning, revocable goal mandates, governed execution, evidence checks, shared portfolio budgets, and scheduled webhook reports. Planning rounds and artifact criteria still come from the operator. Perpetua does not yet discover work from goal gaps, manage stalls across projects, or deliver executive reports about verified outcomes. See the [implementation evidence and gaps](docs/personal-employee-gap.md).
+The [product goal](docs/00-vision.md#product-goal) states what it means for Perpetua to take ongoing responsibility for those projects. The [product acceptance](docs/acceptance-criteria.md#portfolio-handoff) tests that outcome from the owner's perspective.
 
 ## Getting started
+
+The current build offers a bounded goal pilot with operator-supplied planning rounds, revocable mandates, governed execution, evidence checks, shared budgets, and scheduled webhook reports. See the [implementation evidence and gaps](docs/personal-employee-gap.md) for verified behavior and open work.
 
 Use Node.js 24 or later and pnpm 11.
 

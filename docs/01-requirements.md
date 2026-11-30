@@ -1,6 +1,6 @@
 # Product requirements
 
-These are target behaviors. The [implementation audit](personal-employee-gap.md) records present support, and the [acceptance scenarios](acceptance-criteria.md) define the evidence needed to claim each behavior.
+These requirements follow the [product goal](00-vision.md#product-goal). At handoff, the owner supplies goals, priorities, authority, and limits. Perpetua owns day-to-day planning, dispatch, follow-up, and reporting. The owner can make a strategic decision without becoming the coordinator for routine work. The [acceptance scenarios](acceptance-criteria.md) define the evidence needed to establish this behavior.
 
 | Capability | Required behavior |
 | --- | --- |

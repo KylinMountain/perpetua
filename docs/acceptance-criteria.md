@@ -1,6 +1,14 @@
 # Personal AI employee acceptance
 
-These are product acceptance scenarios. The [implementation audit](personal-employee-gap.md) records narrower behavior already covered by repository tests. A green execution suite alone does not pass these scenarios.
+These scenarios verify the [product goal](00-vision.md#product-goal). Component tests, fixture scenarios, and controlled real work provide distinct evidence. Product acceptance requires the full handoff below.
+
+## Portfolio handoff
+
+The owner hands over at least two active projects with goals, priorities, delegated authority, resource limits, and attention preferences. Start from project observations and evidence. The owner supplies no ordered task catalog and provides no routine approvals or replies during the run. One project must encounter a genuine decision outside its authority. At least one must have a useful next action available under its mandate.
+
+Across several reviews, Perpetua selects work based on remaining goal gaps and shared capacity, verifies a material change toward a goal, and adapts its next action to the result. The decision-dependent action waits while other authorized work continues. An ineffective approach triggers a recorded change, deferral, or escalation. A project with no useful eligible action leaves a reason and a condition for reconsideration. Include a daemon restart and a change of executor and verify that the same goals, decisions, and evidence still guide the work.
+
+At the next check-in, the owner can use the executive report to see what advanced, what evidence supports it, what stalled, what it cost, and what requires a decision. Verify that routine work required no owner coordination and that the report and interruptions respected the attention policy. Preserve one handoff trace alongside the scenario results. Exercise the behavior first with controlled time and faults, then confirm material progress on controlled real work with an independent verifier.
 
 ## Setup and evidence
 

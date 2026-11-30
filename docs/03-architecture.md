@@ -1,6 +1,6 @@
 # Architecture
 
-This is the target architecture. See the [implementation evidence](personal-employee-gap.md) for the parts wired into the current daemon.
+The architecture follows the [product goal](00-vision.md#product-goal). Project stewardship holds responsibility for goals across the portfolio, including when there are no runnable tasks. Task execution supplies governed actions and evidence to that loop.
 
 ```text
 Human Owner
@@ -32,6 +32,6 @@ Take an authorized, due task with satisfied dependencies. The governance kernel 
 - **Governance** owns admissibility and can be replayed from persisted inputs and policy. The planner and adapters supply proposals and observations. A model judgment needs supporting evidence before it can be credited as progress.
 - **Always-on runtime** owns durable claims, timers, retries, state transitions, and delivery. The daemon is authoritative. CLI, Web, Desktop, and DSH are clients or execution integrations. A disconnected client or ended agent session leaves project responsibility with the daemon.
 - **DSH Native, Runtime Agnostic.** Support DSH profiles and Cordis integration as first-class paths. DSH Ticket, Assignment, or Session identifiers can be linked as context. Goal, policy, budget, and outcome state stay in Perpetua. Codex, Claude Code, ACP, and fake adapters use the same execution boundary.
-- **TypeScript First, Daemon First.** Use a modular single-host TypeScript daemon and transactional SQLite. These responsibilities are logical boundaries within the existing application. The current Rust code is the Tauri shell. Add native mechanisms for supervision, isolation, or packaging when a measured need warrants them. See [ADR-001](adr/001-stack.md).
+- **TypeScript First, Daemon First.** Start with a modular single-host TypeScript daemon and transactional SQLite. These responsibilities are logical boundaries. Add Rust for supervision, isolation, desktop integration, or packaging when a concrete need warrants it. See [ADR-001](adr/001-stack.md).
 
 The [domain model](04-domain-model.md), [governance rules](05-governance.md), and [runtime behavior](06-runtime.md) define the contracts between the two loops.
