@@ -1,6 +1,7 @@
 import { parseTaskInput } from './validation.js';
 
-export type AdapterName = 'fake' | 'dsh' | 'codex' | 'claude' | 'acp';
+const adapterNames = ['fake', 'dsh', 'codex', 'claude', 'acp', 'codex-acp', 'claude-acp'] as const;
+export type AdapterName = (typeof adapterNames)[number];
 
 export interface Project {
   id: string;
@@ -64,6 +65,6 @@ export function required(value: unknown, field: string, max = 4096): string {
 
 export function taskSpec(input: unknown): TaskSpec {
   const spec = parseTaskInput(input);
-  if (!['fake', 'dsh', 'codex', 'claude', 'acp'].includes(spec.adapter)) throw new Error('Unsupported adapter');
+  if (!adapterNames.some(name => name === spec.adapter)) throw new Error('Unsupported adapter');
   return { ...spec, adapter: spec.adapter as AdapterName };
 }
