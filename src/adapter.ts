@@ -241,11 +241,13 @@ function acp(command: string): Adapter {
 
 export function configuredAdapters(env = process.env): Map<AdapterName, Adapter> {
   const adapters = new Map<AdapterName, Adapter>([['fake', fake]]);
-  for (const name of ['dsh','codex','claude','acp'] as const) {
-    const command = env[`PERPETUAL_${name.toUpperCase()}_BIN`];
+  for (const name of ['dsh', 'codex', 'claude', 'acp', 'codex-acp', 'claude-acp'] as const) {
+    const command = env[`PERPETUAL_${name.toUpperCase().replace('-', '_')}_BIN`];
     if (!command) continue;
     if (!isAbsolute(command)) throw new Error(`Adapter ${name} requires an absolute executable path`);
-    adapters.set(name, name === 'acp' ? acp(command) : processAdapter(command, name));
+    adapters.set(name, name === 'dsh' || name === 'codex' || name === 'claude'
+      ? processAdapter(command, name)
+      : acp(command));
   }
   return adapters;
 }
