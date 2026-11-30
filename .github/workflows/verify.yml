@@ -1,0 +1,37 @@
+name: Verify
+'on':
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Test runtime and real DSH CLI with a local provider
+        run: |
+          npm install --prefix "$RUNNER_TEMP/dsh" --ignore-scripts --no-save @deepseek-ai/dsh@0.2.1-alpha.2
+          PERPETUAL_TEST_DSH_BIN="$RUNNER_TEMP/dsh/node_modules/.bin/dsh" pnpm test
+  linux-desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+      - name: Install Tauri build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev
+      - name: Compile the independent desktop window
+        working-directory: desktop
+        run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle
