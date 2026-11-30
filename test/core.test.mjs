@@ -1,0 +1,231 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawn, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { Store } from '../dist/store.js';
+import { configuredAdapters } from '../dist/adapter.js';
+import { Runner } from '../dist/runner.js';
+
+const digest = value => createHash('sha256').update(value).digest('hex');
+const realNow = Date.now;
+const task = (id, options = {}) => ({
+  id, projectId: 'project', goal: 'Verify execution', prompt: 'exact bytes',
+  evidencePath: id + '.txt', expectedSha256: digest('exact bytes'), adapter: 'fake', reserveUnits: 2,
+  ...options,
+});
+
+function setup(t, clock) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'perpetual-test-')));
+  const db = join(root, 'state.sqlite');
+  const workspace = join(root, 'workspace');
+  mkdirSync(workspace);
+  const store = new Store(db, clock);
+  store.addProject('project', workspace, 10);
+  t.after(() => { store.close(); rmSync(root, {recursive: true, force: true}); });
+  return {root, db, workspace, store};
+}
+
+test('dispatch settlement uses the persisted task and reservation even if the worker snapshot differs', t => {
+  const {store} = setup(t);
+  store.submit('user', 'active', task('active', {reserveUnits: 6}));
+  store.submit('user', 'other', task('other'));
+  store.authorize('active', realNow() + 60_000);
+  const dispatch = store.claim('worker', ['fake']);
+  const stale = {...dispatch, taskId: 'other', reserveUnits: 0};
+
+  assert.equal(store.observe(stale), 'owned');
+  assert.equal(store.finish(stale, {status:'failed', usedUnits:null, detail:'No authoritative usage yet'}), true);
+  assert.equal(store.task('active').status, 'failed');
+  assert.equal(store.task('other').status, 'proposed');
+  assert.equal(store.report().projects[0].committedUnits, 6);
+  assert.equal(store.finish(dispatch, {status:'failed', usedUnits:0, detail:'Repeated settlement'}), false);
+});
+
+test('task parsing preserves legacy defaults and rejects malformed proposals', t => {
+  const {store} = setup(t);
+  assert.equal(store.submit('user','defaults',task('defaults')), 'defaults');
+  assert.equal(store.submit('user','defaults',task('defaults',{timeoutMs:null,dueAt:null,ignored:true})), 'defaults');
+  assert.equal(store.task('defaults').timeoutMs,60_000);
+  assert.throws(() => store.submit('user','bad-path',task('bad-path',{evidencePath:'../proof.txt'})), /evidencePath/);
+  assert.throws(() => store.submit('user','bad-units',task('bad-units',{reserveUnits:0.5})), /reserveUnits/);
+});
+
+test('duplicate event preserves the same task and cannot overwrite approved parameters', async t => {
+  const {store} = setup(t);
+  assert.equal(store.submit('user', 'one', task('a')), 'a');
+  assert.equal(store.submit('user', 'one', task('a')), 'a');
+  assert.throws(() => store.submit('user', 'one', task('a', {prompt: 'different'})), /Conflicting/);
+  assert.equal(store.claim('worker', ['fake']), undefined);
+  store.authorize('a', realNow() + 60_000);
+  await new Runner(store, configuredAdapters()).once(new AbortController().signal);
+  assert.equal(store.task('a').status, 'completed');
+  const finished = store.events().find(event => event.kind === 'dispatch.finished');
+  assert.equal(JSON.parse(finished.detail).proof.sha256, digest('exact bytes'));
+});
+
+test('approval is rechecked after a policy change and a due task survives restart', async t => {
+  let time = 100;
+  const {store, db} = setup(t, () => time);
+  store.submit('timer', 'future', task('future', {dueAt: 200}));
+  store.authorize('future', 300);
+  assert.equal(store.claim('one', ['fake']), undefined);
+  time = 201;
+  store.setProjectPause('project', true);
+  store.setProjectPause('project', false);
+  const reopened = new Store(db, () => time);
+  try {
+    assert.equal(reopened.claim('two', ['fake']), undefined);
+    assert.equal(reopened.task('future').status, 'blocked');
+    reopened.authorize('future', 500);
+    await new Runner(reopened, configuredAdapters()).once(new AbortController().signal);
+    assert.equal(reopened.task('future').status, 'completed');
+  } finally {
+    reopened.close();
+  }
+});
+
+test('workers cannot claim the same or nested workspaces, including across store connections', t => {
+  let time = 100;
+  const {store, db, workspace} = setup(t, () => time);
+  const nested = join(workspace, 'nested');
+  mkdirSync(nested);
+  store.addProject('nested', nested, 10);
+  for (const [id, projectId] of [['a','project'],['b','nested']]) {
+    store.submit('user', id, task(id, {projectId, reserveUnits: 6}));
+    store.authorize(id, 80_000);
+  }
+  const other = new Store(db, () => time);
+  try {
+    const active = store.claim('first', ['fake']);
+    assert.equal(active.taskId, 'a');
+    assert.equal(other.claim('second', ['fake']), undefined);
+    time = active.leaseUntil;
+    other.recover();
+    assert.equal(other.task('a').status, 'unknown');
+    assert.equal(other.claim('second', ['fake']), undefined);
+    assert.equal(store.finish(active, {status:'failed',usedUnits:0,detail:'stale'}), false);
+    assert.equal(other.report().projects.find(project => project.id === 'project').committedUnits, 6);
+    other.reconcile(active.id, 0, 'Confirmed no external execution');
+    assert.equal(other.claim('second', ['fake']).taskId, 'b');
+  } finally {
+    other.close();
+  }
+});
+
+test('completed or failed runs count known costs toward the project budget', t => {
+  const {store} = setup(t);
+  store.submit('user', 'a', task('a', {reserveUnits:7}));
+  store.authorize('a', realNow() + 60_000);
+  const dispatch = store.claim('worker', ['fake']);
+  assert.equal(store.report().projects[0].committedUnits,7);
+  store.finish(dispatch, {status:'failed',usedUnits:7,detail:'fixture cost'});
+  store.submit('user', 'b', task('b', {reserveUnits:4}));
+  store.authorize('b', realNow() + 60_000);
+  assert.equal(store.claim('worker', ['fake']), undefined);
+  assert.equal(store.task('b').status, 'blocked');
+  assert.equal(store.report().projects[0].committedUnits,7);
+});
+
+test('pre-existing output, symlink and mismatched bytes cannot complete a task', async t => {
+  const {store, workspace, root} = setup(t);
+  writeFileSync(join(workspace, 'existing.txt'), 'exact bytes');
+  mkdirSync(join(root, 'outside'));
+  symlinkSync(join(root, 'outside'), join(workspace, 'link'), 'junction');
+  const entries = [task('existing'), task('symlink', {evidencePath: 'link/file.txt'}), task('wrong', {prompt: 'other bytes'})];
+  const runner = new Runner(store, configuredAdapters());
+  for (const entry of entries) {
+    store.submit('user', entry.id, entry);
+    store.authorize(entry.id, realNow() + 60_000);
+    assert(await runner.once(new AbortController().signal));
+    assert.equal(store.task(entry.id).status, 'failed');
+  }
+});
+
+test('cancellation fences late evidence and acceptance', t => {
+  let time = 100;
+  const {store} = setup(t, () => time);
+  store.submit('user', 'one', task('a'));
+  store.authorize('a', 10_000);
+  const dispatch = store.claim('worker', ['fake']);
+  store.cancel('a');
+  assert.equal(store.observe(dispatch), 'cancel');
+  store.finish(dispatch, {status:'succeeded',usedUnits:0,detail:'late'}, {path:'a.txt',sha256:digest('exact bytes')});
+  assert.equal(store.task('a').status,'cancelled');
+});
+
+test('the CLI daemon processes newly authorized work and preserves completion across restart', {timeout: 20_000}, async t => {
+  const {db, store} = setup(t);
+  const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+  const env = {...process.env, PERPETUAL_DB: db, PERPETUAL_WORKERS:'2'};
+  async function startDaemon() {
+    const child = spawn(process.execPath, [cli, 'daemon'], {env, stdio:['ignore','pipe','inherit']});
+    const lines = createInterface({input: child.stdout});
+    const exited = once(child,'exit');
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+      await exited;
+    });
+    const started = await Promise.race([
+      once(lines,'line').then(([line]) => JSON.parse(line)),
+      exited.then(([code]) => {throw new Error('Daemon exited ' + code);}),
+    ]);
+    lines.close();
+    assert.deepEqual(started, {kind:'daemon.ready',workers:2});
+    return {child, exited};
+  }
+  const {child, exited} = await startDaemon();
+  store.submit('user', 'queued', task('queued'));
+  execFileSync(process.execPath, [cli,'authorize','queued','60'], {env});
+  for (let i=0; i<50 && store.task('queued').status !== 'completed'; i++) await sleep(50);
+  assert.equal(store.task('queued').status, 'completed');
+  child.kill('SIGTERM');
+  assert.deepEqual(await exited, [0,null]);
+  await startDaemon();
+  const report = JSON.parse(execFileSync(process.execPath, [cli,'report'], {env}));
+  assert.equal(report.tasks[0].status, 'completed');
+  assert.equal(report.dispatches.length,1);
+});
+
+test('an abruptly killed worker leaves a durable unknown dispatch for reconciliation', {timeout: 10_000}, async t => {
+  let time = 100;
+  const {db, store} = setup(t, () => time);
+  store.submit('user', 'kill', task('kill'));
+  store.authorize('kill', 60_000);
+  const source = `
+    import { Store } from ${JSON.stringify(new URL('../dist/store.js', import.meta.url).href)};
+    const store = new Store(process.argv[1], () => 100);
+    const run = store.claim('crash-worker', ['fake']);
+    store.recordSession(run, 'crash-test-session');
+    console.log(JSON.stringify(run));
+    setInterval(() => {}, 1000);
+  `;
+  const child = spawn(process.execPath, ['--input-type=module','-e',source,db], {stdio: ['ignore','pipe','inherit']});
+  const lines = createInterface({input: child.stdout});
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  });
+  const [line] = await Promise.race([once(lines,'line'), exited.then(() => {throw new Error('Worker exited early');})]);
+  const run = JSON.parse(line);
+  lines.close();
+  child.kill('SIGKILL');
+  assert.deepEqual(await exited, [null, 'SIGKILL']);
+  time = run.leaseUntil + 1;
+  const reopened = new Store(db, () => time);
+  try {
+    assert.equal(reopened.claim('replacement', ['fake']), undefined);
+    assert.equal(reopened.task('kill').status, 'unknown');
+    assert.equal(reopened.report().dispatches[0].sessionRef, 'crash-test-session');
+    assert.equal(reopened.report().portfolio.committedUnits, 2);
+  } finally {
+    reopened.close();
+  }
+});

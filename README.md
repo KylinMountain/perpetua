@@ -6,7 +6,7 @@
 
 面向个人与小团队的长期目标驱动 Agent 治理系统。DSH Native, Runtime Agnostic, Daemon First, TypeScript First, Rust Where Necessary.
 
-P0 的设计与集成验证已完成。实验代码和后续运行实现见 [路线图](docs/08-roadmap.md)。
+P0 的设计与集成验证已完成。P1 可通过 CLI 或独立 daemon 执行并验收本地任务，见 [运行内核](docs/p1-core.md)。各阶段状态见 [路线图](docs/08-roadmap.md)。
 
 ## 文档
 - [docs/00-vision.md](docs/00-vision.md)

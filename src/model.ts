@@ -1,0 +1,69 @@
+import { parseTaskInput } from './validation.js';
+
+export type AdapterName = 'fake' | 'dsh' | 'codex' | 'claude' | 'acp';
+
+export interface Project {
+  id: string;
+  workspace: string;
+  limitUnits: number;
+  policyVersion: number;
+  paused: number;
+}
+
+export interface TaskSpec {
+  id: string;
+  projectId: string;
+  goal: string;
+  prompt: string;
+  evidencePath: string;
+  expectedSha256: string;
+  adapter: AdapterName;
+  reserveUnits: number;
+  timeoutMs: number;
+  dueAt: number;
+}
+
+export interface Task extends TaskSpec {
+  status: string;
+  policyVersion: number | null;
+  approvedUntil: number | null;
+}
+
+export interface Dispatch {
+  id: string;
+  taskId: string;
+  projectId: string;
+  adapter: AdapterName;
+  owner: string;
+  workspace: string;
+  reserveUnits: number;
+  timeoutMs: number;
+  leaseUntil: number;
+}
+
+export type Result = ({ status: 'succeeded' | 'failed' | 'cancelled'; usedUnits: number | null; detail: string }
+  | { status: 'unknown'; detail: string }) & { sessionRef?: string };
+
+export interface Adapter {
+  execute(task: Task, dispatch: Dispatch, signal: AbortSignal, recordSession: (id: string) => void): Promise<Result>;
+}
+
+export function integer(value: unknown, field: string, min = 0, max = Number.MAX_SAFE_INTEGER): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${field} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+export function required(value: unknown, field: string, max = 4096): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > max || value.includes('\0')) {
+    throw new Error(`Invalid ${field}`);
+  }
+  return value;
+}
+
+export function taskSpec(input: unknown): TaskSpec {
+  const spec = parseTaskInput(input);
+  if (spec.adapter !== 'fake') throw new Error('Only the fake adapter is enabled');
+  return { ...spec, adapter: spec.adapter };
+}
