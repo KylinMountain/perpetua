@@ -1,6 +1,6 @@
 # ADR-001：TypeScript First, Daemon First
 
-状态：已采纳方向，集成验证待完成。
+状态：已采纳。Node 24、SQLite WAL、独立 daemon 和 DSH 接入边界已通过 [P0 集成实验](../research/dsh-integration.md)。
 
 TypeScript / Node.js / pnpm workspace 为核心；SQLite WAL 为本地存储；React 为共享 UI；Tauri 2 + Rust 为未来桌面壳。Rust supervisor/sandbox 按实际需求引入，不提前重写业务层。
 

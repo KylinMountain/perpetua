@@ -1,12 +1,26 @@
 # 路线图
 
-| 阶段 | 交付与验收 |
-|---|---|
-| P0 | 锁定参考 SHA、许可、调用链；验证 DSH 与 daemon 集成；形成 ADR |
-| P1 | SQLite、命令治理、事件、任务、fake adapter；故障注入与预算测试通过 |
-| P2 | 真实 DSH 执行、目标规划、证据验收；无人值守完成一个受控项目任务 |
-| P3 | Codex/Claude/ACP；同任务跨 adapter 重试及状态核对 |
-| P4 | 多项目、组合预算、注意力治理、周期报告；并发资源约束验证 |
-| P5 | Web/桌面、远程管理；验证安装、升级、退出 UI 后 daemon 存活 |
+## P0 验收
 
-P0 当前仅完成设计基线，其他验收均未完成。每阶段提交代码、测试证据与状态记录。
+| 子项 | 交付 |
+|---|---|
+| P0.1 DSH | [源码、许可及调用链审计](research/dsh.md) |
+| P0.2 Paperclip | [事件唤醒、执行前复核、预算与 adapter 审计](research/paperclip.md) |
+| P0.3 Always-On | [持久事件、定时器和恢复设计](research/always-on.md) |
+| P0.4 复用 | [复用边界](research/reuse.md)与 [技术决策](adr/001-stack.md) |
+| P0.5 DSH 集成 | [真实 CLI、Cordis 桥与原 Bundle 同载实验](research/dsh-integration.md) |
+| P0.6 工程初始化 | [验证分支的 TypeScript、pnpm 工作区和 CI](https://github.com/KylinMountain/perpetual/tree/8cb43934e1d1e6cbb020b7cc43d7774be21217cc) |
+
+P0 的设计和实验结论在本分支归档。可运行的实验、工程初始化及其后续功能保存在上述固定提交，供 P1–P5 分阶段合入。
+
+## 后续验收
+
+| 阶段 | 目标 |
+|---|---|
+| P1 | SQLite WAL、确定性审批、事件去重、预算预留、Fake adapter、证据校验及故障恢复 |
+| P2 | 真实 DSH 执行、目标规划、原 Ticket 交接、可验收的工程任务 |
+| P3 | Codex、Claude、ACP，完成跨执行器重试和状态核对 |
+| P4 | 多项目、组合预算、实际用量对账、通知聚合与周期报告 |
+| P5 | Web/桌面、远程管理，验证各平台安装、升级及退出界面后的进程生命周期 |
+
+P1–P5 首版及剩余验收见 [实现草稿 PR](https://github.com/KylinMountain/perpetual/pull/1)。
