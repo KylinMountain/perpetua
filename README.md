@@ -52,6 +52,8 @@ For an unresolved fixture publication, `employee status` shows the scheduled rec
 
 Use `employee reports [AFTER_SEQUENCE]` to read fixture measurement reports in order. `RecordFixtureMetricRevision` accepts a synthetic source revision from the authenticated owner, tied to the exact publication, receipt, metric and window. `employee status` shows the latest reading and its source. Reports retain the original value and link any correction back to the preceding version.
 
+Use `GrantFixtureSource` to authorize a local fixture feed per project, then `employee ingest SOURCE_ID EVENT_JSON` to submit synthetic observations. `employee schema fixture-source-event` prints the event contract. When `employee sources` reports a replay watermark, resend events in order starting after the committed cursor, through `replayThrough`. `employee observations` shows captured observations with project scope and freshness.
+
 ### Existing runtime walkthroughs
 
 Follow the [runtime walkthrough](docs/p1-core.md) to register a project and complete a local fixture task. See [model planning and DSH](docs/p2-dsh.md) to configure a planner and connect a DSH profile.

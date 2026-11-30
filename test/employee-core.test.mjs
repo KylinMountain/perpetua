@@ -104,7 +104,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -122,7 +122,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (8, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (9, 0)');
   } finally {
     reopened.close();
   }
@@ -228,7 +228,7 @@ test('employee CLI and authenticated daemon preserve state across process death 
   assert.deepEqual(reports.map(item => [item.publicationId, item.sourceRevision, item.value]),
     [[proposal.id, 1, 1]]);
   const original = reports[0];
-  await post(command('RecordFixtureMetricRevision', 'cli-correction', {
+  const correctionVersion = await post(command('RecordFixtureMetricRevision', 'cli-correction', {
     commitmentId: original.commitmentId, publicationId: original.publicationId, externalId: original.externalId,
     metricVersion: original.metricVersion, windowEnd: original.windowEnd, observedAt: Date.now(),
     sourceRevision: 2, supersedesRevision: 1, reading: { quality: 'known', value: 0 }, evidenceDigest: 'c'.repeat(64),
@@ -236,6 +236,16 @@ test('employee CLI and authenticated daemon preserve state across process death 
   const correction = await exec(process.execPath, ['dist/cli.js', 'employee', 'reports', String(original.sequence)], { env: authorized(second.port) });
   assert.deepEqual(JSON.parse(correction.stdout).reports.map(item => [item.sourceRevision, item.value, item.supersedesReportId]),
     [[2, 0, original.id]]);
+  await post(command('GrantFixtureSource', 'cli-grant-source', { sourceId: 'signals', maxAgeMs: 5_000 },
+    { expectedVersion: correctionVersion }));
+  const inboundPath = join(directory, 'inbound.json');
+  writeFileSync(inboundPath, JSON.stringify(fixtureSignal(1, Date.now())));
+  const denied = await fetch(`${secondEndpoint}/fixture-sources/signals/events`, { method: 'POST' });
+  assert.equal(denied.status, 401);
+  const inbound = await exec(process.execPath, ['dist/cli.js', 'employee', 'ingest', 'signals', inboundPath], { env: authorized(second.port) });
+  assert.deepEqual(JSON.parse(inbound.stdout), { state: 'accepted', cursor: 1, projectCount: 1 });
+  const observations = await exec(process.execPath, ['dist/cli.js', 'employee', 'observations'], { env: authorized(second.port) });
+  assert.deepEqual(JSON.parse(observations.stdout).observations.map(item => [item.projectId, item.eventId]), [['garden', 'signal-1']]);
   second.child.kill('SIGTERM');
   assert.equal(await second.closed, 0);
 });
@@ -931,4 +941,150 @@ test('late fixture corrections are scoped, append report versions atomically and
   const reopened = await Storage.open(path);
   t.after(() => reopened.close());
   assert.deepEqual(new Governance(reopened, clock).reports('owner', 0), history);
+});
+
+function fixtureSignal(sequence, observedAt) {
+  return {
+    schemaVersion: 1, eventId: `signal-${sequence}`, sequence, observedAt,
+    evidenceDigest: 'e'.repeat(64), text: `Untrusted observation ${sequence}`,
+  };
+}
+
+function changeSourceGrant(kernel, projectId, type, commandId, maxAgeMs = 500) {
+  const project = kernel.status('owner').find(item => item.id === projectId);
+  return kernel.command('owner', command(type, commandId, {
+    sourceId: 'signals', ...(type === 'GrantFixtureSource' ? { maxAgeMs } : {}),
+  }, { projectId, expectedVersion: project.version }));
+}
+
+test('fixture source gaps survive restart, project fan-out is atomic, and replays keep the original scope', async t => {
+  const path = join(tempdir(t), 'employee.sqlite');
+  let now = 1_000;
+  const clock = { now: () => now };
+  const storage = await Storage.open(path);
+  let eventsAtGap;
+  try {
+    const kernel = new Governance(storage, clock);
+    for (const project of ['garden', 'studio', 'workshop']) setup(kernel, project, now, ['goal'], []);
+    for (const project of ['garden', 'studio']) {
+      assert.equal(changeSourceGrant(kernel, project, 'GrantFixtureSource', `grant-${project}`).verdict, 'allow');
+    }
+    assert.deepEqual(kernel.ingestSourceEvent('other', 'signals', fixtureSignal(1, now)),
+      { state: 'denied', reason: 'source_not_granted' });
+    assert.throws(() => kernel.ingestSourceEvent('owner', 'signals', { ...fixtureSignal(1, now), projectId: 'workshop' }),
+      /unrecognized_keys/);
+    const before = kernel.status('owner').map(project => project.wake);
+    const events = kernel.events('owner', 0).length;
+    storage.db.exec(`CREATE TRIGGER fail_studio_projection BEFORE INSERT ON fixture_source_observations
+      WHEN NEW.project_id='studio' BEGIN SELECT RAISE(ABORT, 'injected observation failure'); END`);
+    assert.throws(() => kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(1, now)), /injected observation failure/);
+    assert.equal(kernel.sources('owner')[0].cursor, 0);
+    assert.equal(storage.db.prepare('SELECT count(*) AS n FROM fixture_source_inbox').get().n, 0);
+    assert.deepEqual(kernel.observations('owner', 0), []);
+    assert.deepEqual(kernel.status('owner').map(project => project.wake), before);
+    assert.equal(kernel.events('owner', 0).length, events);
+    storage.db.exec('DROP TRIGGER fail_studio_projection');
+
+    assert.deepEqual(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(1, now)),
+      { state: 'accepted', cursor: 1, projectCount: 2 });
+    assert.equal(changeSourceGrant(kernel, 'workshop', 'GrantFixtureSource', 'grant-workshop').verdict, 'allow');
+    assert.deepEqual(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(1, now)),
+      { state: 'duplicate', cursor: 1, projectCount: 2 });
+    assert.deepEqual(kernel.observations('owner', 0).map(row => row.projectId), ['garden', 'studio']);
+    assert.equal(kernel.ingestSourceEvent('owner', 'signals', { ...fixtureSignal(1, now), text: 'changed' }).reason, 'event_id_conflict');
+    assert.equal(kernel.ingestSourceEvent('owner', 'signals', { ...fixtureSignal(1, now), eventId: 'other' }).reason, 'sequence_conflict');
+    assert.equal(storage.db.prepare('SELECT count(*) AS n FROM fixture_source_conflicts').get().n, 2);
+    assert.throws(() => storage.db.exec('UPDATE fixture_sources SET cursor=0'), /contiguous inbox receipt/);
+    assert.throws(() => storage.db.exec("UPDATE fixture_source_inbox SET text='rewritten'"), /source inbox receipt is immutable/);
+    assert.deepEqual(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(3, now)),
+      { state: 'gap', cursor: 1, replayThrough: 3 });
+    assert.equal(kernel.sources('owner')[0].replayThrough, 3);
+    assert.ok(kernel.observations('owner', 0).every(row => row.quality === 'stale'));
+    eventsAtGap = kernel.events('owner', 0).length;
+  } finally {
+    storage.close();
+  }
+
+  const reopened = await Storage.open(path);
+  t.after(() => reopened.close());
+  const kernel = new Governance(reopened, clock);
+  kernel.recover();
+  assert.equal(kernel.sources('owner')[0].cursor, 1);
+  assert.equal(kernel.sources('owner')[0].replayThrough, 3);
+  assert.equal(kernel.events('owner', 0).length, eventsAtGap);
+  assert.deepEqual(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(2, now)),
+    { state: 'accepted', cursor: 2, projectCount: 3 });
+  assert.equal(kernel.sources('owner')[0].replayThrough, 3);
+  assert.deepEqual(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(3, now)),
+    { state: 'accepted', cursor: 3, projectCount: 3 });
+  assert.equal(kernel.sources('owner')[0].replayThrough, null);
+  assert.ok(kernel.observations('owner', 0).every(row => row.quality === 'fresh'));
+  assert.ok(kernel.status('owner').every(project => project.wake.reasons.includes('observation_received')));
+
+  assert.equal(changeSourceGrant(kernel, 'studio', 'RevokeFixtureSource', 'revoke-studio').verdict, 'allow');
+  assert.deepEqual(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(4, now)),
+    { state: 'accepted', cursor: 4, projectCount: 2 });
+  assert.equal(changeSourceGrant(kernel, 'studio', 'GrantFixtureSource', 'grant-studio-again').verdict, 'allow');
+  const observations = kernel.observations('owner', 0);
+  assert.ok(observations.filter(row => row.projectId === 'studio').every(row => row.quality === 'stale'));
+  assert.deepEqual(kernel.observations('owner', observations.at(-3).sequence), observations.slice(-2));
+  assert.deepEqual(kernel.observations('other', 0), []);
+  assert.equal(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(5, now + 1)).reason, 'invalid_observation_time');
+  assert.equal(kernel.sources('owner')[0].cursor, 4);
+  now += 500;
+  assert.ok(kernel.observations('owner', 0).every(row => row.quality === 'stale'));
+  for (const project of ['garden', 'studio', 'workshop']) {
+    assert.equal(changeSourceGrant(kernel, project, 'RevokeFixtureSource', `remove-last-${project}`).verdict, 'allow');
+  }
+  assert.equal(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(5, now)).reason, 'source_not_granted');
+  assert.equal(kernel.sources('owner')[0].cursor, 4);
+  assert.equal(kernel.observations('owner', 0).length, observations.length);
+});
+
+test('a gap fences obsolete observation context and revoking the source releases a dependent claim', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const now = 1_000;
+  const kernel = new Governance(storage, { now: () => now });
+  setup(kernel, 'garden', now, ['goal']);
+  assert.equal(changeSourceGrant(kernel, 'garden', 'GrantFixtureSource', 'grant-source').verdict, 'allow');
+  assert.equal(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(1, now)).state, 'accepted');
+  const obsolete = kernel.claimPlanning();
+  assert.deepEqual(obsolete.observations.map(item => item.eventId), ['signal-1']);
+  assert.equal(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(3, now)).state, 'gap');
+  assert.equal(kernel.submitPlanning(obsolete, await fixturePlanner(obsolete)), false);
+  assert.deepEqual(kernel.status('owner')[0].tasks, []);
+  for (const sequence of [2, 3]) {
+    assert.equal(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(sequence, now)).state, 'accepted');
+  }
+  const ready = kernel.claimPlanning();
+  assert.deepEqual(ready.observations.map(item => item.eventId), ['signal-3', 'signal-2', 'signal-1']);
+  assert.equal(kernel.submitPlanning(ready, await fixturePlanner(ready)), true);
+  const claim = kernel.claimExecution();
+  assert.ok(claim);
+  assert.equal(kernel.status('owner')[0].committedUnits, 1);
+  assert.equal(changeSourceGrant(kernel, 'garden', 'RevokeFixtureSource', 'revoke-source').verdict, 'allow');
+  assert.equal(kernel.authorizeExecution(claim), false);
+  assert.equal(kernel.status('owner')[0].tasks[0].dispatchState, 'cancelled');
+  assert.equal(kernel.status('owner')[0].committedUnits, 0);
+  assert.deepEqual(kernel.claimPlanning().observations, []);
+});
+
+test('freshness expires between claim and launch without consuming the reservation', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let now = 1_000;
+  const kernel = new Governance(storage, { now: () => now });
+  setup(kernel, 'garden', now, ['goal']);
+  assert.equal(changeSourceGrant(kernel, 'garden', 'GrantFixtureSource', 'grant-short-window', 20).verdict, 'allow');
+  assert.equal(kernel.ingestSourceEvent('owner', 'signals', fixtureSignal(1, now)).state, 'accepted');
+  const plan = kernel.claimPlanning();
+  assert.equal(kernel.submitPlanning(plan, await fixturePlanner(plan)), true);
+  const claim = kernel.claimExecution();
+  assert.ok(claim);
+  now += 21;
+  assert.equal(kernel.authorizeExecution(claim), false);
+  assert.equal(kernel.status('owner')[0].committedUnits, 0);
+  assert.ok(kernel.status('owner')[0].wake.reasons.includes('dispatch_cancelled'));
+  assert.deepEqual(kernel.claimPlanning().observations, []);
 });

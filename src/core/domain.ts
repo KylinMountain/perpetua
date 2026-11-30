@@ -58,6 +58,8 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     goalId: id, action: z.literal(fixtureAction), maxUnits: positive, expiresAt: positive,
   }) }),
   existing.extend({ type: z.literal('RevokeMandate'), payload: z.strictObject({ goalId: id }) }),
+  existing.extend({ type: z.literal('GrantFixtureSource'), payload: z.strictObject({ sourceId: id, maxAgeMs: positive }) }),
+  existing.extend({ type: z.literal('RevokeFixtureSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('PauseProject'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('ResumeProject'), payload: z.strictObject({}) }),
 ]);
@@ -66,6 +68,24 @@ export function ownerCommandJsonSchema() {
   return z.toJSONSchema(ownerCommandSchema, { io: 'input', target: 'draft-2020-12' });
 }
 
+export const fixtureSourceEventSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  eventId: id,
+  sequence: positive,
+  observedAt: nat,
+  evidenceDigest: sha256,
+  text: z.string().min(1).max(8_000).regex(/\S/),
+});
+
+export function fixtureSourceEventJsonSchema() {
+  return z.toJSONSchema(fixtureSourceEventSchema, { io: 'input', target: 'draft-2020-12' });
+}
+
+export type FixtureSourceEvent = z.infer<typeof fixtureSourceEventSchema>;
+export type SourceObservation = {
+  sourceId: string; eventId: string; sourceSequence: number; evidenceDigest: string; text: string;
+  observedAt: number; capturedAt: number; freshUntil: number;
+};
 export type OwnerCommand = z.infer<typeof ownerCommandSchema>;
 export type Criterion = z.infer<typeof criterionSchema>;
 export type MeasurementWindow = z.infer<typeof measurementWindow>;
@@ -116,6 +136,7 @@ export type PlanningInput = ProjectScope & {
   project: Project;
   goals: Goal[];
   reasons: string[];
+  observations: SourceObservation[];
   authorizedGoalIds: string[];
   responsibility: { id: string; employeeId: string; generation: number };
 };

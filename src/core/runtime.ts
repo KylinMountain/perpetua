@@ -4,10 +4,11 @@ import { mkdir, open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { id, systemClock } from './domain.js';
-import type { Clock, Execution, ExecutionResult, Goal, MetricReceipt, Plan, PublicationReceipt, VerificationInput, VerificationResult } from './domain.js';
+import type { Clock, Execution, ExecutionResult, Goal, MetricReceipt, Plan, PublicationReceipt, SourceObservation,
+  VerificationInput, VerificationResult } from './domain.js';
 import type { Governance } from './governance.js';
 
-type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[] };
+type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[] };
 type Planner = (snapshot: Snapshot) => Promise<Plan | { wait: string }>;
 type Adapter = { start(execution: Execution): Promise<ExecutionResult> };
 type Verifier = { verify(input: VerificationInput): Promise<VerificationResult> };
@@ -148,7 +149,9 @@ export class Runtime {
     if (!input) return false;
     let plan: Plan | { wait: string };
     try {
-      plan = await this.planner({ goals: input.goals, reasons: input.reasons, authorizedGoalIds: input.authorizedGoalIds });
+      plan = await this.planner(structuredClone({
+        goals: input.goals, reasons: input.reasons, authorizedGoalIds: input.authorizedGoalIds, observations: input.observations,
+      }));
     } catch {
       plan = { wait: 'planning_error' };
     }

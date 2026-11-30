@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ZodError } from 'zod';
-import { ownerCommandJsonSchema } from './domain.js';
+import { fixtureSourceEventJsonSchema, ownerCommandJsonSchema } from './domain.js';
 import { CommandConflict } from './governance.js';
 import type { Governance } from './governance.js';
 
@@ -59,6 +59,13 @@ export function controlServer(governance: Governance, config: { ownerId: string;
         const decision = governance.command(config.ownerId, await body(request));
         return json(response, 200, decision);
       }
+      const sourceEvent = /^\/v1\/fixture-sources\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/events$/.exec(url.pathname);
+      if (request.method === 'POST' && sourceEvent) {
+        const result = governance.ingestSourceEvent(config.ownerId, sourceEvent[1], await body(request));
+        const status = result.state === 'denied' ? (result.reason === 'invalid_observation_time' ? 400 : 403)
+          : result.state === 'gap' || result.state === 'conflict' ? 409 : 200;
+        return json(response, status, result);
+      }
       if (request.method === 'GET') {
         switch (url.pathname) {
           case '/v1/status':
@@ -67,6 +74,12 @@ export function controlServer(governance: Governance, config: { ownerId: string;
             return json(response, 200, { ideas: governance.ideas(config.ownerId) });
           case '/v1/schema/owner-command':
             return json(response, 200, ownerCommandJsonSchema());
+          case '/v1/schema/fixture-source-event':
+            return json(response, 200, fixtureSourceEventJsonSchema());
+          case '/v1/sources':
+            return json(response, 200, { sources: governance.sources(config.ownerId) });
+          case '/v1/observations':
+            return json(response, 200, { observations: governance.observations(config.ownerId, cursor(url)) });
           case '/v1/audit':
             return json(response, 200, { decisions: governance.audit(config.ownerId, cursor(url)) });
           case '/v1/events':

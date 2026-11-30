@@ -508,6 +508,62 @@ const migrations = [
   CREATE TRIGGER fixture_measurement_report_retained BEFORE DELETE ON fixture_measurement_reports
     BEGIN SELECT RAISE(ABORT, 'measurement report is immutable'); END;
   `,
+  `
+  CREATE TABLE fixture_sources (
+    owner_id TEXT NOT NULL, id TEXT NOT NULL, cursor INTEGER NOT NULL DEFAULT 0 CHECK(cursor>=0),
+    highest_sequence INTEGER NOT NULL DEFAULT 0 CHECK(highest_sequence>=cursor), last_received_at INTEGER,
+    PRIMARY KEY(owner_id,id)
+  ) STRICT;
+
+  CREATE TABLE fixture_source_grants (
+    owner_id TEXT NOT NULL, source_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    max_age_ms INTEGER NOT NULL CHECK(max_age_ms>0), start_after INTEGER NOT NULL CHECK(start_after>=0),
+    PRIMARY KEY(owner_id,source_id,project_id),
+    FOREIGN KEY(owner_id,source_id) REFERENCES fixture_sources(owner_id,id),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+
+  CREATE TABLE fixture_source_inbox (
+    owner_id TEXT NOT NULL, source_id TEXT NOT NULL, event_id TEXT NOT NULL, source_sequence INTEGER NOT NULL CHECK(source_sequence>0),
+    digest TEXT NOT NULL, evidence_digest TEXT NOT NULL, text TEXT NOT NULL, observed_at INTEGER NOT NULL,
+    captured_at INTEGER NOT NULL, project_count INTEGER NOT NULL CHECK(project_count>0),
+    PRIMARY KEY(owner_id,source_id,event_id),
+    UNIQUE(owner_id,source_id,source_sequence),
+    FOREIGN KEY(owner_id,source_id) REFERENCES fixture_sources(owner_id,id)
+  ) STRICT;
+
+  CREATE TABLE fixture_source_conflicts (
+    owner_id TEXT NOT NULL, source_id TEXT NOT NULL, event_id TEXT NOT NULL, source_sequence INTEGER NOT NULL,
+    digest TEXT NOT NULL, reason TEXT NOT NULL, recorded_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,source_id,event_id,source_sequence,digest),
+    FOREIGN KEY(owner_id,source_id) REFERENCES fixture_sources(owner_id,id)
+  ) STRICT;
+  CREATE TRIGGER fixture_source_contiguous_cursor BEFORE UPDATE OF cursor ON fixture_sources
+  WHEN NEW.cursor<>OLD.cursor+1 OR NOT EXISTS (
+    SELECT 1 FROM fixture_source_inbox i
+    WHERE i.owner_id=OLD.owner_id AND i.source_id=OLD.id AND i.source_sequence=NEW.cursor
+  ) BEGIN SELECT RAISE(ABORT, 'source cursor requires a contiguous inbox receipt'); END;
+  CREATE TRIGGER fixture_source_inbox_immutable BEFORE UPDATE ON fixture_source_inbox
+    BEGIN SELECT RAISE(ABORT, 'source inbox receipt is immutable'); END;
+
+  CREATE TABLE fixture_source_observations (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    source_id TEXT NOT NULL, event_id TEXT NOT NULL, fresh_until INTEGER NOT NULL,
+    UNIQUE(owner_id,project_id,source_id,event_id),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id),
+    FOREIGN KEY(owner_id,source_id,event_id) REFERENCES fixture_source_inbox(owner_id,source_id,event_id)
+  ) STRICT;
+  CREATE INDEX fixture_observations_by_owner ON fixture_source_observations(owner_id,sequence);
+  CREATE INDEX fixture_observations_by_project ON fixture_source_observations(owner_id,project_id,sequence);
+  CREATE TABLE fixture_plan_observations (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, plan_id TEXT NOT NULL,
+    source_id TEXT NOT NULL, event_id TEXT NOT NULL,
+    PRIMARY KEY(owner_id,project_id,plan_id,source_id,event_id),
+    FOREIGN KEY(owner_id,project_id,plan_id) REFERENCES plans(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,source_id,event_id)
+      REFERENCES fixture_source_observations(owner_id,project_id,source_id,event_id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

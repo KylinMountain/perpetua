@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { controlServer } from './control.js';
-import { id, ownerCommandJsonSchema } from './domain.js';
+import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema } from './domain.js';
 import { Governance } from './governance.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, Runtime } from './runtime.js';
@@ -14,8 +14,10 @@ const usage = `perpetual employee start [PORT]
 perpetual employee command COMMAND_JSON
 perpetual employee status
 perpetual employee ideas
-perpetual employee schema [owner-command|node-event]
-perpetual employee audit|events|reports [AFTER_SEQUENCE]
+perpetual employee schema [owner-command|node-event|fixture-source-event]
+perpetual employee sources
+perpetual employee ingest SOURCE_ID EVENT_JSON
+perpetual employee audit|events|reports|observations [AFTER_SEQUENCE]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT`;
 
@@ -74,13 +76,14 @@ async function start(path: string, port: number, ownerId: string, token: string)
   }
 }
 
-export async function employee([action, argument]: string[]): Promise<void> {
+export async function employee([action, argument, eventPath]: string[]): Promise<void> {
   if (!action || action === 'help' || action === '--help') {
     process.stdout.write(usage + '\n');
     return;
   }
   if (action === 'schema') {
     if (argument === 'node-event') print(nodeEventJsonSchema());
+    else if (argument === 'fixture-source-event') print(fixtureSourceEventJsonSchema());
     else if (!argument || argument === 'owner-command') print(ownerCommandJsonSchema());
     else throw new Error('Unknown employee schema');
     return;
@@ -104,13 +107,22 @@ export async function employee([action, argument]: string[]): Promise<void> {
         method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: readFileSync(argument, 'utf8'),
       };
       break;
+    case 'ingest':
+      if (!argument || !eventPath) throw new Error('Specify a fixture source ID and event JSON file');
+      route = `fixture-sources/${id.parse(argument)}/events`;
+      request = {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: readFileSync(eventPath, 'utf8'),
+      };
+      break;
     case 'status':
     case 'ideas':
+    case 'sources':
       route = action;
       break;
     case 'audit':
     case 'events':
     case 'reports':
+    case 'observations':
       route = `${action}?after=${encodeURIComponent(argument ?? '0')}`;
       break;
     default:

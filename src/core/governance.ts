@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { fixtureAction, id, ownerCommandSchema, systemClock, timeAfter } from './domain.js';
+import { fixtureAction, fixtureSourceEventSchema, id, ownerCommandSchema, systemClock, timeAfter } from './domain.js';
 import type {
   Clock, Decision, Execution, ExecutionResult, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
 } from './domain.js';
 import type { Storage } from './storage.js';
 import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
+import { fixtureObservations, fixtureSources, ingestFixtureSource, planObservationsCurrent, planningObservations,
+  revokeFixtureSourceGrant, setFixtureSourceGrant } from './fixture-sources.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -22,7 +24,7 @@ type DecisionRow = {
 };
 type DispatchRow = {
   id: string; owner_id: string; project_id: string; task_id: string; operation_id: string; lease_epoch: number;
-  goal_id: string; goal_version: number; mandate_version: number; reserve_units: number; instruction: string;
+  goal_id: string; goal_version: number; plan_id: string; mandate_version: number; reserve_units: number; instruction: string;
 };
 type PublicationRow = {
   id: string; goal_id: string; goal_version: number; charter_revision: number; expires_at: number;
@@ -152,6 +154,27 @@ export class Governance {
       FROM ideas WHERE owner_id=? ORDER BY created_at, id`).all(ownerId);
   }
 
+  sources(ownerId: string) {
+    return fixtureSources(this.storage.db, ownerId);
+  }
+
+  observations(ownerId: string, after: number, limit = 100) {
+    return fixtureObservations(this.storage.db, ownerId, after, this.clock.now(), limit);
+  }
+
+  ingestSourceEvent(actorId: string, source: string, raw: unknown) {
+    const ownerId = id.parse(actorId);
+    const sourceId = id.parse(source);
+    const event = fixtureSourceEventSchema.parse(raw);
+    return this.storage.transaction(() => {
+      const now = this.clock.now();
+      return ingestFixtureSource(this.storage.db, ownerId, sourceId, event, now, scope => {
+        this.recordEvent(scope, 'observation.received', event.eventId, { sourceId, sourceSequence: event.sequence }, now);
+        this.wake(scope, now, 'observation_received');
+      });
+    });
+  }
+
   claimPlanning(): PlanningInput | undefined {
     const db = this.storage.db;
     return this.storage.transaction(() => {
@@ -171,13 +194,15 @@ export class Governance {
         .run(token, timeAfter(now, leaseMs), scope.ownerId, scope.projectId);
       const goals = this.availableGoals(scope);
       const reasons = JSON.parse(row.reasons) as string[];
+      const observations = planningObservations(db, scope, now);
       this.recordEvent(scope, 'planning.claimed', token, {
         generation: row.generation, projectVersion: row.version, responsibility, reasons, dueAt: row.due_at,
+        observations: observations.map(({ sourceId, eventId }) => ({ sourceId, eventId })),
         ...(reasons.includes('scheduled_review') && row.due_at < now ? { missedWindow: { from: row.due_at, to: now } } : {}),
       }, now);
       return {
         ...scope, token, generation: row.generation, project: fromRow(row), responsibility,
-        goals, reasons,
+        goals, reasons, observations,
         authorizedGoalIds: goals.filter(goal => this.mandate(scope, goal.id, now)).map(goal => goal.id),
       };
     });
@@ -197,6 +222,13 @@ export class Governance {
         || responsibility?.id !== input.responsibility.id || responsibility.employeeId !== input.responsibility.employeeId
         || responsibility.generation !== input.responsibility.generation) {
         this.recordEvent(input, 'planning.stale', input.token, { generation: input.generation }, now);
+        return false;
+      }
+      const observations = planningObservations(db, input, now);
+      if (observations.length !== input.observations.length || observations.some((observation, index) =>
+        observation.sourceId !== input.observations[index].sourceId || observation.eventId !== input.observations[index].eventId)) {
+        this.recordEvent(input, 'planning.stale', input.token, { generation: input.generation, reason: 'observations_changed' }, now);
+        this.wake(input, now, 'observations_changed');
         return false;
       }
       this.scheduleMeasurements(input, now);
@@ -222,7 +254,11 @@ export class Governance {
         this.planningWait(input, 'budget_unavailable', goals, now);
         return false;
       }
-      this.enqueue(input, goal, plan, goal.criteria, Number(mandate.version), now, input.token, input.generation);
+      const { planId } = this.enqueue(input, goal, plan, goal.criteria, Number(mandate.version), now, input.token, input.generation);
+      const attach = db.prepare('INSERT INTO fixture_plan_observations VALUES (?,?,?,?,?)');
+      for (const observation of observations) {
+        attach.run(input.ownerId, input.projectId, planId, observation.sourceId, observation.eventId);
+      }
       return true;
     });
   }
@@ -246,7 +282,7 @@ export class Governance {
     db.prepare("INSERT INTO reservations VALUES (?, ?, ?, ?, NULL, 'held')")
       .run(dispatchId, ownerId, projectId, plan.units);
     this.recordEvent(scope, 'dispatch.queued', correlationId, { planId, taskId, dispatchId, units: plan.units }, now);
-    return taskId;
+    return { taskId, planId };
   }
 
   private planningWait(input: PlanningInput, reason: string, goals: Goal[], now: number) {
@@ -328,7 +364,7 @@ export class Governance {
     if (!goal || goal.achieved || goal.version !== publication.goal_version
       || this.responsibility(scope)?.charterRevision !== publication.charter_revision) return 'publication_intent_stale';
     if (!this.hasBudget(scope, fixturePublicationUnits)) return 'budget_unavailable';
-    const taskId = this.enqueue(scope, goal,
+    const { taskId } = this.enqueue(scope, goal,
       { goalId: goal.id, instruction: 'Publish to the simulated fixture channel',
         justification: 'Owner approved the fixture publication', units: fixturePublicationUnits },
       { kind: 'fixturePublication', channelId: publication.channel_id, revisionDigest: publication.revision_digest }, 0, now, commandId, 0);
@@ -363,7 +399,7 @@ export class Governance {
     for (const measurement of this.measurements(scope, null, now)) {
       if (!this.hasBudget(scope, 1)) break;
       if (!this.measurementAuthorized(scope, measurement, now)) continue;
-      const taskId = this.enqueue(scope, { id: measurement.goalId, version: measurement.goalVersion },
+      const { taskId } = this.enqueue(scope, { id: measurement.goalId, version: measurement.goalVersion },
         { goalId: measurement.goalId, instruction: 'Read the simulated channel receipt',
           justification: 'Measure the published fixture in the approved window', units: 1 },
         { kind: 'fixtureMeasurement', request: this.measurementRequest(measurement) }, 0, now, measurement.commitmentId, 0);
@@ -407,7 +443,7 @@ export class Governance {
     return this.storage.transaction(() => {
       const now = this.clock.now();
       this.expireExecutions(now);
-      const queued = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.mandate_version, t.reserve_units, t.instruction
+      const queued = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.plan_id, t.mandate_version, t.reserve_units, t.instruction
         FROM dispatches d JOIN tasks t ON t.id=d.task_id
         JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
         WHERE d.state='queued' AND p.state='active' AND NOT EXISTS (
@@ -441,7 +477,7 @@ export class Governance {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
-      const row = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.mandate_version, t.reserve_units, t.instruction
+      const row = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.plan_id, t.mandate_version, t.reserve_units, t.instruction
         FROM dispatches d JOIN tasks t ON t.id=d.task_id WHERE d.id=? AND d.owner_id=? AND d.project_id=?
         AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='claimed'`)
         .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
@@ -476,6 +512,7 @@ export class Governance {
     const goal = this.storage.db.prepare('SELECT version FROM goals WHERE owner_id=? AND project_id=? AND id=?')
       .get(scope.ownerId, scope.projectId, row.goal_id);
     if (goal?.version !== row.goal_version) return false;
+    if (!planObservationsCurrent(this.storage.db, scope, row.plan_id, now)) return false;
     const publication = this.publication(scope, 'task_id', row.task_id);
     if (publication) return publication.state === 'authorized' && publication.expires_at > now
       && this.responsibility(scope)?.charterRevision === publication.charter_revision;
@@ -499,6 +536,7 @@ export class Governance {
     const publication = this.publication(scope, 'task_id', taskId);
     if (publication) this.setPublicationState(scope, publication.id, 'cancelled');
     this.recordEvent(scope, 'dispatch.cancelled', dispatchId, { reason }, now);
+    this.wake(scope, now, 'dispatch_cancelled');
   }
 
   private cancelQueuedForGoal(scope: Scope, goalId: string | null, reason: string, now: number, mandateOnly = false) {
@@ -893,6 +931,20 @@ export class Governance {
           WHERE owner_id=? AND project_id=? AND goal_id=? AND revoked_at IS NULL`)
           .run(now, ownerId, projectId, command.payload.goalId).changes) return deny('active_mandate_not_found');
         this.cancelQueuedForGoal(scope, command.payload.goalId, 'mandate_revoked', now, true);
+        break;
+      case 'GrantFixtureSource':
+        if (project.state === 'draft') return deny('project_not_activated');
+        setFixtureSourceGrant(db, scope, command.payload.sourceId, command.payload.maxAgeMs);
+        break;
+      case 'RevokeFixtureSource':
+        if (!revokeFixtureSourceGrant(db, scope, command.payload.sourceId)) return deny('source_grant_not_found');
+        for (const row of db.prepare(`SELECT d.id,d.task_id FROM dispatches d JOIN tasks t ON t.id=d.task_id
+          WHERE d.owner_id=? AND d.project_id=? AND d.state IN ('queued','claimed') AND EXISTS (
+            SELECT 1 FROM fixture_plan_observations p WHERE p.owner_id=d.owner_id AND p.project_id=d.project_id
+              AND p.plan_id=t.plan_id AND p.source_id=?
+          )`).all(ownerId, projectId, command.payload.sourceId)) {
+          this.cancelQueued(scope, String(row.id), String(row.task_id), 'source_grant_revoked', now);
+        }
         break;
       case 'PauseProject':
         if (project.state !== 'active') return deny('project_not_active');
