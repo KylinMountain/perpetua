@@ -48,6 +48,15 @@ test('dispatch settlement uses the persisted task and reservation even if the wo
   assert.equal(store.finish(dispatch, {status:'failed', usedUnits:0, detail:'Repeated settlement'}), false);
 });
 
+test('task parsing preserves legacy defaults and rejects malformed proposals', t => {
+  const {store} = setup(t);
+  assert.equal(store.submit('user','defaults',task('defaults')), 'defaults');
+  assert.equal(store.submit('user','defaults',task('defaults',{timeoutMs:null,dueAt:null,ignored:true})), 'defaults');
+  assert.equal(store.task('defaults').timeoutMs,60_000);
+  assert.throws(() => store.submit('user','bad-path',task('bad-path',{evidencePath:'../proof.txt'})), /evidencePath/);
+  assert.throws(() => store.submit('user','bad-units',task('bad-units',{reserveUnits:0.5})), /reserveUnits/);
+});
+
 test('duplicate event preserves the same task and cannot overwrite approved parameters', async t => {
   const {store} = setup(t);
   assert.equal(store.submit('user', 'one', task('a')), 'a');

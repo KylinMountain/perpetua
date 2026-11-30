@@ -1,3 +1,5 @@
+import { parseTaskInput } from './validation.js';
+
 export type AdapterName = 'fake' | 'dsh' | 'codex' | 'claude' | 'acp';
 
 export interface Project {
@@ -61,27 +63,7 @@ export function required(value: unknown, field: string, max = 4096): string {
 }
 
 export function taskSpec(input: unknown): TaskSpec {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Expected a task object');
-  const row = input as Record<string, unknown>;
-  const adapter = required(row.adapter, 'adapter', 16);
-  const expectedSha256 = required(row.expectedSha256, 'expectedSha256', 64);
-  const evidencePath = required(row.evidencePath, 'evidencePath');
-  if (adapter !== 'fake') throw new Error('Only the fake adapter is enabled');
-  if (!/^[a-f0-9]{64}$/.test(expectedSha256)) throw new Error('Expected a lowercase SHA-256 digest');
-  if (evidencePath.split(/[\\/]/).some(part => !part || part === '..' || part === '.') ||
-      evidencePath.includes(':') || evidencePath.includes('\\')) {
-    throw new Error('Expected a workspace-relative evidence path');
-  }
-  return {
-    id: required(row.id, 'task ID', 128),
-    projectId: required(row.projectId, 'project ID', 128),
-    goal: required(row.goal, 'goal', 1024),
-    prompt: required(row.prompt, 'prompt', 16000),
-    evidencePath,
-    expectedSha256,
-    adapter,
-    reserveUnits: integer(row.reserveUnits, 'reserveUnits', 0, 1_000_000_000),
-    timeoutMs: integer(row.timeoutMs ?? 60_000, 'timeoutMs', 10, 3_600_000),
-    dueAt: integer(row.dueAt ?? 0, 'dueAt'),
-  };
+  const spec = parseTaskInput(input);
+  if (spec.adapter !== 'fake') throw new Error('Only the fake adapter is enabled');
+  return { ...spec, adapter: spec.adapter };
 }
