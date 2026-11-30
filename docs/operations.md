@@ -63,7 +63,7 @@ perpetual authorize-plan user goal-issue-42 3600
 |---|---|---|
 | DSH | `PERPETUAL_DSH_BIN` | 配置绝对可执行文件路径。已验证 `@deepseek-ai/dsh@0.2.1-alpha.2` 的 headless 入口和本地模拟提供方闭环。正式模型调用使用已配置的 DSH 凭据。 |
 | Codex | `PERPETUAL_CODEX_BIN` | 官方 CLI 和有效凭据。采用 workspace-write 和非交互审批设置。 |
-| Claude Code | `PERPETUAL_CLAUDE_BIN` | 官方 CLI 和有效凭据。采用 `dontAsk`，允许的工具由部署方配置。 |
+| Claude Code | `PERPETUAL_CLAUDE_BIN` | 官方 CLI 和有效凭据。采用 `dontAsk`，允许的工具由部署方配置。首个受控任务可在操作者自己的启动脚本中显式提供所需的最小工具权限。 |
 | ACP | `PERPETUAL_ACP_BIN` | ACP v1 stdio 可执行文件，无参数。需要参数时使用操作者维护的启动脚本。客户端权限请求返回取消。 |
 
 二进制路径由运行 daemon 的操作者配置，任务内容不用于选择命令或 shell 参数。没有启用对应 adapter 的任务会保持队列状态。
@@ -74,7 +74,7 @@ perpetual authorize-plan user goal-issue-42 3600
 PERPETUAL_TEST_DSH_BIN=/absolute/path/to/dsh pnpm test
 ```
 
-测试会用临时 DSH 配置和本机模拟模型端点，调用真实 DSH 工具写入文件并核验。
+测试会用临时配置和本机模拟模型端点，通过 DSH headless 和 DSH ACP 写入文件并核验。另设 `PERPETUAL_TEST_CLAUDE_BIN=/absolute/path/to/claude` 可验证经过工具授权的 Claude Code。
 
 ## 安装、浏览器和远程运维
 

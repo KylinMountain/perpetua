@@ -116,11 +116,13 @@ function processAdapter(command: string, name: keyof typeof commands): Adapter {
       let turnEnded = false;
       const lines = createInterface({input: child.stdout});
       lines.on('line', line => {
-        if (line.length > 1_000_000 || name === 'claude') return;
+        if (line.length > 1_000_000) return;
         try {
           const event = JSON.parse(line);
           const id = event.type === 'session' ? event.sessionId
-            : event.type === 'thread.started' ? event.thread_id : undefined;
+            : event.type === 'thread.started' ? event.thread_id
+            : event.type === 'result' && name === 'claude' ? event.session_id
+            : undefined;
           if (typeof id === 'string' && /^[a-zA-Z0-9_.-]{1,200}$/.test(id) && id !== sessionRef) {
             sessionRef = id;
             try {

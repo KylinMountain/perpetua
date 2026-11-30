@@ -15,10 +15,13 @@ jobs:
           node-version: '24'
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Test runtime and real DSH CLI with a local provider
+      - name: Test runtime and real adapter CLIs with a local provider
         run: |
           npm install --prefix "$RUNNER_TEMP/dsh" --ignore-scripts --no-save @deepseek-ai/dsh@0.2.1-alpha.2
-          PERPETUAL_TEST_DSH_BIN="$RUNNER_TEMP/dsh/node_modules/.bin/dsh" pnpm test
+          npm install --prefix "$RUNNER_TEMP/claude" --ignore-scripts --no-save @anthropic-ai/claude-code@2.1.332
+          node "$RUNNER_TEMP/claude/node_modules/@anthropic-ai/claude-code/install.cjs"
+          PERPETUAL_TEST_DSH_BIN="$RUNNER_TEMP/dsh/node_modules/.bin/dsh" \
+          PERPETUAL_TEST_CLAUDE_BIN="$RUNNER_TEMP/claude/node_modules/.bin/claude" pnpm test
   linux-desktop:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -31,7 +34,40 @@ jobs:
       - name: Install Tauri build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev xvfb xauth xdotool
       - name: Compile the independent desktop window
         working-directory: desktop
         run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle
+      - name: Open and close the native window while the daemon keeps serving
+        working-directory: desktop
+        run: |
+          pnpm --dir .. install --frozen-lockfile --ignore-scripts
+          pnpm --dir .. build
+          target=$(cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 | jq -r .target_directory)
+          xvfb-run -a bash -euo pipefail -c '
+            export PERPETUAL_DB="$RUNNER_TEMP/desktop-state.sqlite"
+            export PERPETUAL_API_TOKEN=perpetual-native-window-test-token
+            node ../dist/cli.js daemon 4317 &
+            daemon=$!
+            trap "kill $daemon" EXIT
+            for attempt in {1..40}; do
+              if curl -fsS http://127.0.0.1:4317/ >/dev/null 2>&1; then break; fi
+              sleep 0.25
+            done
+            "$1/release/perpetual-desktop" &
+            desktop=$!
+            trap "kill $desktop $daemon 2>/dev/null || true" EXIT
+            window=""
+            for attempt in {1..40}; do
+              window=$(xdotool search --onlyvisible --name "^Perpetual$" 2>/dev/null | head -1 || true)
+              if [ -n "$window" ]; then break; fi
+              kill -0 "$desktop"
+              sleep 0.25
+            done
+            test -n "$window"
+            kill -TERM "$desktop"
+            status=0
+            wait "$desktop" || status=$?
+            test "$status" -eq 0 || test "$status" -eq 143
+            curl -fsS -H "Authorization: Bearer $PERPETUAL_API_TOKEN" http://127.0.0.1:4317/api/report | jq -e ".tasks == []"
+          ' native-window-test "$target"
