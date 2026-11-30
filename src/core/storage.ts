@@ -564,6 +564,26 @@ const migrations = [
       REFERENCES fixture_source_observations(owner_id,project_id,source_id,event_id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE local_placements (
+    dispatch_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    node_id TEXT NOT NULL, capability_version TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('held','release_pending','released')),
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY(owner_id,project_id,dispatch_id) REFERENCES dispatches(owner_id,project_id,id)
+  ) STRICT;
+  CREATE INDEX local_placement_capacity ON local_placements(node_id,state);
+  INSERT INTO local_placements
+    SELECT id,owner_id,project_id,'local-fixture','pre-placement',
+      CASE WHEN state='unknown' THEN 'release_pending' ELSE 'held' END,coalesce(launch_committed_at,0)
+    FROM dispatches WHERE state IN ('claimed','running','unknown');
+  CREATE TRIGGER local_placement_state_guard BEFORE UPDATE OF state ON local_placements
+  WHEN OLD.state<>NEW.state AND NOT (
+    (OLD.state='held' AND NEW.state IN ('release_pending','released'))
+    OR (OLD.state='release_pending' AND NEW.state='released')
+    OR (OLD.state='released' AND NEW.state='held')
+  ) BEGIN SELECT RAISE(ABORT, 'invalid local placement transition'); END;
+  `,
 ];
 
 export class Storage {

@@ -4,8 +4,9 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { controlServer } from './control.js';
-import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema } from './domain.js';
+import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, systemClock } from './domain.js';
 import { Governance } from './governance.js';
+import { localFixtureNode } from './local-placement.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
@@ -19,7 +20,8 @@ perpetual employee sources
 perpetual employee ingest SOURCE_ID EVENT_JSON
 perpetual employee audit|events|reports|observations [AFTER_SEQUENCE]
 
-Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT`;
+Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
+PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -29,6 +31,9 @@ function portNumber(value: string): number {
 function print(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n'); }
 
 async function start(path: string, port: number, ownerId: string, token: string): Promise<void> {
+  const slots = Number(process.env.PERPETUA_LOCAL_SLOTS ?? '2');
+  if (!Number.isInteger(slots) || slots < 1 || slots > 16) throw new Error('PERPETUA_LOCAL_SLOTS must be an integer from 1 to 16');
+  const projects = process.env.PERPETUA_LOCAL_PROJECTS?.split(',').map(projectId => ({ ownerId, projectId: id.parse(projectId.trim()) }));
   process.umask(0o077);
   const directory = dirname(path);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -53,10 +58,10 @@ async function start(path: string, port: number, ownerId: string, token: string)
     }
     storage = await Storage.open(path);
     if (stopping) return;
-    const governance = new Governance(storage);
+    const governance = new Governance(storage, systemClock, localFixtureNode(slots, projects, ownerId));
     governance.recover();
     const artifacts = join(directory, 'employee-artifacts');
-    const runtime = new Runtime(governance, fixturePlanner, new FixtureAdapter(artifacts), new FixtureVerifier(artifacts));
+    const runtime = new Runtime(governance, fixturePlanner, new FixtureAdapter(artifacts), new FixtureVerifier(artifacts), slots);
     server = controlServer(governance, { ownerId, token });
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');

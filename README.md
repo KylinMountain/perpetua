@@ -54,6 +54,8 @@ Use `employee reports [AFTER_SEQUENCE]` to read fixture measurement reports in o
 
 Use `GrantFixtureSource` to authorize a local fixture feed per project, then `employee ingest SOURCE_ID EVENT_JSON` to submit synthetic observations. `employee schema fixture-source-event` prints the event contract. When `employee sources` reports a replay watermark, resend events in order starting after the committed cursor, through `replayThrough`. `employee observations` shows captured observations with project scope and freshness.
 
+The built-in local fixture node uses two execution slots by default. Set `PERPETUA_LOCAL_SLOTS` when starting the daemon to choose 1–16 slots. `PERPETUA_LOCAL_PROJECTS` can limit the node to a comma-separated list of project IDs owned by the daemon's configured owner. `employee status` shows the capacity and which dispatches await a safe release. The local driver runs only the built-in simulated tasks.
+
 ### Existing runtime walkthroughs
 
 Follow the [runtime walkthrough](docs/p1-core.md) to register a project and complete a local fixture task. See [model planning and DSH](docs/p2-dsh.md) to configure a planner and connect a DSH profile.

@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { CommandConflict, Governance } from '../dist/core/governance.js';
 import { ownerCommandJsonSchema } from '../dist/core/domain.js';
+import { localFixtureNode } from '../dist/core/local-placement.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, Runtime } from '../dist/core/runtime.js';
 import { Storage } from '../dist/core/storage.js';
 
@@ -104,7 +105,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -122,7 +123,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (9, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (10, 0)');
   } finally {
     reopened.close();
   }
@@ -139,6 +140,7 @@ test('employee CLI and authenticated daemon preserve state across process death 
   const env = {
     ...process.env, PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite'),
     PERPETUA_OWNER_ID: 'owner', PERPETUA_CONTROL_TOKEN: 'fixture-token',
+    PERPETUA_LOCAL_SLOTS: '1', PERPETUA_LOCAL_PROJECTS: 'garden',
   };
   const childProcesses = new Set();
   t.after(async () => {
@@ -246,6 +248,9 @@ test('employee CLI and authenticated daemon preserve state across process death 
   assert.deepEqual(JSON.parse(inbound.stdout), { state: 'accepted', cursor: 1, projectCount: 1 });
   const observations = await exec(process.execPath, ['dist/cli.js', 'employee', 'observations'], { env: authorized(second.port) });
   assert.deepEqual(JSON.parse(observations.stdout).observations.map(item => [item.projectId, item.eventId]), [['garden', 'signal-1']]);
+  const nodeStatus = await exec(process.execPath, ['dist/cli.js', 'employee', 'status'], { env: authorized(second.port) });
+  assert.deepEqual(JSON.parse(nodeStatus.stdout).localNode,
+    { nodeId: 'local-fixture', ready: true, slots: 1, used: 0, releasePending: 0 });
   second.child.kill('SIGTERM');
   assert.equal(await second.closed, 0);
 });
@@ -1087,4 +1092,104 @@ test('freshness expires between claim and launch without consuming the reservati
   assert.equal(kernel.status('owner')[0].committedUnits, 0);
   assert.ok(kernel.status('owner')[0].wake.reasons.includes('dispatch_cancelled'));
   assert.deepEqual(kernel.claimPlanning().observations, []);
+});
+
+test('local placement filters project, task capability, freshness and isolation, then fences a changed offer at launch', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const now = 1_000;
+  const eligible = localFixtureNode(1, [{ ownerId: 'owner', projectId: 'studio' }], 'owner')(now);
+  let offer = { ...eligible, validUntil: now };
+  const kernel = new Governance(storage, { now: () => now }, () => offer);
+  for (const id of ['garden', 'studio']) setup(kernel, id, now, ['goal']);
+  for (let step = 0; step < 2; step++) {
+    const planning = kernel.claimPlanning();
+    assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+  }
+  assert.equal(kernel.claimExecution(), undefined);
+  offer = { ...eligible, isolation: 'unverified' };
+  assert.equal(kernel.claimExecution(), undefined);
+  offer = { ...eligible, taskKinds: ['fixturePublication'] };
+  assert.equal(kernel.claimExecution(), undefined);
+  offer = eligible;
+  const first = kernel.claimExecution();
+  assert.equal(first.projectId, 'studio');
+  assert.equal(kernel.localCapacity().used, 1);
+  assert.equal(kernel.authorizeExecution({ ...first, placement: { ...first.placement, capabilityVersion: 'forged' } }), false);
+  offer = { ...eligible, capabilityVersion: 'new-config' };
+  assert.equal(kernel.authorizeExecution(first), false);
+  assert.equal(kernel.localCapacity().used, 0);
+  const next = kernel.claimExecution();
+  assert.equal(next.dispatchId, first.dispatchId);
+  assert.equal(next.epoch, first.epoch + 1);
+  assert.equal(kernel.authorizeExecution(next), true);
+  const result = { state: 'succeeded', used: 1, artifactRef: next.operationId };
+  assert.equal(kernel.submitExecution({ ...next, placement: first.placement }, result), false);
+  assert.equal(kernel.submitExecution(next, result), true);
+  assert.equal(kernel.localCapacity().used, 0);
+  assert.equal(kernel.status('owner')[0].tasks[0].dispatchState, 'queued');
+  assert.equal(kernel.claimExecution(), undefined);
+});
+
+test('a single durable slot prevents a second claimant and stays held across restart until fixture evidence is reconciled', async t => {
+  const directory = tempdir(t);
+  const path = join(directory, 'employee.sqlite');
+  const artifacts = join(directory, 'artifacts');
+  const clock = { now: () => 1_000 };
+  const node = localFixtureNode(1);
+  const initial = await Storage.open(path);
+  const otherConnection = await Storage.open(path);
+  try {
+    const first = new Governance(initial, clock, node);
+    const second = new Governance(otherConnection, clock, node);
+    const running = launchFixturePublication(first);
+    setup(first, 'studio', 1_000, ['goal']);
+    for (let step = 0; step < 2; step++) {
+      const planning = first.claimPlanning();
+      assert.ok(planning);
+      first.submitPlanning(planning, await fixturePlanner(planning));
+    }
+    assert.equal(first.status('owner')[1].tasks[0].dispatchState, 'queued');
+    assert.equal(second.claimExecution(), undefined);
+    await new FixtureAdapter(artifacts, clock).start(running);
+  } finally {
+    otherConnection.close();
+    initial.close();
+  }
+  const reopened = await Storage.open(path);
+  t.after(() => reopened.close());
+  const kernel = new Governance(reopened, clock, node);
+  kernel.recover();
+  assert.equal(kernel.localCapacity().used, 1);
+  assert.equal(kernel.localCapacity().releasePending, 1);
+  assert.equal(kernel.status('owner')[0].tasks[0].placementState, 'release_pending');
+  assert.equal(kernel.claimExecution(), undefined);
+  const verifier = new FixtureVerifier(artifacts);
+  const runtime = new Runtime(kernel, fixturePlanner, { start: () => assert.fail('must not publish again') }, verifier);
+  assert.equal(await runtime.tick(), true);
+  assert.equal(kernel.status('owner')[0].tasks[0].placementState, 'released');
+  assert.equal(kernel.localCapacity().used, 0);
+  assert.equal(kernel.status('owner')[0].committedUnits, 1);
+  const queued = kernel.claimExecution();
+  assert.equal(queued.projectId, 'studio');
+  assert.equal(kernel.localCapacity().used, 1);
+});
+
+test('a completed fixture invocation can release compute while its external outcome and usage remain unknown', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const occupied = join(tempdir(t), 'not-a-directory');
+  writeFileSync(occupied, 'fixture');
+  const clock = { now: () => 1_000 };
+  const kernel = new Governance(storage, clock, localFixtureNode(1));
+  const execution = launchFixturePublication(kernel);
+  const outcome = await new FixtureAdapter(occupied, clock).start(execution);
+  assert.deepEqual(outcome, { state: 'unknown', localStopped: true });
+  assert.equal(kernel.submitExecution(execution, outcome), true);
+  const project = kernel.status('owner')[0];
+  assert.equal(project.publications[0].state, 'unknown');
+  assert.equal(project.tasks[0].placementState, 'released');
+  assert.equal(kernel.localCapacity().used, 0);
+  assert.equal(project.committedUnits, 1);
+  assert.equal(storage.db.prepare('SELECT state FROM reservations').get().state, 'pending_reconciliation');
 });

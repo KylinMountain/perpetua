@@ -94,6 +94,7 @@ export type MeasurementRequest = PublicationReceipt & { windowEnd: number; metri
 export type MetricReceipt = MeasurementRequest & { value: 1; observedAt: number };
 export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId: string; revisionDigest: string }
   | { kind: 'fixtureMeasurement'; request: MeasurementRequest };
+export type FixtureTaskKind = TaskCriterion['kind'];
 export type Clock = { now(): number };
 
 export type Decision = {
@@ -153,6 +154,7 @@ export type Execution = ProjectScope & {
   operationId: string;
   epoch: number;
   leaseOwner: string;
+  placement: { nodeId: string; capabilityVersion: string };
   instruction: string;
   publication?: { channelId: string; revisionDigest: string };
   measurement?: MeasurementRequest;
@@ -160,7 +162,7 @@ export type Execution = ProjectScope & {
 
 export type ExecutionResult =
   | { state: 'succeeded'; used: number; artifactRef: string }
-  | { state: 'unknown' };
+  | { state: 'unknown'; localStopped?: true };
 
 export type VerificationInput = ProjectScope & {
   taskId: string;

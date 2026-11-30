@@ -1,13 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { fixtureAction, fixtureSourceEventSchema, id, ownerCommandSchema, systemClock, timeAfter } from './domain.js';
 import type {
-  Clock, Decision, Execution, ExecutionResult, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
+  Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
 } from './domain.js';
 import type { Storage } from './storage.js';
 import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
 import { fixtureObservations, fixtureSources, ingestFixtureSource, planObservationsCurrent, planningObservations,
   revokeFixtureSourceGrant, setFixtureSourceGrant } from './fixture-sources.js';
+import { acceptsLocalTask, holdLocalPlacement, isFreshLocalOffer, localFixtureNode,
+  localFixtureNodeId, localPlacement, placedCapacity, setLocalPlacementState } from './local-placement.js';
+import type { LocalNode } from './local-placement.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -25,6 +28,7 @@ type DecisionRow = {
 type DispatchRow = {
   id: string; owner_id: string; project_id: string; task_id: string; operation_id: string; lease_epoch: number;
   goal_id: string; goal_version: number; plan_id: string; mandate_version: number; reserve_units: number; instruction: string;
+  task_kind: FixtureTaskKind;
 };
 type PublicationRow = {
   id: string; goal_id: string; goal_version: number; charter_revision: number; expires_at: number;
@@ -53,7 +57,8 @@ function fromRow(row: ProjectRow): Project {
 export class Governance {
   private readonly leaseOwner = randomUUID();
 
-  constructor(private readonly storage: Storage, private readonly clock: Clock = systemClock) {}
+  constructor(private readonly storage: Storage, private readonly clock: Clock = systemClock,
+    private readonly localNode: LocalNode = localFixtureNode()) {}
 
   command(actorId: string, raw: unknown): Decision {
     const ownerId = id.parse(actorId);
@@ -101,8 +106,11 @@ export class Governance {
         .get(ownerId, row.id);
       const tasks = db.prepare(`SELECT t.id, t.goal_id AS goalId, t.goal_version AS goalVersion,
         CASE WHEN t.state='unknown' THEN 'blocked' ELSE t.state END AS state,
-        (SELECT d.state FROM dispatches d WHERE d.task_id=t.id ORDER BY d.attempt DESC LIMIT 1) AS dispatchState,
-        t.updated_at AS updatedAt FROM tasks t WHERE t.owner_id=? AND t.project_id=? ORDER BY t.created_at, t.id`)
+        d.state AS dispatchState, pl.state AS placementState, pl.node_id AS nodeId,
+        t.updated_at AS updatedAt FROM tasks t
+        LEFT JOIN dispatches d ON d.id=(SELECT x.id FROM dispatches x WHERE x.task_id=t.id ORDER BY x.attempt DESC LIMIT 1)
+        LEFT JOIN local_placements pl ON pl.dispatch_id=d.id
+        WHERE t.owner_id=? AND t.project_id=? ORDER BY t.created_at, t.id`)
         .all(ownerId, row.id);
       const outcomes = db.prepare(`SELECT id, goal_id AS goalId, goal_version AS goalVersion,
         evaluation_id AS evaluationId, contribution, recorded_at AS recordedAt
@@ -146,6 +154,14 @@ export class Governance {
         wake: wake ? { dueAt: wake.due_at, generation: wake.generation, reasons: JSON.parse(String(wake.reasons)) } : null,
       };
     });
+  }
+
+  localCapacity() {
+    const now = this.clock.now();
+    const offer = this.localNode(now);
+    const capacity = placedCapacity(this.storage.db, localFixtureNodeId);
+    const ready = isFreshLocalOffer(offer, now);
+    return { nodeId: localFixtureNodeId, ready, slots: ready ? offer.slots : 0, ...capacity };
   }
 
   ideas(ownerId: string) {
@@ -443,9 +459,13 @@ export class Governance {
     return this.storage.transaction(() => {
       const now = this.clock.now();
       this.expireExecutions(now);
-      const queued = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.plan_id, t.mandate_version, t.reserve_units, t.instruction
+      const offer = this.localNode(now);
+      if (!isFreshLocalOffer(offer, now) || placedCapacity(db, offer.nodeId).used >= offer.slots) return;
+      const queued = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.plan_id, t.mandate_version, t.reserve_units, t.instruction,
+        json_extract(t.criteria,'$.kind') AS task_kind
         FROM dispatches d JOIN tasks t ON t.id=d.task_id
         JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
+        JOIN reservations rsv ON rsv.dispatch_id=d.id AND rsv.state='held' AND rsv.amount=t.reserve_units
         WHERE d.state='queued' AND p.state='active' AND NOT EXISTS (
           SELECT 1 FROM dispatches r WHERE r.owner_id=d.owner_id AND r.project_id=d.project_id
             AND r.state IN ('claimed','running','unknown')
@@ -453,19 +473,22 @@ export class Governance {
         .all(now, agingMs) as unknown as DispatchRow[];
       for (const row of queued) {
         const scope = { ownerId: row.owner_id, projectId: row.project_id };
+        if (!acceptsLocalTask(offer, scope, row.task_kind)) continue;
         if (!this.currentAuthority(scope, row, now)) {
           this.cancelQueued(scope, row.id, row.task_id, 'authorization_changed', now);
           continue;
         }
         if (!this.hasBudget(scope, 0)) continue;
         const epoch = row.lease_epoch + 1;
+        holdLocalPlacement(db, scope, row.id, offer, now);
         db.prepare(`UPDATE dispatches SET state='claimed', lease_epoch=?, lease_expires_at=?, lease_owner=?
           WHERE id=?`).run(epoch, timeAfter(now, leaseMs), this.leaseOwner, row.id);
-        this.recordEvent(scope, 'dispatch.claimed', row.id, { epoch }, now);
+        const placement = { nodeId: offer.nodeId, capabilityVersion: offer.capabilityVersion };
+        this.recordEvent(scope, 'dispatch.claimed', row.id, { epoch, ...placement }, now);
         const publication = this.publication(scope, 'task_id', row.task_id);
         const measurement = this.measurements(scope, row.task_id, now)[0];
         return { ...scope, dispatchId: row.id, operationId: row.operation_id, epoch,
-          leaseOwner: this.leaseOwner, instruction: row.instruction,
+          leaseOwner: this.leaseOwner, placement, instruction: row.instruction,
           ...(publication ? { publication: { channelId: publication.channel_id, revisionDigest: publication.revision_digest } } : {}),
           ...(measurement ? { measurement: this.measurementRequest(measurement) } : {}),
         };
@@ -477,12 +500,16 @@ export class Governance {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
-      const row = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.plan_id, t.mandate_version, t.reserve_units, t.instruction
+      const row = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.plan_id, t.mandate_version, t.reserve_units, t.instruction,
+        json_extract(t.criteria,'$.kind') AS task_kind
         FROM dispatches d JOIN tasks t ON t.id=d.task_id WHERE d.id=? AND d.owner_id=? AND d.project_id=?
         AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='claimed'`)
         .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
           execution.epoch, execution.leaseOwner, now) as DispatchRow | undefined;
       if (!row || execution.leaseOwner !== this.leaseOwner || row.instruction !== execution.instruction) return false;
+      const placement = localPlacement(db, execution, row.id);
+      if (placement?.state !== 'held' || placement.nodeId !== execution.placement.nodeId
+        || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
       const publication = this.publication(execution, 'task_id', row.task_id);
       if (publication?.channel_id !== execution.publication?.channelId
         || publication?.revision_digest !== execution.publication?.revisionDigest) return false;
@@ -492,7 +519,11 @@ export class Governance {
         this.cancelQueued(execution, row.id, row.task_id, 'authorization_changed', now);
         return false;
       }
-      if (this.project(execution)?.state !== 'active' || !this.hasBudget(execution, 0)) {
+      const offer = this.localNode(now);
+      if (this.project(execution)?.state !== 'active' || !this.hasBudget(execution, 0)
+        || !isFreshLocalOffer(offer, now) || !acceptsLocalTask(offer, execution, row.task_kind)
+        || offer.nodeId !== placement.nodeId || offer.capabilityVersion !== placement.capabilityVersion
+        || placedCapacity(db, offer.nodeId).used > offer.slots) {
         this.releaseClaim(execution, row.id, now);
         return false;
       }
@@ -525,6 +556,7 @@ export class Governance {
   private releaseClaim(scope: Scope, dispatchId: string, now: number) {
     this.storage.db.prepare("UPDATE dispatches SET state='queued', lease_expires_at=NULL, lease_owner=NULL WHERE id=?")
       .run(dispatchId);
+    setLocalPlacementState(this.storage.db, scope, dispatchId, 'released', now);
     this.recordEvent(scope, 'dispatch.claim_released', dispatchId, {}, now);
   }
 
@@ -533,6 +565,7 @@ export class Governance {
     db.prepare("UPDATE dispatches SET state='cancelled', lease_expires_at=NULL, lease_owner=NULL WHERE id=?").run(dispatchId);
     db.prepare("UPDATE reservations SET state='released', used=0 WHERE dispatch_id=?").run(dispatchId);
     db.prepare("UPDATE tasks SET state='cancelled', updated_at=? WHERE id=?").run(now, taskId);
+    setLocalPlacementState(db, scope, dispatchId, 'released', now);
     const publication = this.publication(scope, 'task_id', taskId);
     if (publication) this.setPublicationState(scope, publication.id, 'cancelled');
     this.recordEvent(scope, 'dispatch.cancelled', dispatchId, { reason }, now);
@@ -567,14 +600,15 @@ export class Governance {
     });
   }
 
-  private markUnknown(scope: Scope, dispatchId: string, taskId: string, now: number): void {
+  private markUnknown(scope: Scope, dispatchId: string, taskId: string, now: number, localStopped = false): void {
     const db = this.storage.db;
     db.prepare("UPDATE dispatches SET state='unknown', lease_expires_at=NULL, lease_owner=NULL WHERE id=?").run(dispatchId);
     db.prepare("UPDATE reservations SET state='pending_reconciliation' WHERE dispatch_id=?").run(dispatchId);
     db.prepare("UPDATE tasks SET state='unknown', updated_at=? WHERE id=?").run(now, taskId);
+    setLocalPlacementState(db, scope, dispatchId, localStopped ? 'released' : 'release_pending', now);
     const publication = this.publication(scope, 'task_id', taskId);
     if (publication) this.queuePublicationReconciliation(scope, publication.id, dispatchId, now);
-    this.recordEvent(scope, 'dispatch.unknown', dispatchId, {}, now);
+    this.recordEvent(scope, 'dispatch.unknown', dispatchId, { localStopped }, now);
     this.wake(scope, now, 'execution_unknown');
   }
 
@@ -593,16 +627,20 @@ export class Governance {
         .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
           execution.epoch, execution.leaseOwner, now);
       if (!row) return false;
+      const placement = localPlacement(db, execution, execution.dispatchId);
+      if (placement?.state !== 'held' || placement.nodeId !== execution.placement.nodeId
+        || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
       const taskId = String(row.taskId);
       if (result.state === 'unknown' || result.artifactRef !== execution.operationId
         || !Number.isSafeInteger(result.used) || result.used < 0) {
-        this.markUnknown(execution, execution.dispatchId, taskId, now);
+        this.markUnknown(execution, execution.dispatchId, taskId, now, result.state === 'unknown' && result.localStopped === true);
         return true;
       }
       db.prepare(`UPDATE dispatches SET state='succeeded', lease_expires_at=NULL, lease_owner=NULL, artifact_ref=? WHERE id=?`)
         .run(result.artifactRef, execution.dispatchId);
       db.prepare("UPDATE reservations SET state='settled', used=? WHERE dispatch_id=?").run(result.used, execution.dispatchId);
       db.prepare("UPDATE tasks SET state='verifying', updated_at=? WHERE id=?").run(now, taskId);
+      setLocalPlacementState(db, execution, execution.dispatchId, 'released', now);
       this.recordEvent(execution, 'dispatch.succeeded', execution.dispatchId, { used: result.used }, now);
       return true;
     });
@@ -663,6 +701,7 @@ export class Governance {
       if (row.state === 'unknown') {
         db.prepare("UPDATE dispatches SET state='succeeded', artifact_ref=? WHERE id=?").run(input.artifactRef, input.dispatchId);
         db.prepare("UPDATE reservations SET state='settled', used=? WHERE dispatch_id=?").run(fixturePublicationUnits, input.dispatchId);
+        setLocalPlacementState(db, input, input.dispatchId, 'released', now);
       }
       db.prepare("UPDATE tasks SET state='verifying', updated_at=? WHERE id=?").run(now, input.taskId);
       const evaluationId = this.recordEvaluation(input, { verdict: 'accepted' }, hash, now);

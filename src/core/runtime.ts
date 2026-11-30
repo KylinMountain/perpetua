@@ -54,13 +54,18 @@ export class FixtureAdapter implements Adapter {
   constructor(private readonly directory: string, private readonly clock: Clock = systemClock) {}
 
   async start(execution: Execution): Promise<ExecutionResult> {
-    const ref = id.parse(execution.operationId);
-    await mkdir(this.directory, { recursive: true, mode: 0o700 });
-    const artifact = execution.publication
-      ? { publication: { ...execution.publication, externalId: ref, publishedAt: this.clock.now() } }
-      : execution.measurement ? await this.readMetric(execution.measurement) : { value: execution.instruction };
-    await writeFile(join(this.directory, ref), JSON.stringify(artifact), { flag: 'wx', mode: 0o600 });
-    return { state: 'succeeded', artifactRef: ref, used: 1 };
+    try {
+      const ref = id.parse(execution.operationId);
+      await mkdir(this.directory, { recursive: true, mode: 0o700 });
+      const artifact = execution.publication
+        ? { publication: { ...execution.publication, externalId: ref, publishedAt: this.clock.now() } }
+        : execution.measurement ? await this.readMetric(execution.measurement) : { value: execution.instruction };
+      await writeFile(join(this.directory, ref), JSON.stringify(artifact), { flag: 'wx', mode: 0o600 });
+      return { state: 'succeeded', artifactRef: ref, used: 1 };
+    } catch {
+      // The in-process fixture has no descendants or work left after its file operations settle.
+      return { state: 'unknown', localStopped: true };
+    }
   }
 
   private async readMetric(request: NonNullable<Execution['measurement']>): Promise<FixtureArtifact> {
@@ -109,6 +114,7 @@ export class Runtime {
     private readonly planner: Planner,
     private readonly adapter: Adapter,
     private readonly verifier: Verifier,
+    private readonly executionWorkers = 2,
   ) {}
 
   async tick(): Promise<boolean> {
@@ -175,7 +181,7 @@ export class Runtime {
     };
     const results = await Promise.allSettled([
       worker(() => this.plan()), worker(() => this.plan()),
-      worker(() => this.execute()), worker(() => this.execute()),
+      ...Array.from({ length: this.executionWorkers }, () => worker(() => this.execute())),
       worker(() => this.verify()), worker(() => this.reconcilePublication()),
     ]);
     for (const result of results) if (result.status === 'rejected') throw result.reason;
