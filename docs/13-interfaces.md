@@ -1,10 +1,23 @@
-# 10 接口、持久化和实施约定
+# 13 接口、事务与存储
 ## Control API
-首版本地 authenticated HTTP/IPC，远程访问默认关闭。命令包含 commandId、actor、projectId、expectedVersion、payload；返回 verdict、reason、entityVersion、decisionId。相同 commandId 和摘要重复返回原结果；相同 ID 不同摘要拒绝。
-命令：CreateProject, ActivateCharter, SetGoal, UpdatePriority, GrantMandate, RevokeMandate, ProposePlan, AdmitTask, PauseProject, ResumeProject, ApproveAction, RejectAction, CancelDispatch, RecordEvidence, VerifyOutcome, SetBudget, EmergencyStop。
-查询：PortfolioStatus, ProjectHealth, GoalProgress, PendingDecisions, BudgetExposure, ExecutionHistory, AuditTrail, Reports。事件流只读且可用 cursor 补读；UI 不直接操作 DB。
-## SQLite schema 逻辑表
-projects, goals, observations, plans, tasks, task_dependencies, dispatches, mandates, policies, decisions, approvals, budget_accounts, reservations, usage_ledger, evidence, evaluations, outcomes, memory_records, inbox, outbox, wakeups, audit_events, reports, schema_migrations。
-主键与外键、项目范围复合约束、commandId 唯一、source/eventId 唯一、dispatch task/attempt 唯一、lease epoch、预算整数非负约束。索引覆盖 dueAt/status、projectId/updatedAt、goalId、correlationId。事务通过统一 repository 接口；迁移前备份，失败不得继续启动。
-## 操作入口
-CLI 建议：perpetua init/start/status/stop/project/goal/budget/approve/reject/pause/resume/report/audit。MVP 可先 CLI + 简单 Web，不等待桌面。运行日志与项目报告分离；数据导出包含 schema version 和来源；敏感内容默认不公开。所有 API 和事件 schema 版本化。
+首版 authenticated local HTTP/IPC，远程默认关闭。Command envelope: schemaVersion, commandId/idempotencyKey, authenticated actorType/actorId, scope, expectedVersions, correlationId, causationId, payload, canonicalDigest。规范 JSON 排序、整数单位；服务端确认身份和摘要。相同 key+digest 返回原裁决；冲突拒绝。结果 verdict/reason/entityVersion/decisionId。读模型只读、cursor 补读，可重建。
+命令族：Idea/Charter/Responsibility/Goal/Commitment、Cycle/Plan/Task、Mandate/Approval/Pause/Revoke/Stop、Budget/Reserve/Settle、Source/Observation、Evidence/Evaluation/Outcome、Memory/Experience、Role/WorkRequest、Integration/Channel、Content/Publication/Measurement、Metric/Experiment/Feedback、Asset/Node/Placement/Service/Deployment、Finance/Report。命令名称可细化但不能绕开统一裁决。查询 PortfolioStatus, ProjectHealth, GoalProgress, PendingDecisions, BudgetExposure, ExecutionHistory, AuditTrail, Reports, AssetStatus。CLI init/start/status/stop/project/goal/budget/approve/reject/pause/resume/report/audit。
+## 原子事务
+| 边界 | 同事务写入 |
+|---|---|
+| ingest | inbox receipt + normalized observation + cursor + wakeup |
+| cycle claim | generation + checkpoint + consumed trigger refs |
+| admission | decision + budget/capacity holds + dispatch/placement + outbox |
+| claim | dispatch lease owner/incarnation/epoch + event receipt |
+| action authorization | final gate + approval consumption (如需) + action intent + outbox |
+| execution result | event receipt + dispatch result/unknown + evidence refs + verifier outbox |
+| evaluation | evaluation/outcome + commitment update + wakeup + audit |
+| settlement | usage receipt + ledger + reservation state；unknown 独立 pending |
+| revocation | policy/grant revision + invalidation + cancel/wakeup outbox |
+| publication confirmation | verified external receipt + Publication.published + per-window Measurement Commitments + durable wakeups + audit |
+| metric correction | immutable observation revision + evaluation/review wakeup；报告更正另行幂等投递 |
+| deploy verification | release evidence + Deployment.verified + service currentDeployment CAS + maintenance wakeup |
+外部 IO 均在事务外；CAS 失败重读。Publication unknown→published 的核对走同一确认事务，重复回执不重复承诺；unknown 保留 action intent。验收与费用结算可独立完成，不能因 verifier 不可用丢失费用。节点事件去重与核对服从 23。
+## 存储
+SQLite WAL 单写者，迁移、备份与失败停止。权威表按 04 聚合建立；另有 inbox,outbox,wakeups,command_receipts,audit_events,action_intents,usage_ledger,resource_grants,schema_migrations,publication_receipts,measurement_specs,control_incarnations,node_enrollment_tokens,node_event_receipts,service_observations,report_revisions。避免重复权威字段；投影可重建。项目/owner 复合 FK；idempotency、source/eventId、dispatch task/attempt、event identity tuple、approval consumption、publication intent、measurement subject/window/metricVersion、usage provider/account/receipt、artifact scope/digest 唯一；active responsibility accountable owner、active cycle generation 唯一。指标 key 必含 subjectRef、窗口、维度、源 revision；读取最新有效版本不累加更正。账本整数非负上限，退款/更正独立类型。秘密仅 secretRef。
+完整机器可读 JSON Schema、SQL migrations、状态转换 guard 与 contract fixtures 是 M0/对应专业阶段交付，不声称此文已是可运行 schema。

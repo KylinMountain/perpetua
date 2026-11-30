@@ -1,22 +1,15 @@
-# Perpetua 产品与实施规范 v1.0
-
-本目录是新设计的权威入口。设计基于 Owner 的个人 AI 员工愿景，并允许以 DSH Super Agent、Paperclip、Multica、Orca、Octop 的外部源码为参考。不得以 Perpetua 现有业务代码作为设计输入或兼容约束。源码参考须记录固定 SHA、文件、调用链、局限、许可证及复用决策；未经验证的候选不能宣称已经实现。产品规范与运行证据独立。
-
-## 主文档（按阅读顺序）
-- [00-vision.md](00-vision.md)
-- [01-requirements.md](01-requirements.md)
-- [03-architecture.md](03-architecture.md)
-- [04-domain-model.md](04-domain-model.md)
-- [05-governance.md](05-governance.md)
-- [06-runtime.md](06-runtime.md)
-- [07-agent-adapters.md](07-agent-adapters.md)
-- [08-roadmap.md](08-roadmap.md)
-- [10-stewardship.md](10-stewardship.md)
-- [11-budget.md](11-budget.md)
-- [12-memory-evaluation.md](12-memory-evaluation.md)
-- [13-interfaces.md](13-interfaces.md)
-- [外部源码研究](02-reference-research.md)
-- [许可证与复用](09-license-review.md)
-- [ADR](adr/)
-
-旧阶段交付记录、研究记录与历史差距分析保留用于追溯，不得覆盖本规范或作为现有实现符合新规范的证明。发生冲突以本目录主文档为准。具体架构选择仍需外部源码论证与实验验收。
+# Perpetua — 统一产品与实施规范
+本目录为唯一规范入口，取代此前 v1–v4 逐轮追加的主文档。历史通过 Git 保留；旧阶段交付、差距报告、研究与 ADR 为参考，不证明当前实现符合规范。设计从 Owner 愿景推导，允许以 DSH、Paperclip、Multica、Orca、Octop 固定版本源码为参考，不以 Perpetua 现有业务代码为依据。
+## 阅读顺序
+- [愿景](00-vision.md) / [产品需求](01-requirements.md)
+- [架构](03-architecture.md) / [领域模型与权威状态](04-domain-model.md)
+- [员工与责任](14-employee.md) / [自主经营](10-stewardship.md) / [组织](19-organization.md)
+- [治理](05-governance.md) / [资源预算](11-budget.md) / [记忆及验收](12-memory-evaluation.md)
+- [感知](15-observation.md) / [运行时](06-runtime.md) / [执行适配器](07-agent-adapters.md)
+- [运营](20-operations.md) / [分析与实验](21-analytics-experiment.md)
+- [基础设施](22-infrastructure.md) / [多节点协议](23-distributed-execution.md)
+- [Owner 体验](16-owner-experience.md) / [接口与事务](13-interfaces.md)
+- [实施路线](08-roadmap.md) / [验收矩阵](17-acceptance.md)
+- [外部源码论证](02-reference-research.md) / [许可证](09-license-review.md) / [修订追踪](18-review-v2.md)
+## 规范规则
+MUST 表示必要条件；SHOULD 表示推荐且偏离需 ADR。领域状态以 04 为准，事务以 13 为准，安全以 05/23 为准，阶段以 08/17 为准；专业文档不得复制竞争状态机。冲突不得由实现者自行猜测，先修规范。未知外部结果不得等同失败；未知指标不得等同零。本文是待实现及测试的设计基准，不是完成证明。

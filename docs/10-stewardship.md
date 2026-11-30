@@ -1,15 +1,5 @@
-# 04 项目经营与多项目自主规划
-## 两层闭环
-经营循环：观察 → 识别目标差距 → 选择有价值的行动 → 提议计划 → 治理裁决 → 执行 → 验收 → 更新项目状态 → 重新观察或等待。
-执行循环：领取已授权任务 → 运行 → 收集证据 → 验收 → 结算 → 归还控制权。
-经营循环的责任在 Steward，而非 Worker；每个项目有稳定 stewardId，重启与更换模型不改变责任归属。
-## 唤醒
-触发来自 Owner 指令、定时复盘、项目事件、任务验收、审批结果、预算恢复、依赖完成。每次记录触发原因与上下文版本。合并同一项目待处理唤醒；处理期间的新事件排入下一轮，不覆盖。
-## Planning contract
-输入：章程、当前目标、目标差距、最新证据、在途任务、依赖、历史失败、权限摘要、预算及待审批事项。
-输出：候选动作列表，每项包含目标关联、预期成果、价值依据、验收条件、成本上界、风险、依赖、停止条件；或 waitUntil/eventCondition 与理由。模型不得决定预算或授予权限。
-候选计划先检查结构、目标版本、重复任务、依赖环、权限及资源。允许拒绝低价值工作。任何计划被替代时，旧未启动任务冻结；运行中任务需明确取消/继续决定。
-## Portfolio
-每个调度周期先过滤不可执行、无授权、预算不足、依赖未满足的候选，再按 Owner 优先级、期限风险、可解释价值评估、资源占用、公平性选择。首版采用确定性优先级队列加等待时间 aging，设每项目并发上限；价值分仅作同档排序的辅助输入，必须记录理由。低优先级项目可获约定最低份额，但不能超预算。
-## 防空转
-跟踪最后有效 Outcome、连续无进展轮数、重复失败指纹、近期成本。默认连续三次相同失败停止同类自动重试并重新规划；连续三个经营周期无有效进展触发健康评估，具体阈值可配置。无可行行动时进入等待并安排明确复查条件，而非持续调用模型。达到停止条件后生成一次聚合报告，不重复骚扰。
+# 10 自主经营与 Portfolio
+每项责任由 accountable Employee 管理。认知循环 Perceive(新鲜事实)→Recall(承诺/经验)→Reason(目标差距与证据)→Plan(候选/等待)→Govern→Act→Reflect→Continue/Sleep。每步 checkpoint、snapshotVersion、generation、成本上限、deadline；事件响应、周期复盘、结果反思、战略提议、dreaming 共用同一轮次模型。新事件合并、迟到结果拒绝。战略变更 Owner 裁决。
+Planning contract: responsibilityId, goalId, commitmentIds, snapshotVersion, gapEvidenceIds, alternatives, expectedOutcome, criteria, costUpperBounds, risk, dependencies, stopCondition, nextReviewAt。候选须有价值依据；检查版本、重复、依赖环、风险、资源。无行动则持久等待条件，禁止无界自唤醒。默认三次同指纹失败停止同类重试并重新规划，三个经营周期无进展触发健康复查；阈值配置。无法执行报告阻塞，不造任务。合理等待与停滞区分。
+Portfolio 过滤不可执行/不安全/不授权候选，再按 Owner 优先级、截止风险、aging、公平份额、同档价值/成本与稳定 ID 排序；项目并发上限与最低份额须显式配置，资源允许时低优先级不永久饥饿。跨项目共享账户/节点按 11；新 Idea 不覆盖现有承诺；资源不足提出取舍。
+Growth 与 Infrastructure 是专业模板：运营发现指标差距、提出实验、测量并反馈产品；运维观察资产/服务、执行限定 runbook、验证、复查。均通过相同 Plan/Task/Dispatch、Commitment、Governance、Evidence 和 scheduler。WorkRequest 有接收、产物、标准、期限及预算；不无限转派。市场机会作为 Idea/Opportunity 候选，不自动创建项目。用户无回复仅阻塞依赖。

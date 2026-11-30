@@ -1,5 +1,4 @@
-# 09 Agent 执行接口与安全
-## Adapter contract
+# 07 Agent / Workspace Adapters
 ```ts
 interface Adapter {
   capabilities(): Promise<Capabilities>;
@@ -10,8 +9,7 @@ interface Adapter {
   reconcile(ref: ExecutionRef): Promise<ReconcileResult>;
 }
 ```
-DispatchRequest: dispatchId、attempt、leaseEpoch、workspace、目标与任务、冻结验收、授权摘要、资源上限、凭据引用、deadline。事件包含 sequence、类型、时间、sessionRef、用量、证据、结束原因；重复或迟到事件可去重。能力声明包含 resumable、cancelable、usageObservable、isolationLevel、supportedActions。未知明确表示 unknown。
-## 接入
-首个 Fake Adapter 支持确定性成功、失败、阻塞、延迟、重复事件、崩溃及无法核对。DSH 为首个真实适配目标；Codex、Claude 后续接入同一契约。DSH 插件仅提供 native 入口、session 集成与代理交互，不拥有权威项目状态。实际 SDK 兼容、CLI 参数和限制在独立实验验证，不在本规范假定。
-## 安全
-最小权限工作空间、凭据按作用域传递、默认不向模型显示秘密；进程环境白名单，结构化参数避免 shell 注入。普通本地 cwd 并非沙箱，若 Adapter 无法提供所需隔离或阻断越权副作用，禁止派发对应高风险任务；首版真实任务限定受控测试仓库和无敏感凭据环境。所有外部发布和不可逆动作须由受控工具经过独立命令门禁，否则不得宣称确定性治理。终止进程树并核对残留任务；日志脱敏。
+DispatchRequest 含 dispatchId/attempt、incarnation/nodeIdentityVersion/epoch、placement/node/capabilityVersion、workspace/environmentRef、目标、任务、冻结标准、mandate、资源上界、deadline、credentialRef、artifact scope。Event 有 sequence/type/time/sessionRef/usage/evidence/exitReason；重复 start 返回原 ref 或 unknown；cancel requested/confirmed/unknown；reconcile 返回可核验证据。能力声明含 OS/arch、版本、resume/cancel、usage provenance、隔离/网络/凭据、外部幂等、artifact retrieval；缺必要能力不派发。
+FakeAdapter/LocalNode 优先；DSH native bridge 接入但不写权威 DB；Codex/Claude 同契约，实际 SDK/CLI/配额与许可证须实验。禁止无界 shell 执行生产/外部动作。独立验证与 Worker 隔离。
+Workspace 以 project/dispatch scope、canonical root、base revision、environment version、write policy、artifact/cleanup policy 建立；并行写用独立 worktree/container，共享 canonical resource 加锁；合并前重查 base/test。禁止暴露整个 home、跨项目凭据或任意路径；符号链接/路径逃逸防护；失败保留现场，只清理授权临时资源。远端 artifact 内容寻址回传，hash/size/provenance/secret 检查不等于独立质量验收。OS 隔离强度按实测，不声明等价。
+Integration Registry 公共生命周期见 03。Node 协议见 23；插件、桌面壳、远端能力依阶段交付。
