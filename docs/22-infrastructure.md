@@ -1,17 +1,7 @@
-# 22 Infrastructure — 计算资产与自主运维
-## 目标与边界
-Owner 可登记自有或明确获授权的 Mac mini、Linux 小主机、云服务器、GPU 节点、NAS、域名、存储及部署服务。资产登记、观察、执行、管理权限分离；不要求购买额外设备，也不要求所有设备安装代理。禁止把公司内网设备或他人账户默认当作个人资源。
-## 资产分类
-Compute Node 提供任务计算；Managed Service 是有期望状态和健康目标的服务；Deployment Target 是允许受控发布的目标；Storage Asset 提供备份/产物存储；Network Asset 提供指定域名或连接能力。一个 Asset 可关联多个逻辑资源。资源账单与节点运行状态独立。
-## 部署范式
-单机：Mac mini/Linux/云主机任一合适设备运行 Control Plane、SQLite、LocalNode 与 Artifact Store。多机：控制端保持唯一，内网 Linux 提供 Docker/测试，Mac 节点提供适用的本地 Agent 或浏览器，云端提供授权运行环境和公网服务。手机与电脑是 Owner UI，不必保持在线。云部署目标不必拥有 worker 权限。公网入口、VPN/隧道及防火墙由 Owner 选择并验证，默认不直接公开控制端。
-## 资产交付
-Owner 注册资产→验证所有权/可用范围→登记成本账户、项目、数据级别及许可动作→必要时安装 Node Agent 并认证→只读探测→通过 capability/isolation contract test→启用。权限变更版本化；撤销时排空/停止在途、撤销身份与秘密、保存审计并清理授权临时文件。不得自动删用户数据。
-## 自主运维
-Infrastructure Role 管理维护 Commitment：服务健康、容量、备份、恢复演练、账单、凭据/证书期限、升级安全。观察→诊断→提出 runbook→裁决→执行→独立验证→复盘。Runbook 记录版本、目标、前置检查、允许命令、最大重试/停机、回滚、验收和升级条件；不能从任意日志文本生成特权命令。已授权的低风险服务重启可自动处理，失败停止并报告。生产部署、恢复覆盖数据、购买/销毁、扩大网络范围默认需明确授权。
-## 成本与容量
-以 Resource Broker 联合匹配模型与节点。维护每项目和全局的 CPU/内存/磁盘/并发/时长/网络/云费预算；记录固定费用、流量、存储与未知账单。发现闲置资产仅提出降配/关停建议，需核对依赖、备份与业务影响；不擅自停产。资源紧张可延迟工作、选择已授权等价节点或请求决策。
-## 安全与数据
-节点信任级别、OS 权限、网络、沙箱、秘密访问和数据驻留独立约束。默认专用低权限账户；敏感项目只在满足隔离要求的受信节点执行。云凭据使用最小范围、短期机制（若供应商支持），禁止共享管理员密钥。生产与开发隔离，所有对外动作经过 broker。备份使用 SQLite 一致快照及产物清单，加密、保留期和恢复演练；明确配置恢复点/恢复时间目标，不承诺零数据丢失。
-## Owner 体验
-设备清单、健康、当前任务、授权、资源占用、服务、费用、维护计划、待核对事项及可操作建议。设备异常不自动代表项目失败；报告业务影响与下一步。相关协议见 23-distributed-execution.md。
+# 22 基础设施资产与持续运维
+Owner 登记自有或明确授权 Mac mini、内网 Linux、云主机、GPU、NAS、域名、存储与部署服务。区分 Compute Node、ManagedService、Deployment Target、Storage/Network Asset；资产登记、观察、执行、管理权限分离，不默认把单位设备当个人资源。首版任一合适单机 Control Plane+LocalNode+SQLite；多机单控制面，云部署目标不必有 worker 权限，手机/MacBook 为 Owner 入口。默认不公开控制端。
+注册→范围/所有权确认→资源成本账户与 project grants→必要时安装低权限 Node Agent→只读探测→实际能力/隔离契约测试→启用。排空不接新任务，撤销身份/凭据后核对在途并按授权清理；禁止删除用户数据。
+## Release / Deployment / Service
+Release 是不可变产物 digest、版本、来源和验证；Deployment 关联 service/target/release/previousDeployment、intent、健康标准、回滚方案；生命周期见 04。发布前核对依赖、目标环境、授权、备份/恢复可行性及成本，外部写经 broker；实际健康与版本验证后 CAS 更新 currentDeployment，未知保留旧已知状态并标不确定，核对后处理。回滚是指向已验证 release 的新受授权部署，旧历史保留。ManagedService 记录 desired/observed、endpoint/domain/cert expiry、dependencyRefs、credentialRefs、maintenancePolicy、currentDeployment、health probe、成本，禁止依赖环（或显式声明外部依赖）。不自建 CI/CD，复用外部工具回执。
+## 自主维护
+MaintenancePolicy 指定健康检查、容量、备份、恢复演练、凭据/证书、账单、升级、安全期限及阈值；创建普通 Commitment。Runbook 版本冻结，限定资源、动作、前置条件、最大停机/重试、回滚、验收与升级。观察→诊断→裁决→运维→独立验证→复查，沿统一经营循环。低风险已授权恢复自动；生产、覆盖恢复、云购置/销毁、网络扩权需 Owner，闲置仅建议并核对依赖。监控/备份/资源容量受预算（11），不无限阻塞业务。备份 SQLite 一致快照+artifact manifest，加密、保留期与 RPO/RTO 由 Owner 配置，恢复演练核验，不承诺零丢失。节点信任、秘密及故障协议见 05/23。

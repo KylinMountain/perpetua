@@ -1,18 +1,5 @@
-# 21 Analytics & Experiment — 业务数据、效果评估与实验治理
-
-## Metric Registry
-MetricDefinition: metricId/version、业务含义、单位、数据类型、分子分母、聚合规则、时间窗口/时区、维度、来源、可比较条件、数据延迟、缺失及修订策略。百分比必须有明确分母；分母为零则 undefined。累计量与窗口增量分开；不能将不同平台或重叠用户简单相加。
-MetricObservation: definitionVersion、account/project、windowStart/end、dimensions、value or unknown、sampleSize（若可用）、observedAt、sourceRevision、quality flags、evidenceRef/hash。原始数据按隐私与保留策略保存；派生数据可重算。去重使用账号、指标版本、窗口、维度和源 revision；修订追加并指向旧值，迟到数据触发必要重评。unknown、not_available、not_mature、zero 分别表示。
-
-## 基线与诊断
-优先比较同指标版本、相同渠道、同类受众与相同发布后年龄的历史样本。Baseline 记录样本选择、窗口、统计量、样本量、异常处理及局限。首版使用可重复的 SQL/确定性计算：绝对差、相对差（基线非零）、滚动中位数、趋势和预设阈值；模型用于解释和提出假设，不生成原始指标或代替计算。季节性、平台变化、样本偏差、延迟和外部事件均需注明。数据不足不判定具体低流量原因。
-
-## Experiment Protocol
-ExperimentProposal 包含 goalId、hypothesis、evidenceIds、主要指标版本、基线、最小有意义变化、分配单位、对照方案、观察窗口、样本要求、guardrails、预算、停止条件、预期风险、负责人。设计和分析规则在开始前冻结；修改产生新版本并经裁决。优先随机对照（可行且合规），否则采用匹配对照、前后比较或探索观察并明确归因限制。避免重复检验、选择性报告和同时更改多变量后声称单变量因果。样本量不足或窗口未成熟则 inconclusive；不得虚构显著性。
-实验状态 proposed→authorized→running→observing→analyzing→concluded/stopped。Guardrail 触发时停止新增行为，记录在途资源并恢复/回滚可逆变更（须授权）。分析结论 improved/no_effect/harmful/inconclusive，记录效应值、适用时的不确定区间、数据质量、实际成本和局限。独立 verifier 复算指标；模型建议与确定性结果分栏。所有失败、无结论和提前停止实验均保存。
-## 业务成果
-Output 是可验证产物与动作回执；BusinessOutcome 是目标关联的指标变化及证据、归因等级（observational/quasi_experimental/randomized 等）、不确定性与成本。只有符合冻结标准才可确认目标贡献；自然增长不自动归功于运营。复盘提出下一轮行动、产品反馈或等待，经验候选须经验证后进入 Procedural Memory。
-## 运营报告契约
-每个报告包含项目/目标、窗口、指标值与定义、基线及差距、质量/更新时间、已交付内容、活动支出、实验结论与限制、用户反馈、后续承诺和必要 Owner 决策。未知数据明确呈现；同一异常按 Attention policy 聚合。支持查询原始证据和重算路径。
-## 测试
-合成数据覆盖累计/增量、零分母、缺失值、重复、晚到、修订、跨时区、不同口径、低样本、护栏触发、无结论、归因错误与跨项目隐私。真实数据验证需合法授权与来源可追溯；不以模拟数据证明实际渠道有效。
+# 21 业务指标与实验
+MetricDefinition: key/version、意义、unit、分子分母、aggregation、window/timezone、dimensions、来源、可比条件、数据延迟与修订规则。分母零则 undefined；累计与增量分开，不叠加重叠用户。
+MetricSubjectRef={kind: project|channel|publication|campaign|experiment|service|release, id, projectId}；跨主体聚合必须明确关系与去重口径。MetricObservation: definitionVersion, subjectRef, account, windowStart/end, dimensions, value|unknown, sampleSize?, observedAt, sourceRevision, evidenceRef, quality. 唯一 key 含主体与 revision；更正追加 supersedes，当前读模型选有效最新 revision 而非重复累加。unknown/not_available/not_mature/zero 区分。原始来源依隐私保留。
+Baseline 冻结样本、窗口、统计量、样本量、可比条件、异常处理。优先同口径/渠道/受众/发布后年龄；确定性 SQL 计算差值、基线非零的相对差、中位数、趋势、阈值，模型解释及提出假设，不创造数据。自然波动、选择偏差、平台/季节变化与低样本注明。
+ExperimentProposal: hypothesis, evidence, goal/subject, primary metricVersion, baseline, meaningful change, allocation unit, control, window, sample requirement, guardrails, cost, stop rules, risk, owner。开始前冻结设计与分析规则，改动新版本经裁决。随机对照优先可行合规，否则匹配、前后或观察，明确归因限制；禁止选择性报告/无效重复检验。护栏触发停止新增操作、核对在途，回滚须授权。结论 improved/no_effect/harmful/inconclusive，记录效应、不确定区间（适用时）、数据质量、实际成本、限制；样本不足/未成熟不编造显著性。独立复算。业务 Outcome 绑定目标、subject、窗口、证据、归因等级 observational/quasi_experimental/randomized；自然增长不自动归功运营。修订追加 Outcome 与报告更正。实验记录失败与无结论，经验按 12 验证。

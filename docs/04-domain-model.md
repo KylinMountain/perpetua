@@ -1,70 +1,51 @@
-# 03 领域模型与生命周期
-所有聚合包含 id、version、createdAt、updatedAt；归属实体必须具备 ownerId/projectId。时间 UTC，金额整数最小单位，未知值显式表示。
-| 实体 | 必需属性 | 语义 |
+# 04 权威领域模型
+实体均含 id、version、时间戳及适用 owner/project scope；关联使用复合外键；事实、推测、提议、裁决、产物、成果分离。金额整数最小单位；时间 UTC，周期明确时区；unknown 显式。
+| 聚合 | 关键字段 | 权威状态 |
 |---|---|---|
-| Portfolio | ownerId, priorities, resourcePolicy | 多项目组合 |
-| Project | charter, workspaceRefs, stewardId, health | 持久经营责任 |
-| Goal | parentId?, baseline, target, criteria, priority, reviewAt | 长期目标及可验证子目标 |
-| Observation | source, capturedAt, evidenceRef, freshness | 已观察事实，不是推测 |
-| Plan | goalId, snapshotVersion, alternatives, rationale, steps | 有版本的候选行动 |
-| Task | planId, goalId, deliverable, criteria, dependencies, risk | 可验收的工作单元 |
-| Dispatch | taskId, attempt, adapter, sessionRef, leaseEpoch | 执行尝试 |
-| Mandate | scope, actions, expiry, constraints, policyVersion | Owner 授权 |
-| Decision | proposalDigest, verdict, reason, policyVersion | 冻结的裁决 |
-| Approval | requestDigest, owner, expiresAt, verdict | 指定动作批准 |
-| Reservation | account, dimensions, amount, period, state | 资源预留 |
-| Evidence | provenance, hash, observedAt, artifactRef | 不可变证据引用 |
-| Evaluation | criteriaVersion, evidenceIds, verdict, verifier | 验收记录 |
-| Outcome | goalId, evaluationId, contribution, uncertainty | 有证据的目标贡献 |
-| MemoryRecord | kind, sourceRefs, validity, supersedes | 可追溯知识 |
-## 状态机
-Project: draft → active ↔ paused → archived；health 独立 healthy/stalled/blocked/degraded。Goal: proposed → active → achieved/abandoned；active 可暂停；achieved 需 Outcome 支持。Plan: proposed → admitted/rejected/superseded。Task: proposed → authorized → queued → running → verifying → accepted；可进入 blocked/failed/cancelled；重试须新 Dispatch 与新裁决。Dispatch: queued → claimed → running → succeeded/failed/cancelled/unknown；unknown 必须 reconcile，不允许简单等同失败。Approval: pending → approved/rejected/expired/withdrawn；仅一次消费或明确授权可重复。Reservation: held → settled/released；不确定成本进入 pending_reconciliation 并保持风险敞口。
-## 约束
-Task accepted 不代表 Goal achieved；Project active 不意味着有任务运行；等待审批是依赖关系而非全局锁；一条外部事件可以关联多个项目，但权限按项目分别验证。过期或被替代计划不得创建新任务。历史记录追加不可静默重写；更正以新版本及原因记录。
-
-## v2：补充聚合、状态及不变量
-| 聚合 | 关键字段 | 生命周期 |
+| Portfolio | priorities, resourcePolicy | owner 管理 |
+| Employee | ownerId, roleRefs, capabilityRefs | configured/active/suspended/retired |
+| Project | charterRevision, workspaceRefs, health | draft/active/paused/archived |
+| Idea | origin, text, linkedProject | captured/triaged/proposed/parked/converted/discarded |
+| Charter | project, goals, delegation, budgets, constraints | draft/active/superseded |
+| Responsibility | employeeId, projectId, charterRevision, reviewAt | proposed/active/paused/transferring/ended |
+| Goal | responsibilityId, kind, parentId, criteria, baseline, target, reviewAt, stopCondition | proposed/active/paused/achieved/abandoned |
+| Commitment | responsibilityId, goalId, kind, deliverable, dueCondition, criteria, reviewAt | pending/overdue/fulfilled/waived/cancelled |
+| OperatingCycle | responsibilityId, generation, triggerIds, snapshot, step, nextWake | queued/running/waiting/completed/failed/superseded |
+| Plan | goalId, snapshotVersion, steps, alternatives | proposed/admitted/rejected/superseded |
+| Task | planId, goalId, dependencies, criteria, risk | proposed/authorized/queued/running/verifying/accepted/blocked/failed/cancelled |
+| Dispatch | taskId, attempt, adapter, leaseOwner, leaseEpoch, incarnation, sessionRef | queued/claimed/running/succeeded/failed/cancelled/unknown |
+| Session | dispatchId or cycleId, cursor, contextVersion | starting/active/interrupted/waiting/closed/unknown |
+| Mandate | scope, action, expiry, constraints, policyVersion | active/revoked/expired |
+| Decision | commandDigest, verdict, reasons, policyVersion | immutable |
+| Approval | digest, owner, expiry, consumption | pending/approved/rejected/expired/withdrawn/consumed |
+| ResourceAccount | resourceRef, dimension, unit, window, limit, confidence | available/limited/unknown/disabled |
+| Reservation | dispatchId, resourceAccount, amount, state | held/pending_reconciliation/settled/released |
+| Evidence/Evaluation/Outcome | provenance, hash / criteriaVersion, verdict / goalId, contribution | append-only evidence and verdict, corrections linked |
+| Observation | source, externalId, freshness, evidenceRef | current/stale/unknown |
+| IntegrationInstance/Subscription | driver/version, capabilities, projectGrants / scope,cursor | configured/enabled/degraded/paused/revoked |
+| MemoryRecord/Episode | kind, scope, sources, validity | candidate/validated/superseded/withdrawn as applicable |
+| AttentionRequest | digest, dependencyIds, urgency, reviewAt | pending/delivered/resolved/expired/withdrawn |
+## 专业领域（复用核心状态与执行）
+| 实体 | 关键字段 | 权威状态 |
 |---|---|---|
-| Employee | ownerId, role, capabilityRefs, charterVersion, responsibilityIds | configured/active/suspended/retired |
-| AgentProfile | employeeId, skills, adapterRequirements, version | enabled/disabled |
-| Idea | ownerId, origin, text, disposition, linkedProjectId | captured/triaged/proposed/parked/converted/discarded |
-| Responsibility | projectId, employeeId, charterVersion, scope, reviewAt | proposed/active/paused/transferring/ended |
-| Commitment | responsibilityId, goalId, dueCondition, deliverable, criteria, nextReviewAt | pending/fulfilled/overdue/waived/cancelled |
-| Charter | projectId, ownerId, revision, goals, delegation, budgets, constraints | draft/active/superseded |
-| OperatingCycle | projectId, employeeId, generation, triggerIds, snapshotVersion, step, nextWake | queued/running/waiting/completed/failed/superseded |
-| Source / Subscription | identity, scope, cursor, freshness, projectId | enabled/degraded/paused/revoked |
-| Session | dispatchId or cycleId, adapterRef, cursor, contextVersion | starting/active/interrupted/waiting/closed/unknown |
-| ResourceAccount | providerRef, unit, window, limit, confidence, observedAt | available/limited/unknown/disabled |
-| AttentionRequest | decisionDigest, dependencyIds, urgency, reviewAt, deliveryKey | pending/delivered/resolved/expired/withdrawn |
-Goal 新增 kind、cyclePolicy、metricDefinition、baselineEvidence、stopCondition、strategyVersion、parentGoalId。Achievement 一次完成；Maintenance/Growth/Recurring 按窗口记录评价并保持 active；Research 依据可证伪问题与证据结论结束；Exploratory 有预算、期限和继续/停止裁决。目标层级禁止循环，冲突进入治理决策。目标或章程修订使依赖旧版本的未执行计划失效，运行中任务按风险重新裁决。Commitment 到期未满足自动 overdue 并安排复盘，不自动取消或伪造完成。
-同一责任仅有一名当前 accountable Employee；转交原子更新归属与 generation，旧周期不可再提交决策。Agent/Profile/Session 不拥有长期责任；Employee 退休须先处理所有责任。项目隔离以 ownerId/projectId 复合约束维护，不能借 Memory 或事件关联跨授权访问。
-
-## v3：组织与运营领域扩展
-| 实体 | 必要字段与关系 | 生命周期 |
-|---|---|---|
-| Department | ownerId, function, roleIds, enabled | enabled/disabled |
-| Role | departmentId, responsibilities, capabilityRequirements, delegationPolicyRef | active/retired |
-| RoleAssignment | employeeId or agentProfileId, roleId, projectId, scope, version | proposed/active/revoked |
-| WorkRequest | fromRole, toRole, goalId, taskId, expectedDeliverable, criteria | proposed/accepted/blocked/completed/cancelled |
-| ChannelAccount | projectId, provider, externalAccountId, scopes, credentialRef, capabilities | configured/active/degraded/revoked |
-| MetricDefinition | key, version, unit, aggregation, window, source, denominator, dimensions | draft/active/retired |
-| MetricObservation | metricVersion, channelId, windowStart/end, value or unknown, observedAt, revision, evidenceId | provisional/final/corrected |
-| ContentItem | projectId, goalId, channelId, revision, artifactHash, publicationRef | idea/draft/review/approved/scheduled/publishing/published/unknown/withdrawn |
-| Campaign | goalId, channelIds, budgetRef, contentIds, baselineRef, observationWindow | proposed/authorized/running/observing/reviewed/cancelled |
-| Experiment | hypothesis, metricVersion, baseline, design, guardrails, costLimit, window, verdict | proposed/authorized/running/observing/analyzing/concluded/stopped |
-| Feedback | source, externalId, projectId, evidenceRef, category, disposition | captured/triaged/linked/dismissed |
-| BusinessOutcome | goalId, metricVersion, window, baseline, observedChange, attributionConfidence, evidenceIds | assessed/corrected |
-发布和实验状态不得仅依据模型自述推进；未知外部结果进入 reconcile。RoleAssignment 不产生 Mandate；所有跨职能请求均需权限、预算和依赖检查。指标版本与实验设计冻结，修订追加新记录，不覆盖历史。BusinessOutcome 是 Outcome 的业务度量类型，不另设竞争性权威状态。
-
-## v4：基础设施领域
-| 实体 | 关键字段 | 生命周期 |
-|---|---|---|
-| Asset | ownerId, provider, externalRef, ownership, allowedProjects, costAccount | proposed/registered/retired |
-| Node | assetId, nodeId, identityVersion, trustProfile, capabilitiesVersion, lastHeartbeat | enrolling/ready/draining/offline/quarantined/revoked |
-| NodeCapability | nodeId, os/arch, toolVersions, isolation, resourceCapacity, observedAt | observed/stale/unsupported |
-| ExecutionEnvironment | nodeId, projectId, workspaceRef, isolationProfile, credentialScope | preparing/ready/in_use/cleanup/quarantined |
-| Placement | dispatchId, nodeId, capabilityVersion, resourceReservationIds, leaseEpoch | reserved/claimed/running/released/unknown |
-| ManagedService | assetId, projectId, serviceRef, desiredState, observedState, runbookVersion | registered/active/degraded/paused/retired |
-| Artifact | dispatchId, projectId, digest, bytes, mediaType, storageRef, provenance | staged/verified/retained/deleted |
-| MaintenanceCommitment | commitmentId, asset/serviceRef, checkPolicy, nextReviewAt | 复用 Commitment 状态 |
-Asset 不必对应计算节点（例如域名、对象存储或部署目标）；节点健康不等于可信或具备执行权限。Node 身份、Role、能力声明均不授予 Mandate。Placement 绑定 Dispatch 尝试、节点和 fencing epoch；任一版本变化须在启动前复查。服务期望状态与实际状态分离。
+| Department/Role/RoleAssignment | function, responsibilities, projectScope, version | enabled/disabled or active/revoked |
+| WorkRequest | from/to, taskId, goalId, criteria, dependencies | proposed/accepted/blocked/completed/cancelled |
+| ChannelAccount/ChannelStrategy | integrationRef, accountScope, audience, editorialPolicy, version | configured/active/paused/revoked; strategy draft/active/superseded |
+| Content/ContentRevision | projectId, immutable artifactHash, revision | idea/draft/review/ready/archived; revisions immutable |
+| Publication | contentRevisionId, channelAccountId, intentId, externalId, target, approvalRef | proposed/authorized/scheduled/publishing/published/failed/unknown/cancelled/withdrawn |
+| MeasurementSpec | commitmentId, publication/campaign subject, metricVersion, window, retryDeadline, nextReviewAt | no independent state; Commitment authoritative |
+| Campaign | goalId, publicationIds, budget, baseline, window | proposed/authorized/running/observing/reviewed/cancelled |
+| MetricDefinition/MetricObservation | metricVersion, subjectRef, window, dimensions, value, sourceRevision | definition active/retired; immutable observation with quality/revision |
+| Experiment | hypothesis, designRevision, primaryMetric, guardrails, budget | proposed/authorized/running/observing/analyzing/concluded/stopped |
+| Feedback/Opportunity | source evidence, scope, hypothesis, disposition | captured/triaged/linked/parked/dismissed |
+| BusinessOutcome | outcomeId, subject, window, attribution, baseline | Outcome subtype, no competing verdict |
+| Asset/Node | ownership, externalRef, projectGrants / identityVersion, capabilitiesVersion, trust, heartbeat | asset registered/retired; node enrolling/ready/draining/offline/quarantined/revoked |
+| Placement | dispatchId, nodeId, capabilityVersion, capacityHoldRefs | held/release_pending/released only; no execution state or lease authority |
+| ExecutionEnvironment | node, project, workspace, isolation | preparing/ready/in_use/cleanup/quarantined |
+| ManagedService | asset, desiredState, observedState, maintenancePolicy, currentDeploymentRef | registered/active/degraded/paused/retired |
+| Release/Deployment | artifact digest, version / service, target, release, intent, previousDeployment | release immutable; deployment proposed/authorized/deploying/verified/failed/unknown/rolled_back |
+| Artifact | digest, bytes, project, producer, storageRef | staged/verified/retained/deleted |
+| FinanceEntry | sourceReceipt, project/allocation, currency, amount, kind | append-only posted/correction; unknown exposure separate |
+## 状态与权威约束
+Goal 类型见 14：持续目标按窗口评价不自动 achieved。每项责任唯一 accountable Employee；转交更新 generation。任务 accepted 仅表示冻结标准通过，不等于目标完成。Task 重试须新 Dispatch/attempt；Dispatch 是唯一执行状态，Placement 只管理容量绑定，Session 只记录上下文。Dispatch queued→claimed→running→terminal/unknown；unknown 仅经可信核对转 terminal，不允许自动转 queued。过期授权或计划不得启动新动作。Approval 仅由授权主体裁决，单次消费与 intent 同事务；拒绝及撤回不删除审计。所有外部动作使用唯一 intent，实际结果 unknown 禁止盲重放。
+Content 创作状态不被发布、测量覆盖。Publication 独立于 Content，一稿可多账号多次发布；每次 intent 绑定不可变 revision 与授权。published/withdrawn 是历史事实；编辑/撤回为新受治理动作。测量窗口一个 Commitment，具 MeasurementSpec；晚到数据更正 Outcome/报告而非重写已兑现承诺。ManagedService desired/observed 分离；currentDeployment 仅验证后 CAS 更新。Role、Node、Integration、记忆均非授权来源。完整转换 guard、SQL/JSON Schema 和 fixtures 在 M0 按本契约实现，不能凭空新增竞争状态。
