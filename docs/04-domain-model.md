@@ -38,3 +38,20 @@ Task accepted 不代表 Goal achieved；Project active 不意味着有任务运�
 | AttentionRequest | decisionDigest, dependencyIds, urgency, reviewAt, deliveryKey | pending/delivered/resolved/expired/withdrawn |
 Goal 新增 kind、cyclePolicy、metricDefinition、baselineEvidence、stopCondition、strategyVersion、parentGoalId。Achievement 一次完成；Maintenance/Growth/Recurring 按窗口记录评价并保持 active；Research 依据可证伪问题与证据结论结束；Exploratory 有预算、期限和继续/停止裁决。目标层级禁止循环，冲突进入治理决策。目标或章程修订使依赖旧版本的未执行计划失效，运行中任务按风险重新裁决。Commitment 到期未满足自动 overdue 并安排复盘，不自动取消或伪造完成。
 同一责任仅有一名当前 accountable Employee；转交原子更新归属与 generation，旧周期不可再提交决策。Agent/Profile/Session 不拥有长期责任；Employee 退休须先处理所有责任。项目隔离以 ownerId/projectId 复合约束维护，不能借 Memory 或事件关联跨授权访问。
+
+## v3：组织与运营领域扩展
+| 实体 | 必要字段与关系 | 生命周期 |
+|---|---|---|
+| Department | ownerId, function, roleIds, enabled | enabled/disabled |
+| Role | departmentId, responsibilities, capabilityRequirements, delegationPolicyRef | active/retired |
+| RoleAssignment | employeeId or agentProfileId, roleId, projectId, scope, version | proposed/active/revoked |
+| WorkRequest | fromRole, toRole, goalId, taskId, expectedDeliverable, criteria | proposed/accepted/blocked/completed/cancelled |
+| ChannelAccount | projectId, provider, externalAccountId, scopes, credentialRef, capabilities | configured/active/degraded/revoked |
+| MetricDefinition | key, version, unit, aggregation, window, source, denominator, dimensions | draft/active/retired |
+| MetricObservation | metricVersion, channelId, windowStart/end, value or unknown, observedAt, revision, evidenceId | provisional/final/corrected |
+| ContentItem | projectId, goalId, channelId, revision, artifactHash, publicationRef | idea/draft/review/approved/scheduled/publishing/published/unknown/withdrawn |
+| Campaign | goalId, channelIds, budgetRef, contentIds, baselineRef, observationWindow | proposed/authorized/running/observing/reviewed/cancelled |
+| Experiment | hypothesis, metricVersion, baseline, design, guardrails, costLimit, window, verdict | proposed/authorized/running/observing/analyzing/concluded/stopped |
+| Feedback | source, externalId, projectId, evidenceRef, category, disposition | captured/triaged/linked/dismissed |
+| BusinessOutcome | goalId, metricVersion, window, baseline, observedChange, attributionConfidence, evidenceIds | assessed/corrected |
+发布和实验状态不得仅依据模型自述推进；未知外部结果进入 reconcile。RoleAssignment 不产生 Mandate；所有跨职能请求均需权限、预算和依赖检查。指标版本与实验设计冻结，修订追加新记录，不覆盖历史。BusinessOutcome 是 Outcome 的业务度量类型，不另设竞争性权威状态。

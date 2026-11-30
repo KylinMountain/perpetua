@@ -20,3 +20,7 @@ Perceive：读取具时效的 Observation，生成不可变 snapshot；Recall：
 周期类型：事件响应、常规经营、战略复盘、任务结果反思、记忆整理。战略复盘提出建议，不自动改 Owner 战略。每轮设置最大模型调用、时限、候选数与连续无成果阈值；超过上限保存 checkpoint 并退避。禁止无差别扫描所有项目、无限自唤醒。默认连续三次重复失败重新规划，仍失败则有条件等待或升级。
 Planning proposal 结构：snapshotVersion, responsibilityId, goalId, commitmentIds, gapEvidenceIds, alternatives, expectedOutcome, criteria, resourceUpperBounds, risk, dependencies, stopCondition, nextReviewAt。候选哈希去重，计划只可引用有效目标与事实；过时 snapshot 重新评估。拒绝无明确价值依据的候选。
 Portfolio 调度先检查责任、承诺截止、依赖、资源和风险，再按 Owner priority band、到期紧迫度、等待 aging、预计价值/成本（仅同档辅助）和稳定 ID 排序。设每项目并发与保留份额，避免新想法自动抢占承诺；资源不足时提出取舍，不擅自改变战略。Goal Engine 按目标类型与窗口计算 gap，持续目标保持 active；冲突交 Governance。
+
+## v3：跨职能经营与增长闭环
+每次经营轮次根据 Charter 和目标差距选择所需职能：Product 识别用户价值与采用障碍，Research 提供外部证据，Engineering 交付，QA 独立验收，Operations 推广与社区，Analytics 观察/评估。Chief of Staff 负责跨部门依赖、优先级、资源、最终经营报告，责任仍归 accountable Employee。WorkRequest 转换为已有计划和任务，避免部门之间无限转派；交接须有产物、证据、验收、截止和接收方，超时回到经营轮次。
+Growth Loop：感知指标→发现差距→分析事实和可能原因→提出假设→批准实验→实施→观察→复盘→更新产品/运营计划或等待。发布/上线后必须创建测量承诺及持久唤醒，不能发布后结束责任。数据缺失时优先补测量能力；数据成熟前不反复调用模型。业务低表现可形成研发/产品候选需求，但仍经组合优先级和治理裁决。

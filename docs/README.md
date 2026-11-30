@@ -23,3 +23,6 @@
 
 ## v2 修订入口
 新增详细设计：[Employee 与责任](14-employee.md)、[Observation](15-observation.md)、[Owner Experience](16-owner-experience.md)、[验收矩阵](17-acceptance.md)、[Review 整改追踪](18-review-v2.md)。原主文档 v2 章节优先于旧冲突表述；后续实现以本目录为准。旧阶段记录仅供历史追溯。外部源码论证尚未全部完成，不得标记最终定稿或宣称实现。
+
+## v3 经营职能扩展
+新增 [组织职能](19-organization.md)、[运营与增长](20-operations.md)、[数据分析与实验](21-analytics-experiment.md)。v3 扩展 v2，不替代责任、权限、资源与 Runtime 基础；如发生冲突以较新章节为准。验收矩阵扩展至 A39。

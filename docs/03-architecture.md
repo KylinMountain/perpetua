@@ -51,3 +51,21 @@ flowchart TD
 ```
 Employee Core 拥有持久责任、认知周期、Goal Engine、Portfolio Planner；Governance 拥有所有权威变更、授权、审批、风险、资源、成果裁决；Runtime 拥有事件传递、定时、执行租约、Session 和恢复。Observation 只提交事实；Memory 只提供上下文；Reference Monitor 位于副作用实际发生处，而非仅在 planner 外层。Control API 是 UI 与自然语言渠道唯一写入入口。Resource Broker 与 Governance 同事务维护资源预留；Verifier 不共享 Worker 写权限。单机模块化单体仍为默认，模块名非微服务承诺。
 设计依赖外部源码证据见 02-reference-research.md；不得为兼容 Perpetua 当前实现改变上述边界。
+
+## v3：组织职能与业务反馈（扩展 v2）
+Employee Core 增加 Organization/Role Registry、跨职能工作协调、Operations Planner 与 Business Review；Observation 扩展 Metric/Channel Connector；Memory 保存内容、活动、实验和用户反馈；Governance 增加发布、账号、推广支出、数据隐私与实验风险裁决。Analytics 负责可重复计算和数据质量，模型只辅助解释与提出假设。Experiment 使用现有 Task/Dispatch/Outcome 及证据管道，不另建绕过治理的执行系统。
+```mermaid
+flowchart LR
+ C[Chief of Staff / Employee] --> P[Product / Research]
+ C --> E[Engineering / QA]
+ C --> O[Operations]
+ P --> E
+ E --> O
+ O --> G[Governance / Action Broker]
+ G --> H[Channels / Product]
+ H --> S[Metric Sources / Feedback]
+ S --> A[Analytics / Experiment Review]
+ A --> C
+ A --> P
+```
+Department 是职责分组，Role 是能力与责任约束；按需调度 Agent，不为每个部门维持常驻进程。所有经营行为共享同一治理内核与持久 Runtime。详细设计见 19-organization.md、20-operations.md、21-analytics-experiment.md。
