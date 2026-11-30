@@ -198,6 +198,88 @@ const migrations = [
     FOREIGN KEY(owner_id, project_id, evaluation_id) REFERENCES evaluations(owner_id, project_id, id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE employees (
+    owner_id TEXT PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    UNIQUE(owner_id, id)
+  ) STRICT;
+
+  CREATE TABLE responsibilities (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    id TEXT NOT NULL UNIQUE,
+    employee_id TEXT NOT NULL,
+    charter_revision INTEGER NOT NULL CHECK(charter_revision > 0),
+    generation INTEGER NOT NULL CHECK(generation > 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id, project_id),
+    FOREIGN KEY(owner_id, project_id) REFERENCES projects(owner_id, id),
+    FOREIGN KEY(owner_id, employee_id) REFERENCES employees(owner_id, id)
+  ) STRICT;
+  INSERT INTO employees SELECT owner_id, lower(hex(randomblob(16))), min(created_at)
+    FROM projects WHERE state IN ('active', 'paused') GROUP BY owner_id;
+  INSERT INTO responsibilities SELECT p.owner_id, p.id, p.steward_id, e.id, 1, 1, p.created_at, p.updated_at
+    FROM projects p JOIN employees e ON e.owner_id=p.owner_id WHERE p.state IN ('active', 'paused');
+
+  CREATE TABLE ideas (
+    owner_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    proposed_project_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK(version > 0),
+    created_at INTEGER NOT NULL,
+    converted_project_id TEXT,
+    PRIMARY KEY(owner_id, id),
+    FOREIGN KEY(owner_id, converted_project_id) REFERENCES projects(owner_id, id)
+  ) STRICT;
+
+  ALTER TABLE goals ADD COLUMN kind TEXT NOT NULL DEFAULT 'achievement'
+    CHECK(kind IN ('achievement','maintenance','growth','research','recurring','exploratory'));
+  CREATE UNIQUE INDEX outcomes_scope_id ON outcomes(owner_id, project_id, id);
+  CREATE TABLE goal_achievements (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    goal_version INTEGER NOT NULL,
+    outcome_id TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id, project_id, goal_id, goal_version),
+    FOREIGN KEY(owner_id, project_id, goal_id) REFERENCES goals(owner_id, project_id, id),
+    FOREIGN KEY(owner_id, project_id, outcome_id) REFERENCES outcomes(owner_id, project_id, id)
+  ) STRICT;
+
+  CREATE TABLE commitments (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    goal_version INTEGER NOT NULL,
+    deliverable TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    evaluation_id TEXT,
+    PRIMARY KEY(owner_id, project_id, id),
+    FOREIGN KEY(owner_id, project_id) REFERENCES responsibilities(owner_id, project_id),
+    FOREIGN KEY(owner_id, project_id, goal_id) REFERENCES goals(owner_id, project_id, id),
+    FOREIGN KEY(owner_id, project_id, evaluation_id) REFERENCES evaluations(owner_id, project_id, id)
+  ) STRICT;
+
+  CREATE TRIGGER dispatch_state_guard BEFORE UPDATE OF state ON dispatches
+  WHEN OLD.state<>NEW.state AND NOT (
+    (OLD.state='queued' AND NEW.state IN ('running','cancelled'))
+    OR (OLD.state='running' AND NEW.state IN ('succeeded','failed','cancelled','unknown'))
+  ) BEGIN SELECT RAISE(ABORT, 'invalid dispatch transition'); END;
+
+  CREATE TRIGGER task_state_guard BEFORE UPDATE OF state ON tasks
+  WHEN OLD.state<>NEW.state AND NOT (
+    (OLD.state='queued' AND NEW.state IN ('running','cancelled'))
+    OR (OLD.state='running' AND NEW.state IN ('verifying','failed','cancelled','unknown'))
+    OR (OLD.state='verifying' AND NEW.state IN ('accepted','failed'))
+  ) BEGIN SELECT RAISE(ABORT, 'invalid task transition'); END;
+  `,
 ];
 
 export class Storage {

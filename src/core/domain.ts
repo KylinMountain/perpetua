@@ -1,25 +1,37 @@
 import { z } from 'zod';
 
 export const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/);
-const title = z.string().trim().min(1).max(160);
-const description = z.string().trim().min(1).max(8_000);
+const title = z.string().min(1).max(160).regex(/\S/).trim();
+const description = z.string().min(1).max(8_000).regex(/\S/).trim();
 const nat = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const positive = nat.min(1);
 export const fixtureAction = 'fixture.write';
+const goalKindSchema = z.enum(['achievement', 'maintenance', 'growth', 'research', 'recurring', 'exploratory']);
 
 export const criterionSchema = z.strictObject({
   kind: z.literal('fixtureValue'),
   expected: z.string().min(1).max(8_000),
 });
 
+const goalInput = z.strictObject({
+  goalId: id, title, baseline: description, target: description, criteria: criterionSchema, reviewIntervalMs: positive,
+  kind: goalKindSchema.optional(),
+});
+const charterInput = z.strictObject({ purpose: description, reportIntervalMs: positive });
+const projectInput = z.strictObject({ title, workspace: description });
 const request = z.strictObject({ commandId: id, projectId: id, version: z.literal(1) });
 const existing = request.extend({ expectedVersion: positive });
 export const ownerCommandSchema = z.discriminatedUnion('type', [
-  request.extend({ type: z.literal('CreateProject'), payload: z.strictObject({ title, workspace: description }) }),
-  existing.extend({ type: z.literal('ActivateCharter'), payload: z.strictObject({ purpose: description, reportIntervalMs: positive }) }),
-  existing.extend({ type: z.literal('SetGoal'), payload: z.strictObject({
-    goalId: id, title, baseline: description, target: description, criteria: criterionSchema, reviewIntervalMs: positive,
+  request.extend({ type: z.literal('CreateProject'), payload: projectInput }),
+  request.extend({ type: z.literal('CaptureIdea'), payload: z.strictObject({ ideaId: id, text: description }) }),
+  request.extend({ type: z.literal('ConfirmCharter'), payload: z.strictObject({
+    ideaId: id, ideaVersion: positive, project: projectInput, charter: charterInput, goal: goalInput,
+    commitment: z.strictObject({ id, deliverable: description, dueAt: positive }),
+    units: nat,
   }) }),
+  existing.extend({ type: z.literal('ActivateCharter'), payload: charterInput }),
+  existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
+  existing.extend({ type: z.literal('VerifyOutcome'), payload: z.strictObject({ goalId: id, outcomeId: id }) }),
   existing.extend({ type: z.literal('SetBudget'), payload: z.strictObject({ units: nat }) }),
   existing.extend({ type: z.literal('UpdatePriority'), payload: z.strictObject({ priority: nat.max(3) }) }),
   existing.extend({ type: z.literal('GrantMandate'), payload: z.strictObject({
@@ -29,6 +41,10 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('PauseProject'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('ResumeProject'), payload: z.strictObject({}) }),
 ]);
+
+export function ownerCommandJsonSchema() {
+  return z.toJSONSchema(ownerCommandSchema, { io: 'input', target: 'draft-2020-12' });
+}
 
 export type OwnerCommand = z.infer<typeof ownerCommandSchema>;
 export type Criterion = z.infer<typeof criterionSchema>;
@@ -62,6 +78,8 @@ export type Goal = {
   criteria: Criterion;
   reviewIntervalMs: number;
   version: number;
+  kind: z.infer<typeof goalKindSchema>;
+  achieved: boolean;
 };
 
 export type ProjectScope = { ownerId: string; projectId: string };
@@ -73,6 +91,7 @@ export type PlanningInput = ProjectScope & {
   goals: Goal[];
   reasons: string[];
   authorizedGoalIds: string[];
+  responsibility: { id: string; employeeId: string; generation: number };
 };
 
 export type Plan = {

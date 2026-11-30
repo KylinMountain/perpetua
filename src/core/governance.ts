@@ -14,7 +14,7 @@ type ProjectRow = {
 };
 type GoalRow = {
   id: string; title: string; baseline: string; target: string; criteria: string;
-  review_interval_ms: number; version: number;
+  review_interval_ms: number; version: number; kind: Goal['kind']; achieved: number;
 };
 type DecisionRow = {
   id: string; digest: string; verdict: Decision['verdict']; reason: string; entity_version: number | null;
@@ -66,7 +66,7 @@ export class Governance {
         decisionId, ownerId, command.commandId, command.projectId, command.type, digest,
         outcome.verdict, outcome.reason, outcome.entityVersion, now,
       );
-      if (outcome.verdict === 'allow') {
+      if (outcome.verdict === 'allow' && command.type !== 'CaptureIdea') {
         this.recordEvent(scope, command.type, decisionId, { entityVersion: outcome.entityVersion }, now);
         this.wake(scope, now, command.type);
       }
@@ -84,22 +84,36 @@ export class Governance {
         .get(ownerId, row.id);
       const wake = db.prepare('SELECT due_at, generation, reasons FROM wakeups WHERE owner_id=? AND project_id=? AND pending=1')
         .get(ownerId, row.id);
-      const tasks = db.prepare(`SELECT id, goal_id AS goalId, goal_version AS goalVersion, state, updated_at AS updatedAt
-        FROM tasks WHERE owner_id=? AND project_id=? ORDER BY created_at, id`).all(ownerId, row.id);
-      const outcomes = db.prepare(`SELECT goal_id AS goalId, goal_version AS goalVersion,
+      const tasks = db.prepare(`SELECT t.id, t.goal_id AS goalId, t.goal_version AS goalVersion,
+        CASE WHEN t.state='unknown' THEN 'blocked' ELSE t.state END AS state,
+        (SELECT d.state FROM dispatches d WHERE d.task_id=t.id ORDER BY d.attempt DESC LIMIT 1) AS dispatchState,
+        t.updated_at AS updatedAt FROM tasks t WHERE t.owner_id=? AND t.project_id=? ORDER BY t.created_at, t.id`)
+        .all(ownerId, row.id);
+      const outcomes = db.prepare(`SELECT id, goal_id AS goalId, goal_version AS goalVersion,
         evaluation_id AS evaluationId, contribution, recorded_at AS recordedAt
         FROM outcomes WHERE owner_id=? AND project_id=? ORDER BY recorded_at, id`).all(ownerId, row.id);
+      const commitments = db.prepare(`SELECT c.id, c.goal_id AS goalId, c.goal_version AS goalVersion,
+        c.deliverable, c.due_at AS dueAt, c.evaluation_id AS evaluationId, e.recorded_at AS fulfilledAt,
+        CASE WHEN c.evaluation_id IS NOT NULL THEN 'fulfilled' WHEN c.due_at<=? THEN 'overdue' ELSE 'pending' END AS state
+        FROM commitments c LEFT JOIN evaluations e ON e.owner_id=c.owner_id AND e.project_id=c.project_id
+          AND e.id=c.evaluation_id
+        WHERE c.owner_id=? AND c.project_id=? ORDER BY c.due_at, c.id`).all(this.clock.now(), ownerId, row.id);
       return {
-        ...fromRow(row),
+        ...fromRow(row), responsibility: this.responsibility(scope) ?? null, commitments,
         goals: this.goals(scope).map(goal => ({
           ...goal,
-          state: outcomes.some(record => record.goalId === goal.id && record.goalVersion === goal.version)
-            ? 'achieved' : row.state === 'draft' ? 'proposed' : row.state,
+          state: goal.achieved ? 'achieved' : row.state === 'draft' ? 'proposed' : row.state,
         })),
         budgetUnits: budget?.limit_units ?? null, committedUnits: this.exposure(scope), tasks, outcomes,
         wake: wake ? { dueAt: wake.due_at, generation: wake.generation, reasons: JSON.parse(String(wake.reasons)) } : null,
       };
     });
+  }
+
+  ideas(ownerId: string) {
+    return this.storage.db.prepare(`SELECT id, text, proposed_project_id AS proposedProjectId, version,
+      converted_project_id AS convertedProjectId, created_at AS createdAt
+      FROM ideas WHERE owner_id=? ORDER BY created_at, id`).all(ownerId);
   }
 
   claimPlanning(): PlanningInput | undefined {
@@ -108,23 +122,25 @@ export class Governance {
       const now = this.clock.now();
       const row = db.prepare(`SELECT p.*, w.generation, w.reasons, w.due_at
         FROM wakeups w JOIN projects p ON p.owner_id=w.owner_id AND p.id=w.project_id
+        JOIN responsibilities r ON r.owner_id=p.owner_id AND r.project_id=p.id
         WHERE p.state='active' AND w.due_at<=? AND (w.claim_expires_at IS NULL OR w.claim_expires_at<=?)
           AND (w.pending=1 OR w.claim_token IS NOT NULL)
         ORDER BY min(3, p.priority + max(0, (? - w.due_at)/?)) DESC, w.due_at, p.owner_id, p.id LIMIT 1`)
         .get(now, now, now, agingMs) as (ProjectRow & { generation: number; reasons: string; due_at: number }) | undefined;
       if (!row) return;
       const scope = { ownerId: row.owner_id, projectId: row.id };
+      const responsibility = this.responsibility(scope)!;
       const token = randomUUID();
       db.prepare(`UPDATE wakeups SET pending=0, claim_token=?, claim_expires_at=? WHERE owner_id=? AND project_id=?`)
         .run(token, timeAfter(now, leaseMs), scope.ownerId, scope.projectId);
       const goals = this.availableGoals(scope);
       const reasons = JSON.parse(row.reasons) as string[];
       this.recordEvent(scope, 'planning.claimed', token, {
-        generation: row.generation, projectVersion: row.version, reasons, dueAt: row.due_at,
+        generation: row.generation, projectVersion: row.version, responsibility, reasons, dueAt: row.due_at,
         ...(reasons.includes('scheduled_review') && row.due_at < now ? { missedWindow: { from: row.due_at, to: now } } : {}),
       }, now);
       return {
-        ...scope, token, generation: row.generation, project: fromRow(row),
+        ...scope, token, generation: row.generation, project: fromRow(row), responsibility,
         goals, reasons,
         authorizedGoalIds: goals.filter(goal => this.mandate(scope, goal.id, now)).map(goal => goal.id),
       };
@@ -141,7 +157,10 @@ export class Governance {
         .run(ownerId, projectId, input.token, now).changes;
       if (!updated) return false;
       const project = this.project(input);
-      if (project?.state !== 'active' || project.version !== input.project.version) {
+      const responsibility = this.responsibility(input);
+      if (project?.state !== 'active' || project.version !== input.project.version
+        || responsibility?.id !== input.responsibility.id || responsibility.employeeId !== input.responsibility.employeeId
+        || responsibility.generation !== input.responsibility.generation) {
         this.recordEvent(input, 'planning.stale', input.token, { generation: input.generation }, now);
         return false;
       }
@@ -253,10 +272,10 @@ export class Governance {
     this.recordEvent(scope, 'dispatch.cancelled', dispatchId, { reason }, now);
   }
 
-  private cancelQueuedForGoal(scope: Scope, goalId: string, reason: string, now: number) {
+  private cancelQueuedForGoal(scope: Scope, goalId: string | null, reason: string, now: number) {
     const rows = this.storage.db.prepare(`SELECT d.id AS dispatchId, t.id AS taskId FROM tasks t
-      JOIN dispatches d ON d.task_id=t.id WHERE t.owner_id=? AND t.project_id=? AND t.goal_id=? AND d.state='queued'`)
-      .all(scope.ownerId, scope.projectId, goalId) as unknown as { dispatchId: string; taskId: string }[];
+      JOIN dispatches d ON d.task_id=t.id WHERE t.owner_id=? AND t.project_id=? AND (? IS NULL OR t.goal_id=?) AND d.state='queued'`)
+      .all(scope.ownerId, scope.projectId, goalId, goalId) as unknown as { dispatchId: string; taskId: string }[];
     for (const row of rows) this.cancelQueued(scope, row.dispatchId, row.taskId, reason, now);
   }
 
@@ -337,6 +356,9 @@ export class Governance {
       if (result.verdict === 'accepted') {
         db.prepare('INSERT INTO outcomes VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
           .run(randomUUID(), input.ownerId, input.projectId, row.goal_id, row.goal_version, evaluationId, 'fixture_value_verified', now);
+        db.prepare(`UPDATE commitments SET evaluation_id=?
+          WHERE owner_id=? AND project_id=? AND goal_id=? AND goal_version=? AND evaluation_id IS NULL`)
+          .run(evaluationId, input.ownerId, input.projectId, row.goal_id, row.goal_version);
       }
       this.recordEvent(input, 'evaluation.recorded', input.dispatchId, { evaluationId, verdict: result.verdict }, now);
       this.wake(input, now, 'evaluation_recorded');
@@ -365,16 +387,25 @@ export class Governance {
 
   private availableGoals(scope: Scope): Goal[] { return this.goals(scope, true); }
 
+  private responsibility({ ownerId, projectId }: Scope) {
+    return this.storage.db.prepare(`SELECT id, employee_id AS employeeId, charter_revision AS charterRevision, generation
+      FROM responsibilities WHERE owner_id=? AND project_id=?`).get(ownerId, projectId) as
+      (PlanningInput['responsibility'] & { charterRevision: number }) | undefined;
+  }
+
   private goals({ ownerId, projectId }: Scope, available = false): Goal[] {
-    const rows = this.storage.db.prepare(`SELECT g.* FROM goals g WHERE owner_id=? AND project_id=?
-      ${available ? `AND NOT EXISTS (SELECT 1 FROM tasks t
+    const rows = this.storage.db.prepare(`SELECT g.*, (a.outcome_id IS NOT NULL) AS achieved
+      FROM goals g LEFT JOIN goal_achievements a
+        ON a.owner_id=g.owner_id AND a.project_id=g.project_id AND a.goal_id=g.id AND a.goal_version=g.version
+      WHERE g.owner_id=? AND g.project_id=?
+      ${available ? `AND a.outcome_id IS NULL AND NOT EXISTS (SELECT 1 FROM tasks t
         WHERE t.owner_id=g.owner_id AND t.project_id=g.project_id AND t.goal_id=g.id AND t.goal_version=g.version
           AND t.state!='cancelled'
         )` : ''} ORDER BY g.id`)
       .all(ownerId, projectId) as unknown as GoalRow[];
     return rows.map(row => ({
       id: row.id, title: row.title, baseline: row.baseline, target: row.target, criteria: JSON.parse(row.criteria),
-      reviewIntervalMs: row.review_interval_ms, version: row.version,
+      reviewIntervalMs: row.review_interval_ms, version: row.version, kind: row.kind, achieved: !!row.achieved,
     }));
   }
 
@@ -383,37 +414,66 @@ export class Governance {
     const db = this.storage.db;
     const project = this.project(scope);
     const deny = (reason: string): Outcome => ({ verdict: 'deny', reason, entityVersion: project?.version ?? null });
+    if (command.type === 'CaptureIdea') {
+      const { ideaId, text } = command.payload;
+      const changed = db.prepare(`INSERT INTO ideas (owner_id, id, proposed_project_id, text, version, created_at)
+        VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(owner_id, id) DO NOTHING`)
+        .run(ownerId, ideaId, projectId, text, now).changes;
+      return changed ? { verdict: 'allow', reason: 'idea_captured', entityVersion: 1 } : deny('idea_already_exists');
+    }
     if (command.type === 'CreateProject') {
       if (project) return deny('project_already_exists');
-      db.prepare(`INSERT INTO projects
-        (owner_id, id, title, workspace, steward_id, state, version, priority, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'draft', 1, 0, ?, ?)`)
-        .run(ownerId, projectId, command.payload.title, command.payload.workspace, randomUUID(), now, now);
+      this.createProject(scope, command.payload, now);
       return { verdict: 'allow', reason: 'project_created', entityVersion: 1 };
+    }
+    if (command.type === 'ConfirmCharter') {
+      const data = command.payload;
+      if (project) return deny('project_already_exists');
+      const idea = db.prepare(`SELECT version, converted_project_id FROM ideas WHERE owner_id=? AND id=? AND proposed_project_id=?`)
+        .get(ownerId, data.ideaId, projectId);
+      if (!idea || idea.converted_project_id !== null) return deny('idea_not_convertible');
+      if (idea.version !== data.ideaVersion) return deny('idea_version_conflict');
+      if (data.commitment.dueAt <= now) return deny('commitment_due_in_past');
+      this.createProject(scope, data.project, now);
+      this.activateCharter(scope, data.charter, now);
+      this.setGoal(scope, data.goal, now);
+      this.setBudget(scope, data.units);
+      db.prepare(`INSERT INTO commitments
+        (owner_id, project_id, id, goal_id, goal_version, deliverable, due_at, created_at)
+        VALUES (?, ?, ?, ?, 1, ?, ?, ?)`)
+        .run(ownerId, projectId, data.commitment.id, data.goal.goalId, data.commitment.deliverable, data.commitment.dueAt, now);
+      db.prepare('UPDATE ideas SET converted_project_id=?, version=version+1 WHERE owner_id=? AND id=?')
+        .run(projectId, ownerId, data.ideaId);
+      return { verdict: 'allow', reason: 'charter_confirmed', entityVersion: 1 };
     }
     if (!project) return deny('project_not_found');
     if (project.version !== command.expectedVersion) return deny('version_conflict');
     switch (command.type) {
       case 'ActivateCharter':
         if (project.state === 'paused') return deny('project_paused');
-        db.prepare(`UPDATE projects SET state='active', purpose=?, report_interval_ms=? WHERE owner_id=? AND id=?`)
-          .run(command.payload.purpose, command.payload.reportIntervalMs, ownerId, projectId);
+        this.activateCharter(scope, command.payload, now);
         break;
       case 'SetGoal': {
         const goal = command.payload;
-        db.prepare(`INSERT INTO goals VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-          ON CONFLICT(owner_id, project_id, id) DO UPDATE SET title=excluded.title, baseline=excluded.baseline,
-            target=excluded.target, criteria=excluded.criteria, review_interval_ms=excluded.review_interval_ms,
-            version=goals.version+1, updated_at=excluded.updated_at`)
-          .run(ownerId, projectId, goal.goalId, goal.title, goal.baseline, goal.target, JSON.stringify(goal.criteria),
-            goal.reviewIntervalMs, now, now);
+        this.setGoal(scope, goal, now);
         this.cancelQueuedForGoal(scope, goal.goalId, 'goal_changed', now);
         break;
       }
+      case 'VerifyOutcome': {
+        const { goalId, outcomeId } = command.payload;
+        const goal = this.goals(scope).find(item => item.id === goalId);
+        if (!goal) return deny('goal_not_found');
+        if (goal.kind !== 'achievement') return deny('goal_kind_requires_ongoing_review');
+        if (goal.achieved) return deny('goal_already_achieved');
+        const valid = db.prepare(`SELECT 1 FROM outcomes WHERE id=? AND owner_id=? AND project_id=? AND goal_id=? AND goal_version=?`)
+          .get(outcomeId, ownerId, projectId, goalId, goal.version);
+        if (!valid) return deny('no_matching_outcome');
+        db.prepare('INSERT INTO goal_achievements VALUES (?, ?, ?, ?, ?, ?)')
+          .run(ownerId, projectId, goalId, goal.version, outcomeId, now);
+        break;
+      }
       case 'SetBudget':
-        db.prepare(`INSERT INTO budget_accounts VALUES (?, ?, ?)
-          ON CONFLICT(owner_id, project_id) DO UPDATE SET limit_units=excluded.limit_units`)
-          .run(ownerId, projectId, command.payload.units);
+        this.setBudget(scope, command.payload.units);
         break;
       case 'UpdatePriority':
         db.prepare('UPDATE projects SET priority=? WHERE owner_id=? AND id=?')
@@ -441,6 +501,8 @@ export class Governance {
       case 'PauseProject':
         if (project.state !== 'active') return deny('project_not_active');
         db.prepare(`UPDATE projects SET state='paused' WHERE owner_id=? AND id=?`).run(ownerId, projectId);
+        db.prepare('UPDATE responsibilities SET generation=generation+1, updated_at=? WHERE owner_id=? AND project_id=?')
+          .run(now, ownerId, projectId);
         break;
       case 'ResumeProject':
         if (project.state !== 'paused') return deny('project_not_paused');
@@ -450,6 +512,45 @@ export class Governance {
     db.prepare('UPDATE projects SET version=version+1, updated_at=? WHERE owner_id=? AND id=?')
       .run(now, ownerId, projectId);
     return { verdict: 'allow', reason: 'applied', entityVersion: project.version + 1 };
+  }
+
+  private createProject(scope: Scope, data: Extract<OwnerCommand, { type: 'CreateProject' }>['payload'], now: number) {
+    this.storage.db.prepare(`INSERT INTO projects
+      (owner_id, id, title, workspace, steward_id, state, version, priority, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'draft', 1, 0, ?, ?)`)
+      .run(scope.ownerId, scope.projectId, data.title, data.workspace, randomUUID(), now, now);
+  }
+
+  private activateCharter(scope: Scope, data: Extract<OwnerCommand, { type: 'ActivateCharter' }>['payload'], now: number) {
+    const { ownerId, projectId } = scope;
+    const db = this.storage.db;
+    db.prepare(`INSERT INTO employees VALUES (?, ?, ?) ON CONFLICT(owner_id) DO NOTHING`).run(ownerId, randomUUID(), now);
+    db.prepare(`INSERT INTO responsibilities
+      (owner_id, project_id, id, employee_id, charter_revision, generation, created_at, updated_at)
+      SELECT p.owner_id, p.id, p.steward_id, e.id, 1, 1, ?, ? FROM projects p
+        JOIN employees e ON e.owner_id=p.owner_id WHERE p.owner_id=? AND p.id=?
+      ON CONFLICT(owner_id, project_id) DO UPDATE SET charter_revision=responsibilities.charter_revision+1,
+        generation=responsibilities.generation+1, updated_at=excluded.updated_at`).run(now, now, ownerId, projectId);
+    db.prepare(`UPDATE projects SET state='active', purpose=?, report_interval_ms=? WHERE owner_id=? AND id=?`)
+      .run(data.purpose, data.reportIntervalMs, ownerId, projectId);
+    this.cancelQueuedForGoal(scope, null, 'charter_changed', now);
+  }
+
+  private setGoal(scope: Scope, goal: Extract<OwnerCommand, { type: 'SetGoal' }>['payload'], now: number) {
+    this.storage.db.prepare(`INSERT INTO goals
+      (owner_id, project_id, id, title, baseline, target, criteria, review_interval_ms, version, created_at, updated_at, kind)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+      ON CONFLICT(owner_id, project_id, id) DO UPDATE SET title=excluded.title, baseline=excluded.baseline,
+        target=excluded.target, criteria=excluded.criteria, review_interval_ms=excluded.review_interval_ms,
+        kind=coalesce(?, goals.kind), version=goals.version+1, updated_at=excluded.updated_at`)
+      .run(scope.ownerId, scope.projectId, goal.goalId, goal.title, goal.baseline, goal.target, JSON.stringify(goal.criteria),
+        goal.reviewIntervalMs, now, now, goal.kind ?? 'achievement', goal.kind ?? null);
+  }
+
+  private setBudget(scope: Scope, units: number) {
+    this.storage.db.prepare(`INSERT INTO budget_accounts VALUES (?, ?, ?)
+      ON CONFLICT(owner_id, project_id) DO UPDATE SET limit_units=excluded.limit_units`)
+      .run(scope.ownerId, scope.projectId, units);
   }
 
   private recordEvent({ ownerId, projectId }: Scope, type: string, correlationId: string, payload: unknown, now: number) {

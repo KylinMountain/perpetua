@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { controlServer } from './control.js';
-import { id } from './domain.js';
+import { id, ownerCommandJsonSchema } from './domain.js';
 import { Governance } from './governance.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
@@ -12,6 +12,8 @@ import { Storage } from './storage.js';
 const usage = `perpetual employee start [PORT]
 perpetual employee command COMMAND_JSON
 perpetual employee status
+perpetual employee ideas
+perpetual employee schema
 perpetual employee audit|events [AFTER_SEQUENCE]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT`;
@@ -76,6 +78,10 @@ export async function employee([action, argument]: string[]): Promise<void> {
     process.stdout.write(usage + '\n');
     return;
   }
+  if (action === 'schema') {
+    print(ownerCommandJsonSchema());
+    return;
+  }
   const token = process.env.PERPETUA_CONTROL_TOKEN;
   if (!token || /[^\x21-\x7e]/.test(token)) throw new Error('PERPETUA_CONTROL_TOKEN must be a nonempty visible ASCII token');
   const port = portNumber((action === 'start' ? argument : undefined) ?? process.env.PERPETUA_CONTROL_PORT ?? '7431');
@@ -96,7 +102,8 @@ export async function employee([action, argument]: string[]): Promise<void> {
       };
       break;
     case 'status':
-      route = 'status';
+    case 'ideas':
+      route = action;
       break;
     case 'audit':
     case 'events':

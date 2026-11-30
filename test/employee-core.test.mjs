@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { CommandConflict, Governance } from '../dist/core/governance.js';
+import { ownerCommandJsonSchema } from '../dist/core/domain.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, Runtime } from '../dist/core/runtime.js';
 import { Storage } from '../dist/core/storage.js';
 
@@ -103,7 +104,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2]);
+      .map(row => row.version), [1, 2, 3]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -121,7 +122,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (3, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (4, 0)');
   } finally {
     reopened.close();
   }
@@ -231,8 +232,9 @@ test('two projects keep producing independently verified outcomes across three v
       }
     }
     const [garden, studio] = kernel.status('owner');
-    assert.deepEqual(garden.goals.map(item => item.state), ['active', 'achieved', 'achieved']);
-    assert.deepEqual(studio.goals.map(item => item.state), ['achieved', 'achieved']);
+    assert.deepEqual(garden.goals.map(item => item.state), ['active', 'active', 'active']);
+    assert.deepEqual(studio.goals.map(item => item.state), ['active', 'active']);
+    assert.equal(garden.responsibility.employeeId, studio.responsibility.employeeId);
     for (const project of [garden, studio]) {
       assert.equal(project.outcomes.length, 2);
       assert.equal(project.committedUnits, 2);
@@ -312,10 +314,12 @@ test('restart preserves unknown execution exposure and rejects the pre-restart r
   assert.equal(kernel.claimExecution(), undefined);
   assert.equal(kernel.nextVerification(), undefined);
   const project = kernel.status('owner')[0];
-  assert.deepEqual(project.tasks.map(item => item.state), ['unknown']);
+  assert.deepEqual(project.tasks.map(item => [item.state, item.dispatchState]), [['blocked', 'unknown']]);
   assert.equal(project.committedUnits, 1);
   assert.equal(reopened.db.prepare('SELECT state FROM reservations').get().state, 'pending_reconciliation');
   assert.equal(reopened.db.prepare('SELECT count(*) AS count FROM dispatches').get().count, 1);
+  assert.throws(() => reopened.db.exec("UPDATE dispatches SET state='queued'"), /invalid dispatch transition/);
+  assert.throws(() => reopened.db.exec("UPDATE tasks SET state='accepted'"), /invalid task transition/);
 });
 
 test('an older low-priority project ages into the highest tier', async t => {
@@ -364,4 +368,109 @@ test('a slow planning round does not hold another project or admit a second roun
     hold.resolve();
     await run;
   }
+});
+
+test('Owner charter atomically adopts a captured idea and creates one accountable responsibility with a commitment', async t => {
+  const artifacts = tempdir(t);
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let now = 100;
+  const kernel = new Governance(storage, { now: () => now });
+  const idea = command('CaptureIdea', 'capture', { ideaId: 'idea-1', text: 'Keep a list of reviewed seeds' });
+  const charter = command('ConfirmCharter', 'confirm', {
+    ideaId: 'idea-1', ideaVersion: 1, project: create.payload, charter: activate.payload,
+    goal: { ...goal.payload, kind: 'maintenance' },
+    commitment: { id: 'seed-list', deliverable: 'Verified seed list', dueAt: 500 }, units: 2,
+  });
+  assert.equal(kernel.command('owner', idea).verdict, 'allow');
+  assert.deepEqual(kernel.status('owner'), []);
+  assert.equal(kernel.claimPlanning(), undefined);
+  assert.equal(kernel.command('other', charter).reason, 'idea_not_convertible');
+
+  storage.db.exec(`CREATE TRIGGER fail_commitment BEFORE INSERT ON commitments
+    BEGIN SELECT RAISE(ABORT, 'injected commitment failure'); END`);
+  assert.throws(() => kernel.command('owner', charter), /injected commitment failure/);
+  assert.equal(kernel.ideas('owner')[0].convertedProjectId, null);
+  assert.deepEqual(kernel.status('owner'), []);
+  assert.equal(storage.db.prepare('SELECT count(*) AS count FROM employees').get().count, 0);
+  assert.equal(kernel.events('owner', 0).length, 0);
+  storage.db.exec('DROP TRIGGER fail_commitment');
+
+  const confirmed = kernel.command('owner', charter);
+  assert.equal(confirmed.verdict, 'allow');
+  assert.deepEqual(kernel.command('owner', charter), confirmed);
+  let project = kernel.status('owner')[0];
+  assert.equal(project.responsibility.id, project.stewardId);
+  assert.equal(project.commitments[0].state, 'pending');
+  assert.equal(kernel.ideas('owner')[0].convertedProjectId, 'garden');
+  assert.equal(kernel.events('owner', 0).filter(event => event.type === 'ConfirmCharter').length, 1);
+  assert.throws(() => storage.db.exec(`INSERT INTO responsibilities
+    SELECT owner_id, project_id, 'another-responsibility', employee_id, charter_revision, generation, created_at, updated_at
+    FROM responsibilities`), /UNIQUE/);
+
+  const firstPlanning = kernel.claimPlanning();
+  assert.equal(kernel.submitPlanning(firstPlanning, { goalId: 'records', instruction: 'seed-list', justification: 'fixture', units: 1 }), false);
+  assert.equal(kernel.claimExecution(), undefined);
+  now = 600;
+  assert.equal(kernel.status('owner')[0].commitments[0].state, 'overdue');
+  assert.equal(kernel.command('owner', command('GrantMandate', 'grant-adopted', {
+    goalId: 'records', action: 'fixture.write', maxUnits: 1, expiresAt: 2_000,
+  }, { expectedVersion: 1 })).verdict, 'allow');
+  const runtime = new Runtime(kernel, fixturePlanner, new FixtureAdapter(artifacts), new FixtureVerifier(artifacts));
+  for (let step = 0; step < 3; step++) assert.equal(await runtime.tick(), true);
+  project = kernel.status('owner')[0];
+  assert.equal(project.commitments[0].state, 'fulfilled');
+  assert.equal(project.commitments[0].fulfilledAt, now);
+  assert.equal(project.goals[0].state, 'active');
+  assert.equal(kernel.command('owner', command('VerifyOutcome', 'verify-maintenance', {
+    goalId: 'records', outcomeId: project.outcomes[0].id,
+  }, { expectedVersion: 2 })).reason, 'goal_kind_requires_ongoing_review');
+});
+
+test('charter revision fences the old employee cycle without changing the accountable identity', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const kernel = new Governance(storage, { now: () => 500 });
+  const version = setup(kernel, 'garden', 500, ['goal']);
+  const old = kernel.claimPlanning();
+  assert.equal(kernel.command('owner', { ...activate, commandId: 'replace-charter', expectedVersion: version }).verdict, 'allow');
+  const updated = kernel.status('owner')[0].responsibility;
+  assert.equal(updated.employeeId, old.responsibility.employeeId);
+  assert.equal(updated.id, old.responsibility.id);
+  assert.equal(updated.generation, old.responsibility.generation + 1);
+  assert.equal(kernel.submitPlanning(old, await fixturePlanner(old)), false);
+  assert.equal(kernel.status('owner')[0].tasks.length, 0);
+  assert.deepEqual(kernel.claimPlanning().responsibility, updated);
+});
+
+test('accepted work cannot promote a goal without a scoped outcome and an explicit Owner decision', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const artifacts = tempdir(t);
+  const kernel = new Governance(storage, { now: () => 1_000 });
+  const version = setup(kernel, 'garden', 1_000, ['goal']);
+  setup(kernel, 'studio', 1_000, ['goal']);
+  const runtime = new Runtime(kernel, fixturePlanner, new FixtureAdapter(artifacts), new FixtureVerifier(artifacts));
+  for (let step = 0; step < 20 && await runtime.tick(); step++) assert.ok(step < 19);
+  const [garden, studio] = kernel.status('owner');
+  assert.equal(garden.tasks[0].state, 'accepted');
+  assert.equal(garden.goals[0].state, 'active');
+  const verify = (commandId, outcomeId) => command('VerifyOutcome', commandId, { goalId: 'goal', outcomeId },
+    { expectedVersion: version });
+  assert.equal(kernel.command('owner', verify('wrong-outcome', studio.outcomes[0].id)).reason, 'no_matching_outcome');
+  assert.equal(kernel.command('owner', verify('correct-outcome', garden.outcomes[0].id)).verdict, 'allow');
+  assert.equal(kernel.status('owner')[0].goals[0].state, 'achieved');
+  assert.equal(kernel.status('owner')[1].goals[0].state, 'active');
+});
+
+test('the exported command JSON Schema describes the same strict supported command variants', async () => {
+  const { stdout } = await exec(process.execPath, ['dist/cli.js', 'employee', 'schema']);
+  const schema = JSON.parse(stdout);
+  assert.deepEqual(schema, ownerCommandJsonSchema());
+  assert.equal(schema.$schema, 'https://json-schema.org/draft/2020-12/schema');
+  const confirm = schema.oneOf.find(item => item.properties.type.const === 'ConfirmCharter');
+  assert.equal(confirm.additionalProperties, false);
+  assert.ok(confirm.properties.payload.required.includes('commitment'));
+  assert.ok(schema.oneOf.every(item => !item.properties.actor && !item.properties.role));
+  assert.equal(schema.oneOf.some(item => item.properties.type.const === 'PublishContent'), false);
 });

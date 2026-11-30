@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ZodError } from 'zod';
+import { ownerCommandJsonSchema } from './domain.js';
 import { CommandConflict } from './governance.js';
 import type { Governance } from './governance.js';
 
@@ -62,6 +63,10 @@ export function controlServer(governance: Governance, config: { ownerId: string;
         switch (url.pathname) {
           case '/v1/status':
             return json(response, 200, { projects: governance.status(config.ownerId) });
+          case '/v1/ideas':
+            return json(response, 200, { ideas: governance.ideas(config.ownerId) });
+          case '/v1/schema/owner-command':
+            return json(response, 200, ownerCommandJsonSchema());
           case '/v1/audit':
             return json(response, 200, { decisions: governance.audit(config.ownerId, cursor(url)) });
           case '/v1/events':
