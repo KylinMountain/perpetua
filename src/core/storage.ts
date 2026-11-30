@@ -584,6 +584,25 @@ const migrations = [
     OR (OLD.state='released' AND NEW.state='held')
   ) BEGIN SELECT RAISE(ABORT, 'invalid local placement transition'); END;
   `,
+  `
+  CREATE TABLE goal_cadences (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, goal_id TEXT NOT NULL, goal_version INTEGER NOT NULL,
+    period_ms INTEGER NOT NULL CHECK(period_ms>0), deliverable TEXT NOT NULL,
+    PRIMARY KEY(owner_id,project_id,goal_id,goal_version),
+    FOREIGN KEY(owner_id,project_id,goal_id) REFERENCES goals(owner_id,project_id,id)
+  ) STRICT;
+
+  CREATE TABLE commitment_windows (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, goal_id TEXT NOT NULL, goal_version INTEGER NOT NULL,
+    window_start INTEGER NOT NULL, window_end INTEGER NOT NULL CHECK(window_end>window_start),
+    commitment_id TEXT NOT NULL, task_id TEXT UNIQUE,
+    PRIMARY KEY(owner_id,project_id,goal_id,goal_version,window_end),
+    UNIQUE(owner_id,project_id,commitment_id),
+    FOREIGN KEY(owner_id,project_id,goal_id,goal_version) REFERENCES goal_cadences(owner_id,project_id,goal_id,goal_version),
+    FOREIGN KEY(owner_id,project_id,commitment_id) REFERENCES commitments(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,task_id) REFERENCES tasks(owner_id,project_id,id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

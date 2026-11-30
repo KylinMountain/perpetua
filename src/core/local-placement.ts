@@ -4,7 +4,7 @@ import { timeAfter } from './domain.js';
 import type { FixtureTaskKind, ProjectScope } from './domain.js';
 
 export const localFixtureNodeId = 'local-fixture';
-const fixtureKinds: readonly FixtureTaskKind[] = ['fixtureValue', 'fixturePublication', 'fixtureMeasurement'];
+const fixtureKinds: readonly FixtureTaskKind[] = ['fixtureValue', 'fixturePublication', 'fixtureMeasurement', 'fixtureCommitment'];
 const offerLifetimeMs = 30_000;
 
 export type LocalNodeOffer = {
@@ -23,7 +23,7 @@ export type LocalNode = (now: number) => LocalNodeOffer;
 
 export function localFixtureNode(slots = 2, projects?: readonly ProjectScope[], ownerId?: string): LocalNode {
   const scope = projects?.map(project => ({ ...project }));
-  const version = createHash('sha256').update(JSON.stringify({ driver: 'fixture-v1', slots, ownerId, scope })).digest('hex');
+  const version = createHash('sha256').update(JSON.stringify({ driver: 'fixture-v2', slots, ownerId, scope })).digest('hex');
   return now => ({
     nodeId: localFixtureNodeId, capabilityVersion: version, observedAt: now, validUntil: timeAfter(now, offerLifetimeMs),
     slots, isolation: 'fixture-only', taskKinds: fixtureKinds, ownerId, projects: scope,

@@ -17,6 +17,7 @@ export const criterionSchema = z.strictObject({
 const goalInput = z.strictObject({
   goalId: id, title, baseline: description, target: description, criteria: criterionSchema, reviewIntervalMs: positive,
   kind: goalKindSchema.optional(),
+  recurrence: z.strictObject({ periodMs: positive }).optional(),
 });
 const charterInput = z.strictObject({ purpose: description, reportIntervalMs: positive });
 const projectInput = z.strictObject({ title, workspace: description });
@@ -93,7 +94,8 @@ export type PublicationReceipt = { channelId: string; revisionDigest: string; ex
 export type MeasurementRequest = PublicationReceipt & { windowEnd: number; metricVersion: 'fixture.receipts.v1' };
 export type MetricReceipt = MeasurementRequest & { value: 1; observedAt: number };
 export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId: string; revisionDigest: string }
-  | { kind: 'fixtureMeasurement'; request: MeasurementRequest };
+  | { kind: 'fixtureMeasurement'; request: MeasurementRequest }
+  | { kind: 'fixtureCommitment'; expected: string; commitmentId: string };
 export type FixtureTaskKind = TaskCriterion['kind'];
 export type Clock = { now(): number };
 
@@ -127,6 +129,7 @@ export type Goal = {
   version: number;
   kind: z.infer<typeof goalKindSchema>;
   achieved: boolean;
+  commitmentId?: string;
 };
 
 export type ProjectScope = { ownerId: string; projectId: string };

@@ -105,7 +105,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -123,7 +123,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (10, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (11, 0)');
   } finally {
     reopened.close();
   }
@@ -249,8 +249,27 @@ test('employee CLI and authenticated daemon preserve state across process death 
   const observations = await exec(process.execPath, ['dist/cli.js', 'employee', 'observations'], { env: authorized(second.port) });
   assert.deepEqual(JSON.parse(observations.stdout).observations.map(item => [item.projectId, item.eventId]), [['garden', 'signal-1']]);
   const nodeStatus = await exec(process.execPath, ['dist/cli.js', 'employee', 'status'], { env: authorized(second.port) });
-  assert.deepEqual(JSON.parse(nodeStatus.stdout).localNode,
+  const statusAfterIngest = JSON.parse(nodeStatus.stdout);
+  assert.deepEqual(statusAfterIngest.localNode,
     { nodeId: 'local-fixture', ready: true, slots: 1, used: 0, releasePending: 0 });
+  const recurringBudget = await post(command('SetBudget', 'recurrence-budget', { units: 4 },
+    { expectedVersion: statusAfterIngest.projects[0].version }));
+  const recurringVersion = await post(command('SetGoal', 'recurrence-goal', {
+    ...goal.payload, goalId: 'cadence', kind: 'recurring', recurrence: { periodMs: 60_000 },
+  }, { expectedVersion: recurringBudget }));
+  await post(command('GrantMandate', 'recurrence-permit', {
+    goalId: 'cadence', action: 'fixture.write', maxUnits: 1, expiresAt: Date.now() + 60_000,
+  }, { expectedVersion: recurringVersion }));
+  let recurring;
+  for (let poll = 0; poll < 45; poll++) {
+    project = (await (await fetch(`${secondEndpoint}/status`, { headers })).json()).projects[0];
+    recurring = project.commitments.find(item => item.goalId === 'cadence');
+    if (recurring?.state === 'fulfilled') break;
+    await delay(50);
+  }
+  assert.equal(recurring?.state, 'fulfilled');
+  assert.equal(recurring.dueAt - recurring.commitmentWindowStart, 60_000);
+  assert.equal(project.goals.find(item => item.id === 'cadence').state, 'active');
   second.child.kill('SIGTERM');
   assert.equal(await second.closed, 0);
 });
@@ -1192,4 +1211,109 @@ test('a completed fixture invocation can release compute while its external outc
   assert.equal(kernel.localCapacity().used, 0);
   assert.equal(project.committedUnits, 1);
   assert.equal(storage.db.prepare('SELECT state FROM reservations').get().state, 'pending_reconciliation');
+});
+
+test('an approved recurrence produces one current commitment after downtime and preserves the original cadence', async t => {
+  const directory = tempdir(t);
+  const database = join(directory, 'employee.sqlite');
+  const artifacts = join(directory, 'artifacts');
+  let now = 1_000;
+  const clock = { now: () => now };
+  const worker = new FixtureAdapter(artifacts, clock);
+  const verifier = new FixtureVerifier(artifacts);
+  let storage = await Storage.open(database);
+  try {
+    let kernel = new Governance(storage, clock);
+    const origin = command('CaptureIdea', 'recurring-idea', { ideaId: 'followup', text: 'Maintain a fixture on a cadence' });
+    const charter = command('ConfirmCharter', 'recurring-charter', {
+      ideaId: 'followup', ideaVersion: 1, project: create.payload, charter: activate.payload,
+      goal: { ...goal.payload, kind: 'recurring', recurrence: { periodMs: 100 } },
+      commitment: { id: 'first-window', deliverable: 'Check the fixture', dueAt: 1_400 }, units: 4,
+    });
+    assert.equal(kernel.command('owner', origin).verdict, 'allow');
+    assert.equal(kernel.command('owner', charter).verdict, 'allow');
+    assert.equal(kernel.command('owner', command('GrantMandate', 'recurring-permit', {
+      goalId: 'records', action: 'fixture.write', maxUnits: 1, expiresAt: 5_000,
+    }, { expectedVersion: 1 })).verdict, 'allow');
+    let runtime = new Runtime(kernel, fixturePlanner, worker, verifier);
+    for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+    let project = kernel.status('owner')[0];
+    assert.deepEqual(project.commitments.map(item => [item.id, item.commitmentWindowStart, item.dueAt, item.state]),
+      [['first-window', 1_000, 1_400, 'fulfilled']]);
+    assert.equal(project.wake.dueAt, 1_400);
+    storage.close();
+
+    now = 1_740;
+    storage = await Storage.open(database);
+    kernel = new Governance(storage, clock);
+    kernel.recover();
+    runtime = new Runtime(kernel, fixturePlanner, worker, verifier);
+    storage.db.exec(`CREATE TRIGGER fail_next_window BEFORE INSERT ON commitment_windows
+      WHEN NEW.window_start>1000 BEGIN SELECT RAISE(ABORT, 'injected next window failure'); END`);
+    await assert.rejects(runtime.tick(), /injected next window failure/);
+    assert.equal(kernel.status('owner')[0].commitments.length, 1);
+    assert.equal(kernel.status('owner')[0].wake.dueAt, 1_400);
+    assert.equal(kernel.events('owner', 0).filter(event => event.type === 'commitment.window_opened').length, 0);
+    storage.db.exec('DROP TRIGGER fail_next_window');
+    for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+    project = kernel.status('owner')[0];
+    assert.deepEqual(project.commitments.map(item => [item.commitmentWindowStart, item.dueAt, item.state]),
+      [[1_000, 1_400, 'fulfilled'], [1_700, 1_800, 'fulfilled']]);
+    assert.equal(project.wake.dueAt, 1_800);
+    const [restored] = kernel.events('owner', 0).filter(event => event.type === 'commitment.window_opened');
+    assert.equal(restored.payload.skipped, 3);
+    assert.equal(restored.payload.start, 1_700);
+
+    now = 1_800;
+    for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+    project = kernel.status('owner')[0];
+    assert.deepEqual(project.commitments.map(item => [item.commitmentWindowStart, item.dueAt, item.state]),
+      [[1_000, 1_400, 'fulfilled'], [1_700, 1_800, 'fulfilled'], [1_800, 1_900, 'fulfilled']]);
+    assert.equal(project.goals[0].state, 'active');
+    assert.equal(project.committedUnits, 3);
+    assert.equal(kernel.audit('owner', 0).length, 3);
+  } finally {
+    storage.close();
+  }
+});
+
+test('an expired recurring claim does not launch or fulfill a prior window with the next window evidence', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const artifacts = tempdir(t);
+  let now = 1_000;
+  const clock = { now: () => now };
+  const kernel = new Governance(storage, clock);
+  const version = setup(kernel, 'garden', now, ['goal'], ['goal'], 3);
+  const input = { ...goal.payload, goalId: 'goal', kind: 'maintenance', recurrence: { periodMs: 100 } };
+  assert.equal(kernel.command('owner', command('SetGoal', 'wrong-kind', { ...input, kind: 'achievement' },
+    { expectedVersion: version })).reason, 'goal_kind_has_no_cadence');
+  assert.equal(kernel.command('owner', command('SetGoal', 'with-cadence', input, { expectedVersion: version })).verdict, 'allow');
+  const first = kernel.claimPlanning();
+  assert.ok(first.goals[0].commitmentId);
+  assert.equal(kernel.submitPlanning(first, await fixturePlanner(first)), true);
+  const claim = kernel.claimExecution();
+  assert.ok(claim);
+  now = 1_101;
+  assert.equal(kernel.authorizeExecution(claim), false);
+  assert.equal(kernel.status('owner')[0].committedUnits, 0);
+  const runtime = new Runtime(kernel, fixturePlanner, new FixtureAdapter(artifacts, clock), new FixtureVerifier(artifacts));
+  for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+  const project = kernel.status('owner')[0];
+  assert.deepEqual(project.commitments.map(item => [item.dueAt, item.state]),
+    [[1_100, 'overdue'], [1_200, 'fulfilled']]);
+  assert.equal(project.commitments[0].evaluationId, null);
+  assert.deepEqual(project.tasks.map(item => item.dispatchState), ['cancelled', 'succeeded']);
+  assert.equal(project.goals[0].state, 'active');
+  assert.equal(project.committedUnits, 1);
+  const paused = kernel.command('owner', command('PauseProject', 'pause-cadence', {}, { expectedVersion: project.version }));
+  assert.equal(paused.verdict, 'allow');
+  now = 1_320;
+  assert.equal(await runtime.tick(), false);
+  assert.deepEqual(kernel.status('owner')[0].commitments, project.commitments);
+  assert.equal(kernel.command('owner', command('ResumeProject', 'resume-cadence', {},
+    { expectedVersion: paused.entityVersion })).verdict, 'allow');
+  for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+  assert.deepEqual(kernel.status('owner')[0].commitments.map(item => [item.dueAt, item.state]),
+    [[1_100, 'overdue'], [1_200, 'fulfilled'], [1_400, 'fulfilled']]);
 });

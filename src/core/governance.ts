@@ -11,6 +11,7 @@ import { fixtureObservations, fixtureSources, ingestFixtureSource, planObservati
 import { acceptsLocalTask, holdLocalPlacement, isFreshLocalOffer, localFixtureNode,
   localFixtureNodeId, localPlacement, placedCapacity, setLocalPlacementState } from './local-placement.js';
 import type { LocalNode } from './local-placement.js';
+import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -20,7 +21,7 @@ type ProjectRow = {
 };
 type GoalRow = {
   id: string; title: string; baseline: string; target: string; criteria: string;
-  review_interval_ms: number; version: number; kind: Goal['kind']; achieved: number;
+  review_interval_ms: number; version: number; kind: Goal['kind']; achieved: number; window_commitment_id: string | null;
 };
 type DecisionRow = {
   id: string; digest: string; verdict: Decision['verdict']; reason: string; entity_version: number | null;
@@ -119,6 +120,7 @@ export class Governance {
       const commitments = db.prepare(`SELECT c.id, c.goal_id AS goalId, c.goal_version AS goalVersion,
         c.deliverable, c.due_at AS dueAt, c.evaluation_id AS evaluationId, e.recorded_at AS fulfilledAt,
         m.publication_id AS publicationId, m.metric_version AS metricVersion, m.window_end AS windowEnd,
+        recurring.window_start AS commitmentWindowStart, recurring.window_end AS commitmentWindowEnd,
         m.retry_deadline AS retryDeadline, observed.value AS metricValue, observed.observed_at AS observedAt,
         observed.source_revision AS metricSourceRevision, observed.unknown_reason AS metricUnknownReason,
         CASE WHEN observed.source_revision=1 THEN 'independent_fixture_verification'
@@ -129,6 +131,8 @@ export class Governance {
         FROM commitments c LEFT JOIN evaluations e ON e.owner_id=c.owner_id AND e.project_id=c.project_id
           AND e.id=c.evaluation_id
         LEFT JOIN measurement_specs m ON m.owner_id=c.owner_id AND m.project_id=c.project_id AND m.commitment_id=c.id
+        LEFT JOIN commitment_windows recurring ON recurring.owner_id=c.owner_id AND recurring.project_id=c.project_id
+          AND recurring.commitment_id=c.id
         LEFT JOIN fixture_metric_revisions observed ON observed.owner_id=c.owner_id AND observed.project_id=c.project_id
           AND observed.commitment_id=c.id AND observed.source_revision=(
             SELECT max(r.source_revision) FROM fixture_metric_revisions r
@@ -208,7 +212,10 @@ export class Governance {
       const token = randomUUID();
       db.prepare(`UPDATE wakeups SET pending=0, claim_token=?, claim_expires_at=? WHERE owner_id=? AND project_id=?`)
         .run(token, timeAfter(now, leaseMs), scope.ownerId, scope.projectId);
-      const goals = this.availableGoals(scope);
+      const cadence = advanceCadences(db, scope, now);
+      for (const window of cadence.created) this.recordEvent(scope, 'commitment.window_opened', token, window, now);
+      if (cadence.next !== null) this.wake(scope, cadence.next, 'commitment_window');
+      const goals = this.goals(scope, now);
       const reasons = JSON.parse(row.reasons) as string[];
       const observations = planningObservations(db, scope, now);
       this.recordEvent(scope, 'planning.claimed', token, {
@@ -248,14 +255,14 @@ export class Governance {
         return false;
       }
       this.scheduleMeasurements(input, now);
-      const goals = this.availableGoals(input);
+      const goals = this.goals(input, now);
       if ('wait' in plan) {
         this.planningWait(input, plan.wait, goals, now);
         return true;
       }
       const goal = goals.find(item => item.id === plan.goalId);
       const fromSnapshot = input.goals.find(item => item.id === plan.goalId);
-      if (!goal || goal.version !== fromSnapshot?.version || !plan.justification.trim()
+      if (!goal || goal.version !== fromSnapshot?.version || goal.commitmentId !== fromSnapshot.commitmentId || !plan.justification.trim()
         || plan.justification.length > 8_000 || !plan.instruction.trim() || plan.instruction.length > 8_000
         || !Number.isSafeInteger(plan.units) || plan.units < 1) {
         this.planningWait(input, 'invalid_plan', goals, now);
@@ -270,7 +277,13 @@ export class Governance {
         this.planningWait(input, 'budget_unavailable', goals, now);
         return false;
       }
-      const { planId } = this.enqueue(input, goal, plan, goal.criteria, Number(mandate.version), now, input.token, input.generation);
+      const criteria = goal.commitmentId
+        ? { kind: 'fixtureCommitment' as const, expected: goal.criteria.expected, commitmentId: goal.commitmentId } : goal.criteria;
+      const { planId, taskId } = this.enqueue(input, goal, plan, criteria, Number(mandate.version), now, input.token, input.generation);
+      if (goal.commitmentId) {
+        db.prepare('UPDATE commitment_windows SET task_id=? WHERE owner_id=? AND project_id=? AND commitment_id=?')
+          .run(taskId, input.ownerId, input.projectId, goal.commitmentId);
+      }
       const attach = db.prepare('INSERT INTO fixture_plan_observations VALUES (?,?,?,?,?)');
       for (const observation of observations) {
         attach.run(input.ownerId, input.projectId, planId, observation.sourceId, observation.eventId);
@@ -297,7 +310,9 @@ export class Governance {
       VALUES (?, ?, ?, ?, 1, ?, 'queued')`).run(dispatchId, ownerId, projectId, taskId, randomUUID());
     db.prepare("INSERT INTO reservations VALUES (?, ?, ?, ?, NULL, 'held')")
       .run(dispatchId, ownerId, projectId, plan.units);
-    this.recordEvent(scope, 'dispatch.queued', correlationId, { planId, taskId, dispatchId, units: plan.units }, now);
+    this.recordEvent(scope, 'dispatch.queued', correlationId, {
+      planId, taskId, dispatchId, units: plan.units, ...(criteria.kind === 'fixtureCommitment' ? { commitmentId: criteria.commitmentId } : {}),
+    }, now);
     return { taskId, planId };
   }
 
@@ -544,6 +559,9 @@ export class Governance {
       .get(scope.ownerId, scope.projectId, row.goal_id);
     if (goal?.version !== row.goal_version) return false;
     if (!planObservationsCurrent(this.storage.db, scope, row.plan_id, now)) return false;
+    if (row.task_kind === 'fixtureCommitment' && !this.storage.db.prepare(`SELECT 1 FROM commitment_windows
+      WHERE owner_id=? AND project_id=? AND goal_id=? AND goal_version=? AND task_id=? AND window_start<=? AND window_end>?`)
+      .get(scope.ownerId, scope.projectId, row.goal_id, row.goal_version, row.task_id, now, now)) return false;
     const publication = this.publication(scope, 'task_id', row.task_id);
     if (publication) return publication.state === 'authorized' && publication.expires_at > now
       && this.responsibility(scope)?.charterRevision === publication.charter_revision;
@@ -565,6 +583,8 @@ export class Governance {
     db.prepare("UPDATE dispatches SET state='cancelled', lease_expires_at=NULL, lease_owner=NULL WHERE id=?").run(dispatchId);
     db.prepare("UPDATE reservations SET state='released', used=0 WHERE dispatch_id=?").run(dispatchId);
     db.prepare("UPDATE tasks SET state='cancelled', updated_at=? WHERE id=?").run(now, taskId);
+    db.prepare('UPDATE commitment_windows SET task_id=NULL WHERE owner_id=? AND project_id=? AND task_id=?')
+      .run(scope.ownerId, scope.projectId, taskId);
     setLocalPlacementState(db, scope, dispatchId, 'released', now);
     const publication = this.publication(scope, 'task_id', taskId);
     if (publication) this.setPublicationState(scope, publication.id, 'cancelled');
@@ -575,7 +595,7 @@ export class Governance {
   private cancelQueuedForGoal(scope: Scope, goalId: string | null, reason: string, now: number, mandateOnly = false) {
     const rows = this.storage.db.prepare(`SELECT d.id AS dispatchId, t.id AS taskId FROM tasks t
       JOIN dispatches d ON d.task_id=t.id WHERE t.owner_id=? AND t.project_id=? AND (? IS NULL OR t.goal_id=?)
-        AND d.state IN ('queued','claimed') AND (?=0 OR json_extract(t.criteria,'$.kind')='fixtureValue')`)
+        AND d.state IN ('queued','claimed') AND (?=0 OR json_extract(t.criteria,'$.kind') IN ('fixtureValue','fixtureCommitment'))`)
       .all(scope.ownerId, scope.projectId, goalId, goalId, Number(mandateOnly)) as unknown as { dispatchId: string; taskId: string }[];
     for (const row of rows) this.cancelQueued(scope, row.dispatchId, row.taskId, reason, now);
   }
@@ -778,8 +798,12 @@ export class Governance {
         db.prepare(`UPDATE commitments AS c SET evaluation_id=?
           WHERE owner_id=? AND project_id=? AND goal_id=? AND goal_version=? AND evaluation_id IS NULL
             AND NOT EXISTS (SELECT 1 FROM measurement_specs m
-              WHERE m.owner_id=c.owner_id AND m.project_id=c.project_id AND m.commitment_id=c.id)`)
-          .run(evaluationId, input.ownerId, input.projectId, row.goal_id, row.goal_version);
+              WHERE m.owner_id=c.owner_id AND m.project_id=c.project_id AND m.commitment_id=c.id)
+            AND (NOT EXISTS (SELECT 1 FROM commitment_windows w
+                WHERE w.owner_id=c.owner_id AND w.project_id=c.project_id AND w.commitment_id=c.id)
+              OR EXISTS (SELECT 1 FROM commitment_windows w
+                WHERE w.owner_id=c.owner_id AND w.project_id=c.project_id AND w.commitment_id=c.id AND w.task_id=?))`)
+          .run(evaluationId, input.ownerId, input.projectId, row.goal_id, row.goal_version, input.taskId);
       }
       this.wake(input, now, 'evaluation_recorded');
       return true;
@@ -809,27 +833,33 @@ export class Governance {
     return row ? fromRow(row) : undefined;
   }
 
-  private availableGoals(scope: Scope): Goal[] { return this.goals(scope, true); }
-
   private responsibility({ ownerId, projectId }: Scope) {
     return this.storage.db.prepare(`SELECT id, employee_id AS employeeId, charter_revision AS charterRevision, generation
       FROM responsibilities WHERE owner_id=? AND project_id=?`).get(ownerId, projectId) as
       (PlanningInput['responsibility'] & { charterRevision: number }) | undefined;
   }
 
-  private goals({ ownerId, projectId }: Scope, available = false): Goal[] {
-    const rows = this.storage.db.prepare(`SELECT g.*, (a.outcome_id IS NOT NULL) AS achieved
+  private goals({ ownerId, projectId }: Scope, availableAt?: number): Goal[] {
+    const now = availableAt ?? this.clock.now();
+    const rows = this.storage.db.prepare(`SELECT g.*, (a.outcome_id IS NOT NULL) AS achieved,
+        w.commitment_id AS window_commitment_id
       FROM goals g LEFT JOIN goal_achievements a
         ON a.owner_id=g.owner_id AND a.project_id=g.project_id AND a.goal_id=g.id AND a.goal_version=g.version
+      LEFT JOIN goal_cadences cadence ON cadence.owner_id=g.owner_id AND cadence.project_id=g.project_id
+        AND cadence.goal_id=g.id AND cadence.goal_version=g.version
+      LEFT JOIN commitment_windows w ON w.owner_id=g.owner_id AND w.project_id=g.project_id
+        AND w.goal_id=g.id AND w.goal_version=g.version AND w.window_start<=? AND w.window_end>?
       WHERE g.owner_id=? AND g.project_id=?
-      ${available ? `AND a.outcome_id IS NULL AND NOT EXISTS (SELECT 1 FROM tasks t
+      ${availableAt !== undefined ? `AND a.outcome_id IS NULL AND (
+        (cadence.goal_id IS NULL AND NOT EXISTS (SELECT 1 FROM tasks t
         WHERE t.owner_id=g.owner_id AND t.project_id=g.project_id AND t.goal_id=g.id AND t.goal_version=g.version
           AND t.state!='cancelled' AND json_extract(t.criteria,'$.kind')='fixtureValue'
-        )` : ''} ORDER BY g.id`)
-      .all(ownerId, projectId) as unknown as GoalRow[];
+        )) OR (w.commitment_id IS NOT NULL AND w.task_id IS NULL))` : ''} ORDER BY g.id`)
+      .all(now, now, ownerId, projectId) as unknown as GoalRow[];
     return rows.map(row => ({
       id: row.id, title: row.title, baseline: row.baseline, target: row.target, criteria: JSON.parse(row.criteria),
       reviewIntervalMs: row.review_interval_ms, version: row.version, kind: row.kind, achieved: !!row.achieved,
+      ...(row.window_commitment_id ? { commitmentId: row.window_commitment_id } : {}),
     }));
   }
 
@@ -858,6 +888,7 @@ export class Governance {
       if (!idea || idea.converted_project_id !== null) return deny('idea_not_convertible');
       if (idea.version !== data.ideaVersion) return deny('idea_version_conflict');
       if (data.commitment.dueAt <= now) return deny('commitment_due_in_past');
+      if (data.goal.recurrence && !supportsRecurrence(data.goal.kind ?? 'achievement')) return deny('goal_kind_has_no_cadence');
       this.createProject(scope, data.project, now);
       this.activateCharter(scope, data.charter, now);
       this.setGoal(scope, data.goal, now);
@@ -866,6 +897,11 @@ export class Governance {
         (owner_id, project_id, id, goal_id, goal_version, deliverable, due_at, created_at)
         VALUES (?, ?, ?, ?, 1, ?, ?, ?)`)
         .run(ownerId, projectId, data.commitment.id, data.goal.goalId, data.commitment.deliverable, data.commitment.dueAt, now);
+      if (data.goal.recurrence) {
+        initializeCadence(db, scope, { id: data.goal.goalId, version: 1 },
+          { periodMs: data.goal.recurrence.periodMs, deliverable: data.commitment.deliverable }, now,
+          { commitmentId: data.commitment.id, dueAt: data.commitment.dueAt });
+      }
       db.prepare('UPDATE ideas SET converted_project_id=?, version=version+1 WHERE owner_id=? AND id=?')
         .run(projectId, ownerId, data.ideaId);
       return { verdict: 'allow', reason: 'charter_confirmed', entityVersion: 1 };
@@ -879,7 +915,15 @@ export class Governance {
         break;
       case 'SetGoal': {
         const goal = command.payload;
+        const previous = this.goals(scope).find(item => item.id === goal.goalId);
+        const kind = goal.kind ?? previous?.kind ?? 'achievement';
+        if (goal.recurrence && !supportsRecurrence(kind)) return deny('goal_kind_has_no_cadence');
+        const cadence = goal.recurrence ? { periodMs: goal.recurrence.periodMs, deliverable: goal.target }
+          : previous && supportsRecurrence(kind) ? priorCadence(db, scope, previous) : undefined;
+        if (cadence && !this.responsibility(scope)) return deny('recurrence_requires_active_charter');
+        if (cadence && timeAfter(now, cadence.periodMs) <= now) return deny('invalid_commitment_window');
         this.setGoal(scope, goal, now);
+        if (cadence) initializeCadence(db, scope, { id: goal.goalId, version: (previous?.version ?? 0) + 1 }, cadence, now);
         this.cancelQueuedForGoal(scope, goal.goalId, 'goal_changed', now);
         break;
       }

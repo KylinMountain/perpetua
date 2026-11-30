@@ -44,6 +44,8 @@ The default database is `~/.perpetua/employee.sqlite`. Set `PERPETUA_EMPLOYEE_DB
 
 Use `CaptureIdea` to record an idea and `ConfirmCharter` to activate the project, accountable employee responsibility, first goal, and commitment in one transaction. The daemon lists captured ideas through `perpetual employee ideas`. The command schemas are available from `perpetual employee schema`.
 
+For a `recurring` or `maintenance` goal, set `recurrence: { "periodMs": 86400000 }` to enable durable commitment windows. A new charter uses its first commitment's due time as the cadence boundary. Each later window has its own commitment and evaluation. After downtime or pause, the daemon opens the current window, records how many complete windows were skipped, and keeps existing pending or overdue commitments visible.
+
 A goal with `criteria: { "kind": "fixtureValue", "expected": "verified-record" }` can use an explicit `fixture.write` mandate. The daemon writes an artifact in its data directory and independently verifies it before recording an outcome. An accepted artifact can fulfill a commitment. Closing an achievement goal requires an explicit `VerifyOutcome` command against a matching outcome. The [implementation roadmap](docs/08-roadmap.md) tracks validation and real backend integration.
 
 To exercise simulated operations, use `ProposeFixturePublication` with an active goal, content revision, fixture channel and measurement windows. `employee status` shows the exact digest to send with `ApproveFixturePublication`. A publication and each measurement window use one project budget unit. `fixture.receipts.v1` measures the local synthetic receipt. Review the published receipt, measurement commitments and verified values in `employee status`.
