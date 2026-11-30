@@ -16,6 +16,7 @@ const usage = `perpetual COMMAND
 
   project add ID WORKSPACE BUDGET_UNITS
   project pause|resume ID
+  portfolio-budget BUDGET_UNITS
   submit SOURCE EVENT_ID TASK_JSON
   plan SOURCE EVENT_ID PLAN_JSON
   propose SOURCE EVENT_ID GOAL_JSON
@@ -25,6 +26,8 @@ const usage = `perpetual COMMAND
   retry TASK_ID NEW_TASK_ID ADAPTER RESERVE_UNITS
   cancel TASK_ID
   reconcile DISPATCH_ID USED_UNITS NOTE
+  confirm-usage RECEIPT_JSON
+  report-interval SECONDS
   report
   events [AFTER_SEQUENCE]
   run-once
@@ -68,6 +71,7 @@ async function daemon(store: Store, port: string | undefined): Promise<void> {
       const runner = new Runner(store, adapters);
       try {
         while (!controller.signal.aborted) {
+          store.reportIfDue();
           if (!await runner.once(controller.signal)) await sleep(250, undefined, {signal: controller.signal});
         }
       } catch (error) {
@@ -101,6 +105,9 @@ async function main([command, ...args]: string[]): Promise<void> {
         if (a === 'add') store.addProject(required(b, 'ID'), required(c, 'workspace'), numberArg(d, 'budget'));
         else if (a === 'pause' || a === 'resume') store.setProjectPause(required(b, 'ID'), a === 'pause');
         else throw new Error('Expected project add, pause or resume');
+        break;
+      case 'portfolio-budget':
+        store.setPortfolioBudget(numberArg(a, 'budget'));
         break;
       case 'submit':
         print({taskId: store.submit(a, b, JSON.parse(readFileSync(required(c, 'task JSON path'), 'utf8')))});
@@ -142,6 +149,12 @@ async function main([command, ...args]: string[]): Promise<void> {
         break;
       case 'reconcile':
         store.reconcile(required(a, 'dispatch ID'), numberArg(b, 'used units'), required(c, 'explanation'));
+        break;
+      case 'confirm-usage':
+        print(store.confirmUsage(JSON.parse(readFileSync(required(a, 'receipt JSON path'), 'utf8'))));
+        break;
+      case 'report-interval':
+        store.scheduleReports(numberArg(a, 'interval seconds', 0, 2_147_483) * 1000);
         break;
       case 'report':
         print(store.report());

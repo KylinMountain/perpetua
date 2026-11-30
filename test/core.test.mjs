@@ -229,3 +229,59 @@ test('plans wait for verified prerequisites and failed runs can be retried throu
   assert(await runner.once(signal));
   assert.equal(store.task('b').status, 'completed');
 });
+
+test('portfolio reservation and periodic report use shared persistent state', t => {
+  let time = 100;
+  const {store, db, root} = setup(t, () => time);
+  const otherWorkspace = join(root,'second');
+  mkdirSync(otherWorkspace);
+  store.addProject('second',otherWorkspace,10);
+  store.setPortfolioBudget(5);
+  for (const [id,projectId] of [['a','project'],['b','second']]) {
+    store.submit('user', id, task(id, {projectId,reserveUnits:5}));
+    store.authorize(id,80_000);
+  }
+  assert.equal(store.claim('one',['fake']).taskId,'a');
+  const second = new Store(db, () => time);
+  try {
+    assert.equal(second.claim('two',['fake']),undefined);
+    assert.equal(store.task('b').status,'blocked');
+    store.scheduleReports(1000);
+    time += 1001;
+    second.reportIfDue();
+    store.reportIfDue();
+    assert.equal(store.events().filter(e=>e.kind==='report.generated').length,1);
+  } finally { second.close(); }
+});
+
+test('confirmed usage is idempotent, updates budget exposure, and cannot settle an unknown run', t => {
+  const {store, db} = setup(t);
+  store.submit('user','a',task('a',{reserveUnits:3}));
+  store.authorize('a', realNow()+60_000);
+  const dispatch=store.claim('one',['fake']);
+  const receipt={dispatchId:dispatch.id, provider:'fixture', receiptId:'r1', usedUnits:8};
+  assert.throws(()=>store.confirmUsage(receipt),/settled dispatch/);
+  store.finish(dispatch,{status:'failed',usedUnits:null,detail:'estimated'});
+  assert.equal(store.report().projects[0].committedUnits,3);
+  assert.deepEqual(store.confirmUsage(receipt),{dispatchId:dispatch.id,usedUnits:8,replayed:false});
+  const second = new Store(db);
+  try {
+    assert.equal(second.confirmUsage(receipt).replayed,true);
+    assert.throws(()=>second.confirmUsage({...receipt,usedUnits:1}),/conflicts/);
+    assert.throws(()=>second.confirmUsage({...receipt,receiptId:'r2'}),/already has/);
+    assert.equal(second.report().projects[0].committedUnits,8);
+    assert.equal(second.report().dispatches[0].usageReceiptId,'r1');
+    assert.equal(second.events().filter(e=>e.kind==='dispatch.usage.confirmed').length,1);
+    second.submit('user','b',task('b',{reserveUnits:3}));
+    second.authorize('b',realNow()+60_000);
+    assert.equal(second.claim('two',['fake']),undefined);
+    assert.equal(second.task('b').status,'blocked');
+
+    second.submit('user','c',task('c',{reserveUnits:2}));
+    second.authorize('c',realNow()+60_000);
+    const active = second.claim('two',['fake']);
+    second.finish(active,{status:'unknown',detail:'interrupted'});
+    assert.throws(()=>second.confirmUsage({...receipt,dispatchId:active.id,receiptId:'r3'}),/settled dispatch/);
+    assert.equal(second.report().projects[0].committedUnits,10);
+  } finally { second.close(); }
+});

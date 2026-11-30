@@ -14,8 +14,8 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
     this.transaction(() => {
       const { user_version } = this.get<{user_version: number}>('PRAGMA user_version')!;
-      if (user_version === 2) return;
-      if (user_version !== 0 && user_version !== 1) throw new Error('Unsupported Perpetual database version');
+      if (user_version === 3) return;
+      if (user_version !== 0 && user_version !== 1 && user_version !== 2) throw new Error('Unsupported Perpetual database version');
       if (user_version === 0) this.db.exec(`
         CREATE TABLE projects (
           id TEXT PRIMARY KEY, workspace TEXT NOT NULL, limitUnits INTEGER NOT NULL,
@@ -59,7 +59,7 @@ export class Store {
         ) STRICT;
         INSERT INTO settings(id,limitUnits) VALUES (1,NULL);
       `);
-      this.db.exec(`
+      if (user_version < 2) this.db.exec(`
         CREATE TABLE plan_members (
           source TEXT NOT NULL, eventId TEXT NOT NULL, taskId TEXT NOT NULL REFERENCES tasks(id),
           position INTEGER NOT NULL,
@@ -82,7 +82,14 @@ export class Store {
           source TEXT NOT NULL, eventId TEXT NOT NULL, digest TEXT NOT NULL,
           FOREIGN KEY (source,eventId) REFERENCES inbox(source,eventId), PRIMARY KEY(source,eventId)
         ) STRICT;
-        PRAGMA user_version = 2;
+      `);
+      this.db.exec(`
+        CREATE TABLE confirmed_usage (
+          dispatchId TEXT PRIMARY KEY REFERENCES dispatches(id),
+          provider TEXT NOT NULL, receiptId TEXT NOT NULL, usedUnits INTEGER NOT NULL CHECK(usedUnits>=0),
+          UNIQUE(provider,receiptId)
+        ) STRICT;
+        PRAGMA user_version = 3;
       `);
     });
   }
@@ -142,6 +149,14 @@ export class Store {
       if (Boolean(this.project(id).paused) === paused) return;
       this.run('UPDATE projects SET paused=?, policyVersion=policyVersion+1 WHERE id=?', Number(paused), id);
       this.event('project.policy', id, { paused });
+    });
+  }
+
+  setPortfolioBudget(limit: number): void {
+    integer(limit, 'limitUnits', 0, 1_000_000_000);
+    this.transaction(() => {
+      this.run('UPDATE settings SET limitUnits=? WHERE id=1', limit);
+      this.event('portfolio.budget', 'portfolio', { limit });
     });
   }
 
@@ -234,6 +249,30 @@ export class Store {
       if (!tasks.length) throw new Error('No plan tasks remain to authorize');
       for (const task of tasks) this.authorizeLocked(task, until);
       return tasks.map(task => task.id);
+    });
+  }
+
+  scheduleReports(intervalMs: number): void {
+    integer(intervalMs, 'report interval', 0, 2_147_483_647);
+    if (intervalMs > 0 && intervalMs < 1000) throw new Error('Minimum report interval is one second');
+    this.transaction(() => {
+      this.run('UPDATE settings SET reportInterval=?,nextReportAt=? WHERE id=1', intervalMs, this.now() + intervalMs);
+      this.event('report.schedule', 'portfolio', { intervalMs });
+    });
+  }
+
+  reportIfDue(): void {
+    const readSchedule = () => this.get<{reportInterval: number; nextReportAt: number}>(
+      'SELECT reportInterval,nextReportAt FROM settings WHERE id=1')!;
+    const due = ({reportInterval, nextReportAt}: ReturnType<typeof readSchedule>) =>
+      reportInterval > 0 && nextReportAt <= this.now();
+    if (!due(readSchedule())) return;
+    this.transaction(() => {
+      const schedule = readSchedule();
+      if (!due(schedule)) return;
+      this.run('UPDATE settings SET nextReportAt=? WHERE id=1', this.now() + schedule.reportInterval);
+      const tasks = this.db.prepare('SELECT projectId,status,count(*) AS count FROM tasks GROUP BY projectId,status').all();
+      this.event('report.generated', 'portfolio', { scheduledAt: schedule.nextReportAt, tasks, committedUnits: this.exposure() });
     });
   }
 
@@ -415,6 +454,37 @@ export class Store {
     });
   }
 
+  confirmUsage(input: unknown): {dispatchId: string; usedUnits: number; replayed: boolean} {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Expected a usage receipt object');
+    const receipt = input as Record<string, unknown>;
+    const dispatchId = required(receipt.dispatchId, 'dispatch ID', 200);
+    const provider = required(receipt.provider, 'provider', 128);
+    const receiptId = required(receipt.receiptId, 'receipt ID', 200);
+    const usedUnits = integer(receipt.usedUnits, 'usedUnits', 0, 1_000_000_000);
+    return this.transaction(() => {
+      const duplicate = this.get<{dispatchId: string; usedUnits: number}>(
+        'SELECT dispatchId,usedUnits FROM confirmed_usage WHERE provider=? AND receiptId=?', provider, receiptId);
+      if (duplicate) {
+        if (duplicate.dispatchId !== dispatchId || duplicate.usedUnits !== usedUnits) {
+          throw new Error('Receipt conflicts with confirmed usage');
+        }
+        return {dispatchId, usedUnits, replayed: true};
+      }
+      const run = this.get<{status: string; usedUnits: number | null}>(
+        'SELECT status,usedUnits FROM dispatches WHERE id=?', dispatchId);
+      if (!run || !['completed','failed','cancelled'].includes(run.status)) {
+        throw new Error('Usage can only be confirmed for a settled dispatch');
+      }
+      if (this.get('SELECT dispatchId FROM confirmed_usage WHERE dispatchId=?', dispatchId)) {
+        throw new Error('Dispatch already has a confirmed receipt');
+      }
+      this.run('INSERT INTO confirmed_usage VALUES (?,?,?,?)', dispatchId, provider, receiptId, usedUnits);
+      this.run('UPDATE dispatches SET usedUnits=? WHERE id=?', usedUnits, dispatchId);
+      this.event('dispatch.usage.confirmed', dispatchId, {provider, receiptId, usedUnits, previousUnits: run.usedUnits});
+      return {dispatchId, usedUnits, replayed: false};
+    });
+  }
+
   events(after = 0): unknown[] {
     integer(after, 'event cursor');
     return this.db.prepare('SELECT * FROM events WHERE sequence>? ORDER BY sequence LIMIT 100').all(after);
@@ -429,7 +499,13 @@ export class Store {
         projects,
         portfolio: { ...this.get('SELECT limitUnits FROM settings WHERE id=1') as object, committedUnits: this.exposure() },
         tasks: this.db.prepare('SELECT id,projectId,goal,adapter,dueAt,status FROM tasks ORDER BY id').all(),
-        dispatches: this.db.prepare('SELECT id,taskId,adapter,status,usedUnits,reserveUnits,sessionRef FROM dispatches ORDER BY rowid').all(),
+        dispatches: this.db.prepare(`SELECT d.id,d.taskId,d.adapter,d.status,d.usedUnits,d.reserveUnits,d.sessionRef,
+          u.provider AS usageProvider,u.receiptId AS usageReceiptId FROM dispatches d
+          LEFT JOIN confirmed_usage u ON u.dispatchId=d.id ORDER BY d.rowid`).all(),
+        attention: this.db.prepare(`SELECT projectId,status,count(*) AS count FROM tasks t
+          WHERE status IN ('proposed','blocked','unknown','failed')
+          AND NOT EXISTS (SELECT 1 FROM task_retries r WHERE r.previousTask=t.id)
+          GROUP BY projectId,status ORDER BY projectId,status`).all(),
       };
       this.db.exec('COMMIT');
       return report;
