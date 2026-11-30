@@ -47,3 +47,9 @@ perpetual authorize-plan goal-planner WAKE_ID 1800
 A claim leases the wake for the specified time. An expired claim can be replaced by another process, and its old token cannot commit a proposal. Pausing a project releases its unfinished planning claims. Resuming the project makes those wakes claimable again. A successfully submitted plan and its wake acknowledgment commit together. Replaying the same submission returns the same task IDs. Completing the approved plan enqueues the next wake in the same transaction as the verification event.
 
 The queue accepts structured proposals through this CLI. This slice does not start a model automatically, run an independent engineering verifier, or grant standing authorization.
+
+### Automatic planning with a bounded catalog
+
+Set `PERPETUAL_PLANNING_CATALOG` to an operator-maintained JSON file and configure the existing planner URL and model. Start the daemon with that environment. The file maps a goal ID to an ordered list of rounds. Each round is an array of the artifact specifications already accepted by the planner. Use distinct task IDs and evidence paths for successive rounds.
+
+The daemon automatically claims eligible wakes and proposes a plan. It passes the previous verified plan completion record to the model, together with the goal and the operator's artifact boundaries. Each plan remains proposed until explicitly approved. Wakes without a configured round remain available for manual handling. After three recorded planning failures, the daemon leaves the wake for manual handling. A crashed worker releases its wake by lease expiry.

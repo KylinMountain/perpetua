@@ -9,6 +9,7 @@ import { configuredAdapters } from './adapter.js';
 import { http } from './http.js';
 import { integer, required } from './model.js';
 import { propose } from './planner.js';
+import { configurePlanningWorker } from './planning-worker.js';
 import { Runner } from './runner.js';
 import { Store } from './store.js';
 
@@ -36,7 +37,7 @@ const usage = `perpetual COMMAND
   run-once
   daemon [HTTP_PORT]
 
-Environment: PERPETUAL_DB, PERPETUAL_API_TOKEN, PERPETUAL_WORKERS,
+Environment: PERPETUAL_DB, PERPETUAL_API_TOKEN, PERPETUAL_WORKERS, PERPETUAL_PLANNING_CATALOG,
 PERPETUAL_DSH_BIN, PERPETUAL_CODEX_BIN, PERPETUAL_CLAUDE_BIN, PERPETUAL_ACP_BIN,
 PERPETUAL_CODEX_ACP_BIN, PERPETUAL_CLAUDE_ACP_BIN,
 PERPETUAL_DSH_BRIDGE_PROJECT, PERPETUAL_DSH_BRIDGE_TOKEN`;
@@ -50,6 +51,7 @@ function print(value: unknown) { process.stdout.write(JSON.stringify(value) + '\
 
 async function daemon(store: Store, port: string | undefined): Promise<void> {
   const adapters = configuredAdapters();
+  const planningWorker = configurePlanningWorker(store);
   const count = numberArg(process.env.PERPETUAL_WORKERS ?? '1', 'worker count', 1, 16);
   const controller = new AbortController();
   const stop = () => controller.abort();
@@ -85,6 +87,11 @@ async function daemon(store: Store, port: string | undefined): Promise<void> {
         }
       }
     });
+    if (planningWorker) workers.push(planningWorker(controller.signal).catch(error => {
+      if (controller.signal.aborted) return;
+      stop();
+      throw error;
+    }));
     const results = await Promise.allSettled(workers);
     for (const result of results) if (result.status === 'rejected') throw result.reason;
   } finally {

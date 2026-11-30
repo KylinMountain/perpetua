@@ -169,22 +169,41 @@ export class Store {
       ON CONFLICT(goalId,trigger) DO NOTHING`, goalId, trigger, eventSequence);
   }
 
-  claimPlanningWake(leaseMs: number) {
+  claimPlanningWake(leaseMs: number, availableRounds?: Readonly<Record<string, number>>) {
     integer(leaseMs, 'planning lease', 1_000, 300_000);
+    const roundsJson = availableRounds ? JSON.stringify(availableRounds) : null;
     return this.transaction(() => {
       const now = this.now();
-      const wake = this.get<PlanningWake & Omit<Goal, 'id'>>(`
-        SELECT w.id, w.goalId, w.trigger, w.eventSequence, g.projectId, g.title, g.criteria
+      const wake = this.get<PlanningWake & Omit<Goal, 'id'> & {round: number; previousOutcome: string | null}>(`
+        SELECT w.id, w.goalId, w.trigger, w.eventSequence, g.projectId, g.title, g.criteria,
+          (SELECT count(*) FROM goal_plans gp WHERE gp.goalId=g.id) AS round,
+          e.detail AS previousOutcome
         FROM planning_wakes w JOIN goals g ON g.id=w.goalId JOIN projects p ON p.id=g.projectId
+        LEFT JOIN events e ON e.sequence=w.eventSequence AND e.kind='plan.completed'
         WHERE w.completedAt IS NULL AND (w.leaseUntil IS NULL OR w.leaseUntil<=?) AND p.paused=0
           AND NOT EXISTS (SELECT 1 FROM planning_wakes active WHERE active.goalId=w.goalId
             AND active.completedAt IS NULL AND active.leaseUntil>?)
-        ORDER BY w.id LIMIT 1`, now, now);
+          AND (? IS NULL OR (
+            EXISTS (SELECT 1 FROM json_each(?) catalog WHERE catalog.key=g.id AND catalog.value>round)
+            AND (SELECT count(*) FROM events failure
+              WHERE failure.kind='planning.wake.failed' AND failure.entity=CAST(w.id AS TEXT))<3
+          ))
+        ORDER BY w.id LIMIT 1`, now, now, roundsJson, roundsJson);
       if (!wake) return undefined;
       const claimToken = randomUUID();
       const leaseUntil = now + leaseMs;
       this.run('UPDATE planning_wakes SET claimToken=?,leaseUntil=? WHERE id=?', claimToken, leaseUntil, wake.id);
       return {...wake, claimToken, leaseUntil};
+    });
+  }
+
+  recordPlanningFailure(id: number, claimToken: string): void {
+    this.transaction(() => {
+      const wake = this.get<{goalId: string}>(`UPDATE planning_wakes SET claimToken=NULL
+        WHERE id=? AND claimToken=? AND completedAt IS NULL AND leaseUntil>?
+        RETURNING goalId`,
+      id, claimToken, this.now());
+      if (wake) this.event('planning.wake.failed', String(id), {goalId: wake.goalId});
     });
   }
 

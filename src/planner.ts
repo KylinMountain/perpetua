@@ -20,7 +20,7 @@ function record(value: unknown, name: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-export async function propose(input: unknown, env = process.env): Promise<PlanInput[]> {
+export async function propose(input: unknown, env = process.env, shutdown?: AbortSignal): Promise<PlanInput[]> {
   const goal = record(input, 'goal');
   const projectId = required(goal.projectId, 'project ID', 128);
   const title = required(goal.goal, 'goal title', 1024);
@@ -50,13 +50,13 @@ export async function propose(input: unknown, env = process.env): Promise<PlanIn
   const response = await fetch(endpoint, {
     method: 'POST',
     redirect: 'error',
-    signal: AbortSignal.timeout(60_000),
+    signal: shutdown ? AbortSignal.any([shutdown, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
     headers: {'content-type': 'application/json', ...(key ? {authorization: 'Bearer ' + key} : {})},
     body: JSON.stringify({
       model,
       messages: [
         {role: 'system', content: 'Propose an ordered task plan. Return JSON with a tasks array. For each supplied artifact, return exactly one object with id, prompt and after (array of prerequisite ids). Prerequisites must appear earlier in the array. Your output is a proposal only. Do not request credentials, publication, or operations outside the workspace.'},
-        {role: 'user', content: JSON.stringify({goal: title, brief, artifacts: [...artifacts.values()].map(
+        {role: 'user', content: JSON.stringify({goal: title, brief, previousOutcome: goal.previousOutcome, artifacts: [...artifacts.values()].map(
           ({id, evidencePath, expectedSha256}) => ({id, evidencePath, expectedSha256}))})},
       ],
       response_format: {type: 'json_object'},
