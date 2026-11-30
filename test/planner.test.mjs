@@ -156,6 +156,9 @@ test('daemon plans two configured rounds across restart using verified completio
   assert.equal(requests.length,2);
   assert.equal(requests[0].previousOutcome,undefined);
   assert.equal(requests[1].previousOutcome.lastTaskId,'first');
+  assert.deepEqual(requests[1].previousOutcome.verifiedArtifacts, [
+    {taskId:'first',path:'first.txt',sha256:sha('first')},
+  ]);
 });
 
 test('database upgrade reconstructs the existing plan membership and retains queued tasks', t => {
