@@ -305,6 +305,10 @@ test('plans wait for verified prerequisites and failed runs can be retried throu
     const lastDispatchId = reopened.report().dispatches.find(dispatch => dispatch.taskId === 'b').id;
     assert.deepEqual(JSON.parse(completed[0].detail), {
       source: 'user', eventId: 'plan', projectId: 'project', lastTaskId: 'b', lastDispatchId,
+      verifiedArtifacts: [
+        {taskId:'a2', path:'proof.txt', sha256:digest('from acp')},
+        {taskId:'b', path:'b.txt', sha256:digest('exact bytes')},
+      ],
     });
   } finally {
     reopened.close();

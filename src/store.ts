@@ -557,8 +557,14 @@ export class Store {
                 AND task.status<>'completed'
             )`, task.id);
         if (plan) {
+          const verifiedArtifacts = this.db.prepare(`
+            SELECT task.id AS taskId, task.evidencePath AS path, task.expectedSha256 AS sha256
+            FROM plan_members member JOIN tasks task ON task.id=member.taskId
+            WHERE member.source=? AND member.eventId=?
+            ORDER BY member.position`).all(plan.source, plan.eventId);
           const sequence = this.event('plan.completed', plan.eventId, {
             ...plan, projectId: task.projectId, lastTaskId: task.id, lastDispatchId: dispatch.id,
+            verifiedArtifacts,
           });
           const linked = this.get<{goalId: string}>(
             'SELECT goalId FROM goal_plans WHERE source=? AND eventId=?', plan.source, plan.eventId);
