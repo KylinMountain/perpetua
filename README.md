@@ -1,22 +1,30 @@
-<img src="docs/assets/perpetua-mark.png" alt="Perpetua 的青色波浪图标" width="76" height="76" />
+<img src="docs/assets/perpetua-mark.png" alt="Perpetua wave mark" width="76" height="76" />
 
 # Perpetua
 
 *Your ideas never stop moving.*
 
-面向个人与小团队的长期目标驱动 Agent 治理系统。DSH Native, Runtime Agnostic, Daemon First, TypeScript First, Rust Where Necessary.
+Perpetua is an always-on, goal-driven agent governance system for individuals and small teams. Give it a goal, approve a plan, and let a standalone daemon run approved work within your permissions and budgets. The daemon records what happened and verifies evidence before marking a task complete.
 
-P0 的设计与集成验证已完成。P1 可通过 CLI 或独立 daemon 执行并验收本地任务，见 [运行内核](docs/p1-core.md)。各阶段状态见 [路线图](docs/08-roadmap.md)。
+Perpetua integrates with DeepSeek Harness (DSH) and keeps the execution backend configurable. The current main branch includes the runtime core, governed model planning, and the DSH integration. See the [roadmap](docs/08-roadmap.md) for later stages.
 
-## 文档
-- [docs/00-vision.md](docs/00-vision.md)
-- [docs/01-requirements.md](docs/01-requirements.md)
-- [docs/02-reference-research.md](docs/02-reference-research.md)
-- [docs/03-architecture.md](docs/03-architecture.md)
-- [docs/04-domain-model.md](docs/04-domain-model.md)
-- [docs/05-governance.md](docs/05-governance.md)
-- [docs/06-runtime.md](docs/06-runtime.md)
-- [docs/07-agent-adapters.md](docs/07-agent-adapters.md)
-- [docs/08-roadmap.md](docs/08-roadmap.md)
-- [docs/09-license-review.md](docs/09-license-review.md)
-- [docs/adr/001-stack.md](docs/adr/001-stack.md)
+## Getting started
+
+Use Node.js 24 or later and pnpm 11.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+pnpm start --help
+```
+
+Follow the [runtime walkthrough](docs/p1-core.md) to register a project and complete a local fixture task. See [model planning and DSH](docs/p2-dsh.md) to configure a planner and connect a DSH profile.
+
+## Documentation
+
+- [Vision](docs/00-vision.md) and [requirements](docs/01-requirements.md)
+- [Architecture](docs/03-architecture.md) and [domain model](docs/04-domain-model.md)
+- [Governance](docs/05-governance.md), [runtime](docs/06-runtime.md), and [agent adapters](docs/07-agent-adapters.md)
+- [Roadmap](docs/08-roadmap.md), [reference research](docs/02-reference-research.md), and [license review](docs/09-license-review.md)
+
+Most design notes and walkthroughs are currently in Chinese.
