@@ -42,6 +42,7 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   }) }),
   existing.extend({ type: z.literal('ApproveFixturePublication'), payload: z.strictObject({ publicationId: id, digest: sha256 }) }),
   existing.extend({ type: z.literal('CancelFixturePublication'), payload: z.strictObject({ publicationId: id }) }),
+  existing.extend({ type: z.literal('RecheckFixturePublication'), payload: z.strictObject({ publicationId: id }) }),
   existing.extend({ type: z.literal('SetBudget'), payload: z.strictObject({ units: nat }) }),
   existing.extend({ type: z.literal('UpdatePriority'), payload: z.strictObject({ priority: nat.max(3) }) }),
   existing.extend({ type: z.literal('GrantMandate'), payload: z.strictObject({
@@ -137,6 +138,8 @@ export type VerificationInput = ProjectScope & {
   artifactRef: string;
   criteria: TaskCriterion;
 };
+
+export type PublicationReconciliation = VerificationInput & { checks: number; checkDueAt: number };
 
 export type VerificationResult =
   | { verdict: 'accepted'; evidenceHash: string; publication?: PublicationReceipt; metric?: MetricReceipt }

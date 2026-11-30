@@ -111,7 +111,7 @@ export class Runtime {
   ) {}
 
   async tick(): Promise<boolean> {
-    return await this.verify() || await this.execute() || await this.plan();
+    return await this.verify() || await this.reconcilePublication() || await this.execute() || await this.plan();
   }
 
   private async verify(): Promise<boolean> {
@@ -119,6 +119,13 @@ export class Runtime {
     if (!verification) return false;
     const result = await this.verifier.verify(verification);
     this.governance.submitVerification(verification, result);
+    return true;
+  }
+
+  private async reconcilePublication(): Promise<boolean> {
+    const check = this.governance.nextPublicationReconciliation();
+    if (!check) return false;
+    this.governance.submitPublicationReconciliation(check, await this.verifier.verify(check));
     return true;
   }
 
@@ -166,7 +173,7 @@ export class Runtime {
     const results = await Promise.allSettled([
       worker(() => this.plan()), worker(() => this.plan()),
       worker(() => this.execute()), worker(() => this.execute()),
-      worker(() => this.verify()),
+      worker(() => this.verify()), worker(() => this.reconcilePublication()),
     ]);
     for (const result of results) if (result.status === 'rejected') throw result.reason;
   }

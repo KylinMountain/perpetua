@@ -379,6 +379,86 @@ const migrations = [
     FOREIGN KEY(owner_id, project_id, evaluation_id) REFERENCES evaluations(owner_id,project_id,id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE fixture_publication_reconciliation (
+    dispatch_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    checks INTEGER NOT NULL DEFAULT 0 CHECK(checks >= 0), check_limit INTEGER NOT NULL DEFAULT 3 CHECK(check_limit >= checks),
+    due_at INTEGER, last_reason TEXT, evidence_hash TEXT,
+    FOREIGN KEY(owner_id,project_id,dispatch_id) REFERENCES dispatches(owner_id,project_id,id)
+  ) STRICT;
+  CREATE INDEX fixture_publication_rechecks_due ON fixture_publication_reconciliation(due_at) WHERE due_at IS NOT NULL;
+  INSERT INTO fixture_publication_reconciliation (dispatch_id,owner_id,project_id,due_at)
+    SELECT d.id,d.owner_id,d.project_id,0 FROM dispatches d JOIN publications p ON p.task_id=d.task_id
+    JOIN reservations r ON r.dispatch_id=d.id JOIN tasks t ON t.id=d.task_id
+    WHERE p.state='unknown' AND d.launch_committed_at IS NOT NULL AND (
+      (d.state='unknown' AND t.state='unknown' AND r.state='pending_reconciliation')
+      OR (d.state='succeeded' AND t.state='failed' AND r.state='settled')
+    );
+
+  -- Keep prior rejection evidence when a v5 receipt is verified on recheck.
+  DROP TRIGGER publication_requires_receipt;
+  CREATE TABLE evaluations_next (
+    id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL, dispatch_id TEXT NOT NULL, verifier TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK(verdict IN ('accepted','failed')), reason TEXT NOT NULL,
+    artifact_ref TEXT, evidence_hash TEXT, recorded_at INTEGER NOT NULL,
+    UNIQUE(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,task_id) REFERENCES tasks(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,dispatch_id) REFERENCES dispatches(owner_id,project_id,id)
+  ) STRICT;
+  INSERT INTO evaluations_next SELECT * FROM evaluations;
+  DROP TABLE evaluations;
+  ALTER TABLE evaluations_next RENAME TO evaluations;
+  CREATE UNIQUE INDEX evaluation_accepted_task ON evaluations(task_id) WHERE verdict='accepted';
+  CREATE TRIGGER publication_requires_receipt BEFORE UPDATE OF state ON publications
+  WHEN NEW.state='published' AND NOT EXISTS (
+    SELECT 1 FROM publication_receipts r JOIN evaluations e ON e.id=r.evaluation_id
+      WHERE r.owner_id=NEW.owner_id AND r.project_id=NEW.project_id AND r.publication_id=NEW.id
+        AND r.channel_id=NEW.channel_id AND e.task_id=NEW.task_id AND e.verdict='accepted'
+  ) BEGIN SELECT RAISE(ABORT, 'publication requires a verified receipt'); END;
+
+  DROP TRIGGER dispatch_state_guard;
+  CREATE TRIGGER dispatch_state_guard BEFORE UPDATE OF state ON dispatches
+  WHEN OLD.state<>NEW.state AND NOT (
+    (OLD.state='queued' AND NEW.state IN ('claimed','cancelled'))
+    OR (OLD.state='claimed' AND NEW.state IN ('queued','running','cancelled'))
+    OR (OLD.state='running' AND NEW.state IN ('succeeded','failed','cancelled','unknown'))
+    OR (OLD.state='unknown' AND NEW.state='succeeded' AND EXISTS (
+      SELECT 1 FROM fixture_publication_reconciliation q
+      WHERE q.dispatch_id=OLD.id AND q.evidence_hash IS NOT NULL
+    ))
+  ) BEGIN SELECT RAISE(ABORT, 'invalid dispatch transition'); END;
+
+  -- Only the migration can reclassify the historic failed task; subsequent
+  -- changes remain subject to the ongoing state guard.
+  DROP TRIGGER task_state_guard;
+  UPDATE tasks SET state='unknown' WHERE state='failed' AND EXISTS (
+    SELECT 1 FROM dispatches d JOIN fixture_publication_reconciliation q ON q.dispatch_id=d.id WHERE d.task_id=tasks.id
+  );
+  CREATE TRIGGER task_state_guard BEFORE UPDATE OF state ON tasks
+  WHEN OLD.state<>NEW.state AND NOT (
+    (OLD.state='queued' AND NEW.state IN ('running','cancelled'))
+    OR (OLD.state='running' AND NEW.state IN ('verifying','failed','cancelled','unknown'))
+    OR (OLD.state='verifying' AND NEW.state IN ('accepted','failed'))
+    OR (OLD.state='verifying' AND NEW.state='unknown' AND EXISTS (
+      SELECT 1 FROM dispatches d JOIN fixture_publication_reconciliation q ON q.dispatch_id=d.id
+      WHERE d.task_id=OLD.id AND d.state='succeeded' AND q.evidence_hash IS NULL
+    ))
+    OR (OLD.state='unknown' AND NEW.state='verifying' AND EXISTS (
+      SELECT 1 FROM dispatches d JOIN fixture_publication_reconciliation q ON q.dispatch_id=d.id
+      WHERE d.task_id=OLD.id AND d.state='succeeded' AND q.evidence_hash IS NOT NULL
+    ))
+  ) BEGIN SELECT RAISE(ABORT, 'invalid task transition'); END;
+
+  DROP TRIGGER publication_state_guard;
+  CREATE TRIGGER publication_state_guard BEFORE UPDATE OF state ON publications
+  WHEN OLD.state<>NEW.state AND NOT (
+    (OLD.state='proposed' AND NEW.state IN ('authorized','cancelled'))
+    OR (OLD.state='authorized' AND NEW.state IN ('publishing','cancelled'))
+    OR (OLD.state='publishing' AND NEW.state IN ('published','unknown'))
+    OR (OLD.state='unknown' AND NEW.state='published')
+  ) BEGIN SELECT RAISE(ABORT, 'invalid publication transition'); END;
+  `,
 ];
 
 export class Storage {

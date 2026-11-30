@@ -48,6 +48,8 @@ A goal with `criteria: { "kind": "fixtureValue", "expected": "verified-record" }
 
 To exercise simulated operations, use `ProposeFixturePublication` with an active goal, content revision, fixture channel and measurement windows. `employee status` shows the exact digest to send with `ApproveFixturePublication`. A publication and each measurement window use one project budget unit. `fixture.receipts.v1` measures the local synthetic receipt. Review the published receipt, measurement commitments and verified values in `employee status`.
 
+For an unresolved fixture publication, `employee status` shows the scheduled receipt recheck and the latest reason. After automatic rechecks stop, an owner can use `RecheckFixturePublication` to look up the same operation again. Rechecks read the original receipt and settle its existing reservation.
+
 ### Existing runtime walkthroughs
 
 Follow the [runtime walkthrough](docs/p1-core.md) to register a project and complete a local fixture task. See [model planning and DSH](docs/p2-dsh.md) to configure a planner and connect a DSH profile.

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fixtureAction, id, ownerCommandSchema, systemClock, timeAfter } from './domain.js';
 import type {
   Clock, Decision, Execution, ExecutionResult, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
-  Project, ProjectScope, PublicationReceipt, TaskCriterion, VerificationInput, VerificationResult,
+  Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
 } from './domain.js';
 import type { Storage } from './storage.js';
 
@@ -34,6 +34,8 @@ type MeasurementRow = MeasurementRequest & {
 type Outcome = Pick<Decision, 'verdict' | 'reason' | 'entityVersion'>;
 const leaseMs = 30_000;
 const agingMs = 3_600_000;
+const fixturePublicationUnits = 1;
+const publicationRecheckDelays = [1_000, 5_000];
 
 export class CommandConflict extends Error {}
 
@@ -114,9 +116,13 @@ export class Governance {
           AND observed.commitment_id=c.id
         WHERE c.owner_id=? AND c.project_id=? ORDER BY c.due_at, c.id`).all(this.clock.now(), ownerId, row.id);
       const publications = db.prepare(`SELECT p.id, p.state, p.channel_id AS channelId, p.revision_id AS revisionId,
-        p.digest, p.expires_at AS expiresAt, r.external_id AS externalId, r.published_at AS publishedAt
+        p.digest, p.expires_at AS expiresAt, r.external_id AS externalId, r.published_at AS publishedAt,
+        q.checks AS reconciliationChecks, q.due_at AS nextReconciliationAt, q.last_reason AS reconciliationReason
         FROM publications p LEFT JOIN publication_receipts r
           ON p.owner_id=r.owner_id AND p.project_id=r.project_id AND p.id=r.publication_id
+        LEFT JOIN fixture_publication_reconciliation q ON q.dispatch_id=(
+          SELECT d.id FROM dispatches d WHERE d.task_id=p.task_id ORDER BY d.attempt DESC LIMIT 1
+        )
         WHERE p.owner_id=? AND p.project_id=? ORDER BY p.created_at, p.id`).all(ownerId, row.id);
       return {
         ...fromRow(row), responsibility: this.responsibility(scope) ?? null, commitments, publications,
@@ -311,9 +317,10 @@ export class Governance {
     const goal = this.goals(scope).find(item => item.id === publication.goal_id);
     if (!goal || goal.achieved || goal.version !== publication.goal_version
       || this.responsibility(scope)?.charterRevision !== publication.charter_revision) return 'publication_intent_stale';
-    if (!this.hasBudget(scope, 1)) return 'budget_unavailable';
+    if (!this.hasBudget(scope, fixturePublicationUnits)) return 'budget_unavailable';
     const taskId = this.enqueue(scope, goal,
-      { goalId: goal.id, instruction: 'Publish to the simulated fixture channel', justification: 'Owner approved the fixture publication', units: 1 },
+      { goalId: goal.id, instruction: 'Publish to the simulated fixture channel',
+        justification: 'Owner approved the fixture publication', units: fixturePublicationUnits },
       { kind: 'fixturePublication', channelId: publication.channel_id, revisionDigest: publication.revision_digest }, 0, now, commandId, 0);
     this.storage.db.prepare("UPDATE publications SET state='authorized', task_id=? WHERE owner_id=? AND project_id=? AND id=?")
       .run(taskId, scope.ownerId, scope.projectId, publication.id);
@@ -518,9 +525,15 @@ export class Governance {
     db.prepare("UPDATE reservations SET state='pending_reconciliation' WHERE dispatch_id=?").run(dispatchId);
     db.prepare("UPDATE tasks SET state='unknown', updated_at=? WHERE id=?").run(now, taskId);
     const publication = this.publication(scope, 'task_id', taskId);
-    if (publication) this.setPublicationState(scope, publication.id, 'unknown');
+    if (publication) this.queuePublicationReconciliation(scope, publication.id, dispatchId, now);
     this.recordEvent(scope, 'dispatch.unknown', dispatchId, {}, now);
     this.wake(scope, now, 'execution_unknown');
+  }
+
+  private queuePublicationReconciliation(scope: Scope, publicationId: string, dispatchId: string, now: number) {
+    this.setPublicationState(scope, publicationId, 'unknown');
+    this.storage.db.prepare(`INSERT INTO fixture_publication_reconciliation
+      (dispatch_id,owner_id,project_id,due_at) VALUES (?,?,?,?)`).run(dispatchId, scope.ownerId, scope.projectId, now);
   }
 
   submitExecution(execution: Execution, result: ExecutionResult): boolean {
@@ -556,6 +569,82 @@ export class Governance {
     return row ? { ...row, criteria: JSON.parse(row.criteria) } : undefined;
   }
 
+  nextPublicationReconciliation(): PublicationReconciliation | undefined {
+    const row = this.storage.db.prepare(`SELECT d.task_id AS taskId, d.owner_id AS ownerId, d.project_id AS projectId,
+        t.criteria, d.id AS dispatchId, d.operation_id AS artifactRef, q.checks, q.due_at AS checkDueAt
+      FROM fixture_publication_reconciliation q
+      JOIN dispatches d ON d.id=q.dispatch_id
+      JOIN tasks t ON t.id=d.task_id
+      JOIN publications p ON p.task_id=t.id
+      WHERE q.due_at<=? AND d.state IN ('unknown','succeeded') AND p.state='unknown' AND t.state='unknown'
+      ORDER BY q.due_at, d.id LIMIT 1`).get(this.clock.now()) as
+      (Omit<PublicationReconciliation, 'criteria'> & { criteria: string }) | undefined;
+    return row ? { ...row, criteria: JSON.parse(row.criteria) } : undefined;
+  }
+
+  submitPublicationReconciliation(input: PublicationReconciliation, result: VerificationResult): boolean {
+    const db = this.storage.db;
+    return this.storage.transaction(() => {
+      const now = this.clock.now();
+      const row = db.prepare(`SELECT d.launch_committed_at, d.state, r.amount, r.used, q.check_limit
+        FROM fixture_publication_reconciliation q
+        JOIN dispatches d ON d.id=q.dispatch_id JOIN tasks t ON t.id=d.task_id
+        JOIN reservations r ON r.dispatch_id=d.id JOIN publications p ON p.task_id=t.id
+        WHERE d.id=? AND d.owner_id=? AND d.project_id=? AND d.task_id=? AND d.operation_id=?
+          AND q.checks=? AND q.due_at=? AND q.due_at<=? AND q.evidence_hash IS NULL
+          AND ((d.state='unknown' AND r.state='pending_reconciliation') OR (d.state='succeeded' AND r.state='settled'))
+          AND t.state='unknown' AND p.state='unknown'
+          AND d.launch_committed_at IS NOT NULL`).get(input.dispatchId, input.ownerId, input.projectId, input.taskId,
+        input.artifactRef, input.checks, input.checkDueAt, now);
+      if (!row) return false;
+      const publication = this.publication(input, 'task_id', input.taskId);
+      const receipt = result.verdict === 'accepted' ? result.publication : undefined;
+      const hash = result.evidenceHash;
+      if (!publication || !this.validPublicationReceipt(publication, receipt, input.artifactRef, Number(row.launch_committed_at), now)
+        || row.amount !== fixturePublicationUnits || !hash || !/^[a-f\d]{64}$/.test(hash)) {
+        const reason = result.verdict === 'failed' ? result.reason : 'invalid_publication_receipt';
+        const delay = publicationRecheckDelays[publicationRecheckDelays.length + 1 - (Number(row.check_limit) - input.checks)];
+        const next = delay === undefined ? null : timeAfter(now, delay);
+        db.prepare(`UPDATE fixture_publication_reconciliation SET checks=checks+1, due_at=?, last_reason=? WHERE dispatch_id=?`)
+          .run(next, reason, input.dispatchId);
+        this.recordEvent(input, 'publication.reconciliation_unresolved', input.dispatchId, { reason, next }, now);
+        return true;
+      }
+      db.prepare(`UPDATE fixture_publication_reconciliation SET checks=checks+1, due_at=NULL, last_reason=NULL, evidence_hash=?
+        WHERE dispatch_id=?`).run(hash, input.dispatchId);
+      if (row.state === 'unknown') {
+        db.prepare("UPDATE dispatches SET state='succeeded', artifact_ref=? WHERE id=?").run(input.artifactRef, input.dispatchId);
+        db.prepare("UPDATE reservations SET state='settled', used=? WHERE dispatch_id=?").run(fixturePublicationUnits, input.dispatchId);
+      }
+      db.prepare("UPDATE tasks SET state='verifying', updated_at=? WHERE id=?").run(now, input.taskId);
+      const evaluationId = this.recordEvaluation(input, { verdict: 'accepted' }, hash, now);
+      this.confirmPublication(input, publication, receipt, evaluationId, now);
+      this.recordEvent(input, 'publication.reconciled', input.dispatchId,
+        { evaluationId, operationId: input.artifactRef, used: row.used ?? fixturePublicationUnits }, now);
+      this.wake(input, now, 'evaluation_recorded');
+      return true;
+    });
+  }
+
+  private validPublicationReceipt(publication: PublicationRow, receipt: PublicationReceipt | undefined, artifactRef: string,
+    launchedAt: number, now: number): receipt is PublicationReceipt {
+    return !!receipt && receipt.channelId === publication.channel_id && receipt.revisionDigest === publication.revision_digest
+      && receipt.externalId === artifactRef && Number.isSafeInteger(receipt.publishedAt) && receipt.publishedAt >= launchedAt
+      && receipt.publishedAt <= now && receipt.publishedAt < publication.expires_at;
+  }
+
+  private recordEvaluation(input: VerificationInput, result: { verdict: 'accepted' } | { verdict: 'failed'; reason: string },
+    hash: string | undefined, now: number): string {
+    const db = this.storage.db;
+    const evaluationId = randomUUID();
+    db.prepare('INSERT INTO evaluations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(evaluationId, input.ownerId, input.projectId, input.taskId, input.dispatchId, 'fixture-json',
+        result.verdict, result.verdict === 'accepted' ? 'criteria_matched' : result.reason, input.artifactRef, hash ?? null, now);
+    db.prepare('UPDATE tasks SET state=?, updated_at=? WHERE id=?').run(result.verdict, now, input.taskId);
+    this.recordEvent(input, 'evaluation.recorded', input.dispatchId, { evaluationId, verdict: result.verdict }, now);
+    return evaluationId;
+  }
+
   submitVerification(input: VerificationInput, result: VerificationResult): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
@@ -569,26 +658,24 @@ export class Governance {
       const measurement = this.measurements(input, input.taskId, now)[0];
       const receipt = result.verdict === 'accepted' ? result.publication : undefined;
       const metric = result.verdict === 'accepted' ? result.metric : undefined;
-      const invalidPublication = publication && (!receipt || receipt.channelId !== publication.channel_id
-        || receipt.revisionDigest !== publication.revision_digest || receipt.externalId !== input.artifactRef
-        || !Number.isSafeInteger(receipt.publishedAt) || receipt.publishedAt < Number(row.launch_committed_at)
-        || receipt.publishedAt > now || receipt.publishedAt >= publication.expires_at);
+      const invalidPublication = publication
+        && !this.validPublicationReceipt(publication, receipt, input.artifactRef, Number(row.launch_committed_at), now);
+      if (publication && (invalidPublication || result.verdict === 'failed')) {
+        this.queuePublicationReconciliation(input, publication.id, input.dispatchId, now);
+        db.prepare("UPDATE tasks SET state='unknown', updated_at=? WHERE id=?").run(now, input.taskId);
+        this.recordEvent(input, 'publication.receipt_unverified', input.dispatchId,
+          { reason: result.verdict === 'failed' ? result.reason : 'invalid_publication_receipt' }, now);
+        this.wake(input, now, 'evaluation_recorded');
+        return true;
+      }
       const invalidMeasurement = measurement && (!metric || metric.value !== 1 || !Number.isSafeInteger(metric.observedAt)
         || metric.observedAt < Math.max(measurement.windowEnd, Number(row.launch_committed_at))
         || metric.observedAt > Math.min(now, measurement.retryDeadline)
         || !Object.entries(this.measurementRequest(measurement)).every(([key, value]) => Reflect.get(metric, key) === value));
-      const verdict = invalidPublication || invalidMeasurement
-        ? { verdict: 'failed' as const, reason: invalidPublication ? 'invalid_publication_receipt' : 'invalid_metric_receipt' }
-        : result;
-      const evaluationId = randomUUID();
-      db.prepare('INSERT INTO evaluations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(evaluationId, input.ownerId, input.projectId, input.taskId, input.dispatchId, 'fixture-json',
-          verdict.verdict, verdict.verdict === 'accepted' ? 'criteria_matched' : verdict.reason,
-          input.artifactRef, result.evidenceHash ?? null, now);
-      db.prepare('UPDATE tasks SET state=?, updated_at=? WHERE id=?').run(verdict.verdict, now, input.taskId);
+      const verdict = invalidMeasurement ? { verdict: 'failed' as const, reason: 'invalid_metric_receipt' } : result;
+      const evaluationId = this.recordEvaluation(input, verdict, result.evidenceHash, now);
       if (publication) {
         if (verdict.verdict === 'accepted' && receipt) this.confirmPublication(input, publication, receipt, evaluationId, now);
-        else this.setPublicationState(input, publication.id, 'unknown');
       } else if (measurement) {
         if (verdict.verdict === 'accepted' && metric) {
           db.prepare('INSERT INTO fixture_metric_observations VALUES (?, ?, ?, ?, ?, ?)')
@@ -606,7 +693,6 @@ export class Governance {
               WHERE m.owner_id=c.owner_id AND m.project_id=c.project_id AND m.commitment_id=c.id)`)
           .run(evaluationId, input.ownerId, input.projectId, row.goal_id, row.goal_version);
       }
-      this.recordEvent(input, 'evaluation.recorded', input.dispatchId, { evaluationId, verdict: verdict.verdict }, now);
       this.wake(input, now, 'evaluation_recorded');
       return true;
     });
@@ -743,6 +829,17 @@ export class Governance {
           .get(ownerId, projectId, publicationId);
         if (!dispatch) return deny('publication_not_cancellable');
         this.cancelQueued(scope, String(dispatch.id), String(dispatch.task_id), 'publication_cancelled', now);
+        break;
+      }
+      case 'RecheckFixturePublication': {
+        const { publicationId } = command.payload;
+        const queued = db.prepare(`UPDATE fixture_publication_reconciliation AS q
+          SET due_at=?, check_limit=checks+?, last_reason=NULL
+          WHERE owner_id=? AND project_id=? AND q.due_at IS NULL AND q.evidence_hash IS NULL
+            AND EXISTS (SELECT 1 FROM dispatches d JOIN publications p ON p.task_id=d.task_id
+              WHERE d.id=q.dispatch_id AND d.state IN ('unknown','succeeded') AND p.id=? AND p.state='unknown')`)
+          .run(now, publicationRecheckDelays.length + 1, ownerId, projectId, publicationId);
+        if (!queued.changes) return deny('publication_recheck_unavailable');
         break;
       }
       case 'SetBudget':

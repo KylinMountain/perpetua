@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -104,7 +104,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -122,7 +122,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (6, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (7, 0)');
   } finally {
     reopened.close();
   }
@@ -665,4 +665,149 @@ test('a publication confirmation fault rolls back receipt, commitments and wakeu
   assert.equal(kernel.submitVerification(verification, verified), false);
   assert.equal(kernel.events('owner', 0).filter(event => event.type === 'publication.confirmed').length, 1);
   assert.equal(reopened.db.prepare('SELECT count(*) AS count FROM dispatches').get().count, 1);
+});
+
+function launchFixturePublication(kernel) {
+  const version = setup(kernel, 'garden', 1_000, ['growth'], [], 2);
+  assert.equal(kernel.command('owner', command('ProposeFixturePublication', 'reconcile-proposal', samplePublication,
+    { expectedVersion: version })).verdict, 'allow');
+  const proposed = kernel.status('owner')[0].publications[0];
+  assert.equal(kernel.command('owner', command('ApproveFixturePublication', 'reconcile-approve',
+    { publicationId: proposed.id, digest: proposed.digest }, { expectedVersion: version + 1 })).verdict, 'allow');
+  const execution = kernel.claimExecution();
+  assert.equal(kernel.authorizeExecution(execution), true);
+  return execution;
+}
+
+test('an original fixture receipt resolves an unknown publication after restart without reissuing the action', async t => {
+  const directory = tempdir(t);
+  const path = join(directory, 'employee.sqlite');
+  const artifacts = join(directory, 'artifacts');
+  let now = 1_000;
+  const clock = { now: () => now };
+  const initial = await Storage.open(path);
+  let execution, workerReply;
+  try {
+    const kernel = new Governance(initial, clock);
+    execution = launchFixturePublication(kernel);
+    workerReply = await new FixtureAdapter(artifacts, clock).start(execution);
+    // Interrupt the normal result path after the channel commits the receipt.
+  } finally {
+    initial.close();
+  }
+  now = 2_100;
+  const reopened = await Storage.open(path);
+  t.after(() => reopened.close());
+  const kernel = new Governance(reopened, clock);
+  kernel.recover();
+  assert.equal(kernel.submitExecution(execution, workerReply), false);
+  const unresolved = kernel.status('owner')[0];
+  assert.deepEqual(unresolved.publications.map(item => item.state), ['unknown']);
+  assert.equal(unresolved.publications[0].nextReconciliationAt, now);
+  assert.equal(unresolved.committedUnits, 1);
+  assert.equal(reopened.db.prepare('SELECT used FROM reservations').get().used, null);
+  assert.throws(() => reopened.db.exec("UPDATE dispatches SET state='succeeded'"), /invalid dispatch transition/);
+
+  const verifier = new FixtureVerifier(artifacts);
+  const check = kernel.nextPublicationReconciliation();
+  const proof = await verifier.verify(check);
+  assert.equal(proof.verdict, 'accepted');
+  reopened.db.exec(`CREATE TRIGGER fail_reconcile_commitment BEFORE INSERT ON measurement_specs
+    BEGIN SELECT RAISE(ABORT, 'injected reconciliation failure'); END`);
+  assert.throws(() => kernel.submitPublicationReconciliation(check, proof), /injected reconciliation failure/);
+  assert.equal(kernel.status('owner')[0].publications[0].state, 'unknown');
+  assert.equal(reopened.db.prepare('SELECT used FROM reservations').get().used, null);
+  assert.equal(reopened.db.prepare('SELECT evidence_hash FROM fixture_publication_reconciliation').get().evidence_hash, null);
+  reopened.db.exec('DROP TRIGGER fail_reconcile_commitment');
+
+  let starts = 0;
+  const runtime = new Runtime(kernel, fixturePlanner, { start: async () => { starts++; return { state: 'unknown' }; } }, verifier);
+  assert.equal(await runtime.tick(), true);
+  const recovered = kernel.status('owner')[0];
+  assert.equal(recovered.publications[0].state, 'published');
+  assert.equal(recovered.publications[0].externalId, execution.operationId);
+  assert.equal(recovered.publications[0].publishedAt, 1_000);
+  assert.deepEqual(recovered.commitments.map(item => [item.windowEnd, item.state]), [[1_100, 'overdue'], [1_200, 'overdue']]);
+  assert.equal(recovered.committedUnits, 1);
+  assert.equal(reopened.db.prepare('SELECT used FROM reservations').get().used, 1);
+  assert.equal(kernel.submitPublicationReconciliation(check, proof), false);
+  assert.equal(kernel.nextPublicationReconciliation(), undefined);
+  assert.equal(kernel.events('owner', 0).filter(event => event.type === 'publication.reconciled').length, 1);
+  assert.equal(starts, 0);
+  assert.equal(reopened.db.prepare('SELECT count(*) AS count FROM dispatches').get().count, 1);
+});
+
+test('an absent or mismatched original publication receipt leaves the outcome and charge unresolved', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const artifacts = tempdir(t);
+  let now = 1_000;
+  const kernel = new Governance(storage, { now: () => now });
+  const execution = launchFixturePublication(kernel);
+  const staged = tempdir(t);
+  await new FixtureAdapter(staged, { now: () => now }).start(execution);
+  assert.equal(kernel.submitExecution(execution, { state: 'unknown' }), true);
+  const first = kernel.nextPublicationReconciliation();
+  assert.equal(kernel.submitPublicationReconciliation(first, {
+    verdict: 'accepted', evidenceHash: 'a'.repeat(64),
+    publication: { ...execution.publication, externalId: 'wrong-publication', publishedAt: now },
+  }), true);
+  assert.equal(kernel.submitPublicationReconciliation(first, { verdict: 'failed', reason: 'artifact_missing' }), false);
+  assert.equal(kernel.nextPublicationReconciliation(), undefined);
+  let starts = 0;
+  const runtime = new Runtime(kernel, fixturePlanner,
+    { start: async () => { starts++; return { state: 'unknown' }; } }, new FixtureVerifier(artifacts));
+  now += 1_000;
+  assert.equal(await runtime.tick(), true);
+  const pending = kernel.status('owner')[0].publications[0];
+  assert.equal(pending.nextReconciliationAt, 7_000);
+  now += 5_000;
+  assert.equal(await runtime.tick(), true);
+  assert.equal(kernel.nextPublicationReconciliation(), undefined);
+  const project = kernel.status('owner')[0];
+  assert.equal(project.publications[0].reconciliationChecks, 3);
+  assert.equal(project.publications[0].reconciliationReason, 'artifact_missing');
+  assert.equal(project.publications[0].state, 'unknown');
+  assert.equal(project.committedUnits, 1);
+  assert.deepEqual(project.commitments, []);
+  assert.equal(storage.db.prepare('SELECT used FROM reservations').get().used, null);
+  assert.equal(starts, 0);
+  renameSync(join(staged, execution.operationId), join(artifacts, execution.operationId));
+  const recheck = command('RecheckFixturePublication', 'recheck-operator', { publicationId: 'pub-a' },
+    { expectedVersion: project.version });
+  assert.equal(kernel.command('other', recheck).reason, 'project_not_found');
+  assert.equal(kernel.command('owner', recheck).verdict, 'allow');
+  assert.equal(await runtime.tick(), true);
+  assert.equal(kernel.status('owner')[0].publications[0].state, 'published');
+  assert.equal(kernel.status('owner')[0].publications[0].reconciliationChecks, 4);
+  assert.equal(starts, 0);
+});
+
+test('unverified publication with a settled execution can reconcile without a second charge', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const visible = tempdir(t);
+  const delayed = tempdir(t);
+  const clock = { now: () => 1_000 };
+  const kernel = new Governance(storage, clock);
+  const execution = launchFixturePublication(kernel);
+  const receipt = await new FixtureAdapter(delayed, clock).start(execution);
+  assert.equal(kernel.submitExecution(execution, receipt), true);
+  const verifier = new FixtureVerifier(visible);
+  const verification = kernel.nextVerification();
+  assert.equal(kernel.submitVerification(verification, await verifier.verify(verification)), true);
+  let project = kernel.status('owner')[0];
+  assert.equal(project.publications[0].state, 'unknown');
+  assert.equal(project.tasks[0].dispatchState, 'succeeded');
+  assert.equal(project.committedUnits, 1);
+  assert.equal(storage.db.prepare('SELECT used FROM reservations').get().used, 1);
+  assert.equal(storage.db.prepare('SELECT count(*) AS count FROM evaluations').get().count, 0);
+  renameSync(join(delayed, execution.operationId), join(visible, execution.operationId));
+  const runtime = new Runtime(kernel, fixturePlanner, { start: () => assert.fail('must not publish again') }, verifier);
+  assert.equal(await runtime.tick(), true);
+  project = kernel.status('owner')[0];
+  assert.equal(project.publications[0].state, 'published');
+  assert.equal(project.committedUnits, 1);
+  assert.equal(storage.db.prepare('SELECT count(*) AS count FROM reservations').get().count, 1);
+  assert.equal(storage.db.prepare('SELECT count(*) AS count FROM evaluations').get().count, 1);
 });
