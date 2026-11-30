@@ -67,8 +67,9 @@ const fake: Adapter = {
 
 function start(command: string, args: string[], dispatch: Dispatch) {
   const env = { ...process.env };
-  delete env.PERPETUAL_API_TOKEN;
-  delete env.PERPETUAL_DB;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('PERPETUAL_')) delete env[key];
+  }
   return spawn(command, args, {
     cwd: dispatch.workspace,
     env,

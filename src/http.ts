@@ -12,6 +12,7 @@ const page = `<!doctype html>
 <form id="connect"><label for="token">访问令牌</label><div><input id="token" type="password" required autocomplete="off"><button>连接</button></div></form>
 <p id="message" role="status" aria-live="polite"></p>
 <section id="portfolio" hidden><h2>组合预算</h2><p id="exposure"></p></section>
+<section id="attention" hidden><h2>待处理</h2><ul></ul></section>
 <section id="projects" hidden><h2>项目</h2><ul></ul></section>
 <section id="tasks" hidden><h2>任务</h2><div class="scroll"><table>
 <thead><tr><th scope="col">任务</th><th scope="col">项目</th><th scope="col">执行器</th><th scope="col">状态</th></tr></thead><tbody></tbody>
@@ -44,6 +45,10 @@ async function refresh() {
     const projects = document.querySelector('#projects ul');
     projects.replaceChildren(...data.projects.map(p => element('li', p.id + ' · ' + p.committedUnits + ' / ' + p.limitUnits + (p.paused ? ' · 已暂停' : ''))));
     if (!data.projects.length) projects.append(element('li', '暂无项目'));
+    const labels = {proposed: '待批准', blocked: '已阻塞', unknown: '待核对', failed: '失败'};
+    const attention = document.querySelector('#attention ul');
+    attention.replaceChildren(...data.attention.map(item => element('li', item.projectId + ' · ' + labels[item.status] + ' · ' + item.count)));
+    document.querySelector('#attention').hidden = !data.attention.length;
     document.querySelector('#exposure').textContent = data.portfolio.committedUnits + ' / ' + (data.portfolio.limitUnits ?? '未设组合上限');
     const tbody = document.querySelector('tbody');
     tbody.replaceChildren(...data.tasks.map(t => {

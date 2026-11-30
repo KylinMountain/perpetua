@@ -13,9 +13,9 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
     this.transaction(() => {
       const { user_version } = this.get<{user_version: number}>('PRAGMA user_version')!;
-      if (user_version === 1) return;
-      if (user_version !== 0) throw new Error('Unsupported Perpetual database version');
-      this.db.exec(`
+      if (user_version === 2) return;
+      if (user_version !== 0 && user_version !== 1) throw new Error('Unsupported Perpetual database version');
+      if (user_version === 0) this.db.exec(`
         CREATE TABLE projects (
           id TEXT PRIMARY KEY, workspace TEXT NOT NULL, limitUnits INTEGER NOT NULL,
           policyVersion INTEGER NOT NULL DEFAULT 1, paused INTEGER NOT NULL DEFAULT 0
@@ -57,7 +57,31 @@ export class Store {
           reportInterval INTEGER NOT NULL DEFAULT 0, nextReportAt INTEGER NOT NULL DEFAULT 0
         ) STRICT;
         INSERT INTO settings(id,limitUnits) VALUES (1,NULL);
-        PRAGMA user_version = 1;
+      `);
+      this.db.exec(`
+        CREATE TABLE plan_members (
+          source TEXT NOT NULL, eventId TEXT NOT NULL, taskId TEXT NOT NULL REFERENCES tasks(id),
+          position INTEGER NOT NULL,
+          FOREIGN KEY (source,eventId) REFERENCES inbox(source,eventId),
+          PRIMARY KEY(source,eventId,taskId)
+        ) STRICT;
+        WITH RECURSIVE lineage(source,eventId,taskId,position) AS (
+          SELECT i.source,i.eventId,e.entity,e.sequence
+          FROM events e JOIN inbox i
+            ON i.source=json_extract(e.detail,'$.source') AND i.eventId=json_extract(e.detail,'$.eventId')
+          WHERE e.kind='task.proposed' AND json_type(e.detail,'$.after')='array'
+          UNION ALL
+          SELECT l.source,l.eventId,r.nextTask,l.position
+          FROM lineage l JOIN task_retries r ON r.previousTask=l.taskId
+        )
+        INSERT INTO plan_members
+        SELECT source,eventId,taskId,position FROM lineage l
+        WHERE NOT EXISTS (SELECT 1 FROM task_retries r WHERE r.previousTask=l.taskId);
+        CREATE TABLE planner_inputs (
+          source TEXT NOT NULL, eventId TEXT NOT NULL, digest TEXT NOT NULL,
+          FOREIGN KEY (source,eventId) REFERENCES inbox(source,eventId), PRIMARY KEY(source,eventId)
+        ) STRICT;
+        PRAGMA user_version = 2;
       `);
     });
   }
@@ -147,7 +171,7 @@ export class Store {
     });
   }
 
-  submitPlan(source: string, eventId: string, input: unknown): string[] {
+  submitPlan(source: string, eventId: string, input: unknown, inputDigest?: string): string[] {
     required(source, 'source', 128);
     required(eventId, 'event ID', 128);
     if (!Array.isArray(input) || input.length === 0 || input.length > 100) throw new Error('Expected 1–100 plan tasks');
@@ -171,6 +195,7 @@ export class Store {
     return this.transaction(() => {
       const existing = this.get<{digest: string}>('SELECT digest FROM inbox WHERE source=? AND eventId=?', source, eventId);
       if (existing) {
+        if (inputDigest !== undefined) return this.previousProposal(source, eventId, inputDigest)!.map(task => task.id);
         if (existing.digest !== digest) throw new Error('Conflicting duplicate event');
         return [...known];
       }
@@ -180,7 +205,37 @@ export class Store {
         this.event('task.proposed', spec.id, { source, eventId, after });
       }
       this.run('INSERT INTO inbox VALUES (?,?,?,?)', source, eventId, digest, entries[0].spec.id);
+      for (const [position, {spec}] of entries.entries()) {
+        this.run('INSERT INTO plan_members VALUES (?,?,?,?)', source, eventId, spec.id, position);
+      }
+      if (inputDigest !== undefined) this.run('INSERT INTO planner_inputs VALUES (?,?,?)', source, eventId, inputDigest);
       return [...known];
+    });
+  }
+
+  plan(source: string, eventId: string): Array<Task & {after: string[]}> {
+    const rows = this.db.prepare(`SELECT t.*, (SELECT json_group_array(prerequisiteId ORDER BY prerequisiteId)
+      FROM task_dependencies WHERE taskId=t.id) AS dependencies
+      FROM plan_members p JOIN tasks t ON t.id=p.taskId
+      WHERE p.source=? AND p.eventId=? ORDER BY p.position`).all(source, eventId) as unknown as
+        Array<Task & {dependencies: string}>;
+    return rows.map(({dependencies, ...task}) => ({...task, after: JSON.parse(dependencies)}));
+  }
+
+  previousProposal(source: string, eventId: string, inputDigest: string) {
+    if (!this.get('SELECT eventId FROM inbox WHERE source=? AND eventId=?', source, eventId)) return undefined;
+    const input = this.get<{digest: string}>('SELECT digest FROM planner_inputs WHERE source=? AND eventId=?', source, eventId);
+    if (input?.digest !== inputDigest) throw new Error('Conflicting duplicate event');
+    return this.plan(source, eventId);
+  }
+
+  authorizePlan(source: string, eventId: string, until: number): string[] {
+    integer(until, 'approval expiry', this.now() + 1);
+    return this.transaction(() => {
+      const tasks = this.plan(source, eventId).filter(task => task.status !== 'completed');
+      if (!tasks.length) throw new Error('No plan tasks remain to authorize');
+      for (const task of tasks) this.authorizeLocked(task, until);
+      return tasks.map(task => task.id);
     });
   }
 
@@ -216,17 +271,18 @@ export class Store {
 
   authorize(id: string, until: number): void {
     integer(until, 'approval expiry', this.now() + 1);
-    this.transaction(() => {
-      const task = this.task(id);
-      const project = this.project(task.projectId);
-      if (project.paused || until <= task.dueAt) throw new Error('Project paused or approval expires before task is due');
-      if (!['proposed','queued','blocked'].includes(task.status)) {
-        throw new Error('Task cannot be authorized in its current state');
-      }
-      this.run(`UPDATE tasks SET status='queued',policyVersion=?,approvedUntil=? WHERE id=?`,
-        project.policyVersion, until, id);
-      this.event('task.authorized', id, { until, policyVersion: project.policyVersion });
-    });
+    this.transaction(() => this.authorizeLocked(this.task(id), until));
+  }
+
+  private authorizeLocked(task: Task, until: number): void {
+    const project = this.project(task.projectId);
+    if (project.paused || until <= task.dueAt) throw new Error('Project paused or approval expires before task is due');
+    if (!['proposed','queued','blocked'].includes(task.status)) {
+      throw new Error('Task cannot be authorized in its current state');
+    }
+    this.run(`UPDATE tasks SET status='queued',policyVersion=?,approvedUntil=? WHERE id=?`,
+      project.policyVersion, until, task.id);
+    this.event('task.authorized', task.id, { until, policyVersion: project.policyVersion });
   }
 
   retry(id: string, newId: string, adapter: string, reserveUnits: number): string {
@@ -238,6 +294,7 @@ export class Store {
       this.run('INSERT INTO task_retries VALUES (?,?)', id, newId);
       this.run('INSERT INTO task_dependencies SELECT ?,prerequisiteId FROM task_dependencies WHERE taskId=?', newId, id);
       this.run('UPDATE task_dependencies SET prerequisiteId=? WHERE prerequisiteId=?', newId, id);
+      this.run('UPDATE plan_members SET taskId=? WHERE taskId=?', newId, id);
       this.event('task.retried', newId, { previousTask: id, adapter });
       return newId;
     });
@@ -398,6 +455,10 @@ export class Store {
         portfolio: { ...this.get('SELECT limitUnits FROM settings WHERE id=1') as object, committedUnits: this.exposure() },
         tasks: this.db.prepare('SELECT id,projectId,goal,adapter,dueAt,status FROM tasks ORDER BY id').all(),
         dispatches: this.db.prepare('SELECT id,taskId,adapter,status,usedUnits,reserveUnits,sessionRef FROM dispatches ORDER BY rowid').all(),
+        attention: this.db.prepare(`SELECT projectId,status,count(*) AS count FROM tasks t
+          WHERE status IN ('proposed','blocked','unknown','failed')
+          AND NOT EXISTS (SELECT 1 FROM task_retries r WHERE r.previousTask=t.id)
+          GROUP BY projectId,status ORDER BY projectId,status`).all(),
       };
       this.db.exec('COMMIT');
       return report;

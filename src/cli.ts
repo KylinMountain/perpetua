@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -7,6 +8,7 @@ import { once } from 'node:events';
 import { configuredAdapters } from './adapter.js';
 import { http } from './http.js';
 import { integer, required } from './model.js';
+import { propose } from './planner.js';
 import { Runner } from './runner.js';
 import { Store } from './store.js';
 
@@ -17,6 +19,9 @@ const usage = `perpetual COMMAND
   portfolio-budget BUDGET_UNITS
   submit SOURCE EVENT_ID TASK_JSON
   plan SOURCE EVENT_ID PLAN_JSON
+  propose SOURCE EVENT_ID GOAL_JSON
+  show-plan SOURCE EVENT_ID
+  authorize-plan SOURCE EVENT_ID TTL_SECONDS
   authorize TASK_ID TTL_SECONDS
   retry TASK_ID NEW_TASK_ID ADAPTER RESERVE_UNITS
   cancel TASK_ID
@@ -98,6 +103,29 @@ async function main([command, ...args]: string[]): Promise<void> {
         break;
       case 'plan':
         print({taskIds: store.submitPlan(a, b, JSON.parse(readFileSync(required(c, 'plan JSON path'), 'utf8')))});
+        break;
+      case 'propose': {
+        const source = required(a, 'source', 128);
+        const event = required(b, 'event ID', 128);
+        const input = readFileSync(required(c, 'goal JSON path'), 'utf8');
+        const digest = createHash('sha256').update(input).digest('hex');
+        const existing = store.previousProposal(source, event, digest);
+        if (existing) {
+          print({taskIds: existing.map(task => task.id)});
+          break;
+        }
+        const goal = JSON.parse(input);
+        store.project(required(goal?.projectId, 'project ID', 128));
+        const plan = await propose(goal);
+        print({taskIds: store.submitPlan(source, event, plan, digest)});
+        break;
+      }
+      case 'show-plan':
+        print(store.plan(required(a, 'source'), required(b, 'event ID')));
+        break;
+      case 'authorize-plan':
+        print({taskIds: store.authorizePlan(required(a, 'source'), required(b, 'event ID'),
+          Date.now() + numberArg(c, 'TTL seconds', 1, 31_536_000) * 1000)});
         break;
       case 'authorize':
         store.authorize(required(a, 'task ID'), Date.now() + numberArg(b, 'TTL seconds', 1, 31_536_000) * 1000);
