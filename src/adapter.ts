@@ -1,7 +1,10 @@
+import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
+import { createInterface } from 'node:readline';
 import type { Adapter, AdapterName, Dispatch, Result, Task } from './model.js';
 
 const evidenceLimit = 4 * 1024 * 1024;
@@ -62,6 +65,111 @@ const fake: Adapter = {
   },
 };
 
-export function configuredAdapters(): Map<AdapterName, Adapter> {
-  return new Map([['fake', fake]]);
+function start(command: string, args: string[], dispatch: Dispatch) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('PERPETUAL_')) delete env[key];
+  }
+  return spawn(command, args, {
+    cwd: dispatch.workspace,
+    env,
+    stdio: ['pipe', 'pipe', 'ignore'],
+    detached: process.platform !== 'win32',
+    windowsHide: true,
+  });
+}
+
+function termination(child: ChildProcess, signal: AbortSignal) {
+  let killTimer: NodeJS.Timeout | undefined;
+  function kill(kind: NodeJS.Signals) {
+    try {
+      if (child.pid && process.platform !== 'win32') process.kill(-child.pid, kind);
+      else child.kill(kind);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    }
+  }
+  const stop = () => {
+    kill('SIGTERM');
+    killTimer ??= setTimeout(() => kill('SIGKILL'), 2000);
+    killTimer.unref();
+  };
+  signal.addEventListener('abort', stop, {once: true});
+  if (signal.aborted) stop();
+  return { stop, dispose() { signal.removeEventListener('abort', stop); } };
+}
+
+function dshAdapter(command: string): Adapter {
+  return {
+    async execute(task, dispatch, signal, recordSession) {
+      if (signal.aborted) return {status: 'cancelled', usedUnits: 0, detail: 'Cancelled before launch'};
+      const child = start(command, ['--profile','headless','--json','-'], dispatch);
+      const guard = termination(child, signal);
+      let sessionRef: string | undefined;
+      let missingCredential = false;
+      let turnEnded = false;
+      const lines = createInterface({input: child.stdout});
+      lines.on('line', line => {
+        if (line.length > 1_000_000) return;
+        try {
+          const event = JSON.parse(line);
+          const id = event.type === 'session' ? event.sessionId : undefined;
+          if (typeof id === 'string' && /^[a-zA-Z0-9_.-]{1,200}$/.test(id) && id !== sessionRef) {
+            sessionRef = id;
+            try {
+              recordSession(id);
+            } catch {
+              guard.stop();
+            }
+          }
+          if (event.type === 'status' && event.phase === 'turn_end') {
+            turnEnded = event.reason?.kind === 'completed';
+            missingCredential = event.reason?.error?.code === 'MISSING_CREDENTIAL';
+          }
+        } catch {
+          // Discard progress lines that are not part of the adapter protocol.
+        }
+      });
+      child.stdin.on('error', () => {});
+      return new Promise<Result>(done => {
+        child.once('error', (error: NodeJS.ErrnoException) => {
+          guard.dispose();
+          done({status: 'failed', usedUnits: 0, detail: `Could not start adapter: ${error.code ?? 'spawn error'}`});
+        });
+        child.once('close', (code, killedBy) => {
+          guard.dispose();
+          lines.close();
+          if (signal.aborted || killedBy) {
+            done({status: 'unknown', detail: 'Adapter interrupted; verify external execution before retry', sessionRef});
+          } else if (missingCredential) {
+            done({status: 'failed', usedUnits: 0, detail: 'DSH provider credentials are missing', sessionRef});
+          } else if (code === 0 && !turnEnded) {
+            done({status: 'unknown', detail: 'DSH exited without a completed turn', sessionRef});
+          } else {
+            done({status: code === 0 ? 'succeeded' : 'failed', usedUnits: null, detail: `Adapter exit code ${code}`, sessionRef});
+          }
+        });
+        child.stdin.end(promptFor(task, dispatch));
+      });
+    },
+  };
+}
+
+function promptFor(task: Task, dispatch: Dispatch): string {
+  return [
+    `Goal: ${task.goal}`,
+    `Task: ${task.prompt}`,
+    `Evidence path in the current workspace: ${task.evidencePath}`,
+    `Execution ID: ${dispatch.id}. Work only in the current workspace and do not publish changes.`,
+  ].join('\n');
+}
+
+export function configuredAdapters(env = process.env): Map<AdapterName, Adapter> {
+  const result = new Map<AdapterName, Adapter>([['fake', fake]]);
+  const command = env.PERPETUAL_DSH_BIN;
+  if (command) {
+    if (!isAbsolute(command)) throw new Error('DSH requires an absolute executable path');
+    result.set('dsh', dshAdapter(command));
+  }
+  return result;
 }
