@@ -64,6 +64,46 @@ export type Goal = {
   version: number;
 };
 
+export type ProjectScope = { ownerId: string; projectId: string };
+
+export type PlanningInput = ProjectScope & {
+  token: string;
+  generation: number;
+  project: Project;
+  goals: Goal[];
+  reasons: string[];
+  authorizedGoalIds: string[];
+};
+
+export type Plan = {
+  goalId: string;
+  instruction: string;
+  justification: string;
+  units: number;
+};
+
+export type Execution = ProjectScope & {
+  dispatchId: string;
+  operationId: string;
+  epoch: number;
+  instruction: string;
+};
+
+export type ExecutionResult =
+  | { state: 'succeeded'; used: number; artifactRef: string }
+  | { state: 'unknown' };
+
+export type VerificationInput = ProjectScope & {
+  taskId: string;
+  dispatchId: string;
+  artifactRef: string;
+  criteria: Criterion;
+};
+
+export type VerificationResult =
+  | { verdict: 'accepted'; evidenceHash: string }
+  | { verdict: 'failed'; reason: 'artifact_missing' | 'invalid_artifact' | 'criteria_mismatch'; evidenceHash?: string };
+
 export const systemClock: Clock = { now: Date.now };
 
 export function timeAfter(now: number, intervalMs: number): number {

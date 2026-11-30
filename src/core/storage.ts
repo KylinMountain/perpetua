@@ -100,6 +100,104 @@ const migrations = [
   ) STRICT;
   CREATE INDEX outbox_owner_cursor ON outbox(owner_id, sequence);
   `,
+  `
+  ALTER TABLE wakeups ADD COLUMN pending INTEGER NOT NULL DEFAULT 1 CHECK(pending IN (0, 1));
+  ALTER TABLE wakeups ADD COLUMN claim_token TEXT;
+  ALTER TABLE wakeups ADD COLUMN claim_expires_at INTEGER;
+
+  CREATE TABLE plans (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    goal_version INTEGER NOT NULL,
+    wake_generation INTEGER NOT NULL,
+    justification TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(owner_id, project_id, id),
+    FOREIGN KEY(owner_id, project_id, goal_id) REFERENCES goals(owner_id, project_id, id)
+  ) STRICT;
+
+  CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    plan_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    goal_version INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued', 'running', 'verifying', 'accepted', 'failed', 'cancelled', 'unknown')),
+    criteria TEXT NOT NULL CHECK(json_valid(criteria)),
+    instruction TEXT NOT NULL,
+    mandate_version INTEGER NOT NULL,
+    reserve_units INTEGER NOT NULL CHECK(reserve_units > 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(owner_id, project_id, id),
+    FOREIGN KEY(owner_id, project_id, plan_id) REFERENCES plans(owner_id, project_id, id),
+    FOREIGN KEY(owner_id, project_id, goal_id) REFERENCES goals(owner_id, project_id, id)
+  ) STRICT;
+  CREATE UNIQUE INDEX task_active_goal_version ON tasks(owner_id, project_id, goal_id, goal_version)
+    WHERE state!='cancelled';
+
+  CREATE TABLE dispatches (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK(attempt > 0),
+    operation_id TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled', 'unknown')),
+    lease_epoch INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at INTEGER,
+    launch_committed_at INTEGER,
+    artifact_ref TEXT,
+    UNIQUE(owner_id, project_id, id),
+    UNIQUE(task_id, attempt),
+    FOREIGN KEY(owner_id, project_id, task_id) REFERENCES tasks(owner_id, project_id, id)
+  ) STRICT;
+  CREATE INDEX dispatch_ready ON dispatches(state, lease_expires_at);
+
+  CREATE TABLE reservations (
+    dispatch_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK(amount > 0),
+    used INTEGER CHECK(used >= 0),
+    state TEXT NOT NULL CHECK(state IN ('held', 'settled', 'released', 'pending_reconciliation')),
+    FOREIGN KEY(owner_id, project_id, dispatch_id) REFERENCES dispatches(owner_id, project_id, id)
+  ) STRICT;
+  CREATE INDEX reservations_scope ON reservations(owner_id, project_id);
+
+  CREATE TABLE evaluations (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL UNIQUE,
+    dispatch_id TEXT NOT NULL,
+    verifier TEXT NOT NULL,
+    verdict TEXT NOT NULL CHECK(verdict IN ('accepted', 'failed')),
+    reason TEXT NOT NULL,
+    artifact_ref TEXT,
+    evidence_hash TEXT,
+    recorded_at INTEGER NOT NULL,
+    UNIQUE(owner_id, project_id, id),
+    FOREIGN KEY(owner_id, project_id, task_id) REFERENCES tasks(owner_id, project_id, id),
+    FOREIGN KEY(owner_id, project_id, dispatch_id) REFERENCES dispatches(owner_id, project_id, id)
+  ) STRICT;
+
+  CREATE TABLE outcomes (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    goal_version INTEGER NOT NULL,
+    evaluation_id TEXT NOT NULL UNIQUE,
+    contribution TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    FOREIGN KEY(owner_id, project_id, goal_id) REFERENCES goals(owner_id, project_id, id),
+    FOREIGN KEY(owner_id, project_id, evaluation_id) REFERENCES evaluations(owner_id, project_id, id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

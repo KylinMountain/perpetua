@@ -41,7 +41,7 @@ pnpm start employee audit
 
 The default database is `~/.perpetua/employee.sqlite`. Set `PERPETUA_EMPLOYEE_DB` to select an employee database, and `PERPETUA_CONTROL_PORT` to change the default port (7431). The daemon binds the token to `PERPETUA_OWNER_ID`, which defaults to `owner`. After creation, owner commands include the latest project `expectedVersion` returned by the control API. Each `commandId` is unique per authenticated owner.
 
-This milestone covers project and goal setup, mandates, budgets, and durable wakeups. Planning and execution for the new core are tracked in the [implementation roadmap](docs/08-roadmap.md).
+The fixture workflow uses `ActivateCharter`, `SetGoal`, `SetBudget`, and `GrantMandate`. A goal with `criteria: { "kind": "fixtureValue", "expected": "verified-record" }` can be fulfilled by the `fixture.write` mandate. The daemon schedules the work, writes an artifact in its data directory, and independently verifies the artifact before recording an outcome. The [implementation roadmap](docs/08-roadmap.md) tracks validation and real backend integration.
 
 ### Existing runtime walkthroughs
 

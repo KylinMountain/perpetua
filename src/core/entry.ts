@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { controlServer } from './control.js';
 import { id } from './domain.js';
 import { Governance } from './governance.js';
+import { FixtureAdapter, FixtureVerifier, fixturePlanner, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
 
 const usage = `perpetual employee start [PORT]
@@ -23,6 +24,7 @@ function portNumber(value: string): number {
 function print(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n'); }
 
 async function start(path: string, port: number, ownerId: string, token: string): Promise<void> {
+  process.umask(0o077);
   const directory = dirname(path);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   // SQLite's OS lock is released even when the owning process dies without cleanup.
@@ -30,8 +32,10 @@ async function start(path: string, port: number, ownerId: string, token: string)
   let storage: Storage | undefined;
   let server: ReturnType<typeof controlServer> | undefined;
   let stopping = false;
+  const controller = new AbortController();
   const stop = () => {
     stopping = true;
+    controller.abort();
     server?.close();
   };
   process.once('SIGINT', stop);
@@ -44,13 +48,21 @@ async function start(path: string, port: number, ownerId: string, token: string)
     }
     storage = await Storage.open(path);
     if (stopping) return;
-    server = controlServer(new Governance(storage), { ownerId, token });
+    const governance = new Governance(storage);
+    governance.recover();
+    const artifacts = join(directory, 'employee-artifacts');
+    const runtime = new Runtime(governance, fixturePlanner, new FixtureAdapter(artifacts), new FixtureVerifier(artifacts));
+    server = controlServer(governance, { ownerId, token });
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
     const closed = once(server, 'close');
     print({ kind: 'employee.listening', address: server.address() });
     if (stopping) server.close();
-    await closed;
+    const settled = await Promise.allSettled([closed.finally(() => controller.abort()), runtime.run(controller.signal).catch(error => {
+      stop();
+      throw error;
+    })]);
+    for (const result of settled) if (result.status === 'rejected') throw result.reason;
   } finally {
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);

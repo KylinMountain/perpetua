@@ -7,8 +7,10 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { CommandConflict, Governance } from '../dist/core/governance.js';
+import { FixtureAdapter, FixtureVerifier, fixturePlanner, Runtime } from '../dist/core/runtime.js';
 import { Storage } from '../dist/core/storage.js';
 
 const exec = promisify(execFile);
@@ -21,6 +23,27 @@ const goal = command('SetGoal', 'goal', {
   goalId: 'records', title: 'Records', baseline: 'No verified record', target: 'Reviewed seed list',
   criteria: { kind: 'fixtureValue', expected: 'seed-list' }, reviewIntervalMs: 2_000,
 }, { expectedVersion: 2 });
+
+function setup(kernel, projectId, now, goalIds, authorized = goalIds, units = goalIds.length) {
+  let version = 0;
+  const send = (type, payload) => {
+    const applied = kernel.command('owner', command(type, `${projectId}-${version}`, payload, {
+      projectId, ...(version ? { expectedVersion: version } : {}),
+    }));
+    assert.equal(applied.verdict, 'allow', applied.reason);
+    version = applied.entityVersion;
+  };
+  send('CreateProject', { title: projectId, workspace: '/fixture' });
+  send('ActivateCharter', { purpose: 'Maintain verified fixture records', reportIntervalMs: 60_000 });
+  send('SetBudget', { units });
+  for (const goalId of goalIds) {
+    send('SetGoal', { ...goal.payload, goalId, criteria: { kind: 'fixtureValue', expected: `${projectId}-${goalId}` } });
+    if (authorized.includes(goalId)) {
+      send('GrantMandate', { goalId, action: 'fixture.write', maxUnits: 1, expiresAt: now + 10 * 86_400_000 });
+    }
+  }
+  return version;
+}
 
 function tempdir(t) {
   const directory = mkdtempSync(join(tmpdir(), 'perpetua-employee-'));
@@ -79,7 +102,8 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     const kernel = new Governance(storage);
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
-    assert.equal(storage.db.prepare('SELECT version FROM schema_migrations').get().version, 1);
+    assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
+      .map(row => row.version), [1, 2]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -97,7 +121,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (2, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (3, 0)');
   } finally {
     reopened.close();
   }
@@ -111,7 +135,10 @@ test('Node SQLite migration, project foreign keys and online backup are verified
 
 test('employee CLI and authenticated daemon preserve state across process death and exclude a second writer', { timeout: 10_000 }, async t => {
   const directory = tempdir(t);
-  const env = { ...process.env, PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite'), PERPETUA_CONTROL_TOKEN: 'fixture-token' };
+  const env = {
+    ...process.env, PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite'),
+    PERPETUA_OWNER_ID: 'owner', PERPETUA_CONTROL_TOKEN: 'fixture-token',
+  };
   const childProcesses = new Set();
   t.after(async () => {
     await Promise.all([...childProcesses].map(async child => {
@@ -152,6 +179,189 @@ test('employee CLI and authenticated daemon preserve state across process death 
   const second = await start();
   const status = await exec(process.execPath, ['dist/cli.js', 'employee', 'status'], { env: authorized(second.port) });
   assert.equal(JSON.parse(status.stdout).projects[0].id, 'garden');
+  const secondEndpoint = `http://127.0.0.1:${second.port}/v1`;
+  const headers = { Authorization: 'Bearer fixture-token', 'Content-Type': 'application/json' };
+  for (const input of [
+    activate, goal,
+    command('SetBudget', 'budget', { units: 1 }, { expectedVersion: 3 }),
+    command('GrantMandate', 'permit', { goalId: 'records', action: 'fixture.write', maxUnits: 1, expiresAt: Date.now() + 60_000 },
+      { expectedVersion: 4 }),
+  ]) {
+    const response = await fetch(`${secondEndpoint}/commands`, { method: 'POST', headers, body: JSON.stringify(input) });
+    const result = await response.json();
+    assert.equal(result.verdict, 'allow', JSON.stringify(result));
+  }
+  let project;
+  for (let poll = 0; poll < 30; poll++) {
+    const response = await fetch(`${secondEndpoint}/status`, { headers });
+    project = (await response.json()).projects[0];
+    if (project.outcomes.length) break;
+    await delay(50);
+  }
+  assert.deepEqual(project.tasks.map(item => item.state), ['accepted']);
+  assert.equal(project.outcomes.length, 1);
   second.child.kill('SIGTERM');
   assert.equal(await second.closed, 0);
+});
+
+test('two projects keep producing independently verified outcomes across three virtual days and restart', async t => {
+  const directory = tempdir(t);
+  const path = join(directory, 'employee.sqlite');
+  const artifacts = join(directory, 'artifacts');
+  let now = 1_000;
+  const clock = { now: () => now };
+  let storage = await Storage.open(path);
+  try {
+    let kernel = new Governance(storage, clock);
+    setup(kernel, 'garden', now, ['waiting', 'z-first', 'z-second'], ['z-first', 'z-second']);
+    setup(kernel, 'studio', now, ['first', 'second']);
+    const worker = new FixtureAdapter(artifacts);
+    const verifier = new FixtureVerifier(artifacts);
+    let runtime = new Runtime(kernel, fixturePlanner, worker, verifier);
+    for (let step = 0; step < 4; step++) assert.equal(await runtime.tick(), true);
+    storage.close();
+    storage = await Storage.open(path);
+    kernel = new Governance(storage, clock);
+    kernel.recover();
+    runtime = new Runtime(kernel, fixturePlanner, worker, verifier);
+    for (let day = 1; day <= 3; day++) {
+      now += 86_400_000;
+      for (let step = 0; step < 30 && await runtime.tick(); step++) {
+        assert.ok(step < 29, 'each set of due work should reach a wait state');
+      }
+    }
+    const [garden, studio] = kernel.status('owner');
+    assert.deepEqual(garden.goals.map(item => item.state), ['active', 'achieved', 'achieved']);
+    assert.deepEqual(studio.goals.map(item => item.state), ['achieved', 'achieved']);
+    for (const project of [garden, studio]) {
+      assert.equal(project.outcomes.length, 2);
+      assert.equal(project.committedUnits, 2);
+      assert.deepEqual(project.tasks.map(item => item.state), ['accepted', 'accepted']);
+    }
+    assert.equal(storage.db.prepare('SELECT count(DISTINCT evidence_hash) AS count FROM evaluations').get().count, 4);
+    assert.equal(kernel.audit('owner', 0).length, 15, 'all Owner commands occur during initialization');
+  } finally {
+    storage.close();
+  }
+});
+
+test('latest Owner version fences stale plans and revoked mandates fence queued launches', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const kernel = new Governance(storage, { now: () => 1_000 });
+  const version = setup(kernel, 'garden', 1_000, ['goal']);
+  const old = kernel.claimPlanning();
+  assert.ok(old);
+  const update = kernel.command('owner', command('SetGoal', 'adjust', {
+    ...goal.payload, goalId: 'goal', criteria: { kind: 'fixtureValue', expected: 'revised' },
+  }, { expectedVersion: version }));
+  assert.equal(update.verdict, 'allow');
+  const proposal = { goalId: 'goal', instruction: 'old', justification: 'fixture', units: 1 };
+  assert.equal(kernel.submitPlanning(old, proposal), false);
+  assert.equal(kernel.status('owner')[0].tasks.length, 0);
+  const fresh = kernel.claimPlanning();
+  assert.ok(fresh.generation > old.generation);
+  assert.equal(kernel.submitPlanning(fresh, { ...proposal, instruction: 'revised' }), true);
+  assert.equal(kernel.status('owner')[0].committedUnits, 1);
+  assert.equal(kernel.command('owner', command('RevokeMandate', 'revoke', { goalId: 'goal' },
+    { expectedVersion: update.entityVersion })).verdict, 'allow');
+  assert.equal(kernel.claimExecution(), undefined);
+  assert.equal(kernel.status('owner')[0].tasks[0].state, 'cancelled');
+  assert.equal(kernel.status('owner')[0].committedUnits, 0);
+});
+
+test('independent verifier rejects a successful adapter result whose artifact fails the frozen criterion', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const artifacts = tempdir(t);
+  const kernel = new Governance(storage, { now: () => 1_000 });
+  setup(kernel, 'garden', 1_000, ['goal']);
+  const worker = new FixtureAdapter(artifacts);
+  const runtime = new Runtime(kernel, fixturePlanner, {
+    start: input => worker.start({ ...input, instruction: 'wrong value' }),
+  }, new FixtureVerifier(artifacts));
+  for (let step = 0; step < 3; step++) assert.equal(await runtime.tick(), true);
+  assert.equal(kernel.status('owner')[0].tasks[0].state, 'failed');
+  assert.equal(kernel.status('owner')[0].goals[0].state, 'active');
+  assert.equal(kernel.status('owner')[0].outcomes.length, 0);
+  assert.equal(storage.db.prepare('SELECT reason FROM evaluations').get().reason, 'criteria_mismatch');
+});
+
+test('restart preserves unknown execution exposure and rejects the pre-restart receipt', async t => {
+  const directory = tempdir(t);
+  const database = join(directory, 'employee.sqlite');
+  const adapter = new FixtureAdapter(join(directory, 'artifacts'));
+  const clock = { now: () => 1_000 };
+  const initial = await Storage.open(database);
+  let execution, receipt;
+  try {
+    const kernel = new Governance(initial, clock);
+    setup(kernel, 'garden', 1_000, ['goal']);
+    const planning = kernel.claimPlanning();
+    kernel.submitPlanning(planning, await fixturePlanner(planning));
+    execution = kernel.claimExecution();
+    receipt = await adapter.start(execution);
+  } finally {
+    initial.close();
+  }
+  const reopened = await Storage.open(database);
+  t.after(() => reopened.close());
+  const kernel = new Governance(reopened, clock);
+  kernel.recover();
+  assert.equal(kernel.submitExecution(execution, receipt), false);
+  assert.equal(kernel.claimExecution(), undefined);
+  assert.equal(kernel.nextVerification(), undefined);
+  const project = kernel.status('owner')[0];
+  assert.deepEqual(project.tasks.map(item => item.state), ['unknown']);
+  assert.equal(project.committedUnits, 1);
+  assert.equal(reopened.db.prepare('SELECT state FROM reservations').get().state, 'pending_reconciliation');
+  assert.equal(reopened.db.prepare('SELECT count(*) AS count FROM dispatches').get().count, 1);
+});
+
+test('an older low-priority project ages into the highest tier', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let now = 0;
+  const kernel = new Governance(storage, { now: () => now });
+  setup(kernel, 'older', now, ['goal']);
+  now += 3 * 3_600_000;
+  const version = setup(kernel, 'urgent', now, ['goal']);
+  assert.equal(kernel.command('owner', command('UpdatePriority', 'priority', { priority: 3 },
+    { projectId: 'urgent', expectedVersion: version })).verdict, 'allow');
+  assert.equal(kernel.claimPlanning().projectId, 'older');
+});
+
+test('a slow planning round does not hold another project or admit a second round for the same project', { timeout: 5_000 }, async t => {
+  const artifacts = tempdir(t);
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const kernel = new Governance(storage, { now: () => 1_000 });
+  const version = setup(kernel, 'garden', 1_000, ['slow']);
+  setup(kernel, 'studio', 1_000, ['fast']);
+  const entered = Promise.withResolvers();
+  const hold = Promise.withResolvers();
+  let slowRounds = 0;
+  const runtime = new Runtime(kernel, async input => {
+    if (input.goals.some(item => item.id === 'slow')) {
+      slowRounds++;
+      entered.resolve();
+      await hold.promise;
+    }
+    return fixturePlanner(input);
+  }, new FixtureAdapter(artifacts), new FixtureVerifier(artifacts));
+  const abort = new AbortController();
+  const run = runtime.run(abort.signal);
+  try {
+    await entered.promise;
+    assert.equal(kernel.command('owner', command('UpdatePriority', 'priority-revise', { priority: 3 },
+      { expectedVersion: version })).verdict, 'allow');
+    for (let step = 0; step < 20 && !kernel.status('owner')[1].outcomes.length; step++) await delay(60);
+    assert.equal(kernel.status('owner')[0].outcomes.length, 0);
+    assert.equal(kernel.status('owner')[1].outcomes.length, 1);
+    assert.equal(slowRounds, 1);
+  } finally {
+    abort.abort();
+    hold.resolve();
+    await run;
+  }
 });
