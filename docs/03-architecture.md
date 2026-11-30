@@ -69,3 +69,19 @@ flowchart LR
  A --> P
 ```
 Department 是职责分组，Role 是能力与责任约束；按需调度 Agent，不为每个部门维持常驻进程。所有经营行为共享同一治理内核与持久 Runtime。详细设计见 19-organization.md、20-operations.md、21-analytics-experiment.md。
+
+## v4：Control Plane / Execution Plane
+```mermaid
+flowchart TD
+ O[Owner] --> C[Control API / Employee Core]
+ C --> G[Governance / Resource Broker]
+ G --> R[Node Registry / Scheduler / Dispatch]
+ R <--> L[Local Node]
+ R <--> N[Remote Node Agents]
+ L --> W[Isolated Workspaces / Adapters]
+ N --> W2[Isolated Workspaces / Adapters]
+ L --> T[Artifact / Evidence Store]
+ N --> T
+ G --> D[(Authoritative SQLite)]
+```
+Control Plane 唯一持有权威责任、策略、预算、调度和审计状态；Execution Plane 提供本地或远端受约束的执行能力。首版同机部署，通过 LocalNode 实现统一节点契约，不增加分布式数据库；远端 worker 仅经认证 API 领取授权工作和回传结果，不直接写 SQLite。Artifact Store 负责内容寻址产物与证据，远端路径不能作为控制端可直接读取的路径。生产部署目标可仅作为受控外部服务，不强制安装 Node Agent。Mac mini 总部是部署示例，不是强制硬件。详见 22-infrastructure.md 与 23-distributed-execution.md。

@@ -15,3 +15,7 @@ Employee 长期存在，OperatingCycle 为一次经营轮次，Session 为可替
 同项目事件通过持久 dirty generation 合并，不丢 causation；正在执行时新事件安排下一轮。Owner 撤权、紧急停止优先于普通事件，不等待模型轮次结束。等待批准释放 worker 槽位，依赖满足触发重新调度。定时器记录 dueAt 和条件版本；时钟跳跃后补偿到期承诺，周期事件按窗口去重，不无上限补跑。
 Context budget：载入当前章程/目标/有效策略/责任摘要/近期事件，再按需检索证据；长历史压缩成可追溯摘要，不丢原始证据、未决承诺与批准状态。项目切换清理无关上下文；禁止跨项目凭据泄露。后台 consolidation/dreaming 是单独受预算约束的工作类型，不承担权威状态更新。通知经聚合 outbox，投递失败不影响业务结果。
 Source/Observer 详细契约见 15-observation.md。
+
+## v4：节点运行与故障恢复
+Node Registry 保存认证身份、能力版本、心跳和健康快照；Scheduler 将 node placement 纳入统一 admission。LocalNode 与 RemoteNode 使用同一 Dispatch/lease/事件契约。远端默认主动建立出站加密连接或长轮询，无需暴露任意入站管理端口；节点本地 spool 保存事件与产物清单，ACK 后清理。
+节点离线停止新派发；租约过期将运行结果标为 unknown 并启动核对，而非立刻判定失败并重复外部操作。失联 worker 必须停止新副作用，不能自行延长租约；迟到事件可作历史证据但不能覆盖新 generation。控制端离线时暂停全局新调度；节点按截止期限和授权安全停止，恢复后重新认证与对账。单写者控制端恢复须防止双主；SQLite 不通过网络文件共享实现 HA。详见 23-distributed-execution.md。

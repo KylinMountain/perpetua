@@ -55,3 +55,16 @@ Goal 新增 kind、cyclePolicy、metricDefinition、baselineEvidence、stopCondi
 | Feedback | source, externalId, projectId, evidenceRef, category, disposition | captured/triaged/linked/dismissed |
 | BusinessOutcome | goalId, metricVersion, window, baseline, observedChange, attributionConfidence, evidenceIds | assessed/corrected |
 发布和实验状态不得仅依据模型自述推进；未知外部结果进入 reconcile。RoleAssignment 不产生 Mandate；所有跨职能请求均需权限、预算和依赖检查。指标版本与实验设计冻结，修订追加新记录，不覆盖历史。BusinessOutcome 是 Outcome 的业务度量类型，不另设竞争性权威状态。
+
+## v4：基础设施领域
+| 实体 | 关键字段 | 生命周期 |
+|---|---|---|
+| Asset | ownerId, provider, externalRef, ownership, allowedProjects, costAccount | proposed/registered/retired |
+| Node | assetId, nodeId, identityVersion, trustProfile, capabilitiesVersion, lastHeartbeat | enrolling/ready/draining/offline/quarantined/revoked |
+| NodeCapability | nodeId, os/arch, toolVersions, isolation, resourceCapacity, observedAt | observed/stale/unsupported |
+| ExecutionEnvironment | nodeId, projectId, workspaceRef, isolationProfile, credentialScope | preparing/ready/in_use/cleanup/quarantined |
+| Placement | dispatchId, nodeId, capabilityVersion, resourceReservationIds, leaseEpoch | reserved/claimed/running/released/unknown |
+| ManagedService | assetId, projectId, serviceRef, desiredState, observedState, runbookVersion | registered/active/degraded/paused/retired |
+| Artifact | dispatchId, projectId, digest, bytes, mediaType, storageRef, provenance | staged/verified/retained/deleted |
+| MaintenanceCommitment | commitmentId, asset/serviceRef, checkPolicy, nextReviewAt | 复用 Commitment 状态 |
+Asset 不必对应计算节点（例如域名、对象存储或部署目标）；节点健康不等于可信或具备执行权限。Node 身份、Role、能力声明均不授予 Mandate。Placement 绑定 Dispatch 尝试、节点和 fencing epoch；任一版本变化须在启动前复查。服务期望状态与实际状态分离。

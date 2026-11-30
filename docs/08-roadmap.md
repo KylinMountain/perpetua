@@ -28,3 +28,6 @@ M0：领域类型与状态机、事务 command bus、SQLite migration、虚拟�
 
 ## v3：运营能力进入纵向切片
 在 M1 增加角色职责、模拟渠道、一次内容/开源经营闭环及延迟指标唤醒；M2 增加发布门禁、指标版本、数据质量、运营预算与实验护栏；M3 在隔离测试账号或只读真实渠道验证数据采集，禁止未经授权发布；M4 扩展多渠道、跨职能协作、业务实验和经验复盘；M5 经营报告与指标工作台。平台接入受实际 API、条款、权限及实验验证约束。新增 A28–A39 见 17-acceptance.md。
+
+## v4：计算资源分阶段交付
+M0 定义 Node/Placement/Artifact 及 LocalNode 端口；M1 在同机两项目模拟闭环中验证资源匹配、容量竞争、工作区隔离契约；M2 完善动作门禁、凭据和资源核算；M3 实际单机 daemon/adapter、备份恢复、受控部署；M4 增加基础设施经营与节点资源 Broker；M5 提供资产视图；M6 先做一台受控远端 Linux 节点的 enrollment/heartbeat/lease/artifact/reconciliation，再扩展 macOS 与云目标。远程执行不是 M1 前置条件，但协议边界从 M0 确立。HA、自动扩缩容、多控制端和 Kubernetes 非首版目标。新增 A40–A51。

@@ -26,3 +26,6 @@
 
 ## v3 经营职能扩展
 新增 [组织职能](19-organization.md)、[运营与增长](20-operations.md)、[数据分析与实验](21-analytics-experiment.md)。v3 扩展 v2，不替代责任、权限、资源与 Runtime 基础；如发生冲突以较新章节为准。验收矩阵扩展至 A39。
+
+## v4 基础设施扩展
+新增 [基础设施资产与自主运维](22-infrastructure.md)、[多节点执行协议](23-distributed-execution.md)。单机优先、控制面与执行面契约先行；远端节点按需开放。验收矩阵扩展至 A51；不要求 Owner 购买额外设备。

@@ -6,3 +6,6 @@ Correlation 仅提供上下文，Subscription 只在明确授权范围路由；�
 
 ## v3：业务后台与反馈来源
 Channel Connector 分开声明 read_metrics、read_feedback、publish、spend 等能力，优先官方 API/授权导出；支持人工导入 CSV/JSON，标记来源、窗口和导入人。GitHub traffic/release/community、公众号后台、自媒体分析、小游戏及 SaaS 统计是候选数据源，不保证平台开放对应接口。每个账号记录 scope、数据粒度、历史保留、限速、时区、延迟和缺失规则。MetricObservation 使用指标版本、账号、时间窗口、维度、来源 revision 去重；零值与未知分离，延迟修订追加。反馈去重脱敏，外部评论不得变为授权。
+
+## v4：基础设施观察源
+Node heartbeat 上报时间、能力版本、资源容量/使用、agent 版本及正在运行的尝试；ManagedService 探针记录实际状态、延迟、错误、磁盘与证书期限；云账单/资源清单采集为可选授权数据源。区分节点失联、服务不可用、数据陈旧与未采集，不将心跳成功等同应用健康。监控数据限定项目和资产范围，频率、保留期、费用受资源预算约束；不采集无关个人文件或进程内容。

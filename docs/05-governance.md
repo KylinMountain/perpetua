@@ -21,3 +21,7 @@ Reference Monitor：启动 gate 不是完整安全边界。所有外部写操作
 ## v3：对外经营治理
 新增动作域 channel.read_metrics、content.draft、content.publish、content.update、content.withdraw、community.reply、campaign.spend、experiment.change_product。读后台数据与写账号分离授权；批准精确绑定账号、渠道、内容 hash、时间窗口、金额与动作范围。内容修改使旧发布批准失效。对外回复、发布、付费推广默认需 Owner 明确授权或预设有限 Mandate；禁止刷量、虚假评价、冒充他人、垃圾推广、规避平台限制或未经允许收集个人数据。平台能力和条款未核验则不自动执行；无安全的官方接口时只提供人工发布包或经明确授权且合规的受控方式。
 实验预先冻结主要指标、风险护栏、最大支出、停止规则；触发护栏优先停止新增动作，核对在途支出和外部结果。运营角色不能自行放宽审批、隐私或预算，不能自行宣布增长因果成立。
+
+## v4：基础设施权限与信任边界
+动作域 infra.observe、node.enroll/drain/revoke、workspace.prepare、service.restart/deploy、backup.create/restore、cloud.resize/purchase/destroy。节点注册、凭据授予、生产部署、公开网络变更、付费与销毁使用精确资源 ID 和风险裁决；默认最小权限、拒绝未知。Node Agent 非 root 运行；安装或特权操作仅通过独立受控授权，禁止任意 SSH/root shell 作为万能执行接口。
+节点证书/身份与项目授权分离；受控工具按当前 policy、mandate、dispatch epoch、placement、资源和批准校验每次敏感动作。秘密通过范围限定的短期引用注入，不进事件、报告或 artifact；节点撤销后拒绝新工作、撤销凭据、核对在途。远端 root 可绕过本机隔离，节点可信度和隔离能力须显式声明；不可信节点不得处理敏感数据。网络分区不能视为授权续期。不可逆动作不能仅依赖租约防重，须外部幂等或 reconciliation。

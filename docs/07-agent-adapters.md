@@ -20,3 +20,6 @@ DispatchRequest: dispatchId、attempt、leaseEpoch、workspace、目标与任务
 Workspace 记录 projectId、canonical root、base revision、isolationProfile、write policy、artifact store 与 cleanup policy。并行写操作默认独立 worktree/容器；共享资源按 canonical ID 加锁，合并前重新检查 base revision 和测试证据。保留失败现场及 diff，清理仅限已授权临时资源；禁止清理未跟踪的用户文件。
 Adapter 不等于 Employee。AgentProfile 表示技能、模型与工具能力；Session 可以属于认知轮次或执行尝试。扩展能力声明：sandbox enforcement、network policy、credential isolation、session resume、usage provenance、external idempotency、artifact retrieval。缺少必要能力时 Broker 不派发。start 接受稳定 dispatchId 和 attempt，重复 start 必须返回原引用或明确 unknown；observe 按序列幂等，cancel 返回 requested/confirmed/unknown，reconcile 返回可验证外部状态。凭据由受控进程传入，禁止写入 prompt/日志。实际 DSH/Codex/Claude CLI/SDK 兼容性以实验为准。
 Remote worker、插件和桌面安装为后续扩展：协议版本、相互认证、撤销、租约、能力声明、签名包、迁移回滚；不得引入绕过本地治理的新入口。
+
+## v4：执行节点能力
+DispatchRequest 增加 nodeId、placementId、capabilityVersion、environmentRef、artifact upload scope；Agent Adapter 在节点执行环境中运行，仍由统一 Reference Monitor 约束。能力按实测工具版本、OS/架构、沙箱、网络、模型账户和凭据范围匹配，不能仅信任节点标签。项目路径通过 workspace 映射，拒绝任意远端路径；产物通过 hash 校验回传，限制大小、文件类型及秘密泄露。平台特定 CLI/容器能力须测试，不假定 macOS 与 Linux 相同。
