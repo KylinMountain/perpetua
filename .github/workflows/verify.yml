@@ -34,7 +34,7 @@ jobs:
       - name: Install Tauri build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev xvfb xauth xdotool
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev xvfb xauth
       - name: Compile the independent desktop window
         working-directory: desktop
         run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle
@@ -61,7 +61,7 @@ jobs:
         run: |
           pnpm --dir .. install --frozen-lockfile --ignore-scripts
           pnpm --dir .. build
-          xvfb-run -a bash -euo pipefail -c '
+          GDK_BACKEND=x11 xvfb-run -a bash -euo pipefail -c '
             export PERPETUAL_DB="$RUNNER_TEMP/desktop-state.sqlite"
             export PERPETUAL_API_TOKEN=perpetual-native-window-test-token
             node ../dist/cli.js daemon 4317 &
@@ -71,17 +71,17 @@ jobs:
               if curl -fsS http://127.0.0.1:4317/ >/dev/null 2>&1; then break; fi
               sleep 0.25
             done
-            "$PERPETUAL_DESKTOP_EXECUTABLE" &
+            desktop_log="$RUNNER_TEMP/perpetual-desktop.log"
+            "$PERPETUAL_DESKTOP_EXECUTABLE" >"$desktop_log" 2>&1 &
             desktop=$!
             trap "kill $desktop $daemon 2>/dev/null || true" EXIT
-            window=""
-            for attempt in {1..40}; do
-              window=$(xdotool search --onlyvisible --name "^Perpetual$" 2>/dev/null | head -1 || true)
-              if [ -n "$window" ]; then break; fi
-              kill -0 "$desktop"
+            for attempt in {1..80}; do
+              if grep -Fxq "Perpetual dashboard loaded" "$desktop_log"; then break; fi
+              if ! kill -0 "$desktop"; then cat "$desktop_log"; exit 1; fi
               sleep 0.25
             done
-            test -n "$window"
+            cat "$desktop_log"
+            grep -Fxq "Perpetual dashboard loaded" "$desktop_log"
             kill -TERM "$desktop"
             status=0
             wait "$desktop" || status=$?
