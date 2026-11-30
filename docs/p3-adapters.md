@@ -11,3 +11,5 @@
 跨执行器重试用 `retry OLD_ID NEW_ID ADAPTER RESERVE_UNITS`。系统保留上一次 dispatch 和审计，替换工作计划的待完成依赖，并要求审批新的任务。状态为 `unknown` 的运行须先经操作者核对。已经生成的证据文件由操作者核对后处理。
 
 本地模拟提供方验证了真实 Claude Code 和 DSH ACP；跨执行器用例验证 Codex 失败后 ACP 接手，后继任务继续。当前容器拒绝 bwrap 创建网络命名空间，Codex 的真实模型执行及恢复仍待验证。
+
+ACP v1 使用官方 TypeScript SDK 处理 stdio、JSON-RPC、会话建立、提示、权限请求与取消。Perpetual 管理子进程、工作区、任务记录和用量预留。取消后保留状态不明的运行供核对。此接入不声明客户端文件系统或终端能力。

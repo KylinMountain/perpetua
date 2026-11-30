@@ -1,3 +1,5 @@
+import { client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
+import { Readable, Writable } from 'node:stream';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { constants } from 'node:fs';
@@ -79,7 +81,7 @@ function start(command: string, args: string[], dispatch: Dispatch) {
   });
 }
 
-function termination(child: ChildProcess, signal: AbortSignal) {
+function termination(child: ChildProcess, signal?: AbortSignal) {
   let killTimer: NodeJS.Timeout | undefined;
   function kill(kind: NodeJS.Signals) {
     try {
@@ -94,9 +96,9 @@ function termination(child: ChildProcess, signal: AbortSignal) {
     killTimer ??= setTimeout(() => kill('SIGKILL'), 2000);
     killTimer.unref();
   };
-  signal.addEventListener('abort', stop, {once: true});
-  if (signal.aborted) stop();
-  return { stop, dispose() { signal.removeEventListener('abort', stop); } };
+  signal?.addEventListener('abort', stop, {once: true});
+  if (signal?.aborted) stop();
+  return { stop, dispose() { signal?.removeEventListener('abort', stop); } };
 }
 
 const commands = {
@@ -178,73 +180,61 @@ function acp(command: string): Adapter {
     async execute(task, dispatch, signal, recordSession) {
       if (signal.aborted) return {status: 'cancelled', usedUnits: 0, detail: 'Cancelled before launch'};
       const child = start(command, [], dispatch);
-      const guard = termination(child, signal);
-      const stream = createInterface({input: child.stdout});
+      const guard = termination(child);
+      let spawnFailed = false;
+      child.once('error', () => { spawnFailed = true; });
       child.stdin.on('error', () => {});
-      type Message = { id?: number | string; method?: string; error?: unknown; result?: Record<string, unknown> };
-      const send = (message: object) => child.stdin.write(JSON.stringify({jsonrpc: '2.0', ...message}) + '\n');
-      let pending = 1;
-      let result: Result = {status: 'unknown', detail: 'ACP exited before a terminal response'};
-      return new Promise<Result>(done => {
-        stream.on('line', line => {
-          try {
-            const response = JSON.parse(line) as Message;
-            if (response.method) {
-              if (response.id !== undefined) {
-                if (response.method === 'session/request_permission') {
-                  send({id: response.id, result: {outcome: {outcome: 'cancelled'}}});
-                } else {
-                  send({id: response.id, error: {code: -32601, message: 'Method not available'}});
-                }
-              }
-              return;
-            }
-            if (response.id !== pending) return;
-            if (response.error) {
-              result = pending < 3
-                ? {status: 'failed', usedUnits: 0, detail: 'ACP session could not initialize'}
-                : {status: 'unknown', detail: 'ACP prompt returned an error after dispatch'};
-              pending = 0;
-              guard.stop();
-              return;
-            }
-            if (pending === 1) {
-              if (response.result?.protocolVersion !== 1) throw new Error('Unsupported ACP version');
-              pending = 2;
-              send({id: 2, method: 'session/new', params: {cwd: dispatch.workspace, mcpServers: []}});
-            } else if (pending === 2) {
-              const sessionId = response.result?.sessionId;
-              if (typeof sessionId !== 'string' || !sessionId) throw new Error('Missing ACP session');
-              recordSession(sessionId);
-              pending = 3;
-              send({id: 3, method: 'session/prompt', params: {sessionId, prompt: [{type: 'text', text: promptFor(task, dispatch)}]}});
-            } else if (pending === 3) {
-              const reason = response.result?.stopReason;
-              result = reason === 'end_turn'
-                ? {status: 'succeeded', usedUnits: null, detail: 'ACP end_turn'}
-                : {status: 'unknown', detail: 'ACP stopped without a completed turn'};
-              pending = 0;
-              child.stdin.end();
-              guard.stop();
-            }
-          } catch {
-            result = {status: 'unknown', detail: 'Invalid ACP protocol response'};
-            pending = 0;
-            guard.stop();
-          }
+      const exited = new Promise<void>(resolveExit => child.once('close', () => resolveExit()));
+      const peer = client({name: 'Perpetual'})
+        .onRequest(methods.client.session.requestPermission, () => ({outcome: {outcome: 'cancelled'}}))
+        .onNotification(methods.client.session.update, () => {})
+        // Node's and the SDK's Web Stream declarations differ on the EOF record.
+        .connect(ndJsonStream(Writable.toWeb(child.stdin),
+          Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>));
+      let sessionId: string | undefined;
+      let prompting = false;
+      let grace: NodeJS.Timeout | undefined;
+      const cancel = () => {
+        if (!prompting || !sessionId) {
+          guard.stop();
+          return;
+        }
+        void peer.agent.notify(methods.agent.session.cancel, {sessionId}).catch(() => {});
+        grace = setTimeout(() => guard.stop(), 250);
+      };
+      signal.addEventListener('abort', cancel, {once: true});
+      let result: Result;
+      try {
+        const init = await peer.agent.request(methods.agent.initialize, {
+          protocolVersion: PROTOCOL_VERSION, clientCapabilities: {},
         });
-        child.once('error', () => {
-          guard.dispose();
-          stream.close();
-          done({status: 'failed', usedUnits: 0, detail: 'Could not start ACP adapter'});
+        if (init.protocolVersion !== PROTOCOL_VERSION) throw new Error('Unsupported ACP version');
+        signal.throwIfAborted();
+        const session = await peer.agent.request(methods.agent.session.new, {cwd: dispatch.workspace, mcpServers: []});
+        sessionId = session.sessionId;
+        if (typeof sessionId !== 'string' || !sessionId) throw new Error('Missing ACP session');
+        recordSession(sessionId);
+        signal.throwIfAborted();
+        prompting = true;
+        const reply = await peer.agent.request(methods.agent.session.prompt, {
+          sessionId, prompt: [{type: 'text', text: promptFor(task, dispatch)}],
         });
-        child.once('close', () => {
-          guard.dispose();
-          stream.close();
-          done(signal.aborted ? {status: 'unknown', detail: 'ACP run interrupted'} : result);
-        });
-        send({id: 1, method: 'initialize', params: {protocolVersion: 1, clientCapabilities: {}}});
-      });
+        result = reply.stopReason === 'end_turn'
+          ? {status: 'succeeded', usedUnits: null, detail: 'ACP end_turn'}
+          : {status: 'unknown', detail: 'ACP stopped without a completed turn'};
+      } catch (error) {
+        result = !prompting && error instanceof RequestError
+          ? {status: 'failed', usedUnits: 0, detail: 'ACP session could not initialize'}
+          : {status: 'unknown', detail: 'ACP ended without a verified terminal response'};
+      } finally {
+        signal.removeEventListener('abort', cancel);
+        if (grace) clearTimeout(grace);
+        peer.close();
+        guard.stop();
+        await exited;
+      }
+      if (spawnFailed) return {status: 'failed', usedUnits: 0, detail: 'Could not start ACP adapter'};
+      return signal.aborted ? {status: 'unknown', detail: 'ACP run interrupted'} : result;
     },
   };
 }
