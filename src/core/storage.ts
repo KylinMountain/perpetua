@@ -459,6 +459,55 @@ const migrations = [
     OR (OLD.state='unknown' AND NEW.state='published')
   ) BEGIN SELECT RAISE(ABORT, 'invalid publication transition'); END;
   `,
+  `
+  CREATE TABLE fixture_metric_revisions (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, commitment_id TEXT NOT NULL,
+    source_revision INTEGER NOT NULL CHECK(source_revision>0), supersedes_revision INTEGER,
+    quality TEXT NOT NULL CHECK(quality IN ('known','unknown')), value INTEGER CHECK(value IN (0,1)),
+    unknown_reason TEXT, observed_at INTEGER NOT NULL, recorded_at INTEGER NOT NULL,
+    evidence_digest TEXT, receipt_digest TEXT, evaluation_id TEXT UNIQUE,
+    PRIMARY KEY(owner_id,project_id,commitment_id,source_revision),
+    CHECK((quality='known' AND value IS NOT NULL AND unknown_reason IS NULL)
+      OR (quality='unknown' AND value IS NULL AND unknown_reason IS NOT NULL)),
+    CHECK((source_revision=1 AND supersedes_revision IS NULL AND evaluation_id IS NOT NULL)
+      OR (source_revision>1 AND supersedes_revision IS NOT NULL AND supersedes_revision>0 AND supersedes_revision<source_revision
+        AND evidence_digest IS NOT NULL AND receipt_digest IS NOT NULL AND evaluation_id IS NULL)),
+    FOREIGN KEY(owner_id,project_id,commitment_id) REFERENCES measurement_specs(owner_id,project_id,commitment_id),
+    FOREIGN KEY(owner_id,project_id,evaluation_id) REFERENCES evaluations(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,commitment_id,supersedes_revision)
+      REFERENCES fixture_metric_revisions(owner_id,project_id,commitment_id,source_revision)
+  ) STRICT;
+
+  CREATE TABLE fixture_measurement_reports (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, id TEXT NOT NULL, commitment_id TEXT NOT NULL,
+    source_revision INTEGER NOT NULL, supersedes_report_id TEXT, created_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,project_id,id),
+    UNIQUE(owner_id,project_id,commitment_id,source_revision),
+    UNIQUE(owner_id,project_id,commitment_id,id),
+    FOREIGN KEY(owner_id,project_id,commitment_id,source_revision)
+      REFERENCES fixture_metric_revisions(owner_id,project_id,commitment_id,source_revision),
+    FOREIGN KEY(owner_id,project_id,commitment_id,supersedes_report_id)
+      REFERENCES fixture_measurement_reports(owner_id,project_id,commitment_id,id)
+  ) STRICT;
+  CREATE INDEX fixture_reports_by_owner ON fixture_measurement_reports(owner_id);
+
+  INSERT INTO fixture_metric_revisions
+    (owner_id,project_id,commitment_id,source_revision,quality,value,observed_at,recorded_at,evidence_digest,evaluation_id)
+    SELECT m.owner_id,m.project_id,m.commitment_id,1,'known',m.value,m.observed_at,e.recorded_at,e.evidence_hash,e.id
+    FROM fixture_metric_observations m JOIN evaluations e ON e.id=m.evaluation_id;
+  INSERT INTO fixture_measurement_reports (owner_id,project_id,id,commitment_id,source_revision,created_at)
+    SELECT owner_id,project_id,lower(hex(randomblob(16))),commitment_id,source_revision,recorded_at FROM fixture_metric_revisions;
+  DROP TABLE fixture_metric_observations;
+
+  CREATE TRIGGER fixture_metric_revision_immutable BEFORE UPDATE ON fixture_metric_revisions
+    BEGIN SELECT RAISE(ABORT, 'metric revision is immutable'); END;
+  CREATE TRIGGER fixture_metric_revision_retained BEFORE DELETE ON fixture_metric_revisions
+    BEGIN SELECT RAISE(ABORT, 'metric revision is immutable'); END;
+  CREATE TRIGGER fixture_measurement_report_immutable BEFORE UPDATE ON fixture_measurement_reports
+    BEGIN SELECT RAISE(ABORT, 'measurement report is immutable'); END;
+  CREATE TRIGGER fixture_measurement_report_retained BEFORE DELETE ON fixture_measurement_reports
+    BEGIN SELECT RAISE(ABORT, 'measurement report is immutable'); END;
+  `,
 ];
 
 export class Storage {

@@ -71,6 +71,8 @@ export function controlServer(governance: Governance, config: { ownerId: string;
             return json(response, 200, { decisions: governance.audit(config.ownerId, cursor(url)) });
           case '/v1/events':
             return json(response, 200, { events: governance.events(config.ownerId, cursor(url)) });
+          case '/v1/reports':
+            return json(response, 200, { reports: governance.reports(config.ownerId, cursor(url)) });
         }
       }
       json(response, 404, { error: 'not_found' });

@@ -15,7 +15,7 @@ perpetual employee command COMMAND_JSON
 perpetual employee status
 perpetual employee ideas
 perpetual employee schema [owner-command|node-event]
-perpetual employee audit|events [AFTER_SEQUENCE]
+perpetual employee audit|events|reports [AFTER_SEQUENCE]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT`;
 
@@ -110,6 +110,7 @@ export async function employee([action, argument]: string[]): Promise<void> {
       break;
     case 'audit':
     case 'events':
+    case 'reports':
       route = `${action}?after=${encodeURIComponent(argument ?? '0')}`;
       break;
     default:

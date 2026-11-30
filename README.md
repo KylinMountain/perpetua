@@ -50,6 +50,8 @@ To exercise simulated operations, use `ProposeFixturePublication` with an active
 
 For an unresolved fixture publication, `employee status` shows the scheduled receipt recheck and the latest reason. After automatic rechecks stop, an owner can use `RecheckFixturePublication` to look up the same operation again. Rechecks read the original receipt and settle its existing reservation.
 
+Use `employee reports [AFTER_SEQUENCE]` to read fixture measurement reports in order. `RecordFixtureMetricRevision` accepts a synthetic source revision from the authenticated owner, tied to the exact publication, receipt, metric and window. `employee status` shows the latest reading and its source. Reports retain the original value and link any correction back to the preceding version.
+
 ### Existing runtime walkthroughs
 
 Follow the [runtime walkthrough](docs/p1-core.md) to register a project and complete a local fixture task. See [model planning and DSH](docs/p2-dsh.md) to configure a planner and connect a DSH profile.

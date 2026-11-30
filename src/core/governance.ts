@@ -5,6 +5,7 @@ import type {
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
 } from './domain.js';
 import type { Storage } from './storage.js';
+import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -31,7 +32,7 @@ type PublicationRow = {
 type MeasurementRow = MeasurementRequest & {
   commitmentId: string; goalId: string; goalVersion: number; charterRevision: number; retryDeadline: number;
 };
-type Outcome = Pick<Decision, 'verdict' | 'reason' | 'entityVersion'>;
+type Outcome = Pick<Decision, 'verdict' | 'reason' | 'entityVersion'> & { unchanged?: true };
 const leaseMs = 30_000;
 const agingMs = 3_600_000;
 const fixturePublicationUnits = 1;
@@ -71,14 +72,14 @@ export class Governance {
       }
       const now = this.clock.now();
       const decisionId = randomUUID();
-      const outcome = this.apply(scope, command, now);
+      const { unchanged, ...outcome } = this.apply(scope, command, now);
       db.prepare(`INSERT INTO decisions
         (id, actor_id, command_id, project_id, type, digest, verdict, reason, entity_version, recorded_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
         decisionId, ownerId, command.commandId, command.projectId, command.type, digest,
         outcome.verdict, outcome.reason, outcome.entityVersion, now,
       );
-      if (outcome.verdict === 'allow' && command.type !== 'CaptureIdea') {
+      if (outcome.verdict === 'allow' && !unchanged && command.type !== 'CaptureIdea') {
         this.recordEvent(scope, command.type, decisionId, { entityVersion: outcome.entityVersion }, now);
         this.wake(scope, now, command.type);
       }
@@ -104,17 +105,26 @@ export class Governance {
       const outcomes = db.prepare(`SELECT id, goal_id AS goalId, goal_version AS goalVersion,
         evaluation_id AS evaluationId, contribution, recorded_at AS recordedAt
         FROM outcomes WHERE owner_id=? AND project_id=? ORDER BY recorded_at, id`).all(ownerId, row.id);
+      const now = this.clock.now();
       const commitments = db.prepare(`SELECT c.id, c.goal_id AS goalId, c.goal_version AS goalVersion,
         c.deliverable, c.due_at AS dueAt, c.evaluation_id AS evaluationId, e.recorded_at AS fulfilledAt,
         m.publication_id AS publicationId, m.metric_version AS metricVersion, m.window_end AS windowEnd,
         m.retry_deadline AS retryDeadline, observed.value AS metricValue, observed.observed_at AS observedAt,
+        observed.source_revision AS metricSourceRevision, observed.unknown_reason AS metricUnknownReason,
+        CASE WHEN observed.source_revision=1 THEN 'independent_fixture_verification'
+          WHEN observed.source_revision>1 THEN 'owner_fixture_revision' END AS metricSource,
+        CASE WHEN m.commitment_id IS NULL THEN NULL WHEN observed.quality IS NOT NULL THEN observed.quality
+          WHEN m.window_end>? THEN 'not_mature' ELSE 'unknown' END AS metricQuality,
         CASE WHEN c.evaluation_id IS NOT NULL THEN 'fulfilled' WHEN c.due_at<=? THEN 'overdue' ELSE 'pending' END AS state
         FROM commitments c LEFT JOIN evaluations e ON e.owner_id=c.owner_id AND e.project_id=c.project_id
           AND e.id=c.evaluation_id
         LEFT JOIN measurement_specs m ON m.owner_id=c.owner_id AND m.project_id=c.project_id AND m.commitment_id=c.id
-        LEFT JOIN fixture_metric_observations observed ON observed.owner_id=c.owner_id AND observed.project_id=c.project_id
-          AND observed.commitment_id=c.id
-        WHERE c.owner_id=? AND c.project_id=? ORDER BY c.due_at, c.id`).all(this.clock.now(), ownerId, row.id);
+        LEFT JOIN fixture_metric_revisions observed ON observed.owner_id=c.owner_id AND observed.project_id=c.project_id
+          AND observed.commitment_id=c.id AND observed.source_revision=(
+            SELECT max(r.source_revision) FROM fixture_metric_revisions r
+            WHERE r.owner_id=c.owner_id AND r.project_id=c.project_id AND r.commitment_id=c.id
+          )
+        WHERE c.owner_id=? AND c.project_id=? ORDER BY c.due_at, c.id`).all(now, now, ownerId, row.id);
       const publications = db.prepare(`SELECT p.id, p.state, p.channel_id AS channelId, p.revision_id AS revisionId,
         p.digest, p.expires_at AS expiresAt, r.external_id AS externalId, r.published_at AS publishedAt,
         q.checks AS reconciliationChecks, q.due_at AS nextReconciliationAt, q.last_reason AS reconciliationReason
@@ -678,11 +688,12 @@ export class Governance {
         if (verdict.verdict === 'accepted' && receipt) this.confirmPublication(input, publication, receipt, evaluationId, now);
       } else if (measurement) {
         if (verdict.verdict === 'accepted' && metric) {
-          db.prepare('INSERT INTO fixture_metric_observations VALUES (?, ?, ?, ?, ?, ?)')
-            .run(input.ownerId, input.projectId, measurement.commitmentId, evaluationId, metric.value, metric.observedAt);
+          const reportId = recordMeasuredFixture(db, input, measurement.commitmentId, evaluationId, metric,
+            verdict.evidenceHash, now);
           db.prepare('UPDATE commitments SET evaluation_id=? WHERE owner_id=? AND project_id=? AND id=? AND evaluation_id IS NULL')
             .run(evaluationId, input.ownerId, input.projectId, measurement.commitmentId);
-          this.recordEvent(input, 'measurement.recorded', measurement.commitmentId, { evaluationId, value: metric.value }, now);
+          this.recordEvent(input, 'measurement.recorded', measurement.commitmentId,
+            { evaluationId, value: metric.value, reportId }, now);
         }
       } else if (verdict.verdict === 'accepted') {
         db.prepare('INSERT INTO outcomes VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
@@ -703,6 +714,10 @@ export class Governance {
       occurred_at AS occurredAt, correlation_id AS correlationId, payload FROM outbox
       WHERE owner_id=? AND sequence>? ORDER BY sequence LIMIT ?`)
       .all(ownerId, after, limit).map(row => ({ ...row, schemaVersion: 1, payload: JSON.parse(String(row.payload)) }));
+  }
+
+  reports(ownerId: string, after: number, limit = 100) {
+    return fixtureMeasurementReports(this.storage.db, ownerId, after, limit);
   }
 
   audit(ownerId: string, after: number, limit = 100) {
@@ -840,6 +855,17 @@ export class Governance {
               WHERE d.id=q.dispatch_id AND d.state IN ('unknown','succeeded') AND p.id=? AND p.state='unknown')`)
           .run(now, publicationRecheckDelays.length + 1, ownerId, projectId, publicationId);
         if (!queued.changes) return deny('publication_recheck_unavailable');
+        break;
+      }
+      case 'RecordFixtureMetricRevision': {
+        const revision = reviseMeasuredFixture(db, scope, command.payload, now);
+        if (revision.state === 'denied') return deny(revision.reason);
+        if (revision.state === 'duplicate') {
+          return { verdict: 'allow', reason: 'metric_revision_already_recorded', entityVersion: project.version, unchanged: true };
+        }
+        this.recordEvent(scope, 'measurement.report_corrected', command.payload.commitmentId, {
+          reportId: revision.reportId, supersedesReportId: revision.supersedesReportId, sourceRevision: command.payload.sourceRevision,
+        }, now);
         break;
       }
       case 'SetBudget':

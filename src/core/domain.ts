@@ -23,6 +23,10 @@ const projectInput = z.strictObject({ title, workspace: description });
 const measurementWindow = z.strictObject({
   metricVersion: z.literal('fixture.receipts.v1'), windowMs: positive, dueAfterMs: nat, retryAfterMs: nat,
 });
+const metricReading = z.discriminatedUnion('quality', [
+  z.strictObject({ quality: z.literal('known'), value: nat.max(1) }),
+  z.strictObject({ quality: z.literal('unknown'), reason: z.enum(['not_available', 'source_retracted']) }),
+]);
 const request = z.strictObject({ commandId: id, projectId: id, version: z.literal(1) });
 const existing = request.extend({ expectedVersion: positive });
 export const ownerCommandSchema = z.discriminatedUnion('type', [
@@ -43,6 +47,11 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('ApproveFixturePublication'), payload: z.strictObject({ publicationId: id, digest: sha256 }) }),
   existing.extend({ type: z.literal('CancelFixturePublication'), payload: z.strictObject({ publicationId: id }) }),
   existing.extend({ type: z.literal('RecheckFixturePublication'), payload: z.strictObject({ publicationId: id }) }),
+  existing.extend({ type: z.literal('RecordFixtureMetricRevision'), payload: z.strictObject({
+    commitmentId: id, publicationId: id, externalId: id, metricVersion: z.literal('fixture.receipts.v1'),
+    windowEnd: positive, observedAt: positive, sourceRevision: nat.min(2), supersedesRevision: positive,
+    reading: metricReading, evidenceDigest: sha256,
+  }) }),
   existing.extend({ type: z.literal('SetBudget'), payload: z.strictObject({ units: nat }) }),
   existing.extend({ type: z.literal('UpdatePriority'), payload: z.strictObject({ priority: nat.max(3) }) }),
   existing.extend({ type: z.literal('GrantMandate'), payload: z.strictObject({

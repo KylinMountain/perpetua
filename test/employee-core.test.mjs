@@ -104,7 +104,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -122,7 +122,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (7, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (8, 0)');
   } finally {
     reopened.close();
   }
@@ -223,6 +223,19 @@ test('employee CLI and authenticated daemon preserve state across process death 
   assert.equal(project.publications[0].state, 'published');
   assert.equal(project.commitments[0]?.metricValue, 1);
   assert.equal(project.committedUnits, 3);
+  const currentReports = await exec(process.execPath, ['dist/cli.js', 'employee', 'reports'], { env: authorized(second.port) });
+  const reports = JSON.parse(currentReports.stdout).reports;
+  assert.deepEqual(reports.map(item => [item.publicationId, item.sourceRevision, item.value]),
+    [[proposal.id, 1, 1]]);
+  const original = reports[0];
+  await post(command('RecordFixtureMetricRevision', 'cli-correction', {
+    commitmentId: original.commitmentId, publicationId: original.publicationId, externalId: original.externalId,
+    metricVersion: original.metricVersion, windowEnd: original.windowEnd, observedAt: Date.now(),
+    sourceRevision: 2, supersedesRevision: 1, reading: { quality: 'known', value: 0 }, evidenceDigest: 'c'.repeat(64),
+  }, { expectedVersion: project.version }));
+  const correction = await exec(process.execPath, ['dist/cli.js', 'employee', 'reports', String(original.sequence)], { env: authorized(second.port) });
+  assert.deepEqual(JSON.parse(correction.stdout).reports.map(item => [item.sourceRevision, item.value, item.supersedesReportId]),
+    [[2, 0, original.id]]);
   second.child.kill('SIGTERM');
   assert.equal(await second.closed, 0);
 });
@@ -610,6 +623,21 @@ test('each fixture channel requires its own approval while unrelated work contin
   ]);
   assert.equal(kernel.events('owner', 0).filter(event => event.type === 'measurement.recorded').length, 4);
   assert.equal(kernel.status('owner')[0].committedUnits, 7);
+  garden = kernel.status('owner')[0];
+  const firstOfA = garden.commitments.find(item => item.publicationId === a.id);
+  const correction = {
+    commitmentId: firstOfA.id, metricVersion: firstOfA.metricVersion, windowEnd: firstOfA.windowEnd,
+    observedAt: now, sourceRevision: 2, supersedesRevision: 1,
+    reading: { quality: 'known', value: 0 }, evidenceDigest: 'd'.repeat(64),
+  };
+  assert.equal(send('RecordFixtureMetricRevision', 'wrong-publication-subject', {
+    ...correction, publicationId: b.id, externalId: garden.publications[1].externalId,
+  }).reason, 'metric_subject_mismatch');
+  assert.equal(send('RecordFixtureMetricRevision', 'correct-publication-subject', {
+    ...correction, publicationId: a.id, externalId: garden.publications[0].externalId,
+  }).verdict, 'allow');
+  assert.ok(kernel.status('owner')[0].commitments.filter(item => item.publicationId === b.id)
+    .every(item => item.metricValue === 1 && item.metricSourceRevision === 1));
 });
 
 test('a publication confirmation fault rolls back receipt, commitments and wakeup and recovers without republishing', async t => {
@@ -810,4 +838,97 @@ test('unverified publication with a settled execution can reconcile without a se
   assert.equal(project.committedUnits, 1);
   assert.equal(storage.db.prepare('SELECT count(*) AS count FROM reservations').get().count, 1);
   assert.equal(storage.db.prepare('SELECT count(*) AS count FROM evaluations').get().count, 1);
+});
+
+test('late fixture corrections are scoped, append report versions atomically and preserve fulfilled commitments', async t => {
+  const directory = tempdir(t);
+  const path = join(directory, 'employee.sqlite');
+  const artifacts = join(directory, 'artifacts');
+  let now = 1_000;
+  const clock = { now: () => now };
+  const storage = await Storage.open(path);
+  let history;
+  try {
+    const kernel = new Governance(storage, clock);
+    const worker = new FixtureAdapter(artifacts, clock);
+    const verifier = new FixtureVerifier(artifacts);
+    const execution = launchFixturePublication(kernel);
+    assert.equal(kernel.submitExecution(execution, await worker.start(execution)), true);
+    const runtime = new Runtime(kernel, fixturePlanner, worker, verifier);
+    for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+    now = 1_150;
+    for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+    const project = kernel.status('owner')[0];
+    const [firstWindow, secondWindow] = project.commitments;
+    assert.equal(firstWindow.state, 'fulfilled');
+    assert.equal(secondWindow.metricQuality, 'not_mature');
+    const [original] = kernel.reports('owner', 0);
+    assert.equal(original.value, 1);
+    assert.equal(original.source, 'independent_fixture_verification');
+    assert.equal(original.supersedesReportId, null);
+
+    now = 2_000;
+    const payload = {
+      commitmentId: firstWindow.id, publicationId: samplePublication.publicationId, externalId: execution.operationId,
+      metricVersion: firstWindow.metricVersion, windowEnd: firstWindow.windowEnd, observedAt: 1_500,
+      sourceRevision: 2, supersedesRevision: 1, reading: { quality: 'known', value: 0 }, evidenceDigest: 'b'.repeat(64),
+    };
+    const revise = (commandId, changes = {}, owner = 'owner') => kernel.command(owner,
+      command('RecordFixtureMetricRevision', commandId, { ...payload, ...changes },
+        { expectedVersion: kernel.status('owner')[0].version }));
+    assert.equal(revise('cross-channel', { externalId: 'other-receipt' }).reason, 'metric_subject_mismatch');
+    assert.equal(revise('other-window', { windowEnd: secondWindow.windowEnd }).reason, 'metric_subject_mismatch');
+    assert.equal(revise('wrong-owner', {}, 'other').reason, 'project_not_found');
+    assert.equal(revise('immature-source-time', { observedAt: 1_050 }).reason, 'invalid_metric_observation_time');
+    assert.equal(revise('predecessor-not-read', { sourceRevision: 3, supersedesRevision: 2 }).reason, 'metric_supersession_conflict');
+
+    const eventCount = kernel.events('owner', 0).length;
+    storage.db.exec(`CREATE TRIGGER fail_corrected_report BEFORE INSERT ON fixture_measurement_reports
+      WHEN NEW.source_revision>1 BEGIN SELECT RAISE(ABORT, 'injected report failure'); END`);
+    assert.throws(() => revise('zero-reading'), /injected report failure/);
+    assert.deepEqual(kernel.reports('owner', 0), [original]);
+    assert.equal(kernel.events('owner', 0).length, eventCount);
+    assert.equal(kernel.status('owner')[0].commitments[0].metricValue, 1);
+    storage.db.exec('DROP TRIGGER fail_corrected_report');
+
+    assert.equal(revise('zero-reading').verdict, 'allow');
+    let current = kernel.status('owner')[0];
+    assert.equal(current.commitments[0].metricValue, 0);
+    assert.equal(current.commitments[0].metricQuality, 'known');
+    assert.equal(current.commitments[0].metricSource, 'owner_fixture_revision');
+    assert.equal(current.commitments[1].metricQuality, 'unknown');
+    const versionAfterZero = current.version;
+    assert.equal(revise('same-source-revision').reason, 'metric_revision_already_recorded');
+    assert.equal(kernel.status('owner')[0].version, versionAfterZero);
+    assert.equal(revise('conflicting-source-revision', { reading: { quality: 'known', value: 1 } }).reason, 'metric_revision_conflict');
+    assert.equal(revise('retracted-reading', {
+      sourceRevision: 4, supersedesRevision: 2, reading: { quality: 'unknown', reason: 'source_retracted' },
+    }).verdict, 'allow');
+    assert.equal(revise('late-old-source-revision', { sourceRevision: 3, supersedesRevision: 2 }).reason, 'metric_revision_stale');
+    current = kernel.status('owner')[0];
+    assert.equal(current.commitments[0].state, 'fulfilled');
+    assert.equal(current.commitments[0].evaluationId, firstWindow.evaluationId);
+    assert.equal(current.commitments[0].fulfilledAt, firstWindow.fulfilledAt);
+    assert.equal(current.commitments[0].metricValue, null);
+    assert.equal(current.commitments[0].metricUnknownReason, 'source_retracted');
+    assert.equal(current.committedUnits, project.committedUnits);
+
+    history = kernel.reports('owner', 0);
+    assert.deepEqual(history.map(item => [item.sourceRevision, item.quality, item.value]),
+      [[1, 'known', 1], [2, 'known', 0], [4, 'unknown', null]]);
+    assert.deepEqual(history[0], original);
+    assert.equal(history[1].source, 'owner_fixture_revision');
+    assert.equal(history[1].supersedesReportId, original.id);
+    assert.equal(history[2].supersedesReportId, history[1].id);
+    assert.deepEqual(kernel.reports('owner', original.sequence), history.slice(1));
+    assert.deepEqual(kernel.reports('other', 0), []);
+    assert.equal(kernel.events('owner', 0).filter(event => event.type === 'measurement.report_corrected').length, 2);
+    assert.throws(() => storage.db.exec('UPDATE fixture_metric_revisions SET value=0'), /metric revision is immutable/);
+    assert.throws(() => storage.db.exec('DELETE FROM fixture_measurement_reports'), /measurement report is immutable/);
+  } finally {
+    storage.close();
+  }
+  const reopened = await Storage.open(path);
+  t.after(() => reopened.close());
+  assert.deepEqual(new Governance(reopened, clock).reports('owner', 0), history);
 });
