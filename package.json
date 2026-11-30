@@ -25,5 +25,8 @@
     "integrations",
     "README.md",
     "THIRD_PARTY_NOTICES.md"
-  ]
+  ],
+  "dependencies": {
+    "zod": "4.4.3"
+  }
 }
