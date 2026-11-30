@@ -31,3 +31,19 @@ The P0 research notes cite [Building always-on agents](https://claude.com/resour
 Use Perpetua itself as the pilot. Delegate an improvement to the install-and-start workflow within a bounded workspace. The first round produces a testable change. After restart, the next round uses the result to select the next improvement or close the goal. Record the reason for each decision and show where owner intervention was needed.
 
 Paperclip is a reference for wake queues, issue continuation and approval wakeups. The pilot uses Perpetua's existing SQLite store and adapters. Broad connectors, multi-agent orchestration, and background memory curation (dreaming) follow evidence from the single-project pilot.
+
+### Exercising the P6a queue
+
+The operator or a future planner process can claim a wake through the CLI. Start with an existing project. The goal title is the `goal` field of every submitted task, and the project ID is its `projectId`.
+
+```sh
+perpetual goal-start install project "Improve installation" "A clean checkout can build and start"
+perpetual goal-wake-claim 60
+perpetual goal-wake-submit WAKE_ID CLAIM_TOKEN plan.json
+perpetual show-plan goal-planner WAKE_ID
+perpetual authorize-plan goal-planner WAKE_ID 1800
+```
+
+A claim leases the wake for the specified time. An expired claim can be replaced by another process, and its old token cannot commit a proposal. A successfully submitted plan and its wake acknowledgment commit together. Replaying the same submission returns the same task IDs. Completing the approved plan enqueues the next wake in the same transaction as the verification event.
+
+The queue accepts structured proposals through this CLI. This slice does not start a model automatically, run an independent engineering verifier, or grant standing authorization.
