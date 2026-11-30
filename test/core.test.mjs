@@ -363,6 +363,28 @@ test('goal wakes survive restart and accept exactly one proposed plan per claim'
   }
 });
 
+test('automatic planning stops retrying a failing wake and leaves manual recovery available', t => {
+  let now = 10_000;
+  const {store, db} = setup(t, () => now);
+  const id = store.startGoal('goal', 'project', 'Verify execution', 'Test recovery');
+  for (let attempts=0; attempts<3; attempts++) {
+    const wake = store.claimPlanningWake(1_000, {goal:1});
+    assert.equal(wake.id, id);
+    store.recordPlanningFailure(wake.id, wake.claimToken);
+    store.recordPlanningFailure(wake.id, wake.claimToken);
+    assert.equal(store.claimPlanningWake(1_000, {goal:1}), undefined);
+    now += 1_000;
+  }
+  const restarted = new Store(db, () => now);
+  try {
+    assert.equal(restarted.events().filter(event => event.kind==='planning.wake.failed').length, 3);
+    assert.equal(restarted.claimPlanningWake(1_000, {goal:1}), undefined);
+    assert.equal(restarted.claimPlanningWake(1_000).id, id);
+  } finally {
+    restarted.close();
+  }
+});
+
 test('portfolio reservation and periodic report use shared persistent state', t => {
   let time = 100;
   const {store, db, root} = setup(t, () => time);
