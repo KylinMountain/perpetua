@@ -1,6 +1,8 @@
 [package]
 name = "perpetual-desktop"
 version = "0.1.0"
+description = "Desktop dashboard for the Perpetual daemon"
+authors = ["Perpetual project"]
 edition = "2021"
 
 [build-dependencies]

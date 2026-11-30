@@ -93,4 +93,4 @@ Linux 可将 [systemd 用户服务](../deploy/perpetual.service) 放在 `~/.conf
 
 ### 桌面壳
 
-桌面端连接本机 4317 端口，先独立启动 daemon。在安装 [Tauri 先决条件](https://v2.tauri.app/start/prerequisites/) 后，从 `desktop/` 运行 `pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle`。桌面代码只创建窗口，没有原生命令权限。原生构建与安装验证状态见 [路线图](08-roadmap.md)。
+桌面端连接本机 4317 端口，先独立启动 daemon。在安装 [Tauri 先决条件](https://v2.tauri.app/start/prerequisites/) 后，从 `desktop/` 运行 `pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle`。在 Debian 或 Ubuntu 上，可接着运行 `pnpm dlx @tauri-apps/cli@2.13.0 bundle --bundles deb` 并安装生成的 `.deb`。桌面代码只创建窗口，没有原生命令权限。原生构建及安装、升级和窗口关闭检查由 PR 中的 Linux 工作流执行。

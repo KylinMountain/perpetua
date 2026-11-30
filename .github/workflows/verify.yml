@@ -38,12 +38,29 @@ jobs:
       - name: Compile the independent desktop window
         working-directory: desktop
         run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle
+      - name: Install and upgrade the native Debian package
+        working-directory: desktop
+        run: |
+          target=$(cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 | jq -r .target_directory)
+          pnpm dlx @tauri-apps/cli@2.13.0 bundle --bundles deb
+          initial=$(find "$target/release/bundle/deb" -name '*_0.1.0_*.deb' -print -quit)
+          test -n "$initial"
+          package=$(dpkg-deb -f "$initial" Package)
+          sudo dpkg -i "$initial"
+          dpkg-query --show "$package" | grep -F '0.1.0'
+          pnpm dlx @tauri-apps/cli@2.13.0 bundle --bundles deb --config '{"version":"0.1.1"}'
+          upgrade=$(find "$target/release/bundle/deb" -name '*_0.1.1_*.deb' -print -quit)
+          test -n "$upgrade"
+          sudo dpkg -i "$upgrade"
+          dpkg-query --show "$package" | grep -F '0.1.1'
+          executable=$(dpkg -L "$package" | awk '/^\/usr\/bin\/[^/]+$/ { print; exit }')
+          test -x "$executable"
+          printf 'PERPETUAL_DESKTOP_EXECUTABLE=%s\n' "$executable" >> "$GITHUB_ENV"
       - name: Open and close the native window while the daemon keeps serving
         working-directory: desktop
         run: |
           pnpm --dir .. install --frozen-lockfile --ignore-scripts
           pnpm --dir .. build
-          target=$(cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 | jq -r .target_directory)
           xvfb-run -a bash -euo pipefail -c '
             export PERPETUAL_DB="$RUNNER_TEMP/desktop-state.sqlite"
             export PERPETUAL_API_TOKEN=perpetual-native-window-test-token
@@ -54,7 +71,7 @@ jobs:
               if curl -fsS http://127.0.0.1:4317/ >/dev/null 2>&1; then break; fi
               sleep 0.25
             done
-            "$1/release/perpetual-desktop" &
+            "$PERPETUAL_DESKTOP_EXECUTABLE" &
             desktop=$!
             trap "kill $desktop $daemon 2>/dev/null || true" EXIT
             window=""
@@ -70,4 +87,4 @@ jobs:
             wait "$desktop" || status=$?
             test "$status" -eq 0 || test "$status" -eq 143
             curl -fsS -H "Authorization: Bearer $PERPETUAL_API_TOKEN" http://127.0.0.1:4317/api/report | jq -e ".tasks == []"
-          ' native-window-test "$target"
+          '

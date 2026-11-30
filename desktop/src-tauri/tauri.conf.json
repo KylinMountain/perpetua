@@ -10,7 +10,8 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "publisher": "Perpetual",
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
