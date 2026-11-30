@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
@@ -30,6 +30,48 @@ function setup(t, clock) {
   store.addProject('project', workspace, 10);
   t.after(() => { store.close(); rmSync(root, {recursive: true, force: true}); });
   return {root, db, workspace, store};
+}
+
+test('ACP cancellation reaches the agent and preserves the unresolved reservation', {timeout: 10_000}, async t => {
+  const {store, workspace} = setup(t);
+  store.submit('user','cancel-acp',task('cancel-acp',{adapter:'acp',prompt:'Hold for ACP cancellation'}));
+  store.authorize('cancel-acp',realNow()+60_000);
+  const adapters = configuredAdapters({PERPETUAL_ACP_BIN:fileURLToPath(new URL('./fixtures/acp.mjs',import.meta.url))});
+  const controller = new AbortController();
+  const running = new Runner(store, adapters).once(controller.signal);
+  try {
+    for (let i=0;i<100 && !existsSync(join(workspace,'ready.txt'));i++) await sleep(20);
+    assert(existsSync(join(workspace,'ready.txt')));
+  } finally {
+    controller.abort();
+    await running;
+  }
+  assert.equal(readFileSync(join(workspace,'cancelled.txt'),'utf8'),'session/cancel');
+  assert.equal(store.task('cancel-acp').status,'unknown');
+  assert.equal(store.report().projects[0].committedUnits,2);
+  assert.equal(store.report().dispatches[0].sessionRef,'fixture-session');
+});
+
+for (const [adapter, variable] of [
+  ['codex-acp', 'PERPETUAL_CODEX_ACP_BIN'],
+  ['claude-acp', 'PERPETUAL_CLAUDE_ACP_BIN'],
+]) {
+  test(`${adapter} dispatch uses the approved ACP backend and records its session`, async t => {
+    const {store} = setup(t);
+    store.submit('user', adapter, task(adapter, {
+      adapter, evidencePath: 'proof.txt', expectedSha256: digest('from acp'),
+    }));
+    store.authorize(adapter, realNow() + 60_000);
+    const fixture = fileURLToPath(new URL('./fixtures/acp.mjs', import.meta.url));
+    const legacy = adapter.replace('-acp', '');
+    const adapters = configuredAdapters({[variable]: fixture});
+    assert.equal(adapters.has(legacy), false);
+    assert.equal(await new Runner(store, adapters).once(new AbortController().signal), true);
+    assert.equal(store.task(adapter).status, 'completed');
+    const [dispatch] = store.report().dispatches;
+    assert.equal(dispatch.adapter, adapter);
+    assert.equal(dispatch.sessionRef, 'fixture-session');
+  });
 }
 
 test('dispatch settlement uses the persisted task and reservation even if the worker snapshot differs', t => {
@@ -228,4 +270,29 @@ test('an abruptly killed worker leaves a durable unknown dispatch for reconcilia
   } finally {
     reopened.close();
   }
+});
+
+test('plans wait for verified prerequisites and failed runs can be retried through another adapter', async t => {
+  const {store} = setup(t);
+  const input = [
+    task('a', {adapter: 'codex', evidencePath: 'proof.txt', expectedSha256: digest('from acp')}),
+    task('b', {after: ['a']}),
+  ];
+  assert.deepEqual(store.submitPlan('user', 'plan', input), ['a', 'b']);
+  assert.deepEqual(store.submitPlan('user', 'plan', input), ['a', 'b']);
+  assert.throws(() => store.submitPlan('user', 'different', input.toReversed()), /dependencies listed/);
+  for (const id of ['a','b']) store.authorize(id, realNow() + 60_000);
+  const adapters = configuredAdapters({PERPETUAL_ACP_BIN: fileURLToPath(new URL('./fixtures/acp.mjs', import.meta.url))});
+  adapters.set('codex', {execute: async () => ({status: 'failed', usedUnits: 0, detail: 'fixture failure'})});
+  const runner = new Runner(store, adapters);
+  const signal = new AbortController().signal;
+  assert(await runner.once(signal));
+  assert.equal(store.task('a').status, 'failed');
+  assert.equal(await runner.once(signal), false);
+  store.retry('a', 'a2', 'acp', 2);
+  store.authorize('a2', realNow() + 60_000);
+  assert(await runner.once(signal));
+  assert.equal(store.task('a2').status, 'completed');
+  assert(await runner.once(signal));
+  assert.equal(store.task('b').status, 'completed');
 });
