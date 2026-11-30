@@ -5,3 +5,9 @@
 ## Evaluation
 Task 提议时冻结验收标准和 verifier 类型；执行者提交 artifact refs、命令结果、版本、使用量与局限。独立 verifier 拉取真实产物并复查：测试、静态检查、版本/哈希、指标或来源引用。模型语义评估可提供 rubric 分项、引用和不确定度；涉及主观判断时注明并使用独立评审或 Owner 裁决。失败、证据缺失、无法访问均不能标 accepted。
 Outcome 记录目标贡献，不把完成任务数作为价值指标；比较行动前后指标及时间范围，无法归因时标记 uncertain。长周期目标允许中间可验证里程碑。发现误验收时追加撤销/更正事件，触发重评。
+
+## v2：六类记忆与经验治理
+Owner Memory（明确偏好/约束）、Employee Memory（角色/能力/责任历史）、Project Memory（事实/决策/状态）、Episodic Memory（情境、输入、计划、行动、结果、成本及证据）、Procedural Memory（经过验证的经验/流程）、Prospective Memory（未兑现承诺、触发条件及期限）。最后一类来自权威 Commitment，不以向量搜索或摘要为唯一来源。记录 owner/project scope、来源、validFrom/validUntil、confidence、privacy、supersedes；不持久保存不必要敏感信息。
+Recall 先强制注入当前授权/责任/未兑现承诺，再按项目、情境、目标、时间与来源检索经验；过期事实不作为现状。跨项目共享须脱敏及明确授权。用户可查询、更正、删除允许删除的记忆；审计保留依法必要的最小元数据，明确保留期限。
+Experience Loop：完成 episode→独立验收→反思归纳候选经验→反例/独立验证→approved/experimental/rejected→后续情境检索→观察是否有效→过时撤回。模型提出经验不是修改策略的权限；实验经验只可辅助提议，安全策略和目标变更必须 Owner 裁决。Dreaming 通过低优先级定时预算进行摘要去重、冲突发现、经验候选提取，保存来源引用；失败可重试但不阻塞经营。不得宣称自动训练或无证据成长。
+Evaluation 以冻结的目标/标准版本和独立可访问产物为依据，记录 verifier 身份、环境、命令、结果、时间、hash；主观 rubric 需独立评审并标不确定。指标报告区分 outcome、活动、未知与归因假设。

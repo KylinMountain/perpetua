@@ -28,3 +28,26 @@ tests/{contract,scenario,fault}
 依赖方向：domain 不依赖 I/O；governance 与 stewardship 依赖 domain 和 ports；runtime 协调 ports；storage/adapters 实现 ports；daemon 负责装配。模块不等于服务。
 ## 不变量
 所有副作用必须绑定可审计的授权与执行尝试；所有权威状态通过命令事务变更；外部 IO 不放在数据库事务内；会话、通知和 UI 不是事实来源；进程恢复后从持久状态重建工作。关闭 UI 不停止 daemon。
+
+## v2：逻辑架构补全（本节优先于前述简图）
+```mermaid
+flowchart TD
+ O[Owner] <--> X[Communication / Decision Center / Reports]
+ X <--> G[Governance Command Bus]
+ X --> I[Durable Inbox]
+ S[Source Registry / Observers] --> I
+ I --> R[Runtime Scheduler / Session Manager]
+ R --> E[Employee Cognitive Loop]
+ E <--> M[Memory / Commitment Registry]
+ E --> G
+ G <--> B[Resource Broker]
+ G --> Q[Durable Dispatch]
+ Q --> A[Agent Adapters / Reference Monitor]
+ A --> W[Isolated Workspace / External Systems]
+ A --> V[Independent Verification]
+ V --> G
+ G --> I
+ G --> X
+```
+Employee Core 拥有持久责任、认知周期、Goal Engine、Portfolio Planner；Governance 拥有所有权威变更、授权、审批、风险、资源、成果裁决；Runtime 拥有事件传递、定时、执行租约、Session 和恢复。Observation 只提交事实；Memory 只提供上下文；Reference Monitor 位于副作用实际发生处，而非仅在 planner 外层。Control API 是 UI 与自然语言渠道唯一写入入口。Resource Broker 与 Governance 同事务维护资源预留；Verifier 不共享 Worker 写权限。单机模块化单体仍为默认，模块名非微服务承诺。
+设计依赖外部源码证据见 02-reference-research.md；不得为兼容 Perpetua 当前实现改变上述边界。

@@ -21,3 +21,20 @@
 Project: draft → active ↔ paused → archived；health 独立 healthy/stalled/blocked/degraded。Goal: proposed → active → achieved/abandoned；active 可暂停；achieved 需 Outcome 支持。Plan: proposed → admitted/rejected/superseded。Task: proposed → authorized → queued → running → verifying → accepted；可进入 blocked/failed/cancelled；重试须新 Dispatch 与新裁决。Dispatch: queued → claimed → running → succeeded/failed/cancelled/unknown；unknown 必须 reconcile，不允许简单等同失败。Approval: pending → approved/rejected/expired/withdrawn；仅一次消费或明确授权可重复。Reservation: held → settled/released；不确定成本进入 pending_reconciliation 并保持风险敞口。
 ## 约束
 Task accepted 不代表 Goal achieved；Project active 不意味着有任务运行；等待审批是依赖关系而非全局锁；一条外部事件可以关联多个项目，但权限按项目分别验证。过期或被替代计划不得创建新任务。历史记录追加不可静默重写；更正以新版本及原因记录。
+
+## v2：补充聚合、状态及不变量
+| 聚合 | 关键字段 | 生命周期 |
+|---|---|---|
+| Employee | ownerId, role, capabilityRefs, charterVersion, responsibilityIds | configured/active/suspended/retired |
+| AgentProfile | employeeId, skills, adapterRequirements, version | enabled/disabled |
+| Idea | ownerId, origin, text, disposition, linkedProjectId | captured/triaged/proposed/parked/converted/discarded |
+| Responsibility | projectId, employeeId, charterVersion, scope, reviewAt | proposed/active/paused/transferring/ended |
+| Commitment | responsibilityId, goalId, dueCondition, deliverable, criteria, nextReviewAt | pending/fulfilled/overdue/waived/cancelled |
+| Charter | projectId, ownerId, revision, goals, delegation, budgets, constraints | draft/active/superseded |
+| OperatingCycle | projectId, employeeId, generation, triggerIds, snapshotVersion, step, nextWake | queued/running/waiting/completed/failed/superseded |
+| Source / Subscription | identity, scope, cursor, freshness, projectId | enabled/degraded/paused/revoked |
+| Session | dispatchId or cycleId, adapterRef, cursor, contextVersion | starting/active/interrupted/waiting/closed/unknown |
+| ResourceAccount | providerRef, unit, window, limit, confidence, observedAt | available/limited/unknown/disabled |
+| AttentionRequest | decisionDigest, dependencyIds, urgency, reviewAt, deliveryKey | pending/delivered/resolved/expired/withdrawn |
+Goal 新增 kind、cyclePolicy、metricDefinition、baselineEvidence、stopCondition、strategyVersion、parentGoalId。Achievement 一次完成；Maintenance/Growth/Recurring 按窗口记录评价并保持 active；Research 依据可证伪问题与证据结论结束；Exploratory 有预算、期限和继续/停止裁决。目标层级禁止循环，冲突进入治理决策。目标或章程修订使依赖旧版本的未执行计划失效，运行中任务按风险重新裁决。Commitment 到期未满足自动 overdue 并安排复盘，不自动取消或伪造完成。
+同一责任仅有一名当前 accountable Employee；转交原子更新归属与 generation，旧周期不可再提交决策。Agent/Profile/Session 不拥有长期责任；Employee 退休须先处理所有责任。项目隔离以 ownerId/projectId 复合约束维护，不能借 Memory 或事件关联跨授权访问。

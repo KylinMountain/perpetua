@@ -13,3 +13,10 @@
 每个调度周期先过滤不可执行、无授权、预算不足、依赖未满足的候选，再按 Owner 优先级、期限风险、可解释价值评估、资源占用、公平性选择。首版采用确定性优先级队列加等待时间 aging，设每项目并发上限；价值分仅作同档排序的辅助输入，必须记录理由。低优先级项目可获约定最低份额，但不能超预算。
 ## 防空转
 跟踪最后有效 Outcome、连续无进展轮数、重复失败指纹、近期成本。默认连续三次相同失败停止同类自动重试并重新规划；连续三个经营周期无有效进展触发健康评估，具体阈值可配置。无可行行动时进入等待并安排明确复查条件，而非持续调用模型。达到停止条件后生成一次聚合报告，不重复骚扰。
+
+## v2：Employee Cognitive Loop 与责任经营
+每个 active Responsibility 必须满足：存在在途有效动作、未满足的依赖、明确 nextReviewAt/wakeCondition 或可解释的停止裁决之一。Scheduler 定期扫描缺失这些条件的责任并补发经营事件。
+Perceive：读取具时效的 Observation，生成不可变 snapshot；Recall：检索未兑现 Commitment、历史决定、相关 Episode；Reason：形成 gap、假设、冲突与价值判断，引用证据；Plan：输出候选动作或 wait；Govern：确定性内核校验并预留；Act：派发或执行受控操作；Reflect：比较目标指标、验收与实际成本，写 Episode 和经验候选；Continue/Sleep：提交 nextWake 或明确停止原因。每步持久 checkpoint；不以模型自由文本作为权威状态。
+周期类型：事件响应、常规经营、战略复盘、任务结果反思、记忆整理。战略复盘提出建议，不自动改 Owner 战略。每轮设置最大模型调用、时限、候选数与连续无成果阈值；超过上限保存 checkpoint 并退避。禁止无差别扫描所有项目、无限自唤醒。默认连续三次重复失败重新规划，仍失败则有条件等待或升级。
+Planning proposal 结构：snapshotVersion, responsibilityId, goalId, commitmentIds, gapEvidenceIds, alternatives, expectedOutcome, criteria, resourceUpperBounds, risk, dependencies, stopCondition, nextReviewAt。候选哈希去重，计划只可引用有效目标与事实；过时 snapshot 重新评估。拒绝无明确价值依据的候选。
+Portfolio 调度先检查责任、承诺截止、依赖、资源和风险，再按 Owner priority band、到期紧迫度、等待 aging、预计价值/成本（仅同档辅助）和稳定 ID 排序。设每项目并发与保留份额，避免新想法自动抢占承诺；资源不足时提出取舍，不擅自改变战略。Goal Engine 按目标类型与窗口计算 gap，持续目标保持 active；冲突交 Governance。
