@@ -418,6 +418,37 @@ test('configured Git check rejects whitespace errors independently of a matching
   assert.deepEqual(JSON.parse(completed[0].detail).engineeringCheck,{kind:'git-diff-check',revision,status:'passed'});
 });
 
+test('closing a goal fences its planning and execution without stopping its project', t => {
+  const {store, db} = setup(t);
+  const id = store.startGoal('close','project','Verify execution','Fixture');
+  const wake = store.claimPlanningWake(1_000);
+  store.submitPlanningWake(id,wake.claimToken,[task('a-running'),task('b-queued')]);
+  store.authorizePlan('goal-planner',String(id),Date.now()+60_000);
+  const dispatch = store.claim('runner',['fake']);
+  assert.equal(dispatch.taskId,'a-running');
+  store.submit('user','unrelated',task('unrelated'));
+  store.authorize('unrelated',Date.now()+60_000);
+  store.closeGoal('close','Explicit stop');
+  store.closeGoal('close','Repeat the request');
+  const reopened = new Store(db);
+  try {
+    assert.equal(reopened.task('b-queued').status,'cancelled');
+    assert.equal(reopened.observe(dispatch),'cancel');
+    assert(reopened.finish(dispatch,{status:'succeeded',usedUnits:0,detail:'Late completion'},
+      {path:'a-running.txt',sha256:digest('exact bytes')}));
+    assert.equal(reopened.task('a-running').status,'cancelled');
+    assert.throws(()=>reopened.retry('a-running','retry','fake',0),/closed goal/);
+    assert.equal(reopened.claim('other',['fake']).taskId,'unrelated');
+    assert.equal(reopened.events().filter(e=>e.kind==='goal.closed').length,1);
+    assert(reopened.report().goals.find(goal=>goal.id==='close').closedAt);
+    const waiting = reopened.startGoal('waiting','project','Verify execution','Fixture');
+    const stale = reopened.claimPlanningWake(1_000);
+    reopened.closeGoal('waiting','No proposal needed');
+    assert.throws(()=>reopened.submitPlanningWake(waiting,stale.claimToken,[task('stale')]),/expired/);
+    assert.equal(reopened.claimPlanningWake(1_000),undefined);
+  } finally { reopened.close(); }
+});
+
 test('portfolio reservation and periodic report use shared persistent state', t => {
   let time = 100;
   const {store, db, root} = setup(t, () => time);

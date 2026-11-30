@@ -59,3 +59,7 @@ The daemon automatically claims eligible wakes and proposes a plan. It passes th
 Set `PERPETUAL_GIT_CHECK_PROJECTS` to a JSON array of project IDs on the trusted worker host. Both the daemon and `run-once` apply the check to those repository workspaces. A matching artifact is followed by an independent `git diff --check` against the recorded base commit. An unavailable or unsuccessful check blocks completion. The dispatch audit records status, exit code and bounded output. An accepted completion carries the final task's check status and base revision into subsequent planning.
 
 This verifies tracked patch whitespace and conflict markers. It does not exercise a project's test suite, check untracked source files, or establish execution isolation. A failed check is visible for review and does not emit a successful completion wake.
+
+### Closing a goal
+
+Run `perpetual goal-close ID REASON` to end a goal. Closure is recorded in the audit log and exposed by `perpetual report`. It invalidates uncommitted planning claims, cancels queued work for that goal, and requests cancellation of its active dispatches. Work already completed and usage records are retained. Other goals and standalone tasks in the same project continue. Start a new goal ID to resume work with a new scope.
