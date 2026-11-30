@@ -104,7 +104,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3]);
+      .map(row => row.version), [1, 2, 3, 4]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -122,7 +122,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (4, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (5, 0)');
   } finally {
     reopened.close();
   }
@@ -302,6 +302,8 @@ test('restart preserves unknown execution exposure and rejects the pre-restart r
     const planning = kernel.claimPlanning();
     kernel.submitPlanning(planning, await fixturePlanner(planning));
     execution = kernel.claimExecution();
+    assert.equal(kernel.authorizeExecution(execution), true);
+    assert.equal(kernel.authorizeExecution(execution), false);
     receipt = await adapter.start(execution);
   } finally {
     initial.close();
@@ -320,6 +322,42 @@ test('restart preserves unknown execution exposure and rejects the pre-restart r
   assert.equal(reopened.db.prepare('SELECT count(*) AS count FROM dispatches').get().count, 1);
   assert.throws(() => reopened.db.exec("UPDATE dispatches SET state='queued'"), /invalid dispatch transition/);
   assert.throws(() => reopened.db.exec("UPDATE tasks SET state='accepted'"), /invalid task transition/);
+});
+
+test('recovery reclaims an unstarted dispatch under a new lease and a revoke prevents launch after claim', async t => {
+  const directory = tempdir(t);
+  const database = join(directory, 'employee.sqlite');
+  const clock = { now: () => 1_000 };
+  const initial = await Storage.open(database);
+  let old, projectVersion;
+  try {
+    const kernel = new Governance(initial, clock);
+    projectVersion = setup(kernel, 'garden', 1_000, ['goal']);
+    const planning = kernel.claimPlanning();
+    kernel.submitPlanning(planning, await fixturePlanner(planning));
+    old = kernel.claimExecution();
+    const checkpoints = initial.db.prepare('SELECT state, launch_committed_at FROM dispatches').get();
+    assert.equal(checkpoints.state, 'claimed');
+    assert.equal(checkpoints.launch_committed_at, null);
+    assert.equal(kernel.submitExecution(old, { state: 'succeeded', used: 1, artifactRef: old.operationId }), false);
+  } finally {
+    initial.close();
+  }
+  const reopened = await Storage.open(database);
+  t.after(() => reopened.close());
+  const kernel = new Governance(reopened, clock);
+  kernel.recover();
+  const fresh = kernel.claimExecution();
+  assert.equal(old.dispatchId, fresh.dispatchId);
+  assert.equal(old.operationId, fresh.operationId);
+  assert.equal(old.epoch + 1, fresh.epoch);
+  assert.notEqual(old.leaseOwner, fresh.leaseOwner);
+  assert.equal(kernel.authorizeExecution(old), false);
+  assert.equal(kernel.command('owner', command('RevokeMandate', 'while-claimed', { goalId: 'goal' },
+    { expectedVersion: projectVersion })).verdict, 'allow');
+  assert.equal(kernel.authorizeExecution(fresh), false);
+  assert.equal(kernel.status('owner')[0].committedUnits, 0);
+  assert.equal(kernel.status('owner')[0].tasks[0].dispatchState, 'cancelled');
 });
 
 test('an older low-priority project ages into the highest tier', async t => {

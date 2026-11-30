@@ -38,6 +38,8 @@ function fromRow(row: ProjectRow): Project {
 }
 
 export class Governance {
+  private readonly leaseOwner = randomUUID();
+
   constructor(private readonly storage: Storage, private readonly clock: Clock = systemClock) {}
 
   command(actorId: string, raw: unknown): Decision {
@@ -240,33 +242,73 @@ export class Governance {
         FROM dispatches d JOIN tasks t ON t.id=d.task_id
         JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
         WHERE d.state='queued' AND p.state='active' AND NOT EXISTS (
-          SELECT 1 FROM dispatches r WHERE r.owner_id=d.owner_id AND r.project_id=d.project_id AND r.state='running'
+          SELECT 1 FROM dispatches r WHERE r.owner_id=d.owner_id AND r.project_id=d.project_id
+            AND r.state IN ('claimed','running','unknown')
         ) ORDER BY min(3, p.priority + max(0, (? - t.created_at)/?)) DESC, t.created_at, t.id`)
         .all(now, agingMs) as unknown as DispatchRow[];
       for (const row of queued) {
         const scope = { ownerId: row.owner_id, projectId: row.project_id };
-        const mandate = this.mandate(scope, row.goal_id, now);
-        const goal = db.prepare('SELECT version FROM goals WHERE owner_id=? AND project_id=? AND id=?')
-          .get(scope.ownerId, scope.projectId, row.goal_id);
-        if (goal?.version !== row.goal_version || mandate?.version !== row.mandate_version
-          || Number(mandate.max_units) < row.reserve_units) {
+        if (!this.currentAuthority(scope, row, now)) {
           this.cancelQueued(scope, row.id, row.task_id, 'authorization_changed', now);
           continue;
         }
         if (!this.hasBudget(scope, 0)) continue;
         const epoch = row.lease_epoch + 1;
-        db.prepare(`UPDATE dispatches SET state='running', lease_epoch=?, lease_expires_at=?, launch_committed_at=?
-          WHERE id=?`).run(epoch, timeAfter(now, leaseMs), now, row.id);
-        db.prepare("UPDATE tasks SET state='running', updated_at=? WHERE id=?").run(now, row.task_id);
-        this.recordEvent(scope, 'dispatch.launch_committed', row.id, { operationId: row.operation_id, epoch }, now);
-        return { ...scope, dispatchId: row.id, operationId: row.operation_id, epoch, instruction: row.instruction };
+        db.prepare(`UPDATE dispatches SET state='claimed', lease_epoch=?, lease_expires_at=?, lease_owner=?
+          WHERE id=?`).run(epoch, timeAfter(now, leaseMs), this.leaseOwner, row.id);
+        this.recordEvent(scope, 'dispatch.claimed', row.id, { epoch }, now);
+        return { ...scope, dispatchId: row.id, operationId: row.operation_id, epoch,
+          leaseOwner: this.leaseOwner, instruction: row.instruction };
       }
     });
   }
 
+  authorizeExecution(execution: Execution): boolean {
+    const db = this.storage.db;
+    return this.storage.transaction(() => {
+      const now = this.clock.now();
+      const row = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.mandate_version, t.reserve_units, t.instruction
+        FROM dispatches d JOIN tasks t ON t.id=d.task_id WHERE d.id=? AND d.owner_id=? AND d.project_id=?
+        AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='claimed'`)
+        .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
+          execution.epoch, execution.leaseOwner, now) as DispatchRow | undefined;
+      if (!row || execution.leaseOwner !== this.leaseOwner || row.instruction !== execution.instruction) return false;
+      if (!this.currentAuthority(execution, row, now)) {
+        this.cancelQueued(execution, row.id, row.task_id, 'authorization_changed', now);
+        return false;
+      }
+      if (this.project(execution)?.state !== 'active' || !this.hasBudget(execution, 0)) {
+        this.releaseClaim(execution, row.id, now);
+        return false;
+      }
+      const reservation = db.prepare("SELECT 1 FROM reservations WHERE dispatch_id=? AND state='held' AND amount=?")
+        .get(row.id, row.reserve_units);
+      if (!reservation) throw new Error('Claimed execution has no matching reservation');
+      db.prepare("UPDATE dispatches SET state='running', launch_committed_at=? WHERE id=?").run(now, row.id);
+      db.prepare("UPDATE tasks SET state='running', updated_at=? WHERE id=?").run(now, row.task_id);
+      this.recordEvent(execution, 'dispatch.launch_committed', row.id,
+        { operationId: row.operation_id, epoch: row.lease_epoch }, now);
+      return true;
+    });
+  }
+
+  private currentAuthority(scope: Scope, row: DispatchRow, now: number): boolean {
+    const mandate = this.mandate(scope, row.goal_id, now);
+    const goal = this.storage.db.prepare('SELECT version FROM goals WHERE owner_id=? AND project_id=? AND id=?')
+      .get(scope.ownerId, scope.projectId, row.goal_id);
+    return goal?.version === row.goal_version && mandate?.version === row.mandate_version
+      && Number(mandate.max_units) >= row.reserve_units;
+  }
+
+  private releaseClaim(scope: Scope, dispatchId: string, now: number) {
+    this.storage.db.prepare("UPDATE dispatches SET state='queued', lease_expires_at=NULL, lease_owner=NULL WHERE id=?")
+      .run(dispatchId);
+    this.recordEvent(scope, 'dispatch.claim_released', dispatchId, {}, now);
+  }
+
   private cancelQueued(scope: Scope, dispatchId: string, taskId: string, reason: string, now: number) {
     const db = this.storage.db;
-    db.prepare("UPDATE dispatches SET state='cancelled' WHERE id=?").run(dispatchId);
+    db.prepare("UPDATE dispatches SET state='cancelled', lease_expires_at=NULL, lease_owner=NULL WHERE id=?").run(dispatchId);
     db.prepare("UPDATE reservations SET state='released', used=0 WHERE dispatch_id=?").run(dispatchId);
     db.prepare("UPDATE tasks SET state='cancelled', updated_at=? WHERE id=?").run(now, taskId);
     this.recordEvent(scope, 'dispatch.cancelled', dispatchId, { reason }, now);
@@ -274,16 +316,19 @@ export class Governance {
 
   private cancelQueuedForGoal(scope: Scope, goalId: string | null, reason: string, now: number) {
     const rows = this.storage.db.prepare(`SELECT d.id AS dispatchId, t.id AS taskId FROM tasks t
-      JOIN dispatches d ON d.task_id=t.id WHERE t.owner_id=? AND t.project_id=? AND (? IS NULL OR t.goal_id=?) AND d.state='queued'`)
+      JOIN dispatches d ON d.task_id=t.id WHERE t.owner_id=? AND t.project_id=? AND (? IS NULL OR t.goal_id=?)
+        AND d.state IN ('queued','claimed')`)
       .all(scope.ownerId, scope.projectId, goalId, goalId) as unknown as { dispatchId: string; taskId: string }[];
     for (const row of rows) this.cancelQueued(scope, row.dispatchId, row.taskId, reason, now);
   }
 
   private expireExecutions(now: number): void {
-    const rows = this.storage.db.prepare(`SELECT id, owner_id, project_id, task_id FROM dispatches
-      WHERE state='running' AND lease_expires_at<=?`).all(now);
+    const rows = this.storage.db.prepare(`SELECT id, owner_id, project_id, task_id, state FROM dispatches
+      WHERE state IN ('claimed','running') AND lease_expires_at<=?`).all(now);
     for (const row of rows) {
-      this.markUnknown({ ownerId: String(row.owner_id), projectId: String(row.project_id) }, String(row.id), String(row.task_id), now);
+      const scope = { ownerId: String(row.owner_id), projectId: String(row.project_id) };
+      if (row.state === 'claimed') this.releaseClaim(scope, String(row.id), now);
+      else this.markUnknown(scope, String(row.id), String(row.task_id), now);
     }
   }
 
@@ -292,14 +337,14 @@ export class Governance {
     this.storage.transaction(() => {
       const now = this.clock.now();
       db.prepare('UPDATE wakeups SET claim_expires_at=? WHERE claim_token IS NOT NULL').run(now);
-      db.prepare("UPDATE dispatches SET lease_expires_at=? WHERE state='running'").run(now);
+      db.prepare("UPDATE dispatches SET lease_expires_at=? WHERE state IN ('claimed','running')").run(now);
       this.expireExecutions(now);
     });
   }
 
   private markUnknown(scope: Scope, dispatchId: string, taskId: string, now: number): void {
     const db = this.storage.db;
-    db.prepare("UPDATE dispatches SET state='unknown', lease_expires_at=NULL WHERE id=?").run(dispatchId);
+    db.prepare("UPDATE dispatches SET state='unknown', lease_expires_at=NULL, lease_owner=NULL WHERE id=?").run(dispatchId);
     db.prepare("UPDATE reservations SET state='pending_reconciliation' WHERE dispatch_id=?").run(dispatchId);
     db.prepare("UPDATE tasks SET state='unknown', updated_at=? WHERE id=?").run(now, taskId);
     this.recordEvent(scope, 'dispatch.unknown', dispatchId, {}, now);
@@ -311,8 +356,9 @@ export class Governance {
     return this.storage.transaction(() => {
       const now = this.clock.now();
       const row = db.prepare(`SELECT task_id AS taskId FROM dispatches WHERE id=? AND owner_id=? AND project_id=?
-        AND operation_id=? AND lease_epoch=? AND lease_expires_at>? AND state='running'`)
-        .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId, execution.epoch, now);
+        AND operation_id=? AND lease_epoch=? AND lease_owner=? AND lease_expires_at>? AND state='running'`)
+        .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
+          execution.epoch, execution.leaseOwner, now);
       if (!row) return false;
       const taskId = String(row.taskId);
       if (result.state === 'unknown' || result.artifactRef !== execution.operationId
@@ -320,7 +366,7 @@ export class Governance {
         this.markUnknown(execution, execution.dispatchId, taskId, now);
         return true;
       }
-      db.prepare(`UPDATE dispatches SET state='succeeded', lease_expires_at=NULL, artifact_ref=? WHERE id=?`)
+      db.prepare(`UPDATE dispatches SET state='succeeded', lease_expires_at=NULL, lease_owner=NULL, artifact_ref=? WHERE id=?`)
         .run(result.artifactRef, execution.dispatchId);
       db.prepare("UPDATE reservations SET state='settled', used=? WHERE dispatch_id=?").run(result.used, execution.dispatchId);
       db.prepare("UPDATE tasks SET state='verifying', updated_at=? WHERE id=?").run(now, taskId);

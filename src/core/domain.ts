@@ -105,6 +105,7 @@ export type Execution = ProjectScope & {
   dispatchId: string;
   operationId: string;
   epoch: number;
+  leaseOwner: string;
   instruction: string;
 };
 

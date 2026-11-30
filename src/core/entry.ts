@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { controlServer } from './control.js';
 import { id, ownerCommandJsonSchema } from './domain.js';
 import { Governance } from './governance.js';
+import { nodeEventJsonSchema } from './node-protocol.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
 
@@ -13,7 +14,7 @@ const usage = `perpetual employee start [PORT]
 perpetual employee command COMMAND_JSON
 perpetual employee status
 perpetual employee ideas
-perpetual employee schema
+perpetual employee schema [owner-command|node-event]
 perpetual employee audit|events [AFTER_SEQUENCE]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT`;
@@ -79,7 +80,9 @@ export async function employee([action, argument]: string[]): Promise<void> {
     return;
   }
   if (action === 'schema') {
-    print(ownerCommandJsonSchema());
+    if (argument === 'node-event') print(nodeEventJsonSchema());
+    else if (!argument || argument === 'owner-command') print(ownerCommandJsonSchema());
+    else throw new Error('Unknown employee schema');
     return;
   }
   const token = process.env.PERPETUA_CONTROL_TOKEN;

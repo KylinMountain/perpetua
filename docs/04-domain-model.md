@@ -43,7 +43,7 @@
 | Placement | dispatchId, nodeId, capabilityVersion, capacityHoldRefs | held/release_pending/released only; no execution state or lease authority |
 | ExecutionEnvironment | node, project, workspace, isolation | preparing/ready/in_use/cleanup/quarantined |
 | ManagedService | asset, desiredState, observedState, maintenancePolicy, currentDeploymentRef | registered/active/degraded/paused/retired |
-| Release/Deployment | artifact digest, version / service, target, release, intent, previousDeployment | release immutable; deployment proposed/authorized/deploying/verified/failed/unknown/rolled_back |
+| Release/Deployment | artifact digest, version / service, target, release, intent, previousDeployment | release immutable; deployment proposed/authorized/deploying/verified/failed/unknown。已回滚由后续 verified Deployment 关联推导 |
 | Artifact | digest, bytes, project, producer, storageRef | staged/verified/retained/deleted |
 | FinanceEntry | sourceReceipt, project/allocation, currency, amount, kind | append-only posted/correction; unknown exposure separate |
 ## 状态与权威约束

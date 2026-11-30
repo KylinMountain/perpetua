@@ -5,7 +5,7 @@
 ## 原子事务
 | 边界 | 同事务写入 |
 |---|---|
-| ingest | inbox receipt + normalized observation + cursor + wakeup |
+| ingest | integration-scoped inbox receipt + all authorized observations and wakeups in the accepted scope set + cursor |
 | cycle claim | generation + checkpoint + consumed trigger refs |
 | admission | decision + budget/capacity holds + dispatch/placement + outbox |
 | claim | dispatch lease owner/incarnation/epoch + event receipt |
@@ -18,6 +18,8 @@
 | metric correction | immutable observation revision + evaluation/review wakeup；报告更正另行幂等投递 |
 | deploy verification | release evidence + Deployment.verified + service currentDeployment CAS + maintenance wakeup |
 外部 IO 均在事务外；CAS 失败重读。Publication unknown→published 的核对走同一确认事务，重复回执不重复承诺；unknown 保留 action intent。验收与费用结算可独立完成，不能因 verifier 不可用丢失费用。节点事件去重与核对服从 23。
+
+source 标识包含 IntegrationInstance。一次被接受的收件可按各项目独立授权生成多条 Observation，收件、授予范围内的全部投影与游标同事务提交。重投不得重新推导已处理范围。需要用历史事实支持新项目时，走显式回填命令并重新校验授权。
 ## 存储
 SQLite WAL 单写者，迁移、备份与失败停止。权威表按 04 聚合建立；另有 inbox,outbox,wakeups,command_receipts,audit_events,action_intents,usage_ledger,resource_grants,schema_migrations,publication_receipts,measurement_specs,control_incarnations,node_enrollment_tokens,node_event_receipts,service_observations,report_revisions。避免重复权威字段；投影可重建。项目/owner 复合 FK；idempotency、source/eventId、dispatch task/attempt、event identity tuple、approval consumption、publication intent、measurement subject/window/metricVersion、usage provider/account/receipt、artifact scope/digest 唯一；active responsibility accountable owner、active cycle generation 唯一。指标 key 必含 subjectRef、窗口、维度、源 revision；读取最新有效版本不累加更正。账本整数非负上限，退款/更正独立类型。秘密仅 secretRef。
 完整机器可读 JSON Schema、SQL migrations、状态转换 guard 与 contract fixtures 是 M0/对应专业阶段交付，不声称此文已是可运行 schema。

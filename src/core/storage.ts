@@ -280,6 +280,38 @@ const migrations = [
     OR (OLD.state='verifying' AND NEW.state IN ('accepted','failed'))
   ) BEGIN SELECT RAISE(ABORT, 'invalid task transition'); END;
   `,
+  `
+  CREATE TABLE dispatches_next (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK(attempt > 0),
+    operation_id TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN ('queued','claimed','running','succeeded','failed','cancelled','unknown')),
+    lease_epoch INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at INTEGER,
+    lease_owner TEXT,
+    launch_committed_at INTEGER,
+    artifact_ref TEXT,
+    UNIQUE(owner_id, project_id, id),
+    UNIQUE(task_id, attempt),
+    FOREIGN KEY(owner_id, project_id, task_id) REFERENCES tasks(owner_id, project_id, id)
+  ) STRICT;
+  INSERT INTO dispatches_next (id,owner_id,project_id,task_id,attempt,operation_id,state,
+    lease_epoch,lease_expires_at,launch_committed_at,artifact_ref)
+    SELECT id,owner_id,project_id,task_id,attempt,operation_id,state,lease_epoch,
+      lease_expires_at,launch_committed_at,artifact_ref FROM dispatches;
+  DROP TABLE dispatches;
+  ALTER TABLE dispatches_next RENAME TO dispatches;
+  CREATE INDEX dispatch_ready ON dispatches(state, lease_expires_at);
+  CREATE TRIGGER dispatch_state_guard BEFORE UPDATE OF state ON dispatches
+  WHEN OLD.state<>NEW.state AND NOT (
+    (OLD.state='queued' AND NEW.state IN ('claimed','cancelled'))
+    OR (OLD.state='claimed' AND NEW.state IN ('queued','running','cancelled'))
+    OR (OLD.state='running' AND NEW.state IN ('succeeded','failed','cancelled','unknown'))
+  ) BEGIN SELECT RAISE(ABORT, 'invalid dispatch transition'); END;
+  `,
 ];
 
 export class Storage {
@@ -306,17 +338,25 @@ export class Storage {
         if (alreadyExists && hasMigrations) {
           await storage.backupTo(`${path}.before-v${versions.length + 1}.${randomUUID()}`);
         }
-        storage.transaction(() => {
-          if (!hasMigrations && db.prepare("SELECT name FROM sqlite_schema WHERE name='schema_migrations'").get()) {
-            throw new Error('Database schema changed while opening. Retry.');
-          }
-          if (readVersions().length !== versions.length) throw new Error('Database schema changed while opening. Retry.');
-          for (const [index, sql] of migrations.entries()) {
-            if (index < versions.length) continue;
-            db.exec(sql);
-            db.prepare('INSERT INTO schema_migrations VALUES (?, ?)').run(index + 1, Date.now());
-          }
-        });
+        // SQLite table rebuilds keep their original incoming FK names when the
+        // parent is replaced. Validate every relation before committing.
+        db.exec('PRAGMA foreign_keys=OFF');
+        try {
+          storage.transaction(() => {
+            if (!hasMigrations && db.prepare("SELECT name FROM sqlite_schema WHERE name='schema_migrations'").get()) {
+              throw new Error('Database schema changed while opening. Retry.');
+            }
+            if (readVersions().length !== versions.length) throw new Error('Database schema changed while opening. Retry.');
+            for (const [index, sql] of migrations.entries()) {
+              if (index < versions.length) continue;
+              db.exec(sql);
+              db.prepare('INSERT INTO schema_migrations VALUES (?, ?)').run(index + 1, Date.now());
+            }
+            if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('SQLite migration violated a foreign key');
+          });
+        } finally {
+          db.exec('PRAGMA foreign_keys=ON');
+        }
       }
       return storage;
     } catch (error) {
@@ -332,7 +372,7 @@ export class Storage {
       this.db.exec('COMMIT');
       return result;
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
       throw error;
     }
   }

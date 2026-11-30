@@ -69,3 +69,6 @@
 - A1、A7、A11 已有本地 fixture 证据。测试覆盖两项目三天虚拟时间各产出两项独立验收成果、拒绝成功回执附带的不合格产物、任务通过后仍需目标裁决，以及承诺写入失败时整笔章程激活回滚。参见 [新内核测试](../test/employee-core.test.mjs)。
 - A13、A14 已验证同一项目的责任唯一、章程修订拒绝旧轮次、维护目标验收后保持 active，以及承诺逾期可见。跨 Employee 转交和持续目标自动生成下一窗口承诺仍待测试。
 - `pnpm test` 在 Node 24.21.0 下通过 41 项，跳过 6 项真实 Adapter 测试。SQLite v2→v3 用之前的存储代码生成数据库实测，保留 Steward ID、目标及待处理唤醒，迁移前备份可由旧版本打开。Owner 命令 JSON Schema 可用 `node dist/cli.js employee schema` 导出。
+- A5、A6、A18 的本地故障边界已有实测。崩溃发生在启动授权前时，恢复保留 Dispatch 与 operation ID，换用新的 lease，并拒绝旧领取。领取后撤权会取消未启动的 Dispatch 并释放预留。启动后结果未落库则记 unknown 并保留敞口。v3→v4 实测保留已结算 Dispatch、Evaluation 和 Outcome，迁移前备份可用旧版本打开。`pnpm test` 最新通过 42 项，跳过 6 项真实 Adapter 测试。
+- A17、A46 的环境实验在 Darwin 27.0 arm64 上执行 `pnpm build` 和 `node --test test/probes/isolation.test.mjs`，2 项通过。macOS 沙箱实验确认合成隔离文件拒绝读写、符号链接和子进程访问受限、网络连接受阻。试验用 profile 只保护明示的临时路径，产品 Reference Monitor 尚需实现并针对 Worker、MCP、凭据和外部动作验收。
+- A40、A45、A54 的协议探针在本机上完成实际 mTLS 握手，验证无证书拒绝、证书与消息主体绑定、摘要不符拒绝，以及身份轮换后旧证书和旧 incarnation 的结果拒绝。节点事件 schema 可用 `node dist/cli.js employee schema node-event` 导出。真实远端、生产协议状态、网络分区和旧备份灾备切换仍待验证。

@@ -93,6 +93,7 @@ export class Runtime {
   private async execute(): Promise<boolean> {
     const execution = this.governance.claimExecution();
     if (!execution) return false;
+    if (!this.governance.authorizeExecution(execution)) return true;
     let result: ExecutionResult;
     try {
       result = await this.adapter.start(execution);
