@@ -1,0 +1,409 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync, statSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import type { SQLInputValue } from 'node:sqlite';
+import type { AdapterName, Dispatch, Project, Result, Task, TaskSpec } from './model.js';
+import { integer, required, taskSpec } from './model.js';
+
+export class Store {
+  private readonly db: DatabaseSync;
+
+  constructor(path: string, private readonly now = Date.now) {
+    this.db = new DatabaseSync(path, { timeout: 5000 });
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;');
+    this.transaction(() => {
+      const { user_version } = this.get<{user_version: number}>('PRAGMA user_version')!;
+      if (user_version === 1) return;
+      if (user_version !== 0) throw new Error('Unsupported Perpetual database version');
+      this.db.exec(`
+        CREATE TABLE projects (
+          id TEXT PRIMARY KEY, workspace TEXT NOT NULL, limitUnits INTEGER NOT NULL,
+          policyVersion INTEGER NOT NULL DEFAULT 1, paused INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES projects(id), goal TEXT NOT NULL,
+          prompt TEXT NOT NULL, evidencePath TEXT NOT NULL, expectedSha256 TEXT NOT NULL,
+          adapter TEXT NOT NULL, reserveUnits INTEGER NOT NULL, timeoutMs INTEGER NOT NULL,
+          dueAt INTEGER NOT NULL, status TEXT NOT NULL, policyVersion INTEGER, approvedUntil INTEGER
+        ) STRICT;
+        CREATE INDEX due_tasks ON tasks(status, dueAt, id);
+        CREATE TABLE task_retries (
+          previousTask TEXT PRIMARY KEY REFERENCES tasks(id), nextTask TEXT NOT NULL REFERENCES tasks(id)
+        ) STRICT;
+        CREATE TABLE task_dependencies (
+          taskId TEXT NOT NULL REFERENCES tasks(id), prerequisiteId TEXT NOT NULL REFERENCES tasks(id),
+          PRIMARY KEY(taskId, prerequisiteId), CHECK(taskId<>prerequisiteId)
+        ) STRICT;
+        CREATE TABLE dispatches (
+          id TEXT PRIMARY KEY, taskId TEXT NOT NULL REFERENCES tasks(id),
+          projectId TEXT NOT NULL REFERENCES projects(id), adapter TEXT NOT NULL, owner TEXT NOT NULL,
+          workspace TEXT NOT NULL, reserveUnits INTEGER NOT NULL, timeoutMs INTEGER NOT NULL,
+          leaseUntil INTEGER NOT NULL, status TEXT NOT NULL, usedUnits INTEGER,
+          cancelRequested INTEGER NOT NULL DEFAULT 0, sessionRef TEXT
+        ) STRICT;
+        CREATE UNIQUE INDEX active_task ON dispatches(taskId) WHERE status IN ('running','unknown');
+        CREATE UNIQUE INDEX active_workspace ON dispatches(workspace) WHERE status IN ('running','unknown');
+        CREATE INDEX project_dispatches ON dispatches(projectId);
+        CREATE TABLE events (
+          sequence INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, entity TEXT NOT NULL,
+          detail TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE inbox (
+          source TEXT NOT NULL, eventId TEXT NOT NULL, digest TEXT NOT NULL,
+          taskId TEXT NOT NULL REFERENCES tasks(id), PRIMARY KEY(source, eventId)
+        ) STRICT;
+        CREATE TABLE settings (
+          id INTEGER PRIMARY KEY CHECK(id = 1), limitUnits INTEGER,
+          reportInterval INTEGER NOT NULL DEFAULT 0, nextReportAt INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        INSERT INTO settings(id,limitUnits) VALUES (1,NULL);
+        PRAGMA user_version = 1;
+      `);
+    });
+  }
+
+  close(): void { this.db.close(); }
+
+  private get<T>(sql: string, ...args: SQLInputValue[]): T | undefined {
+    return this.db.prepare(sql).get(...args) as T | undefined;
+  }
+
+  private run(sql: string, ...args: SQLInputValue[]): void {
+    this.db.prepare(sql).run(...args);
+  }
+
+  private transaction<T>(action: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const value = action();
+      this.db.exec('COMMIT');
+      return value;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private event(kind: string, entity: string, detail: unknown): void {
+    this.run('INSERT INTO events(at,kind,entity,detail) VALUES (?,?,?,?)',
+      this.now(), kind, entity, JSON.stringify(detail));
+  }
+
+  project(id: string): Project {
+    const project = this.get<Project>('SELECT * FROM projects WHERE id=?', id);
+    if (!project) throw new Error('Unknown project');
+    return project;
+  }
+
+  task(id: string): Task {
+    const task = this.get<Task>('SELECT * FROM tasks WHERE id=?', id);
+    if (!task) throw new Error('Unknown task');
+    return task;
+  }
+
+  addProject(id: string, directory: string, limitUnits: number): void {
+    required(id, 'project ID', 128);
+    integer(limitUnits, 'limitUnits', 0, 1_000_000_000);
+    const workspace = realpathSync(directory);
+    if (!statSync(workspace).isDirectory()) throw new Error('Expected a workspace directory');
+    this.transaction(() => {
+      this.run('INSERT INTO projects(id,workspace,limitUnits) VALUES (?,?,?)', id, workspace, limitUnits);
+      this.event('project.created', id, { workspace, limitUnits });
+    });
+  }
+
+  setProjectPause(id: string, paused: boolean): void {
+    this.transaction(() => {
+      if (Boolean(this.project(id).paused) === paused) return;
+      this.run('UPDATE projects SET paused=?, policyVersion=policyVersion+1 WHERE id=?', Number(paused), id);
+      this.event('project.policy', id, { paused });
+    });
+  }
+
+  setPortfolioBudget(limit: number): void {
+    integer(limit, 'limitUnits', 0, 1_000_000_000);
+    this.transaction(() => {
+      this.run('UPDATE settings SET limitUnits=? WHERE id=1', limit);
+      this.event('portfolio.budget', 'portfolio', { limit });
+    });
+  }
+
+  submit(source: string, eventId: string, input: unknown): string {
+    required(source, 'source', 128);
+    required(eventId, 'event ID', 128);
+    const spec = taskSpec(input);
+    const digest = createHash('sha256').update(JSON.stringify(spec)).digest('hex');
+    return this.transaction(() => {
+      const existing = this.get<{digest: string; taskId: string}>(
+        'SELECT digest,taskId FROM inbox WHERE source=? AND eventId=?', source, eventId);
+      if (existing) {
+        if (existing.digest !== digest) throw new Error('Conflicting duplicate event');
+        return existing.taskId;
+      }
+      this.insertTask(spec);
+      this.run('INSERT INTO inbox VALUES (?,?,?,?)', source, eventId, digest, spec.id);
+      this.event('task.proposed', spec.id, { source, eventId, digest });
+      return spec.id;
+    });
+  }
+
+  submitPlan(source: string, eventId: string, input: unknown): string[] {
+    required(source, 'source', 128);
+    required(eventId, 'event ID', 128);
+    if (!Array.isArray(input) || input.length === 0 || input.length > 100) throw new Error('Expected 1–100 plan tasks');
+    const entries = input.map(raw => {
+      const spec = taskSpec(raw);
+      const dependencies: unknown = raw.after ?? [];
+      if (!Array.isArray(dependencies)) throw new Error('Task after must be an array');
+      return {spec, after: [...new Set(dependencies.map(id => required(id, 'prerequisite ID', 128)))]};
+    });
+    const known = new Set<string>();
+    for (const {spec, after} of entries) {
+      if (known.has(spec.id) || after.some(id => !known.has(id))) {
+        throw new Error('Plan requires unique IDs and dependencies listed before their dependents');
+      }
+      if (spec.projectId !== entries[0].spec.projectId || spec.goal !== entries[0].spec.goal) {
+        throw new Error('Plan tasks must share a project and goal');
+      }
+      known.add(spec.id);
+    }
+    const digest = createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+    return this.transaction(() => {
+      const existing = this.get<{digest: string}>('SELECT digest FROM inbox WHERE source=? AND eventId=?', source, eventId);
+      if (existing) {
+        if (existing.digest !== digest) throw new Error('Conflicting duplicate event');
+        return [...known];
+      }
+      for (const {spec, after} of entries) {
+        this.insertTask(spec);
+        for (const id of after) this.run('INSERT INTO task_dependencies VALUES (?,?)', spec.id, id);
+        this.event('task.proposed', spec.id, { source, eventId, after });
+      }
+      this.run('INSERT INTO inbox VALUES (?,?,?,?)', source, eventId, digest, entries[0].spec.id);
+      return [...known];
+    });
+  }
+
+  scheduleReports(intervalMs: number): void {
+    integer(intervalMs, 'report interval', 0, 2_147_483_647);
+    if (intervalMs > 0 && intervalMs < 1000) throw new Error('Minimum report interval is one second');
+    this.transaction(() => {
+      this.run('UPDATE settings SET reportInterval=?,nextReportAt=? WHERE id=1', intervalMs, this.now() + intervalMs);
+      this.event('report.schedule', 'portfolio', { intervalMs });
+    });
+  }
+
+  reportIfDue(): void {
+    const readSchedule = () => this.get<{reportInterval: number; nextReportAt: number}>(
+      'SELECT reportInterval,nextReportAt FROM settings WHERE id=1')!;
+    const due = ({reportInterval, nextReportAt}: ReturnType<typeof readSchedule>) =>
+      reportInterval > 0 && nextReportAt <= this.now();
+    if (!due(readSchedule())) return;
+    this.transaction(() => {
+      const schedule = readSchedule();
+      if (!due(schedule)) return;
+      this.run('UPDATE settings SET nextReportAt=? WHERE id=1', this.now() + schedule.reportInterval);
+      const tasks = this.db.prepare('SELECT projectId,status,count(*) AS count FROM tasks GROUP BY projectId,status').all();
+      this.event('report.generated', 'portfolio', { scheduledAt: schedule.nextReportAt, tasks, committedUnits: this.exposure() });
+    });
+  }
+
+  private insertTask(spec: TaskSpec): void {
+    this.run(`INSERT INTO tasks(id,projectId,goal,prompt,evidencePath,expectedSha256,adapter,reserveUnits,timeoutMs,dueAt,status)
+      VALUES (?,?,?,?,?,?,?,?,?,?,'proposed')`, spec.id, spec.projectId, spec.goal, spec.prompt,
+    spec.evidencePath, spec.expectedSha256, spec.adapter, spec.reserveUnits, spec.timeoutMs, spec.dueAt);
+  }
+
+  authorize(id: string, until: number): void {
+    integer(until, 'approval expiry', this.now() + 1);
+    this.transaction(() => {
+      const task = this.task(id);
+      const project = this.project(task.projectId);
+      if (project.paused || until <= task.dueAt) throw new Error('Project paused or approval expires before task is due');
+      if (!['proposed','queued','blocked'].includes(task.status)) {
+        throw new Error('Task cannot be authorized in its current state');
+      }
+      this.run(`UPDATE tasks SET status='queued',policyVersion=?,approvedUntil=? WHERE id=?`,
+        project.policyVersion, until, id);
+      this.event('task.authorized', id, { until, policyVersion: project.policyVersion });
+    });
+  }
+
+  retry(id: string, newId: string, adapter: string, reserveUnits: number): string {
+    const task = this.task(id);
+    if (!['failed','cancelled'].includes(task.status)) throw new Error('Only a settled failed or cancelled task can be retried');
+    const spec = taskSpec({ ...task, id: newId, adapter, reserveUnits, dueAt: 0 });
+    return this.transaction(() => {
+      this.insertTask(spec);
+      this.run('INSERT INTO task_retries VALUES (?,?)', id, newId);
+      this.run('INSERT INTO task_dependencies SELECT ?,prerequisiteId FROM task_dependencies WHERE taskId=?', newId, id);
+      this.run('UPDATE task_dependencies SET prerequisiteId=? WHERE prerequisiteId=?', newId, id);
+      this.event('task.retried', newId, { previousTask: id, adapter });
+      return newId;
+    });
+  }
+
+  private exposure(projectId?: string): number {
+    const value = `SELECT coalesce(sum(CASE WHEN status IN ('running','unknown')
+      THEN reserveUnits ELSE coalesce(usedUnits,0) END),0) AS units FROM dispatches`;
+    return (projectId === undefined
+      ? this.get<{units: number}>(value)
+      : this.get<{units: number}>(value + ' WHERE projectId=?', projectId))!.units;
+  }
+
+  claim(owner: string, adapters: readonly AdapterName[]): Dispatch | undefined {
+    if (!adapters.length) return undefined;
+    return this.transaction(() => {
+      this.expireLocked();
+      const tasks = this.db.prepare(`SELECT t.* FROM tasks t JOIN projects p ON p.id=t.projectId
+        WHERE t.status='queued' AND t.dueAt<=? AND t.adapter IN (${adapters.map(() => '?').join(',')})
+        AND NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.workspace=p.workspace
+          AND d.status IN ('running','unknown'))
+        AND NOT EXISTS (SELECT 1 FROM task_dependencies dep JOIN tasks prior ON prior.id=dep.prerequisiteId
+          WHERE dep.taskId=t.id AND prior.status<>'completed')
+        ORDER BY t.dueAt,t.id LIMIT 100`).all(this.now(), ...adapters) as unknown as Task[];
+      for (const task of tasks) {
+        const project = this.project(task.projectId);
+        const portfolio = this.get<{limitUnits: number | null}>('SELECT limitUnits FROM settings WHERE id=1')!.limitUnits;
+        const reason = this.admissionBlock(task, project, portfolio);
+        if (reason) {
+          this.run("UPDATE tasks SET status='blocked' WHERE id=?", task.id);
+          this.event('task.blocked', task.id, { reason });
+          continue;
+        }
+        const dispatch = {
+          id: randomUUID(), taskId: task.id, projectId: project.id, adapter: task.adapter, owner,
+          workspace: project.workspace, reserveUnits: task.reserveUnits, timeoutMs: task.timeoutMs,
+          leaseUntil: this.now() + 10_000,
+        };
+        this.run(`INSERT INTO dispatches(id,taskId,projectId,adapter,owner,workspace,reserveUnits,timeoutMs,leaseUntil,status)
+          VALUES (?,?,?,?,?,?,?,?,?,'running')`, dispatch.id, dispatch.taskId, dispatch.projectId, dispatch.adapter,
+        dispatch.owner, dispatch.workspace, dispatch.reserveUnits, dispatch.timeoutMs, dispatch.leaseUntil);
+        this.run("UPDATE tasks SET status='running' WHERE id=?", task.id);
+        this.event('dispatch.claimed', dispatch.id, { taskId: task.id, reserved: dispatch.reserveUnits });
+        return dispatch;
+      }
+      return undefined;
+    });
+  }
+
+  private admissionBlock(task: Task, project: Project, portfolio: number | null): string | undefined {
+    if (project.paused || task.policyVersion !== project.policyVersion || !task.approvedUntil ||
+      task.approvedUntil <= this.now()) return 'Approval expired or project policy changed';
+    if (this.exposure(project.id) + task.reserveUnits > project.limitUnits) return 'Project budget exceeded';
+    if (portfolio !== null && this.exposure() + task.reserveUnits > portfolio) return 'Portfolio budget exceeded';
+    return undefined;
+  }
+
+  observe(dispatch: Dispatch): 'owned' | 'cancel' | 'lost' {
+    return this.transaction(() => {
+      const row = this.get<{cancelRequested: number}>(`SELECT cancelRequested FROM dispatches
+        WHERE id=? AND owner=? AND status='running' AND leaseUntil>?`, dispatch.id, dispatch.owner, this.now());
+      if (!row) return 'lost';
+      this.run('UPDATE dispatches SET leaseUntil=? WHERE id=?', this.now() + 10_000, dispatch.id);
+      const task = this.task(dispatch.taskId);
+      const project = this.project(task.projectId);
+      if (row.cancelRequested || project.paused || project.policyVersion !== task.policyVersion ||
+        (task.approvedUntil ?? 0) <= this.now()) return 'cancel';
+      return 'owned';
+    });
+  }
+
+  recordSession(dispatch: Dispatch, sessionRef: string): void {
+    required(sessionRef, 'session ID', 200);
+    this.transaction(() => {
+      const active = this.get(`UPDATE dispatches SET sessionRef=?
+        WHERE id=? AND owner=? AND status='running' AND leaseUntil>? RETURNING id`,
+        sessionRef, dispatch.id, dispatch.owner, this.now());
+      if (!active) throw new Error('Dispatch no longer owns the session');
+      this.event('dispatch.session', dispatch.id, { sessionRef });
+    });
+  }
+
+  cancel(id: string): void {
+    this.transaction(() => {
+      const task = this.task(id);
+      if (task.status === 'running') {
+        this.run("UPDATE dispatches SET cancelRequested=1 WHERE taskId=? AND status='running'", id);
+      } else if (['proposed','queued','blocked'].includes(task.status)) {
+        this.run("UPDATE tasks SET status='cancelled' WHERE id=?", id);
+      } else {
+        throw new Error('Task cannot be cancelled in its current state');
+      }
+      this.event('task.cancel.requested', id, {});
+    });
+  }
+
+  finish(dispatch: Dispatch, result: Result, proof?: {path: string; sha256: string}): boolean {
+    return this.transaction(() => {
+      const row = this.get<{cancelRequested: number}>(`SELECT cancelRequested FROM dispatches
+        WHERE id=? AND owner=? AND status='running' AND leaseUntil>?`, dispatch.id, dispatch.owner, this.now());
+      if (!row) return false;
+      const task = this.task(dispatch.taskId);
+      const project = this.project(task.projectId);
+      const stillAuthorized = !row.cancelRequested && !project.paused &&
+        project.policyVersion === task.policyVersion && (task.approvedUntil ?? 0) > this.now();
+      const used = result.status === 'unknown' ? null : result.usedUnits;
+      if (used !== null) integer(used, 'usedUnits', 0, 1_000_000_000);
+      let status: string = result.status;
+      if (status === 'succeeded') {
+        if (!stillAuthorized) status = 'cancelled';
+        else if (proof?.sha256 !== task.expectedSha256 || proof.path !== task.evidencePath) status = 'failed';
+        else status = 'completed';
+      }
+      this.run('UPDATE dispatches SET status=?,usedUnits=?,sessionRef=coalesce(?,sessionRef) WHERE id=?', status, used ?? (
+        status === 'unknown' ? null : dispatch.reserveUnits), result.sessionRef ?? null, dispatch.id);
+      this.run('UPDATE tasks SET status=? WHERE id=?', status, dispatch.taskId);
+      this.event('dispatch.finished', dispatch.id, { taskId: dispatch.taskId, status, result, proof });
+      return true;
+    });
+  }
+
+  recover(): void { this.transaction(() => this.expireLocked()); }
+
+  private expireLocked(): void {
+    const expired = this.db.prepare("SELECT id,taskId FROM dispatches WHERE status='running' AND leaseUntil<=?")
+      .all(this.now()) as Array<{id: string; taskId: string}>;
+    for (const dispatch of expired) {
+      this.run("UPDATE dispatches SET status='unknown' WHERE id=?", dispatch.id);
+      this.run("UPDATE tasks SET status='unknown' WHERE id=?", dispatch.taskId);
+      this.event('dispatch.lease_expired', dispatch.id, { taskId: dispatch.taskId });
+    }
+  }
+
+  reconcile(dispatchId: string, knownUsedUnits: number, explanation: string): void {
+    integer(knownUsedUnits, 'knownUsedUnits', 0, 1_000_000_000);
+    required(explanation, 'reconciliation note', 4096);
+    this.transaction(() => {
+      const run = this.get<{taskId: string}>(`SELECT taskId FROM dispatches WHERE id=? AND status='unknown'`, dispatchId);
+      if (!run) throw new Error('Only an unknown dispatch can be reconciled');
+      this.run("UPDATE dispatches SET status='failed',usedUnits=? WHERE id=?", knownUsedUnits, dispatchId);
+      this.run("UPDATE tasks SET status='failed' WHERE id=?", run.taskId);
+      this.event('dispatch.reconciled', dispatchId, { knownUsedUnits, explanation });
+    });
+  }
+
+  events(after = 0): unknown[] {
+    integer(after, 'event cursor');
+    return this.db.prepare('SELECT * FROM events WHERE sequence>? ORDER BY sequence LIMIT 100').all(after);
+  }
+
+  report(): unknown {
+    this.db.exec('BEGIN');
+    try {
+      const projects = (this.db.prepare('SELECT * FROM projects ORDER BY id').all() as unknown as Project[])
+        .map(project => ({ ...project, committedUnits: this.exposure(project.id) }));
+      const report = {
+        projects,
+        portfolio: { ...this.get('SELECT limitUnits FROM settings WHERE id=1') as object, committedUnits: this.exposure() },
+        tasks: this.db.prepare('SELECT id,projectId,goal,adapter,dueAt,status FROM tasks ORDER BY id').all(),
+        dispatches: this.db.prepare('SELECT id,taskId,adapter,status,usedUnits,reserveUnits,sessionRef FROM dispatches ORDER BY rowid').all(),
+      };
+      this.db.exec('COMMIT');
+      return report;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+}
