@@ -1,0 +1,22 @@
+# Perpetua 产品与实施规范 v1.0
+
+本目录是新设计的权威入口。设计基于 Owner 的个人 AI 员工愿景，并允许以 DSH Super Agent、Paperclip、Multica、Orca、Octop 的外部源码为参考。不得以 Perpetua 现有业务代码作为设计输入或兼容约束。源码参考须记录固定 SHA、文件、调用链、局限、许可证及复用决策；未经验证的候选不能宣称已经实现。产品规范与运行证据独立。
+
+## 主文档（按阅读顺序）
+- [00-vision.md](00-vision.md)
+- [01-requirements.md](01-requirements.md)
+- [03-architecture.md](03-architecture.md)
+- [04-domain-model.md](04-domain-model.md)
+- [05-governance.md](05-governance.md)
+- [06-runtime.md](06-runtime.md)
+- [07-agent-adapters.md](07-agent-adapters.md)
+- [08-roadmap.md](08-roadmap.md)
+- [10-stewardship.md](10-stewardship.md)
+- [11-budget.md](11-budget.md)
+- [12-memory-evaluation.md](12-memory-evaluation.md)
+- [13-interfaces.md](13-interfaces.md)
+- [外部源码研究](02-reference-research.md)
+- [许可证与复用](09-license-review.md)
+- [ADR](adr/)
+
+旧阶段交付记录、研究记录与历史差距分析保留用于追溯，不得覆盖本规范或作为现有实现符合新规范的证明。发生冲突以本目录主文档为准。具体架构选择仍需外部源码论证与实验验收。
