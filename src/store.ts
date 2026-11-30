@@ -329,11 +329,11 @@ export class Store {
 
   observe(dispatch: Dispatch): 'owned' | 'cancel' | 'lost' {
     return this.transaction(() => {
-      const row = this.get<{cancelRequested: number}>(`SELECT cancelRequested FROM dispatches
+      const row = this.get<{cancelRequested: number; taskId: string}>(`SELECT cancelRequested,taskId FROM dispatches
         WHERE id=? AND owner=? AND status='running' AND leaseUntil>?`, dispatch.id, dispatch.owner, this.now());
       if (!row) return 'lost';
       this.run('UPDATE dispatches SET leaseUntil=? WHERE id=?', this.now() + 10_000, dispatch.id);
-      const task = this.task(dispatch.taskId);
+      const task = this.task(row.taskId);
       const project = this.project(task.projectId);
       if (row.cancelRequested || project.paused || project.policyVersion !== task.policyVersion ||
         (task.approvedUntil ?? 0) <= this.now()) return 'cancel';
@@ -368,10 +368,10 @@ export class Store {
 
   finish(dispatch: Dispatch, result: Result, proof?: {path: string; sha256: string}): boolean {
     return this.transaction(() => {
-      const row = this.get<{cancelRequested: number}>(`SELECT cancelRequested FROM dispatches
+      const row = this.get<{cancelRequested: number; taskId: string; reserveUnits: number}>(`SELECT cancelRequested,taskId,reserveUnits FROM dispatches
         WHERE id=? AND owner=? AND status='running' AND leaseUntil>?`, dispatch.id, dispatch.owner, this.now());
       if (!row) return false;
-      const task = this.task(dispatch.taskId);
+      const task = this.task(row.taskId);
       const project = this.project(task.projectId);
       const stillAuthorized = !row.cancelRequested && !project.paused &&
         project.policyVersion === task.policyVersion && (task.approvedUntil ?? 0) > this.now();
@@ -384,9 +384,9 @@ export class Store {
         else status = 'completed';
       }
       this.run('UPDATE dispatches SET status=?,usedUnits=?,sessionRef=coalesce(?,sessionRef) WHERE id=?', status, used ?? (
-        status === 'unknown' ? null : dispatch.reserveUnits), result.sessionRef ?? null, dispatch.id);
-      this.run('UPDATE tasks SET status=? WHERE id=?', status, dispatch.taskId);
-      this.event('dispatch.finished', dispatch.id, { taskId: dispatch.taskId, status, result, proof });
+        status === 'unknown' ? null : row.reserveUnits), result.sessionRef ?? null, dispatch.id);
+      this.run('UPDATE tasks SET status=? WHERE id=?', status, row.taskId);
+      this.event('dispatch.finished', dispatch.id, { taskId: row.taskId, status, result, proof });
       return true;
     });
   }
