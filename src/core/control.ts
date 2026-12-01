@@ -168,6 +168,8 @@ export function controlServer(governance: Governance, config: { ownerId: string;
             return json(response, 200, { reports: governance.publicationReachReports(config.ownerId, cursor(url)) });
           case '/v1/wechat/reads':
             return json(response, 200, { reads: governance.wechatReads(config.ownerId, cursor(url)) });
+          case '/v1/wechat/backfills':
+            return json(response, 200, { backfills: governance.wechatBackfills(config.ownerId, cursor(url)) });
           case '/v1/attention':
             return json(response, 200, { policy: governance.attentionPolicy(config.ownerId),
               digests: governance.attention(config.ownerId, cursor(url)) });

@@ -10,4 +10,4 @@ Content 管理草稿、审核和不可变 ContentRevision；一稿可多 Publica
 ## Channel Adapter
 capabilities/health/readMetrics/readFeedback/preparePublication/publish/reconcilePublication；可选 update/withdraw/spend/reconcileSpend。读写凭据分离，优先官方 API/授权导出，unsupported 返回明确错误；不绕过平台规则。外部写操作走可信 Broker，禁止刷量、垃圾推广或虚假身份。低表现先核对数据质量、基线、曝光/点击/来源，不能仅凭低阅读断言具体原因；提出可证伪假设，低成本实验、记录结论与局限，反馈产品。
 
-公众号读侧采用 `getarticletotaldetail` 的文章 ID 和发布日期，每次请求一天。逐日记录覆盖从发表至统计日的累计区间，阅读人数、点赞、分享、留言和收藏等保留官方口径；分析时按同龄累计窗口比较。当前保存只读观测及未知、零、延迟状态，真实账号读取、自动轮询和诊断模型接入在后续受控试点完成。[官方统计口径](https://developers.weixin.qq.com/doc/subscription/api/wedata/news/api_getarticletotaldetail.html)
+公众号读侧采用 `getarticletotaldetail` 的文章 ID 和发布日期，每次请求一天。逐日记录覆盖从发表至统计日的累计区间，阅读人数、点赞、分享、留言和收藏等保留官方口径；分析时按同龄累计窗口比较。Owner 可调度指定日期范围的后台补拉，快照与进度同事务，重启从首个未完成日期继续。真实账号验收、滚动追加日期和诊断衔接仍待受控试点。[官方统计口径](https://developers.weixin.qq.com/doc/subscription/api/wedata/news/api_getarticletotaldetail.html)

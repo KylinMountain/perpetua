@@ -259,7 +259,7 @@ export class Runtime {
     return true;
   }
 
-  async run(signal: AbortSignal, observeSource?: (signal: AbortSignal) => Promise<boolean>): Promise<void> {
+  async run(signal: AbortSignal, observeSources: ((signal: AbortSignal) => Promise<boolean>)[] = []): Promise<void> {
     const failure = new AbortController();
     const stopping = AbortSignal.any([signal, failure.signal]);
     const worker = async (step: () => Promise<boolean>) => {
@@ -283,7 +283,7 @@ export class Runtime {
       ...Array.from({ length: this.executionWorkers }, () => worker(() => this.execute(stopping))),
       worker(() => this.verify()), worker(() => this.reconcilePublication()),
       worker(() => this.reconcileDeployment()),
-      ...(observeSource ? [worker(() => observeSource(stopping))] : []),
+      ...observeSources.map(observe => worker(() => observe(stopping))),
     ]);
     for (const result of results) if (result.status === 'rejected') throw result.reason;
   }

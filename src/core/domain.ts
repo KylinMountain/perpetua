@@ -166,6 +166,11 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   }) }),
   existing.extend({ type: z.literal('GrantWechatArticleRead'), payload: z.strictObject({ accountId: id }) }),
   existing.extend({ type: z.literal('RevokeWechatArticleRead'), payload: z.strictObject({ accountId: id }) }),
+  existing.extend({ type: z.literal('ScheduleWechatBackfill'), payload: z.strictObject({
+    backfillId: id, accountId: id, beginOn: z.iso.date(), endOn: z.iso.date(),
+  }) }),
+  existing.extend({ type: z.literal('ResumeWechatBackfill'), payload: z.strictObject({ backfillId: id }) }),
+  existing.extend({ type: z.literal('CancelWechatBackfill'), payload: z.strictObject({ backfillId: id }) }),
   existing.extend({ type: z.literal('RevokeGitHubReleaseSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('RebaselineGitHubReleaseSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('PauseProject'), payload: z.strictObject({}) }),

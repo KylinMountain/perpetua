@@ -34,6 +34,7 @@ perpetual employee experiment-assessments [AFTER_SEQUENCE]
 perpetual employee publication-reach [AFTER_SEQUENCE]
 perpetual employee wechat-read JSON_FILE
 perpetual employee wechat-reads [AFTER_SEQUENCE]
+perpetual employee wechat-backfills [AFTER_SEQUENCE]
 perpetual employee owner-message|confirm-owner-message JSON_FILE
 perpetual employee owner-messages [AFTER_SEQUENCE]
 perpetual employee export-project PROJECT_ID
@@ -126,7 +127,9 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const closed = once(server, 'close');
     print({ kind: 'employee.listening', address: server.address() });
     if (stopping) server.close();
-    const run = runtime.run(controller.signal, signal => observeGitHubReleases(governance, ownerId, signal));
+    const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal)];
+    if (wechat) observers.push(signal => governance.synchronizeWechat(ownerId, wechat, signal));
+    const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
       stop();
       throw error;
@@ -225,6 +228,9 @@ export async function employee([action, argument, eventPath]: string[]): Promise
       break;
     case 'wechat-reads':
       route = `wechat/reads?after=${encodeURIComponent(argument ?? '0')}`;
+      break;
+    case 'wechat-backfills':
+      route = `wechat/backfills?after=${encodeURIComponent(argument ?? '0')}`;
       break;
     case 'ingest':
       if (!argument || !eventPath) throw new Error('Specify a fixture source ID and event JSON file');
