@@ -303,16 +303,17 @@ test('employee backup copies SQLite and referenced evidence under the daemon loc
   const path = join(root, 'employee.sqlite');
   const artifacts = join(root, 'employee-artifacts');
   const destination = join(root, 'backup');
-  const env = { ...process.env, PERPETUA_EMPLOYEE_DB: path };
+  const env = { ...process.env, PERPETUA_EMPLOYEE_DB: path, PERPETUA_CONTROL_TOKEN: 'backup-test-token' };
   const cli = (action, directory = destination) => exec(process.execPath, ['dist/cli.js', 'employee', action, directory], { env });
   const storage = await Storage.open(path);
   try {
     const clock = { now: () => 1_000 };
     const kernel = new Governance(storage, clock);
-    setup(kernel, 'garden', 1_000, ['goal']);
+    setup(kernel, 'garden', 1_000, ['goal', 'later']);
     const runtime = new Runtime(kernel, fixturePlanner, new FixtureAdapter(artifacts, clock), new FixtureVerifier(artifacts));
-    for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+    for (let step = 0; step < 3; step++) assert.equal(await runtime.tick(), true);
     assert.equal(kernel.status('owner')[0].outcomes.length, 1);
+    assert.equal(await runtime.tick(), true); // Queue the second goal before taking the backup.
   } finally {
     storage.close();
   }
@@ -335,8 +336,28 @@ test('employee backup copies SQLite and referenced evidence under the daemon loc
   } finally {
     copy.close();
   }
+  const startFrom = database => exec(process.execPath, ['dist/cli.js', 'employee', 'start', '0'],
+    { env: { ...env, PERPETUA_EMPLOYEE_DB: database } });
+  await assert.rejects(startFrom(join(destination, 'employee.sqlite')), /Use restore-backup/);
+  const stage = directory => exec(process.execPath, ['dist/cli.js', 'employee', 'restore-backup', destination, directory], { env });
+  const restored = join(root, 'restored');
+  const receipt = JSON.parse((await stage(restored)).stdout);
+  assert.match(receipt.incarnation, /^[0-9a-f]{32}$/);
+  assert.equal(receipt.mode, 'frozen');
+  assert.equal(receipt.sourceDigest, manifest.database.sha256);
+  assert.equal(receipt.artifactCount, 1);
+  const inspection = JSON.parse((await cli('recovery-status', restored)).stdout);
+  assert.equal(inspection.incarnation, receipt.incarnation);
+  assert.deepEqual(inspection.projects.map(project => [project.id, project.unresolvedDispatches, project.reservedUnits]),
+    [['garden', 1, 1]]);
+  await assert.rejects(startFrom(join(restored, 'employee.sqlite')), /frozen for reconciliation/);
+  assert.deepEqual(JSON.parse((await cli('recovery-status', restored)).stdout), inspection);
+  await assert.rejects(stage(restored), /EEXIST/);
+  const another = JSON.parse((await stage(join(root, 'another-restore'))).stdout);
+  assert.notEqual(another.incarnation, receipt.incarnation);
   writeFileSync(join(destination, 'employee-artifacts', manifest.artifacts[0].ref), 'tampered');
   await assert.rejects(cli('verify-backup'), /digest mismatch/);
+  await assert.rejects(stage(join(root, 'corrupt-source-restore')), /digest mismatch/);
 });
 
 test('employee CLI and authenticated daemon preserve state across process death and exclude a second writer', { timeout: 10_000 }, async t => {

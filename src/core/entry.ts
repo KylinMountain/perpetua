@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createBackupBundle, verifyBackupBundle } from './backup-bundle.js';
+import { createBackupBundle, inspectBackupRestore, isBundleDatabase, stageBackupRestore, verifyBackupBundle } from './backup-bundle.js';
 import { controlServer } from './control.js';
 import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, systemClock } from './domain.js';
 import { configuredDshText, DshTextAdapter } from './dsh-text-adapter.js';
@@ -16,6 +16,8 @@ import { Storage } from './storage.js';
 const usage = `perpetual employee start [PORT]
 perpetual employee backup DIRECTORY
 perpetual employee verify-backup DIRECTORY
+perpetual employee restore-backup BUNDLE NEW_DIRECTORY
+perpetual employee recovery-status DIRECTORY
 perpetual employee command COMMAND_JSON
 perpetual employee status
 perpetual employee ideas|inbox
@@ -52,6 +54,7 @@ function acquireDirectoryLock(directory: string) {
 }
 
 async function start(path: string, port: number, ownerId: string, token: string): Promise<void> {
+  if (await isBundleDatabase(path)) throw new Error('Use restore-backup to stage an Employee backup bundle');
   const slots = Number(process.env.PERPETUA_LOCAL_SLOTS ?? '2');
   if (!Number.isInteger(slots) || slots < 1 || slots > 16) throw new Error('PERPETUA_LOCAL_SLOTS must be an integer from 1 to 16');
   const projects = process.env.PERPETUA_LOCAL_PROJECTS?.split(',').map(projectId => ({ ownerId, projectId: id.parse(projectId.trim()) }));
@@ -137,6 +140,17 @@ export async function employee([action, argument, eventPath]: string[]): Promise
     } finally {
       lock.close();
     }
+    return;
+  }
+  if (action === 'restore-backup') {
+    if (!argument || !eventPath) throw new Error('Specify a backup bundle and a new recovery directory');
+    process.umask(0o077);
+    print(await stageBackupRestore(resolve(argument), resolve(eventPath)));
+    return;
+  }
+  if (action === 'recovery-status') {
+    if (!argument) throw new Error('Specify a staged recovery directory');
+    print(inspectBackupRestore(resolve(argument), id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner')));
     return;
   }
   const token = process.env.PERPETUA_CONTROL_TOKEN;

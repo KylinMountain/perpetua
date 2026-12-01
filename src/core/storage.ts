@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { backup, DatabaseSync } from 'node:sqlite';
+import { recoveryState } from './recovery-state.js';
 
 const migrations = [
   `
@@ -655,6 +656,7 @@ export class Storage {
     const storage = new Storage(new DatabaseSync(path));
     try {
       const db = storage.db;
+      if (recoveryState(db)) throw new Error('Restored Employee database is frozen for reconciliation');
       db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON');
       const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
       const hasMigrations = tables.some(row => row.name === 'schema_migrations');

@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
+import { freezeRestoredDatabase, recoveryState } from './recovery-state.js';
 
 const databaseName = 'employee.sqlite';
 const artifactsName = 'employee-artifacts';
@@ -18,6 +19,21 @@ const manifestSchema = z.strictObject({
 });
 type Manifest = z.infer<typeof manifestSchema>;
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+export async function isBundleDatabase(path: string) {
+  if (basename(path) !== databaseName) return false;
+  return !!await readManifest(dirname(path)).catch(() => undefined);
+}
+
+async function readManifest(directory: string) {
+  const file = await open(join(directory, manifestName), readFlags);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error('Backup manifest must be a regular file');
+    return manifestSchema.parse(JSON.parse(await file.readFile('utf8')));
+  } finally {
+    await file.close();
+  }
+}
 
 async function fingerprint(path: string) {
   const file = await open(path, readFlags);
@@ -65,14 +81,7 @@ export async function verifyBackupBundle(directory: string): Promise<Manifest> {
   if (!(await lstat(directory)).isDirectory() || !(await lstat(artifacts)).isDirectory()) {
     throw new Error('Expected a backup directory and an artifact directory');
   }
-  const manifestFile = await open(join(directory, manifestName), readFlags);
-  let manifest: Manifest;
-  try {
-    if (!(await manifestFile.stat()).isFile()) throw new Error('Backup manifest must be a regular file');
-    manifest = manifestSchema.parse(JSON.parse(await manifestFile.readFile('utf8')));
-  } finally {
-    await manifestFile.close();
-  }
+  const manifest = await readManifest(directory);
   const database = join(directory, databaseName);
   const check = async (path: string, expected: { bytes: number; sha256: string }) => {
     const actual = await fingerprint(path);
@@ -143,6 +152,51 @@ export async function createBackupBundle(source: string, destination: string): P
       await rm(destination, { force: true, recursive: true });
       throw error;
     }
+  } finally {
+    db.close();
+  }
+}
+
+export async function stageBackupRestore(source: string, destination: string) {
+  const manifest = await verifyBackupBundle(source);
+  const stage = await mkdtemp(join(dirname(destination), '.employee-restore-'));
+  try {
+    await mkdir(join(stage, artifactsName), { mode: 0o700 });
+    for (const name of [databaseName, manifestName, ...manifest.artifacts.map(item => join(artifactsName, item.ref))]) {
+      await copyFile(join(source, name), join(stage, name), constants.COPYFILE_EXCL);
+    }
+    const copied = await verifyBackupBundle(stage);
+    if (JSON.stringify(copied) !== JSON.stringify(manifest)) throw new Error('Backup changed during restore');
+    const file = join(stage, databaseName);
+    const db = new DatabaseSync(file);
+    let state;
+    try {
+      state = freezeRestoredDatabase(db, manifest.database.sha256);
+    } finally {
+      db.close();
+    }
+    await mkdir(destination, { mode: 0o700 });
+    await rename(join(stage, artifactsName), join(destination, artifactsName));
+    // Publish the database only after its freeze marker is committed and artifacts are available.
+    await link(file, join(destination, databaseName));
+    return { ...state, mode: 'frozen', artifactCount: manifest.artifacts.length };
+  } finally {
+    await rm(stage, { force: true, recursive: true });
+  }
+}
+
+export function inspectBackupRestore(directory: string, ownerId: string) {
+  const db = new DatabaseSync(join(directory, databaseName), { readOnly: true });
+  try {
+    const state = recoveryState(db);
+    if (!state) throw new Error('Employee database is not a staged restore');
+    const projects = db.prepare(`SELECT p.id,p.title,p.state AS historicalState,
+      (SELECT count(*) FROM dispatches d WHERE d.owner_id=p.owner_id AND d.project_id=p.id
+        AND d.state IN ('queued','claimed','running','unknown')) AS unresolvedDispatches,
+      (SELECT coalesce(sum(r.amount),0) FROM reservations r WHERE r.owner_id=p.owner_id AND r.project_id=p.id
+        AND r.state IN ('held','pending_reconciliation')) AS reservedUnits
+      FROM projects p WHERE p.owner_id=? ORDER BY p.id`).all(ownerId);
+    return { ...state, mode: 'frozen', projects };
   } finally {
     db.close();
   }
