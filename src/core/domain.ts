@@ -10,6 +10,7 @@ const githubRepository = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/(?!\.
 export const fixtureAction = 'fixture.write';
 export const dshTextAction = 'dsh.text';
 export const fixturePublicationUnits = 1;
+export const localDeploymentRunbook = 'local-manifest.v1';
 export const planningLeaseMs = 30_000;
 const goalKindSchema = z.enum(['achievement', 'maintenance', 'growth', 'research', 'recurring', 'exploratory']);
 
@@ -52,6 +53,15 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('ActivateCharter'), payload: charterInput }),
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
   existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
+  existing.extend({ type: z.literal('RegisterLocalService'), payload: z.strictObject({ serviceId: id, goalId: id }) }),
+  existing.extend({ type: z.literal('RegisterLocalRelease'), payload: z.strictObject({
+    serviceId: id, releaseId: id, content: description,
+  }) }),
+  existing.extend({ type: z.literal('ProposeLocalDeployment'), payload: z.strictObject({
+    deploymentId: id, serviceId: id, releaseId: id, expiresAt: positive, rollbackOf: id.optional(),
+  }) }),
+  existing.extend({ type: z.literal('ApproveLocalDeployment'), payload: z.strictObject({ deploymentId: id, digest: sha256 }) }),
+  existing.extend({ type: z.literal('RecheckLocalDeployment'), payload: z.strictObject({ deploymentId: id }) }),
   existing.extend({ type: z.literal('ConfigureLocalPlanner'), payload: z.strictObject({
     model: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/), maxCallsPerDay: positive.max(1000), expiresAt: positive,
   }) }),
@@ -171,8 +181,13 @@ export type MeasurementWindow = z.infer<typeof measurementWindow>;
 export type PublicationReceipt = { channelId: string; revisionDigest: string; externalId: string; publishedAt: number };
 export type MeasurementRequest = PublicationReceipt & { windowEnd: number; metricVersion: 'fixture.receipts.v1' };
 export type MetricReceipt = MeasurementRequest & { value: 1; observedAt: number };
+export type LocalDeploymentRequest = {
+  deploymentId: string; serviceId: string; releaseId: string; releaseDigest: string; previousDeploymentId: string | null;
+  runbook: typeof localDeploymentRunbook;
+};
 export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId: string; revisionDigest: string }
   | { kind: 'fixtureMeasurement'; request: MeasurementRequest }
+  | { kind: 'localDeployment'; request: LocalDeploymentRequest }
   | { kind: 'fixtureCommitment'; expected: string; commitmentId: string }
   | (Extract<Criterion, { kind: 'dshText' }> & { commitmentId: string });
 export type FixtureTaskKind = TaskCriterion['kind'];
@@ -242,6 +257,7 @@ export type Execution = ProjectScope & {
   instruction: string;
   publication?: { channelId: string; revisionDigest: string };
   measurement?: MeasurementRequest;
+  deployment?: LocalDeploymentRequest;
 };
 
 export type ExecutionResult =
@@ -258,7 +274,7 @@ export type VerificationInput = ProjectScope & {
 export type PublicationReconciliation = VerificationInput & { checks: number; checkDueAt: number };
 
 export type VerificationResult =
-  | { verdict: 'accepted'; evidenceHash: string; publication?: PublicationReceipt; metric?: MetricReceipt }
+  | { verdict: 'accepted'; evidenceHash: string; publication?: PublicationReceipt; metric?: MetricReceipt; deployment?: LocalDeploymentRequest }
   | { verdict: 'failed'; reason: 'artifact_missing' | 'invalid_artifact' | 'criteria_mismatch'; evidenceHash?: string };
 
 export const systemClock: Clock = { now: Date.now };

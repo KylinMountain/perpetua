@@ -1,5 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { dshTextAction, fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, ownerCommandSchema,
+import { dshTextAction, fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, localDeploymentRunbook, ownerCommandSchema,
   planningLeaseMs, planningResultSchema, systemClock, timeAfter } from './domain.js';
 import type {
   Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
@@ -18,6 +18,8 @@ import { acceptsLocalTask, allowsLocalProject, holdLocalPlacement, isFreshLocalO
   localFixtureNodeId, localPlacement, localProjectGrant, placedCapacity, setLocalPlacementState } from './local-placement.js';
 import type { LocalNode } from './local-placement.js';
 import { localPlannerGrant, localPlannerWindow } from './local-planner.js';
+import { deploymentRequest, deploymentUnits, localDeployment, manifestDigest, matchesDeployment, projectDeployments } from './local-deployments.js';
+import type { Deployment } from './local-deployments.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
   projectBriefs, scheduleProjectBrief } from './owner-reports.js';
@@ -183,6 +185,7 @@ export class Governance {
         WHERE p.owner_id=? AND p.project_id=? ORDER BY p.created_at, p.id`).all(ownerId, row.id);
       return {
         ...fromRow(row), responsibility: this.responsibility(scope) ?? null, commitments, publications, experiments: projectExperiments(db, scope),
+        ...projectDeployments(db, scope),
         pendingTransfer: db.prepare(`SELECT id,target_employee_id AS targetEmployeeId,expires_at AS expiresAt
           FROM responsibility_transfers WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, row.id) ?? null,
         goals: this.goals(scope).map(goal => ({
@@ -766,6 +769,10 @@ export class Governance {
         this.stopExperiment(reading, reading.experimentId, 'guardrail', now,
           { commitmentId, publicationId, retryDeadline, reading: { quality: 'unknown', reason: 'measurement_retry_expired' } });
       }
+      const expiredDeployments = db.prepare(`SELECT d.owner_id AS ownerId,d.project_id AS projectId,d.id,d.task_id AS taskId
+        FROM local_deployments x JOIN dispatches d ON d.task_id=x.task_id
+        WHERE x.expires_at<=? AND d.state IN ('queued','claimed')`).all(now) as unknown as (Scope & { id: string; taskId: string })[];
+      for (const expired of expiredDeployments) this.cancelQueued(expired, expired.id, expired.taskId, 'deployment_expired', now);
       const offer = this.localNode(now);
       const removed = db.prepare(`SELECT DISTINCT d.owner_id AS ownerId,d.project_id AS projectId FROM dispatches d
         LEFT JOIN local_node_grants g ON g.owner_id=d.owner_id AND g.project_id=d.project_id
@@ -809,11 +816,13 @@ export class Governance {
         this.recordEvent(scope, 'dispatch.claimed', row.id, { epoch, ...placement, grantVersion }, now);
         const publication = this.publication(scope, 'task_id', row.task_id);
         const measurement = this.measurements(scope, row.task_id, now)[0];
+        const deployment = row.task_kind === 'localDeployment' ? localDeployment(db, scope, 'task_id', row.task_id) : undefined;
         return { ...scope, dispatchId: row.id, operationId: row.operation_id, epoch,
           leaseOwner: this.leaseOwner, placement, instruction: row.instruction,
           ...(row.task_kind === 'dshText' ? { dshText: true } : {}),
           ...(publication ? { publication: { channelId: publication.channel_id, revisionDigest: publication.revision_digest } } : {}),
           ...(measurement ? { measurement: this.measurementRequest(measurement) } : {}),
+          ...(deployment ? { deployment: deploymentRequest(deployment) } : {}),
         };
       }
     });
@@ -839,6 +848,8 @@ export class Governance {
         || publication?.revision_digest !== execution.publication?.revisionDigest) return false;
       const measurement = this.measurements(execution, row.task_id, now)[0];
       if (JSON.stringify(measurement && this.measurementRequest(measurement)) !== JSON.stringify(execution.measurement)) return false;
+      const deployment = row.task_kind === 'localDeployment' ? localDeployment(db, execution, 'task_id', row.task_id) : undefined;
+      if (deployment ? !matchesDeployment(execution.deployment, deploymentRequest(deployment)) : !!execution.deployment) return false;
       if (!this.currentAuthority(execution, row, now)) {
         this.cancelQueued(execution, row.id, row.task_id, 'authorization_changed', now);
         return false;
@@ -889,6 +900,11 @@ export class Governance {
         && this.responsibility(scope)?.charterRevision === publication.charter_revision;
     }
     if (this.taskHasDisposedCommitment(scope, row.task_id)) return false;
+    if (row.task_kind === 'localDeployment') {
+      const deployment = localDeployment(this.storage.db, scope, 'task_id', row.task_id);
+      return !!deployment && deployment.expires_at > now && deployment.current_deployment_id === deployment.previous_deployment_id
+        && this.responsibility(scope)?.charterRevision === deployment.charter_revision;
+    }
     const measurement = this.measurements(scope, row.task_id, now)[0];
     if (measurement) return this.measurementAuthorized(scope, measurement, now);
     const mandate = this.mandate(scope, row.goal_id, now, row.task_kind);
@@ -971,6 +987,7 @@ export class Governance {
     setLocalPlacementState(db, scope, dispatchId, localStopped ? 'released' : 'release_pending', now);
     const publication = this.publication(scope, 'task_id', taskId);
     if (publication) this.queuePublicationReconciliation(scope, publication.id, dispatchId, now);
+    if (localDeployment(db, scope, 'task_id', taskId)) db.prepare('INSERT INTO local_deployment_checks VALUES (?,1,NULL)').run(dispatchId);
     this.recordEvent(scope, 'dispatch.unknown', dispatchId, { localStopped }, now);
     this.wake(scope, now, 'execution_unknown');
   }
@@ -1098,6 +1115,62 @@ export class Governance {
     return row ? { ...row, criteria: JSON.parse(row.criteria) } : undefined;
   }
 
+  nextLocalDeploymentCheck(): VerificationInput | undefined {
+    const row = this.storage.db.prepare(`SELECT t.id AS taskId,t.owner_id AS ownerId,t.project_id AS projectId,
+        t.criteria,d.id AS dispatchId,d.operation_id AS artifactRef
+      FROM local_deployment_checks q JOIN dispatches d ON d.id=q.dispatch_id JOIN tasks t ON t.id=d.task_id
+      WHERE q.pending=1 AND t.state='unknown' ORDER BY t.updated_at,t.id LIMIT 1`).get() as
+      (Omit<VerificationInput, 'criteria'> & { criteria: string }) | undefined;
+    return row ? { ...row, criteria: JSON.parse(row.criteria) } : undefined;
+  }
+
+  submitLocalDeploymentCheck(input: VerificationInput, result: VerificationResult): boolean {
+    const db = this.storage.db;
+    return this.storage.transaction(() => {
+      const row = db.prepare(`SELECT d.state,r.amount FROM local_deployment_checks q JOIN dispatches d ON d.id=q.dispatch_id
+        JOIN tasks t ON t.id=d.task_id JOIN reservations r ON r.dispatch_id=d.id
+        WHERE d.id=? AND d.owner_id=? AND d.project_id=? AND t.id=? AND d.operation_id=? AND q.pending=1
+          AND t.state='unknown' AND ((d.state='unknown' AND r.state='pending_reconciliation') OR (d.state='succeeded' AND r.state='settled'))`)
+        .get(input.dispatchId, input.ownerId, input.projectId, input.taskId, input.artifactRef);
+      const deployment = localDeployment(db, input, 'task_id', input.taskId);
+      if (!row || !deployment) return false;
+      const now = this.clock.now();
+      if (row.amount !== deploymentUnits || !this.validLocalDeploymentResult(deployment, result)) {
+        db.prepare('UPDATE local_deployment_checks SET pending=0 WHERE dispatch_id=?').run(input.dispatchId);
+        this.recordEvent(input, 'deployment.reconciliation_unresolved', deployment.id, {}, now);
+        return true;
+      }
+      db.prepare('UPDATE local_deployment_checks SET pending=0,evidence_hash=? WHERE dispatch_id=?').run(result.evidenceHash, input.dispatchId);
+      if (row.state === 'unknown') {
+        db.prepare("UPDATE dispatches SET state='succeeded',artifact_ref=? WHERE id=?").run(input.artifactRef, input.dispatchId);
+        db.prepare("UPDATE reservations SET state='settled',used=? WHERE dispatch_id=?").run(deploymentUnits, input.dispatchId);
+        setLocalPlacementState(db, input, input.dispatchId, 'released', now);
+      }
+      db.prepare("UPDATE tasks SET state='verifying',updated_at=? WHERE id=?").run(now, input.taskId);
+      this.verifyDeployment(input, deployment, result.evidenceHash, now);
+      return true;
+    });
+  }
+
+  private validLocalDeploymentResult(deployment: Deployment, result: VerificationResult): result is Extract<VerificationResult, { verdict: 'accepted' }> {
+    return result.verdict === 'accepted' && /^[a-f\d]{64}$/.test(result.evidenceHash)
+      && deployment.current_deployment_id === deployment.previous_deployment_id
+      && matchesDeployment(result.deployment, deploymentRequest(deployment));
+  }
+
+  private verifyDeployment(input: VerificationInput, deployment: Deployment, hash: string, now: number) {
+    const db = this.storage.db;
+    const evaluationId = this.recordEvaluation(input, { verdict: 'accepted' }, hash, now);
+    db.prepare('UPDATE local_deployments SET evaluation_id=? WHERE owner_id=? AND project_id=? AND id=? AND evaluation_id IS NULL')
+      .run(evaluationId, input.ownerId, input.projectId, deployment.id);
+    if (!db.prepare(`UPDATE managed_local_services SET current_deployment_id=? WHERE owner_id=? AND project_id=? AND id=?
+      AND current_deployment_id IS ?`).run(deployment.id, input.ownerId, input.projectId, deployment.service_id,
+      deployment.previous_deployment_id).changes) throw new Error('Deployment lost its verified base');
+    this.recordEvent(input, 'deployment.verified', deployment.id, { evaluationId, releaseId: deployment.release_id,
+      rollbackOf: deployment.rollback_of, operationId: input.artifactRef, runbook: localDeploymentRunbook }, now);
+    this.wake(input, now, 'deployment_verified');
+  }
+
   submitPublicationReconciliation(input: PublicationReconciliation, result: VerificationResult): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
@@ -1171,6 +1244,16 @@ export class Governance {
         .get(input.taskId, input.ownerId, input.projectId, input.dispatchId, input.artifactRef);
       if (!row) return false;
       const now = this.clock.now();
+      const deployment = localDeployment(db, input, 'task_id', input.taskId);
+      if (deployment) {
+        if (this.validLocalDeploymentResult(deployment, result)) this.verifyDeployment(input, deployment, result.evidenceHash, now);
+        else {
+          db.prepare('INSERT INTO local_deployment_checks VALUES (?,1,NULL)').run(input.dispatchId);
+          db.prepare("UPDATE tasks SET state='unknown',updated_at=? WHERE id=?").run(now, input.taskId);
+          this.recordEvent(input, 'deployment.evidence_unverified', deployment.id, {}, now);
+        }
+        return true;
+      }
       const publication = this.publication(input, 'task_id', input.taskId);
       const measurement = this.measurements(input, input.taskId, now)[0];
       const receipt = result.verdict === 'accepted' ? result.publication : undefined;
@@ -1428,10 +1511,80 @@ export class Governance {
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
     if (pendingTransfer && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeLocalPlanner', 'RevokeFixtureSource',
       'RevokeGitHubReleaseSource', 'WithdrawProjectMemory', 'StopFixtureExperiment',
-      'ReconcileDshDispatch', 'RecheckFixturePublication'].includes(command.type)) {
+      'ReconcileDshDispatch', 'RecheckFixturePublication', 'RecheckLocalDeployment'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
     }
     switch (command.type) {
+      case 'RegisterLocalService': {
+        const { serviceId, goalId } = command.payload;
+        if (project.state !== 'active') return deny('project_not_active');
+        if (!this.goals(scope).some(goal => goal.id === goalId && !goal.achieved)) return deny('deployment_goal_unavailable');
+        if (!db.prepare('INSERT INTO managed_local_services VALUES (?,?,?,?,NULL) ON CONFLICT DO NOTHING')
+          .run(ownerId, projectId, serviceId, goalId).changes) return deny('local_service_exists');
+        break;
+      }
+      case 'RegisterLocalRelease': {
+        const { serviceId, releaseId, content } = command.payload;
+        if (project.state !== 'active') return deny('project_not_active');
+        if (!db.prepare('SELECT 1 FROM managed_local_services WHERE owner_id=? AND project_id=? AND id=?')
+          .get(ownerId, projectId, serviceId)) return deny('local_service_not_found');
+        if (!db.prepare('INSERT INTO local_releases VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING')
+          .run(ownerId, projectId, serviceId, releaseId, content, manifestDigest(content)).changes) return deny('local_release_exists');
+        break;
+      }
+      case 'ProposeLocalDeployment': {
+        const data = command.payload;
+        if (project.state !== 'active') return deny('project_not_active');
+        if (data.expiresAt <= now) return deny('deployment_expired');
+        const release = db.prepare(`SELECT r.digest,s.goal_id,s.current_deployment_id FROM local_releases r JOIN managed_local_services s
+          ON s.owner_id=r.owner_id AND s.project_id=r.project_id AND s.id=r.service_id
+          WHERE r.owner_id=? AND r.project_id=? AND r.service_id=? AND r.id=?`).get(ownerId, projectId, data.serviceId, data.releaseId);
+        if (!release) return deny('local_release_not_found');
+        const goal = this.goals(scope).find(candidate => candidate.id === release.goal_id && !candidate.achieved);
+        const responsibility = this.responsibility(scope);
+        if (!goal || !responsibility) return deny('deployment_goal_unavailable');
+        const current = release.current_deployment_id === null ? undefined : localDeployment(db, scope, 'id', String(release.current_deployment_id));
+        if (current?.release_id === data.releaseId) return deny('deployment_release_already_current');
+        if (data.rollbackOf && (!current || current.id !== data.rollbackOf || !db.prepare(`SELECT 1 FROM local_deployments
+          WHERE owner_id=? AND project_id=? AND service_id=? AND release_id=? AND evaluation_id IS NOT NULL`)
+          .get(ownerId, projectId, data.serviceId, data.releaseId))) return deny('deployment_rollback_not_verified');
+        const digest = manifestDigest(JSON.stringify({ scope, data, releaseDigest: release.digest, base: release.current_deployment_id,
+          goalId: goal.id, goalVersion: goal.version, charterRevision: responsibility.charterRevision, runbook: localDeploymentRunbook }));
+        if (!db.prepare(`INSERT INTO local_deployments (owner_id,project_id,id,service_id,release_id,previous_deployment_id,
+          rollback_of,digest,expires_at,goal_version,charter_revision) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
+          .run(ownerId, projectId, data.deploymentId, data.serviceId, data.releaseId, release.current_deployment_id, data.rollbackOf ?? null,
+            digest, data.expiresAt, goal.version, responsibility.charterRevision).changes) return deny('deployment_exists');
+        break;
+      }
+      case 'ApproveLocalDeployment': {
+        if (project.state !== 'active') return deny('project_not_active');
+        const deployment = localDeployment(db, scope, 'id', command.payload.deploymentId);
+        if (!deployment || deployment.task_id) return deny('deployment_not_approvable');
+        if (deployment.digest !== command.payload.digest) return deny('deployment_digest_mismatch');
+        if (deployment.expires_at <= now || deployment.current_deployment_id !== deployment.previous_deployment_id) return deny('deployment_intent_stale');
+        const goal = this.goals(scope).find(candidate => candidate.id === deployment.goal_id && !candidate.achieved);
+        if (goal?.version !== deployment.goal_version || this.responsibility(scope)?.charterRevision !== deployment.charter_revision) {
+          return deny('deployment_intent_stale');
+        }
+        if (db.prepare(`SELECT 1 FROM local_deployments x JOIN tasks t ON t.id=x.task_id
+          WHERE x.owner_id=? AND x.project_id=? AND x.service_id=? AND t.state IN ('queued','running','verifying','unknown') LIMIT 1`)
+          .get(ownerId, projectId, deployment.service_id)) return deny('deployment_service_busy');
+        if (!localProjectGrant(db, scope, this.localNode(now), now).slots) return deny('local_node_grant_required');
+        if (!this.hasBudget(scope, deploymentUnits)) return deny('budget_unavailable');
+        const { taskId } = this.enqueue(scope, goal, { goalId: goal.id, instruction: deployment.content,
+          justification: 'Owner approved the exact local deployment manifest', units: deploymentUnits },
+        { kind: 'localDeployment', request: deploymentRequest(deployment) }, 0, now, command.commandId, 0);
+        db.prepare('UPDATE local_deployments SET task_id=? WHERE owner_id=? AND project_id=? AND id=?')
+          .run(taskId, ownerId, projectId, deployment.id);
+        break;
+      }
+      case 'RecheckLocalDeployment': {
+        const updated = db.prepare(`UPDATE local_deployment_checks SET pending=1 WHERE pending=0 AND evidence_hash IS NULL
+          AND dispatch_id IN (SELECT d.id FROM dispatches d JOIN local_deployments x ON x.task_id=d.task_id
+            WHERE x.owner_id=? AND x.project_id=? AND x.id=?)`).run(ownerId, projectId, command.payload.deploymentId);
+        if (!updated.changes) return deny('deployment_recheck_unavailable');
+        break;
+      }
       case 'RecordFinanceReceipt':
       case 'RecordSharedFinanceReceipt': {
         if (project.state === 'draft') return deny('project_not_activated');

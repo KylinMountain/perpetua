@@ -5,6 +5,7 @@ import type { ProjectScope } from './domain.js';
 import { budgetExposure } from './resource-budget.js';
 import { projectFinance } from './finance.js';
 import { projectExperiments } from './fixture-experiments.js';
+import { projectDeployments } from './local-deployments.js';
 
 export function scheduleProjectBrief(db: DatabaseSync, scope: ProjectScope, intervalMs: number, now: number) {
   db.prepare(`INSERT INTO project_brief_schedule (owner_id,project_id,interval_ms,next_at) VALUES (?,?,?,?)
@@ -108,6 +109,7 @@ export function produceProjectBrief(db: DatabaseSync, now: number) {
     budget: budgetSummary(db, row),
     finance: projectFinance(db, row),
     experiments: projectExperiments(db, row),
+    ...projectDeployments(db, row),
     nextWake: nextWake ? { dueAt: nextWake.dueAt, reasons: JSON.parse(String(nextWake.reasons)) } : null,
   };
   const briefId = randomUUID();

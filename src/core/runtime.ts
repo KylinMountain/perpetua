@@ -9,6 +9,7 @@ import type { Clock, Execution, ExecutionResult, Goal, MetricReceipt, Plan, Proj
   VerificationInput, VerificationResult } from './domain.js';
 import type { Governance } from './governance.js';
 import type { LocalModelPlanner } from './local-planner.js';
+import { applyLocalDeployment, verifyLocalDeployment } from './local-deployments.js';
 
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[];
   memories: ProjectMemory[] };
@@ -59,6 +60,7 @@ export class FixtureAdapter implements Adapter {
   constructor(private readonly directory: string, private readonly clock: Clock = systemClock) {}
 
   async start(execution: Execution): Promise<ExecutionResult> {
+    if (execution.deployment) return applyLocalDeployment(this.directory, execution);
     if (execution.dshText) return { state: 'unknown', localStopped: true };
     try {
       const ref = id.parse(execution.operationId);
@@ -85,6 +87,7 @@ export class FixtureVerifier implements Verifier {
   constructor(private readonly directory: string) {}
 
   async verify(input: VerificationInput): Promise<VerificationResult> {
+    if (input.criteria.kind === 'localDeployment') return verifyLocalDeployment(this.directory, input);
     try {
       const { data, artifact } = await readFixture(this.directory, input.artifactRef);
       const evidenceHash = createHash('sha256').update(data).digest('hex');
@@ -141,7 +144,7 @@ export class Runtime {
   }
 
   async tick(): Promise<boolean> {
-    return await this.verify() || await this.reconcilePublication() || await this.execute() || await this.plan()
+    return await this.verify() || await this.reconcilePublication() || await this.reconcileDeployment() || await this.execute() || await this.plan()
       || this.governance.produceDueBrief() || this.governance.produceDueAttention();
   }
 
@@ -157,6 +160,13 @@ export class Runtime {
     const check = this.governance.nextPublicationReconciliation();
     if (!check) return false;
     this.governance.submitPublicationReconciliation(check, await this.verifier.verify(check));
+    return true;
+  }
+
+  private async reconcileDeployment(): Promise<boolean> {
+    const check = this.governance.nextLocalDeploymentCheck();
+    if (!check) return false;
+    this.governance.submitLocalDeploymentCheck(check, await this.verifier.verify(check));
     return true;
   }
 
@@ -269,6 +279,7 @@ export class Runtime {
       worker(() => this.plan(stopping)),
       ...Array.from({ length: this.executionWorkers }, () => worker(() => this.execute(stopping))),
       worker(() => this.verify()), worker(() => this.reconcilePublication()),
+      worker(() => this.reconcileDeployment()),
       ...(observeSource ? [worker(() => observeSource(stopping))] : []),
     ]);
     for (const result of results) if (result.status === 'rejected') throw result.reason;

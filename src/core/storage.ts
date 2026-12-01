@@ -912,6 +912,66 @@ const migrations = [
   CREATE TRIGGER fixture_experiment_publication_retained BEFORE DELETE ON fixture_experiment_publications
   BEGIN SELECT RAISE(ABORT, 'experiment publication binding is immutable'); END;
   `,
+  `
+  CREATE TABLE managed_local_services (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, id TEXT NOT NULL, goal_id TEXT NOT NULL, current_deployment_id TEXT,
+    PRIMARY KEY(owner_id,project_id,id), FOREIGN KEY(owner_id,project_id,goal_id) REFERENCES goals(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,id,current_deployment_id) REFERENCES local_deployments(owner_id,project_id,service_id,id)
+  ) STRICT;
+  CREATE TABLE local_releases (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, service_id TEXT NOT NULL, id TEXT NOT NULL,
+    content TEXT NOT NULL,digest TEXT NOT NULL,
+    PRIMARY KEY(owner_id,project_id,service_id,id),
+    FOREIGN KEY(owner_id,project_id,service_id) REFERENCES managed_local_services(owner_id,project_id,id)
+  ) STRICT;
+  CREATE TRIGGER local_release_immutable BEFORE UPDATE ON local_releases
+  BEGIN SELECT RAISE(ABORT, 'local release is immutable'); END;
+  CREATE TABLE local_deployments (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, id TEXT NOT NULL, service_id TEXT NOT NULL, release_id TEXT NOT NULL,
+    previous_deployment_id TEXT, rollback_of TEXT, digest TEXT NOT NULL, expires_at INTEGER NOT NULL,
+    goal_version INTEGER NOT NULL,charter_revision INTEGER NOT NULL,task_id TEXT UNIQUE,evaluation_id TEXT UNIQUE,
+    PRIMARY KEY(owner_id,project_id,id), UNIQUE(owner_id,project_id,service_id,id),
+    FOREIGN KEY(owner_id,project_id,service_id,release_id) REFERENCES local_releases(owner_id,project_id,service_id,id),
+    FOREIGN KEY(owner_id,project_id,service_id,previous_deployment_id) REFERENCES local_deployments(owner_id,project_id,service_id,id),
+    FOREIGN KEY(owner_id,project_id,service_id,rollback_of) REFERENCES local_deployments(owner_id,project_id,service_id,id),
+    FOREIGN KEY(owner_id,project_id,task_id) REFERENCES tasks(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,evaluation_id) REFERENCES evaluations(owner_id,project_id,id)
+  ) STRICT;
+  CREATE INDEX local_deployments_by_service ON local_deployments(owner_id,project_id,service_id);
+  CREATE TRIGGER current_local_deployment_requires_evidence BEFORE UPDATE OF current_deployment_id ON managed_local_services
+  WHEN NOT EXISTS (SELECT 1 FROM local_deployments x JOIN evaluations e ON e.id=x.evaluation_id AND e.owner_id=x.owner_id
+    AND e.project_id=x.project_id AND e.task_id=x.task_id AND e.verdict='accepted'
+    WHERE x.owner_id=NEW.owner_id AND x.project_id=NEW.project_id AND x.service_id=NEW.id AND x.id=NEW.current_deployment_id
+      AND x.previous_deployment_id IS OLD.current_deployment_id)
+  BEGIN SELECT RAISE(ABORT, 'local service requires verified deployment evidence for its current base'); END;
+  CREATE TABLE local_deployment_checks (
+    dispatch_id TEXT PRIMARY KEY REFERENCES dispatches(id), pending INTEGER NOT NULL CHECK(pending IN(0,1)), evidence_hash TEXT
+  ) STRICT;
+
+  DROP TRIGGER IF EXISTS dispatch_state_guard;
+  CREATE TRIGGER dispatch_state_guard BEFORE UPDATE OF state ON dispatches
+  WHEN OLD.state<>NEW.state AND NOT (
+    (OLD.state='queued' AND NEW.state IN ('claimed','cancelled'))
+    OR (OLD.state='claimed' AND NEW.state IN ('queued','running','cancelled'))
+    OR (OLD.state='running' AND NEW.state IN ('succeeded','failed','cancelled','unknown'))
+    OR (OLD.state='unknown' AND NEW.state='succeeded' AND (
+      EXISTS (SELECT 1 FROM fixture_publication_reconciliation WHERE dispatch_id=OLD.id AND evidence_hash IS NOT NULL)
+      OR EXISTS (SELECT 1 FROM local_deployment_checks WHERE dispatch_id=OLD.id AND evidence_hash IS NOT NULL)))
+  ) BEGIN SELECT RAISE(ABORT, 'invalid dispatch transition'); END;
+  DROP TRIGGER IF EXISTS task_state_guard;
+  CREATE TRIGGER task_state_guard BEFORE UPDATE OF state ON tasks
+  WHEN OLD.state<>NEW.state AND NOT (
+    (OLD.state='queued' AND NEW.state IN ('running','cancelled'))
+    OR (OLD.state='running' AND NEW.state IN ('verifying','failed','cancelled','unknown'))
+    OR (OLD.state='verifying' AND NEW.state IN ('accepted','failed'))
+    OR (OLD.state='verifying' AND NEW.state='unknown' AND EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id=OLD.id
+      AND d.state='succeeded' AND (EXISTS (SELECT 1 FROM fixture_publication_reconciliation q WHERE q.dispatch_id=d.id AND q.evidence_hash IS NULL)
+      OR EXISTS (SELECT 1 FROM local_deployment_checks q WHERE q.dispatch_id=d.id AND q.evidence_hash IS NULL))))
+    OR (OLD.state='unknown' AND NEW.state='verifying' AND EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id=OLD.id
+      AND d.state='succeeded' AND (EXISTS (SELECT 1 FROM fixture_publication_reconciliation q WHERE q.dispatch_id=d.id AND q.evidence_hash IS NOT NULL)
+      OR EXISTS (SELECT 1 FROM local_deployment_checks q WHERE q.dispatch_id=d.id AND q.evidence_hash IS NOT NULL))))
+  ) BEGIN SELECT RAISE(ABORT, 'invalid task transition'); END;
+  `,
 ];
 
 export class Storage {
