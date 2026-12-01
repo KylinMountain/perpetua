@@ -635,6 +635,20 @@ export class Governance {
     });
   }
 
+  pendingDshCompletions(ownerId: string) {
+    const rows = this.storage.db.prepare(`SELECT d.owner_id AS ownerId,d.project_id AS projectId,d.id AS dispatchId,
+      d.operation_id AS operationId,d.lease_epoch AS epoch,d.lease_owner AS leaseOwner,d.dsh_session_id AS sessionId,
+      t.instruction,p.node_id AS nodeId,p.capability_version AS capabilityVersion
+      FROM dispatches d JOIN tasks t ON t.id=d.task_id JOIN local_placements p ON p.dispatch_id=d.id
+      WHERE d.owner_id=? AND d.state='running' AND d.lease_expires_at>? AND d.stop_requested_at IS NULL
+        AND d.dsh_session_id IS NOT NULL AND json_extract(t.criteria,'$.kind')='dshText' AND p.state='held'`)
+      .all(ownerId, this.clock.now()) as unknown as
+      (Omit<Execution, 'placement' | 'dshText'> & Execution['placement'] & { sessionId: string })[];
+    return rows.map(({ nodeId, capabilityVersion, sessionId, ...row }) => ({
+      sessionId, execution: { ...row, placement: { nodeId, capabilityVersion }, dshText: true as const },
+    }));
+  }
+
   private markUnknown(scope: Scope, dispatchId: string, taskId: string, now: number, localStopped = false): void {
     const db = this.storage.db;
     db.prepare("UPDATE dispatches SET state='unknown', lease_expires_at=NULL, lease_owner=NULL WHERE id=?").run(dispatchId);

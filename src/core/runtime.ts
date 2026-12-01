@@ -15,7 +15,8 @@ type Adapter = { start(execution: Execution, control: AdapterControl): Promise<E
 type Verifier = { verify(input: VerificationInput): Promise<VerificationResult> };
 
 const maxArtifactBytes = 65_536;
-type FixtureArtifact = { value?: unknown; publication?: PublicationReceipt; metric?: MetricReceipt };
+type FixtureArtifact = { value?: unknown; publication?: PublicationReceipt; metric?: MetricReceipt;
+  dshReceipt?: { operationId: string; epoch: number; sessionId: string } };
 
 async function readFixture(directory: string, ref: string) {
   const file = await open(join(directory, id.parse(ref)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -107,6 +108,17 @@ export class FixtureVerifier implements Verifier {
         reason: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'artifact_missing' : 'invalid_artifact',
       };
     }
+  }
+}
+
+// Call only at startup while holding the exclusive daemon directory lock.
+export async function recoverDshCompletions(governance: Governance, ownerId: string, artifactDirectory: string): Promise<void> {
+  for (const { execution, sessionId } of governance.pendingDshCompletions(ownerId)) {
+    const saved = await readFixture(artifactDirectory, execution.operationId).catch(() => undefined);
+    const receipt = saved?.artifact?.dshReceipt;
+    if (!receipt || receipt.operationId !== execution.operationId || receipt.epoch !== execution.epoch
+      || receipt.sessionId !== sessionId || typeof saved?.artifact?.value !== 'string') continue;
+    governance.submitExecution(execution, { state: 'succeeded', artifactRef: execution.operationId, used: 1 });
   }
 }
 

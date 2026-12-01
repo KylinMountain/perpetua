@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -161,6 +161,10 @@ test('the Employee daemon verifies DSH text and stops a revoked execution withou
   const events = (await (await fetch(daemon.url + '/events', { headers })).json()).events;
   assert.equal(events.filter(event => event.type === 'dispatch.dsh_session_opened').length, 3);
   assert.equal(events.filter(event => event.type === 'dispatch.stop_requested').length, 1);
+  const firstLaunch = events.find(event => event.type === 'dispatch.launch_committed');
+  const { operationId, epoch } = firstLaunch.payload;
+  const output = JSON.parse(readFileSync(join(root, 'employee-artifacts', operationId), 'utf8'));
+  assert.deepEqual(output.dshReceipt, { operationId, epoch, sessionId: first.dshSessionId });
   daemon.child.kill('SIGTERM');
   assert.equal(await daemon.closed, 0);
 });

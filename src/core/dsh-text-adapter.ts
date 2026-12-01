@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
-import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { link, mkdir, realpath, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { id } from './domain.js';
 import type { Execution, ExecutionResult } from './domain.js';
@@ -74,20 +74,28 @@ export class DshTextAdapter {
         mode: 0o600, flag: 'wx',
       });
       stopped = false;
-      const text = await this.run(execution.instruction, work, patch, control);
+      const response = await this.run(execution.instruction, work, patch, control);
       stopped = true;
-      if (text === undefined) return unknownStopped;
+      if (!response) return unknownStopped;
       await mkdir(this.artifacts, { recursive: true, mode: 0o700 });
-      await writeFile(join(this.artifacts, operationId), JSON.stringify({ value: text }), {
+      const staged = join(this.artifacts, operationId + '.pending');
+      await writeFile(staged, JSON.stringify({
+        value: response.text, dshReceipt: { operationId, epoch: execution.epoch, sessionId: response.sessionId },
+      }), {
         mode: 0o600, flag: 'wx',
       });
+      try {
+        await link(staged, join(this.artifacts, operationId));
+      } finally {
+        await unlink(staged).catch(() => {});
+      }
       return { state: 'succeeded', artifactRef: operationId, used: 1 };
     } catch {
       return stopped ? unknownStopped : { state: 'unknown' };
     }
   }
 
-  private async run(prompt: string, work: string, patch: string, control: AdapterControl): Promise<string | undefined> {
+  private async run(prompt: string, work: string, patch: string, control: AdapterControl) {
     const child = spawn('/usr/bin/sandbox-exec', [
       '-p', localProfile(work, this.config), realpathSync(process.execPath), this.config.binary,
       'headless', '--patch', patch, '--json', '-',
@@ -106,7 +114,7 @@ export class DshTextAdapter {
     signal.addEventListener('abort', stop, { once: true });
     if (signal.aborted) stop();
 
-    let pending = '', session = false, completed = false, final: string | undefined, invalid = false, events = 0;
+    let pending = '', sessionId: string | undefined, completed = false, final: string | undefined, invalid = false, events = 0;
     const closed = new Promise<number | null>(done => {
       child.once('error', () => { invalid = true; });
       child.once('close', (code, bySignal) => done(bySignal ? null : code));
@@ -123,10 +131,10 @@ export class DshTextAdapter {
           pending = pending.slice(newline + 1);
           const event = JSON.parse(raw);
           if (event.type === 'session') {
-            if (session || typeof event.sessionId !== 'string' || !control.recordSession(event.sessionId)) {
+            if (sessionId || typeof event.sessionId !== 'string' || !control.recordSession(event.sessionId)) {
               throw new Error('Unexpected DSH session');
             }
-            session = true;
+            sessionId = event.sessionId;
           } else if (event.type === 'status' && event.phase === 'turn_end') {
             completed = event.reason?.kind === 'completed';
           } else if (event.type === 'final') {
@@ -145,7 +153,9 @@ export class DshTextAdapter {
     child.stdin.end(prompt);
     try {
       const code = await closed;
-      if (code === 0 && !signal.aborted && !invalid && session && completed && pending === '') return final;
+      if (code === 0 && !signal.aborted && !invalid && sessionId && completed && pending === '' && final !== undefined) {
+        return { text: final, sessionId };
+      }
     } finally {
       signal.removeEventListener('abort', stop);
     }

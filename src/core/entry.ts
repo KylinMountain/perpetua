@@ -9,7 +9,7 @@ import { configuredDshText, DshTextAdapter } from './dsh-text-adapter.js';
 import { Governance } from './governance.js';
 import { localFixtureNode } from './local-placement.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
-import { FixtureAdapter, FixtureVerifier, fixturePlanner, Runtime } from './runtime.js';
+import { FixtureAdapter, FixtureVerifier, fixturePlanner, recoverDshCompletions, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
 
 const usage = `perpetual employee start [PORT]
@@ -69,8 +69,10 @@ async function start(path: string, port: number, ownerId: string, token: string)
     storage = await Storage.open(path);
     if (stopping) return;
     const governance = new Governance(storage, systemClock, localFixtureNode(slots, projects, ownerId, dshText !== undefined));
-    governance.recover();
     const artifacts = join(directory, 'employee-artifacts');
+    await recoverDshCompletions(governance, ownerId, artifacts);
+    governance.recover();
+    if (stopping) return;
     const fixture = new FixtureAdapter(artifacts);
     const dshAdapter = dshText ? new DshTextAdapter(dshText, join(directory, 'employee-dsh-state'), artifacts) : undefined;
     const runtime = new Runtime(governance, fixturePlanner, {

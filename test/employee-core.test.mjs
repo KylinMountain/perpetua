@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { CommandConflict, Governance } from '../dist/core/governance.js';
 import { ownerCommandJsonSchema } from '../dist/core/domain.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
-import { FixtureAdapter, FixtureVerifier, fixturePlanner, Runtime } from '../dist/core/runtime.js';
+import { FixtureAdapter, FixtureVerifier, fixturePlanner, recoverDshCompletions, Runtime } from '../dist/core/runtime.js';
 import { Storage } from '../dist/core/storage.js';
 
 const exec = promisify(execFile);
@@ -52,6 +52,63 @@ function tempdir(t) {
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   return directory;
 }
+
+test('startup recovers only committed DSH receipts matching a live, authorized dispatch', async t => {
+  for (const scenario of ['complete', 'staged', 'wrong_epoch', 'revoked', 'expired_lease']) {
+    await t.test(scenario, async t => {
+      const directory = tempdir(t);
+      const path = join(directory, 'state.sqlite');
+      let now = 1000;
+      const clock = { now: () => now };
+      const node = localFixtureNode(1, undefined, 'owner', true);
+      const storage = await Storage.open(path);
+      const kernel = new Governance(storage, clock, node);
+      let version = setup(kernel, 'garden', now, [], [], 1);
+      const send = (type, payload) => {
+        const decision = kernel.command('owner', command(type, 'recovery-' + version, payload, { expectedVersion: version }));
+        assert.equal(decision.verdict, 'allow');
+        version = decision.entityVersion;
+      };
+      const goalId = goal.payload.goalId;
+      send('SetGoal', { ...goal.payload, criteria: { kind: 'dshText', prompt: 'Fixture', expected: 'response' } });
+      send('GrantMandate', { goalId, action: 'dsh.text', maxUnits: 1, expiresAt: 90_000 });
+      const plan = kernel.claimPlanning();
+      assert.equal(kernel.submitPlanning(plan, await fixturePlanner(plan)), true);
+      const execution = kernel.claimExecution();
+      assert.equal(kernel.authorizeExecution(execution), true);
+      const sessionId = 'session-00000000-0000-0000-0000-000000000001';
+      assert.equal(kernel.recordDshSession(execution, sessionId), true);
+      writeFileSync(join(directory, execution.operationId + (scenario === 'staged' ? '.pending' : '')), JSON.stringify({
+        value: 'response', dshReceipt: {
+          operationId: execution.operationId, sessionId, epoch: execution.epoch + (scenario === 'wrong_epoch' ? 1 : 0),
+        },
+      }));
+      if (scenario === 'revoked') send('RevokeMandate', { goalId });
+      storage.close();
+      if (scenario === 'expired_lease') now += 30_001;
+      const reopened = await Storage.open(path);
+      t.after(() => reopened.close());
+      const recovered = new Governance(reopened, clock, node);
+      await recoverDshCompletions(recovered, 'owner', directory);
+      recovered.recover();
+      await recoverDshCompletions(recovered, 'owner', directory);
+      const project = recovered.status('owner')[0];
+      assert.equal(project.committedUnits, 1);
+      assert.equal(project.tasks[0].dispatchState, scenario === 'complete' ? 'succeeded' : 'unknown');
+      const verification = recovered.nextVerification();
+      if (scenario === 'complete') {
+        assert.equal(verification.artifactRef, execution.operationId);
+        const result = await new FixtureVerifier(directory).verify(verification);
+        assert.equal(result.verdict, 'accepted');
+        assert.equal(recovered.submitVerification(verification, result), true);
+        assert.equal(recovered.status('owner')[0].outcomes.length, 1);
+      } else {
+        assert.equal(verification, undefined);
+        assert.equal(recovered.claimExecution(), undefined);
+      }
+    });
+  }
+});
 
 test('in-flight DSH completions are fenced by pause and resume, mandate replacement, and expiry', async t => {
   for (const scenario of ['pause', 'replacement', 'expiry']) {
