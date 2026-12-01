@@ -1,0 +1,149 @@
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { backup, DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
+import { id } from './domain.js';
+
+const databaseName = 'employee.sqlite';
+const artifactsName = 'employee-artifacts';
+const manifestName = 'manifest.json';
+const fingerprintSchema = z.strictObject({ bytes: z.number().int().nonnegative(), sha256: z.string().regex(/^[0-9a-f]{64}$/) });
+const manifestSchema = z.strictObject({
+  version: z.literal(1),
+  schemaVersion: z.number().int().positive(),
+  database: fingerprintSchema,
+  artifacts: z.array(fingerprintSchema.extend({ ref: id })),
+});
+type Manifest = z.infer<typeof manifestSchema>;
+const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+async function fingerprint(path: string) {
+  const file = await open(path, readFlags);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error('Backup entries must be regular files');
+    const hash = createHash('sha256');
+    let bytes = 0;
+    for await (const chunk of file.createReadStream({ autoClose: false })) {
+      hash.update(chunk);
+      bytes += chunk.length;
+    }
+    return { bytes, sha256: hash.digest('hex') };
+  } finally {
+    await file.close();
+  }
+}
+
+function readSchemaVersion(db: DatabaseSync) {
+  if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok' || db.prepare('PRAGMA foreign_key_check').get()) {
+    throw new Error('Employee backup SQLite integrity check failed');
+  }
+  return Number(db.prepare('SELECT max(version) AS version FROM schema_migrations').get()?.version);
+}
+
+function artifactReferences(db: DatabaseSync) {
+  return db.prepare(`SELECT artifact_ref AS ref, evidence_hash AS digest FROM evaluations WHERE artifact_ref IS NOT NULL
+    UNION SELECT artifact_ref, NULL FROM dispatches WHERE artifact_ref IS NOT NULL
+    UNION SELECT operation_id, NULL FROM dispatches WHERE state='running' AND dsh_session_id IS NOT NULL
+    ORDER BY ref`).all();
+}
+
+function verifyReferences(db: DatabaseSync, manifest: Manifest) {
+  const found = new Map(manifest.artifacts.map(entry => [entry.ref, entry.sha256]));
+  if (found.size !== manifest.artifacts.length) throw new Error('Duplicate artifact in backup manifest');
+  const references = artifactReferences(db);
+  for (const { ref, digest } of references) {
+    if (digest !== null && found.get(String(ref)) !== digest) throw new Error('Backup is missing recorded evaluation evidence');
+  }
+  const allowed = new Set(references.map(row => row.ref));
+  for (const ref of found.keys()) if (!allowed.has(ref)) throw new Error('Unreferenced artifact in backup manifest');
+}
+
+export async function verifyBackupBundle(directory: string): Promise<Manifest> {
+  const artifacts = join(directory, artifactsName);
+  if (!(await lstat(directory)).isDirectory() || !(await lstat(artifacts)).isDirectory()) {
+    throw new Error('Expected a backup directory and an artifact directory');
+  }
+  const manifestFile = await open(join(directory, manifestName), readFlags);
+  let manifest: Manifest;
+  try {
+    if (!(await manifestFile.stat()).isFile()) throw new Error('Backup manifest must be a regular file');
+    manifest = manifestSchema.parse(JSON.parse(await manifestFile.readFile('utf8')));
+  } finally {
+    await manifestFile.close();
+  }
+  const database = join(directory, databaseName);
+  const check = async (path: string, expected: { bytes: number; sha256: string }) => {
+    const actual = await fingerprint(path);
+    if (actual.bytes !== expected.bytes || actual.sha256 !== expected.sha256) throw new Error('Backup entry digest mismatch');
+  };
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    const present = await lstat(database + suffix).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return false;
+    });
+    if (present) throw new Error('Backup database must be standalone');
+  }
+  await check(database, manifest.database);
+  const db = new DatabaseSync(database, { readOnly: true });
+  try {
+    if (readSchemaVersion(db) !== manifest.schemaVersion) throw new Error('Backup schema version mismatch');
+    verifyReferences(db, manifest);
+  } finally {
+    db.close();
+  }
+  for (const artifact of manifest.artifacts) await check(join(artifacts, artifact.ref), artifact);
+  return manifest;
+}
+
+// The caller holds the exclusive daemon directory lock for the entire copy.
+export async function createBackupBundle(source: string, destination: string): Promise<Manifest> {
+  const db = new DatabaseSync(source, { readOnly: true });
+  try {
+    await mkdir(destination, { mode: 0o700 });
+    try {
+      const database = join(destination, databaseName);
+      await backup(db, database);
+      const snapshot = new DatabaseSync(database);
+      let schemaVersion: number;
+      let references: ReturnType<typeof artifactReferences>;
+      try {
+        snapshot.exec('PRAGMA journal_mode=DELETE');
+        schemaVersion = readSchemaVersion(snapshot);
+        references = artifactReferences(snapshot);
+      } finally {
+        snapshot.close();
+      }
+      const targetArtifacts = join(destination, artifactsName);
+      await mkdir(targetArtifacts, { mode: 0o700 });
+      const artifacts: Manifest['artifacts'] = [];
+      for (const ref of new Set(references.map(row => id.parse(row.ref)))) {
+        const original = join(dirname(source), artifactsName, ref);
+        const file = await open(original, readFlags)
+          .catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== 'ENOENT') throw error;
+            return undefined;
+          });
+        if (!file) continue;
+        const target = join(targetArtifacts, ref);
+        try {
+          const stat = await file.stat();
+          if (!stat.isFile() || stat.size > 65_536) throw new Error('Invalid finalized Employee artifact');
+          await writeFile(target, await file.readFile(), { mode: 0o600, flag: 'wx' });
+        } finally {
+          await file.close();
+        }
+        artifacts.push({ ref, ...await fingerprint(target) });
+      }
+      const manifest = manifestSchema.parse({ version: 1, schemaVersion, database: await fingerprint(database), artifacts });
+      await writeFile(join(destination, manifestName), JSON.stringify(manifest) + '\n', { mode: 0o600, flag: 'wx' });
+      return await verifyBackupBundle(destination);
+    } catch (error) {
+      await rm(destination, { force: true, recursive: true });
+      throw error;
+    }
+  } finally {
+    db.close();
+  }
+}

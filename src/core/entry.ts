@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { createBackupBundle, verifyBackupBundle } from './backup-bundle.js';
 import { controlServer } from './control.js';
 import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, systemClock } from './domain.js';
 import { configuredDshText, DshTextAdapter } from './dsh-text-adapter.js';
@@ -13,6 +14,8 @@ import { FixtureAdapter, FixtureVerifier, fixturePlanner, recoverDshCompletions,
 import { Storage } from './storage.js';
 
 const usage = `perpetual employee start [PORT]
+perpetual employee backup DIRECTORY
+perpetual employee verify-backup DIRECTORY
 perpetual employee command COMMAND_JSON
 perpetual employee status
 perpetual employee ideas|inbox
@@ -32,6 +35,22 @@ function portNumber(value: string): number {
 
 function print(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n'); }
 
+function employeeDatabasePath() {
+  return resolve(process.env.PERPETUA_EMPLOYEE_DB ?? join(homedir(), '.perpetua', 'employee.sqlite'));
+}
+
+function acquireDirectoryLock(directory: string) {
+  // SQLite releases this OS lock when the owning process exits.
+  const lock = new DatabaseSync(join(directory, '.employee-daemon-lock.sqlite'));
+  try {
+    lock.exec('BEGIN EXCLUSIVE');
+    return lock;
+  } catch (error) {
+    lock.close();
+    throw new Error('Could not acquire the employee data directory lock', { cause: error });
+  }
+}
+
 async function start(path: string, port: number, ownerId: string, token: string): Promise<void> {
   const slots = Number(process.env.PERPETUA_LOCAL_SLOTS ?? '2');
   if (!Number.isInteger(slots) || slots < 1 || slots > 16) throw new Error('PERPETUA_LOCAL_SLOTS must be an integer from 1 to 16');
@@ -47,8 +66,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
   process.umask(0o077);
   const directory = dirname(path);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  // SQLite's OS lock is released even when the owning process dies without cleanup.
-  const lock = new DatabaseSync(join(directory, '.employee-daemon-lock.sqlite'));
+  const lock = acquireDirectoryLock(directory);
   let storage: Storage | undefined;
   let server: ReturnType<typeof controlServer> | undefined;
   let stopping = false;
@@ -61,11 +79,6 @@ async function start(path: string, port: number, ownerId: string, token: string)
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
   try {
-    try {
-      lock.exec('BEGIN EXCLUSIVE');
-    } catch (error) {
-      throw new Error('Could not acquire the employee data directory lock', { cause: error });
-    }
     storage = await Storage.open(path);
     if (stopping) return;
     const governance = new Governance(storage, systemClock, localFixtureNode(slots, projects, ownerId, dshText !== undefined));
@@ -109,12 +122,28 @@ export async function employee([action, argument, eventPath]: string[]): Promise
     else throw new Error('Unknown employee schema');
     return;
   }
+  if (action === 'backup' || action === 'verify-backup') {
+    if (!argument) throw new Error('Specify an employee backup directory');
+    const destination = resolve(argument);
+    if (action === 'verify-backup') {
+      print(await verifyBackupBundle(destination));
+      return;
+    }
+    process.umask(0o077);
+    const path = employeeDatabasePath();
+    const lock = acquireDirectoryLock(dirname(path));
+    try {
+      print(await createBackupBundle(path, destination));
+    } finally {
+      lock.close();
+    }
+    return;
+  }
   const token = process.env.PERPETUA_CONTROL_TOKEN;
   if (!token || /[^\x21-\x7e]/.test(token)) throw new Error('PERPETUA_CONTROL_TOKEN must be a nonempty visible ASCII token');
   const port = portNumber((action === 'start' ? argument : undefined) ?? process.env.PERPETUA_CONTROL_PORT ?? '7431');
   if (action === 'start') {
-    const path = resolve(process.env.PERPETUA_EMPLOYEE_DB ?? join(homedir(), '.perpetua', 'employee.sqlite'));
-    await start(path, port, id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner'), token);
+    await start(employeeDatabasePath(), port, id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner'), token);
     return;
   }
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` };

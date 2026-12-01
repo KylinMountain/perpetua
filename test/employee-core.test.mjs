@@ -298,6 +298,47 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   await assert.rejects(Storage.open(legacyPath), /not a Perpetua employee database/);
 });
 
+test('employee backup copies SQLite and referenced evidence under the daemon lock and verifies the bundle', async t => {
+  const root = tempdir(t);
+  const path = join(root, 'employee.sqlite');
+  const artifacts = join(root, 'employee-artifacts');
+  const destination = join(root, 'backup');
+  const env = { ...process.env, PERPETUA_EMPLOYEE_DB: path };
+  const cli = (action, directory = destination) => exec(process.execPath, ['dist/cli.js', 'employee', action, directory], { env });
+  const storage = await Storage.open(path);
+  try {
+    const clock = { now: () => 1_000 };
+    const kernel = new Governance(storage, clock);
+    setup(kernel, 'garden', 1_000, ['goal']);
+    const runtime = new Runtime(kernel, fixturePlanner, new FixtureAdapter(artifacts, clock), new FixtureVerifier(artifacts));
+    for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+    assert.equal(kernel.status('owner')[0].outcomes.length, 1);
+  } finally {
+    storage.close();
+  }
+
+  const lock = new DatabaseSync(join(root, '.employee-daemon-lock.sqlite'));
+  try {
+    lock.exec('BEGIN EXCLUSIVE');
+    await assert.rejects(cli('backup'), /employee data directory lock/);
+  } finally {
+    lock.close();
+  }
+  const manifest = JSON.parse((await cli('backup')).stdout);
+  assert.equal(manifest.artifacts.length, 1);
+  assert.deepEqual(JSON.parse((await cli('verify-backup')).stdout), manifest);
+  await assert.rejects(cli('backup'), /EEXIST/);
+  const copy = new DatabaseSync(join(destination, 'employee.sqlite'), { readOnly: true });
+  try {
+    assert.equal(copy.prepare('SELECT count(*) AS n FROM outcomes').get().n, 1);
+    assert.equal(copy.prepare("SELECT count(*) AS n FROM reservations WHERE state='settled'").get().n, 1);
+  } finally {
+    copy.close();
+  }
+  writeFileSync(join(destination, 'employee-artifacts', manifest.artifacts[0].ref), 'tampered');
+  await assert.rejects(cli('verify-backup'), /digest mismatch/);
+});
+
 test('employee CLI and authenticated daemon preserve state across process death and exclude a second writer', { timeout: 10_000 }, async t => {
   const directory = tempdir(t);
   const env = {
