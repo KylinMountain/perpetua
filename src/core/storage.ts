@@ -880,6 +880,38 @@ const migrations = [
       AND newer.receipt_id=r.receipt_id AND newer.revision>r.revision
   );
   `,
+  `
+  CREATE TABLE fixture_experiments (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, id TEXT NOT NULL,
+    goal_id TEXT NOT NULL, goal_version INTEGER NOT NULL, charter_revision INTEGER NOT NULL,
+    hypothesis TEXT NOT NULL, evidence_digest TEXT NOT NULL, design_digest TEXT NOT NULL,
+    ends_at INTEGER NOT NULL, max_publications INTEGER NOT NULL CHECK(max_publications BETWEEN 1 AND 100),
+    window_ms INTEGER NOT NULL CHECK(window_ms>0), stop_on_unknown INTEGER NOT NULL CHECK(stop_on_unknown IN (0,1)),
+    authorized_at INTEGER NOT NULL CHECK(authorized_at<ends_at), stopped_at INTEGER, stop_reason TEXT, stop_evidence TEXT,
+    CHECK((stopped_at IS NULL AND stop_reason IS NULL AND stop_evidence IS NULL) OR
+      (stopped_at IS NOT NULL AND stop_reason IS NOT NULL)),
+    CHECK(stop_evidence IS NULL OR json_valid(stop_evidence)),
+    PRIMARY KEY(owner_id,project_id,id), FOREIGN KEY(owner_id,project_id,goal_id) REFERENCES goals(owner_id,project_id,id)
+  ) STRICT;
+  CREATE INDEX fixture_experiments_due ON fixture_experiments(ends_at) WHERE stopped_at IS NULL;
+  CREATE TRIGGER fixture_experiment_design_frozen BEFORE UPDATE OF owner_id,project_id,id,goal_id,goal_version,charter_revision,
+    hypothesis,evidence_digest,design_digest,ends_at,max_publications,window_ms,stop_on_unknown,authorized_at ON fixture_experiments
+  BEGIN SELECT RAISE(ABORT, 'experiment design is immutable'); END;
+  CREATE TRIGGER fixture_experiment_stopped_terminal BEFORE UPDATE ON fixture_experiments WHEN OLD.stopped_at IS NOT NULL
+  BEGIN SELECT RAISE(ABORT, 'experiment is stopped'); END;
+
+  CREATE TABLE fixture_experiment_publications (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, publication_id TEXT NOT NULL, experiment_id TEXT NOT NULL,
+    PRIMARY KEY(owner_id,project_id,publication_id),
+    FOREIGN KEY(owner_id,project_id,publication_id) REFERENCES publications(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,experiment_id) REFERENCES fixture_experiments(owner_id,project_id,id)
+  ) STRICT;
+  CREATE INDEX fixture_experiment_actions ON fixture_experiment_publications(owner_id,project_id,experiment_id);
+  CREATE TRIGGER fixture_experiment_publication_immutable BEFORE UPDATE ON fixture_experiment_publications
+  BEGIN SELECT RAISE(ABORT, 'experiment publication binding is immutable'); END;
+  CREATE TRIGGER fixture_experiment_publication_retained BEFORE DELETE ON fixture_experiment_publications
+  BEGIN SELECT RAISE(ABORT, 'experiment publication binding is immutable'); END;
+  `,
 ];
 
 export class Storage {

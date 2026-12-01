@@ -7,6 +7,8 @@ import type {
 } from './domain.js';
 import type { Storage } from './storage.js';
 import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
+import { authorizeExperiment, experimentAdmittedCount, experimentTriggeredByReading, expiredGuardrailReadings, fixtureExperiment,
+  projectExperiments } from './fixture-experiments.js';
 import { configureOwnerAttention, ownerAttentionDigests, produceOwnerAttention } from './owner-attention.js';
 import { planningMemories, planMemoryRefsCurrent, projectMemoryHistory, recordProjectMemory, withdrawProjectMemory } from './project-memory.js';
 import { recordExperienceCandidate, reviewExperienceCandidate } from './project-experience.js';
@@ -46,6 +48,7 @@ type DispatchRow = {
 type PublicationRow = {
   id: string; goal_id: string; goal_version: number; charter_revision: number; expires_at: number;
   channel_id: string; revision_digest: string; digest: string; windows: string;
+  experiment_id: string | null;
   state: 'proposed' | 'authorized' | 'publishing' | 'published' | 'unknown' | 'cancelled';
 };
 type MeasurementRow = MeasurementRequest & {
@@ -168,16 +171,18 @@ export class Governance {
           )
         WHERE c.owner_id=? AND c.project_id=? ORDER BY c.due_at, c.id`).all(now, now, ownerId, row.id);
       const publications = db.prepare(`SELECT p.id, p.state, p.channel_id AS channelId, p.revision_id AS revisionId,
+        x.experiment_id AS experimentId,
         p.digest, p.expires_at AS expiresAt, r.external_id AS externalId, r.published_at AS publishedAt,
         q.checks AS reconciliationChecks, q.due_at AS nextReconciliationAt, q.last_reason AS reconciliationReason
         FROM publications p LEFT JOIN publication_receipts r
           ON p.owner_id=r.owner_id AND p.project_id=r.project_id AND p.id=r.publication_id
+        LEFT JOIN fixture_experiment_publications x ON x.owner_id=p.owner_id AND x.project_id=p.project_id AND x.publication_id=p.id
         LEFT JOIN fixture_publication_reconciliation q ON q.dispatch_id=(
           SELECT d.id FROM dispatches d WHERE d.task_id=p.task_id ORDER BY d.attempt DESC LIMIT 1
         )
         WHERE p.owner_id=? AND p.project_id=? ORDER BY p.created_at, p.id`).all(ownerId, row.id);
       return {
-        ...fromRow(row), responsibility: this.responsibility(scope) ?? null, commitments, publications,
+        ...fromRow(row), responsibility: this.responsibility(scope) ?? null, commitments, publications, experiments: projectExperiments(db, scope),
         pendingTransfer: db.prepare(`SELECT id,target_employee_id AS targetEmployeeId,expires_at AS expiresAt
           FROM responsibility_transfers WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, row.id) ?? null,
         goals: this.goals(scope).map(goal => ({
@@ -577,8 +582,9 @@ export class Governance {
   }
 
   private publication(scope: Scope, key: 'id' | 'task_id', value: string): PublicationRow | undefined {
-    return this.storage.db.prepare(`SELECT p.*, r.digest AS revision_digest FROM publications p
+    return this.storage.db.prepare(`SELECT p.*, r.digest AS revision_digest,x.experiment_id FROM publications p
       JOIN content_revisions r ON r.owner_id=p.owner_id AND r.project_id=p.project_id AND r.id=p.revision_id
+      LEFT JOIN fixture_experiment_publications x ON x.owner_id=p.owner_id AND x.project_id=p.project_id AND x.publication_id=p.id
       WHERE p.owner_id=? AND p.project_id=? AND p.${key}=?`).get(scope.ownerId, scope.projectId, value) as
       PublicationRow | undefined;
   }
@@ -601,6 +607,14 @@ export class Governance {
     if (!goal || goal.achieved || !responsibility) return 'publication_goal_unavailable';
     const { ownerId, projectId } = scope;
     const db = this.storage.db;
+    const experimentId = data.experimentId;
+    const experiment = experimentId ? fixtureExperiment(db, scope, experimentId) : undefined;
+    if (experimentId && (!experiment || experiment.stopped_at !== null || experiment.ends_at <= now
+      || experiment.goal_id !== goal.id || experiment.goal_version !== goal.version
+      || experiment.charter_revision !== responsibility.charterRevision)) return 'experiment_not_active';
+    if (experiment && (!data.windows.some(window => window.windowMs === experiment.window_ms) || data.expiresAt > experiment.ends_at)) {
+      return 'publication_experiment_scope_mismatch';
+    }
     const revisionDigest = createHash('sha256').update(data.content).digest('hex');
     const old = db.prepare('SELECT digest FROM content_revisions WHERE owner_id=? AND project_id=? AND id=?')
       .get(ownerId, projectId, data.revisionId);
@@ -612,16 +626,25 @@ export class Governance {
       revisionId: data.revisionId, revisionDigest, channelId: data.channelId,
       goal: { id: goal.id, version: goal.version }, charterRevision: responsibility.charterRevision,
       expiresAt: data.expiresAt, windows: data.windows,
+      ...(experiment ? { experiment: { id: experimentId, designDigest: experiment.design_digest } } : {}),
     })).digest('hex');
     db.prepare(`INSERT INTO publications (owner_id,project_id,id,goal_id,goal_version,revision_id,channel_id,
       charter_revision,digest,expires_at,windows,created_at,state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'proposed')`)
       .run(ownerId, projectId, data.publicationId, goal.id, goal.version, data.revisionId, data.channelId,
         responsibility.charterRevision, digest, data.expiresAt, JSON.stringify(data.windows), now);
+    if (experimentId) db.prepare('INSERT INTO fixture_experiment_publications VALUES (?,?,?,?)')
+      .run(ownerId, projectId, data.publicationId, experimentId);
   }
 
   private approvePublication(scope: Scope, data: Extract<OwnerCommand, { type: 'ApproveFixturePublication' }>['payload'],
     commandId: string, now: number) {
     const publication = this.publication(scope, 'id', data.publicationId);
+    if (publication?.experiment_id) {
+      const db = this.storage.db;
+      const experiment = fixtureExperiment(db, scope, publication.experiment_id);
+      if (!experiment || experiment.stopped_at !== null || experiment.ends_at <= now) return 'experiment_not_active';
+      if (experimentAdmittedCount(db, scope, publication.experiment_id) >= experiment.max_publications) return 'experiment_publication_limit';
+    }
     if (!publication || publication.state !== 'proposed') return 'publication_not_approvable';
     if (publication.digest !== data.digest) return 'publication_digest_mismatch';
     if (publication.expires_at <= now) return 'publication_intent_expired';
@@ -658,6 +681,31 @@ export class Governance {
     }
     this.recordEvent(scope, 'publication.confirmed', publication.id,
       { evaluationId, externalId: receipt.externalId, measurementCount: windows.length }, now);
+  }
+
+  private stopExperiment(scope: Scope, experimentId: string, reason: 'owner' | 'guardrail' | 'deadline', now: number,
+    evidence?: object): boolean {
+    const db = this.storage.db;
+    const stopped = db.prepare(`UPDATE fixture_experiments SET stopped_at=?,stop_reason=?,stop_evidence=?
+      WHERE owner_id=? AND project_id=? AND id=? AND stopped_at IS NULL`)
+      .run(now, reason, evidence ? JSON.stringify(evidence) : null, scope.ownerId, scope.projectId, experimentId).changes;
+    if (!stopped) return false;
+    const publications = db.prepare(`SELECT p.id,p.state,p.task_id,d.id AS dispatchId FROM fixture_experiment_publications x
+      JOIN publications p ON p.owner_id=x.owner_id AND p.project_id=x.project_id AND p.id=x.publication_id
+      LEFT JOIN dispatches d ON d.task_id=p.task_id AND d.state IN ('queued','claimed')
+      WHERE x.owner_id=? AND x.project_id=? AND x.experiment_id=? ORDER BY p.id`).all(scope.ownerId, scope.projectId, experimentId);
+    const awaiting = [];
+    for (const publication of publications) {
+      if (publication.state === 'proposed') this.setPublicationState(scope, String(publication.id), 'cancelled');
+      if (publication.state === 'authorized') {
+        if (!publication.dispatchId) throw new Error('Authorized experiment publication is missing a pending dispatch');
+        this.cancelQueued(scope, String(publication.dispatchId), String(publication.task_id), 'experiment_stopped', now);
+      }
+      if (publication.state === 'publishing' || publication.state === 'unknown') awaiting.push(publication.id);
+    }
+    this.recordEvent(scope, 'experiment.stopped', experimentId, { reason, evidence: evidence ?? null, awaiting }, now);
+    this.wake(scope, now, 'experiment_stopped');
+    return true;
   }
 
   private scheduleMeasurements(scope: Scope, now: number) {
@@ -710,6 +758,14 @@ export class Governance {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
+      const expired = db.prepare(`SELECT owner_id AS ownerId,project_id AS projectId,id FROM fixture_experiments
+        WHERE stopped_at IS NULL AND ends_at<=? ORDER BY ends_at,owner_id,project_id,id`).all(now) as unknown as (Scope & { id: string })[];
+      for (const experiment of expired) this.stopExperiment(experiment, experiment.id, 'deadline', now);
+      for (const reading of expiredGuardrailReadings(db, now)) {
+        const { commitmentId, publicationId, retryDeadline } = reading;
+        this.stopExperiment(reading, reading.experimentId, 'guardrail', now,
+          { commitmentId, publicationId, retryDeadline, reading: { quality: 'unknown', reason: 'measurement_retry_expired' } });
+      }
       const offer = this.localNode(now);
       const removed = db.prepare(`SELECT DISTINCT d.owner_id AS ownerId,d.project_id AS projectId FROM dispatches d
         LEFT JOIN local_node_grants g ON g.owner_id=d.owner_id AND g.project_id=d.project_id
@@ -824,8 +880,14 @@ export class Governance {
       WHERE owner_id=? AND project_id=? AND goal_id=? AND goal_version=? AND commitment_id=? AND task_id=? AND window_start<=? AND window_end>?`)
       .get(scope.ownerId, scope.projectId, row.goal_id, row.goal_version, row.commitment_id, row.task_id, now, now)) return false;
     const publication = this.publication(scope, 'task_id', row.task_id);
-    if (publication) return publication.state === 'authorized' && publication.expires_at > now
-      && this.responsibility(scope)?.charterRevision === publication.charter_revision;
+    if (publication) {
+      if (publication.experiment_id) {
+        const experiment = fixtureExperiment(this.storage.db, scope, publication.experiment_id);
+        if (!experiment || experiment.stopped_at !== null || experiment.ends_at <= now) return false;
+      }
+      return publication.state === 'authorized' && publication.expires_at > now
+        && this.responsibility(scope)?.charterRevision === publication.charter_revision;
+    }
     if (this.taskHasDisposedCommitment(scope, row.task_id)) return false;
     const measurement = this.measurements(scope, row.task_id, now)[0];
     if (measurement) return this.measurementAuthorized(scope, measurement, now);
@@ -1365,7 +1427,7 @@ export class Governance {
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
     if (pendingTransfer && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeLocalPlanner', 'RevokeFixtureSource',
-      'RevokeGitHubReleaseSource', 'WithdrawProjectMemory',
+      'RevokeGitHubReleaseSource', 'WithdrawProjectMemory', 'StopFixtureExperiment',
       'ReconcileDshDispatch', 'RecheckFixturePublication'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
     }
@@ -1485,6 +1547,23 @@ export class Governance {
           .run(ownerId, projectId, goalId, goal.version, outcomeId, now);
         break;
       }
+      case 'AuthorizeFixtureExperiment': {
+        if (project.state !== 'active') return deny('project_not_active');
+        const { experimentId, goalId, endsAt, guardrail } = command.payload;
+        const goal = this.goals(scope).find(item => item.id === goalId);
+        const responsibility = this.responsibility(scope);
+        if (!goal || goal.achieved || !responsibility) return deny('experiment_goal_unavailable');
+        if (endsAt <= now || !Number.isSafeInteger(endsAt + guardrail.windowMs)) return deny('invalid_experiment_window');
+        const digest = authorizeExperiment(db, scope, command.payload, goal.version, responsibility.charterRevision, now);
+        if (!digest) return deny('experiment_already_authorized');
+        this.recordEvent(scope, 'experiment.authorized', experimentId, { designDigest: digest }, now);
+        break;
+      }
+      case 'StopFixtureExperiment': {
+        const { experimentId, reason } = command.payload;
+        if (!this.stopExperiment(scope, experimentId, 'owner', now, { reason })) return deny('experiment_not_active');
+        break;
+      }
       case 'ProposeFixturePublication': {
         if (project.state !== 'active') return deny('project_not_active');
         const reason = this.proposePublication(scope, command.payload, now);
@@ -1518,6 +1597,7 @@ export class Governance {
           const reason = this.proposePublication(scope, {
             publicationId: replacementId, revisionId, content, expiresAt, goalId: publication.goal_id,
             channelId: publication.channel_id, windows: JSON.parse(publication.windows) as MeasurementWindow[],
+            experimentId: publication.experiment_id ?? undefined,
           }, now);
           if (reason) return deny(reason);
           this.recordEvent(scope, 'publication.replaced', publicationId, { replacementId, revisionId }, now);
@@ -1550,6 +1630,12 @@ export class Governance {
         this.recordEvent(scope, 'measurement.report_corrected', command.payload.commitmentId, {
           reportId: revision.reportId, supersedesReportId: revision.supersedesReportId, sourceRevision: command.payload.sourceRevision,
         }, now);
+        const experimentId = experimentTriggeredByReading(db, scope, command.payload);
+        if (experimentId) {
+          const { commitmentId, publicationId, sourceRevision, evidenceDigest, reading } = command.payload;
+          this.stopExperiment(scope, experimentId, 'guardrail', now,
+            { commitmentId, publicationId, sourceRevision, evidenceDigest, reading, reportId: revision.reportId });
+        }
         break;
       }
       case 'SetBudget':

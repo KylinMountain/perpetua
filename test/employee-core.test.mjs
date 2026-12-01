@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -386,7 +386,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (27, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (28, 0)');
   } finally {
     reopened.close();
   }
@@ -1100,6 +1100,144 @@ const samplePublication = {
     { metricVersion: 'fixture.receipts.v1', windowMs: 200, dueAfterMs: 50, retryAfterMs: 100 },
   ],
 };
+
+test('experiment guardrail cancels unstarted releases atomically while recovering an in-flight receipt', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const artifacts = tempdir(t);
+  let now = 1_000;
+  const clock = { now: () => now };
+  const kernel = new Governance(storage, clock);
+  let version = setup(kernel, 'garden', now, ['growth'], [], 10);
+  const worker = new FixtureAdapter(artifacts, clock);
+  const verifier = new FixtureVerifier(artifacts);
+  const runtime = new Runtime(kernel, fixturePlanner, worker, verifier);
+  const view = () => kernel.status('owner')[0];
+  const send = (type, commandId, payload, expected = 'allow') => {
+    const result = kernel.command('owner', command(type, commandId, payload, { expectedVersion: version }));
+    assert.equal(result.verdict, expected, result.reason);
+    version = result.entityVersion;
+    return result;
+  };
+  send('GrantLocalNode', 'experiment-node', { maxSlots: 2, expiresAt: 5_000 });
+  const design = { experimentId: 'experiment-a', goalId: 'growth', hypothesis: 'The receipt count will remain one',
+    evidenceDigest: 'c'.repeat(64), endsAt: 2_000, maxPublications: 3, guardrail: { windowMs: 100, stopOnUnknown: true } };
+  send('AuthorizeFixtureExperiment', 'experiment-a', design);
+  assert.equal(send('AuthorizeFixtureExperiment', 'replace-frozen-design', { ...design, maxPublications: 4 }, 'deny').reason,
+    'experiment_already_authorized');
+  assert.equal(send('ProposeFixturePublication', 'wrong-window', { ...samplePublication, experimentId: 'experiment-a',
+    windows: samplePublication.windows.slice(1) }, 'deny').reason, 'publication_experiment_scope_mismatch');
+  for (const id of ['pub-a', 'pub-b', 'pub-c', 'pub-d']) {
+    send('ProposeFixturePublication', `propose-${id}`, { ...samplePublication, publicationId: id, experimentId: 'experiment-a' });
+  }
+  const approve = (id, expected = 'allow') => send('ApproveFixturePublication', `approve-${id}`, {
+    publicationId: id, digest: view().publications.find(item => item.id === id).digest,
+  }, expected);
+  approve('pub-a');
+  assert.equal(await runtime.tick(), true);
+  assert.equal(await runtime.tick(), true);
+  for (const mature of [1_100, 1_200]) {
+    now = mature;
+    for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
+  }
+  const metricCorrection = commitment => ({ commitmentId: commitment.id, publicationId: 'pub-a',
+    externalId: view().publications[0].externalId, metricVersion: commitment.metricVersion, windowEnd: commitment.windowEnd,
+    observedAt: now, sourceRevision: 2, supersedesRevision: 1, reading: { quality: 'known', value: 0 }, evidenceDigest: 'd'.repeat(64) });
+  const [guardrail, comparison] = view().commitments;
+  send('RecordFixtureMetricRevision', 'non-guardrail-window', metricCorrection(comparison));
+  assert.equal(view().experiments[0].state, 'active');
+  approve('pub-b');
+  const running = kernel.claimExecution();
+  assert.equal(kernel.authorizeExecution(running), true);
+  const actualReceipt = await worker.start(running);
+  assert.equal(actualReceipt.state, 'succeeded');
+  now++;
+  approve('pub-c');
+  const claimed = kernel.claimExecution();
+  assert.ok(claimed);
+  assert.equal(approve('pub-d', 'deny').reason, 'experiment_publication_limit');
+  const correction = metricCorrection(guardrail);
+  storage.db.exec(`CREATE TEMP TRIGGER fail_experiment_stop BEFORE UPDATE OF state ON publications
+    WHEN NEW.id='pub-c' AND NEW.state='cancelled' BEGIN SELECT RAISE(ABORT, 'stop transaction failure'); END`);
+  assert.throws(() => kernel.command('owner', command('RecordFixtureMetricRevision', 'trip-guardrail', correction,
+    { expectedVersion: version })), /stop transaction failure/);
+  assert.equal(view().experiments[0].state, 'active');
+  assert.equal(view().commitments[0].metricValue, 1);
+  assert.equal(view().publications.find(item => item.id === 'pub-c').state, 'authorized');
+  storage.db.exec('DROP TRIGGER fail_experiment_stop');
+  send('RecordFixtureMetricRevision', 'trip-guardrail', correction);
+  assert.equal(view().experiments[0].awaitingReceipts, 1);
+  assert.equal(view().experiments[0].stopReason, 'guardrail');
+  assert.deepEqual(view().publications.map(item => item.state), ['published', 'publishing', 'cancelled', 'cancelled']);
+  assert.equal(kernel.authorizeExecution(claimed), false);
+  assert.equal(view().tasks.find(item => item.dispatchId === claimed.dispatchId).reservationState, 'released');
+  assert.equal(send('ProposeFixturePublication', 'after-stop', { ...samplePublication, publicationId: 'pub-e',
+    experimentId: 'experiment-a' }, 'deny').reason, 'experiment_not_active');
+  send('RecordFixtureMetricRevision', 'recovery-reading', { ...correction, sourceRevision: 3, supersedesRevision: 2,
+    reading: { quality: 'known', value: 1 } });
+  assert.equal(view().experiments[0].state, 'stopped');
+
+  kernel.recover();
+  assert.equal(view().publications[1].state, 'unknown');
+  const reconcile = kernel.nextPublicationReconciliation();
+  assert.equal(kernel.submitPublicationReconciliation(reconcile, await verifier.verify(reconcile)), true);
+  assert.equal(view().publications[1].state, 'published');
+  assert.equal(view().experiments[0].awaitingReceipts, 0);
+  assert.equal(view().commitments.length, 4);
+  assert.equal(kernel.events('owner', 0).filter(event => event.type === 'experiment.stopped').length, 1);
+  send('ProposeFixturePublication', 'unrelated-release', { ...samplePublication, publicationId: 'unrelated' });
+  approve('unrelated');
+});
+
+test('experiment deadline expires pending releases even when the node has no usable offer', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let now = 1_000;
+  const eligible = localFixtureNode();
+  const kernel = new Governance(storage, { now: () => now }, time => ({ ...eligible(time), isolation: 'unverified' }));
+  const startVersion = setup(kernel, 'garden', now, ['growth'], [], 2);
+  const send = (type, payload, version) => kernel.command('owner', command(type, type, payload, { expectedVersion: version }));
+  const active = send('AuthorizeFixtureExperiment', { experimentId: 'deadline', goalId: 'growth', hypothesis: 'Test a short window',
+    evidenceDigest: 'a'.repeat(64), maxPublications: 1, endsAt: 2_000, guardrail: { windowMs: 100, stopOnUnknown: false } }, startVersion);
+  const proposed = send('ProposeFixturePublication', { ...samplePublication, experimentId: 'deadline' }, active.entityVersion);
+  const { digest } = kernel.status('owner')[0].publications[0];
+  assert.equal(send('ApproveFixturePublication', { publicationId: 'pub-a', digest }, proposed.entityVersion).verdict, 'allow');
+  assert.equal(kernel.claimExecution(), undefined);
+  now = 2_000;
+  assert.equal(kernel.claimExecution(), undefined);
+  const project = kernel.status('owner')[0];
+  assert.equal(project.experiments[0].stopReason, 'deadline');
+  assert.equal(project.publications[0].state, 'cancelled');
+  assert.equal(project.committedUnits, 0);
+});
+
+test('experiment configured to stop on unknown stops after its guardrail measurement retry window', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const artifacts = tempdir(t);
+  let now = 1_000;
+  const clock = { now: () => now };
+  const kernel = new Governance(storage, clock);
+  const version = setup(kernel, 'garden', now, ['growth'], [], 1);
+  const send = (type, payload, expectedVersion) => kernel.command('owner', command(type, type, payload, { expectedVersion }));
+  const active = send('AuthorizeFixtureExperiment', { experimentId: 'fail-closed', goalId: 'growth', hypothesis: 'Require evidence',
+    evidenceDigest: 'a'.repeat(64), maxPublications: 2, endsAt: 2_000, guardrail: { windowMs: 100, stopOnUnknown: true } }, version);
+  const proposed = send('ProposeFixturePublication', { ...samplePublication, experimentId: 'fail-closed' }, active.entityVersion);
+  const { digest } = kernel.status('owner')[0].publications[0];
+  assert.equal(send('ApproveFixturePublication', { publicationId: 'pub-a', digest }, proposed.entityVersion).verdict, 'allow');
+  const runtime = new Runtime(kernel, fixturePlanner, new FixtureAdapter(artifacts, clock), new FixtureVerifier(artifacts));
+  assert.equal(await runtime.tick(), true);
+  assert.equal(await runtime.tick(), true);
+  now = 1_180;
+  assert.equal(kernel.claimExecution(), undefined);
+  assert.equal(kernel.status('owner')[0].experiments[0].state, 'active');
+  now++;
+  assert.equal(kernel.claimExecution(), undefined);
+  const view = kernel.status('owner')[0];
+  assert.equal(view.experiments[0].stopEvidence.reading.reason, 'measurement_retry_expired');
+  assert.equal(view.commitments[0].state, 'overdue');
+  assert.equal(view.publications[0].state, 'published');
+});
 
 test('replacing publication content invalidates the old approval and claim atomically', async t => {
   const storage = await Storage.open(':memory:');
@@ -2191,7 +2329,9 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
   const oldResult = await fixturePlanner(interrupted);
   assert.equal(first.status('owner')[0].wake.dueAt, 61_000);
   // Re-create the v13 disk shape, where the original claim was kept only in outbox.
-  initial.db.exec(`DROP VIEW current_finance_receipts;
+  initial.db.exec(`DROP TABLE fixture_experiment_publications;
+    DROP TABLE fixture_experiments;
+    DROP VIEW current_finance_receipts;
     DROP TABLE finance_allocations;
     DROP TABLE finance_receipts;
     DROP TABLE local_planner_calls;

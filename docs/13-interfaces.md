@@ -27,6 +27,8 @@ Owner 用 `ConfigureGitHubReleaseSource` 配置 GitHub 公开 Release 轮询，�
 
 Owner 可用 `ReplaceFixturePublication` 修订尚未启动的渠道发布意图。提交原 `publicationId`、新 `replacementId`、`revisionId`、`content` 和 `expiresAt`。系统沿用目标、渠道和测量窗口，原意图取消与新提议创建同事务。新提议按新的摘要审批。
 
+Owner 用 `AuthorizeFixtureExperiment` 冻结模拟发布实验，提交 `experimentId`、`goalId`、`hypothesis`、`evidenceDigest`、`endsAt`、`maxPublications` 和 `guardrail`（`windowMs`、`stopOnUnknown`）。在 `ProposeFixturePublication` 中传入 `experimentId`，发布摘要绑定实验设计，替换提议继承该绑定。`StopFixtureExperiment` 接收 `experimentId` 和 `reason`。状态及经营报告显示冻结设计摘要、停止证据和待核对发布数。
+
 本机 Employee 停机后，可用 `perpetual employee backup DIRECTORY` 创建新备份目录。命令获取 daemon 数据目录锁，以 SQLite Backup API 导出数据库，复制已引用产物并生成摘要清单。用 `perpetual employee verify-backup DIRECTORY` 只读检查数据库及产物。备份目录包含工作数据，应按原数据的访问权限保存。
 
 `perpetual employee restore-backup BUNDLE NEW_DIRECTORY` 可将已验证的备份恢复到新目录。恢复副本记录来源摘要及新控制端世代，数据库持久冻结。用 `perpetual employee recovery-status DIRECTORY` 只读查看历史项目状态、待核对派发和预算预留。冻结副本拒绝启动 daemon。
