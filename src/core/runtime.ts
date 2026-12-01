@@ -10,7 +10,8 @@ import type { Governance } from './governance.js';
 
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[] };
 type Planner = (snapshot: Snapshot) => Promise<Plan | { wait: string }>;
-type Adapter = { start(execution: Execution): Promise<ExecutionResult> };
+export type AdapterControl = { signal?: AbortSignal; recordSession(sessionId: string): boolean };
+type Adapter = { start(execution: Execution, control: AdapterControl): Promise<ExecutionResult> };
 type Verifier = { verify(input: VerificationInput): Promise<VerificationResult> };
 
 const maxArtifactBytes = 65_536;
@@ -44,7 +45,7 @@ export const fixturePlanner: Planner = async ({ goals, authorizedGoalIds }) => {
   const goal = goals.find(candidate => authorizedGoalIds.includes(candidate.id));
   if (!goal) return { wait: goals.length ? 'mandate_required' : 'no_actionable_goal' };
   return {
-    goalId: goal.id, instruction: goal.criteria.expected,
+    goalId: goal.id, instruction: goal.criteria.kind === 'dshText' ? goal.criteria.prompt : goal.criteria.expected,
     justification: 'Produce a fixture whose observed value can be independently verified against the current goal.',
     units: 1,
   };
@@ -54,6 +55,7 @@ export class FixtureAdapter implements Adapter {
   constructor(private readonly directory: string, private readonly clock: Clock = systemClock) {}
 
   async start(execution: Execution): Promise<ExecutionResult> {
+    if (execution.dshText) return { state: 'unknown', localStopped: true };
     try {
       const ref = id.parse(execution.operationId);
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
@@ -137,13 +139,15 @@ export class Runtime {
     return true;
   }
 
-  private async execute(): Promise<boolean> {
+  private async execute(signal?: AbortSignal): Promise<boolean> {
     const execution = this.governance.claimExecution();
     if (!execution) return false;
     if (!this.governance.authorizeExecution(execution)) return true;
     let result: ExecutionResult;
     try {
-      result = await this.adapter.start(execution);
+      result = await this.adapter.start(execution, {
+        signal, recordSession: sessionId => this.governance.recordDshSession(execution, sessionId),
+      });
     } catch {
       result = { state: 'unknown' };
     }
@@ -182,7 +186,7 @@ export class Runtime {
     };
     const results = await Promise.allSettled([
       worker(async () => this.governance.produceDueBrief() || await this.plan()), worker(() => this.plan()),
-      ...Array.from({ length: this.executionWorkers }, () => worker(() => this.execute())),
+      ...Array.from({ length: this.executionWorkers }, () => worker(() => this.execute(stopping))),
       worker(() => this.verify()), worker(() => this.reconcilePublication()),
     ]);
     for (const result of results) if (result.status === 'rejected') throw result.reason;

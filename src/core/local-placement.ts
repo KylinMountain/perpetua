@@ -13,7 +13,7 @@ export type LocalNodeOffer = {
   observedAt: number;
   validUntil: number;
   slots: number;
-  isolation: 'fixture-only' | 'unverified';
+  isolation: 'fixture-only' | 'fixture-and-dsh-loopback' | 'unverified';
   taskKinds: readonly FixtureTaskKind[];
   ownerId?: string;
   projects?: readonly ProjectScope[];
@@ -21,22 +21,24 @@ export type LocalNodeOffer = {
 
 export type LocalNode = (now: number) => LocalNodeOffer;
 
-export function localFixtureNode(slots = 2, projects?: readonly ProjectScope[], ownerId?: string): LocalNode {
+export function localFixtureNode(slots = 2, projects?: readonly ProjectScope[], ownerId?: string, dshText = false): LocalNode {
   const scope = projects?.map(project => ({ ...project }));
-  const version = createHash('sha256').update(JSON.stringify({ driver: 'fixture-v2', slots, ownerId, scope })).digest('hex');
+  const version = createHash('sha256').update(JSON.stringify({ driver: 'fixture-v2', slots, ownerId, scope, dshText })).digest('hex');
   return now => ({
     nodeId: localFixtureNodeId, capabilityVersion: version, observedAt: now, validUntil: timeAfter(now, offerLifetimeMs),
-    slots, isolation: 'fixture-only', taskKinds: fixtureKinds, ownerId, projects: scope,
+    slots, isolation: dshText ? 'fixture-and-dsh-loopback' : 'fixture-only',
+    taskKinds: dshText ? [...fixtureKinds, 'dshText'] : fixtureKinds, ownerId, projects: scope,
   });
 }
 
 export function isFreshLocalOffer(offer: LocalNodeOffer, now: number): boolean {
   return offer.nodeId === localFixtureNodeId && offer.observedAt <= now && now < offer.validUntil
-    && offer.isolation === 'fixture-only' && Number.isSafeInteger(offer.slots) && offer.slots > 0 && offer.slots <= 16;
+    && offer.isolation !== 'unverified' && Number.isSafeInteger(offer.slots) && offer.slots > 0 && offer.slots <= 16;
 }
 
 export function acceptsLocalTask(offer: LocalNodeOffer, scope: ProjectScope, taskKind: FixtureTaskKind): boolean {
   return (!offer.ownerId || offer.ownerId === scope.ownerId) && offer.taskKinds.includes(taskKind)
+    && (taskKind !== 'dshText' || offer.isolation === 'fixture-and-dsh-loopback')
     && (!offer.projects || offer.projects.some(project =>
     project.ownerId === scope.ownerId && project.projectId === scope.projectId));
 }

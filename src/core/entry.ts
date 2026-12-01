@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { controlServer } from './control.js';
 import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, systemClock } from './domain.js';
+import { configuredDshText, DshTextAdapter } from './dsh-text-adapter.js';
 import { Governance } from './governance.js';
 import { localFixtureNode } from './local-placement.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
@@ -21,7 +22,8 @@ perpetual employee ingest SOURCE_ID EVENT_JSON
 perpetual employee audit|events|reports|briefs|observations [AFTER_SEQUENCE]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
-PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT`;
+PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
+PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -41,6 +43,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
     if (!dshToken || !dshSource || !dshProject) throw new Error('Set the DSH bridge token, source and project together');
     dsh = { token: dshToken, sourceId: id.parse(dshSource), projectId: id.parse(dshProject) };
   }
+  const dshText = configuredDshText();
   process.umask(0o077);
   const directory = dirname(path);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -65,10 +68,14 @@ async function start(path: string, port: number, ownerId: string, token: string)
     }
     storage = await Storage.open(path);
     if (stopping) return;
-    const governance = new Governance(storage, systemClock, localFixtureNode(slots, projects, ownerId));
+    const governance = new Governance(storage, systemClock, localFixtureNode(slots, projects, ownerId, dshText !== undefined));
     governance.recover();
     const artifacts = join(directory, 'employee-artifacts');
-    const runtime = new Runtime(governance, fixturePlanner, new FixtureAdapter(artifacts), new FixtureVerifier(artifacts), slots);
+    const fixture = new FixtureAdapter(artifacts);
+    const dshAdapter = dshText ? new DshTextAdapter(dshText, join(directory, 'employee-dsh-state'), artifacts) : undefined;
+    const runtime = new Runtime(governance, fixturePlanner, {
+      start: (execution, control) => execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution),
+    }, new FixtureVerifier(artifacts), slots);
     server = controlServer(governance, { ownerId, token, dsh });
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');

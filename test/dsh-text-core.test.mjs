@@ -1,0 +1,159 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { configuredDshText } from '../dist/core/dsh-text-adapter.js';
+
+test('the DSH text adapter is opt-in and rejects a non-fixture endpoint', () => {
+  assert.equal(configuredDshText({}), undefined);
+  if (process.platform === 'darwin') {
+    assert.throws(() => configuredDshText({
+      PERPETUA_DSH_TEXT_BIN: '/fixture/dsh', PERPETUA_DSH_TEXT_PROVIDER: 'https://192.0.2.1:1234/',
+    }), /loopback HTTP/);
+  }
+});
+
+const binary = process.env.PERPETUA_TEST_DSH_BIN;
+test('the Employee daemon executes authorized DSH text, verifies it independently and preserves interruption without replay', {
+  skip: !binary || process.platform !== 'darwin', timeout: 25_000,
+}, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'perpetua-dsh-text-')));
+  const processes = new Set();
+  const prompts = [];
+  const contacted = Promise.withResolvers();
+  const provider = createServer(async (request, response) => {
+    const bytes = [];
+    for await (const chunk of request) bytes.push(chunk);
+    if (!request.url?.startsWith('/v1/messages')) {
+      response.setHeader('content-type', 'application/json');
+      response.end('{}');
+      return;
+    }
+    const body = JSON.parse(Buffer.concat(bytes).toString());
+    prompts.push(body);
+    const hold = JSON.stringify(body.messages).includes('Wait for interruption');
+    response.setHeader('content-type', 'text/event-stream');
+    if (hold) {
+      response.flushHeaders();
+      contacted.resolve();
+      return;
+    }
+    const usage = { input_tokens: 1, output_tokens: 1 };
+    const frames = [
+      { type: 'message_start', message: { id: 'msg-test', type: 'message', role: 'assistant', model: body.model,
+        content: [], stop_reason: null, stop_sequence: null, usage } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Verified local response' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage },
+      { type: 'message_stop' },
+    ];
+    response.end(frames.map(frame => 'event: ' + frame.type + '\ndata: ' + JSON.stringify(frame) + '\n\n').join(''));
+  });
+  const listening = once(provider, 'listening');
+  provider.listen(0, '127.0.0.1');
+  await listening;
+  t.after(async () => {
+    await Promise.all([...processes].map(async child => {
+      const closed = once(child, 'close');
+      child.kill('SIGKILL');
+      await closed;
+    }));
+    provider.closeAllConnections();
+    await new Promise(done => provider.close(done));
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const ownerToken = 'employee-dsh-text-owner-fixture';
+  const env = { PATH: dirname(process.execPath) + ':/usr/bin:/bin', HOME: root, TMPDIR: root,
+    PERPETUA_EMPLOYEE_DB: join(root, 'employee.sqlite'), PERPETUA_CONTROL_TOKEN: ownerToken,
+    PERPETUA_DSH_TEXT_BIN: binary, PERPETUA_DSH_TEXT_PROVIDER: 'http://127.0.0.1:' + provider.address().port };
+  async function start() {
+    const child = spawn(process.execPath, ['dist/cli.js', 'employee', 'start', '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    processes.add(child);
+    let errors = '';
+    child.stderr.on('data', data => { errors += data; });
+    const closed = once(child, 'close').then(([code]) => { processes.delete(child); return code; });
+    const lines = createInterface({ input: child.stdout });
+    const ready = await Promise.race([
+      once(lines, 'line').then(([value]) => JSON.parse(value)),
+      closed.then(code => { throw new Error('Daemon exited ' + code + ': ' + errors); }),
+    ]);
+    return { child, closed, diagnostics: () => errors, url: 'http://127.0.0.1:' + ready.address.port + '/v1' };
+  }
+  let daemon = await start();
+  const headers = { Authorization: 'Bearer ' + ownerToken, 'Content-Type': 'application/json' };
+  const status = async () => (await (await fetch(daemon.url + '/status', { headers })).json()).projects[0];
+  let version;
+  async function owner(type, commandId, payload, expected = 'allow') {
+    const response = await fetch(daemon.url + '/commands', { method: 'POST', headers, body: JSON.stringify({
+      version: 1, commandId, projectId: 'garden', type, payload, ...(version ? { expectedVersion: version } : {}),
+    }) });
+    const result = await response.json();
+    assert.equal(result.verdict, expected, JSON.stringify(result));
+    version = result.entityVersion;
+    return result;
+  }
+  async function awaitTaskState(goalId, state) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const task = (await status()).tasks.find(item => item.goalId === goalId);
+      if (task?.state === state) return task;
+      if (task?.state === 'blocked' || task?.state === 'failed') assert.fail(JSON.stringify(task) + '\n' + daemon.diagnostics());
+      await delay(50);
+    }
+    assert.fail('Task did not reach ' + state + ': ' + JSON.stringify(await status()));
+  }
+  async function addGoal(goalId, prompt, expected) {
+    await owner('SetGoal', goalId, {
+      goalId, title: goalId, baseline: 'No evidence', target: 'Checked output', reviewIntervalMs: 60_000,
+      criteria: { kind: 'dshText', prompt, expected },
+    });
+    const mandate = { goalId, maxUnits: 1, expiresAt: Date.now() + 60_000 };
+    const wrong = await owner('GrantMandate', 'wrong-' + goalId, { ...mandate, action: 'fixture.write' }, 'deny');
+    assert.equal(wrong.reason, 'mandate_action_mismatch');
+    await owner('GrantMandate', 'authorize-' + goalId, { ...mandate, action: 'dsh.text' });
+  }
+
+  await owner('CreateProject', 'create', { title: 'Garden', workspace: '/unused-fixture' });
+  await owner('ActivateCharter', 'charter', { purpose: 'Verify bounded DSH output', reportIntervalMs: 60_000 });
+  await owner('SetBudget', 'budget', { units: 3 });
+  await addGoal('first', 'Return a synthetic result', 'Verified local response');
+  const first = await awaitTaskState('first', 'accepted');
+  assert.match(first.dshSessionId, /^session-/);
+  await addGoal('second', 'Return another synthetic result', 'wrong expected result');
+  const second = await awaitTaskState('second', 'failed');
+  assert.match(second.dshSessionId, /^session-/);
+  assert.notEqual(second.dshSessionId, first.dshSessionId);
+  assert.equal((await status()).outcomes.length, 1);
+
+  await addGoal('third', 'Wait for interruption', 'Never verified');
+  await contacted.promise;
+  const running = await awaitTaskState('third', 'running');
+  assert.match(running.dshSessionId, /^session-/);
+  daemon.child.kill('SIGTERM');
+  assert.equal(await daemon.closed, 0);
+  const requests = prompts.length;
+  daemon = await start();
+  const recovered = await status();
+  const third = recovered.tasks.find(item => item.goalId === 'third');
+  assert.equal(third.dispatchState, 'unknown');
+  assert.equal(third.dshSessionId, running.dshSessionId);
+  assert.equal(third.placementState, 'released');
+  assert.equal(recovered.committedUnits, 3);
+  assert.equal(recovered.outcomes.length, 1);
+  await delay(600);
+  assert.equal(prompts.length, requests);
+  assert.ok(prompts.every(body => !body.tools?.length), JSON.stringify(prompts.map(body => body.tools?.map(tool => tool.name))));
+  assert.ok(prompts.some(body => JSON.stringify(body.messages).includes('Return a synthetic result')));
+  assert.ok(!JSON.stringify(prompts).includes(ownerToken));
+  const events = (await (await fetch(daemon.url + '/events', { headers })).json()).events;
+  assert.equal(events.filter(event => event.type === 'dispatch.dsh_session_opened').length, 3);
+  daemon.child.kill('SIGTERM');
+  assert.equal(await daemon.closed, 0);
+});

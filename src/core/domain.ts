@@ -7,13 +7,15 @@ const nat = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const positive = nat.min(1);
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 export const fixtureAction = 'fixture.write';
+export const dshTextAction = 'dsh.text';
 export const fixturePublicationUnits = 1;
 const goalKindSchema = z.enum(['achievement', 'maintenance', 'growth', 'research', 'recurring', 'exploratory']);
 
-export const criterionSchema = z.strictObject({
-  kind: z.literal('fixtureValue'),
-  expected: z.string().min(1).max(8_000),
-});
+const expectedValue = z.string().min(1).max(8_000);
+export const criterionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('fixtureValue'), expected: expectedValue }),
+  z.strictObject({ kind: z.literal('dshText'), expected: expectedValue, prompt: description }),
+]);
 
 const goalInput = z.strictObject({
   goalId: id, title, baseline: description, target: description, criteria: criterionSchema, reviewIntervalMs: positive,
@@ -57,7 +59,7 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('SetBudget'), payload: z.strictObject({ units: nat }) }),
   existing.extend({ type: z.literal('UpdatePriority'), payload: z.strictObject({ priority: nat.max(3) }) }),
   existing.extend({ type: z.literal('GrantMandate'), payload: z.strictObject({
-    goalId: id, action: z.literal(fixtureAction), maxUnits: positive, expiresAt: positive,
+    goalId: id, action: z.enum([fixtureAction, dshTextAction]), maxUnits: positive, expiresAt: positive,
   }) }),
   existing.extend({ type: z.literal('RevokeMandate'), payload: z.strictObject({ goalId: id }) }),
   existing.extend({ type: z.literal('GrantFixtureSource'), payload: z.strictObject({ sourceId: id, maxAgeMs: positive }) }),
@@ -96,7 +98,8 @@ export type MeasurementRequest = PublicationReceipt & { windowEnd: number; metri
 export type MetricReceipt = MeasurementRequest & { value: 1; observedAt: number };
 export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId: string; revisionDigest: string }
   | { kind: 'fixtureMeasurement'; request: MeasurementRequest }
-  | { kind: 'fixtureCommitment'; expected: string; commitmentId: string };
+  | { kind: 'fixtureCommitment'; expected: string; commitmentId: string }
+  | (Extract<Criterion, { kind: 'dshText' }> & { commitmentId: string });
 export type FixtureTaskKind = TaskCriterion['kind'];
 export type Clock = { now(): number };
 
@@ -159,6 +162,7 @@ export type Execution = ProjectScope & {
   epoch: number;
   leaseOwner: string;
   placement: { nodeId: string; capabilityVersion: string };
+  dshText?: true;
   instruction: string;
   publication?: { channelId: string; revisionDigest: string };
   measurement?: MeasurementRequest;

@@ -635,6 +635,13 @@ const migrations = [
   CREATE TRIGGER project_brief_retained BEFORE DELETE ON project_briefs
     BEGIN SELECT RAISE(ABORT, 'project brief is immutable'); END;
   `,
+  `
+  ALTER TABLE dispatches ADD COLUMN dsh_session_id TEXT;
+  DROP INDEX task_active_goal_version;
+  CREATE UNIQUE INDEX task_active_goal_version ON tasks(owner_id, project_id, goal_id, goal_version)
+    WHERE state!='cancelled' AND json_extract(criteria, '$.kind') IN ('fixtureValue','dshText')
+      AND json_extract(criteria, '$.commitmentId') IS NULL;
+  `,
 ];
 
 export class Storage {

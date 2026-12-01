@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, ownerCommandSchema, systemClock, timeAfter } from './domain.js';
+import { dshTextAction, fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, ownerCommandSchema,
+  systemClock, timeAfter } from './domain.js';
 import type {
   Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
@@ -31,7 +32,7 @@ type DecisionRow = {
 type DispatchRow = {
   id: string; owner_id: string; project_id: string; task_id: string; operation_id: string; lease_epoch: number;
   goal_id: string; goal_version: number; plan_id: string; mandate_version: number; reserve_units: number; instruction: string;
-  task_kind: FixtureTaskKind;
+  task_kind: FixtureTaskKind; commitment_id: string | null;
 };
 type PublicationRow = {
   id: string; goal_id: string; goal_version: number; charter_revision: number; expires_at: number;
@@ -110,7 +111,7 @@ export class Governance {
         .get(ownerId, row.id);
       const tasks = db.prepare(`SELECT t.id, t.goal_id AS goalId, t.goal_version AS goalVersion,
         CASE WHEN t.state='unknown' THEN 'blocked' ELSE t.state END AS state,
-        d.state AS dispatchState, pl.state AS placementState, pl.node_id AS nodeId,
+        d.state AS dispatchState, pl.state AS placementState, pl.node_id AS nodeId,d.dsh_session_id AS dshSessionId,
         t.updated_at AS updatedAt FROM tasks t
         LEFT JOIN dispatches d ON d.id=(SELECT x.id FROM dispatches x WHERE x.task_id=t.id ORDER BY x.attempt DESC LIMIT 1)
         LEFT JOIN local_placements pl ON pl.dispatch_id=d.id
@@ -234,7 +235,7 @@ export class Governance {
       return {
         ...scope, token, generation: row.generation, project: fromRow(row), responsibility,
         goals, reasons, observations,
-        authorizedGoalIds: goals.filter(goal => this.mandate(scope, goal.id, now)).map(goal => goal.id),
+        authorizedGoalIds: goals.filter(goal => this.mandate(scope, goal.id, now, goal.criteria.kind)).map(goal => goal.id),
       };
     });
   }
@@ -272,11 +273,12 @@ export class Governance {
       const fromSnapshot = input.goals.find(item => item.id === plan.goalId);
       if (!goal || goal.version !== fromSnapshot?.version || goal.commitmentId !== fromSnapshot.commitmentId || !plan.justification.trim()
         || plan.justification.length > 8_000 || !plan.instruction.trim() || plan.instruction.length > 8_000
+        || (goal.criteria.kind === 'dshText' && plan.instruction !== goal.criteria.prompt)
         || !Number.isSafeInteger(plan.units) || plan.units < 1) {
         this.planningWait(input, 'invalid_plan', goals, now);
         return false;
       }
-      const mandate = this.mandate(input, goal.id, now);
+      const mandate = this.mandate(input, goal.id, now, goal.criteria.kind);
       if (!mandate || Number(mandate.max_units) < plan.units) {
         this.planningWait(input, 'mandate_required', goals, now);
         return false;
@@ -286,7 +288,9 @@ export class Governance {
         return false;
       }
       const criteria = goal.commitmentId
-        ? { kind: 'fixtureCommitment' as const, expected: goal.criteria.expected, commitmentId: goal.commitmentId } : goal.criteria;
+        ? goal.criteria.kind === 'dshText' ? { ...goal.criteria, commitmentId: goal.commitmentId }
+          : { kind: 'fixtureCommitment' as const, expected: goal.criteria.expected, commitmentId: goal.commitmentId }
+        : goal.criteria;
       const { planId, taskId } = this.enqueue(input, goal, plan, criteria, Number(mandate.version), now, input.token, input.generation);
       if (goal.commitmentId) {
         db.prepare('UPDATE commitment_windows SET task_id=? WHERE owner_id=? AND project_id=? AND commitment_id=?')
@@ -319,7 +323,7 @@ export class Governance {
     db.prepare("INSERT INTO reservations VALUES (?, ?, ?, ?, NULL, 'held')")
       .run(dispatchId, ownerId, projectId, plan.units);
     this.recordEvent(scope, 'dispatch.queued', correlationId, {
-      planId, taskId, dispatchId, units: plan.units, ...(criteria.kind === 'fixtureCommitment' ? { commitmentId: criteria.commitmentId } : {}),
+      planId, taskId, dispatchId, units: plan.units, ...('commitmentId' in criteria ? { commitmentId: criteria.commitmentId } : {}),
     }, now);
     return { taskId, planId };
   }
@@ -331,10 +335,10 @@ export class Governance {
     if (dueAt !== null) this.wake(input, dueAt, 'scheduled_review');
   }
 
-  private mandate(scope: Scope, goalId: string, now: number) {
+  private mandate(scope: Scope, goalId: string, now: number, kind: FixtureTaskKind) {
     return this.storage.db.prepare(`SELECT max_units, version FROM mandates
       WHERE owner_id=? AND project_id=? AND goal_id=? AND action=? AND revoked_at IS NULL AND expires_at>?`)
-      .get(scope.ownerId, scope.projectId, goalId, fixtureAction, now);
+      .get(scope.ownerId, scope.projectId, goalId, kind === 'dshText' ? dshTextAction : fixtureAction, now);
   }
 
   private exposure(scope: Scope): number {
@@ -485,7 +489,7 @@ export class Governance {
       const offer = this.localNode(now);
       if (!isFreshLocalOffer(offer, now) || placedCapacity(db, offer.nodeId).used >= offer.slots) return;
       const queued = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.plan_id, t.mandate_version, t.reserve_units, t.instruction,
-        json_extract(t.criteria,'$.kind') AS task_kind
+        json_extract(t.criteria,'$.kind') AS task_kind,json_extract(t.criteria,'$.commitmentId') AS commitment_id
         FROM dispatches d JOIN tasks t ON t.id=d.task_id
         JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
         JOIN reservations rsv ON rsv.dispatch_id=d.id AND rsv.state='held' AND rsv.amount=t.reserve_units
@@ -512,6 +516,7 @@ export class Governance {
         const measurement = this.measurements(scope, row.task_id, now)[0];
         return { ...scope, dispatchId: row.id, operationId: row.operation_id, epoch,
           leaseOwner: this.leaseOwner, placement, instruction: row.instruction,
+          ...(row.task_kind === 'dshText' ? { dshText: true } : {}),
           ...(publication ? { publication: { channelId: publication.channel_id, revisionDigest: publication.revision_digest } } : {}),
           ...(measurement ? { measurement: this.measurementRequest(measurement) } : {}),
         };
@@ -524,12 +529,13 @@ export class Governance {
     return this.storage.transaction(() => {
       const now = this.clock.now();
       const row = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.plan_id, t.mandate_version, t.reserve_units, t.instruction,
-        json_extract(t.criteria,'$.kind') AS task_kind
+        json_extract(t.criteria,'$.kind') AS task_kind,json_extract(t.criteria,'$.commitmentId') AS commitment_id
         FROM dispatches d JOIN tasks t ON t.id=d.task_id WHERE d.id=? AND d.owner_id=? AND d.project_id=?
         AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='claimed'`)
         .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
           execution.epoch, execution.leaseOwner, now) as DispatchRow | undefined;
       if (!row || execution.leaseOwner !== this.leaseOwner || row.instruction !== execution.instruction) return false;
+      if ((row.task_kind === 'dshText') !== (execution.dshText === true)) return false;
       const placement = localPlacement(db, execution, row.id);
       if (placement?.state !== 'held' || placement.nodeId !== execution.placement.nodeId
         || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
@@ -567,15 +573,15 @@ export class Governance {
       .get(scope.ownerId, scope.projectId, row.goal_id);
     if (goal?.version !== row.goal_version) return false;
     if (!planObservationsCurrent(this.storage.db, scope, row.plan_id, now)) return false;
-    if (row.task_kind === 'fixtureCommitment' && !this.storage.db.prepare(`SELECT 1 FROM commitment_windows
-      WHERE owner_id=? AND project_id=? AND goal_id=? AND goal_version=? AND task_id=? AND window_start<=? AND window_end>?`)
-      .get(scope.ownerId, scope.projectId, row.goal_id, row.goal_version, row.task_id, now, now)) return false;
+    if (row.commitment_id && !this.storage.db.prepare(`SELECT 1 FROM commitment_windows
+      WHERE owner_id=? AND project_id=? AND goal_id=? AND goal_version=? AND commitment_id=? AND task_id=? AND window_start<=? AND window_end>?`)
+      .get(scope.ownerId, scope.projectId, row.goal_id, row.goal_version, row.commitment_id, row.task_id, now, now)) return false;
     const publication = this.publication(scope, 'task_id', row.task_id);
     if (publication) return publication.state === 'authorized' && publication.expires_at > now
       && this.responsibility(scope)?.charterRevision === publication.charter_revision;
     const measurement = this.measurements(scope, row.task_id, now)[0];
     if (measurement) return this.measurementAuthorized(scope, measurement, now);
-    const mandate = this.mandate(scope, row.goal_id, now);
+    const mandate = this.mandate(scope, row.goal_id, now, row.task_kind);
     return mandate?.version === row.mandate_version && Number(mandate.max_units) >= row.reserve_units;
   }
 
@@ -603,7 +609,7 @@ export class Governance {
   private cancelQueuedForGoal(scope: Scope, goalId: string | null, reason: string, now: number, mandateOnly = false) {
     const rows = this.storage.db.prepare(`SELECT d.id AS dispatchId, t.id AS taskId FROM tasks t
       JOIN dispatches d ON d.task_id=t.id WHERE t.owner_id=? AND t.project_id=? AND (? IS NULL OR t.goal_id=?)
-        AND d.state IN ('queued','claimed') AND (?=0 OR json_extract(t.criteria,'$.kind') IN ('fixtureValue','fixtureCommitment'))`)
+        AND d.state IN ('queued','claimed') AND (?=0 OR json_extract(t.criteria,'$.kind') IN ('fixtureValue','fixtureCommitment','dshText'))`)
       .all(scope.ownerId, scope.projectId, goalId, goalId, Number(mandateOnly)) as unknown as { dispatchId: string; taskId: string }[];
     for (const row of rows) this.cancelQueued(scope, row.dispatchId, row.taskId, reason, now);
   }
@@ -646,20 +652,41 @@ export class Governance {
       (dispatch_id,owner_id,project_id,due_at) VALUES (?,?,?,?)`).run(dispatchId, scope.ownerId, scope.projectId, now);
   }
 
+  recordDshSession(execution: Execution, sessionId: string): boolean {
+    if (!execution.dshText || !/^session-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)) return false;
+    return this.storage.transaction(() => {
+      const db = this.storage.db;
+      const now = this.clock.now();
+      const row = db.prepare(`SELECT d.dsh_session_id FROM dispatches d JOIN tasks t ON t.id=d.task_id
+        WHERE d.id=? AND d.owner_id=? AND d.project_id=? AND d.operation_id=? AND d.lease_epoch=?
+          AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='running' AND json_extract(t.criteria,'$.kind')='dshText'`)
+        .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId, execution.epoch,
+          execution.leaseOwner, now);
+      if (!row) return false;
+      if (row.dsh_session_id !== null) return row.dsh_session_id === sessionId;
+      db.prepare('UPDATE dispatches SET dsh_session_id=? WHERE id=?').run(sessionId, execution.dispatchId);
+      this.recordEvent(execution, 'dispatch.dsh_session_opened', execution.dispatchId, { sessionId }, now);
+      return true;
+    });
+  }
+
   submitExecution(execution: Execution, result: ExecutionResult): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
-      const row = db.prepare(`SELECT task_id AS taskId FROM dispatches WHERE id=? AND owner_id=? AND project_id=?
-        AND operation_id=? AND lease_epoch=? AND lease_owner=? AND lease_expires_at>? AND state='running'`)
+      const row = db.prepare(`SELECT d.task_id AS taskId,d.dsh_session_id,json_extract(t.criteria,'$.kind') AS kind
+        FROM dispatches d JOIN tasks t ON t.id=d.task_id
+        WHERE d.id=? AND d.owner_id=? AND d.project_id=?
+        AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='running'`)
         .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
           execution.epoch, execution.leaseOwner, now);
       if (!row) return false;
+      if ((row.kind === 'dshText') !== (execution.dshText === true)) return false;
       const placement = localPlacement(db, execution, execution.dispatchId);
       if (placement?.state !== 'held' || placement.nodeId !== execution.placement.nodeId
         || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
       const taskId = String(row.taskId);
-      if (result.state === 'unknown' || result.artifactRef !== execution.operationId
+      if (result.state === 'unknown' || (execution.dshText && !row.dsh_session_id) || result.artifactRef !== execution.operationId
         || !Number.isSafeInteger(result.used) || result.used < 0) {
         this.markUnknown(execution, execution.dispatchId, taskId, now, result.state === 'unknown' && result.localStopped === true);
         return true;
@@ -885,7 +912,7 @@ export class Governance {
       ${availableAt !== undefined ? `AND a.outcome_id IS NULL AND (
         (cadence.goal_id IS NULL AND NOT EXISTS (SELECT 1 FROM tasks t
         WHERE t.owner_id=g.owner_id AND t.project_id=g.project_id AND t.goal_id=g.id AND t.goal_version=g.version
-          AND t.state!='cancelled' AND json_extract(t.criteria,'$.kind')='fixtureValue'
+          AND t.state!='cancelled' AND json_extract(t.criteria,'$.kind') IN ('fixtureValue','dshText')
         )) OR (w.commitment_id IS NOT NULL AND w.task_id IS NULL))` : ''} ORDER BY g.id`)
       .all(now, now, ownerId, projectId) as unknown as GoalRow[];
     return rows.map(row => ({
@@ -1031,9 +1058,9 @@ export class Governance {
       case 'GrantMandate': {
         const mandate = command.payload;
         if (mandate.expiresAt <= now) return deny('mandate_expired');
-        if (!db.prepare('SELECT 1 FROM goals WHERE owner_id=? AND project_id=? AND id=?').get(ownerId, projectId, mandate.goalId)) {
-          return deny('goal_not_found');
-        }
+        const target = this.goals(scope).find(item => item.id === mandate.goalId);
+        if (!target) return deny('goal_not_found');
+        if (mandate.action !== (target.criteria.kind === 'dshText' ? dshTextAction : fixtureAction)) return deny('mandate_action_mismatch');
         db.prepare(`INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)
           ON CONFLICT(owner_id, project_id, goal_id) DO UPDATE SET action=excluded.action, max_units=excluded.max_units,
             expires_at=excluded.expires_at, revoked_at=NULL, version=mandates.version+1`)
