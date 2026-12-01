@@ -812,6 +812,20 @@ const migrations = [
     SELECT 1 FROM commitment_dispositions d WHERE d.owner_id=OLD.owner_id AND d.project_id=OLD.project_id AND d.commitment_id=OLD.id
   )) BEGIN SELECT RAISE(ABORT, 'commitment is already terminal'); END;
   `,
+  `
+  CREATE TABLE local_planner_grants (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, model TEXT NOT NULL,
+    max_calls_per_day INTEGER NOT NULL CHECK(max_calls_per_day BETWEEN 1 AND 1000),
+    expires_at INTEGER NOT NULL, revoked_at INTEGER, version INTEGER NOT NULL CHECK(version>0),
+    PRIMARY KEY(owner_id,project_id), FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  CREATE TABLE local_planner_calls (
+    claim_token TEXT PRIMARY KEY, owner_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    model TEXT NOT NULL, grant_version INTEGER NOT NULL CHECK(grant_version>0), started_at INTEGER NOT NULL,
+    FOREIGN KEY(owner_id,project_id) REFERENCES local_planner_grants(owner_id,project_id)
+  ) STRICT;
+  CREATE INDEX local_planner_calls_window ON local_planner_calls(owner_id,project_id,started_at);
+  `,
 ];
 
 export class Storage {

@@ -8,6 +8,7 @@ import { id, planningLeaseMs, systemClock } from './domain.js';
 import type { Clock, Execution, ExecutionResult, Goal, MetricReceipt, Plan, ProjectMemory, PublicationReceipt, SourceObservation,
   VerificationInput, VerificationResult } from './domain.js';
 import type { Governance } from './governance.js';
+import type { LocalModelPlanner } from './local-planner.js';
 
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[];
   memories: ProjectMemory[] };
@@ -132,6 +133,7 @@ export class Runtime {
     private readonly verifier: Verifier,
     private readonly executionWorkers = 2,
     private readonly planningTimeoutMs = 20_000,
+    private readonly localModel?: { ownerId: string; plan: LocalModelPlanner },
   ) {
     if (!Number.isSafeInteger(planningTimeoutMs) || planningTimeoutMs < 1 || planningTimeoutMs >= planningLeaseMs) {
       throw new RangeError('Planning timeout must be positive and shorter than the planning lease');
@@ -193,11 +195,24 @@ export class Runtime {
       this.governance.submitPlanning(input, undefined);
       return true;
     }
+    const local = this.localModel?.ownerId === input.ownerId ? this.localModel : undefined;
+    const admission = this.governance.admitLocalPlanning(input, local !== undefined);
+    if (admission.mode === 'hold') {
+      this.governance.holdPlanning(input, admission.hold);
+      return true;
+    }
+    const revoked = new AbortController();
+    const allowed = () => admission.mode !== 'model' || this.governance.localPlanningMayContinue(input, admission.version);
+    const check = () => {
+      try { if (!allowed()) revoked.abort(); }
+      catch { revoked.abort(); }
+    };
+    const watcher = admission.mode === 'model' ? setInterval(check, 100) : undefined;
     const deadline = new AbortController();
     const expire = () => deadline.abort(new DOMException('Planning deadline exceeded', 'TimeoutError'));
     const deadlineAt = performance.now() + this.planningTimeoutMs;
     const timer = setTimeout(expire, this.planningTimeoutMs);
-    const signal = stopping ? AbortSignal.any([stopping, deadline.signal]) : deadline.signal;
+    const signal = AbortSignal.any([deadline.signal, revoked.signal, ...(stopping ? [stopping] : [])]);
     let listener: Disposable | undefined;
     let plan: Plan | { wait: string } | undefined;
     try {
@@ -210,19 +225,23 @@ export class Runtime {
         listener = addAbortListener(signal, () => reject(signal.reason));
       });
       const request = Promise.resolve().then(() => {
+        if (admission.mode === 'model') check();
         signal.throwIfAborted();
-        return this.planner(snapshot, signal);
+        return admission.mode === 'model' ? local!.plan(admission.model, snapshot, signal) : this.planner(snapshot, signal);
       });
       plan = await Promise.race([request, aborted]);
     } catch {
       plan = undefined;
     } finally {
       clearTimeout(timer);
+      if (watcher) clearInterval(watcher);
       listener?.[Symbol.dispose]();
     }
     if (stopping?.aborted) return true;
     if (performance.now() >= deadlineAt) expire();
-    if (deadline.signal.aborted) this.governance.timeoutPlanning(input);
+    if (revoked.signal.aborted || (!deadline.signal.aborted && !allowed())) {
+      this.governance.holdPlanning(input, { reason: 'local_planner_context_changed' });
+    } else if (deadline.signal.aborted) this.governance.timeoutPlanning(input);
     else this.governance.submitPlanning(input, plan);
     return true;
   }

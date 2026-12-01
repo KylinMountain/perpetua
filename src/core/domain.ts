@@ -46,6 +46,10 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('ActivateCharter'), payload: charterInput }),
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
   existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
+  existing.extend({ type: z.literal('ConfigureLocalPlanner'), payload: z.strictObject({
+    model: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/), maxCallsPerDay: positive.max(1000), expiresAt: positive,
+  }) }),
+  existing.extend({ type: z.literal('RevokeLocalPlanner'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('VerifyOutcome'), payload: z.strictObject({ goalId: id, outcomeId: id }) }),
   existing.extend({ type: z.literal('DecideCommitment'), payload: z.strictObject({
     commitmentId: id, disposition: z.enum(['waived', 'cancelled']), reason: description,

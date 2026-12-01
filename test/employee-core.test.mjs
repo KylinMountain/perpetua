@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -386,7 +386,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (24, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (25, 0)');
   } finally {
     reopened.close();
   }
@@ -2191,7 +2191,9 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
   const oldResult = await fixturePlanner(interrupted);
   assert.equal(first.status('owner')[0].wake.dueAt, 61_000);
   // Re-create the v13 disk shape, where the original claim was kept only in outbox.
-  initial.db.exec(`DROP TRIGGER commitment_evaluation_terminal;
+  initial.db.exec(`DROP TABLE local_planner_calls;
+    DROP TABLE local_planner_grants;
+    DROP TRIGGER commitment_evaluation_terminal;
     DROP VIEW open_commitments;
     DROP VIEW commitment_task_bindings;
     DROP TABLE commitment_dispositions;

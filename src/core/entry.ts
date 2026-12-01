@@ -10,6 +10,7 @@ import { configuredDshText, DshTextAdapter } from './dsh-text-adapter.js';
 import { Governance } from './governance.js';
 import { observeGitHubReleases } from './github-release-observer.js';
 import { localFixtureNode } from './local-placement.js';
+import { loopbackModelPlanner } from './local-planner.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, recoverDshCompletions, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
@@ -30,7 +31,7 @@ perpetual employee audit|events|reports|briefs|observations|attention|memories [
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
 PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
-PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER`;
+PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -70,6 +71,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
     dsh = { token: dshToken, sourceId: id.parse(dshSource), projectId: id.parse(dshProject) };
   }
   const dshText = configuredDshText();
+  const plannerPort = process.env.PERPETUA_LOCAL_PLANNER_PORT;
+  const localPlanner = plannerPort === undefined ? undefined : { ownerId, plan: loopbackModelPlanner(portNumber(plannerPort)) };
   process.umask(0o077);
   const directory = dirname(path);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -98,7 +101,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const dshAdapter = dshText ? new DshTextAdapter(dshText, join(directory, 'employee-dsh-state'), artifacts) : undefined;
     const runtime = new Runtime(governance, fixturePlanner, {
       start: (execution, control) => execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution),
-    }, new FixtureVerifier(artifacts), slots);
+    }, new FixtureVerifier(artifacts), slots, undefined, localPlanner);
     server = controlServer(governance, { ownerId, token, dsh });
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');

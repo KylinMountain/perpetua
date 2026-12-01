@@ -43,6 +43,8 @@ Owner 用 `GrantLocalNode` 为活跃或暂停项目配置本机节点授权，�
 
 项目状态的 `planningFailure` 返回连续失败次数 `failures`、失败分类 `reason` 和下次重试时间 `retryAt`。失败记录存在且 `retryAt` 为 `null` 时，自动规划已停止。Owner 用 `RetryPlanning` 恢复有失败记录的活跃项目，提交当前 `expectedVersion` 和空 `payload`。恢复后的提议仍须通过原有的授权和预算检查。
 
+设置 `PERPETUA_LOCAL_PLANNER_PORT` 可连接 Owner 管理的本机 Ollama 兼容服务。每个启用的项目须提交 `ConfigureLocalPlanner`，包含 `model`、`maxCallsPerDay` 和 `expiresAt`。`RevokeLocalPlanner` 使用空 `payload`。服务收到授权候选目标和有界的项目上下文，只返回选择与理由。项目状态显示 UTC 日窗口、已计调用、授权版本和到期时间。请求开始前扣减一次额度，失败或重启保留该记录。服务部署方负责本机服务及其数据处理配置。[Ollama Chat API](https://docs.ollama.com/api/chat)
+
 Owner 用 `RecordProjectMemory` 记录有来源的项目事实或假设。命令携带 `memoryId`、`kind`、`text`、`observedAt`、`validUntil`、`evidenceDigest`，以及可选的同项目 `supersedesId`。通过 `perpetual employee memories [AFTER_SEQUENCE]` 查询。规划接收同项目最近 20 条有效记录，派发会复核引用的记录是否仍有效。Owner 用 `WithdrawProjectMemory` 清除当前库中的正文并保留审计元数据。已导出备份及派生产物的保留策略独立处理。
 
 Owner 用 `RecordExperienceCandidate` 从已验收的同项目成果记录经验候选。命令携带 `memoryId`、`sourceOutcomeId`、`text` 和 `validUntil`。复核用 `ReviewExperienceCandidate`，需提供候选登记后同项目同目标版本的验收 `evaluationId`、`verdict` 和 Owner 提供的 `countercheckDigest`。通过的验收支持 `validated`，失败的验收支持 `rejected`。经验只有在复核通过、仍有效且来源目标版本仍匹配时才进入规划上下文。历史状态与来源可通过 `memories` 查看。

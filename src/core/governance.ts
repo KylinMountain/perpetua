@@ -15,6 +15,7 @@ import { exclusiveFixtureSourceStatus, fixtureObservations, fixtureSources, inge
 import { acceptsLocalTask, allowsLocalProject, holdLocalPlacement, isFreshLocalOffer, localFixtureNode,
   localFixtureNodeId, localPlacement, localProjectGrant, placedCapacity, setLocalPlacementState } from './local-placement.js';
 import type { LocalNode } from './local-placement.js';
+import { localPlannerGrant, localPlannerWindow } from './local-planner.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
   projectBriefs, scheduleProjectBrief } from './owner-reports.js';
@@ -51,6 +52,9 @@ type MeasurementRow = MeasurementRequest & {
 };
 type Outcome = Pick<Decision, 'verdict' | 'reason' | 'entityVersion'> & { unchanged?: true };
 type PlanningFailure = { failures: number; reason: 'planning_error' | 'invalid_plan'; retryAt: number | null };
+type PlanningHold = { reason: string; retryAt?: number };
+type LocalPlanningAdmission = { mode: 'fixture' } | { mode: 'hold'; hold: PlanningHold }
+  | { mode: 'model'; model: string; version: number };
 const leaseMs = 30_000;
 const agingMs = 3_600_000;
 const publicationRecheckDelays = [1_000, 5_000];
@@ -121,6 +125,7 @@ export class Governance {
       const wake = db.prepare('SELECT due_at, generation, reasons FROM wakeups WHERE owner_id=? AND project_id=? AND pending=1')
         .get(ownerId, row.id);
       const failure = this.planningFailure(scope);
+      const modelGrant = localPlannerGrant(db, scope);
       const tasks = db.prepare(`SELECT t.id, t.goal_id AS goalId, t.goal_version AS goalVersion,
         CASE WHEN t.state='unknown' THEN 'blocked' ELSE t.state END AS state,
         d.state AS dispatchState, pl.state AS placementState, pl.node_id AS nodeId,d.dsh_session_id AS dshSessionId,
@@ -181,6 +186,7 @@ export class Governance {
         budgetUnits: budget?.limit_units ?? null, committedUnits: budgetExposure(db, ownerId, row.id).committedUnits, tasks, outcomes,
         nextBriefAt: brief?.next_at ?? null,
         localNodeAccess: { ...localProjectGrant(db, scope, offer, now), ...placedCapacity(db, offer.nodeId, scope) },
+        localPlanner: modelGrant ? { ...modelGrant, ...localPlannerWindow(db, scope, now) } : null,
         planningFailure: failure ? { ...failure } : null,
         wake: wake ? { dueAt: wake.due_at, generation: wake.generation, reasons: JSON.parse(String(wake.reasons)) } : null,
       };
@@ -346,7 +352,46 @@ export class Governance {
     this.finishPlanning(input, undefined, true);
   }
 
-  private finishPlanning(input: PlanningInput, rawResult: unknown, timedOut: boolean): boolean {
+  holdPlanning(input: PlanningInput, hold: PlanningHold): void {
+    this.finishPlanning(input, undefined, false, hold);
+  }
+
+  admitLocalPlanning(input: PlanningInput, transportAvailable: boolean): LocalPlanningAdmission {
+    const db = this.storage.db;
+    return this.storage.transaction(() => {
+      const grant = localPlannerGrant(db, input);
+      if (!grant) return { mode: 'fixture' };
+      const hold = (reason: string, retryAt?: number): LocalPlanningAdmission => ({ mode: 'hold', hold: { reason, retryAt } });
+      const now = this.clock.now();
+      if (grant.revokedAt !== null || grant.expiresAt <= now) return hold('local_planner_grant_inactive');
+      if (!transportAvailable) return hold('local_planner_unavailable');
+      if (!input.authorizedGoalIds.length) return { mode: 'fixture' };
+      if (!this.localPlanningMayContinue(input, grant.version)) return hold('local_planner_context_changed');
+      if (!this.hasBudget(input, 1) || !localProjectGrant(db, input, this.localNode(now), now).slots) {
+        return hold('local_planner_no_dispatch_budget');
+      }
+      const window = localPlannerWindow(db, input, now);
+      if (window.usedCalls >= grant.maxCallsPerDay) return hold('local_planner_daily_limit', window.resetAt);
+      const charged = db.prepare(`INSERT INTO local_planner_calls VALUES (?,?,?,?,?,?) ON CONFLICT(claim_token) DO NOTHING`)
+        .run(input.token, input.ownerId, input.projectId, grant.model, grant.version, now);
+      if (!charged.changes) return hold('local_planner_claim_already_used');
+      this.recordEvent(input, 'planning.model_call_reserved', input.token, { model: grant.model, grantVersion: grant.version }, now);
+      return { mode: 'model', model: grant.model, version: grant.version };
+    });
+  }
+
+  localPlanningMayContinue(input: PlanningInput, grantVersion: number): boolean {
+    const now = this.clock.now();
+    const db = this.storage.db;
+    const grant = localPlannerGrant(db, input);
+    if (!grant || grant.version !== grantVersion || grant.revokedAt !== null || grant.expiresAt <= now) return false;
+    if (!db.prepare(`SELECT 1 FROM wakeups WHERE owner_id=? AND project_id=? AND claim_token=? AND claim_expires_at>?`)
+      .get(input.ownerId, input.projectId, input.token, now)) return false;
+    return !this.planningContextChange(input, now) && input.goals.every(goal =>
+      !input.authorizedGoalIds.includes(goal.id) || !!this.mandate(input, goal.id, now, goal.criteria.kind));
+  }
+
+  private finishPlanning(input: PlanningInput, rawResult: unknown, timedOut: boolean, hold?: PlanningHold): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
@@ -355,31 +400,22 @@ export class Governance {
         WHERE owner_id=? AND project_id=? AND claim_token=? AND (? OR claim_expires_at>?)`)
         .run(input.ownerId, input.projectId, input.token, Number(timedOut), now).changes;
       if (!updated) return false;
-      const project = this.project(input);
-      const responsibility = this.responsibility(input);
-      if (project?.state !== 'active' || project.version !== input.project.version
-        || responsibility?.id !== input.responsibility.id || responsibility.employeeId !== input.responsibility.employeeId
-        || responsibility.generation !== input.responsibility.generation) {
-        this.recordEvent(input, 'planning.stale', input.token, { generation: input.generation }, now);
-        return false;
-      }
-      const observations = planningObservations(db, input, now);
-      if (observations.length !== input.observations.length || observations.some((observation, index) =>
-        observation.sourceId !== input.observations[index].sourceId || observation.eventId !== input.observations[index].eventId)) {
-        this.recordEvent(input, 'planning.stale', input.token, { generation: input.generation, reason: 'observations_changed' }, now);
-        this.wake(input, now, 'observations_changed');
-        return false;
-      }
-      const memories = planningMemories(db, input, now);
-      if (memories.length !== input.memories.length || memories.some((memory, index) => memory.memoryId !== input.memories[index].memoryId)) {
-        this.recordEvent(input, 'planning.stale', input.token, { generation: input.generation, reason: 'memories_changed' }, now);
-        this.wake(input, now, 'memories_changed');
+      const stale = this.planningContextChange(input, now);
+      if (stale) {
+        this.recordEvent(input, 'planning.stale', input.token, { generation: input.generation,
+          ...(stale === 'scope_changed' ? {} : { reason: stale }) }, now);
+        if (stale !== 'scope_changed') this.wake(input, now, stale);
         return false;
       }
       this.scheduleMeasurements(input, now);
       const failure = this.planningFailure(input);
       if (input.planningDeferred || (failure && (failure.retryAt === null || failure.retryAt > now))) {
         if (failure?.retryAt != null) this.wake(input, failure.retryAt, 'planning_retry');
+        return true;
+      }
+      if (hold) {
+        this.recordEvent(input, 'planning.wait', input.token, { generation: input.generation, reason: hold.reason, dueAt: hold.retryAt ?? null }, now);
+        if (hold.retryAt !== undefined) this.wake(input, hold.retryAt, 'local_planner_budget_reset');
         return true;
       }
       if (rawResult === undefined) {
@@ -429,13 +465,31 @@ export class Governance {
           .run(taskId, input.ownerId, input.projectId, goal.commitmentId);
       }
       const attach = db.prepare('INSERT INTO fixture_plan_observations VALUES (?,?,?,?,?)');
-      for (const observation of observations) {
+      for (const observation of input.observations) {
         attach.run(input.ownerId, input.projectId, planId, observation.sourceId, observation.eventId);
       }
       const attachMemory = db.prepare('INSERT INTO plan_memory_refs VALUES (?,?,?,?)');
-      for (const memory of memories) attachMemory.run(input.ownerId, input.projectId, planId, memory.memoryId);
+      for (const memory of input.memories) attachMemory.run(input.ownerId, input.projectId, planId, memory.memoryId);
       return true;
     });
+  }
+
+  private planningContextChange(input: PlanningInput, now: number) {
+    const project = this.project(input);
+    const responsibility = this.responsibility(input);
+    if (project?.state !== 'active' || project.version !== input.project.version
+      || responsibility?.id !== input.responsibility.id || responsibility.employeeId !== input.responsibility.employeeId
+      || responsibility.generation !== input.responsibility.generation) return 'scope_changed';
+    const db = this.storage.db;
+    const observations = planningObservations(db, input, now);
+    if (observations.length !== input.observations.length || observations.some((observation, index) =>
+      observation.sourceId !== input.observations[index].sourceId || observation.eventId !== input.observations[index].eventId)) {
+      return 'observations_changed';
+    }
+    const memories = planningMemories(db, input, now);
+    if (memories.length !== input.memories.length || memories.some((memory, index) => memory.memoryId !== input.memories[index].memoryId)) {
+      return 'memories_changed';
+    }
   }
 
   private enqueue(scope: Scope, goal: Pick<Goal, 'id' | 'version'>, plan: Plan, criteria: TaskCriterion,
@@ -1300,7 +1354,7 @@ export class Governance {
     }
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
-    if (pendingTransfer && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeFixtureSource',
+    if (pendingTransfer && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeLocalPlanner', 'RevokeFixtureSource',
       'RevokeGitHubReleaseSource', 'WithdrawProjectMemory',
       'ReconcileDshDispatch', 'RecheckFixturePublication'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
@@ -1359,6 +1413,24 @@ export class Governance {
       case 'RetryPlanning':
         if (project.state !== 'active') return deny('project_not_active');
         if (!this.clearPlanningFailure(scope)) return deny('planning_not_failed');
+        break;
+      case 'ConfigureLocalPlanner': {
+        if (project.state === 'draft') return deny('project_not_activated');
+        const { model, maxCallsPerDay, expiresAt } = command.payload;
+        if (expiresAt <= now) return deny('local_planner_grant_expired');
+        db.prepare(`INSERT INTO local_planner_grants VALUES (?,?,?,?,?,NULL,1)
+          ON CONFLICT(owner_id,project_id) DO UPDATE SET model=excluded.model,max_calls_per_day=excluded.max_calls_per_day,
+            expires_at=excluded.expires_at,revoked_at=NULL,version=local_planner_grants.version+1`)
+          .run(ownerId, projectId, model, maxCallsPerDay, expiresAt);
+        this.clearPlanningFailure(scope);
+        this.recordEvent(scope, 'planning.model_grant_set', command.commandId, command.payload, now);
+        break;
+      }
+      case 'RevokeLocalPlanner':
+        if (!db.prepare(`UPDATE local_planner_grants SET revoked_at=?,version=version+1
+          WHERE owner_id=? AND project_id=? AND revoked_at IS NULL`).run(now, ownerId, projectId).changes) {
+          return deny('local_planner_grant_not_found');
+        }
         break;
       case 'SetGoal': {
         const goal = command.payload;
