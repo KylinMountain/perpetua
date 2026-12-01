@@ -763,6 +763,20 @@ const migrations = [
   ALTER TABLE local_placements ADD COLUMN grant_version INTEGER CHECK(grant_version>0);
   CREATE INDEX project_placement_capacity ON local_placements(node_id,owner_id,project_id,state);
   `,
+  `
+  CREATE TABLE github_release_sources (
+    owner_id TEXT NOT NULL, source_id TEXT NOT NULL, project_id TEXT NOT NULL, repository TEXT NOT NULL,
+    interval_ms INTEGER NOT NULL CHECK(interval_ms>=300000), next_poll_at INTEGER NOT NULL,
+    claim_token TEXT, claim_expires_at INTEGER,
+    etag TEXT, baseline_pending INTEGER NOT NULL DEFAULT 1 CHECK(baseline_pending IN (0,1)),
+    health TEXT NOT NULL DEFAULT 'waiting' CHECK(health IN ('waiting','healthy','gap','unavailable','rate_limited','revoked')),
+    last_checked_at INTEGER, rate_limited_until INTEGER,
+    CHECK((claim_token IS NULL)=(claim_expires_at IS NULL)),
+    PRIMARY KEY(owner_id,source_id),
+    FOREIGN KEY(owner_id,source_id) REFERENCES fixture_sources(owner_id,id),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

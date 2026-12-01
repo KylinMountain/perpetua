@@ -8,6 +8,7 @@ import { controlServer } from './control.js';
 import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, systemClock } from './domain.js';
 import { configuredDshText, DshTextAdapter } from './dsh-text-adapter.js';
 import { Governance } from './governance.js';
+import { observeGitHubReleases } from './github-release-observer.js';
 import { localFixtureNode } from './local-placement.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, recoverDshCompletions, Runtime } from './runtime.js';
@@ -104,7 +105,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const closed = once(server, 'close');
     print({ kind: 'employee.listening', address: server.address() });
     if (stopping) server.close();
-    const settled = await Promise.allSettled([closed.finally(() => controller.abort()), runtime.run(controller.signal).catch(error => {
+    const run = runtime.run(controller.signal, signal => observeGitHubReleases(governance, ownerId, signal));
+    const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
       stop();
       throw error;
     })]);

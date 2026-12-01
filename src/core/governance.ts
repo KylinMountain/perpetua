@@ -19,6 +19,9 @@ import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } 
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
   projectBriefs, scheduleProjectBrief } from './owner-reports.js';
 import { budgetExposure } from './resource-budget.js';
+import { claimGitHubReleasePoll, configureGitHubReleaseSource, finishGitHubReleasePoll, githubReleasePollIsCurrent,
+  githubReleaseSource } from './github-release-observer.js';
+import type { GitHubPollClaim, GitHubPollResult } from './github-release-observer.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -207,6 +210,7 @@ export class Governance {
   }
 
   dshSourceStatus(ownerId: string, sourceId: string, projectId: string) {
+    if (githubReleaseSource(this.storage.db, ownerId, sourceId)) return;
     return exclusiveFixtureSourceStatus(this.storage.db, ownerId, sourceId, projectId);
   }
 
@@ -215,11 +219,65 @@ export class Governance {
     const sourceId = id.parse(source);
     const event = fixtureSourceEventSchema.parse(raw);
     return this.storage.transaction(() => {
+      if (githubReleaseSource(this.storage.db, ownerId, sourceId)) return { state: 'denied', reason: 'source_not_granted' } as const;
       const now = this.clock.now();
       return ingestFixtureSource(this.storage.db, ownerId, sourceId, event, now, scope => {
-        this.recordEvent(scope, 'observation.received', event.eventId, { sourceId, sourceSequence: event.sequence }, now);
-        this.wake(scope, now, 'observation_received');
+        this.observationReceived(scope, sourceId, event.eventId, event.sequence, now);
       }, exclusiveProjectId);
+    });
+  }
+
+  private observationReceived(scope: Scope, sourceId: string, eventId: string, sourceSequence: number, now: number) {
+    this.recordEvent(scope, 'observation.received', eventId, { sourceId, sourceSequence }, now);
+    this.wake(scope, now, 'observation_received');
+  }
+
+  claimGitHubReleasePoll(ownerId: string) {
+    return this.storage.transaction(() => claimGitHubReleasePoll(this.storage.db, ownerId, this.clock.now()));
+  }
+
+  githubReleasePollIsCurrent(claim: GitHubPollClaim) {
+    return githubReleasePollIsCurrent(this.storage.db, claim, this.clock.now());
+  }
+
+  submitGitHubReleasePoll(claim: GitHubPollClaim, readingResult: GitHubPollResult): boolean {
+    const { ownerId, sourceId } = claim;
+    const db = this.storage.db;
+    return this.storage.transaction(() => {
+      const now = this.clock.now();
+      const result = readingResult.kind === 'observed' && readingResult.readings.some(reading => reading.observedAt > now)
+        ? { kind: 'unavailable' as const } : readingResult;
+      if (!finishGitHubReleasePoll(db, claim, result, now)) return false;
+      if (result.kind === 'gap') {
+        const changed = db.prepare('UPDATE fixture_sources SET highest_sequence=cursor+1 WHERE owner_id=? AND id=? AND highest_sequence=cursor')
+          .run(ownerId, sourceId).changes;
+        if (changed) {
+          this.recordEvent(claim, 'source.gap_detected', sourceId, { repository: claim.repository }, now);
+          this.cancelPlansUsingSource(claim, sourceId, 'source_gap_detected', now);
+          this.wake(claim, now, 'source_gap_detected');
+        }
+      } else if (result.kind === 'observed') {
+        const cursor = db.prepare('SELECT cursor,highest_sequence FROM fixture_sources WHERE owner_id=? AND id=?')
+          .get(ownerId, sourceId);
+        let sequence = Number(cursor!.cursor);
+        const resolvingGap = Number(cursor!.highest_sequence) > sequence;
+        const known = db.prepare('SELECT 1 FROM fixture_source_inbox WHERE owner_id=? AND source_id=? AND event_id=?');
+        for (const reading of result.readings) {
+          if (known.get(ownerId, sourceId, reading.eventId)) continue;
+          const event = fixtureSourceEventSchema.parse({ ...reading, sequence: ++sequence });
+          const receipt = ingestFixtureSource(db, ownerId, sourceId, event, now, scope => {
+            this.observationReceived(scope, sourceId, event.eventId, event.sequence, now);
+          }, claim.projectId);
+          if (receipt.state !== 'accepted') throw new Error('GitHub release observation was rejected');
+        }
+        if (resolvingGap) {
+          db.prepare('UPDATE fixture_sources SET highest_sequence=cursor WHERE owner_id=? AND id=? AND highest_sequence>cursor')
+            .run(ownerId, sourceId);
+          this.recordEvent(claim, 'source.gap_resolved', sourceId, { cursor: sequence, rebaselined: claim.baseline }, now);
+          this.wake(claim, now, 'source_gap_resolved');
+        }
+      }
+      return true;
     });
   }
 
@@ -761,6 +819,7 @@ export class Governance {
     this.storage.transaction(() => {
       const now = this.clock.now();
       db.prepare('UPDATE wakeups SET claim_expires_at=? WHERE claim_token IS NOT NULL').run(now);
+      db.exec('UPDATE github_release_sources SET claim_token=NULL,claim_expires_at=NULL WHERE claim_token IS NOT NULL');
       db.prepare("UPDATE dispatches SET lease_expires_at=? WHERE state IN ('claimed','running')").run(now);
       this.expireExecutions(now);
     });
@@ -1224,7 +1283,8 @@ export class Governance {
     }
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
-    if (pendingTransfer && !['CancelResponsibilityTransfer', 'RevokeMandate', 'RevokeLocalNode', 'RevokeFixtureSource', 'WithdrawProjectMemory',
+    if (pendingTransfer && !['CancelResponsibilityTransfer', 'RevokeMandate', 'RevokeLocalNode', 'RevokeFixtureSource',
+      'RevokeGitHubReleaseSource', 'WithdrawProjectMemory',
       'ReconcileDshDispatch', 'RecheckFixturePublication'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
     }
@@ -1412,8 +1472,34 @@ export class Governance {
         break;
       case 'GrantFixtureSource':
         if (project.state === 'draft') return deny('project_not_activated');
+        if (githubReleaseSource(db, ownerId, command.payload.sourceId)) return deny('source_identity_in_use');
         setFixtureSourceGrant(db, scope, command.payload.sourceId, command.payload.maxAgeMs);
         break;
+      case 'ConfigureGitHubReleaseSource':
+        if (project.state === 'draft') return deny('project_not_activated');
+        if (!configureGitHubReleaseSource(db, scope, command.payload, now)) return deny('source_identity_in_use');
+        break;
+      case 'RevokeGitHubReleaseSource': {
+        const { sourceId } = command.payload;
+        if (!db.prepare(`UPDATE github_release_sources SET health='revoked',claim_token=NULL,claim_expires_at=NULL
+          WHERE owner_id=? AND source_id=? AND project_id=? AND health<>'revoked'`).run(ownerId, sourceId, projectId).changes) {
+          return deny('source_grant_not_found');
+        }
+        revokeFixtureSourceGrant(db, scope, sourceId);
+        this.cancelPlansUsingSource(scope, sourceId, 'source_grant_revoked', now);
+        break;
+      }
+      case 'RebaselineGitHubReleaseSource': {
+        const { sourceId } = command.payload;
+        if (!db.prepare(`UPDATE github_release_sources SET baseline_pending=1,etag=NULL,next_poll_at=?,
+          claim_token=NULL,claim_expires_at=NULL WHERE owner_id=? AND source_id=? AND project_id=? AND health<>'revoked'
+          AND EXISTS (SELECT 1 FROM fixture_sources s WHERE s.owner_id=? AND s.id=? AND s.highest_sequence>s.cursor)`)
+          .run(now, ownerId, sourceId, projectId, ownerId, sourceId).changes) return deny('source_gap_not_found');
+        db.prepare(`UPDATE fixture_source_grants SET start_after=(SELECT cursor FROM fixture_sources WHERE owner_id=? AND id=?)
+          WHERE owner_id=? AND source_id=? AND project_id=?`).run(ownerId, sourceId, ownerId, sourceId, projectId);
+        this.cancelPlansUsingSource(scope, sourceId, 'source_rebaselined', now);
+        break;
+      }
       case 'RecordProjectMemory': {
         const error = recordProjectMemory(db, scope, command.payload, now);
         if (error) return deny(error);
@@ -1466,14 +1552,9 @@ export class Governance {
         break;
       }
       case 'RevokeFixtureSource':
+        if (githubReleaseSource(db, ownerId, command.payload.sourceId)) return deny('source_identity_in_use');
         if (!revokeFixtureSourceGrant(db, scope, command.payload.sourceId)) return deny('source_grant_not_found');
-        for (const row of db.prepare(`SELECT d.id,d.task_id FROM dispatches d JOIN tasks t ON t.id=d.task_id
-          WHERE d.owner_id=? AND d.project_id=? AND d.state IN ('queued','claimed') AND EXISTS (
-            SELECT 1 FROM fixture_plan_observations p WHERE p.owner_id=d.owner_id AND p.project_id=d.project_id
-              AND p.plan_id=t.plan_id AND p.source_id=?
-          )`).all(ownerId, projectId, command.payload.sourceId)) {
-          this.cancelQueued(scope, String(row.id), String(row.task_id), 'source_grant_revoked', now);
-        }
+        this.cancelPlansUsingSource(scope, command.payload.sourceId, 'source_grant_revoked', now);
         break;
       case 'PauseProject':
         if (project.state !== 'active') return deny('project_not_active');
@@ -1490,6 +1571,16 @@ export class Governance {
     db.prepare('UPDATE projects SET version=version+1, updated_at=? WHERE owner_id=? AND id=?')
       .run(now, ownerId, projectId);
     return { verdict: 'allow', reason: 'applied', entityVersion: project.version + 1 };
+  }
+
+  private cancelPlansUsingSource(scope: Scope, sourceId: string, reason: string, now: number) {
+    for (const row of this.storage.db.prepare(`SELECT d.id,d.task_id FROM dispatches d JOIN tasks t ON t.id=d.task_id
+      WHERE d.owner_id=? AND d.project_id=? AND d.state IN ('queued','claimed') AND EXISTS (
+        SELECT 1 FROM fixture_plan_observations p WHERE p.owner_id=d.owner_id AND p.project_id=d.project_id
+          AND p.plan_id=t.plan_id AND p.source_id=?
+      )`).all(scope.ownerId, scope.projectId, sourceId)) {
+      this.cancelQueued(scope, String(row.id), String(row.task_id), reason, now);
+    }
   }
 
   private createProject(scope: Scope, data: Extract<OwnerCommand, { type: 'CreateProject' }>['payload'], now: number) {

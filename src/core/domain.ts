@@ -6,6 +6,7 @@ const description = z.string().min(1).max(8_000).regex(/\S/).trim();
 const nat = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const positive = nat.min(1);
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
+const githubRepository = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}$/).toLowerCase();
 export const fixtureAction = 'fixture.write';
 export const dshTextAction = 'dsh.text';
 export const fixturePublicationUnits = 1;
@@ -80,6 +81,11 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   }) }),
   existing.extend({ type: z.literal('GrantFixtureSource'), payload: z.strictObject({ sourceId: id, maxAgeMs: positive }) }),
   existing.extend({ type: z.literal('RevokeFixtureSource'), payload: z.strictObject({ sourceId: id }) }),
+  existing.extend({ type: z.literal('ConfigureGitHubReleaseSource'), payload: z.strictObject({
+    sourceId: id, repository: githubRepository, intervalMs: positive.min(300_000), maxAgeMs: positive,
+  }) }),
+  existing.extend({ type: z.literal('RevokeGitHubReleaseSource'), payload: z.strictObject({ sourceId: id }) }),
+  existing.extend({ type: z.literal('RebaselineGitHubReleaseSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('PauseProject'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('ResumeProject'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('BeginResponsibilityTransfer'), payload: z.strictObject({

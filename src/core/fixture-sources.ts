@@ -82,8 +82,11 @@ export function ingestFixtureSource(db: DatabaseSync, ownerId: string, sourceId:
 export function fixtureSources(db: DatabaseSync, ownerId: string) {
   return db.prepare(`SELECT s.id, s.cursor, s.last_received_at AS lastReceivedAt,
       CASE WHEN s.highest_sequence>s.cursor THEN s.highest_sequence END AS replayThrough,
+      CASE WHEN ext.source_id IS NULL THEN 'fixture' ELSE 'github_releases' END AS kind,
+      ext.repository,ext.health,ext.next_poll_at AS nextPollAt,ext.last_checked_at AS lastCheckedAt,
       (SELECT count(*) FROM fixture_source_grants g WHERE g.owner_id=s.owner_id AND g.source_id=s.id) AS grantCount
-    FROM fixture_sources s WHERE s.owner_id=? ORDER BY s.id`).all(ownerId);
+    FROM fixture_sources s LEFT JOIN github_release_sources ext ON ext.owner_id=s.owner_id AND ext.source_id=s.id
+    WHERE s.owner_id=? ORDER BY s.id`).all(ownerId);
 }
 
 const observationFields = `o.source_id AS sourceId, o.event_id AS eventId, i.source_sequence AS sourceSequence,
