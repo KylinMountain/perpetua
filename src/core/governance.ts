@@ -8,6 +8,7 @@ import type {
 import type { Storage } from './storage.js';
 import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
 import { configureOwnerAttention, ownerAttentionDigests, produceOwnerAttention } from './owner-attention.js';
+import { planningMemories, planMemoryRefsCurrent, projectMemoryHistory, recordProjectMemory, withdrawProjectMemory } from './project-memory.js';
 import { exclusiveFixtureSourceStatus, fixtureObservations, fixtureSources, ingestFixtureSource, planObservationsCurrent, planningObservations,
   revokeFixtureSourceGrant, setFixtureSourceGrant } from './fixture-sources.js';
 import { acceptsLocalTask, holdLocalPlacement, isFreshLocalOffer, localFixtureNode,
@@ -245,15 +246,17 @@ export class Governance {
       if (cadence.next !== null) this.wake(scope, cadence.next, 'commitment_window');
       const goals = this.goals(scope, now);
       const observations = planningObservations(db, scope, now);
+      const memories = planningMemories(db, scope, now);
       this.recordEvent(scope, 'planning.claimed', token, {
         generation, projectVersion: row.version, responsibility, reasons, dueAt,
         observations: observations.map(({ sourceId, eventId }) => ({ sourceId, eventId })),
+        memoryIds: memories.map(memory => memory.memoryId),
         ...(row.claim_token ? { interruptedClaim: row.claim_token } : {}),
         ...(reasons.includes('scheduled_review') && dueAt < now ? { missedWindow: { from: dueAt, to: now } } : {}),
       }, now);
       return {
         ...scope, token, generation, project: fromRow(row), responsibility,
-        goals, reasons, observations,
+        goals, reasons, observations, memories,
         authorizedGoalIds: goals.filter(goal => this.mandate(scope, goal.id, now, goal.criteria.kind)).map(goal => goal.id),
       };
     });
@@ -281,6 +284,12 @@ export class Governance {
         observation.sourceId !== input.observations[index].sourceId || observation.eventId !== input.observations[index].eventId)) {
         this.recordEvent(input, 'planning.stale', input.token, { generation: input.generation, reason: 'observations_changed' }, now);
         this.wake(input, now, 'observations_changed');
+        return false;
+      }
+      const memories = planningMemories(db, input, now);
+      if (memories.length !== input.memories.length || memories.some((memory, index) => memory.memoryId !== input.memories[index].memoryId)) {
+        this.recordEvent(input, 'planning.stale', input.token, { generation: input.generation, reason: 'memories_changed' }, now);
+        this.wake(input, now, 'memories_changed');
         return false;
       }
       this.scheduleMeasurements(input, now);
@@ -320,6 +329,8 @@ export class Governance {
       for (const observation of observations) {
         attach.run(input.ownerId, input.projectId, planId, observation.sourceId, observation.eventId);
       }
+      const attachMemory = db.prepare('INSERT INTO plan_memory_refs VALUES (?,?,?,?)');
+      for (const memory of memories) attachMemory.run(input.ownerId, input.projectId, planId, memory.memoryId);
       return true;
     });
   }
@@ -598,6 +609,7 @@ export class Governance {
       .get(scope.ownerId, scope.projectId, row.goal_id);
     if (goal?.version !== row.goal_version) return false;
     if (!planObservationsCurrent(this.storage.db, scope, row.plan_id, now)) return false;
+    if (!planMemoryRefsCurrent(this.storage.db, scope, row.plan_id, now)) return false;
     if (row.commitment_id && !this.storage.db.prepare(`SELECT 1 FROM commitment_windows
       WHERE owner_id=? AND project_id=? AND goal_id=? AND goal_version=? AND commitment_id=? AND task_id=? AND window_start<=? AND window_end>?`)
       .get(scope.ownerId, scope.projectId, row.goal_id, row.goal_version, row.commitment_id, row.task_id, now, now)) return false;
@@ -938,6 +950,10 @@ export class Governance {
     return ownerAttentionDigests(this.storage.db, ownerId, after, limit);
   }
 
+  memories(ownerId: string, after: number, limit = 100) {
+    return projectMemoryHistory(this.storage.db, ownerId, this.clock.now(), after, limit);
+  }
+
   attentionPolicy(ownerId: string) {
     return this.storage.db.prepare(`SELECT interval_ms AS intervalMs,time_zone AS timeZone,quiet_start AS quietStartMinute,
       quiet_end AS quietEndMinute,daily_limit AS dailyLimit,max_decisions AS maxDecisionsPerDigest,next_at AS nextAt
@@ -1094,7 +1110,7 @@ export class Governance {
     }
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
-    if (pendingTransfer && !['CancelResponsibilityTransfer', 'RevokeMandate', 'RevokeFixtureSource',
+    if (pendingTransfer && !['CancelResponsibilityTransfer', 'RevokeMandate', 'RevokeFixtureSource', 'WithdrawProjectMemory',
       'ReconcileDshDispatch', 'RecheckFixturePublication'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
     }
@@ -1255,6 +1271,19 @@ export class Governance {
         if (project.state === 'draft') return deny('project_not_activated');
         setFixtureSourceGrant(db, scope, command.payload.sourceId, command.payload.maxAgeMs);
         break;
+      case 'RecordProjectMemory': {
+        const error = recordProjectMemory(db, scope, command.payload, now);
+        if (error) return deny(error);
+        const { memoryId, kind, observedAt, validUntil, evidenceDigest, supersedesId } = command.payload;
+        this.recordEvent(scope, 'memory.recorded', memoryId, { kind, observedAt, validUntil, evidenceDigest, supersedesId }, now);
+        break;
+      }
+      case 'WithdrawProjectMemory': {
+        const { memoryId } = command.payload;
+        if (!withdrawProjectMemory(db, scope, memoryId, now)) return deny('memory_not_available');
+        this.recordEvent(scope, 'memory.withdrawn', memoryId, {}, now);
+        break;
+      }
       case 'ReconcileDshDispatch': {
         const { dispatchId, operationId, evidenceDigest, finding } = command.payload;
         const target = db.prepare(`SELECT 1 FROM dispatches d JOIN tasks t ON t.id=d.task_id

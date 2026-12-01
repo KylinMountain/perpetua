@@ -123,6 +123,8 @@ export function controlServer(governance: Governance, config: { ownerId: string;
           case '/v1/attention':
             return json(response, 200, { policy: governance.attentionPolicy(config.ownerId),
               digests: governance.attention(config.ownerId, cursor(url)) });
+          case '/v1/memories':
+            return json(response, 200, { memories: governance.memories(config.ownerId, cursor(url)) });
         }
       }
       json(response, 404, { error: 'not_found' });

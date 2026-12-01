@@ -4,11 +4,12 @@ import { mkdir, open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { id, systemClock } from './domain.js';
-import type { Clock, Execution, ExecutionResult, Goal, MetricReceipt, Plan, PublicationReceipt, SourceObservation,
+import type { Clock, Execution, ExecutionResult, Goal, MetricReceipt, Plan, ProjectMemory, PublicationReceipt, SourceObservation,
   VerificationInput, VerificationResult } from './domain.js';
 import type { Governance } from './governance.js';
 
-type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[] };
+type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[];
+  memories: ProjectMemory[] };
 type Planner = (snapshot: Snapshot) => Promise<Plan | { wait: string }>;
 export type AdapterControl = { signal?: AbortSignal; recordSession(sessionId: string): boolean };
 type Adapter = { start(execution: Execution, control: AdapterControl): Promise<ExecutionResult> };
@@ -185,6 +186,7 @@ export class Runtime {
     try {
       plan = await this.planner(structuredClone({
         goals: input.goals, reasons: input.reasons, authorizedGoalIds: input.authorizedGoalIds, observations: input.observations,
+        memories: input.memories,
       }));
     } catch {
       plan = { wait: 'planning_error' };

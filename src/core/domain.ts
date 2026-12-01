@@ -88,6 +88,11 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     timeZone: z.string().min(1).max(100),
     quietHours: z.strictObject({ startMinute: nat.max(1439), endMinute: nat.max(1439) }).optional(),
   }) }),
+  existing.extend({ type: z.literal('RecordProjectMemory'), payload: z.strictObject({
+    memoryId: id, kind: z.enum(['fact', 'hypothesis']), text: description,
+    observedAt: nat, validUntil: positive, evidenceDigest: sha256, supersedesId: id.optional(),
+  }) }),
+  existing.extend({ type: z.literal('WithdrawProjectMemory'), payload: z.strictObject({ memoryId: id }) }),
 ]);
 
 export function ownerCommandJsonSchema() {
@@ -111,6 +116,9 @@ export type FixtureSourceEvent = z.infer<typeof fixtureSourceEventSchema>;
 export type SourceObservation = {
   sourceId: string; eventId: string; sourceSequence: number; evidenceDigest: string; text: string;
   observedAt: number; capturedAt: number; freshUntil: number;
+};
+export type ProjectMemory = {
+  memoryId: string; kind: 'fact' | 'hypothesis'; text: string; observedAt: number; validUntil: number; evidenceDigest: string;
 };
 export type OwnerCommand = z.infer<typeof ownerCommandSchema>;
 export type Criterion = z.infer<typeof criterionSchema>;
@@ -167,6 +175,7 @@ export type PlanningInput = ProjectScope & {
   goals: Goal[];
   reasons: string[];
   observations: SourceObservation[];
+  memories: ProjectMemory[];
   authorizedGoalIds: string[];
   responsibility: { id: string; employeeId: string; generation: number };
 };

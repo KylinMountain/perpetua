@@ -699,6 +699,28 @@ const migrations = [
     FOREIGN KEY(owner_id,project_id,publication_id) REFERENCES publications(owner_id,project_id,id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE project_memories (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL, project_id TEXT NOT NULL, id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('fact','hypothesis')), body TEXT,
+    observed_at INTEGER NOT NULL, valid_until INTEGER NOT NULL CHECK(valid_until>observed_at),
+    evidence_digest TEXT NOT NULL, supersedes_id TEXT, recorded_at INTEGER NOT NULL, withdrawn_at INTEGER,
+    UNIQUE(owner_id,project_id,id),
+    UNIQUE(owner_id,project_id,supersedes_id),
+    CHECK((withdrawn_at IS NULL AND body IS NOT NULL) OR (withdrawn_at IS NOT NULL AND body IS NULL)),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id),
+    FOREIGN KEY(owner_id,project_id,supersedes_id) REFERENCES project_memories(owner_id,project_id,id)
+  ) STRICT;
+  CREATE INDEX project_memory_owner_cursor ON project_memories(owner_id,sequence);
+  CREATE INDEX project_memory_planning ON project_memories(owner_id,project_id,sequence DESC);
+
+  CREATE TABLE plan_memory_refs (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, plan_id TEXT NOT NULL, memory_id TEXT NOT NULL,
+    PRIMARY KEY(owner_id,project_id,plan_id,memory_id),
+    FOREIGN KEY(owner_id,project_id,plan_id) REFERENCES plans(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,memory_id) REFERENCES project_memories(owner_id,project_id,id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {
