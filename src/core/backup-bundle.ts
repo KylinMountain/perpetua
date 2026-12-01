@@ -6,17 +6,22 @@ import { backup, DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
 import { freezeRestoredDatabase, recoveryState } from './recovery-state.js';
+import { captureManagedTargets, hasManagedServices, managedServices, managedTargetDirectory, managedTargetFile,
+  managedTargetSchema } from './backup-managed-targets.js';
+import type { ManagedTarget } from './backup-managed-targets.js';
 
 const databaseName = 'employee.sqlite';
 const artifactsName = 'employee-artifacts';
 const manifestName = 'manifest.json';
 const fingerprintSchema = z.strictObject({ bytes: z.number().int().nonnegative(), sha256: z.string().regex(/^[0-9a-f]{64}$/) });
-const manifestSchema = z.strictObject({
-  version: z.literal(1),
+const bundleFields = z.strictObject({
   schemaVersion: z.number().int().positive(),
   database: fingerprintSchema,
   artifacts: z.array(fingerprintSchema.extend({ ref: id })),
 });
+const targetsSchema = z.array(managedTargetSchema);
+const manifestSchema = z.discriminatedUnion('version', [bundleFields.extend({ version: z.literal(1) }),
+  bundleFields.extend({ version: z.literal(2), managedTargets: targetsSchema })]);
 type Manifest = z.infer<typeof manifestSchema>;
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
@@ -62,6 +67,8 @@ function artifactReferences(db: DatabaseSync) {
   return db.prepare(`SELECT artifact_ref AS ref, evidence_hash AS digest FROM evaluations WHERE artifact_ref IS NOT NULL
     UNION SELECT artifact_ref, NULL FROM dispatches WHERE artifact_ref IS NOT NULL
     UNION SELECT operation_id, NULL FROM dispatches WHERE state='running' AND dsh_session_id IS NOT NULL
+    ${hasManagedServices(db) ? `UNION SELECT d.operation_id,NULL FROM dispatches d JOIN local_deployments x ON x.task_id=d.task_id
+      JOIN tasks t ON t.id=d.task_id WHERE t.state IN ('running','verifying','unknown') AND d.launch_committed_at IS NOT NULL` : ''}
     ORDER BY ref`).all();
 }
 
@@ -99,11 +106,29 @@ export async function verifyBackupBundle(directory: string): Promise<Manifest> {
   try {
     if (readSchemaVersion(db) !== manifest.schemaVersion) throw new Error('Backup schema version mismatch');
     verifyReferences(db, manifest);
+    if (manifest.version === 2) {
+      const observed = targetsSchema.parse(await captureManagedTargets(db, artifacts));
+      if (JSON.stringify(observed) !== JSON.stringify(manifest.managedTargets)) throw new Error('Backup managed target inventory mismatch');
+    }
   } finally {
     db.close();
   }
   for (const artifact of manifest.artifacts) await check(join(artifacts, artifact.ref), artifact);
   return manifest;
+}
+
+async function copyArtifact(source: string, destination: string) {
+  const file = await open(source, readFlags).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (!file) return false;
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > 65_536) throw new Error('Invalid finalized Employee artifact');
+    await writeFile(destination, await file.readFile(), { mode: 0o600, flag: 'wx' });
+    return true;
+  } finally { await file.close(); }
 }
 
 // The caller holds the exclusive daemon directory lock for the entire copy.
@@ -117,10 +142,13 @@ export async function createBackupBundle(source: string, destination: string): P
       const snapshot = new DatabaseSync(database);
       let schemaVersion: number;
       let references: ReturnType<typeof artifactReferences>;
+      let managedTargets: ManagedTarget[];
+      const sourceArtifacts = join(dirname(source), artifactsName);
       try {
         snapshot.exec('PRAGMA journal_mode=DELETE');
         schemaVersion = readSchemaVersion(snapshot);
         references = artifactReferences(snapshot);
+        managedTargets = await captureManagedTargets(snapshot, sourceArtifacts);
       } finally {
         snapshot.close();
       }
@@ -128,24 +156,17 @@ export async function createBackupBundle(source: string, destination: string): P
       await mkdir(targetArtifacts, { mode: 0o700 });
       const artifacts: Manifest['artifacts'] = [];
       for (const ref of new Set(references.map(row => id.parse(row.ref)))) {
-        const original = join(dirname(source), artifactsName, ref);
-        const file = await open(original, readFlags)
-          .catch((error: NodeJS.ErrnoException) => {
-            if (error.code !== 'ENOENT') throw error;
-            return undefined;
-          });
-        if (!file) continue;
         const target = join(targetArtifacts, ref);
-        try {
-          const stat = await file.stat();
-          if (!stat.isFile() || stat.size > 65_536) throw new Error('Invalid finalized Employee artifact');
-          await writeFile(target, await file.readFile(), { mode: 0o600, flag: 'wx' });
-        } finally {
-          await file.close();
-        }
-        artifacts.push({ ref, ...await fingerprint(target) });
+        if (await copyArtifact(join(sourceArtifacts, ref), target)) artifacts.push({ ref, ...await fingerprint(target) });
       }
-      const manifest = manifestSchema.parse({ version: 1, schemaVersion, database: await fingerprint(database), artifacts });
+      const targetFiles = managedTargets.filter(managedTargetFile);
+      if (targetFiles.length) await mkdir(join(targetArtifacts, managedTargetDirectory), { mode: 0o700 });
+      for (const target of targetFiles) {
+        if (!await copyArtifact(join(sourceArtifacts, managedTargetDirectory, target.key),
+          join(targetArtifacts, managedTargetDirectory, target.key))) throw new Error('Managed target disappeared during backup');
+      }
+      const extended = managedTargets.length ? { version: 2, managedTargets } : { version: 1 };
+      const manifest = manifestSchema.parse({ ...extended, schemaVersion, database: await fingerprint(database), artifacts });
       await writeFile(join(destination, manifestName), JSON.stringify(manifest) + '\n', { mode: 0o600, flag: 'wx' });
       return await verifyBackupBundle(destination);
     } catch (error) {
@@ -162,7 +183,11 @@ export async function stageBackupRestore(source: string, destination: string) {
   const stage = await mkdtemp(join(dirname(destination), '.employee-restore-'));
   try {
     await mkdir(join(stage, artifactsName), { mode: 0o700 });
-    for (const name of [databaseName, manifestName, ...manifest.artifacts.map(item => join(artifactsName, item.ref))]) {
+    const targets = manifest.version === 2 ? manifest.managedTargets : undefined;
+    const targetFiles = (targets ?? []).filter(managedTargetFile);
+    if (targetFiles.length) await mkdir(join(stage, artifactsName, managedTargetDirectory), { mode: 0o700 });
+    for (const name of [databaseName, manifestName, ...manifest.artifacts.map(item => join(artifactsName, item.ref)),
+      ...targetFiles.map(item => join(artifactsName, managedTargetDirectory, item.key))]) {
       await copyFile(join(source, name), join(stage, name), constants.COPYFILE_EXCL);
     }
     const copied = await verifyBackupBundle(stage);
@@ -171,7 +196,7 @@ export async function stageBackupRestore(source: string, destination: string) {
     const db = new DatabaseSync(file);
     let state;
     try {
-      state = freezeRestoredDatabase(db, manifest.database.sha256);
+      state = freezeRestoredDatabase(db, manifest.database.sha256, targets);
     } finally {
       db.close();
     }
@@ -179,7 +204,7 @@ export async function stageBackupRestore(source: string, destination: string) {
     await rename(join(stage, artifactsName), join(destination, artifactsName));
     // Publish the database only after its freeze marker is committed and artifacts are available.
     await link(file, join(destination, databaseName));
-    return { ...state, mode: 'frozen', artifactCount: manifest.artifacts.length };
+    return { ...state, mode: 'frozen', artifactCount: manifest.artifacts.length, ...(targets ? { managedTargetCount: targetFiles.length } : {}) };
   } finally {
     await rm(stage, { force: true, recursive: true });
   }
@@ -196,7 +221,11 @@ export function inspectBackupRestore(directory: string, ownerId: string) {
       (SELECT coalesce(sum(r.amount),0) FROM reservations r WHERE r.owner_id=p.owner_id AND r.project_id=p.id
         AND r.state IN ('held','pending_reconciliation')) AS reservedUnits
       FROM projects p WHERE p.owner_id=? ORDER BY p.id`).all(ownerId);
-    return { ...state, mode: 'frozen', projects };
+    const targets = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='employee_recovery_targets'").get()
+      ? db.prepare("SELECT target FROM employee_recovery_targets WHERE json_extract(target,'$.ownerId')=? ORDER BY rowid").all(ownerId)
+        .map(row => managedTargetSchema.parse(JSON.parse(String(row.target))))
+      : managedServices(db).filter(service => service.ownerId === ownerId).map(service => ({ ...service, state: 'legacy_unpacked' }));
+    return { ...state, mode: 'frozen', projects, ...(targets.length ? { managedTargets: targets } : {}) };
   } finally {
     db.close();
   }

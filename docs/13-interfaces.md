@@ -37,6 +37,8 @@ Owner 用 `AuthorizeFixtureExperiment` 冻结模拟发布实验，提交 `experi
 
 `perpetual employee restore-backup BUNDLE NEW_DIRECTORY` 可将已验证的备份恢复到新目录。恢复副本记录来源摘要及新控制端世代，数据库持久冻结。用 `perpetual employee recovery-status DIRECTORY` 只读查看历史项目状态、待核对派发和预算预留。冻结副本拒绝启动 daemon。
 
+有托管清单的备份采用 v2 清单，包含 `managedTargets`。每项区分已验证文件、已落地待核对文件、应存在但缺失的文件和从未部署的服务。`verify-backup` 核对文件、操作证据及 SQLite 记录的关系。`restore-backup` 将已记录的文件恢复到新目录，`recovery-status` 显示所属 Owner 的托管清单证据和最近已验证部署。v1 备份仍可恢复，已有服务的托管文件覆盖状态显示 `legacy_unpacked`。
+
 Owner 用 `BeginResponsibilityTransfer` 发起本地转交。参数包含 `transferId`、接收方 `targetEmployeeId`、`expiresAt` 和 `acceptanceDigest`。凭据为 32 个随机字节编码成小写十六进制，摘要为该凭据字符串的 SHA-256。接收方在本机请求 `POST /v1/responsibility-transfers/{transferId}/accept`，将凭据作为 Bearer token。它仅授权该次接任。待确认期间停止领取新计划和派发，已经启动的工作须完成验收或核对后才能接任。过期的转交保持冻结，Owner 可用 `CancelResponsibilityTransfer` 取消并恢复原责任人的调度。
 
 Owner 用 `DecideCommitment` 裁决本项目仍待兑现的承诺，提交 `commitmentId`、`disposition`（`waived` 或 `cancelled`）和 `reason`，并提供当前项目版本。裁决是终态。项目状态显示裁决原因和时间，经营报告在 `closedCommitments` 单列本期裁决。

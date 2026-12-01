@@ -18,8 +18,9 @@ export type Deployment = {
   content: string; release_digest: string; current_deployment_id: string | null; goal_id: string; health_probe_port: number | null;
 };
 
-export function localDeployment(db: DatabaseSync, scope: ProjectScope, field: 'id' | 'task_id', value: string) {
-  return db.prepare(`SELECT d.*,r.content,r.digest AS release_digest,s.current_deployment_id,s.goal_id,s.health_probe_port
+export function localDeployment(db: DatabaseSync, scope: ProjectScope, field: 'id' | 'task_id', value: string, legacyManifest = false) {
+  return db.prepare(`SELECT d.*,r.content,r.digest AS release_digest,s.current_deployment_id,s.goal_id,
+      ${legacyManifest ? 'NULL AS health_probe_port' : 's.health_probe_port'}
     FROM local_deployments d JOIN local_releases r ON r.owner_id=d.owner_id AND r.project_id=d.project_id AND r.service_id=d.service_id AND r.id=d.release_id
     JOIN managed_local_services s ON s.owner_id=d.owner_id AND s.project_id=d.project_id AND s.id=d.service_id
     WHERE d.owner_id=? AND d.project_id=? AND d.${field}=?`).get(scope.ownerId, scope.projectId, value) as Deployment | undefined;
@@ -62,7 +63,7 @@ function targetPath(directory: string, scope: ProjectScope, serviceId: string) {
 
 type Manifest = LocalDeploymentRequest & { operationId: string; content: string };
 
-async function readManifest(path: string): Promise<{ record: Manifest; bytes: Buffer }> {
+export async function readDeploymentManifest(path: string): Promise<{ record: Manifest; bytes: Buffer }> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const size = (await file.stat());
@@ -97,7 +98,7 @@ export async function applyLocalDeployment(directory: string, execution: Executi
     if (await realpath(dirname(target)) !== join(await realpath(directory), 'managed-local')) {
       return { state: 'unknown', localStopped: true };
     }
-    const current = await readManifest(target).catch(error => {
+    const current = await readDeploymentManifest(target).catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
     });
@@ -147,8 +148,8 @@ export async function verifyLocalDeployment(directory: string, input: Verificati
   try {
     const path = targetPath(directory, input, expected.serviceId);
     if (await realpath(dirname(path)) !== join(await realpath(directory), 'managed-local')) return { verdict: 'failed', reason: 'invalid_artifact' };
-    const [{ bytes, record }, applied] = await Promise.all([readManifest(join(directory, id.parse(input.artifactRef))),
-      readManifest(path)]);
+    const [{ bytes, record }, applied] = await Promise.all([readDeploymentManifest(join(directory, id.parse(input.artifactRef))),
+      readDeploymentManifest(path)]);
     if (!bytes.equals(applied.bytes) || !matchesDeployment(record, expected) || record.operationId !== input.artifactRef
       || typeof record.content !== 'string' || manifestDigest(record.content) !== expected.releaseDigest) {
       return { verdict: 'failed', reason: 'criteria_mismatch' };
@@ -156,7 +157,7 @@ export async function verifyLocalDeployment(directory: string, input: Verificati
     const evidenceHash = createHash('sha256').update(bytes).digest('hex');
     if (expected.runbook === localDeploymentRunbook) return { verdict: 'accepted', evidenceHash, deployment: expected };
     const deploymentHealthDigest = await probeProcess(input, expected, configuredPort);
-    if (!deploymentHealthDigest || !bytes.equals((await readManifest(path)).bytes)) {
+    if (!deploymentHealthDigest || !bytes.equals((await readDeploymentManifest(path)).bytes)) {
       return { verdict: 'failed', reason: 'process_health_unverified' };
     }
     return { verdict: 'accepted', evidenceHash, deployment: expected, deploymentHealthDigest };

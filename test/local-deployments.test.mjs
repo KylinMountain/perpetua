@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
-import { fork, spawn } from 'node:child_process';
+import { execFile, fork, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { Governance } from '../dist/core/governance.js';
 import { FixtureAdapter, FixtureVerifier } from '../dist/core/runtime.js';
 import { Storage } from '../dist/core/storage.js';
+
+const exec = promisify(execFile);
 
 test('local deployment switches the managed manifest, reconciles after restart, and verifies rollback as a new action', async t => {
   const root = mkdtempSync(join(tmpdir(), 'perpetua-deployment-'));
@@ -123,6 +126,90 @@ test('local deployment switches the managed manifest, reconciles after restart, 
   assert.equal(readFileSync(outside, 'utf8'), 'unmanaged content');
   assert.equal(send('RecheckLocalDeployment', { deploymentId: 'unsafe-target' }).verdict, 'allow');
   assert.ok(kernel.nextLocalDeploymentCheck());
+});
+
+test('backup and frozen restore keep managed files, verified pointers, and in-flight deployment evidence distinct', { timeout: 10000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'perpetua-managed-restore-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, 'employee.sqlite');
+  const artifacts = join(root, 'employee-artifacts');
+  const storage = await Storage.open(path);
+  const clock = { now: () => 1000 };
+  const kernel = new Governance(storage, clock);
+  const worker = new FixtureAdapter(artifacts, clock);
+  const verifier = new FixtureVerifier(artifacts);
+  let version;
+  let serial = 0;
+  const send = (type, payload) => {
+    const result = kernel.command('owner', { type, payload, projectId: 'garden', version: 1, commandId: `snapshot-${++serial}`,
+      ...(version ? { expectedVersion: version } : {}) });
+    assert.equal(result.verdict, 'allow', result.reason);
+    version = result.entityVersion;
+  };
+  const issue = async (serviceId, deploymentId, commit) => {
+    send('RegisterLocalRelease', { serviceId, releaseId: deploymentId, content: `Configuration ${deploymentId}` });
+    send('ProposeLocalDeployment', { serviceId, releaseId: deploymentId, deploymentId, expiresAt: 10_000 });
+    const proposal = kernel.status('owner')[0].deployments.find(item => item.id === deploymentId);
+    send('ApproveLocalDeployment', { deploymentId, digest: proposal.digest });
+    const execution = kernel.claimExecution();
+    assert.equal(kernel.authorizeExecution(execution), true);
+    const reply = await worker.start(execution);
+    assert.equal(reply.state, 'succeeded');
+    if (commit) {
+      assert.equal(kernel.submitExecution(execution, reply), true);
+      const validation = kernel.nextVerification();
+      assert.equal(kernel.submitVerification(validation, await verifier.verify(validation)), true);
+    }
+    return execution.operationId;
+  };
+  let pending;
+  try {
+    send('CreateProject', { title: 'Garden', workspace: '/fixture' });
+    send('ActivateCharter', { purpose: 'Restore local service evidence', reportIntervalMs: 60_000 });
+    send('SetGoal', { goalId: 'restore', title: 'Restore', baseline: 'None', target: 'Restored',
+      criteria: { kind: 'fixtureValue', expected: 'fixture' }, reviewIntervalMs: 2_000 });
+    send('SetBudget', { units: 4 });
+    for (const serviceId of ['first', 'second', 'unused']) send('RegisterLocalService', { serviceId, goalId: 'restore' });
+    await issue('first', 'a1', true);
+    await issue('second', 'b1', true);
+    pending = await issue('first', 'a2', false);
+  } finally { storage.close(); }
+  const env = { ...process.env, PERPETUA_EMPLOYEE_DB: path, PERPETUA_OWNER_ID: 'owner', PERPETUA_CONTROL_TOKEN: 'snapshot-test' };
+  const cli = async (...args) => JSON.parse((await exec(process.execPath, ['dist/cli.js', 'employee', ...args], { env })).stdout);
+  const bundle = join(root, 'bundle');
+  const manifest = await cli('backup', bundle);
+  assert.equal(manifest.version, 2);
+  assert.deepEqual(manifest.managedTargets.map(target => [target.serviceId, target.state, target.verifiedDeploymentId]),
+    [['first', 'pending', 'a1'], ['second', 'verified', 'b1'], ['unused', 'not_deployed', null]]);
+  assert.equal(manifest.managedTargets[0].operationId, pending);
+  assert.ok(manifest.artifacts.some(item => item.ref === pending));
+  assert.deepEqual(await cli('verify-backup', bundle), manifest);
+  const restored = join(root, 'restore');
+  const recovery = await cli('restore-backup', bundle, restored);
+  assert.equal(recovery.mode, 'frozen');
+  assert.equal(recovery.managedTargetCount, 2);
+  const inspect = await cli('recovery-status', restored);
+  assert.deepEqual(inspect.managedTargets, manifest.managedTargets);
+  const [first, second] = manifest.managedTargets;
+  const file = (dir, item) => join(dir, 'employee-artifacts', 'managed-local', item.key);
+  for (const target of [first, second]) assert.ok(readFileSync(file(restored, target)).equals(readFileSync(file(bundle, target))));
+  await assert.rejects(Storage.open(join(restored, 'employee.sqlite')), /frozen for reconciliation/);
+
+  const legacy = join(root, 'legacy');
+  cpSync(bundle, legacy, { recursive: true });
+  const { managedTargets: excluded, ...v1 } = manifest;
+  rmSync(join(legacy, 'employee-artifacts', 'managed-local'), { recursive: true });
+  writeFileSync(join(legacy, 'manifest.json'), JSON.stringify({ ...v1, version: 1 }));
+  const oldRestore = join(root, 'old-restore');
+  await cli('restore-backup', legacy, oldRestore);
+  assert.ok((await cli('recovery-status', oldRestore)).managedTargets.every(target => target.state === 'legacy_unpacked'));
+
+  unlinkSync(file(root, second));
+  const missing = await cli('backup', join(root, 'missing-target'));
+  assert.equal(missing.managedTargets[1].state, 'missing');
+  writeFileSync(file(bundle, first), readFileSync(file(bundle, second)));
+  await assert.rejects(cli('verify-backup', bundle), /Managed target/);
+  await assert.rejects(cli('restore-backup', bundle, join(root, 'invalid-target')), /Managed target/);
 });
 
 test('the daemon verifies the exact version served by a separate process before changing its current deployment', { timeout: 10000 }, async t => {
