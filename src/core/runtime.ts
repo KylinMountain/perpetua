@@ -143,13 +143,24 @@ export class Runtime {
     const execution = this.governance.claimExecution();
     if (!execution) return false;
     if (!this.governance.authorizeExecution(execution)) return true;
+    const stop = execution.dshText ? new AbortController() : undefined;
+    const watcher = stop && setInterval(() => {
+      try {
+        if (!this.governance.dshExecutionMayContinue(execution)) stop.abort();
+      } catch {
+        stop.abort();
+      }
+    }, 100);
+    const executionSignal = stop ? (signal ? AbortSignal.any([signal, stop.signal]) : stop.signal) : signal;
     let result: ExecutionResult;
     try {
       result = await this.adapter.start(execution, {
-        signal, recordSession: sessionId => this.governance.recordDshSession(execution, sessionId),
+        signal: executionSignal, recordSession: sessionId => this.governance.recordDshSession(execution, sessionId),
       });
     } catch {
       result = { state: 'unknown' };
+    } finally {
+      if (watcher) clearInterval(watcher);
     }
     this.governance.submitExecution(execution, result);
     return true;

@@ -112,6 +112,7 @@ export class Governance {
       const tasks = db.prepare(`SELECT t.id, t.goal_id AS goalId, t.goal_version AS goalVersion,
         CASE WHEN t.state='unknown' THEN 'blocked' ELSE t.state END AS state,
         d.state AS dispatchState, pl.state AS placementState, pl.node_id AS nodeId,d.dsh_session_id AS dshSessionId,
+        d.stop_requested_at AS stopRequestedAt,
         t.updated_at AS updatedAt FROM tasks t
         LEFT JOIN dispatches d ON d.id=(SELECT x.id FROM dispatches x WHERE x.task_id=t.id ORDER BY x.attempt DESC LIMIT 1)
         LEFT JOIN local_placements pl ON pl.dispatch_id=d.id
@@ -659,7 +660,8 @@ export class Governance {
       const now = this.clock.now();
       const row = db.prepare(`SELECT d.dsh_session_id FROM dispatches d JOIN tasks t ON t.id=d.task_id
         WHERE d.id=? AND d.owner_id=? AND d.project_id=? AND d.operation_id=? AND d.lease_epoch=?
-          AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='running' AND json_extract(t.criteria,'$.kind')='dshText'`)
+          AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='running' AND d.stop_requested_at IS NULL
+          AND json_extract(t.criteria,'$.kind')='dshText'`)
         .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId, execution.epoch,
           execution.leaseOwner, now);
       if (!row) return false;
@@ -670,11 +672,19 @@ export class Governance {
     });
   }
 
+  dshExecutionMayContinue(execution: Execution): boolean {
+    return !!this.storage.db.prepare(`SELECT 1 FROM dispatches
+      WHERE id=? AND owner_id=? AND project_id=? AND operation_id=? AND lease_epoch=? AND lease_owner=?
+        AND lease_expires_at>? AND state='running' AND stop_requested_at IS NULL`)
+      .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
+        execution.epoch, execution.leaseOwner, this.clock.now());
+  }
+
   submitExecution(execution: Execution, result: ExecutionResult): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
-      const row = db.prepare(`SELECT d.task_id AS taskId,d.dsh_session_id,json_extract(t.criteria,'$.kind') AS kind
+      const row = db.prepare(`SELECT d.task_id AS taskId,d.dsh_session_id,d.stop_requested_at,json_extract(t.criteria,'$.kind') AS kind
         FROM dispatches d JOIN tasks t ON t.id=d.task_id
         WHERE d.id=? AND d.owner_id=? AND d.project_id=?
         AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='running'`)
@@ -686,6 +696,11 @@ export class Governance {
       if (placement?.state !== 'held' || placement.nodeId !== execution.placement.nodeId
         || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
       const taskId = String(row.taskId);
+      if (row.stop_requested_at !== null) {
+        this.markUnknown(execution, execution.dispatchId, taskId, now,
+          result.state === 'succeeded' || result.localStopped === true);
+        return true;
+      }
       if (result.state === 'unknown' || (execution.dshText && !row.dsh_session_id) || result.artifactRef !== execution.operationId
         || !Number.isSafeInteger(result.used) || result.used < 0) {
         this.markUnknown(execution, execution.dispatchId, taskId, now, result.state === 'unknown' && result.localStopped === true);
@@ -1073,6 +1088,13 @@ export class Governance {
           WHERE owner_id=? AND project_id=? AND goal_id=? AND revoked_at IS NULL`)
           .run(now, ownerId, projectId, command.payload.goalId).changes) return deny('active_mandate_not_found');
         this.cancelQueuedForGoal(scope, command.payload.goalId, 'mandate_revoked', now, true);
+        for (const row of db.prepare(`UPDATE dispatches SET stop_requested_at=?
+          WHERE owner_id=? AND project_id=? AND state='running' AND stop_requested_at IS NULL
+            AND task_id IN (SELECT id FROM tasks WHERE owner_id=? AND project_id=? AND goal_id=?
+              AND json_extract(criteria,'$.kind')='dshText')
+          RETURNING id`).all(now, ownerId, projectId, ownerId, projectId, command.payload.goalId)) {
+          this.recordEvent(scope, 'dispatch.stop_requested', String(row.id), { reason: 'mandate_revoked' }, now);
+        }
         break;
       case 'GrantFixtureSource':
         if (project.state === 'draft') return deny('project_not_activated');

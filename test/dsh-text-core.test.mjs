@@ -20,13 +20,14 @@ test('the DSH text adapter is opt-in and rejects a non-fixture endpoint', () => 
 });
 
 const binary = process.env.PERPETUA_TEST_DSH_BIN;
-test('the Employee daemon executes authorized DSH text, verifies it independently and preserves interruption without replay', {
+test('the Employee daemon verifies DSH text and stops a revoked execution without replay after restart', {
   skip: !binary || process.platform !== 'darwin', timeout: 25_000,
 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'perpetua-dsh-text-')));
   const processes = new Set();
   const prompts = [];
   const contacted = Promise.withResolvers();
+  const disconnected = Promise.withResolvers();
   const provider = createServer(async (request, response) => {
     const bytes = [];
     for await (const chunk of request) bytes.push(chunk);
@@ -40,6 +41,7 @@ test('the Employee daemon executes authorized DSH text, verifies it independentl
     const hold = JSON.stringify(body.messages).includes('Wait for interruption');
     response.setHeader('content-type', 'text/event-stream');
     if (hold) {
+      response.once('close', () => disconnected.resolve());
       response.flushHeaders();
       contacted.resolve();
       return;
@@ -136,6 +138,9 @@ test('the Employee daemon executes authorized DSH text, verifies it independentl
   await contacted.promise;
   const running = await awaitTaskState('third', 'running');
   assert.match(running.dshSessionId, /^session-/);
+  await owner('RevokeMandate', 'revoke-third', { goalId: 'third' });
+  await awaitTaskState('third', 'blocked');
+  await disconnected.promise;
   daemon.child.kill('SIGTERM');
   assert.equal(await daemon.closed, 0);
   const requests = prompts.length;
@@ -145,6 +150,7 @@ test('the Employee daemon executes authorized DSH text, verifies it independentl
   assert.equal(third.dispatchState, 'unknown');
   assert.equal(third.dshSessionId, running.dshSessionId);
   assert.equal(third.placementState, 'released');
+  assert.ok(third.stopRequestedAt);
   assert.equal(recovered.committedUnits, 3);
   assert.equal(recovered.outcomes.length, 1);
   await delay(600);
@@ -154,6 +160,7 @@ test('the Employee daemon executes authorized DSH text, verifies it independentl
   assert.ok(!JSON.stringify(prompts).includes(ownerToken));
   const events = (await (await fetch(daemon.url + '/events', { headers })).json()).events;
   assert.equal(events.filter(event => event.type === 'dispatch.dsh_session_opened').length, 3);
+  assert.equal(events.filter(event => event.type === 'dispatch.stop_requested').length, 1);
   daemon.child.kill('SIGTERM');
   assert.equal(await daemon.closed, 0);
 });

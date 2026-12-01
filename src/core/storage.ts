@@ -642,6 +642,9 @@ const migrations = [
     WHERE state!='cancelled' AND json_extract(criteria, '$.kind') IN ('fixtureValue','dshText')
       AND json_extract(criteria, '$.commitmentId') IS NULL;
   `,
+  `
+  ALTER TABLE dispatches ADD COLUMN stop_requested_at INTEGER;
+  `,
 ];
 
 export class Storage {
