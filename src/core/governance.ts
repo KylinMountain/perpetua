@@ -211,32 +211,44 @@ export class Governance {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
-      const row = db.prepare(`SELECT p.*, w.generation, w.reasons, w.due_at
+      const row = db.prepare(`SELECT p.*,w.pending,w.generation,w.reasons,w.due_at,w.claim_token,w.claim_due_at,
+          w.claim_reasons,w.claim_generation
         FROM wakeups w JOIN projects p ON p.owner_id=w.owner_id AND p.id=w.project_id
         JOIN responsibilities r ON r.owner_id=p.owner_id AND r.project_id=p.id
-        WHERE p.state='active' AND w.due_at<=? AND (w.claim_expires_at IS NULL OR w.claim_expires_at<=?)
-          AND (w.pending=1 OR w.claim_token IS NOT NULL)
-        ORDER BY min(3, p.priority + max(0, (? - w.due_at)/?)) DESC, w.due_at, p.owner_id, p.id LIMIT 1`)
-        .get(now, now, now, agingMs) as (ProjectRow & { generation: number; reasons: string; due_at: number }) | undefined;
+        WHERE p.state='active' AND (w.claim_expires_at IS NULL OR w.claim_expires_at<=?)
+          AND ((w.pending=1 AND w.due_at<=?) OR w.claim_token IS NOT NULL)
+        ORDER BY min(3, p.priority + max(0, (? - min(w.due_at,coalesce(w.claim_due_at,w.due_at)))/?)) DESC,
+          min(w.due_at,coalesce(w.claim_due_at,w.due_at)),p.owner_id,p.id LIMIT 1`)
+        .get(now, now, now, agingMs) as (ProjectRow & { pending: number; generation: number; reasons: string; due_at: number;
+          claim_token: string | null; claim_due_at: number | null; claim_reasons: string | null; claim_generation: number | null }) | undefined;
       if (!row) return;
       const scope = { ownerId: row.owner_id, projectId: row.id };
       const responsibility = this.responsibility(scope)!;
       const token = randomUUID();
-      db.prepare(`UPDATE wakeups SET pending=0, claim_token=?, claim_expires_at=? WHERE owner_id=? AND project_id=?`)
-        .run(token, timeAfter(now, leaseMs), scope.ownerId, scope.projectId);
+      const consumePending = row.pending === 1 && row.due_at <= now;
+      const dueAt = row.claim_token ? Math.min(row.claim_due_at ?? now, consumePending ? row.due_at : now) : row.due_at;
+      const reasons = [...new Set<string>([
+        ...(row.claim_token ? JSON.parse(row.claim_reasons ?? '["planning_interrupted"]') as string[] : []),
+        ...(consumePending ? JSON.parse(row.reasons) as string[] : []),
+      ])];
+      const generation = consumePending ? row.generation : (row.claim_generation ?? row.generation);
+      db.prepare(`UPDATE wakeups SET pending=?,claim_token=?,claim_expires_at=?,claim_due_at=?,claim_reasons=?,claim_generation=?
+        WHERE owner_id=? AND project_id=?`)
+        .run(consumePending ? 0 : row.pending, token, timeAfter(now, leaseMs), dueAt, JSON.stringify(reasons), generation,
+          scope.ownerId, scope.projectId);
       const cadence = advanceCadences(db, scope, now);
       for (const window of cadence.created) this.recordEvent(scope, 'commitment.window_opened', token, window, now);
       if (cadence.next !== null) this.wake(scope, cadence.next, 'commitment_window');
       const goals = this.goals(scope, now);
-      const reasons = JSON.parse(row.reasons) as string[];
       const observations = planningObservations(db, scope, now);
       this.recordEvent(scope, 'planning.claimed', token, {
-        generation: row.generation, projectVersion: row.version, responsibility, reasons, dueAt: row.due_at,
+        generation, projectVersion: row.version, responsibility, reasons, dueAt,
         observations: observations.map(({ sourceId, eventId }) => ({ sourceId, eventId })),
-        ...(reasons.includes('scheduled_review') && row.due_at < now ? { missedWindow: { from: row.due_at, to: now } } : {}),
+        ...(row.claim_token ? { interruptedClaim: row.claim_token } : {}),
+        ...(reasons.includes('scheduled_review') && dueAt < now ? { missedWindow: { from: dueAt, to: now } } : {}),
       }, now);
       return {
-        ...scope, token, generation: row.generation, project: fromRow(row), responsibility,
+        ...scope, token, generation, project: fromRow(row), responsibility,
         goals, reasons, observations,
         authorizedGoalIds: goals.filter(goal => this.mandate(scope, goal.id, now, goal.criteria.kind)).map(goal => goal.id),
       };
@@ -247,7 +259,8 @@ export class Governance {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
-      const updated = db.prepare(`UPDATE wakeups SET claim_token=NULL, claim_expires_at=NULL
+      const updated = db.prepare(`UPDATE wakeups SET claim_token=NULL,claim_expires_at=NULL,
+          claim_due_at=NULL,claim_reasons=NULL,claim_generation=NULL
         WHERE owner_id=? AND project_id=? AND claim_token=? AND claim_expires_at>?`)
         .run(input.ownerId, input.projectId, input.token, now).changes;
       if (!updated) return false;

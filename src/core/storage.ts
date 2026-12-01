@@ -646,6 +646,16 @@ const migrations = [
   `
   ALTER TABLE dispatches ADD COLUMN stop_requested_at INTEGER;
   `,
+  `
+  ALTER TABLE wakeups ADD COLUMN claim_due_at INTEGER;
+  ALTER TABLE wakeups ADD COLUMN claim_reasons TEXT;
+  ALTER TABLE wakeups ADD COLUMN claim_generation INTEGER;
+  UPDATE wakeups SET (claim_due_at,claim_reasons,claim_generation)=(
+    SELECT json_extract(e.payload,'$.dueAt'),json_extract(e.payload,'$.reasons'),json_extract(e.payload,'$.generation')
+    FROM outbox e WHERE e.owner_id=wakeups.owner_id AND e.project_id=wakeups.project_id
+      AND e.type='planning.claimed' AND e.correlation_id=wakeups.claim_token ORDER BY e.sequence DESC LIMIT 1
+  ) WHERE claim_token IS NOT NULL;
+  `,
 ];
 
 export class Storage {

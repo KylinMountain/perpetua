@@ -268,7 +268,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -286,7 +286,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (14, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (15, 0)');
   } finally {
     reopened.close();
   }
@@ -1620,6 +1620,49 @@ test('an expired recurring claim does not launch or fulfill a prior window with 
   for (let step = 0; step < 12 && await runtime.tick(); step++) assert.ok(step < 11);
   assert.deepEqual(kernel.status('owner')[0].commitments.map(item => [item.dueAt, item.state]),
     [[1_100, 'overdue'], [1_200, 'fulfilled'], [1_400, 'fulfilled']]);
+});
+
+test('v13 upgrade resumes an interrupted planning claim without consuming the next recurring wake', async t => {
+  const path = join(tempdir(t), 'state.sqlite');
+  let now = 1_000;
+  const clock = { now: () => now };
+  const initial = await Storage.open(path);
+  const first = new Governance(initial, clock);
+  const version = setup(first, 'garden', now, ['goal'], ['goal'], 3);
+  assert.equal(first.command('owner', command('SetGoal', 'recurring-restart', {
+    ...goal.payload, goalId: 'goal', kind: 'maintenance', recurrence: { periodMs: 60_000 },
+  }, { expectedVersion: version })).verdict, 'allow');
+  const interrupted = first.claimPlanning();
+  assert.ok(interrupted);
+  const oldResult = await fixturePlanner(interrupted);
+  assert.equal(first.status('owner')[0].wake.dueAt, 61_000);
+  // Re-create the v13 disk shape, where the original claim was kept only in outbox.
+  initial.db.exec(`ALTER TABLE wakeups DROP COLUMN claim_due_at;
+    ALTER TABLE wakeups DROP COLUMN claim_reasons;
+    ALTER TABLE wakeups DROP COLUMN claim_generation;
+    DELETE FROM schema_migrations WHERE version=14;`);
+  initial.close();
+
+  now += 1_000;
+  const reopened = await Storage.open(path);
+  t.after(() => reopened.close());
+  const recovered = new Governance(reopened, clock);
+  recovered.recover();
+  const next = recovered.claimPlanning();
+  assert.ok(next);
+  assert.notEqual(next.token, interrupted.token);
+  assert.equal(next.generation, interrupted.generation);
+  assert.deepEqual(next.reasons, interrupted.reasons);
+  assert.equal(next.goals[0].commitmentId, interrupted.goals[0].commitmentId);
+  assert.equal(recovered.submitPlanning(interrupted, oldResult), false);
+  const result = await fixturePlanner(next);
+  assert.equal(recovered.submitPlanning(next, result), true);
+  assert.equal(recovered.submitPlanning(next, result), false);
+  const project = recovered.status('owner')[0];
+  assert.equal(project.tasks.length, 1);
+  assert.equal(project.committedUnits, 1);
+  assert.equal(project.wake.dueAt, 61_000);
+  assert.equal(recovered.claimPlanning(), undefined);
 });
 
 test('Owner inbox separates pending decisions and risks from immutable periodic briefs', async t => {
