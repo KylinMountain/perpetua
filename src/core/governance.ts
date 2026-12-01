@@ -1,6 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { dshTextAction, fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, localDeploymentRunbook, localHealthDeploymentRunbook, ownerCommandSchema,
-  ownerMessageConfirmationSchema, ownerMessageSchema, planningLeaseMs, planningResultSchema, systemClock, timeAfter } from './domain.js';
+  ownerMessageConfirmationSchema, ownerMessageSchema, planningLeaseMs, planningResultSchema, systemClock, timeAfter, wechatReadRequestSchema } from './domain.js';
 import type {
   Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
@@ -25,6 +25,8 @@ import { dshRequestMandate, eligibleWorkRequests, projectWorkRequests, proposeWo
 import { feedbackReceipts, pendingSupportReviews, recordCustomerFeedback, reviewCustomerFeedback } from './customer-feedback.js';
 import { ownerMessageReceipt, ownerMessages, recordOwnerMessage } from './owner-messages.js';
 import { diagnosePublicationReach, publicationReachReports, recordPublicationEngagement } from './publication-reach.js';
+import { saveWechatRead, validWechatReadDate, wechatGrant, wechatReadHistory } from './wechat-article-reader.js';
+import type { WechatReader } from './wechat-article-reader.js';
 import type { WorkRequestRow } from './work-requests.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
@@ -1506,6 +1508,34 @@ export class Governance {
     return publicationReachReports(this.storage.db, ownerId, after, limit);
   }
 
+  async readWechatArticles(ownerId: string, raw: unknown, adapter?: WechatReader) {
+    const request = wechatReadRequestSchema.parse(raw);
+    const { accountId, publishedOn } = request;
+    const scope = { ownerId, projectId: request.projectId };
+    const db = this.storage.db;
+    const grant = wechatGrant(db, scope, accountId);
+    if (!grant) return { status: 'denied' as const, reason: 'wechat_read_not_granted' };
+    if (adapter?.accountId !== accountId) return { status: 'unavailable' as const, reason: 'wechat_adapter_not_configured' };
+    const now = this.clock.now();
+    if (!validWechatReadDate(publishedOn, now)) return { status: 'invalid' as const, reason: 'wechat_read_date_invalid' };
+    const result = await adapter.read(publishedOn, now);
+    return this.storage.transaction(() => {
+      if (wechatGrant(db, scope, accountId)?.version !== grant.version) {
+        return { status: 'denied' as const, reason: 'wechat_read_grant_changed' };
+      }
+      if (result.status !== 'observed') return result;
+      const capturedAt = this.clock.now();
+      const receipt = saveWechatRead(db, { ...scope, accountId, publishedOn, version: Number(grant.version) }, result, capturedAt);
+      if (receipt.changed) this.recordEvent(scope, 'wechat.articles_observed', accountId,
+        { publishedOn, revision: receipt.revision, sourceDigest: result.sourceDigest, freshness: result.snapshot.freshness }, capturedAt);
+      return { status: receipt.changed ? 'recorded' as const : 'duplicate' as const, sequence: receipt.sequence, revision: receipt.revision };
+    });
+  }
+
+  wechatReads(ownerId: string, after: number, limit = 100) {
+    return wechatReadHistory(this.storage.db, ownerId, after, limit);
+  }
+
   produceDueBrief(): boolean {
     return this.storage.transaction(() => {
       const now = this.clock.now();
@@ -1684,11 +1714,26 @@ export class Governance {
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
     if (pendingTransfer && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeLocalPlanner', 'RevokeFixtureSource',
-      'RevokeGitHubReleaseSource', 'RevokeDshWorkRequestMandate', 'WithdrawProjectMemory', 'StopFixtureExperiment',
+      'RevokeGitHubReleaseSource', 'RevokeDshWorkRequestMandate', 'RevokeWechatArticleRead', 'WithdrawProjectMemory', 'StopFixtureExperiment',
       'ReconcileDshDispatch', 'RecheckFixturePublication', 'RecheckLocalDeployment'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
     }
     switch (command.type) {
+      case 'GrantWechatArticleRead': {
+        if (project.state === 'draft') return deny('project_not_activated');
+        const { accountId } = command.payload;
+        if (!db.prepare(`INSERT INTO wechat_article_read_grants VALUES (?,?,?,1,NULL)
+          ON CONFLICT(owner_id,account_id) DO UPDATE SET revoked_at=NULL,version=wechat_article_read_grants.version+1
+          WHERE wechat_article_read_grants.project_id=excluded.project_id`).run(ownerId, projectId, accountId).changes) {
+          return deny('wechat_account_scope_conflict');
+        }
+        break;
+      }
+      case 'RevokeWechatArticleRead':
+        if (!db.prepare(`UPDATE wechat_article_read_grants SET revoked_at=?,version=version+1
+          WHERE owner_id=? AND project_id=? AND account_id=? AND revoked_at IS NULL`)
+          .run(now, ownerId, projectId, command.payload.accountId).changes) return deny('wechat_grant_not_found');
+        break;
       case 'RecordCustomerFeedback':
       case 'ReviewCustomerFeedback': {
         if (project.state === 'draft') return deny('project_not_activated');

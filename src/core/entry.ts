@@ -15,6 +15,7 @@ import { loopbackModelPlanner } from './local-planner.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, recoverDshCompletions, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
+import { wechatReader } from './wechat-article-reader.js';
 
 const usage = `perpetual employee start [PORT]
 perpetual employee backup DIRECTORY
@@ -31,6 +32,8 @@ perpetual employee ingest SOURCE_ID EVENT_JSON
 perpetual employee audit|events|reports|briefs|finance|feedback|observations|attention|memories [AFTER_SEQUENCE]
 perpetual employee experiment-assessments [AFTER_SEQUENCE]
 perpetual employee publication-reach [AFTER_SEQUENCE]
+perpetual employee wechat-read JSON_FILE
+perpetual employee wechat-reads [AFTER_SEQUENCE]
 perpetual employee owner-message|confirm-owner-message JSON_FILE
 perpetual employee owner-messages [AFTER_SEQUENCE]
 perpetual employee export-project PROJECT_ID
@@ -38,7 +41,8 @@ perpetual employee export-project PROJECT_ID
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
 PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
-PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT`;
+PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT,
+PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -78,6 +82,10 @@ async function start(path: string, port: number, ownerId: string, token: string)
     dsh = { token: dshToken, sourceId: id.parse(dshSource), projectId: id.parse(dshProject) };
   }
   const dshText = configuredDshText();
+  const wechatAccount = process.env.PERPETUA_WECHAT_ACCOUNT_ID;
+  const wechatToken = process.env.PERPETUA_WECHAT_ACCESS_TOKEN;
+  if ((wechatAccount === undefined) !== (wechatToken === undefined)) throw new Error('Set the WeChat account and access token together');
+  const wechat = wechatAccount === undefined ? undefined : wechatReader(wechatAccount, wechatToken!);
   const plannerPort = process.env.PERPETUA_LOCAL_PLANNER_PORT;
   const localPlanner = plannerPort === undefined ? undefined : { ownerId, plan: loopbackModelPlanner(portNumber(plannerPort)) };
   const probePort = process.env.PERPETUA_LOCAL_SERVICE_PROBE_PORT;
@@ -112,7 +120,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const runtime = new Runtime(governance, fixturePlanner, {
       start: (execution, control) => execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution),
     }, new FixtureVerifier(artifacts, healthProbe), slots, undefined, localPlanner);
-    server = controlServer(governance, { ownerId, token, dsh });
+    server = controlServer(governance, { ownerId, token, dsh, wechat });
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
     const closed = once(server, 'close');
@@ -210,6 +218,14 @@ export async function employee([action, argument, eventPath]: string[]): Promise
       route = action === 'owner-message' ? 'owner-messages' : 'owner-messages/confirm';
       request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: readFileSync(argument, 'utf8') };
       break;
+    case 'wechat-read':
+      if (!argument) throw new Error('Specify a WeChat read request JSON file');
+      route = 'wechat/read';
+      request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: readFileSync(argument, 'utf8') };
+      break;
+    case 'wechat-reads':
+      route = `wechat/reads?after=${encodeURIComponent(argument ?? '0')}`;
+      break;
     case 'ingest':
       if (!argument || !eventPath) throw new Error('Specify a fixture source ID and event JSON file');
       route = `fixture-sources/${id.parse(argument)}/events`;
@@ -244,7 +260,8 @@ export async function employee([action, argument, eventPath]: string[]): Promise
     default:
       throw new Error('Unknown employee command. Run perpetual employee --help.');
   }
-  const response = await fetch(`http://127.0.0.1:${port}/v1/${route}`, { ...request, signal: AbortSignal.timeout(10_000) });
+  const response = await fetch(`http://127.0.0.1:${port}/v1/${route}`, { ...request,
+    signal: AbortSignal.timeout(action === 'wechat-read' ? 12_000 : 10_000) });
   const result = await response.json();
   print(result);
   if (!response.ok || result.verdict === 'deny' || result.decision?.verdict === 'deny') process.exitCode = 1;

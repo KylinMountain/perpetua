@@ -6,6 +6,7 @@ import { fixtureSourceEventJsonSchema, ownerCommandJsonSchema, ownerMessageJsonS
 import { CommandConflict } from './governance.js';
 import type { Governance } from './governance.js';
 import { serveOwnerDashboard } from './owner-dashboard.js';
+import type { WechatReader } from './wechat-article-reader.js';
 
 const maxBodyBytes = 128 * 1024;
 const hash = (text: string) => createHash('sha256').update(text).digest();
@@ -55,7 +56,7 @@ function respondToObservation(response: ServerResponse, result: ReturnType<Gover
   return json(response, status, result);
 }
 
-export function controlServer(governance: Governance, config: { ownerId: string; token: string; dsh?: BridgeConfig }) {
+export function controlServer(governance: Governance, config: { ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader }) {
   if (config.dsh && (config.dsh.token === config.token || !/^[\x21-\x7e]{24,}$/.test(config.dsh.token))) {
     throw new Error('The DSH bridge requires a separate token of at least 24 visible ASCII characters');
   }
@@ -109,6 +110,10 @@ export function controlServer(governance: Governance, config: { ownerId: string;
         const result = governance.confirmOwnerMessage(config.ownerId, await body(request));
         return json(response, result.status === 'denied' ? 409 : 200, result);
       }
+      if (request.method === 'POST' && url.pathname === '/v1/wechat/read') {
+        const result = await governance.readWechatArticles(config.ownerId, await body(request), config.wechat);
+        return json(response, result.status === 'denied' ? 403 : result.status === 'invalid' ? 400 : result.status === 'unavailable' ? 502 : 200, result);
+      }
       const sourceEvent = /^\/v1\/fixture-sources\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/events$/.exec(url.pathname);
       if (request.method === 'POST' && sourceEvent) {
         const result = governance.ingestSourceEvent(config.ownerId, sourceEvent[1], await body(request));
@@ -161,6 +166,8 @@ export function controlServer(governance: Governance, config: { ownerId: string;
             return json(response, 200, { assessments: governance.experimentAssessments(config.ownerId, cursor(url)) });
           case '/v1/publication-reach':
             return json(response, 200, { reports: governance.publicationReachReports(config.ownerId, cursor(url)) });
+          case '/v1/wechat/reads':
+            return json(response, 200, { reads: governance.wechatReads(config.ownerId, cursor(url)) });
           case '/v1/attention':
             return json(response, 200, { policy: governance.attentionPolicy(config.ownerId),
               digests: governance.attention(config.ownerId, cursor(url)) });

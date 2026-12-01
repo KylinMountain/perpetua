@@ -1175,6 +1175,25 @@ const migrations = [
   CREATE TRIGGER publication_reach_report_retained BEFORE DELETE ON publication_reach_reports
   BEGIN SELECT RAISE(ABORT, 'publication reach report is immutable'); END;
   `,
+  `
+  CREATE TABLE wechat_article_read_grants (
+    owner_id TEXT NOT NULL,project_id TEXT NOT NULL,account_id TEXT NOT NULL,version INTEGER NOT NULL CHECK(version>0),revoked_at INTEGER,
+    PRIMARY KEY(owner_id,account_id),UNIQUE(owner_id,project_id,account_id),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  CREATE TABLE wechat_article_reads (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,owner_id TEXT NOT NULL,project_id TEXT NOT NULL,account_id TEXT NOT NULL,
+    published_on TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),captured_at INTEGER NOT NULL,
+    source_digest TEXT NOT NULL,snapshot_digest TEXT NOT NULL,snapshot TEXT NOT NULL CHECK(json_valid(snapshot)),
+    UNIQUE(owner_id,account_id,published_on,revision),
+    FOREIGN KEY(owner_id,project_id,account_id) REFERENCES wechat_article_read_grants(owner_id,project_id,account_id)
+  ) STRICT;
+  CREATE INDEX wechat_article_reads_owner_cursor ON wechat_article_reads(owner_id,sequence);
+  CREATE TRIGGER wechat_article_read_immutable BEFORE UPDATE ON wechat_article_reads
+  BEGIN SELECT RAISE(ABORT, 'wechat article observation is immutable'); END;
+  CREATE TRIGGER wechat_article_read_retained BEFORE DELETE ON wechat_article_reads
+  BEGIN SELECT RAISE(ABORT, 'wechat article observation is immutable'); END;
+  `,
 ];
 
 export class Storage {

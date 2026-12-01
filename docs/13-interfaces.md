@@ -21,6 +21,8 @@
 
 source 标识包含 IntegrationInstance。一次被接受的收件可按各项目独立授权生成多条 Observation，收件、授予范围内的全部投影与游标同事务提交。重投不得重新推导已处理范围。需要用历史事实支持新项目时，走显式回填命令并重新校验授权。
 
+微信公众号只读统计由 daemon 通过 `PERPETUA_WECHAT_ACCOUNT_ID` 和 `PERPETUA_WECHAT_ACCESS_TOKEN` 配置。Owner 用 `GrantWechatArticleRead` 将 `accountId` 绑定到项目，`RevokeWechatArticleRead` 结束采集授权。`perpetual employee wechat-read FILE` 接收 `projectId`、`accountId`、`publishedOn`（北京时间的发布日期），通过官方接口读取这一日发布的图文及其累计统计。`wechat-reads [AFTER_SEQUENCE]` 返回版本化文章清单与证据摘要。无凭据、接口错误、延迟和缺失读数分别处理。凭据只配置到 daemon。[官方图文发表总数据](https://developers.weixin.qq.com/doc/subscription/api/wedata/news/api_getarticletotaldetail.html)
+
 Owner 用 `perpetual employee owner-message FILE` 提交 `messageId`、`threadId`、`text`、`projectCandidates` 和可选 `attachmentDigests`、`intent`、`clarifiesMessageId`。当前意图支持暂停、恢复、项目预算和优先级。澄清消息必须属于同一会话。用 `confirm-owner-message FILE` 明确提交 `messageId` 和原 `proposalDigest`，`owner-messages [AFTER_SEQUENCE]` 可查处理历史。`employee schema owner-message` 和 `employee schema owner-message-confirmation` 可导出契约。
 
 Employee daemon 的本机监听地址根路径提供 Owner 工作台。输入 `PERPETUA_CONTROL_TOKEN` 后，页面读取 `/v1/status` 和 `/v1/inbox`，并通过 `/v1/owner-messages/confirm` 提交对话确认。没有令牌时只能访问静态界面资源。
