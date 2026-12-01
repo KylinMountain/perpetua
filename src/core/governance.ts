@@ -137,6 +137,7 @@ export class Governance {
         FROM outcomes WHERE owner_id=? AND project_id=? ORDER BY recorded_at, id`).all(ownerId, row.id);
       const commitments = db.prepare(`SELECT c.id, c.goal_id AS goalId, c.goal_version AS goalVersion,
         c.deliverable, c.due_at AS dueAt, c.evaluation_id AS evaluationId, e.recorded_at AS fulfilledAt,
+        disposition.reason AS decisionReason, disposition.decided_at AS decidedAt,
         m.publication_id AS publicationId, m.metric_version AS metricVersion, m.window_end AS windowEnd,
         recurring.window_start AS commitmentWindowStart, recurring.window_end AS commitmentWindowEnd,
         m.retry_deadline AS retryDeadline, observed.value AS metricValue, observed.observed_at AS observedAt,
@@ -145,9 +146,12 @@ export class Governance {
           WHEN observed.source_revision>1 THEN 'owner_fixture_revision' END AS metricSource,
         CASE WHEN m.commitment_id IS NULL THEN NULL WHEN observed.quality IS NOT NULL THEN observed.quality
           WHEN m.window_end>? THEN 'not_mature' ELSE 'unknown' END AS metricQuality,
-        CASE WHEN c.evaluation_id IS NOT NULL THEN 'fulfilled' WHEN c.due_at<=? THEN 'overdue' ELSE 'pending' END AS state
+        CASE WHEN disposition.disposition IS NOT NULL THEN disposition.disposition
+          WHEN c.evaluation_id IS NOT NULL THEN 'fulfilled' WHEN c.due_at<=? THEN 'overdue' ELSE 'pending' END AS state
         FROM commitments c LEFT JOIN evaluations e ON e.owner_id=c.owner_id AND e.project_id=c.project_id
           AND e.id=c.evaluation_id
+        LEFT JOIN commitment_dispositions disposition ON disposition.owner_id=c.owner_id AND disposition.project_id=c.project_id
+          AND disposition.commitment_id=c.id
         LEFT JOIN measurement_specs m ON m.owner_id=c.owner_id AND m.project_id=c.project_id AND m.commitment_id=c.id
         LEFT JOIN commitment_windows recurring ON recurring.owner_id=c.owner_id AND recurring.project_id=c.project_id
           AND recurring.commitment_id=c.id
@@ -614,8 +618,8 @@ export class Governance {
         .run(taskId, scope.ownerId, scope.projectId, measurement.commitmentId);
     }
     const next = db.prepare(`SELECT min(m.window_end) AS next FROM measurement_specs m
-      JOIN commitments c ON c.owner_id=m.owner_id AND c.project_id=m.project_id AND c.id=m.commitment_id
-      WHERE m.owner_id=? AND m.project_id=? AND m.task_id IS NULL AND c.evaluation_id IS NULL AND m.window_end>?`)
+      JOIN open_commitments c ON c.owner_id=m.owner_id AND c.project_id=m.project_id AND c.id=m.commitment_id
+      WHERE m.owner_id=? AND m.project_id=? AND m.task_id IS NULL AND m.window_end>?`)
       .get(scope.ownerId, scope.projectId, now)?.next;
     if (typeof next === 'number') this.wake(scope, next, 'measurement_due');
   }
@@ -631,7 +635,8 @@ export class Governance {
       JOIN publication_receipts r ON r.owner_id=p.owner_id AND r.project_id=p.project_id AND r.publication_id=p.id
       JOIN content_revisions cr ON cr.owner_id=p.owner_id AND cr.project_id=p.project_id AND cr.id=p.revision_id
       WHERE m.owner_id=? AND m.project_id=? AND p.state='published'
-        AND (m.task_id=? OR (? IS NULL AND m.task_id IS NULL AND m.window_end<=? AND m.retry_deadline>=?))
+        AND (m.task_id=? OR (? IS NULL AND m.task_id IS NULL AND m.window_end<=? AND m.retry_deadline>=?
+          AND EXISTS (SELECT 1 FROM open_commitments open WHERE open.owner_id=c.owner_id AND open.project_id=c.project_id AND open.id=c.id)))
       ORDER BY m.window_end, m.commitment_id`).all(scope.ownerId, scope.projectId, taskId, taskId, now, now) as unknown as MeasurementRow[];
   }
 
@@ -765,6 +770,7 @@ export class Governance {
     const publication = this.publication(scope, 'task_id', row.task_id);
     if (publication) return publication.state === 'authorized' && publication.expires_at > now
       && this.responsibility(scope)?.charterRevision === publication.charter_revision;
+    if (this.taskHasDisposedCommitment(scope, row.task_id)) return false;
     const measurement = this.measurements(scope, row.task_id, now)[0];
     if (measurement) return this.measurementAuthorized(scope, measurement, now);
     const mandate = this.mandate(scope, row.goal_id, now, row.task_kind);
@@ -901,12 +907,12 @@ export class Governance {
     return mandate?.version === row.mandate_version && Number(mandate.max_units) >= row.reserve_units;
   }
 
-  private requestDshStops(scope: Scope, goalId: string | null, reason: string, now: number) {
+  private requestDshStops(scope: Scope, goalId: string | null, reason: string, now: number, taskId: string | null = null) {
     for (const row of this.storage.db.prepare(`UPDATE dispatches SET stop_requested_at=?
       WHERE owner_id=? AND project_id=? AND state='running' AND stop_requested_at IS NULL
         AND task_id IN (SELECT id FROM tasks WHERE owner_id=? AND project_id=? AND (? IS NULL OR goal_id=?)
-          AND json_extract(criteria,'$.kind')='dshText')
-      RETURNING id`).all(now, scope.ownerId, scope.projectId, scope.ownerId, scope.projectId, goalId, goalId)) {
+          AND (? IS NULL OR id=?) AND json_extract(criteria,'$.kind')='dshText')
+      RETURNING id`).all(now, scope.ownerId, scope.projectId, scope.ownerId, scope.projectId, goalId, goalId, taskId, taskId)) {
       this.recordEvent(scope, 'dispatch.stop_requested', String(row.id), { reason }, now);
     }
   }
@@ -1073,27 +1079,32 @@ export class Governance {
         if (verdict.verdict === 'accepted' && metric) {
           const reportId = recordMeasuredFixture(db, input, measurement.commitmentId, evaluationId, metric,
             verdict.evidenceHash, now);
-          db.prepare('UPDATE commitments SET evaluation_id=? WHERE owner_id=? AND project_id=? AND id=? AND evaluation_id IS NULL')
-            .run(evaluationId, input.ownerId, input.projectId, measurement.commitmentId);
+          this.fulfillTaskCommitments(input, evaluationId);
           this.recordEvent(input, 'measurement.recorded', measurement.commitmentId,
             { evaluationId, value: metric.value, reportId }, now);
         }
-      } else if (verdict.verdict === 'accepted') {
+      } else if (verdict.verdict === 'accepted' && !this.taskHasDisposedCommitment(input, input.taskId)) {
         db.prepare('INSERT INTO outcomes VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
           .run(randomUUID(), input.ownerId, input.projectId, row.goal_id, row.goal_version, evaluationId, 'fixture_value_verified', now);
-        db.prepare(`UPDATE commitments AS c SET evaluation_id=?
-          WHERE owner_id=? AND project_id=? AND goal_id=? AND goal_version=? AND evaluation_id IS NULL
-            AND NOT EXISTS (SELECT 1 FROM measurement_specs m
-              WHERE m.owner_id=c.owner_id AND m.project_id=c.project_id AND m.commitment_id=c.id)
-            AND (NOT EXISTS (SELECT 1 FROM commitment_windows w
-                WHERE w.owner_id=c.owner_id AND w.project_id=c.project_id AND w.commitment_id=c.id)
-              OR EXISTS (SELECT 1 FROM commitment_windows w
-                WHERE w.owner_id=c.owner_id AND w.project_id=c.project_id AND w.commitment_id=c.id AND w.task_id=?))`)
-          .run(evaluationId, input.ownerId, input.projectId, row.goal_id, row.goal_version, input.taskId);
+        this.fulfillTaskCommitments(input, evaluationId);
       }
       this.wake(input, now, 'evaluation_recorded');
       return true;
     });
+  }
+
+  private taskHasDisposedCommitment(scope: Scope, taskId: string): boolean {
+    return !!this.storage.db.prepare(`SELECT 1 FROM commitment_task_bindings b JOIN commitment_dispositions d
+      ON d.owner_id=b.owner_id AND d.project_id=b.project_id AND d.commitment_id=b.commitment_id
+      WHERE b.owner_id=? AND b.project_id=? AND b.task_id=? LIMIT 1`).get(scope.ownerId, scope.projectId, taskId);
+  }
+
+  private fulfillTaskCommitments({ ownerId, projectId, taskId }: VerificationInput, evaluationId: string) {
+    this.storage.db.prepare(`UPDATE commitments AS c SET evaluation_id=? WHERE c.owner_id=? AND c.project_id=?
+      AND c.id IN (SELECT b.commitment_id FROM commitment_task_bindings b JOIN open_commitments open
+        ON open.owner_id=b.owner_id AND open.project_id=b.project_id AND open.id=b.commitment_id
+        WHERE b.owner_id=c.owner_id AND b.project_id=c.project_id AND b.task_id=?)`)
+      .run(evaluationId, ownerId, projectId, taskId);
   }
 
   events(ownerId: string, after: number, limit = 100) {
@@ -1214,7 +1225,13 @@ export class Governance {
         (cadence.goal_id IS NULL AND NOT EXISTS (SELECT 1 FROM tasks t
         WHERE t.owner_id=g.owner_id AND t.project_id=g.project_id AND t.goal_id=g.id AND t.goal_version=g.version
           AND t.state!='cancelled' AND json_extract(t.criteria,'$.kind') IN ('fixtureValue','dshText')
-        )) OR (w.commitment_id IS NOT NULL AND w.task_id IS NULL))` : ''} ORDER BY g.id`)
+        ) AND NOT EXISTS (SELECT 1 FROM commitment_dispositions d JOIN commitments c
+          ON c.owner_id=d.owner_id AND c.project_id=d.project_id AND c.id=d.commitment_id
+          WHERE c.owner_id=g.owner_id AND c.project_id=g.project_id AND c.goal_id=g.id AND c.goal_version=g.version
+            AND NOT EXISTS (SELECT 1 FROM measurement_specs m WHERE m.owner_id=c.owner_id AND m.project_id=c.project_id
+              AND m.commitment_id=c.id)
+        )) OR (w.commitment_id IS NOT NULL AND w.task_id IS NULL AND EXISTS (SELECT 1 FROM open_commitments open
+          WHERE open.owner_id=w.owner_id AND open.project_id=w.project_id AND open.id=w.commitment_id)))` : ''} ORDER BY g.id`)
       .all(now, now, ownerId, projectId) as unknown as GoalRow[];
     return rows.map(row => ({
       id: row.id, title: row.title, baseline: row.baseline, target: row.target, criteria: JSON.parse(row.criteria),
@@ -1283,12 +1300,31 @@ export class Governance {
     }
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
-    if (pendingTransfer && !['CancelResponsibilityTransfer', 'RevokeMandate', 'RevokeLocalNode', 'RevokeFixtureSource',
+    if (pendingTransfer && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeFixtureSource',
       'RevokeGitHubReleaseSource', 'WithdrawProjectMemory',
       'ReconcileDshDispatch', 'RecheckFixturePublication'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
     }
     switch (command.type) {
+      case 'DecideCommitment': {
+        const { commitmentId, disposition, reason } = command.payload;
+        const decided = db.prepare(`INSERT INTO commitment_dispositions (owner_id,project_id,commitment_id,disposition,reason,decided_at)
+          SELECT owner_id,project_id,id,?,?,? FROM open_commitments WHERE owner_id=? AND project_id=? AND id=?`)
+          .run(disposition, reason, now, ownerId, projectId, commitmentId).changes;
+        if (!decided) {
+          return deny(db.prepare('SELECT 1 FROM commitments WHERE owner_id=? AND project_id=? AND id=?')
+            .get(ownerId, projectId, commitmentId) ? 'commitment_already_terminal' : 'commitment_not_found');
+        }
+        for (const row of db.prepare(`SELECT d.id,d.task_id,d.state FROM dispatches d JOIN commitment_task_bindings b
+          ON b.owner_id=d.owner_id AND b.project_id=d.project_id AND b.task_id=d.task_id
+          WHERE b.owner_id=? AND b.project_id=? AND b.commitment_id=? AND d.state IN ('queued','claimed','running')`)
+          .all(ownerId, projectId, commitmentId)) {
+          if (row.state === 'running') this.requestDshStops(scope, null, 'commitment_closed', now, String(row.task_id));
+          else this.cancelQueued(scope, String(row.id), String(row.task_id), 'commitment_closed', now);
+        }
+        this.recordEvent(scope, 'commitment.decided', commitmentId, { disposition, reason }, now);
+        break;
+      }
       case 'BeginResponsibilityTransfer': {
         const { transferId, targetEmployeeId, acceptanceDigest, expiresAt } = command.payload;
         const responsibility = this.responsibility(scope);

@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -386,7 +386,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (23, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (24, 0)');
   } finally {
     reopened.close();
   }
@@ -987,6 +987,63 @@ test('Owner charter atomically adopts a captured idea and creates one accountabl
   }, { expectedVersion: 2 })).reason, 'goal_kind_requires_ongoing_review');
 });
 
+test('Owner waiver atomically cancels a claimed charter commitment and reports it separately from fulfillment', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let now = 1_000;
+  const kernel = new Governance(storage, { now: () => now });
+  assert.equal(kernel.command('owner', command('CaptureIdea', 'waiver-idea', { ideaId: 'waiver', text: 'Make a list' })).verdict, 'allow');
+  assert.equal(kernel.command('owner', command('ConfirmCharter', 'waiver-charter', {
+    ideaId: 'waiver', ideaVersion: 1, project: create.payload, charter: activate.payload, goal: goal.payload,
+    commitment: { id: 'first', deliverable: 'List seeds', dueAt: 1_500 }, units: 1,
+  })).verdict, 'allow');
+  const authorized = kernel.command('owner', command('GrantMandate', 'waiver-mandate', {
+    goalId: 'records', action: 'fixture.write', maxUnits: 1, expiresAt: 5_000,
+  }, { expectedVersion: 1 }));
+  assert.equal(authorized.verdict, 'allow');
+  const planning = kernel.claimPlanning();
+  assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+  const claimed = kernel.claimExecution();
+  assert.ok(claimed);
+  now = 1_500;
+  assert.equal(kernel.command('owner', command('CaptureIdea', 'alternative-idea', { ideaId: 'alternative', text: 'Use a new list' },
+    { projectId: 'alternative' })).verdict, 'allow');
+  assert.equal(kernel.status('owner')[0].commitments[0].state, 'overdue');
+  assert.equal(kernel.inbox('owner').risks.overdueCommitments.length, 1);
+  setup(kernel, 'studio', now, []);
+  const waiver = command('DecideCommitment', 'waive-first', { commitmentId: 'first', disposition: 'waived', reason: 'New scope' },
+    { expectedVersion: authorized.entityVersion });
+  const wrongProject = kernel.command('owner', { ...waiver, projectId: 'studio', commandId: 'wrong-project', expectedVersion: 3 });
+  assert.equal(wrongProject.reason, 'commitment_not_found');
+  storage.db.exec(`CREATE TEMP TRIGGER fail_waiver BEFORE UPDATE OF state ON dispatches WHEN NEW.state='cancelled'
+    BEGIN SELECT RAISE(ABORT, 'injected dispatch cancellation fault'); END`);
+  assert.throws(() => kernel.command('owner', waiver), /injected dispatch cancellation fault/);
+  assert.equal(kernel.status('owner')[0].commitments[0].state, 'overdue');
+  assert.equal(kernel.localCapacity().used, 1);
+  storage.db.exec('DROP TRIGGER fail_waiver');
+  const decision = kernel.command('owner', waiver);
+  assert.equal(decision.verdict, 'allow');
+  assert.deepEqual(kernel.command('owner', waiver), decision);
+  assert.equal(kernel.command('owner', { ...waiver, commandId: 'repeat-waiver', expectedVersion: decision.entityVersion }).reason,
+    'commitment_already_terminal');
+  assert.equal(kernel.authorizeExecution(claimed), false);
+  const project = kernel.status('owner')[0];
+  assert.equal(project.committedUnits, 0);
+  assert.equal(kernel.localCapacity().used, 0);
+  assert.equal(project.tasks[0].dispatchState, 'cancelled');
+  assert.deepEqual(project.commitments.map(row => [row.state, row.decisionReason, row.decidedAt, row.fulfilledAt]),
+    [['waived', 'New scope', 1_500, null]]);
+  assert.equal(kernel.claimPlanning().goals.length, 0);
+  assert.deepEqual(kernel.inbox('owner').risks.overdueCommitments, []);
+  now = 2_000;
+  assert.equal(kernel.produceDueBrief(), true);
+  const brief = kernel.briefs('owner', 0)[0].snapshot;
+  assert.deepEqual(brief.closedCommitments, [{ commitmentId: 'first', goalId: 'records', dueAt: 1_500,
+    state: 'waived', reason: 'New scope', decidedAt: 1_500 }]);
+  assert.deepEqual(brief.fulfilledCommitments, []);
+  assert.deepEqual(brief.pendingCommitments, []);
+});
+
 test('charter revision fences the old employee cycle without changing the accountable identity', async t => {
   const storage = await Storage.open(':memory:');
   t.after(() => storage.close());
@@ -1247,6 +1304,48 @@ function launchFixturePublication(kernel) {
   assert.equal(kernel.authorizeExecution(execution), true);
   return execution;
 }
+
+test('measurement closure retains an in-flight receipt without fulfilling either closed window', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let now = 1_000;
+  const clock = { now: () => now };
+  const artifacts = tempdir(t);
+  const kernel = new Governance(storage, clock);
+  const worker = new FixtureAdapter(artifacts, clock);
+  const verifier = new FixtureVerifier(artifacts);
+  const publish = launchFixturePublication(kernel);
+  assert.equal(kernel.submitExecution(publish, await worker.start(publish)), true);
+  const publishVerification = kernel.nextVerification();
+  assert.equal(kernel.submitVerification(publishVerification, await verifier.verify(publishVerification)), true);
+  const [runningWindow, futureWindow] = kernel.status('owner')[0].commitments;
+  now = 1_100;
+  const planning = kernel.claimPlanning();
+  assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+  const measurement = kernel.claimExecution();
+  assert.ok(measurement.measurement);
+  assert.equal(kernel.authorizeExecution(measurement), true);
+  for (const [window, disposition] of [[runningWindow, 'waived'], [futureWindow, 'cancelled']]) {
+    const version = kernel.status('owner')[0].version;
+    assert.equal(kernel.command('owner', command('DecideCommitment', disposition + '-measurement', {
+      commitmentId: window.id, disposition, reason: 'Owner changed monitoring scope',
+    }, { expectedVersion: version })).verdict, 'allow');
+  }
+  assert.equal(kernel.submitExecution(measurement, await worker.start(measurement)), true);
+  const receipt = kernel.nextVerification();
+  assert.equal(kernel.submitVerification(receipt, await verifier.verify(receipt)), true);
+  now = 1_230;
+  const runtime = new Runtime(kernel, fixturePlanner, worker, verifier);
+  for (let step = 0; step < 8 && await runtime.tick(); step++) assert.ok(step < 7);
+  const project = kernel.status('owner')[0];
+  assert.deepEqual(project.commitments.map(row => [row.state, row.evaluationId, row.metricValue]),
+    [['waived', null, 1], ['cancelled', null, null]]);
+  assert.equal(project.publications[0].state, 'published');
+  assert.equal(project.tasks.length, 2);
+  assert.equal(project.outcomes.length, 0);
+  assert.equal(project.committedUnits, 2);
+  assert.equal(kernel.reports('owner', 0).length, 1);
+});
 
 test('failed planning backs off across restart, preserves approved measurements, and waits for Owner retry', async t => {
   const directory = tempdir(t);
@@ -2037,6 +2136,46 @@ test('an expired recurring claim does not launch or fulfill a prior window with 
     [[1_100, 'overdue'], [1_200, 'fulfilled'], [1_400, 'fulfilled']]);
 });
 
+test('closing a recurring commitment preserves acquired evidence and lets the next window fulfill', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const artifacts = tempdir(t);
+  let now = 1_000;
+  const clock = { now: () => now };
+  const kernel = new Governance(storage, clock);
+  const initial = setup(kernel, 'garden', now, ['goal'], ['goal'], 2);
+  const recurring = kernel.command('owner', command('SetGoal', 'close-recurring-goal', {
+    ...goal.payload, goalId: 'goal', kind: 'maintenance', recurrence: { periodMs: 100 },
+  }, { expectedVersion: initial }));
+  const worker = new FixtureAdapter(artifacts, clock);
+  const verifier = new FixtureVerifier(artifacts);
+  const planning = kernel.claimPlanning();
+  assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+  const execution = kernel.claimExecution();
+  assert.equal(kernel.authorizeExecution(execution), true);
+  assert.equal(kernel.submitExecution(execution, await worker.start(execution)), true);
+  const first = kernel.status('owner')[0].commitments[0];
+  const decision = kernel.command('owner', command('DecideCommitment', 'close-recurring-window', {
+    commitmentId: first.id, disposition: 'cancelled', reason: 'Skip this window',
+  }, { expectedVersion: recurring.entityVersion }));
+  assert.equal(decision.verdict, 'allow');
+  const verification = kernel.nextVerification();
+  assert.equal(kernel.submitVerification(verification, await verifier.verify(verification)), true);
+  assert.equal(kernel.status('owner')[0].tasks[0].state, 'accepted');
+  assert.equal(kernel.status('owner')[0].outcomes.length, 0);
+  now = 1_100;
+  const runtime = new Runtime(kernel, fixturePlanner, worker, verifier);
+  for (let step = 0; step < 10 && await runtime.tick(); step++) assert.ok(step < 9);
+  const project = kernel.status('owner')[0];
+  assert.deepEqual(project.commitments.map(row => row.state), ['cancelled', 'fulfilled']);
+  assert.equal(project.outcomes.length, 1);
+  assert.equal(kernel.command('owner', command('DecideCommitment', 'close-fulfilled-window', {
+    commitmentId: project.commitments[1].id, disposition: 'waived', reason: 'Too late',
+  }, { expectedVersion: decision.entityVersion })).reason, 'commitment_already_terminal');
+  assert.throws(() => storage.db.prepare("UPDATE commitments SET evaluation_id=NULL WHERE id=?").run(project.commitments[1].id),
+    /already terminal/);
+});
+
 test('v13 upgrade resumes an interrupted planning claim without consuming the next recurring wake', async t => {
   const path = join(tempdir(t), 'state.sqlite');
   let now = 1_000;
@@ -2052,7 +2191,11 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
   const oldResult = await fixturePlanner(interrupted);
   assert.equal(first.status('owner')[0].wake.dueAt, 61_000);
   // Re-create the v13 disk shape, where the original claim was kept only in outbox.
-  initial.db.exec(`DROP TABLE github_release_sources;
+  initial.db.exec(`DROP TRIGGER commitment_evaluation_terminal;
+    DROP VIEW open_commitments;
+    DROP VIEW commitment_task_bindings;
+    DROP TABLE commitment_dispositions;
+    DROP TABLE github_release_sources;
     DROP INDEX project_placement_capacity;
     ALTER TABLE local_placements DROP COLUMN grant_version;
     DROP TABLE local_node_grants;

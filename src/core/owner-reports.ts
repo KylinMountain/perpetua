@@ -39,7 +39,7 @@ export function ownerRiskSnapshot(db: DatabaseSync, ownerId: string, now: number
     ) WHERE p.owner_id=? AND (? IS NULL OR p.project_id=?) AND p.state='unknown' ORDER BY p.project_id,p.id`)
     .all(ownerId, projectId, projectId);
   const overdueCommitments = db.prepare(`SELECT project_id AS projectId,id AS commitmentId,goal_id AS goalId,due_at AS dueAt
-    FROM commitments WHERE owner_id=? AND (? IS NULL OR project_id=?) AND evaluation_id IS NULL AND due_at<=?
+    FROM open_commitments WHERE owner_id=? AND (? IS NULL OR project_id=?) AND due_at<=?
     ORDER BY due_at,project_id,id`).all(ownerId, projectId, projectId, now);
   return { unknownDispatches, unknownPublications, overdueCommitments };
 }
@@ -80,8 +80,15 @@ export function produceProjectBrief(db: DatabaseSync, now: number) {
     JOIN commitments c ON c.owner_id=e.owner_id AND c.project_id=e.project_id AND c.evaluation_id=e.id ${within}`)
     .all(ownerId, projectId, row.after, through);
   const pendingCommitments = db.prepare(`SELECT id AS commitmentId,goal_id AS goalId,due_at AS dueAt
-    FROM commitments WHERE owner_id=? AND project_id=? AND evaluation_id IS NULL AND due_at>? ORDER BY due_at,id`)
+    FROM open_commitments WHERE owner_id=? AND project_id=? AND due_at>? ORDER BY due_at,id`)
     .all(ownerId, projectId, now);
+  const closedCommitments = db.prepare(`SELECT c.id AS commitmentId,c.goal_id AS goalId,c.due_at AS dueAt,
+      d.disposition AS state,d.reason,d.decided_at AS decidedAt
+    FROM outbox event JOIN commitment_dispositions d ON d.owner_id=event.owner_id AND d.project_id=event.project_id
+      AND d.commitment_id=event.correlation_id
+    JOIN commitments c ON c.owner_id=d.owner_id AND c.project_id=d.project_id AND c.id=d.commitment_id
+    WHERE event.owner_id=? AND event.project_id=? AND event.type='commitment.decided'
+      AND event.sequence>? AND event.sequence<=? ORDER BY event.sequence`).all(ownerId, projectId, row.after, through);
   const measurementUpdates = db.prepare(`SELECT b.id AS reportId,b.commitment_id AS commitmentId,
       b.source_revision AS sourceRevision,b.supersedes_report_id AS supersedesReportId,r.quality,r.value
     FROM outbox event JOIN fixture_measurement_reports b ON b.owner_id=event.owner_id AND b.project_id=event.project_id
@@ -93,7 +100,7 @@ export function produceProjectBrief(db: DatabaseSync, now: number) {
   const nextWake = db.prepare('SELECT due_at AS dueAt,reasons FROM wakeups WHERE owner_id=? AND project_id=? AND pending=1')
     .get(ownerId, projectId);
   const snapshot = {
-    title: row.title, state: row.state, verifiedOutputs, outcomes, fulfilledCommitments, pendingCommitments, measurementUpdates,
+    title: row.title, state: row.state, verifiedOutputs, outcomes, fulfilledCommitments, pendingCommitments, closedCommitments, measurementUpdates,
     pendingDecisions: pendingOwnerDecisions(db, ownerId, now, projectId),
     risks: ownerRiskSnapshot(db, ownerId, now, projectId),
     budget: budgetSummary(db, row),

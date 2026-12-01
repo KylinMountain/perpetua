@@ -777,6 +777,41 @@ const migrations = [
     FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE commitment_dispositions (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, commitment_id TEXT NOT NULL,
+    disposition TEXT NOT NULL CHECK(disposition IN ('waived','cancelled')),
+    reason TEXT NOT NULL CHECK(length(trim(reason))>0), decided_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,project_id,commitment_id),
+    FOREIGN KEY(owner_id,project_id,commitment_id) REFERENCES commitments(owner_id,project_id,id)
+  ) STRICT;
+
+  CREATE VIEW open_commitments AS SELECT c.* FROM commitments c WHERE c.evaluation_id IS NULL AND NOT EXISTS (
+    SELECT 1 FROM commitment_dispositions d WHERE d.owner_id=c.owner_id AND d.project_id=c.project_id AND d.commitment_id=c.id
+  );
+
+  CREATE VIEW commitment_task_bindings AS
+    SELECT owner_id,project_id,commitment_id,task_id FROM commitment_windows WHERE task_id IS NOT NULL
+    UNION ALL SELECT owner_id,project_id,commitment_id,task_id FROM measurement_specs WHERE task_id IS NOT NULL
+    UNION ALL SELECT c.owner_id,c.project_id,c.id,t.id FROM commitments c JOIN tasks t
+      ON t.owner_id=c.owner_id AND t.project_id=c.project_id AND t.goal_id=c.goal_id AND t.goal_version=c.goal_version
+    WHERE json_extract(t.criteria,'$.kind') IN ('fixtureValue','dshText') AND json_extract(t.criteria,'$.commitmentId') IS NULL
+      AND NOT EXISTS (SELECT 1 FROM commitment_windows w WHERE w.owner_id=c.owner_id AND w.project_id=c.project_id AND w.commitment_id=c.id)
+      AND NOT EXISTS (SELECT 1 FROM measurement_specs m WHERE m.owner_id=c.owner_id AND m.project_id=c.project_id AND m.commitment_id=c.id);
+
+  CREATE TRIGGER commitment_disposition_requires_open BEFORE INSERT ON commitment_dispositions
+  WHEN NOT EXISTS (SELECT 1 FROM open_commitments c
+    WHERE c.owner_id=NEW.owner_id AND c.project_id=NEW.project_id AND c.id=NEW.commitment_id)
+  BEGIN SELECT RAISE(ABORT, 'commitment is already terminal'); END;
+  CREATE TRIGGER commitment_disposition_immutable BEFORE UPDATE ON commitment_dispositions
+  BEGIN SELECT RAISE(ABORT, 'commitment disposition is immutable'); END;
+  CREATE TRIGGER commitment_disposition_retained BEFORE DELETE ON commitment_dispositions
+  BEGIN SELECT RAISE(ABORT, 'commitment disposition is immutable'); END;
+  CREATE TRIGGER commitment_evaluation_terminal BEFORE UPDATE OF evaluation_id ON commitments
+  WHEN OLD.evaluation_id IS NOT NEW.evaluation_id AND (OLD.evaluation_id IS NOT NULL OR EXISTS (
+    SELECT 1 FROM commitment_dispositions d WHERE d.owner_id=OLD.owner_id AND d.project_id=OLD.project_id AND d.commitment_id=OLD.id
+  )) BEGIN SELECT RAISE(ABORT, 'commitment is already terminal'); END;
+  `,
 ];
 
 export class Storage {

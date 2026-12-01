@@ -47,6 +47,9 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
   existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('VerifyOutcome'), payload: z.strictObject({ goalId: id, outcomeId: id }) }),
+  existing.extend({ type: z.literal('DecideCommitment'), payload: z.strictObject({
+    commitmentId: id, disposition: z.enum(['waived', 'cancelled']), reason: description,
+  }) }),
   existing.extend({ type: z.literal('ProposeFixturePublication'), payload: z.strictObject({
     publicationId: id, goalId: id, revisionId: id, content: z.string().min(1).max(8_000).regex(/\S/), channelId: id,
     expiresAt: positive, windows: z.array(measurementWindow).min(1).max(8),

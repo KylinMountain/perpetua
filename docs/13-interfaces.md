@@ -33,6 +33,8 @@ Owner 可用 `ReplaceFixturePublication` 修订尚未启动的渠道发布意图
 
 Owner 用 `BeginResponsibilityTransfer` 发起本地转交。参数包含 `transferId`、接收方 `targetEmployeeId`、`expiresAt` 和 `acceptanceDigest`。凭据为 32 个随机字节编码成小写十六进制，摘要为该凭据字符串的 SHA-256。接收方在本机请求 `POST /v1/responsibility-transfers/{transferId}/accept`，将凭据作为 Bearer token。它仅授权该次接任。待确认期间停止领取新计划和派发，已经启动的工作须完成验收或核对后才能接任。过期的转交保持冻结，Owner 可用 `CancelResponsibilityTransfer` 取消并恢复原责任人的调度。
 
+Owner 用 `DecideCommitment` 裁决本项目仍待兑现的承诺，提交 `commitmentId`、`disposition`（`waived` 或 `cancelled`）和 `reason`，并提供当前项目版本。裁决是终态。项目状态显示裁决原因和时间，经营报告在 `closedCommitments` 单列本期裁决。
+
 Owner 可用 `ConfigureOwnerAttention` 开启本地待审批摘要。命令校验请求中的项目版本，配置按 Owner 生效。参数包含 `intervalMs`、时区内的 `dailyLimit`、单份摘要的 `maxDecisionsPerDigest`、`timeZone` 和可选的 `quietHours`。静默时段使用当地分钟数 `startMinute` 和 `endMinute`，支持跨午夜。将 `dailyLimit` 设为 0 可关闭摘要。`perpetual employee attention [AFTER_SEQUENCE]` 可读取策略和历史摘要，待决定事项仍可在收件箱查看。
 
 Owner 用 `SetPortfolioBudget` 设置所有项目共用的模拟用量上限，参数为非负整数 `units`。命令使用所属项目当前的 `expectedVersion`，写入后唤醒该 Owner 的活跃项目。执行须同时满足项目上限与组合上限。若下调上限后当前敞口超限，系统拒绝新增预留和未启动的派发，保留在途记录及未知费用。`GET /v1/status` 和 `perpetual employee status` 返回 `portfolioBudget`，包括 `limitUnits`、`settledUnits`、`heldUnits`、`unknownUnits` 和 `committedUnits`。`limitUnits` 为 `null` 表示尚未设置组合上限。
