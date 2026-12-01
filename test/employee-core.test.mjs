@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +11,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { CommandConflict, Governance } from '../dist/core/governance.js';
+import { controlServer } from '../dist/core/control.js';
 import { ownerCommandJsonSchema } from '../dist/core/domain.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, recoverDshCompletions, Runtime } from '../dist/core/runtime.js';
@@ -268,7 +270,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -286,7 +288,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (15, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (16, 0)');
   } finally {
     reopened.close();
   }
@@ -1637,10 +1639,13 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
   const oldResult = await fixturePlanner(interrupted);
   assert.equal(first.status('owner')[0].wake.dueAt, 61_000);
   // Re-create the v13 disk shape, where the original claim was kept only in outbox.
-  initial.db.exec(`ALTER TABLE wakeups DROP COLUMN claim_due_at;
+  initial.db.exec(`DROP TABLE responsibility_transfers;
+    DROP INDEX employee_default_by_owner;
+    ALTER TABLE employees DROP COLUMN is_default;
+    ALTER TABLE wakeups DROP COLUMN claim_due_at;
     ALTER TABLE wakeups DROP COLUMN claim_reasons;
     ALTER TABLE wakeups DROP COLUMN claim_generation;
-    DELETE FROM schema_migrations WHERE version=14;`);
+    DELETE FROM schema_migrations WHERE version>=14;`);
   initial.close();
 
   now += 1_000;
@@ -1778,4 +1783,94 @@ test('briefs use event sequence so evidence committed at the previous report tim
   const briefs = kernel.briefs('owner', 0);
   assert.deepEqual(briefs.map(item => item.snapshot.verifiedOutputs.length), [0, 1, 0]);
   assert.equal(briefs[1].snapshot.verifiedOutputs[0].recordedAt, briefs[0].capturedAt);
+});
+
+test('responsibility transfer freezes the original claim and accepts the new Employee only once', async t => {
+  const path = join(tempdir(t), 'state.sqlite');
+  let now = 1_000;
+  const clock = { now: () => now };
+  const initial = await Storage.open(path);
+  const first = new Governance(initial, clock);
+  const version = setup(first, 'garden', now, ['goal']);
+  setup(first, 'studio', now, ['other']);
+  const original = first.claimPlanning();
+  assert.equal(original.projectId, 'garden');
+  const previousEmployee = original.responsibility.employeeId;
+  const token = 'b'.repeat(64);
+  const proposal = command('BeginResponsibilityTransfer', 'begin-handoff', {
+    transferId: 'handoff', targetEmployeeId: 'incoming-employee',
+    acceptanceDigest: createHash('sha256').update(token).digest('hex'), expiresAt: 5_000,
+  }, { expectedVersion: version });
+  const initiated = first.command('owner', proposal);
+  assert.equal(initiated.verdict, 'allow');
+  assert.equal(first.status('owner')[0].responsibility.employeeId, previousEmployee);
+  assert.equal(first.status('owner')[0].pendingTransfer.id, 'handoff');
+  assert.equal(first.submitPlanning(original, await fixturePlanner(original)), false);
+  assert.equal(first.claimPlanning().projectId, 'studio');
+  initial.close();
+
+  now += 10;
+  const storage = await Storage.open(path);
+  const kernel = new Governance(storage, clock);
+  const server = controlServer(kernel, { ownerId: 'owner', token: 'owner-token' });
+  t.after(async () => {
+    server.close();
+    await once(server, 'close');
+    storage.close();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const accept = (credential, transferId = 'handoff') => fetch(base + '/v1/responsibility-transfers/' + transferId + '/accept', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + credential },
+  });
+  assert.equal((await accept('a'.repeat(64))).status, 403);
+  assert.equal((await accept(token, 'wrong-transfer')).status, 403);
+  assert.equal((await fetch(base + '/v1/status', { headers: { Authorization: 'Bearer ' + token } })).status, 401);
+  assert.equal((await accept(token)).status, 200);
+  assert.equal((await accept(token)).status, 403);
+
+  const project = kernel.status('owner')[0];
+  assert.equal(project.responsibility.employeeId, 'incoming-employee');
+  assert.equal(project.responsibility.generation, original.responsibility.generation + 2);
+  assert.equal(project.pendingTransfer, null);
+  assert.equal(kernel.status('owner')[1].responsibility.employeeId, previousEmployee);
+  assert.equal(kernel.submitPlanning(original, await fixturePlanner(original)), false);
+  const next = kernel.claimPlanning();
+  assert.equal(next.projectId, 'garden');
+  assert.equal(next.responsibility.employeeId, 'incoming-employee');
+  assert.equal(kernel.submitPlanning(next, await fixturePlanner(next)), true);
+  assert.equal(kernel.status('owner')[0].committedUnits, 1);
+  assert.equal(kernel.events('owner', 0).filter(event => event.type === 'responsibility.transfer_accepted').length, 1);
+});
+
+test('responsibility transfer waits for in-flight evidence and retains the original outcome', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const clock = { now: () => 1_000 };
+  const kernel = new Governance(storage, clock);
+  const version = setup(kernel, 'garden', clock.now(), ['goal']);
+  const planning = kernel.claimPlanning();
+  assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+  const execution = kernel.claimExecution();
+  assert.equal(kernel.authorizeExecution(execution), true);
+  const token = 'b'.repeat(64);
+  assert.equal(kernel.command('owner', command('BeginResponsibilityTransfer', 'transfer-in-flight', {
+    transferId: 'transfer-in-flight', targetEmployeeId: 'recipient',
+    acceptanceDigest: createHash('sha256').update(token).digest('hex'), expiresAt: 5_000,
+  }, { expectedVersion: version })).verdict, 'allow');
+  assert.equal(kernel.acceptResponsibilityTransfer('owner', 'transfer-in-flight', token), false);
+  assert.equal(kernel.status('owner')[0].responsibility.employeeId, planning.responsibility.employeeId);
+  // A completed action can still produce historical evidence before the transfer is accepted.
+  const artifacts = tempdir(t);
+  assert.equal(kernel.submitExecution(execution, await new FixtureAdapter(artifacts, clock).start(execution)), true);
+  assert.equal(kernel.acceptResponsibilityTransfer('owner', 'transfer-in-flight', token), false);
+  const verification = kernel.nextVerification();
+  assert.equal(kernel.submitVerification(verification, await new FixtureVerifier(artifacts).verify(verification)), true);
+  assert.equal(kernel.acceptResponsibilityTransfer('owner', 'transfer-in-flight', token), true);
+  const project = kernel.status('owner')[0];
+  assert.equal(project.responsibility.employeeId, 'recipient');
+  assert.equal(project.outcomes.length, 1);
+  assert.equal(project.committedUnits, 1);
+  assert.equal(kernel.submitExecution(execution, { state: 'succeeded', artifactRef: execution.operationId, used: 1 }), false);
 });

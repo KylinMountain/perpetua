@@ -656,6 +656,28 @@ const migrations = [
       AND e.type='planning.claimed' AND e.correlation_id=wakeups.claim_token ORDER BY e.sequence DESC LIMIT 1
   ) WHERE claim_token IS NOT NULL;
   `,
+  `
+  CREATE TABLE employees_next (
+    owner_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL,
+    is_default INTEGER NOT NULL CHECK(is_default IN (0,1)),
+    PRIMARY KEY(owner_id,id)
+  ) STRICT;
+  INSERT INTO employees_next SELECT owner_id,id,created_at,1 FROM employees;
+  DROP TABLE employees;
+  ALTER TABLE employees_next RENAME TO employees;
+  CREATE UNIQUE INDEX employee_default_by_owner ON employees(owner_id) WHERE is_default=1;
+
+  CREATE TABLE responsibility_transfers (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, id TEXT NOT NULL,
+    from_employee_id TEXT NOT NULL, target_employee_id TEXT NOT NULL, generation INTEGER NOT NULL,
+    acceptance_digest TEXT NOT NULL UNIQUE, started_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','accepted','cancelled')), resolved_at INTEGER,
+    PRIMARY KEY(owner_id,id),
+    FOREIGN KEY(owner_id,project_id) REFERENCES responsibilities(owner_id,project_id),
+    FOREIGN KEY(owner_id,from_employee_id) REFERENCES employees(owner_id,id)
+  ) STRICT;
+  CREATE UNIQUE INDEX responsibility_transfer_pending ON responsibility_transfers(owner_id,project_id) WHERE state='pending';
+  `,
 ];
 
 export class Storage {

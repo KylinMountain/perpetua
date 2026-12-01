@@ -77,6 +77,10 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('RevokeFixtureSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('PauseProject'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('ResumeProject'), payload: z.strictObject({}) }),
+  existing.extend({ type: z.literal('BeginResponsibilityTransfer'), payload: z.strictObject({
+    transferId: id, targetEmployeeId: id, acceptanceDigest: sha256, expiresAt: positive,
+  }) }),
+  existing.extend({ type: z.literal('CancelResponsibilityTransfer'), payload: z.strictObject({ transferId: id }) }),
 ]);
 
 export function ownerCommandJsonSchema() {

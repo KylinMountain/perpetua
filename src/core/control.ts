@@ -63,6 +63,13 @@ export function controlServer(governance: Governance, config: { ownerId: string;
   return createServer(async (request, response) => {
     try {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+      const transfer = /^\/v1\/responsibility-transfers\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/accept$/.exec(url.pathname);
+      if (transfer && request.method === 'POST') {
+        request.resume();
+        const token = /^Bearer ([0-9a-f]{64})$/.exec(request.headers.authorization ?? '')?.[1];
+        const accepted = token !== undefined && governance.acceptResponsibilityTransfer(config.ownerId, transfer[1], token);
+        return json(response, accepted ? 200 : 403, accepted ? { accepted } : { error: 'transfer_not_accepted' });
+      }
       const bridgeRoute = url.pathname === '/v1/integrations/dsh/source';
       const requiredCredential = bridgeRoute ? expectedBridge : expected;
       if (!requiredCredential || !timingSafeEqual(requiredCredential, hash(request.headers.authorization ?? ''))) {

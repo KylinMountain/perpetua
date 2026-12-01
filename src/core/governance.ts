@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { dshTextAction, fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, ownerCommandSchema,
   systemClock, timeAfter } from './domain.js';
 import type {
@@ -157,6 +157,8 @@ export class Governance {
         WHERE p.owner_id=? AND p.project_id=? ORDER BY p.created_at, p.id`).all(ownerId, row.id);
       return {
         ...fromRow(row), responsibility: this.responsibility(scope) ?? null, commitments, publications,
+        pendingTransfer: db.prepare(`SELECT id,target_employee_id AS targetEmployeeId,expires_at AS expiresAt
+          FROM responsibility_transfers WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, row.id) ?? null,
         goals: this.goals(scope).map(goal => ({
           ...goal,
           state: goal.achieved ? 'achieved' : row.state === 'draft' ? 'proposed' : row.state,
@@ -216,6 +218,7 @@ export class Governance {
         FROM wakeups w JOIN projects p ON p.owner_id=w.owner_id AND p.id=w.project_id
         JOIN responsibilities r ON r.owner_id=p.owner_id AND r.project_id=p.id
         WHERE p.state='active' AND (w.claim_expires_at IS NULL OR w.claim_expires_at<=?)
+          AND NOT EXISTS (SELECT 1 FROM responsibility_transfers tr WHERE tr.owner_id=p.owner_id AND tr.project_id=p.id AND tr.state='pending')
           AND ((w.pending=1 AND w.due_at<=?) OR w.claim_token IS NOT NULL)
         ORDER BY min(3, p.priority + max(0, (? - min(w.due_at,coalesce(w.claim_due_at,w.due_at)))/?)) DESC,
           min(w.due_at,coalesce(w.claim_due_at,w.due_at)),p.owner_id,p.id LIMIT 1`)
@@ -510,6 +513,8 @@ export class Governance {
         JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
         JOIN reservations rsv ON rsv.dispatch_id=d.id AND rsv.state='held' AND rsv.amount=t.reserve_units
         WHERE d.state='queued' AND p.state='active' AND NOT EXISTS (
+          SELECT 1 FROM responsibility_transfers tr WHERE tr.owner_id=p.owner_id AND tr.project_id=p.id AND tr.state='pending'
+        ) AND NOT EXISTS (
           SELECT 1 FROM dispatches r JOIN tasks busy ON busy.id=r.task_id
           LEFT JOIN local_placements occupied ON occupied.dispatch_id=r.id
           WHERE r.owner_id=d.owner_id AND r.project_id=d.project_id
@@ -966,6 +971,38 @@ export class Governance {
       (PlanningInput['responsibility'] & { charterRevision: number }) | undefined;
   }
 
+  acceptResponsibilityTransfer(ownerId: string, transferId: string, token: string) {
+    if (!/^[0-9a-f]{64}$/.test(token)) return false;
+    return this.storage.transaction(() => {
+      const db = this.storage.db;
+      const now = this.clock.now();
+      const transfer = db.prepare(`SELECT * FROM responsibility_transfers
+        WHERE owner_id=? AND id=? AND state='pending' AND expires_at>?`).get(ownerId, transferId, now);
+      if (!transfer || !timingSafeEqual(Buffer.from(String(transfer.acceptance_digest), 'hex'),
+        createHash('sha256').update(token).digest())) return false;
+      const scope = { ownerId, projectId: String(transfer.project_id) };
+      const responsibility = this.responsibility(scope);
+      if (responsibility?.employeeId !== transfer.from_employee_id || responsibility?.generation !== transfer.generation) return false;
+      const target = String(transfer.target_employee_id);
+      const employee = db.prepare('SELECT owner_id FROM employees WHERE id=?').get(target);
+      if (employee && employee.owner_id !== ownerId) return false;
+      if (db.prepare(`SELECT 1 FROM dispatches d JOIN tasks t ON t.id=d.task_id
+        LEFT JOIN local_placements p ON p.dispatch_id=d.id LEFT JOIN reservations r ON r.dispatch_id=d.id
+        WHERE d.owner_id=? AND d.project_id=? AND (d.state IN ('claimed','running')
+          OR t.state='verifying' OR (d.state='unknown' AND (p.state IS NOT 'released' OR r.state IS NOT 'settled'))) LIMIT 1`)
+        .get(ownerId, scope.projectId)) return false;
+      if (!employee) db.prepare('INSERT INTO employees VALUES (?,?,?,0)').run(ownerId, target, now);
+      db.prepare(`UPDATE responsibilities SET employee_id=?,generation=generation+1,updated_at=? WHERE owner_id=? AND project_id=?`)
+        .run(target, now, ownerId, scope.projectId);
+      db.prepare(`UPDATE responsibility_transfers SET state='accepted',resolved_at=? WHERE owner_id=? AND id=?`)
+        .run(now, ownerId, transferId);
+      db.prepare('UPDATE projects SET version=version+1,updated_at=? WHERE owner_id=? AND id=?').run(now, ownerId, scope.projectId);
+      this.recordEvent(scope, 'responsibility.transfer_accepted', transferId, { employeeId: target, generation: responsibility.generation + 1 }, now);
+      this.wake(scope, now, 'responsibility_transfer_accepted');
+      return true;
+    });
+  }
+
   private goals({ ownerId, projectId }: Scope, availableAt?: number): Goal[] {
     const now = availableAt ?? this.clock.now();
     const rows = this.storage.db.prepare(`SELECT g.*, (a.outcome_id IS NOT NULL) AS achieved,
@@ -1035,7 +1072,39 @@ export class Governance {
     }
     if (!project) return deny('project_not_found');
     if (project.version !== command.expectedVersion) return deny('version_conflict');
+    const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
+      WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
+    if (pendingTransfer && !['CancelResponsibilityTransfer', 'RevokeMandate', 'RevokeFixtureSource',
+      'ReconcileDshDispatch', 'RecheckFixturePublication'].includes(command.type)) {
+      return deny('responsibility_transfer_pending');
+    }
     switch (command.type) {
+      case 'BeginResponsibilityTransfer': {
+        const { transferId, targetEmployeeId, acceptanceDigest, expiresAt } = command.payload;
+        const responsibility = this.responsibility(scope);
+        if (!responsibility || targetEmployeeId === responsibility.employeeId || expiresAt <= now) return deny('invalid_responsibility_transfer');
+        const employee = db.prepare('SELECT owner_id FROM employees WHERE id=?').get(targetEmployeeId);
+        if (employee && employee.owner_id !== ownerId) return deny('invalid_responsibility_transfer');
+        if (!db.prepare(`INSERT INTO responsibility_transfers VALUES (?,?,?,?,?,?,?,?,?,'pending',NULL)
+          ON CONFLICT DO NOTHING`).run(ownerId, projectId, transferId, responsibility.employeeId, targetEmployeeId,
+          responsibility.generation + 1, acceptanceDigest, now, expiresAt).changes) return deny('invalid_responsibility_transfer');
+        db.prepare('UPDATE responsibilities SET generation=generation+1,updated_at=? WHERE owner_id=? AND project_id=?')
+          .run(now, ownerId, projectId);
+        db.prepare('UPDATE wakeups SET claim_expires_at=? WHERE owner_id=? AND project_id=? AND claim_token IS NOT NULL')
+          .run(now, ownerId, projectId);
+        this.cancelQueuedForGoal(scope, null, 'responsibility_transfer_started', now);
+        this.requestDshStops(scope, null, 'responsibility_transfer_started', now);
+        this.recordEvent(scope, 'responsibility.transfer_started', transferId, {
+          fromEmployeeId: responsibility.employeeId, targetEmployeeId, generation: responsibility.generation + 1,
+        }, now);
+        break;
+      }
+      case 'CancelResponsibilityTransfer':
+        if (!db.prepare(`UPDATE responsibility_transfers SET state='cancelled',resolved_at=?
+          WHERE owner_id=? AND project_id=? AND id=? AND state='pending'`)
+          .run(now, ownerId, projectId, command.payload.transferId).changes) return deny('responsibility_transfer_not_pending');
+        this.recordEvent(scope, 'responsibility.transfer_cancelled', command.payload.transferId, {}, now);
+        break;
       case 'ActivateCharter':
         if (project.state === 'paused') return deny('project_paused');
         this.activateCharter(scope, command.payload, now);
@@ -1225,11 +1294,11 @@ export class Governance {
   private activateCharter(scope: Scope, data: Extract<OwnerCommand, { type: 'ActivateCharter' }>['payload'], now: number) {
     const { ownerId, projectId } = scope;
     const db = this.storage.db;
-    db.prepare(`INSERT INTO employees VALUES (?, ?, ?) ON CONFLICT(owner_id) DO NOTHING`).run(ownerId, randomUUID(), now);
+    db.prepare(`INSERT INTO employees VALUES (?, ?, ?, 1) ON CONFLICT DO NOTHING`).run(ownerId, randomUUID(), now);
     db.prepare(`INSERT INTO responsibilities
       (owner_id, project_id, id, employee_id, charter_revision, generation, created_at, updated_at)
       SELECT p.owner_id, p.id, p.steward_id, e.id, 1, 1, ?, ? FROM projects p
-        JOIN employees e ON e.owner_id=p.owner_id WHERE p.owner_id=? AND p.id=?
+        JOIN employees e ON e.owner_id=p.owner_id AND e.is_default=1 WHERE p.owner_id=? AND p.id=?
       ON CONFLICT(owner_id, project_id) DO UPDATE SET charter_revision=responsibilities.charter_revision+1,
         generation=responsibilities.generation+1, updated_at=excluded.updated_at`).run(now, now, ownerId, projectId);
     db.prepare(`UPDATE projects SET state='active', purpose=?, report_interval_ms=? WHERE owner_id=? AND id=?`)
