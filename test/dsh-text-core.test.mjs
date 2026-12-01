@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -20,13 +21,14 @@ test('the DSH text adapter is opt-in and rejects a non-fixture endpoint', () => 
 });
 
 const binary = process.env.PERPETUA_TEST_DSH_BIN;
-test('the Employee daemon verifies DSH text and stops runs after mandate, commitment or node decisions', {
+test('the Employee daemon verifies DSH text and scoped handoffs, and stops revoked work', {
   skip: !binary || process.platform !== 'darwin', timeout: 25_000,
 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'perpetua-dsh-text-')));
   const processes = new Set();
   const prompts = [];
-  const interruptions = new Map(['Wait for mandate revocation', 'Wait for commitment decision', 'Wait for node grant revocation'].map(prompt => [prompt, {
+  const interruptions = new Map(['Wait for mandate revocation', 'Wait for commitment decision', 'Wait for handoff revocation',
+    'Wait for node grant revocation'].map(prompt => [prompt, {
     contacted: Promise.withResolvers(), disconnected: Promise.withResolvers(),
   }]));
   const provider = createServer(async (request, response) => {
@@ -124,9 +126,25 @@ test('the Employee daemon verifies DSH text and stops runs after mandate, commit
     await owner('GrantMandate', 'authorize-' + goalId, { ...mandate, action: 'dsh.text' });
   }
 
+  async function addHandoff(goalId, prompt, expected) {
+    await owner('SetGoal', goalId, { goalId, title: goalId, baseline: 'No evidence', target: 'Verified handoff', reviewIntervalMs: 60_000,
+      criteria: { kind: 'dshText', prompt, expected } });
+    const token = randomBytes(32).toString('hex');
+    await owner('ProposeWorkRequest', `propose-${goalId}`, { requestId: goalId, goalId, fromRole: 'research', toRole: 'qa',
+      deliverable: 'Independently verified text', expected, maxUnits: 1, dependencies: [], deadline: Date.now() + 60_000,
+      evidenceDigest: 'a'.repeat(64), acceptanceDigest: createHash('sha256').update(token).digest('hex') });
+    const response = await fetch(`${daemon.url}/work-requests/${goalId}/accept`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+    assert.equal(response.status, 200);
+    const count = prompts.length;
+    await delay(300);
+    assert.equal(prompts.length, count);
+    assert.ok(!(await status()).tasks.some(task => task.goalId === goalId));
+    await owner('GrantDshWorkRequestMandate', `authorize-${goalId}`, { requestId: goalId, expiresAt: Date.now() + 40_000 });
+  }
+
   await owner('CreateProject', 'create', { title: 'Garden', workspace: '/unused-fixture' });
   await owner('ActivateCharter', 'charter', { purpose: 'Verify bounded DSH output', reportIntervalMs: 60_000 });
-  await owner('SetBudget', 'budget', { units: 5 });
+  await owner('SetBudget', 'budget', { units: 7 });
   await owner('GrantLocalNode', 'grant-node', { maxSlots: 1, expiresAt: Date.now() + 60_000 });
   await addGoal('first', 'Return a synthetic result', 'Verified local response');
   const first = await awaitTaskState('first', 'accepted');
@@ -136,22 +154,28 @@ test('the Employee daemon verifies DSH text and stops runs after mandate, commit
   assert.match(second.dshSessionId, /^session-/);
   assert.notEqual(second.dshSessionId, first.dshSessionId);
   assert.equal((await status()).outcomes.length, 1);
+  await addHandoff('handoff', 'Return a synthetic handoff result', 'Verified local response');
+  assert.match((await awaitTaskState('handoff', 'accepted')).dshSessionId, /^session-/);
+  assert.equal((await status()).workRequests.find(item => item.id === 'handoff').state, 'completed');
+  assert.equal((await status()).tasks.filter(item => item.goalId === 'handoff').length, 1);
 
   const stopped = new Map();
   for (const [goalId, prompt, revoke] of [
     ['third', 'Wait for mandate revocation', 'RevokeMandate'],
     ['fourth', 'Wait for commitment decision', 'DecideCommitment'],
+    ['handoff-stop', 'Wait for handoff revocation', 'RevokeDshWorkRequestMandate'],
     ['fifth', 'Wait for node grant revocation', 'RevokeLocalNode'],
   ]) {
     const recurring = revoke === 'DecideCommitment';
-    await addGoal(goalId, prompt, 'Never verified', recurring ? { kind: 'maintenance', recurrence: { periodMs: 60_000 } } : {});
+    if (revoke === 'RevokeDshWorkRequestMandate') await addHandoff(goalId, prompt, 'Never verified');
+    else await addGoal(goalId, prompt, 'Never verified', recurring ? { kind: 'maintenance', recurrence: { periodMs: 60_000 } } : {});
     const { contacted, disconnected } = interruptions.get(prompt);
     await contacted.promise;
     const running = await awaitTaskState(goalId, 'running');
     assert.match(running.dshSessionId, /^session-/);
     const commitment = (await status()).commitments.find(item => item.goalId === goalId);
     const payload = recurring ? { commitmentId: commitment.id, disposition: 'cancelled', reason: 'Owner ended this execution window' }
-      : revoke === 'RevokeMandate' ? { goalId } : {};
+      : revoke === 'RevokeMandate' ? { goalId } : revoke === 'RevokeDshWorkRequestMandate' ? { requestId: goalId } : {};
     await owner(revoke, `revoke-${goalId}`, payload);
     await awaitTaskState(goalId, 'blocked');
     await disconnected.promise;
@@ -170,7 +194,7 @@ test('the Employee daemon verifies DSH text and stops runs after mandate, commit
     assert.ok(task.stopRequestedAt);
   }
   assert.equal(recovered.localNodeAccess.slots, 0);
-  assert.equal(recovered.committedUnits, 5);
+  assert.equal(recovered.committedUnits, 7);
   assert.equal(recovered.outcomes.length, 1);
   assert.equal(recovered.commitments.find(row => row.goalId === 'fourth').state, 'cancelled');
   await delay(600);
@@ -178,10 +202,16 @@ test('the Employee daemon verifies DSH text and stops runs after mandate, commit
   assert.ok(prompts.every(body => !body.tools?.length), JSON.stringify(prompts.map(body => body.tools?.map(tool => tool.name))));
   assert.ok(prompts.some(body => JSON.stringify(body.messages).includes('Return a synthetic result')));
   assert.ok(!JSON.stringify(prompts).includes(ownerToken));
-  const events = (await (await fetch(daemon.url + '/events', { headers })).json()).events;
-  assert.equal(events.filter(event => event.type === 'dispatch.dsh_session_opened').length, 5);
+  const events = [];
+  for (let after = 0; ;) {
+    const page = (await (await fetch(`${daemon.url}/events?after=${after}`, { headers })).json()).events;
+    events.push(...page);
+    if (page.length < 100) break;
+    after = page.at(-1).sequence;
+  }
+  assert.equal(events.filter(event => event.type === 'dispatch.dsh_session_opened').length, 7);
   assert.deepEqual(events.filter(event => event.type === 'dispatch.stop_requested').map(event => event.payload.reason),
-    ['mandate_revoked', 'commitment_closed', 'local_node_grant_revoked']);
+    ['mandate_revoked', 'commitment_closed', 'work_request_mandate_revoked', 'local_node_grant_revoked']);
   const firstLaunch = events.find(event => event.type === 'dispatch.launch_committed');
   const { operationId, epoch } = firstLaunch.payload;
   const output = JSON.parse(readFileSync(join(root, 'employee-artifacts', operationId), 'utf8'));

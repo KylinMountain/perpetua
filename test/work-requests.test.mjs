@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
+import { localFixtureNode } from '../dist/core/local-placement.js';
 import { FixtureAdapter, FixtureVerifier } from '../dist/core/runtime.js';
 import { Storage } from '../dist/core/storage.js';
 
@@ -117,4 +118,50 @@ test('cross-role handoffs require a single-use response, independent delivery, a
   now = 2_000;
   assert.equal(kernel.produceDueBrief(), true);
   assert.equal(kernel.briefs('owner', 0)[0].snapshot.workRequests.find(row => row.id === 'build').state, 'completed');
+});
+
+test('goal and DSH handoff mandates remain independent at admission and launch', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const kernel = new Governance(storage, { now: () => 1000 }, localFixtureNode(1, undefined, 'owner', true));
+  let version;
+  let serial = 0;
+  const send = (type, payload, verdict = 'allow') => {
+    const decision = kernel.command('owner', { type, payload, projectId: 'garden', version: 1, commandId: `separation-${++serial}`,
+      ...(version ? { expectedVersion: version } : {}) });
+    assert.equal(decision.verdict, verdict, decision.reason);
+    version = decision.entityVersion;
+    return decision;
+  };
+  send('CreateProject', { title: 'Garden', workspace: '/fixture' });
+  send('ActivateCharter', { purpose: 'Verify exact DSH authority', reportIntervalMs: 60000 });
+  const criteria = { kind: 'dshText', prompt: 'Submit fixed text', expected: 'Verified' };
+  send('SetGoal', { goalId: 'goal', title: 'Goal', baseline: 'None', target: 'Evidence', criteria, reviewIntervalMs: 2000 });
+  send('SetBudget', { units: 2 });
+  send('GrantMandate', { goalId: 'goal', action: 'dsh.text', maxUnits: 1, expiresAt: 5000 });
+  for (const requestId of ['approved', 'waiting']) {
+    const token = randomBytes(32).toString('hex');
+    const request = { requestId, goalId: 'goal', fromRole: 'research', toRole: 'qa', deliverable: 'Verified text',
+      maxUnits: 1, dependencies: [], deadline: 3000, expected: criteria.expected, evidenceDigest: 'a'.repeat(64),
+      acceptanceDigest: createHash('sha256').update(token).digest('hex') };
+    assert.equal(send('ProposeWorkRequest', { ...request, expected: 'Changed' }, 'deny').reason, 'work_request_criterion_mismatch');
+    send('ProposeWorkRequest', request);
+    assert.equal(kernel.respondWorkRequest('owner', requestId, token, 'accepted'), true);
+  }
+  assert.equal(kernel.claimExecution(), undefined);
+  send('GrantDshWorkRequestMandate', { requestId: 'approved', expiresAt: 2500 });
+  const claimed = kernel.claimExecution();
+  assert.ok(claimed.dshText);
+  assert.equal(claimed.instruction, criteria.prompt);
+  send('RevokeMandate', { goalId: 'goal' });
+  assert.equal(kernel.authorizeExecution(claimed), true);
+  assert.equal(kernel.dshExecutionMayContinue(claimed), true);
+  const requests = kernel.status('owner')[0].workRequests;
+  assert.ok(requests[0].taskId);
+  assert.equal(requests[1].taskId, null);
+  send('RevokeDshWorkRequestMandate', { requestId: 'approved' });
+  assert.equal(kernel.dshExecutionMayContinue(claimed), false);
+  assert.equal(kernel.submitExecution(claimed, { state: 'unknown', localStopped: true }), true);
+  assert.equal(kernel.claimExecution(), undefined);
+  assert.equal(kernel.status('owner')[0].tasks.length, 1);
 });

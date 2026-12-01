@@ -20,7 +20,8 @@ import type { LocalNode } from './local-placement.js';
 import { localPlannerGrant, localPlannerWindow } from './local-planner.js';
 import { deploymentRequest, deploymentUnits, localDeployment, manifestDigest, matchesDeployment, projectDeployments } from './local-deployments.js';
 import type { Deployment, LocalDeploymentProbe } from './local-deployments.js';
-import { eligibleWorkRequests, projectWorkRequests, proposeWorkRequest, respondToWorkRequest } from './work-requests.js';
+import { dshRequestMandate, eligibleWorkRequests, projectWorkRequests, proposeWorkRequest, respondToWorkRequest,
+  taskWorkRequest } from './work-requests.js';
 import type { WorkRequestRow } from './work-requests.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
@@ -797,13 +798,18 @@ export class Governance {
       this.expireExecutions(now);
       if (!isFreshLocalOffer(offer, now) || placedCapacity(db, offer.nodeId).used >= offer.slots) return;
       for (const request of eligibleWorkRequests(db, now)) {
-        if (!acceptsLocalTask(offer, request, 'fixtureWorkRequest') || !localProjectGrant(db, request, offer, now).slots
+        const criteria: TaskCriterion = request.dsh_prompt === null
+          ? { kind: 'fixtureWorkRequest', requestId: request.id, expected: request.expected }
+          : { kind: 'dshText', expected: request.expected, prompt: request.dsh_prompt, workRequestId: request.id };
+        if (!acceptsLocalTask(offer, request, criteria.kind) || !localProjectGrant(db, request, offer, now).slots
           || !this.workRequestAuthority(request, now) || !this.hasBudget(request, request.max_units)) continue;
-        const mandate = this.mandate(request, request.goal_id, now, 'fixtureWorkRequest');
+        const mandate = criteria.kind === 'dshText' ? dshRequestMandate(db, request, now)
+          : this.mandate(request, request.goal_id, now, 'fixtureWorkRequest');
         if (!mandate || Number(mandate.max_units) < request.max_units) continue;
         const { taskId } = this.enqueue(request, { id: request.goal_id, version: request.goal_version }, {
-          goalId: request.goal_id, instruction: request.expected, justification: 'Accepted and authorized work request', units: request.max_units,
-        }, { kind: 'fixtureWorkRequest', requestId: request.id, expected: request.expected }, Number(mandate.version), now, request.id, 0);
+          goalId: request.goal_id, instruction: request.dsh_prompt ?? request.expected,
+          justification: 'Accepted and authorized work request', units: request.max_units,
+        }, criteria, Number(mandate.version), now, request.id, 0);
         db.prepare('UPDATE work_requests SET task_id=? WHERE owner_id=? AND project_id=? AND id=?').run(taskId, request.ownerId, request.projectId, request.id);
         this.recordEvent(request, 'work_request.scheduled', request.id, { taskId }, now);
         break;
@@ -930,10 +936,11 @@ export class Governance {
       return !!deployment && deployment.expires_at > now && deployment.current_deployment_id === deployment.previous_deployment_id
         && this.deploymentProbeAvailable(scope, deployment) && this.responsibility(scope)?.charterRevision === deployment.charter_revision;
     }
-    if (row.task_kind === 'fixtureWorkRequest') {
-      const request = this.storage.db.prepare('SELECT * FROM work_requests WHERE owner_id=? AND project_id=? AND task_id=?')
-        .get(scope.ownerId, scope.projectId, row.task_id) as WorkRequestRow | undefined;
-      if (!request || !this.workRequestAuthority({ ...request, ...scope }, now)) return false;
+    if (row.task_kind === 'fixtureWorkRequest' || row.task_kind === 'dshText') {
+      const request = taskWorkRequest(this.storage.db, scope, row.task_id);
+      if (request && !this.workRequestAuthority(request, now)) return false;
+      if (!request && row.task_kind === 'fixtureWorkRequest') return false;
+      if (request && row.task_kind === 'dshText') return this.dshRequestIsCurrent(request, row.mandate_version, now);
     }
     const measurement = this.measurements(scope, row.task_id, now)[0];
     if (measurement) return this.measurementAuthorized(scope, measurement, now);
@@ -987,7 +994,8 @@ export class Governance {
   private cancelQueuedForGoal(scope: Scope, goalId: string | null, reason: string, now: number, mandateOnly = false) {
     const rows = this.storage.db.prepare(`SELECT d.id AS dispatchId, t.id AS taskId FROM tasks t
       JOIN dispatches d ON d.task_id=t.id WHERE t.owner_id=? AND t.project_id=? AND (? IS NULL OR t.goal_id=?)
-        AND d.state IN ('queued','claimed') AND (?=0 OR json_extract(t.criteria,'$.kind') IN ('fixtureValue','fixtureCommitment','dshText','fixtureWorkRequest'))`)
+        AND d.state IN ('queued','claimed') AND (?=0 OR (json_extract(t.criteria,'$.kind') IN ('fixtureValue','fixtureCommitment','dshText','fixtureWorkRequest')
+          AND json_extract(t.criteria,'$.workRequestId') IS NULL))`)
       .all(scope.ownerId, scope.projectId, goalId, goalId, Number(mandateOnly)) as unknown as { dispatchId: string; taskId: string }[];
     for (const row of rows) this.cancelQueued(scope, row.dispatchId, row.taskId, reason, now);
   }
@@ -1051,13 +1059,15 @@ export class Governance {
     return this.storage.transaction(() => {
       const db = this.storage.db;
       const now = this.clock.now();
-      const row = db.prepare(`SELECT d.dsh_session_id FROM dispatches d JOIN tasks t ON t.id=d.task_id
+      const row = db.prepare(`SELECT d.dsh_session_id,t.id AS taskId,t.goal_id,t.mandate_version,t.reserve_units FROM dispatches d JOIN tasks t ON t.id=d.task_id
         WHERE d.id=? AND d.owner_id=? AND d.project_id=? AND d.operation_id=? AND d.lease_epoch=?
           AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='running' AND d.stop_requested_at IS NULL
           AND json_extract(t.criteria,'$.kind')='dshText'`)
         .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId, execution.epoch,
           execution.leaseOwner, now);
-      if (!row || !this.dshNodeGrantIsCurrent(execution, now)) return false;
+      if (!row || !this.dshNodeGrantIsCurrent(execution, now) || !this.dshMandateIsCurrent(execution, String(row.taskId), {
+        goal_id: String(row.goal_id), mandate_version: Number(row.mandate_version), reserve_units: Number(row.reserve_units),
+      }, now)) return false;
       if (row.dsh_session_id !== null) return row.dsh_session_id === sessionId;
       db.prepare('UPDATE dispatches SET dsh_session_id=? WHERE id=?').run(sessionId, execution.dispatchId);
       this.recordEvent(execution, 'dispatch.dsh_session_opened', execution.dispatchId, { sessionId }, now);
@@ -1067,13 +1077,13 @@ export class Governance {
 
   dshExecutionMayContinue(execution: Execution): boolean {
     const now = this.clock.now();
-    const row = this.storage.db.prepare(`SELECT t.goal_id,t.mandate_version,t.reserve_units FROM dispatches d
+    const row = this.storage.db.prepare(`SELECT t.id AS taskId,t.goal_id,t.mandate_version,t.reserve_units FROM dispatches d
       JOIN tasks t ON t.id=d.task_id
       WHERE d.id=? AND d.owner_id=? AND d.project_id=? AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=?
         AND d.lease_expires_at>? AND d.state='running' AND d.stop_requested_at IS NULL`)
       .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
-        execution.epoch, execution.leaseOwner, now) as Pick<DispatchRow, 'goal_id' | 'mandate_version' | 'reserve_units'> | undefined;
-    return !!row && this.dshMandateIsCurrent(execution, row, now) && this.dshNodeGrantIsCurrent(execution, now);
+        execution.epoch, execution.leaseOwner, now) as (Pick<DispatchRow, 'goal_id' | 'mandate_version' | 'reserve_units'> & { taskId: string }) | undefined;
+    return !!row && this.dshMandateIsCurrent(execution, row.taskId, row, now) && this.dshNodeGrantIsCurrent(execution, now);
   }
 
   private dshNodeGrantIsCurrent(execution: Execution, now: number): boolean {
@@ -1085,7 +1095,14 @@ export class Governance {
     return access.slots > 0 && placement?.state === 'held' && placement.grantVersion === (access.grant?.version ?? null);
   }
 
-  private dshMandateIsCurrent(scope: Scope, row: Pick<DispatchRow, 'goal_id' | 'mandate_version' | 'reserve_units'>, now: number) {
+  private dshRequestIsCurrent(request: WorkRequestRow, version: number, now: number) {
+    return request.dsh_prompt !== null && this.workRequestAuthority(request, now)
+      && dshRequestMandate(this.storage.db, request, now)?.version === version;
+  }
+
+  private dshMandateIsCurrent(scope: Scope, taskId: string, row: Pick<DispatchRow, 'goal_id' | 'mandate_version' | 'reserve_units'>, now: number) {
+    const request = taskWorkRequest(this.storage.db, scope, taskId);
+    if (request) return request.max_units === row.reserve_units && this.dshRequestIsCurrent(request, row.mandate_version, now);
     const mandate = this.mandate(scope, row.goal_id, now, 'dshText');
     return mandate?.version === row.mandate_version && Number(mandate.max_units) >= row.reserve_units;
   }
@@ -1094,8 +1111,9 @@ export class Governance {
     for (const row of this.storage.db.prepare(`UPDATE dispatches SET stop_requested_at=?
       WHERE owner_id=? AND project_id=? AND state='running' AND stop_requested_at IS NULL
         AND task_id IN (SELECT id FROM tasks WHERE owner_id=? AND project_id=? AND (? IS NULL OR goal_id=?)
-          AND (? IS NULL OR id=?) AND json_extract(criteria,'$.kind')='dshText')
-      RETURNING id`).all(now, scope.ownerId, scope.projectId, scope.ownerId, scope.projectId, goalId, goalId, taskId, taskId)) {
+          AND (? IS NULL OR id=?) AND json_extract(criteria,'$.kind')='dshText'
+          AND (? IS NULL OR json_extract(criteria,'$.workRequestId') IS NULL))
+      RETURNING id`).all(now, scope.ownerId, scope.projectId, scope.ownerId, scope.projectId, goalId, goalId, taskId, taskId, goalId)) {
       this.recordEvent(scope, 'dispatch.stop_requested', String(row.id), { reason }, now);
     }
   }
@@ -1118,7 +1136,7 @@ export class Governance {
         || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
       const taskId = String(row.taskId);
       if (row.stop_requested_at !== null || (execution.dshText && (!this.dshNodeGrantIsCurrent(execution, now)
-        || !this.dshMandateIsCurrent(execution, {
+        || !this.dshMandateIsCurrent(execution, taskId, {
           goal_id: String(row.goal_id), mandate_version: Number(row.mandate_version), reserve_units: Number(row.reserve_units),
         }, now)))) {
         this.markUnknown(execution, execution.dispatchId, taskId, now,
@@ -1333,10 +1351,9 @@ export class Governance {
         || !Object.entries(this.measurementRequest(measurement)).every(([key, value]) => Reflect.get(metric, key) === value));
       const verdict = invalidMeasurement ? { verdict: 'failed' as const, reason: 'invalid_metric_receipt' } : result;
       const evaluationId = this.recordEvaluation(input, verdict, result.evidenceHash, now);
-      const work = db.prepare('SELECT * FROM work_requests WHERE owner_id=? AND project_id=? AND task_id=?')
-        .get(input.ownerId, input.projectId, input.taskId) as WorkRequestRow | undefined;
+      const work = taskWorkRequest(db, input, input.taskId);
       if (work) {
-        if (verdict.verdict === 'accepted' && this.workRequestAuthority({ ...work, ownerId: input.ownerId, projectId: input.projectId }, now)) {
+        if (verdict.verdict === 'accepted' && this.workRequestAuthority(work, now)) {
           db.prepare('UPDATE work_requests SET evaluation_id=? WHERE owner_id=? AND project_id=? AND id=? AND evaluation_id IS NULL')
             .run(evaluationId, input.ownerId, input.projectId, work.id);
           this.recordEvent(input, 'work_request.completed', work.id, { evaluationId }, now);
@@ -1501,6 +1518,7 @@ export class Governance {
         (cadence.goal_id IS NULL AND NOT EXISTS (SELECT 1 FROM tasks t
         WHERE t.owner_id=g.owner_id AND t.project_id=g.project_id AND t.goal_id=g.id AND t.goal_version=g.version
           AND t.state!='cancelled' AND json_extract(t.criteria,'$.kind') IN ('fixtureValue','dshText')
+          AND json_extract(t.criteria,'$.workRequestId') IS NULL
         ) AND NOT EXISTS (SELECT 1 FROM commitment_dispositions d JOIN commitments c
           ON c.owner_id=d.owner_id AND c.project_id=d.project_id AND c.id=d.commitment_id
           WHERE c.owner_id=g.owner_id AND c.project_id=g.project_id AND c.goal_id=g.id AND c.goal_version=g.version
@@ -1577,18 +1595,20 @@ export class Governance {
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
     if (pendingTransfer && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeLocalPlanner', 'RevokeFixtureSource',
-      'RevokeGitHubReleaseSource', 'WithdrawProjectMemory', 'StopFixtureExperiment',
+      'RevokeGitHubReleaseSource', 'RevokeDshWorkRequestMandate', 'WithdrawProjectMemory', 'StopFixtureExperiment',
       'ReconcileDshDispatch', 'RecheckFixturePublication', 'RecheckLocalDeployment'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
     }
     switch (command.type) {
       case 'ProposeWorkRequest': {
         if (project.state !== 'active') return deny('project_not_active');
-        const goal = this.goals(scope).find(item => item.id === command.payload.goalId && !item.achieved && item.criteria.kind === 'fixtureValue');
+        const goal = this.goals(scope).find(item => item.id === command.payload.goalId && !item.achieved);
         const responsibility = this.responsibility(scope);
         if (!goal || !responsibility) return deny('work_request_goal_unavailable');
+        const dshPrompt = goal.criteria.kind === 'dshText' ? goal.criteria.prompt : undefined;
+        if (dshPrompt && command.payload.expected !== goal.criteria.expected) return deny('work_request_criterion_mismatch');
         const reason = proposeWorkRequest(db, scope, command.payload, { goalVersion: goal.version,
-          charterRevision: responsibility.charterRevision, generation: responsibility.generation }, now);
+          charterRevision: responsibility.charterRevision, generation: responsibility.generation, dshPrompt }, now);
         if (reason) return deny(reason);
         this.recordEvent(scope, 'work_request.proposed', command.payload.requestId,
           { fromRole: command.payload.fromRole, toRole: command.payload.toRole, deadline: command.payload.deadline }, now);
@@ -1606,6 +1626,32 @@ export class Governance {
           .run(now, reason, ownerId, projectId, requestId);
         if (row.task_id) this.cancelQueued(scope, String(row.dispatchId), String(row.task_id), 'work_request_cancelled', now);
         this.recordEvent(scope, 'work_request.cancelled', requestId, { reason }, now);
+        break;
+      }
+      case 'GrantDshWorkRequestMandate': {
+        if (project.state !== 'active') return deny('project_not_active');
+        const { requestId, expiresAt } = command.payload;
+        const request = db.prepare(`SELECT deadline FROM work_requests WHERE owner_id=? AND project_id=? AND id=? AND dsh_prompt IS NOT NULL
+          AND task_id IS NULL AND cancelled_at IS NULL AND response IS NOT 'rejected'`).get(ownerId, projectId, requestId);
+        if (!request) return deny('dsh_work_request_not_grantable');
+        if (expiresAt <= now || expiresAt > Number(request.deadline)) return deny('dsh_work_request_mandate_expiry_invalid');
+        db.prepare(`INSERT INTO dsh_work_request_mandates VALUES (?,?,?,?,NULL,1)
+          ON CONFLICT(owner_id,project_id,request_id) DO UPDATE SET expires_at=excluded.expires_at,revoked_at=NULL,
+          version=dsh_work_request_mandates.version+1`).run(ownerId, projectId, requestId, expiresAt);
+        this.recordEvent(scope, 'work_request.mandate_granted', requestId, { expiresAt }, now);
+        break;
+      }
+      case 'RevokeDshWorkRequestMandate': {
+        const { requestId } = command.payload;
+        if (!db.prepare(`UPDATE dsh_work_request_mandates SET revoked_at=?,version=version+1
+          WHERE owner_id=? AND project_id=? AND request_id=? AND revoked_at IS NULL`).run(now, ownerId, projectId, requestId).changes) {
+          return deny('dsh_work_request_mandate_not_found');
+        }
+        const dispatch = db.prepare(`SELECT d.id,d.task_id,d.state FROM work_requests w JOIN dispatches d ON d.task_id=w.task_id
+          WHERE w.owner_id=? AND w.project_id=? AND w.id=? AND d.state IN ('queued','claimed','running')`).get(ownerId, projectId, requestId);
+        if (dispatch?.state === 'running') this.requestDshStops(scope, null, 'work_request_mandate_revoked', now, String(dispatch.task_id));
+        else if (dispatch) this.cancelQueued(scope, String(dispatch.id), String(dispatch.task_id), 'work_request_mandate_revoked', now);
+        this.recordEvent(scope, 'work_request.mandate_revoked', requestId, {}, now);
         break;
       }
       case 'RegisterLocalService': {

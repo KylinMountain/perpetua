@@ -61,6 +61,8 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     maxUnits: positive, dependencies: z.array(id).max(8),
   }) }),
   existing.extend({ type: z.literal('CancelWorkRequest'), payload: z.strictObject({ requestId: id, reason: description }) }),
+  existing.extend({ type: z.literal('GrantDshWorkRequestMandate'), payload: z.strictObject({ requestId: id, expiresAt: positive }) }),
+  existing.extend({ type: z.literal('RevokeDshWorkRequestMandate'), payload: z.strictObject({ requestId: id }) }),
   existing.extend({ type: z.literal('RegisterLocalService'), payload: z.strictObject({ serviceId: id, goalId: id,
     verifyProcess: z.boolean().optional() }) }),
   existing.extend({ type: z.literal('RegisterLocalRelease'), payload: z.strictObject({
@@ -199,6 +201,7 @@ export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId:
   | { kind: 'fixtureMeasurement'; request: MeasurementRequest }
   | { kind: 'localDeployment'; request: LocalDeploymentRequest }
   | { kind: 'fixtureWorkRequest'; requestId: string; expected: string }
+  | (Extract<Criterion, { kind: 'dshText' }> & { workRequestId: string })
   | { kind: 'fixtureCommitment'; expected: string; commitmentId: string }
   | (Extract<Criterion, { kind: 'dshText' }> & { commitmentId: string });
 export type FixtureTaskKind = TaskCriterion['kind'];

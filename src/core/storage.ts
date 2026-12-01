@@ -1026,6 +1026,30 @@ const migrations = [
     AND e.recorded_at<NEW.deadline AND NEW.cancelled_at IS NULL)
   BEGIN SELECT RAISE(ABORT, 'work request requires verified delivery before its deadline'); END;
   `,
+  `
+  ALTER TABLE work_requests ADD COLUMN dsh_prompt TEXT;
+  CREATE TRIGGER work_request_dsh_prompt_immutable BEFORE UPDATE OF dsh_prompt ON work_requests
+  BEGIN SELECT RAISE(ABORT, 'work request adapter prompt is immutable'); END;
+  CREATE TABLE dsh_work_request_mandates (
+    owner_id TEXT NOT NULL,project_id TEXT NOT NULL,request_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,revoked_at INTEGER,version INTEGER NOT NULL CHECK(version>0),
+    PRIMARY KEY(owner_id,project_id,request_id),FOREIGN KEY(owner_id,project_id,request_id) REFERENCES work_requests(owner_id,project_id,id)
+  ) STRICT;
+  DROP INDEX task_active_goal_version;
+  CREATE UNIQUE INDEX task_active_goal_version ON tasks(owner_id,project_id,goal_id,goal_version)
+    WHERE state!='cancelled' AND json_extract(criteria,'$.kind') IN ('fixtureValue','dshText')
+      AND json_extract(criteria,'$.commitmentId') IS NULL AND json_extract(criteria,'$.workRequestId') IS NULL;
+  DROP VIEW commitment_task_bindings;
+  CREATE VIEW commitment_task_bindings AS
+    SELECT owner_id,project_id,commitment_id,task_id FROM commitment_windows WHERE task_id IS NOT NULL
+    UNION ALL SELECT owner_id,project_id,commitment_id,task_id FROM measurement_specs WHERE task_id IS NOT NULL
+    UNION ALL SELECT c.owner_id,c.project_id,c.id,t.id FROM commitments c JOIN tasks t
+      ON t.owner_id=c.owner_id AND t.project_id=c.project_id AND t.goal_id=c.goal_id AND t.goal_version=c.goal_version
+    WHERE json_extract(t.criteria,'$.kind') IN ('fixtureValue','dshText') AND json_extract(t.criteria,'$.commitmentId') IS NULL
+      AND json_extract(t.criteria,'$.workRequestId') IS NULL
+      AND NOT EXISTS (SELECT 1 FROM commitment_windows w WHERE w.owner_id=c.owner_id AND w.project_id=c.project_id AND w.commitment_id=c.id)
+      AND NOT EXISTS (SELECT 1 FROM measurement_specs m WHERE m.owner_id=c.owner_id AND m.project_id=c.project_id AND m.commitment_id=c.id);
+  `,
 ];
 
 export class Storage {
