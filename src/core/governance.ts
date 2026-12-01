@@ -1,6 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { dshTextAction, fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, ownerCommandSchema,
-  planningResultSchema, systemClock, timeAfter } from './domain.js';
+  planningLeaseMs, planningResultSchema, systemClock, timeAfter } from './domain.js';
 import type {
   Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
@@ -249,7 +249,7 @@ export class Governance {
       const generation = consumePending ? row.generation : (row.claim_generation ?? row.generation);
       db.prepare(`UPDATE wakeups SET pending=?,claim_token=?,claim_expires_at=?,claim_due_at=?,claim_reasons=?,claim_generation=?
         WHERE owner_id=? AND project_id=?`)
-        .run(consumePending ? 0 : row.pending, token, timeAfter(now, leaseMs), dueAt, JSON.stringify(reasons), generation,
+        .run(consumePending ? 0 : row.pending, token, timeAfter(now, planningLeaseMs), dueAt, JSON.stringify(reasons), generation,
           scope.ownerId, scope.projectId);
       const cadence = advanceCadences(db, scope, now);
       for (const window of cadence.created) this.recordEvent(scope, 'commitment.window_opened', token, window, now);
@@ -275,13 +275,21 @@ export class Governance {
   }
 
   submitPlanning(input: PlanningInput, rawResult: unknown): boolean {
+    return this.finishPlanning(input, rawResult, false);
+  }
+
+  timeoutPlanning(input: PlanningInput): void {
+    this.finishPlanning(input, undefined, true);
+  }
+
+  private finishPlanning(input: PlanningInput, rawResult: unknown, timedOut: boolean): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
       const updated = db.prepare(`UPDATE wakeups SET claim_token=NULL,claim_expires_at=NULL,
           claim_due_at=NULL,claim_reasons=NULL,claim_generation=NULL
-        WHERE owner_id=? AND project_id=? AND claim_token=? AND claim_expires_at>?`)
-        .run(input.ownerId, input.projectId, input.token, now).changes;
+        WHERE owner_id=? AND project_id=? AND claim_token=? AND (? OR claim_expires_at>?)`)
+        .run(input.ownerId, input.projectId, input.token, Number(timedOut), now).changes;
       if (!updated) return false;
       const project = this.project(input);
       const responsibility = this.responsibility(input);
@@ -311,7 +319,7 @@ export class Governance {
         return true;
       }
       if (rawResult === undefined) {
-        this.recordPlanningFailure(input, 'planning_error', now);
+        this.recordPlanningFailure(input, 'planning_error', now, timedOut);
         return false;
       }
       const parsed = planningResultSchema.safeParse(rawResult);
@@ -396,7 +404,7 @@ export class Governance {
       .run(ownerId, projectId).changes;
   }
 
-  private recordPlanningFailure(input: PlanningInput, reason: PlanningFailure['reason'], now: number) {
+  private recordPlanningFailure(input: PlanningInput, reason: PlanningFailure['reason'], now: number, timedOut = false) {
     const failures = (this.planningFailure(input)?.failures ?? 0) + 1;
     const delay = planningRetryDelays[failures - 1];
     const retryAt = delay === undefined ? null : timeAfter(now, delay);
@@ -404,7 +412,7 @@ export class Governance {
       ON CONFLICT(owner_id, project_id) DO UPDATE SET failures=excluded.failures,reason=excluded.reason,retry_at=excluded.retry_at`)
       .run(input.ownerId, input.projectId, failures, reason, retryAt);
     this.recordEvent(input, retryAt === null ? 'planning.parked' : 'planning.failed', input.token,
-      { generation: input.generation, failures, reason, retryAt }, now);
+      { generation: input.generation, failures, reason, retryAt, ...(timedOut ? { cause: 'deadline' } : {}) }, now);
     if (retryAt !== null) this.wake(input, retryAt, 'planning_retry');
   }
 

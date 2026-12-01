@@ -1,16 +1,17 @@
 import { createHash } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { constants } from 'node:fs';
 import { mkdir, open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { id, systemClock } from './domain.js';
+import { id, planningLeaseMs, systemClock } from './domain.js';
 import type { Clock, Execution, ExecutionResult, Goal, MetricReceipt, Plan, ProjectMemory, PublicationReceipt, SourceObservation,
   VerificationInput, VerificationResult } from './domain.js';
 import type { Governance } from './governance.js';
 
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[];
   memories: ProjectMemory[] };
-type Planner = (snapshot: Snapshot) => Promise<Plan | { wait: string }>;
+type Planner = (snapshot: Snapshot, signal: AbortSignal) => Promise<Plan | { wait: string }>;
 export type AdapterControl = { signal?: AbortSignal; recordSession(sessionId: string): boolean };
 type Adapter = { start(execution: Execution, control: AdapterControl): Promise<ExecutionResult> };
 type Verifier = { verify(input: VerificationInput): Promise<VerificationResult> };
@@ -130,7 +131,12 @@ export class Runtime {
     private readonly adapter: Adapter,
     private readonly verifier: Verifier,
     private readonly executionWorkers = 2,
-  ) {}
+    private readonly planningTimeoutMs = 20_000,
+  ) {
+    if (!Number.isSafeInteger(planningTimeoutMs) || planningTimeoutMs < 1 || planningTimeoutMs >= planningLeaseMs) {
+      throw new RangeError('Planning timeout must be positive and shorter than the planning lease');
+    }
+  }
 
   async tick(): Promise<boolean> {
     return await this.verify() || await this.reconcilePublication() || await this.execute() || await this.plan()
@@ -179,23 +185,45 @@ export class Runtime {
     return true;
   }
 
-  private async plan(): Promise<boolean> {
+  private async plan(stopping?: AbortSignal): Promise<boolean> {
+    if (stopping?.aborted) return false;
     const input = this.governance.claimPlanning();
     if (!input) return false;
     if (input.planningDeferred) {
       this.governance.submitPlanning(input, undefined);
       return true;
     }
+    const deadline = new AbortController();
+    const expire = () => deadline.abort(new DOMException('Planning deadline exceeded', 'TimeoutError'));
+    const deadlineAt = performance.now() + this.planningTimeoutMs;
+    const timer = setTimeout(expire, this.planningTimeoutMs);
+    const signal = stopping ? AbortSignal.any([stopping, deadline.signal]) : deadline.signal;
+    let listener: Disposable | undefined;
     let plan: Plan | { wait: string } | undefined;
     try {
-      plan = await this.planner(structuredClone({
+      const snapshot = structuredClone({
         goals: input.goals, reasons: input.reasons, authorizedGoalIds: input.authorizedGoalIds, observations: input.observations,
         memories: input.memories,
-      }));
+      });
+      signal.throwIfAborted();
+      const aborted = new Promise<never>((_, reject) => {
+        listener = addAbortListener(signal, () => reject(signal.reason));
+      });
+      const request = Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        return this.planner(snapshot, signal);
+      });
+      plan = await Promise.race([request, aborted]);
     } catch {
       plan = undefined;
+    } finally {
+      clearTimeout(timer);
+      listener?.[Symbol.dispose]();
     }
-    this.governance.submitPlanning(input, plan);
+    if (stopping?.aborted) return true;
+    if (performance.now() >= deadlineAt) expire();
+    if (deadline.signal.aborted) this.governance.timeoutPlanning(input);
+    else this.governance.submitPlanning(input, plan);
     return true;
   }
 
@@ -217,9 +245,9 @@ export class Runtime {
       worker(async () => {
         const brief = this.governance.produceDueBrief();
         const attention = this.governance.produceDueAttention();
-        return brief || attention || await this.plan();
+        return brief || attention || await this.plan(stopping);
       }),
-      worker(() => this.plan()),
+      worker(() => this.plan(stopping)),
       ...Array.from({ length: this.executionWorkers }, () => worker(() => this.execute(stopping))),
       worker(() => this.verify()), worker(() => this.reconcilePublication()),
     ]);

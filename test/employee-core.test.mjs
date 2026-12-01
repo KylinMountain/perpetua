@@ -3,6 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -822,6 +823,104 @@ test('a slow planning round does not hold another project or admit a second roun
     hold.resolve();
     await run;
   }
+});
+
+test('a planning deadline cancels a stalled HTTP response while another project keeps operating', { timeout: 6_000 }, async t => {
+  const artifacts = tempdir(t);
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const clock = { now: () => 1_000 };
+  const kernel = new Governance(storage, clock);
+  setup(kernel, 'garden', 1_000, ['slow']);
+  setup(kernel, 'studio', 1_000, ['fast']);
+  const entered = Promise.withResolvers();
+  const disconnected = Promise.withResolvers();
+  const server = createServer((_request, reply) => {
+    reply.once('close', disconnected.resolve);
+    reply.writeHead(200, { 'Content-Type': 'application/json' }).write('{"goalId":');
+    entered.resolve();
+  });
+  server.listen(0, '127.0.0.1');
+  t.after(() => new Promise(done => { server.close(done); server.closeAllConnections(); }));
+  await once(server, 'listening');
+  const endpoint = `http://127.0.0.1:${server.address().port}`;
+  const runtime = new Runtime(kernel, async (snapshot, signal) => {
+    if (snapshot.goals.some(item => item.id === 'slow')) return (await fetch(endpoint, { signal })).json();
+    return fixturePlanner(snapshot, signal);
+  }, new FixtureAdapter(artifacts, clock), new FixtureVerifier(artifacts), 2, 1_000);
+  const slow = runtime.tick();
+  await entered.promise;
+  for (let step = 0; step < 3; step++) assert.equal(await runtime.tick(), true);
+  assert.equal(kernel.status('owner')[1].outcomes.length, 1);
+  assert.equal(await slow, true);
+  await disconnected.promise;
+  const slowProject = kernel.status('owner')[0];
+  assert.equal(slowProject.tasks.length, 0);
+  assert.equal(slowProject.committedUnits, 0);
+  assert.deepEqual(slowProject.planningFailure, { failures: 1, reason: 'planning_error', retryAt: 6_000 });
+  const failures = kernel.events('owner', 0).filter(event => event.type === 'planning.failed');
+  assert.deepEqual(failures.map(event => event.payload.cause), ['deadline']);
+});
+
+test('runtime shutdown abandons an uncooperative planner without losing its claim or accepting a late plan', { timeout: 4_000 }, async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const artifacts = tempdir(t);
+  const clock = { now: () => 1_000 };
+  const kernel = new Governance(storage, clock);
+  setup(kernel, 'garden', 1_000, ['records']);
+  const entered = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const runtime = new Runtime(kernel, async (snapshot, signal) => {
+    entered.resolve({ snapshot, signal });
+    return pending.promise;
+  }, new FixtureAdapter(artifacts, clock), new FixtureVerifier(artifacts));
+  const stopping = new AbortController();
+  const run = runtime.run(stopping.signal);
+  try {
+    const { snapshot, signal } = await entered.promise;
+    stopping.abort();
+    await run;
+    assert.equal(signal.aborted, true);
+    assert.equal(kernel.status('owner')[0].planningFailure, null);
+    assert.equal(kernel.claimPlanning(), undefined);
+
+    const restarted = new Governance(storage, clock);
+    restarted.recover();
+    const resumed = restarted.claimPlanning();
+    assert.equal(resumed.projectId, 'garden');
+    pending.resolve(await fixturePlanner(snapshot));
+    await delay(0);
+    assert.equal(restarted.status('owner')[0].tasks.length, 0);
+    assert.equal(restarted.submitPlanning(resumed, await fixturePlanner(resumed)), true);
+    assert.equal(restarted.status('owner')[0].tasks.length, 1);
+  } finally {
+    stopping.abort();
+    pending.resolve({ wait: 'test_finished' });
+    await run;
+  }
+});
+
+test('planning timeout records only the current claim, including after its lease elapsed', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let now = 1_000;
+  const kernel = new Governance(storage, { now: () => now });
+  setup(kernel, 'garden', now, ['records']);
+  const first = kernel.claimPlanning();
+  now += 30_001;
+  assert.equal(kernel.submitPlanning(first, await fixturePlanner(first)), false);
+  kernel.timeoutPlanning(first);
+  assert.equal(kernel.status('owner')[0].planningFailure.retryAt, now + 5_000);
+  now += 5_000;
+  const second = kernel.claimPlanning();
+  now += 30_001;
+  const latest = kernel.claimPlanning();
+  assert.notEqual(latest.token, second.token);
+  kernel.timeoutPlanning(second);
+  assert.equal(kernel.status('owner')[0].planningFailure.failures, 1);
+  assert.equal(kernel.submitPlanning(latest, await fixturePlanner(latest)), true);
+  assert.equal(kernel.status('owner')[0].planningFailure, null);
 });
 
 test('Owner charter atomically adopts a captured idea and creates one accountable responsibility with a commitment', async t => {

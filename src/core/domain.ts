@@ -9,6 +9,7 @@ const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 export const fixtureAction = 'fixture.write';
 export const dshTextAction = 'dsh.text';
 export const fixturePublicationUnits = 1;
+export const planningLeaseMs = 30_000;
 const goalKindSchema = z.enum(['achievement', 'maintenance', 'growth', 'research', 'recurring', 'exploratory']);
 
 const expectedValue = z.string().min(1).max(8_000);
