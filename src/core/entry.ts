@@ -27,7 +27,8 @@ perpetual employee ingest SOURCE_ID EVENT_JSON
 perpetual employee audit|events|reports|briefs|observations|attention|memories [AFTER_SEQUENCE]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
-PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
+PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
+PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
 PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER`;
 
 function portNumber(value: string): number {
@@ -57,6 +58,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
   if (await isBundleDatabase(path)) throw new Error('Use restore-backup to stage an Employee backup bundle');
   const slots = Number(process.env.PERPETUA_LOCAL_SLOTS ?? '2');
   if (!Number.isInteger(slots) || slots < 1 || slots > 16) throw new Error('PERPETUA_LOCAL_SLOTS must be an integer from 1 to 16');
+  const requireGrants = process.env.PERPETUA_REQUIRE_LOCAL_NODE_GRANTS ?? '0';
+  if (!['0', '1'].includes(requireGrants)) throw new Error('PERPETUA_REQUIRE_LOCAL_NODE_GRANTS must be 0 or 1');
   const projects = process.env.PERPETUA_LOCAL_PROJECTS?.split(',').map(projectId => ({ ownerId, projectId: id.parse(projectId.trim()) }));
   const [dshToken, dshSource, dshProject] = [process.env.PERPETUA_DSH_BRIDGE_TOKEN, process.env.PERPETUA_DSH_BRIDGE_SOURCE,
     process.env.PERPETUA_DSH_BRIDGE_PROJECT];
@@ -84,7 +87,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
   try {
     storage = await Storage.open(path);
     if (stopping) return;
-    const governance = new Governance(storage, systemClock, localFixtureNode(slots, projects, ownerId, dshText !== undefined));
+    const governance = new Governance(storage, systemClock,
+      localFixtureNode(slots, projects, ownerId, dshText !== undefined, requireGrants === '1'));
     const artifacts = join(directory, 'employee-artifacts');
     await recoverDshCompletions(governance, ownerId, artifacts);
     governance.recover();

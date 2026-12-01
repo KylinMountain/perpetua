@@ -17,17 +17,20 @@ export type LocalNodeOffer = {
   taskKinds: readonly FixtureTaskKind[];
   ownerId?: string;
   projects?: readonly ProjectScope[];
+  requireProjectGrant?: boolean;
 };
 
 export type LocalNode = (now: number) => LocalNodeOffer;
 
-export function localFixtureNode(slots = 2, projects?: readonly ProjectScope[], ownerId?: string, dshText = false): LocalNode {
+export function localFixtureNode(slots = 2, projects?: readonly ProjectScope[], ownerId?: string, dshText = false,
+  requireProjectGrant = false): LocalNode {
   const scope = projects?.map(project => ({ ...project }));
-  const version = createHash('sha256').update(JSON.stringify({ driver: 'fixture-v2', slots, ownerId, scope, dshText })).digest('hex');
+  const version = createHash('sha256').update(JSON.stringify({ driver: 'fixture-v2', slots, ownerId, scope, dshText,
+    ...(requireProjectGrant ? { requireProjectGrant } : {}) })).digest('hex');
   return now => ({
     nodeId: localFixtureNodeId, capabilityVersion: version, observedAt: now, validUntil: timeAfter(now, offerLifetimeMs),
     slots, isolation: dshText ? 'fixture-and-dsh-loopback' : 'fixture-only',
-    taskKinds: dshText ? [...fixtureKinds, 'dshText'] : fixtureKinds, ownerId, projects: scope,
+    taskKinds: dshText ? [...fixtureKinds, 'dshText'] : fixtureKinds, ownerId, projects: scope, requireProjectGrant,
   });
 }
 
@@ -36,31 +39,47 @@ export function isFreshLocalOffer(offer: LocalNodeOffer, now: number): boolean {
     && offer.isolation !== 'unverified' && Number.isSafeInteger(offer.slots) && offer.slots > 0 && offer.slots <= 16;
 }
 
-export function acceptsLocalTask(offer: LocalNodeOffer, scope: ProjectScope, taskKind: FixtureTaskKind): boolean {
-  return (!offer.ownerId || offer.ownerId === scope.ownerId) && offer.taskKinds.includes(taskKind)
-    && (taskKind !== 'dshText' || offer.isolation === 'fixture-and-dsh-loopback')
-    && (!offer.projects || offer.projects.some(project =>
+export function allowsLocalProject(offer: LocalNodeOffer, scope: ProjectScope): boolean {
+  return (!offer.ownerId || offer.ownerId === scope.ownerId) && (!offer.projects || offer.projects.some(project =>
     project.ownerId === scope.ownerId && project.projectId === scope.projectId));
 }
 
-export function placedCapacity(db: DatabaseSync, nodeId: string) {
+export function acceptsLocalTask(offer: LocalNodeOffer, scope: ProjectScope, taskKind: FixtureTaskKind): boolean {
+  return allowsLocalProject(offer, scope) && offer.taskKinds.includes(taskKind)
+    && (taskKind !== 'dshText' || offer.isolation === 'fixture-and-dsh-loopback');
+}
+
+export function placedCapacity(db: DatabaseSync, nodeId: string, scope?: ProjectScope) {
   const row = db.prepare(`SELECT count(*) AS used,
     count(CASE WHEN state='release_pending' THEN 1 END) AS pending
-    FROM local_placements WHERE node_id=? AND state IN ('held','release_pending')`).get(nodeId);
+    FROM local_placements WHERE node_id=? AND state IN ('held','release_pending')${scope ? ' AND owner_id=? AND project_id=?' : ''}`)
+    .get(nodeId, ...(scope ? [scope.ownerId, scope.projectId] : []));
   return { used: Number(row?.used), releasePending: Number(row?.pending) };
 }
 
-export function holdLocalPlacement(db: DatabaseSync, scope: ProjectScope, dispatchId: string, offer: LocalNodeOffer, now: number) {
-  const placed = db.prepare(`INSERT INTO local_placements VALUES (?,?,?,?,?,'held',?)
+type LocalGrant = { maxSlots: number; expiresAt: number; revokedAt: number | null; version: number };
+
+export function localProjectGrant(db: DatabaseSync, scope: ProjectScope, offer: LocalNodeOffer, now: number) {
+  const grant = db.prepare(`SELECT max_slots AS maxSlots,expires_at AS expiresAt,revoked_at AS revokedAt,version
+    FROM local_node_grants WHERE owner_id=? AND project_id=?`).get(scope.ownerId, scope.projectId) as LocalGrant | undefined;
+  const slots = grant ? (grant.revokedAt === null && grant.expiresAt > now ? grant.maxSlots : 0)
+    : (offer.requireProjectGrant ? 0 : 1);
+  return { slots, grant: grant ? { ...grant } : null };
+}
+
+export function holdLocalPlacement(db: DatabaseSync, scope: ProjectScope, dispatchId: string, offer: LocalNodeOffer, now: number,
+  grantVersion: number | null) {
+  const placed = db.prepare(`INSERT INTO local_placements
+    (dispatch_id,owner_id,project_id,node_id,capability_version,state,updated_at,grant_version) VALUES (?,?,?,?,?,'held',?,?)
     ON CONFLICT(dispatch_id) DO UPDATE SET state='held',node_id=excluded.node_id,
-      capability_version=excluded.capability_version,updated_at=excluded.updated_at
+      capability_version=excluded.capability_version,updated_at=excluded.updated_at,grant_version=excluded.grant_version
     WHERE local_placements.state='released'`).run(dispatchId, scope.ownerId, scope.projectId,
-    offer.nodeId, offer.capabilityVersion, now);
+    offer.nodeId, offer.capabilityVersion, now, grantVersion);
   if (!placed.changes) throw new Error('Dispatch already holds a local placement');
 }
 
 export function localPlacement(db: DatabaseSync, scope: ProjectScope, dispatchId: string) {
-  return db.prepare(`SELECT node_id AS nodeId,capability_version AS capabilityVersion,state
+  return db.prepare(`SELECT node_id AS nodeId,capability_version AS capabilityVersion,state,grant_version AS grantVersion
     FROM local_placements WHERE owner_id=? AND project_id=? AND dispatch_id=?`).get(scope.ownerId, scope.projectId, dispatchId);
 }
 

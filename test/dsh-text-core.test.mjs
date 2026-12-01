@@ -20,14 +20,15 @@ test('the DSH text adapter is opt-in and rejects a non-fixture endpoint', () => 
 });
 
 const binary = process.env.PERPETUA_TEST_DSH_BIN;
-test('the Employee daemon verifies DSH text and stops a revoked execution without replay after restart', {
+test('the Employee daemon verifies DSH text and stops runs after mandate or node grant revocation', {
   skip: !binary || process.platform !== 'darwin', timeout: 25_000,
 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'perpetua-dsh-text-')));
   const processes = new Set();
   const prompts = [];
-  const contacted = Promise.withResolvers();
-  const disconnected = Promise.withResolvers();
+  const interruptions = new Map(['Wait for mandate revocation', 'Wait for node grant revocation'].map(prompt => [prompt, {
+    contacted: Promise.withResolvers(), disconnected: Promise.withResolvers(),
+  }]));
   const provider = createServer(async (request, response) => {
     const bytes = [];
     for await (const chunk of request) bytes.push(chunk);
@@ -38,12 +39,12 @@ test('the Employee daemon verifies DSH text and stops a revoked execution withou
     }
     const body = JSON.parse(Buffer.concat(bytes).toString());
     prompts.push(body);
-    const hold = JSON.stringify(body.messages).includes('Wait for interruption');
+    const hold = [...interruptions].find(([prompt]) => JSON.stringify(body.messages).includes(prompt))?.[1];
     response.setHeader('content-type', 'text/event-stream');
     if (hold) {
-      response.once('close', () => disconnected.resolve());
+      response.once('close', () => hold.disconnected.resolve());
       response.flushHeaders();
-      contacted.resolve();
+      hold.contacted.resolve();
       return;
     }
     const usage = { input_tokens: 1, output_tokens: 1 };
@@ -75,6 +76,7 @@ test('the Employee daemon verifies DSH text and stops a revoked execution withou
   const ownerToken = 'employee-dsh-text-owner-fixture';
   const env = { PATH: dirname(process.execPath) + ':/usr/bin:/bin', HOME: root, TMPDIR: root,
     PERPETUA_EMPLOYEE_DB: join(root, 'employee.sqlite'), PERPETUA_CONTROL_TOKEN: ownerToken,
+    PERPETUA_REQUIRE_LOCAL_NODE_GRANTS: '1',
     PERPETUA_DSH_TEXT_BIN: binary, PERPETUA_DSH_TEXT_PROVIDER: 'http://127.0.0.1:' + provider.address().port };
   async function start() {
     const child = spawn(process.execPath, ['dist/cli.js', 'employee', 'start', '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -124,7 +126,8 @@ test('the Employee daemon verifies DSH text and stops a revoked execution withou
 
   await owner('CreateProject', 'create', { title: 'Garden', workspace: '/unused-fixture' });
   await owner('ActivateCharter', 'charter', { purpose: 'Verify bounded DSH output', reportIntervalMs: 60_000 });
-  await owner('SetBudget', 'budget', { units: 3 });
+  await owner('SetBudget', 'budget', { units: 4 });
+  await owner('GrantLocalNode', 'grant-node', { maxSlots: 1, expiresAt: Date.now() + 60_000 });
   await addGoal('first', 'Return a synthetic result', 'Verified local response');
   const first = await awaitTaskState('first', 'accepted');
   assert.match(first.dshSessionId, /^session-/);
@@ -134,24 +137,35 @@ test('the Employee daemon verifies DSH text and stops a revoked execution withou
   assert.notEqual(second.dshSessionId, first.dshSessionId);
   assert.equal((await status()).outcomes.length, 1);
 
-  await addGoal('third', 'Wait for interruption', 'Never verified');
-  await contacted.promise;
-  const running = await awaitTaskState('third', 'running');
-  assert.match(running.dshSessionId, /^session-/);
-  await owner('RevokeMandate', 'revoke-third', { goalId: 'third' });
-  await awaitTaskState('third', 'blocked');
-  await disconnected.promise;
+  const stopped = new Map();
+  for (const [goalId, prompt, revoke, payload] of [
+    ['third', 'Wait for mandate revocation', 'RevokeMandate', { goalId: 'third' }],
+    ['fourth', 'Wait for node grant revocation', 'RevokeLocalNode', {}],
+  ]) {
+    await addGoal(goalId, prompt, 'Never verified');
+    const { contacted, disconnected } = interruptions.get(prompt);
+    await contacted.promise;
+    const running = await awaitTaskState(goalId, 'running');
+    assert.match(running.dshSessionId, /^session-/);
+    await owner(revoke, `revoke-${goalId}`, payload);
+    await awaitTaskState(goalId, 'blocked');
+    await disconnected.promise;
+    stopped.set(goalId, running.dshSessionId);
+  }
   daemon.child.kill('SIGTERM');
   assert.equal(await daemon.closed, 0);
   const requests = prompts.length;
   daemon = await start();
   const recovered = await status();
-  const third = recovered.tasks.find(item => item.goalId === 'third');
-  assert.equal(third.dispatchState, 'unknown');
-  assert.equal(third.dshSessionId, running.dshSessionId);
-  assert.equal(third.placementState, 'released');
-  assert.ok(third.stopRequestedAt);
-  assert.equal(recovered.committedUnits, 3);
+  for (const [goalId, session] of stopped) {
+    const task = recovered.tasks.find(item => item.goalId === goalId);
+    assert.equal(task.dispatchState, 'unknown');
+    assert.equal(task.dshSessionId, session);
+    assert.equal(task.placementState, 'released');
+    assert.ok(task.stopRequestedAt);
+  }
+  assert.equal(recovered.localNodeAccess.slots, 0);
+  assert.equal(recovered.committedUnits, 4);
   assert.equal(recovered.outcomes.length, 1);
   await delay(600);
   assert.equal(prompts.length, requests);
@@ -159,8 +173,9 @@ test('the Employee daemon verifies DSH text and stops a revoked execution withou
   assert.ok(prompts.some(body => JSON.stringify(body.messages).includes('Return a synthetic result')));
   assert.ok(!JSON.stringify(prompts).includes(ownerToken));
   const events = (await (await fetch(daemon.url + '/events', { headers })).json()).events;
-  assert.equal(events.filter(event => event.type === 'dispatch.dsh_session_opened').length, 3);
-  assert.equal(events.filter(event => event.type === 'dispatch.stop_requested').length, 1);
+  assert.equal(events.filter(event => event.type === 'dispatch.dsh_session_opened').length, 4);
+  assert.deepEqual(events.filter(event => event.type === 'dispatch.stop_requested').map(event => event.payload.reason),
+    ['mandate_revoked', 'local_node_grant_revoked']);
   const firstLaunch = events.find(event => event.type === 'dispatch.launch_committed');
   const { operationId, epoch } = firstLaunch.payload;
   const output = JSON.parse(readFileSync(join(root, 'employee-artifacts', operationId), 'utf8'));

@@ -69,6 +69,8 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     goalId: id, action: z.enum([fixtureAction, dshTextAction]), maxUnits: positive, expiresAt: positive,
   }) }),
   existing.extend({ type: z.literal('RevokeMandate'), payload: z.strictObject({ goalId: id }) }),
+  existing.extend({ type: z.literal('GrantLocalNode'), payload: z.strictObject({ maxSlots: positive.max(16), expiresAt: positive }) }),
+  existing.extend({ type: z.literal('RevokeLocalNode'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('ReconcileDshDispatch'), payload: z.strictObject({
     dispatchId: id, operationId: id, evidenceDigest: sha256,
     finding: z.discriminatedUnion('kind', [

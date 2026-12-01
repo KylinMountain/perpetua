@@ -12,8 +12,8 @@ import { planningMemories, planMemoryRefsCurrent, projectMemoryHistory, recordPr
 import { recordExperienceCandidate, reviewExperienceCandidate } from './project-experience.js';
 import { exclusiveFixtureSourceStatus, fixtureObservations, fixtureSources, ingestFixtureSource, planObservationsCurrent, planningObservations,
   revokeFixtureSourceGrant, setFixtureSourceGrant } from './fixture-sources.js';
-import { acceptsLocalTask, holdLocalPlacement, isFreshLocalOffer, localFixtureNode,
-  localFixtureNodeId, localPlacement, placedCapacity, setLocalPlacementState } from './local-placement.js';
+import { acceptsLocalTask, allowsLocalProject, holdLocalPlacement, isFreshLocalOffer, localFixtureNode,
+  localFixtureNodeId, localPlacement, localProjectGrant, placedCapacity, setLocalPlacementState } from './local-placement.js';
 import type { LocalNode } from './local-placement.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
@@ -105,6 +105,8 @@ export class Governance {
 
   status(ownerId: string) {
     const db = this.storage.db;
+    const now = this.clock.now();
+    const offer = this.localNode(now);
     const projects = db.prepare('SELECT * FROM projects WHERE owner_id=? ORDER BY id')
       .all(ownerId) as unknown as ProjectRow[];
     return projects.map(row => {
@@ -130,7 +132,6 @@ export class Governance {
       const outcomes = db.prepare(`SELECT id, goal_id AS goalId, goal_version AS goalVersion,
         evaluation_id AS evaluationId, contribution, recorded_at AS recordedAt
         FROM outcomes WHERE owner_id=? AND project_id=? ORDER BY recorded_at, id`).all(ownerId, row.id);
-      const now = this.clock.now();
       const commitments = db.prepare(`SELECT c.id, c.goal_id AS goalId, c.goal_version AS goalVersion,
         c.deliverable, c.due_at AS dueAt, c.evaluation_id AS evaluationId, e.recorded_at AS fulfilledAt,
         m.publication_id AS publicationId, m.metric_version AS metricVersion, m.window_end AS windowEnd,
@@ -172,6 +173,7 @@ export class Governance {
         })),
         budgetUnits: budget?.limit_units ?? null, committedUnits: budgetExposure(db, ownerId, row.id).committedUnits, tasks, outcomes,
         nextBriefAt: brief?.next_at ?? null,
+        localNodeAccess: { ...localProjectGrant(db, scope, offer, now), ...placedCapacity(db, offer.nodeId, scope) },
         planningFailure: failure ? { ...failure } : null,
         wake: wake ? { dueAt: wake.due_at, generation: wake.generation, reasons: JSON.parse(String(wake.reasons)) } : null,
       };
@@ -347,6 +349,10 @@ export class Governance {
         this.planningWait(input, 'mandate_required', goals, now);
         return false;
       }
+      if (!localProjectGrant(db, input, this.localNode(now), now).slots) {
+        this.planningWait(input, 'local_node_grant_required', [], now);
+        return false;
+      }
       if (!this.hasBudget(input, plan.units)) {
         this.planningWait(input, 'budget_unavailable', goals, now);
         return false;
@@ -504,6 +510,7 @@ export class Governance {
     const goal = this.goals(scope).find(item => item.id === publication.goal_id);
     if (!goal || goal.achieved || goal.version !== publication.goal_version
       || this.responsibility(scope)?.charterRevision !== publication.charter_revision) return 'publication_intent_stale';
+    if (!localProjectGrant(this.storage.db, scope, this.localNode(now), now).slots) return 'local_node_grant_required';
     if (!this.hasBudget(scope, fixturePublicationUnits)) return 'budget_unavailable';
     const { taskId } = this.enqueue(scope, goal,
       { goalId: goal.id, instruction: 'Publish to the simulated fixture channel',
@@ -537,6 +544,7 @@ export class Governance {
 
   private scheduleMeasurements(scope: Scope, now: number) {
     const db = this.storage.db;
+    if (!localProjectGrant(db, scope, this.localNode(now), now).slots) return;
     for (const measurement of this.measurements(scope, null, now)) {
       if (!this.hasBudget(scope, 1)) break;
       if (!this.measurementAuthorized(scope, measurement, now)) continue;
@@ -583,8 +591,15 @@ export class Governance {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
-      this.expireExecutions(now);
       const offer = this.localNode(now);
+      const removed = db.prepare(`SELECT DISTINCT d.owner_id AS ownerId,d.project_id AS projectId FROM dispatches d
+        LEFT JOIN local_node_grants g ON g.owner_id=d.owner_id AND g.project_id=d.project_id
+        WHERE d.state IN ('queued','claimed') AND (g.revoked_at IS NOT NULL OR g.expires_at<=?
+          OR (? AND g.version IS NULL))`).all(now, Number(!!offer.requireProjectGrant)) as unknown as Scope[];
+      for (const scope of removed) {
+        if (allowsLocalProject(offer, scope)) this.cancelQueuedForGoal(scope, null, 'local_node_grant_unavailable', now);
+      }
+      this.expireExecutions(now);
       if (!isFreshLocalOffer(offer, now) || placedCapacity(db, offer.nodeId).used >= offer.slots) return;
       const queued = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.plan_id, t.mandate_version, t.reserve_units, t.instruction,
         json_extract(t.criteria,'$.kind') AS task_kind,json_extract(t.criteria,'$.commitmentId') AS commitment_id
@@ -596,9 +611,8 @@ export class Governance {
         ) AND NOT EXISTS (
           SELECT 1 FROM dispatches r JOIN tasks busy ON busy.id=r.task_id
           LEFT JOIN local_placements occupied ON occupied.dispatch_id=r.id
-          WHERE r.owner_id=d.owner_id AND r.project_id=d.project_id
-            AND (r.state IN ('claimed','running') OR (r.state='unknown' AND
-              (json_extract(busy.criteria,'$.kind')<>'dshText' OR occupied.state IS NOT 'released')))
+          WHERE r.owner_id=d.owner_id AND r.project_id=d.project_id AND r.state='unknown'
+            AND (json_extract(busy.criteria,'$.kind')<>'dshText' OR occupied.state IS NULL)
         ) ORDER BY min(3, p.priority + max(0, (? - t.created_at)/?)) DESC, t.created_at, t.id`)
         .all(now, agingMs) as unknown as DispatchRow[];
       for (const row of queued) {
@@ -608,13 +622,16 @@ export class Governance {
           this.cancelQueued(scope, row.id, row.task_id, 'authorization_changed', now);
           continue;
         }
+        const access = localProjectGrant(db, scope, offer, now);
+        if (placedCapacity(db, offer.nodeId, scope).used >= access.slots) continue;
         if (!this.hasBudget(scope, 0)) continue;
         const epoch = row.lease_epoch + 1;
-        holdLocalPlacement(db, scope, row.id, offer, now);
+        const grantVersion = access.grant?.version ?? null;
+        holdLocalPlacement(db, scope, row.id, offer, now, grantVersion);
         db.prepare(`UPDATE dispatches SET state='claimed', lease_epoch=?, lease_expires_at=?, lease_owner=?
           WHERE id=?`).run(epoch, timeAfter(now, leaseMs), this.leaseOwner, row.id);
         const placement = { nodeId: offer.nodeId, capabilityVersion: offer.capabilityVersion };
-        this.recordEvent(scope, 'dispatch.claimed', row.id, { epoch, ...placement }, now);
+        this.recordEvent(scope, 'dispatch.claimed', row.id, { epoch, ...placement, grantVersion }, now);
         const publication = this.publication(scope, 'task_id', row.task_id);
         const measurement = this.measurements(scope, row.task_id, now)[0];
         return { ...scope, dispatchId: row.id, operationId: row.operation_id, epoch,
@@ -652,9 +669,16 @@ export class Governance {
         return false;
       }
       const offer = this.localNode(now);
+      const access = localProjectGrant(db, execution, offer, now);
+      if (!access.slots) {
+        this.cancelQueued(execution, row.id, row.task_id, 'local_node_grant_unavailable', now);
+        return false;
+      }
       if (this.project(execution)?.state !== 'active' || !this.hasBudget(execution, 0)
         || !isFreshLocalOffer(offer, now) || !acceptsLocalTask(offer, execution, row.task_kind)
         || offer.nodeId !== placement.nodeId || offer.capabilityVersion !== placement.capabilityVersion
+        || placement.grantVersion !== (access.grant?.version ?? null)
+        || placedCapacity(db, offer.nodeId, execution).used > access.slots
         || placedCapacity(db, offer.nodeId).used > offer.slots) {
         this.releaseClaim(execution, row.id, now);
         return false;
@@ -703,6 +727,8 @@ export class Governance {
       .run(dispatchId).changes;
     db.prepare("UPDATE tasks SET state='cancelled', updated_at=? WHERE id=?").run(now, taskId);
     db.prepare('UPDATE commitment_windows SET task_id=NULL WHERE owner_id=? AND project_id=? AND task_id=?')
+      .run(scope.ownerId, scope.projectId, taskId);
+    db.prepare('UPDATE measurement_specs SET task_id=NULL WHERE owner_id=? AND project_id=? AND task_id=?')
       .run(scope.ownerId, scope.projectId, taskId);
     setLocalPlacementState(db, scope, dispatchId, 'released', now);
     const publication = this.publication(scope, 'task_id', taskId);
@@ -783,7 +809,7 @@ export class Governance {
           AND json_extract(t.criteria,'$.kind')='dshText'`)
         .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId, execution.epoch,
           execution.leaseOwner, now);
-      if (!row) return false;
+      if (!row || !this.dshNodeGrantIsCurrent(execution, now)) return false;
       if (row.dsh_session_id !== null) return row.dsh_session_id === sessionId;
       db.prepare('UPDATE dispatches SET dsh_session_id=? WHERE id=?').run(sessionId, execution.dispatchId);
       this.recordEvent(execution, 'dispatch.dsh_session_opened', execution.dispatchId, { sessionId }, now);
@@ -799,7 +825,16 @@ export class Governance {
         AND d.lease_expires_at>? AND d.state='running' AND d.stop_requested_at IS NULL`)
       .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
         execution.epoch, execution.leaseOwner, now) as Pick<DispatchRow, 'goal_id' | 'mandate_version' | 'reserve_units'> | undefined;
-    return !!row && this.dshMandateIsCurrent(execution, row, now);
+    return !!row && this.dshMandateIsCurrent(execution, row, now) && this.dshNodeGrantIsCurrent(execution, now);
+  }
+
+  private dshNodeGrantIsCurrent(execution: Execution, now: number): boolean {
+    const db = this.storage.db;
+    const offer = this.localNode(now);
+    if (!isFreshLocalOffer(offer, now) || !acceptsLocalTask(offer, execution, 'dshText')) return false;
+    const placement = localPlacement(db, execution, execution.dispatchId);
+    const access = localProjectGrant(db, execution, offer, now);
+    return access.slots > 0 && placement?.state === 'held' && placement.grantVersion === (access.grant?.version ?? null);
   }
 
   private dshMandateIsCurrent(scope: Scope, row: Pick<DispatchRow, 'goal_id' | 'mandate_version' | 'reserve_units'>, now: number) {
@@ -834,9 +869,10 @@ export class Governance {
       if (placement?.state !== 'held' || placement.nodeId !== execution.placement.nodeId
         || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
       const taskId = String(row.taskId);
-      if (row.stop_requested_at !== null || (execution.dshText && !this.dshMandateIsCurrent(execution, {
-        goal_id: String(row.goal_id), mandate_version: Number(row.mandate_version), reserve_units: Number(row.reserve_units),
-      }, now))) {
+      if (row.stop_requested_at !== null || (execution.dshText && (!this.dshNodeGrantIsCurrent(execution, now)
+        || !this.dshMandateIsCurrent(execution, {
+          goal_id: String(row.goal_id), mandate_version: Number(row.mandate_version), reserve_units: Number(row.reserve_units),
+        }, now)))) {
         this.markUnknown(execution, execution.dispatchId, taskId, now,
           result.state === 'succeeded' || result.localStopped === true);
         return true;
@@ -1188,7 +1224,7 @@ export class Governance {
     }
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
-    if (pendingTransfer && !['CancelResponsibilityTransfer', 'RevokeMandate', 'RevokeFixtureSource', 'WithdrawProjectMemory',
+    if (pendingTransfer && !['CancelResponsibilityTransfer', 'RevokeMandate', 'RevokeLocalNode', 'RevokeFixtureSource', 'WithdrawProjectMemory',
       'ReconcileDshDispatch', 'RecheckFixturePublication'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
     }
@@ -1326,6 +1362,29 @@ export class Governance {
       case 'SetBudget':
         this.setBudget(scope, command.payload.units);
         break;
+      case 'GrantLocalNode': {
+        if (project.state === 'draft') return deny('project_not_activated');
+        const { maxSlots, expiresAt } = command.payload;
+        if (expiresAt <= now) return deny('local_node_grant_expired');
+        const grant = db.prepare(`INSERT INTO local_node_grants VALUES (?,?,?,?,NULL,1)
+          ON CONFLICT(owner_id,project_id) DO UPDATE SET max_slots=excluded.max_slots,expires_at=excluded.expires_at,
+            revoked_at=NULL,version=local_node_grants.version+1 RETURNING version`).get(ownerId, projectId, maxSlots, expiresAt);
+        this.recordEvent(scope, 'local_node.granted', command.commandId, { nodeId: localFixtureNodeId,
+          grantVersion: grant!.version, maxSlots, expiresAt }, now);
+        this.requestDshStops(scope, null, 'local_node_grant_changed', now);
+        break;
+      }
+      case 'RevokeLocalNode': {
+        const grant = db.prepare(`INSERT INTO local_node_grants VALUES (?,?,1,?,?,1)
+          ON CONFLICT(owner_id,project_id) DO UPDATE SET revoked_at=excluded.revoked_at,version=local_node_grants.version+1
+          WHERE local_node_grants.revoked_at IS NULL RETURNING version`).get(ownerId, projectId, now, now);
+        if (!grant) return deny('local_node_grant_already_revoked');
+        this.recordEvent(scope, 'local_node.revoked', command.commandId, { nodeId: localFixtureNodeId,
+          grantVersion: grant.version }, now);
+        this.cancelQueuedForGoal(scope, null, 'local_node_grant_revoked', now);
+        this.requestDshStops(scope, null, 'local_node_grant_revoked', now);
+        break;
+      }
       case 'UpdatePriority':
         db.prepare('UPDATE projects SET priority=? WHERE owner_id=? AND id=?')
           .run(command.payload.priority, ownerId, projectId);

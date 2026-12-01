@@ -750,6 +750,19 @@ const migrations = [
     FOREIGN KEY(owner_id, project_id) REFERENCES projects(owner_id, id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE local_node_grants (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    max_slots INTEGER NOT NULL CHECK(max_slots BETWEEN 1 AND 16),
+    expires_at INTEGER NOT NULL CHECK(expires_at>=0),
+    revoked_at INTEGER,
+    version INTEGER NOT NULL CHECK(version>0),
+    PRIMARY KEY(owner_id, project_id),
+    FOREIGN KEY(owner_id, project_id) REFERENCES projects(owner_id, id)
+  ) STRICT;
+  ALTER TABLE local_placements ADD COLUMN grant_version INTEGER CHECK(grant_version>0);
+  CREATE INDEX project_placement_capacity ON local_placements(node_id,owner_id,project_id,state);
+  `,
 ];
 
 export class Storage {

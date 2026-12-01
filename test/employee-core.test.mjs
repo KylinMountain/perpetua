@@ -29,10 +29,10 @@ const goal = command('SetGoal', 'goal', {
   criteria: { kind: 'fixtureValue', expected: 'seed-list' }, reviewIntervalMs: 2_000,
 }, { expectedVersion: 2 });
 
-function setup(kernel, projectId, now, goalIds, authorized = goalIds, units = goalIds.length) {
+function setup(kernel, projectId, now, goalIds, authorized = goalIds, units = goalIds.length, ownerId = 'owner') {
   let version = 0;
   const send = (type, payload) => {
-    const applied = kernel.command('owner', command(type, `${projectId}-${version}`, payload, {
+    const applied = kernel.command(ownerId, command(type, `${projectId}-${version}`, payload, {
       projectId, ...(version ? { expectedVersion: version } : {}),
     }));
     assert.equal(applied.verdict, 'allow', applied.reason);
@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -386,7 +386,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (21, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (22, 0)');
   } finally {
     reopened.close();
   }
@@ -465,7 +465,7 @@ test('employee CLI and authenticated daemon preserve state across process death 
   const env = {
     ...process.env, PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite'),
     PERPETUA_OWNER_ID: 'owner', PERPETUA_CONTROL_TOKEN: 'fixture-token',
-    PERPETUA_LOCAL_SLOTS: '1', PERPETUA_LOCAL_PROJECTS: 'garden',
+    PERPETUA_LOCAL_SLOTS: '1', PERPETUA_LOCAL_PROJECTS: 'garden', PERPETUA_REQUIRE_LOCAL_NODE_GRANTS: '1',
     PERPETUA_DSH_BRIDGE_TOKEN: 'separate-daemon-test-bridge-token',
     PERPETUA_DSH_BRIDGE_SOURCE: 'dsh-fixture', PERPETUA_DSH_BRIDGE_PROJECT: 'garden',
   };
@@ -525,6 +525,13 @@ test('employee CLI and authenticated daemon preserve state across process death 
     const result = await response.json();
     assert.equal(result.verdict, 'allow', JSON.stringify(result));
   }
+  const beforeGrant = (await (await fetch(`${secondEndpoint}/status`, { headers })).json()).projects[0];
+  assert.deepEqual(beforeGrant.localNodeAccess, { slots: 0, used: 0, releasePending: 0, grant: null });
+  assert.deepEqual(beforeGrant.tasks, []);
+  const grant = command('GrantLocalNode', 'cli-node-access', { maxSlots: 1, expiresAt: Date.now() + 60_000 }, { expectedVersion: 5 });
+  writeFileSync(path, JSON.stringify(grant));
+  const nodeAccess = await exec(process.execPath, ['dist/cli.js', 'employee', 'command', path], { env: authorized(second.port) });
+  assert.equal(JSON.parse(nodeAccess.stdout).verdict, 'allow');
   let project;
   for (let poll = 0; poll < 30; poll++) {
     const response = await fetch(`${secondEndpoint}/status`, { headers });
@@ -1734,6 +1741,134 @@ test('local placement filters project, task capability, freshness and isolation,
   assert.equal(kernel.claimExecution(), undefined);
 });
 
+function localNodeCommand(kernel, projectId, type, commandId, payload = {}) {
+  const project = kernel.status('owner').find(item => item.id === projectId);
+  const result = kernel.command('owner', command(type, commandId, payload, { projectId, expectedVersion: project.version }));
+  assert.equal(result.verdict, 'allow', result.reason);
+  return result;
+}
+
+test('shared LocalNode enforces project quotas across SQLite connections and revokes only the targeted project', async t => {
+  const path = join(tempdir(t), 'employee.sqlite');
+  const storage = await Storage.open(path);
+  t.after(() => storage.close());
+  const second = await Storage.open(path);
+  t.after(() => second.close());
+  const now = 1_000;
+  const clock = { now: () => now };
+  const node = localFixtureNode(4, undefined, 'owner', false, true);
+  const kernel = new Governance(storage, clock, node);
+  const peer = new Governance(second, clock, node);
+  setup(kernel, 'garden', now, ['one', 'two', 'three']);
+  setup(kernel, 'studio', now, ['one']);
+  setup(kernel, 'without-grant', now, ['one']);
+  localNodeCommand(kernel, 'garden', 'GrantLocalNode', 'garden-share', { maxSlots: 2, expiresAt: 3_000 });
+  localNodeCommand(kernel, 'studio', 'GrantLocalNode', 'studio-share', { maxSlots: 1, expiresAt: 3_000 });
+  for (let step = 0; step < 3; step++) {
+    const planning = kernel.claimPlanning();
+    assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), planning.projectId !== 'without-grant');
+  }
+  for (const priority of [2, 3]) {
+    localNodeCommand(kernel, 'garden', 'UpdatePriority', `priority-${priority}`, { priority });
+    const planning = kernel.claimPlanning();
+    assert.equal(planning.projectId, 'garden');
+    assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+  }
+  const separateOwner = new Governance(second, clock, localFixtureNode());
+  setup(separateOwner, 'without-grant', now, ['one'], ['one'], 1, 'another-owner');
+  const outside = separateOwner.claimPlanning();
+  assert.equal(outside.ownerId, 'another-owner');
+  assert.equal(separateOwner.submitPlanning(outside, await fixturePlanner(outside)), true);
+  const first = kernel.claimExecution();
+  const secondClaim = peer.claimExecution();
+  const other = kernel.claimExecution();
+  assert.deepEqual([first.projectId, secondClaim.projectId, other.projectId], ['garden', 'garden', 'studio']);
+  assert.equal(kernel.localCapacity().used, 3);
+  assert.equal(peer.claimExecution(), undefined, 'one physical slot remains but both project quotas are full');
+  assert.equal(kernel.status('owner')[2].committedUnits, 0);
+  assert.equal(kernel.status('another-owner')[0].tasks[0].dispatchState, 'queued');
+
+  localNodeCommand(peer, 'garden', 'RevokeLocalNode', 'garden-revoke');
+  assert.equal(kernel.authorizeExecution(first), false);
+  assert.equal(peer.authorizeExecution(secondClaim), false);
+  const [garden, studio] = kernel.status('owner');
+  assert.equal(garden.localNodeAccess.slots, 0);
+  assert.equal(garden.localNodeAccess.used, 0);
+  assert.equal(garden.committedUnits, 0);
+  assert.deepEqual(garden.tasks.map(task => task.dispatchState), ['cancelled', 'cancelled', 'cancelled']);
+  assert.equal(studio.localNodeAccess.used, 1);
+  assert.equal(kernel.authorizeExecution(other), true);
+  assert.equal(kernel.submitExecution(other, { state: 'succeeded', artifactRef: other.operationId, used: 1 }), true);
+  assert.equal(kernel.portfolioBudget('owner').settledUnits, 1);
+  assert.equal(kernel.events('owner', 0).find(event => event.type === 'local_node.revoked').payload.grantVersion, 2);
+});
+
+test('expired node grant fences a running DSH session and retains capacity and usage until reconciliation', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let now = 1_000;
+  const kernel = new Governance(storage, { now: () => now }, localFixtureNode(2, undefined, 'owner', true, true));
+  setup(kernel, 'garden', now, [], [], 2);
+  localNodeCommand(kernel, 'garden', 'SetGoal', 'dsh-goal', { ...goal.payload, criteria: { kind: 'dshText', prompt: 'Fixture', expected: 'text' } });
+  localNodeCommand(kernel, 'garden', 'GrantMandate', 'dsh-mandate', { goalId: 'records', action: 'dsh.text', maxUnits: 1, expiresAt: 3_000 });
+  localNodeCommand(kernel, 'garden', 'GrantLocalNode', 'dsh-node', { maxSlots: 1, expiresAt: 1_050 });
+  const planning = kernel.claimPlanning();
+  assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+  const claimed = kernel.claimExecution();
+  localNodeCommand(kernel, 'garden', 'GrantLocalNode', 'dsh-node-replace', { maxSlots: 1, expiresAt: 1_050 });
+  assert.equal(kernel.authorizeExecution(claimed), false);
+  const running = kernel.claimExecution();
+  assert.equal(running.dispatchId, claimed.dispatchId);
+  assert.ok(running.epoch > claimed.epoch);
+  assert.equal(kernel.authorizeExecution(running), true);
+  assert.equal(kernel.dshExecutionMayContinue(running), true);
+  now = 1_050;
+  assert.equal(kernel.dshExecutionMayContinue(running), false);
+  assert.equal(kernel.recordDshSession(running, 'session-12345678-1234-1234-1234-123456789012'), false);
+  localNodeCommand(kernel, 'garden', 'GrantLocalNode', 'dsh-node-regrant', { maxSlots: 1, expiresAt: 3_000 });
+  assert.equal(kernel.dshExecutionMayContinue(running), false);
+  assert.equal(kernel.submitExecution(running, { state: 'unknown' }), true);
+  const project = kernel.status('owner')[0];
+  assert.equal(project.tasks[0].dispatchState, 'unknown');
+  assert.equal(project.localNodeAccess.releasePending, 1);
+  assert.equal(project.committedUnits, 1);
+  assert.equal(kernel.nextVerification(), undefined);
+  localNodeCommand(kernel, 'garden', 'ReconcileDshDispatch', 'stopped-after-expiry', {
+    dispatchId: running.dispatchId, operationId: running.operationId, evidenceDigest: 'b'.repeat(64),
+    finding: { kind: 'process_stopped' },
+  });
+  assert.equal(kernel.status('owner')[0].localNodeAccess.releasePending, 0);
+  assert.equal(kernel.portfolioBudget('owner').unknownUnits, 1);
+});
+
+test('renewing an expired node grant can reschedule an unstarted approved measurement', async t => {
+  const artifacts = tempdir(t);
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let now = 1_000;
+  const clock = { now: () => now };
+  const kernel = new Governance(storage, clock);
+  const publishing = launchFixturePublication(kernel);
+  const worker = new FixtureAdapter(artifacts, clock);
+  const verifier = new FixtureVerifier(artifacts);
+  assert.equal(kernel.submitExecution(publishing, await worker.start(publishing)), true);
+  const receipt = kernel.nextVerification();
+  assert.equal(kernel.submitVerification(receipt, await verifier.verify(receipt)), true);
+  localNodeCommand(kernel, 'garden', 'GrantLocalNode', 'measurement-node', { maxSlots: 1, expiresAt: 1_101 });
+  now = 1_100;
+  const planning = kernel.claimPlanning();
+  assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+  const measurement = kernel.claimExecution();
+  assert.ok(measurement.measurement);
+  now = 1_101;
+  assert.equal(kernel.authorizeExecution(measurement), false);
+  assert.equal(kernel.status('owner')[0].committedUnits, 1);
+  localNodeCommand(kernel, 'garden', 'GrantLocalNode', 'measurement-node-renewal', { maxSlots: 1, expiresAt: 2_000 });
+  const runtime = new Runtime(kernel, fixturePlanner, worker, verifier);
+  for (let step = 0; step < 8 && await runtime.tick(); step++) assert.ok(step < 7);
+  assert.equal(kernel.status('owner')[0].commitments[0].state, 'fulfilled');
+});
+
 test('a single durable slot prevents a second claimant and stays held across restart until fixture evidence is reconciled', async t => {
   const directory = tempdir(t);
   const path = join(directory, 'employee.sqlite');
@@ -1917,7 +2052,10 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
   const oldResult = await fixturePlanner(interrupted);
   assert.equal(first.status('owner')[0].wake.dueAt, 61_000);
   // Re-create the v13 disk shape, where the original claim was kept only in outbox.
-  initial.db.exec(`DROP TABLE planning_failures;
+  initial.db.exec(`DROP INDEX project_placement_capacity;
+    ALTER TABLE local_placements DROP COLUMN grant_version;
+    DROP TABLE local_node_grants;
+    DROP TABLE planning_failures;
     DROP TABLE portfolio_budget_accounts;
     DROP TABLE project_experiences;
     DROP TABLE plan_memory_refs;

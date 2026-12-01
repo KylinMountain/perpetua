@@ -35,6 +35,8 @@ Owner 可用 `ConfigureOwnerAttention` 开启本地待审批摘要。命令校�
 
 Owner 用 `SetPortfolioBudget` 设置所有项目共用的模拟用量上限，参数为非负整数 `units`。命令使用所属项目当前的 `expectedVersion`，写入后唤醒该 Owner 的活跃项目。执行须同时满足项目上限与组合上限。若下调上限后当前敞口超限，系统拒绝新增预留和未启动的派发，保留在途记录及未知费用。`GET /v1/status` 和 `perpetual employee status` 返回 `portfolioBudget`，包括 `limitUnits`、`settledUnits`、`heldUnits`、`unknownUnits` 和 `committedUnits`。`limitUnits` 为 `null` 表示尚未设置组合上限。
 
+Owner 用 `GrantLocalNode` 为活跃或暂停项目配置本机节点授权，参数为 `maxSlots`（1–16）和 `expiresAt`（毫秒时间戳）。`RevokeLocalNode` 接收空 `payload`。两条命令都校验项目版本。项目状态中的 `localNodeAccess` 显示授权版本、限额和占用情况，领取仍检查节点能力、静态项目范围和总槽位。设置 `PERPETUA_REQUIRE_LOCAL_NODE_GRANTS=1` 后，允许范围内未授权项目的旧排队派发会被取消。默认模式为未配置的既有项目保留一个槽位，显式撤销或过期的授权始终阻止派发。
+
 项目状态的 `planningFailure` 返回连续失败次数 `failures`、失败分类 `reason` 和下次重试时间 `retryAt`。失败记录存在且 `retryAt` 为 `null` 时，自动规划已停止。Owner 用 `RetryPlanning` 恢复有失败记录的活跃项目，提交当前 `expectedVersion` 和空 `payload`。恢复后的提议仍须通过原有的授权和预算检查。
 
 Owner 用 `RecordProjectMemory` 记录有来源的项目事实或假设。命令携带 `memoryId`、`kind`、`text`、`observedAt`、`validUntil`、`evidenceDigest`，以及可选的同项目 `supersedesId`。通过 `perpetual employee memories [AFTER_SEQUENCE]` 查询。规划接收同项目最近 20 条有效记录，派发会复核引用的记录是否仍有效。Owner 用 `WithdrawProjectMemory` 清除当前库中的正文并保留审计元数据。已导出备份及派生产物的保留策略独立处理。
