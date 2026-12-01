@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -386,7 +386,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (36, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (37, 0)');
   } finally {
     reopened.close();
   }
@@ -1100,6 +1100,82 @@ const samplePublication = {
     { metricVersion: 'fixture.receipts.v1', windowMs: 200, dueAfterMs: 50, retryAfterMs: 100 },
   ],
 };
+
+test('publication reach diagnosis compares scoped windows without converting observations into causes or actions', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const artifacts = tempdir(t);
+  let now = 1_000;
+  const clock = { now: () => now };
+  const kernel = new Governance(storage, clock);
+  const worker = new FixtureAdapter(artifacts, clock);
+  const verifier = new FixtureVerifier(artifacts);
+  let version = setup(kernel, 'garden', now, ['growth'], [], 8);
+  const send = (type, commandId, payload, expected = 'allow') => {
+    const result = kernel.command('owner', command(type, commandId, payload, { expectedVersion: version }));
+    assert.equal(result.verdict, expected, result.reason);
+    version = result.entityVersion;
+    return result;
+  };
+  const status = () => kernel.status('owner')[0];
+  for (const [index, publicationId] of ['older', 'other-channel', 'recent', 'target'].entries()) {
+    now = 1_000 + index * 10;
+    send('ProposeFixturePublication', `propose-${publicationId}`, { ...samplePublication, publicationId,
+      channelId: publicationId === 'other-channel' ? 'fixture-b' : 'fixture-a', windows: samplePublication.windows.slice(0, 1) });
+    send('ApproveFixturePublication', `approve-${publicationId}`, { publicationId,
+      digest: status().publications.find(item => item.id === publicationId).digest });
+    const execution = kernel.claimExecution();
+    assert.equal(kernel.authorizeExecution(execution), true);
+    assert.equal(kernel.submitExecution(execution, await worker.start(execution)), true);
+    const proof = kernel.nextVerification();
+    assert.equal(kernel.submitVerification(proof, await verifier.verify(proof)), true);
+  }
+  const [older, other, recent, target] = status().commitments;
+  const reading = (commitment, data) => ({ commitmentId: commitment.id,
+    externalId: status().publications.find(item => item.id === commitment.publicationId).externalId,
+    revision: 1, observedAt: now, evidenceDigest: 'a'.repeat(64), cohortId: 'same-audience', ...data });
+  assert.equal(send('RecordPublicationEngagement', 'before-window', reading(target, { reads: 1, impressions: 5, clicks: 1 }), 'deny').reason,
+    'engagement_time_invalid');
+  now = 1_300;
+  send('RecordPublicationEngagement', 'older-reading', reading(older, { reads: 10, impressions: 100, clicks: 20 }));
+  send('RecordPublicationEngagement', 'recent-reading', reading(recent, { reads: 11, impressions: 200, clicks: 20 }));
+  const unknown = reading(target, { reads: null, impressions: null, clicks: null });
+  send('RecordPublicationEngagement', 'unavailable-reading', unknown);
+  const diagnose = (commandId, expectedRevision, baseline, expected = 'allow') => send('DiagnosePublicationReach', commandId,
+    { commitmentId: target.id, baselineCommitmentIds: baseline.map(item => item.id), expectedRevision }, expected);
+  assert.equal(diagnose('mixed-channel', 0, [older, other], 'deny').reason, 'reach_baseline_not_comparable');
+  assert.equal(diagnose('duplicated-baseline', 0, [older, older], 'deny').reason, 'reach_baseline_not_comparable');
+  diagnose('initial-diagnosis', 0, [older, recent]);
+  const [original] = kernel.publicationReachReports('owner', 0);
+  assert.equal(original.report.state, 'insufficient_evidence');
+  assert.equal(original.report.medianReads, '10.5');
+  assert.equal(original.report.differenceReads, null);
+  assert.ok(original.report.gaps.includes('target_reads_unknown'));
+  assert.deepEqual(original.report.hypotheses, []);
+  assert.deepEqual(original.report.nextExperiments, []);
+  const counts = { ...unknown, revision: 2, reads: 0, impressions: 50, clicks: 1 };
+  assert.equal(send('RecordPublicationEngagement', 'wrong-cohort', { ...counts, cohortId: 'different' }, 'deny').reason,
+    'engagement_cohort_conflict');
+  assert.equal(send('RecordPublicationEngagement', 'invalid-clicks', { ...counts, clicks: 51 }, 'deny').reason,
+    'engagement_clicks_exceed_impressions');
+  send('RecordPublicationEngagement', 'verified-zero-reading', counts);
+  assert.equal(diagnose('stale-report', 0, [older, recent], 'deny').reason, 'reach_report_revision_conflict');
+  diagnose('second-diagnosis', 1, [recent, older]);
+  assert.equal(diagnose('same-evidence', 2, [older, recent]).reason, 'publication_reach_unchanged');
+  const reports = kernel.publicationReachReports('owner', 0);
+  assert.equal(reports.length, 2);
+  assert.deepEqual(reports[0], original);
+  assert.equal(reports[1].report.method, 'observational.v1');
+  assert.equal(reports[1].report.state, 'below_baseline');
+  assert.equal(reports[1].report.target.reads, 0);
+  assert.equal(reports[1].report.differenceReads, '-10.5');
+  assert.deepEqual(reports[1].report.hypotheses, ['lower_exposure', 'lower_click_through']);
+  assert.deepEqual(reports[1].report.nextExperiments.map(item => item.variable), ['distribution_time', 'headline']);
+  assert.deepEqual(kernel.publicationReachReports('another-owner', 0), []);
+  assert.deepEqual(status().experiments, []);
+  assert.equal(status().tasks.length, 4);
+  assert.equal(status().committedUnits, 4);
+});
 
 test('experiment guardrail cancels unstarted releases atomically while recovering an in-flight receipt', async t => {
   const storage = await Storage.open(':memory:');
@@ -2372,6 +2448,8 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
     DROP VIEW current_finance_receipts;
     DROP TABLE finance_allocations;
     DROP TABLE finance_receipts;
+    DROP TABLE publication_reach_reports;
+    DROP TABLE publication_engagement;
     DROP TABLE local_planning_allowances;
     DROP TABLE local_planner_calls;
     DROP TABLE local_planner_grants;

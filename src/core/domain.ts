@@ -110,6 +110,13 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   }) }),
   existing.extend({ type: z.literal('StopFixtureExperiment'), payload: z.strictObject({ experimentId: id, reason: description }) }),
   existing.extend({ type: z.literal('AssessFixtureExperiment'), payload: z.strictObject({ experimentId: id, expectedRevision: nat }) }),
+  existing.extend({ type: z.literal('RecordPublicationEngagement'), payload: z.strictObject({
+    commitmentId: id, externalId: id, cohortId: id, revision: positive, observedAt: nat, evidenceDigest: sha256,
+    reads: nat.nullable(), impressions: nat.nullable(), clicks: nat.nullable(),
+  }) }),
+  existing.extend({ type: z.literal('DiagnosePublicationReach'), payload: z.strictObject({
+    commitmentId: id, baselineCommitmentIds: z.array(id).min(1).max(20), expectedRevision: nat,
+  }) }),
   existing.extend({ type: z.literal('ProposeFixturePublication'), payload: z.strictObject({
     publicationId: id, goalId: id, revisionId: id, content: z.string().min(1).max(8_000).regex(/\S/), channelId: id,
     expiresAt: positive, windows: z.array(measurementWindow).min(1).max(8), experimentId: id.optional(),

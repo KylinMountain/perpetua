@@ -1140,6 +1140,41 @@ const migrations = [
   ALTER TABLE local_planner_calls ADD COLUMN allowance_version INTEGER CHECK(allowance_version>0);
   CREATE INDEX local_planner_calls_owner_window ON local_planner_calls(owner_id,started_at);
   `,
+  `
+  CREATE TABLE publication_engagement (
+    owner_id TEXT NOT NULL,project_id TEXT NOT NULL,commitment_id TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),
+    cohort_id TEXT NOT NULL,observed_at INTEGER NOT NULL,evidence_digest TEXT NOT NULL,receipt_digest TEXT NOT NULL,
+    reads INTEGER CHECK(reads>=0),impressions INTEGER CHECK(impressions>=0),clicks INTEGER CHECK(clicks>=0),
+    CHECK(clicks IS NULL OR impressions IS NULL OR clicks<=impressions),
+    PRIMARY KEY(owner_id,project_id,commitment_id,revision),
+    FOREIGN KEY(owner_id,project_id,commitment_id) REFERENCES measurement_specs(owner_id,project_id,commitment_id)
+  ) STRICT;
+  CREATE TABLE publication_reach_reports (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,owner_id TEXT NOT NULL,project_id TEXT NOT NULL,commitment_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>0),digest TEXT NOT NULL,recorded_at INTEGER NOT NULL,report TEXT NOT NULL CHECK(json_valid(report)),
+    UNIQUE(owner_id,project_id,commitment_id,revision),
+    FOREIGN KEY(owner_id,project_id,commitment_id) REFERENCES measurement_specs(owner_id,project_id,commitment_id)
+  ) STRICT;
+  CREATE INDEX publication_reach_report_cursor ON publication_reach_reports(owner_id,sequence);
+  CREATE TRIGGER publication_engagement_revision_guard BEFORE INSERT ON publication_engagement
+  WHEN NEW.revision<>1+(SELECT coalesce(max(revision),0) FROM publication_engagement WHERE owner_id=NEW.owner_id
+    AND project_id=NEW.project_id AND commitment_id=NEW.commitment_id)
+    OR EXISTS (SELECT 1 FROM publication_engagement WHERE owner_id=NEW.owner_id AND project_id=NEW.project_id
+      AND commitment_id=NEW.commitment_id AND cohort_id<>NEW.cohort_id)
+  BEGIN SELECT RAISE(ABORT, 'publication engagement requires the next same-cohort revision'); END;
+  CREATE TRIGGER publication_reach_report_revision_guard BEFORE INSERT ON publication_reach_reports
+  WHEN NEW.revision<>1+(SELECT coalesce(max(revision),0) FROM publication_reach_reports WHERE owner_id=NEW.owner_id
+    AND project_id=NEW.project_id AND commitment_id=NEW.commitment_id)
+  BEGIN SELECT RAISE(ABORT, 'publication reach report requires the next revision'); END;
+  CREATE TRIGGER publication_engagement_immutable BEFORE UPDATE ON publication_engagement
+  BEGIN SELECT RAISE(ABORT, 'publication engagement is immutable'); END;
+  CREATE TRIGGER publication_engagement_retained BEFORE DELETE ON publication_engagement
+  BEGIN SELECT RAISE(ABORT, 'publication engagement is immutable'); END;
+  CREATE TRIGGER publication_reach_report_immutable BEFORE UPDATE ON publication_reach_reports
+  BEGIN SELECT RAISE(ABORT, 'publication reach report is immutable'); END;
+  CREATE TRIGGER publication_reach_report_retained BEFORE DELETE ON publication_reach_reports
+  BEGIN SELECT RAISE(ABORT, 'publication reach report is immutable'); END;
+  `,
 ];
 
 export class Storage {

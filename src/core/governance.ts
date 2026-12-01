@@ -24,6 +24,7 @@ import { dshRequestMandate, eligibleWorkRequests, projectWorkRequests, proposeWo
   taskWorkRequest } from './work-requests.js';
 import { feedbackReceipts, pendingSupportReviews, recordCustomerFeedback, reviewCustomerFeedback } from './customer-feedback.js';
 import { ownerMessageReceipt, ownerMessages, recordOwnerMessage } from './owner-messages.js';
+import { diagnosePublicationReach, publicationReachReports, recordPublicationEngagement } from './publication-reach.js';
 import type { WorkRequestRow } from './work-requests.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
@@ -1501,6 +1502,10 @@ export class Governance {
     return experimentAssessments(this.storage.db, ownerId, after, limit);
   }
 
+  publicationReachReports(ownerId: string, after: number, limit = 100) {
+    return publicationReachReports(this.storage.db, ownerId, after, limit);
+  }
+
   produceDueBrief(): boolean {
     return this.storage.transaction(() => {
       const now = this.clock.now();
@@ -1966,6 +1971,19 @@ export class Governance {
           this.recordEvent(scope, 'experiment.assessed', experimentId, { revision: assessed.revision, digest: assessed.digest }, now);
         }
         return { verdict: 'allow', reason: 'revision' in assessed ? 'experiment_assessed' : 'experiment_assessment_unchanged',
+          entityVersion: project.version, unchanged: true };
+      }
+      case 'RecordPublicationEngagement':
+      case 'DiagnosePublicationReach': {
+        const recorded = command.type === 'RecordPublicationEngagement';
+        const result = recorded ? recordPublicationEngagement(db, scope, command.payload, now)
+          : diagnosePublicationReach(db, scope, command.payload, now);
+        if ('reason' in result && result.reason) return deny(result.reason);
+        if ('revision' in result) {
+          this.recordEvent(scope, recorded ? 'publication.engagement_recorded' : 'publication.reach_diagnosed',
+            command.payload.commitmentId, { revision: result.revision }, now);
+        }
+        return { verdict: 'allow', reason: 'revision' in result ? 'publication_reach_evidence_recorded' : 'publication_reach_unchanged',
           entityVersion: project.version, unchanged: true };
       }
       case 'ProposeFixturePublication': {

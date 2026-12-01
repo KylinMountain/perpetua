@@ -159,6 +159,8 @@ export function controlServer(governance: Governance, config: { ownerId: string;
             return json(response, 200, { messages: governance.ownerMessages(config.ownerId, cursor(url)) });
           case '/v1/experiment-assessments':
             return json(response, 200, { assessments: governance.experimentAssessments(config.ownerId, cursor(url)) });
+          case '/v1/publication-reach':
+            return json(response, 200, { reports: governance.publicationReachReports(config.ownerId, cursor(url)) });
           case '/v1/attention':
             return json(response, 200, { policy: governance.attentionPolicy(config.ownerId),
               digests: governance.attention(config.ownerId, cursor(url)) });

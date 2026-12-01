@@ -30,6 +30,7 @@ perpetual employee sources
 perpetual employee ingest SOURCE_ID EVENT_JSON
 perpetual employee audit|events|reports|briefs|finance|feedback|observations|attention|memories [AFTER_SEQUENCE]
 perpetual employee experiment-assessments [AFTER_SEQUENCE]
+perpetual employee publication-reach [AFTER_SEQUENCE]
 perpetual employee owner-message|confirm-owner-message JSON_FILE
 perpetual employee owner-messages [AFTER_SEQUENCE]
 perpetual employee export-project PROJECT_ID
@@ -233,6 +234,7 @@ export async function employee([action, argument, eventPath]: string[]): Promise
     case 'finance':
     case 'feedback':
     case 'experiment-assessments':
+    case 'publication-reach':
     case 'owner-messages':
     case 'attention':
     case 'memories':
