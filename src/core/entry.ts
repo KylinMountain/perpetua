@@ -32,6 +32,7 @@ perpetual employee audit|events|reports|briefs|finance|feedback|observations|att
 perpetual employee experiment-assessments [AFTER_SEQUENCE]
 perpetual employee owner-message|confirm-owner-message JSON_FILE
 perpetual employee owner-messages [AFTER_SEQUENCE]
+perpetual employee export-project PROJECT_ID
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
@@ -220,6 +221,10 @@ export async function employee([action, argument, eventPath]: string[]): Promise
     case 'inbox':
     case 'sources':
       route = action;
+      break;
+    case 'export-project':
+      if (!argument) throw new Error('Specify a project ID to export');
+      route = 'export-project/' + id.parse(argument);
       break;
     case 'audit':
     case 'events':

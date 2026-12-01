@@ -1184,10 +1184,10 @@ export class Storage {
     }
   }
 
-  transaction<T>(write: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
+  transaction<T>(operation: () => T, mode: 'immediate' | 'deferred' = 'immediate'): T {
+    this.db.exec(mode === 'immediate' ? 'BEGIN IMMEDIATE' : 'BEGIN');
     try {
-      const result = write();
+      const result = operation();
       this.db.exec('COMMIT');
       return result;
     } catch (error) {

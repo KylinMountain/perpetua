@@ -126,10 +126,11 @@ export function produceProjectBrief(db: DatabaseSync, now: number) {
   return { ownerId, projectId, briefId, scheduledAt };
 }
 
-export function projectBriefs(db: DatabaseSync, ownerId: string, after: number, limit: number) {
+export function projectBriefs(db: DatabaseSync, ownerId: string, after: number, limit: number, projectId?: string) {
   return db.prepare(`SELECT sequence,id,project_id AS projectId,scheduled_at AS scheduledAt,captured_at AS capturedAt,
     from_event_sequence AS fromEventSequence,through_event_sequence AS throughEventSequence,skipped_windows AS skippedWindows,snapshot
-    FROM project_briefs WHERE owner_id=? AND sequence>? ORDER BY sequence LIMIT ?`).all(ownerId, after, limit)
+    FROM project_briefs WHERE owner_id=? AND sequence>? AND (? IS NULL OR project_id=?) ORDER BY sequence LIMIT ?`)
+    .all(ownerId, after, projectId ?? null, projectId ?? null, limit)
     .map(row => ({ ...row, snapshot: JSON.parse(String(row.snapshot)) }));
 }
 

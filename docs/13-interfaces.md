@@ -25,6 +25,8 @@ Owner 用 `perpetual employee owner-message FILE` 提交 `messageId`、`threadId
 
 Employee daemon 的本机监听地址根路径提供 Owner 工作台。输入 `PERPETUA_CONTROL_TOKEN` 后，页面读取 `/v1/status` 和 `/v1/inbox`，并通过 `/v1/owner-messages/confirm` 提交对话确认。没有令牌时只能访问静态界面资源。
 
+`perpetual employee export-project PROJECT_ID` 从认证 daemon 导出单个项目的经营 JSON。输出以 `schemaVersion: 1` 标识一个 SQLite 一致性快照，包含项目状态、待决事项、风险、当前保留的经营报告、事件和裁决历史。导出省略工作区路径。用于迁移与灾备的数据库及产物另以 `employee backup` 保存。
+
 Owner 用 `ConfigureGitHubReleaseSource` 配置 GitHub 公开 Release 轮询，提交 `sourceId`、`repository`（`owner/repo`）、`intervalMs`（至少 300000）和 `maxAgeMs`。`RevokeGitHubReleaseSource` 停止采集，`RebaselineGitHubReleaseSource` 显式恢复有覆盖缺口的来源，两者提交 `sourceId`。三条命令都需要项目当前版本。`perpetual employee sources` 显示 `kind: github_releases`、仓库、健康状态、最近检查时间、下次轮询和本地游标。证据通过 `perpetual employee observations` 查询。
 
 本机 DSH 文本派发处于 unknown 时，Owner 可通过 `ReconcileDshDispatch` 提交核对结论。使用状态查询返回的 `dispatchId`、`operationId` 和本地核对证据的 SHA-256 `evidenceDigest`。证实进程停止时提交 `finding: { kind: 'process_stopped' }`。用量确认则单独提交 `finding: { kind: 'fixture_usage_verified', usedUnits: 0 }`，模拟用量允许 0 或 1。裁决记录证据摘要和 Owner 确认，保留原派发的 unknown 状态。

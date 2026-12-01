@@ -153,12 +153,11 @@ export class Governance {
     return ownerMessages(this.storage.db, ownerId, after, limit, false, this.clock.now());
   }
 
-  status(ownerId: string) {
+  status(ownerId: string, projectId?: string, now = this.clock.now()) {
     const db = this.storage.db;
-    const now = this.clock.now();
     const offer = this.localNode(now);
-    const projects = db.prepare('SELECT * FROM projects WHERE owner_id=? ORDER BY id')
-      .all(ownerId) as unknown as ProjectRow[];
+    const projects = db.prepare('SELECT * FROM projects WHERE owner_id=? AND (? IS NULL OR id=?) ORDER BY id')
+      .all(ownerId, projectId ?? null, projectId ?? null) as unknown as ProjectRow[];
     return projects.map(row => {
       const scope = { ownerId, projectId: row.id };
       const budget = db.prepare('SELECT limit_units FROM budget_accounts WHERE owner_id=? AND project_id=?')
@@ -1426,11 +1425,12 @@ export class Governance {
       .run(evaluationId, ownerId, projectId, taskId);
   }
 
-  events(ownerId: string, after: number, limit = 100) {
+  events(ownerId: string, after: number, limit = 100, projectId?: string) {
     return this.storage.db.prepare(`SELECT sequence, event_id AS eventId, project_id AS projectId, type,
       occurred_at AS occurredAt, correlation_id AS correlationId, payload FROM outbox
-      WHERE owner_id=? AND sequence>? ORDER BY sequence LIMIT ?`)
-      .all(ownerId, after, limit).map(row => ({ ...row, schemaVersion: 1, payload: JSON.parse(String(row.payload)) }));
+      WHERE owner_id=? AND sequence>? AND (? IS NULL OR project_id=?) ORDER BY sequence LIMIT ?`)
+      .all(ownerId, after, projectId ?? null, projectId ?? null, limit)
+      .map(row => ({ ...row, schemaVersion: 1, payload: JSON.parse(String(row.payload)) }));
   }
 
   reports(ownerId: string, after: number, limit = 100) {
@@ -1497,10 +1497,29 @@ export class Governance {
     });
   }
 
-  audit(ownerId: string, after: number, limit = 100) {
+  audit(ownerId: string, after: number, limit = 100, projectId?: string) {
     return this.storage.db.prepare(`SELECT rowid AS sequence, id AS decisionId, command_id AS commandId,
       project_id AS projectId, type, digest, verdict, reason, entity_version AS entityVersion, recorded_at AS recordedAt
-      FROM decisions WHERE actor_id=? AND rowid>? ORDER BY rowid LIMIT ?`).all(ownerId, after, limit);
+      FROM decisions WHERE actor_id=? AND rowid>? AND (? IS NULL OR project_id=?) ORDER BY rowid LIMIT ?`)
+      .all(ownerId, after, projectId ?? null, projectId ?? null, limit);
+  }
+
+  exportProject(ownerId: string, projectId: string) {
+    return this.storage.transaction(() => {
+      const now = this.clock.now();
+      const [current] = this.status(ownerId, projectId, now);
+      if (!current) return;
+      const { workspace, ...project } = current;
+      return {
+        schemaVersion: 1, kind: 'perpetua.project-operations', exportedAt: now, project,
+        pendingDecisions: pendingOwnerDecisions(this.storage.db, ownerId, now, projectId),
+        pendingSupportReviews: pendingSupportReviews(this.storage.db, ownerId, projectId),
+        risks: ownerRiskSnapshot(this.storage.db, ownerId, now, projectId),
+        briefs: projectBriefs(this.storage.db, ownerId, 0, -1, projectId),
+        events: this.events(ownerId, 0, -1, projectId),
+        decisions: this.audit(ownerId, 0, -1, projectId),
+      };
+    }, 'deferred');
   }
 
   private project({ ownerId, projectId }: Scope) {

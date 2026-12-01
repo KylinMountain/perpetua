@@ -115,6 +115,11 @@ export function controlServer(governance: Governance, config: { ownerId: string;
         return respondToObservation(response, result);
       }
       if (request.method === 'GET') {
+        const projectExport = /^\/v1\/export-project\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.exec(url.pathname);
+        if (projectExport) {
+          const result = governance.exportProject(config.ownerId, projectExport[1]);
+          return json(response, result ? 200 : 404, result ?? { error: 'project_not_found' });
+        }
         switch (url.pathname) {
           case '/v1/status':
             return json(response, 200, {
