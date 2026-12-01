@@ -14,6 +14,12 @@ export const planningLeaseMs = 30_000;
 const goalKindSchema = z.enum(['achievement', 'maintenance', 'growth', 'research', 'recurring', 'exploratory']);
 
 const expectedValue = z.string().min(1).max(8_000);
+const financeReceiptInput = z.strictObject({
+  sourceId: id, receiptId: id, revision: positive, currency: z.string().regex(/^[A-Z]{3}$/), occurredAt: nat,
+  evidenceDigest: sha256, reading: z.discriminatedUnion('quality', [
+    z.strictObject({ quality: z.literal('known'), amountMinor: nat }), z.strictObject({ quality: z.literal('unknown') }),
+  ]),
+});
 export const criterionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('fixtureValue'), expected: expectedValue }),
   z.strictObject({ kind: z.literal('dshText'), expected: expectedValue, prompt: description }),
@@ -77,6 +83,9 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     kind: z.enum(['income', 'direct_cost', 'income_refund', 'cost_refund']), evidenceDigest: sha256,
     reading: z.discriminatedUnion('quality', [z.strictObject({ quality: z.literal('known'), amountMinor: nat }),
       z.strictObject({ quality: z.literal('unknown') })]),
+  }) }),
+  existing.extend({ type: z.literal('RecordSharedFinanceReceipt'), payload: financeReceiptInput.extend({
+    allocations: z.array(z.strictObject({ projectId: id, amountMinor: positive })).max(100),
   }) }),
   existing.extend({ type: z.literal('UpdatePriority'), payload: z.strictObject({ priority: nat.max(3) }) }),
   existing.extend({ type: z.literal('GrantMandate'), payload: z.strictObject({

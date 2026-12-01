@@ -850,6 +850,36 @@ const migrations = [
   CREATE TRIGGER finance_receipts_retained BEFORE DELETE ON finance_receipts
   BEGIN SELECT RAISE(ABORT, 'finance receipt revisions are immutable'); END;
   `,
+  `
+  ALTER TABLE finance_receipts ADD COLUMN allocation_mode TEXT NOT NULL DEFAULT 'direct'
+    CHECK(allocation_mode IN ('direct','shared') AND (allocation_mode='direct' OR kind='direct_cost'));
+  ALTER TABLE finance_receipts ADD COLUMN allocation_count INTEGER NOT NULL DEFAULT 0
+    CHECK(allocation_count BETWEEN 0 AND 100 AND (allocation_count=0 OR allocation_mode='shared'));
+  CREATE TABLE finance_allocations (
+    finance_sequence INTEGER NOT NULL REFERENCES finance_receipts(sequence),
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, amount_minor INTEGER NOT NULL CHECK(amount_minor>0),
+    PRIMARY KEY(finance_sequence,project_id), FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  CREATE INDEX finance_allocations_by_project ON finance_allocations(owner_id,project_id,finance_sequence);
+  CREATE TRIGGER finance_receipts_mode_guard BEFORE INSERT ON finance_receipts
+  WHEN NEW.revision>1 AND EXISTS (SELECT 1 FROM finance_receipts prior WHERE prior.owner_id=NEW.owner_id
+    AND prior.source_id=NEW.source_id AND prior.receipt_id=NEW.receipt_id AND prior.revision=NEW.revision-1
+    AND prior.allocation_mode<>NEW.allocation_mode)
+  BEGIN SELECT RAISE(ABORT, 'finance receipt allocation mode is immutable'); END;
+  CREATE TRIGGER finance_allocations_guard BEFORE INSERT ON finance_allocations
+  WHEN NOT EXISTS (SELECT 1 FROM finance_receipts r WHERE r.sequence=NEW.finance_sequence AND r.owner_id=NEW.owner_id
+    AND r.allocation_mode='shared' AND EXISTS (SELECT count(*) FROM finance_allocations a WHERE a.finance_sequence=r.sequence
+      HAVING count(*)<r.allocation_count AND coalesce(sum(a.amount_minor),0)<=r.amount_minor-NEW.amount_minor))
+  BEGIN SELECT RAISE(ABORT, 'finance allocation exceeds its authorized receipt'); END;
+  CREATE TRIGGER finance_allocations_immutable BEFORE UPDATE ON finance_allocations
+  BEGIN SELECT RAISE(ABORT, 'finance allocations are immutable'); END;
+  CREATE TRIGGER finance_allocations_retained BEFORE DELETE ON finance_allocations
+  BEGIN SELECT RAISE(ABORT, 'finance allocations are immutable'); END;
+  CREATE VIEW current_finance_receipts AS SELECT r.* FROM finance_receipts r WHERE NOT EXISTS (
+    SELECT 1 FROM finance_receipts newer WHERE newer.owner_id=r.owner_id AND newer.source_id=r.source_id
+      AND newer.receipt_id=r.receipt_id AND newer.revision>r.revision
+  );
+  `,
 ];
 
 export class Storage {
