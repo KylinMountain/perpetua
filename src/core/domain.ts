@@ -53,6 +53,7 @@ export const ownerMessageSchema = z.strictObject({
 });
 export const ownerMessageConfirmationSchema = z.strictObject({ messageId: id, proposalDigest: sha256 });
 export const wechatReadRequestSchema = z.strictObject({ projectId: id, accountId: id, publishedOn: z.iso.date() });
+const wechatArticleSelector = z.strictObject({ publishedOn: z.iso.date(), articleId: z.string().regex(/^\d{1,24}_\d{1,8}$/) });
 export function ownerMessageJsonSchema(confirmation = false) {
   return z.toJSONSchema(confirmation ? ownerMessageConfirmationSchema : ownerMessageSchema, { io: 'input', target: 'draft-2020-12' });
 }
@@ -171,6 +172,10 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   }) }),
   existing.extend({ type: z.literal('ResumeWechatBackfill'), payload: z.strictObject({ backfillId: id }) }),
   existing.extend({ type: z.literal('CancelWechatBackfill'), payload: z.strictObject({ backfillId: id }) }),
+  existing.extend({ type: z.literal('DiagnoseWechatArticleReach'), payload: z.strictObject({
+    accountId: id, target: wechatArticleSelector, baseline: z.array(wechatArticleSelector).min(1).max(20),
+    windowDays: positive.max(30), cohortEvidenceDigest: sha256, expectedRevision: nat,
+  }) }),
   existing.extend({ type: z.literal('RevokeGitHubReleaseSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('RebaselineGitHubReleaseSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('PauseProject'), payload: z.strictObject({}) }),

@@ -35,6 +35,7 @@ perpetual employee publication-reach [AFTER_SEQUENCE]
 perpetual employee wechat-read JSON_FILE
 perpetual employee wechat-reads [AFTER_SEQUENCE]
 perpetual employee wechat-backfills [AFTER_SEQUENCE]
+perpetual employee wechat-reach [AFTER_SEQUENCE]
 perpetual employee owner-message|confirm-owner-message JSON_FILE
 perpetual employee owner-messages [AFTER_SEQUENCE]
 perpetual employee export-project PROJECT_ID
@@ -231,6 +232,9 @@ export async function employee([action, argument, eventPath]: string[]): Promise
       break;
     case 'wechat-backfills':
       route = `wechat/backfills?after=${encodeURIComponent(argument ?? '0')}`;
+      break;
+    case 'wechat-reach':
+      route = `wechat/reach?after=${encodeURIComponent(argument ?? '0')}`;
       break;
     case 'ingest':
       if (!argument || !eventPath) throw new Error('Specify a fixture source ID and event JSON file');

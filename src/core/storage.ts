@@ -1209,6 +1209,24 @@ const migrations = [
   CREATE INDEX wechat_backfills_owner_cursor ON wechat_read_backfills(owner_id,sequence);
   CREATE INDEX wechat_backfills_due ON wechat_read_backfills(owner_id,account_id,due_at) WHERE state='pending';
   `,
+  `
+  CREATE TABLE wechat_reach_reports (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL,project_id TEXT NOT NULL,account_id TEXT NOT NULL,
+    article_id TEXT NOT NULL,published_on TEXT NOT NULL,window_days INTEGER NOT NULL CHECK(window_days BETWEEN 1 AND 30),
+    revision INTEGER NOT NULL CHECK(revision>0),digest TEXT NOT NULL,recorded_at INTEGER NOT NULL,report TEXT NOT NULL CHECK(json_valid(report)),
+    UNIQUE(owner_id,account_id,published_on,article_id,window_days,revision),
+    FOREIGN KEY(owner_id,project_id,account_id) REFERENCES wechat_article_read_grants(owner_id,project_id,account_id)
+  ) STRICT;
+  CREATE INDEX wechat_reach_reports_owner_cursor ON wechat_reach_reports(owner_id,sequence);
+  CREATE TRIGGER wechat_reach_reports_revision_guard BEFORE INSERT ON wechat_reach_reports
+  WHEN NEW.revision<>1+(SELECT coalesce(max(revision),0) FROM wechat_reach_reports WHERE owner_id=NEW.owner_id
+    AND account_id=NEW.account_id AND published_on=NEW.published_on AND article_id=NEW.article_id AND window_days=NEW.window_days)
+  BEGIN SELECT RAISE(ABORT, 'wechat reach report requires the next revision'); END;
+  CREATE TRIGGER wechat_reach_reports_immutable BEFORE UPDATE ON wechat_reach_reports
+  BEGIN SELECT RAISE(ABORT, 'wechat reach report is immutable'); END;
+  CREATE TRIGGER wechat_reach_reports_retained BEFORE DELETE ON wechat_reach_reports
+  BEGIN SELECT RAISE(ABORT, 'wechat reach report is immutable'); END;
+  `,
 ];
 
 export class Storage {

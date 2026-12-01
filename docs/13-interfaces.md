@@ -25,6 +25,8 @@ source 标识包含 IntegrationInstance。一次被接受的收件可按各项�
 
 `ScheduleWechatBackfill` 提交 `backfillId`、`accountId`、`beginOn`、`endOn`，后台从起始日到结束日逐日只读补拉。`wechat-backfills [AFTER_SEQUENCE]` 显示下一待完成日、重试与阻塞原因。接口明确为当前的空列表可确认该日完成，延迟和时效未报告的响应留存证据并继续等待。授权错误立即阻塞，普通失败有限重试。Owner 可用 `ResumeWechatBackfill` 或 `CancelWechatBackfill` 提交 `backfillId`。授权轮换或撤销取消旧任务。
 
+`DiagnoseWechatArticleReach` 使用 `accountId`、`target`、`baseline`、`windowDays`（1–30）、`cohortEvidenceDigest` 和 `expectedRevision`（首次为 0）。文章选择器包含 `publishedOn` 和 `articleId`。Owner 提供可比受众证据及同账号的历史文章。报告按北京时间核对同龄累计阅读人数，引用所用来源快照与版本。`perpetual employee wechat-reach [AFTER_SEQUENCE]` 可查历史报告及数据缺口。
+
 Owner 用 `perpetual employee owner-message FILE` 提交 `messageId`、`threadId`、`text`、`projectCandidates` 和可选 `attachmentDigests`、`intent`、`clarifiesMessageId`。当前意图支持暂停、恢复、项目预算和优先级。澄清消息必须属于同一会话。用 `confirm-owner-message FILE` 明确提交 `messageId` 和原 `proposalDigest`，`owner-messages [AFTER_SEQUENCE]` 可查处理历史。`employee schema owner-message` 和 `employee schema owner-message-confirmation` 可导出契约。
 
 Employee daemon 的本机监听地址根路径提供 Owner 工作台。输入 `PERPETUA_CONTROL_TOKEN` 后，页面读取 `/v1/status` 和 `/v1/inbox`，并通过 `/v1/owner-messages/confirm` 提交对话确认。没有令牌时只能访问静态界面资源。
