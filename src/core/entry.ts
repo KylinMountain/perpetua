@@ -31,7 +31,7 @@ perpetual employee audit|events|reports|briefs|finance|observations|attention|me
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
 PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
-PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT`;
+PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -73,6 +73,9 @@ async function start(path: string, port: number, ownerId: string, token: string)
   const dshText = configuredDshText();
   const plannerPort = process.env.PERPETUA_LOCAL_PLANNER_PORT;
   const localPlanner = plannerPort === undefined ? undefined : { ownerId, plan: loopbackModelPlanner(portNumber(plannerPort)) };
+  const probePort = process.env.PERPETUA_LOCAL_SERVICE_PROBE_PORT;
+  const healthProbe = probePort === undefined ? undefined : { ownerId, port: portNumber(probePort) };
+  if (healthProbe?.port === 0) throw new Error('PERPETUA_LOCAL_SERVICE_PROBE_PORT must name a listening service');
   process.umask(0o077);
   const directory = dirname(path);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -92,7 +95,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
     storage = await Storage.open(path);
     if (stopping) return;
     const governance = new Governance(storage, systemClock,
-      localFixtureNode(slots, projects, ownerId, dshText !== undefined, requireGrants === '1'));
+      localFixtureNode(slots, projects, ownerId, dshText !== undefined, requireGrants === '1'), healthProbe);
     const artifacts = join(directory, 'employee-artifacts');
     await recoverDshCompletions(governance, ownerId, artifacts);
     governance.recover();
@@ -101,7 +104,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const dshAdapter = dshText ? new DshTextAdapter(dshText, join(directory, 'employee-dsh-state'), artifacts) : undefined;
     const runtime = new Runtime(governance, fixturePlanner, {
       start: (execution, control) => execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution),
-    }, new FixtureVerifier(artifacts), slots, undefined, localPlanner);
+    }, new FixtureVerifier(artifacts, healthProbe), slots, undefined, localPlanner);
     server = controlServer(governance, { ownerId, token, dsh });
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');

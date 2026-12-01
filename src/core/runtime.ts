@@ -10,6 +10,7 @@ import type { Clock, Execution, ExecutionResult, Goal, MetricReceipt, Plan, Proj
 import type { Governance } from './governance.js';
 import type { LocalModelPlanner } from './local-planner.js';
 import { applyLocalDeployment, verifyLocalDeployment } from './local-deployments.js';
+import type { LocalDeploymentProbe } from './local-deployments.js';
 
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[];
   memories: ProjectMemory[] };
@@ -84,10 +85,12 @@ export class FixtureAdapter implements Adapter {
 }
 
 export class FixtureVerifier implements Verifier {
-  constructor(private readonly directory: string) {}
+  constructor(private readonly directory: string, private readonly healthProbe?: LocalDeploymentProbe) {}
 
   async verify(input: VerificationInput): Promise<VerificationResult> {
-    if (input.criteria.kind === 'localDeployment') return verifyLocalDeployment(this.directory, input);
+    if (input.criteria.kind === 'localDeployment') {
+      return verifyLocalDeployment(this.directory, input, this.healthProbe?.ownerId === input.ownerId ? this.healthProbe.port : undefined);
+    }
     try {
       const { data, artifact } = await readFixture(this.directory, input.artifactRef);
       const evidenceHash = createHash('sha256').update(data).digest('hex');

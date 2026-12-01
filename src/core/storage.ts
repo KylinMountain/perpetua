@@ -972,6 +972,17 @@ const migrations = [
       OR EXISTS (SELECT 1 FROM local_deployment_checks q WHERE q.dispatch_id=d.id AND q.evidence_hash IS NOT NULL))))
   ) BEGIN SELECT RAISE(ABORT, 'invalid task transition'); END;
   `,
+  `
+  ALTER TABLE managed_local_services ADD COLUMN health_probe_port INTEGER CHECK(health_probe_port BETWEEN 1 AND 65535);
+  ALTER TABLE local_deployments ADD COLUMN health_evidence_digest TEXT;
+  CREATE TRIGGER local_service_probe_immutable BEFORE UPDATE OF health_probe_port ON managed_local_services
+  BEGIN SELECT RAISE(ABORT, 'local service health probe is immutable'); END;
+  CREATE TRIGGER managed_local_service_requires_health BEFORE UPDATE OF current_deployment_id ON managed_local_services
+  WHEN NEW.health_probe_port IS NOT NULL AND NOT EXISTS (SELECT 1 FROM local_deployments d
+    WHERE d.owner_id=NEW.owner_id AND d.project_id=NEW.project_id AND d.service_id=NEW.id AND d.id=NEW.current_deployment_id
+      AND length(d.health_evidence_digest)=64 AND d.health_evidence_digest NOT GLOB '*[^a-f0-9]*')
+  BEGIN SELECT RAISE(ABORT, 'local service requires process health evidence'); END;
+  `,
 ];
 
 export class Storage {

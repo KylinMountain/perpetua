@@ -11,6 +11,7 @@ export const fixtureAction = 'fixture.write';
 export const dshTextAction = 'dsh.text';
 export const fixturePublicationUnits = 1;
 export const localDeploymentRunbook = 'local-manifest.v1';
+export const localHealthDeploymentRunbook = 'local-manifest-health.v1';
 export const planningLeaseMs = 30_000;
 const goalKindSchema = z.enum(['achievement', 'maintenance', 'growth', 'research', 'recurring', 'exploratory']);
 
@@ -53,7 +54,8 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('ActivateCharter'), payload: charterInput }),
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
   existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
-  existing.extend({ type: z.literal('RegisterLocalService'), payload: z.strictObject({ serviceId: id, goalId: id }) }),
+  existing.extend({ type: z.literal('RegisterLocalService'), payload: z.strictObject({ serviceId: id, goalId: id,
+    verifyProcess: z.boolean().optional() }) }),
   existing.extend({ type: z.literal('RegisterLocalRelease'), payload: z.strictObject({
     serviceId: id, releaseId: id, content: description,
   }) }),
@@ -183,7 +185,8 @@ export type MeasurementRequest = PublicationReceipt & { windowEnd: number; metri
 export type MetricReceipt = MeasurementRequest & { value: 1; observedAt: number };
 export type LocalDeploymentRequest = {
   deploymentId: string; serviceId: string; releaseId: string; releaseDigest: string; previousDeploymentId: string | null;
-  runbook: typeof localDeploymentRunbook;
+  runbook: typeof localDeploymentRunbook | typeof localHealthDeploymentRunbook;
+  healthProbePort?: number;
 };
 export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId: string; revisionDigest: string }
   | { kind: 'fixtureMeasurement'; request: MeasurementRequest }
@@ -274,8 +277,9 @@ export type VerificationInput = ProjectScope & {
 export type PublicationReconciliation = VerificationInput & { checks: number; checkDueAt: number };
 
 export type VerificationResult =
-  | { verdict: 'accepted'; evidenceHash: string; publication?: PublicationReceipt; metric?: MetricReceipt; deployment?: LocalDeploymentRequest }
-  | { verdict: 'failed'; reason: 'artifact_missing' | 'invalid_artifact' | 'criteria_mismatch'; evidenceHash?: string };
+  | { verdict: 'accepted'; evidenceHash: string; publication?: PublicationReceipt; metric?: MetricReceipt;
+    deployment?: LocalDeploymentRequest; deploymentHealthDigest?: string }
+  | { verdict: 'failed'; reason: 'artifact_missing' | 'invalid_artifact' | 'criteria_mismatch' | 'process_health_unverified'; evidenceHash?: string };
 
 export const systemClock: Clock = { now: Date.now };
 
