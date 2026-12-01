@@ -9,6 +9,7 @@ import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, systemClock }
 import { configuredDshText, DshTextAdapter } from './dsh-text-adapter.js';
 import { Governance } from './governance.js';
 import { observeGitHubReleases } from './github-release-observer.js';
+import { checkStagedRestore } from './recovery-check.js';
 import { localFixtureNode } from './local-placement.js';
 import { loopbackModelPlanner } from './local-planner.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
@@ -20,6 +21,7 @@ perpetual employee backup DIRECTORY
 perpetual employee verify-backup DIRECTORY
 perpetual employee restore-backup BUNDLE NEW_DIRECTORY
 perpetual employee recovery-status DIRECTORY
+perpetual employee recovery-check DIRECTORY
 perpetual employee command COMMAND_JSON
 perpetual employee status
 perpetual employee ideas|inbox
@@ -163,6 +165,19 @@ export async function employee([action, argument, eventPath]: string[]): Promise
   if (action === 'recovery-status') {
     if (!argument) throw new Error('Specify a staged recovery directory');
     print(inspectBackupRestore(resolve(argument), id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner')));
+    return;
+  }
+  if (action === 'recovery-check') {
+    if (!argument) throw new Error('Specify a staged recovery directory');
+    const directory = resolve(argument);
+    const probe = process.env.PERPETUA_LOCAL_SERVICE_PROBE_PORT;
+    const port = probe === undefined ? undefined : portNumber(probe);
+    if (port === 0) throw new Error('PERPETUA_LOCAL_SERVICE_PROBE_PORT must name a listening service');
+    process.umask(0o077);
+    const lock = acquireDirectoryLock(directory);
+    try {
+      print(await checkStagedRestore(directory, id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner'), port));
+    } finally { lock.close(); }
     return;
   }
   const token = process.env.PERPETUA_CONTROL_TOKEN;

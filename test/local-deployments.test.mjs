@@ -169,6 +169,8 @@ test('backup and frozen restore keep managed files, verified pointers, and in-fl
     send('SetGoal', { goalId: 'restore', title: 'Restore', baseline: 'None', target: 'Restored',
       criteria: { kind: 'fixtureValue', expected: 'fixture' }, reviewIntervalMs: 2_000 });
     send('SetBudget', { units: 4 });
+    send('RecordFinanceReceipt', { sourceId: 'ledger', receiptId: 'uncleared', revision: 1, currency: 'USD', kind: 'direct_cost',
+      occurredAt: 1000, evidenceDigest: 'a'.repeat(64), reading: { quality: 'unknown' } });
     for (const serviceId of ['first', 'second', 'unused']) send('RegisterLocalService', { serviceId, goalId: 'restore' });
     await issue('first', 'a1', true);
     await issue('second', 'b1', true);
@@ -194,6 +196,20 @@ test('backup and frozen restore keep managed files, verified pointers, and in-fl
   const file = (dir, item) => join(dir, 'employee-artifacts', 'managed-local', item.key);
   for (const target of [first, second]) assert.ok(readFileSync(file(restored, target)).equals(readFileSync(file(bundle, target))));
   await assert.rejects(Storage.open(join(restored, 'employee.sqlite')), /frozen for reconciliation/);
+  await assert.rejects(cli('recovery-check', root), /not a staged restore/);
+  const review = await cli('recovery-check', restored);
+  assert.equal(review.mode, 'frozen');
+  assert.equal(review.incarnation, recovery.incarnation);
+  assert.deepEqual(review.managedTargets.map(target => target.status), ['pending_evidence_verified', 'verified', 'absent_as_expected']);
+  assert.equal(review.unresolvedDispatches.find(item => item.operationId === pending).reservationState, 'held');
+  assert.equal(review.unknownReceipts[0].receiptId, 'uncleared');
+  assert.deepEqual(review.remainingGates, ['old_control_plane_isolation', 'external_actions_and_ledger_reconciliation']);
+  const afterReview = await cli('recovery-status', restored);
+  assert.equal(afterReview.lastRecoveryCheck.checkId, review.checkId);
+  assert.equal(afterReview.lastRecoveryCheck.digest, review.digest);
+  assert.deepEqual(afterReview.managedTargets, inspect.managedTargets);
+  assert.deepEqual(afterReview.projects, inspect.projects);
+  await assert.rejects(Storage.open(join(restored, 'employee.sqlite')), /frozen for reconciliation/);
 
   const legacy = join(root, 'legacy');
   cpSync(bundle, legacy, { recursive: true });
@@ -203,10 +219,15 @@ test('backup and frozen restore keep managed files, verified pointers, and in-fl
   const oldRestore = join(root, 'old-restore');
   await cli('restore-backup', legacy, oldRestore);
   assert.ok((await cli('recovery-status', oldRestore)).managedTargets.every(target => target.state === 'legacy_unpacked'));
+  assert.ok((await cli('recovery-check', oldRestore)).managedTargets.every(target => target.reason === 'legacy_target_not_captured'));
 
   unlinkSync(file(root, second));
   const missing = await cli('backup', join(root, 'missing-target'));
   assert.equal(missing.managedTargets[1].state, 'missing');
+  unlinkSync(file(restored, second));
+  const secondReview = await cli('recovery-check', restored);
+  assert.equal(secondReview.managedTargets[1].reason, 'artifact_missing');
+  assert.notEqual(secondReview.checkId, review.checkId);
   writeFileSync(file(bundle, first), readFileSync(file(bundle, second)));
   await assert.rejects(cli('verify-backup', bundle), /Managed target/);
   await assert.rejects(cli('restore-backup', bundle, join(root, 'invalid-target')), /Managed target/);
@@ -266,9 +287,9 @@ test('the daemon verifies the exact version served by a separate process before 
   await send('SetBudget', { units: 2 });
   await send('RegisterLocalService', { serviceId: 'worker', goalId: 'maintain', verifyProcess: true });
   const { healthProbeKey } = (await status()).services[0];
-  const load = async (deploymentId, healthy) => {
+  const load = async (deploymentId, healthy, restoreDirectory) => {
     const response = once(probe.child, 'message');
-    probe.child.send({ key: healthProbeKey, healthy });
+    probe.child.send({ key: healthProbeKey, healthy, restoreDirectory });
     assert.equal((await response)[0].loaded, deploymentId);
   };
   for (const [deploymentId, previous] of [['first', null], ['second', 'first']]) {
@@ -289,4 +310,22 @@ test('the daemon verifies the exact version served by a separate process before 
   assert.equal(unverified.length, 2);
   assert.ok(unverified.every(event => event.payload.reason === 'process_health_unverified'));
   assert.equal(events.filter(event => event.type === 'deployment.verified').length, 2);
+  daemon.child.kill('SIGTERM');
+  assert.deepEqual(await daemon.closed, [0, null]);
+  const cliEnv = { ...process.env, PERPETUA_EMPLOYEE_DB: join(root, 'employee.sqlite'), PERPETUA_OWNER_ID: 'owner',
+    PERPETUA_LOCAL_SERVICE_PROBE_PORT: String(port) };
+  const cli = async (...args) => JSON.parse((await exec(process.execPath, ['dist/cli.js', 'employee', ...args], { env: cliEnv })).stdout);
+  const bundle = join(root, 'healthy-bundle');
+  const restore = join(root, 'healthy-restore');
+  await cli('backup', bundle);
+  const staged = await cli('restore-backup', bundle, restore);
+  const restoredTargets = join(restore, 'employee-artifacts', 'managed-local');
+  await load('second', false, restoredTargets);
+  assert.equal((await cli('recovery-check', restore)).managedTargets[0].reason, 'process_health_unverified');
+  await load('second', true, restoredTargets);
+  const recovered = await cli('recovery-check', restore);
+  assert.equal(recovered.incarnation, staged.incarnation);
+  assert.equal(recovered.mode, 'frozen');
+  assert.equal(recovered.managedTargets[0].status, 'verified');
+  assert.match(recovered.managedTargets[0].healthEvidenceDigest, /^[a-f0-9]{64}$/);
 });

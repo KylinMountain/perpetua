@@ -18,6 +18,7 @@ export const managedTargetSchema = z.discriminatedUnion('state', [
 ]);
 export type ManagedTarget = z.infer<typeof managedTargetSchema>;
 type Service = ProjectScope & { serviceId: string; verifiedDeploymentId: string | null };
+export type RestoredManagedTarget = ManagedTarget | (Service & { state: 'legacy_unpacked' });
 
 export function hasManagedServices(db: DatabaseSync): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_local_services'").get();
@@ -27,6 +28,14 @@ export function managedServices(db: DatabaseSync): Service[] {
   if (!hasManagedServices(db)) return [];
   return db.prepare(`SELECT owner_id AS ownerId,project_id AS projectId,id AS serviceId,current_deployment_id AS verifiedDeploymentId
     FROM managed_local_services ORDER BY owner_id,project_id,id`).all() as unknown as Service[];
+}
+
+export function restoredManagedTargets(db: DatabaseSync, ownerId: string): RestoredManagedTarget[] {
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='employee_recovery_targets'").get()) {
+    return db.prepare("SELECT target FROM employee_recovery_targets WHERE json_extract(target,'$.ownerId')=? ORDER BY rowid").all(ownerId)
+      .map(row => managedTargetSchema.parse(JSON.parse(String(row.target))));
+  }
+  return managedServices(db).filter(service => service.ownerId === ownerId).map(service => ({ ...service, state: 'legacy_unpacked' }));
 }
 
 export function managedTargetFile(target: ManagedTarget): target is Extract<ManagedTarget, { bytes: number }> {

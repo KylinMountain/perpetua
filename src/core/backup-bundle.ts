@@ -5,9 +5,9 @@ import { basename, dirname, join } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
-import { freezeRestoredDatabase, recoveryState } from './recovery-state.js';
-import { captureManagedTargets, hasManagedServices, managedServices, managedTargetDirectory, managedTargetFile,
-  managedTargetSchema } from './backup-managed-targets.js';
+import { freezeRestoredDatabase, latestRecoveryCheck, recoveryState } from './recovery-state.js';
+import { captureManagedTargets, hasManagedServices, managedTargetDirectory, managedTargetFile,
+  managedTargetSchema, restoredManagedTargets } from './backup-managed-targets.js';
 import type { ManagedTarget } from './backup-managed-targets.js';
 
 const databaseName = 'employee.sqlite';
@@ -221,11 +221,10 @@ export function inspectBackupRestore(directory: string, ownerId: string) {
       (SELECT coalesce(sum(r.amount),0) FROM reservations r WHERE r.owner_id=p.owner_id AND r.project_id=p.id
         AND r.state IN ('held','pending_reconciliation')) AS reservedUnits
       FROM projects p WHERE p.owner_id=? ORDER BY p.id`).all(ownerId);
-    const targets = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='employee_recovery_targets'").get()
-      ? db.prepare("SELECT target FROM employee_recovery_targets WHERE json_extract(target,'$.ownerId')=? ORDER BY rowid").all(ownerId)
-        .map(row => managedTargetSchema.parse(JSON.parse(String(row.target))))
-      : managedServices(db).filter(service => service.ownerId === ownerId).map(service => ({ ...service, state: 'legacy_unpacked' }));
-    return { ...state, mode: 'frozen', projects, ...(targets.length ? { managedTargets: targets } : {}) };
+    const targets = restoredManagedTargets(db, ownerId);
+    const review = latestRecoveryCheck(db, ownerId, String(state.incarnation));
+    return { ...state, mode: 'frozen', projects, ...(targets.length ? { managedTargets: targets } : {}),
+      ...(review ? { lastRecoveryCheck: review } : {}) };
   } finally {
     db.close();
   }

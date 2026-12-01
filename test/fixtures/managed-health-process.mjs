@@ -13,9 +13,9 @@ const server = createServer((request, response) => {
   response.end(JSON.stringify(current ?? { healthy: false }));
 });
 server.listen(0, '127.0.0.1', () => process.send({ port: server.address().port }));
-process.on('message', async ({ key, healthy }) => {
+process.on('message', async ({ key, healthy, restoreDirectory }) => {
   if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('Invalid test service key');
-  const { content, deploymentId, releaseId, operationId } = JSON.parse(await readFile(join(directory, key), 'utf8'));
+  const { content, deploymentId, releaseId, operationId } = JSON.parse(await readFile(join(restoreDirectory ?? directory, key), 'utf8'));
   const releaseDigest = createHash('sha256').update(content).digest('hex');
   loaded.set(key, { healthy, serviceKey: key, deploymentId, releaseId, operationId, releaseDigest });
   process.send({ loaded: deploymentId });
