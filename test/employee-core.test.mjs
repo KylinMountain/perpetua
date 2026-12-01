@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -386,7 +386,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (33, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (34, 0)');
   } finally {
     reopened.close();
   }
@@ -1123,6 +1123,8 @@ test('experiment guardrail cancels unstarted releases atomically while recoverin
   const design = { experimentId: 'experiment-a', goalId: 'growth', hypothesis: 'The receipt count will remain one',
     evidenceDigest: 'c'.repeat(64), endsAt: 2_000, maxPublications: 3, guardrail: { windowMs: 100, stopOnUnknown: true } };
   send('AuthorizeFixtureExperiment', 'experiment-a', design);
+  assert.equal(send('AssessFixtureExperiment', 'assessment-before-stop', { experimentId: 'experiment-a', expectedRevision: 0 }, 'deny').reason,
+    'experiment_not_assessable');
   assert.equal(send('AuthorizeFixtureExperiment', 'replace-frozen-design', { ...design, maxPublications: 4 }, 'deny').reason,
     'experiment_already_authorized');
   assert.equal(send('ProposeFixturePublication', 'wrong-window', { ...samplePublication, experimentId: 'experiment-a',
@@ -1171,6 +1173,13 @@ test('experiment guardrail cancels unstarted releases atomically while recoverin
   assert.deepEqual(view().publications.map(item => item.state), ['published', 'publishing', 'cancelled', 'cancelled']);
   assert.equal(kernel.authorizeExecution(claimed), false);
   assert.equal(view().tasks.find(item => item.dispatchId === claimed.dispatchId).reservationState, 'released');
+  send('AssessFixtureExperiment', 'initial-assessment', { experimentId: 'experiment-a', expectedRevision: 0 });
+  const firstAssessment = kernel.experimentAssessments('owner', 0)[0];
+  assert.equal(firstAssessment.assessment.conclusion, 'inconclusive');
+  assert.equal(firstAssessment.assessment.reason, 'no_comparable_control');
+  assert.deepEqual(firstAssessment.assessment.counts, { observed: 1, zero: 1, positive: 0, unresolved: 1 });
+  assert.deepEqual(firstAssessment.assessment.cost, { settledUnits: '3', reservedUnits: '1', unknownUnits: '0' });
+  assert.deepEqual(firstAssessment.assessment.evidence.map(item => item.quality), ['known', 'awaiting_receipt']);
   assert.equal(send('ProposeFixturePublication', 'after-stop', { ...samplePublication, publicationId: 'pub-e',
     experimentId: 'experiment-a' }, 'deny').reason, 'experiment_not_active');
   send('RecordFixtureMetricRevision', 'recovery-reading', { ...correction, sourceRevision: 3, supersedesRevision: 2,
@@ -1184,6 +1193,22 @@ test('experiment guardrail cancels unstarted releases atomically while recoverin
   assert.equal(view().publications[1].state, 'published');
   assert.equal(view().experiments[0].awaitingReceipts, 0);
   assert.equal(view().commitments.length, 4);
+  assert.equal(send('AssessFixtureExperiment', 'stale-assessment', { experimentId: 'experiment-a', expectedRevision: 0 }, 'deny').reason,
+    'experiment_assessment_revision_conflict');
+  send('AssessFixtureExperiment', 'revised-assessment', { experimentId: 'experiment-a', expectedRevision: 1 });
+  assert.equal(send('AssessFixtureExperiment', 'identical-assessment', { experimentId: 'experiment-a', expectedRevision: 2 }).reason,
+    'experiment_assessment_unchanged');
+  const reports = kernel.experimentAssessments('owner', 0);
+  assert.equal(reports.length, 2);
+  assert.deepEqual(reports[0], firstAssessment);
+  assert.equal(reports[1].assessment.conclusion, 'inconclusive');
+  assert.deepEqual(reports[1].assessment.counts, { observed: 1, zero: 0, positive: 1, unresolved: 1 });
+  assert.deepEqual(reports[1].assessment.evidence.map(item => item.quality), ['known', 'not_mature']);
+  assert.equal(reports[1].assessment.evidence[0].observationRevision, 3);
+  assert.equal(reports[1].assessment.cost.settledUnits, '4');
+  assert.equal(view().experiments[0].latestAssessmentRevision, 2);
+  assert.deepEqual(kernel.experimentAssessments('another-owner', 0), []);
+  assert.throws(() => storage.db.exec('UPDATE fixture_experiment_assessments SET digest=NULL'), /immutable/);
   assert.equal(kernel.events('owner', 0).filter(event => event.type === 'experiment.stopped').length, 1);
   send('ProposeFixturePublication', 'unrelated-release', { ...samplePublication, publicationId: 'unrelated' });
   approve('unrelated');
@@ -2340,6 +2365,7 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
     DROP TABLE managed_local_services;
     DROP TABLE local_releases;
     DROP TABLE local_deployments;
+    DROP TABLE fixture_experiment_assessments;
     DROP TABLE fixture_experiment_publications;
     DROP TABLE fixture_experiments;
     DROP VIEW current_finance_receipts;

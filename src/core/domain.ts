@@ -93,6 +93,7 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     maxPublications: positive.max(100), guardrail: z.strictObject({ windowMs: positive, stopOnUnknown: z.boolean() }),
   }) }),
   existing.extend({ type: z.literal('StopFixtureExperiment'), payload: z.strictObject({ experimentId: id, reason: description }) }),
+  existing.extend({ type: z.literal('AssessFixtureExperiment'), payload: z.strictObject({ experimentId: id, expectedRevision: nat }) }),
   existing.extend({ type: z.literal('ProposeFixturePublication'), payload: z.strictObject({
     publicationId: id, goalId: id, revisionId: id, content: z.string().min(1).max(8_000).regex(/\S/), channelId: id,
     expiresAt: positive, windows: z.array(measurementWindow).min(1).max(8), experimentId: id.optional(),

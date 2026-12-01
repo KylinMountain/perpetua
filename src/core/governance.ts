@@ -7,7 +7,7 @@ import type {
 } from './domain.js';
 import type { Storage } from './storage.js';
 import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
-import { authorizeExperiment, experimentAdmittedCount, experimentTriggeredByReading, expiredGuardrailReadings, fixtureExperiment,
+import { assessExperiment, authorizeExperiment, experimentAdmittedCount, experimentAssessments, experimentTriggeredByReading, expiredGuardrailReadings, fixtureExperiment,
   projectExperiments } from './fixture-experiments.js';
 import { configureOwnerAttention, ownerAttentionDigests, produceOwnerAttention } from './owner-attention.js';
 import { planningMemories, planMemoryRefsCurrent, projectMemoryHistory, recordProjectMemory, withdrawProjectMemory } from './project-memory.js';
@@ -1449,6 +1449,10 @@ export class Governance {
     return feedbackReceipts(this.storage.db, ownerId, after, limit);
   }
 
+  experimentAssessments(ownerId: string, after: number, limit = 100) {
+    return experimentAssessments(this.storage.db, ownerId, after, limit);
+  }
+
   produceDueBrief(): boolean {
     return this.storage.transaction(() => {
       const now = this.clock.now();
@@ -1879,6 +1883,16 @@ export class Governance {
         const { experimentId, reason } = command.payload;
         if (!this.stopExperiment(scope, experimentId, 'owner', now, { reason })) return deny('experiment_not_active');
         break;
+      }
+      case 'AssessFixtureExperiment': {
+        const { experimentId, expectedRevision } = command.payload;
+        const assessed = assessExperiment(db, scope, experimentId, expectedRevision, now);
+        if ('reason' in assessed && assessed.reason) return deny(assessed.reason);
+        if ('revision' in assessed) {
+          this.recordEvent(scope, 'experiment.assessed', experimentId, { revision: assessed.revision, digest: assessed.digest }, now);
+        }
+        return { verdict: 'allow', reason: 'revision' in assessed ? 'experiment_assessed' : 'experiment_assessment_unchanged',
+          entityVersion: project.version, unchanged: true };
       }
       case 'ProposeFixturePublication': {
         if (project.state !== 'active') return deny('project_not_active');

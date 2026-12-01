@@ -29,6 +29,8 @@ Owner 可用 `ReplaceFixturePublication` 修订尚未启动的渠道发布意图
 
 Owner 用 `AuthorizeFixtureExperiment` 冻结模拟发布实验，提交 `experimentId`、`goalId`、`hypothesis`、`evidenceDigest`、`endsAt`、`maxPublications` 和 `guardrail`（`windowMs`、`stopOnUnknown`）。在 `ProposeFixturePublication` 中传入 `experimentId`，发布摘要绑定实验设计，替换提议继承该绑定。`StopFixtureExperiment` 接收 `experimentId` 和 `reason`。状态及经营报告显示冻结设计摘要、停止证据和待核对发布数。
 
+使用 `AssessFixtureExperiment` 复算已停止的实验，提交 `experimentId` 和 `expectedRevision`（首次为 0）。证据或覆盖状态变化时生成新版本，相同结果保留原版本。`perpetual employee experiment-assessments [AFTER_SEQUENCE]` 可查历史快照，每版列出所用读数版本、证据摘要、覆盖缺口和模拟费用。当前结论为未定，归因范围为观察。
+
 本机托管清单部署使用 `RegisterLocalService`（`serviceId`、`goalId`）、`RegisterLocalRelease`（`serviceId`、`releaseId`、`content`）、`ProposeLocalDeployment`（`deploymentId`、`serviceId`、`releaseId`、`expiresAt`，回滚时提供 `rollbackOf`）和 `ApproveLocalDeployment`（`deploymentId`、`digest`）。摘要绑定发布内容、当前部署基线、目标及章程版本和 `local-manifest.v1`。结果未知时系统自动核对一次；Owner 可用 `RecheckLocalDeployment` 提交 `deploymentId` 进行再次核对。项目状态和经营报告显示最后验证部署和当前待核对记录。
 
 登记服务时可设置 `verifyProcess: true`，配合 daemon 的 `PERPETUA_LOCAL_SERVICE_PROBE_PORT` 选择 `local-manifest-health.v1`。服务应在 `GET /v1/managed-health/{healthProbeKey}` 返回实际加载版本。健康响应使用 HTTP 200，并包含 `healthy: true`、`serviceKey`、`operationId`、`deploymentId`、`releaseId` 和 `releaseDigest`。`healthProbeKey` 从项目服务状态读取。批准摘要绑定 runbook 和注册时固定的本机端口。核对成功时状态显示 `healthEvidenceDigest`。

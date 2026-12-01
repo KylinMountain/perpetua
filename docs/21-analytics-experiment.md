@@ -5,3 +5,5 @@ Baseline 冻结样本、窗口、统计量、样本量、可比条件、异常�
 ExperimentProposal: hypothesis, evidence, goal/subject, primary metricVersion, baseline, meaningful change, allocation unit, control, window, sample requirement, guardrails, cost, stop rules, risk, owner。开始前冻结设计与分析规则，改动新版本经裁决。随机对照优先可行合规，否则匹配、前后或观察，明确归因限制；禁止选择性报告/无效重复检验。护栏触发停止新增操作、核对在途，回滚须授权。结论 improved/no_effect/harmful/inconclusive，记录效应、不确定区间（适用时）、数据质量、实际成本、限制；样本不足/未成熟不编造显著性。独立复算。业务 Outcome 绑定目标、subject、窗口、证据、归因等级 observational/quasi_experimental/randomized；自然增长不自动归功运营。修订追加 Outcome 与报告更正。实验记录失败与无结论，经验按 12 验证。
 
 本机模拟发布实验冻结目标版本、章程、假设及证据、截止、发布上限和一个指定的 `fixture.receipts.v1` 窗口。每次发布仍需要独立审批。指定窗口的已知零会触发停止。开启 `stopOnUnknown` 时，明确未知或补测期限过去仍缺读数也触发停止。设置、纠正读数、停止及撤销未启动预留都可追溯。已启动行为继续核对，已发生的发布仍生成测量承诺。停止终态保持，指标回升保留为新证据。现阶段报告记录护栏及在途数量，效果估计和真实渠道试验按后续验收推进。
+
+停止后可按实验锁定的窗口复算观察报告。报告区分已知零、已知正数、回执待核对、窗口未成熟、补测中、关闭和缺失，列明使用的读数版本及费用状态。该模拟设计没有可比对照组，结论保持 `inconclusive`，归因标记为 `observational`。Owner 可在迟到回执或指标更正后重新复算，已有报告保留原值。

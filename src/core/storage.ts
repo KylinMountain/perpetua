@@ -1082,6 +1082,26 @@ const migrations = [
       AND f.project_id=NEW.project_id AND f.id=NEW.feedback_id AND f.topic IN ('bug','feature_request')))
   BEGIN SELECT RAISE(ABORT, 'feedback review is outside its allowed lifecycle'); END;
   `,
+  `
+  CREATE TABLE fixture_experiment_assessments (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,owner_id TEXT NOT NULL,project_id TEXT NOT NULL,experiment_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>0),digest TEXT NOT NULL,recorded_at INTEGER NOT NULL,
+    assessment TEXT NOT NULL CHECK(json_valid(assessment) AND json_extract(assessment,'$.conclusion') IS 'inconclusive'),
+    UNIQUE(owner_id,project_id,experiment_id,revision),
+    FOREIGN KEY(owner_id,project_id,experiment_id) REFERENCES fixture_experiments(owner_id,project_id,id)
+  ) STRICT;
+  CREATE INDEX fixture_experiment_assessment_owner_cursor ON fixture_experiment_assessments(owner_id,sequence);
+  CREATE TRIGGER fixture_experiment_assessment_requires_stop BEFORE INSERT ON fixture_experiment_assessments
+  WHEN NOT EXISTS (SELECT 1 FROM fixture_experiments e WHERE e.owner_id=NEW.owner_id AND e.project_id=NEW.project_id
+    AND e.id=NEW.experiment_id AND e.stopped_at IS NOT NULL)
+    OR NEW.revision<>1+(SELECT coalesce(max(revision),0) FROM fixture_experiment_assessments WHERE owner_id=NEW.owner_id
+      AND project_id=NEW.project_id AND experiment_id=NEW.experiment_id)
+  BEGIN SELECT RAISE(ABORT, 'assessment requires a stopped experiment and the next revision'); END;
+  CREATE TRIGGER fixture_experiment_assessment_immutable BEFORE UPDATE ON fixture_experiment_assessments
+  BEGIN SELECT RAISE(ABORT, 'experiment assessment is immutable'); END;
+  CREATE TRIGGER fixture_experiment_assessment_retained BEFORE DELETE ON fixture_experiment_assessments
+  BEGIN SELECT RAISE(ABORT, 'experiment assessment is immutable'); END;
+  `,
 ];
 
 export class Storage {
