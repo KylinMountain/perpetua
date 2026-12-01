@@ -826,6 +826,30 @@ const migrations = [
   ) STRICT;
   CREATE INDEX local_planner_calls_window ON local_planner_calls(owner_id,project_id,started_at);
   `,
+  `
+  CREATE TABLE finance_receipts (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, source_id TEXT NOT NULL, receipt_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>0),
+    currency TEXT NOT NULL CHECK(currency GLOB '[A-Z][A-Z][A-Z]'),
+    kind TEXT NOT NULL CHECK(kind IN ('income','direct_cost','income_refund','cost_refund')),
+    amount_minor INTEGER CHECK(amount_minor BETWEEN 0 AND 9007199254740991),
+    occurred_at INTEGER NOT NULL CHECK(occurred_at>=0), recorded_at INTEGER NOT NULL CHECK(recorded_at>=occurred_at),
+    evidence_digest TEXT NOT NULL, request_digest TEXT NOT NULL,
+    UNIQUE(owner_id,source_id,receipt_id,revision), FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  CREATE INDEX finance_project_receipts ON finance_receipts(owner_id,project_id,sequence);
+  CREATE TRIGGER finance_receipts_revision_guard BEFORE INSERT ON finance_receipts
+  WHEN NEW.revision>1 AND NOT EXISTS (SELECT 1 FROM finance_receipts prior
+    WHERE prior.owner_id=NEW.owner_id AND prior.source_id=NEW.source_id AND prior.receipt_id=NEW.receipt_id
+      AND prior.revision=NEW.revision-1 AND prior.project_id=NEW.project_id AND prior.currency=NEW.currency
+      AND prior.kind=NEW.kind AND prior.occurred_at=NEW.occurred_at)
+  BEGIN SELECT RAISE(ABORT, 'finance receipt requires a matching previous revision'); END;
+  CREATE TRIGGER finance_receipts_immutable BEFORE UPDATE ON finance_receipts
+  BEGIN SELECT RAISE(ABORT, 'finance receipt revisions are immutable'); END;
+  CREATE TRIGGER finance_receipts_retained BEFORE DELETE ON finance_receipts
+  BEGIN SELECT RAISE(ABORT, 'finance receipt revisions are immutable'); END;
+  `,
 ];
 
 export class Storage {

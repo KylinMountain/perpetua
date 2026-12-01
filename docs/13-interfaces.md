@@ -39,6 +39,8 @@ Owner 可用 `ConfigureOwnerAttention` 开启本地待审批摘要。命令校�
 
 Owner 用 `SetPortfolioBudget` 设置所有项目共用的模拟用量上限，参数为非负整数 `units`。命令使用所属项目当前的 `expectedVersion`，写入后唤醒该 Owner 的活跃项目。执行须同时满足项目上限与组合上限。若下调上限后当前敞口超限，系统拒绝新增预留和未启动的派发，保留在途记录及未知费用。`GET /v1/status` 和 `perpetual employee status` 返回 `portfolioBudget`，包括 `limitUnits`、`settledUnits`、`heldUnits`、`unknownUnits` 和 `committedUnits`。`limitUnits` 为 `null` 表示尚未设置组合上限。
 
+Owner 用 `RecordFinanceReceipt` 登记项目财务回执。`sourceId` 与 `receiptId` 在 Owner 范围内标识同一回执，`revision` 从 1 连续递增。每版记录 `currency`、`kind`（`income`、`direct_cost`、`income_refund` 或 `cost_refund`）、`occurredAt`、`evidenceDigest` 和 `reading`。已知金额用非负整数最小货币单位 `amountMinor`，未知金额使用 `quality: unknown`。`perpetual employee finance [AFTER_SEQUENCE]` 按游标读取历史版本。项目状态和经营报告按币种汇总最新版本，金额以十进制字符串保存精度，未知记录数与已知净额单列。
+
 Owner 用 `GrantLocalNode` 为活跃或暂停项目配置本机节点授权，参数为 `maxSlots`（1–16）和 `expiresAt`（毫秒时间戳）。`RevokeLocalNode` 接收空 `payload`。两条命令都校验项目版本。项目状态中的 `localNodeAccess` 显示授权版本、限额和占用情况，领取仍检查节点能力、静态项目范围和总槽位。设置 `PERPETUA_REQUIRE_LOCAL_NODE_GRANTS=1` 后，允许范围内未授权项目的旧排队派发会被取消。默认模式为未配置的既有项目保留一个槽位，显式撤销或过期的授权始终阻止派发。
 
 项目状态的 `planningFailure` 返回连续失败次数 `failures`、失败分类 `reason` 和下次重试时间 `retryAt`。失败记录存在且 `retryAt` 为 `null` 时，自动规划已停止。Owner 用 `RetryPlanning` 恢复有失败记录的活跃项目，提交当前 `expectedVersion` 和空 `payload`。恢复后的提议仍须通过原有的授权和预算检查。

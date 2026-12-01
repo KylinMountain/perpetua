@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { fixturePublicationUnits, timeAfter } from './domain.js';
 import type { ProjectScope } from './domain.js';
 import { budgetExposure } from './resource-budget.js';
+import { projectFinance } from './finance.js';
 
 export function scheduleProjectBrief(db: DatabaseSync, scope: ProjectScope, intervalMs: number, now: number) {
   db.prepare(`INSERT INTO project_brief_schedule (owner_id,project_id,interval_ms,next_at) VALUES (?,?,?,?)
@@ -104,6 +105,7 @@ export function produceProjectBrief(db: DatabaseSync, now: number) {
     pendingDecisions: pendingOwnerDecisions(db, ownerId, now, projectId),
     risks: ownerRiskSnapshot(db, ownerId, now, projectId),
     budget: budgetSummary(db, row),
+    finance: projectFinance(db, row),
     nextWake: nextWake ? { dueAt: nextWake.dueAt, reasons: JSON.parse(String(nextWake.reasons)) } : null,
   };
   const briefId = randomUUID();

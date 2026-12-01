@@ -20,6 +20,7 @@ import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } 
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
   projectBriefs, scheduleProjectBrief } from './owner-reports.js';
 import { budgetExposure } from './resource-budget.js';
+import { financeReceipts, projectFinance, recordFinanceReceipt } from './finance.js';
 import { claimGitHubReleasePoll, configureGitHubReleaseSource, finishGitHubReleasePoll, githubReleasePollIsCurrent,
   githubReleaseSource } from './github-release-observer.js';
 import type { GitHubPollClaim, GitHubPollResult } from './github-release-observer.js';
@@ -184,6 +185,7 @@ export class Governance {
           state: goal.achieved ? 'achieved' : row.state === 'draft' ? 'proposed' : row.state,
         })),
         budgetUnits: budget?.limit_units ?? null, committedUnits: budgetExposure(db, ownerId, row.id).committedUnits, tasks, outcomes,
+        finance: projectFinance(db, scope),
         nextBriefAt: brief?.next_at ?? null,
         localNodeAccess: { ...localProjectGrant(db, scope, offer, now), ...placedCapacity(db, offer.nodeId, scope) },
         localPlanner: modelGrant ? { ...modelGrant, ...localPlannerWindow(db, scope, now) } : null,
@@ -1172,6 +1174,10 @@ export class Governance {
     return fixtureMeasurementReports(this.storage.db, ownerId, after, limit);
   }
 
+  finance(ownerId: string, after: number, limit = 100) {
+    return financeReceipts(this.storage.db, ownerId, after, limit);
+  }
+
   briefs(ownerId: string, after: number, limit = 100) {
     return projectBriefs(this.storage.db, ownerId, after, limit);
   }
@@ -1360,6 +1366,16 @@ export class Governance {
       return deny('responsibility_transfer_pending');
     }
     switch (command.type) {
+      case 'RecordFinanceReceipt': {
+        if (project.state === 'draft') return deny('project_not_activated');
+        const result = recordFinanceReceipt(db, scope, command.payload, now);
+        if (result.state === 'denied') return deny(result.reason);
+        if (result.state === 'duplicate') {
+          return { verdict: 'allow', reason: 'finance_receipt_already_recorded', entityVersion: project.version, unchanged: true };
+        }
+        this.recordEvent(scope, 'finance.receipt_recorded', command.commandId, { sequence: result.sequence }, now);
+        return { verdict: 'allow', reason: 'finance_receipt_recorded', entityVersion: project.version, unchanged: true };
+      }
       case 'DecideCommitment': {
         const { commitmentId, disposition, reason } = command.payload;
         const decided = db.prepare(`INSERT INTO commitment_dispositions (owner_id,project_id,commitment_id,disposition,reason,decided_at)

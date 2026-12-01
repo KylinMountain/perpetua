@@ -72,6 +72,12 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   }) }),
   existing.extend({ type: z.literal('SetBudget'), payload: z.strictObject({ units: nat }) }),
   existing.extend({ type: z.literal('SetPortfolioBudget'), payload: z.strictObject({ units: nat }) }),
+  existing.extend({ type: z.literal('RecordFinanceReceipt'), payload: z.strictObject({
+    sourceId: id, receiptId: id, revision: positive, currency: z.string().regex(/^[A-Z]{3}$/), occurredAt: nat,
+    kind: z.enum(['income', 'direct_cost', 'income_refund', 'cost_refund']), evidenceDigest: sha256,
+    reading: z.discriminatedUnion('quality', [z.strictObject({ quality: z.literal('known'), amountMinor: nat }),
+      z.strictObject({ quality: z.literal('unknown') })]),
+  }) }),
   existing.extend({ type: z.literal('UpdatePriority'), payload: z.strictObject({ priority: nat.max(3) }) }),
   existing.extend({ type: z.literal('GrantMandate'), payload: z.strictObject({
     goalId: id, action: z.enum([fixtureAction, dshTextAction]), maxUnits: positive, expiresAt: positive,
