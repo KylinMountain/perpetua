@@ -16,6 +16,7 @@ import { nodeEventJsonSchema } from './node-protocol.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, recoverDshCompletions, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
 import { wechatReader } from './wechat-article-reader.js';
+import { configuredWorkspaceSnapshot, workspaceSnapshotNode } from './workspace-snapshot.js';
 
 const usage = `perpetual employee start [PORT]
 perpetual employee backup DIRECTORY
@@ -42,7 +43,7 @@ Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PE
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
 PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
 PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT,
-PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN`;
+PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN, PERPETUA_WORKSPACE_ROOT`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -82,6 +83,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
     dsh = { token: dshToken, sourceId: id.parse(dshSource), projectId: id.parse(dshProject) };
   }
   const dshText = configuredDshText();
+  const workspace = configuredWorkspaceSnapshot(ownerId, process.env.PERPETUA_WORKSPACE_ROOT);
   const wechatAccount = process.env.PERPETUA_WECHAT_ACCOUNT_ID;
   const wechatToken = process.env.PERPETUA_WECHAT_ACCESS_TOKEN;
   if ((wechatAccount === undefined) !== (wechatToken === undefined)) throw new Error('Set the WeChat account and access token together');
@@ -110,15 +112,16 @@ async function start(path: string, port: number, ownerId: string, token: string)
     storage = await Storage.open(path);
     if (stopping) return;
     const governance = new Governance(storage, systemClock,
-      localFixtureNode(slots, projects, ownerId, dshText !== undefined, requireGrants === '1'), healthProbe);
+      workspaceSnapshotNode(localFixtureNode(slots, projects, ownerId, dshText !== undefined, requireGrants === '1'), workspace),
+      healthProbe, workspace);
     const artifacts = join(directory, 'employee-artifacts');
     await recoverDshCompletions(governance, ownerId, artifacts);
     governance.recover();
     if (stopping) return;
-    const fixture = new FixtureAdapter(artifacts);
+    const fixture = new FixtureAdapter(artifacts, systemClock, workspace);
     const dshAdapter = dshText ? new DshTextAdapter(dshText, join(directory, 'employee-dsh-state'), artifacts) : undefined;
     const runtime = new Runtime(governance, fixturePlanner, {
-      start: (execution, control) => execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution),
+      start: (execution, control) => execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution, control),
     }, new FixtureVerifier(artifacts, healthProbe), slots, undefined, localPlanner);
     server = controlServer(governance, { ownerId, token, dsh, wechat });
     server.listen(port, '127.0.0.1');

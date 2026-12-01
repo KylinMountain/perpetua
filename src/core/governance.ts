@@ -36,6 +36,8 @@ import { financeReceipts, projectFinance, recordFinanceReceipt, sharedFinance } 
 import { claimGitHubReleasePoll, configureGitHubReleaseSource, finishGitHubReleasePoll, githubReleasePollIsCurrent,
   githubReleaseSource } from './github-release-observer.js';
 import type { GitHubPollClaim, GitHubPollResult } from './github-release-observer.js';
+import { snapshotRepository } from './workspace-snapshot.js';
+import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -53,7 +55,7 @@ type DecisionRow = {
 type DispatchRow = {
   id: string; owner_id: string; project_id: string; task_id: string; operation_id: string; lease_epoch: number;
   goal_id: string; goal_version: number; plan_id: string; mandate_version: number; reserve_units: number; instruction: string;
-  task_kind: FixtureTaskKind; commitment_id: string | null;
+  task_kind: FixtureTaskKind; commitment_id: string | null; criteria: string;
 };
 type PublicationRow = {
   id: string; goal_id: string; goal_version: number; charter_revision: number; expires_at: number;
@@ -88,7 +90,8 @@ export class Governance {
   private readonly leaseOwner = randomUUID();
 
   constructor(private readonly storage: Storage, private readonly clock: Clock = systemClock,
-    private readonly localNode: LocalNode = localFixtureNode(), private readonly healthProbe?: LocalDeploymentProbe) {}
+    private readonly localNode: LocalNode = localFixtureNode(), private readonly healthProbe?: LocalDeploymentProbe,
+    private readonly workspace?: WorkspaceSnapshotConfig) {}
 
   command(actorId: string, raw: unknown): Decision {
     const ownerId = id.parse(actorId);
@@ -827,6 +830,11 @@ export class Governance {
         FROM local_deployments x JOIN dispatches d ON d.task_id=x.task_id
         WHERE x.expires_at<=? AND d.state IN ('queued','claimed')`).all(now) as unknown as (Scope & { id: string; taskId: string })[];
       for (const expired of expiredDeployments) this.cancelQueued(expired, expired.id, expired.taskId, 'deployment_expired', now);
+      const expiredSnapshots = db.prepare(`SELECT d.owner_id AS ownerId,d.project_id AS projectId,d.id,d.task_id AS taskId
+        FROM dispatches d JOIN tasks t ON t.id=d.task_id WHERE d.state IN ('queued','claimed')
+        AND json_extract(t.criteria,'$.kind')='workspaceSnapshot' AND json_extract(t.criteria,'$.expiresAt')<=?`)
+        .all(now) as unknown as (Scope & { id: string; taskId: string })[];
+      for (const expired of expiredSnapshots) this.cancelQueued(expired, expired.id, expired.taskId, 'workspace_snapshot_expired', now);
       const expiredWork = db.prepare(`UPDATE work_requests SET expired_at=? WHERE expired_at IS NULL AND evaluation_id IS NULL
         AND cancelled_at IS NULL AND response IS NOT 'rejected' AND deadline<=?
         RETURNING owner_id AS ownerId,project_id AS projectId,id,task_id AS taskId`).all(now, now) as unknown as
@@ -865,7 +873,7 @@ export class Governance {
         break;
       }
       const queued = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.plan_id, t.mandate_version, t.reserve_units, t.instruction,
-        json_extract(t.criteria,'$.kind') AS task_kind,json_extract(t.criteria,'$.commitmentId') AS commitment_id
+        t.criteria,json_extract(t.criteria,'$.kind') AS task_kind,json_extract(t.criteria,'$.commitmentId') AS commitment_id
         FROM dispatches d JOIN tasks t ON t.id=d.task_id
         JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
         JOIN reservations rsv ON rsv.dispatch_id=d.id AND rsv.state='held' AND rsv.amount=t.reserve_units
@@ -898,12 +906,14 @@ export class Governance {
         const publication = this.publication(scope, 'task_id', row.task_id);
         const measurement = this.measurements(scope, row.task_id, now)[0];
         const deployment = row.task_kind === 'localDeployment' ? localDeployment(db, scope, 'task_id', row.task_id) : undefined;
+        const criteria = JSON.parse(row.criteria) as TaskCriterion;
         return { ...scope, dispatchId: row.id, operationId: row.operation_id, epoch,
           leaseOwner: this.leaseOwner, placement, instruction: row.instruction,
           ...(row.task_kind === 'dshText' ? { dshText: true } : {}),
           ...(publication ? { publication: { channelId: publication.channel_id, revisionDigest: publication.revision_digest } } : {}),
           ...(measurement ? { measurement: this.measurementRequest(measurement) } : {}),
           ...(deployment ? { deployment: deploymentRequest(deployment) } : {}),
+          ...(criteria.kind === 'workspaceSnapshot' ? { workspaceSnapshot: criteria.request } : {}),
         };
       }
     });
@@ -914,7 +924,7 @@ export class Governance {
     return this.storage.transaction(() => {
       const now = this.clock.now();
       const row = db.prepare(`SELECT d.*, t.goal_id, t.goal_version, t.plan_id, t.mandate_version, t.reserve_units, t.instruction,
-        json_extract(t.criteria,'$.kind') AS task_kind,json_extract(t.criteria,'$.commitmentId') AS commitment_id
+        t.criteria,json_extract(t.criteria,'$.kind') AS task_kind,json_extract(t.criteria,'$.commitmentId') AS commitment_id
         FROM dispatches d JOIN tasks t ON t.id=d.task_id WHERE d.id=? AND d.owner_id=? AND d.project_id=?
         AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='claimed'`)
         .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
@@ -931,6 +941,9 @@ export class Governance {
       if (JSON.stringify(measurement && this.measurementRequest(measurement)) !== JSON.stringify(execution.measurement)) return false;
       const deployment = row.task_kind === 'localDeployment' ? localDeployment(db, execution, 'task_id', row.task_id) : undefined;
       if (deployment ? !matchesDeployment(execution.deployment, deploymentRequest(deployment)) : !!execution.deployment) return false;
+      const criteria = JSON.parse(row.criteria) as TaskCriterion;
+      const snapshot = criteria.kind === 'workspaceSnapshot' ? criteria.request : undefined;
+      if (JSON.stringify(snapshot) !== JSON.stringify(execution.workspaceSnapshot)) return false;
       if (!this.currentAuthority(execution, row, now)) {
         this.cancelQueued(execution, row.id, row.task_id, 'authorization_changed', now);
         return false;
@@ -981,6 +994,11 @@ export class Governance {
         && this.responsibility(scope)?.charterRevision === publication.charter_revision;
     }
     if (this.taskHasDisposedCommitment(scope, row.task_id)) return false;
+    if (row.task_kind === 'workspaceSnapshot') {
+      const criteria = JSON.parse(row.criteria) as Extract<TaskCriterion, { kind: 'workspaceSnapshot' }>;
+      return criteria.expiresAt > now && this.responsibility(scope)?.charterRevision === criteria.charterRevision
+        && snapshotRepository(this.workspace, scope.ownerId, this.project(scope)?.workspace ?? '') === criteria.request.repository;
+    }
     if (row.task_kind === 'localDeployment') {
       const deployment = localDeployment(this.storage.db, scope, 'task_id', row.task_id);
       return !!deployment && deployment.expires_at > now && deployment.current_deployment_id === deployment.previous_deployment_id
@@ -1190,7 +1208,17 @@ export class Governance {
           goal_id: String(row.goal_id), mandate_version: Number(row.mandate_version), reserve_units: Number(row.reserve_units),
         }, now)))) {
         this.markUnknown(execution, execution.dispatchId, taskId, now,
-          result.state === 'succeeded' || result.localStopped === true);
+          result.state === 'succeeded' || (result.state === 'unknown' && result.localStopped === true));
+        return true;
+      }
+      if (result.state === 'snapshot_rejected') {
+        if (row.kind !== 'workspaceSnapshot') return false;
+        db.prepare("UPDATE dispatches SET state='failed',lease_expires_at=NULL,lease_owner=NULL WHERE id=?").run(execution.dispatchId);
+        db.prepare("UPDATE tasks SET state='failed',updated_at=? WHERE id=?").run(now, taskId);
+        db.prepare("UPDATE reservations SET state='settled',used=1 WHERE dispatch_id=?").run(execution.dispatchId);
+        setLocalPlacementState(db, execution, execution.dispatchId, 'released', now);
+        this.recordEvent(execution, 'workspace.snapshot_rejected', taskId, {}, now);
+        this.wake(execution, now, 'snapshot_rejected');
         return true;
       }
       if (result.state === 'unknown' || (execution.dshText && !row.dsh_session_id) || result.artifactRef !== execution.operationId
@@ -1364,7 +1392,8 @@ export class Governance {
   submitVerification(input: VerificationInput, result: VerificationResult): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
-      const row = db.prepare(`SELECT t.goal_id, t.goal_version, d.launch_committed_at FROM tasks t JOIN dispatches d ON t.id=d.task_id
+      const row = db.prepare(`SELECT t.goal_id, t.goal_version, d.launch_committed_at, json_extract(t.criteria,'$.kind') AS kind
+        FROM tasks t JOIN dispatches d ON t.id=d.task_id
         WHERE t.id=? AND t.owner_id=? AND t.project_id=? AND d.id=? AND d.artifact_ref=?
           AND t.state='verifying' AND d.state='succeeded'`)
         .get(input.taskId, input.ownerId, input.projectId, input.dispatchId, input.artifactRef);
@@ -1402,7 +1431,10 @@ export class Governance {
       const verdict = invalidMeasurement ? { verdict: 'failed' as const, reason: 'invalid_metric_receipt' } : result;
       const evaluationId = this.recordEvaluation(input, verdict, result.evidenceHash, now);
       const work = taskWorkRequest(db, input, input.taskId);
-      if (work) {
+      if (row.kind === 'workspaceSnapshot') {
+        if (verdict.verdict === 'accepted') this.recordEvent(input, 'workspace.snapshot_verified', input.taskId,
+          { evaluationId, artifactRef: input.artifactRef, evidenceDigest: result.evidenceHash }, now);
+      } else if (work) {
         if (verdict.verdict === 'accepted' && this.workRequestAuthority(work, now)) {
           db.prepare('UPDATE work_requests SET evaluation_id=? WHERE owner_id=? AND project_id=? AND id=? AND evaluation_id IS NULL')
             .run(evaluationId, input.ownerId, input.projectId, work.id);
@@ -1719,6 +1751,26 @@ export class Governance {
       return deny('responsibility_transfer_pending');
     }
     switch (command.type) {
+      case 'RequestWorkspaceSnapshot': {
+        const data = command.payload;
+        if (project.state !== 'active') return deny('project_not_active');
+        if (data.expiresAt <= now) return deny('workspace_snapshot_expired');
+        if (new Set(data.files.map(file => file.path)).size !== data.files.length) return deny('workspace_paths_repeated');
+        const goal = this.goals(scope).find(candidate => candidate.id === data.goalId && !candidate.achieved);
+        const responsibility = this.responsibility(scope);
+        if (!goal || !responsibility) return deny('workspace_goal_unavailable');
+        const repository = snapshotRepository(this.workspace, ownerId, project.workspace);
+        const offer = this.localNode(now);
+        if (!repository || !isFreshLocalOffer(offer, now) || !acceptsLocalTask(offer, scope, 'workspaceSnapshot')
+          || !localProjectGrant(db, scope, offer, now).slots) return deny('workspace_snapshot_unavailable');
+        if (!this.hasBudget(scope, 1)) return deny('insufficient_budget');
+        this.enqueue(scope, goal, { goalId: goal.id, instruction: 'Capture approved Git snapshot files',
+          justification: 'Owner authorized immutable revision and file digests', units: 1 }, {
+          kind: 'workspaceSnapshot', request: { repository, revision: data.revision, files: data.files },
+          charterRevision: responsibility.charterRevision, expiresAt: data.expiresAt,
+        }, 0, now, command.commandId, 0);
+        break;
+      }
       case 'GrantWechatArticleRead': {
         if (project.state === 'draft') return deny('project_not_activated');
         const { accountId } = command.payload;
