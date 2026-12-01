@@ -721,6 +721,19 @@ const migrations = [
     FOREIGN KEY(owner_id,project_id,memory_id) REFERENCES project_memories(owner_id,project_id,id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE project_experiences (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, memory_id TEXT NOT NULL, source_outcome_id TEXT NOT NULL,
+    review_evaluation_id TEXT, verdict TEXT CHECK(verdict IN ('validated','rejected')),
+    countercheck_digest TEXT, reviewed_at INTEGER,
+    PRIMARY KEY(owner_id,project_id,memory_id),
+    CHECK((verdict IS NULL AND review_evaluation_id IS NULL AND countercheck_digest IS NULL AND reviewed_at IS NULL)
+      OR (verdict IS NOT NULL AND review_evaluation_id IS NOT NULL AND countercheck_digest IS NOT NULL AND reviewed_at IS NOT NULL)),
+    FOREIGN KEY(owner_id,project_id,memory_id) REFERENCES project_memories(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,source_outcome_id) REFERENCES outcomes(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,review_evaluation_id) REFERENCES evaluations(owner_id,project_id,id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

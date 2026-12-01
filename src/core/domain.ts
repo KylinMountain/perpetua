@@ -93,6 +93,12 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     observedAt: nat, validUntil: positive, evidenceDigest: sha256, supersedesId: id.optional(),
   }) }),
   existing.extend({ type: z.literal('WithdrawProjectMemory'), payload: z.strictObject({ memoryId: id }) }),
+  existing.extend({ type: z.literal('RecordExperienceCandidate'), payload: z.strictObject({
+    memoryId: id, sourceOutcomeId: id, text: description, validUntil: positive,
+  }) }),
+  existing.extend({ type: z.literal('ReviewExperienceCandidate'), payload: z.strictObject({
+    memoryId: id, evaluationId: id, verdict: z.enum(['validated', 'rejected']), countercheckDigest: sha256,
+  }) }),
 ]);
 
 export function ownerCommandJsonSchema() {
@@ -118,7 +124,8 @@ export type SourceObservation = {
   observedAt: number; capturedAt: number; freshUntil: number;
 };
 export type ProjectMemory = {
-  memoryId: string; kind: 'fact' | 'hypothesis'; text: string; observedAt: number; validUntil: number; evidenceDigest: string;
+  memoryId: string; kind: 'fact' | 'hypothesis' | 'experience'; text: string; observedAt: number; validUntil: number; evidenceDigest: string;
+  goalId: string | null; goalVersion: number | null;
 };
 export type OwnerCommand = z.infer<typeof ownerCommandSchema>;
 export type Criterion = z.infer<typeof criterionSchema>;

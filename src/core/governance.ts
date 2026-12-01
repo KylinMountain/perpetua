@@ -9,6 +9,7 @@ import type { Storage } from './storage.js';
 import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
 import { configureOwnerAttention, ownerAttentionDigests, produceOwnerAttention } from './owner-attention.js';
 import { planningMemories, planMemoryRefsCurrent, projectMemoryHistory, recordProjectMemory, withdrawProjectMemory } from './project-memory.js';
+import { recordExperienceCandidate, reviewExperienceCandidate } from './project-experience.js';
 import { exclusiveFixtureSourceStatus, fixtureObservations, fixtureSources, ingestFixtureSource, planObservationsCurrent, planningObservations,
   revokeFixtureSourceGrant, setFixtureSourceGrant } from './fixture-sources.js';
 import { acceptsLocalTask, holdLocalPlacement, isFreshLocalOffer, localFixtureNode,
@@ -1282,6 +1283,20 @@ export class Governance {
         const { memoryId } = command.payload;
         if (!withdrawProjectMemory(db, scope, memoryId, now)) return deny('memory_not_available');
         this.recordEvent(scope, 'memory.withdrawn', memoryId, {}, now);
+        break;
+      }
+      case 'RecordExperienceCandidate': {
+        const error = recordExperienceCandidate(db, scope, command.payload, now);
+        if (error) return deny(error);
+        const { memoryId, sourceOutcomeId } = command.payload;
+        this.recordEvent(scope, 'experience.recorded', memoryId, { sourceOutcomeId }, now);
+        break;
+      }
+      case 'ReviewExperienceCandidate': {
+        const error = reviewExperienceCandidate(db, scope, command.payload, now);
+        if (error) return deny(error);
+        const { memoryId, evaluationId, verdict, countercheckDigest } = command.payload;
+        this.recordEvent(scope, 'experience.reviewed', memoryId, { evaluationId, verdict, countercheckDigest }, now);
         break;
       }
       case 'ReconcileDshDispatch': {

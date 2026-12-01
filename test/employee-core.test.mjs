@@ -270,7 +270,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -288,7 +288,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (18, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (19, 0)');
   } finally {
     reopened.close();
   }
@@ -1639,7 +1639,8 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
   const oldResult = await fixturePlanner(interrupted);
   assert.equal(first.status('owner')[0].wake.dueAt, 61_000);
   // Re-create the v13 disk shape, where the original claim was kept only in outbox.
-  initial.db.exec(`DROP TABLE plan_memory_refs;
+  initial.db.exec(`DROP TABLE project_experiences;
+    DROP TABLE plan_memory_refs;
     DROP TABLE project_memories;
     DROP TABLE owner_attention_seen;
     DROP TABLE owner_attention_digests;
@@ -2035,4 +2036,73 @@ test('project memory keeps provenance separate from authority and fences stale p
   assert.equal((await fetch(endpoint)).status, 401);
   const response = await fetch(endpoint, { headers: { Authorization: 'Bearer memory-token' } });
   assert.deepEqual((await response.json()).memories, JSON.parse(JSON.stringify(history.slice(-1))));
+});
+
+test('experience candidates require later scoped evaluation evidence and are withdrawn from future planning', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let now = 1_000;
+  const clock = { now: () => now };
+  const kernel = new Governance(storage, clock);
+  setup(kernel, 'garden', now, ['goal'], ['goal'], 5);
+  setup(kernel, 'studio', now, ['other'], [], 1);
+  const artifacts = tempdir(t);
+  const fixture = new FixtureAdapter(artifacts, clock);
+  const snapshots = [];
+  const runtime = new Runtime(kernel, async input => {
+    snapshots.push(input.memories.map(row => [row.memoryId, row.kind]));
+    return fixturePlanner(input);
+  }, {
+    start: execution => fixture.start(now === 1_200 ? { ...execution, instruction: 'counterexample' } : execution),
+  }, new FixtureVerifier(artifacts));
+  const project = () => kernel.status('owner').find(item => item.id === 'garden');
+  const send = (projectId, type, commandId, payload, verdict = 'allow') => {
+    const current = kernel.status('owner').find(item => item.id === projectId);
+    const result = kernel.command('owner', command(type, commandId, payload, { projectId, expectedVersion: current.version }));
+    assert.equal(result.verdict, verdict, result.reason);
+    return result;
+  };
+  const drain = async () => {
+    for (let step = 0; step < 20 && await runtime.tick(); step++) assert.ok(step < 19);
+  };
+  send('garden', 'SetGoal', 'cadence-for-repeatable-evidence', {
+    ...goal.payload, goalId: 'goal', kind: 'maintenance', recurrence: { periodMs: 100 },
+  });
+  await drain();
+  const [source] = project().outcomes;
+  assert.ok(source);
+  const input = { memoryId: 'procedure', sourceOutcomeId: source.id, text: 'Candidate procedure', validUntil: 2_000 };
+  assert.equal(send('studio', 'RecordExperienceCandidate', 'wrong-scope', input, 'deny').reason, 'experience_source_outcome_unavailable');
+  send('garden', 'RecordExperienceCandidate', 'record-procedure', input);
+  send('garden', 'RecordExperienceCandidate', 'record-alternative', { ...input, memoryId: 'alternative' });
+  const check = { memoryId: 'procedure', evaluationId: source.evaluationId, verdict: 'validated', countercheckDigest: 'a'.repeat(64) };
+  assert.equal(send('garden', 'ReviewExperienceCandidate', 'reuse-original', check, 'deny').reason, 'experience_review_evidence_mismatch');
+  assert.ok(kernel.memories('owner', 0).every(row => row.experienceState === 'experimental'));
+  now = 1_100;
+  await drain();
+  assert.ok(snapshots.every(items => items.length === 0));
+  const followup = project().outcomes.find(item => item.id !== source.id);
+  assert.ok(followup);
+  send('garden', 'ReviewExperienceCandidate', 'validate-procedure', { ...check, evaluationId: followup.evaluationId });
+  now = 1_200;
+  await drain();
+  assert.ok(snapshots.some(items => JSON.stringify(items) === JSON.stringify([['procedure', 'experience']])));
+  const failed = storage.db.prepare("SELECT id FROM evaluations WHERE verdict='failed'").get();
+  assert.ok(failed);
+  send('garden', 'ReviewExperienceCandidate', 'reject-alternative', {
+    ...check, memoryId: 'alternative', verdict: 'rejected', evaluationId: failed.id,
+  });
+  const history = kernel.memories('owner', 0);
+  assert.deepEqual(history.map(row => [row.memoryId, row.experienceState, row.reviewEvaluationId]),
+    [['procedure', 'validated', followup.evaluationId], ['alternative', 'rejected', failed.id]]);
+  now = 1_300;
+  const selected = kernel.claimPlanning();
+  assert.deepEqual(selected.memories.map(item => item.memoryId), ['procedure']);
+  assert.equal(kernel.submitPlanning(selected, await fixturePlanner(selected)), true);
+  const execution = kernel.claimExecution();
+  assert.ok(execution);
+  send('garden', 'WithdrawProjectMemory', 'withdraw-procedure', { memoryId: 'procedure' });
+  assert.equal(kernel.authorizeExecution(execution), false);
+  assert.equal(kernel.memories('owner', 0)[0].state, 'withdrawn');
+  assert.equal(kernel.memories('owner', 0)[0].text, null);
 });
