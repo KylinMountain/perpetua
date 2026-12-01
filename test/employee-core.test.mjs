@@ -773,6 +773,60 @@ const samplePublication = {
   ],
 };
 
+test('replacing publication content invalidates the old approval and claim atomically', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const clock = { now: () => 1_000 };
+  const kernel = new Governance(storage, clock);
+  let version = setup(kernel, 'garden', 1_000, ['growth'], [], 1);
+  const send = (type, commandId, payload) => {
+    const result = kernel.command('owner', command(type, commandId, payload, { expectedVersion: version }));
+    version = result.entityVersion;
+    return result;
+  };
+  assert.equal(send('ProposeFixturePublication', 'original', samplePublication).verdict, 'allow');
+  const [original] = kernel.status('owner')[0].publications;
+  assert.equal(send('ApproveFixturePublication', 'approve-original', {
+    publicationId: original.id, digest: original.digest,
+  }).verdict, 'allow');
+  const claim = kernel.claimExecution();
+  assert.ok(claim);
+  const replacement = { publicationId: original.id, replacementId: 'pub-v2', revisionId: 'release-v2',
+    content: 'Corrected synthetic announcement', expiresAt: 2_000 };
+  storage.db.exec(`CREATE TRIGGER reject_replacement_cancel BEFORE UPDATE OF state ON publications
+    WHEN OLD.id='pub-a' AND NEW.state='cancelled' BEGIN SELECT RAISE(ABORT, 'injected cancel failure'); END`);
+  assert.throws(() => send('ReplaceFixturePublication', 'replace', replacement), /injected cancel failure/);
+  let project = kernel.status('owner')[0];
+  assert.equal(project.publications.length, 1);
+  assert.equal(project.tasks[0].dispatchState, 'claimed');
+  assert.equal(project.committedUnits, 1);
+  storage.db.exec('DROP TRIGGER reject_replacement_cancel');
+  assert.equal(send('ReplaceFixturePublication', 'replace', replacement).verdict, 'allow');
+  assert.equal(kernel.authorizeExecution(claim), false);
+  project = kernel.status('owner')[0];
+  assert.equal(project.committedUnits, 0);
+  assert.equal(project.tasks[0].placementState, 'released');
+  const current = project.publications.find(item => item.id === replacement.replacementId);
+  assert.equal(current.state, 'proposed');
+  assert.equal(current.channelId, original.channelId);
+  for (const publicationId of [original.id, current.id]) {
+    assert.equal(send('ApproveFixturePublication', 'stale-' + publicationId, { publicationId, digest: original.digest }).verdict, 'deny');
+  }
+  assert.equal(send('ApproveFixturePublication', 'approve-correction', { publicationId: current.id, digest: current.digest }).verdict, 'allow');
+  const executing = kernel.claimExecution();
+  assert.equal(kernel.authorizeExecution(executing), true);
+  assert.equal(send('ReplaceFixturePublication', 'already-started', { ...replacement, publicationId: current.id,
+    replacementId: 'pub-v3', revisionId: 'release-v3' }).verdict, 'deny');
+  assert.equal(kernel.status('owner')[0].publications.length, 2);
+  const artifacts = tempdir(t);
+  const result = await new FixtureAdapter(artifacts, clock).start(executing);
+  assert.equal(kernel.submitExecution(executing, result), true);
+  const verification = kernel.nextVerification();
+  assert.equal(kernel.submitVerification(verification, await new FixtureVerifier(artifacts).verify(verification)), true);
+  assert.equal(kernel.status('owner')[0].publications.find(item => item.id === current.id).state, 'published');
+  assert.equal(kernel.events('owner', 0).filter(event => event.type === 'publication.replaced').length, 1);
+});
+
 test('each fixture channel requires its own approval while unrelated work continues', async t => {
   const storage = await Storage.open(':memory:');
   t.after(() => storage.close());

@@ -1066,19 +1066,37 @@ export class Governance {
         if (reason) return deny(reason);
         break;
       }
-      case 'CancelFixturePublication': {
+      case 'CancelFixturePublication':
+      case 'ReplaceFixturePublication': {
         const { publicationId } = command.payload;
         const publication = this.publication(scope, 'id', publicationId);
-        if (publication?.state === 'proposed') {
-          this.setPublicationState(scope, publicationId, 'cancelled');
-          break;
+        if (!publication || (publication.state !== 'proposed' && publication.state !== 'authorized')) {
+          return deny('publication_not_cancellable');
         }
-        if (publication?.state !== 'authorized') return deny('publication_not_cancellable');
-        const dispatch = db.prepare(`SELECT d.id, d.task_id FROM dispatches d JOIN publications p ON p.task_id=d.task_id
+        const dispatch = publication.state === 'authorized' ? db.prepare(`SELECT d.id, d.task_id FROM dispatches d JOIN publications p ON p.task_id=d.task_id
           WHERE p.owner_id=? AND p.project_id=? AND p.id=? AND d.state IN ('queued','claimed')`)
-          .get(ownerId, projectId, publicationId);
-        if (!dispatch) return deny('publication_not_cancellable');
-        this.cancelQueued(scope, String(dispatch.id), String(dispatch.task_id), 'publication_cancelled', now);
+          .get(ownerId, projectId, publicationId) : undefined;
+        if (publication.state === 'authorized' && !dispatch) return deny('publication_not_cancellable');
+        const replacing = command.type === 'ReplaceFixturePublication';
+        if (replacing) {
+          if (project.state !== 'active') return deny('project_not_active');
+          const { replacementId, revisionId, content, expiresAt } = command.payload;
+          if (createHash('sha256').update(content).digest('hex') === publication.revision_digest) {
+            return deny('publication_content_unchanged');
+          }
+          const reason = this.proposePublication(scope, {
+            publicationId: replacementId, revisionId, content, expiresAt, goalId: publication.goal_id,
+            channelId: publication.channel_id, windows: JSON.parse(publication.windows) as MeasurementWindow[],
+          }, now);
+          if (reason) return deny(reason);
+          this.recordEvent(scope, 'publication.replaced', publicationId, { replacementId, revisionId }, now);
+        }
+        if (dispatch) {
+          this.cancelQueued(scope, String(dispatch.id), String(dispatch.task_id),
+            replacing ? 'publication_replaced' : 'publication_cancelled', now);
+        } else {
+          this.setPublicationState(scope, publicationId, 'cancelled');
+        }
         break;
       }
       case 'RecheckFixturePublication': {

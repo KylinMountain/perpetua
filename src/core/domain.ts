@@ -50,6 +50,10 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   }) }),
   existing.extend({ type: z.literal('ApproveFixturePublication'), payload: z.strictObject({ publicationId: id, digest: sha256 }) }),
   existing.extend({ type: z.literal('CancelFixturePublication'), payload: z.strictObject({ publicationId: id }) }),
+  existing.extend({ type: z.literal('ReplaceFixturePublication'), payload: z.strictObject({
+    publicationId: id, replacementId: id, revisionId: id, expiresAt: positive,
+    content: z.string().min(1).max(8_000).regex(/\S/),
+  }) }),
   existing.extend({ type: z.literal('RecheckFixturePublication'), payload: z.strictObject({ publicationId: id }) }),
   existing.extend({ type: z.literal('RecordFixtureMetricRevision'), payload: z.strictObject({
     commitmentId: id, publicationId: id, externalId: id, metricVersion: z.literal('fixture.receipts.v1'),
