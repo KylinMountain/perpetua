@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { test } from 'node:test';
+import { Script } from 'node:vm';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { Storage } from '../dist/core/storage.js';
@@ -22,6 +23,13 @@ test('ambiguous Owner messages wait for clarification and exact approval remains
   t.after(() => new Promise(done => server.close(done)));
   const base = `http://127.0.0.1:${server.address().port}/v1`;
   const headers = { Authorization: 'Bearer conversation-only-fixture', 'Content-Type': 'application/json' };
+  const view = await fetch(base.replace('/v1', '/'));
+  assert.equal(view.status, 200);
+  assert.match(view.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  assert.match(await view.text(), /Owner 工作台/);
+  const browserScript = await (await fetch(base.replace('/v1', '/owner.js'))).text();
+  assert.doesNotThrow(() => new Script(browserScript));
+  assert.equal((await fetch(base + '/inbox')).status, 401);
   const post = async (route, data, expected = 200, requestHeaders = headers) => {
     const response = await fetch(base + route, { method: 'POST', headers: requestHeaders, body: JSON.stringify(data) });
     const body = await response.json();

@@ -5,6 +5,7 @@ import { ZodError } from 'zod';
 import { fixtureSourceEventJsonSchema, ownerCommandJsonSchema, ownerMessageJsonSchema } from './domain.js';
 import { CommandConflict } from './governance.js';
 import type { Governance } from './governance.js';
+import { serveOwnerDashboard } from './owner-dashboard.js';
 
 const maxBodyBytes = 128 * 1024;
 const hash = (text: string) => createHash('sha256').update(text).digest();
@@ -63,6 +64,7 @@ export function controlServer(governance: Governance, config: { ownerId: string;
   return createServer(async (request, response) => {
     try {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+      if (request.method === 'GET' && serveOwnerDashboard(url.pathname, response)) return;
       const work = /^\/v1\/work-requests\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/(accept|reject)$/.exec(url.pathname);
       if (work && request.method === 'POST') {
         request.resume();
