@@ -55,6 +55,103 @@ function tempdir(t) {
   return directory;
 }
 
+test('portfolio budget serializes project admissions and keeps unknown usage charged until reconciliation', async t => {
+  const path = join(tempdir(t), 'portfolio.sqlite');
+  const storage = await Storage.open(path);
+  t.after(() => storage.close());
+  const peer = await Storage.open(path);
+  t.after(() => peer.close());
+  let now = 1_000;
+  const clock = { now: () => now };
+  const node = localFixtureNode(1, undefined, 'owner', true);
+  const kernel = new Governance(storage, clock, node);
+  const second = new Governance(peer, clock, node);
+  let version = setup(kernel, 'garden', now, [], [], 2);
+  setup(second, 'studio', now, ['records'], ['records'], 2);
+  const send = (type, commandId, payload) => {
+    const result = kernel.command('owner', command(type, commandId, payload, { expectedVersion: version }));
+    assert.equal(result.verdict, 'allow', result.reason);
+    version = result.entityVersion;
+    return result;
+  };
+  send('SetGoal', 'portfolio-dsh-goal', { ...goal.payload, criteria: { kind: 'dshText', prompt: 'Fixture', expected: 'response' } });
+  send('GrantMandate', 'portfolio-dsh-mandate', { goalId: 'records', action: 'dsh.text', maxUnits: 1, expiresAt: 60_000 });
+  const beforeBudget = version;
+  const limit = send('SetPortfolioBudget', 'portfolio-limit', { units: 1 });
+  assert.equal(version, beforeBudget);
+  assert.deepEqual(send('SetPortfolioBudget', 'portfolio-limit', { units: 1 }), limit);
+  assert.equal(kernel.events('owner', 0).filter(event => event.type === 'portfolio.budget_set').length, 1);
+
+  const garden = kernel.claimPlanning();
+  const studio = second.claimPlanning();
+  assert.equal(garden.projectId, 'garden');
+  assert.equal(studio.projectId, 'studio');
+  const proposals = await Promise.all([fixturePlanner(garden), fixturePlanner(studio)]);
+  assert.equal(kernel.submitPlanning(garden, proposals[0]), true);
+  assert.equal(second.submitPlanning(studio, proposals[1]), false);
+  assert.deepEqual(second.portfolioBudget('owner'), {
+    limitUnits: 1, settledUnits: 0, heldUnits: 1, unknownUnits: 0, committedUnits: 1,
+  });
+  assert.deepEqual(second.portfolioBudget('other-owner'), {
+    limitUnits: null, settledUnits: 0, heldUnits: 0, unknownUnits: 0, committedUnits: 0,
+  });
+  const execution = kernel.claimExecution();
+  assert.equal(kernel.authorizeExecution(execution), true);
+  second.recover();
+  const proof = { dispatchId: execution.dispatchId, operationId: execution.operationId, evidenceDigest: 'a'.repeat(64) };
+  send('ReconcileDshDispatch', 'portfolio-dsh-stopped', { ...proof, finding: { kind: 'process_stopped' } });
+  assert.deepEqual(second.portfolioBudget('owner'), {
+    limitUnits: 1, settledUnits: 0, heldUnits: 0, unknownUnits: 1, committedUnits: 1,
+  });
+  const interrupted = kernel.claimPlanning();
+  assert.equal(interrupted.projectId, 'garden');
+  assert.equal(kernel.submitPlanning(interrupted, await fixturePlanner(interrupted)), true);
+  now += 2_000;
+  const blocked = second.claimPlanning();
+  assert.equal(blocked.projectId, 'studio');
+  assert.equal(second.submitPlanning(blocked, await fixturePlanner(blocked)), false);
+
+  send('ReconcileDshDispatch', 'portfolio-dsh-usage', { ...proof, finding: { kind: 'fixture_usage_verified', usedUnits: 0 } });
+  const resumed = second.status('owner').find(project => project.id === 'studio').wake;
+  assert.equal(resumed.dueAt, now);
+  assert.ok(resumed.reasons.includes('portfolio_budget_released'));
+  for (let planning = second.claimPlanning(); planning; planning = second.claimPlanning()) {
+    assert.equal(second.submitPlanning(planning, await fixturePlanner(planning)), true);
+  }
+  const final = second.claimExecution();
+  assert.equal(final.projectId, 'studio');
+  assert.equal(second.authorizeExecution(final), true);
+  assert.equal(second.submitExecution(final, { state: 'succeeded', artifactRef: final.operationId, used: 1 }), true);
+  assert.deepEqual(kernel.portfolioBudget('owner'), {
+    limitUnits: 1, settledUnits: 1, heldUnits: 0, unknownUnits: 0, committedUnits: 1,
+  });
+  assert.equal(kernel.status('owner')[0].tasks[0].dispatchState, 'unknown');
+});
+
+test('lowering an Owner portfolio budget rechecks claimed dispatches without erasing reservations', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const kernel = new Governance(storage, { now: () => 1_000 });
+  const version = setup(kernel, 'garden', 1_000, ['records']);
+  const planning = kernel.claimPlanning();
+  assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+  const claimed = kernel.claimExecution();
+  assert.equal(kernel.command('owner', command('SetPortfolioBudget', 'portfolio-zero', { units: 0 },
+    { expectedVersion: version })).verdict, 'allow');
+  assert.equal(kernel.authorizeExecution(claimed), false);
+  assert.equal(kernel.claimExecution(), undefined);
+  assert.deepEqual(kernel.portfolioBudget('owner'), {
+    limitUnits: 0, settledUnits: 0, heldUnits: 1, unknownUnits: 0, committedUnits: 1,
+  });
+  assert.equal(kernel.command('owner', command('SetPortfolioBudget', 'portfolio-reopen', { units: 1 },
+    { expectedVersion: version })).verdict, 'allow');
+  const retry = kernel.claimExecution();
+  assert.equal(retry.dispatchId, claimed.dispatchId);
+  assert.ok(retry.epoch > claimed.epoch);
+  assert.equal(kernel.authorizeExecution(claimed), false);
+  assert.equal(kernel.authorizeExecution(retry), true);
+});
+
 test('Owner reconciles unknown DSH capacity and fixture usage independently, without accepting or replaying it', async t => {
   for (const order of ['capacity-first', 'usage-first']) {
     await t.test(order, async () => {
@@ -270,7 +367,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -288,7 +385,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (19, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (20, 0)');
   } finally {
     reopened.close();
   }
@@ -410,7 +507,11 @@ test('employee CLI and authenticated daemon preserve state across process death 
   await first.closed;
   const second = await start();
   const status = await exec(process.execPath, ['dist/cli.js', 'employee', 'status'], { env: authorized(second.port) });
-  assert.equal(JSON.parse(status.stdout).projects[0].id, 'garden');
+  const ownerStatus = JSON.parse(status.stdout);
+  assert.equal(ownerStatus.projects[0].id, 'garden');
+  assert.deepEqual(ownerStatus.portfolioBudget, {
+    limitUnits: null, settledUnits: 0, heldUnits: 0, unknownUnits: 0, committedUnits: 0,
+  });
   const secondEndpoint = `http://127.0.0.1:${second.port}/v1`;
   const headers = { Authorization: 'Bearer fixture-token', 'Content-Type': 'application/json' };
   for (const input of [
@@ -1639,7 +1740,8 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
   const oldResult = await fixturePlanner(interrupted);
   assert.equal(first.status('owner')[0].wake.dueAt, 61_000);
   // Re-create the v13 disk shape, where the original claim was kept only in outbox.
-  initial.db.exec(`DROP TABLE project_experiences;
+  initial.db.exec(`DROP TABLE portfolio_budget_accounts;
+    DROP TABLE project_experiences;
     DROP TABLE plan_memory_refs;
     DROP TABLE project_memories;
     DROP TABLE owner_attention_seen;

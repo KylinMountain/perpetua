@@ -734,6 +734,11 @@ const migrations = [
     FOREIGN KEY(owner_id,project_id,review_evaluation_id) REFERENCES evaluations(owner_id,project_id,id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE portfolio_budget_accounts (
+    owner_id TEXT PRIMARY KEY, limit_units INTEGER NOT NULL CHECK(limit_units>=0)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

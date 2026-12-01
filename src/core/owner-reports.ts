@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { fixturePublicationUnits, timeAfter } from './domain.js';
 import type { ProjectScope } from './domain.js';
+import { budgetExposure } from './resource-budget.js';
 
 export function scheduleProjectBrief(db: DatabaseSync, scope: ProjectScope, intervalMs: number, now: number) {
   db.prepare(`INSERT INTO project_brief_schedule (owner_id,project_id,interval_ms,next_at) VALUES (?,?,?,?)
@@ -47,12 +48,8 @@ function budgetSummary(db: DatabaseSync, scope: ProjectScope) {
   const { ownerId, projectId } = scope;
   const limit = db.prepare('SELECT limit_units AS limitUnits FROM budget_accounts WHERE owner_id=? AND project_id=?')
     .get(ownerId, projectId)?.limitUnits;
-  const exposure = db.prepare(`SELECT
-      coalesce(sum(CASE WHEN state='settled' THEN used ELSE 0 END),0) AS settledUnits,
-      coalesce(sum(CASE WHEN state='held' THEN amount ELSE 0 END),0) AS heldUnits,
-      coalesce(sum(CASE WHEN state='pending_reconciliation' THEN amount ELSE 0 END),0) AS unknownUnits
-    FROM reservations WHERE owner_id=? AND project_id=?`).get(ownerId, projectId);
-  return { limitUnits: limit ?? null, ...exposure };
+  const { settledUnits, heldUnits, unknownUnits } = budgetExposure(db, ownerId, projectId);
+  return { limitUnits: limit ?? null, settledUnits, heldUnits, unknownUnits };
 }
 
 export function produceProjectBrief(db: DatabaseSync, now: number) {

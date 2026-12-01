@@ -33,6 +33,8 @@ Owner 用 `BeginResponsibilityTransfer` 发起本地转交。参数包含 `trans
 
 Owner 可用 `ConfigureOwnerAttention` 开启本地待审批摘要。命令校验请求中的项目版本，配置按 Owner 生效。参数包含 `intervalMs`、时区内的 `dailyLimit`、单份摘要的 `maxDecisionsPerDigest`、`timeZone` 和可选的 `quietHours`。静默时段使用当地分钟数 `startMinute` 和 `endMinute`，支持跨午夜。将 `dailyLimit` 设为 0 可关闭摘要。`perpetual employee attention [AFTER_SEQUENCE]` 可读取策略和历史摘要，待决定事项仍可在收件箱查看。
 
+Owner 用 `SetPortfolioBudget` 设置所有项目共用的模拟用量上限，参数为非负整数 `units`。命令使用所属项目当前的 `expectedVersion`，写入后唤醒该 Owner 的活跃项目。执行须同时满足项目上限与组合上限。若下调上限后当前敞口超限，系统拒绝新增预留和未启动的派发，保留在途记录及未知费用。`GET /v1/status` 和 `perpetual employee status` 返回 `portfolioBudget`，包括 `limitUnits`、`settledUnits`、`heldUnits`、`unknownUnits` 和 `committedUnits`。`limitUnits` 为 `null` 表示尚未设置组合上限。
+
 Owner 用 `RecordProjectMemory` 记录有来源的项目事实或假设。命令携带 `memoryId`、`kind`、`text`、`observedAt`、`validUntil`、`evidenceDigest`，以及可选的同项目 `supersedesId`。通过 `perpetual employee memories [AFTER_SEQUENCE]` 查询。规划接收同项目最近 20 条有效记录，派发会复核引用的记录是否仍有效。Owner 用 `WithdrawProjectMemory` 清除当前库中的正文并保留审计元数据。已导出备份及派生产物的保留策略独立处理。
 
 Owner 用 `RecordExperienceCandidate` 从已验收的同项目成果记录经验候选。命令携带 `memoryId`、`sourceOutcomeId`、`text` 和 `validUntil`。复核用 `ReviewExperienceCandidate`，需提供候选登记后同项目同目标版本的验收 `evaluationId`、`verdict` 和 Owner 提供的 `countercheckDigest`。通过的验收支持 `validated`，失败的验收支持 `rejected`。经验只有在复核通过、仍有效且来源目标版本仍匹配时才进入规划上下文。历史状态与来源可通过 `memories` 查看。

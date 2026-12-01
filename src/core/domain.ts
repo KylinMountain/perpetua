@@ -61,6 +61,7 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     reading: metricReading, evidenceDigest: sha256,
   }) }),
   existing.extend({ type: z.literal('SetBudget'), payload: z.strictObject({ units: nat }) }),
+  existing.extend({ type: z.literal('SetPortfolioBudget'), payload: z.strictObject({ units: nat }) }),
   existing.extend({ type: z.literal('UpdatePriority'), payload: z.strictObject({ priority: nat.max(3) }) }),
   existing.extend({ type: z.literal('GrantMandate'), payload: z.strictObject({
     goalId: id, action: z.enum([fixtureAction, dshTextAction]), maxUnits: positive, expiresAt: positive,

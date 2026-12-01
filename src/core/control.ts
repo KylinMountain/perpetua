@@ -99,7 +99,10 @@ export function controlServer(governance: Governance, config: { ownerId: string;
       if (request.method === 'GET') {
         switch (url.pathname) {
           case '/v1/status':
-            return json(response, 200, { projects: governance.status(config.ownerId), localNode: governance.localCapacity() });
+            return json(response, 200, {
+              projects: governance.status(config.ownerId), localNode: governance.localCapacity(),
+              portfolioBudget: governance.portfolioBudget(config.ownerId),
+            });
           case '/v1/ideas':
             return json(response, 200, { ideas: governance.ideas(config.ownerId) });
           case '/v1/inbox':

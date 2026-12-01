@@ -18,6 +18,7 @@ import type { LocalNode } from './local-placement.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
   projectBriefs, scheduleProjectBrief } from './owner-reports.js';
+import { budgetExposure } from './resource-budget.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -166,11 +167,15 @@ export class Governance {
           ...goal,
           state: goal.achieved ? 'achieved' : row.state === 'draft' ? 'proposed' : row.state,
         })),
-        budgetUnits: budget?.limit_units ?? null, committedUnits: this.exposure(scope), tasks, outcomes,
+        budgetUnits: budget?.limit_units ?? null, committedUnits: budgetExposure(db, ownerId, row.id).committedUnits, tasks, outcomes,
         nextBriefAt: brief?.next_at ?? null,
         wake: wake ? { dueAt: wake.due_at, generation: wake.generation, reasons: JSON.parse(String(wake.reasons)) } : null,
       };
     });
+  }
+
+  portfolioBudget(ownerId: string) {
+    return { limitUnits: this.portfolioLimit(ownerId), ...budgetExposure(this.storage.db, ownerId) };
   }
 
   localCapacity() {
@@ -373,17 +378,27 @@ export class Governance {
       .get(scope.ownerId, scope.projectId, goalId, kind === 'dshText' ? dshTextAction : fixtureAction, now);
   }
 
-  private exposure(scope: Scope): number {
-    const row = this.storage.db.prepare(`SELECT coalesce(sum(
-        CASE WHEN state IN ('held','pending_reconciliation') THEN amount ELSE coalesce(used,0) END), 0) AS units
-      FROM reservations WHERE owner_id=? AND project_id=?`).get(scope.ownerId, scope.projectId);
-    return Number(row?.units);
+  private portfolioLimit(ownerId: string): number | null {
+    const row = this.storage.db.prepare('SELECT limit_units FROM portfolio_budget_accounts WHERE owner_id=?').get(ownerId);
+    return row ? Number(row.limit_units) : null;
   }
 
-  private hasBudget(scope: Scope, additional: number): boolean {
-    const row = this.storage.db.prepare('SELECT limit_units FROM budget_accounts WHERE owner_id=? AND project_id=?')
-      .get(scope.ownerId, scope.projectId);
-    return !!row && this.exposure(scope) <= Number(row.limit_units) - additional;
+  private hasBudget({ ownerId, projectId }: Scope, additional: number): boolean {
+    const db = this.storage.db;
+    const row = db.prepare('SELECT limit_units FROM budget_accounts WHERE owner_id=? AND project_id=?').get(ownerId, projectId);
+    if (!row || budgetExposure(db, ownerId, projectId).committedUnits > Number(row.limit_units) - additional) return false;
+    const limit = this.portfolioLimit(ownerId);
+    return limit === null || budgetExposure(db, ownerId).committedUnits <= limit - additional;
+  }
+
+  private wakePortfolio(ownerId: string, now: number, reason: string, exceptProjectId: string | null = null) {
+    const rows = this.storage.db.prepare(`SELECT id FROM projects
+      WHERE owner_id=? AND state='active' AND id IS NOT ? ORDER BY id`).all(ownerId, exceptProjectId);
+    for (const { id } of rows) this.wake({ ownerId, projectId: String(id) }, now, reason);
+  }
+
+  private wakePortfolioPeers({ ownerId, projectId }: Scope, now: number) {
+    if (this.portfolioLimit(ownerId) !== null) this.wakePortfolio(ownerId, now, 'portfolio_budget_released', projectId);
   }
 
   private publication(scope: Scope, key: 'id' | 'task_id', value: string): PublicationRow | undefined {
@@ -633,7 +648,8 @@ export class Governance {
   private cancelQueued(scope: Scope, dispatchId: string, taskId: string, reason: string, now: number) {
     const db = this.storage.db;
     db.prepare("UPDATE dispatches SET state='cancelled', lease_expires_at=NULL, lease_owner=NULL WHERE id=?").run(dispatchId);
-    db.prepare("UPDATE reservations SET state='released', used=0 WHERE dispatch_id=?").run(dispatchId);
+    const released = db.prepare("UPDATE reservations SET state='released', used=0 WHERE dispatch_id=? AND state='held'")
+      .run(dispatchId).changes;
     db.prepare("UPDATE tasks SET state='cancelled', updated_at=? WHERE id=?").run(now, taskId);
     db.prepare('UPDATE commitment_windows SET task_id=NULL WHERE owner_id=? AND project_id=? AND task_id=?')
       .run(scope.ownerId, scope.projectId, taskId);
@@ -642,6 +658,7 @@ export class Governance {
     if (publication) this.setPublicationState(scope, publication.id, 'cancelled');
     this.recordEvent(scope, 'dispatch.cancelled', dispatchId, { reason }, now);
     this.wake(scope, now, 'dispatch_cancelled');
+    if (released) this.wakePortfolioPeers(scope, now);
   }
 
   private cancelQueuedForGoal(scope: Scope, goalId: string | null, reason: string, now: number, mandateOnly = false) {
@@ -784,6 +801,7 @@ export class Governance {
       db.prepare("UPDATE tasks SET state='verifying', updated_at=? WHERE id=?").run(now, taskId);
       setLocalPlacementState(db, execution, execution.dispatchId, 'released', now);
       this.recordEvent(execution, 'dispatch.succeeded', execution.dispatchId, { used: result.used }, now);
+      if (result.used < Number(row.reserve_units)) this.wakePortfolioPeers(execution, now);
       return true;
     });
   }
@@ -1109,6 +1127,14 @@ export class Governance {
       if (error) return deny(error);
       return { verdict: 'allow', reason: 'attention_configured', entityVersion: project.version, unchanged: true };
     }
+    if (command.type === 'SetPortfolioBudget') {
+      const { units } = command.payload;
+      db.prepare(`INSERT INTO portfolio_budget_accounts VALUES (?, ?)
+        ON CONFLICT(owner_id) DO UPDATE SET limit_units=excluded.limit_units`).run(ownerId, units);
+      this.recordEvent(scope, 'portfolio.budget_set', command.commandId, { units }, now);
+      this.wakePortfolio(ownerId, now, 'portfolio_budget_changed');
+      return { verdict: 'allow', reason: 'portfolio_budget_set', entityVersion: project.version, unchanged: true };
+    }
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
     if (pendingTransfer && !['CancelResponsibilityTransfer', 'RevokeMandate', 'RevokeFixtureSource', 'WithdrawProjectMemory',
@@ -1311,10 +1337,12 @@ export class Governance {
             return deny('dsh_capacity_not_pending');
           }
           setLocalPlacementState(db, scope, dispatchId, 'released', now);
-        } else if (!db.prepare(`UPDATE reservations SET state='settled',used=?
-          WHERE owner_id=? AND project_id=? AND dispatch_id=? AND state='pending_reconciliation'`)
-          .run(finding.usedUnits, ownerId, projectId, dispatchId).changes) {
-          return deny('dsh_usage_not_pending');
+        } else {
+          const reservation = db.prepare(`UPDATE reservations SET state='settled',used=?
+            WHERE owner_id=? AND project_id=? AND dispatch_id=? AND state='pending_reconciliation' RETURNING amount`)
+            .get(finding.usedUnits, ownerId, projectId, dispatchId);
+          if (!reservation) return deny('dsh_usage_not_pending');
+          if (finding.usedUnits < Number(reservation.amount)) this.wakePortfolioPeers(scope, now);
         }
         this.recordEvent(scope, 'dispatch.owner_reconciled', dispatchId, {
           operationId, evidenceDigest, finding, source: 'owner_attestation',
