@@ -112,10 +112,12 @@ export class Governance {
       const tasks = db.prepare(`SELECT t.id, t.goal_id AS goalId, t.goal_version AS goalVersion,
         CASE WHEN t.state='unknown' THEN 'blocked' ELSE t.state END AS state,
         d.state AS dispatchState, pl.state AS placementState, pl.node_id AS nodeId,d.dsh_session_id AS dshSessionId,
-        d.stop_requested_at AS stopRequestedAt,
+        d.stop_requested_at AS stopRequestedAt,d.id AS dispatchId,d.operation_id AS operationId,
+        reservation.state AS reservationState,
         t.updated_at AS updatedAt FROM tasks t
         LEFT JOIN dispatches d ON d.id=(SELECT x.id FROM dispatches x WHERE x.task_id=t.id ORDER BY x.attempt DESC LIMIT 1)
         LEFT JOIN local_placements pl ON pl.dispatch_id=d.id
+        LEFT JOIN reservations reservation ON reservation.dispatch_id=d.id
         WHERE t.owner_id=? AND t.project_id=? ORDER BY t.created_at, t.id`)
         .all(ownerId, row.id);
       const outcomes = db.prepare(`SELECT id, goal_id AS goalId, goal_version AS goalVersion,
@@ -495,8 +497,11 @@ export class Governance {
         JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
         JOIN reservations rsv ON rsv.dispatch_id=d.id AND rsv.state='held' AND rsv.amount=t.reserve_units
         WHERE d.state='queued' AND p.state='active' AND NOT EXISTS (
-          SELECT 1 FROM dispatches r WHERE r.owner_id=d.owner_id AND r.project_id=d.project_id
-            AND r.state IN ('claimed','running','unknown')
+          SELECT 1 FROM dispatches r JOIN tasks busy ON busy.id=r.task_id
+          LEFT JOIN local_placements occupied ON occupied.dispatch_id=r.id
+          WHERE r.owner_id=d.owner_id AND r.project_id=d.project_id
+            AND (r.state IN ('claimed','running') OR (r.state='unknown' AND
+              (json_extract(busy.criteria,'$.kind')<>'dshText' OR occupied.state IS NOT 'released')))
         ) ORDER BY min(3, p.priority + max(0, (? - t.created_at)/?)) DESC, t.created_at, t.id`)
         .all(now, agingMs) as unknown as DispatchRow[];
       for (const row of queued) {
@@ -1130,6 +1135,28 @@ export class Governance {
         if (project.state === 'draft') return deny('project_not_activated');
         setFixtureSourceGrant(db, scope, command.payload.sourceId, command.payload.maxAgeMs);
         break;
+      case 'ReconcileDshDispatch': {
+        const { dispatchId, operationId, evidenceDigest, finding } = command.payload;
+        const target = db.prepare(`SELECT 1 FROM dispatches d JOIN tasks t ON t.id=d.task_id
+          WHERE d.owner_id=? AND d.project_id=? AND d.id=? AND d.operation_id=?
+            AND d.state='unknown' AND json_extract(t.criteria,'$.kind')='dshText'`)
+          .get(ownerId, projectId, dispatchId, operationId);
+        if (!target) return deny('unknown_dsh_dispatch_not_found');
+        if (finding.kind === 'process_stopped') {
+          if (localPlacement(db, scope, dispatchId)?.state !== 'release_pending') {
+            return deny('dsh_capacity_not_pending');
+          }
+          setLocalPlacementState(db, scope, dispatchId, 'released', now);
+        } else if (!db.prepare(`UPDATE reservations SET state='settled',used=?
+          WHERE owner_id=? AND project_id=? AND dispatch_id=? AND state='pending_reconciliation'`)
+          .run(finding.usedUnits, ownerId, projectId, dispatchId).changes) {
+          return deny('dsh_usage_not_pending');
+        }
+        this.recordEvent(scope, 'dispatch.owner_reconciled', dispatchId, {
+          operationId, evidenceDigest, finding, source: 'owner_attestation',
+        }, now);
+        break;
+      }
       case 'RevokeFixtureSource':
         if (!revokeFixtureSourceGrant(db, scope, command.payload.sourceId)) return deny('source_grant_not_found');
         for (const row of db.prepare(`SELECT d.id,d.task_id FROM dispatches d JOIN tasks t ON t.id=d.task_id

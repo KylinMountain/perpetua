@@ -53,6 +53,68 @@ function tempdir(t) {
   return directory;
 }
 
+test('Owner reconciles unknown DSH capacity and fixture usage independently, without accepting or replaying it', async t => {
+  for (const order of ['capacity-first', 'usage-first']) {
+    await t.test(order, async () => {
+      const storage = await Storage.open(':memory:');
+      try {
+        const now = 1_000;
+        const kernel = new Governance(storage, { now: () => now }, localFixtureNode(1, undefined, 'owner', true));
+        let version = setup(kernel, 'garden', now, [], [], 2);
+        const send = (type, payload, expected = 'allow') => {
+          const decision = kernel.command('owner', command(type, type + '-' + kernel.audit('owner', 0).length,
+            payload, { expectedVersion: version }));
+          assert.equal(decision.verdict, expected, JSON.stringify(decision));
+          version = decision.entityVersion;
+          return decision;
+        };
+        send('SetGoal', { ...goal.payload, criteria: { kind: 'dshText', prompt: 'Fixture text', expected: 'response' } });
+        send('GrantMandate', { goalId: goal.payload.goalId, action: 'dsh.text', maxUnits: 1, expiresAt: 2_000 });
+        let planning = kernel.claimPlanning();
+        assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+        const execution = kernel.claimExecution();
+        assert.equal(kernel.authorizeExecution(execution), true);
+        kernel.recover();
+        const proof = { dispatchId: execution.dispatchId, operationId: execution.operationId, evidenceDigest: 'a'.repeat(64) };
+        const stopped = { ...proof, finding: { kind: 'process_stopped' } };
+        const usage = { ...proof, finding: { kind: 'fixture_usage_verified', usedUnits: 0 } };
+        send('SetGoal', { ...goal.payload, goalId: 'unrelated' });
+        send('GrantMandate', { goalId: 'unrelated', action: 'fixture.write', maxUnits: 1, expiresAt: 2_000 });
+        planning = kernel.claimPlanning();
+        assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+        assert.equal(kernel.claimExecution(), undefined);
+        send('ReconcileDshDispatch', { ...stopped, operationId: 'wrong-id' }, 'deny');
+        if (order === 'usage-first') {
+          send('ReconcileDshDispatch', usage);
+          assert.equal(kernel.claimExecution(), undefined);
+          assert.equal(kernel.status('owner')[0].tasks.find(task => task.dispatchId === execution.dispatchId).placementState, 'release_pending');
+          send('ReconcileDshDispatch', stopped);
+        } else {
+          send('ReconcileDshDispatch', stopped);
+          assert.equal(kernel.status('owner')[0].tasks.find(task => task.dispatchId === execution.dispatchId).reservationState, 'pending_reconciliation');
+          assert.equal(kernel.status('owner')[0].committedUnits, 2);
+        }
+        const next = kernel.claimExecution();
+        assert.ok(next);
+        assert.notEqual(next.dispatchId, execution.dispatchId);
+        if (order === 'capacity-first') send('ReconcileDshDispatch', usage);
+        send('ReconcileDshDispatch', usage, 'deny');
+        send('ReconcileDshDispatch', stopped, 'deny');
+        const project = kernel.status('owner')[0];
+        const original = project.tasks.find(task => task.dispatchId === execution.dispatchId);
+        assert.equal(original.dispatchState, 'unknown');
+        assert.equal(original.reservationState, 'settled');
+        assert.equal(original.placementState, 'released');
+        assert.equal(project.committedUnits, 1);
+        assert.equal(kernel.nextVerification(), undefined);
+        assert.equal(kernel.events('owner', 0).filter(event => event.type === 'dispatch.owner_reconciled').length, 2);
+      } finally {
+        storage.close();
+      }
+    });
+  }
+});
+
 test('startup recovers only committed DSH receipts matching a live, authorized dispatch', async t => {
   for (const scenario of ['complete', 'staged', 'wrong_epoch', 'revoked', 'expired_lease']) {
     await t.test(scenario, async t => {
