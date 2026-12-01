@@ -739,6 +739,17 @@ const migrations = [
     owner_id TEXT PRIMARY KEY, limit_units INTEGER NOT NULL CHECK(limit_units>=0)
   ) STRICT;
   `,
+  `
+  CREATE TABLE planning_failures (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    failures INTEGER NOT NULL CHECK(failures BETWEEN 1 AND 3),
+    reason TEXT NOT NULL CHECK(reason IN ('planning_error', 'invalid_plan')),
+    retry_at INTEGER,
+    CHECK((failures=3 AND retry_at IS NULL) OR (failures<3 AND retry_at IS NOT NULL)),
+    PRIMARY KEY(owner_id, project_id),
+    FOREIGN KEY(owner_id, project_id) REFERENCES projects(owner_id, id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

@@ -1,6 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { dshTextAction, fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, ownerCommandSchema,
-  systemClock, timeAfter } from './domain.js';
+  planningResultSchema, systemClock, timeAfter } from './domain.js';
 import type {
   Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
@@ -47,9 +47,11 @@ type MeasurementRow = MeasurementRequest & {
   commitmentId: string; goalId: string; goalVersion: number; charterRevision: number; retryDeadline: number;
 };
 type Outcome = Pick<Decision, 'verdict' | 'reason' | 'entityVersion'> & { unchanged?: true };
+type PlanningFailure = { failures: number; reason: 'planning_error' | 'invalid_plan'; retryAt: number | null };
 const leaseMs = 30_000;
 const agingMs = 3_600_000;
 const publicationRecheckDelays = [1_000, 5_000];
+const planningRetryDelays = [5_000, 30_000];
 
 export class CommandConflict extends Error {}
 
@@ -113,6 +115,7 @@ export class Governance {
         .get(ownerId, row.id);
       const wake = db.prepare('SELECT due_at, generation, reasons FROM wakeups WHERE owner_id=? AND project_id=? AND pending=1')
         .get(ownerId, row.id);
+      const failure = this.planningFailure(scope);
       const tasks = db.prepare(`SELECT t.id, t.goal_id AS goalId, t.goal_version AS goalVersion,
         CASE WHEN t.state='unknown' THEN 'blocked' ELSE t.state END AS state,
         d.state AS dispatchState, pl.state AS placementState, pl.node_id AS nodeId,d.dsh_session_id AS dshSessionId,
@@ -169,6 +172,7 @@ export class Governance {
         })),
         budgetUnits: budget?.limit_units ?? null, committedUnits: budgetExposure(db, ownerId, row.id).committedUnits, tasks, outcomes,
         nextBriefAt: brief?.next_at ?? null,
+        planningFailure: failure ? { ...failure } : null,
         wake: wake ? { dueAt: wake.due_at, generation: wake.generation, reasons: JSON.parse(String(wake.reasons)) } : null,
       };
     });
@@ -253,8 +257,10 @@ export class Governance {
       const goals = this.goals(scope, now);
       const observations = planningObservations(db, scope, now);
       const memories = planningMemories(db, scope, now);
+      const failure = this.planningFailure(scope);
+      const planningDeferred = !!failure && (failure.retryAt === null || failure.retryAt > now);
       this.recordEvent(scope, 'planning.claimed', token, {
-        generation, projectVersion: row.version, responsibility, reasons, dueAt,
+        generation, projectVersion: row.version, responsibility, reasons, dueAt, planningDeferred,
         observations: observations.map(({ sourceId, eventId }) => ({ sourceId, eventId })),
         memoryIds: memories.map(memory => memory.memoryId),
         ...(row.claim_token ? { interruptedClaim: row.claim_token } : {}),
@@ -262,13 +268,13 @@ export class Governance {
       }, now);
       return {
         ...scope, token, generation, project: fromRow(row), responsibility,
-        goals, reasons, observations, memories,
+        goals, reasons, observations, memories, planningDeferred,
         authorizedGoalIds: goals.filter(goal => this.mandate(scope, goal.id, now, goal.criteria.kind)).map(goal => goal.id),
       };
     });
   }
 
-  submitPlanning(input: PlanningInput, plan: Plan | { wait: string }): boolean {
+  submitPlanning(input: PlanningInput, rawResult: unknown): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
@@ -299,20 +305,35 @@ export class Governance {
         return false;
       }
       this.scheduleMeasurements(input, now);
+      const failure = this.planningFailure(input);
+      if (input.planningDeferred || (failure && (failure.retryAt === null || failure.retryAt > now))) {
+        if (failure?.retryAt != null) this.wake(input, failure.retryAt, 'planning_retry');
+        return true;
+      }
+      if (rawResult === undefined) {
+        this.recordPlanningFailure(input, 'planning_error', now);
+        return false;
+      }
+      const parsed = planningResultSchema.safeParse(rawResult);
+      if (!parsed.success) {
+        this.recordPlanningFailure(input, 'invalid_plan', now);
+        return false;
+      }
+      const plan = parsed.data;
       const goals = this.goals(input, now);
       if ('wait' in plan) {
+        this.clearPlanningFailure(input);
         this.planningWait(input, plan.wait, goals, now);
         return true;
       }
       const goal = goals.find(item => item.id === plan.goalId);
       const fromSnapshot = input.goals.find(item => item.id === plan.goalId);
-      if (!goal || goal.version !== fromSnapshot?.version || goal.commitmentId !== fromSnapshot.commitmentId || !plan.justification.trim()
-        || plan.justification.length > 8_000 || !plan.instruction.trim() || plan.instruction.length > 8_000
-        || (goal.criteria.kind === 'dshText' && plan.instruction !== goal.criteria.prompt)
-        || !Number.isSafeInteger(plan.units) || plan.units < 1) {
-        this.planningWait(input, 'invalid_plan', goals, now);
+      if (!goal || goal.version !== fromSnapshot?.version || goal.commitmentId !== fromSnapshot.commitmentId
+        || (goal.criteria.kind === 'dshText' && plan.instruction !== goal.criteria.prompt)) {
+        this.recordPlanningFailure(input, 'invalid_plan', now);
         return false;
       }
+      this.clearPlanningFailure(input);
       const mandate = this.mandate(input, goal.id, now, goal.criteria.kind);
       if (!mandate || Number(mandate.max_units) < plan.units) {
         this.planningWait(input, 'mandate_required', goals, now);
@@ -363,6 +384,28 @@ export class Governance {
       planId, taskId, dispatchId, units: plan.units, ...('commitmentId' in criteria ? { commitmentId: criteria.commitmentId } : {}),
     }, now);
     return { taskId, planId };
+  }
+
+  private planningFailure({ ownerId, projectId }: Scope): PlanningFailure | undefined {
+    return this.storage.db.prepare(`SELECT failures, reason, retry_at AS retryAt FROM planning_failures
+      WHERE owner_id=? AND project_id=?`).get(ownerId, projectId) as PlanningFailure | undefined;
+  }
+
+  private clearPlanningFailure({ ownerId, projectId }: Scope): number | bigint {
+    return this.storage.db.prepare('DELETE FROM planning_failures WHERE owner_id=? AND project_id=?')
+      .run(ownerId, projectId).changes;
+  }
+
+  private recordPlanningFailure(input: PlanningInput, reason: PlanningFailure['reason'], now: number) {
+    const failures = (this.planningFailure(input)?.failures ?? 0) + 1;
+    const delay = planningRetryDelays[failures - 1];
+    const retryAt = delay === undefined ? null : timeAfter(now, delay);
+    this.storage.db.prepare(`INSERT INTO planning_failures VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(owner_id, project_id) DO UPDATE SET failures=excluded.failures,reason=excluded.reason,retry_at=excluded.retry_at`)
+      .run(input.ownerId, input.projectId, failures, reason, retryAt);
+    this.recordEvent(input, retryAt === null ? 'planning.parked' : 'planning.failed', input.token,
+      { generation: input.generation, failures, reason, retryAt }, now);
+    if (retryAt !== null) this.wake(input, retryAt, 'planning_retry');
   }
 
   private planningWait(input: PlanningInput, reason: string, goals: Goal[], now: number) {
@@ -1171,6 +1214,11 @@ export class Governance {
       case 'ActivateCharter':
         if (project.state === 'paused') return deny('project_paused');
         this.activateCharter(scope, command.payload, now);
+        this.clearPlanningFailure(scope);
+        break;
+      case 'RetryPlanning':
+        if (project.state !== 'active') return deny('project_not_active');
+        if (!this.clearPlanningFailure(scope)) return deny('planning_not_failed');
         break;
       case 'SetGoal': {
         const goal = command.payload;
@@ -1182,6 +1230,7 @@ export class Governance {
         if (cadence && !this.responsibility(scope)) return deny('recurrence_requires_active_charter');
         if (cadence && timeAfter(now, cadence.periodMs) <= now) return deny('invalid_commitment_window');
         this.setGoal(scope, goal, now);
+        this.clearPlanningFailure(scope);
         if (cadence) initializeCadence(db, scope, { id: goal.goalId, version: (previous?.version ?? 0) + 1 }, cadence, now);
         this.cancelQueuedForGoal(scope, goal.goalId, 'goal_changed', now);
         break;

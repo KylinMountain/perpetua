@@ -367,7 +367,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -385,7 +385,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (20, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (21, 0)');
   } finally {
     reopened.close();
   }
@@ -1142,6 +1142,84 @@ function launchFixturePublication(kernel) {
   return execution;
 }
 
+test('failed planning backs off across restart, preserves approved measurements, and waits for Owner retry', async t => {
+  const directory = tempdir(t);
+  const path = join(directory, 'employee.sqlite');
+  const artifacts = join(directory, 'artifacts');
+  let now = 1_000;
+  const clock = { now: () => now };
+  let storage = await Storage.open(path);
+  t.after(() => storage.close());
+  let kernel = new Governance(storage, clock);
+  const worker = new FixtureAdapter(artifacts, clock);
+  const verifier = new FixtureVerifier(artifacts);
+  const publication = launchFixturePublication(kernel);
+  assert.equal(kernel.submitExecution(publication, await worker.start(publication)), true);
+  const receipt = kernel.nextVerification();
+  assert.equal(kernel.submitVerification(receipt, await verifier.verify(receipt)), true);
+  setup(kernel, 'studio', now, ['records']);
+  let version = kernel.status('owner')[0].version;
+  const send = (type, commandId, payload) => {
+    const result = kernel.command('owner', command(type, commandId, payload, { expectedVersion: version }));
+    assert.equal(result.verdict, 'allow', result.reason);
+    version = result.entityVersion;
+  };
+  send('SetBudget', 'measurement-budget', { units: 4 });
+  send('GrantMandate', 'growth-mandate', { goalId: 'growth', action: 'fixture.write', maxUnits: 1, expiresAt: 90_000 });
+  let calls = 0;
+  const planner = async input => {
+    if (input.goals.some(item => item.id === 'growth')) {
+      calls++;
+      if (calls === 2) return { goalId: 'growth', instruction: 42, justification: 'invalid', units: 1 };
+      if (calls <= 3) throw new Error('synthetic planner failure');
+    }
+    return fixturePlanner(input);
+  };
+  let runtime = new Runtime(kernel, planner, worker, verifier);
+  const drain = async () => {
+    for (let step = 0; step < 20 && await runtime.tick(); step++) assert.ok(step < 19, 'due work should quiesce');
+  };
+  const garden = () => kernel.status('owner')[0];
+  await drain();
+  assert.equal(calls, 1);
+  assert.deepEqual(garden().planningFailure, { failures: 1, reason: 'planning_error', retryAt: 6_000 });
+  assert.equal(kernel.status('owner')[1].outcomes.length, 1);
+
+  storage.close();
+  storage = await Storage.open(path);
+  kernel = new Governance(storage, clock);
+  kernel.recover();
+  runtime = new Runtime(kernel, planner, worker, verifier);
+  now = 1_100;
+  await drain();
+  now = 1_200;
+  await drain();
+  assert.equal(calls, 1);
+  assert.deepEqual(garden().commitments.map(item => item.state), ['fulfilled', 'fulfilled']);
+  assert.equal(garden().wake.dueAt, 6_000);
+  now = 6_000;
+  await drain();
+  assert.deepEqual(garden().planningFailure, { failures: 2, reason: 'invalid_plan', retryAt: 36_000 });
+  now = 36_000;
+  await drain();
+  assert.deepEqual(garden().planningFailure, { failures: 3, reason: 'planning_error', retryAt: null });
+  assert.equal(garden().wake, null);
+  assert.equal(garden().tasks.length, 3);
+  assert.deepEqual(kernel.events('owner', 0).filter(event => ['planning.failed', 'planning.parked'].includes(event.type))
+    .map(event => [event.type, event.payload.failures]), [['planning.failed', 1], ['planning.failed', 2], ['planning.parked', 3]]);
+  now = 80_000;
+  send('UpdatePriority', 'unrelated-wakeup', { priority: 2 });
+  await drain();
+  assert.equal(calls, 3);
+  assert.equal(kernel.command('somebody-else', command('RetryPlanning', 'retry', {}, { expectedVersion: version })).verdict, 'deny');
+  send('RetryPlanning', 'owner-retry', {});
+  await drain();
+  assert.equal(calls, 4);
+  assert.equal(garden().planningFailure, null);
+  assert.equal(garden().outcomes.length, 1);
+  assert.equal(garden().committedUnits, 4);
+});
+
 test('an original fixture receipt resolves an unknown publication after restart without reissuing the action', async t => {
   const directory = tempdir(t);
   const path = join(directory, 'employee.sqlite');
@@ -1740,7 +1818,8 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
   const oldResult = await fixturePlanner(interrupted);
   assert.equal(first.status('owner')[0].wake.dueAt, 61_000);
   // Re-create the v13 disk shape, where the original claim was kept only in outbox.
-  initial.db.exec(`DROP TABLE portfolio_budget_accounts;
+  initial.db.exec(`DROP TABLE planning_failures;
+    DROP TABLE portfolio_budget_accounts;
     DROP TABLE project_experiences;
     DROP TABLE plan_memory_refs;
     DROP TABLE project_memories;

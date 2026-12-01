@@ -43,6 +43,7 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   }) }),
   existing.extend({ type: z.literal('ActivateCharter'), payload: charterInput }),
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
+  existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('VerifyOutcome'), payload: z.strictObject({ goalId: id, outcomeId: id }) }),
   existing.extend({ type: z.literal('ProposeFixturePublication'), payload: z.strictObject({
     publicationId: id, goalId: id, revisionId: id, content: z.string().min(1).max(8_000).regex(/\S/), channelId: id,
@@ -185,15 +186,15 @@ export type PlanningInput = ProjectScope & {
   observations: SourceObservation[];
   memories: ProjectMemory[];
   authorizedGoalIds: string[];
+  planningDeferred: boolean;
   responsibility: { id: string; employeeId: string; generation: number };
 };
 
-export type Plan = {
-  goalId: string;
-  instruction: string;
-  justification: string;
-  units: number;
-};
+const planSchema = z.strictObject({
+  goalId: id, instruction: expectedValue.regex(/\S/), justification: expectedValue.regex(/\S/), units: positive,
+});
+export const planningResultSchema = z.union([planSchema, z.strictObject({ wait: description.max(160) })]);
+export type Plan = z.infer<typeof planSchema>;
 
 export type Execution = ProjectScope & {
   dispatchId: string;

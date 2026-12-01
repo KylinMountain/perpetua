@@ -182,14 +182,18 @@ export class Runtime {
   private async plan(): Promise<boolean> {
     const input = this.governance.claimPlanning();
     if (!input) return false;
-    let plan: Plan | { wait: string };
+    if (input.planningDeferred) {
+      this.governance.submitPlanning(input, undefined);
+      return true;
+    }
+    let plan: Plan | { wait: string } | undefined;
     try {
       plan = await this.planner(structuredClone({
         goals: input.goals, reasons: input.reasons, authorizedGoalIds: input.authorizedGoalIds, observations: input.observations,
         memories: input.memories,
       }));
     } catch {
-      plan = { wait: 'planning_error' };
+      plan = undefined;
     }
     this.governance.submitPlanning(input, plan);
     return true;
