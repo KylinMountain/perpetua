@@ -42,6 +42,8 @@ pnpm start employee schema
 
 The default database is `~/.perpetua/employee.sqlite`. Set `PERPETUA_EMPLOYEE_DB` to select an employee database, and `PERPETUA_CONTROL_PORT` to change the default port (7431). The daemon binds the token to `PERPETUA_OWNER_ID`, which defaults to `owner`. After creation, owner commands include the latest project `expectedVersion` returned by the control API. Each `commandId` is unique per authenticated owner.
 
+Open `http://127.0.0.1:7431/` to use the Employee Owner workbench in a browser, or open the Tauri desktop window after starting the daemon. See the [desktop setup](docs/p5-desktop.md) for custom ports and native builds.
+
 Use `CaptureIdea` to record an idea and `ConfirmCharter` to activate the project, accountable employee responsibility, first goal, and commitment in one transaction. The daemon lists captured ideas through `perpetual employee ideas`. The command schemas are available from `perpetual employee schema`.
 
 `employee inbox` shows unadopted ideas, current publication decisions, unresolved risks and the latest project briefs. `employee briefs [AFTER_SEQUENCE]` reads immutable operating reports on the charter's report cadence, including verified outputs, outcomes, commitments, measurement updates and budget exposure. After downtime the next report covers the unreported events and records how many report windows were skipped.

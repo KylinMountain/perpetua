@@ -21,6 +21,11 @@ jobs:
       - name: Compile the independent desktop window
         working-directory: desktop
         run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle
+      - name: Verify desktop endpoint policy
+        working-directory: desktop
+        run: |
+          rustc --edition=2021 --test src-tauri/src/endpoint.rs -o "$RUNNER_TEMP/desktop-endpoint-tests"
+          "$RUNNER_TEMP/desktop-endpoint-tests"
       - name: Install and upgrade the native Debian package
         working-directory: desktop
         run: |
@@ -47,31 +52,34 @@ jobs:
           # Xvfb has no physical GPU. WebKitGTK may otherwise leave the Tauri window blank.
           GDK_BACKEND=x11 WEBKIT_DISABLE_COMPOSITING_MODE=1 \
             xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- bash -euo pipefail -c '
-            export PERPETUAL_DB="$RUNNER_TEMP/desktop-state.sqlite"
-            export PERPETUAL_API_TOKEN=perpetual-native-window-test-token
-            node ../dist/cli.js daemon 4317 &
+            export PERPETUA_EMPLOYEE_DB="$RUNNER_TEMP/desktop-state.sqlite"
+            export PERPETUA_CONTROL_TOKEN=perpetua-native-window-test-token
+            export PERPETUA_CONTROL_PORT=17431
+            origin=http://127.0.0.1:$PERPETUA_CONTROL_PORT
+            node ../dist/cli.js employee start &
             daemon=$!
             trap "kill $daemon" EXIT
             for attempt in {1..40}; do
-              if curl -fsS http://127.0.0.1:4317/ >/dev/null 2>&1; then break; fi
+              if curl -fsS "$origin/" >/dev/null 2>&1; then break; fi
               sleep 0.25
             done
+            curl -fsS "$origin/" | grep -F "连接本机 Employee"
             desktop_log="$RUNNER_TEMP/perpetual-desktop.log"
             "$PERPETUAL_DESKTOP_EXECUTABLE" >"$desktop_log" 2>&1 &
             desktop=$!
             trap "kill $desktop $daemon 2>/dev/null || true" EXIT
             for attempt in {1..80}; do
-              if grep -Fxq "Perpetual dashboard loaded" "$desktop_log"; then break; fi
+              if grep -Fxq "Perpetua Employee workbench loaded" "$desktop_log"; then break; fi
               if ! kill -0 "$desktop"; then cat "$desktop_log"; exit 1; fi
               sleep 0.25
             done
             cat "$desktop_log"
-            grep -Fxq "Perpetual dashboard loaded" "$desktop_log"
+            grep -Fxq "Perpetua Employee workbench loaded" "$desktop_log"
             kill -TERM "$desktop"
             status=0
             wait "$desktop" || status=$?
             test "$status" -eq 0 || test "$status" -eq 143
-            curl -fsS -H "Authorization: Bearer $PERPETUAL_API_TOKEN" http://127.0.0.1:4317/api/report | jq -e ".tasks == []"
+            curl -fsS -H "Authorization: Bearer $PERPETUA_CONTROL_TOKEN" "$origin/v1/status" | jq -e ".projects == [] and .localNode.ready"
           '
   native-build:
     name: Tauri compile (${{ matrix.platform }})
