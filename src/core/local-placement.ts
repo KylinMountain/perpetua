@@ -4,7 +4,8 @@ import { timeAfter } from './domain.js';
 import type { FixtureTaskKind, ProjectScope } from './domain.js';
 
 export const localFixtureNodeId = 'local-fixture';
-const fixtureKinds: readonly FixtureTaskKind[] = ['fixtureValue', 'fixturePublication', 'fixtureMeasurement', 'fixtureCommitment', 'localDeployment'];
+const fixtureKinds: readonly FixtureTaskKind[] = ['fixtureValue', 'fixturePublication', 'fixtureMeasurement', 'fixtureCommitment',
+  'localDeployment', 'fixtureWorkRequest'];
 const offerLifetimeMs = 30_000;
 
 export type LocalNodeOffer = {

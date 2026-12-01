@@ -63,6 +63,14 @@ export function controlServer(governance: Governance, config: { ownerId: string;
   return createServer(async (request, response) => {
     try {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+      const work = /^\/v1\/work-requests\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/(accept|reject)$/.exec(url.pathname);
+      if (work && request.method === 'POST') {
+        request.resume();
+        const token = /^Bearer ([0-9a-f]{64})$/.exec(request.headers.authorization ?? '')?.[1];
+        const responseValue = work[2] === 'accept' ? 'accepted' : 'rejected';
+        const recorded = token !== undefined && governance.respondWorkRequest(config.ownerId, work[1], token, responseValue);
+        return json(response, recorded ? 200 : 403, recorded ? { response: responseValue } : { error: 'work_request_not_responded' });
+      }
       const transfer = /^\/v1\/responsibility-transfers\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/accept$/.exec(url.pathname);
       if (transfer && request.method === 'POST') {
         request.resume();

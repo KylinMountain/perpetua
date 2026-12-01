@@ -16,6 +16,7 @@ export const planningLeaseMs = 30_000;
 const goalKindSchema = z.enum(['achievement', 'maintenance', 'growth', 'research', 'recurring', 'exploratory']);
 
 const expectedValue = z.string().min(1).max(8_000);
+const workRole = z.enum(['chief_of_staff', 'product', 'engineering', 'operations', 'research', 'analytics', 'qa', 'infrastructure']);
 const financeReceiptInput = z.strictObject({
   sourceId: id, receiptId: id, revision: positive, currency: z.string().regex(/^[A-Z]{3}$/), occurredAt: nat,
   evidenceDigest: sha256, reading: z.discriminatedUnion('quality', [
@@ -54,6 +55,12 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('ActivateCharter'), payload: charterInput }),
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
   existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
+  existing.extend({ type: z.literal('ProposeWorkRequest'), payload: z.strictObject({
+    requestId: id, goalId: id, fromRole: workRole, toRole: workRole, deliverable: description,
+    expected: expectedValue, evidenceDigest: sha256, acceptanceDigest: sha256, deadline: positive,
+    maxUnits: positive, dependencies: z.array(id).max(8),
+  }) }),
+  existing.extend({ type: z.literal('CancelWorkRequest'), payload: z.strictObject({ requestId: id, reason: description }) }),
   existing.extend({ type: z.literal('RegisterLocalService'), payload: z.strictObject({ serviceId: id, goalId: id,
     verifyProcess: z.boolean().optional() }) }),
   existing.extend({ type: z.literal('RegisterLocalRelease'), payload: z.strictObject({
@@ -191,6 +198,7 @@ export type LocalDeploymentRequest = {
 export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId: string; revisionDigest: string }
   | { kind: 'fixtureMeasurement'; request: MeasurementRequest }
   | { kind: 'localDeployment'; request: LocalDeploymentRequest }
+  | { kind: 'fixtureWorkRequest'; requestId: string; expected: string }
   | { kind: 'fixtureCommitment'; expected: string; commitmentId: string }
   | (Extract<Criterion, { kind: 'dshText' }> & { commitmentId: string });
 export type FixtureTaskKind = TaskCriterion['kind'];

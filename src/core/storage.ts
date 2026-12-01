@@ -983,6 +983,49 @@ const migrations = [
       AND length(d.health_evidence_digest)=64 AND d.health_evidence_digest NOT GLOB '*[^a-f0-9]*')
   BEGIN SELECT RAISE(ABORT, 'local service requires process health evidence'); END;
   `,
+  `
+  CREATE TABLE work_requests (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id TEXT NOT NULL,project_id TEXT NOT NULL,id TEXT NOT NULL,goal_id TEXT NOT NULL,goal_version INTEGER NOT NULL,
+    charter_revision INTEGER NOT NULL,responsibility_generation INTEGER NOT NULL,from_role TEXT NOT NULL,to_role TEXT NOT NULL CHECK(from_role<>to_role),
+    deliverable TEXT NOT NULL,expected TEXT NOT NULL,evidence_digest TEXT NOT NULL,acceptance_digest TEXT NOT NULL,
+    deadline INTEGER NOT NULL,max_units INTEGER NOT NULL CHECK(max_units>0),depth INTEGER NOT NULL CHECK(depth BETWEEN 1 AND 3),
+    created_at INTEGER NOT NULL CHECK(created_at<deadline),response TEXT CHECK(response IN ('accepted','rejected')),responded_at INTEGER,
+    task_id TEXT UNIQUE,evaluation_id TEXT UNIQUE,cancelled_at INTEGER,cancel_reason TEXT,expired_at INTEGER,
+    CHECK((response IS NULL)=(responded_at IS NULL)),CHECK((cancelled_at IS NULL)=(cancel_reason IS NULL)),
+    CHECK(task_id IS NULL OR (response IS NOT NULL AND response='accepted')),CHECK(evaluation_id IS NULL OR task_id IS NOT NULL),
+    UNIQUE(owner_id,id),UNIQUE(owner_id,acceptance_digest),UNIQUE(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,goal_id) REFERENCES goals(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,task_id) REFERENCES tasks(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,evaluation_id) REFERENCES evaluations(owner_id,project_id,id)
+  ) STRICT;
+  CREATE INDEX work_requests_schedulable ON work_requests(deadline,sequence) WHERE response='accepted' AND task_id IS NULL AND cancelled_at IS NULL;
+  CREATE TABLE work_request_dependencies (
+    owner_id TEXT NOT NULL,project_id TEXT NOT NULL,request_id TEXT NOT NULL,dependency_id TEXT NOT NULL,
+    PRIMARY KEY(owner_id,project_id,request_id,dependency_id),
+    FOREIGN KEY(owner_id,project_id,request_id) REFERENCES work_requests(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,dependency_id) REFERENCES work_requests(owner_id,project_id,id)
+  ) STRICT;
+  CREATE TRIGGER work_request_dependencies_acyclic BEFORE INSERT ON work_request_dependencies
+  WHEN NOT EXISTS (SELECT 1 FROM work_requests w JOIN work_requests p ON p.owner_id=w.owner_id AND p.project_id=w.project_id
+    WHERE w.owner_id=NEW.owner_id AND w.project_id=NEW.project_id AND w.id=NEW.request_id AND p.id=NEW.dependency_id
+      AND p.sequence<w.sequence AND p.depth<w.depth AND w.response IS NULL AND w.cancelled_at IS NULL)
+  BEGIN SELECT RAISE(ABORT, 'work request dependency must be an earlier assignment of lower depth'); END;
+  CREATE TRIGGER work_request_dependencies_immutable BEFORE UPDATE ON work_request_dependencies
+  BEGIN SELECT RAISE(ABORT, 'work request dependencies are immutable'); END;
+  CREATE TRIGGER work_request_dependencies_retained BEFORE DELETE ON work_request_dependencies
+  BEGIN SELECT RAISE(ABORT, 'work request dependencies are immutable'); END;
+  CREATE TRIGGER work_request_design_immutable BEFORE UPDATE OF sequence,owner_id,project_id,id,goal_id,goal_version,charter_revision,
+    responsibility_generation,from_role,to_role,deliverable,expected,evidence_digest,acceptance_digest,deadline,max_units,depth,created_at ON work_requests
+  BEGIN SELECT RAISE(ABORT, 'work request design is immutable'); END;
+  CREATE TRIGGER work_request_response_immutable BEFORE UPDATE OF response,responded_at ON work_requests WHEN OLD.response IS NOT NULL
+  BEGIN SELECT RAISE(ABORT, 'work request response is immutable'); END;
+  CREATE TRIGGER work_request_requires_verified_delivery BEFORE UPDATE OF evaluation_id ON work_requests
+  WHEN OLD.evaluation_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM evaluations e WHERE e.id=NEW.evaluation_id
+    AND e.owner_id=NEW.owner_id AND e.project_id=NEW.project_id AND e.task_id=NEW.task_id AND e.verdict='accepted'
+    AND e.recorded_at<NEW.deadline AND NEW.cancelled_at IS NULL)
+  BEGIN SELECT RAISE(ABORT, 'work request requires verified delivery before its deadline'); END;
+  `,
 ];
 
 export class Storage {
