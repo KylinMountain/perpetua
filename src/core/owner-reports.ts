@@ -7,6 +7,7 @@ import { projectFinance } from './finance.js';
 import { projectExperiments } from './fixture-experiments.js';
 import { projectDeployments } from './local-deployments.js';
 import { projectWorkRequests } from './work-requests.js';
+import { pendingSupportReviews } from './customer-feedback.js';
 
 export function scheduleProjectBrief(db: DatabaseSync, scope: ProjectScope, intervalMs: number, now: number) {
   db.prepare(`INSERT INTO project_brief_schedule (owner_id,project_id,interval_ms,next_at) VALUES (?,?,?,?)
@@ -106,6 +107,7 @@ export function produceProjectBrief(db: DatabaseSync, now: number) {
   const snapshot = {
     title: row.title, state: row.state, verifiedOutputs, outcomes, fulfilledCommitments, pendingCommitments, closedCommitments, measurementUpdates,
     pendingDecisions: pendingOwnerDecisions(db, ownerId, now, projectId),
+    pendingSupportReviews: pendingSupportReviews(db, ownerId, projectId),
     risks: ownerRiskSnapshot(db, ownerId, now, projectId),
     budget: budgetSummary(db, row),
     finance: projectFinance(db, row),

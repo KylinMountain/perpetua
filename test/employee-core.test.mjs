@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -386,7 +386,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (32, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (33, 0)');
   } finally {
     reopened.close();
   }
@@ -2331,6 +2331,8 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
   // Re-create the v13 disk shape, where the original claim was kept only in outbox.
   initial.db.exec(`DROP TRIGGER dispatch_state_guard;
     DROP TRIGGER task_state_guard;
+    DROP TABLE customer_feedback_reviews;
+    DROP TABLE customer_feedback;
     DROP TABLE dsh_work_request_mandates;
     DROP TABLE work_request_dependencies;
     DROP TABLE work_requests;
@@ -2437,7 +2439,7 @@ test('Owner inbox separates pending decisions and risks from immutable periodic 
     assert.equal(inbox.risks.unknownPublications[0].publicationId, 'pub-b');
     assert.equal(inbox.risks.overdueCommitments.length, 1);
     assert.deepEqual(kernel.inbox('other'), {
-      ideas: [], pendingDecisions: [], latestBriefs: [],
+      ideas: [], pendingDecisions: [], latestBriefs: [], pendingSupportReviews: [],
       risks: { unknownDispatches: [], unknownPublications: [], overdueCommitments: [] },
     });
     const events = kernel.events('owner', 0).length;

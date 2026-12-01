@@ -55,6 +55,13 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('ActivateCharter'), payload: charterInput }),
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
   existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
+  existing.extend({ type: z.literal('RecordCustomerFeedback'), payload: z.strictObject({
+    feedbackId: id, sourceId: id, externalRefDigest: sha256, evidenceDigest: sha256, observedAt: nat,
+    topic: z.enum(['bug', 'feature_request', 'question', 'complaint', 'refund', 'external_commitment']), summary: description.max(1000),
+  }) }),
+  existing.extend({ type: z.literal('ReviewCustomerFeedback'), payload: z.strictObject({
+    feedbackId: id, revision: positive, disposition: z.enum(['candidate', 'parked', 'dismissed']), reason: description.max(1000),
+  }) }),
   existing.extend({ type: z.literal('ProposeWorkRequest'), payload: z.strictObject({
     requestId: id, goalId: id, fromRole: workRole, toRole: workRole, deliverable: description,
     expected: expectedValue, evidenceDigest: sha256, acceptanceDigest: sha256, deadline: positive,

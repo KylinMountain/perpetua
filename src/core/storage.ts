@@ -1050,6 +1050,38 @@ const migrations = [
       AND NOT EXISTS (SELECT 1 FROM commitment_windows w WHERE w.owner_id=c.owner_id AND w.project_id=c.project_id AND w.commitment_id=c.id)
       AND NOT EXISTS (SELECT 1 FROM measurement_specs m WHERE m.owner_id=c.owner_id AND m.project_id=c.project_id AND m.commitment_id=c.id);
   `,
+  `
+  CREATE TABLE customer_feedback (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL,project_id TEXT NOT NULL,id TEXT NOT NULL,
+    source_id TEXT NOT NULL,external_ref_digest TEXT NOT NULL,evidence_digest TEXT NOT NULL,receipt_digest TEXT NOT NULL,
+    topic TEXT NOT NULL CHECK(topic IN ('bug','feature_request','question','complaint','refund','external_commitment')),
+    summary TEXT NOT NULL,observed_at INTEGER NOT NULL,captured_at INTEGER NOT NULL CHECK(captured_at>=observed_at),
+    UNIQUE(owner_id,project_id,id),UNIQUE(owner_id,source_id,external_ref_digest),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  CREATE INDEX customer_feedback_owner_cursor ON customer_feedback(owner_id,sequence);
+  CREATE TABLE customer_feedback_reviews (
+    owner_id TEXT NOT NULL,project_id TEXT NOT NULL,feedback_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>0),disposition TEXT NOT NULL CHECK(disposition IN ('candidate','parked','dismissed')),
+    reason TEXT NOT NULL,reviewed_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,project_id,feedback_id,revision),
+    FOREIGN KEY(owner_id,project_id,feedback_id) REFERENCES customer_feedback(owner_id,project_id,id)
+  ) STRICT;
+  CREATE TRIGGER customer_feedback_immutable BEFORE UPDATE ON customer_feedback
+  BEGIN SELECT RAISE(ABORT, 'feedback receipt is immutable'); END;
+  CREATE TRIGGER customer_feedback_retained BEFORE DELETE ON customer_feedback
+  BEGIN SELECT RAISE(ABORT, 'feedback receipt is immutable'); END;
+  CREATE TRIGGER customer_feedback_review_immutable BEFORE UPDATE ON customer_feedback_reviews
+  BEGIN SELECT RAISE(ABORT, 'feedback review is immutable'); END;
+  CREATE TRIGGER customer_feedback_review_retained BEFORE DELETE ON customer_feedback_reviews
+  BEGIN SELECT RAISE(ABORT, 'feedback review is immutable'); END;
+  CREATE TRIGGER customer_feedback_review_guard BEFORE INSERT ON customer_feedback_reviews
+  WHEN (NEW.revision>1 AND NOT EXISTS (SELECT 1 FROM customer_feedback_reviews r WHERE r.owner_id=NEW.owner_id AND r.project_id=NEW.project_id
+    AND r.feedback_id=NEW.feedback_id AND r.revision=NEW.revision-1 AND r.disposition='parked'))
+    OR (NEW.disposition='candidate' AND NOT EXISTS (SELECT 1 FROM customer_feedback f WHERE f.owner_id=NEW.owner_id
+      AND f.project_id=NEW.project_id AND f.id=NEW.feedback_id AND f.topic IN ('bug','feature_request')))
+  BEGIN SELECT RAISE(ABORT, 'feedback review is outside its allowed lifecycle'); END;
+  `,
 ];
 
 export class Storage {

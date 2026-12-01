@@ -28,7 +28,7 @@ perpetual employee ideas|inbox
 perpetual employee schema [owner-command|node-event|fixture-source-event]
 perpetual employee sources
 perpetual employee ingest SOURCE_ID EVENT_JSON
-perpetual employee audit|events|reports|briefs|finance|observations|attention|memories [AFTER_SEQUENCE]
+perpetual employee audit|events|reports|briefs|finance|feedback|observations|attention|memories [AFTER_SEQUENCE]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
@@ -216,6 +216,7 @@ export async function employee([action, argument, eventPath]: string[]): Promise
     case 'reports':
     case 'briefs':
     case 'finance':
+    case 'feedback':
     case 'attention':
     case 'memories':
     case 'observations':

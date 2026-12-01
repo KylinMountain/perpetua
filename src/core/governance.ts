@@ -22,6 +22,7 @@ import { deploymentRequest, deploymentUnits, localDeployment, manifestDigest, ma
 import type { Deployment, LocalDeploymentProbe } from './local-deployments.js';
 import { dshRequestMandate, eligibleWorkRequests, projectWorkRequests, proposeWorkRequest, respondToWorkRequest,
   taskWorkRequest } from './work-requests.js';
+import { feedbackReceipts, pendingSupportReviews, recordCustomerFeedback, reviewCustomerFeedback } from './customer-feedback.js';
 import type { WorkRequestRow } from './work-requests.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
@@ -1438,9 +1439,14 @@ export class Governance {
     return {
       ideas: this.ideas(ownerId).filter(idea => idea.convertedProjectId === null),
       pendingDecisions: pendingOwnerDecisions(this.storage.db, ownerId, now),
+      pendingSupportReviews: pendingSupportReviews(this.storage.db, ownerId),
       risks: ownerRiskSnapshot(this.storage.db, ownerId, now),
       latestBriefs: latestProjectBriefs(this.storage.db, ownerId),
     };
+  }
+
+  feedback(ownerId: string, after: number, limit = 100) {
+    return feedbackReceipts(this.storage.db, ownerId, after, limit);
   }
 
   produceDueBrief(): boolean {
@@ -1600,6 +1606,19 @@ export class Governance {
       return deny('responsibility_transfer_pending');
     }
     switch (command.type) {
+      case 'RecordCustomerFeedback':
+      case 'ReviewCustomerFeedback': {
+        if (project.state === 'draft') return deny('project_not_activated');
+        const recording = command.type === 'RecordCustomerFeedback';
+        const result = recording ? recordCustomerFeedback(db, scope, command.payload, now) : reviewCustomerFeedback(db, scope, command.payload, now);
+        if (result.state === 'denied') return deny(result.reason);
+        if (result.state === 'duplicate') {
+          return { verdict: 'allow', reason: 'feedback_already_recorded', entityVersion: project.version, unchanged: true };
+        }
+        this.recordEvent(scope, recording ? 'feedback.captured' : 'feedback.reviewed', result.feedbackId,
+          recording ? { topic: command.payload.topic } : { disposition: command.payload.disposition, revision: command.payload.revision }, now);
+        return { verdict: 'allow', reason: recording ? 'feedback_captured' : 'feedback_reviewed', entityVersion: project.version, unchanged: true };
+      }
       case 'ProposeWorkRequest': {
         if (project.state !== 'active') return deny('project_not_active');
         const goal = this.goals(scope).find(item => item.id === command.payload.goalId && !item.achieved);

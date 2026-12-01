@@ -133,6 +133,8 @@ export function controlServer(governance: Governance, config: { ownerId: string;
             return json(response, 200, { briefs: governance.briefs(config.ownerId, cursor(url)) });
           case '/v1/finance':
             return json(response, 200, { receipts: governance.finance(config.ownerId, cursor(url)), shared: governance.sharedFinance(config.ownerId) });
+          case '/v1/feedback':
+            return json(response, 200, { feedback: governance.feedback(config.ownerId, cursor(url)) });
           case '/v1/attention':
             return json(response, 200, { policy: governance.attentionPolicy(config.ownerId),
               digests: governance.attention(config.ownerId, cursor(url)) });
