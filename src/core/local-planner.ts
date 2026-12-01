@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
-import type { Plan, PlanningInput, ProjectScope } from './domain.js';
+import type { OwnerCommand, Plan, PlanningInput, ProjectScope } from './domain.js';
 
 const dayMs = 86_400_000;
 const maxBytes = 65_536;
@@ -26,6 +26,33 @@ export function localPlannerWindow(db: DatabaseSync, { ownerId, projectId }: Pro
   const usedCalls = Number(db.prepare(`SELECT count(*) AS used FROM local_planner_calls
     WHERE owner_id=? AND project_id=? AND started_at>=? AND started_at<?`).get(ownerId, projectId, dayStart, resetAt)?.used);
   return { usedCalls, resetAt };
+}
+
+type AllowanceObservation = Extract<OwnerCommand, { type: 'RecordLocalPlanningAllowance' }>['payload'];
+type AllowanceRow = { observedAt: number; validUntil: number; version: number; evidenceDigest: string;
+  readingState: 'known' | 'unknown'; limitCalls: number | null };
+
+export function localPlanningAllowance(db: DatabaseSync, ownerId: string, now: number) {
+  const row = db.prepare(`SELECT observed_at AS observedAt,valid_until AS validUntil,version,evidence_digest AS evidenceDigest,
+    reading_state AS readingState,limit_calls AS limitCalls FROM local_planning_allowances WHERE owner_id=?`).get(ownerId) as AllowanceRow | undefined;
+  if (!row) return;
+  const usedCalls = Number(db.prepare('SELECT count(*) AS used FROM local_planner_calls WHERE owner_id=? AND started_at>=?')
+    .get(ownerId, row.observedAt)?.used);
+  const status = row.validUntil <= now ? 'expired' : row.limitCalls === null ? 'unknown'
+    : usedCalls >= row.limitCalls ? 'exhausted' : 'available';
+  return { ...row, usedCalls, status };
+}
+
+export function recordLocalPlanningAllowance(db: DatabaseSync, ownerId: string, observation: AllowanceObservation, now: number) {
+  const { observedAt, validUntil, evidenceDigest, reading } = observation;
+  if (observedAt > now || validUntil <= now) return 'local_planning_allowance_time_invalid';
+  const updated = db.prepare(`INSERT INTO local_planning_allowances VALUES (?,?,?,?,1,?,?)
+    ON CONFLICT(owner_id) DO UPDATE SET observed_at=excluded.observed_at,valid_until=excluded.valid_until,
+      evidence_digest=excluded.evidence_digest,reading_state=excluded.reading_state,limit_calls=excluded.limit_calls,
+      version=local_planning_allowances.version+1 WHERE local_planning_allowances.observed_at<excluded.observed_at`);
+  return updated.run(ownerId, observedAt, validUntil, evidenceDigest, reading.state,
+    reading.state === 'known' ? reading.remainingCalls : reading.conservativeCalls ?? null).changes
+    ? undefined : 'local_planning_allowance_not_newer';
 }
 
 export function loopbackModelPlanner(port: number): LocalModelPlanner {

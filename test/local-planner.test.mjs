@@ -93,3 +93,76 @@ test('local model selects only a scoped goal, retains daily debits across restar
   assert.equal(kernel.status('owner')[0].localPlanner.usedCalls, 1);
   assert.equal(kernel.events('owner', 0).filter(event => event.type === 'planning.model_call_reserved').length, 2);
 });
+
+test('a shared model allowance fails closed, admits atomically and fences stale observations', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'perpetua-planning-allowance-'));
+  const path = join(dir, 'employee.sqlite');
+  const primary = await Storage.open(path);
+  const second = await Storage.open(path);
+  t.after(() => { primary.close(); second.close(); rmSync(dir, { recursive: true, force: true }); });
+  let now = 1_000;
+  const clock = { now: () => now };
+  const kernel = new Governance(primary, clock);
+  const peer = new Governance(second, clock);
+  let version = 0;
+  let serial = 0;
+  const send = (projectId, type, payload, verdict = 'allow') => {
+    const result = kernel.command('owner', { type, payload, projectId, version: 1, commandId: `allowance-${++serial}`,
+      ...(version ? { expectedVersion: version } : {}) });
+    assert.equal(result.verdict, verdict, result.reason);
+    if (result.verdict === 'allow') version = result.entityVersion;
+    return result;
+  };
+  for (const projectId of ['garden', 'studio']) {
+    version = 0;
+    send(projectId, 'CreateProject', { title: projectId, workspace: '/fixture' });
+    send(projectId, 'ActivateCharter', { purpose: 'Share planner allowance', reportIntervalMs: 60_000 });
+    send(projectId, 'SetBudget', { units: 3 });
+    send(projectId, 'SetGoal', { goalId: 'goal', title: 'Goal', baseline: 'None', target: 'Evidence', reviewIntervalMs: 1_000,
+      criteria: { kind: 'fixtureValue', expected: 'Expected' } });
+    send(projectId, 'GrantMandate', { goalId: 'goal', action: 'fixture.write', maxUnits: 1, expiresAt: 10_000 });
+    send(projectId, 'ConfigureLocalPlanner', { model: 'fixture', maxCallsPerDay: 5, expiresAt: 10_000 });
+  }
+  const allowance = (reading, validUntil = 2_000, observedAt = now, verdict = 'allow') => send('studio', 'RecordLocalPlanningAllowance',
+    { reading, observedAt, validUntil, evidenceDigest: 'a'.repeat(64) }, verdict);
+  const hold = (governance, input, reason) => {
+    const admission = governance.admitLocalPlanning(input, true);
+    assert.equal(admission.mode, 'hold');
+    assert.equal(admission.hold.reason, reason);
+    governance.holdPlanning(input, admission.hold);
+  };
+  allowance({ state: 'unknown' });
+  hold(kernel, kernel.claimPlanning(), 'local_planning_allowance_unknown');
+  hold(peer, peer.claimPlanning(), 'local_planning_allowance_unknown');
+  assert.equal(kernel.planningAllowance('owner').usedCalls, 0);
+  assert.equal(kernel.planningAllowance('another-owner'), null);
+
+  now++;
+  allowance({ state: 'unknown', conservativeCalls: 1 });
+  const garden = kernel.claimPlanning(), studio = peer.claimPlanning();
+  assert.notEqual(garden.projectId, studio.projectId);
+  const admitted = kernel.admitLocalPlanning(garden, true);
+  assert.equal(admitted.mode, 'model');
+  hold(peer, studio, 'local_planning_allowance_exhausted');
+  assert.equal(kernel.planningAllowance('owner').usedCalls, 1);
+  assert.equal(kernel.localPlanningMayContinue(garden, admitted.version), true);
+  assert.equal(allowance({ state: 'known', remainingCalls: 0 }, 2_000, now, 'deny').reason, 'local_planning_allowance_not_newer');
+  now++;
+  allowance({ state: 'known', remainingCalls: 0 });
+  assert.equal(kernel.localPlanningMayContinue(garden, admitted.version), false);
+  kernel.holdPlanning(garden, { reason: 'local_planner_context_changed' });
+  hold(peer, peer.claimPlanning(), 'local_planning_allowance_exhausted');
+  hold(kernel, kernel.claimPlanning(), 'local_planning_allowance_exhausted');
+
+  now++;
+  allowance({ state: 'known', remainingCalls: 5 }, now + 1);
+  const expiring = kernel.claimPlanning();
+  const last = kernel.admitLocalPlanning(expiring, true);
+  assert.equal(last.mode, 'model');
+  now++;
+  assert.equal(kernel.localPlanningMayContinue(expiring, last.version), false);
+  hold(peer, peer.claimPlanning(), 'local_planning_allowance_expired');
+  assert.equal(kernel.planningAllowance('owner').status, 'expired');
+  assert.deepEqual(primary.db.prepare('SELECT allowance_version FROM local_planner_calls ORDER BY started_at').all()
+    .map(item => item.allowance_version), [2, 4]);
+});

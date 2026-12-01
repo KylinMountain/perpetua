@@ -17,7 +17,7 @@ import { exclusiveFixtureSourceStatus, fixtureObservations, fixtureSources, inge
 import { acceptsLocalTask, allowsLocalProject, holdLocalPlacement, isFreshLocalOffer, localFixtureNode,
   localFixtureNodeId, localPlacement, localProjectGrant, placedCapacity, setLocalPlacementState } from './local-placement.js';
 import type { LocalNode } from './local-placement.js';
-import { localPlannerGrant, localPlannerWindow } from './local-planner.js';
+import { localPlannerGrant, localPlannerWindow, localPlanningAllowance, recordLocalPlanningAllowance } from './local-planner.js';
 import { deploymentRequest, deploymentUnits, localDeployment, manifestDigest, matchesDeployment, projectDeployments } from './local-deployments.js';
 import type { Deployment, LocalDeploymentProbe } from './local-deployments.js';
 import { dshRequestMandate, eligibleWorkRequests, projectWorkRequests, proposeWorkRequest, respondToWorkRequest,
@@ -419,10 +419,14 @@ export class Governance {
       }
       const window = localPlannerWindow(db, input, now);
       if (window.usedCalls >= grant.maxCallsPerDay) return hold('local_planner_daily_limit', window.resetAt);
-      const charged = db.prepare(`INSERT INTO local_planner_calls VALUES (?,?,?,?,?,?) ON CONFLICT(claim_token) DO NOTHING`)
-        .run(input.token, input.ownerId, input.projectId, grant.model, grant.version, now);
+      const allowance = localPlanningAllowance(db, input.ownerId, now);
+      if (allowance && allowance.status !== 'available') return hold(`local_planning_allowance_${allowance.status}`);
+      const charged = db.prepare(`INSERT INTO local_planner_calls(claim_token,owner_id,project_id,model,grant_version,started_at,allowance_version)
+        VALUES (?,?,?,?,?,?,?) ON CONFLICT(claim_token) DO NOTHING`)
+        .run(input.token, input.ownerId, input.projectId, grant.model, grant.version, now, allowance?.version ?? null);
       if (!charged.changes) return hold('local_planner_claim_already_used');
-      this.recordEvent(input, 'planning.model_call_reserved', input.token, { model: grant.model, grantVersion: grant.version }, now);
+      this.recordEvent(input, 'planning.model_call_reserved', input.token, { model: grant.model, grantVersion: grant.version,
+        allowanceVersion: allowance?.version ?? null }, now);
       return { mode: 'model', model: grant.model, version: grant.version };
     });
   }
@@ -434,8 +438,18 @@ export class Governance {
     if (!grant || grant.version !== grantVersion || grant.revokedAt !== null || grant.expiresAt <= now) return false;
     if (!db.prepare(`SELECT 1 FROM wakeups WHERE owner_id=? AND project_id=? AND claim_token=? AND claim_expires_at>?`)
       .get(input.ownerId, input.projectId, input.token, now)) return false;
+    const reserved = db.prepare('SELECT allowance_version FROM local_planner_calls WHERE claim_token=? AND owner_id=? AND project_id=?')
+      .get(input.token, input.ownerId, input.projectId);
+    if (reserved) {
+      const allowance = db.prepare('SELECT version,valid_until FROM local_planning_allowances WHERE owner_id=?').get(input.ownerId);
+      if (reserved.allowance_version !== (allowance?.version ?? null) || (allowance && Number(allowance.valid_until) <= now)) return false;
+    }
     return !this.planningContextChange(input, now) && input.goals.every(goal =>
       !input.authorizedGoalIds.includes(goal.id) || !!this.mandate(input, goal.id, now, goal.criteria.kind));
+  }
+
+  planningAllowance(ownerId: string) {
+    return localPlanningAllowance(this.storage.db, ownerId, this.clock.now()) ?? null;
   }
 
   private finishPlanning(input: PlanningInput, rawResult: unknown, timedOut: boolean, hold?: PlanningHold): boolean {
@@ -1654,6 +1668,13 @@ export class Governance {
       this.recordEvent(scope, 'portfolio.budget_set', command.commandId, { units }, now);
       this.wakePortfolio(ownerId, now, 'portfolio_budget_changed');
       return { verdict: 'allow', reason: 'portfolio_budget_set', entityVersion: project.version, unchanged: true };
+    }
+    if (command.type === 'RecordLocalPlanningAllowance') {
+      const error = recordLocalPlanningAllowance(db, ownerId, command.payload, now);
+      if (error) return deny(error);
+      this.recordEvent(scope, 'planning.allowance_recorded', command.commandId, command.payload, now);
+      this.wakePortfolio(ownerId, now, 'local_planning_allowance_recorded');
+      return { verdict: 'allow', reason: 'local_planning_allowance_recorded', entityVersion: project.version, unchanged: true };
     }
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);

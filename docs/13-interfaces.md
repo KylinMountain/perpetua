@@ -61,6 +61,8 @@ Owner 可用 `ConfigureOwnerAttention` 开启本地待审批摘要。命令校�
 
 Owner 用 `SetPortfolioBudget` 设置所有项目共用的模拟用量上限，参数为非负整数 `units`。命令使用所属项目当前的 `expectedVersion`，写入后唤醒该 Owner 的活跃项目。执行须同时满足项目上限与组合上限。若下调上限后当前敞口超限，系统拒绝新增预留和未启动的派发，保留在途记录及未知费用。`GET /v1/status` 和 `perpetual employee status` 返回 `portfolioBudget`，包括 `limitUnits`、`settledUnits`、`heldUnits`、`unknownUnits` 和 `committedUnits`。`limitUnits` 为 `null` 表示尚未设置组合上限。
 
+Owner 用 `RecordLocalPlanningAllowance` 录入多个项目共享的本机规划额度证据。参数为 `observedAt`、`validUntil`、`evidenceDigest` 和 `reading`。已知余额用 `{ state: 'known', remainingCalls }`，未知余额用 `{ state: 'unknown' }`，Owner 可显式提供 `conservativeCalls`。启用后，余额未知且无保守额度、余额耗尽或观测过期时，本机模型调用暂停。`status` 的 `planningAllowance` 显示来源摘要、观测时间、有效期、共享用量和状态。现有项目授权与日限继续检查。
+
 Owner 用 `RecordFinanceReceipt` 登记项目财务回执。`sourceId` 与 `receiptId` 在 Owner 范围内标识同一回执，`revision` 从 1 连续递增。每版记录 `currency`、`kind`（`income`、`direct_cost`、`income_refund` 或 `cost_refund`）、`occurredAt`、`evidenceDigest` 和 `reading`。已知金额用非负整数最小货币单位 `amountMinor`，未知金额使用 `quality: unknown`。`perpetual employee finance [AFTER_SEQUENCE]` 按游标读取历史版本。项目状态和经营报告按币种汇总最新版本，金额以十进制字符串保存精度，未知记录数与已知净额单列。
 
 Owner 用 `RecordCustomerFeedback` 登记已有项目的反馈摘要，提交 `feedbackId`、`sourceId`、`externalRefDigest`、`evidenceDigest`、`observedAt`、`topic` 和 `summary`。使用去标识的简述。入库过滤常见邮箱、号码、IPv4、链接和若干凭据格式。`ReviewCustomerFeedback` 接收 `feedbackId`、`revision`、`disposition`、`reason`，首次裁决从 1 开始，暂缓可续审。`perpetual employee feedback [AFTER_SEQUENCE]` 按收件游标返回最新裁决，裁决变化也可从 `events` 读取。投诉、退款和对外承诺单列在 Owner 收件箱。

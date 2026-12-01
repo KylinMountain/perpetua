@@ -125,6 +125,7 @@ export function controlServer(governance: Governance, config: { ownerId: string;
             return json(response, 200, {
               projects: governance.status(config.ownerId), localNode: governance.localCapacity(),
               portfolioBudget: governance.portfolioBudget(config.ownerId),
+              planningAllowance: governance.planningAllowance(config.ownerId),
             });
           case '/v1/ideas':
             return json(response, 200, { ideas: governance.ideas(config.ownerId) });

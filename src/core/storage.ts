@@ -1130,6 +1130,16 @@ const migrations = [
   CREATE TRIGGER owner_message_retained BEFORE DELETE ON owner_messages
   BEGIN SELECT RAISE(ABORT, 'owner message evidence is immutable'); END;
   `,
+  `
+  CREATE TABLE local_planning_allowances (
+    owner_id TEXT PRIMARY KEY, observed_at INTEGER NOT NULL,valid_until INTEGER NOT NULL CHECK(valid_until>observed_at),
+    evidence_digest TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
+    reading_state TEXT NOT NULL CHECK(reading_state IN ('known','unknown')),limit_calls INTEGER CHECK(limit_calls>=0),
+    CHECK(reading_state='unknown' OR limit_calls IS NOT NULL)
+  ) STRICT;
+  ALTER TABLE local_planner_calls ADD COLUMN allowance_version INTEGER CHECK(allowance_version>0);
+  CREATE INDEX local_planner_calls_owner_window ON local_planner_calls(owner_id,started_at);
+  `,
 ];
 
 export class Storage {
