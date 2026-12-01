@@ -673,18 +673,37 @@ export class Governance {
   }
 
   dshExecutionMayContinue(execution: Execution): boolean {
-    return !!this.storage.db.prepare(`SELECT 1 FROM dispatches
-      WHERE id=? AND owner_id=? AND project_id=? AND operation_id=? AND lease_epoch=? AND lease_owner=?
-        AND lease_expires_at>? AND state='running' AND stop_requested_at IS NULL`)
+    const now = this.clock.now();
+    const row = this.storage.db.prepare(`SELECT t.goal_id,t.mandate_version,t.reserve_units FROM dispatches d
+      JOIN tasks t ON t.id=d.task_id
+      WHERE d.id=? AND d.owner_id=? AND d.project_id=? AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=?
+        AND d.lease_expires_at>? AND d.state='running' AND d.stop_requested_at IS NULL`)
       .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId,
-        execution.epoch, execution.leaseOwner, this.clock.now());
+        execution.epoch, execution.leaseOwner, now) as Pick<DispatchRow, 'goal_id' | 'mandate_version' | 'reserve_units'> | undefined;
+    return !!row && this.dshMandateIsCurrent(execution, row, now);
+  }
+
+  private dshMandateIsCurrent(scope: Scope, row: Pick<DispatchRow, 'goal_id' | 'mandate_version' | 'reserve_units'>, now: number) {
+    const mandate = this.mandate(scope, row.goal_id, now, 'dshText');
+    return mandate?.version === row.mandate_version && Number(mandate.max_units) >= row.reserve_units;
+  }
+
+  private requestDshStops(scope: Scope, goalId: string | null, reason: string, now: number) {
+    for (const row of this.storage.db.prepare(`UPDATE dispatches SET stop_requested_at=?
+      WHERE owner_id=? AND project_id=? AND state='running' AND stop_requested_at IS NULL
+        AND task_id IN (SELECT id FROM tasks WHERE owner_id=? AND project_id=? AND (? IS NULL OR goal_id=?)
+          AND json_extract(criteria,'$.kind')='dshText')
+      RETURNING id`).all(now, scope.ownerId, scope.projectId, scope.ownerId, scope.projectId, goalId, goalId)) {
+      this.recordEvent(scope, 'dispatch.stop_requested', String(row.id), { reason }, now);
+    }
   }
 
   submitExecution(execution: Execution, result: ExecutionResult): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
-      const row = db.prepare(`SELECT d.task_id AS taskId,d.dsh_session_id,d.stop_requested_at,json_extract(t.criteria,'$.kind') AS kind
+      const row = db.prepare(`SELECT d.task_id AS taskId,d.dsh_session_id,d.stop_requested_at,
+          t.goal_id,t.mandate_version,t.reserve_units,json_extract(t.criteria,'$.kind') AS kind
         FROM dispatches d JOIN tasks t ON t.id=d.task_id
         WHERE d.id=? AND d.owner_id=? AND d.project_id=?
         AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=? AND d.lease_expires_at>? AND d.state='running'`)
@@ -696,7 +715,9 @@ export class Governance {
       if (placement?.state !== 'held' || placement.nodeId !== execution.placement.nodeId
         || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
       const taskId = String(row.taskId);
-      if (row.stop_requested_at !== null) {
+      if (row.stop_requested_at !== null || (execution.dshText && !this.dshMandateIsCurrent(execution, {
+        goal_id: String(row.goal_id), mandate_version: Number(row.mandate_version), reserve_units: Number(row.reserve_units),
+      }, now))) {
         this.markUnknown(execution, execution.dispatchId, taskId, now,
           result.state === 'succeeded' || result.localStopped === true);
         return true;
@@ -1081,6 +1102,7 @@ export class Governance {
             expires_at=excluded.expires_at, revoked_at=NULL, version=mandates.version+1`)
           .run(ownerId, projectId, mandate.goalId, mandate.action, mandate.maxUnits, mandate.expiresAt);
         this.cancelQueuedForGoal(scope, mandate.goalId, 'mandate_changed', now, true);
+        this.requestDshStops(scope, mandate.goalId, 'mandate_changed', now);
         break;
       }
       case 'RevokeMandate':
@@ -1088,13 +1110,7 @@ export class Governance {
           WHERE owner_id=? AND project_id=? AND goal_id=? AND revoked_at IS NULL`)
           .run(now, ownerId, projectId, command.payload.goalId).changes) return deny('active_mandate_not_found');
         this.cancelQueuedForGoal(scope, command.payload.goalId, 'mandate_revoked', now, true);
-        for (const row of db.prepare(`UPDATE dispatches SET stop_requested_at=?
-          WHERE owner_id=? AND project_id=? AND state='running' AND stop_requested_at IS NULL
-            AND task_id IN (SELECT id FROM tasks WHERE owner_id=? AND project_id=? AND goal_id=?
-              AND json_extract(criteria,'$.kind')='dshText')
-          RETURNING id`).all(now, ownerId, projectId, ownerId, projectId, command.payload.goalId)) {
-          this.recordEvent(scope, 'dispatch.stop_requested', String(row.id), { reason: 'mandate_revoked' }, now);
-        }
+        this.requestDshStops(scope, command.payload.goalId, 'mandate_revoked', now);
         break;
       case 'GrantFixtureSource':
         if (project.state === 'draft') return deny('project_not_activated');
@@ -1115,6 +1131,7 @@ export class Governance {
         db.prepare(`UPDATE projects SET state='paused' WHERE owner_id=? AND id=?`).run(ownerId, projectId);
         db.prepare('UPDATE responsibilities SET generation=generation+1, updated_at=? WHERE owner_id=? AND project_id=?')
           .run(now, ownerId, projectId);
+        this.requestDshStops(scope, null, 'project_paused', now);
         break;
       case 'ResumeProject':
         if (project.state !== 'paused') return deny('project_not_paused');

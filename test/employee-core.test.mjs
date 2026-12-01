@@ -53,6 +53,50 @@ function tempdir(t) {
   return directory;
 }
 
+test('in-flight DSH completions are fenced by pause and resume, mandate replacement, and expiry', async t => {
+  for (const scenario of ['pause', 'replacement', 'expiry']) {
+    await t.test(scenario, async () => {
+      const storage = await Storage.open(':memory:');
+      try {
+        let now = 1000;
+        const kernel = new Governance(storage, { now: () => now }, localFixtureNode(1, undefined, 'owner', true));
+        let version = setup(kernel, 'garden', now, [], [], 1);
+        const send = (type, payload) => {
+          const decision = kernel.command('owner', command(type, 'case-' + version, payload, { expectedVersion: version }));
+          assert.equal(decision.verdict, 'allow');
+          version = decision.entityVersion;
+        };
+        send('SetGoal', { ...goal.payload, criteria: { kind: 'dshText', prompt: 'Fixture text', expected: 'response' } });
+        const mandate = { goalId: goal.payload.goalId, action: 'dsh.text', maxUnits: 1, expiresAt: 2000 };
+        send('GrantMandate', mandate);
+        const planning = kernel.claimPlanning();
+        assert.equal(kernel.submitPlanning(planning, await fixturePlanner(planning)), true);
+        const execution = kernel.claimExecution();
+        assert.equal(kernel.authorizeExecution(execution), true);
+        assert.equal(kernel.recordDshSession(execution, 'session-00000000-0000-0000-0000-000000000001'), true);
+        assert.equal(kernel.dshExecutionMayContinue(execution), true);
+        if (scenario === 'pause') {
+          send('PauseProject', {});
+          send('ResumeProject', {});
+        } else if (scenario === 'replacement') {
+          send('GrantMandate', { ...mandate, expiresAt: 3000 });
+        } else {
+          now = mandate.expiresAt;
+        }
+        assert.equal(kernel.dshExecutionMayContinue(execution), false);
+        assert.equal(kernel.submitExecution(execution, { state: 'succeeded', artifactRef: execution.operationId, used: 1 }), true);
+        const project = kernel.status('owner')[0];
+        assert.equal(project.tasks[0].dispatchState, 'unknown');
+        assert.equal(project.tasks[0].placementState, 'released');
+        assert.equal(project.committedUnits, 1);
+        assert.equal(kernel.nextVerification(), undefined);
+      } finally {
+        storage.close();
+      }
+    });
+  }
+});
+
 test('commands authorize per authenticated owner, deduplicate normalized requests and retain stale decisions', async t => {
   const storage = await Storage.open(':memory:');
   t.after(() => storage.close());
