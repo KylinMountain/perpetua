@@ -1102,6 +1102,34 @@ const migrations = [
   CREATE TRIGGER fixture_experiment_assessment_retained BEFORE DELETE ON fixture_experiment_assessments
   BEGIN SELECT RAISE(ABORT, 'experiment assessment is immutable'); END;
   `,
+  `
+  CREATE TABLE owner_messages (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL,message_id TEXT NOT NULL,thread_id TEXT NOT NULL,
+    receipt_digest TEXT NOT NULL, text_digest TEXT NOT NULL, project_candidates TEXT NOT NULL CHECK(json_valid(project_candidates)),
+    attachment_digests TEXT NOT NULL CHECK(json_valid(attachment_digests)), created_at INTEGER NOT NULL,
+    clarification_reason TEXT,proposal TEXT,proposal_digest TEXT,expires_at INTEGER,superseded_by TEXT,decision_id TEXT,confirmed_at INTEGER,
+    UNIQUE(owner_id,message_id),FOREIGN KEY(decision_id) REFERENCES decisions(id),
+    FOREIGN KEY(owner_id,superseded_by) REFERENCES owner_messages(owner_id,message_id),
+    CHECK((proposal IS NULL AND proposal_digest IS NULL AND expires_at IS NULL AND clarification_reason IS NOT NULL)
+      OR (proposal IS NOT NULL AND json_valid(proposal) AND proposal_digest IS NOT NULL AND expires_at>created_at AND clarification_reason IS NULL)),
+    CHECK((decision_id IS NULL)=(confirmed_at IS NULL)),
+    CHECK(decision_id IS NULL OR (proposal IS NOT NULL AND superseded_by IS NULL))
+  ) STRICT;
+  CREATE INDEX owner_messages_cursor ON owner_messages(owner_id,sequence);
+  CREATE TRIGGER owner_message_evidence_immutable BEFORE UPDATE OF owner_id,message_id,thread_id,receipt_digest,text_digest,
+    project_candidates,attachment_digests,created_at,clarification_reason,proposal,proposal_digest,expires_at ON owner_messages
+  BEGIN SELECT RAISE(ABORT, 'owner message evidence is immutable'); END;
+  CREATE TRIGGER owner_message_resolution_immutable BEFORE UPDATE ON owner_messages
+  WHEN OLD.decision_id IS NOT NULL OR OLD.superseded_by IS NOT NULL
+  BEGIN SELECT RAISE(ABORT, 'owner message resolution is immutable'); END;
+  CREATE TRIGGER owner_message_confirmation_scoped BEFORE UPDATE OF decision_id ON owner_messages
+  WHEN NOT EXISTS (SELECT 1 FROM decisions d WHERE d.id=NEW.decision_id AND d.actor_id=NEW.owner_id
+    AND d.command_id=json_extract(NEW.proposal,'$.commandId') AND d.project_id=json_extract(NEW.proposal,'$.projectId')
+    AND d.type=json_extract(NEW.proposal,'$.type'))
+  BEGIN SELECT RAISE(ABORT, 'owner message requires its scoped command decision'); END;
+  CREATE TRIGGER owner_message_retained BEFORE DELETE ON owner_messages
+  BEGIN SELECT RAISE(ABORT, 'owner message evidence is immutable'); END;
+  `,
 ];
 
 export class Storage {

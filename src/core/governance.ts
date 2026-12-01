@@ -1,6 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { dshTextAction, fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, localDeploymentRunbook, localHealthDeploymentRunbook, ownerCommandSchema,
-  planningLeaseMs, planningResultSchema, systemClock, timeAfter } from './domain.js';
+  ownerMessageConfirmationSchema, ownerMessageSchema, planningLeaseMs, planningResultSchema, systemClock, timeAfter } from './domain.js';
 import type {
   Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
@@ -23,6 +23,7 @@ import type { Deployment, LocalDeploymentProbe } from './local-deployments.js';
 import { dshRequestMandate, eligibleWorkRequests, projectWorkRequests, proposeWorkRequest, respondToWorkRequest,
   taskWorkRequest } from './work-requests.js';
 import { feedbackReceipts, pendingSupportReviews, recordCustomerFeedback, reviewCustomerFeedback } from './customer-feedback.js';
+import { ownerMessageReceipt, ownerMessages, recordOwnerMessage } from './owner-messages.js';
 import type { WorkRequestRow } from './work-requests.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
@@ -89,35 +90,67 @@ export class Governance {
   command(actorId: string, raw: unknown): Decision {
     const ownerId = id.parse(actorId);
     const command = ownerCommandSchema.parse(raw);
+    return this.storage.transaction(() => this.decideCommand(ownerId, command));
+  }
+
+  private decideCommand(ownerId: string, command: OwnerCommand): Decision {
     const scope = { ownerId, projectId: command.projectId };
     // The strict, typed schema reconstructs objects in schema order before hashing.
     const digest = createHash('sha256').update(JSON.stringify(command)).digest('hex');
     const db = this.storage.db;
-    return this.storage.transaction(() => {
-      const previous = db.prepare('SELECT * FROM decisions WHERE actor_id=? AND command_id=?')
-        .get(ownerId, command.commandId) as DecisionRow | undefined;
-      if (previous) {
-        if (previous.digest !== digest) throw new CommandConflict('command_id_payload_mismatch');
-        return {
-          decisionId: previous.id, verdict: previous.verdict, reason: previous.reason,
-          entityVersion: previous.entity_version,
-        };
-      }
-      const now = this.clock.now();
-      const decisionId = randomUUID();
-      const { unchanged, ...outcome } = this.apply(scope, command, now);
-      db.prepare(`INSERT INTO decisions
+    const previous = db.prepare('SELECT * FROM decisions WHERE actor_id=? AND command_id=?')
+      .get(ownerId, command.commandId) as DecisionRow | undefined;
+    if (previous) {
+      if (previous.digest !== digest) throw new CommandConflict('command_id_payload_mismatch');
+      return {
+        decisionId: previous.id, verdict: previous.verdict, reason: previous.reason,
+        entityVersion: previous.entity_version,
+      };
+    }
+    const now = this.clock.now();
+    const decisionId = randomUUID();
+    const { unchanged, ...outcome } = this.apply(scope, command, now);
+    db.prepare(`INSERT INTO decisions
         (id, actor_id, command_id, project_id, type, digest, verdict, reason, entity_version, recorded_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-        decisionId, ownerId, command.commandId, command.projectId, command.type, digest,
-        outcome.verdict, outcome.reason, outcome.entityVersion, now,
-      );
-      if (outcome.verdict === 'allow' && !unchanged && command.type !== 'CaptureIdea') {
-        this.recordEvent(scope, command.type, decisionId, { entityVersion: outcome.entityVersion }, now);
-        this.wake(scope, now, command.type);
+      decisionId, ownerId, command.commandId, command.projectId, command.type, digest,
+      outcome.verdict, outcome.reason, outcome.entityVersion, now,
+    );
+    if (outcome.verdict === 'allow' && !unchanged && command.type !== 'CaptureIdea') {
+      this.recordEvent(scope, command.type, decisionId, { entityVersion: outcome.entityVersion }, now);
+      this.wake(scope, now, command.type);
+    }
+    return { decisionId, ...outcome };
+  }
+
+  recordOwnerMessage(actorId: string, raw: unknown) {
+    const ownerId = id.parse(actorId);
+    const message = ownerMessageSchema.parse(raw);
+    return this.storage.transaction(() => recordOwnerMessage(this.storage.db, ownerId, message, this.clock.now()));
+  }
+
+  confirmOwnerMessage(actorId: string, raw: unknown) {
+    const ownerId = id.parse(actorId);
+    const { messageId, proposalDigest } = ownerMessageConfirmationSchema.parse(raw);
+    const db = this.storage.db;
+    return this.storage.transaction(() => {
+      const now = this.clock.now();
+      const message = ownerMessageReceipt(db, ownerId, messageId, now);
+      if (!message || !message.proposal || message.proposalDigest !== proposalDigest
+        || (message.state !== 'awaiting_confirmation' && message.state !== 'confirmed')) {
+        return { status: 'denied' as const, reason: 'owner_message_not_confirmable' };
       }
-      return { decisionId, ...outcome };
+      const decision = this.decideCommand(ownerId, ownerCommandSchema.parse(message.proposal));
+      if (message.state !== 'confirmed') {
+        db.prepare('UPDATE owner_messages SET decision_id=?,confirmed_at=? WHERE owner_id=? AND message_id=?')
+          .run(decision.decisionId, now, ownerId, messageId);
+      }
+      return { status: 'confirmed' as const, decision };
     });
+  }
+
+  ownerMessages(ownerId: string, after: number, limit = 100) {
+    return ownerMessages(this.storage.db, ownerId, after, limit, false, this.clock.now());
   }
 
   status(ownerId: string) {
@@ -1440,6 +1473,7 @@ export class Governance {
       ideas: this.ideas(ownerId).filter(idea => idea.convertedProjectId === null),
       pendingDecisions: pendingOwnerDecisions(this.storage.db, ownerId, now),
       pendingSupportReviews: pendingSupportReviews(this.storage.db, ownerId),
+      pendingOwnerMessages: ownerMessages(this.storage.db, ownerId, 0, 100, true, now),
       risks: ownerRiskSnapshot(this.storage.db, ownerId, now),
       latestBriefs: latestProjectBriefs(this.storage.db, ownerId),
     };

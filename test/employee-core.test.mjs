@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -386,7 +386,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (34, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (35, 0)');
   } finally {
     reopened.close();
   }
@@ -2365,6 +2365,7 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
     DROP TABLE managed_local_services;
     DROP TABLE local_releases;
     DROP TABLE local_deployments;
+    DROP TABLE owner_messages;
     DROP TABLE fixture_experiment_assessments;
     DROP TABLE fixture_experiment_publications;
     DROP TABLE fixture_experiments;
@@ -2465,7 +2466,7 @@ test('Owner inbox separates pending decisions and risks from immutable periodic 
     assert.equal(inbox.risks.unknownPublications[0].publicationId, 'pub-b');
     assert.equal(inbox.risks.overdueCommitments.length, 1);
     assert.deepEqual(kernel.inbox('other'), {
-      ideas: [], pendingDecisions: [], latestBriefs: [], pendingSupportReviews: [],
+      ideas: [], pendingDecisions: [], latestBriefs: [], pendingSupportReviews: [], pendingOwnerMessages: [],
       risks: { unknownDispatches: [], unknownPublications: [], overdueCommitments: [] },
     });
     const events = kernel.events('owner', 0).length;

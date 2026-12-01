@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ZodError } from 'zod';
-import { fixtureSourceEventJsonSchema, ownerCommandJsonSchema } from './domain.js';
+import { fixtureSourceEventJsonSchema, ownerCommandJsonSchema, ownerMessageJsonSchema } from './domain.js';
 import { CommandConflict } from './governance.js';
 import type { Governance } from './governance.js';
 
@@ -99,6 +99,14 @@ export function controlServer(governance: Governance, config: { ownerId: string;
         const decision = governance.command(config.ownerId, await body(request));
         return json(response, 200, decision);
       }
+      if (request.method === 'POST' && url.pathname === '/v1/owner-messages') {
+        const result = governance.recordOwnerMessage(config.ownerId, await body(request));
+        return json(response, result.status === 'conflict' ? 409 : result.status === 'recorded' ? 202 : 200, result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/owner-messages/confirm') {
+        const result = governance.confirmOwnerMessage(config.ownerId, await body(request));
+        return json(response, result.status === 'denied' ? 409 : 200, result);
+      }
       const sourceEvent = /^\/v1\/fixture-sources\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/events$/.exec(url.pathname);
       if (request.method === 'POST' && sourceEvent) {
         const result = governance.ingestSourceEvent(config.ownerId, sourceEvent[1], await body(request));
@@ -117,6 +125,10 @@ export function controlServer(governance: Governance, config: { ownerId: string;
             return json(response, 200, governance.inbox(config.ownerId));
           case '/v1/schema/owner-command':
             return json(response, 200, ownerCommandJsonSchema());
+          case '/v1/schema/owner-message':
+            return json(response, 200, ownerMessageJsonSchema());
+          case '/v1/schema/owner-message-confirmation':
+            return json(response, 200, ownerMessageJsonSchema(true));
           case '/v1/schema/fixture-source-event':
             return json(response, 200, fixtureSourceEventJsonSchema());
           case '/v1/sources':
@@ -135,6 +147,8 @@ export function controlServer(governance: Governance, config: { ownerId: string;
             return json(response, 200, { receipts: governance.finance(config.ownerId, cursor(url)), shared: governance.sharedFinance(config.ownerId) });
           case '/v1/feedback':
             return json(response, 200, { feedback: governance.feedback(config.ownerId, cursor(url)) });
+          case '/v1/owner-messages':
+            return json(response, 200, { messages: governance.ownerMessages(config.ownerId, cursor(url)) });
           case '/v1/experiment-assessments':
             return json(response, 200, { assessments: governance.experimentAssessments(config.ownerId, cursor(url)) });
           case '/v1/attention':

@@ -44,6 +44,17 @@ const metricReading = z.discriminatedUnion('quality', [
 ]);
 const request = z.strictObject({ commandId: id, projectId: id, version: z.literal(1) });
 const existing = request.extend({ expectedVersion: positive });
+export const ownerMessageSchema = z.strictObject({
+  messageId: id, threadId: id, text: description, projectCandidates: z.array(id).max(8),
+  attachmentDigests: z.array(sha256).max(8).default([]), clarifiesMessageId: id.optional(),
+  intent: z.discriminatedUnion('type', [z.strictObject({ type: z.literal('PauseProject') }),
+    z.strictObject({ type: z.literal('ResumeProject') }), z.strictObject({ type: z.literal('SetBudget'), units: nat }),
+    z.strictObject({ type: z.literal('UpdatePriority'), priority: nat.max(3) })]).optional(),
+});
+export const ownerMessageConfirmationSchema = z.strictObject({ messageId: id, proposalDigest: sha256 });
+export function ownerMessageJsonSchema(confirmation = false) {
+  return z.toJSONSchema(confirmation ? ownerMessageConfirmationSchema : ownerMessageSchema, { io: 'input', target: 'draft-2020-12' });
+}
 export const ownerCommandSchema = z.discriminatedUnion('type', [
   request.extend({ type: z.literal('CreateProject'), payload: projectInput }),
   request.extend({ type: z.literal('CaptureIdea'), payload: z.strictObject({ ideaId: id, text: description }) }),

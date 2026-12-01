@@ -21,6 +21,8 @@
 
 source 标识包含 IntegrationInstance。一次被接受的收件可按各项目独立授权生成多条 Observation，收件、授予范围内的全部投影与游标同事务提交。重投不得重新推导已处理范围。需要用历史事实支持新项目时，走显式回填命令并重新校验授权。
 
+Owner 用 `perpetual employee owner-message FILE` 提交 `messageId`、`threadId`、`text`、`projectCandidates` 和可选 `attachmentDigests`、`intent`、`clarifiesMessageId`。当前意图支持暂停、恢复、项目预算和优先级。澄清消息必须属于同一会话。用 `confirm-owner-message FILE` 明确提交 `messageId` 和原 `proposalDigest`，`owner-messages [AFTER_SEQUENCE]` 可查处理历史。`employee schema owner-message` 和 `employee schema owner-message-confirmation` 可导出契约。
+
 Owner 用 `ConfigureGitHubReleaseSource` 配置 GitHub 公开 Release 轮询，提交 `sourceId`、`repository`（`owner/repo`）、`intervalMs`（至少 300000）和 `maxAgeMs`。`RevokeGitHubReleaseSource` 停止采集，`RebaselineGitHubReleaseSource` 显式恢复有覆盖缺口的来源，两者提交 `sourceId`。三条命令都需要项目当前版本。`perpetual employee sources` 显示 `kind: github_releases`、仓库、健康状态、最近检查时间、下次轮询和本地游标。证据通过 `perpetual employee observations` 查询。
 
 本机 DSH 文本派发处于 unknown 时，Owner 可通过 `ReconcileDshDispatch` 提交核对结论。使用状态查询返回的 `dispatchId`、`operationId` 和本地核对证据的 SHA-256 `evidenceDigest`。证实进程停止时提交 `finding: { kind: 'process_stopped' }`。用量确认则单独提交 `finding: { kind: 'fixture_usage_verified', usedUnits: 0 }`，模拟用量允许 0 或 1。裁决记录证据摘要和 Owner 确认，保留原派发的 unknown 状态。

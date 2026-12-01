@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createBackupBundle, inspectBackupRestore, isBundleDatabase, stageBackupRestore, verifyBackupBundle } from './backup-bundle.js';
 import { controlServer } from './control.js';
-import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, systemClock } from './domain.js';
+import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, ownerMessageJsonSchema, systemClock } from './domain.js';
 import { configuredDshText, DshTextAdapter } from './dsh-text-adapter.js';
 import { Governance } from './governance.js';
 import { observeGitHubReleases } from './github-release-observer.js';
@@ -25,11 +25,13 @@ perpetual employee recovery-check DIRECTORY
 perpetual employee command COMMAND_JSON
 perpetual employee status
 perpetual employee ideas|inbox
-perpetual employee schema [owner-command|node-event|fixture-source-event]
+perpetual employee schema [owner-command|owner-message|owner-message-confirmation|node-event|fixture-source-event]
 perpetual employee sources
 perpetual employee ingest SOURCE_ID EVENT_JSON
 perpetual employee audit|events|reports|briefs|finance|feedback|observations|attention|memories [AFTER_SEQUENCE]
 perpetual employee experiment-assessments [AFTER_SEQUENCE]
+perpetual employee owner-message|confirm-owner-message JSON_FILE
+perpetual employee owner-messages [AFTER_SEQUENCE]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
@@ -135,6 +137,7 @@ export async function employee([action, argument, eventPath]: string[]): Promise
   }
   if (action === 'schema') {
     if (argument === 'node-event') print(nodeEventJsonSchema());
+    else if (argument === 'owner-message' || argument === 'owner-message-confirmation') print(ownerMessageJsonSchema(argument === 'owner-message-confirmation'));
     else if (argument === 'fixture-source-event') print(fixtureSourceEventJsonSchema());
     else if (!argument || argument === 'owner-command') print(ownerCommandJsonSchema());
     else throw new Error('Unknown employee schema');
@@ -199,6 +202,12 @@ export async function employee([action, argument, eventPath]: string[]): Promise
         method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: readFileSync(argument, 'utf8'),
       };
       break;
+    case 'owner-message':
+    case 'confirm-owner-message':
+      if (!argument) throw new Error('Specify a conversation JSON file');
+      route = action === 'owner-message' ? 'owner-messages' : 'owner-messages/confirm';
+      request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: readFileSync(argument, 'utf8') };
+      break;
     case 'ingest':
       if (!argument || !eventPath) throw new Error('Specify a fixture source ID and event JSON file');
       route = `fixture-sources/${id.parse(argument)}/events`;
@@ -219,6 +228,7 @@ export async function employee([action, argument, eventPath]: string[]): Promise
     case 'finance':
     case 'feedback':
     case 'experiment-assessments':
+    case 'owner-messages':
     case 'attention':
     case 'memories':
     case 'observations':
@@ -230,5 +240,5 @@ export async function employee([action, argument, eventPath]: string[]): Promise
   const response = await fetch(`http://127.0.0.1:${port}/v1/${route}`, { ...request, signal: AbortSignal.timeout(10_000) });
   const result = await response.json();
   print(result);
-  if (!response.ok || result.verdict === 'deny') process.exitCode = 1;
+  if (!response.ok || result.verdict === 'deny' || result.decision?.verdict === 'deny') process.exitCode = 1;
 }
