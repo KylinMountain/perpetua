@@ -81,6 +81,13 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     transferId: id, targetEmployeeId: id, acceptanceDigest: sha256, expiresAt: positive,
   }) }),
   existing.extend({ type: z.literal('CancelResponsibilityTransfer'), payload: z.strictObject({ transferId: id }) }),
+  existing.extend({ type: z.literal('ConfigureOwnerAttention'), payload: z.strictObject({
+    intervalMs: positive,
+    dailyLimit: nat.max(100),
+    maxDecisionsPerDigest: positive.max(50),
+    timeZone: z.string().min(1).max(100),
+    quietHours: z.strictObject({ startMinute: nat.max(1439), endMinute: nat.max(1439) }).optional(),
+  }) }),
 ]);
 
 export function ownerCommandJsonSchema() {

@@ -270,7 +270,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -288,7 +288,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (16, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (17, 0)');
   } finally {
     reopened.close();
   }
@@ -1639,7 +1639,10 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
   const oldResult = await fixturePlanner(interrupted);
   assert.equal(first.status('owner')[0].wake.dueAt, 61_000);
   // Re-create the v13 disk shape, where the original claim was kept only in outbox.
-  initial.db.exec(`DROP TABLE responsibility_transfers;
+  initial.db.exec(`DROP TABLE owner_attention_seen;
+    DROP TABLE owner_attention_digests;
+    DROP TABLE owner_attention_policies;
+    DROP TABLE responsibility_transfers;
     DROP INDEX employee_default_by_owner;
     ALTER TABLE employees DROP COLUMN is_default;
     ALTER TABLE wakeups DROP COLUMN claim_due_at;
@@ -1873,4 +1876,83 @@ test('responsibility transfer waits for in-flight evidence and retains the origi
   assert.equal(project.outcomes.length, 1);
   assert.equal(project.committedUnits, 1);
   assert.equal(kernel.submitExecution(execution, { state: 'succeeded', artifactRef: execution.operationId, used: 1 }), false);
+});
+
+test('attention digests batch pending decisions across projects, enforce quiet hours and daily caps, and never approve', async t => {
+  const directory = tempdir(t);
+  const path = join(directory, 'state.sqlite');
+  let now = Date.UTC(2026, 0, 1, 23);
+  const opens = Date.UTC(2026, 0, 2, 7);
+  const nextDay = Date.UTC(2026, 0, 3, 7);
+  const cutoff = Date.UTC(2026, 0, 4, 12);
+  const clock = { now: () => now };
+  const storage = await Storage.open(path);
+  let kernel = new Governance(storage, clock);
+  setup(kernel, 'garden', now, ['growth'], [], 3);
+  setup(kernel, 'studio', now, ['growth', 'independent'], ['independent'], 3);
+  function send(projectId, type, commandId, payload) {
+    const project = kernel.status('owner').find(item => item.id === projectId);
+    const result = kernel.command('owner', command(type, commandId, payload, { projectId, expectedVersion: project.version }));
+    assert.equal(result.verdict, 'allow', result.reason);
+  }
+  send('garden', 'ConfigureOwnerAttention', 'attention', {
+    intervalMs: 60_000, dailyLimit: 1, maxDecisionsPerDigest: 2, timeZone: 'UTC',
+    quietHours: { startMinute: 22 * 60, endMinute: 7 * 60 },
+  });
+  send('garden', 'ProposeFixturePublication', 'garden-proposal', { ...samplePublication, expiresAt: cutoff });
+  send('studio', 'ProposeFixturePublication', 'studio-proposal', { ...samplePublication, expiresAt: cutoff });
+  const artifacts = join(directory, 'artifacts');
+  const runtime = new Runtime(kernel, fixturePlanner, new FixtureAdapter(artifacts, clock), new FixtureVerifier(artifacts));
+  for (let step = 0; step < 20 && await runtime.tick(); step++) assert.ok(step < 19);
+  assert.deepEqual(kernel.attention('owner', 0), []);
+  assert.equal(kernel.status('owner').find(project => project.id === 'studio').outcomes.length, 1);
+  assert.equal(storage.db.prepare('SELECT next_at FROM owner_attention_policies').get().next_at, opens);
+
+  now = opens;
+  storage.db.exec(`CREATE TRIGGER fail_attention_item BEFORE INSERT ON owner_attention_seen
+    WHEN NEW.project_id='studio' BEGIN SELECT RAISE(ABORT, 'injected attention failure'); END`);
+  assert.throws(() => kernel.produceDueAttention(), /injected attention failure/);
+  assert.deepEqual(kernel.attention('owner', 0), []);
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM owner_attention_seen').get().n, 0);
+  storage.db.exec('DROP TRIGGER fail_attention_item');
+  assert.equal(kernel.produceDueAttention(), true);
+  const [first] = kernel.attention('owner', 0);
+  assert.deepEqual(first.decisions.map(item => [item.projectId, item.publicationId]),
+    [['garden', 'pub-a'], ['studio', 'pub-a']]);
+  assert.equal(first.localDay, '2026-01-02');
+  assert.ok(kernel.status('owner').every(project => project.publications[0].state === 'proposed'));
+
+  now += 60_000;
+  send('garden', 'ReplaceFixturePublication', 'correct-garden', {
+    publicationId: 'pub-a', replacementId: 'pub-v2', revisionId: 'release-v2',
+    content: 'A corrected fixture announcement', expiresAt: cutoff,
+  });
+  assert.equal(kernel.produceDueAttention(), false);
+  assert.equal(storage.db.prepare('SELECT next_at FROM owner_attention_policies').get().next_at, nextDay);
+  assert.equal(kernel.attention('owner', first.sequence).length, 0);
+  storage.close();
+
+  const reopened = await Storage.open(path);
+  t.after(() => reopened.close());
+  kernel = new Governance(reopened, clock);
+  now = nextDay;
+  assert.equal(kernel.produceDueAttention(), true);
+  const [second] = kernel.attention('owner', first.sequence);
+  assert.deepEqual(second.decisions.map(item => [item.projectId, item.publicationId]), [['garden', 'pub-v2']]);
+  assert.deepEqual(kernel.attention('another-owner', 0), []);
+  assert.equal(kernel.status('owner').find(project => project.id === 'garden').committedUnits, 0);
+  now = Date.UTC(2026, 0, 4, 7);
+  assert.equal(kernel.produceDueAttention(), false);
+  assert.deepEqual(kernel.attention('owner', 0), [first, second]);
+  const server = controlServer(kernel, { ownerId: 'owner', token: 'attention-token' });
+  t.after(() => new Promise(done => server.close(done)));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const endpoint = 'http://127.0.0.1:' + server.address().port + '/v1/attention?after=' + first.sequence;
+  assert.equal((await fetch(endpoint)).status, 401);
+  const response = await fetch(endpoint, { headers: { Authorization: 'Bearer attention-token' } });
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.equal(payload.policy.dailyLimit, 1);
+  assert.deepEqual(payload.digests, [second]);
 });

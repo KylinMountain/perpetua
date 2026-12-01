@@ -7,6 +7,7 @@ import type {
 } from './domain.js';
 import type { Storage } from './storage.js';
 import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
+import { configureOwnerAttention, ownerAttentionDigests, produceOwnerAttention } from './owner-attention.js';
 import { exclusiveFixtureSourceStatus, fixtureObservations, fixtureSources, ingestFixtureSource, planObservationsCurrent, planningObservations,
   revokeFixtureSourceGrant, setFixtureSourceGrant } from './fixture-sources.js';
 import { acceptsLocalTask, holdLocalPlacement, isFreshLocalOffer, localFixtureNode,
@@ -933,6 +934,20 @@ export class Governance {
     return projectBriefs(this.storage.db, ownerId, after, limit);
   }
 
+  attention(ownerId: string, after: number, limit = 100) {
+    return ownerAttentionDigests(this.storage.db, ownerId, after, limit);
+  }
+
+  attentionPolicy(ownerId: string) {
+    return this.storage.db.prepare(`SELECT interval_ms AS intervalMs,time_zone AS timeZone,quiet_start AS quietStartMinute,
+      quiet_end AS quietEndMinute,daily_limit AS dailyLimit,max_decisions AS maxDecisionsPerDigest,next_at AS nextAt
+      FROM owner_attention_policies WHERE owner_id=?`).get(ownerId) ?? null;
+  }
+
+  produceDueAttention(): boolean {
+    return this.storage.transaction(() => produceOwnerAttention(this.storage.db, this.clock.now()));
+  }
+
   inbox(ownerId: string) {
     const now = this.clock.now();
     return {
@@ -1072,6 +1087,11 @@ export class Governance {
     }
     if (!project) return deny('project_not_found');
     if (project.version !== command.expectedVersion) return deny('version_conflict');
+    if (command.type === 'ConfigureOwnerAttention') {
+      const error = configureOwnerAttention(db, ownerId, command.payload, now);
+      if (error) return deny(error);
+      return { verdict: 'allow', reason: 'attention_configured', entityVersion: project.version, unchanged: true };
+    }
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
     if (pendingTransfer && !['CancelResponsibilityTransfer', 'RevokeMandate', 'RevokeFixtureSource',

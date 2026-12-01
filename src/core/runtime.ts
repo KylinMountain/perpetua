@@ -133,7 +133,7 @@ export class Runtime {
 
   async tick(): Promise<boolean> {
     return await this.verify() || await this.reconcilePublication() || await this.execute() || await this.plan()
-      || this.governance.produceDueBrief();
+      || this.governance.produceDueBrief() || this.governance.produceDueAttention();
   }
 
   private async verify(): Promise<boolean> {
@@ -208,7 +208,12 @@ export class Runtime {
       }
     };
     const results = await Promise.allSettled([
-      worker(async () => this.governance.produceDueBrief() || await this.plan()), worker(() => this.plan()),
+      worker(async () => {
+        const brief = this.governance.produceDueBrief();
+        const attention = this.governance.produceDueAttention();
+        return brief || attention || await this.plan();
+      }),
+      worker(() => this.plan()),
       ...Array.from({ length: this.executionWorkers }, () => worker(() => this.execute(stopping))),
       worker(() => this.verify()), worker(() => this.reconcilePublication()),
     ]);

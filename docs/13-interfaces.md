@@ -30,6 +30,8 @@ Owner 可用 `ReplaceFixturePublication` 修订尚未启动的渠道发布意图
 `perpetual employee restore-backup BUNDLE NEW_DIRECTORY` 可将已验证的备份恢复到新目录。恢复副本记录来源摘要及新控制端世代，数据库持久冻结。用 `perpetual employee recovery-status DIRECTORY` 只读查看历史项目状态、待核对派发和预算预留。冻结副本拒绝启动 daemon。
 
 Owner 用 `BeginResponsibilityTransfer` 发起本地转交。参数包含 `transferId`、接收方 `targetEmployeeId`、`expiresAt` 和 `acceptanceDigest`。凭据为 32 个随机字节编码成小写十六进制，摘要为该凭据字符串的 SHA-256。接收方在本机请求 `POST /v1/responsibility-transfers/{transferId}/accept`，将凭据作为 Bearer token。它仅授权该次接任。待确认期间停止领取新计划和派发，已经启动的工作须完成验收或核对后才能接任。过期的转交保持冻结，Owner 可用 `CancelResponsibilityTransfer` 取消并恢复原责任人的调度。
+
+Owner 可用 `ConfigureOwnerAttention` 开启本地待审批摘要。命令校验请求中的项目版本，配置按 Owner 生效。参数包含 `intervalMs`、时区内的 `dailyLimit`、单份摘要的 `maxDecisionsPerDigest`、`timeZone` 和可选的 `quietHours`。静默时段使用当地分钟数 `startMinute` 和 `endMinute`，支持跨午夜。将 `dailyLimit` 设为 0 可关闭摘要。`perpetual employee attention [AFTER_SEQUENCE]` 可读取策略和历史摘要，待决定事项仍可在收件箱查看。
 ## 存储
 SQLite WAL 单写者，迁移、备份与失败停止。权威表按 04 聚合建立；另有 inbox,outbox,wakeups,command_receipts,audit_events,action_intents,usage_ledger,resource_grants,schema_migrations,publication_receipts,measurement_specs,control_incarnations,node_enrollment_tokens,node_event_receipts,service_observations,report_revisions。避免重复权威字段；投影可重建。项目/owner 复合 FK；idempotency、source/eventId、dispatch task/attempt、event identity tuple、approval consumption、publication intent、measurement subject/window/metricVersion、usage provider/account/receipt、artifact scope/digest 唯一；active responsibility accountable owner、active cycle generation 唯一。指标 key 必含 subjectRef、窗口、维度、源 revision；读取最新有效版本不累加更正。账本整数非负上限，退款/更正独立类型。秘密仅 secretRef。
 完整机器可读 JSON Schema、SQL migrations、状态转换 guard 与 contract fixtures 是 M0/对应专业阶段交付，不声称此文已是可运行 schema。

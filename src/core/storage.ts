@@ -678,6 +678,27 @@ const migrations = [
   ) STRICT;
   CREATE UNIQUE INDEX responsibility_transfer_pending ON responsibility_transfers(owner_id,project_id) WHERE state='pending';
   `,
+  `
+  CREATE TABLE owner_attention_policies (
+    owner_id TEXT PRIMARY KEY, interval_ms INTEGER NOT NULL CHECK(interval_ms>0), time_zone TEXT NOT NULL,
+    quiet_start INTEGER, quiet_end INTEGER, daily_limit INTEGER NOT NULL CHECK(daily_limit>=0),
+    max_decisions INTEGER NOT NULL CHECK(max_decisions>0), next_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX owner_attention_due ON owner_attention_policies(next_at);
+
+  CREATE TABLE owner_attention_digests (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+    local_day TEXT NOT NULL, snapshot TEXT NOT NULL CHECK(json_valid(snapshot))
+  ) STRICT;
+  CREATE INDEX owner_attention_history ON owner_attention_digests(owner_id,sequence);
+  CREATE INDEX owner_attention_daily ON owner_attention_digests(owner_id,created_at);
+
+  CREATE TABLE owner_attention_seen (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, publication_id TEXT NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY(owner_id,project_id,publication_id,digest),
+    FOREIGN KEY(owner_id,project_id,publication_id) REFERENCES publications(owner_id,project_id,id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {
