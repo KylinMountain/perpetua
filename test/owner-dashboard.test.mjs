@@ -152,6 +152,27 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.ok(hits('/v1/owner-messages').some(url => url.searchParams.has('ids')));
   assert.equal(hits('/v1/owner-messages').filter(url => url.searchParams.has('recent')).length, 1);
   assert.equal(kernel.status('owner')[0].state, 'paused');
+  const createdAt = Date.now();
+  assert.equal(kernel.reportFromDepartment('owner', { projectId: 'garden', department: 'engineering',
+    reportId: 'web-decision', factKey: 'next-step', causationId: 'web-cycle', createdAt,
+    kind: 'decision', urgency: 'now', summary: '决定下一步', evidenceRefs: [],
+    decision: { options: [
+      { id: 'repair', label: '先修复', cost: '一天', consequence: '完成修复' },
+      { id: 'review', label: '先核查', cost: '半天', consequence: '确认原因' },
+    ], recommendedOptionId: 'repair', expiresAt: createdAt + 900_000, safeDefault: 'defer' },
+  }).status, 'recorded');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.getByRole('button', { name: /先修复 · 推荐/ }).click();
+  assert.equal(kernel.projectDirectives('owner', 'garden').length, 0);
+  if (out) await page.screenshot({ path: out + '/secretary-p6.2-confirmation.png', fullPage: true });
+  await page.getByRole('button', { name: '确认执行' }).click();
+  await page.getByRole('heading', { name: '指令回执 · 测试项目' }).waitFor();
+  await page.getByRole('button', { name: /先修复 · 推荐/ }).waitFor({ state: 'hidden' });
+  await page.getByText('已决定', { exact: true }).waitFor();
+  assert.ok(hits('/v1/secretary/feed').length > 1);
+  assert.ok(hits('/v1/secretary/feed').every(url => url.search === '?recent=1'));
+  assert.deepEqual(kernel.projectDirectives('owner', 'garden')[0].payload, { optionId: 'repair' });
+  if (out) await page.screenshot({ path: out + '/secretary-p6.2-receipt.png', fullPage: true });
   await page.locator('.sidebar a[href="#/settings"]').click();
   await page.locator('#source-list').getByRole('heading', { name: '/fixture', exact: true }).waitFor();
   assert.equal(await page.locator('#roots').inputValue(), '/fixture');
@@ -159,6 +180,13 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.getByRole('button', { name: '保存项目来源' }).click();
   await page.getByRole('button', { name: '确认执行' }).click();
   await page.locator('#source-list').getByRole('heading', { name: '/new', exact: true }).waitFor();
+  await page.locator('#morning-time').fill('08:10');
+  await page.locator('#evening-time').fill('19:20');
+  await page.getByRole('button', { name: '保存汇报设置' }).click();
+  await page.getByRole('button', { name: '确认执行' }).click();
+  await page.locator('#attention').getByRole('heading', { name: '下次汇报' }).waitFor();
+  assert.equal(kernel.secretaryFeed('owner', 0).schedule.morningMinute, 490);
+  assert.equal(kernel.secretaryFeed('owner', 0).schedule.eveningMinute, 1160);
   await page.locator('#wechat-account').fill('official');
   await page.locator('#wechat-secret').fill('fixture-wechat-token');
   await page.getByRole('button', { name: '保存并授权读取' }).click();

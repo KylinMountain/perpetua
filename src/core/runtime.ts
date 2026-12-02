@@ -177,7 +177,7 @@ export class Runtime {
 
   async tick(): Promise<boolean> {
     return await this.verify() || await this.reconcilePublication() || await this.reconcileDeployment() || await this.execute() || await this.plan()
-      || this.governance.produceDueBrief() || this.governance.produceDueAttention();
+      || this.governance.produceDueBrief() || this.governance.produceDueAttention() || this.governance.produceDueSecretary();
   }
 
   private async verify(): Promise<boolean> {
@@ -312,7 +312,8 @@ export class Runtime {
       worker(async () => {
         const brief = this.governance.produceDueBrief();
         const attention = this.governance.produceDueAttention();
-        return brief || attention || await this.plan(stopping);
+        const secretary = this.governance.produceDueSecretary();
+        return brief || attention || secretary || await this.plan(stopping);
       }),
       worker(() => this.plan(stopping)),
       ...Array.from({ length: this.executionWorkers }, () => worker(() => this.execute(stopping))),

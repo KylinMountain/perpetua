@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), Array.from({ length: 41 }, (_, index) => index + 1));
+      .map(row => row.version), Array.from({ length: 42 }, (_, index) => index + 1));
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -386,7 +386,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (42, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations SELECT max(version)+1, 0 FROM schema_migrations');
   } finally {
     reopened.close();
   }
@@ -2480,6 +2480,12 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
     ALTER TABLE wakeups DROP COLUMN claim_reasons;
     ALTER TABLE wakeups DROP COLUMN claim_generation;
     DROP TABLE codex_finance_usage_links;
+    DROP TABLE secretary_feed;
+    DROP TABLE secretary_preferences;
+    DROP TABLE project_directives;
+    DROP TABLE department_report_receipts;
+    DROP TABLE department_reports;
+    DROP TABLE project_department;
     DROP TABLE project_session_pins;
     DROP TABLE workspace_settings;
     DELETE FROM schema_migrations WHERE version>=14;`);

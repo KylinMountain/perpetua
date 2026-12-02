@@ -1258,6 +1258,82 @@ const migrations = [
     FOREIGN KEY(owner_id, project_id) REFERENCES projects(owner_id, id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE project_department (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    department TEXT CHECK(department IN ('engineering','operations','lab')),
+    stopped_at INTEGER,
+    pause_until INTEGER,
+    PRIMARY KEY(owner_id, project_id),
+    FOREIGN KEY(owner_id, project_id) REFERENCES projects(owner_id, id)
+  ) STRICT;
+  CREATE INDEX project_department_pauses ON project_department(pause_until) WHERE pause_until IS NOT NULL;
+
+  CREATE TABLE department_reports (
+    sequence INTEGER PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    department TEXT NOT NULL,
+    fact_key TEXT NOT NULL,
+    fact_digest TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    body TEXT NOT NULL CHECK(json_valid(body)),
+    superseded_at INTEGER,
+    delivered_at INTEGER,
+    reminded_at INTEGER,
+    UNIQUE(owner_id, report_id),
+    FOREIGN KEY(owner_id, project_id) REFERENCES projects(owner_id, id)
+  ) STRICT;
+  CREATE UNIQUE INDEX department_report_current ON department_reports(owner_id,project_id,department,fact_key)
+    WHERE superseded_at IS NULL;
+  CREATE INDEX department_reports_owner_cursor ON department_reports(owner_id,sequence);
+  CREATE INDEX department_reports_pending ON department_reports(owner_id,received_at)
+    WHERE superseded_at IS NULL AND delivered_at IS NULL;
+
+  CREATE TABLE department_report_receipts (
+    owner_id TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    report_sequence INTEGER NOT NULL REFERENCES department_reports(sequence),
+    PRIMARY KEY(owner_id,report_id)
+  ) STRICT;
+
+  CREATE TABLE project_directives (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    directive_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL CHECK(json_valid(payload)),
+    decided_at INTEGER NOT NULL,
+    source_report_id TEXT,
+    expires_at INTEGER,
+    PRIMARY KEY(owner_id,directive_id),
+    UNIQUE(owner_id,source_report_id),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id),
+    FOREIGN KEY(owner_id,source_report_id) REFERENCES department_reports(owner_id,report_id)
+  ) STRICT;
+  CREATE INDEX project_directives_by_project ON project_directives(owner_id,project_id,decided_at);
+
+  CREATE TABLE secretary_preferences (
+    owner_id TEXT PRIMARY KEY,
+    morning_minute INTEGER NOT NULL,
+    evening_minute INTEGER NOT NULL,
+    CHECK(morning_minute<evening_minute)
+  ) STRICT;
+
+  CREATE TABLE secretary_feed (
+    sequence INTEGER PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('immediate','morning','evening','directive')),
+    created_at INTEGER NOT NULL,
+    local_day TEXT,
+    body TEXT NOT NULL CHECK(json_valid(body)),
+    UNIQUE(owner_id,kind,local_day)
+  ) STRICT;
+  CREATE INDEX secretary_feed_by_owner ON secretary_feed(owner_id,sequence);
+  `,
 ];
 
 export class Storage {
