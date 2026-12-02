@@ -85,7 +85,7 @@
           <nav id="channels" class="channels" aria-label="运营渠道"></nav>
           <h2 id="channel-title" class="section-title">公众号流水线</h2>
           <div class="board">
-            <section><h3>选题库</h3><p class="empty">暂无选题。</p></section>
+            <section><h3>选题库</h3><div id="topic-pool"></div></section>
             <section><h3>在做</h3><p class="empty">暂无进行中的内容。</p></section>
             <section><h3>等你确认</h3><div id="ops-pending"></div></section>
             <section><h3>已发布</h3><div id="published"></div></section>
@@ -123,7 +123,11 @@
               <button>保存项目来源</button>
             </form>
           </section>
-          <section class="card"><h2>部门</h2><p class="empty">暂无巡检和渠道流程设置。</p></section>
+          <section class="card"><h2>部门</h2>
+            <h3>运营部 · 公众号发布主机</h3>
+            <p class="muted">稿件写好后秘书会问你要不要推到公众号草稿箱。同意后，稿件经这里选的主机上传：那台机器的固定 IP 要在公众号的接口白名单里，凭据放在它的 <code>~/.perpetua/wechat.env</code>，不经过 Perpetua。只进草稿箱，不群发。</p>
+            <div id="publish-hosts"></div>
+          </section>
           <section class="card"><h2>汇报</h2>
             <div id="attention"></div>
             <form id="attention-form" method="post" hidden>
@@ -139,8 +143,18 @@
             </form>
           </section>
           <section class="card"><h2>授权</h2><p class="empty">暂无统一授权设置。项目动作在秘书页确认。</p></section>
-          <section class="card"><h2>Agent 与额度</h2><div id="agent-status"></div></section>
-          <section class="card"><h2>机器</h2><div id="machine-status"></div></section>
+          <section class="card"><h2>Agent 与额度</h2>
+            <div id="agent-status"></div>
+            <button type="button" id="quota-refresh" class="secondary">刷新额度</button>
+            <h3 class="agent-heading">谁来做</h3>
+            <p class="muted">每个部门、每个步骤默认用哪个 agent，改完下一次执行就生效。研发部的项目如果有可续接的会话，就在原会话里接着做，用的是那个会话自己的工具；这里只决定新开会话时用谁。</p>
+            <div id="agent-roles"></div>
+          </section>
+          <section class="card">
+            <div class="card-head"><h2>基础设施</h2><button type="button" id="host-open" class="secondary small">添加主机</button></div>
+            <p class="muted">Perpetua 能用的机器。本机自动识别；其他机器按 <code>~/.ssh/config</code> 里的别名添加，Perpetua 只记别名，地址和密钥仍由 ssh 解析。</p>
+            <div id="machine-status" class="hosts"></div>
+          </section>
           <section class="card"><h2>渠道账号</h2>
             <p class="empty" id="wechat-empty">暂无可授权的项目。</p>
             <form id="wechat-setup" method="post" hidden>
@@ -162,6 +176,17 @@
     <h2 id="approval-title">确认动作</h2><p id="approval-summary"></p>
     <pre id="approval-preview" class="approval-preview" aria-label="发布内容预览" hidden></pre>
     <form method="dialog" class="actions"><button class="secondary" value="cancel" autofocus>返回</button><button value="apply">确认执行</button></form>
+  </dialog>
+  <dialog id="host-dialog" aria-labelledby="host-dialog-title">
+    <h2 id="host-dialog-title">添加 SSH 主机</h2>
+    <form id="host-add" method="post" class="dialog-form">
+      <label>SSH 别名 <select id="host-alias" required></select></label>
+      <label id="host-custom-label" hidden>别名 <input id="host-custom" maxlength="64" placeholder="ssh 能直接连上的别名或主机名"></label>
+      <label>名称 <input id="host-label" maxlength="40" placeholder="可选，例如 阿里云"></label>
+      <label>用途 <input id="host-note" maxlength="200" placeholder="可选，例如 公众号发布（固定 IP）"></label>
+      <p class="muted">添加后会用 <code>ssh -o BatchMode=yes</code> 连一次检查，不会弹密码，也不改远端。</p>
+      <div class="actions"><button type="button" class="secondary" id="host-cancel">取消</button><button type="submit">添加并检查</button></div>
+    </form>
   </dialog>
   <dialog id="session-command" aria-labelledby="session-title">
     <h2 id="session-title">续接会话</h2><p id="session-note"></p>

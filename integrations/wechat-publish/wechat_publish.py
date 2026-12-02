@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Put one written article into a WeChat Official Account's draft box (草稿箱).
+
+Runs on the publish host, the machine whose fixed IP is on the account's API allowlist.
+Perpetua copies a directory here holding article.json, final.wx.html and the images the
+HTML references, then runs:  python3 wechat_publish.py <directory>
+
+Credentials never leave this host. They are read from the environment or from
+~/.perpetua/wechat.env (WECHAT_APP_ID=..., WECHAT_APP_SECRET=...; keep it chmod 600).
+
+It only creates a draft. Mass-sending stays a manual step in the WeChat admin page.
+Prints one JSON line: {"mediaId": ..., "images": n} on success, {"error": ...} on failure.
+Standard library only.
+"""
+import json
+import mimetypes
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+import uuid
+
+# PERPETUA_WECHAT_API only exists so tests can point the script at a local fake.
+API = os.environ.get('PERPETUA_WECHAT_API', 'https://api.weixin.qq.com/cgi-bin/')
+IMAGE_LIMIT = 1024 * 1024  # media/uploadimg accepts jpg/png up to 1MB
+CONTENT_LIMIT = 20000  # draft/add rejects content of 20,000 characters or more
+URL_ALLOWANCE = 140  # a mmbiz.qpic.cn image URL is about this long
+
+
+class PublishError(Exception):
+    pass
+
+
+def credentials():
+    values = {}
+    path = os.path.expanduser('~/.perpetua/wechat.env')
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as handle:
+            for line in handle:
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    key, value = line.split('=', 1)
+                    values[key.strip()] = value.strip().strip('"\'')
+    app_id = os.environ.get('WECHAT_APP_ID') or values.get('WECHAT_APP_ID')
+    secret = os.environ.get('WECHAT_APP_SECRET') or values.get('WECHAT_APP_SECRET')
+    if not app_id or not secret:
+        raise PublishError('发布主机上没有公众号凭据：请在 ~/.perpetua/wechat.env 里写 WECHAT_APP_ID 和 WECHAT_APP_SECRET')
+    return app_id, secret
+
+
+def call(path, body=None, files=None):
+    url = API + path
+    if files:
+        boundary = uuid.uuid4().hex
+        parts = []
+        for field, (name, data) in files.items():
+            kind = mimetypes.guess_type(name)[0] or 'application/octet-stream'
+            parts.append(('--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\nContent-Type: %s\r\n\r\n'
+                          % (boundary, field, os.path.basename(name), kind)).encode('utf-8') + data + b'\r\n')
+        payload = b''.join(parts) + ('--%s--\r\n' % boundary).encode('utf-8')
+        headers = {'Content-Type': 'multipart/form-data; boundary=' + boundary}
+    else:
+        # ensure_ascii=False: WeChat stores \uXXXX escapes literally instead of decoding them.
+        payload = json.dumps(body, ensure_ascii=False).encode('utf-8')
+        headers = {'Content-Type': 'application/json; charset=utf-8'}
+    request = urllib.request.Request(url, data=payload, headers=headers, method='POST')
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            result = json.loads(response.read().decode('utf-8'))
+    except urllib.error.URLError as error:
+        raise PublishError('连不上公众号接口：%s' % error)
+    if result.get('errcode'):
+        raise PublishError('公众号接口 %s 返回 %s：%s' % (path.split('?')[0], result.get('errcode'), result.get('errmsg')))
+    return result
+
+
+def token(app_id, secret):
+    # stable_token does not invalidate tokens other tools on the same account already hold.
+    return call('stable_token', {'grant_type': 'client_credential', 'appid': app_id, 'secret': secret})['access_token']
+
+
+def read(directory, name):
+    path = os.path.realpath(os.path.join(directory, name))
+    if not path.startswith(os.path.realpath(directory) + os.sep):
+        raise PublishError('图片路径越出了稿件目录：%s' % name)
+    if not os.path.isfile(path):
+        raise PublishError('稿件里引用的图片不存在：%s' % name)
+    with open(path, 'rb') as handle:
+        return handle.read()
+
+
+def publish(directory):
+    with open(os.path.join(directory, 'article.json'), encoding='utf-8') as handle:
+        article = json.load(handle)
+    with open(os.path.join(directory, 'final.wx.html'), encoding='utf-8') as handle:
+        html = handle.read()
+    occurrences = [source for source in re.findall(r'<img\b[^>]*?\bsrc\s*=\s*["\']([^"\']+)["\']', html, flags=re.I)
+                   if not re.match(r'^(https?:|data:)', source, flags=re.I)]
+    local = list(dict.fromkeys(occurrences))
+    # Fail before uploading anything when the body cannot fit, counting each image path as the URL it becomes.
+    estimate = len(html) + sum(URL_ALLOWANCE - len(source) for source in occurrences)
+    if estimate >= CONTENT_LIMIT:
+        raise PublishError('正文排版后约 %d 字符，超过公众号草稿 %d 字符的上限，需要精简正文或排版样式' % (estimate, CONTENT_LIMIT))
+    access = token(*credentials())
+
+    uploaded = {}
+    for source in local:
+        data = read(directory, source)
+        if len(data) > IMAGE_LIMIT:
+            raise PublishError('图片超过 1MB，公众号正文图片传不上去：%s' % source)
+        uploaded[source] = call('media/uploadimg?access_token=' + access, files={'media': (source, data)})['url']
+    for source, url in uploaded.items():
+        html = re.sub(r'(\bsrc\s*=\s*["\'])' + re.escape(source) + r'(["\'])', lambda m: m.group(1) + url + m.group(2), html)
+    if len(html) >= CONTENT_LIMIT:
+        raise PublishError('正文换成公众号图片地址后有 %d 字符，超过 %d 字符的上限' % (len(html), CONTENT_LIMIT))
+
+    cover = article.get('cover') or (local[0] if local else None)
+    if not cover:
+        raise PublishError('稿件里没有图片，公众号草稿需要一张封面图')
+    thumb = call('material/add_material?type=image&access_token=' + access,
+                 files={'media': (cover, read(directory, cover))})['media_id']
+    draft = {
+        'title': article['title'],
+        'author': article.get('author', ''),
+        'digest': article.get('digest', ''),
+        'content': html,
+        'content_source_url': article.get('sourceUrl', ''),
+        'thumb_media_id': thumb,
+        'need_open_comment': 0,
+        'only_fans_can_comment': 0,
+    }
+    result = call('draft/add?access_token=' + access, {'articles': [draft]})
+    return {'mediaId': result['media_id'], 'images': len(uploaded)}
+
+
+def main():
+    if len(sys.argv) != 2:
+        print(json.dumps({'error': 'usage: wechat_publish.py <directory>'}))
+        return 2
+    try:
+        print(json.dumps(publish(sys.argv[1]), ensure_ascii=False))
+        return 0
+    except (PublishError, OSError, KeyError, ValueError) as error:
+        print(json.dumps({'error': str(error)}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1334,6 +1334,102 @@ const migrations = [
   ) STRICT;
   CREATE INDEX secretary_feed_by_owner ON secretary_feed(owner_id,sequence);
   `,
+  `
+  CREATE TABLE reading_signals (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('share','repost','favorite','like','read')),
+    url TEXT NOT NULL,
+    title TEXT,
+    text TEXT,
+    occurred_at INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    UNIQUE(owner_id,source,external_id,action)
+  ) STRICT;
+  CREATE INDEX reading_signals_by_time ON reading_signals(owner_id,occurred_at);
+  CREATE TABLE operations_schedules (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    job TEXT NOT NULL CHECK(job IN ('wechat_topics')),
+    minute INTEGER NOT NULL CHECK(minute BETWEEN 0 AND 1439),
+    last_run_day TEXT,
+    PRIMARY KEY(owner_id,project_id,job),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  CREATE TABLE topic_rounds (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    topics TEXT NOT NULL CHECK(json_valid(topics)),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,report_id),
+    FOREIGN KEY(owner_id,report_id) REFERENCES department_reports(owner_id,report_id)
+  ) STRICT;
+  CREATE TABLE operations_drafts (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    directive_id TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    option_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('writing','written','failed')),
+    directory TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    detail TEXT,
+    PRIMARY KEY(owner_id,directive_id)
+  ) STRICT;
+  `,
+  `
+  CREATE TABLE agent_assignments (
+    owner_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    agent TEXT NOT NULL CHECK(agent IN ('claude','codex','dsh')),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,role)
+  ) STRICT;
+  `,
+  `
+  CREATE TABLE hosts (
+    owner_id TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    label TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    added_at INTEGER NOT NULL,
+    checked_at INTEGER,
+    reachable INTEGER CHECK(reachable IN (0,1)),
+    detail TEXT,
+    PRIMARY KEY(owner_id,alias)
+  ) STRICT;
+  `,
+  `
+  CREATE TABLE operations_publish_hosts (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    host TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,project_id)
+  ) STRICT;
+  CREATE TABLE operations_publications (
+    owner_id TEXT NOT NULL,
+    draft_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('waiting','publishing','published','held','failed')),
+    host TEXT,
+    media_id TEXT,
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    detail TEXT,
+    PRIMARY KEY(owner_id,draft_id)
+  ) STRICT;
+  `,
+  `
+  ALTER TABLE operations_publications ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export class Storage {

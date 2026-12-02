@@ -102,3 +102,35 @@ dialog p, dialog textarea { margin-bottom:12px }
 .report-options .recommended { background:var(--accent-soft); border-color:var(--accent) }
 .report-options small { display:block; color:var(--muted); font-weight:400 }
 .approval-preview { max-height:240px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; padding:12px; border:1px solid var(--line); border-radius:8px }
+
+.agent-heading { margin-top:16px }
+.quota { display:grid; grid-template-columns:4.5em minmax(60px,1fr) auto; gap:8px; align-items:center; font-size:13px; margin-top:4px }
+.quota-bar { height:6px; border-radius:3px; background:var(--line); overflow:hidden }
+.quota-bar > span { display:block; height:100%; background:var(--accent) }
+.quota-bar.high > span { background:var(--attn) }
+.agent-warn { color:var(--attn); font-size:13px }
+.role-group { padding:8px 0; border-bottom:1px solid var(--line) }
+.role-group:last-child { border-bottom:0 }
+.role { display:grid; grid-template-columns:8.5em minmax(0,1fr); gap:8px; align-items:center; margin-top:6px }
+.role select { width:100%; max-width:420px }
+.tag { white-space:nowrap; font-size:12px; color:var(--muted); border:1px solid var(--line); border-radius:6px; padding:0 6px; margin-left:6px }
+.card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px }
+.card-head h2 { margin:0 }
+button.small { padding:4px 10px; font-size:13px }
+.hosts { display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr)); gap:10px; margin-top:12px }
+.host { border:1px solid var(--line); border-radius:12px; padding:12px 14px; display:flex; flex-direction:column; gap:4px; min-width:0 }
+.host-top { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.host-name { font-weight:650; font-size:14px }
+.host-kind { color:var(--muted); font-size:12px }
+.host-line { font-size:13px; overflow-wrap:anywhere }
+.status { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--muted); white-space:nowrap }
+.status::before { content:""; width:7px; height:7px; border-radius:50%; background:#b9b8b1 }
+.status.ok { color:var(--accent) } .status.ok::before { background:#3c8a5a }
+.status.down { color:#a33a2c } .status.down::before { background:#c8503f }
+.host-foot { display:flex; gap:12px; margin-top:6px }
+.link { background:none; border:0; padding:0; color:var(--accent); font-weight:500; font-size:13px }
+.link.danger { color:#a33a2c }
+.dialog-form { display:grid; gap:10px }
+.dialog-form label { display:grid; gap:4px; font-size:13px }
+.dialog-form .actions { justify-content:flex-end }
+.role-note { display:block; color:var(--muted); font-size:12px; font-weight:400 }

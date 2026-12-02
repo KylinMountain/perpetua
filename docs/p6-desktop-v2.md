@@ -116,8 +116,8 @@ MUST NOT 在侧栏或首页显示 Agent、额度、机器等底层信息。它�
 - 部门：研发部巡检时间、停滞阈值、会话续接窗口（默认 7 天）；运营部各渠道的时间表与流程（新增）。
 - 汇报：早报、日报、周报的时间，免打扰时段，每天打扰上限（现有 `/v1/attention`）。
 - 授权：每个动作「直接做 / 先问我 / 不允许」。对外动作（合并、发布、发消息）只能选「先问我」或「不允许」。
-- Agent 与额度：Codex、Claude Code、DSH 的可用状态与额度。
-- 机器：Mac mini、MacBook、小主机、云主机（发布机），见 [22](22-infrastructure.md)。
+- Agent 与额度：Codex、Claude Code、DSH 的可用状态与额度，以及每个部门、每个步骤用哪个 agent（见 P6.3 的「Agent 设置」）。
+- 基础设施：Perpetua 能用的机器（本机 + 通过 SSH 加入的主机），见 P6.3 的「基础设施」和 [22](22-infrastructure.md)。
 - 渠道账号：公众号接入（现有 `/v1/wechat/setup`）。
 
 ## 4 交互规则
@@ -193,6 +193,44 @@ P6.2 接口约定
 - 验收：
   - 从定时触发到首页出现选题卡，再到选题后进入写稿，全程有审计记录。
   - KnowLeaf 不可用时报 `blocked`，不编造选题。
+
+P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己跑完。
+
+- 采集与选题分离：采集端（例如 KnowLeaf）把 Owner 转发、收藏、分享的内容推给 Perpetua，Perpetua 只读自己库里的记录。
+  - `POST /v1/reading-signals`：参数 `{signals:[{source, externalId, action, url, title?, text?, occurredAt}]}`，每批最多 500 条，可以重复推送。同一条记录再次推送时，补上之前缺的标题和正文。
+  - `GET /v1/reading-signals?day=`：按 Owner 时区查某一天的记录。
+  - KnowLeaf 的适配在采集端，不在 daemon 里：`perpetual employee push-knowleaf KNOWLEAF_DB` 读取 KnowLeaf 收件端的库，再通过上面的接口推入。
+- 运营部时间表：`POST /v1/operations/schedule {projectId, time:"HH:MM"|null}`（CLI：`schedule-topics PROJECT_ID HH:MM|off`）。
+  - 每天到点后跑一轮，只看一天：选最近一个早于今天、有记录、还没出过选题的日子。
+  - 选题用哪个 agent 在设置里选（见下面的「Agent 设置」）。选题结果记为运营部的 `decision` 汇报，`urgency` 为 `now`。agent 没给出可用结果时，记一份 `blocked` 汇报。
+  - 也可以手动触发：`POST /v1/operations/wechat-topics {projectId, day?}`。
+- 写稿：Owner 在秘书页选定选题后（`choose` 指令），运营部用设置里给「写稿」选的 Claude Code、Codex 或 DSH 写稿。
+  - 用的是 Owner 本机的 skill（放在 `~/.agents/skills`：Codex 和 DSH 原生读这个目录，Claude Code 通过 `~/.claude/skills` 里的软链接读到）和浏览器工具，按 `wechat-news-writer` skill 在项目目录的 `drafts/<日期>-<选题>/` 下写稿，产出 `final.md` 和 `final.wx.html`。
+  - 写完报 `result`，失败或没生成 `final.md` 报 `blocked`。都不会发布。
+- Agent 设置：`GET /v1/agents`、`POST /v1/agents/assignments {role, agent|null}`、`POST /v1/agents/quota-refresh`。
+  - 可配的步骤：秘书、运营部「选题」「写稿」、研发部「新会话」、实验室「想法验证」。目前每一步都可以选这三个 agent。DSH 没有真浏览器工具，写稿时只能用网页搜索和 HTTP 抓取采集信源，拿不到需要登录或脚本渲染的页面截图。
+  - 默认：秘书用 DSH，研发部新会话用 Codex，其余用 Claude Code。目前只支持这三个 agent，以后再加。`PERPETUA_TOPIC_AGENT` 仍可改选题的默认值。
+  - 研发部的配置只是默认值。项目有可续接的会话（固定的或续接窗口内最近的）时，就在原会话里接着做，用那个会话自己的工具（Claude Code、Codex 或 DSH），研发部页面会标出来源。只有没有会话或会话已超出续接窗口时，「新开会话」才用这里选的 agent。
+  - 选题和写稿按设置执行，研发部的设置决定新开会话的命令。秘书目前按规则整理汇报、不调用 agent，想法验证还没有自动执行，这两项的设置先保存，界面注明「接上后生效」。下拉框只列 agent 名称，本机找不到的标「本机未找到」并不可选；额度只在上方 agent 列表里显示。
+  - 可执行文件：先看 `PERPETUA_AGENT_CLAUDE_BIN`、`PERPETUA_AGENT_CODEX_BIN`、`PERPETUA_AGENT_DSH_BIN`，再看旧的 `PERPETUA_WRITER_BIN`、`PERPETUA_TOPIC_AGENT_BIN`、`PERPETUA_CLAUDE_BIN`、`PERPETUA_CODEX_BIN`、`PERPETUA_DSH_TEXT_BIN`，都没有就在 `PATH` 里找，再找已安装应用包里自带的 CLI：DeepSeek Harness 的 `Contents/Resources/runtime/cli/bin/dsh`，ChatGPT 的 `Contents/Resources/codex-cli/bin/codex`。选中的 agent 本机找不到时，选题返回 `unavailable`，写稿报 `blocked`。
+  - DSH 会话由 DeepSeek Harness 桌面应用管理：它的 `desktop` profile 只能由应用启动，应用也只支持 `dsh://open` 这一个深链（把窗口调到前台）。所以研发部页面对 DSH 会话不生成 `dsh tui --resume` 命令，而是给出 `open 'dsh://open'`，并提示项目目录和会话 ID，由 Owner 在应用里继续。
+  - DSH 自动执行用 `dsh --profile headless --patch <补丁> --json -`，任务从 stdin 读入，最后一行 `{type:"final", reason:{kind:"completed"}, text}` 就是结果；加 `--session-id` 可以续接已有会话。DSH 自带的 `headless` profile 关掉了本地凭据插件（`credentials: disabled: true`），默认只认环境变量 `DEEPSEEK_API_KEY`。Perpetua 每次运行都带一个补丁把它重新打开，这样直接用 Owner 在桌面应用里存的凭据，Perpetua 不接触 key。已在本机验证：单次任务、续接会话，以及用 DSH 对 11 月 25 日的 15 条收录出选题，都能跑通。
+  - 额度：Claude Code 读 `claude -p /usage`，Codex 读 `app-server` 的 `account/rateLimits/read`，都显示 5 小时和本周两个窗口。这两种读取都不消耗模型调用。后台最多两分钟读一次。Codex 账号不能用时（例如工作区额度用完）单独标出。DSH 不显示额度。
+- 基础设施：`GET /v1/hosts`、`POST /v1/hosts {alias, label?, note?}`、`POST /v1/hosts/check {alias}`、`POST /v1/hosts/remove {alias}`。
+  - 主机是 Perpetua 自己的资产，不属于某个部门。列表第一行固定是本机（Perpetua 所在的机器），其余是 Owner 按 `~/.ssh/config` 里的别名加入的主机（例如 `aliyun`）。设置页每台机器一张卡片（在线状态、地址、系统、用途），点「添加主机」弹窗，从 ssh 配置里列出还没加入的别名供选择（`User git` 或 GitHub/GitLab/Bitbucket 这类 git 远端不列），也可以填配置里没有的主机名。
+  - Perpetua 只保存别名、名称和用途说明。地址、用户和密钥仍由 ssh 按 Owner 的配置解析；接口返回的地址只有 `用户@HostName`，不含密钥路径。`PERPETUA_SSH_CONFIG` 可改读取的配置文件。
+  - 别名只接受字母、数字和 `._-`，且不能以 `-` 开头，避免被 ssh 当成选项。检查连接跑 `ssh -o BatchMode=yes -o ConnectTimeout=8 -- <别名> 'uname -sm; hostname'`：不弹密码、不改远端，结果（可连接/连不上、主机名和系统，或 ssh 的报错）记在主机上。
+  - 目前只登记和检查。之后 agent 可以选在哪台主机上运行，写完的稿子也可以推到某台主机（例如阿里云发布机）上执行发布。
+- 发布到草稿箱：写好的稿件有排版版（`final.wx.html`）时，写稿完成的汇报是一个 `decision`：「推到公众号草稿箱」或「先不发」。只有 Owner 选了推送才会上传。
+  - 每个项目在设置的「部门」卡片里选一台发布主机（`POST /v1/operations/publish-host {projectId, host|null}`），主机必须已登记在「基础设施」里。发布主机的固定 IP 要在公众号接口白名单里，凭据放在那台机器的 `~/.perpetua/wechat.env`（`WECHAT_APP_ID`、`WECHAT_APP_SECRET`，权限 600），不经过 Perpetua。
+  - 本机先整理稿件：把 `final.wx.html` 里引用的本地图片和内嵌的 base64 图片拆成文件。公众号正文图片只收 1MB 以内的 PNG/JPEG，超出或其他格式在 macOS 上用 `sips` 转成 JPEG。整理结果连同 `integrations/wechat-publish/wechat_publish.py` 打成 tar，经 `ssh -o BatchMode=yes` 送到发布主机的 `~/.perpetua/publish/<稿件>/` 并运行。
+  - 脚本只用 Python 标准库：`stable_token` 取 token（不会让同一账号其他工具的 token 失效），`media/uploadimg` 上传正文图片并替换地址，`material/add_material` 上传封面（默认第一张图），最后 `draft/add` 新建草稿。只进草稿箱，不群发；群发仍由 Owner 在公众号后台操作。
+  - 结果记在 `operations_publications`（`waiting`、`publishing`、`published`、`held`、`failed`）。成功给秘书一份 `result`。失败（还没选发布主机、连不上、远端执行出错、超过 10 分钟没结束）不会把稿件卡死：秘书收到一个新的决定「第 N 次推送没成功：原因，要重新推送吗？」，选重新推送就再跑一次。服务重启时正在发布的记录也走同样的询问，不自动重试，因为草稿箱里可能已经有这篇。
+  - 错误归类：ssh 退出码 255 报「连不上发布主机」，其他非零退出码报「发布主机上执行失败」并带上远端最后一行输出。脚本在上传任何图片之前先估算正文长度（每张图按公众号图片地址的长度计），超过 2 万字符直接拒绝，不留下多余的素材。
+  - 从基础设施里移除一台主机时，用它发布的项目一并清空发布主机，需要重新选。
+- 尚未实现：
+  - KnowLeaf 扫描器适配 X 新页面、保存正文，并自动推送。
+  - daemon 重启时，正在写的稿件不会自动续写。
 
 ### P6.4 研发部每日巡检
 

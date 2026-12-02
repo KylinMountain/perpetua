@@ -1,0 +1,287 @@
+import { execFile } from 'node:child_process';
+import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, isAbsolute, join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { createInterface } from 'node:readline';
+import { z } from 'zod';
+import { codexEnvironment } from './codex-quota.js';
+
+// Which local agent CLI each department step uses, and how much of each agent's subscription quota is left.
+// Owners choose per step in the workbench settings; environment variables only name the CLI binaries.
+
+export type AgentKind = 'claude' | 'codex' | 'dsh';
+export type Agent = { kind: AgentKind; bin: string };
+export type QuotaWindow = { label: string; usedPercent: number; resetsAt: string | null };
+export type AgentQuota = { observedAt: number; windows: QuotaWindow[]; blocked?: string };
+type QuotaReader = (agent: Agent, signal?: AbortSignal) => Promise<AgentQuota | undefined>;
+
+export const agentKinds = ['claude', 'codex', 'dsh'] as const;
+export const agentLabels: Record<AgentKind, string> = { claude: 'Claude Code', codex: 'Codex', dsh: 'DSH' };
+
+// `wired` says whether anything runs the chosen agent yet. Unwired roles keep the Owner's choice for later.
+export const agentRoles = {
+  secretary: { label: '秘书', department: null, step: null, supported: ['dsh', 'claude', 'codex'], fallback: 'dsh', wired: false },
+  'operations.topics': { label: '选题', department: 'operations', step: 'topics', supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
+  'operations.writer': { label: '写稿', department: 'operations', step: 'writer', supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
+  // A project with a recent or pinned session continues in that session's own tool; this only names the tool for
+  // a new session.
+  engineering: { label: '新会话', department: 'engineering', step: null, supported: ['codex', 'claude', 'dsh'], fallback: 'codex', wired: true },
+  lab: { label: '想法验证', department: 'lab', step: null, supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: false },
+} as const satisfies Record<string, { supported: readonly AgentKind[]; fallback: AgentKind; wired: boolean } & Record<string, unknown>>;
+export type AgentRole = keyof typeof agentRoles;
+
+export const assignmentRequest = z.strictObject({
+  role: z.enum(Object.keys(agentRoles) as [AgentRole, ...AgentRole[]]), agent: z.enum(agentKinds).nullable(),
+});
+
+const quotaFreshMs = 2 * 60_000;
+
+// DeepSeek Harness ships a `headless` profile that disables its local credentials plugin and expects
+// DEEPSEEK_API_KEY in the environment. This overlay turns the plugin back on, so a headless run uses the
+// credentials the Owner already stored in the desktop app, and Perpetua never handles the key.
+export const dshCredentialsPatch = `- id: credentials
+  name: "@deepseek-ai/dsh-credentials-local"
+  disabled: false
+`;
+
+// Nobody answers approval prompts in an unattended run, so requests outside the working directory sandbox
+// are refused instead of waiting.
+export function dshHeadlessArgs(patchPath: string, sessionId?: string) {
+  return ['--profile', 'headless', '--patch', patchPath, '--json', '--permission-mode', 'workspace-write',
+    '--approval-policy', 'never', ...(sessionId ? ['--session-id', sessionId] : []), '-'];
+}
+
+// `dsh headless --json` prints one event per line and ends with {type:"final", reason:{kind}, text}.
+export function dshText(stdout: string): string | undefined {
+  let text: string | undefined;
+  for (const line of stdout.split('\n')) {
+    try {
+      const event = JSON.parse(line) as { type?: string; reason?: { kind?: string }; text?: unknown };
+      if (event.type === 'final') text = event.reason?.kind === 'completed' && typeof event.text === 'string' ? event.text : undefined;
+    } catch { /* not an event line */ }
+  }
+  return text;
+}
+const quotaTimeoutMs = 30_000;
+
+function executable(path: string) {
+  const actual = realpathSync(path);
+  if (!statSync(actual).isFile()) throw new Error(path + ' is not a file');
+  accessSync(actual, constants.X_OK);
+  return actual;
+}
+
+// Desktop apps that ship an agent CLI inside their bundle, so an app install is found without PATH changes.
+export const bundledAgents: Record<string, string[]> = {
+  dsh: ['/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
+    join(homedir(), 'Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh')],
+  codex: ['/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex', '/Applications/Codex.app/Contents/Resources/codex'],
+};
+
+// An explicit path must work; otherwise look the command up on PATH, then inside known app bundles,
+// and accept its absence.
+export function locateAgent(explicit: string | undefined, command: string, path = process.env.PATH ?? '',
+  bundled = bundledAgents[command] ?? []): string | undefined {
+  if (explicit !== undefined) {
+    if (!isAbsolute(explicit)) throw new Error(`The ${command} CLI path must be absolute`);
+    return executable(explicit);
+  }
+  const candidates = [...path.split(delimiter).filter(directory => isAbsolute(directory)).map(directory => join(directory, command)), ...bundled];
+  for (const candidate of candidates) {
+    try { return executable(candidate); } catch { /* not here */ }
+  }
+}
+
+const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+// "Dec 3 at 12:10am (Asia/Shanghai)" → "12月3日 00:10". The time is already in the Owner's zone.
+export function claudeResetLabel(text: string) {
+  const match = /^([A-Z][a-z]{2})\s+(\d{1,2})(?:,\s*\d{4})?\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i.exec(text.trim());
+  if (!match) {
+    const time = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i.exec(text.trim());
+    if (!time) return text.trim().slice(0, 80) || null;
+    const hour = Number(time[1]) % 12 + (time[3].toLowerCase() === 'pm' ? 12 : 0);
+    return `今天 ${String(hour).padStart(2, '0')}:${time[2] ?? '00'}`;
+  }
+  const month = months.indexOf(match[1]) + 1;
+  if (!month) return text.trim().slice(0, 80);
+  const hour = Number(match[3]) % 12 + (match[5].toLowerCase() === 'pm' ? 12 : 0);
+  return `${month}月${Number(match[2])}日 ${String(hour).padStart(2, '0')}:${match[4] ?? '00'}`;
+}
+
+// Parses the text that `claude -p /usage` prints for subscription accounts.
+export function parseClaudeUsage(text: string, observedAt: number): AgentQuota | undefined {
+  const windows: QuotaWindow[] = [];
+  for (const line of text.split('\n')) {
+    const match = /^\s*Current (session|week)(?: \(([^)]+)\))?:\s*(\d+(?:\.\d+)?)%\s*used(?:\s*·\s*resets\s+(.+))?$/i.exec(line);
+    if (!match) continue;
+    const scope = match[2]?.toLowerCase();
+    const label = match[1].toLowerCase() === 'session' ? '5 小时'
+      : !scope || scope === 'all models' ? '本周' : '本周 · ' + match[2];
+    windows.push({ label, usedPercent: Math.min(100, Number(match[3])), resetsAt: match[4] ? claudeResetLabel(match[4]) : null });
+  }
+  return windows.length ? { observedAt, windows } : undefined;
+}
+
+const codexWindow = z.object({ usedPercent: z.number().min(0).max(100), windowDurationMins: z.number().nullish(), resetsAt: z.number().nullish() });
+const codexLimits = z.object({ primary: codexWindow.nullish(), secondary: codexWindow.nullish(), rateLimitReachedType: z.string().nullish() });
+
+function windowLabel(minutes: number | null | undefined, fallback: string) {
+  if (minutes === 300) return '5 小时';
+  if (minutes === 10_080) return '本周';
+  if (!minutes) return fallback;
+  return minutes % 1_440 === 0 ? minutes / 1_440 + ' 天' : minutes % 60 === 0 ? minutes / 60 + ' 小时' : minutes + ' 分钟';
+}
+
+const resetParts = new Intl.DateTimeFormat('en-GB', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const resetFormat = { format(date: Date) {
+  const part = (type: string) => resetParts.formatToParts(date).find(item => item.type === type)?.value ?? '';
+  return `${Number(part('month'))}月${Number(part('day'))}日 ${part('hour')}:${part('minute')}`;
+} };
+
+export function parseCodexUsage(result: unknown, observedAt: number): AgentQuota | undefined {
+  const raw = (result as { rateLimits?: unknown; ordinaryUsageAllowed?: unknown } | undefined);
+  const parsed = codexLimits.safeParse(raw?.rateLimits);
+  if (!parsed.success) return;
+  const windows = ([['primary', '5 小时'], ['secondary', '本周']] as const).flatMap(([key, fallback]) => {
+    const window = parsed.data[key];
+    if (!window) return [];
+    return [{ label: windowLabel(window.windowDurationMins, fallback), usedPercent: window.usedPercent,
+      resetsAt: window.resetsAt ? resetFormat.format(new Date(window.resetsAt * 1_000)) : null }];
+  });
+  if (!windows.length) return;
+  const blocked = raw?.ordinaryUsageAllowed === false
+    ? (parsed.data.rateLimitReachedType === 'workspace_member_credits_depleted' ? '工作区额度用完' : '额度已用完') : undefined;
+  return { observedAt, windows, ...(blocked ? { blocked } : {}) };
+}
+
+function claudeQuota(agent: Agent, signal?: AbortSignal) {
+  return new Promise<AgentQuota | undefined>(resolve => {
+    void mkdtemp(join(tmpdir(), 'perpetua-claude-usage-')).then(cwd => {
+      execFile(agent.bin, ['-p', '/usage', '--output-format', 'json', '--no-session-persistence', '--strict-mcp-config',
+        '--mcp-config', '{"mcpServers":{}}'], { cwd, encoding: 'utf8', timeout: quotaTimeoutMs, signal, maxBuffer: 1024 * 1024 },
+      (error, stdout) => {
+        void rm(cwd, { recursive: true, force: true });
+        if (error) return resolve(undefined);
+        try {
+          const result = JSON.parse(stdout) as { is_error?: boolean; result?: unknown };
+          resolve(result.is_error === false && typeof result.result === 'string' ? parseClaudeUsage(result.result, Date.now()) : undefined);
+        } catch { resolve(undefined); }
+      }).stdin?.end();
+    }, () => resolve(undefined));
+  });
+}
+
+async function codexQuota(agent: Agent, signal?: AbortSignal): Promise<AgentQuota | undefined> {
+  const cwd = await mkdtemp(join(tmpdir(), 'perpetua-codex-usage-'));
+  const timeout = AbortSignal.timeout(quotaTimeoutMs);
+  try {
+    return await new Promise<AgentQuota | undefined>(resolve => {
+      const child = execFile(agent.bin, ['app-server', '--listen', 'stdio://', '--disable', 'plugins', '--disable', 'remote_plugin',
+        '--disable', 'hooks', '-c', 'mcp_servers={}'], { cwd, env: codexEnvironment(), signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        maxBuffer: 1024 * 1024 }, () => resolve(reading));
+      let reading: AgentQuota | undefined;
+      const send = (method: string, params?: unknown, id?: number) => child.stdin?.write(JSON.stringify({ jsonrpc: '2.0', method, params, id }) + '\n');
+      child.stdin?.on('error', () => {});
+      if (child.stdout) createInterface({ input: child.stdout }).on('line', line => {
+        let event;
+        try { event = JSON.parse(line); } catch { return; }
+        if (event?.id === 1) {
+          if (event.error) return child.stdin?.end();
+          send('initialized');
+          send('account/rateLimits/read', undefined, 2);
+        } else if (event?.id === 2) {
+          if (!event.error) reading = parseCodexUsage(event.result, Date.now());
+          child.stdin?.end();
+        }
+      });
+      send('initialize', { clientInfo: { name: 'perpetua', version: '0.1.0' } }, 1);
+    });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+}
+
+const readQuota: QuotaReader = (agent, signal) => agent.kind === 'claude' ? claudeQuota(agent, signal)
+  : agent.kind === 'codex' ? codexQuota(agent, signal) : Promise.resolve(undefined);
+
+export type AgentRosterConfig = { bins: Partial<Record<AgentKind, string>>; defaults?: Partial<Record<AgentRole, AgentKind>>;
+  readQuota?: QuotaReader; now?: () => number };
+
+export class AgentRoster {
+  private readonly quotas = new Map<AgentKind, AgentQuota>();
+  private readonly refreshing = new Map<AgentKind, Promise<void>>();
+  private readonly checkedAt = new Map<AgentKind, number>();
+
+  constructor(private readonly db: DatabaseSync, private readonly ownerId: string, private readonly config: AgentRosterConfig) {}
+
+  private now() { return (this.config.now ?? Date.now)(); }
+
+  private defaultFor(role: AgentRole): AgentKind {
+    const configured = this.config.defaults?.[role];
+    return configured && (agentRoles[role].supported as readonly AgentKind[]).includes(configured) ? configured : agentRoles[role].fallback;
+  }
+
+  chosen(role: AgentRole): AgentKind {
+    const row = this.db.prepare('SELECT agent FROM agent_assignments WHERE owner_id=? AND role=?').get(this.ownerId, role);
+    const agent = row?.agent as AgentKind | undefined;
+    return agent && (agentRoles[role].supported as readonly AgentKind[]).includes(agent) ? agent : this.defaultFor(role);
+  }
+
+  // The agent to run for a step, or undefined when its CLI is not on this machine.
+  agentFor(role: AgentRole): Agent | undefined {
+    const kind = this.chosen(role);
+    const bin = this.config.bins[kind];
+    return bin ? { kind, bin } : undefined;
+  }
+
+  assign(raw: unknown) {
+    const { role, agent } = assignmentRequest.parse(raw);
+    if (agent === null) {
+      this.db.prepare('DELETE FROM agent_assignments WHERE owner_id=? AND role=?').run(this.ownerId, role);
+      return true;
+    }
+    if (!(agentRoles[role].supported as readonly AgentKind[]).includes(agent)) return false;
+    this.db.prepare(`INSERT INTO agent_assignments VALUES (?,?,?,?)
+      ON CONFLICT(owner_id,role) DO UPDATE SET agent=excluded.agent,updated_at=excluded.updated_at`).run(this.ownerId, role, agent, this.now());
+    return true;
+  }
+
+  // Quota reads start a CLI process, so they run in the background at most every two minutes and the
+  // overview returns the last reading straight away.
+  refreshQuotas(force = false) {
+    const now = this.now();
+    const pending: Promise<void>[] = [];
+    for (const kind of ['claude', 'codex'] as const) {
+      const bin = this.config.bins[kind];
+      if (!bin) continue;
+      const running = this.refreshing.get(kind);
+      if (running) { pending.push(running); continue; }
+      if (!force && now - (this.checkedAt.get(kind) ?? 0) < quotaFreshMs) continue;
+      this.checkedAt.set(kind, now);
+      const task = (this.config.readQuota ?? readQuota)({ kind, bin }).then(reading => {
+        if (reading) this.quotas.set(kind, reading);
+      }, () => {}).finally(() => this.refreshing.delete(kind));
+      this.refreshing.set(kind, task);
+      pending.push(task);
+    }
+    return Promise.all(pending).then(() => {});
+  }
+
+  overview() {
+    void this.refreshQuotas();
+    return {
+      agents: agentKinds.map(kind => ({
+        kind, label: agentLabels[kind], available: Boolean(this.config.bins[kind]),
+        quota: kind === 'dsh' ? null : this.quotas.get(kind) ?? null, quotaSupported: kind !== 'dsh',
+        refreshing: this.refreshing.has(kind),
+      })),
+      roles: (Object.keys(agentRoles) as AgentRole[]).map(role => ({
+        role, label: agentRoles[role].label, department: agentRoles[role].department, supported: agentRoles[role].supported,
+        agent: this.chosen(role), defaultAgent: this.defaultFor(role), wired: agentRoles[role].wired,
+      })),
+    };
+  }
+}

@@ -10,6 +10,10 @@ import { discoveredProjects, discoveryTools, importCommandId } from './project-d
 import type { Discovery } from './project-discovery.js';
 import type { WechatReader } from './wechat-article-reader.js';
 import { wechatReader } from './wechat-article-reader.js';
+import type { AgentRoster } from './agents.js';
+import type { HostRegistry } from './hosts.js';
+import { localDay, publishHostRequest, scheduleRequest, topicRequest } from './operations.js';
+import type { Operations } from './operations.js';
 
 const maxBodyBytes = 128 * 1024;
 const hash = (text: string) => createHash('sha256').update(text).digest();
@@ -76,8 +80,23 @@ const pinRequest = z.strictObject({
 export function controlServer(governance: Governance, config: {
   ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader;
   discover?: (roots: string[], projects: string[]) => Promise<Discovery>;
+  operations?: Operations;
+  agents?: AgentRoster;
+  hosts?: HostRegistry;
   now?: () => number;
 }) {
+  const agents = () => {
+    if (!config.agents) throw new RequestError(404, 'agents_unavailable');
+    return config.agents;
+  };
+  const hosts = () => {
+    if (!config.hosts) throw new RequestError(404, 'hosts_unavailable');
+    return config.hosts;
+  };
+  const operations = () => {
+    if (!config.operations) throw new RequestError(404, 'operations_unavailable');
+    return config.operations;
+  };
   const discover = async () => {
     if (!config.discover) throw new RequestError(404, 'discovery_unavailable');
     const settings = governance.workspaceSettings(config.ownerId);
@@ -206,6 +225,47 @@ export function controlServer(governance: Governance, config: {
         });
         return json(response, 200, { results });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/reading-signals') {
+        return json(response, 200, operations().pushSignals(await body(request)));
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/agents/assignments') {
+        return agents().assign(await body(request))
+          ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/hosts') {
+        return hosts().add(await body(request))
+          ? json(response, 200, await hosts().overview()) : json(response, 400, { error: 'invalid_host' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/hosts/remove') {
+        const data = await body(request) as { alias?: unknown } | null;
+        return hosts().remove(data?.alias)
+          ? json(response, 200, await hosts().overview()) : json(response, 404, { error: 'host_not_found' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/hosts/check') {
+        const data = await body(request) as { alias?: unknown } | null;
+        return await hosts().check(data?.alias)
+          ? json(response, 200, await hosts().overview()) : json(response, 404, { error: 'host_not_found' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/agents/quota-refresh') {
+        await agents().refreshQuotas(true);
+        return json(response, 200, agents().overview());
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/publish-host') {
+        const data = publishHostRequest.parse(await body(request));
+        const result = operations().setPublishHost(data.projectId, data.host);
+        return result === 'ok' ? json(response, 200, operations().overview()) : json(response, 404, { error: result });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/schedule') {
+        const data = scheduleRequest.parse(await body(request));
+        return operations().setSchedule(data.projectId, data.time)
+          ? json(response, 200, operations().overview()) : json(response, 404, { error: 'project_not_found' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/wechat-topics') {
+        const data = topicRequest.parse(await body(request));
+        const round = await operations().topicRound(data.projectId, data.day);
+        const status = { recorded: 200, duplicate: 200, denied: 409, busy: 409, unavailable: 404, empty: 404, unparsed: 502 }[round.status];
+        return json(response, status, round);
+      }
       const sourceEvent = /^\/v1\/fixture-sources\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/events$/.exec(url.pathname);
       if (request.method === 'POST' && sourceEvent) {
         const result = governance.ingestSourceEvent(config.ownerId, sourceEvent[1], await body(request));
@@ -223,6 +283,15 @@ export function controlServer(governance: Governance, config: {
           const result = governance.exportProject(config.ownerId, projectExport[1]);
           return json(response, result ? 200 : 404, result ?? { error: 'project_not_found' });
         }
+        if (url.pathname === '/v1/reading-signals') {
+          const timeZone = operations().timeZone();
+          const day = url.searchParams.get('day') ?? localDay((config.now ?? Date.now)() - 86_400_000, timeZone);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json(response, 400, { error: 'invalid_day' });
+          return json(response, 200, { day, timeZone, signals: operations().signals(day) });
+        }
+        if (url.pathname === '/v1/operations') return json(response, 200, operations().overview());
+        if (url.pathname === '/v1/agents') return json(response, 200, agents().overview());
+        if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
         switch (url.pathname) {
           case '/v1/status':
             return json(response, 200, {

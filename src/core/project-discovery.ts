@@ -4,6 +4,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
+import { constants as zlibConstants, zstdDecompressSync } from 'node:zlib';
 
 const run = promisify(execFile);
 
@@ -161,6 +162,32 @@ function dshSessionActivity(dshHome: string) {
   return activity;
 }
 
+// DSH session files are zstd-compressed JSON lines whose first line is {type:"session", id, createdAt, cwd}.
+// Decompressing the first 16 KiB is enough for that line, so large transcripts are never read in full.
+const dshSessionFile = /^session(\.v\d+)?\.jsonl\.zstd$/;
+// Sessions the Owner starts. Multi-agent profiles also keep internal threads here (court-*, probe-*, pv-*).
+const dshOwnerSession = /^(session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function dshSessionHeader(directory: string): { cwd: string; at: number | null } | undefined {
+  const files = readdirSync(directory).filter(name => dshSessionFile.test(name)).sort().reverse();
+  for (const name of files) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(join(directory, name), 'r');
+      const buffer = Buffer.alloc(16_384);
+      const read = readSync(fd, buffer, 0, buffer.length, 0);
+      const text = zstdDecompressSync(buffer.subarray(0, read), { finishFlush: zlibConstants.ZSTD_e_flush }).toString('utf8');
+      const end = text.indexOf('\n');
+      const header = JSON.parse(end < 0 ? text : text.slice(0, end)) as { type?: unknown; cwd?: unknown; createdAt?: unknown };
+      if (header.type === 'session' && typeof header.cwd === 'string') {
+        return { cwd: header.cwd, at: typeof header.createdAt === 'number' ? header.createdAt : null };
+      }
+    } catch { /* an unreadable or still-empty file says nothing */ } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+}
+
 function dshSightings(dshHome: string, damaged: () => void): Sighting[] {
   const sightings: Sighting[] = [];
   const storages = join(dshHome, 'storages');
@@ -195,7 +222,20 @@ function dshSightings(dshHome: string, damaged: () => void): Sighting[] {
     }
   }
   for (const [sessionId, item] of cached) {
-    if (!listed.has(sessionId) && item.cwd) sightings.push({ tool: 'dsh', path: item.cwd, sessionId, title: null, at: sessionAt(sessionId) });
+    if (!listed.has(sessionId) && item.cwd) {
+      listed.add(sessionId);
+      sightings.push({ tool: 'dsh', path: item.cwd, sessionId, title: null, at: sessionAt(sessionId) });
+    }
+  }
+  // The desktop app's workspace table lists only the workspaces it currently shows. Sessions from older
+  // versions, other profiles and the command line exist only as files, so read their working directory there.
+  for (const workspace of childDirectories(join(dshHome, 'sessions'))) {
+    for (const session of childDirectories(workspace)) {
+      const sessionId = basename(session);
+      if (listed.has(sessionId) || !dshOwnerSession.test(sessionId)) continue;
+      const header = dshSessionHeader(session);
+      if (header) sightings.push({ tool: 'dsh', path: header.cwd, sessionId, title: null, at: newest([activity.get(sessionId) ?? null, header.at]) });
+    }
   }
   return sightings;
 }
