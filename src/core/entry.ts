@@ -176,12 +176,14 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins,
       defaults: topicAgent ? { 'operations.topics': topicAgent.kind } : undefined });
     const operations = new Operations(storage.db, governance, ownerId, { agentFor: step => agents.agentFor(step) });
-    const patrol = new EngineeringPatrol(storage.db, governance, ownerId, { discover: async () => {
+    const ownWorkspaces = async () => {
       const settings = governance.workspaceSettings(ownerId);
       return (await discover(settings.roots, governance.projectWorkspaces(ownerId).map(project => project.workspace))).workspaces;
-    } });
+    };
+    const patrol = new EngineeringPatrol(storage.db, governance, ownerId, { discover: ownWorkspaces });
     const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
     const secretary = new SecretaryAgent(storage.db, governance, ownerId, { agent: () => agents.agentFor('secretary'),
+      workspace: join(directory, 'secretary'), discover: ownWorkspaces,
       notify: process.env.PERPETUA_NOTIFY === '0' ? async () => {} : undefined });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary };
     server = controlServer(governance, control);

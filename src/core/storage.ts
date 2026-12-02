@@ -1469,6 +1469,13 @@ const migrations = [
     owner_id TEXT PRIMARY KEY,
     last_sequence INTEGER NOT NULL
   ) STRICT;
+  CREATE TABLE secretary_sessions (
+    owner_id TEXT PRIMARY KEY,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    turns INTEGER NOT NULL DEFAULT 0
+  ) STRICT;
   `,
 ];
 

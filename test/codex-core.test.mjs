@@ -152,6 +152,7 @@ test('a Codex cost line links to metered evidence once and keeps its link across
     DROP TABLE wechat_reach_reports;
     DROP TABLE wechat_read_backfills;
     DROP TABLE engineering_stalls;
+    DROP TABLE secretary_sessions;
     DROP TABLE secretary_notifications;
     DROP TABLE secretary_brief_notes;
     DROP TABLE secretary_messages;

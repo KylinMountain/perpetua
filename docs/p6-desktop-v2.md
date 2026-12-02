@@ -245,26 +245,43 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
 - 还没做：自主推进。这需要 Codex 或 Claude Code 在独立 worktree 中写代码并开 PR，先单独评审授权方案（目前 Codex 文本执行为只读）。
 - 验收：标记为「不再推进」的项目被跳过；停滞 3 天的项目在早报中出现，并带选项。
 
-### P6.5 秘书接上 agent
+### P6.5 常驻秘书
 
-秘书用设置里给「秘书」选的 agent，默认 DSH（`src/core/secretary-agent.ts`）。它做三件事。
+秘书是 Owner 沟通最多的角色，一直在线（`src/core/secretary-agent.ts`）。它用设置里给「秘书」选的 agent，默认 DSH。
 
-- 听懂 Owner 的话。
-  - 秘书页的输入框直接发给秘书：`POST /v1/secretary/messages {text}`。
-  - 秘书拿到的上下文：项目列表（id、名称、状态、部门）、等 Owner 定的事和选项、最近 6 轮对话。
-  - 它回一句话，并列出待确认的动作：暂停（可带天数）、恢复、不再推进、继续推进（带要求）、替 Owner 回答一个决定、记想法。
-  - 对不上已有 id 的动作直接丢掉。
-  - 秘书自己不执行。每个动作 Owner 点「确认」才执行（`POST /v1/secretary/actions {messageId,index,confirm}`），走正常的治理命令，被拒绝时显示原因。
-  - agent 没接上、出错或输出不是 JSON 时，消息标为 `failed`，并说明原因。
+- 一个长期会话。
+  - 每次都续接同一个会话：DSH、Codex 用它们自己的会话 id，Claude Code 用 `--resume`。会话 id 存在 `secretary_sessions`。
+  - 换了 agent、续接失败、或者满 200 轮，就开新会话。新会话的第一句会让它先读规矩和记忆。
+  - 同一时间只跑一轮。你说的话、早报和日报都排队进这一个会话。
+- 自己的目录：守护进程数据目录下的 `secretary/`。
+  - `AGENTS.md`（同内容的 `CLAUDE.md`）：Perpetua 每轮写入的规矩。
+  - `memory.md`：秘书自己的长期记忆，Perpetua 只在不存在时创建，之后从不改。
+  - `context/`：每轮之前刷新，包括 `projects.md`（状态、目录、分支、最近会话、最近汇报）、`decisions.md`、`reports.md`、`ideas.md`、`settings.md`。
+  - 沙箱：能读 Owner 电脑上的任何目录，只能写自己的目录。实测往项目目录写文件被拒。
+- 怎么理解 Owner 的话：先判断是哪一类，再动手。
+  - 提问、闲聊：查 `context/` 和项目目录（包括 git）后回答。
+  - 新想法：直接记下，追问一两句，问要不要交给实验室。
+  - 偏好：写进记忆。跟通知有关的，用 `quiet` 动作真正设好免打扰。
+  - 给部门的指令：变成待确认的动作。
+  - 听不懂：直接问。
+  - 输出不是约定的 JSON 时，原话照样作为秘书的回复显示，不再当作失败。
+- 动作。
+  - 直接办：记想法 `idea`、设免打扰 `quiet`。
+  - 要 Owner 点确认：暂停、恢复、不再推进、继续推进、替他回答一个决定。对不上已有 id 的动作直接丢掉。
+- 接口。
+  - `POST /v1/secretary/messages {text}` 发话，`GET /v1/secretary/messages` 看对话。
+  - `POST /v1/secretary/actions {messageId,index,confirm}` 确认或不用。
+  - `GET /v1/secretary/memory` 看会话和记忆。秘书页侧栏「秘书记得」显示记忆。
   - 原来按项目选动作的表单收进「不经秘书，直接选动作」。
-- 写早报和日报。
-  - 早报和日报生成后，秘书把当次的汇报写成 3 到 6 句话，显示在简报卡片的最上面（`/v1/secretary/feed` 的 `note`）。
+- 早报和日报。
+  - 同一个会话把当次汇报写成 3 到 6 句话，显示在简报卡片最上面（`/v1/secretary/feed` 的 `note`）。
   - 只用 12 小时内的简报。写不出来就只显示原来的汇报列表。
 - 提醒。
-  - 即时汇报（`urgency: now`，已遵守免打扰和每日上限）和新的早报、日报都会弹系统通知：macOS 用通知中心，Linux 用 `notify-send`。
-  - 早报和日报最多等 10 分钟，让秘书写完那段话再弹；没写出来就弹「N 件事，M 件要你定」。
-  - 第一次启动只记录位置，不补发旧的。
-  - `PERPETUA_NOTIFY=0` 关闭通知。手机推送还没做。
+  - 即时汇报和新的早报、日报都弹系统通知：macOS 用通知中心，Linux 用 `notify-send`。
+  - 早报和日报最多等 10 分钟，让秘书写完那段话再弹。
+  - 免打扰时段内不弹，事后也不补发。第一次启动不补发旧的。
+  - `PERPETUA_NOTIFY=0` 关闭通知。
+- 还没做：手机推送；秘书主动找 Owner（部门汇报来了先交给秘书判断，而不是直接按规则推）。
 
 ## 7 设计稿清单
 

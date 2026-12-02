@@ -29,6 +29,7 @@ const endpoints = [
   ['briefs', '项目简报', '/v1/briefs', 'briefs'], ['attention', '汇报', '/v1/attention', 'digests'],
   ['secretary', '秘书简报', '/v1/secretary/feed?recent=1'],
   ['secretaryChat', '秘书对话', '/v1/secretary/messages'],
+  ['secretaryMemory', '秘书记忆', '/v1/secretary/memory'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
   ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'],
@@ -89,7 +90,7 @@ const post = (path, body) => request(path, { method: 'POST', body: JSON.stringif
 
 async function loadEndpoint(key, path, collection, inboxTask, session) {
   const history = snapshot[key]?.[collection];
-  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'hosts', 'operations', 'secretaryChat'].includes(key));
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory'].includes(key));
   if (!collection || session !== generation) return value;
   let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
   if (key === 'messages' && history?.length) {
@@ -440,6 +441,8 @@ function renderSecretary(active) {
     timeline.push([item.createdAt ?? 0, publicationCard(item, 'reply card decision')]);
   }
   fill('secretary-feed', timeline.sort((a, b) => a[0] - b[0]).map(([, item]) => item), '暂无简报或待决定事项。');
+  const memory = snapshot.secretaryMemory?.memory?.replace(/^# 记忆\s*/, '').replace(/^#+\s*/gm, '').trim();
+  byId('secretary-memory').textContent = memory || '还没有记下什么。跟秘书说说你的偏好，它会记住。';
   const schedule = snapshot.secretary?.schedule;
   const localDay = schedule && new Intl.DateTimeFormat('en-CA', { timeZone: schedule.timeZone,
     year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());

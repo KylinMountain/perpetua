@@ -98,6 +98,7 @@ dialog p, dialog textarea { margin-bottom:12px }
 .directive-controls form { padding-top:8px }
 .report-group { display:grid; gap:8px }
 .brief-note { margin:0; line-height:1.7 }
+.memory { white-space:pre-wrap; font-size:13px; line-height:1.6; max-height:320px; overflow:auto }
 .secretary-reply { display:grid; gap:8px }
 .secretary-reply > p { margin:0 }
 .secretary-action { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 12px; border:1px solid var(--line); border-radius:10px; background:var(--surface) }

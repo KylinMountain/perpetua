@@ -309,6 +309,7 @@ export function controlServer(governance: Governance, config: {
         if (url.pathname === '/v1/agents') return json(response, 200, agents().overview());
         if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
         if (url.pathname === '/v1/secretary/messages') return json(response, 200, { messages: secretary().messages() });
+        if (url.pathname === '/v1/secretary/memory') return json(response, 200, { session: secretary().session(), memory: await secretary().memory() });
         switch (url.pathname) {
           case '/v1/status':
             return json(response, 200, {
