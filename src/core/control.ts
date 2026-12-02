@@ -13,6 +13,7 @@ import { wechatReader } from './wechat-article-reader.js';
 import type { AgentRoster } from './agents.js';
 import type { HostRegistry } from './hosts.js';
 import type { SecretaryAgent } from './secretary-agent.js';
+import { scanSkills } from './skills.js';
 import { localDay, publishHostRequest, scheduleRequest, topicRequest } from './operations.js';
 import type { Operations } from './operations.js';
 
@@ -85,11 +86,16 @@ export function controlServer(governance: Governance, config: {
   agents?: AgentRoster;
   hosts?: HostRegistry;
   secretary?: SecretaryAgent;
+  skills?: string;
   now?: () => number;
 }) {
   const agents = () => {
     if (!config.agents) throw new RequestError(404, 'agents_unavailable');
     return config.agents;
+  };
+  const skills = () => {
+    if (!config.skills) throw new RequestError(404, 'skills_unavailable');
+    return config.skills;
   };
   const secretary = () => {
     if (!config.secretary) throw new RequestError(404, 'secretary_unavailable');
@@ -307,6 +313,7 @@ export function controlServer(governance: Governance, config: {
         }
         if (url.pathname === '/v1/operations') return json(response, 200, operations().overview());
         if (url.pathname === '/v1/agents') return json(response, 200, agents().overview());
+        if (url.pathname === '/v1/skills') return json(response, 200, await scanSkills(skills()));
         if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
         if (url.pathname === '/v1/secretary/messages') return json(response, 200, { messages: secretary().messages() });
         if (url.pathname === '/v1/secretary/memory') return json(response, 200, { session: secretary().session(), memory: await secretary().memory() });

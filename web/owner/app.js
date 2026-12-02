@@ -1,5 +1,6 @@
 const byId = id => document.getElementById(id);
 const names = { secretary: '秘书', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置' };
+const settingsTabs = ['sources', 'attention', 'departments', 'agents', 'skills', 'hosts', 'channels', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
   minigame: { title: '微信小游戏' }, douyin: { title: '抖音' },
@@ -33,7 +34,7 @@ const endpoints = [
   ['secretaryMemory', '秘书记忆', '/v1/secretary/memory'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -81,7 +82,7 @@ async function request(path, options = {}, optional = false) {
   const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
     ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
   const result = await response.json();
-  if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'hosts_unavailable', 'operations_unavailable'].includes(result.error)) return null;
+  if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'skills_unavailable', 'hosts_unavailable', 'operations_unavailable'].includes(result.error)) return null;
   if (!response.ok) throw new Error(response.status === 401 ? '控制令牌无效。'
     : reasons[result.error || result.reason] || (result.error || result.reason || 'HTTP ' + response.status));
   return result;
@@ -91,7 +92,7 @@ const post = (path, body) => request(path, { method: 'POST', body: JSON.stringif
 
 async function loadEndpoint(key, path, collection, inboxTask, session) {
   const history = snapshot[key]?.[collection];
-  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory'].includes(key));
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'skills', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory'].includes(key));
   if (!collection || session !== generation) return value;
   let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
   if (key === 'messages' && history?.length) {
@@ -207,8 +208,9 @@ function projectOptions(id, items, placeholder) {
 
 function selectRoute() {
   const [prefix, root, child, ...rest] = location.hash.split('/');
-  const page = prefix === '#' && Object.hasOwn(names, root) && !rest.length && (!child || (root === 'ops' && Object.hasOwn(channels, child))) ? root : 'secretary';
-  return { page, channel: page === 'ops' && child ? child : 'wechat' };
+  const page = prefix === '#' && Object.hasOwn(names, root) && !rest.length
+    && (!child || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) ? root : 'secretary';
+  return { page, channel: page === 'ops' && child ? child : 'wechat', tab: page === 'settings' && child ? child : settingsTabs[0] };
 }
 
 function count(id, value) {
@@ -218,11 +220,12 @@ function count(id, value) {
 }
 
 function render() {
-  const { page, channel } = selectRoute();
+  const { page, channel, tab } = selectRoute();
   const inbox = snapshot.inbox;
   const ideas = snapshot.ideas?.ideas;
   const active = projects().filter(project => project.state === 'active');
   byId('page-title').textContent = names[page];
+  byId('page-title').dataset.page = page;
   byId('page-subtitle').textContent = {
     secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
     ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台',
@@ -243,7 +246,14 @@ function render() {
   if (page === 'dev') renderDevelopment(engineering, activeDevelopment);
   if (page === 'ops') renderOperations(channel);
   if (page === 'lab') renderLab(ideas ?? []);
-  if (page === 'settings') renderSettings();
+  if (page === 'settings') {
+    for (const section of document.querySelectorAll('#settings [data-tab]')) section.hidden = section.dataset.tab !== tab;
+    for (const link of document.querySelectorAll('.settings-tabs a')) {
+      if (link.hash === '#/settings/' + tab) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+    renderSettings();
+  }
 }
 
 function briefText(brief) {
@@ -684,6 +694,7 @@ function renderSettings() {
   }));
   byId('quota-refresh').hidden = !roster;
   renderRoles(roster);
+  renderSkills();
   renderHosts(local);
   renderPublishHosts();
 }
@@ -849,6 +860,31 @@ function renderRoles(roster) {
     return group;
   }), '暂无可配置的步骤。');
 }
+
+function renderSkills() {
+  const catalog = snapshot.skills;
+  byId('skills-rescan').hidden = !catalog;
+  if (!catalog) return fill('skill-list', [], 'Skills 扫描尚未接入。');
+  byId('skills-dir').textContent = catalog.directory;
+  fill('skill-list', catalog.skills.map(skill => {
+    const entry = node('div', undefined, 'entry');
+    entry.append(node('h3', skill.name));
+    if (skill.description) entry.append(node('p', skill.description.length > 160 ? skill.description.slice(0, 160) + '…' : skill.description, 'skill-desc'));
+    if (skill.problem) entry.append(node('p', skill.problem, 'agent-warn'));
+    return entry;
+  }), '这个目录里还没有 skill。');
+}
+
+byId('skills-rescan').onclick = async () => {
+  const session = generation, button = byId('skills-rescan');
+  button.disabled = true;
+  try {
+    snapshot.skills = await request('/v1/skills');
+    if (session === generation) renderSettings();
+  } catch (error) {
+    if (session === generation) notice(error.message, true);
+  } finally { button.disabled = false; }
+};
 
 byId('quota-refresh').onclick = async () => {
   const session = generation, refreshButton = byId('quota-refresh');
@@ -1076,9 +1112,12 @@ byId('copy-command').onclick = async () => {
 byId('retry').onclick = () => refresh();
 window.addEventListener('hashchange', () => {
   if (!token || byId('workspace').hidden) return;
+  const shown = byId('page-title').dataset.page;
   render();
-  byId('page-title').focus();
-  if (['dev', 'settings'].includes(selectRoute().page)) void refreshDiscovery();
+  const { page } = selectRoute();
+  // Moving to another page puts focus on its title for screen readers; switching settings tabs keeps it on the tab.
+  if (page !== shown) byId('page-title').focus();
+  if (['dev', 'settings'].includes(page)) void refreshDiscovery();
 });
 window.addEventListener('focus', () => { if (!byId('workspace').hidden) void refresh(); });
 setInterval(() => { if (!byId('workspace').hidden) void refresh(); }, 30_000);
