@@ -21,6 +21,7 @@ import { codexTextNode, configuredCodexText, modelTextNode, runCodexText } from 
 import { claudeTextArgs, configuredClaudeText, runClaudeText } from './claude-text.js';
 import { readCodexQuota } from './codex-quota.js';
 import { discoverWorkspaces } from './project-discovery.js';
+import { configuredKnowLeaf, configuredTopicAgent } from './wechat-topics.js';
 
 const usage = `perpetual employee start [PORT]
 perpetual employee backup DIRECTORY
@@ -51,13 +52,15 @@ perpetual employee set-project-roots ROOT...|none
 perpetual employee set-session-reuse-days DAYS
 perpetual employee pin-session PROJECT_ID codex|claude|dsh SESSION_ID
 perpetual employee unpin-session PROJECT_ID
+perpetual employee knowleaf-day [YYYY-MM-DD]
+perpetual employee wechat-topics PROJECT_ID [YYYY-MM-DD]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
 PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
 PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT,
 PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN, PERPETUA_WORKSPACE_ROOT, PERPETUA_CODEX_BIN,
-PERPETUA_CLAUDE_BIN, ANTHROPIC_API_KEY, DSH_HOME`;
+PERPETUA_CLAUDE_BIN, ANTHROPIC_API_KEY, PERPETUA_KNOWLEAF_DB, PERPETUA_TOPIC_AGENT, PERPETUA_TOPIC_AGENT_BIN, DSH_HOME`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -100,6 +103,9 @@ async function start(path: string, port: number, ownerId: string, token: string)
   const workspace = configuredWorkspaceSnapshot(ownerId, process.env.PERPETUA_WORKSPACE_ROOT);
   const codex = configuredCodexText(process.env.PERPETUA_CODEX_BIN);
   const claude = configuredClaudeText(process.env.PERPETUA_CLAUDE_BIN, process.env.ANTHROPIC_API_KEY);
+  const knowleaf = configuredKnowLeaf(process.env.PERPETUA_KNOWLEAF_DB);
+  const topicAgent = configuredTopicAgent(process.env.PERPETUA_TOPIC_AGENT, process.env.PERPETUA_TOPIC_AGENT_BIN);
+  if ((knowleaf === undefined) !== (topicAgent === undefined)) throw new Error('Set PERPETUA_KNOWLEAF_DB and PERPETUA_TOPIC_AGENT together');
   const wechatAccount = process.env.PERPETUA_WECHAT_ACCOUNT_ID;
   const wechatToken = process.env.PERPETUA_WECHAT_ACCESS_TOKEN;
   if ((wechatAccount === undefined) !== (wechatToken === undefined)) throw new Error('Set the WeChat account and access token together');
@@ -150,7 +156,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
     codex ? signal => readCodexQuota(codex, signal) : undefined);
     const discover = (roots: string[], projects: string[]) => discoverWorkspaces({
       home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots, projects });
-    const control = { ownerId, token, dsh, wechat, discover };
+    const topics = knowleaf && topicAgent ? { knowleaf, agent: topicAgent } : undefined;
+    const control = { ownerId, token, dsh, wechat, discover, topics };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
@@ -278,6 +285,15 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
     case 'sources':
       route = action;
       break;
+    case 'knowleaf-day':
+      route = 'knowleaf/day' + (argument ? '?day=' + encodeURIComponent(argument) : '');
+      break;
+    case 'wechat-topics':
+      if (!argument) throw new Error('Specify the WeChat channel project ID');
+      route = 'operations/wechat-topics';
+      request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId: argument, ...(eventPath ? { day: eventPath } : {}) }) };
+      break;
     case 'discover-projects':
       route = 'project-discovery';
       break;
@@ -361,7 +377,7 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
       throw new Error('Unknown employee command. Run perpetual employee --help.');
   }
   const response = await fetch(`http://127.0.0.1:${port}/v1/${route}`, { ...request,
-    signal: AbortSignal.timeout(action === 'wechat-read' ? 12_000 : action.endsWith('-projects') ? 30_000 : 10_000) });
+    signal: AbortSignal.timeout(action === 'wechat-topics' ? 11 * 60_000 : action === 'wechat-read' ? 12_000 : action.endsWith('-projects') ? 30_000 : 10_000) });
   const result = await response.json();
   print(result);
   if (!response.ok || result.verdict === 'deny' || result.decision?.verdict === 'deny') process.exitCode = 1;

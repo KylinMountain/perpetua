@@ -194,6 +194,20 @@ P6.2 接口约定
   - 从定时触发到首页出现选题卡，再到选题后进入写稿，全程有审计记录。
   - KnowLeaf 不可用时报 `blocked`，不编造选题。
 
+P6.3 第一段（已实现）：手动触发一轮选题。
+
+- 配置：`PERPETUA_KNOWLEAF_DB` 指向 KnowLeaf 收件端的 `inbox.sqlite`（只读打开）；`PERPETUA_TOPIC_AGENT` 取 `claude` 或 `codex`，`PERPETUA_TOPIC_AGENT_BIN` 为对应 CLI 的绝对路径。两项必须同时设置。
+- 选题 agent 使用 Owner 本机已登录的 CLI。Claude Code 只开放 `WebSearch` 和 `WebFetch`，Codex 以只读沙箱运行。
+- `GET /v1/knowleaf/day?day=YYYY-MM-DD`（CLI：`perpetual employee knowleaf-day [DAY]`）：按 Owner 时区返回当天收录的记录。默认取前一天。
+- `POST /v1/operations/wechat-topics`，参数 `{projectId, day?}`（CLI：`perpetual employee wechat-topics PROJECT_ID [DAY]`）：
+  - 读取当天的收录，让 agent 出 2 到 4 个选题；每个选题必须引用当天的收录。
+  - 结果记为运营部的 `decision` 汇报，出现在秘书页和运营部的选题库。
+  - 当天没有收录时返回 404，agent 输出无法解析时返回 502，两种情况都不生成汇报。
+- 尚未实现：
+  - 07:30 定时触发。
+  - 选题之后的写稿流程。
+  - KnowLeaf 扫描器适配 X 新页面并保存正文。目前收录只有链接，正文由 agent 打开链接读取。
+
 ### P6.4 研发部每日巡检
 
 - 每天读取推进中项目的会话结尾、git、PR 和 CI，生成 `result`、`decision`、`stalled` 汇报。

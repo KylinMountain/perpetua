@@ -10,6 +10,8 @@ import { discoveredProjects, discoveryTools, importCommandId } from './project-d
 import type { Discovery } from './project-discovery.js';
 import type { WechatReader } from './wechat-article-reader.js';
 import { wechatReader } from './wechat-article-reader.js';
+import { localDay, readKnowLeafDay, topicRound } from './wechat-topics.js';
+import type { TopicRoundConfig } from './wechat-topics.js';
 
 const maxBodyBytes = 128 * 1024;
 const hash = (text: string) => createHash('sha256').update(text).digest();
@@ -76,8 +78,15 @@ const pinRequest = z.strictObject({
 export function controlServer(governance: Governance, config: {
   ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader;
   discover?: (roots: string[], projects: string[]) => Promise<Discovery>;
+  topics?: TopicRoundConfig & { busy?: boolean };
   now?: () => number;
 }) {
+  const ownerTimeZone = () => governance.secretaryFeed(config.ownerId, 0, 1).schedule.timeZone;
+  const requestedDay = (value: unknown) => {
+    const day = value ?? localDay(Date.now() - 86_400_000, ownerTimeZone());
+    if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new RequestError(400, 'invalid_day');
+    return day;
+  };
   const discover = async () => {
     if (!config.discover) throw new RequestError(404, 'discovery_unavailable');
     const settings = governance.workspaceSettings(config.ownerId);
@@ -206,6 +215,23 @@ export function controlServer(governance: Governance, config: {
         });
         return json(response, 200, { results });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/wechat-topics') {
+        const data = z.strictObject({ projectId: id, day: z.string().optional() }).parse(await body(request));
+        const topics = config.topics;
+        if (!topics) return json(response, 404, { error: 'topic_round_unavailable' });
+        if (topics.busy) return json(response, 409, { error: 'topic_round_busy' });
+        const day = requestedDay(data.day);
+        topics.busy = true;
+        try {
+          const round = await topicRound(topics, data.projectId, day, ownerTimeZone(), (config.now ?? Date.now)());
+          if (round.status !== 'ready') return json(response, round.status === 'empty' ? 404 : 502, round);
+          const recorded = governance.reportFromDepartment(config.ownerId, round.report);
+          return json(response, recorded.status === 'denied' ? 409 : 200, { ...recorded, day, items: round.items.length,
+            topics: round.topics, unread: round.unread });
+        } finally {
+          topics.busy = false;
+        }
+      }
       const sourceEvent = /^\/v1\/fixture-sources\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/events$/.exec(url.pathname);
       if (request.method === 'POST' && sourceEvent) {
         const result = governance.ingestSourceEvent(config.ownerId, sourceEvent[1], await body(request));
@@ -222,6 +248,11 @@ export function controlServer(governance: Governance, config: {
         if (projectExport) {
           const result = governance.exportProject(config.ownerId, projectExport[1]);
           return json(response, result ? 200 : 404, result ?? { error: 'project_not_found' });
+        }
+        if (url.pathname === '/v1/knowleaf/day') {
+          if (!config.topics) return json(response, 404, { error: 'knowleaf_unavailable' });
+          const day = requestedDay(url.searchParams.get('day') ?? undefined);
+          return json(response, 200, { day, timeZone: ownerTimeZone(), items: readKnowLeafDay(config.topics.knowleaf, day, ownerTimeZone()) });
         }
         switch (url.pathname) {
           case '/v1/status':

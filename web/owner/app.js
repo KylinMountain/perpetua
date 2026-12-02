@@ -279,11 +279,14 @@ function submitDirective(project, directive, detail) {
     }));
 }
 
-function reportCard(report) {
+function reportCard(report, compact = false) {
   const subject = departments[report.department] + ' · ' + projectName(report.projectId);
-  const card = entry(subject + ' · ' + reportKinds[report.kind], report.summary, 'card' + (report.state === 'open' ? ' decision' : ''));
-  card.append(node('p', '上报于 ' + date(report.createdAt), 'muted'));
-  card.append(node('p', report.evidenceRefs.length ? '证据 · ' + report.evidenceRefs.join('、') : '证据未知', 'muted'));
+  const card = compact ? entry(report.factKey.replace('wechat-topics-', '') + ' 的选题', '来自 ' + report.evidenceRefs.length + ' 条收录',
+    'card' + (report.state === 'open' ? ' decision' : ''))
+    : entry(subject + ' · ' + reportKinds[report.kind], report.summary, 'card' + (report.state === 'open' ? ' decision' : ''));
+  if (!compact) card.append(node('p', '上报于 ' + date(report.createdAt), 'muted'));
+  const refs = report.evidenceRefs;
+  if (!compact) card.append(node('p', refs.length ? '证据 · ' + refs.slice(0, 3).join('、') + (refs.length > 3 ? ' 等 ' + refs.length + ' 项' : '') : '证据未知', 'muted'));
   if (report.state === 'open') {
     const options = node('div', undefined, 'report-options');
     for (const option of report.decision.options) {
@@ -293,7 +296,7 @@ function reportCard(report) {
           { kind: 'choose', sourceReportId: report.reportId, payload: { optionId: option.id } },
           option.label + ' · 代价 ' + option.cost + ' · ' + option.consequence + ' · 有效至 ' + date(report.decision.expiresAt)),
         'secondary' + (recommended ? ' recommended' : ''));
-      choose.append(node('small', '代价 ' + option.cost + ' · ' + option.consequence));
+      if (!compact) choose.append(node('small', '代价 ' + option.cost + ' · ' + option.consequence));
       options.append(choose);
     }
     card.append(options);
@@ -500,6 +503,10 @@ function renderOperations(channel) {
   addChannel.title = '渠道配置将在后续阶段接入';
   byId('channels').append(addChannel);
   byId('channel-title').textContent = channels[channel].title + '流水线';
+  const delivered = [...(snapshot.secretary?.entries ?? []).flatMap(item => item.reports ?? []), ...(snapshot.secretary?.olderPending ?? [])];
+  const topics = channel === 'wechat' ? latestBy(delivered.filter(report => report.department === 'operations'
+    && report.factKey.startsWith('wechat-topics-')), report => report.reportId).sort((a, b) => b.createdAt - a.createdAt) : [];
+  fill('topic-pool', topics.slice(0, 3).map(report => reportCard(report, true)), '暂无选题。');
   const pending = snapshot.inbox?.pendingDecisions ?? [];
   fill('ops-pending', pending.filter(item => item.channelId === channel).map(item => publicationCard(item, 'card decision')), '暂无待确认内容。');
   const other = channel === 'wechat' ? pending.filter(item => !Object.hasOwn(channels, item.channelId)) : [];
@@ -738,7 +745,7 @@ byId('disconnect').onclick = () => {
   byId('workspace').hidden = true;
   byId('connect').hidden = false;
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); delete form.dataset.version; }
-  for (const id of ['secretary-feed', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
+  for (const id of ['secretary-feed', 'topic-pool', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
     'ops-pending', 'fixture-pending', 'published', 'reach', 'ideas', 'source-list', 'attention', 'agent-status', 'machine-status', 'message-project',
     'wechat-project', 'directive-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
