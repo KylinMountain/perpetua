@@ -92,6 +92,8 @@ function fromRow(row: ProjectRow): Project {
   };
 }
 
+export const defaultSessionReuseMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
+
 export class Governance {
   private readonly leaseOwner = randomUUID();
 
@@ -163,6 +165,47 @@ export class Governance {
 
   ownerMessages(ownerId: string, after: number, limit = 100) {
     return ownerMessages(this.storage.db, ownerId, after, limit, false, this.clock.now());
+  }
+
+  workspaceSettings(ownerId: string) {
+    const row = this.storage.db.prepare('SELECT roots, session_reuse_max_age_ms, version FROM workspace_settings WHERE owner_id=?').get(ownerId);
+    return row ? { roots: JSON.parse(String(row.roots)) as string[], sessionReuseMaxAgeMs: Number(row.session_reuse_max_age_ms),
+      version: Number(row.version) } : { roots: [] as string[], sessionReuseMaxAgeMs: defaultSessionReuseMaxAgeMs, version: 0 };
+  }
+
+  /** Replaces the owner's project roots and session reuse window; returns undefined when expectedVersion is stale. */
+  setWorkspaceSettings(ownerId: string, settings: { roots: string[]; sessionReuseMaxAgeMs: number; expectedVersion: number }) {
+    return this.storage.transaction(() => {
+      const current = this.workspaceSettings(ownerId);
+      if (current.version !== settings.expectedVersion) return undefined;
+      this.storage.db.prepare(`INSERT INTO workspace_settings VALUES (?, ?, ?, 1, ?)
+        ON CONFLICT(owner_id) DO UPDATE SET roots=excluded.roots, session_reuse_max_age_ms=excluded.session_reuse_max_age_ms,
+          version=workspace_settings.version+1, updated_at=excluded.updated_at`)
+        .run(ownerId, JSON.stringify(settings.roots), settings.sessionReuseMaxAgeMs, this.clock.now());
+      return this.workspaceSettings(ownerId);
+    });
+  }
+
+  sessionPins(ownerId: string) {
+    return this.storage.db.prepare('SELECT project_id, tool, session_id, pinned_at FROM project_session_pins WHERE owner_id=?').all(ownerId)
+      .map(row => ({ projectId: String(row.project_id), tool: String(row.tool) as 'codex' | 'claude' | 'dsh',
+        sessionId: String(row.session_id), pinnedAt: Number(row.pinned_at) }));
+  }
+
+  /** Pins the session that later work on a project continues, or clears the pin; false when the project is unknown. */
+  pinSession(ownerId: string, projectId: string, pin: { tool: 'codex' | 'claude' | 'dsh'; sessionId: string } | null) {
+    return this.storage.transaction(() => {
+      if (!this.project({ ownerId, projectId })) return false;
+      const db = this.storage.db;
+      const now = this.clock.now();
+      if (pin) {
+        db.prepare(`INSERT INTO project_session_pins VALUES (?, ?, ?, ?, ?) ON CONFLICT(owner_id, project_id)
+          DO UPDATE SET tool=excluded.tool, session_id=excluded.session_id, pinned_at=excluded.pinned_at`)
+          .run(ownerId, projectId, pin.tool, pin.sessionId, now);
+      } else db.prepare('DELETE FROM project_session_pins WHERE owner_id=? AND project_id=?').run(ownerId, projectId);
+      this.recordEvent({ ownerId, projectId }, pin ? 'project.session_pinned' : 'project.session_unpinned', projectId, pin ?? {}, now);
+      return true;
+    });
   }
 
   projectWorkspaces(ownerId: string) {

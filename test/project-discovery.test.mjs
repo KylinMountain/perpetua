@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
-import { discoveredProjects, discoverWorkspaces, displayRemote } from '../dist/core/project-discovery.js';
+import { continuation, discoveredProjects, discoverWorkspaces, displayRemote } from '../dist/core/project-discovery.js';
 import { Storage } from '../dist/core/storage.js';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' }).toString().trim();
@@ -30,14 +30,19 @@ function fixture(t) {
   git(app, 'worktree', 'add', '-q', worktree);
 
   const codex = new DatabaseSync(join(home, '.codex', 'state_5.sqlite'));
-  codex.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, updated_at INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0)');
-  const thread = codex.prepare('INSERT INTO threads VALUES (?, ?, ?, ?)');
+  codex.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, updated_at INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'vscode', thread_source TEXT)`);
+  const thread = codex.prepare('INSERT INTO threads (id, cwd, updated_at, archived) VALUES (?, ?, ?, ?)');
+  codex.prepare(`INSERT INTO threads (id, cwd, updated_at, archived, title, source, thread_source) VALUES
+    ('guardian', ?, 9000, 0, 'Guardian review', '{"subagent":{"other":"guardian"}}', 'guardian_review'),
+    ('spawned', ?, 9000, 0, 'Explorer', 'vscode', 'subagent')`).run(app, app);
   thread.run('a', app, 1_000, 0);
   thread.run('b', join(app, 'src'), 3_000, 0);
   thread.run('c', worktree, 2_000, 0);
   thread.run('d', notes, 9_000, 1);
   thread.run('e', join(root, 'missing'), 9_000, 0);
   thread.run('f', scratch, 9_000, 0);
+  codex.prepare(`UPDATE threads SET title='Fix the build' WHERE id='b'`).run();
   codex.close();
 
   const session = join(home, '.claude', 'projects', 'encoded-notes');
@@ -53,7 +58,7 @@ function fixture(t) {
     s1: { identity: { cwd: solo, createdAt: 6_000 } },
     s3: { identity: { cwd: app, createdAt: 4_000 } },
   } } }));
-  return { home, app, notes, solo, options: { home, temporaryRoots: [scratch] } };
+  return { root, home, projects, app, notes, solo, worktree, options: { home, temporaryRoots: [scratch] } };
 }
 
 test('discovers workspaces from Codex, Claude Code and DSH session records', async t => {
@@ -70,6 +75,8 @@ test('discovers workspaces from Codex, Claude Code and DSH session records', asy
     { tool: 'dsh', sessions: 1, lastActiveAt: 4_000 },
   ]);
   assert.deepEqual(repository.git, { remote: 'https://example.invalid/team/app.git', branch: 'main' });
+  assert.deepEqual(repository.sessions[0], { tool: 'codex', sessionId: 'b', title: 'Fix the build', lastActiveAt: 3_000_000 });
+  assert.ok(!repository.sessions.some(item => ['guardian', 'spawned'].includes(item.sessionId)));
   assert.equal(plain.git, null);
   assert.deepEqual(plain.sources, [{ tool: 'claude', sessions: 1, lastActiveAt: 5_000 }]);
   assert.ok(!JSON.stringify(workspaces).includes('private text'));
@@ -85,7 +92,7 @@ test('reports missing tools instead of failing', async t => {
 });
 
 test('assigns collision-free project IDs and strips remote credentials', () => {
-  const item = (workspace, title) => ({ workspace, title, lastActiveAt: null, sources: [], git: null });
+  const item = (workspace, title) => ({ workspace, title, lastActiveAt: null, sources: [], sessions: [], git: null });
   const projects = discoveredProjects([item('/a/App', 'App'), item('/b/app', 'app'), item('/c/x', 'x'), item('/d/中文', '中文')],
     [{ id: 'app', workspace: '/elsewhere' }, { id: 'x', workspace: '/c/x' }]);
   assert.deepEqual(projects.map(project => [project.suggestedProjectId, project.registeredProjectId]),
@@ -138,4 +145,98 @@ test('reports discovery as unavailable when the daemon has no discoverer', async
     { headers: { Authorization: 'Bearer local-discovery-test-token' } });
   assert.equal(response.status, 404);
   assert.deepEqual(await response.json(), { error: 'discovery_unavailable' });
+});
+
+test('treats each child of a project root as a project and attaches sessions by physical path', async t => {
+  const { root, home, projects, app, notes, solo, options } = fixture(t);
+  const org = join(projects, 'org');
+  const service = join(org, 'service');
+  const docs = join(projects, 'docs');
+  const elsewhere = join(root, 'elsewhere');
+  for (const path of [service, docs, elsewhere, join(projects, '.hidden'), join(projects, 'node_modules')]) mkdirSync(path, { recursive: true });
+  git(service, 'init', '-q', '-b', 'trunk');
+  const codex = new DatabaseSync(join(home, '.codex', 'state_5.sqlite'));
+  codex.prepare('INSERT INTO threads (id, cwd, updated_at, archived) VALUES (?, ?, ?, ?)').run('g', elsewhere, 8_000, 0);
+  codex.prepare('INSERT INTO threads (id, cwd, updated_at, archived) VALUES (?, ?, ?, ?)').run('h', join(service, 'pkg'), 1, 0);
+  codex.close();
+  mkdirSync(join(service, 'pkg'));
+  const result = await discoverWorkspaces({ ...options, roots: [projects, join(root, 'absent')] });
+  assert.deepEqual(result.missingRoots, [join(root, 'absent')]);
+  assert.equal(result.sessionsOutsideRoots, 1);
+  assert.deepEqual(result.workspaces.map(item => item.workspace).sort(), [app, docs, notes, service, solo].sort());
+  const byPath = Object.fromEntries(result.workspaces.map(item => [item.workspace, item]));
+  // The linked worktree lies outside the roots, so it falls back to its main checkout.
+  assert.deepEqual(byPath[app].sessions.map(item => item.sessionId), ['b', 'c', 'a', 's3']);
+  assert.deepEqual(byPath[service].sessions.map(item => [item.tool, item.sessionId]), [['codex', 'h']]);
+  assert.deepEqual(byPath[service].git, { remote: null, branch: 'trunk' });
+  assert.deepEqual(byPath[docs].sessions, []);
+  assert.deepEqual(byPath[docs].sources, []);
+});
+
+test('continues a pinned or recent session and starts a new one after the reuse window', () => {
+  const day = 86_400_000;
+  const sessions = [
+    { tool: 'claude', sessionId: 'new', title: 'Latest', lastActiveAt: 10 * day },
+    { tool: 'codex', sessionId: 'old', title: null, lastActiveAt: 2 * day },
+  ];
+  assert.deepEqual(continuation(sessions, undefined, 7 * day, 12 * day),
+    { mode: 'resume', reason: 'recent', tool: 'claude', sessionId: 'new', lastActiveAt: 10 * day });
+  assert.deepEqual(continuation(sessions, undefined, 7 * day, 18 * day), { mode: 'new', reason: 'stale', lastActiveAt: 10 * day });
+  assert.deepEqual(continuation(sessions, { projectId: 'p', tool: 'codex', sessionId: 'old' }, 7 * day, 30 * day),
+    { mode: 'resume', reason: 'pinned', tool: 'codex', sessionId: 'old', lastActiveAt: 2 * day });
+  assert.deepEqual(continuation(sessions, { projectId: 'p', tool: 'dsh', sessionId: 'gone' }, 7 * day, 30 * day),
+    { mode: 'resume', reason: 'pinned', tool: 'dsh', sessionId: 'gone', lastActiveAt: null });
+  assert.deepEqual(continuation([], undefined, 7 * day, 0), { mode: 'new', reason: 'no_sessions', lastActiveAt: null });
+});
+
+test('stores project roots, the reuse window and session pins through the control API', async t => {
+  const { projects, app, options } = fixture(t);
+  const path = join(projects, '..', 'employee.sqlite');
+  let storage = await Storage.open(path);
+  let now = 3_000_000 + 86_400_000;
+  const start = async () => {
+    const kernel = new Governance(storage, { now: () => now });
+    const server = controlServer(kernel, { ownerId: 'owner', token: 'local-discovery-test-token', now: () => now,
+      discover: roots => discoverWorkspaces({ ...options, roots }) });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return { kernel, server, base: `http://127.0.0.1:${server.address().port}/v1` };
+  };
+  let { kernel, server, base } = await start();
+  const headers = { Authorization: 'Bearer local-discovery-test-token', 'Content-Type': 'application/json' };
+  const get = async route => (await fetch(`${base}/${route}`, { headers })).json();
+  const post = (route, body) => fetch(`${base}/${route}`, { method: 'POST', headers, body: JSON.stringify(body) });
+
+  assert.deepEqual(await get('workspace-settings'), { roots: [], sessionReuseMaxAgeMs: 7 * 86_400_000, version: 0 });
+  const saved = await post('workspace-settings', { expectedVersion: 0, roots: [projects + '/', projects], sessionReuseMaxAgeMs: 86_400_000 });
+  assert.deepEqual(await saved.json(), { roots: [projects], sessionReuseMaxAgeMs: 86_400_000, version: 1 });
+  assert.equal((await post('workspace-settings', { expectedVersion: 0, roots: [], sessionReuseMaxAgeMs: 86_400_000 })).status, 409);
+  assert.equal((await post('workspace-settings', { expectedVersion: 1, roots: ['relative'], sessionReuseMaxAgeMs: 86_400_000 })).status, 400);
+
+  let found = await get('project-discovery');
+  assert.equal(found.settings.version, 1);
+  const project = () => found.projects.find(item => item.workspace === app);
+  assert.deepEqual(project().continuation, { mode: 'resume', reason: 'recent', tool: 'codex', sessionId: 'b', lastActiveAt: 3_000_000 });
+  now += 86_400_000;
+  found = await get('project-discovery');
+  assert.deepEqual(project().continuation, { mode: 'new', reason: 'stale', lastActiveAt: 3_000_000 });
+
+  assert.equal((await post('projects/app/session-pin', { pin: { tool: 'codex', sessionId: 'a' } })).status, 404);
+  await post('project-discovery/import', { workspaces: [app] });
+  assert.equal((await post('projects/app/session-pin', { pin: { tool: 'codex', sessionId: 'a' } })).status, 200);
+  assert.equal((await post('projects/app/session-pin', { pin: { tool: 'other', sessionId: 'a' } })).status, 400);
+  // Settings and pins survive a restart.
+  await new Promise(done => server.close(done));
+  storage.close();
+  storage = await Storage.open(path);
+  t.after(() => storage.close());
+  ({ kernel, server, base } = await start());
+  t.after(() => new Promise(done => server.close(done)));
+  found = await get('project-discovery');
+  assert.deepEqual(project().continuation, { mode: 'resume', reason: 'pinned', tool: 'codex', sessionId: 'a', lastActiveAt: 1_000_000 });
+  assert.equal((await post('projects/app/session-pin', { pin: null })).status, 200);
+  found = await get('project-discovery');
+  assert.equal(project().continuation.reason, 'stale');
+  assert.deepEqual(kernel.events('owner', 0).map(event => event.type).filter(type => type.startsWith('project.session')),
+    ['project.session_pinned', 'project.session_unpinned']);
 });

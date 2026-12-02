@@ -7,27 +7,49 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 
-export type DiscoveryTool = 'codex' | 'claude' | 'dsh';
+export const discoveryTools = ['codex', 'claude', 'dsh'] as const;
+export type DiscoveryTool = typeof discoveryTools[number];
 export type DiscoverySource = { tool: DiscoveryTool; sessions: number; lastActiveAt: number | null };
+export type DiscoveredSession = { tool: DiscoveryTool; sessionId: string; title: string | null; lastActiveAt: number | null };
 export type DiscoveredWorkspace = {
   workspace: string; title: string; lastActiveAt: number | null; sources: DiscoverySource[];
+  /** The most recent sessions, newest first. */
+  sessions: DiscoveredSession[];
   git: { remote: string | null; branch: string | null } | null;
 };
-export type DiscoveredProject = DiscoveredWorkspace & { suggestedProjectId: string; registeredProjectId: string | null };
-export type Discovery = { workspaces: DiscoveredWorkspace[]; unavailable: { tool: DiscoveryTool; reason: string }[] };
+export type SessionPin = { projectId: string; tool: DiscoveryTool; sessionId: string };
+export type Continuation =
+  | { mode: 'resume'; reason: 'pinned' | 'recent'; tool: DiscoveryTool; sessionId: string; lastActiveAt: number | null }
+  | { mode: 'new'; reason: 'no_sessions' | 'stale'; lastActiveAt: number | null };
+export type DiscoveredProject = DiscoveredWorkspace & {
+  suggestedProjectId: string; registeredProjectId: string | null; continuation: Continuation;
+};
+export type Discovery = {
+  workspaces: DiscoveredWorkspace[];
+  unavailable: { tool: DiscoveryTool; reason: string }[];
+  /** Roots that do not exist or are not directories. */
+  missingRoots: string[];
+  /** Sessions whose directory lies outside every configured root. */
+  sessionsOutsideRoots: number;
+};
 export type GitInfo = { root: string; remote: string | null; branch: string | null };
 export type DiscoveryOptions = {
   home: string;
   dshHome?: string;
+  /** Project roots. Each child directory is a project; without roots, projects come from session directories. */
+  roots?: string[];
   /** Directories whose contents are never projects. Defaults to the system temporary directories. */
   temporaryRoots?: string[];
   git?: (path: string) => Promise<GitInfo | undefined>;
 };
 
-type Sighting = { tool: DiscoveryTool; path: string; sessions: number; at: number | null };
+/** One session (sessionId set) or a bare directory reference (sessionId null). */
+type Sighting = { tool: DiscoveryTool; path: string; sessionId: string | null; title: string | null; at: number | null };
 
-const maxHeaderBytes = 256 * 1024;
+const maxHeaderBytes = 64 * 1024;
 const maxWorkspaces = 500;
+const listedSessions = 20;
+const titledClaudeSessions = 20;
 
 function newest(values: (number | null)[]) {
   const known = values.filter((value): value is number => value !== null && Number.isFinite(value));
@@ -38,6 +60,12 @@ function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, 'utf8'));
 }
 
+function shortTitle(value: unknown) {
+  if (typeof value !== 'string') return null;
+  const text = value.replace(/\s+/g, ' ').trim();
+  return text ? text.slice(0, 120) : null;
+}
+
 function codexSightings(home: string): Sighting[] {
   const directory = join(home, '.codex');
   const databases = readdirSync(directory).map(name => /^state_(\d+)\.sqlite$/.exec(name))
@@ -46,49 +74,62 @@ function codexSightings(home: string): Sighting[] {
   const db = new DatabaseSync(join(directory, databases[0][0]), { readOnly: true });
   try {
     db.exec('PRAGMA query_only=1');
-    const rows = db.prepare(`SELECT cwd, count(*) AS sessions, max(updated_at) AS at FROM threads
-      WHERE archived=0 AND cwd<>'' GROUP BY cwd`).all();
-    return rows.map(row => ({ tool: 'codex' as const, path: String(row.cwd), sessions: Number(row.sessions),
+    const columns = new Set(db.prepare('PRAGMA table_info(threads)').all().map(row => String(row.name)));
+    // Guardian reviews and spawned agents are internal threads of another session, not sessions to continue.
+    const ownThreads = [
+      columns.has('source') ? `source NOT LIKE '{"subagent"%'` : '',
+      columns.has('thread_source') ? `coalesce(thread_source, '') NOT IN ('subagent', 'guardian_review')` : '',
+    ].filter(Boolean).map(condition => ' AND ' + condition).join('');
+    const rows = db.prepare(`SELECT id, cwd, ${columns.has('title') ? 'title' : 'NULL'} AS title, updated_at FROM threads
+      WHERE archived=0 AND cwd<>''${ownThreads}`).all();
+    return rows.map(row => ({ tool: 'codex' as const, path: String(row.cwd), sessionId: String(row.id), title: shortTitle(row.title),
       // Codex stores thread timestamps in seconds.
-      at: row.at === null ? null : Number(row.at) * 1000 }));
+      at: row.updated_at === null ? null : Number(row.updated_at) * 1000 }));
   } finally { db.close(); }
 }
 
-function sessionCwd(file: string): string | undefined {
+function sessionHeader(file: string) {
+  const header: { cwd?: string; title?: string } = {};
   const handle = openSync(file, 'r');
   try {
     const buffer = Buffer.alloc(maxHeaderBytes);
     const size = readSync(handle, buffer, 0, buffer.length, 0);
     for (const line of buffer.subarray(0, size).toString('utf8').split('\n')) {
-      if (!line.includes('"cwd"')) continue;
+      if (!line.includes('"cwd"') && !line.includes('"summary"')) continue;
       try {
-        const cwd = (JSON.parse(line) as { cwd?: unknown }).cwd;
-        if (typeof cwd === 'string') return cwd;
+        const record = JSON.parse(line) as { cwd?: unknown; type?: unknown; summary?: unknown };
+        if (header.cwd === undefined && typeof record.cwd === 'string') header.cwd = record.cwd;
+        if (header.title === undefined && record.type === 'summary') header.title = shortTitle(record.summary) ?? undefined;
       } catch { /* A truncated final line is expected. */ }
+      if (header.cwd !== undefined && header.title !== undefined) break;
     }
   } finally { closeSync(handle); }
-  return undefined;
+  return header;
 }
 
 function claudeSightings(home: string): Sighting[] {
   const sightings: Sighting[] = [];
   const projects = join(home, '.claude', 'projects');
+  const config = join(home, '.claude.json');
+  if (!existsSync(projects) && !existsSync(config)) throw new Error('state_not_found');
   if (existsSync(projects)) {
     for (const entry of readdirSync(projects, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const directory = join(projects, entry.name);
-      const sessions = readdirSync(directory).filter(name => name.endsWith('.jsonl'))
-        .map(name => ({ file: join(directory, name), at: statSync(join(directory, name)).mtimeMs }))
+      const files = readdirSync(directory).filter(name => name.endsWith('.jsonl'))
+        .map(name => ({ id: name.slice(0, -'.jsonl'.length), file: join(directory, name), at: statSync(join(directory, name)).mtimeMs }))
         .sort((a, b) => b.at - a.at);
-      const path = sessions.map(session => sessionCwd(session.file)).find(cwd => cwd !== undefined);
-      if (path) sightings.push({ tool: 'claude', path, sessions: sessions.length, at: sessions[0]?.at ?? null });
+      // Each directory holds one working directory's sessions; only the newest headers are read.
+      const headers = files.slice(0, titledClaudeSessions).map(item => sessionHeader(item.file));
+      const path = headers.find(header => header.cwd !== undefined)?.cwd;
+      if (!path) continue;
+      files.forEach((item, index) => sightings.push({ tool: 'claude', path, sessionId: item.id,
+        title: headers[index]?.title ?? null, at: item.at }));
     }
   }
-  const config = join(home, '.claude.json');
-  if (!existsSync(projects) && !existsSync(config)) throw new Error('state_not_found');
   if (existsSync(config)) {
     const known = (readJson(config) as { projects?: Record<string, unknown> }).projects ?? {};
-    for (const path of Object.keys(known)) sightings.push({ tool: 'claude', path, sessions: 0, at: null });
+    for (const path of Object.keys(known)) sightings.push({ tool: 'claude', path, sessionId: null, title: null, at: null });
   }
   return sightings;
 }
@@ -99,26 +140,33 @@ function dshSightings(dshHome: string): Sighting[] {
   const workspaceFile = join(storages, 'workspace.json');
   const cacheFile = join(storages, 'session_projcache.json');
   if (!existsSync(workspaceFile) && !existsSync(cacheFile)) throw new Error('state_not_found');
+  const cached = new Map<string, { cwd?: string; at: number | null }>();
+  if (existsSync(cacheFile)) {
+    const tables = (readJson(cacheFile) as { tables?: { sessions?: Record<string, unknown> } }).tables;
+    for (const [sessionId, value] of Object.entries(tables?.sessions ?? {})) {
+      const identity = (value as { identity?: { cwd?: unknown; createdAt?: unknown } }).identity;
+      cached.set(sessionId, { cwd: typeof identity?.cwd === 'string' ? identity.cwd : undefined,
+        at: typeof identity?.createdAt === 'number' ? identity.createdAt : null });
+    }
+  }
   const listed = new Set<string>();
   if (existsSync(workspaceFile)) {
     const tables = (readJson(workspaceFile) as { tables?: { workspaces?: Record<string, unknown> } }).tables;
     for (const value of Object.values(tables?.workspaces ?? {})) {
       const workspace = value as { path?: unknown; sessionIds?: unknown; updatedAt?: unknown };
       if (typeof workspace.path !== 'string') continue;
+      const updated = typeof workspace.updatedAt === 'string' ? Date.parse(workspace.updatedAt) : NaN;
       const sessions = Array.isArray(workspace.sessionIds) ? workspace.sessionIds.filter(item => typeof item === 'string') : [];
-      for (const session of sessions) listed.add(session);
-      const at = typeof workspace.updatedAt === 'string' ? Date.parse(workspace.updatedAt) : NaN;
-      sightings.push({ tool: 'dsh', path: workspace.path, sessions: sessions.length, at: Number.isFinite(at) ? at : null });
+      sightings.push({ tool: 'dsh', path: workspace.path, sessionId: null, title: null, at: Number.isFinite(updated) ? updated : null });
+      for (const sessionId of sessions) {
+        listed.add(sessionId);
+        sightings.push({ tool: 'dsh', path: workspace.path, sessionId, title: null,
+          at: cached.get(sessionId)?.at ?? (Number.isFinite(updated) ? updated : null) });
+      }
     }
   }
-  if (existsSync(cacheFile)) {
-    const tables = (readJson(cacheFile) as { tables?: { sessions?: Record<string, unknown> } }).tables;
-    for (const [sessionId, value] of Object.entries(tables?.sessions ?? {})) {
-      const identity = (value as { identity?: { cwd?: unknown; createdAt?: unknown } }).identity;
-      if (listed.has(sessionId) || typeof identity?.cwd !== 'string') continue;
-      sightings.push({ tool: 'dsh', path: identity.cwd, sessions: 1,
-        at: typeof identity.createdAt === 'number' ? identity.createdAt : null });
-    }
+  for (const [sessionId, item] of cached) {
+    if (!listed.has(sessionId) && item.cwd) sightings.push({ tool: 'dsh', path: item.cwd, sessionId, title: null, at: item.at });
   }
   return sightings;
 }
@@ -138,19 +186,19 @@ export function displayRemote(remote: string): string {
 }
 
 export async function gitInfo(path: string): Promise<GitInfo | undefined> {
-  const git = async (...args: string[]) => {
-    const result = await run('git', ['-C', path, ...args], {
+  const git = async (cwd: string, ...args: string[]) => {
+    const result = await run('git', ['-C', cwd, ...args], {
       timeout: 5_000, maxBuffer: 64 * 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
     });
     return result.stdout.trim();
   };
   try {
-    const [top, common] = (await git('rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir')).split('\n');
+    const [top, common] = (await git(path, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir')).split('\n');
     // A linked worktree shares the main checkout's common directory, so both map to one project.
     const main = basename(common) === '.git' ? dirname(common) : top;
     const root = existsSync(main) ? main : top;
-    const remote = await git('-C', root, 'remote', 'get-url', 'origin').catch(() => '');
-    const branch = await git('-C', root, 'branch', '--show-current').catch(() => '');
+    const remote = await git(root, 'remote', 'get-url', 'origin').catch(() => '');
+    const branch = await git(root, 'branch', '--show-current').catch(() => '');
     return { root, remote: remote ? displayRemote(remote) : null, branch: branch || null };
   } catch {
     return undefined;
@@ -158,12 +206,40 @@ export async function gitInfo(path: string): Promise<GitInfo | undefined> {
 }
 
 const systemTemporaryRoots = ['/tmp', '/private/tmp', '/private/var/folders', '/var/folders'];
+const inside = (path: string, parent: string) => path === parent || path.startsWith(parent.endsWith(sep) ? parent : parent + sep);
 
 function excluded(path: string, home: string, temporaryRoots: string[]) {
-  const inside = (parent: string) => path === parent || path.startsWith(parent + sep);
-  return path === home || path === sep || temporaryRoots.some(inside)
+  return path === home || path === sep || temporaryRoots.some(parent => inside(path, parent))
     || [join(home, '.codex'), join(home, '.claude'), join(home, '.dsh'), join(home, 'Documents', 'Codex'),
-      join(home, 'Downloads'), join(home, 'Desktop')].some(inside);
+      join(home, 'Downloads'), join(home, 'Desktop')].some(parent => inside(path, parent));
+}
+
+function isDirectory(path: string) {
+  try { return statSync(path).isDirectory(); } catch { return false; }
+}
+
+function childDirectories(path: string) {
+  try {
+    return readdirSync(path, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== 'node_modules')
+      .map(entry => join(path, entry.name));
+  } catch { return []; }
+}
+
+/**
+ * Each child of a root is a project. A plain directory that groups Git checkouts, such as an
+ * organization folder, contributes those checkouts instead.
+ */
+export function rootProjects(roots: string[]) {
+  const projects = new Set<string>();
+  for (const root of roots) {
+    for (const child of childDirectories(root)) {
+      if (existsSync(join(child, '.git'))) { projects.add(child); continue; }
+      const checkouts = childDirectories(child).filter(path => existsSync(join(path, '.git')));
+      for (const path of checkouts.length ? checkouts : [child]) projects.add(path);
+    }
+  }
+  return [...projects];
 }
 
 async function mapLimited<T, R>(items: T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
@@ -179,12 +255,15 @@ async function mapLimited<T, R>(items: T[], limit: number, work: (item: T) => Pr
 }
 
 /**
- * Reads the local session records of Codex, Claude Code and DSH and groups them into candidate workspaces.
- * It only reads metadata (paths, counts and timestamps); session contents are never returned.
+ * Reads the local session records of Codex, Claude Code and DSH and attaches them to project directories.
+ * It reads paths, session IDs, timestamps and each session's stored title. Codex titles are the start of the
+ * first prompt; other conversation text is never read or returned.
  */
 export async function discoverWorkspaces(options: DiscoveryOptions): Promise<Discovery> {
   const home = resolve(options.home);
   const temporary = (options.temporaryRoots ?? systemTemporaryRoots).map(path => resolve(path));
+  const roots = [...new Set((options.roots ?? []).map(path => resolve(path)))];
+  const missingRoots = roots.filter(path => !isDirectory(path));
   const unavailable: Discovery['unavailable'] = [];
   const sightings: Sighting[] = [];
   const readers: [DiscoveryTool, () => Sighting[]][] = [
@@ -199,39 +278,73 @@ export async function discoverWorkspaces(options: DiscoveryOptions): Promise<Dis
       unavailable.push({ tool, reason: code === 'ENOENT' || (error as Error).message === 'state_not_found' ? 'not_installed' : 'unreadable' });
     }
   }
-  const paths = [...new Set(sightings.map(sighting => sighting.path)
-    .filter(path => isAbsolute(path)).map(path => resolve(path))
-    .filter(path => !excluded(path, home, temporary) && existsSync(path) && statSync(path).isDirectory()))];
   const git = options.git ?? gitInfo;
-  const infos = new Map(await mapLimited(paths, 8, async path => [path, await git(path)] as const));
-  const grouped = new Map<string, { git: GitInfo | undefined; sightings: Sighting[] }>();
+  const sessionPaths = [...new Set(sightings.map(sighting => sighting.path).filter(path => isAbsolute(path)).map(path => resolve(path))
+    .filter(path => !excluded(path, home, temporary) && isDirectory(path)))];
+  const configured = roots.length > 0;
+  const projectPaths = configured ? rootProjects(roots.filter(isDirectory)) : [];
+  const infos = new Map(await mapLimited([...new Set([...sessionPaths, ...projectPaths])], 8, async path => [path, await git(path)] as const));
+  const groups = new Map<string, { git: GitInfo | undefined; sightings: Sighting[] }>();
+  for (const path of projectPaths) groups.set(path, { git: infos.get(path), sightings: [] });
+  // Longest project path first, so nested projects win over their parents.
+  const byDepth = [...projectPaths].sort((a, b) => b.length - a.length);
+  let sessionsOutsideRoots = 0;
   for (const sighting of sightings) {
     const path = isAbsolute(sighting.path) ? resolve(sighting.path) : '';
     if (!infos.has(path)) continue;
     const info = infos.get(path);
-    const root = info?.root ?? path;
-    if (excluded(root, home, temporary)) continue;
-    const group = grouped.get(root) ?? { git: info, sightings: [] };
+    const located = info?.root ?? path;
+    let project: string | undefined;
+    if (configured) {
+      // The physical directory decides first; a checkout outside every root falls back to its main checkout.
+      project = byDepth.find(candidate => inside(path, candidate)) ?? byDepth.find(candidate => inside(located, candidate));
+      if (!project) {
+        if (sighting.sessionId) sessionsOutsideRoots++;
+        continue;
+      }
+    } else {
+      if (excluded(located, home, temporary)) continue;
+      project = located;
+    }
+    const group = groups.get(project) ?? { git: info, sightings: [] };
     group.git ??= info;
     group.sightings.push(sighting);
-    grouped.set(root, group);
+    groups.set(project, group);
   }
-  const workspaces = [...grouped].map(([workspace, group]): DiscoveredWorkspace => {
-    const sources = (['codex', 'claude', 'dsh'] as const).flatMap(tool => {
+  const workspaces = [...groups].map(([workspace, group]): DiscoveredWorkspace => {
+    const sessions = group.sightings.filter((item): item is Sighting & { sessionId: string } => item.sessionId !== null);
+    const sources = discoveryTools.flatMap(tool => {
       const own = group.sightings.filter(sighting => sighting.tool === tool);
-      return own.length ? [{ tool, sessions: own.reduce((total, item) => total + item.sessions, 0),
+      return own.length ? [{ tool, sessions: sessions.filter(item => item.tool === tool).length,
         lastActiveAt: newest(own.map(item => item.at)) }] : [];
     });
     return {
       workspace, title: basename(workspace).slice(0, 160) || workspace.slice(0, 160), sources,
+      sessions: sessions.sort((a, b) => (b.at ?? -1) - (a.at ?? -1)).slice(0, listedSessions)
+        .map(item => ({ tool: item.tool, sessionId: item.sessionId, title: item.title, lastActiveAt: item.at })),
       lastActiveAt: newest(sources.map(source => source.lastActiveAt)),
       git: group.git ? { remote: group.git.remote, branch: group.git.branch } : null,
     };
-  }).filter((item, _, all) => item.git !== null
-    // A plain directory that holds other discovered workspaces is a container, not a project.
-    || !all.some(other => other.workspace.startsWith(item.workspace + sep)))
+  }).filter((item, _, all) => configured || item.git !== null
+    // Without roots, a plain directory that holds other discovered workspaces is a container, not a project.
+    || !all.some(other => inside(other.workspace, item.workspace) && other.workspace !== item.workspace))
     .sort((a, b) => (b.lastActiveAt ?? -1) - (a.lastActiveAt ?? -1) || a.workspace.localeCompare(b.workspace));
-  return { workspaces: workspaces.slice(0, maxWorkspaces), unavailable };
+  return { workspaces: workspaces.slice(0, maxWorkspaces), unavailable, missingRoots, sessionsOutsideRoots };
+}
+
+/**
+ * Decides where the next piece of work on a project runs: a pinned session, the latest session
+ * while it is recent enough, or a new session.
+ */
+export function continuation(sessions: DiscoveredSession[], pin: SessionPin | undefined, maxAgeMs: number, now: number): Continuation {
+  if (pin) {
+    const pinned = sessions.find(item => item.tool === pin.tool && item.sessionId === pin.sessionId);
+    return { mode: 'resume', reason: 'pinned', tool: pin.tool, sessionId: pin.sessionId, lastActiveAt: pinned?.lastActiveAt ?? null };
+  }
+  const latest = sessions.find(item => item.lastActiveAt !== null);
+  if (!latest) return { mode: 'new', reason: 'no_sessions', lastActiveAt: null };
+  if (now - latest.lastActiveAt! > maxAgeMs) return { mode: 'new', reason: 'stale', lastActiveAt: latest.lastActiveAt };
+  return { mode: 'resume', reason: 'recent', tool: latest.tool, sessionId: latest.sessionId, lastActiveAt: latest.lastActiveAt };
 }
 
 function slug(title: string, workspace: string) {
@@ -239,18 +352,22 @@ function slug(title: string, workspace: string) {
   return base || 'project-' + createHash('sha256').update(workspace).digest('hex').slice(0, 8);
 }
 
-/** Marks already registered workspaces and assigns stable, collision-free IDs to the rest. */
-export function discoveredProjects(workspaces: DiscoveredWorkspace[], registered: { id: string; workspace: string }[]): DiscoveredProject[] {
+/** Marks registered workspaces, assigns stable collision-free IDs to the rest and applies the continuation rule. */
+export function discoveredProjects(workspaces: DiscoveredWorkspace[], registered: { id: string; workspace: string }[],
+  policy: { pins: SessionPin[]; maxAgeMs: number; now: number } = { pins: [], maxAgeMs: Number.POSITIVE_INFINITY, now: 0 }): DiscoveredProject[] {
   const byWorkspace = new Map(registered.map(project => [resolve(project.workspace), project.id]));
   const taken = new Set(registered.map(project => project.id));
   return workspaces.map(item => {
     const registeredProjectId = byWorkspace.get(item.workspace) ?? null;
-    if (registeredProjectId) return { ...item, suggestedProjectId: registeredProjectId, registeredProjectId };
-    const base = slug(item.title, item.workspace);
-    let suggestedProjectId = base;
-    for (let suffix = 2; taken.has(suggestedProjectId); suffix++) suggestedProjectId = `${base}-${suffix}`;
-    taken.add(suggestedProjectId);
-    return { ...item, suggestedProjectId, registeredProjectId };
+    let suggestedProjectId = registeredProjectId ?? slug(item.title, item.workspace);
+    if (!registeredProjectId) {
+      const base = suggestedProjectId;
+      for (let suffix = 2; taken.has(suggestedProjectId); suffix++) suggestedProjectId = `${base}-${suffix}`;
+      taken.add(suggestedProjectId);
+    }
+    const pin = registeredProjectId ? policy.pins.find(item => item.projectId === registeredProjectId) : undefined;
+    return { ...item, suggestedProjectId, registeredProjectId,
+      continuation: continuation(item.sessions, pin, policy.maxAgeMs, policy.now) };
   });
 }
 

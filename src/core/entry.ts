@@ -45,6 +45,11 @@ perpetual employee owner-messages [AFTER_SEQUENCE]
 perpetual employee export-project PROJECT_ID
 perpetual employee discover-projects
 perpetual employee import-projects all|WORKSPACE...
+perpetual employee workspace-settings
+perpetual employee set-project-roots ROOT...|none
+perpetual employee set-session-reuse-days DAYS
+perpetual employee pin-session PROJECT_ID codex|claude|dsh SESSION_ID
+perpetual employee unpin-session PROJECT_ID
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
@@ -138,7 +143,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
       },
     }, verifier, slots, undefined, localPlanner,
     codex ? signal => readCodexQuota(codex, signal) : undefined);
-    const discover = () => discoverWorkspaces({ home: homedir(), dshHome: process.env.DSH_HOME || undefined });
+    const discover = (roots: string[]) => discoverWorkspaces({ home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots });
     const control = { ownerId, token, dsh, wechat, discover };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
@@ -291,6 +296,39 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
       request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ workspaces }) };
       break;
     }
+    case 'workspace-settings':
+      route = 'workspace-settings';
+      break;
+    case 'set-project-roots':
+    case 'set-session-reuse-days': {
+      if (!argument) throw new Error(action === 'set-project-roots' ? 'Specify one or more root directories, or none' : 'Specify a number of days');
+      const days = Number(argument);
+      if (action === 'set-session-reuse-days' && !(days > 0)) throw new Error('Specify a positive number of days');
+      const current = await fetch(`http://127.0.0.1:${port}/v1/workspace-settings`, { headers, signal: AbortSignal.timeout(10_000) });
+      const settings = await current.json() as { roots: string[]; sessionReuseMaxAgeMs: number; version: number };
+      if (!current.ok) {
+        print(settings);
+        process.exitCode = 1;
+        return;
+      }
+      const values = [argument, eventPath, ...rest].filter((value): value is string => value !== undefined);
+      const next = action === 'set-project-roots'
+        ? { roots: values[0] === 'none' ? [] : values.map(path => resolve(path)), sessionReuseMaxAgeMs: settings.sessionReuseMaxAgeMs }
+        : { roots: settings.roots, sessionReuseMaxAgeMs: Math.round(days * 24 * 60 * 60 * 1000) };
+      route = 'workspace-settings';
+      request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedVersion: settings.version, ...next }) };
+      break;
+    }
+    case 'pin-session':
+    case 'unpin-session':
+      if (!argument || (action === 'pin-session' && (!eventPath || !rest[0]))) {
+        throw new Error(action === 'pin-session' ? 'Specify a project ID, tool and session ID' : 'Specify a project ID');
+      }
+      route = `projects/${id.parse(argument)}/session-pin`;
+      request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: action === 'pin-session' ? { tool: eventPath, sessionId: rest[0] } : null }) };
+      break;
     case 'export-project':
       if (!argument) throw new Error('Specify a project ID to export');
       route = 'export-project/' + id.parse(argument);
