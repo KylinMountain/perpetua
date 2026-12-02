@@ -188,6 +188,50 @@ test('two project workers share one account slot and denied quota releases the r
   assert.equal(events.some(event => event.type === 'dispatch.launch_committed'), false);
 });
 
+test('a recovered Codex dispatch holds capacity until the Owner confirms stop and keeps unsettled use', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perpetua-codex-recovery-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'employee.sqlite');
+  let storage = await Storage.open(path);
+  t.after(() => storage.close());
+  const node = codexTextNode(localFixtureNode(2), process.execPath);
+  let now = 1_000;
+  const clock = { now: () => now };
+  let kernel = new Governance(storage, clock, node);
+  const send = sender(command => kernel.command('owner', command));
+  const peer = sender(command => kernel.command('owner', command), 'peer');
+  await activate(send);
+  await activate(peer);
+  await send('SetBudget', { units: 2 });
+  const request = { goalId: goal.goalId, prompt: 'Reply with yes.', expectedSha256: hash('yes'), expiresAt: 120_000 };
+  await send('RequestCodexText', request);
+  const started = kernel.claimExecution();
+  assert.equal(kernel.authorizeExecution(started, quota()), true);
+  now += 1;
+  await send('RequestCodexText', request);
+  now += 1;
+  await peer('RequestCodexText', request);
+  storage.close();
+  storage = await Storage.open(path);
+  now += 1_000;
+  kernel = new Governance(storage, clock, node);
+  kernel.recover();
+  assert.equal(kernel.claimExecution(), undefined);
+  const payload = { dispatchId: started.dispatchId, operationId: started.operationId, evidenceDigest: hash('observed stopped'),
+    finding: { kind: 'process_stopped' } };
+  assert.equal((await peer('ReconcileCodexDispatch', payload, 'deny')).reason, 'unknown_codex_dispatch_not_found');
+  assert.equal((await send('ReconcileCodexDispatch', { ...payload, operationId: 'unrelated' }, 'deny')).reason, 'unknown_codex_dispatch_not_found');
+  await send('ReconcileCodexDispatch', payload);
+  assert.equal((await send('ReconcileCodexDispatch', payload, 'deny')).reason, 'codex_capacity_not_pending');
+  const old = kernel.status('owner').find(project => project.id === 'pilot').tasks.find(task => task.dispatchId === started.dispatchId);
+  assert.deepEqual([old.dispatchState, old.placementState, old.reservationState], ['unknown', 'released', 'pending_reconciliation']);
+  const fresh = kernel.claimExecution();
+  assert.ok(fresh);
+  assert.equal(fresh.projectId, started.projectId);
+  assert.notEqual(fresh.operationId, started.operationId);
+  assert.equal(kernel.events('owner', 0).filter(event => event.type === 'dispatch.owner_reconciled').length, 1);
+});
+
 test('the employee daemon sends an approved committed snapshot to Codex and rejects later artifact tampering', {
   skip: process.env.PERPETUA_RUN_CODEX_DAEMON !== '1', timeout: 60_000,
 }, async t => {
