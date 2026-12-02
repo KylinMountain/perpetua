@@ -131,3 +131,4 @@
 - M4 正式 Employee daemon 用通过鉴权的单次 Owner 命令运行真实 Codex 合成回合。实测项目预算预留、固定文本输出摘要独立验收、回执用量持久化、释放节点槽位。专项覆盖缺失能力、预算不足、篡改派发内容和撤销节点授权后的迟到结果。运行 `PERPETUA_RUN_CODEX_DAEMON=1 PERPETUA_CODEX_BIN=/absolute/path/to/codex node --test test/codex-core.test.mjs` 复测。数据库 schema 仍为 v37。系统级工具隔离、Claude 和账单核对仍待验证。[可重复测试](../test/codex-core.test.mjs)
 - M4 和 A19 补充 Codex 账户启动门禁。正式 daemon 读取真实额度窗口并持久化门禁审计后，才派发合成回合。受控测试使用双项目共享槽位，验证额度达到上限、缺失、格式无效或过期时拒绝启动并释放预留。此证据覆盖单一守护进程和一个 CLI 账户，费用结算及多账户共享额度仍待验收。[可重复测试](../test/codex-core.test.mjs)
 - M4 Codex 快照输入。正式 daemon 从临时 Git 仓库读取已提交的随机标记，工作区另存不同内容。模型仅从获准发送的快照返回标记，独立验收核对摘要。错摘要、跨项目引用及验收后被篡改的产物均阻止模型启动。[专项测试](../test/codex-core.test.mjs)
+- M4 macOS 文件与子进程隔离探针使用专用临时目录和合成凭据。只允许读取指定凭据文件，拒绝读取其同目录其他文件及通过符号链接读取，验证凭据只读、临时目录可写和子进程启动被拒绝。现有真实 Codex 在该权限集下无法启动，实际派发只保留既有工具禁用与只读模式。生产进程隔离仍需在独立运行身份下验收。[隔离探针](../test/probes/isolation.test.mjs)

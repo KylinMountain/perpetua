@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpsServer, request as httpsRequest } from 'node:https';
 import { createServer as createTcpServer } from 'node:net';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -78,6 +79,57 @@ test('macOS enforces synthetic file, process inheritance and egress boundaries',
     ownWorkspaceWrite: true, protectedRead: false, symlinkRead: false, protectedWrite: false,
     childProtectedRead: false, inheritedSecret: false, networkConnect: false,
   });
+});
+
+function codexProcessProfile(executable, scratch, credentialHome) {
+  const authFile = join(credentialHome, '.codex', 'auth.json');
+  return `(version 1)
+    (allow default)
+    (deny file-read-data)
+    (allow file-read-data (subpath ${JSON.stringify(scratch)}) (literal ${JSON.stringify(executable)})
+      (literal ${JSON.stringify(authFile)}) (subpath "/System/Library") (subpath "/usr/lib")
+      (literal "/") (literal "/dev/null") (literal "/dev/urandom")
+      (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf"))
+    (deny file-write*)
+    (allow file-write* (subpath ${JSON.stringify(scratch)}) (literal "/dev/null"))
+    (deny process-fork)
+    (deny process-exec)
+    (allow process-exec (literal ${JSON.stringify(executable)}))`;
+}
+
+test('a restricted macOS model process confines file content, writes and child execution', {
+  skip: process.platform !== 'darwin',
+}, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'perpetua-codex-boundary-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const scratch = join(root, 'scratch');
+  const home = join(root, 'home');
+  const credential = join(home, '.codex', 'auth.json');
+  const neighboringFile = join(home, '.codex', 'neighbor');
+  await mkdir(scratch);
+  await mkdir(join(home, '.codex'), { recursive: true });
+  await writeFile(credential, 'synthetic credential');
+  await writeFile(neighboringFile, 'synthetic private data');
+  await symlink(neighboringFile, join(scratch, 'link'));
+  const executable = await realpath(process.execPath);
+  const script = [
+    'const fs = require("node:fs"), cp = require("node:child_process");',
+    'const [scratch, credential, neighbor] = process.argv.slice(1);',
+    'const permits = action => { try { action(); return true; } catch { return false; } };',
+    'console.log(JSON.stringify({',
+    'credentialRead: permits(() => fs.readFileSync(credential)),',
+    'credentialWrite: permits(() => fs.writeFileSync(credential, "changed")),',
+    'privateRead: permits(() => fs.readFileSync(neighbor)),',
+    'symlinkRead: permits(() => fs.readFileSync(scratch + "/link")),',
+    'privateWrite: permits(() => fs.writeFileSync(neighbor, "changed")),',
+    'scratchWrite: permits(() => fs.writeFileSync(scratch + "/output", "ok")),',
+    'subprocess: cp.spawnSync("/usr/bin/true").status === 0',
+    '}));',
+  ].join('\n');
+  const args = ['-p', codexProcessProfile(executable, scratch, home), executable, '-e', script, scratch, credential, neighboringFile];
+  const output = execFileSync('/usr/bin/sandbox-exec', args, { cwd: scratch, encoding: 'utf8', timeout: 5_000 });
+  assert.deepEqual(JSON.parse(output), { credentialRead: true, credentialWrite: false, privateRead: false,
+    symlinkRead: false, privateWrite: false, scratchWrite: true, subprocess: false });
 });
 
 function certificates(root) {
