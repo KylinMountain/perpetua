@@ -256,11 +256,37 @@ function continuationButton(project, session = project?.continuation?.mode === '
   });
 }
 
+function sessionChoices(project, expanded) {
+  const next = project.continuation;
+  if (!project.sessions.length && !next.missingPin) return null;
+  const details = node('details');
+  details.open = expanded;
+  details.append(node('summary', '会话（' + project.sessions.length + '）'));
+  const setPin = pin => post('/v1/projects/' + encodeURIComponent(project.registeredProjectId) + '/session-pin', { pin });
+  if (next.reason === 'pinned' || next.missingPin) {
+    details.append(button(next.missingPin ? '清除已失效的固定会话' : '取消固定', () =>
+      approve('取消固定「' + project.title + '」的会话？', () => setPin(null))));
+  }
+  for (const session of project.sessions.slice(0, 20)) {
+    const text = agents[session.tool] + ' · ' + (session.title || session.sessionId);
+    const row = entry(text, date(session.lastActiveAt));
+    if (next.reason === 'pinned' && next.tool === session.tool && next.sessionId === session.sessionId) {
+      row.append(node('p', '已固定', 'muted'));
+    } else {
+      row.append(button('固定会话', () => approve('下次在「' + text + '」继续？',
+        () => setPin({ tool: session.tool, sessionId: session.sessionId }))));
+    }
+    details.append(row);
+  }
+  return details;
+}
+
 function renderDevelopment(active) {
   const discovered = snapshot.discovery?.projects ?? [];
   const quiet = discovered.filter(project => !project.registeredProjectId);
   const registered = new Map(discovered.filter(project => project.registeredProjectId).map(project => [project.registeredProjectId, project]));
   const briefs = new Map((snapshot.briefs?.briefs ?? []).map(brief => [brief.projectId, brief]));
+  const expanded = new Set([...byId('projects').querySelectorAll('tr:has(details[open])')].map(row => row.dataset.project));
   byId('projects').replaceChildren(...projects().map(project => {
     const found = registered.get(project.id);
     const brief = briefs.get(project.id);
@@ -271,6 +297,9 @@ function renderDevelopment(active) {
     sessionCell.append(node('p', session?.mode === 'resume' ? agents[session.tool] + ' · ' + date(session.lastActiveAt) : '暂无可续接会话', 'muted'));
     const open = continuationButton(found);
     if (open) sessionCell.append(open);
+    const choices = found && sessionChoices(found, expanded.has(project.id));
+    if (choices) sessionCell.append(choices);
+    row.dataset.project = project.id;
     const status = ({ active: '推进中', paused: '暂停', draft: '安静' })[project.state] ?? project.state;
     const next = brief?.snapshot.pendingCommitments[0];
     row.append(projectCell, node('td', status), node('td', brief ? briefText(brief) : '暂无简报'),
@@ -280,7 +309,14 @@ function renderDevelopment(active) {
   byId('projects-empty').hidden = projects().length > 0 || quiet.length > 0;
   byId('quiet-projects').hidden = quiet.length === 0;
   byId('quiet-summary').textContent = '另外 ' + quiet.length + ' 个目录只看不动';
-  byId('quiet-list').replaceChildren(...quiet.map(project => entry(project.title, project.workspace)));
+  byId('quiet-list').replaceChildren(...quiet.map(project => {
+    const row = entry(project.title, project.workspace);
+    row.append(button('导入项目', () => approve('将「' + project.title + '」导入为草稿项目？', async () => {
+      const { results } = await post('/v1/project-discovery/import', { workspaces: [project.workspace] });
+      return results[0];
+    })));
+    return row;
+  }));
   fill('dev-summary', [entry('推进中项目', active.length + ' 个'), node('p', '本周 PR 和花费暂无数据。', 'empty')]);
   fill('dev-rules', snapshot.settings ? [entry('会话续接窗口', String(snapshot.settings.sessionReuseMaxAgeMs / dayMs) + ' 天')]
     : [], '项目发现和续接设置尚未接入。');
