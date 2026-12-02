@@ -32,6 +32,8 @@ test('frontmatter keeps inline, quoted and block descriptions', () => {
   assert.deepEqual(skillFrontmatter('---\nname: a\ndescription: >-\n  one\n  two\nother: x\n---'), { name: 'a', description: 'one two' });
   assert.deepEqual(skillFrontmatter("---\ndescription: 'x: y'\n---"), { name: undefined, description: 'x: y' });
   assert.deepEqual(skillFrontmatter('no frontmatter'), {});
+  assert.deepEqual(skillFrontmatter('---\nname: a\ndescription: real\n--- \nname: body\ndescription: not this'), { name: 'a', description: 'real' },
+    'a closing line with trailing spaces still ends the frontmatter');
 });
 
 test('the scan lists each skill and flags broken ones', async t => {

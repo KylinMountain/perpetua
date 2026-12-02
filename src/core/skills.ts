@@ -15,7 +15,7 @@ const skillName = /^[a-z0-9][a-z0-9._-]{0,99}$/i;
 export function skillFrontmatter(text: string) {
   const lines = text.replace(/^﻿/, '').split(/\r?\n/);
   if (lines[0]?.trim() !== '---') return {};
-  const end = lines.indexOf('---', 1);
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
   const block = lines.slice(1, end < 0 ? undefined : end);
   const fields: Record<string, string> = {};
   for (let index = 0; index < block.length; index++) {

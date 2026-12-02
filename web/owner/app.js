@@ -225,6 +225,7 @@ function render() {
   const ideas = snapshot.ideas?.ideas;
   const active = projects().filter(project => project.state === 'active');
   byId('page-title').textContent = names[page];
+  byId('page-title').dataset.page = page;
   byId('page-subtitle').textContent = {
     secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
     ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台',
@@ -1109,14 +1110,13 @@ byId('copy-command').onclick = async () => {
 };
 
 byId('retry').onclick = () => refresh();
-let shownPage;
 window.addEventListener('hashchange', () => {
   if (!token || byId('workspace').hidden) return;
+  const shown = byId('page-title').dataset.page;
   render();
   const { page } = selectRoute();
   // Moving to another page puts focus on its title for screen readers; switching settings tabs keeps it on the tab.
-  if (page !== shownPage) byId('page-title').focus();
-  shownPage = page;
+  if (page !== shown) byId('page-title').focus();
   if (['dev', 'settings'].includes(page)) void refreshDiscovery();
 });
 window.addEventListener('focus', () => { if (!byId('workspace').hidden) void refresh(); });
