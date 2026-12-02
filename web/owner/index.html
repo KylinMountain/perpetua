@@ -139,7 +139,13 @@
             </form>
           </section>
           <section class="card"><h2>授权</h2><p class="empty">暂无统一授权设置。项目动作在秘书页确认。</p></section>
-          <section class="card"><h2>Agent 与额度</h2><div id="agent-status"></div></section>
+          <section class="card"><h2>Agent 与额度</h2>
+            <div id="agent-status"></div>
+            <button type="button" id="quota-refresh" class="secondary">刷新额度</button>
+            <h3 class="agent-heading">谁来做</h3>
+            <p class="muted">每个部门、每个步骤默认用哪个 agent，改完下一次执行就生效。研发部的项目如果有可续接的会话，就在原会话里接着做，用的是那个会话自己的工具；这里只决定新开会话时用谁。</p>
+            <div id="agent-roles"></div>
+          </section>
           <section class="card"><h2>机器</h2><div id="machine-status"></div></section>
           <section class="card"><h2>渠道账号</h2>
             <p class="empty" id="wechat-empty">暂无可授权的项目。</p>

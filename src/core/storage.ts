@@ -1383,6 +1383,15 @@ const migrations = [
     PRIMARY KEY(owner_id,directive_id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE agent_assignments (
+    owner_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    agent TEXT NOT NULL CHECK(agent IN ('claude','codex','dsh')),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,role)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

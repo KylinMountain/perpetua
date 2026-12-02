@@ -116,7 +116,7 @@ MUST NOT 在侧栏或首页显示 Agent、额度、机器等底层信息。它�
 - 部门：研发部巡检时间、停滞阈值、会话续接窗口（默认 7 天）；运营部各渠道的时间表与流程（新增）。
 - 汇报：早报、日报、周报的时间，免打扰时段，每天打扰上限（现有 `/v1/attention`）。
 - 授权：每个动作「直接做 / 先问我 / 不允许」。对外动作（合并、发布、发消息）只能选「先问我」或「不允许」。
-- Agent 与额度：Codex、Claude Code、DSH 的可用状态与额度。
+- Agent 与额度：Codex、Claude Code、DSH 的可用状态与额度，以及每个部门、每个步骤用哪个 agent（见 P6.3 的「Agent 设置」）。
 - 机器：Mac mini、MacBook、小主机、云主机（发布机），见 [22](22-infrastructure.md)。
 - 渠道账号：公众号接入（现有 `/v1/wechat/setup`）。
 
@@ -202,11 +202,20 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
   - KnowLeaf 的适配在采集端，不在 daemon 里：`perpetual employee push-knowleaf KNOWLEAF_DB` 读取 KnowLeaf 收件端的库，再通过上面的接口推入。
 - 运营部时间表：`POST /v1/operations/schedule {projectId, time:"HH:MM"|null}`（CLI：`schedule-topics PROJECT_ID HH:MM|off`）。
   - 每天到点后跑一轮，只看一天：选最近一个早于今天、有记录、还没出过选题的日子。
-  - 选题 agent 由 `PERPETUA_TOPIC_AGENT`（`claude` 或 `codex`）和 `PERPETUA_TOPIC_AGENT_BIN` 配置。选题结果记为运营部的 `decision` 汇报，`urgency` 为 `now`。agent 没给出可用结果时，记一份 `blocked` 汇报。
+  - 选题用哪个 agent 在设置里选（见下面的「Agent 设置」）。选题结果记为运营部的 `decision` 汇报，`urgency` 为 `now`。agent 没给出可用结果时，记一份 `blocked` 汇报。
   - 也可以手动触发：`POST /v1/operations/wechat-topics {projectId, day?}`。
-- 写稿：Owner 在秘书页选定选题后（`choose` 指令），运营部用 `PERPETUA_WRITER_BIN` 指定的 Claude Code 写稿。
-  - 用的是 Owner 本机的 skill 和浏览器 MCP，按 `wechat-news-writer` skill 在项目目录的 `drafts/<日期>-<选题>/` 下写稿，产出 `final.md` 和 `final.wx.html`。
+- 写稿：Owner 在秘书页选定选题后（`choose` 指令），运营部用设置里给「写稿」选的 Claude Code 或 Codex 写稿。
+  - 用的是 Owner 本机的 skill（放在 `~/.agents/skills`，Claude Code 通过 `~/.claude/skills` 里的软链接读到）和浏览器工具，按 `wechat-news-writer` skill 在项目目录的 `drafts/<日期>-<选题>/` 下写稿，产出 `final.md` 和 `final.wx.html`。
   - 写完报 `result`，失败或没生成 `final.md` 报 `blocked`。都不会发布。
+- Agent 设置：`GET /v1/agents`、`POST /v1/agents/assignments {role, agent|null}`、`POST /v1/agents/quota-refresh`。
+  - 可配的步骤：秘书、运营部「选题」「写稿」、研发部「新会话」、实验室「想法验证」。每步只能选它支持的 agent：选题支持 Claude Code、Codex 和 DSH；写稿要用 `wechat-news-writer` skill，只支持 Claude Code 和 Codex。
+  - 默认：研发部新会话用 Codex，其余用 Claude Code。`PERPETUA_TOPIC_AGENT` 仍可改选题的默认值。
+  - 研发部的配置只是默认值。项目有可续接的会话（固定的或续接窗口内最近的）时，就在原会话里接着做，用那个会话自己的工具（Claude Code、Codex 或 DSH），研发部页面会标出来源。只有没有会话或会话已超出续接窗口时，「新开会话」才用这里选的 agent。
+  - 选题和写稿按设置执行，研发部的设置决定新开会话的命令。秘书和想法验证的设置先保存，界面标「尚未接入」。
+  - 可执行文件：先看 `PERPETUA_AGENT_CLAUDE_BIN`、`PERPETUA_AGENT_CODEX_BIN`、`PERPETUA_AGENT_DSH_BIN`，再看旧的 `PERPETUA_WRITER_BIN`、`PERPETUA_TOPIC_AGENT_BIN`、`PERPETUA_CLAUDE_BIN`、`PERPETUA_CODEX_BIN`、`PERPETUA_DSH_TEXT_BIN`，都没有就在 `PATH` 里找，再找已安装应用包里自带的 CLI：DeepSeek Harness 的 `Contents/Resources/runtime/cli/bin/dsh`，ChatGPT 的 `Contents/Resources/codex-cli/bin/codex`。选中的 agent 本机找不到时，选题返回 `unavailable`，写稿报 `blocked`。
+  - DSH 会话由 DeepSeek Harness 桌面应用管理：它的 `desktop` profile 只能由应用启动，应用也只支持 `dsh://open` 这一个深链（把窗口调到前台）。所以研发部页面对 DSH 会话不生成 `dsh tui --resume` 命令，而是给出 `open 'dsh://open'`，并提示项目目录和会话 ID，由 Owner 在应用里继续。
+  - DSH 自动执行用 `dsh --profile headless --patch <补丁> --json -`，任务从 stdin 读入，最后一行 `{type:"final", reason:{kind:"completed"}, text}` 就是结果；加 `--session-id` 可以续接已有会话。DSH 自带的 `headless` profile 关掉了本地凭据插件（`credentials: disabled: true`），默认只认环境变量 `DEEPSEEK_API_KEY`。Perpetua 每次运行都带一个补丁把它重新打开，这样直接用 Owner 在桌面应用里存的凭据，Perpetua 不接触 key。已在本机验证：单次任务、续接会话，以及用 DSH 对 11 月 25 日的 15 条收录出选题，都能跑通。
+  - 额度：Claude Code 读 `claude -p /usage`，Codex 读 `app-server` 的 `account/rateLimits/read`，都显示 5 小时和本周两个窗口。这两种读取都不消耗模型调用。后台最多两分钟读一次。Codex 账号不能用时（例如工作区额度用完）单独标出。DSH 不显示额度。
 - 尚未实现：
   - 排版后的 Owner 确认和发布。发布要走固定 IP 的发布机（阿里云）。
   - KnowLeaf 扫描器适配 X 新页面、保存正文，并自动推送。

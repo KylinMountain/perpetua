@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -9,20 +9,23 @@ import { z } from 'zod';
 import { id } from './domain.js';
 import type { DepartmentReport } from './domain.js';
 import type { Governance } from './governance.js';
+import { dshCredentialsPatch, dshHeadlessArgs, dshText } from './agents.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
 // a daily schedule turns one day of signals into topic options for the Owner, and an Owner's choice starts a
-// draft written by the Owner's own Claude Code with the WeChat writing skill. Nothing here publishes.
+// draft written by the Owner's own Claude Code or Codex with the WeChat writing skill. Nothing here publishes.
+// Which agent runs each step is the Owner's choice in settings (see agents.ts).
 
-export type TopicAgent = { kind: 'claude' | 'codex'; bin: string };
-export type WriterAgent = { bin: string };
+export type TopicAgent = { kind: 'claude' | 'codex' | 'dsh'; bin: string };
+export type WriterAgent = { kind: 'claude' | 'codex'; bin: string };
+type Step = 'operations.topics' | 'operations.writer';
 export type ReadingSignal = { ref: string; source: string; action: string; url: string; title: string | null;
   text: string | null; occurredAt: number };
 export type Topic = { title: string; angle: string; basis: string[] };
 type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal) => Promise<string | undefined>;
 type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal?: AbortSignal) => Promise<string | undefined>;
 export type OperationsConfig = { topicAgent?: TopicAgent; writer?: WriterAgent; runAgent?: AgentRun; runWriter?: WriterRun;
-  now?: () => number };
+  agentFor?: (step: Step) => { kind: string; bin: string } | undefined; now?: () => number };
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const topicTimeoutMs = 10 * 60_000;
@@ -61,7 +64,7 @@ export function configuredTopicAgent(kind: string | undefined, bin: string | und
 }
 
 export function configuredWriter(bin: string | undefined): WriterAgent | undefined {
-  return bin === undefined ? undefined : { bin: executable(bin, 'PERPETUA_WRITER_BIN') };
+  return bin === undefined ? undefined : { kind: 'claude', bin: executable(bin, 'PERPETUA_WRITER_BIN') };
 }
 
 export function topicPrompt(when: string, items: ReadingSignal[]) {
@@ -104,6 +107,7 @@ export function parseTopics(text: string, items: ReadingSignal[]) {
 }
 
 export function agentText(kind: TopicAgent['kind'], stdout: string): string | undefined {
+  if (kind === 'dsh') return dshText(stdout);
   if (kind === 'claude') {
     try {
       const result = JSON.parse(stdout) as { is_error?: boolean; result?: unknown };
@@ -131,7 +135,9 @@ function runCli(bin: string, args: string[], cwd: string, input: string, timeout
 
 const runTopicAgent: AgentRun = async (agent, prompt, signal) => {
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-topics-'));
-  const args = agent.kind === 'claude'
+  const patch = join(cwd, 'dsh-credentials.patch.yml');
+  if (agent.kind === 'dsh') await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });
+  const args = agent.kind === 'dsh' ? dshHeadlessArgs(patch) : agent.kind === 'claude'
     ? ['-p', '--output-format', 'json', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       '--no-chrome', '--tools', 'WebSearch,WebFetch', '--allowedTools', 'WebSearch,WebFetch', '--permission-mode', 'dontAsk',
       '--max-turns', '20']
@@ -143,12 +149,17 @@ const runTopicAgent: AgentRun = async (agent, prompt, signal) => {
   }
 };
 
-// The writer runs the Owner's own Claude Code so that the Owner's skills and browser MCP are available.
+// The writer runs the Owner's own Claude Code or Codex so that the Owner's skills and browser tools are available.
 // The draft directory is its working directory; the prompt forbids publishing.
-const runWriter: WriterRun = async (writer, directory, prompt, signal) => agentText('claude', await runCli(writer.bin, [
-  '-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'dontAsk', '--allowedTools',
-  'Skill,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash,mcp__chrome-devtools', '--max-turns', '200',
-], directory, prompt, writerTimeoutMs, signal));
+const runWriter: WriterRun = async (writer, directory, prompt, signal) => agentText(writer.kind, await runCli(writer.bin,
+  writer.kind === 'claude' ? [
+    '-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'dontAsk', '--allowedTools',
+    'Skill,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash,mcp__chrome-devtools', '--max-turns', '200',
+  ] : ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true',
+    '-C', directory, '-'],
+  directory, prompt, writerTimeoutMs, signal));
+
+const agentNames = { claude: 'Claude Code', codex: 'Codex', dsh: 'DSH' };
 
 export function writerPrompt(topic: { title: string; angle: string; urls: string[] }) {
   return `你是运营部公众号渠道的「写稿」步骤。Owner 已经选定下面的选题，请使用 wechat-news-writer skill 写一篇公众号文章。
@@ -176,6 +187,16 @@ export class Operations {
     private readonly config: OperationsConfig = {}) {}
 
   private now() { return (this.config.now ?? Date.now)(); }
+
+  private agent(step: 'operations.topics'): TopicAgent | undefined;
+  private agent(step: 'operations.writer'): WriterAgent | undefined;
+  private agent(step: Step): TopicAgent | undefined {
+    if (!this.config.agentFor) return step === 'operations.topics' ? this.config.topicAgent : this.config.writer;
+    const agent = this.config.agentFor(step);
+    const kinds: string[] = step === 'operations.topics' ? ['claude', 'codex', 'dsh'] : ['claude', 'codex'];
+    return agent && kinds.includes(agent.kind) ? { kind: agent.kind as TopicAgent['kind'], bin: agent.bin } : undefined;
+  }
+
   timeZone() { return this.governance.secretaryFeed(this.ownerId, 0, 1).schedule.timeZone; }
 
   pushSignals(raw: unknown) {
@@ -234,7 +255,8 @@ export class Operations {
 
   overview() {
     return {
-      timeZone: this.timeZone(), topicAgent: this.config.topicAgent?.kind ?? null, writer: !!this.config.writer,
+      timeZone: this.timeZone(), topicAgent: this.agent('operations.topics')?.kind ?? null,
+      writer: this.agent('operations.writer')?.kind ?? null,
       schedules: this.db.prepare(`SELECT project_id AS projectId,job,minute,last_run_day AS lastRunDay FROM operations_schedules
         WHERE owner_id=? ORDER BY project_id`).all(this.ownerId),
       drafts: this.db.prepare(`SELECT project_id AS projectId,directive_id AS directiveId,report_id AS reportId,option_id AS optionId,
@@ -250,7 +272,7 @@ export class Operations {
   }
 
   async topicRound(projectId: string, requested?: string, signal?: AbortSignal) {
-    const agent = this.config.topicAgent;
+    const agent = this.agent('operations.topics');
     if (!agent) return { status: 'unavailable' as const };
     if (this.roundBusy) return { status: 'busy' as const };
     this.roundBusy = true;
@@ -268,7 +290,7 @@ export class Operations {
         return { status: 'unparsed' as const, day: when, items: items.length, report: blocked };
       }
       const urls = new Map(items.map(item => [item.ref, item.url]));
-      const label = agent.kind === 'claude' ? 'Claude Code' : 'Codex';
+      const label = agentNames[agent.kind];
       const unread = parsed.unread.length ? `，其中 ${parsed.unread.length} 条没读到正文` : '';
       const now = this.now();
       const recorded = this.report(projectId, {
@@ -295,7 +317,7 @@ export class Operations {
     const now = this.now();
     if (now - this.checkedAt < checkIntervalMs) return false;
     this.checkedAt = now;
-    if (!this.config.topicAgent) return false;
+    if (!this.agent('operations.topics')) return false;
     const timeZone = this.timeZone();
     const today = localDay(now, timeZone);
     const minute = localMinute(now, timeZone);
@@ -339,10 +361,11 @@ export class Operations {
       return true;
     };
     if (!topic) return fail('找不到选定的选题。');
-    if (!this.config.writer) return fail('没有配置写稿 agent（PERPETUA_WRITER_BIN）。');
+    const writer = this.agent('operations.writer');
+    if (!writer) return fail('设置里给写稿选的 agent 在本机找不到可执行文件。');
     try {
       await mkdir(directory, { recursive: true });
-      const text = await (this.config.runWriter ?? runWriter)(this.config.writer, directory, writerPrompt(topic), signal);
+      const text = await (this.config.runWriter ?? runWriter)(writer, directory, writerPrompt(topic), signal);
       if (!existsSync(join(directory, 'final.md'))) return fail('写稿 agent 结束了，但没有生成 final.md。');
       const parsed = z.object({ title: z.string().trim().min(1).max(160) }).safeParse(text === undefined ? undefined : jsonObject(text));
       const title = parsed.success ? parsed.data.title : topic.title;

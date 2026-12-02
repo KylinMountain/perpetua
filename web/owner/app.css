@@ -102,3 +102,15 @@ dialog p, dialog textarea { margin-bottom:12px }
 .report-options .recommended { background:var(--accent-soft); border-color:var(--accent) }
 .report-options small { display:block; color:var(--muted); font-weight:400 }
 .approval-preview { max-height:240px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; padding:12px; border:1px solid var(--line); border-radius:8px }
+
+.agent-heading { margin-top:16px }
+.quota { display:grid; grid-template-columns:4.5em minmax(60px,1fr) auto; gap:8px; align-items:center; font-size:13px; margin-top:4px }
+.quota-bar { height:6px; border-radius:3px; background:var(--line); overflow:hidden }
+.quota-bar > span { display:block; height:100%; background:var(--accent) }
+.quota-bar.high > span { background:var(--attn) }
+.agent-warn { color:var(--attn); font-size:13px }
+.role-group { padding:8px 0; border-bottom:1px solid var(--line) }
+.role-group:last-child { border-bottom:0 }
+.role { display:grid; grid-template-columns:8.5em minmax(0,1fr); gap:8px; align-items:center; margin-top:6px }
+.role select { width:100%; max-width:420px }
+.tag { white-space:nowrap; font-size:12px; color:var(--muted); border:1px solid var(--line); border-radius:6px; padding:0 6px; margin-left:6px }

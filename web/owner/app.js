@@ -29,7 +29,7 @@ const endpoints = [
   ['secretary', '秘书简报', '/v1/secretary/feed?recent=1'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -77,7 +77,7 @@ async function request(path, options = {}, optional = false) {
   const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
     ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
   const result = await response.json();
-  if (optional && response.status === 404 && ['not_found', 'discovery_unavailable'].includes(result.error)) return null;
+  if (optional && response.status === 404 && ['not_found', 'discovery_unavailable', 'agents_unavailable'].includes(result.error)) return null;
   if (!response.ok) throw new Error(response.status === 401 ? '控制令牌无效。'
     : reasons[result.error || result.reason] || (result.error || result.reason || 'HTTP ' + response.status));
   return result;
@@ -87,7 +87,7 @@ const post = (path, body) => request(path, { method: 'POST', body: JSON.stringif
 
 async function loadEndpoint(key, path, collection, inboxTask, session) {
   const history = snapshot[key]?.[collection];
-  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, key === 'settings');
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, key === 'settings' || key === 'agents');
   if (!collection || session !== generation) return value;
   let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
   if (key === 'messages' && history?.length) {
@@ -407,15 +407,47 @@ function renderSecretary(active) {
 
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
+// A project keeps working in its own session, whatever tool that session belongs to. The engineering
+// setting only names the tool for a new session, when there is nothing recent to continue.
+function defaultAgent(role) { return snapshot.agents?.roles.find(item => item.role === role)?.agent; }
+
+// DSH sessions live in the DeepSeek Harness desktop app: its `desktop` profile cannot be booted from the
+// command line and the app's only deep link (dsh://open) brings its window forward, so the Owner picks the
+// session or the project directory inside the app.
+const openDsh = "open 'dsh://open'";
+
+function newSessionButton(project) {
+  const tool = defaultAgent('engineering');
+  const command = { claude: 'claude', codex: 'codex', dsh: openDsh }[tool];
+  if (!project?.workspace || !command) return null;
+  return button('新开会话', () => {
+    byId('session-note').textContent = agents[tool] + ' · 新会话（研发部默认，可在设置里改）'
+      + (tool === 'dsh' ? '。命令会打开 DeepSeek Harness，请在应用里新建会话，工作目录选 ' + project.workspace + '。' : '');
+    byId('command').value = tool === 'dsh' ? command : 'cd -- ' + shellQuote(project.workspace) + ' && ' + command;
+    byId('copy-command').textContent = '复制命令';
+    byId('session-command').showModal();
+  });
+}
+
+function continuationText(continuation) {
+  if (continuation?.mode === 'resume') return agents[continuation.tool] + ' · ' + date(continuation.lastActiveAt)
+    + (continuation.reason === 'pinned' ? ' · 已固定' : '');
+  const tool = defaultAgent('engineering');
+  const why = continuation?.reason === 'stale' ? '上次会话已超出续接窗口' : '暂无可续接会话';
+  return tool ? why + ' · 新开用 ' + agents[tool] : why;
+}
+
 function continuationButton(project, session = project?.continuation?.mode === 'resume' ? project.continuation : null) {
-  if (!session) return null;
+  if (!session) return project?.continuation?.mode === 'new' ? newSessionButton(project) : null;
   const { tool, sessionId, lastActiveAt } = session;
-  const command = { claude: 'claude --resume', codex: 'codex resume', dsh: 'dsh tui --resume' }[tool];
+  const command = { claude: 'claude --resume', codex: 'codex resume', dsh: openDsh }[tool];
   if (!command) return null;
   return button('打开', () => {
     byId('session-note').textContent = agents[tool] + ' · ' + date(lastActiveAt);
-    if (tool === 'dsh') byId('session-note').textContent += ' · 需安装 DSH 的 TUI。';
-    byId('command').value = 'cd -- ' + shellQuote(project.workspace) + ' && ' + command + ' ' + shellQuote(sessionId);
+    if (tool === 'dsh') byId('session-note').textContent += ' · 这个会话在 DeepSeek Harness 应用里。命令会打开应用，请在 '
+      + project.workspace + ' 下找会话 ' + sessionId.replace(/^session-/, '').slice(0, 8) + '。';
+    byId('command').value = tool === 'dsh' ? command
+      : 'cd -- ' + shellQuote(project.workspace) + ' && ' + command + ' ' + shellQuote(sessionId);
     byId('copy-command').textContent = '复制命令';
     byId('session-command').showModal();
   });
@@ -459,7 +491,7 @@ function renderDevelopment(engineering, active) {
     projectCell.append(node('strong', project.title));
     projectCell.append(node('p', found?.workspace ?? project.workspace, 'muted'));
     const session = found?.continuation;
-    sessionCell.append(node('p', session?.mode === 'resume' ? agents[session.tool] + ' · ' + date(session.lastActiveAt) : '暂无可续接会话', 'muted'));
+    sessionCell.append(node('p', found ? continuationText(session) : '暂无可续接会话', 'muted'));
     const open = continuationButton(found);
     if (open) sessionCell.append(open);
     const choices = found && sessionChoices(found, expanded.has(project.id));
@@ -539,7 +571,8 @@ function renderOperations(channel) {
 function renderLab(ideas) {
   const open = ideas.filter(idea => idea.convertedProjectId === null);
   fill('ideas', open.map(idea => entry(idea.text, date(idea.createdAt), 'card')), '暂无想法。');
-  byId('lab-summary').textContent = '已转正 ' + (ideas.length - open.length) + ' 个';
+  const lab = defaultAgent('lab');
+  byId('lab-summary').textContent = '已转正 ' + (ideas.length - open.length) + ' 个' + (lab ? ' · 想法验证默认用 ' + agents[lab] : '');
 }
 
 function renderSettings() {
@@ -579,12 +612,105 @@ function renderSettings() {
   projectOptions('wechat-project', available);
   if (wechatProject !== byId('wechat-project').value) byId('wechat-project').onchange();
   const sources = snapshot.discovery?.projects.flatMap(project => project.sources) ?? [];
+  const roster = snapshot.agents;
   fill('agent-status', Object.entries(agents).map(([id, name]) => {
     const sessions = sources.filter(source => source.tool === id).reduce((total, source) => total + source.sessions, 0);
-    return entry(name, (sessions ? sessions + ' 个已发现的会话' : '暂无会话数据') + ' · 暂无额度数据');
+    return agentEntry(name, roster?.agents.find(agent => agent.kind === id), sessions);
   }));
+  byId('quota-refresh').hidden = !roster;
+  renderRoles(roster);
   fill('machine-status', local ? [entry(local.nodeId, local.ready ? '在线 · ' + local.slots + ' 个执行槽位' : '暂无可用执行槽位')] : [], '暂无机器数据。');
 }
+
+function quotaSummary(agent) {
+  if (!agent?.available) return '本机未找到';
+  if (!agent.quotaSupported) return '不显示额度';
+  if (!agent.quota) return '额度读取中';
+  const windows = agent.quota.windows.map(window => window.label + ' ' + Math.round(window.usedPercent) + '%').join(' · ');
+  return (agent.quota.blocked ? agent.quota.blocked + ' · ' : '') + windows;
+}
+
+function agentEntry(name, agent, sessions) {
+  const item = node('div', undefined, 'entry');
+  item.append(node('h3', name));
+  const facts = [];
+  if (agent) facts.push(agent.available ? '本机已找到' : '本机未找到可执行文件');
+  if (sessions) facts.push(sessions + ' 个已发现的会话');
+  if (agent?.available && !agent.quotaSupported) facts.push('不显示额度');
+  else if (agent?.available && !agent.quota) facts.push(agent.refreshing ? '正在读取额度…' : '暂无额度数据');
+  else if (agent?.quota) facts.push('额度读取于 ' + new Date(agent.quota.observedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }));
+  if (!agent) facts.push('暂无额度数据');
+  item.append(node('p', facts.join(' · '), 'muted'));
+  if (agent?.quota?.blocked) item.append(node('p', '现在不能用：' + agent.quota.blocked, 'agent-warn'));
+  for (const window of agent?.quota?.windows ?? []) {
+    const row = node('div', undefined, 'quota');
+    const bar = node('div', undefined, 'quota-bar' + (window.usedPercent >= 80 ? ' high' : ''));
+    const fillBar = node('span');
+    fillBar.style.width = Math.min(100, window.usedPercent) + '%';
+    bar.append(fillBar);
+    bar.setAttribute('role', 'meter');
+    bar.setAttribute('aria-valuemin', '0');
+    bar.setAttribute('aria-valuemax', '100');
+    bar.setAttribute('aria-valuenow', String(Math.round(window.usedPercent)));
+    bar.setAttribute('aria-label', name + ' ' + window.label + '已用');
+    row.append(node('span', window.label), bar,
+      node('span', '已用 ' + Math.round(window.usedPercent) + '%' + (window.resetsAt ? ' · ' + window.resetsAt + ' 重置' : ''), 'muted'));
+    item.append(row);
+  }
+  return item;
+}
+
+function renderRoles(roster) {
+  if (!roster) return fill('agent-roles', [], 'Agent 设置接口尚未接入。');
+  const groups = [['秘书', roster.roles.filter(role => role.department === null)],
+    ...Object.entries(departments).map(([id, name]) => [name, roster.roles.filter(role => role.department === id)])];
+  fill('agent-roles', groups.filter(([, roles]) => roles.length).map(([name, roles]) => {
+    const group = node('div', undefined, 'role-group');
+    group.append(node('h3', name));
+    for (const role of roles) {
+      const row = node('label', undefined, 'role');
+      const select = document.createElement('select');
+      for (const kind of role.supported) {
+        const agent = roster.agents.find(item => item.kind === kind);
+        const option = new Option(agents[kind] + '（' + quotaSummary(agent) + '）' + (kind === role.defaultAgent ? ' · 默认' : ''), kind);
+        select.append(option);
+      }
+      select.value = role.agent;
+      select.onchange = async () => {
+        const session = generation;
+        select.disabled = true;
+        try {
+          snapshot.agents = await post('/v1/agents/assignments', { role: role.role, agent: select.value });
+          if (session !== generation) return;
+          notice(name + '的「' + role.label + '」改用 ' + agents[select.value] + '。');
+          renderSettings();
+        } catch (error) {
+          if (session === generation) { select.value = role.agent; notice(error.message, true); }
+        } finally { select.disabled = false; }
+      };
+      const label = node('span', role.label);
+      if (!role.wired) label.append(node('span', '尚未接入', 'tag'));
+      row.append(label, select);
+      group.append(row);
+    }
+    return group;
+  }), '暂无可配置的步骤。');
+}
+
+byId('quota-refresh').onclick = async () => {
+  const session = generation, refreshButton = byId('quota-refresh');
+  refreshButton.disabled = true;
+  refreshButton.textContent = '正在读取…';
+  try {
+    snapshot.agents = await post('/v1/agents/quota-refresh', {});
+    if (session === generation) renderSettings();
+  } catch (error) {
+    if (session === generation) notice(error.message, true);
+  } finally {
+    refreshButton.disabled = false;
+    refreshButton.textContent = '刷新额度';
+  }
+};
 
 function bindForm(id, submit) {
   byId(id).addEventListener('submit', async event => {
@@ -746,7 +872,7 @@ byId('disconnect').onclick = () => {
   byId('connect').hidden = false;
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); delete form.dataset.version; }
   for (const id of ['secretary-feed', 'topic-pool', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
-    'ops-pending', 'fixture-pending', 'published', 'reach', 'ideas', 'source-list', 'attention', 'agent-status', 'machine-status', 'message-project',
+    'ops-pending', 'fixture-pending', 'published', 'reach', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'machine-status', 'message-project',
     'wechat-project', 'directive-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
   for (const id of ['roots', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';

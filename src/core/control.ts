@@ -10,6 +10,7 @@ import { discoveredProjects, discoveryTools, importCommandId } from './project-d
 import type { Discovery } from './project-discovery.js';
 import type { WechatReader } from './wechat-article-reader.js';
 import { wechatReader } from './wechat-article-reader.js';
+import type { AgentRoster } from './agents.js';
 import { localDay, scheduleRequest, topicRequest } from './operations.js';
 import type { Operations } from './operations.js';
 
@@ -79,8 +80,13 @@ export function controlServer(governance: Governance, config: {
   ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader;
   discover?: (roots: string[], projects: string[]) => Promise<Discovery>;
   operations?: Operations;
+  agents?: AgentRoster;
   now?: () => number;
 }) {
+  const agents = () => {
+    if (!config.agents) throw new RequestError(404, 'agents_unavailable');
+    return config.agents;
+  };
   const operations = () => {
     if (!config.operations) throw new RequestError(404, 'operations_unavailable');
     return config.operations;
@@ -216,6 +222,14 @@ export function controlServer(governance: Governance, config: {
       if (request.method === 'POST' && url.pathname === '/v1/reading-signals') {
         return json(response, 200, operations().pushSignals(await body(request)));
       }
+      if (request.method === 'POST' && url.pathname === '/v1/agents/assignments') {
+        return agents().assign(await body(request))
+          ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/agents/quota-refresh') {
+        await agents().refreshQuotas(true);
+        return json(response, 200, agents().overview());
+      }
       if (request.method === 'POST' && url.pathname === '/v1/operations/schedule') {
         const data = scheduleRequest.parse(await body(request));
         return operations().setSchedule(data.projectId, data.time)
@@ -251,6 +265,7 @@ export function controlServer(governance: Governance, config: {
           return json(response, 200, { day, timeZone, signals: operations().signals(day) });
         }
         if (url.pathname === '/v1/operations') return json(response, 200, operations().overview());
+        if (url.pathname === '/v1/agents') return json(response, 200, agents().overview());
         switch (url.pathname) {
           case '/v1/status':
             return json(response, 200, {

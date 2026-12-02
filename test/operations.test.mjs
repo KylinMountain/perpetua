@@ -41,7 +41,7 @@ async function setup(t, options = {}) {
   const prompts = [];
   const writes = [];
   const operations = new Operations(storage.db, kernel, 'owner', {
-    topicAgent: { kind: 'claude', bin: '/fixture/claude' }, writer: options.writer === null ? undefined : { bin: '/fixture/claude' }, now,
+    topicAgent: { kind: 'claude', bin: '/fixture/claude' }, writer: options.writer === null ? undefined : { kind: 'claude', bin: '/fixture/claude' }, now,
     runAgent: options.runAgent ?? (async (_agent, prompt) => { prompts.push(prompt); return topics(promptRefs(prompt)); }),
     runWriter: options.runWriter ?? (async (_writer, directory, prompt) => {
       writes.push({ directory, prompt });
@@ -143,7 +143,7 @@ test('a draft without final.md or without a writer is reported as blocked', asyn
   unconfigured.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
   unconfigured.choose((await unconfigured.operations.topicRound('wechat')).report.reportId, 'topic-1');
   assert.equal(await unconfigured.operations.writeChosenDrafts(), true);
-  assert.match(unconfigured.kernel.departmentReports('owner', 0).at(-1).summary, /PERPETUA_WRITER_BIN/);
+  assert.match(unconfigured.kernel.departmentReports('owner', 0).at(-1).summary, /找不到可执行文件/);
 });
 
 test('collectors push through the control API, and topics come back over it', async t => {
