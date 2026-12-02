@@ -27,6 +27,7 @@ import { EngineeringPatrol } from './engineering.js';
 import { SecretaryAgent } from './secretary-agent.js';
 import { discoverWorkspaces } from './project-discovery.js';
 import { configuredTopicAgent, configuredWriter, Operations } from './operations.js';
+import { defaultSkillDirectory } from './skills.js';
 import { knowLeafSignals } from './knowleaf.js';
 
 const usage = `perpetual employee start [PORT]
@@ -191,7 +192,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const secretary = new SecretaryAgent(storage.db, governance, ownerId, { checkQuota, agent: () => agents.agentFor('secretary'),
       workspace: join(directory, 'secretary'), discover: ownWorkspaces,
       notify: process.env.PERPETUA_NOTIFY === '0' ? async () => {} : undefined });
-    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery };
+    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery,
+      skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');

@@ -116,7 +116,8 @@ MUST NOT 在侧栏或首页显示 Agent、额度、机器等底层信息。它�
 - 部门：研发部巡检时间、停滞阈值、会话续接窗口（默认 7 天）；运营部各渠道的时间表与流程（新增）。
 - 汇报：早报、日报、周报的时间，免打扰时段，每天打扰上限（现有 `/v1/attention`）。
 - 授权：每个动作「直接做 / 先问我 / 不允许」。对外动作（合并、发布、发消息）只能选「先问我」或「不允许」。
-- Agent 与额度：Codex、Claude Code、DSH 的可用状态与额度，以及每个部门、每个步骤用哪个 agent（见 P6.3 的「Agent 设置」）。
+- Agents：Codex、Claude Code、DSH 的可用状态与额度，以及每个部门、每个步骤用哪个 agent（见 P6.3 的「Agent 设置」）。
+- Skills：扫描 `~/.agents/skills`，列出 agent 可用的 skill 的名字和描述；SKILL.md 有问题时提示。只读，不改目录。
 - 基础设施：Perpetua 能用的机器（本机 + 通过 SSH 加入的主机），见 P6.3 的「基础设施」和 [22](22-infrastructure.md)。
 - 渠道账号：公众号接入（现有 `/v1/wechat/setup`）。
 

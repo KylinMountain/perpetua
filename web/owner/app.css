@@ -17,6 +17,7 @@ button { cursor:pointer; background:var(--accent); color:white; font-weight:600 
 button:disabled { opacity:.6; cursor:wait }
 button.secondary { background:var(--surface); color:var(--accent) }
 :focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+#page-title:focus { outline:none }
 summary { color:var(--accent); cursor:pointer }
 .muted, .empty { color:var(--muted); font-size:13px; overflow-wrap:anywhere }
 .empty { padding:8px 0 }
@@ -70,7 +71,12 @@ th { color:var(--muted); font-size:12px }
 .board section { background:var(--side); border-radius:14px; padding:12px; min-width:0; min-height:112px; overflow-wrap:anywhere }
 .board button { text-align:left; width:100% }
 #lab-summary { margin-top:12px }
-.settings { display:grid; gap:12px; max-width:860px }
+.settings-page { display:grid; grid-template-columns:168px minmax(0,1fr); gap:24px; align-items:start }
+.settings-tabs { display:grid; gap:2px; position:sticky; top:24px }
+.settings-tabs a { padding:8px 12px; border-radius:8px; color:var(--ink); text-decoration:none; white-space:nowrap }
+.settings-tabs a:hover { background:var(--side) }
+.settings-tabs a[aria-current] { background:var(--accent-soft); color:var(--accent); font-weight:600 }
+.settings { display:grid; gap:12px; max-width:860px; min-width:0 }
 .settings form { margin-top:10px; display:grid; gap:10px }
 .settings form > label { display:grid; gap:4px }
 .settings form > button, .settings section > button { justify-self:start }
@@ -91,6 +97,8 @@ dialog p, dialog textarea { margin-bottom:12px }
   .sidebar .settings-link { margin-left:auto }
   .primary { padding:16px }
   .channels, .board { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .settings-page { grid-template-columns:minmax(0,1fr); gap:12px }
+  .settings-tabs { position:static; display:flex; overflow-x:auto; gap:4px; padding-bottom:4px }
 }
 
 .compose-area { max-width:820px }
@@ -115,6 +123,7 @@ dialog p, dialog textarea { margin-bottom:12px }
 .quota-bar > span { display:block; height:100%; background:var(--accent) }
 .quota-bar.high > span { background:var(--attn) }
 .agent-warn { color:var(--attn); font-size:13px }
+.skill-desc { margin:4px 0; font-size:13px }
 .role-group { padding:8px 0; border-bottom:1px solid var(--line) }
 .role-group:last-child { border-bottom:0 }
 .role { display:grid; grid-template-columns:8.5em minmax(0,1fr); gap:8px; align-items:center; margin-top:6px }

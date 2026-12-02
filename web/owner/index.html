@@ -87,7 +87,7 @@
           </section>
         </div>
         <aside><section><h2>本周</h2><div id="dev-summary"></div></section>
-          <section><h2>研发部规则</h2><div id="dev-rules"></div><a href="#/settings">查看设置</a></section></aside>
+          <section><h2>研发部规则</h2><div id="dev-rules"></div><a href="#/settings/agents">查看设置</a></section></aside>
       </div>
       <div class="route" id="ops" hidden>
         <div class="primary">
@@ -121,8 +121,14 @@
         </div>
       </div>
       <div class="route" id="settings" hidden>
-        <div class="primary settings full">
-          <section class="card"><h2>项目来源</h2>
+        <div class="primary settings-page full">
+          <nav class="settings-tabs" aria-label="设置分类">
+            <a href="#/settings/sources">项目来源</a><a href="#/settings/attention">汇报</a><a href="#/settings/departments">部门</a>
+            <a href="#/settings/agents">Agents</a><a href="#/settings/skills">Skills</a><a href="#/settings/hosts">基础设施</a>
+            <a href="#/settings/channels">渠道账号</a><a href="#/settings/connection">连接与授权</a>
+          </nav>
+          <div class="settings">
+          <section class="card" data-tab="sources"><h2>项目来源</h2>
             <div id="settings-discovery-status" role="status" hidden></div>
             <p class="empty" id="sources-empty">项目来源接口尚未接入。</p>
             <form id="workspace-settings" method="post" hidden>
@@ -132,12 +138,12 @@
               <button>保存项目来源</button>
             </form>
           </section>
-          <section class="card"><h2>部门</h2>
+          <section class="card" data-tab="departments"><h2>部门</h2>
             <h3>运营部 · 公众号发布主机</h3>
             <p class="muted">稿件写好后秘书会问你要不要推到公众号草稿箱。同意后，稿件经这里选的主机上传：那台机器的固定 IP 要在公众号的接口白名单里，凭据放在它的 <code>~/.perpetua/wechat.env</code>，不经过 Perpetua。只进草稿箱，不群发。</p>
             <div id="publish-hosts"></div>
           </section>
-          <section class="card"><h2>汇报</h2>
+          <section class="card" data-tab="attention"><h2>汇报</h2>
             <div id="attention"></div>
             <form id="attention-form" method="post" hidden>
               <label>汇报间隔（分钟） <input id="attention-interval" type="number" min="1" step="any" required></label>
@@ -151,20 +157,25 @@
               <button>保存汇报设置</button>
             </form>
           </section>
-          <section class="card"><h2>授权</h2><p class="empty">暂无统一授权设置。项目动作在秘书页确认。</p></section>
-          <section class="card"><h2>Agent 与额度</h2>
+          <section class="card" data-tab="connection"><h2>授权</h2><p class="empty">暂无统一授权设置。项目动作在秘书页确认。</p></section>
+          <section class="card" data-tab="agents"><h2>Agents</h2>
             <div id="agent-status"></div>
             <button type="button" id="quota-refresh" class="secondary">刷新额度</button>
             <h3 class="agent-heading">谁来做</h3>
             <p class="muted">每个部门、每个步骤默认用哪个 agent，改完下一次执行就生效。研发部的项目如果有可续接的会话，就在原会话里接着做，用的是那个会话自己的工具；这里只决定新开会话时用谁。</p>
             <div id="agent-roles"></div>
           </section>
-          <section class="card">
+          <section class="card" data-tab="skills">
+            <div class="card-head"><h2>Skills</h2><button type="button" id="skills-rescan" class="secondary small">重新扫描</button></div>
+            <p class="muted">扫描自 <code id="skills-dir">~/.agents/skills</code></p>
+            <div id="skill-list"></div>
+          </section>
+          <section class="card" data-tab="hosts">
             <div class="card-head"><h2>基础设施</h2><button type="button" id="host-open" class="secondary small">添加主机</button></div>
             <p class="muted">Perpetua 能用的机器。本机自动识别；其他机器按 <code>~/.ssh/config</code> 里的别名添加，Perpetua 只记别名，地址和密钥仍由 ssh 解析。</p>
             <div id="machine-status" class="hosts"></div>
           </section>
-          <section class="card"><h2>渠道账号</h2>
+          <section class="card" data-tab="channels"><h2>渠道账号</h2>
             <p class="empty" id="wechat-empty">暂无可授权的项目。</p>
             <form id="wechat-setup" method="post" hidden>
               <h3>公众号只读接入</h3>
@@ -175,7 +186,8 @@
               <button>保存并授权读取</button>
             </form>
           </section>
-          <section class="card"><h2>本机连接</h2><button id="disconnect" class="secondary">断开</button></section>
+          <section class="card" data-tab="connection"><h2>本机连接</h2><button id="disconnect" class="secondary">断开</button></section>
+          </div>
         </div>
       </div>
     </main>
