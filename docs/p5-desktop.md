@@ -1,6 +1,6 @@
 # P5 Web、桌面与远程运维
 
-## 安装、浏览器和远程运维
+## 安装与旧内核运维
 
 ```sh
 pnpm build
@@ -17,6 +17,6 @@ Linux 可将 [systemd 用户服务](../deploy/perpetual.service) 放在 `~/.conf
 
 ### 桌面壳
 
-The desktop window and browser dashboard share the same language selector. The initial language follows the WebView or browser locale. Choose **English** or **简体中文** in the header to save your preference on that client.
+桌面端打开新内核的 Employee 工作台。先为 daemon 设置 `PERPETUA_CONTROL_TOKEN`，执行 `perpetual employee start`，再打开桌面窗口并在页面输入令牌。默认地址为 `http://127.0.0.1:7431/`。使用自定义端口时，分别为 daemon 和桌面进程设置相同的 `PERPETUA_CONTROL_PORT`。窗口仅允许配置好的本机来源，页面和浏览器共享同一个工作台。
 
-桌面端连接本机 4317 端口，先独立启动 daemon。在安装 [Tauri 先决条件](https://v2.tauri.app/start/prerequisites/) 后，从 `desktop/` 运行 `pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle`。在 Debian 或 Ubuntu 上，可接着运行 `pnpm dlx @tauri-apps/cli@2.13.0 bundle --bundles deb` 并安装生成的 `.deb`。桌面代码只创建窗口，没有原生命令权限。原生构建、安装与升级，以及退出后 daemon 存活的验证由 Linux 工作流执行。macOS 和 Windows 工作流编译原生窗口，两平台的安装与升级验证需在对应主机上执行。
+在安装 [Tauri 先决条件](https://v2.tauri.app/start/prerequisites/) 后，从 `desktop/` 运行 `pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle`。在 Debian 或 Ubuntu 上，可接着运行 `pnpm dlx @tauri-apps/cli@2.13.0 bundle --bundles deb` 并安装生成的 `.deb`。桌面窗口和 daemon 分别运行，关闭窗口后仍可通过 CLI 查询 Employee。Linux 工作流验证原生安装、升级、自定义端口和关闭窗口后的 daemon 访问。macOS 和 Windows 工作流编译原生窗口，安装与升级仍需在对应主机验收。

@@ -1,0 +1,268 @@
+import { once } from 'node:events';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createBackupBundle, inspectBackupRestore, isBundleDatabase, stageBackupRestore, verifyBackupBundle } from './backup-bundle.js';
+import { controlServer } from './control.js';
+import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, ownerMessageJsonSchema, systemClock } from './domain.js';
+import { configuredDshText, DshTextAdapter } from './dsh-text-adapter.js';
+import { Governance } from './governance.js';
+import { observeGitHubReleases } from './github-release-observer.js';
+import { checkStagedRestore } from './recovery-check.js';
+import { localFixtureNode } from './local-placement.js';
+import { loopbackModelPlanner } from './local-planner.js';
+import { nodeEventJsonSchema } from './node-protocol.js';
+import { FixtureAdapter, FixtureVerifier, fixturePlanner, recoverDshCompletions, Runtime } from './runtime.js';
+import { Storage } from './storage.js';
+import { wechatReader } from './wechat-article-reader.js';
+
+const usage = `perpetual employee start [PORT]
+perpetual employee backup DIRECTORY
+perpetual employee verify-backup DIRECTORY
+perpetual employee restore-backup BUNDLE NEW_DIRECTORY
+perpetual employee recovery-status DIRECTORY
+perpetual employee recovery-check DIRECTORY
+perpetual employee command COMMAND_JSON
+perpetual employee status
+perpetual employee ideas|inbox
+perpetual employee schema [owner-command|owner-message|owner-message-confirmation|node-event|fixture-source-event]
+perpetual employee sources
+perpetual employee ingest SOURCE_ID EVENT_JSON
+perpetual employee audit|events|reports|briefs|finance|feedback|observations|attention|memories [AFTER_SEQUENCE]
+perpetual employee experiment-assessments [AFTER_SEQUENCE]
+perpetual employee publication-reach [AFTER_SEQUENCE]
+perpetual employee wechat-read JSON_FILE
+perpetual employee wechat-reads [AFTER_SEQUENCE]
+perpetual employee owner-message|confirm-owner-message JSON_FILE
+perpetual employee owner-messages [AFTER_SEQUENCE]
+perpetual employee export-project PROJECT_ID
+
+Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
+PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
+PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
+PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT,
+PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN`;
+
+function portNumber(value: string): number {
+  if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
+  return Number(value);
+}
+
+function print(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n'); }
+
+function employeeDatabasePath() {
+  return resolve(process.env.PERPETUA_EMPLOYEE_DB ?? join(homedir(), '.perpetua', 'employee.sqlite'));
+}
+
+function acquireDirectoryLock(directory: string) {
+  // SQLite releases this OS lock when the owning process exits.
+  const lock = new DatabaseSync(join(directory, '.employee-daemon-lock.sqlite'));
+  try {
+    lock.exec('BEGIN EXCLUSIVE');
+    return lock;
+  } catch (error) {
+    lock.close();
+    throw new Error('Could not acquire the employee data directory lock', { cause: error });
+  }
+}
+
+async function start(path: string, port: number, ownerId: string, token: string): Promise<void> {
+  if (await isBundleDatabase(path)) throw new Error('Use restore-backup to stage an Employee backup bundle');
+  const slots = Number(process.env.PERPETUA_LOCAL_SLOTS ?? '2');
+  if (!Number.isInteger(slots) || slots < 1 || slots > 16) throw new Error('PERPETUA_LOCAL_SLOTS must be an integer from 1 to 16');
+  const requireGrants = process.env.PERPETUA_REQUIRE_LOCAL_NODE_GRANTS ?? '0';
+  if (!['0', '1'].includes(requireGrants)) throw new Error('PERPETUA_REQUIRE_LOCAL_NODE_GRANTS must be 0 or 1');
+  const projects = process.env.PERPETUA_LOCAL_PROJECTS?.split(',').map(projectId => ({ ownerId, projectId: id.parse(projectId.trim()) }));
+  const [dshToken, dshSource, dshProject] = [process.env.PERPETUA_DSH_BRIDGE_TOKEN, process.env.PERPETUA_DSH_BRIDGE_SOURCE,
+    process.env.PERPETUA_DSH_BRIDGE_PROJECT];
+  let dsh: Parameters<typeof controlServer>[1]['dsh'];
+  if (dshToken !== undefined || dshSource !== undefined || dshProject !== undefined) {
+    if (!dshToken || !dshSource || !dshProject) throw new Error('Set the DSH bridge token, source and project together');
+    dsh = { token: dshToken, sourceId: id.parse(dshSource), projectId: id.parse(dshProject) };
+  }
+  const dshText = configuredDshText();
+  const wechatAccount = process.env.PERPETUA_WECHAT_ACCOUNT_ID;
+  const wechatToken = process.env.PERPETUA_WECHAT_ACCESS_TOKEN;
+  if ((wechatAccount === undefined) !== (wechatToken === undefined)) throw new Error('Set the WeChat account and access token together');
+  const wechat = wechatAccount === undefined ? undefined : wechatReader(wechatAccount, wechatToken!);
+  const plannerPort = process.env.PERPETUA_LOCAL_PLANNER_PORT;
+  const localPlanner = plannerPort === undefined ? undefined : { ownerId, plan: loopbackModelPlanner(portNumber(plannerPort)) };
+  const probePort = process.env.PERPETUA_LOCAL_SERVICE_PROBE_PORT;
+  const healthProbe = probePort === undefined ? undefined : { ownerId, port: portNumber(probePort) };
+  if (healthProbe?.port === 0) throw new Error('PERPETUA_LOCAL_SERVICE_PROBE_PORT must name a listening service');
+  process.umask(0o077);
+  const directory = dirname(path);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const lock = acquireDirectoryLock(directory);
+  let storage: Storage | undefined;
+  let server: ReturnType<typeof controlServer> | undefined;
+  let stopping = false;
+  const controller = new AbortController();
+  const stop = () => {
+    stopping = true;
+    controller.abort();
+    server?.close();
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    storage = await Storage.open(path);
+    if (stopping) return;
+    const governance = new Governance(storage, systemClock,
+      localFixtureNode(slots, projects, ownerId, dshText !== undefined, requireGrants === '1'), healthProbe);
+    const artifacts = join(directory, 'employee-artifacts');
+    await recoverDshCompletions(governance, ownerId, artifacts);
+    governance.recover();
+    if (stopping) return;
+    const fixture = new FixtureAdapter(artifacts);
+    const dshAdapter = dshText ? new DshTextAdapter(dshText, join(directory, 'employee-dsh-state'), artifacts) : undefined;
+    const runtime = new Runtime(governance, fixturePlanner, {
+      start: (execution, control) => execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution),
+    }, new FixtureVerifier(artifacts, healthProbe), slots, undefined, localPlanner);
+    server = controlServer(governance, { ownerId, token, dsh, wechat });
+    server.listen(port, '127.0.0.1');
+    await once(server, 'listening');
+    const closed = once(server, 'close');
+    print({ kind: 'employee.listening', address: server.address() });
+    if (stopping) server.close();
+    const run = runtime.run(controller.signal, signal => observeGitHubReleases(governance, ownerId, signal));
+    const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
+      stop();
+      throw error;
+    })]);
+    for (const result of settled) if (result.status === 'rejected') throw result.reason;
+  } finally {
+    process.removeListener('SIGINT', stop);
+    process.removeListener('SIGTERM', stop);
+    storage?.close();
+    lock.close();
+  }
+}
+
+export async function employee([action, argument, eventPath]: string[]): Promise<void> {
+  if (!action || action === 'help' || action === '--help') {
+    process.stdout.write(usage + '\n');
+    return;
+  }
+  if (action === 'schema') {
+    if (argument === 'node-event') print(nodeEventJsonSchema());
+    else if (argument === 'owner-message' || argument === 'owner-message-confirmation') print(ownerMessageJsonSchema(argument === 'owner-message-confirmation'));
+    else if (argument === 'fixture-source-event') print(fixtureSourceEventJsonSchema());
+    else if (!argument || argument === 'owner-command') print(ownerCommandJsonSchema());
+    else throw new Error('Unknown employee schema');
+    return;
+  }
+  if (action === 'backup' || action === 'verify-backup') {
+    if (!argument) throw new Error('Specify an employee backup directory');
+    const destination = resolve(argument);
+    if (action === 'verify-backup') {
+      print(await verifyBackupBundle(destination));
+      return;
+    }
+    process.umask(0o077);
+    const path = employeeDatabasePath();
+    const lock = acquireDirectoryLock(dirname(path));
+    try {
+      print(await createBackupBundle(path, destination));
+    } finally {
+      lock.close();
+    }
+    return;
+  }
+  if (action === 'restore-backup') {
+    if (!argument || !eventPath) throw new Error('Specify a backup bundle and a new recovery directory');
+    process.umask(0o077);
+    print(await stageBackupRestore(resolve(argument), resolve(eventPath)));
+    return;
+  }
+  if (action === 'recovery-status') {
+    if (!argument) throw new Error('Specify a staged recovery directory');
+    print(inspectBackupRestore(resolve(argument), id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner')));
+    return;
+  }
+  if (action === 'recovery-check') {
+    if (!argument) throw new Error('Specify a staged recovery directory');
+    const directory = resolve(argument);
+    const probe = process.env.PERPETUA_LOCAL_SERVICE_PROBE_PORT;
+    const port = probe === undefined ? undefined : portNumber(probe);
+    if (port === 0) throw new Error('PERPETUA_LOCAL_SERVICE_PROBE_PORT must name a listening service');
+    process.umask(0o077);
+    const lock = acquireDirectoryLock(directory);
+    try {
+      print(await checkStagedRestore(directory, id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner'), port));
+    } finally { lock.close(); }
+    return;
+  }
+  const token = process.env.PERPETUA_CONTROL_TOKEN;
+  if (!token || /[^\x21-\x7e]/.test(token)) throw new Error('PERPETUA_CONTROL_TOKEN must be a nonempty visible ASCII token');
+  const port = portNumber((action === 'start' ? argument : undefined) ?? process.env.PERPETUA_CONTROL_PORT ?? '7431');
+  if (action === 'start') {
+    await start(employeeDatabasePath(), port, id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner'), token);
+    return;
+  }
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  let route: string;
+  let request: RequestInit = { headers };
+  switch (action) {
+    case 'command':
+      if (!argument) throw new Error('Specify a command JSON file');
+      route = 'commands';
+      request = {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: readFileSync(argument, 'utf8'),
+      };
+      break;
+    case 'owner-message':
+    case 'confirm-owner-message':
+      if (!argument) throw new Error('Specify a conversation JSON file');
+      route = action === 'owner-message' ? 'owner-messages' : 'owner-messages/confirm';
+      request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: readFileSync(argument, 'utf8') };
+      break;
+    case 'wechat-read':
+      if (!argument) throw new Error('Specify a WeChat read request JSON file');
+      route = 'wechat/read';
+      request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: readFileSync(argument, 'utf8') };
+      break;
+    case 'wechat-reads':
+      route = `wechat/reads?after=${encodeURIComponent(argument ?? '0')}`;
+      break;
+    case 'ingest':
+      if (!argument || !eventPath) throw new Error('Specify a fixture source ID and event JSON file');
+      route = `fixture-sources/${id.parse(argument)}/events`;
+      request = {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: readFileSync(eventPath, 'utf8'),
+      };
+      break;
+    case 'status':
+    case 'ideas':
+    case 'inbox':
+    case 'sources':
+      route = action;
+      break;
+    case 'export-project':
+      if (!argument) throw new Error('Specify a project ID to export');
+      route = 'export-project/' + id.parse(argument);
+      break;
+    case 'audit':
+    case 'events':
+    case 'reports':
+    case 'briefs':
+    case 'finance':
+    case 'feedback':
+    case 'experiment-assessments':
+    case 'publication-reach':
+    case 'owner-messages':
+    case 'attention':
+    case 'memories':
+    case 'observations':
+      route = `${action}?after=${encodeURIComponent(argument ?? '0')}`;
+      break;
+    default:
+      throw new Error('Unknown employee command. Run perpetual employee --help.');
+  }
+  const response = await fetch(`http://127.0.0.1:${port}/v1/${route}`, { ...request,
+    signal: AbortSignal.timeout(action === 'wechat-read' ? 12_000 : 10_000) });
+  const result = await response.json();
+  print(result);
+  if (!response.ok || result.verdict === 'deny' || result.decision?.verdict === 'deny') process.exitCode = 1;
+}

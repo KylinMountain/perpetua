@@ -18,6 +18,54 @@ pnpm build
 pnpm start --help
 ```
 
+### Personal AI employee core
+
+The new core starts an authenticated daemon on `127.0.0.1`. Set `PERPETUA_CONTROL_TOKEN` in the daemon and client environments, then start the service and submit a project command from another terminal.
+
+```sh
+pnpm start employee start
+pnpm start employee command create-project.json
+pnpm start employee status
+pnpm start employee audit
+pnpm start employee schema
+```
+
+```json
+{
+  "version": 1,
+  "commandId": "create-research-1",
+  "projectId": "research",
+  "type": "CreateProject",
+  "payload": { "title": "Research", "workspace": "/absolute/path/to/project" }
+}
+```
+
+The default database is `~/.perpetua/employee.sqlite`. Set `PERPETUA_EMPLOYEE_DB` to select an employee database, and `PERPETUA_CONTROL_PORT` to change the default port (7431). The daemon binds the token to `PERPETUA_OWNER_ID`, which defaults to `owner`. After creation, owner commands include the latest project `expectedVersion` returned by the control API. Each `commandId` is unique per authenticated owner.
+
+Open `http://127.0.0.1:7431/` to use the Employee Owner workbench in a browser, or open the Tauri desktop window after starting the daemon. See the [desktop setup](docs/p5-desktop.md) for custom ports and native builds.
+
+Use `CaptureIdea` to record an idea and `ConfirmCharter` to activate the project, accountable employee responsibility, first goal, and commitment in one transaction. The daemon lists captured ideas through `perpetual employee ideas`. The command schemas are available from `perpetual employee schema`.
+
+`employee inbox` shows unadopted ideas, current publication decisions, unresolved risks and the latest project briefs. `employee briefs [AFTER_SEQUENCE]` reads immutable operating reports on the charter's report cadence, including verified outputs, outcomes, commitments, measurement updates and budget exposure. After downtime the next report covers the unreported events and records how many report windows were skipped.
+
+For a `recurring` or `maintenance` goal, set `recurrence: { "periodMs": 86400000 }` to enable durable commitment windows. A new charter uses its first commitment's due time as the cadence boundary. Each later window has its own commitment and evaluation. After downtime or pause, the daemon opens the current window, records how many complete windows were skipped, and keeps existing pending or overdue commitments visible.
+
+A goal with `criteria: { "kind": "fixtureValue", "expected": "verified-record" }` can use an explicit `fixture.write` mandate. The daemon writes an artifact in its data directory and independently verifies it before recording an outcome. An accepted artifact can fulfill a commitment. Closing an achievement goal requires an explicit `VerifyOutcome` command against a matching outcome. The [implementation roadmap](docs/08-roadmap.md) tracks validation and real backend integration.
+
+To exercise simulated operations, use `ProposeFixturePublication` with an active goal, content revision, fixture channel and measurement windows. `employee status` shows the exact digest to send with `ApproveFixturePublication`. A publication and each measurement window use one project budget unit. `fixture.receipts.v1` measures the local synthetic receipt. Review the published receipt, measurement commitments and verified values in `employee status`.
+
+For an unresolved fixture publication, `employee status` shows the scheduled receipt recheck and the latest reason. After automatic rechecks stop, an owner can use `RecheckFixturePublication` to look up the same operation again. Rechecks read the original receipt and settle its existing reservation.
+
+Use `employee reports [AFTER_SEQUENCE]` to read fixture measurement reports in order. `RecordFixtureMetricRevision` accepts a synthetic source revision from the authenticated owner, tied to the exact publication, receipt, metric and window. `employee status` shows the latest reading and its source. Reports retain the original value and link any correction back to the preceding version.
+
+Use `GrantFixtureSource` to authorize a local fixture feed per project, then `employee ingest SOURCE_ID EVENT_JSON` to submit synthetic observations. `employee schema fixture-source-event` prints the event contract. When `employee sources` reports a replay watermark, resend events in order starting after the committed cursor, through `replayThrough`. `employee observations` shows captured observations with project scope and freshness.
+
+To submit observations from DSH, configure `PERPETUA_DSH_BRIDGE_SOURCE`, `PERPETUA_DSH_BRIDGE_PROJECT` and a separate `PERPETUA_DSH_BRIDGE_TOKEN` on the Employee daemon. Grant that source to the configured project alone. Load `integrations/dsh-employee-bridge/index.mjs` in the DSH profile with its `origin` set to the daemon's loopback HTTP address and pass the bridge token to DSH. The native tools are `perpetua_observe` and `perpetua_source_status`; the Owner token stays with the control client.
+
+The built-in local fixture node uses two execution slots by default. Set `PERPETUA_LOCAL_SLOTS` when starting the daemon to choose 1–16 slots. `PERPETUA_LOCAL_PROJECTS` can limit the node to a comma-separated list of project IDs owned by the daemon's configured owner. `employee status` shows the capacity and which dispatches await a safe release. The local driver runs only the built-in simulated tasks.
+
+### Existing runtime walkthroughs
+
 Follow the [runtime walkthrough](docs/p1-core.md) to register a project and complete a local fixture task. See [model planning and DSH](docs/p2-dsh.md) to configure a planner and connect a DSH profile.
 
 See [execution backends](docs/p3-adapters.md) for Codex, Claude Code, and ACP, [portfolio operations](docs/p4-portfolio.md) for budgets and usage receipts, and [web and desktop setup](docs/p5-desktop.md) for installation and remote access.

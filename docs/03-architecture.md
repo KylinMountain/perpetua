@@ -20,7 +20,7 @@ flowchart TD
 ```
 ## 唯一内核
 一个 Responsibility/Goal/Commitment 模型、Cognitive Loop、Plan/Task/Dispatch、治理命令入口、账本、验收及持久调度。研发、运营、分析、基础设施是专业职能/工作模式；Growth Loop 和 Infrastructure Loop 是认知循环的领域模板，不拥有独立 scheduler、任务状态或授权系统。部门不等于运行进程。权威状态由 Command Bus 事务写入；模型、观察、UI、Adapter 只提交证据或提议。
-Control Plane 管理 Employee、责任、目标、授权、预算、调度、节点及审计；Execution Plane 提供隔离工作空间和执行能力。LocalNode 与 RemoteNode 同契约；远端不得写权威 DB。独立 verifier 读取已验证产物，不能使用 Worker 写权限。Action Broker 在可信边界管理外部副作用，节点 Reference Monitor 负责本地强制隔离。
+Control Plane 管理 Employee、责任、目标、授权、预算、调度、节点及审计；Execution Plane 提供隔离工作空间和执行能力。LocalNode 与 RemoteNode 同契约；远端不得写权威 DB。独立 verifier 只读已完成完整性校验的产物，依据冻结标准决定质量验收。Action Broker 在可信边界管理外部副作用，节点 Reference Monitor 负责本地强制隔离。
 ## 技术与依赖
 TypeScript/Node、pnpm workspace、SQLite WAL 单写者、独立 daemon；React UI 后续共享 Web/Desktop，Tauri/Rust 按证据需要。DSH native 入口与通用 Adapter 共存；核心不绑定 Cordis 或单一模型。packages/{domain,stewardship,governance,runtime,storage,memory,verification,protocol,adapters}、apps/{daemon,cli,web,desktop}、tests/{contract,scenario,fault}。domain 无 I/O；治理与经营依赖 ports；runtime 协调；storage/adapters 实现 ports；daemon 装配。专业领域可作为同模块扩展，不强制拆包。
 ## Integration Registry（统一接入治理）

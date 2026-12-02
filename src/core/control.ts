@@ -1,0 +1,192 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { ZodError } from 'zod';
+import { fixtureSourceEventJsonSchema, ownerCommandJsonSchema, ownerMessageJsonSchema } from './domain.js';
+import { CommandConflict } from './governance.js';
+import type { Governance } from './governance.js';
+import { serveOwnerDashboard } from './owner-dashboard.js';
+import type { WechatReader } from './wechat-article-reader.js';
+
+const maxBodyBytes = 128 * 1024;
+const hash = (text: string) => createHash('sha256').update(text).digest();
+
+class RequestError extends Error {
+  constructor(readonly status: number, readonly code: string) { super(code); }
+}
+
+function json(response: ServerResponse, status: number, body: unknown): void {
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  response.end(JSON.stringify(body));
+}
+
+async function body(request: IncomingMessage): Promise<unknown> {
+  if (request.headers['content-type']?.split(';', 1)[0].trim() !== 'application/json') {
+    throw new RequestError(415, 'expected_json');
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    const buffer = Buffer.from(chunk);
+    size += buffer.length;
+    if (size > maxBodyBytes) {
+      request.resume();
+      throw new RequestError(413, 'request_too_large');
+    }
+    chunks.push(buffer);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new RequestError(400, 'invalid_json');
+  }
+}
+
+function cursor(url: URL): number {
+  const after = url.searchParams.get('after') ?? '0';
+  if (!/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))) throw new RequestError(400, 'invalid_cursor');
+  return Number(after);
+}
+
+type BridgeConfig = { token: string; sourceId: string; projectId: string };
+
+function respondToObservation(response: ServerResponse, result: ReturnType<Governance['ingestSourceEvent']>) {
+  const status = result.state === 'denied' ? (result.reason === 'invalid_observation_time' ? 400 : 403)
+    : result.state === 'gap' || result.state === 'conflict' ? 409 : 200;
+  return json(response, status, result);
+}
+
+export function controlServer(governance: Governance, config: { ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader }) {
+  if (config.dsh && (config.dsh.token === config.token || !/^[\x21-\x7e]{24,}$/.test(config.dsh.token))) {
+    throw new Error('The DSH bridge requires a separate token of at least 24 visible ASCII characters');
+  }
+  const expected = hash(`Bearer ${config.token}`);
+  const expectedBridge = config.dsh && hash(`Bearer ${config.dsh.token}`);
+  return createServer(async (request, response) => {
+    try {
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+      if (request.method === 'GET' && serveOwnerDashboard(url.pathname, response)) return;
+      const work = /^\/v1\/work-requests\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/(accept|reject)$/.exec(url.pathname);
+      if (work && request.method === 'POST') {
+        request.resume();
+        const token = /^Bearer ([0-9a-f]{64})$/.exec(request.headers.authorization ?? '')?.[1];
+        const responseValue = work[2] === 'accept' ? 'accepted' : 'rejected';
+        const recorded = token !== undefined && governance.respondWorkRequest(config.ownerId, work[1], token, responseValue);
+        return json(response, recorded ? 200 : 403, recorded ? { response: responseValue } : { error: 'work_request_not_responded' });
+      }
+      const transfer = /^\/v1\/responsibility-transfers\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/accept$/.exec(url.pathname);
+      if (transfer && request.method === 'POST') {
+        request.resume();
+        const token = /^Bearer ([0-9a-f]{64})$/.exec(request.headers.authorization ?? '')?.[1];
+        const accepted = token !== undefined && governance.acceptResponsibilityTransfer(config.ownerId, transfer[1], token);
+        return json(response, accepted ? 200 : 403, accepted ? { accepted } : { error: 'transfer_not_accepted' });
+      }
+      const bridgeRoute = url.pathname === '/v1/integrations/dsh/source';
+      const requiredCredential = bridgeRoute ? expectedBridge : expected;
+      if (!requiredCredential || !timingSafeEqual(requiredCredential, hash(request.headers.authorization ?? ''))) {
+        request.resume();
+        return json(response, 401, { error: 'unauthorized' });
+      }
+      if (bridgeRoute && config.dsh) {
+        const { sourceId, projectId } = config.dsh;
+        if (request.method === 'GET') {
+          const state = governance.dshSourceStatus(config.ownerId, sourceId, projectId);
+          return state ? json(response, 200, { state: 'ready', ...state }) : json(response, 403, { state: 'denied' });
+        }
+        if (request.method === 'POST') {
+          return respondToObservation(response, governance.ingestSourceEvent(config.ownerId, sourceId, await body(request), projectId));
+        }
+        return json(response, 405, { error: 'method_not_allowed' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/commands') {
+        const decision = governance.command(config.ownerId, await body(request));
+        return json(response, 200, decision);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/owner-messages') {
+        const result = governance.recordOwnerMessage(config.ownerId, await body(request));
+        return json(response, result.status === 'conflict' ? 409 : result.status === 'recorded' ? 202 : 200, result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/owner-messages/confirm') {
+        const result = governance.confirmOwnerMessage(config.ownerId, await body(request));
+        return json(response, result.status === 'denied' ? 409 : 200, result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/wechat/read') {
+        const result = await governance.readWechatArticles(config.ownerId, await body(request), config.wechat);
+        return json(response, result.status === 'denied' ? 403 : result.status === 'invalid' ? 400 : result.status === 'unavailable' ? 502 : 200, result);
+      }
+      const sourceEvent = /^\/v1\/fixture-sources\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/events$/.exec(url.pathname);
+      if (request.method === 'POST' && sourceEvent) {
+        const result = governance.ingestSourceEvent(config.ownerId, sourceEvent[1], await body(request));
+        return respondToObservation(response, result);
+      }
+      if (request.method === 'GET') {
+        const projectExport = /^\/v1\/export-project\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.exec(url.pathname);
+        if (projectExport) {
+          const result = governance.exportProject(config.ownerId, projectExport[1]);
+          return json(response, result ? 200 : 404, result ?? { error: 'project_not_found' });
+        }
+        switch (url.pathname) {
+          case '/v1/status':
+            return json(response, 200, {
+              projects: governance.status(config.ownerId), localNode: governance.localCapacity(),
+              portfolioBudget: governance.portfolioBudget(config.ownerId),
+              planningAllowance: governance.planningAllowance(config.ownerId),
+            });
+          case '/v1/ideas':
+            return json(response, 200, { ideas: governance.ideas(config.ownerId) });
+          case '/v1/inbox':
+            return json(response, 200, governance.inbox(config.ownerId));
+          case '/v1/schema/owner-command':
+            return json(response, 200, ownerCommandJsonSchema());
+          case '/v1/schema/owner-message':
+            return json(response, 200, ownerMessageJsonSchema());
+          case '/v1/schema/owner-message-confirmation':
+            return json(response, 200, ownerMessageJsonSchema(true));
+          case '/v1/schema/fixture-source-event':
+            return json(response, 200, fixtureSourceEventJsonSchema());
+          case '/v1/sources':
+            return json(response, 200, { sources: governance.sources(config.ownerId) });
+          case '/v1/observations':
+            return json(response, 200, { observations: governance.observations(config.ownerId, cursor(url)) });
+          case '/v1/audit':
+            return json(response, 200, { decisions: governance.audit(config.ownerId, cursor(url)) });
+          case '/v1/events':
+            return json(response, 200, { events: governance.events(config.ownerId, cursor(url)) });
+          case '/v1/reports':
+            return json(response, 200, { reports: governance.reports(config.ownerId, cursor(url)) });
+          case '/v1/briefs':
+            return json(response, 200, { briefs: governance.briefs(config.ownerId, cursor(url)) });
+          case '/v1/finance':
+            return json(response, 200, { receipts: governance.finance(config.ownerId, cursor(url)), shared: governance.sharedFinance(config.ownerId) });
+          case '/v1/feedback':
+            return json(response, 200, { feedback: governance.feedback(config.ownerId, cursor(url)) });
+          case '/v1/owner-messages':
+            return json(response, 200, { messages: governance.ownerMessages(config.ownerId, cursor(url)) });
+          case '/v1/experiment-assessments':
+            return json(response, 200, { assessments: governance.experimentAssessments(config.ownerId, cursor(url)) });
+          case '/v1/publication-reach':
+            return json(response, 200, { reports: governance.publicationReachReports(config.ownerId, cursor(url)) });
+          case '/v1/wechat/reads':
+            return json(response, 200, { reads: governance.wechatReads(config.ownerId, cursor(url)) });
+          case '/v1/attention':
+            return json(response, 200, { policy: governance.attentionPolicy(config.ownerId),
+              digests: governance.attention(config.ownerId, cursor(url)) });
+          case '/v1/memories':
+            return json(response, 200, { memories: governance.memories(config.ownerId, cursor(url)) });
+        }
+      }
+      json(response, 404, { error: 'not_found' });
+    } catch (error) {
+      if (error instanceof RequestError) return json(response, error.status, { error: error.code });
+      if (error instanceof CommandConflict) return json(response, 409, { error: error.message });
+      if (error instanceof ZodError) {
+        return json(response, 400, {
+          error: 'invalid_command',
+          issues: error.issues.map(issue => ({ path: issue.path, code: issue.code })),
+        });
+      }
+      process.stderr.write('Perpetua control command failed\n');
+      json(response, 500, { error: 'internal_error' });
+    }
+  });
+}
