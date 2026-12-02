@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { localImages, publishResult, publishScript, stagePublication } from '../dist/core/wechat-publish.js';
+
+const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000'
+  + '1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082', 'hex');
+
+async function draft(t, html) {
+  const directory = await mkdtemp(join(tmpdir(), 'perpetua-publish-draft-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await mkdir(join(directory, 'shots'));
+  await writeFile(join(directory, 'shots', 'a b.png'), png);
+  await writeFile(join(directory, 'shots', 'c.png'), png);
+  await writeFile(join(directory, 'final.wx.html'), html);
+  return directory;
+}
+
+test('only local images are staged, renamed and rewritten in the html', async t => {
+  const html = '<p><img src="shots/a%20b.png"><img alt="x" src=\'shots/c.png\'><img src="https://mmbiz.qpic.cn/x.png"><img src="shots/c.png"></p>';
+  assert.deepEqual(localImages(html), ['shots/a%20b.png', 'shots/c.png']);
+  const staging = await stagePublication(await draft(t, html), { title: '标题' });
+  t.after(() => rm(staging, { recursive: true, force: true }));
+  assert.deepEqual((await readdir(join(staging, 'images'))).sort(), ['1-a_b.png', '2-c.png']);
+  const staged = await readFile(join(staging, 'final.wx.html'), 'utf8');
+  assert.equal(staged, '<p><img src="images/1-a_b.png"><img alt="x" src=\'images/2-c.png\'><img src="https://mmbiz.qpic.cn/x.png"><img src="images/2-c.png"></p>');
+  assert.deepEqual(JSON.parse(await readFile(join(staging, 'article.json'), 'utf8')), { title: '标题' });
+  assert.equal(await readFile(join(staging, 'wechat_publish.py'), 'utf8'), await readFile(publishScript, 'utf8'));
+});
+
+test('inline base64 images become files so the draft box gets real image URLs', async t => {
+  const inline = 'data:image/png;base64,' + png.toString('base64');
+  const staging = await stagePublication(await draft(t, `<img src="${inline}"><img src="shots/c.png"><img src="${inline}">`), { title: 'x' });
+  t.after(() => rm(staging, { recursive: true, force: true }));
+  assert.deepEqual((await readdir(join(staging, 'images'))).sort(), ['1-inline.png', '2-c.png']);
+  assert.deepEqual(await readFile(join(staging, 'images', '1-inline.png')), png);
+  assert.equal(await readFile(join(staging, 'final.wx.html'), 'utf8'),
+    '<img src="images/1-inline.png"><img src="images/2-c.png"><img src="images/1-inline.png">');
+});
+
+test('images outside the draft or missing are refused before anything is sent', async t => {
+  await assert.rejects(stagePublication(await draft(t, '<img src="../../etc/passwd">'), { title: 'x' }), /稿件目录外/);
+  await assert.rejects(stagePublication(await draft(t, '<img src="shots/none.png">'), { title: 'x' }), /不存在/);
+});
+
+test('the publish script result is read from its last line', () => {
+  assert.deepEqual(publishResult('noise\n{"mediaId":"m1","images":2}\n'), { mediaId: 'm1', images: 2 });
+  assert.throws(() => publishResult('{"error":"公众号接口 token 返回 40164：invalid ip"}'), /40164/);
+  assert.throws(() => publishResult('Traceback ...'), /没有给出结果/);
+});
+
+test('the publish script uploads images and the cover, then adds one draft with unescaped Chinese', async t => {
+  const calls = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const path = request.url.split('?')[0];
+    calls.push({ path, query: request.url.split('?')[1] ?? '', body });
+    const reply = {
+      '/stable_token': { access_token: 'token-1', expires_in: 7200 },
+      '/media/uploadimg': { url: 'https://mmbiz.qpic.cn/uploaded-' + calls.length + '.png' },
+      '/material/add_material': { media_id: 'thumb-1', url: 'https://mmbiz.qpic.cn/thumb.png' },
+      '/draft/add': { media_id: 'draft-1' },
+    }[path] ?? { errcode: 40001, errmsg: 'unknown' };
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify(reply));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const staging = await stagePublication(await draft(t, '<p>中文正文<img src="shots/a%20b.png"><img src="shots/c.png"></p>'), { title: '中文标题' });
+  t.after(() => rm(staging, { recursive: true, force: true }));
+  const home = await mkdtemp(join(tmpdir(), 'perpetua-publish-home-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const run = env => new Promise(resolve => execFile('python3', [join(staging, 'wechat_publish.py'), staging],
+    { env: { PATH: process.env.PATH, HOME: home, PERPETUA_WECHAT_API: `http://127.0.0.1:${server.address().port}/`, ...env } },
+    (error, stdout) => resolve({ code: error?.code ?? 0, stdout })));
+
+  const missing = await run({});
+  assert.equal(missing.code, 1);
+  assert.match(JSON.parse(missing.stdout).error, /wechat\.env/);
+  assert.equal(calls.length, 0);
+
+  await mkdir(join(home, '.perpetua'));
+  await writeFile(join(home, '.perpetua', 'wechat.env'), 'WECHAT_APP_ID=app-1\nWECHAT_APP_SECRET="secret-1"\n');
+  const done = await run({});
+  assert.deepEqual(JSON.parse(done.stdout), { mediaId: 'draft-1', images: 2 });
+  assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/media/uploadimg', '/media/uploadimg', '/material/add_material', '/draft/add']);
+  assert.deepEqual(JSON.parse(calls[0].body), { grant_type: 'client_credential', appid: 'app-1', secret: 'secret-1' });
+  assert.match(calls[1].query, /access_token=token-1/);
+  assert.match(calls[3].query, /type=image/);
+  const raw = calls[4].body.toString('utf8');
+  assert.match(raw, /中文标题/, 'Chinese is sent as UTF-8, not \\u escapes');
+  const article = JSON.parse(raw).articles[0];
+  assert.equal(article.thumb_media_id, 'thumb-1');
+  assert.equal(article.content, '<p>中文正文<img src="https://mmbiz.qpic.cn/uploaded-2.png"><img src="https://mmbiz.qpic.cn/uploaded-3.png"></p>');
+});

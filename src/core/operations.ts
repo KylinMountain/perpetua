@@ -10,6 +10,7 @@ import { id } from './domain.js';
 import type { DepartmentReport } from './domain.js';
 import type { Governance } from './governance.js';
 import { dshCredentialsPatch, dshHeadlessArgs, dshText } from './agents.js';
+import { runPublication, type PublishRun } from './wechat-publish.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
 // a daily schedule turns one day of signals into topic options for the Owner, and an Owner's choice starts a
@@ -17,14 +18,14 @@ import { dshCredentialsPatch, dshHeadlessArgs, dshText } from './agents.js';
 // Which agent runs each step is the Owner's choice in settings (see agents.ts).
 
 export type TopicAgent = { kind: 'claude' | 'codex' | 'dsh'; bin: string };
-export type WriterAgent = { kind: 'claude' | 'codex'; bin: string };
+export type WriterAgent = TopicAgent;
 type Step = 'operations.topics' | 'operations.writer';
 export type ReadingSignal = { ref: string; source: string; action: string; url: string; title: string | null;
   text: string | null; occurredAt: number };
 export type Topic = { title: string; angle: string; basis: string[] };
 type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal) => Promise<string | undefined>;
 type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal?: AbortSignal) => Promise<string | undefined>;
-export type OperationsConfig = { topicAgent?: TopicAgent; writer?: WriterAgent; runAgent?: AgentRun; runWriter?: WriterRun;
+export type OperationsConfig = { topicAgent?: TopicAgent; writer?: WriterAgent; runAgent?: AgentRun; runWriter?: WriterRun; runPublish?: PublishRun;
   agentFor?: (step: Step) => { kind: string; bin: string } | undefined; now?: () => number };
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -38,6 +39,7 @@ const signalInput = z.strictObject({
 });
 export const signalBatch = z.strictObject({ signals: z.array(signalInput).min(1).max(500) });
 export const scheduleRequest = z.strictObject({ projectId: id, time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable() });
+export const publishHostRequest = z.strictObject({ projectId: id, host: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/).nullable() });
 export const topicRequest = z.strictObject({ projectId: id, day: day.optional() });
 
 export function localDay(timestamp: number, timeZone: string) {
@@ -149,15 +151,28 @@ const runTopicAgent: AgentRun = async (agent, prompt, signal) => {
   }
 };
 
-// The writer runs the Owner's own Claude Code or Codex so that the Owner's skills and browser tools are available.
-// The draft directory is its working directory; the prompt forbids publishing.
-const runWriter: WriterRun = async (writer, directory, prompt, signal) => agentText(writer.kind, await runCli(writer.bin,
-  writer.kind === 'claude' ? [
+// The writer runs the Owner's own Claude Code, Codex or DSH, all of which read the Owner's skills from
+// ~/.agents/skills. The draft directory is its working directory; the prompt forbids publishing.
+const runWriter: WriterRun = async (writer, directory, prompt, signal) => {
+  if (writer.kind !== 'dsh') return agentText(writer.kind, await runCli(writer.bin, writerArgs(writer.kind, directory), directory, prompt,
+    writerTimeoutMs, signal));
+  const scratch = await mkdtemp(join(tmpdir(), 'perpetua-writer-'));
+  try {
+    const patch = join(scratch, 'dsh-credentials.patch.yml');
+    await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });
+    return agentText('dsh', await runCli(writer.bin, dshHeadlessArgs(patch), directory, prompt, writerTimeoutMs, signal));
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+};
+
+function writerArgs(kind: 'claude' | 'codex', directory: string) {
+  return kind === 'claude' ? [
     '-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'dontAsk', '--allowedTools',
     'Skill,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash,mcp__chrome-devtools', '--max-turns', '200',
   ] : ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true',
-    '-C', directory, '-'],
-  directory, prompt, writerTimeoutMs, signal));
+    '-C', directory, '-'];
+}
 
 const agentNames = { claude: 'Claude Code', codex: 'Codex', dsh: 'DSH' };
 
@@ -184,17 +199,18 @@ export class Operations {
   private checkedAt = 0;
 
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
-    private readonly config: OperationsConfig = {}) {}
+    private readonly config: OperationsConfig = {}) {
+    // A publish cut short by a restart may or may not have reached the draft box; never retry it blindly.
+    db.prepare(`UPDATE operations_publications SET state='failed',finished_at=?,detail=?
+      WHERE owner_id=? AND state='publishing'`).run(this.now(), '服务重启时发布被打断，公众号草稿箱里可能已经有这篇，请先去后台确认。', ownerId);
+  }
 
   private now() { return (this.config.now ?? Date.now)(); }
 
-  private agent(step: 'operations.topics'): TopicAgent | undefined;
-  private agent(step: 'operations.writer'): WriterAgent | undefined;
   private agent(step: Step): TopicAgent | undefined {
     if (!this.config.agentFor) return step === 'operations.topics' ? this.config.topicAgent : this.config.writer;
     const agent = this.config.agentFor(step);
-    const kinds: string[] = step === 'operations.topics' ? ['claude', 'codex', 'dsh'] : ['claude', 'codex'];
-    return agent && kinds.includes(agent.kind) ? { kind: agent.kind as TopicAgent['kind'], bin: agent.bin } : undefined;
+    return agent && ['claude', 'codex', 'dsh'].includes(agent.kind) ? { kind: agent.kind as TopicAgent['kind'], bin: agent.bin } : undefined;
   }
 
   timeZone() { return this.governance.secretaryFeed(this.ownerId, 0, 1).schedule.timeZone; }
@@ -262,7 +278,73 @@ export class Operations {
       drafts: this.db.prepare(`SELECT project_id AS projectId,directive_id AS directiveId,report_id AS reportId,option_id AS optionId,
         state,directory,started_at AS startedAt,finished_at AS finishedAt,detail FROM operations_drafts WHERE owner_id=?
         ORDER BY started_at DESC LIMIT 20`).all(this.ownerId),
+      publishHosts: this.db.prepare(`SELECT project_id AS projectId,host FROM operations_publish_hosts WHERE owner_id=?
+        ORDER BY project_id`).all(this.ownerId),
+      publications: this.db.prepare(`SELECT draft_id AS draftId,project_id AS projectId,report_id AS reportId,state,host,media_id AS mediaId,
+        created_at AS createdAt,finished_at AS finishedAt,detail FROM operations_publications WHERE owner_id=?
+        ORDER BY created_at DESC,rowid DESC LIMIT 20`).all(this.ownerId),
     };
+  }
+
+  setPublishHost(projectId: string, host: string | null): 'ok' | 'project_not_found' | 'host_not_found' {
+    if (!this.db.prepare('SELECT 1 FROM projects WHERE owner_id=? AND id=?').get(this.ownerId, projectId)) return 'project_not_found';
+    if (host === null) {
+      this.db.prepare('DELETE FROM operations_publish_hosts WHERE owner_id=? AND project_id=?').run(this.ownerId, projectId);
+      return 'ok';
+    }
+    if (!this.db.prepare('SELECT 1 FROM hosts WHERE owner_id=? AND alias=?').get(this.ownerId, host)) return 'host_not_found';
+    this.db.prepare(`INSERT INTO operations_publish_hosts VALUES (?,?,?,?)
+      ON CONFLICT(owner_id,project_id) DO UPDATE SET host=excluded.host,updated_at=excluded.updated_at`).run(this.ownerId, projectId, host, this.now());
+    return 'ok';
+  }
+
+  private publishHost(projectId: string) {
+    const row = this.db.prepare(`SELECT p.host,COALESCE(h.label,p.host) AS label FROM operations_publish_hosts p
+      JOIN hosts h ON h.owner_id=p.owner_id AND h.alias=p.host WHERE p.owner_id=? AND p.project_id=?`).get(this.ownerId, projectId);
+    return row ? { alias: String(row.host), label: String(row.label) } : undefined;
+  }
+
+  // Runs the Owner's answer to a "push to the draft box?" decision: hold it, or publish it on the project's publish host.
+  async publishApproved(signal?: AbortSignal): Promise<boolean> {
+    const row = this.db.prepare(`SELECT p.draft_id,p.project_id,p.report_id,d.directory,d.detail AS title,x.directive_id,x.payload
+      FROM operations_publications p JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
+      JOIN project_directives x ON x.owner_id=p.owner_id AND x.kind='choose' AND x.source_report_id=p.report_id
+      WHERE p.owner_id=? AND p.state='waiting' ORDER BY x.decided_at LIMIT 1`).get(this.ownerId) as Record<string, string> | undefined;
+    if (!row) return false;
+    const finish = (state: 'published' | 'held' | 'failed', detail: string, host: string | null, mediaId: string | null = null) =>
+      this.db.prepare(`UPDATE operations_publications SET state=?,host=?,media_id=?,finished_at=?,detail=? WHERE owner_id=? AND draft_id=?`)
+        .run(state, host, mediaId, this.now(), detail, this.ownerId, row.draft_id);
+    const title = row.title || '未命名稿件';
+    const factKey = 'wechat-publish-' + row.draft_id.slice(0, 32);
+    const evidenceRefs = [row.directive_id.slice(0, 128)];
+    if (String(JSON.parse(row.payload).optionId) !== 'publish') {
+      finish('held', '你选了先不发。', null);
+      return true;
+    }
+    const fail = (reason: string, host: string | null) => {
+      finish('failed', reason, host);
+      this.report(row.project_id, { factKey, causationId: row.directive_id, kind: 'blocked', urgency: 'now',
+        summary: `《${title}》没推到公众号草稿箱。${reason}`, evidenceRefs });
+      return true;
+    };
+    const host = this.publishHost(row.project_id);
+    if (!host) return fail('设置里还没给这个项目选公众号发布主机。', null);
+    this.db.prepare("UPDATE operations_publications SET state='publishing',host=? WHERE owner_id=? AND draft_id=?")
+      .run(host.alias, this.ownerId, row.draft_id);
+    try {
+      const id = row.draft_id.replace(/[^A-Za-z0-9-]/g, '-').slice(0, 80);
+      const result = await (this.config.runPublish ?? runPublication)(host.alias, row.directory, { title }, id, signal);
+      finish('published', `已进草稿箱，上传了 ${result.images} 张图片。`, host.alias, result.mediaId);
+      this.report(row.project_id, { factKey, causationId: row.directive_id, kind: 'result', urgency: 'now',
+        summary: `《${title}》已推到公众号草稿箱（经 ${host.label}，上传 ${result.images} 张图片）。去公众号后台的草稿箱预览，确认后再群发。`, evidenceRefs });
+      return true;
+    } catch (error) {
+      if (signal?.aborted) {
+        this.db.prepare("UPDATE operations_publications SET state='waiting',host=NULL WHERE owner_id=? AND draft_id=?").run(this.ownerId, row.draft_id);
+        throw error;
+      }
+      return fail(String((error as Error).message ?? error).slice(0, 300), host.alias);
+    }
   }
 
   private report(projectId: string, report: Omit<DepartmentReport, 'reportId' | 'department' | 'projectId' | 'createdAt'>) {
@@ -371,9 +453,27 @@ export class Operations {
       const title = parsed.success ? parsed.data.title : topic.title;
       const html = existsSync(join(directory, 'final.wx.html'));
       finish('written', title);
-      this.report(choice.project_id, { factKey, causationId: choice.directive_id, kind: 'result', urgency: 'now',
-        summary: `公众号初稿写好了：《${title}》。稿件在 ${join(directory, 'final.md')}${html ? '，排版版是 final.wx.html' : ''}。还没有发布。`,
-        evidenceRefs: [choice.directive_id.slice(0, 128)] });
+      const where = `稿件在 ${join(directory, 'final.md')}${html ? '，排版版是 final.wx.html' : ''}`;
+      if (!html) {
+        this.report(choice.project_id, { factKey, causationId: choice.directive_id, kind: 'result', urgency: 'now',
+          summary: `公众号初稿写好了：《${title}》。${where}。没有排版版，暂时推不到草稿箱。`, evidenceRefs: [choice.directive_id.slice(0, 128)] });
+        return true;
+      }
+      const host = this.publishHost(choice.project_id);
+      const recorded = this.report(choice.project_id, { factKey, causationId: choice.directive_id, kind: 'decision', urgency: 'now',
+        summary: `公众号初稿写好了：《${title}》。${where}。要推到公众号草稿箱吗？`, evidenceRefs: [choice.directive_id.slice(0, 128)],
+        decision: {
+          options: [
+            { id: 'publish', label: '推到公众号草稿箱', cost: host ? `经 ${host.label} 上传` : '先在设置里选发布主机',
+              consequence: '只进草稿箱，不群发。你在公众号后台预览确认后再群发。' },
+            { id: 'hold', label: '先不发', cost: '无', consequence: '稿件留在本地目录，不上传。' },
+          ],
+          recommendedOptionId: 'publish', expiresAt: this.now() + 3 * 86_400_000, safeDefault: 'defer',
+        } });
+      if (recorded.status === 'recorded') {
+        this.db.prepare("INSERT INTO operations_publications VALUES (?,?,?,?,'waiting',NULL,NULL,?,NULL,NULL)")
+          .run(this.ownerId, choice.directive_id, choice.project_id, recorded.reportId, this.now());
+      }
       return true;
     } catch (error) {
       if (signal?.aborted) {

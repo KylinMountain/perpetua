@@ -18,6 +18,7 @@ const reasons = {
   project_stopped: '项目已停止，需通过「继续推进」重新开启。',
   invalid_secretary_schedule: '早报时间须早于日报时间。',
   department_unchanged: '项目已归属该部门。',
+  host_not_found: '这台主机不在基础设施里，请刷新后再选。', invalid_host: 'SSH 别名只能用字母、数字和 ._-，且不能以 - 开头。',
   owner_message_not_confirmable: '这条决定已失效，请刷新后查看。',
   wechat_reader_busy: '正在读取公众号数据，请稍后重试。',
   wechat_account_already_configured: '本机服务已配置另一个公众号。切换账号需先重启服务。',
@@ -29,7 +30,7 @@ const endpoints = [
   ['secretary', '秘书简报', '/v1/secretary/feed?recent=1'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['hosts', '基础设施', '/v1/hosts'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -77,7 +78,7 @@ async function request(path, options = {}, optional = false) {
   const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
     ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
   const result = await response.json();
-  if (optional && response.status === 404 && ['not_found', 'discovery_unavailable', 'agents_unavailable', 'hosts_unavailable'].includes(result.error)) return null;
+  if (optional && response.status === 404 && ['not_found', 'discovery_unavailable', 'agents_unavailable', 'hosts_unavailable', 'operations_unavailable'].includes(result.error)) return null;
   if (!response.ok) throw new Error(response.status === 401 ? '控制令牌无效。'
     : reasons[result.error || result.reason] || (result.error || result.reason || 'HTTP ' + response.status));
   return result;
@@ -87,7 +88,7 @@ const post = (path, body) => request(path, { method: 'POST', body: JSON.stringif
 
 async function loadEndpoint(key, path, collection, inboxTask, session) {
   const history = snapshot[key]?.[collection];
-  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'hosts'].includes(key));
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'hosts', 'operations'].includes(key));
   if (!collection || session !== generation) return value;
   let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
   if (key === 'messages' && history?.length) {
@@ -620,32 +621,61 @@ function renderSettings() {
   byId('quota-refresh').hidden = !roster;
   renderRoles(roster);
   renderHosts(local);
+  renderPublishHosts();
 }
 
-function hostCheckText(host) {
-  if (!host.check) return '尚未检查';
-  const when = new Date(host.check.checkedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  return (host.check.reachable ? '可连接' : '连不上') + ' · ' + host.check.detail + (host.kind === 'ssh' ? ' · ' + when + ' 检查' : '');
+function renderPublishHosts() {
+  const operations = snapshot.operations, hosts = snapshot.hosts?.hosts.filter(host => host.kind === 'ssh') ?? [];
+  if (!operations || !snapshot.hosts) return fill('publish-hosts', [], '发布接口尚未接入。');
+  const owned = projects().filter(project => project.departmentStatus?.department === 'operations');
+  if (!hosts.length) return fill('publish-hosts', [], '先在下面「基础设施」里加入一台 SSH 主机。');
+  fill('publish-hosts', owned.map(project => {
+    const row = node('label', undefined, 'role');
+    const select = document.createElement('select');
+    select.append(new Option('不发布', ''), ...hosts.map(host => new Option(host.label + (host.check?.reachable === false ? '（连不上）' : ''), host.id)));
+    select.value = operations.publishHosts.find(item => item.projectId === project.id)?.host ?? '';
+    const previous = select.value;
+    select.onchange = async () => {
+      const session = generation;
+      select.disabled = true;
+      try {
+        snapshot.operations = await post('/v1/operations/publish-host', { projectId: project.id, host: select.value || null });
+        if (session === generation) { notice(project.title + (select.value ? ' 的稿件改经 ' + select.selectedOptions[0].text + ' 发布。' : ' 不再发布。')); renderSettings(); }
+      } catch (error) {
+        if (session === generation) { select.value = previous; notice(error.message, true); }
+      } finally { select.disabled = false; }
+    };
+    row.append(node('span', project.title), select);
+    return row;
+  }), '运营部还没有项目。');
+}
+
+function hostStatus(host) {
+  if (!host.check) return node('span', '未检查', 'status');
+  return node('span', host.check.reachable ? '在线' : '连不上', 'status ' + (host.check.reachable ? 'ok' : 'down'));
 }
 
 function renderHosts(local) {
-  const slots = local ? (local.ready ? local.slots + ' 个执行槽位' : '暂无可用执行槽位') : '';
   const data = snapshot.hosts;
-  byId('host-add').hidden = !data;
-  if (!data) {
-    return fill('machine-status', local ? [entry('本机 · ' + local.nodeId, '在线 · ' + slots)] : [], '暂无机器数据。');
-  }
-  byId('host-candidates').replaceChildren(...data.candidates.map(item => new Option(item.address ?? '', item.alias)));
-  fill('machine-status', data.hosts.map(host => {
-    const title = host.label + (host.kind === 'ssh' && host.label !== host.id ? '（' + host.id + '）' : '');
-    const lines = [host.address ?? 'ssh 配置里没有这个别名，按主机名直连', hostCheckText(host)];
-    if (host.kind === 'local' && slots) lines.push(slots);
-    if (host.note) lines.push(host.note);
-    const item = entry(title, lines.join(' · '));
+  byId('host-open').hidden = !data;
+  const hosts = data?.hosts ?? (local ? [{ id: 'local', kind: 'local', label: '本机', address: local.nodeId, note: '', check: { reachable: true } }] : []);
+  fill('machine-status', hosts.map(host => {
+    const card = node('div', undefined, 'host');
+    const top = node('div', undefined, 'host-top');
+    top.append(node('span', host.label, 'host-name'), hostStatus(host));
+    card.append(top, node('span', host.kind === 'local' ? '本机 · 自动识别' : 'SSH · ' + host.id, 'host-kind'));
+    if (host.address) card.append(node('span', host.address, 'host-line'));
+    if (host.check?.detail) card.append(node('span', host.check.detail, 'host-line muted'));
+    if (host.kind === 'local' && local) card.append(node('span', local.ready ? local.slots + ' 个执行槽位' : '暂无可用执行槽位', 'host-line muted'));
+    if (host.note) card.append(node('span', host.note, 'host-line muted'));
     if (host.kind === 'ssh') {
-      const actions = node('div', undefined, 'host-actions');
-      const act = (label, path, done) => {
-        const button = node('button', label, 'secondary');
+      if (host.check) {
+        const when = new Date(host.check.checkedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+        card.append(node('span', when + ' 检查', 'host-line muted'));
+      }
+      const foot = node('div', undefined, 'host-foot');
+      const act = (label, path, done, className = 'link') => {
+        const button = node('button', label, className);
         button.type = 'button';
         button.onclick = async () => {
           const session = generation;
@@ -658,12 +688,27 @@ function renderHosts(local) {
         };
         return button;
       };
-      actions.append(act('检查连接', '/v1/hosts/check', host.label + ' 已检查。'), act('移除', '/v1/hosts/remove', host.label + ' 已移除。'));
-      item.append(actions);
+      foot.append(act('重新检查', '/v1/hosts/check', host.label + ' 已检查。'), act('移除', '/v1/hosts/remove', host.label + ' 已移除。', 'link danger'));
+      card.append(foot);
     }
-    return item;
+    return card;
   }), '暂无机器数据。');
 }
+
+function openHostDialog() {
+  const candidates = snapshot.hosts?.candidates ?? [];
+  const select = byId('host-alias');
+  select.replaceChildren(new Option('选择 ssh 配置里的主机', ''), ...candidates.map(item => new Option(item.alias + (item.address && item.address !== item.alias ? '（' + item.address + '）' : ''), item.alias)),
+    new Option('其他别名…', '__custom'));
+  select.onchange = () => {
+    byId('host-custom-label').hidden = select.value !== '__custom';
+    byId('host-custom').required = select.value === '__custom';
+  };
+  select.onchange();
+  byId('host-dialog').showModal();
+}
+byId('host-open').onclick = openHostDialog;
+byId('host-cancel').onclick = () => { byId('host-add').reset(); byId('host-dialog').close(); };
 
 function quotaSummary(agent) {
   if (!agent?.available) return '本机未找到';
@@ -715,7 +760,8 @@ function renderRoles(roster) {
       const select = document.createElement('select');
       for (const kind of role.supported) {
         const agent = roster.agents.find(item => item.kind === kind);
-        const option = new Option(agents[kind] + '（' + quotaSummary(agent) + '）' + (kind === role.defaultAgent ? ' · 默认' : ''), kind);
+        const option = new Option(agents[kind] + (agent && !agent.available ? '（本机未找到）' : ''), kind);
+        option.disabled = !!agent && !agent.available && kind !== role.agent;
         select.append(option);
       }
       select.value = role.agent;
@@ -732,7 +778,7 @@ function renderRoles(roster) {
         } finally { select.disabled = false; }
       };
       const label = node('span', role.label);
-      if (!role.wired) label.append(node('span', '尚未接入', 'tag'));
+      if (!role.wired) label.append(node('span', role.role === 'secretary' ? '秘书目前按规则整理，接上 agent 后生效' : '想法验证上线后生效', 'role-note'));
       row.append(label, select);
       group.append(row);
     }
@@ -768,14 +814,15 @@ function bindForm(id, submit) {
 }
 
 bindForm('host-add', async (form, session) => {
-  const alias = byId('host-alias').value.trim();
+  const alias = (byId('host-alias').value === '__custom' ? byId('host-custom').value : byId('host-alias').value).trim();
   await post('/v1/hosts', { alias, label: byId('host-label').value, note: byId('host-note').value });
   const checked = await post('/v1/hosts/check', { alias });
   if (session !== generation) return;
   snapshot.hosts = checked;
   form.reset();
+  byId('host-dialog').close();
   const host = checked.hosts.find(item => item.id === alias);
-  notice(alias + (host?.check?.reachable ? ' 已加入，可以连接。' : ' 已加入，但现在连不上：' + (host?.check?.detail ?? '')), !host?.check?.reachable);
+  notice((host?.label ?? alias) + (host?.check?.reachable ? ' 已添加，可以连接。' : ' 已添加，但现在连不上：' + (host?.check?.detail ?? '')), !host?.check?.reachable);
   renderSettings();
 });
 
@@ -927,7 +974,7 @@ byId('disconnect').onclick = () => {
   byId('connect').hidden = false;
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); delete form.dataset.version; }
   for (const id of ['secretary-feed', 'topic-pool', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
-    'ops-pending', 'fixture-pending', 'published', 'reach', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'machine-status', 'host-candidates', 'message-project',
+    'ops-pending', 'fixture-pending', 'published', 'reach', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'machine-status', 'publish-hosts', 'message-project',
     'wechat-project', 'directive-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
   for (const id of ['roots', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';

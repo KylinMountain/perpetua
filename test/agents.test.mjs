@@ -42,7 +42,8 @@ test('Codex rate limits keep their window lengths and say when the account canno
 });
 
 test('DSH headless runs with the desktop credentials re-enabled and returns its final text', () => {
-  assert.deepEqual(dshHeadlessArgs('/tmp/p.yml'), ['--profile', 'headless', '--patch', '/tmp/p.yml', '--json', '-']);
+  assert.deepEqual(dshHeadlessArgs('/tmp/p.yml'), ['--profile', 'headless', '--patch', '/tmp/p.yml', '--json',
+    '--permission-mode', 'workspace-write', '--approval-policy', 'never', '-']);
   assert.deepEqual(dshHeadlessArgs('/tmp/p.yml', 'session-1').slice(-3), ['--session-id', 'session-1', '-']);
   assert.match(dshCredentialsPatch, /id: credentials\n.*dsh-credentials-local.*\n\s+disabled: false/);
   const events = ['{"type":"session","sessionId":"session-1"}', '{"type":"text","text":"部分"}',
@@ -84,7 +85,8 @@ test('each department step keeps its own agent, with defaults and only supported
   assert.equal(roster.chosen('engineering'), 'codex');
   assert.equal(roster.chosen('secretary'), 'dsh');
   assert.equal(roster.assign({ role: 'operations.topics', agent: 'codex' }), true);
-  assert.equal(roster.assign({ role: 'operations.writer', agent: 'dsh' }), false);
+  assert.equal(roster.assign({ role: 'operations.writer', agent: 'dsh' }), true);
+  assert.equal(roster.assign({ role: 'operations.writer', agent: null }), true);
   assert.equal(roster.assign({ role: 'operations.topics', agent: 'dsh' }), true);
   assert.equal(roster.agentFor('operations.topics'), undefined, 'DSH is not installed in this fixture');
   assert.equal(roster.assign({ role: 'operations.topics', agent: 'codex' }), true);
@@ -101,7 +103,8 @@ test('each department step keeps its own agent, with defaults and only supported
   const fromEnvironment = new AgentRoster((await setup(t)).storage.db, 'owner', { bins: {},
     defaults: { 'operations.topics': 'codex', 'operations.writer': 'dsh' } });
   assert.equal(fromEnvironment.chosen('operations.topics'), 'codex');
-  assert.equal(fromEnvironment.chosen('operations.writer'), 'claude', 'an unsupported default falls back');
+  assert.equal(fromEnvironment.chosen('operations.writer'), 'dsh');
+  assert.equal(fromEnvironment.chosen('engineering'), 'codex');
 });
 
 test('quota is read in the background, cached, and never for DSH', async t => {
@@ -193,7 +196,7 @@ test('agent settings are read and changed over the control API', async t => {
   assert.equal(overview.roles.find(role => role.role === 'engineering').agent, 'codex');
   const changed = await (await post('/agents/assignments', { role: 'engineering', agent: 'claude' })).json();
   assert.equal(changed.roles.find(role => role.role === 'engineering').agent, 'claude');
-  assert.equal((await post('/agents/assignments', { role: 'operations.writer', agent: 'dsh' })).status, 409);
+  assert.equal((await post('/agents/assignments', { role: 'secretary', agent: 'gpt' })).status, 400);
   assert.equal((await post('/agents/assignments', { role: 'engineering', agent: 'gpt' })).status, 400);
   const refreshed = await (await post('/agents/quota-refresh', {})).json();
   assert.equal(refreshed.agents.find(agent => agent.kind === 'codex').quota.windows[0].usedPercent, 90);

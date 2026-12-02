@@ -43,6 +43,7 @@ async function setup(t, options = {}) {
   const operations = new Operations(storage.db, kernel, 'owner', {
     topicAgent: { kind: 'claude', bin: '/fixture/claude' }, writer: options.writer === null ? undefined : { kind: 'claude', bin: '/fixture/claude' }, now,
     runAgent: options.runAgent ?? (async (_agent, prompt) => { prompts.push(prompt); return topics(promptRefs(prompt)); }),
+    runPublish: options.runPublish,
     runWriter: options.runWriter ?? (async (_writer, directory, prompt) => {
       writes.push({ directory, prompt });
       await writeFile(join(directory, 'final.md'), '# 稿件');
@@ -125,8 +126,79 @@ test('choosing a topic starts one draft and reports the result to the secretary'
   const result = kernel.departmentReports('owner', 0).at(-1);
   assert.deepEqual([result.kind, result.urgency], ['result', 'now']);
   assert.match(result.summary, /成稿标题/);
-  assert.match(result.summary, /还没有发布/);
+  assert.match(result.summary, /推不到草稿箱/);
   assert.equal(operations.overview().drafts[0].state, 'written');
+});
+
+test('a written draft asks the Owner before it is pushed to the draft box on the project publish host', async t => {
+  const published = [];
+  let outcome = { mediaId: 'media-1', images: 3 };
+  const { operations, kernel, choose, storage } = await setup(t, {
+    runWriter: async (_writer, directory) => {
+      await writeFile(join(directory, 'final.md'), '# 稿件');
+      await writeFile(join(directory, 'final.wx.html'), '<p>稿件</p>');
+      return '{"title":"成稿标题"}';
+    },
+    runPublish: async (host, directory, article, id) => {
+      published.push({ host, directory, article, id });
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    },
+  });
+  const write = async (optionId, day = '2026-11-25') => {
+    operations.pushSignals({ signals: [signal(optionId + day, day + 'T01:00:00Z')] });
+    const round = await operations.topicRound('wechat', day);
+    assert.equal(choose(round.report.reportId, optionId).verdict, 'allow');
+    assert.equal(await operations.writeChosenDrafts(), true);
+    return kernel.departmentReports('owner', 0).at(-1);
+  };
+
+  const first = await write('topic-1');
+  assert.deepEqual([first.kind, first.decision.recommendedOptionId], ['decision', 'publish']);
+  assert.match(first.summary, /要推到公众号草稿箱吗/);
+  assert.equal(first.decision.options[0].cost, '先在设置里选发布主机');
+  assert.equal(await operations.publishApproved(), false, 'nothing runs before the Owner answers');
+  assert.equal(choose(first.reportId, 'publish').verdict, 'allow');
+  assert.equal(await operations.publishApproved(), true);
+  assert.equal(published.length, 0);
+  assert.match(kernel.departmentReports('owner', 0).at(-1).summary, /还没给这个项目选公众号发布主机/);
+  assert.equal(operations.overview().publications[0].state, 'failed');
+
+  assert.equal(operations.setPublishHost('wechat', 'aliyun'), 'host_not_found');
+  storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
+  assert.equal(operations.setPublishHost('missing', 'aliyun'), 'project_not_found');
+  assert.equal(operations.setPublishHost('wechat', 'aliyun'), 'ok');
+  assert.deepEqual(operations.overview().publishHosts.map(row => ({ ...row })), [{ projectId: 'wechat', host: 'aliyun' }]);
+
+  const second = await write('topic-2');
+  assert.equal(second.decision.options[0].cost, '经 阿里云 上传');
+  assert.equal(choose(second.reportId, 'publish').verdict, 'allow');
+  assert.equal(await operations.publishApproved(), true);
+  assert.equal(await operations.publishApproved(), false);
+  assert.equal(published.length, 1);
+  assert.deepEqual([published[0].host, published[0].article.title], ['aliyun', '成稿标题']);
+  assert.match(published[0].directory, /drafts\/2026-11-25-topic-2$/);
+  assert.match(published[0].id, /^[A-Za-z0-9-]+$/);
+  const done = kernel.departmentReports('owner', 0).at(-1);
+  assert.deepEqual([done.kind, /已推到公众号草稿箱（经 阿里云，上传 3 张图片）/.test(done.summary)], ['result', true]);
+  assert.deepEqual([operations.overview().publications[0].state, operations.overview().publications[0].mediaId], ['published', 'media-1']);
+
+  const third = await write('topic-3');
+  assert.equal(choose(third.reportId, 'hold').verdict, 'allow');
+  assert.equal(await operations.publishApproved(), true);
+  assert.equal(published.length, 1, 'holding never uploads');
+  assert.equal(operations.overview().publications[0].state, 'held');
+
+  outcome = new Error('公众号接口 draft/add 返回 40007：invalid media_id');
+  const fourth = await write('topic-1', '2026-11-24');
+  assert.equal(choose(fourth.reportId, 'publish').verdict, 'allow');
+  assert.equal(await operations.publishApproved(), true);
+  assert.match(kernel.departmentReports('owner', 0).at(-1).summary, /40007/);
+  assert.deepEqual([operations.overview().publications[0].state, operations.overview().publications[0].host], ['failed', 'aliyun']);
+
+  storage.db.prepare("UPDATE operations_publications SET state='publishing' WHERE state='published'").run();
+  new Operations(storage.db, kernel, 'owner', {});
+  assert.ok(operations.overview().publications.every(item => item.state !== 'publishing'), 'an interrupted publish is never retried blindly');
 });
 
 test('a draft without final.md or without a writer is reported as blocked', async t => {

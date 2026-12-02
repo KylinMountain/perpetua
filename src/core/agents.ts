@@ -24,7 +24,7 @@ export const agentLabels: Record<AgentKind, string> = { claude: 'Claude Code', c
 export const agentRoles = {
   secretary: { label: '秘书', department: null, step: null, supported: ['dsh', 'claude', 'codex'], fallback: 'dsh', wired: false },
   'operations.topics': { label: '选题', department: 'operations', step: 'topics', supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
-  'operations.writer': { label: '写稿', department: 'operations', step: 'writer', supported: ['claude', 'codex'], fallback: 'claude', wired: true },
+  'operations.writer': { label: '写稿', department: 'operations', step: 'writer', supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
   // A project with a recent or pinned session continues in that session's own tool; this only names the tool for
   // a new session.
   engineering: { label: '新会话', department: 'engineering', step: null, supported: ['codex', 'claude', 'dsh'], fallback: 'codex', wired: true },
@@ -46,8 +46,11 @@ export const dshCredentialsPatch = `- id: credentials
   disabled: false
 `;
 
+// Nobody answers approval prompts in an unattended run, so requests outside the working directory sandbox
+// are refused instead of waiting.
 export function dshHeadlessArgs(patchPath: string, sessionId?: string) {
-  return ['--profile', 'headless', '--patch', patchPath, '--json', ...(sessionId ? ['--session-id', sessionId] : []), '-'];
+  return ['--profile', 'headless', '--patch', patchPath, '--json', '--permission-mode', 'workspace-write',
+    '--approval-policy', 'never', ...(sessionId ? ['--session-id', sessionId] : []), '-'];
 }
 
 // `dsh headless --json` prints one event per line and ends with {type:"final", reason:{kind}, text}.

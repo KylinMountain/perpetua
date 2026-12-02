@@ -1405,6 +1405,28 @@ const migrations = [
     PRIMARY KEY(owner_id,alias)
   ) STRICT;
   `,
+  `
+  CREATE TABLE operations_publish_hosts (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    host TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,project_id)
+  ) STRICT;
+  CREATE TABLE operations_publications (
+    owner_id TEXT NOT NULL,
+    draft_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('waiting','publishing','published','held','failed')),
+    host TEXT,
+    media_id TEXT,
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    detail TEXT,
+    PRIMARY KEY(owner_id,draft_id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

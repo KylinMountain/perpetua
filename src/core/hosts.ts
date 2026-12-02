@@ -16,6 +16,7 @@ export type Host = {
 };
 export type SshProbe = (alias: string) => Promise<{ ok: boolean; output: string }>;
 
+const systems: Record<string, string> = { darwin: 'macOS', linux: 'Linux', win32: 'Windows' };
 const aliasPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const text = (value: unknown, limit: number) => typeof value === 'string' ? value.trim().slice(0, limit) : '';
 
@@ -73,8 +74,8 @@ export class HostRegistry {
       return entry ? (entry.user ? entry.user + '@' : '') + (entry.hostName ?? alias) : null;
     };
     const hosts: Host[] = [
-      { id: 'local', kind: 'local', label: '本机', note: '', address: hostname() + ' · ' + platform() + ' ' + arch(), addedAt: null,
-        check: { reachable: true, checkedAt: this.now(), detail: 'Perpetua 正在这台机器上运行' } },
+      { id: 'local', kind: 'local', label: '本机', note: 'Perpetua 运行在这台机器上', address: hostname(), addedAt: null,
+        check: { reachable: true, checkedAt: this.now(), detail: (systems[platform()] ?? platform()) + ' · ' + arch() } },
       ...rows.map(row => ({
         id: String(row.alias), kind: 'ssh' as const, label: String(row.label), note: String(row.note),
         address: address(String(row.alias)), addedAt: Number(row.added_at),
@@ -84,7 +85,9 @@ export class HostRegistry {
     ];
     return {
       hosts,
-      candidates: entries.filter(entry => !added.has(entry.alias)).map(entry => ({ alias: entry.alias, address: address(entry.alias) })),
+      // Git remotes (user git, or a GitHub/GitLab/Bitbucket host) are not machines Perpetua can work on.
+      candidates: entries.filter(entry => !added.has(entry.alias) && entry.user !== 'git'
+        && !/(^|\.)(github\.com|gitlab\.com|bitbucket\.org)$/i.test(entry.hostName ?? entry.alias)).map(entry => ({ alias: entry.alias, address: address(entry.alias) })),
     };
   }
 

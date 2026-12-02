@@ -17,6 +17,9 @@ Host aliyun
 
 Host box gpu-box
   HostName box.local
+Host github.com
+  HostName ssh.github.com
+  User git
 Host *
   ServerAliveInterval 30
 Match host other
@@ -28,6 +31,7 @@ test('ssh config aliases are read without wildcards or key paths', () => {
     { alias: 'aliyun', hostName: '47.0.0.1', user: 'root' },
     { alias: 'box', hostName: 'box.local', user: null },
     { alias: 'gpu-box', hostName: 'box.local', user: null },
+    { alias: 'github.com', hostName: 'ssh.github.com', user: 'git' },
   ]);
 });
 

@@ -12,7 +12,7 @@ import type { WechatReader } from './wechat-article-reader.js';
 import { wechatReader } from './wechat-article-reader.js';
 import type { AgentRoster } from './agents.js';
 import type { HostRegistry } from './hosts.js';
-import { localDay, scheduleRequest, topicRequest } from './operations.js';
+import { localDay, publishHostRequest, scheduleRequest, topicRequest } from './operations.js';
 import type { Operations } from './operations.js';
 
 const maxBodyBytes = 128 * 1024;
@@ -249,6 +249,11 @@ export function controlServer(governance: Governance, config: {
       if (request.method === 'POST' && url.pathname === '/v1/agents/quota-refresh') {
         await agents().refreshQuotas(true);
         return json(response, 200, agents().overview());
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/publish-host') {
+        const data = publishHostRequest.parse(await body(request));
+        const result = operations().setPublishHost(data.projectId, data.host);
+        return result === 'ok' ? json(response, 200, operations().overview()) : json(response, 404, { error: result });
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/schedule') {
         const data = scheduleRequest.parse(await body(request));

@@ -184,7 +184,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
     if (stopping) server.close();
     const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal)];
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
-    observers.push(signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal));
+    observers.push(signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
+      signal => operations.publishApproved(signal));
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
       stop();
