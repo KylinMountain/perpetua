@@ -830,11 +830,11 @@ export class Governance {
         FROM local_deployments x JOIN dispatches d ON d.task_id=x.task_id
         WHERE x.expires_at<=? AND d.state IN ('queued','claimed')`).all(now) as unknown as (Scope & { id: string; taskId: string })[];
       for (const expired of expiredDeployments) this.cancelQueued(expired, expired.id, expired.taskId, 'deployment_expired', now);
-      const expiredSnapshots = db.prepare(`SELECT d.owner_id AS ownerId,d.project_id AS projectId,d.id,d.task_id AS taskId
+      const expiredLocalTasks = db.prepare(`SELECT d.owner_id AS ownerId,d.project_id AS projectId,d.id,d.task_id AS taskId
         FROM dispatches d JOIN tasks t ON t.id=d.task_id WHERE d.state IN ('queued','claimed')
-        AND json_extract(t.criteria,'$.kind')='workspaceSnapshot' AND json_extract(t.criteria,'$.expiresAt')<=?`)
+        AND json_extract(t.criteria,'$.kind') IN ('workspaceSnapshot','codexText') AND json_extract(t.criteria,'$.expiresAt')<=?`)
         .all(now) as unknown as (Scope & { id: string; taskId: string })[];
-      for (const expired of expiredSnapshots) this.cancelQueued(expired, expired.id, expired.taskId, 'workspace_snapshot_expired', now);
+      for (const expired of expiredLocalTasks) this.cancelQueued(expired, expired.id, expired.taskId, 'authorization_expired', now);
       const expiredWork = db.prepare(`UPDATE work_requests SET expired_at=? WHERE expired_at IS NULL AND evaluation_id IS NULL
         AND cancelled_at IS NULL AND response IS NOT 'rejected' AND deadline<=?
         RETURNING owner_id AS ownerId,project_id AS projectId,id,task_id AS taskId`).all(now, now) as unknown as
@@ -910,6 +910,7 @@ export class Governance {
         return { ...scope, dispatchId: row.id, operationId: row.operation_id, epoch,
           leaseOwner: this.leaseOwner, placement, instruction: row.instruction,
           ...(row.task_kind === 'dshText' ? { dshText: true } : {}),
+          ...(row.task_kind === 'codexText' ? { codexText: true } : {}),
           ...(publication ? { publication: { channelId: publication.channel_id, revisionDigest: publication.revision_digest } } : {}),
           ...(measurement ? { measurement: this.measurementRequest(measurement) } : {}),
           ...(deployment ? { deployment: deploymentRequest(deployment) } : {}),
@@ -931,6 +932,7 @@ export class Governance {
           execution.epoch, execution.leaseOwner, now) as DispatchRow | undefined;
       if (!row || execution.leaseOwner !== this.leaseOwner || row.instruction !== execution.instruction) return false;
       if ((row.task_kind === 'dshText') !== (execution.dshText === true)) return false;
+      if ((row.task_kind === 'codexText') !== (execution.codexText === true)) return false;
       const placement = localPlacement(db, execution, row.id);
       if (placement?.state !== 'held' || placement.nodeId !== execution.placement.nodeId
         || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
@@ -998,6 +1000,10 @@ export class Governance {
       const criteria = JSON.parse(row.criteria) as Extract<TaskCriterion, { kind: 'workspaceSnapshot' }>;
       return criteria.expiresAt > now && this.responsibility(scope)?.charterRevision === criteria.charterRevision
         && snapshotRepository(this.workspace, scope.ownerId, this.project(scope)?.workspace ?? '') === criteria.request.repository;
+    }
+    if (row.task_kind === 'codexText') {
+      const criteria = JSON.parse(row.criteria) as Extract<TaskCriterion, { kind: 'codexText' }>;
+      return criteria.expiresAt > now && this.responsibility(scope)?.charterRevision === criteria.charterRevision;
     }
     if (row.task_kind === 'localDeployment') {
       const deployment = localDeployment(this.storage.db, scope, 'task_id', row.task_id);
@@ -1154,6 +1160,24 @@ export class Governance {
     return !!row && this.dshMandateIsCurrent(execution, row.taskId, row, now) && this.dshNodeGrantIsCurrent(execution, now);
   }
 
+  codexExecutionMayContinue(execution: Execution): boolean {
+    const now = this.clock.now();
+    const db = this.storage.db;
+    const row = db.prepare(`SELECT d.*,t.goal_id,t.goal_version,t.plan_id,t.mandate_version,t.reserve_units,t.instruction,t.criteria,
+      'codexText' AS task_kind,NULL AS commitment_id FROM dispatches d JOIN tasks t ON t.id=d.task_id
+      WHERE d.id=? AND d.owner_id=? AND d.project_id=? AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=?
+      AND d.lease_expires_at>? AND d.state='running' AND json_extract(t.criteria,'$.kind')='codexText'
+      AND NOT EXISTS (SELECT 1 FROM responsibility_transfers x WHERE x.owner_id=d.owner_id AND x.project_id=d.project_id AND x.state='pending')`)
+      .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId, execution.epoch, execution.leaseOwner, now) as DispatchRow | undefined;
+    if (!row || this.project(execution)?.state !== 'active' || !this.currentAuthority(execution, row, now)) return false;
+    const offer = this.localNode(now);
+    const placement = localPlacement(db, execution, row.id);
+    const access = localProjectGrant(db, execution, offer, now);
+    return isFreshLocalOffer(offer, now) && acceptsLocalTask(offer, execution, 'codexText') && access.slots > 0
+      && placement?.state === 'held' && placement.capabilityVersion === offer.capabilityVersion
+      && placement.grantVersion === (access.grant?.version ?? null) && this.hasBudget(execution, 0);
+  }
+
   private dshNodeGrantIsCurrent(execution: Execution, now: number): boolean {
     const db = this.storage.db;
     const offer = this.localNode(now);
@@ -1199,11 +1223,13 @@ export class Governance {
           execution.epoch, execution.leaseOwner, now);
       if (!row) return false;
       if ((row.kind === 'dshText') !== (execution.dshText === true)) return false;
+      if ((row.kind === 'codexText') !== (execution.codexText === true)) return false;
       const placement = localPlacement(db, execution, execution.dispatchId);
       if (placement?.state !== 'held' || placement.nodeId !== execution.placement.nodeId
         || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
       const taskId = String(row.taskId);
-      if (row.stop_requested_at !== null || (execution.dshText && (!this.dshNodeGrantIsCurrent(execution, now)
+      if (row.stop_requested_at !== null || (execution.codexText && !this.codexExecutionMayContinue(execution))
+        || (execution.dshText && (!this.dshNodeGrantIsCurrent(execution, now)
         || !this.dshMandateIsCurrent(execution, taskId, {
           goal_id: String(row.goal_id), mandate_version: Number(row.mandate_version), reserve_units: Number(row.reserve_units),
         }, now)))) {
@@ -1222,7 +1248,7 @@ export class Governance {
         return true;
       }
       if (result.state === 'unknown' || (execution.dshText && !row.dsh_session_id) || result.artifactRef !== execution.operationId
-        || !Number.isSafeInteger(result.used) || result.used < 0) {
+        || !Number.isSafeInteger(result.used) || result.used < 0 || (execution.codexText && result.used !== 1)) {
         this.markUnknown(execution, execution.dispatchId, taskId, now, result.state === 'unknown' && result.localStopped === true);
         return true;
       }
@@ -1428,12 +1454,17 @@ export class Governance {
         || metric.observedAt < Math.max(measurement.windowEnd, Number(row.launch_committed_at))
         || metric.observedAt > Math.min(now, measurement.retryDeadline)
         || !Object.entries(this.measurementRequest(measurement)).every(([key, value]) => Reflect.get(metric, key) === value));
-      const verdict = invalidMeasurement ? { verdict: 'failed' as const, reason: 'invalid_metric_receipt' } : result;
+      const verdict = invalidMeasurement ? { verdict: 'failed' as const, reason: 'invalid_metric_receipt' }
+        : row.kind === 'codexText' && result.verdict === 'accepted' && !result.codexUsage
+          ? { verdict: 'failed' as const, reason: 'invalid_codex_receipt' } : result;
       const evaluationId = this.recordEvaluation(input, verdict, result.evidenceHash, now);
       const work = taskWorkRequest(db, input, input.taskId);
       if (row.kind === 'workspaceSnapshot') {
         if (verdict.verdict === 'accepted') this.recordEvent(input, 'workspace.snapshot_verified', input.taskId,
           { evaluationId, artifactRef: input.artifactRef, evidenceDigest: result.evidenceHash }, now);
+      } else if (row.kind === 'codexText') {
+        if (result.codexUsage) this.recordEvent(input, 'codex.turn_metered', input.taskId,
+          { evaluationId, artifactRef: input.artifactRef, evidenceDigest: result.evidenceHash, usage: result.codexUsage }, now);
       } else if (work) {
         if (verdict.verdict === 'accepted' && this.workRequestAuthority(work, now)) {
           db.prepare('UPDATE work_requests SET evaluation_id=? WHERE owner_id=? AND project_id=? AND id=? AND evaluation_id IS NULL')
@@ -1751,6 +1782,22 @@ export class Governance {
       return deny('responsibility_transfer_pending');
     }
     switch (command.type) {
+      case 'RequestCodexText': {
+        const data = command.payload;
+        if (project.state !== 'active') return deny('project_not_active');
+        if (data.expiresAt <= now) return deny('codex_text_expired');
+        const goal = this.goals(scope).find(candidate => candidate.id === data.goalId && !candidate.achieved);
+        const responsibility = this.responsibility(scope);
+        if (!goal || !responsibility) return deny('codex_goal_unavailable');
+        const offer = this.localNode(now);
+        if (!isFreshLocalOffer(offer, now) || !acceptsLocalTask(offer, scope, 'codexText')
+          || !localProjectGrant(db, scope, offer, now).slots) return deny('codex_text_unavailable');
+        if (!this.hasBudget(scope, 1)) return deny('insufficient_budget');
+        this.enqueue(scope, goal, { goalId: goal.id, instruction: data.prompt, justification: 'Owner authorized a Codex text turn', units: 1 },
+          { kind: 'codexText', expectedSha256: data.expectedSha256, charterRevision: responsibility.charterRevision, expiresAt: data.expiresAt },
+          0, now, command.commandId, 0);
+        break;
+      }
       case 'RequestWorkspaceSnapshot': {
         const data = command.payload;
         if (project.state !== 'active') return deny('project_not_active');
