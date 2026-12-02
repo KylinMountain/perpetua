@@ -122,14 +122,15 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const runtime = new Runtime(governance, fixturePlanner, {
       start: (execution, control) => execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution),
     }, new FixtureVerifier(artifacts, healthProbe), slots, undefined, localPlanner);
-    server = controlServer(governance, { ownerId, token, dsh, wechat });
+    const control = { ownerId, token, dsh, wechat };
+    server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
     const closed = once(server, 'close');
     print({ kind: 'employee.listening', address: server.address() });
     if (stopping) server.close();
     const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal)];
-    if (wechat) observers.push(signal => governance.synchronizeWechat(ownerId, wechat, signal));
+    observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
       stop();

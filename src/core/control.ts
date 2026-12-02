@@ -1,12 +1,13 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { ZodError } from 'zod';
-import { fixtureSourceEventJsonSchema, ownerCommandJsonSchema, ownerMessageJsonSchema } from './domain.js';
+import { z, ZodError } from 'zod';
+import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, ownerMessageJsonSchema } from './domain.js';
 import { CommandConflict } from './governance.js';
 import type { Governance } from './governance.js';
 import { serveOwnerDashboard } from './owner-dashboard.js';
 import type { WechatReader } from './wechat-article-reader.js';
+import { wechatReader } from './wechat-article-reader.js';
 
 const maxBodyBytes = 128 * 1024;
 const hash = (text: string) => createHash('sha256').update(text).digest();
@@ -113,6 +114,20 @@ export function controlServer(governance: Governance, config: { ownerId: string;
       if (request.method === 'POST' && url.pathname === '/v1/wechat/read') {
         const result = await governance.readWechatArticles(config.ownerId, await body(request), config.wechat);
         return json(response, result.status === 'denied' ? 403 : result.status === 'invalid' ? 400 : result.status === 'unavailable' ? 502 : 200, result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/wechat/setup') {
+        const data = z.strictObject({ projectId: id, expectedVersion: z.number().int().positive(), accountId: id,
+          accessToken: z.string().regex(/^[A-Za-z0-9._-]{1,2048}$/) }).parse(await body(request));
+        if (config.wechat && config.wechat.accountId !== data.accountId) return json(response, 409, { error: 'wechat_account_already_configured' });
+        if (config.wechat?.busy) return json(response, 409, { error: 'wechat_reader_busy' });
+        const reader = wechatReader(data.accountId, data.accessToken);
+        if (!governance.hasWechatGrant(config.ownerId, data.projectId, data.accountId, data.expectedVersion)) {
+          const decision = governance.command(config.ownerId, { type: 'GrantWechatArticleRead', version: 1, commandId: randomUUID(),
+            projectId: data.projectId, expectedVersion: data.expectedVersion, payload: { accountId: data.accountId } });
+          if (decision.verdict !== 'allow') return json(response, 409, { error: decision.reason });
+        }
+        config.wechat = reader;
+        return json(response, 200, { accountId: data.accountId, projectId: data.projectId });
       }
       const sourceEvent = /^\/v1\/fixture-sources\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/events$/.exec(url.pathname);
       if (request.method === 'POST' && sourceEvent) {

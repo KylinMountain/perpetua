@@ -22,7 +22,8 @@ export type WechatSnapshot = {
 };
 export type WechatReadResult = { status: 'observed'; sourceDigest: string; snapshot: WechatSnapshot }
   | { status: 'unavailable'; reason: string; providerCode?: number };
-export type WechatReader = { accountId: string; read: (publishedOn: string, now: number, stopping?: AbortSignal) => Promise<WechatReadResult> };
+export type WechatReader = { accountId: string; readonly busy?: boolean;
+  read: (publishedOn: string, now: number, stopping?: AbortSignal) => Promise<WechatReadResult> };
 export type WechatReadGrant = ProjectScope & { accountId: string; publishedOn: string; version: number };
 
 export function validWechatReadDate(publishedOn: string, now: number): boolean {
@@ -43,7 +44,7 @@ export function wechatReader(accountId: string, token: string, fetcher = fetch):
   id.parse(accountId);
   if (!/^[A-Za-z0-9._-]{1,2048}$/.test(token)) throw new Error('Invalid WeChat access token format');
   let reading = false;
-  return { accountId, async read(publishedOn, now, stopping) {
+  return { accountId, get busy() { return reading; }, async read(publishedOn, now, stopping) {
     if (!validWechatReadDate(publishedOn, now)) return { status: 'unavailable', reason: 'wechat_read_date_invalid' };
     if (reading) return { status: 'unavailable', reason: 'wechat_reader_busy' };
     const url = new URL('https://api.weixin.qq.com/datacube/getarticletotaldetail');

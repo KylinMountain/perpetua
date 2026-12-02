@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { Script } from 'node:vm';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { Storage } from '../dist/core/storage.js';
@@ -81,6 +82,12 @@ test('the authorized WeChat reader preserves cumulative windows, zero and unknow
   resultMode = 'blocked';
   const pending = read();
   await entered.promise;
+  const rotation = await fetch(base + '/setup', { method: 'POST', headers, body: JSON.stringify({
+    projectId: 'garden', expectedVersion: kernel.status('owner').find(item => item.id === 'garden').version,
+    accountId: sample.accountId, accessToken: 'replacement-token',
+  }) });
+  assert.equal(rotation.status, 409);
+  assert.equal((await rotation.json()).error, 'wechat_reader_busy');
   assert.equal(send('garden', 'RevokeWechatArticleRead', { accountId: sample.accountId }).verdict, 'allow');
   const before = requests;
   assert.equal((await read()).status, 403);
@@ -93,6 +100,39 @@ test('the authorized WeChat reader preserves cumulative windows, zero and unknow
   assert.ok(!JSON.stringify(history).includes(providerToken));
   assert.equal(kernel.events('owner', 0).filter(event => event.type === 'wechat.articles_observed').length, 2);
   assert.equal(kernel.status('owner')[0].tasks.length, 0);
+});
+
+test('desktop WeChat setup authorizes the selected project and accepts a replacement token without rotating its grant', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const kernel = new Governance(storage);
+  for (const projectId of ['garden', 'studio']) {
+    kernel.command('owner', { type: 'CreateProject', projectId, commandId: 'create-' + projectId, version: 1, payload: { title: projectId, workspace: '/fixture' } });
+    kernel.command('owner', { type: 'ActivateCharter', projectId, commandId: 'activate-' + projectId, version: 1, expectedVersion: 1,
+      payload: { purpose: 'Desktop setup', reportIntervalMs: 60_000 } });
+  }
+  const config = { ownerId: 'owner', token: 'fixture-control' };
+  const server = controlServer(kernel, config);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const page = await (await fetch(base)).text();
+  assert.match(page, /id="wechat-secret" type="password"/);
+  const script = await (await fetch(base + '/owner.js')).text();
+  new Script(script);
+  const setup = (projectId, accessToken, auth = config.token) => fetch(base + '/v1/wechat/setup', { method: 'POST',
+    headers: { Authorization: 'Bearer ' + auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ projectId, accessToken, accountId: 'official', expectedVersion: kernel.status('owner').find(row => row.id === projectId).version }) });
+  assert.equal((await setup('garden', 'synthetic-access-token', 'wrong')).status, 401);
+  assert.equal((await setup('garden', 'bad token')).status, 400);
+  assert.deepEqual(await (await setup('garden', 'synthetic-access-token')).json(), { accountId: 'official', projectId: 'garden' });
+  assert.equal(config.wechat.accountId, 'official');
+  const version = kernel.status('owner').find(row => row.id === 'garden').version;
+  assert.equal((await setup('garden', 'replacement')).status, 200);
+  assert.equal(kernel.status('owner').find(row => row.id === 'garden').version, version);
+  assert.equal((await setup('studio', 'replacement')).status, 409);
+  assert.ok(!JSON.stringify(kernel.events('owner', 0)).includes('synthetic-access-token'));
 });
 
 test('WeChat backfill preserves the first uncompleted date through failure, restart, resume and revocation', async t => {
