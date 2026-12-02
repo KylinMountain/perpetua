@@ -2014,7 +2014,7 @@ export class Governance {
         }
         for (const affectedProjectId of result.projectIds) {
           this.recordEvent({ ownerId, projectId: affectedProjectId }, 'finance.receipt_recorded', command.commandId,
-            { sequence: result.sequence }, now);
+            { sequence: result.sequence, ...('codexUsage' in receipt && receipt.codexUsage ? { codexUsage: receipt.codexUsage } : {}) }, now);
         }
         return { verdict: 'allow', reason: 'finance_receipt_recorded', entityVersion: project.version, unchanged: true };
       }

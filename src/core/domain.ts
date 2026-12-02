@@ -155,6 +155,7 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     kind: z.enum(['income', 'direct_cost', 'income_refund', 'cost_refund']), evidenceDigest: sha256,
     reading: z.discriminatedUnion('quality', [z.strictObject({ quality: z.literal('known'), amountMinor: nat }),
       z.strictObject({ quality: z.literal('unknown') })]),
+    codexUsage: z.strictObject({ operationId: id, evidenceDigest: sha256 }).optional(),
   }) }),
   existing.extend({ type: z.literal('RecordSharedFinanceReceipt'), payload: financeReceiptInput.extend({
     allocations: z.array(z.strictObject({ projectId: id, amountMinor: positive })).max(100),

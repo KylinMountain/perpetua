@@ -69,6 +69,8 @@ Owner 用 `RecordLocalPlanningAllowance` 录入多个项目共享的本机规划
 
 Owner 用 `RecordFinanceReceipt` 登记项目财务回执。`sourceId` 与 `receiptId` 在 Owner 范围内标识同一回执，`revision` 从 1 连续递增。每版记录 `currency`、`kind`（`income`、`direct_cost`、`income_refund` 或 `cost_refund`）、`occurredAt`、`evidenceDigest` 和 `reading`。已知金额用非负整数最小货币单位 `amountMinor`，未知金额使用 `quality: unknown`。`perpetual employee finance [AFTER_SEQUENCE]` 按游标读取历史版本。项目状态和经营报告按币种汇总最新版本，金额以十进制字符串保存精度，未知记录数与已知净额单列。
 
+可在新建的 `direct_cost` 回执中用 `codexUsage: {operationId, evidenceDigest}` 关联同一项目的用量证据。操作 ID 与用量摘要取自 `codex.turn_metered` 事件。回执顶层的 `evidenceDigest` 则记录账单来源。每个回合最多关联一条直接费用回执，连续更正须保留同一关联。金额未知时可先登记，收到金额后用下一版本更正。组合订阅账单仍使用共享账单接口。
+
 Owner 用 `RecordCustomerFeedback` 登记已有项目的反馈摘要，提交 `feedbackId`、`sourceId`、`externalRefDigest`、`evidenceDigest`、`observedAt`、`topic` 和 `summary`。使用去标识的简述。入库过滤常见邮箱、号码、IPv4、链接和若干凭据格式。`ReviewCustomerFeedback` 接收 `feedbackId`、`revision`、`disposition`、`reason`，首次裁决从 1 开始，暂缓可续审。`perpetual employee feedback [AFTER_SEQUENCE]` 按收件游标返回最新裁决，裁决变化也可从 `events` 读取。投诉、退款和对外承诺单列在 Owner 收件箱。
 
 共享账单用 `RecordSharedFinanceReceipt`。参数沿用回执标识、币种、时间、证据和读数，使用 `allocations` 提交每个项目的 `projectId` 和 `amountMinor`。请求所属项目用于授权与审计，费用按明细归属。每次更正提交该版本的完整分摊。未知金额的账单使用空分摊。`perpetual employee finance` 返回历史分摊，以及 `shared` 中按币种汇总的已知总额、已分摊金额、待分摊余额和未知账单数。项目状态和经营报告将 `allocatedCostMinor` 单列。
