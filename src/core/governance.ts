@@ -26,7 +26,10 @@ import { feedbackReceipts, pendingSupportReviews, recordCustomerFeedback, review
 import { ownerMessageReceipt, ownerMessages, recordOwnerMessage } from './owner-messages.js';
 import { diagnosePublicationReach, publicationReachReports, recordPublicationEngagement } from './publication-reach.js';
 import { saveWechatRead, validWechatReadDate, wechatGrant, wechatReadHistory } from './wechat-article-reader.js';
-import type { WechatReader } from './wechat-article-reader.js';
+import type { WechatReadGrant, WechatReader, WechatReadResult } from './wechat-article-reader.js';
+import { cancelWechatBackfillsForGrant, claimWechatBackfill, finishWechatBackfill, scheduleWechatBackfill,
+  wechatBackfillHistory } from './wechat-backfill.js';
+import { diagnoseWechatReach, wechatReachReports } from './wechat-reach.js';
 import type { WorkRequestRow } from './work-requests.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
@@ -1113,6 +1116,7 @@ export class Governance {
       const now = this.clock.now();
       db.prepare('UPDATE wakeups SET claim_expires_at=? WHERE claim_token IS NOT NULL').run(now);
       db.exec('UPDATE github_release_sources SET claim_token=NULL,claim_expires_at=NULL WHERE claim_token IS NOT NULL');
+      db.exec('UPDATE wechat_read_backfills SET claim_token=NULL,claim_expires_at=NULL WHERE claim_token IS NOT NULL');
       db.prepare("UPDATE dispatches SET lease_expires_at=? WHERE state IN ('claimed','running')").run(now);
       this.expireExecutions(now);
     });
@@ -1594,6 +1598,11 @@ export class Governance {
     return publicationReachReports(this.storage.db, ownerId, after, limit);
   }
 
+  hasWechatGrant(ownerId: string, projectId: string, accountId: string, expectedVersion: number) {
+    const scope = { ownerId, projectId };
+    return this.project(scope)?.version === expectedVersion && !!wechatGrant(this.storage.db, scope, accountId);
+  }
+
   async readWechatArticles(ownerId: string, raw: unknown, adapter?: WechatReader) {
     const request = wechatReadRequestSchema.parse(raw);
     const { accountId, publishedOn } = request;
@@ -1610,16 +1619,45 @@ export class Governance {
         return { status: 'denied' as const, reason: 'wechat_read_grant_changed' };
       }
       if (result.status !== 'observed') return result;
-      const capturedAt = this.clock.now();
-      const receipt = saveWechatRead(db, { ...scope, accountId, publishedOn, version: Number(grant.version) }, result, capturedAt);
-      if (receipt.changed) this.recordEvent(scope, 'wechat.articles_observed', accountId,
-        { publishedOn, revision: receipt.revision, sourceDigest: result.sourceDigest, freshness: result.snapshot.freshness }, capturedAt);
-      return { status: receipt.changed ? 'recorded' as const : 'duplicate' as const, sequence: receipt.sequence, revision: receipt.revision };
+      return this.captureWechatRead({ ...scope, accountId, publishedOn, version: Number(grant.version) }, result, this.clock.now());
     });
+  }
+
+  private captureWechatRead(read: WechatReadGrant, result: Extract<WechatReadResult, { status: 'observed' }>, now: number) {
+    const receipt = saveWechatRead(this.storage.db, read, result, now);
+    if (receipt.changed) this.recordEvent(read, 'wechat.articles_observed', read.accountId,
+      { publishedOn: read.publishedOn, revision: receipt.revision, sourceDigest: result.sourceDigest, freshness: result.snapshot.freshness }, now);
+    return { status: receipt.changed ? 'recorded' as const : 'duplicate' as const, sequence: receipt.sequence, revision: receipt.revision };
+  }
+
+  async synchronizeWechat(ownerId: string, reader: WechatReader, stopping: AbortSignal): Promise<boolean> {
+    if (stopping.aborted) return false;
+    const db = this.storage.db;
+    const claim = this.storage.transaction(() => claimWechatBackfill(db, ownerId, reader.accountId, this.clock.now()));
+    if (!claim) return false;
+    const result = await reader.read(claim.publishedOn, this.clock.now(), stopping);
+    if (stopping.aborted) return true;
+    this.storage.transaction(() => {
+      const now = this.clock.now();
+      const next = finishWechatBackfill(db, claim, result, now);
+      if (!next) return;
+      if (result.status === 'observed') this.captureWechatRead(claim, result, now);
+      this.recordEvent(claim, 'wechat.backfill_checked', claim.backfillId,
+        { publishedOn: claim.publishedOn, ...next }, now);
+    });
+    return true;
   }
 
   wechatReads(ownerId: string, after: number, limit = 100) {
     return wechatReadHistory(this.storage.db, ownerId, after, limit);
+  }
+
+  wechatBackfills(ownerId: string, after: number, limit = 100) {
+    return wechatBackfillHistory(this.storage.db, ownerId, after, limit);
+  }
+
+  wechatReachReports(ownerId: string, after: number, limit = 100) {
+    return wechatReachReports(this.storage.db, ownerId, after, limit);
   }
 
   produceDueBrief(): boolean {
@@ -1800,7 +1838,8 @@ export class Governance {
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
     if (pendingTransfer && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeLocalPlanner', 'RevokeFixtureSource',
-      'RevokeGitHubReleaseSource', 'RevokeDshWorkRequestMandate', 'RevokeWechatArticleRead', 'WithdrawProjectMemory', 'StopFixtureExperiment',
+      'RevokeGitHubReleaseSource', 'RevokeDshWorkRequestMandate', 'RevokeWechatArticleRead', 'CancelWechatBackfill',
+      'WithdrawProjectMemory', 'StopFixtureExperiment',
       'ReconcileDshDispatch', 'RecheckFixturePublication', 'RecheckLocalDeployment'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
     }
@@ -1854,13 +1893,51 @@ export class Governance {
           WHERE wechat_article_read_grants.project_id=excluded.project_id`).run(ownerId, projectId, accountId).changes) {
           return deny('wechat_account_scope_conflict');
         }
+        cancelWechatBackfillsForGrant(db, scope, accountId);
         break;
       }
       case 'RevokeWechatArticleRead':
         if (!db.prepare(`UPDATE wechat_article_read_grants SET revoked_at=?,version=version+1
           WHERE owner_id=? AND project_id=? AND account_id=? AND revoked_at IS NULL`)
           .run(now, ownerId, projectId, command.payload.accountId).changes) return deny('wechat_grant_not_found');
+        cancelWechatBackfillsForGrant(db, scope, command.payload.accountId);
         break;
+      case 'ScheduleWechatBackfill': {
+        const error = scheduleWechatBackfill(db, scope, command.payload, now);
+        if (error) return deny(error);
+        this.recordEvent(scope, 'wechat.backfill_scheduled', command.payload.backfillId, command.payload, now);
+        return { verdict: 'allow', reason: 'wechat_backfill_scheduled', entityVersion: project.version, unchanged: true };
+      }
+      case 'DiagnoseWechatArticleReach': {
+        const result = diagnoseWechatReach(db, scope, command.payload, now);
+        if ('reason' in result && result.reason) return deny(result.reason);
+        if ('revision' in result) {
+          this.recordEvent(scope, 'wechat.reach_diagnosed', command.payload.accountId, {
+            target: command.payload.target, windowDays: command.payload.windowDays, revision: result.revision, digest: result.digest,
+          }, now);
+        }
+        return { verdict: 'allow', reason: 'revision' in result ? 'wechat_reach_recorded' : 'wechat_reach_unchanged',
+          entityVersion: project.version, unchanged: true };
+      }
+      case 'ResumeWechatBackfill': {
+        const { backfillId } = command.payload;
+        if (!db.prepare(`UPDATE wechat_read_backfills AS q SET state='pending',attempts=0,last_reason=NULL,provider_code=NULL,due_at=?
+          WHERE owner_id=? AND project_id=? AND id=? AND state='blocked' AND EXISTS (SELECT 1 FROM wechat_article_read_grants g
+          WHERE g.owner_id=q.owner_id AND g.project_id=q.project_id AND g.account_id=q.account_id
+            AND g.version=q.grant_version AND g.revoked_at IS NULL)`).run(now, ownerId, projectId, backfillId).changes) {
+          return deny('wechat_backfill_not_resumable');
+        }
+        this.recordEvent(scope, 'wechat.backfill_resumed', backfillId, {}, now);
+        return { verdict: 'allow', reason: 'wechat_backfill_resumed', entityVersion: project.version, unchanged: true };
+      }
+      case 'CancelWechatBackfill': {
+        const { backfillId } = command.payload;
+        if (!db.prepare(`UPDATE wechat_read_backfills SET state='cancelled',last_reason='owner_cancelled',provider_code=NULL,
+          claim_token=NULL,claim_expires_at=NULL WHERE owner_id=? AND project_id=? AND id=? AND state IN ('pending','blocked')`)
+          .run(ownerId, projectId, backfillId).changes) return deny('wechat_backfill_not_cancellable');
+        this.recordEvent(scope, 'wechat.backfill_cancelled', backfillId, {}, now);
+        return { verdict: 'allow', reason: 'wechat_backfill_cancelled', entityVersion: project.version, unchanged: true };
+      }
       case 'RecordCustomerFeedback':
       case 'ReviewCustomerFeedback': {
         if (project.state === 'draft') return deny('project_not_activated');

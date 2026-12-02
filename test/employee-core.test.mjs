@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), Array.from({ length: 38 }, (_, index) => index + 1));
+      .map(row => row.version), Array.from({ length: 40 }, (_, index) => index + 1));
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -386,7 +386,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (39, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (41, 0)');
   } finally {
     reopened.close();
   }
@@ -2448,6 +2448,8 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
     DROP VIEW current_finance_receipts;
     DROP TABLE finance_allocations;
     DROP TABLE finance_receipts;
+    DROP TABLE wechat_reach_reports;
+    DROP TABLE wechat_read_backfills;
     DROP TABLE wechat_article_reads;
     DROP TABLE wechat_article_read_grants;
     DROP TABLE publication_reach_reports;

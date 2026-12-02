@@ -98,7 +98,8 @@ test('Codex starts only with scoped capability, explicit authorization and avail
 test('a Codex cost line links to metered evidence once and keeps its link across corrections', async t => {
   const root = await mkdtemp(join(tmpdir(), 'perpetua-codex-finance-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const storage = await Storage.open(':memory:');
+  const path = join(root, 'employee.sqlite');
+  let storage = await Storage.open(path);
   t.after(() => storage.close());
   const kernel = new Governance(storage, { now: () => 1_000 }, codexTextNode(localFixtureNode(), process.execPath));
   const send = sender(command => kernel.command('owner', command));
@@ -138,6 +139,16 @@ test('a Codex cost line links to metered evidence once and keeps its link across
   assert.deepEqual(kernel.finance('owner', 0).map(row => [row.revision, row.amountMinor, row.codexUsage]), [[1, null, link], [2, 7, link]]);
   assert.equal(kernel.status('owner').find(project => project.id === 'pilot').finance[0].directCostMinor, '7');
   assert.equal(kernel.finance('other-owner', 0).length, 0);
+
+  const originalTimestamp = storage.db.prepare('SELECT applied_at FROM schema_migrations WHERE version=40').get().applied_at;
+  storage.db.exec('DROP TABLE wechat_reach_reports; DROP TABLE wechat_read_backfills; DELETE FROM schema_migrations WHERE version IN (38,39); UPDATE schema_migrations SET version=38 WHERE version=40');
+  storage.close();
+  storage = await Storage.open(path);
+  const upgraded = new Governance(storage, { now: () => 1_000 });
+  assert.equal(storage.db.prepare('SELECT applied_at FROM schema_migrations WHERE version=40').get().applied_at, originalTimestamp);
+  assert.deepEqual(upgraded.finance('owner', 0).map(row => [row.revision, row.amountMinor, row.codexUsage]), [[1, null, link], [2, 7, link]]);
+  assert.deepEqual(upgraded.wechatBackfills('owner', 0), []);
+  assert.deepEqual(upgraded.wechatReachReports('owner', 0), []);
 });
 
 test('default account windows must be current, and any exhausted window blocks launch', () => {
@@ -210,6 +221,13 @@ test('the employee daemon sends an approved committed snapshot to Codex and reje
   const post = async command => (await fetch(`${url}/commands`, { method: 'POST', headers, body: JSON.stringify(command) })).json();
   const send = sender(post);
   await activate(send, repository);
+  await send('GrantWechatArticleRead', { accountId: 'synthetic-wechat' });
+  const current = (await (await fetch(`${url}/status`, { headers })).json()).projects.find(project => project.id === 'pilot');
+  const setup = await fetch(`${url}/wechat/setup`, { method: 'POST', headers, body: JSON.stringify({
+    projectId: 'pilot', expectedVersion: current.version, accountId: 'synthetic-wechat', accessToken: 'synthetic-setup-token',
+  }) });
+  assert.equal(setup.status, 200);
+  assert.deepEqual(await setup.json(), { projectId: 'pilot', accountId: 'synthetic-wechat' });
   await send('SetBudget', { units: 3 });
   await send('RequestWorkspaceSnapshot', { goalId: goal.goalId, revision, files: [{ path: 'marker.txt', sha256: hash(marker) }], expiresAt: Date.now() + 30_000 });
   let verified;
