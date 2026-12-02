@@ -12,7 +12,7 @@ import { codexTextNode, codexTextReceipt, verifyCodexText } from '../dist/core/c
 import { Governance } from '../dist/core/governance.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
 import { Storage } from '../dist/core/storage.js';
-import { readCodexSnapshot } from '../dist/core/runtime.js';
+import { FixtureVerifier, readCodexSnapshot } from '../dist/core/runtime.js';
 import { assessCodexQuota, parseCodexQuota } from '../dist/core/codex-quota.js';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -93,6 +93,51 @@ test('Codex starts only with scoped capability, explicit authorization and avail
   assert.equal(kernel.submitExecution(execution, { state: 'succeeded', used: 1, artifactRef: execution.operationId }), true);
   assert.equal(kernel.status('owner')[0].tasks[0].reservationState, 'pending_reconciliation');
   assert.equal(kernel.nextVerification(), undefined);
+});
+
+test('a Codex cost line links to metered evidence once and keeps its link across corrections', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perpetua-codex-finance-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const kernel = new Governance(storage, { now: () => 1_000 }, codexTextNode(localFixtureNode(), process.execPath));
+  const send = sender(command => kernel.command('owner', command));
+  const peer = sender(command => kernel.command('owner', command), 'peer');
+  await activate(send);
+  await activate(peer);
+  await send('RequestCodexText', { goalId: goal.goalId, prompt: 'Reply with yes.', expectedSha256: hash('yes'), expiresAt: 2_000 });
+  const execution = kernel.claimExecution();
+  assert.equal(kernel.authorizeExecution(execution, quota()), true);
+  const usage = { input_tokens: 100, cached_input_tokens: 25, output_tokens: 12 };
+  await writeFile(join(root, execution.operationId), JSON.stringify({
+    codexText: { operationId: execution.operationId, sessionId: randomUUID(), value: 'yes', usage },
+  }));
+  assert.equal(kernel.submitExecution(execution, { state: 'succeeded', used: 1, artifactRef: execution.operationId }), true);
+  const verification = kernel.nextVerification();
+  const result = await new FixtureVerifier(root).verify(verification);
+  assert.equal(kernel.submitVerification(verification, result), true);
+  const metered = kernel.events('owner', 0).find(event => event.type === 'codex.turn_metered');
+  const link = { operationId: execution.operationId, evidenceDigest: metered.payload.evidenceDigest };
+  const receipt = { sourceId: 'synthetic-codex-account', receiptId: 'invoice-line-123', revision: 1, kind: 'direct_cost',
+    currency: 'USD', occurredAt: 1_000, evidenceDigest: hash('billing evidence'), reading: { quality: 'unknown' }, codexUsage: link };
+  const record = (value, expected = 'allow') => send('RecordFinanceReceipt', value, expected);
+  assert.equal((await peer('RecordFinanceReceipt', receipt, 'deny')).reason, 'finance_codex_usage_unverified');
+  assert.equal((await record({ ...receipt, codexUsage: { ...link, evidenceDigest: hash('wrong') } }, 'deny')).reason, 'finance_codex_usage_unverified');
+  storage.db.exec(`CREATE TEMP TRIGGER reject_billing_audit BEFORE INSERT ON outbox WHEN NEW.type='finance.receipt_recorded'
+    BEGIN SELECT RAISE(ABORT, 'billing audit unavailable'); END`);
+  await assert.rejects(record(receipt), /billing audit unavailable/);
+  assert.deepEqual(kernel.finance('owner', 0), []);
+  storage.db.exec('DROP TRIGGER reject_billing_audit');
+  assert.equal((await record(receipt)).reason, 'finance_receipt_recorded');
+  assert.equal((await record(receipt)).reason, 'finance_receipt_already_recorded');
+  assert.equal((await record({ ...receipt, receiptId: 'duplicate-turn' }, 'deny')).reason, 'finance_codex_usage_already_linked');
+  const corrected = { ...receipt, revision: 2, reading: { quality: 'known', amountMinor: 7 }, evidenceDigest: hash('updated invoice') };
+  const { codexUsage, ...unlinked } = corrected;
+  assert.equal((await record(unlinked, 'deny')).reason, 'finance_usage_link_conflict');
+  await record(corrected);
+  assert.deepEqual(kernel.finance('owner', 0).map(row => [row.revision, row.amountMinor, row.codexUsage]), [[1, null, link], [2, 7, link]]);
+  assert.equal(kernel.status('owner').find(project => project.id === 'pilot').finance[0].directCostMinor, '7');
+  assert.equal(kernel.finance('other-owner', 0).length, 0);
 });
 
 test('default account windows must be current, and any exhausted window blocks launch', () => {
@@ -201,6 +246,13 @@ test('the employee daemon sends an approved committed snapshot to Codex and reje
       const receipt = events.find(event => event.type === 'codex.turn_metered');
       assert.equal(receipt.payload.artifactRef, task.operationId);
       assert.ok(receipt.payload.usage.input_tokens > 0);
+      const bill = { sourceId: 'synthetic-codex-account', receiptId: 'synthetic-item', revision: 1, kind: 'direct_cost',
+        currency: 'USD', occurredAt: Date.now(), evidenceDigest: hash('synthetic invoice'), reading: { quality: 'known', amountMinor: 7 },
+        codexUsage: { operationId: task.operationId, evidenceDigest: receipt.payload.evidenceDigest } };
+      await send('RecordFinanceReceipt', bill);
+      assert.equal((await send('RecordFinanceReceipt', bill)).reason, 'finance_receipt_already_recorded');
+      const { receipts } = await (await fetch(`${url}/finance`, { headers })).json();
+      assert.deepEqual(receipts.map(item => [item.amountMinor, item.codexUsage]), [[7, bill.codexUsage]]);
       break;
     }
     await delay(200);

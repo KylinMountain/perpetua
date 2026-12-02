@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37]);
+      .map(row => row.version), Array.from({ length: 38 }, (_, index) => index + 1));
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -386,7 +386,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
   const reopened = await Storage.open(livePath);
   try {
     assert.equal(new Governance(reopened).status('owner')[0].state, 'active');
-    reopened.db.exec('INSERT INTO schema_migrations VALUES (38, 0)');
+    reopened.db.exec('INSERT INTO schema_migrations VALUES (39, 0)');
   } finally {
     reopened.close();
   }
@@ -2477,6 +2477,7 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
     ALTER TABLE wakeups DROP COLUMN claim_due_at;
     ALTER TABLE wakeups DROP COLUMN claim_reasons;
     ALTER TABLE wakeups DROP COLUMN claim_generation;
+    DROP TABLE codex_finance_usage_links;
     DELETE FROM schema_migrations WHERE version>=14;`);
   initial.close();
 

@@ -1194,6 +1194,18 @@ const migrations = [
   CREATE TRIGGER wechat_article_read_retained BEFORE DELETE ON wechat_article_reads
   BEGIN SELECT RAISE(ABORT, 'wechat article observation is immutable'); END;
   `,
+  `
+  CREATE TABLE codex_finance_usage_links (
+    owner_id TEXT NOT NULL,source_id TEXT NOT NULL,receipt_id TEXT NOT NULL,operation_id TEXT NOT NULL,
+    finance_sequence INTEGER NOT NULL UNIQUE REFERENCES finance_receipts(sequence),
+    usage_sequence INTEGER NOT NULL UNIQUE REFERENCES outbox(sequence),
+    PRIMARY KEY(owner_id,source_id,receipt_id),UNIQUE(owner_id,operation_id)
+  ) STRICT;
+  CREATE TRIGGER codex_finance_usage_link_immutable BEFORE UPDATE ON codex_finance_usage_links
+  BEGIN SELECT RAISE(ABORT, 'codex finance usage link is immutable'); END;
+  CREATE TRIGGER codex_finance_usage_link_retained BEFORE DELETE ON codex_finance_usage_links
+  BEGIN SELECT RAISE(ABORT, 'codex finance usage link is immutable'); END;
+  `,
 ];
 
 export class Storage {
