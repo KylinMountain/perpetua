@@ -889,7 +889,10 @@ export class Governance {
           SELECT 1 FROM dispatches r JOIN tasks busy ON busy.id=r.task_id
           LEFT JOIN local_placements occupied ON occupied.dispatch_id=r.id
           WHERE r.owner_id=d.owner_id AND r.project_id=d.project_id AND r.state='unknown'
-            AND (json_extract(busy.criteria,'$.kind')<>'dshText' OR occupied.state IS NULL)
+            AND (occupied.state IS NULL OR (
+              json_extract(busy.criteria,'$.kind')<>'dshText'
+              AND (json_extract(busy.criteria,'$.kind')<>'codexText' OR occupied.state<>'released')
+            ))
         ) ORDER BY min(3, p.priority + max(0, (? - t.created_at)/?)) DESC, t.created_at, t.id`)
         .all(now, agingMs) as unknown as DispatchRow[];
       const codexBusy = queued.some(row => row.task_kind === 'codexText') && !!db.prepare(`SELECT 1 FROM dispatches d
@@ -1840,7 +1843,7 @@ export class Governance {
     if (pendingTransfer && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeLocalPlanner', 'RevokeFixtureSource',
       'RevokeGitHubReleaseSource', 'RevokeDshWorkRequestMandate', 'RevokeWechatArticleRead', 'CancelWechatBackfill',
       'WithdrawProjectMemory', 'StopFixtureExperiment',
-      'ReconcileDshDispatch', 'RecheckFixturePublication', 'RecheckLocalDeployment'].includes(command.type)) {
+      'ReconcileDshDispatch', 'ReconcileCodexDispatch', 'RecheckFixturePublication', 'RecheckLocalDeployment'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
     }
     switch (command.type) {
@@ -2417,16 +2420,18 @@ export class Governance {
         this.recordEvent(scope, 'experience.reviewed', memoryId, { evaluationId, verdict, countercheckDigest }, now);
         break;
       }
-      case 'ReconcileDshDispatch': {
+      case 'ReconcileDshDispatch':
+      case 'ReconcileCodexDispatch': {
         const { dispatchId, operationId, evidenceDigest, finding } = command.payload;
+        const adapter = command.type === 'ReconcileCodexDispatch' ? 'codex' : 'dsh';
         const target = db.prepare(`SELECT 1 FROM dispatches d JOIN tasks t ON t.id=d.task_id
           WHERE d.owner_id=? AND d.project_id=? AND d.id=? AND d.operation_id=?
-            AND d.state='unknown' AND json_extract(t.criteria,'$.kind')='dshText'`)
-          .get(ownerId, projectId, dispatchId, operationId);
-        if (!target) return deny('unknown_dsh_dispatch_not_found');
+            AND d.state='unknown' AND json_extract(t.criteria,'$.kind')=?`)
+          .get(ownerId, projectId, dispatchId, operationId, adapter + 'Text');
+        if (!target) return deny(`unknown_${adapter}_dispatch_not_found`);
         if (finding.kind === 'process_stopped') {
           if (localPlacement(db, scope, dispatchId)?.state !== 'release_pending') {
-            return deny('dsh_capacity_not_pending');
+            return deny(`${adapter}_capacity_not_pending`);
           }
           setLocalPlacementState(db, scope, dispatchId, 'released', now);
         } else {

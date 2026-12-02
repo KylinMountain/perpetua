@@ -175,6 +175,9 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
       z.strictObject({ kind: z.literal('fixture_usage_verified'), usedUnits: nat.max(1) }),
     ]),
   }) }),
+  existing.extend({ type: z.literal('ReconcileCodexDispatch'), payload: z.strictObject({
+    dispatchId: id, operationId: id, evidenceDigest: sha256, finding: z.strictObject({ kind: z.literal('process_stopped') }),
+  }) }),
   existing.extend({ type: z.literal('GrantFixtureSource'), payload: z.strictObject({ sourceId: id, maxAgeMs: positive }) }),
   existing.extend({ type: z.literal('RevokeFixtureSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('ConfigureGitHubReleaseSource'), payload: z.strictObject({
