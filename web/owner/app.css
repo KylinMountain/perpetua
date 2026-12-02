@@ -55,7 +55,6 @@ aside { padding:20px; border-left:1px solid var(--line); min-height:100%; displa
 .composer { display:flex; align-items:center; gap:9px; flex-wrap:wrap; max-width:820px; box-shadow:0 4px 16px #1e1e140a }
 .composer > input { flex:1; border-color:transparent }
 .message-options { flex-basis:100%; font-size:12px }
-.message-options .actions { padding-top:8px }
 .message-options input { width:100px }
 .table-wrap { overflow-x:auto }
 table { width:100%; border-collapse:collapse; text-align:left }
@@ -93,3 +92,5 @@ dialog p, dialog textarea { margin-bottom:12px }
   .primary { padding:16px }
   .channels, .board { grid-template-columns:repeat(2,minmax(0,1fr)) }
 }
+
+.approval-preview { max-height:240px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; padding:12px; border:1px solid var(--line); border-radius:8px }

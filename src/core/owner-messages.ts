@@ -52,7 +52,7 @@ export function recordOwnerMessage(db: DatabaseSync, ownerId: string, message: M
   return { status: 'recorded' as const, message: ownerMessageReceipt(db, ownerId, messageId, now) };
 }
 
-export function ownerMessages(db: DatabaseSync, ownerId: string, after: number, limit: number, pending: boolean, now: number, messageId?: string) {
+export function ownerMessages(db: DatabaseSync, ownerId: string, after: number, limit: number, pending: boolean, now: number, messageId?: string, recent = false, ids?: string[]) {
   const rows = db.prepare(`SELECT m.sequence,m.message_id AS messageId,m.thread_id AS threadId,m.text_digest AS textDigest,
       m.project_candidates AS projectCandidates,m.attachment_digests AS attachmentDigests,m.created_at AS createdAt,
       m.clarification_reason AS clarificationReason,m.proposal,m.proposal_digest AS proposalDigest,m.expires_at AS expiresAt,
@@ -62,7 +62,9 @@ export function ownerMessages(db: DatabaseSync, ownerId: string, after: number, 
     FROM owner_messages m LEFT JOIN decisions d ON d.id=m.decision_id AND d.actor_id=m.owner_id
     WHERE m.owner_id=? AND m.sequence>? AND (? IS NULL OR m.message_id=?)
       AND (?=0 OR (m.superseded_by IS NULL AND m.decision_id IS NULL AND (m.expires_at IS NULL OR m.expires_at>?)))
-    ORDER BY m.sequence LIMIT ?`).all(now, ownerId, after, messageId ?? null, messageId ?? null, Number(pending), now, limit) as unknown as MessageRow[];
-  return rows.map(row => ({ ...row, projectCandidates: JSON.parse(row.projectCandidates) as string[],
+      AND (${ids ? 'm.message_id IN (SELECT value FROM json_each(?))' : '1=1'})
+    ORDER BY m.sequence ${recent ? 'DESC' : 'ASC'} LIMIT ?`).all(now, ownerId, after, messageId ?? null, messageId ?? null,
+      Number(pending), now, ...(ids ? [JSON.stringify(ids)] : []), limit) as unknown as MessageRow[];
+  return (recent ? rows.reverse() : rows).map(row => ({ ...row, projectCandidates: JSON.parse(row.projectCandidates) as string[],
     attachmentDigests: JSON.parse(row.attachmentDigests) as string[], proposal: row.proposal === null ? null : JSON.parse(row.proposal) as OwnerCommand }));
 }

@@ -63,8 +63,9 @@ export function diagnoseWechatReach(db: DatabaseSync, scope: ProjectScope, reque
   return { revision, digest } as const;
 }
 
-export function wechatReachReports(db: DatabaseSync, ownerId: string, after: number, limit: number) {
-  return db.prepare(`SELECT sequence,project_id AS projectId,account_id AS accountId,article_id AS articleId,published_on AS publishedOn,
-    revision,digest,recorded_at AS recordedAt,report FROM wechat_reach_reports WHERE owner_id=? AND sequence>? ORDER BY sequence LIMIT ?`)
-    .all(ownerId, after, limit).map(row => ({ ...row, report: JSON.parse(String(row.report)) }));
+export function wechatReachReports(db: DatabaseSync, ownerId: string, after: number, limit: number, recent = false) {
+  const rows = db.prepare(`SELECT sequence,project_id AS projectId,account_id AS accountId,article_id AS articleId,published_on AS publishedOn,
+    revision,digest,recorded_at AS recordedAt,report FROM wechat_reach_reports WHERE owner_id=? AND sequence>? ORDER BY sequence ${recent ? 'DESC' : 'ASC'} LIMIT ?`)
+    .all(ownerId, after, limit);
+  return (recent ? rows.reverse() : rows).map(row => ({ ...row, report: JSON.parse(String(row.report)) }));
 }

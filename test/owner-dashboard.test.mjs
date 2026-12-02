@@ -29,14 +29,25 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+  page.setDefaultTimeout(8_000);
   const errors = [];
   page.on('pageerror', error => errors.push(error));
+  const requests = [];
+  page.on('request', request => requests.push(new URL(request.url())));
+  const hits = path => requests.filter(url => url.pathname === path);
   await page.goto(base);
   await page.locator('#token').fill('invalid-fixture');
   await page.getByRole('button', { name: '连接', exact: true }).click();
   await page.getByRole('status').getByText('控制令牌无效。').waitFor();
   await page.locator('#token').fill(token);
   await page.getByRole('button', { name: '连接', exact: true }).click();
+  await page.locator('#secretary').waitFor();
+  assert.equal(hits('/v1/project-discovery').length, 0);
+  assert.equal(hits('/v1/wechat/reach').at(-1).search, '?recent=1');
+  assert.equal(await page.locator('#ops-count').textContent(), '1');
+  await page.locator('#message').fill('自由输入不应提交');
+  await page.getByRole('button', { name: '提交确认' }).click();
+  assert.deepEqual(kernel.ownerMessages('owner', 0), []);
   for (const width of [1440, 1200]) {
     await page.setViewportSize({ width, height: 940 });
     for (const [route, title, empty] of [
@@ -59,15 +70,21 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.ok(sidebar.y >= content.y + content.height);
   await page.getByRole('link', { name: /抖音/ }).click();
   await page.getByRole('heading', { name: '抖音流水线' }).waitFor();
-  await page.route('**/v1/wechat/reach', route => route.fulfill({ json: { reports: [{
+  assert.equal(hits('/v1/project-discovery').length, 1);
+  await page.route('**/v1/wechat/reach*', route => route.fulfill({ json: { reports: new URL(route.request().url()).searchParams.get('after') === '0' ? [{
     sequence: 1, projectId: 'garden', accountId: 'official', articleId: '123_1', publishedOn: '2026-12-01',
     report: { windowDays: 3, target: { title: '测试文章', readUsers: 0 }, medianReadUsers: null, differenceReadUsers: null,
       gaps: ['insufficient_known_baseline'] },
-  }] } }));
+  }] : [] } }));
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await page.getByRole('link', { name: /公众号/ }).click();
   await page.getByText('3 天阅读人数 0 · 同类基线 不知道 · 差值 不知道').waitFor();
-  await page.unroute('**/v1/wechat/reach');
+  const nextReach = page.waitForResponse(response => response.url().includes('/v1/wechat/reach?after=1'));
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await nextReach;
+  await page.getByText('3 天阅读人数 0 · 同类基线 不知道 · 差值 不知道').waitFor();
+  assert.equal(hits('/v1/project-discovery').length, 1);
+  await page.unroute('**/v1/wechat/reach*');
   await page.locator('.sidebar a[href="#/lab"]').click();
   await page.locator('#idea').fill('本地测试想法');
   await page.getByRole('button', { name: '记下' }).click();
@@ -109,18 +126,21 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
       await route.fulfill({ json: current });
     });
   }
+  await page.clock.setFixedTime(new Date(Date.now() + 6 * 60_000));
+  const currentProjects = page.waitForResponse(response => response.url().endsWith('/v1/status'));
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await currentProjects;
   await page.locator('.sidebar a[href="#/dev"]').click();
   await page.getByRole('button', { name: '打开' }).click();
+  assert.equal(hits('/v1/project-discovery').length, 2);
   const expectedPath = hasDiscovery ? '/fixture' : "/fixture with '\\'' quote";
   assert.equal(await page.locator('#command').inputValue(), "cd -- '" + expectedPath + "' && claude --resume 'my'\\''id'");
   await page.getByRole('button', { name: '关闭', exact: true }).click();
   await page.locator('.sidebar a[href="#/secretary"]').click();
-  await page.getByText('指定项目与动作').click();
   await page.locator('#message-project').selectOption('garden');
   await page.locator('#message-action').selectOption('PauseProject');
   await page.locator('#message').fill('暂停测试项目');
-  await page.getByRole('button', { name: '发送' }).click();
+  await page.getByRole('button', { name: '提交确认' }).click();
   await page.getByRole('dialog', { name: '确认动作' }).waitFor();
   assert.equal(kernel.status('owner')[0].state, 'active');
   if (out) await page.screenshot({ path: out + '/secretary-confirmation.png', fullPage: true });
@@ -129,6 +149,8 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.getByRole('button', { name: '查看并确认' }).click();
   await page.getByRole('button', { name: '确认执行' }).click();
   await page.getByText('已执行你确认的动作。', { exact: false }).waitFor();
+  assert.ok(hits('/v1/owner-messages').some(url => url.searchParams.has('ids')));
+  assert.equal(hits('/v1/owner-messages').filter(url => url.searchParams.has('recent')).length, 1);
   assert.equal(kernel.status('owner')[0].state, 'paused');
   await page.locator('.sidebar a[href="#/settings"]').click();
   await page.locator('#source-list').getByRole('heading', { name: '/fixture', exact: true }).waitFor();
@@ -143,6 +165,46 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.equal(await page.locator('#wechat-secret').inputValue(), '');
   await page.getByRole('button', { name: '确认执行' }).click();
   await page.getByRole('status').getByText('已执行确认的动作。').waitFor();
+  const projectCommand = (type, payload) => {
+    const expectedVersion = kernel.status('owner')[0].version;
+    const result = kernel.command('owner', { version: 1, type, projectId: 'garden', commandId: 'web-' + expectedVersion,
+      expectedVersion, payload });
+    assert.equal(result.verdict, 'allow', result.reason);
+  };
+  const expiresAt = Date.now() + 60_000;
+  projectCommand('ResumeProject', {});
+  projectCommand('SetGoal', { goalId: 'publication', title: '发布计划', baseline: '无', target: '核对内容',
+    criteria: { kind: 'fixtureValue', expected: 'test' }, reviewIntervalMs: 1_000 });
+  projectCommand('SetBudget', { units: 2 });
+  projectCommand('GrantLocalNode', { maxSlots: 1, expiresAt });
+  for (const publicationId of ['send-test', 'reject-test']) {
+    projectCommand('ProposeFixturePublication', { publicationId, goalId: 'publication', revisionId: publicationId,
+      content: '<b>预览 ' + publicationId + '</b>', channelId: 'fixture-web', expiresAt,
+      windows: [{ metricVersion: 'fixture.receipts.v1', windowMs: 100, dueAfterMs: 40, retryAfterMs: 80 }] });
+  }
+  const preview = base + 'v1/projects/garden/publications/send-test/preview';
+  assert.equal((await fetch(preview)).status, 401);
+  assert.equal((await fetch(preview.replace('/garden/', '/other/'), { headers: auth })).status, 404);
+  await page.locator('.sidebar a[href="#/secretary"]').click();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const pendingApproval = page.locator('#secretary-feed .decision').filter({ hasText: 'send-test' });
+  await pendingApproval.getByRole('button', { name: '预览并审批' }).click();
+  await page.getByText('<b>预览 send-test</b>', { exact: true }).waitFor();
+  assert.equal(await page.locator('#approval-preview b').count(), 0);
+  assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'send-test').state, 'proposed');
+  await page.getByRole('button', { name: '确认执行' }).click();
+  await pendingApproval.waitFor({ state: 'hidden' });
+  assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'send-test').state, 'authorized');
+  assert.equal((await fetch(preview, { headers: auth })).status, 404);
+  await page.locator('.sidebar a[href="#/ops"]').click();
+  const pendingRejection = page.locator('#fixture-pending .decision').filter({ hasText: 'reject-test' });
+  await pendingRejection.getByRole('button', { name: '打回' }).click();
+  await page.getByRole('dialog', { name: '确认动作' }).getByText(/打回模拟发布/).waitFor();
+  assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'reject-test').state, 'proposed');
+  await page.getByRole('button', { name: '确认执行' }).click();
+  await pendingRejection.waitFor({ state: 'hidden' });
+  assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'reject-test').state, 'cancelled');
+  await page.locator('.sidebar a[href="#/settings"]').click();
   await page.getByRole('button', { name: '断开' }).click();
   await page.locator('#connect').waitFor();
   assert.equal(await page.locator('#roots').inputValue(), '');
