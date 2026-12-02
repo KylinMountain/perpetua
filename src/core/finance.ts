@@ -36,7 +36,7 @@ export function recordFinanceReceipt(db: DatabaseSync, { ownerId, projectId }: P
       JOIN evaluations evaluation ON evaluation.owner_id=event.owner_id AND evaluation.project_id=event.project_id
         AND evaluation.id=json_extract(event.payload,'$.evaluationId')
       JOIN dispatches dispatch ON dispatch.id=evaluation.dispatch_id
-      WHERE event.owner_id=? AND event.project_id=? AND event.type='codex.turn_metered'
+      WHERE event.owner_id=? AND event.project_id=? AND event.type IN ('codex.turn_metered','claude.turn_metered')
         AND dispatch.operation_id=? AND evaluation.evidence_hash=?
         AND json_extract(event.payload,'$.evidenceDigest')=evaluation.evidence_hash`)
       .get(ownerId, projectId, usage.operationId, usage.evidenceDigest);
