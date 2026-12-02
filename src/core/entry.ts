@@ -23,6 +23,7 @@ import { readCodexQuota } from './codex-quota.js';
 import { AgentRoster, locateAgent } from './agents.js';
 import { HostRegistry } from './hosts.js';
 import { EngineeringPatrol } from './engineering.js';
+import { SecretaryAgent } from './secretary-agent.js';
 import { discoverWorkspaces } from './project-discovery.js';
 import { configuredTopicAgent, configuredWriter, Operations } from './operations.js';
 import { knowLeafSignals } from './knowleaf.js';
@@ -180,7 +181,9 @@ async function start(path: string, port: number, ownerId: string, token: string)
       return (await discover(settings.roots, governance.projectWorkspaces(ownerId).map(project => project.workspace))).workspaces;
     } });
     const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
-    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts };
+    const secretary = new SecretaryAgent(storage.db, governance, ownerId, { agent: () => agents.agentFor('secretary'),
+      notify: process.env.PERPETUA_NOTIFY === '0' ? async () => {} : undefined });
+    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
@@ -190,7 +193,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal)];
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
     observers.push(signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
-      signal => operations.publishApproved(signal), signal => patrol.runDue(signal), async () => patrol.applyAnswers());
+      signal => operations.publishApproved(signal), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
+      signal => secretary.answerNext(signal), signal => secretary.writeBrief(signal), () => secretary.notifyNext());
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
       stop();

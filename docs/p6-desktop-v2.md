@@ -211,7 +211,7 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
   - 可配的步骤：秘书、运营部「选题」「写稿」、研发部「新会话」、实验室「想法验证」。目前每一步都可以选这三个 agent。DSH 没有真浏览器工具，写稿时只能用网页搜索和 HTTP 抓取采集信源，拿不到需要登录或脚本渲染的页面截图。
   - 默认：秘书用 DSH，研发部新会话用 Codex，其余用 Claude Code。目前只支持这三个 agent，以后再加。`PERPETUA_TOPIC_AGENT` 仍可改选题的默认值。
   - 研发部的配置只是默认值。项目有可续接的会话（固定的或续接窗口内最近的）时，就在原会话里接着做，用那个会话自己的工具（Claude Code、Codex 或 DSH），研发部页面会标出来源。只有没有会话或会话已超出续接窗口时，「新开会话」才用这里选的 agent。
-  - 选题和写稿按设置执行，研发部的设置决定新开会话的命令。秘书目前按规则整理汇报、不调用 agent，想法验证还没有自动执行，这两项的设置先保存，界面注明「接上后生效」。下拉框只列 agent 名称，本机找不到的标「本机未找到」并不可选；额度只在上方 agent 列表里显示。
+  - 选题和写稿按设置执行，研发部的设置决定新开会话的命令。秘书已接上 agent（见 P6.5）。想法验证还没有自动执行，它的设置先保存，界面注明「想法验证上线后生效」。下拉框只列 agent 名称，本机找不到的标「本机未找到」并不可选；额度只在上方 agent 列表里显示。
   - 可执行文件：先看 `PERPETUA_AGENT_CLAUDE_BIN`、`PERPETUA_AGENT_CODEX_BIN`、`PERPETUA_AGENT_DSH_BIN`，再看旧的 `PERPETUA_WRITER_BIN`、`PERPETUA_TOPIC_AGENT_BIN`、`PERPETUA_CLAUDE_BIN`、`PERPETUA_CODEX_BIN`、`PERPETUA_DSH_TEXT_BIN`，都没有就在 `PATH` 里找，再找已安装应用包里自带的 CLI：DeepSeek Harness 的 `Contents/Resources/runtime/cli/bin/dsh`，ChatGPT 的 `Contents/Resources/codex-cli/bin/codex`。选中的 agent 本机找不到时，选题返回 `unavailable`，写稿报 `blocked`。
   - DSH 会话由 DeepSeek Harness 桌面应用管理：它的 `desktop` profile 只能由应用启动，应用也只支持 `dsh://open` 这一个深链（把窗口调到前台）。所以研发部页面对 DSH 会话不生成 `dsh tui --resume` 命令，而是给出 `open 'dsh://open'`，并提示项目目录和会话 ID，由 Owner 在应用里继续。
   - DSH 自动执行用 `dsh --profile headless --patch <补丁> --json -`，任务从 stdin 读入，最后一行 `{type:"final", reason:{kind:"completed"}, text}` 就是结果；加 `--session-id` 可以续接已有会话。DSH 自带的 `headless` profile 关掉了本地凭据插件（`credentials: disabled: true`），默认只认环境变量 `DEEPSEEK_API_KEY`。Perpetua 每次运行都带一个补丁把它重新打开，这样直接用 Owner 在桌面应用里存的凭据，Perpetua 不接触 key。已在本机验证：单次任务、续接会话，以及用 DSH 对 11 月 25 日的 15 条收录出选题，都能跑通。
@@ -234,9 +234,37 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
 
 ### P6.4 研发部每日巡检
 
-- 每天读取推进中项目的会话结尾、git、PR 和 CI，生成 `result`、`decision`、`stalled` 汇报。
-- 自主推进需要 Codex 或 Claude Code 在独立 worktree 中写代码并开 PR。这一项先单独评审授权方案（目前 Codex 文本执行为只读）。
+- 已实现（`src/core/engineering.ts`）。巡检每天当地 07:45 之后跑一次，在 08:30 早报之前。它只读 Owner 自己的会话记录和 git，不跑 agent。
+  - 范围：归研发部或还没归部门的项目。推进中和安静的都看，暂停和不再推进的跳过。
+  - 过去一天有会话或提交的项目，生成一条 `result`（digest）。内容包括提交次数、最近在哪个工具的会话里、未提交文件数和分支。
+  - 推进中的项目 3 天没有会话也没有提交，生成一条 `stalled` 决定。选项有三个：继续推进、暂停 7 天、不再推进。
+    - 同一项目 3 天内不会重复问。
+    - 安静的项目从不催。
+  - Owner 的回答由巡检落实成项目指令：暂停（7 天后到期）或停止。选继续就等下一个 3 天窗口再看。
+- 还没做：PR 和 CI 状态。
+- 还没做：自主推进。这需要 Codex 或 Claude Code 在独立 worktree 中写代码并开 PR，先单独评审授权方案（目前 Codex 文本执行为只读）。
 - 验收：标记为「不再推进」的项目被跳过；停滞 3 天的项目在早报中出现，并带选项。
+
+### P6.5 秘书接上 agent
+
+秘书用设置里给「秘书」选的 agent，默认 DSH（`src/core/secretary-agent.ts`）。它做三件事。
+
+- 听懂 Owner 的话。
+  - 秘书页的输入框直接发给秘书：`POST /v1/secretary/messages {text}`。
+  - 秘书拿到的上下文：项目列表（id、名称、状态、部门）、等 Owner 定的事和选项、最近 6 轮对话。
+  - 它回一句话，并列出待确认的动作：暂停（可带天数）、恢复、不再推进、继续推进（带要求）、替 Owner 回答一个决定、记想法。
+  - 对不上已有 id 的动作直接丢掉。
+  - 秘书自己不执行。每个动作 Owner 点「确认」才执行（`POST /v1/secretary/actions {messageId,index,confirm}`），走正常的治理命令，被拒绝时显示原因。
+  - agent 没接上、出错或输出不是 JSON 时，消息标为 `failed`，并说明原因。
+  - 原来按项目选动作的表单收进「不经秘书，直接选动作」。
+- 写早报和日报。
+  - 早报和日报生成后，秘书把当次的汇报写成 3 到 6 句话，显示在简报卡片的最上面（`/v1/secretary/feed` 的 `note`）。
+  - 只用 12 小时内的简报。写不出来就只显示原来的汇报列表。
+- 提醒。
+  - 即时汇报（`urgency: now`，已遵守免打扰和每日上限）和新的早报、日报都会弹系统通知：macOS 用通知中心，Linux 用 `notify-send`。
+  - 早报和日报最多等 10 分钟，让秘书写完那段话再弹；没写出来就弹「N 件事，M 件要你定」。
+  - 第一次启动只记录位置，不补发旧的。
+  - `PERPETUA_NOTIFY=0` 关闭通知。手机推送还没做。
 
 ## 7 设计稿清单
 

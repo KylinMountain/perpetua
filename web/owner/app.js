@@ -28,6 +28,7 @@ const endpoints = [
   ['status', '项目', '/v1/status'], ['inbox', '待决定事项', '/v1/inbox'],
   ['briefs', '项目简报', '/v1/briefs', 'briefs'], ['attention', '汇报', '/v1/attention', 'digests'],
   ['secretary', '秘书简报', '/v1/secretary/feed?recent=1'],
+  ['secretaryChat', '秘书对话', '/v1/secretary/messages'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
   ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'],
@@ -78,7 +79,7 @@ async function request(path, options = {}, optional = false) {
   const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
     ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
   const result = await response.json();
-  if (optional && response.status === 404 && ['not_found', 'discovery_unavailable', 'agents_unavailable', 'hosts_unavailable', 'operations_unavailable'].includes(result.error)) return null;
+  if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'hosts_unavailable', 'operations_unavailable'].includes(result.error)) return null;
   if (!response.ok) throw new Error(response.status === 401 ? '控制令牌无效。'
     : reasons[result.error || result.reason] || (result.error || result.reason || 'HTTP ' + response.status));
   return result;
@@ -88,7 +89,7 @@ const post = (path, body) => request(path, { method: 'POST', body: JSON.stringif
 
 async function loadEndpoint(key, path, collection, inboxTask, session) {
   const history = snapshot[key]?.[collection];
-  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'hosts', 'operations'].includes(key));
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'hosts', 'operations', 'secretaryChat'].includes(key));
   if (!collection || session !== generation) return value;
   let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
   if (key === 'messages' && history?.length) {
@@ -322,7 +323,9 @@ function secretaryTimeline() {
     if (!reports.length) return [];
     const type = { morning: '早报', evening: '日报', immediate: '部门汇报' }[item.kind];
     const group = node('section', undefined, 'reply report-group');
-    group.append(node('p', type + ' · ' + date(item.createdAt), 'muted'), ...reports.map(reportCard));
+    group.append(node('p', type + ' · ' + date(item.createdAt), 'muted'));
+    if (item.note) group.append(node('p', item.note, 'brief-note'));
+    group.append(...reports.map(reportCard));
     return [[item.createdAt, group]];
   });
   for (const report of snapshot.secretary?.olderPending ?? []) {
@@ -360,9 +363,61 @@ function publicationCard(item, className) {
   return card;
 }
 
+const actionStates = { done: '已执行', denied: '没执行', dismissed: '不用了' };
+
+function secretaryChat() {
+  return (snapshot.secretaryChat?.messages ?? []).flatMap(message => {
+    const items = [[message.createdAt, node('p', message.text, 'owner-message')]];
+    if (message.state === 'thinking') {
+      items.push([message.createdAt + 1, node('p', '秘书正在想…', 'reply muted')]);
+      return items;
+    }
+    const reply = node('section', undefined, 'reply secretary-reply');
+    reply.append(node('p', message.reply, message.state === 'failed' ? 'muted' : undefined));
+    message.actions.forEach((action, index) => {
+      const row = node('div', undefined, 'secretary-action');
+      row.append(node('span', action.label));
+      if (action.status === 'proposed') {
+        const decide = confirm => async event => {
+          const session = generation;
+          event.currentTarget.disabled = true;
+          try {
+            const result = await post('/v1/secretary/actions', { messageId: message.id, index, confirm });
+            if (session !== generation) return;
+            snapshot.secretaryChat = { messages: result.messages };
+            const done = result.message.actions[index];
+            notice(done.status === 'denied' ? '没执行：' + (done.reason ?? '') : '', done.status === 'denied');
+            await refresh();
+          } catch (error) { if (session === generation) notice(error.message, true); }
+        };
+        row.append(button('确认', decide(true), ''), button('不用', decide(false)));
+      } else row.append(node('small', actionStates[action.status] + (action.reason ? '：' + action.reason : ''), 'muted'));
+      reply.append(row);
+    });
+    items.push([message.answeredAt ?? message.createdAt + 1, reply]);
+    return items;
+  });
+}
+
+let chatPoll;
+function pollSecretary() {
+  if (chatPoll || !(snapshot.secretaryChat?.messages ?? []).some(message => message.state === 'thinking')) return;
+  const session = generation;
+  chatPoll = setTimeout(async () => {
+    chatPoll = undefined;
+    try {
+      const result = await request('/v1/secretary/messages');
+      if (session !== generation) return;
+      snapshot.secretaryChat = result;
+      render();
+    } catch { /* the next full refresh retries */ }
+  }, 2000);
+}
+
 function renderSecretary(active) {
   const inbox = snapshot.inbox;
-  const timeline = secretaryTimeline();
+  const timeline = [...secretaryTimeline(), ...secretaryChat()];
+  pollSecretary();
   const receipts = latestBy([...(snapshot.messages?.messages ?? []), ...(inbox?.pendingOwnerMessages ?? [])], item => item.messageId);
   for (const message of receipts) {
     const text = ownText.get(message.messageId);
@@ -778,7 +833,7 @@ function renderRoles(roster) {
         } finally { select.disabled = false; }
       };
       const label = node('span', role.label);
-      if (!role.wired) label.append(node('span', role.role === 'secretary' ? '秘书目前按规则整理，接上 agent 后生效' : '想法验证上线后生效', 'role-note'));
+      if (!role.wired) label.append(node('span', '想法验证上线后生效', 'role-note'));
       row.append(label, select);
       group.append(row);
     }
@@ -832,6 +887,16 @@ bindForm('connect', async () => {
   generation++;
   try { await refresh(); if (!failed) notice(); }
   catch (error) { token = ''; notice(error.message, true); byId('token').focus(); }
+});
+
+bindForm('secretary-form', async (form, session) => {
+  const text = byId('secretary-text').value.trim();
+  if (!text) return;
+  const result = await post('/v1/secretary/messages', { text });
+  if (session !== generation) return;
+  form.reset();
+  snapshot.secretaryChat = { messages: result.messages };
+  render();
 });
 
 bindForm('message-form', async (form, session) => {

@@ -97,6 +97,11 @@ dialog p, dialog textarea { margin-bottom:12px }
 .directive-controls { margin-top:8px; padding:3px 12px; font-size:12px }
 .directive-controls form { padding-top:8px }
 .report-group { display:grid; gap:8px }
+.brief-note { margin:0; line-height:1.7 }
+.secretary-reply { display:grid; gap:8px }
+.secretary-reply > p { margin:0 }
+.secretary-action { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 12px; border:1px solid var(--line); border-radius:10px; background:var(--surface) }
+.secretary-action > span { flex:1; min-width:12em }
 .report-options { display:grid; gap:7px; margin-top:10px }
 .report-options button { width:100%; text-align:left }
 .report-options .recommended { background:var(--accent-soft); border-color:var(--accent) }

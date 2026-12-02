@@ -1446,6 +1446,30 @@ const migrations = [
     PRIMARY KEY(owner_id,report_id)
   ) STRICT;
   `,
+  `
+  CREATE TABLE secretary_messages (
+    owner_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('thinking','answered','failed')),
+    reply TEXT,
+    actions TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(actions)),
+    answered_at INTEGER,
+    PRIMARY KEY(owner_id,id)
+  ) STRICT;
+  CREATE TABLE secretary_brief_notes (
+    owner_id TEXT NOT NULL,
+    feed_sequence INTEGER NOT NULL,
+    text TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,feed_sequence)
+  ) STRICT;
+  CREATE TABLE secretary_notifications (
+    owner_id TEXT PRIMARY KEY,
+    last_sequence INTEGER NOT NULL
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

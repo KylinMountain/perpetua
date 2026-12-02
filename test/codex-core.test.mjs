@@ -152,6 +152,9 @@ test('a Codex cost line links to metered evidence once and keeps its link across
     DROP TABLE wechat_reach_reports;
     DROP TABLE wechat_read_backfills;
     DROP TABLE engineering_stalls;
+    DROP TABLE secretary_notifications;
+    DROP TABLE secretary_brief_notes;
+    DROP TABLE secretary_messages;
     DROP TABLE engineering_patrol;
     DROP TABLE operations_publications;
     DROP TABLE operations_publish_hosts;
@@ -161,7 +164,7 @@ test('a Codex cost line links to metered evidence once and keeps its link across
     DROP TABLE topic_rounds;
     DROP TABLE operations_schedules;
     DROP TABLE reading_signals;
-    DELETE FROM schema_migrations WHERE version IN (38,39,41,42,43,44,45,46,47,48);
+    DELETE FROM schema_migrations WHERE version IN (38,39,41,42,43,44,45,46,47,48,49);
     UPDATE schema_migrations SET version=38 WHERE version=40`);
   storage.close();
   storage = await Storage.open(path);
