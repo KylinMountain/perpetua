@@ -21,6 +21,16 @@ const artifactSchema = z.strictObject({ revision: z.string(), files: z.array(wor
 
 export type WorkspaceSnapshotConfig = { ownerId: string; root: string; git: string };
 
+export function snapshotText(artifact: unknown) {
+  const parsed = artifactSchema.parse(artifact);
+  const files = parsed.files.map(file => {
+    const bytes = Buffer.from(file.base64, 'base64');
+    if (bytes.includes(0) || sha(bytes) !== file.sha256) throw new Error('Invalid text snapshot');
+    return { path: file.path, text: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
+  });
+  return JSON.stringify({ revision: parsed.revision, files });
+}
+
 export function configuredWorkspaceSnapshot(ownerId: string, directory: string | undefined): WorkspaceSnapshotConfig | undefined {
   if (directory === undefined) return;
   if (process.platform !== 'darwin' || !isAbsolute(directory)) throw new Error('Workspace snapshots require macOS and an absolute root');

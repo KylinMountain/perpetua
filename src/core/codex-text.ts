@@ -61,7 +61,7 @@ export function verifyCodexText(artifact: unknown, operationId: string, expected
   return { matches: createHash('sha256').update(parsed.data.value).digest('hex') === expectedSha256, usage: parsed.data.usage };
 }
 
-export async function runCodexText(directory: string, bin: string, execution: Execution, stopping?: AbortSignal): Promise<ExecutionResult> {
+export async function runCodexText(directory: string, bin: string, execution: Execution, stopping?: AbortSignal, snapshotText?: string): Promise<ExecutionResult> {
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-codex-text-'));
   const timeout = AbortSignal.timeout(24_000);
   const signal = stopping ? AbortSignal.any([stopping, timeout]) : timeout;
@@ -73,7 +73,8 @@ export async function runCodexText(directory: string, bin: string, execution: Ex
     localStopped = turn.child.pid === undefined;
     closed = new Promise(resolve => turn.child.once('close', () => { localStopped = true; resolve(); }));
     turn.child.stdin?.on('error', () => {});
-    turn.child.stdin?.end(execution.instruction);
+    turn.child.stdin?.end(snapshotText === undefined ? execution.instruction :
+      execution.instruction + '\n\nAttached Git snapshot (JSON)\n' + snapshotText);
     const { stdout } = await turn;
     const artifactRef = id.parse(execution.operationId);
     const codexText = codexTextReceipt(stdout, artifactRef);

@@ -52,6 +52,8 @@ const workspaceSelection = z.strictObject({
   revision: z.string().regex(/^[a-f0-9]{40}$/), files: z.array(workspaceFileSchema).min(1).max(8) });
 export const workspaceSnapshotRequestSchema = workspaceSelection.extend({ repository: z.string().min(1).max(2048) });
 export type WorkspaceSnapshotRequest = z.infer<typeof workspaceSnapshotRequestSchema>;
+const snapshotRef = z.strictObject({ artifactRef: id, evidenceDigest: sha256 });
+export type SnapshotRef = z.infer<typeof snapshotRef>;
 export const ownerMessageSchema = z.strictObject({
   messageId: id, threadId: id, text: description, projectCandidates: z.array(id).max(8),
   attachmentDigests: z.array(sha256).max(8).default([]), clarifiesMessageId: id.optional(),
@@ -77,7 +79,7 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('RequestWorkspaceSnapshot'), payload: workspaceSelection.extend({ goalId: id, expiresAt: positive }) }),
   existing.extend({ type: z.literal('RequestCodexText'), payload: z.strictObject({
-    goalId: id, prompt: description, expectedSha256: sha256, expiresAt: positive,
+    goalId: id, prompt: description, expectedSha256: sha256, expiresAt: positive, snapshot: snapshotRef.optional(),
   }) }),
   existing.extend({ type: z.literal('RecordCustomerFeedback'), payload: z.strictObject({
     feedbackId: id, sourceId: id, externalRefDigest: sha256, evidenceDigest: sha256, observedAt: nat,
@@ -247,7 +249,7 @@ export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId:
   | { kind: 'fixtureMeasurement'; request: MeasurementRequest }
   | { kind: 'localDeployment'; request: LocalDeploymentRequest }
   | { kind: 'workspaceSnapshot'; request: WorkspaceSnapshotRequest; charterRevision: number; expiresAt: number }
-  | { kind: 'codexText'; expectedSha256: string; charterRevision: number; expiresAt: number }
+  | { kind: 'codexText'; expectedSha256: string; charterRevision: number; expiresAt: number; snapshot?: SnapshotRef }
   | { kind: 'fixtureWorkRequest'; requestId: string; expected: string }
   | (Extract<Criterion, { kind: 'dshText' }> & { workRequestId: string })
   | { kind: 'fixtureCommitment'; expected: string; commitmentId: string }
@@ -317,6 +319,7 @@ export type Execution = ProjectScope & {
   placement: { nodeId: string; capabilityVersion: string };
   dshText?: true;
   codexText?: true;
+  codexSnapshot?: SnapshotRef;
   instruction: string;
   publication?: { channelId: string; revisionDigest: string };
   measurement?: MeasurementRequest;

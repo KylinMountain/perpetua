@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -12,6 +12,7 @@ import { codexTextNode, codexTextReceipt, verifyCodexText } from '../dist/core/c
 import { Governance } from '../dist/core/governance.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
 import { Storage } from '../dist/core/storage.js';
+import { readCodexSnapshot } from '../dist/core/runtime.js';
 import { assessCodexQuota, parseCodexQuota } from '../dist/core/codex-quota.js';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -32,12 +33,29 @@ function sender(call, projectId = 'pilot') {
   };
 }
 
-async function activate(send) {
-  await send('CreateProject', { title: 'Pilot', workspace: '/synthetic-workspace' });
+async function activate(send, workspace = '/synthetic-workspace') {
+  await send('CreateProject', { title: 'Pilot', workspace });
   await send('ActivateCharter', { purpose: 'Verify a provider turn', reportIntervalMs: 60_000 });
   await send('SetGoal', goal);
   await send('SetBudget', { units: 1 });
 }
+
+test('snapshot input validates stored bytes, refuses binary data and sends only revision, paths and text', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-input-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const revision = 'a'.repeat(40);
+  const save = async bytes => {
+    const file = { path: 'marker.txt', sha256: hash(bytes), base64: bytes.toString('base64') };
+    const data = JSON.stringify({ workspaceSnapshot: { revision, files: [file] } });
+    await writeFile(join(dir, 'snapshot'), data);
+    return { artifactRef: 'snapshot', evidenceDigest: hash(data) };
+  };
+  const original = await save(Buffer.from('合成文本'));
+  assert.deepEqual(JSON.parse((await readCodexSnapshot(dir, original)).text), { revision, files: [{ path: 'marker.txt', text: '合成文本' }] });
+  const binary = await save(Buffer.from([255]));
+  assert.equal(await readCodexSnapshot(dir, original), undefined);
+  await assert.rejects(readCodexSnapshot(dir, binary));
+});
 
 test('Codex receipts bind the operation, reject tool activity and preserve metering on an output mismatch', () => {
   const usage = { input_tokens: 100, cached_input_tokens: 25, output_tokens: 12 };
@@ -114,14 +132,24 @@ test('two project workers share one account slot and denied quota releases the r
   assert.equal(events.some(event => event.type === 'dispatch.launch_committed'), false);
 });
 
-test('the employee daemon sends a synthetic Codex turn and independently verifies its receipt', {
-  skip: process.env.PERPETUA_RUN_CODEX_DAEMON !== '1', timeout: 32_000,
+test('the employee daemon sends an approved committed snapshot to Codex and rejects later artifact tampering', {
+  skip: process.env.PERPETUA_RUN_CODEX_DAEMON !== '1', timeout: 60_000,
 }, async t => {
-  const root = await mkdtemp(join(tmpdir(), 'perpetua-codex-daemon-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'perpetua-codex-daemon-')));
+  const repository = join(root, 'repo');
+  await mkdir(repository);
+  const git = (...args) => execFileSync('/Library/Developer/CommandLineTools/usr/bin/git', args, { cwd: repository, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  const marker = randomUUID();
+  await writeFile(join(repository, 'marker.txt'), marker);
+  git('add', 'marker.txt');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'synthetic marker');
+  const revision = git('rev-parse', 'HEAD');
+  await writeFile(join(repository, 'marker.txt'), 'uncommitted marker');
   const token = randomUUID();
   const daemon = spawn(process.execPath, ['dist/cli.js', 'employee', 'start', '0'], { stdio: ['ignore', 'pipe', 'inherit'], env: {
     PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: root, PERPETUA_CONTROL_TOKEN: token,
-    PERPETUA_EMPLOYEE_DB: join(root, 'employee.sqlite'), PERPETUA_CODEX_BIN: process.env.PERPETUA_CODEX_BIN,
+    PERPETUA_EMPLOYEE_DB: join(root, 'employee.sqlite'), PERPETUA_CODEX_BIN: process.env.PERPETUA_CODEX_BIN, PERPETUA_WORKSPACE_ROOT: repository,
   } });
   const closed = once(daemon, 'close');
   t.after(async () => {
@@ -134,15 +162,31 @@ test('the employee daemon sends a synthetic Codex turn and independently verifie
   const { address } = JSON.parse(line);
   const url = `http://127.0.0.1:${address.port}/v1`;
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
-  const send = sender(async command => (await fetch(`${url}/commands`, { method: 'POST', headers, body: JSON.stringify(command) })).json());
-  await activate(send);
-  const marker = `PERPETUA-${randomUUID().slice(0, 8)}`;
-  await send('RequestCodexText', { goalId: goal.goalId, prompt: `Reply with exactly ${marker}.`,
-    expectedSha256: hash(marker), expiresAt: Date.now() + 30_000 });
+  const post = async command => (await fetch(`${url}/commands`, { method: 'POST', headers, body: JSON.stringify(command) })).json();
+  const send = sender(post);
+  await activate(send, repository);
+  await send('SetBudget', { units: 3 });
+  await send('RequestWorkspaceSnapshot', { goalId: goal.goalId, revision, files: [{ path: 'marker.txt', sha256: hash(marker) }], expiresAt: Date.now() + 30_000 });
+  let verified;
+  for (let i = 0; i < 50 && !verified; i++) {
+    const { events } = await (await fetch(`${url}/events`, { headers })).json();
+    verified = events.find(event => event.type === 'workspace.snapshot_verified');
+    if (!verified) await delay(200);
+  }
+  assert.ok(verified, 'snapshot did not pass independent verification');
+  const { artifactRef, evidenceDigest } = verified.payload;
+  const request = { goalId: goal.goalId, prompt: 'Return exactly the contents of marker.txt from the attached JSON. Output just its text.',
+    expectedSha256: hash(marker), snapshot: { artifactRef, evidenceDigest }, expiresAt: Date.now() + 45_000 };
+  assert.equal((await send('RequestCodexText', { ...request, snapshot: { artifactRef, evidenceDigest: hash('wrong') } }, 'deny')).reason, 'codex_snapshot_unverified');
+  const peer = sender(post, 'second-project');
+  await activate(peer, repository);
+  assert.equal((await peer('RequestCodexText', request, 'deny')).reason, 'codex_snapshot_unverified');
+  await send('RequestCodexText', request);
   for (;;) {
-    const { projects: [project] } = await (await fetch(`${url}/status`, { headers })).json();
-    const task = project.tasks[0];
-    if (['failed', 'blocked'].includes(task?.state)) assert.fail(`Codex verification ended as ${task.state}`);
+    const { projects } = await (await fetch(`${url}/status`, { headers })).json();
+    const project = projects.find(item => item.id === 'pilot');
+    const task = project.tasks.find(item => item.operationId !== artifactRef);
+    if (['failed', 'blocked', 'cancelled'].includes(task?.state)) assert.fail(`Codex verification ended as ${task.state}`);
     if (task?.state === 'accepted') {
       assert.equal(task.reservationState, 'settled');
       assert.equal(task.placementState, 'released');
@@ -151,7 +195,9 @@ test('the employee daemon sends a synthetic Codex turn and independently verifie
       const admission = events.find(event => event.type === 'codex.quota_checked');
       assert.equal(admission.payload.status, 'available');
       assert.equal(admission.payload.ceilingPercent, 95);
-      assert.ok(events.indexOf(admission) < events.findIndex(event => event.type === 'dispatch.launch_committed'));
+      const launch = events.find(event => event.type === 'dispatch.launch_committed' && event.payload.operationId === task.operationId);
+      assert.ok(events.indexOf(admission) < events.indexOf(launch));
+      assert.deepEqual(launch.payload.snapshot, request.snapshot);
       const receipt = events.find(event => event.type === 'codex.turn_metered');
       assert.equal(receipt.payload.artifactRef, task.operationId);
       assert.ok(receipt.payload.usage.input_tokens > 0);
@@ -159,4 +205,15 @@ test('the employee daemon sends a synthetic Codex turn and independently verifie
     }
     await delay(200);
   }
+  await writeFile(join(root, 'employee-artifacts', artifactRef), '{}');
+  await send('RequestCodexText', request);
+  for (let i = 0; i < 40; i++) {
+    const { events } = await (await fetch(`${url}/events`, { headers })).json();
+    if (events.some(event => event.type === 'dispatch.cancelled' && event.payload.reason === 'codex_snapshot_unavailable')) {
+      assert.equal(events.filter(event => event.type === 'dispatch.launch_committed' && event.payload.snapshot).length, 1);
+      return;
+    }
+    await delay(200);
+  }
+  assert.fail('tampered snapshot dispatch did not cancel');
 });

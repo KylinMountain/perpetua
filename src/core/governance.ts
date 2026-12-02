@@ -919,6 +919,7 @@ export class Governance {
           leaseOwner: this.leaseOwner, placement, instruction: row.instruction,
           ...(row.task_kind === 'dshText' ? { dshText: true } : {}),
           ...(row.task_kind === 'codexText' ? { codexText: true } : {}),
+          ...(criteria.kind === 'codexText' && criteria.snapshot ? { codexSnapshot: criteria.snapshot } : {}),
           ...(publication ? { publication: { channelId: publication.channel_id, revisionDigest: publication.revision_digest } } : {}),
           ...(measurement ? { measurement: this.measurementRequest(measurement) } : {}),
           ...(deployment ? { deployment: deploymentRequest(deployment) } : {}),
@@ -928,7 +929,7 @@ export class Governance {
     });
   }
 
-  authorizeExecution(execution: Execution, codexQuota?: CodexQuotaReading): boolean {
+  authorizeExecution(execution: Execution, codexQuota?: CodexQuotaReading, snapshotDigest?: string): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
@@ -954,6 +955,12 @@ export class Governance {
       const criteria = JSON.parse(row.criteria) as TaskCriterion;
       const snapshot = criteria.kind === 'workspaceSnapshot' ? criteria.request : undefined;
       if (JSON.stringify(snapshot) !== JSON.stringify(execution.workspaceSnapshot)) return false;
+      const attachment = criteria.kind === 'codexText' ? criteria.snapshot : undefined;
+      if (JSON.stringify(attachment) !== JSON.stringify(execution.codexSnapshot)) return false;
+      if (attachment && attachment.evidenceDigest !== snapshotDigest) {
+        this.cancelQueued(execution, row.id, row.task_id, 'codex_snapshot_unavailable', now);
+        return false;
+      }
       if (!this.currentAuthority(execution, row, now)) {
         this.cancelQueued(execution, row.id, row.task_id, 'authorization_changed', now);
         return false;
@@ -988,7 +995,7 @@ export class Governance {
       db.prepare("UPDATE tasks SET state='running', updated_at=? WHERE id=?").run(now, row.task_id);
       if (publication) this.setPublicationState(execution, publication.id, 'publishing');
       this.recordEvent(execution, 'dispatch.launch_committed', row.id,
-        { operationId: row.operation_id, epoch: row.lease_epoch }, now);
+        { operationId: row.operation_id, epoch: row.lease_epoch, ...(attachment ? { snapshot: attachment } : {}) }, now);
       return true;
     });
   }
@@ -1805,12 +1812,17 @@ export class Governance {
         const goal = this.goals(scope).find(candidate => candidate.id === data.goalId && !candidate.achieved);
         const responsibility = this.responsibility(scope);
         if (!goal || !responsibility) return deny('codex_goal_unavailable');
+        if (data.snapshot && !db.prepare(`SELECT 1 FROM evaluations e JOIN tasks t ON t.id=e.task_id
+          WHERE e.owner_id=? AND e.project_id=? AND t.goal_id=? AND t.goal_version=? AND t.state='accepted'
+          AND json_extract(t.criteria,'$.kind')='workspaceSnapshot' AND e.verdict='accepted' AND e.artifact_ref=? AND e.evidence_hash=?`)
+          .get(ownerId, projectId, goal.id, goal.version, data.snapshot.artifactRef, data.snapshot.evidenceDigest)) return deny('codex_snapshot_unverified');
         const offer = this.localNode(now);
         if (!isFreshLocalOffer(offer, now) || !acceptsLocalTask(offer, scope, 'codexText')
           || !localProjectGrant(db, scope, offer, now).slots) return deny('codex_text_unavailable');
         if (!this.hasBudget(scope, 1)) return deny('insufficient_budget');
         this.enqueue(scope, goal, { goalId: goal.id, instruction: data.prompt, justification: 'Owner authorized a Codex text turn', units: 1 },
-          { kind: 'codexText', expectedSha256: data.expectedSha256, charterRevision: responsibility.charterRevision, expiresAt: data.expiresAt },
+          { kind: 'codexText', expectedSha256: data.expectedSha256, charterRevision: responsibility.charterRevision, expiresAt: data.expiresAt,
+            ...(data.snapshot ? { snapshot: data.snapshot } : {}) },
           0, now, command.commandId, 0);
         break;
       }

@@ -13,7 +13,7 @@ import { checkStagedRestore } from './recovery-check.js';
 import { localFixtureNode } from './local-placement.js';
 import { loopbackModelPlanner } from './local-planner.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
-import { FixtureAdapter, FixtureVerifier, fixturePlanner, recoverDshCompletions, Runtime } from './runtime.js';
+import { FixtureAdapter, FixtureVerifier, fixturePlanner, readCodexSnapshot, recoverDshCompletions, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
 import { wechatReader } from './wechat-article-reader.js';
 import { configuredWorkspaceSnapshot, workspaceSnapshotNode } from './workspace-snapshot.js';
@@ -124,8 +124,9 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const fixture = new FixtureAdapter(artifacts, systemClock, workspace);
     const dshAdapter = dshText ? new DshTextAdapter(dshText, join(directory, 'employee-dsh-state'), artifacts) : undefined;
     const runtime = new Runtime(governance, fixturePlanner, {
+      readSnapshot: ref => readCodexSnapshot(artifacts, ref),
       start: (execution, control) => {
-        if (execution.codexText) return codex ? runCodexText(artifacts, codex, execution, control.signal) : Promise.resolve({ state: 'unknown' });
+        if (execution.codexText) return codex ? runCodexText(artifacts, codex, execution, control.signal, control.snapshot?.text) : Promise.resolve({ state: 'unknown' });
         return execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution, control);
       },
     }, new FixtureVerifier(artifacts, healthProbe), slots, undefined, localPlanner,
