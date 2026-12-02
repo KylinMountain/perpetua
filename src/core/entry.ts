@@ -21,7 +21,8 @@ import { codexTextNode, configuredCodexText, modelTextNode, runCodexText } from 
 import { claudeTextArgs, configuredClaudeText, runClaudeText } from './claude-text.js';
 import { readCodexQuota } from './codex-quota.js';
 import { discoverWorkspaces } from './project-discovery.js';
-import { configuredKnowLeaf, configuredTopicAgent } from './wechat-topics.js';
+import { configuredTopicAgent, configuredWriter, Operations } from './operations.js';
+import { knowLeafSignals } from './knowleaf.js';
 
 const usage = `perpetual employee start [PORT]
 perpetual employee backup DIRECTORY
@@ -52,7 +53,11 @@ perpetual employee set-project-roots ROOT...|none
 perpetual employee set-session-reuse-days DAYS
 perpetual employee pin-session PROJECT_ID codex|claude|dsh SESSION_ID
 perpetual employee unpin-session PROJECT_ID
-perpetual employee knowleaf-day [YYYY-MM-DD]
+perpetual employee push-signals JSON_FILE
+perpetual employee push-knowleaf KNOWLEAF_DB
+perpetual employee signals [YYYY-MM-DD]
+perpetual employee operations
+perpetual employee schedule-topics PROJECT_ID HH:MM|off
 perpetual employee wechat-topics PROJECT_ID [YYYY-MM-DD]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
@@ -60,7 +65,7 @@ PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANT
 PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
 PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT,
 PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN, PERPETUA_WORKSPACE_ROOT, PERPETUA_CODEX_BIN,
-PERPETUA_CLAUDE_BIN, ANTHROPIC_API_KEY, PERPETUA_KNOWLEAF_DB, PERPETUA_TOPIC_AGENT, PERPETUA_TOPIC_AGENT_BIN, DSH_HOME`;
+PERPETUA_CLAUDE_BIN, ANTHROPIC_API_KEY, PERPETUA_TOPIC_AGENT, PERPETUA_TOPIC_AGENT_BIN, PERPETUA_WRITER_BIN, DSH_HOME`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -103,9 +108,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
   const workspace = configuredWorkspaceSnapshot(ownerId, process.env.PERPETUA_WORKSPACE_ROOT);
   const codex = configuredCodexText(process.env.PERPETUA_CODEX_BIN);
   const claude = configuredClaudeText(process.env.PERPETUA_CLAUDE_BIN, process.env.ANTHROPIC_API_KEY);
-  const knowleaf = configuredKnowLeaf(process.env.PERPETUA_KNOWLEAF_DB);
   const topicAgent = configuredTopicAgent(process.env.PERPETUA_TOPIC_AGENT, process.env.PERPETUA_TOPIC_AGENT_BIN);
-  if ((knowleaf === undefined) !== (topicAgent === undefined)) throw new Error('Set PERPETUA_KNOWLEAF_DB and PERPETUA_TOPIC_AGENT together');
+  const writer = configuredWriter(process.env.PERPETUA_WRITER_BIN);
   const wechatAccount = process.env.PERPETUA_WECHAT_ACCOUNT_ID;
   const wechatToken = process.env.PERPETUA_WECHAT_ACCESS_TOKEN;
   if ((wechatAccount === undefined) !== (wechatToken === undefined)) throw new Error('Set the WeChat account and access token together');
@@ -156,8 +160,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
     codex ? signal => readCodexQuota(codex, signal) : undefined);
     const discover = (roots: string[], projects: string[]) => discoverWorkspaces({
       home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots, projects });
-    const topics = knowleaf && topicAgent ? { knowleaf, agent: topicAgent } : undefined;
-    const control = { ownerId, token, dsh, wechat, discover, topics };
+    const operations = new Operations(storage.db, governance, ownerId, { topicAgent, writer });
+    const control = { ownerId, token, dsh, wechat, discover, operations };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
@@ -166,6 +170,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
     if (stopping) server.close();
     const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal)];
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
+    observers.push(signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal));
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
       stop();
@@ -285,8 +290,25 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
     case 'sources':
       route = action;
       break;
-    case 'knowleaf-day':
-      route = 'knowleaf/day' + (argument ? '?day=' + encodeURIComponent(argument) : '');
+    case 'push-signals':
+    case 'push-knowleaf': {
+      if (!argument) throw new Error(action === 'push-signals' ? 'Specify a reading signal JSON file' : 'Specify a KnowLeaf database');
+      route = 'reading-signals';
+      const signals = action === 'push-signals' ? readFileSync(argument, 'utf8') : JSON.stringify({ signals: knowLeafSignals(resolve(argument)) });
+      request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: signals };
+      break;
+    }
+    case 'signals':
+      route = 'reading-signals' + (argument ? '?day=' + encodeURIComponent(argument) : '');
+      break;
+    case 'operations':
+      route = 'operations';
+      break;
+    case 'schedule-topics':
+      if (!argument || !eventPath) throw new Error('Specify the WeChat channel project ID and HH:MM or off');
+      route = 'operations/schedule';
+      request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId: argument, time: eventPath === 'off' ? null : eventPath }) };
       break;
     case 'wechat-topics':
       if (!argument) throw new Error('Specify the WeChat channel project ID');

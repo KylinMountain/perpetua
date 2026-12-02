@@ -194,19 +194,23 @@ P6.2 接口约定
   - 从定时触发到首页出现选题卡，再到选题后进入写稿，全程有审计记录。
   - KnowLeaf 不可用时报 `blocked`，不编造选题。
 
-P6.3 第一段（已实现）：手动触发一轮选题。
+P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己跑完。
 
-- 配置：`PERPETUA_KNOWLEAF_DB` 指向 KnowLeaf 收件端的 `inbox.sqlite`（只读打开）；`PERPETUA_TOPIC_AGENT` 取 `claude` 或 `codex`，`PERPETUA_TOPIC_AGENT_BIN` 为对应 CLI 的绝对路径。两项必须同时设置。
-- 选题 agent 使用 Owner 本机已登录的 CLI。Claude Code 只开放 `WebSearch` 和 `WebFetch`，Codex 以只读沙箱运行。
-- `GET /v1/knowleaf/day?day=YYYY-MM-DD`（CLI：`perpetual employee knowleaf-day [DAY]`）：按 Owner 时区返回当天收录的记录。默认取前一天。
-- `POST /v1/operations/wechat-topics`，参数 `{projectId, day?}`（CLI：`perpetual employee wechat-topics PROJECT_ID [DAY]`）：
-  - 读取当天的收录，让 agent 出 2 到 4 个选题；每个选题必须引用当天的收录。
-  - 结果记为运营部的 `decision` 汇报，出现在秘书页和运营部的选题库。
-  - 当天没有收录时返回 404，agent 输出无法解析时返回 502，两种情况都不生成汇报。
+- 采集与选题分离：采集端（例如 KnowLeaf）把 Owner 转发、收藏、分享的内容推给 Perpetua，Perpetua 只读自己库里的记录。
+  - `POST /v1/reading-signals`：参数 `{signals:[{source, externalId, action, url, title?, text?, occurredAt}]}`，每批最多 500 条，可以重复推送。同一条记录再次推送时，补上之前缺的标题和正文。
+  - `GET /v1/reading-signals?day=`：按 Owner 时区查某一天的记录。
+  - KnowLeaf 的适配在采集端，不在 daemon 里：`perpetual employee push-knowleaf KNOWLEAF_DB` 读取 KnowLeaf 收件端的库，再通过上面的接口推入。
+- 运营部时间表：`POST /v1/operations/schedule {projectId, time:"HH:MM"|null}`（CLI：`schedule-topics PROJECT_ID HH:MM|off`）。
+  - 每天到点后跑一轮，只看一天：选最近一个早于今天、有记录、还没出过选题的日子。
+  - 选题 agent 由 `PERPETUA_TOPIC_AGENT`（`claude` 或 `codex`）和 `PERPETUA_TOPIC_AGENT_BIN` 配置。选题结果记为运营部的 `decision` 汇报，`urgency` 为 `now`。agent 没给出可用结果时，记一份 `blocked` 汇报。
+  - 也可以手动触发：`POST /v1/operations/wechat-topics {projectId, day?}`。
+- 写稿：Owner 在秘书页选定选题后（`choose` 指令），运营部用 `PERPETUA_WRITER_BIN` 指定的 Claude Code 写稿。
+  - 用的是 Owner 本机的 skill 和浏览器 MCP，按 `wechat-news-writer` skill 在项目目录的 `drafts/<日期>-<选题>/` 下写稿，产出 `final.md` 和 `final.wx.html`。
+  - 写完报 `result`，失败或没生成 `final.md` 报 `blocked`。都不会发布。
 - 尚未实现：
-  - 07:30 定时触发。
-  - 选题之后的写稿流程。
-  - KnowLeaf 扫描器适配 X 新页面并保存正文。目前收录只有链接，正文由 agent 打开链接读取。
+  - 排版后的 Owner 确认和发布。发布要走固定 IP 的发布机（阿里云）。
+  - KnowLeaf 扫描器适配 X 新页面、保存正文，并自动推送。
+  - daemon 重启时，正在写的稿件不会自动续写。
 
 ### P6.4 研发部每日巡检
 
