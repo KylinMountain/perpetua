@@ -1041,18 +1041,21 @@ byId('approval').addEventListener('close', async event => {
 byId('disconnect').onclick = () => {
   generation++;
   token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; failed = false;
+  clearTimeout(chatPoll);
+  chatPoll = undefined;
   ownText.clear();
   discoveryTask = undefined; discoveryCheckedAt = null; discoveryError = ''; discoveryStatus();
   for (const dialog of document.querySelectorAll('dialog[open]')) { dialog.returnValue = 'cancel'; dialog.close(); }
   byId('workspace').hidden = true;
   byId('connect').hidden = false;
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); delete form.dataset.version; }
-  for (const id of ['secretary-feed', 'topic-pool', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
+  for (const id of ['secretary-feed', 'secretary-memory', 'topic-pool', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
     'ops-pending', 'fixture-pending', 'published', 'reach', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'machine-status', 'publish-hosts', 'message-project',
     'wechat-project', 'directive-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
   for (const id of ['roots', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';
   byId('message-action').onchange();
+  byId('message-options').open = false;
   byId('directive-kind').onchange();
   byId('directive-options').open = false;
   for (const page of ['secretary', 'dev', 'ops', 'lab']) count(page, null);
