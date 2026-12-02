@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { zstdCompressSync } from 'node:zlib';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { continuation, discoveredProjects, discoverWorkspaces, displayRemote } from '../dist/core/project-discovery.js';
@@ -264,6 +265,34 @@ test('attaches agent worktree sessions to their main checkout and dates DSH sess
     // s2 has no cache entry; it is dated by its own files, and s1 by its creation time, not the workspace update.
     assert.deepEqual(byPath[solo].sessions.map(item => [item.sessionId, item.lastActiveAt]), [['s2', 50_000], ['s1', 6_000]]);
   }
+});
+
+test('reads DSH sessions that only exist as session files, without their internal threads', async t => {
+  const { home, app, notes, solo, options } = fixture(t);
+  const write = (folder, sessionId, file, cwd, createdAt) => {
+    const directory = join(home, '.dsh', 'sessions', folder, sessionId);
+    mkdirSync(directory, { recursive: true });
+    const lines = [JSON.stringify({ type: 'session', version: 4, id: sessionId, createdAt, cwd }),
+      ...Array.from({ length: 2_000 }, (_, index) => JSON.stringify({ type: 'message', text: 'private text ' + index }))];
+    writeFileSync(join(directory, file), zstdCompressSync(Buffer.from(lines.join('\n') + '\n')));
+    utimesSync(join(directory, file), createdAt / 1_000, createdAt / 1_000);
+    utimesSync(directory, createdAt / 1_000, createdAt / 1_000);
+  };
+  write('--notes--', 'session-11111111-1111-4111-8111-111111111111', 'session.v4.jsonl.zstd', notes, 8_000);
+  write('--notes--', '22222222-2222-4222-8222-222222222222', 'session.jsonl.zstd', notes, 6_000);
+  write('--notes--', 'court-war-33333333-3333-4333-8333-333333333333', 'session.jsonl.zstd', notes, 9_000);
+  write('--app--', 'session-44444444-4444-4444-8444-444444444444', 'session.v3.jsonl.zstd', join(app, 'src'), 5_000);
+  // s1 is listed in the workspace table already, so its file must not count it twice.
+  write('--solo--', 's1', 'session.v4.jsonl.zstd', solo, 6_000);
+  mkdirSync(join(home, '.dsh', 'sessions', '--notes--', 'session-55555555-5555-4555-8555-555555555555'), { recursive: true });
+  const { workspaces, unavailable } = await discoverWorkspaces(options);
+  assert.deepEqual(unavailable, []);
+  const byPath = Object.fromEntries(workspaces.map(item => [item.workspace, item]));
+  assert.deepEqual(byPath[notes].sessions.filter(item => item.tool === 'dsh').map(item => [item.sessionId, item.lastActiveAt]),
+    [['session-11111111-1111-4111-8111-111111111111', 8_000], ['22222222-2222-4222-8222-222222222222', 6_000]]);
+  assert.ok(byPath[app].sessions.some(item => item.sessionId === 'session-44444444-4444-4444-8444-444444444444'));
+  assert.equal(byPath[solo].sessions.filter(item => item.sessionId === 's1').length, 1);
+  assert.ok(!JSON.stringify(workspaces).includes('private text'));
 });
 
 test('keeps readable records when one record file is damaged', async t => {
