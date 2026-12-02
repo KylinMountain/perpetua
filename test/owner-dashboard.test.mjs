@@ -184,6 +184,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.getByRole('button', { name: '保存项目来源' }).click();
   await page.getByRole('button', { name: '确认执行' }).click();
   await page.locator('#source-list').getByRole('heading', { name: '/new', exact: true }).waitFor();
+  await page.locator('.settings-tabs a[href="#/settings/attention"]').click();
   await page.locator('#morning-time').fill('08:10');
   await page.locator('#evening-time').fill('19:20');
   await page.getByRole('button', { name: '保存汇报设置' }).click();
@@ -191,6 +192,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.locator('#attention').getByRole('heading', { name: '下次汇报' }).waitFor();
   assert.equal(kernel.secretaryFeed('owner', 0).schedule.morningMinute, 490);
   assert.equal(kernel.secretaryFeed('owner', 0).schedule.eveningMinute, 1160);
+  await page.locator('.settings-tabs a[href="#/settings/channels"]').click();
   await page.locator('#wechat-account').fill('official');
   await page.locator('#wechat-secret').fill('fixture-wechat-token');
   await page.getByRole('button', { name: '保存并授权读取' }).click();
@@ -261,6 +263,8 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.equal(kernel.ideas('owner').some(idea => idea.text === '桌面秘书测试想法'), true);
   await page.locator('#secretary-memory').getByText('桌面秘书测试记忆', { exact: true }).waitFor();
   await page.locator('.sidebar a[href="#/settings"]').click();
+  assert.equal(await page.locator('#disconnect').isVisible(), false, 'settings open on the first tab');
+  await page.locator('.settings-tabs a[href="#/settings/connection"]').click();
   await page.getByRole('button', { name: '断开' }).click();
   await page.locator('#connect').waitFor();
   assert.equal(await page.locator('#roots').inputValue(), '');
