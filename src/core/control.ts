@@ -6,6 +6,8 @@ import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, ownerMessageJ
 import { CommandConflict } from './governance.js';
 import type { Governance } from './governance.js';
 import { serveOwnerDashboard } from './owner-dashboard.js';
+import { discoveredProjects, discoveryTools, importCommandId } from './project-discovery.js';
+import type { Discovery } from './project-discovery.js';
 import type { WechatReader } from './wechat-article-reader.js';
 import { wechatReader } from './wechat-article-reader.js';
 
@@ -57,7 +59,33 @@ function respondToObservation(response: ServerResponse, result: ReturnType<Gover
   return json(response, status, result);
 }
 
-export function controlServer(governance: Governance, config: { ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader }) {
+const workspacePath = z.string().min(1).max(4096);
+// A projectId pins the ID the owner saw; without one the current suggestion is used.
+const importRequest = z.strictObject({ workspaces: z.array(z.union([workspacePath,
+  z.strictObject({ workspace: workspacePath, projectId: id })])).min(1).max(500) });
+const dayMs = 24 * 60 * 60 * 1000;
+const settingsRequest = z.strictObject({
+  expectedVersion: z.number().int().min(0),
+  roots: z.array(z.string().min(1).max(4096).refine(path => path.startsWith('/'), 'absolute_path')).max(16),
+  sessionReuseMaxAgeMs: z.number().int().min(60 * 60 * 1000).max(365 * dayMs),
+});
+const pinRequest = z.strictObject({
+  pin: z.strictObject({ tool: z.enum(discoveryTools), sessionId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/) }).nullable(),
+});
+
+export function controlServer(governance: Governance, config: {
+  ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader;
+  discover?: (roots: string[], projects: string[]) => Promise<Discovery>;
+  now?: () => number;
+}) {
+  const discover = async () => {
+    if (!config.discover) throw new RequestError(404, 'discovery_unavailable');
+    const settings = governance.workspaceSettings(config.ownerId);
+    const registered = governance.projectWorkspaces(config.ownerId);
+    const { workspaces, ...rest } = await config.discover(settings.roots, registered.map(project => project.workspace));
+    const policy = { pins: governance.sessionPins(config.ownerId), maxAgeMs: settings.sessionReuseMaxAgeMs, now: (config.now ?? Date.now)() };
+    return { settings, projects: discoveredProjects(workspaces, registered, policy), ...rest };
+  };
   if (config.dsh && (config.dsh.token === config.token || !/^[\x21-\x7e]{24,}$/.test(config.dsh.token))) {
     throw new Error('The DSH bridge requires a separate token of at least 24 visible ASCII characters');
   }
@@ -129,6 +157,42 @@ export function controlServer(governance: Governance, config: { ownerId: string;
         config.wechat = reader;
         return json(response, 200, { accountId: data.accountId, projectId: data.projectId });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/workspace-settings') {
+        const { expectedVersion, ...settings } = settingsRequest.parse(await body(request));
+        const saved = governance.setWorkspaceSettings(config.ownerId, { ...settings, expectedVersion,
+          roots: [...new Set(settings.roots.map(path => path.replace(/(.)\/+$/, '$1')))] });
+        return saved ? json(response, 200, saved) : json(response, 409, { error: 'version_conflict' });
+      }
+      const pin = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/session-pin$/.exec(url.pathname);
+      if (pin && request.method === 'POST') {
+        const data = pinRequest.parse(await body(request));
+        return governance.pinSession(config.ownerId, pin[1], data.pin)
+          ? json(response, 200, { projectId: pin[1], pin: data.pin }) : json(response, 404, { error: 'project_not_found' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/project-discovery/import') {
+        const { workspaces } = importRequest.parse(await body(request));
+        const { projects } = await discover();
+        const results = workspaces.map(item => {
+          const workspace = typeof item === 'string' ? item : item.workspace;
+          const project = projects.find(item => item.workspace === workspace);
+          if (!project) return { workspace, verdict: 'deny', reason: 'workspace_not_discovered' };
+          if (project.registeredProjectId) {
+            return { workspace, projectId: project.registeredProjectId, verdict: 'deny', reason: 'workspace_already_registered' };
+          }
+          const projectId = typeof item === 'string' ? project.suggestedProjectId : item.projectId;
+          try {
+            const decision = governance.command(config.ownerId, {
+              version: 1, type: 'CreateProject', projectId, commandId: importCommandId(workspace, projectId),
+              payload: { title: project.title, workspace },
+            });
+            return { workspace, projectId, verdict: decision.verdict, reason: decision.reason };
+          } catch (error) {
+            if (!(error instanceof CommandConflict) && !(error instanceof ZodError)) throw error;
+            return { workspace, projectId, verdict: 'deny', reason: error instanceof ZodError ? 'invalid_project' : error.message };
+          }
+        });
+        return json(response, 200, { results });
+      }
       const sourceEvent = /^\/v1\/fixture-sources\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/events$/.exec(url.pathname);
       if (request.method === 'POST' && sourceEvent) {
         const result = governance.ingestSourceEvent(config.ownerId, sourceEvent[1], await body(request));
@@ -147,6 +211,10 @@ export function controlServer(governance: Governance, config: { ownerId: string;
               portfolioBudget: governance.portfolioBudget(config.ownerId),
               planningAllowance: governance.planningAllowance(config.ownerId),
             });
+          case '/v1/workspace-settings':
+            return json(response, 200, governance.workspaceSettings(config.ownerId));
+          case '/v1/project-discovery':
+            return json(response, 200, await discover());
           case '/v1/ideas':
             return json(response, 200, { ideas: governance.ideas(config.ownerId) });
           case '/v1/inbox':

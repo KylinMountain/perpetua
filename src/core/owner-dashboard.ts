@@ -13,6 +13,15 @@ const page = `<!doctype html>
     <section aria-labelledby="overview-title" class="overview"><h1 id="overview-title">经营概览</h1><dl id="totals"></dl></section>
     <div class="layout"><nav class="panel" aria-label="项目"><h2>项目</h2><div id="projects"></div></nav>
     <div class="column"><section class="panel" aria-labelledby="inbox-title"><h2 id="inbox-title">收件箱</h2><div id="inbox"></div></section>
+    <section class="panel" aria-labelledby="discovery-title"><div class="heading"><h2 id="discovery-title">本机项目发现</h2>
+    <button id="discover" class="secondary">扫描 Codex / Claude Code / DSH</button></div>
+    <p class="muted">读取本机会话记录中的目录、会话编号、时间和会话标题（Codex 的标题是首条消息开头），不读取其余对话内容。导入后项目处于草稿状态，确认章程后才会开始工作。</p>
+    <form id="workspace-settings" class="settings" method="post" hidden><h3>项目根目录与会话规则</h3>
+    <label>项目根目录（每行一个绝对路径，留空则按会话记录发现）<textarea id="roots" rows="3" spellcheck="false"></textarea></label>
+    <label>最近会话在多少天内就继续，超过则新开会话 <input id="reuse-days" type="number" min="1" max="365" step="1" required></label>
+    <div class="actions"><button class="secondary">保存设置并重新扫描</button><span id="settings-result" class="muted" role="status"></span></div></form>
+    <form id="discovered" method="post" hidden><div id="candidates"></div><div class="actions"><button id="import">导入所选项目</button>
+    <span id="discovery-result" class="muted" role="status"></span></div></form></section>
     <section class="panel" aria-labelledby="project-title"><h2 id="project-title">项目详情</h2><div id="details"></div></section>
     <form id="wechat-setup" class="panel" method="post" hidden><h2>公众号只读接入</h2><p id="wechat-project" class="muted"></p>
     <p class="muted">令牌保存在本机服务内存中，服务重启或令牌过期后需重新填写。</p>
@@ -44,6 +53,15 @@ button:focus-visible,input:focus-visible{outline:3px solid #458c71;outline-offse
 .entry:last-child{border-bottom:0}.entry div{min-width:0}.entry p,.muted{font-size:.9rem;color:#506057;overflow-wrap:anywhere;margin-top:.25rem}.entry button{flex:none}
 .details-group{margin-top:1rem}.details-group ul{list-style:none;margin:.25rem 0 0;padding:0}.details-group li{padding:.35rem 0;border-bottom:1px solid #eef1ec;overflow-wrap:anywhere}
 #wechat-setup label{display:grid;gap:.25rem;margin:.75rem 0}
+.heading{display:flex;justify-content:space-between;align-items:center;gap:.75rem;flex-wrap:wrap;margin-bottom:.4rem}
+.candidate{display:flex;gap:.7rem;align-items:flex-start;padding:.65rem 0;border-bottom:1px solid #e7ebe5}.candidate input{flex:none;min-width:0;margin-top:.3rem}
+.settings{margin:.8rem 0;padding:.8rem;border:1px solid #e1e7df;border-radius:11px;background:#f8faf6}.settings label{display:grid;gap:.25rem;margin:.55rem 0;font-size:.9rem}
+.settings textarea{font:inherit;font-size:.86rem;border:1px solid #a1b1a7;border-radius:8px;padding:.45rem .6rem;resize:vertical}
+.project-entry{border-bottom:1px solid #e7ebe5}.project-entry .candidate{border-bottom:0}.project-entry details{margin:0 0 .65rem 1.7rem;font-size:.86rem}
+.project-entry summary{cursor:pointer;color:#255946}.session{display:flex;justify-content:space-between;gap:.6rem;align-items:center;padding:.3rem 0;border-top:1px dashed #e7ebe5}
+.session span{min-width:0;overflow-wrap:anywhere;color:#40584d}.session button{flex:none;font-size:.8rem;padding:.25rem .55rem}.next{color:#1d5a44!important}
+.candidate div{min-width:0}.candidate p{font-size:.86rem;color:#506057;overflow-wrap:anywhere;margin-top:.15rem}.candidate[data-registered] h3{color:#506057}
+#discovered .actions{margin-top:.8rem}
 dialog{border:1px solid #a1b1a7;border-radius:13px;max-width:min(33rem,calc(100% - 2rem));padding:1.3rem;color:inherit}dialog::backdrop{background:#162b2580}dialog p{margin:.75rem 0 1rem;overflow-wrap:anywhere}
 @media(max-width:650px){.layout{grid-template-columns:1fr}.overview dl{grid-template-columns:repeat(2,minmax(0,1fr))}#projects{display:flex;flex-wrap:wrap}.project{width:auto}.entry{flex-wrap:wrap}.mast{padding:1rem}}
 `;
@@ -64,14 +82,107 @@ const notice = (value, error = false) => {
   byId('notice').textContent = value;
   byId('notice').toggleAttribute('data-error', error);
 };
-let token = '', generation = 0, selected = '', snapshot = null, proposed = null;
+let token = '', generation = 0, selected = '', snapshot = null, proposed = null, discovery = null;
+const tools = {codex:'Codex', claude:'Claude Code', dsh:'DSH'};
+const dayMs = 86400000;
+const ago = value => {
+  if (value == null) return '时间未知';
+  const hours = Math.max(0, (Date.now() - value) / 3600000);
+  return hours < 24 ? Math.floor(hours) + ' 小时前' : (hours / 24).toFixed(1).replace(/\\.0$/, '') + ' 天前';
+};
+function nextWork(project) {
+  const next = project.continuation;
+  const lost = next.missingPin ? '固定的 ' + tools[next.missingPin.tool] + ' 会话已不在本机记录中，改按时间规则。' : '';
+  return lost + nextStep(project, next);
+}
+function nextStep(project, next) {
+  if (next.mode === 'resume') {
+    const session = project.sessions.find(item => item.tool === next.tool && item.sessionId === next.sessionId);
+    return (next.reason === 'pinned' ? '下次工作：继续固定的 ' : '下次工作：继续最近的 ') + tools[next.tool] + ' 会话「'
+      + (session?.title || next.sessionId) + '」（' + ago(next.lastActiveAt) + '）';
+  }
+  return next.reason === 'stale' ? '下次工作：新开会话（最近会话 ' + ago(next.lastActiveAt) + '，超过 ' + Math.round(discovery.settings.sessionReuseMaxAgeMs / dayMs) + ' 天）'
+    : '下次工作：新开会话（还没有会话）';
+}
+async function pinSession(projectId, pin) {
+  const session = generation;
+  try {
+    await request('/v1/projects/' + encodeURIComponent(projectId) + '/session-pin', { method:'POST', body: JSON.stringify({ pin }) });
+    if (session !== generation) return;
+    discovery = await request('/v1/project-discovery');
+    renderDiscovery();
+    notice(pin ? '已固定会话。' : '已取消固定，按时间规则选择会话。');
+  } catch (error) { if (session === generation) notice(error.message, true); }
+}
+function sessionList(project) {
+  const details = element('details'), next = project.continuation;
+  details.append(element('summary', '会话（' + project.sessions.length + '）' + (next.reason === 'pinned' ? ' · 已固定' : next.missingPin ? ' · 固定的会话已失效' : '')));
+  const pin = next.reason === 'pinned' ? next : next.missingPin;
+  if (pin) {
+    const clear = element('button', '取消固定', 'secondary'); clear.type = 'button';
+    clear.onclick = () => pinSession(project.registeredProjectId, null);
+    const line = element('div', undefined, 'session'); line.append(element('span', '固定：' + tools[pin.tool] + ' ' + pin.sessionId), clear);
+    details.append(line);
+  }
+  const shown = project.sessions.slice(0, 20);
+  if (next.reason === 'pinned' && !shown.some(item => item.tool === next.tool && item.sessionId === next.sessionId)) {
+    const pinned = project.sessions.find(item => item.tool === next.tool && item.sessionId === next.sessionId);
+    if (pinned) shown.unshift(pinned);
+  }
+  for (const item of shown) {
+    const line = element('div', undefined, 'session');
+    line.append(element('span', tools[item.tool] + ' · ' + (item.title || item.sessionId) + ' · ' + ago(item.lastActiveAt)));
+    const pinned = next.reason === 'pinned' && next.tool === item.tool && next.sessionId === item.sessionId;
+    if (!pinned) {
+      const button = element('button', '在此会话继续', 'secondary'); button.type = 'button';
+      button.onclick = () => pinSession(project.registeredProjectId, { tool: item.tool, sessionId: item.sessionId });
+      line.append(button);
+    }
+    details.append(line);
+  }
+  return details;
+}
+function renderDiscovery() {
+  const form = byId('discovered'), settings = byId('workspace-settings');
+  form.hidden = !discovery; settings.hidden = !discovery;
+  if (!discovery) return;
+  if (settings.dataset.version !== String(discovery.settings.version)) {
+    settings.dataset.version = String(discovery.settings.version);
+    byId('roots').value = discovery.settings.roots.join('\\n');
+    byId('reuse-days').value = String(Math.max(1, Math.round(discovery.settings.sessionReuseMaxAgeMs / dayMs)));
+  }
+  const items = discovery.projects.map(project => {
+    const entry = element('div', undefined, 'project-entry');
+    const label = element('label', undefined, 'candidate'), box = element('input'), text = element('div');
+    box.type = 'checkbox'; box.value = project.workspace; box.dataset.projectId = project.suggestedProjectId; box.disabled = Boolean(project.registeredProjectId);
+    box.checked = !project.registeredProjectId && project.sources.some(source => source.sessions > 0);
+    const used = project.sources.map(source => tools[source.tool] + ' ' + source.sessions + ' 个会话').join(' · ');
+    text.append(element('h3', project.title + (project.registeredProjectId ? ' · 已登记为 ' + project.registeredProjectId : ' → ' + project.suggestedProjectId)),
+      element('p', project.workspace), element('p', used + ' · 最近活跃 ' + formatted(project.lastActiveAt)
+        + (project.git ? ' · Git' + (project.git.branch ? ' ' + project.git.branch : '') + (project.git.remote ? ' · ' + project.git.remote : '') : ' · 非 Git 目录')),
+      element('p', nextWork(project), 'next'));
+    if (project.registeredProjectId) label.dataset.registered = '';
+    label.append(box, text);
+    entry.append(label);
+    if (project.registeredProjectId && (project.sessions.length || project.continuation.missingPin)) entry.append(sessionList(project));
+    else if (!project.registeredProjectId && project.sessions.length) entry.append(element('p', '导入后可选择固定在某个会话上继续。', 'muted'));
+    return entry;
+  });
+  if (!items.length) items.push(element('p', discovery.settings.roots.length ? '根目录下没有项目。' : '没有在本机会话记录中找到项目目录。', 'muted'));
+  if (discovery.missingRoots.length) items.push(element('p', '找不到这些根目录：' + discovery.missingRoots.join('、'), 'muted'));
+  if (discovery.sessionsOutsideRoots) items.push(element('p', discovery.sessionsOutsideRoots + ' 个会话不在根目录内，已忽略。', 'muted'));
+  const missing = discovery.unavailable.map(item => tools[item.tool] + ({not_installed:' 无本机记录', partially_unreadable:' 部分记录文件无法读取，已跳过'}[item.reason] || ' 记录无法读取'));
+  if (missing.length) items.push(element('p', missing.join('；'), 'muted'));
+  byId('candidates').replaceChildren(...items);
+  byId('import').disabled = !discovery.projects.some(project => !project.registeredProjectId);
+}
 async function request(path, options = {}) {
   const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
     ...(options.body === undefined ? {} : {'Content-Type': 'application/json'}) } });
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
     const messages = {wechat_reader_busy:'正在读取公众号数据，请稍后重试。',wechat_account_already_configured:'本机服务已配置另一个公众号。切换账号需先重启服务。',
-      wechat_account_scope_conflict:'这个公众号已授权给另一个项目。',version_conflict:'项目已更新，请刷新后重试。'};
+      wechat_account_scope_conflict:'这个公众号已授权给另一个项目。',version_conflict:'项目已更新，请刷新后重试。',discovery_unavailable:'本机服务未启用项目发现。'};
     throw new Error(response.status === 401 ? '控制令牌无效。' : messages[result.error] || '操作未完成，请刷新后查看最新状态。');
   }
   return response.json();
@@ -183,7 +294,57 @@ byId('wechat-setup').onsubmit = async event => {
     if (session === generation && selected === project.id) byId('wechat-result').textContent = error.message;
   } finally { button.disabled = false; }
 };
+byId('discover').onclick = async () => {
+  const button = byId('discover'), session = generation;
+  button.disabled = true; byId('discovery-result').textContent = '';
+  try {
+    const result = await request('/v1/project-discovery');
+    if (session !== generation) return;
+    discovery = result; renderDiscovery();
+    notice('找到 ' + result.projects.length + ' 个项目目录。');
+  } catch (error) { if (session === generation) notice(error.message, true); }
+  finally { button.disabled = false; }
+};
+byId('workspace-settings').onsubmit = async event => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector('button'), session = generation;
+  const roots = byId('roots').value.split('\\n').map(line => line.trim()).filter(Boolean);
+  const days = Number(byId('reuse-days').value);
+  if (roots.some(root => !root.startsWith('/')) || !Number.isInteger(days) || days < 1 || days > 365) {
+    byId('settings-result').textContent = '根目录须为绝对路径，天数须为 1–365 的整数。';
+    return;
+  }
+  button.disabled = true; byId('settings-result').textContent = '';
+  try {
+    await request('/v1/workspace-settings', { method:'POST', body: JSON.stringify({ expectedVersion: discovery.settings.version,
+      roots, sessionReuseMaxAgeMs: Math.round(days * dayMs) }) });
+    if (session !== generation) return;
+    discovery = await request('/v1/project-discovery');
+    renderDiscovery();
+    byId('settings-result').textContent = '已保存，找到 ' + discovery.projects.length + ' 个项目。';
+  } catch (error) { if (session === generation) byId('settings-result').textContent = error.message; }
+  finally { button.disabled = false; }
+};
+byId('discovered').onsubmit = async event => {
+  event.preventDefault();
+  const workspaces = [...byId('candidates').querySelectorAll('input:checked:not(:disabled)')]
+    .map(box => ({ workspace: box.value, projectId: box.dataset.projectId }));
+  if (!workspaces.length) { byId('discovery-result').textContent = '请先勾选要导入的项目。'; return; }
+  const button = byId('import'), session = generation;
+  button.disabled = true;
+  try {
+    const { results } = await request('/v1/project-discovery/import', { method:'POST', body: JSON.stringify({ workspaces }) });
+    if (session !== generation) return;
+    const created = results.filter(item => item.verdict === 'allow').length;
+    discovery = await request('/v1/project-discovery');
+    renderDiscovery(); await refresh();
+    byId('discovery-result').textContent = '已导入 ' + created + ' 个项目' + (created < results.length ? '，' + (results.length - created) + ' 个未导入。' : '。');
+  } catch (error) { if (session === generation) byId('discovery-result').textContent = error.message; }
+  finally { button.disabled = false; }
+};
 byId('disconnect').onclick = () => {
+  discovery = null; renderDiscovery(); byId('discovery-result').textContent = ''; byId('settings-result').textContent = '';
+  delete byId('workspace-settings').dataset.version;
   byId('wechat-setup').reset();
   byId('wechat-result').textContent = '';
   generation++; token = ''; snapshot = null; selected = ''; proposed = null;

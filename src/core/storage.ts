@@ -1239,6 +1239,25 @@ const migrations = [
   CREATE TRIGGER codex_finance_usage_link_retained BEFORE DELETE ON codex_finance_usage_links
   BEGIN SELECT RAISE(ABORT, 'codex finance usage link is immutable'); END;
   `,
+  `
+  CREATE TABLE workspace_settings (
+    owner_id TEXT PRIMARY KEY,
+    roots TEXT NOT NULL CHECK(json_valid(roots) AND json_type(roots)='array'),
+    session_reuse_max_age_ms INTEGER NOT NULL CHECK(session_reuse_max_age_ms > 0),
+    version INTEGER NOT NULL CHECK(version > 0),
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+
+  CREATE TABLE project_session_pins (
+    owner_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    tool TEXT NOT NULL CHECK(tool IN ('codex', 'claude', 'dsh')),
+    session_id TEXT NOT NULL,
+    pinned_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id, project_id),
+    FOREIGN KEY(owner_id, project_id) REFERENCES projects(owner_id, id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {
