@@ -22,12 +22,12 @@ type Planner = (snapshot: Snapshot, signal: AbortSignal) => Promise<Plan | { wai
 type SnapshotInput = { digest: string; text: string };
 export type AdapterControl = { signal?: AbortSignal; snapshot?: SnapshotInput; recordSession(sessionId: string): boolean };
 type Adapter = { start(execution: Execution, control: AdapterControl): Promise<ExecutionResult>;
-  readSnapshot?(ref: NonNullable<Execution['codexSnapshot']>): Promise<SnapshotInput | undefined> };
+  readSnapshot?(ref: NonNullable<Execution['modelSnapshot']>): Promise<SnapshotInput | undefined> };
 type Verifier = { verify(input: VerificationInput): Promise<VerificationResult> };
 
 const maxArtifactBytes = 65_536;
 type FixtureArtifact = { value?: unknown; publication?: PublicationReceipt; metric?: MetricReceipt;
-  dshReceipt?: { operationId: string; epoch: number; sessionId: string }; workspaceSnapshot?: unknown; codexText?: unknown };
+  claudeText?: unknown; dshReceipt?: { operationId: string; epoch: number; sessionId: string }; workspaceSnapshot?: unknown; codexText?: unknown };
 
 async function readFixture(directory: string, ref: string) {
   const file = await open(join(directory, id.parse(ref)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -53,7 +53,7 @@ function samePublication(actual: PublicationReceipt | undefined, expected: Publi
     && actual.externalId === expected.externalId && actual.publishedAt === expected.publishedAt;
 }
 
-export async function readCodexSnapshot(directory: string, ref: NonNullable<Execution['codexSnapshot']>): Promise<SnapshotInput | undefined> {
+export async function readCodexSnapshot(directory: string, ref: NonNullable<Execution['modelSnapshot']>): Promise<SnapshotInput | undefined> {
   const { data, artifact } = await readFixture(directory, ref.artifactRef);
   const digest = createHash('sha256').update(data).digest('hex');
   if (digest === ref.evidenceDigest) return { digest, text: snapshotText(artifact?.workspaceSnapshot) };
@@ -109,10 +109,10 @@ export class FixtureVerifier implements Verifier {
       const { data, artifact } = await readFixture(this.directory, input.artifactRef);
       const evidenceHash = createHash('sha256').update(data).digest('hex');
       const mismatch = { verdict: 'failed' as const, reason: 'criteria_mismatch' as const, evidenceHash };
-      if (input.criteria.kind === 'codexText') {
-        const proof = verifyCodexText(artifact?.codexText, input.artifactRef, input.criteria.expectedSha256);
+      if (input.criteria.kind === 'codexText' || input.criteria.kind === 'claudeText') {
+        const proof = verifyCodexText(artifact?.[input.criteria.kind], input.artifactRef, input.criteria.expectedSha256);
         if (!proof) return mismatch;
-        return proof.matches ? { verdict: 'accepted', evidenceHash, codexUsage: proof.usage } : { ...mismatch, codexUsage: proof.usage };
+        return proof.matches ? { verdict: 'accepted', evidenceHash, modelUsage: proof.usage } : { ...mismatch, modelUsage: proof.usage };
       }
       if (input.criteria.kind === 'workspaceSnapshot') return verifiedWorkspaceSnapshot(artifact?.workspaceSnapshot, input.criteria.request)
         ? { verdict: 'accepted', evidenceHash } : mismatch;
@@ -153,9 +153,9 @@ export async function recoverDshCompletions(governance: Governance, ownerId: str
 }
 
 // Call before generic lease recovery, while holding the daemon directory lock.
-export async function recoverCodexCompletions(governance: Governance, ownerId: string, verifier: FixtureVerifier): Promise<void> {
-  for (const input of governance.pendingCodexCompletions(ownerId)) {
-    governance.submitRecoveredCodexCompletion(input, await verifier.verify(input));
+export async function recoverModelTextCompletions(governance: Governance, ownerId: string, verifier: FixtureVerifier): Promise<void> {
+  for (const input of governance.pendingModelTextCompletions(ownerId)) {
+    governance.submitRecoveredModelTextCompletion(input, await verifier.verify(input));
   }
 }
 
@@ -205,15 +205,16 @@ export class Runtime {
   private async execute(signal?: AbortSignal): Promise<boolean> {
     const execution = this.governance.claimExecution();
     if (!execution) return false;
-    const snapshot = execution.codexSnapshot ? await this.adapter.readSnapshot?.(execution.codexSnapshot).catch(() => undefined) : undefined;
-    const inputReady = !execution.codexSnapshot || snapshot !== undefined;
+    const snapshot = execution.modelSnapshot ? await this.adapter.readSnapshot?.(execution.modelSnapshot).catch(() => undefined) : undefined;
+    const inputReady = !execution.modelSnapshot || snapshot !== undefined;
     const quota = execution.codexText && inputReady && this.readCodexQuota ? await this.readCodexQuota(signal).catch(() => undefined) : undefined;
-    if (signal?.aborted && execution.codexText) return false;
+    const modelTurn = execution.codexText || execution.claudeText;
+    if (signal?.aborted && modelTurn) return false;
     if (!this.governance.authorizeExecution(execution, quota, snapshot?.digest)) return true;
-    const stop = execution.dshText || execution.codexText ? new AbortController() : undefined;
+    const stop = execution.dshText || modelTurn ? new AbortController() : undefined;
     const watcher = stop && setInterval(() => {
       try {
-        const permitted = execution.codexText ? this.governance.codexExecutionMayContinue(execution)
+        const permitted = modelTurn ? this.governance.modelTextExecutionMayContinue(execution)
           : this.governance.dshExecutionMayContinue(execution);
         if (!permitted) stop.abort();
       } catch {

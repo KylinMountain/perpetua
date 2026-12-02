@@ -13,11 +13,12 @@ import { checkStagedRestore } from './recovery-check.js';
 import { localFixtureNode } from './local-placement.js';
 import { loopbackModelPlanner } from './local-planner.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
-import { FixtureAdapter, FixtureVerifier, fixturePlanner, readCodexSnapshot, recoverCodexCompletions, recoverDshCompletions, Runtime } from './runtime.js';
+import { FixtureAdapter, FixtureVerifier, fixturePlanner, readCodexSnapshot, recoverModelTextCompletions, recoverDshCompletions, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
 import { wechatReader } from './wechat-article-reader.js';
 import { configuredWorkspaceSnapshot, workspaceSnapshotNode } from './workspace-snapshot.js';
-import { codexTextNode, configuredCodexText, runCodexText } from './codex-text.js';
+import { codexTextNode, configuredCodexText, modelTextNode, runCodexText } from './codex-text.js';
+import { claudeTextArgs, configuredClaudeText, runClaudeText } from './claude-text.js';
 import { readCodexQuota } from './codex-quota.js';
 import { discoverWorkspaces } from './project-discovery.js';
 
@@ -55,7 +56,8 @@ Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PE
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
 PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
 PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT,
-PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN, PERPETUA_WORKSPACE_ROOT, PERPETUA_CODEX_BIN, DSH_HOME`;
+PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN, PERPETUA_WORKSPACE_ROOT, PERPETUA_CODEX_BIN,
+PERPETUA_CLAUDE_BIN, ANTHROPIC_API_KEY, DSH_HOME`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -97,6 +99,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
   const dshText = configuredDshText();
   const workspace = configuredWorkspaceSnapshot(ownerId, process.env.PERPETUA_WORKSPACE_ROOT);
   const codex = configuredCodexText(process.env.PERPETUA_CODEX_BIN);
+  const claude = configuredClaudeText(process.env.PERPETUA_CLAUDE_BIN, process.env.ANTHROPIC_API_KEY);
   const wechatAccount = process.env.PERPETUA_WECHAT_ACCOUNT_ID;
   const wechatToken = process.env.PERPETUA_WECHAT_ACCESS_TOKEN;
   if ((wechatAccount === undefined) !== (wechatToken === undefined)) throw new Error('Set the WeChat account and access token together');
@@ -125,12 +128,13 @@ async function start(path: string, port: number, ownerId: string, token: string)
     storage = await Storage.open(path);
     if (stopping) return;
     const fixtureNode = localFixtureNode(slots, projects, ownerId, dshText !== undefined, requireGrants === '1');
-    const node = codexTextNode(workspaceSnapshotNode(fixtureNode, workspace), codex);
+    const codexNode = codexTextNode(workspaceSnapshotNode(fixtureNode, workspace), codex);
+    const node = modelTextNode(codexNode, 'claudeText', claudeTextArgs, claude?.bin);
     const governance = new Governance(storage, systemClock, node, healthProbe, workspace);
     const artifacts = join(directory, 'employee-artifacts');
     const verifier = new FixtureVerifier(artifacts, healthProbe);
     await recoverDshCompletions(governance, ownerId, artifacts);
-    await recoverCodexCompletions(governance, ownerId, verifier);
+    await recoverModelTextCompletions(governance, ownerId, verifier);
     governance.recover();
     if (stopping) return;
     const fixture = new FixtureAdapter(artifacts, systemClock, workspace);
@@ -138,6 +142,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const runtime = new Runtime(governance, fixturePlanner, {
       readSnapshot: ref => readCodexSnapshot(artifacts, ref),
       start: (execution, control) => {
+        if (execution.claudeText) return claude ? runClaudeText(artifacts, claude, execution, control.signal, control.snapshot?.text) : Promise.resolve({ state: 'unknown' });
         if (execution.codexText) return codex ? runCodexText(artifacts, codex, execution, control.signal, control.snapshot?.text) : Promise.resolve({ state: 'unknown' });
         return execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution, control);
       },
