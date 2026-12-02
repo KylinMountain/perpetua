@@ -63,7 +63,7 @@ jobs:
               if curl -fsS "$origin/" >/dev/null 2>&1; then break; fi
               sleep 0.25
             done
-            curl -fsS "$origin/" | grep -F "连接本机 Employee"
+            curl -fsS "$origin/" | grep -F "<form id=\"connect\""
             desktop_log="$RUNNER_TEMP/perpetual-desktop.log"
             "$PERPETUAL_DESKTOP_EXECUTABLE" >"$desktop_log" 2>&1 &
             desktop=$!
