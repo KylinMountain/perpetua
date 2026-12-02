@@ -1430,6 +1430,22 @@ const migrations = [
   `
   ALTER TABLE operations_publications ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
   `,
+  `
+  CREATE TABLE engineering_patrol (
+    owner_id TEXT PRIMARY KEY,
+    last_run_day TEXT NOT NULL,
+    ran_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE engineering_stalls (
+    owner_id TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    raised_at INTEGER NOT NULL,
+    handled_at INTEGER,
+    outcome TEXT,
+    PRIMARY KEY(owner_id,report_id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {
