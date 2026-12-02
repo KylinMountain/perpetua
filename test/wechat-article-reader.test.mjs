@@ -125,6 +125,11 @@ test('WeChat backfill preserves the first uncompleted date through failure, rest
     requested.push(range.begin_date);
     if (mode === 'blocked') return Response.json({ errcode: 40001, errmsg: 'Invalid credential' });
     if (mode === 'inflight') { entered.resolve(); await release.promise; }
+    if (['no_days', 'no_readers', 'zero_readers'].includes(mode)) {
+      const day = { stat_date: range.begin_date, ...(mode === 'zero_readers' ? { read_user: 0 } : {}) };
+      return Response.json({ is_delay: false, list: [{ ref_date: range.begin_date, msgid: '42_1',
+        title: 'Synthetic article', detail_list: mode === 'no_days' ? [] : [day] }] });
+    }
     return Response.json({ is_delay: mode === 'delayed', list: [] });
   });
   const sync = () => kernel.synchronizeWechat('owner', reader, new AbortController().signal);
@@ -184,6 +189,21 @@ test('WeChat backfill preserves the first uncompleted date through failure, rest
   assert.equal(job('stale').lastReason, 'wechat_grant_changed');
   assert.equal(await sync(), false);
   assert.equal(kernel.wechatReads('owner', 0).length, 3);
+  send('ScheduleWechatBackfill', { ...input, backfillId: 'partial', endOn: first });
+  mode = 'no_days';
+  assert.equal(await sync(), true);
+  assert.equal(job('partial').lastReason, 'wechat_read_users_missing');
+  assert.equal(job('partial').nextOn, first);
+  now = job('partial').dueAt;
+  mode = 'no_readers';
+  assert.equal(await sync(), true);
+  assert.equal(job('partial').state, 'pending');
+  assert.equal(kernel.wechatReads('owner', 0).at(-1).snapshot.articles[0].days[0].readUsers, null);
+  now = job('partial').dueAt;
+  mode = 'zero_readers';
+  assert.equal(await sync(), true);
+  assert.equal(job('partial').state, 'completed');
+  assert.equal(kernel.wechatReads('owner', 0).at(-1).snapshot.articles[0].days[0].readUsers, 0);
 });
 
 test('WeChat reach diagnostics use the exact cumulative window and latest source evidence', async t => {
