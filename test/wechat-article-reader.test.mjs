@@ -118,9 +118,10 @@ test('desktop WeChat setup authorizes the selected project and accepts a replace
   t.after(() => new Promise(resolve => server.close(resolve)));
   const base = 'http://127.0.0.1:' + server.address().port;
   const page = await (await fetch(base)).text();
-  assert.match(page, /id="wechat-secret" type="password"/);
+  assert.match(page, /id="settings"[\s\S]*id="wechat-setup"[\s\S]*id="wechat-secret" type="password"/);
   const script = await (await fetch(base + '/owner.js')).text();
   new Script(script);
+  assert.ok(script.includes("post('/v1/wechat/setup'"));
   const setup = (projectId, accessToken, auth = config.token) => fetch(base + '/v1/wechat/setup', { method: 'POST',
     headers: { Authorization: 'Bearer ' + auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({ projectId, accessToken, accountId: 'official', expectedVersion: kernel.status('owner').find(row => row.id === projectId).version }) });

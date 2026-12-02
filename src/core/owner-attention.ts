@@ -56,10 +56,11 @@ export function configureOwnerAttention(db: DatabaseSync, ownerId: string, setti
       settings.quietHours?.endMinute ?? null, settings.dailyLimit, settings.maxDecisionsPerDigest, now);
 }
 
-export function ownerAttentionDigests(db: DatabaseSync, ownerId: string, after: number, limit: number) {
-  return db.prepare(`SELECT sequence,created_at AS createdAt,local_day AS localDay,snapshot
-    FROM owner_attention_digests WHERE owner_id=? AND sequence>? ORDER BY sequence LIMIT ?`)
-    .all(ownerId, after, limit).map(row => ({
+export function ownerAttentionDigests(db: DatabaseSync, ownerId: string, after: number, limit: number, recent = false) {
+  const rows = db.prepare(`SELECT sequence,created_at AS createdAt,local_day AS localDay,snapshot
+    FROM owner_attention_digests WHERE owner_id=? AND sequence>? ORDER BY sequence ${recent ? 'DESC' : 'ASC'} LIMIT ?`)
+    .all(ownerId, after, limit);
+  return (recent ? rows.reverse() : rows).map(row => ({
       sequence: row.sequence, createdAt: row.createdAt, localDay: row.localDay, decisions: JSON.parse(String(row.snapshot)),
     }));
 }
