@@ -23,7 +23,7 @@ type Step = 'operations.topics' | 'operations.writer';
 export type ReadingSignal = { ref: string; source: string; action: string; url: string; title: string | null;
   text: string | null; occurredAt: number };
 export type Topic = { title: string; angle: string; basis: string[] };
-export type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal) => Promise<string | undefined>;
+type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal) => Promise<string | undefined>;
 type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal?: AbortSignal) => Promise<string | undefined>;
 export type OperationsConfig = { topicAgent?: TopicAgent; writer?: WriterAgent; runAgent?: AgentRun; runWriter?: WriterRun; runPublish?: PublishRun;
   agentFor?: (step: Step) => { kind: string; bin: string } | undefined; now?: () => number };
@@ -135,7 +135,7 @@ function runCli(bin: string, args: string[], cwd: string, input: string, timeout
   });
 }
 
-export const runTopicAgent: AgentRun = async (agent, prompt, signal) => {
+const runTopicAgent: AgentRun = async (agent, prompt, signal) => {
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-topics-'));
   const patch = join(cwd, 'dsh-credentials.patch.yml');
   if (agent.kind === 'dsh') await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });

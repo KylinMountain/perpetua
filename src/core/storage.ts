@@ -1477,6 +1477,10 @@ const migrations = [
     turns INTEGER NOT NULL DEFAULT 0
   ) STRICT;
   `,
+  `
+  ALTER TABLE secretary_notifications ADD COLUMN last_immediate_sequence INTEGER NOT NULL DEFAULT 0;
+  UPDATE secretary_notifications SET last_immediate_sequence=last_sequence;
+  `,
 ];
 
 export class Storage {

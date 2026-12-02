@@ -27,7 +27,8 @@ async function setup(t) {
     assert.equal(command('CreateProject', { title: id.toUpperCase(), workspace: '/work/' + id }, id).verdict, 'allow');
     storage.db.prepare('UPDATE projects SET state=? WHERE id=?').run(state, id);
   };
-  create('busy'); create('idle'); create('blank'); create('quiet', 'draft'); create('quietidle', 'draft'); create('ops'); create('dropped');
+  create('busy'); create('idle'); create('blank'); create('new'); create('quiet', 'draft'); create('quietidle', 'draft'); create('ops'); create('dropped');
+  storage.db.prepare("UPDATE projects SET created_at=? WHERE id IN ('idle','blank')").run(clock.value - 6 * day);
   assert.equal(command('ConfigureOwnerAttention', { intervalMs: 60_000, timeZone: 'Asia/Shanghai', dailyLimit: 3,
     maxDecisionsPerDigest: 5 }, 'busy').verdict, 'allow');
   storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','ops','operations')").run();
@@ -49,7 +50,7 @@ async function setup(t) {
     } });
   const choose = (reportId, optionId, projectId) => command('RecordProjectDirective', { kind: 'choose', sourceReportId: reportId,
     payload: { optionId } }, projectId);
-  return { storage, kernel, patrol, clock, gitReads, choose };
+  return { storage, kernel, patrol, clock, gitReads, choose, command };
 }
 
 test('the daily patrol reports progress and asks about stalled active projects only', async t => {
@@ -58,7 +59,7 @@ test('the daily patrol reports progress and asks about stalled active projects o
   clock.value += 50 * 60_000;
   assert.equal(await patrol.runDue(), true);
   assert.equal(await patrol.runDue(), false, 'once a day');
-  assert.deepEqual(gitReads.sort(), ['/work/blank', '/work/busy', '/work/idle', '/work/quiet', '/work/quietidle'],
+  assert.deepEqual(gitReads.sort(), ['/work/blank', '/work/busy', '/work/idle', '/work/new', '/work/quiet', '/work/quietidle'],
     'operations and stopped projects are not 研发部 work');
   const reports = kernel.departmentReports('owner', 0);
   const by = id => reports.filter(report => report.projectId === id);
@@ -69,6 +70,7 @@ test('the daily patrol reports progress and asks about stalled active projects o
   assert.match(by('idle')[0].summary, /已经 5 天没有会话也没有提交，还有 1 个文件没提交/);
   assert.deepEqual(by('idle')[0].decision.options.map(option => option.id), ['continue', 'pause', 'stop']);
   assert.match(by('blank')[0].summary, /还没有任何会话或提交记录/);
+  assert.deepEqual(by('new'), [], 'a new project without activity gets three days before its first stall');
   assert.deepEqual(by('quietidle'), [], 'quiet projects are never nagged about stalls');
 
   clock.value += day;
@@ -77,7 +79,21 @@ test('the daily patrol reports progress and asks about stalled active projects o
   assert.equal(again.length, 2, 'a stall is not raised again within three days');
   clock.value += 2 * day;
   await patrol.runDue();
-  assert.equal(kernel.departmentReports('owner', 0).filter(report => report.kind === 'stalled').length, 4);
+  const stalls = kernel.departmentReports('owner', 0).filter(report => report.kind === 'stalled');
+  assert.equal(stalls.length, 5);
+  assert.equal(stalls.filter(report => report.projectId === 'new').length, 1);
+});
+
+test('a later project directive takes precedence over an unapplied patrol answer', async t => {
+  const { kernel, patrol, clock, command, choose } = await setup(t);
+  clock.value += 50 * 60_000;
+  await patrol.runDue();
+  const report = kernel.departmentReports('owner', 0).find(item => item.projectId === 'idle');
+  assert.equal(choose(report.reportId, 'stop', 'idle').verdict, 'allow');
+  assert.equal(command('RecordProjectDirective', { kind: 'continue', payload: {} }, 'idle').verdict, 'allow');
+  assert.equal(patrol.applyAnswers(), true);
+  assert.equal(kernel.status('owner').find(project => project.id === 'idle').state, 'active');
+  assert.equal(patrol.overview().stalls.find(item => item.projectId === 'idle').outcome, 'stop:version_conflict');
 });
 
 test('answers to a stall pause or stop the project, and continuing waits for the next window', async t => {

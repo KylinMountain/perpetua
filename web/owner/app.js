@@ -20,6 +20,7 @@ const reasons = {
   department_unchanged: '项目已归属该部门。',
   host_not_found: '这台主机不在基础设施里，请刷新后再选。', invalid_host: 'SSH 别名只能用字母、数字和 ._-，且不能以 - 开头。',
   owner_message_not_confirmable: '这条决定已失效，请刷新后查看。',
+  secretary_action_unavailable: '这条提案已失效，请查看最新状态。',
   wechat_reader_busy: '正在读取公众号数据，请稍后重试。',
   wechat_account_already_configured: '本机服务已配置另一个公众号。切换账号需先重启服务。',
   wechat_account_scope_conflict: '这个公众号已授权给另一个项目。',
@@ -364,7 +365,7 @@ function publicationCard(item, className) {
   return card;
 }
 
-const actionStates = { done: '已执行', denied: '没执行', dismissed: '不用了' };
+const actionStates = { done: '已执行', denied: '没执行', dismissed: '不用了', expired: '已过期，要做就再跟秘书说一次' };
 
 function secretaryChat() {
   return (snapshot.secretaryChat?.messages ?? []).flatMap(message => {
@@ -389,7 +390,12 @@ function secretaryChat() {
             const done = result.message.actions[index];
             notice(done.status === 'denied' ? '没执行：' + (done.reason ?? '') : '', done.status === 'denied');
             await refresh();
-          } catch (error) { if (session === generation) notice(error.message, true); }
+          } catch (error) {
+            if (session === generation) {
+              notice(error.message, true);
+              await refresh();
+            }
+          }
         };
         row.append(button('确认', decide(true), ''), button('不用', decide(false)));
       } else row.append(node('small', actionStates[action.status] + (action.reason ? '：' + action.reason : ''), 'muted'));

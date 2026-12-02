@@ -3,8 +3,9 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { DepartmentReport } from './domain.js';
 import type { Governance } from './governance.js';
-import { localDay } from './operations.js';
+import { formatter, localTime } from './owner-attention.js';
 import type { DiscoveredWorkspace } from './project-discovery.js';
+import { secretarySchedule } from './secretary.js';
 
 // 研发部's daily patrol. It reads what the Owner's own sessions and git already record (it never runs an agent)
 // and reports to the secretary: a short progress note for projects that moved in the last day, and a decision for
@@ -26,7 +27,8 @@ const pauseDays = 7;
 const toolNames = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' } as const;
 
 const git = (cwd: string, args: string[], signal?: AbortSignal) => new Promise<string | undefined>(resolve =>
-  execFile('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 15_000, maxBuffer: 4 * 1024 * 1024, signal },
+  execFile('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', cwd, ...args],
+    { encoding: 'utf8', timeout: 15_000, maxBuffer: 4 * 1024 * 1024, signal },
     (error, stdout) => resolve(error ? undefined : stdout)));
 
 export const readGitActivity: GitReader = async (workspace, since, signal) => {
@@ -46,7 +48,7 @@ function ago(now: number, at: number) {
   return `${Math.floor(minutes / 1440)} 天前`;
 }
 
-type ProjectRow = { id: string; title: string; workspace: string; version: number; state: string };
+type ProjectRow = { id: string; title: string; workspace: string; state: string; createdAt: number };
 
 export class EngineeringPatrol {
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
@@ -55,7 +57,7 @@ export class EngineeringPatrol {
   private now() { return (this.config.now ?? Date.now)(); }
 
   private report(projectId: string, report: Omit<DepartmentReport, 'reportId' | 'department' | 'projectId' | 'createdAt'>) {
-    const reportId = report.factKey + '-' + randomUUID().slice(0, 8);
+    const reportId = 'patrol-' + randomUUID();
     return { reportId, ...this.governance.reportFromDepartment(this.ownerId,
       { reportId, department: 'engineering', projectId, createdAt: this.now(), ...report }) };
   }
@@ -63,7 +65,7 @@ export class EngineeringPatrol {
   // Projects that belong to 研发部 (assigned to it, or never assigned) and are not paused or stopped. Progress is
   // reported for quiet (draft) projects too; only active projects are asked about stalls.
   private projects(): ProjectRow[] {
-    return this.db.prepare(`SELECT p.id,p.title,p.workspace,p.version,p.state FROM projects p
+    return this.db.prepare(`SELECT p.id,p.title,p.workspace,p.state,p.created_at AS createdAt FROM projects p
       LEFT JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
       WHERE p.owner_id=? AND p.state IN ('active','draft') AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'
       ORDER BY p.id`).all(this.ownerId) as unknown as ProjectRow[];
@@ -71,17 +73,15 @@ export class EngineeringPatrol {
 
   async runDue(signal?: AbortSignal): Promise<boolean> {
     const now = this.now();
-    const timeZone = this.governance.secretaryFeed(this.ownerId, 0, 1).schedule.timeZone;
-    const today = localDay(now, timeZone);
-    const parts = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(now));
-    const minute = Number(parts.find(part => part.type === 'hour')?.value) * 60 + Number(parts.find(part => part.type === 'minute')?.value);
+    const { timeZone } = secretarySchedule(this.db, this.ownerId);
+    const { day: today, minute } = localTime(formatter(timeZone), now);
     if (minute < (this.config.minute ?? 7 * 60 + 45)) return false;
     const last = this.db.prepare('SELECT last_run_day FROM engineering_patrol WHERE owner_id=?').get(this.ownerId)?.last_run_day;
     if (last === today) return false;
     this.db.prepare(`INSERT INTO engineering_patrol VALUES (?,?,?) ON CONFLICT(owner_id) DO UPDATE SET last_run_day=excluded.last_run_day,
       ran_at=excluded.ran_at`).run(this.ownerId, today, now);
     // A runtime observer must never throw: one failed scan skips today's patrol instead of stopping the daemon.
-    try { await this.patrol(today, signal); } catch (error) { if (signal?.aborted) throw error; }
+    try { await this.patrol(today, signal); } catch { return !signal?.aborted; }
     return true;
   }
 
@@ -90,9 +90,11 @@ export class EngineeringPatrol {
     const workspaces = new Map((await this.config.discover()).map(item => [item.workspace, item]));
     const summary = { progressed: 0, stalled: 0 };
     for (const project of this.projects()) {
+      if (signal?.aborted) break;
       const found = workspaces.get(project.workspace);
       const session = found?.sessions.find(item => item.lastActiveAt !== null);
       const activity = await (this.config.git ?? readGitActivity)(project.workspace, now - dayMs, signal);
+      if (signal?.aborted) break;
       const last = Math.max(session?.lastActiveAt ?? 0, activity?.lastCommitAt ?? 0) || null;
       const evidenceRefs = [project.id];
       if (last !== null && now - last < dayMs) {
@@ -107,7 +109,7 @@ export class EngineeringPatrol {
         summary.progressed++;
         continue;
       }
-      if (project.state !== 'active' || (last !== null && now - last < stallDays * dayMs)) continue;
+      if (project.state !== 'active' || now - Math.max(project.createdAt, last ?? 0) < stallDays * dayMs) continue;
       const raised = this.db.prepare(`SELECT max(raised_at) AS at FROM engineering_stalls WHERE owner_id=? AND project_id=?`)
         .get(this.ownerId, project.id)?.at as number | null;
       // An answered or ignored stall is not raised again until another stall window has passed.
@@ -136,9 +138,9 @@ export class EngineeringPatrol {
 
   // Applies the Owner's answers to stall decisions as project directives.
   applyAnswers(): boolean {
-    const row = this.db.prepare(`SELECT s.report_id,s.project_id,x.payload,p.version FROM engineering_stalls s
+    const row = this.db.prepare(`SELECT s.report_id,s.project_id,x.payload,x.decided_at,d.entity_version FROM engineering_stalls s
       JOIN project_directives x ON x.owner_id=s.owner_id AND x.kind='choose' AND x.source_report_id=s.report_id
-      JOIN projects p ON p.owner_id=s.owner_id AND p.id=s.project_id
+      JOIN decisions d ON d.actor_id=x.owner_id AND d.command_id=x.directive_id
       WHERE s.owner_id=? AND s.handled_at IS NULL ORDER BY x.decided_at LIMIT 1`).get(this.ownerId) as Record<string, string | number> | undefined;
     if (!row) return false;
     const choice = String(JSON.parse(String(row.payload)).optionId);
@@ -147,9 +149,9 @@ export class EngineeringPatrol {
     if (choice === 'pause' || choice === 'stop') {
       const result = this.governance.command(this.ownerId, {
         version: 1, commandId: `patrol-${String(row.report_id)}`.slice(0, 128), type: 'RecordProjectDirective', projectId: String(row.project_id),
-        expectedVersion: Number(row.version),
+        expectedVersion: Number(row.entity_version),
         payload: choice === 'pause'
-          ? { kind: 'pause', expiresAt: now + pauseDays * dayMs, payload: { condition: '研发部巡检：你选了暂停一周' } }
+          ? { kind: 'pause', expiresAt: Number(row.decided_at) + pauseDays * dayMs, payload: { condition: '研发部巡检：你选了暂停一周' } }
           : { kind: 'stop', payload: {} },
       });
       if (result.verdict !== 'allow') outcome = `${choice}:${result.reason}`;
