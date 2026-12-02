@@ -18,6 +18,7 @@ import { Storage } from './storage.js';
 import { wechatReader } from './wechat-article-reader.js';
 import { configuredWorkspaceSnapshot, workspaceSnapshotNode } from './workspace-snapshot.js';
 import { codexTextNode, configuredCodexText, runCodexText } from './codex-text.js';
+import { readCodexQuota } from './codex-quota.js';
 
 const usage = `perpetual employee start [PORT]
 perpetual employee backup DIRECTORY
@@ -127,7 +128,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
         if (execution.codexText) return codex ? runCodexText(artifacts, codex, execution, control.signal) : Promise.resolve({ state: 'unknown' });
         return execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution, control);
       },
-    }, new FixtureVerifier(artifacts, healthProbe), slots, undefined, localPlanner);
+    }, new FixtureVerifier(artifacts, healthProbe), slots, undefined, localPlanner,
+    codex ? signal => readCodexQuota(codex, signal) : undefined);
     server = controlServer(governance, { ownerId, token, dsh, wechat });
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');

@@ -4,11 +4,13 @@ import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { id } from './domain.js';
 import type { Execution, ExecutionResult } from './domain.js';
 import type { LocalNode } from './local-placement.js';
+import { codexEnvironment } from './codex-quota.js';
 
 const run = promisify(execFile);
 const tokens = z.number().int().nonnegative();
@@ -63,10 +65,13 @@ export async function runCodexText(directory: string, bin: string, execution: Ex
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-codex-text-'));
   const timeout = AbortSignal.timeout(24_000);
   const signal = stopping ? AbortSignal.any([stopping, timeout]) : timeout;
-  const env = Object.fromEntries(['HOME', 'PATH', 'TMPDIR'].flatMap(key => process.env[key] ? [[key, process.env[key]]] : []));
+  let localStopped = true;
+  let closed: Promise<void> | undefined;
   try {
     signal.throwIfAborted();
-    const turn = run(bin, codexTextArgs, { cwd, env, encoding: 'utf8', signal, maxBuffer: 262_144 });
+    const turn = run(bin, codexTextArgs, { cwd, env: codexEnvironment(), encoding: 'utf8', signal, maxBuffer: 262_144 });
+    localStopped = turn.child.pid === undefined;
+    closed = new Promise(resolve => turn.child.once('close', () => { localStopped = true; resolve(); }));
     turn.child.stdin?.on('error', () => {});
     turn.child.stdin?.end(execution.instruction);
     const { stdout } = await turn;
@@ -78,7 +83,8 @@ export async function runCodexText(directory: string, bin: string, execution: Ex
     await writeFile(join(directory, artifactRef), JSON.stringify({ codexText }), { flag: 'wx', mode: 0o600 });
     return { state: 'succeeded', used: 1, artifactRef };
   } catch {
-    return { state: 'unknown' };
+    if (!localStopped && closed) await Promise.race([closed, delay(350)]);
+    return localStopped ? { state: 'unknown', localStopped: true } : { state: 'unknown' };
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
