@@ -41,13 +41,18 @@ export function claimWechatBackfill(db: DatabaseSync, ownerId: string, accountId
 
 export function finishWechatBackfill(db: DatabaseSync, claim: WechatBackfillClaim, result: WechatReadResult, now: number) {
   if (wechatGrant(db, claim, claim.accountId)?.version !== claim.version) return;
-  const completedDay = result.status === 'observed' && result.snapshot.freshness === 'current';
+  let reason: string | null = null;
+  if (result.status === 'unavailable') reason = result.reason;
+  else if (result.snapshot.freshness !== 'current') reason = `wechat_data_${result.snapshot.freshness}`;
+  else if (result.snapshot.articles.some(article => !article.days.length || article.days.some(day => day.readUsers === null))) {
+    reason = 'wechat_read_users_missing';
+  }
+  const completedDay = reason === null;
   const attempts = completedDay ? 0 : claim.attempts + 1;
   const providerCode = result.status === 'unavailable' ? result.providerCode ?? null : null;
   const delay = retryDelays[attempts - 1];
   const blocked = !completedDay && (delay === undefined || (providerCode !== null && [40001, 41001, 42001, 48001].includes(providerCode)));
   const state = completedDay && claim.publishedOn === claim.endOn ? 'completed' : blocked ? 'blocked' : 'pending';
-  const reason = completedDay ? null : result.status === 'observed' ? `wechat_data_${result.snapshot.freshness}` : result.reason;
   const nextOn = completedDay && state !== 'completed'
     ? new Date(Date.parse(claim.publishedOn) + dayMs).toISOString().slice(0, 10) : claim.publishedOn;
   const dueAt = timeAfter(now, completedDay ? 1_000 : delay ?? 0);

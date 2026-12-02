@@ -23,7 +23,7 @@ source 标识包含 IntegrationInstance。一次被接受的收件可按各项�
 
 微信公众号只读统计由 daemon 通过 `PERPETUA_WECHAT_ACCOUNT_ID` 和 `PERPETUA_WECHAT_ACCESS_TOKEN` 配置。Owner 用 `GrantWechatArticleRead` 将 `accountId` 绑定到项目，`RevokeWechatArticleRead` 结束采集授权。`perpetual employee wechat-read FILE` 接收 `projectId`、`accountId`、`publishedOn`（北京时间的发布日期），通过官方接口读取这一日发布的图文及其累计统计。`wechat-reads [AFTER_SEQUENCE]` 返回版本化文章清单与证据摘要。无凭据、接口错误、延迟和缺失读数分别处理。凭据只配置到 daemon。[官方图文发表总数据](https://developers.weixin.qq.com/doc/subscription/api/wedata/news/api_getarticletotaldetail.html)
 
-`ScheduleWechatBackfill` 提交 `backfillId`、`accountId`、`beginOn`、`endOn`，后台从起始日到结束日逐日只读补拉。`wechat-backfills [AFTER_SEQUENCE]` 显示下一待完成日、重试与阻塞原因。接口明确为当前的空列表可确认该日完成，延迟和时效未报告的响应留存证据并继续等待。授权错误立即阻塞，普通失败有限重试。Owner 可用 `ResumeWechatBackfill` 或 `CancelWechatBackfill` 提交 `backfillId`。授权轮换或撤销取消旧任务。
+`ScheduleWechatBackfill` 提交 `backfillId`、`accountId`、`beginOn`、`endOn`，后台从起始日到结束日逐日只读补拉。`wechat-backfills [AFTER_SEQUENCE]` 显示下一待完成日、重试与阻塞原因。接口明确为当前的空文章列表可确认该日完成。若已返回文章却没有统计明细，或任一已返回统计日缺少阅读人数，任务停留在同一发表日并保留快照，原因记为 `wechat_read_users_missing`。明确报告的零阅读可通过；分享、收藏等可选字段缺失时继续保留未知值。延迟和时效未报告的响应留存证据并继续等待。授权错误立即阻塞，普通失败有限重试。Owner 可用 `ResumeWechatBackfill` 或 `CancelWechatBackfill` 提交 `backfillId`。授权轮换或撤销取消旧任务。
 
 `DiagnoseWechatArticleReach` 使用 `accountId`、`target`、`baseline`、`windowDays`（1–30）、`cohortEvidenceDigest` 和 `expectedRevision`（首次为 0）。文章选择器包含 `publishedOn` 和 `articleId`。Owner 提供可比受众证据及同账号的历史文章。报告按北京时间核对同龄累计阅读人数，引用所用来源快照与版本。`perpetual employee wechat-reach [AFTER_SEQUENCE]` 可查历史报告及数据缺口。
 
