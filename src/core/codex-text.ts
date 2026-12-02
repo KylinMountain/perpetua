@@ -81,7 +81,7 @@ export async function runCodexText(directory: string, bin: string, execution: Ex
     if (!codexText) return { state: 'unknown', localStopped: true };
     signal.throwIfAborted();
     await mkdir(directory, { recursive: true, mode: 0o700 });
-    await writeFile(join(directory, artifactRef), JSON.stringify({ codexText }), { flag: 'wx', mode: 0o600 });
+    await writeFile(join(directory, artifactRef), JSON.stringify({ codexText }), { flag: 'wx', mode: 0o600, flush: true });
     return { state: 'succeeded', used: 1, artifactRef };
   } catch {
     if (!localStopped && closed) await Promise.race([closed, delay(350)]);

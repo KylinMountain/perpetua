@@ -13,7 +13,7 @@ import { checkStagedRestore } from './recovery-check.js';
 import { localFixtureNode } from './local-placement.js';
 import { loopbackModelPlanner } from './local-planner.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
-import { FixtureAdapter, FixtureVerifier, fixturePlanner, readCodexSnapshot, recoverDshCompletions, Runtime } from './runtime.js';
+import { FixtureAdapter, FixtureVerifier, fixturePlanner, readCodexSnapshot, recoverCodexCompletions, recoverDshCompletions, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
 import { wechatReader } from './wechat-article-reader.js';
 import { configuredWorkspaceSnapshot, workspaceSnapshotNode } from './workspace-snapshot.js';
@@ -120,7 +120,9 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const node = codexTextNode(workspaceSnapshotNode(fixtureNode, workspace), codex);
     const governance = new Governance(storage, systemClock, node, healthProbe, workspace);
     const artifacts = join(directory, 'employee-artifacts');
+    const verifier = new FixtureVerifier(artifacts, healthProbe);
     await recoverDshCompletions(governance, ownerId, artifacts);
+    await recoverCodexCompletions(governance, ownerId, verifier);
     governance.recover();
     if (stopping) return;
     const fixture = new FixtureAdapter(artifacts, systemClock, workspace);
@@ -131,7 +133,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
         if (execution.codexText) return codex ? runCodexText(artifacts, codex, execution, control.signal, control.snapshot?.text) : Promise.resolve({ state: 'unknown' });
         return execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution, control);
       },
-    }, new FixtureVerifier(artifacts, healthProbe), slots, undefined, localPlanner,
+    }, verifier, slots, undefined, localPlanner,
     codex ? signal => readCodexQuota(codex, signal) : undefined);
     const control = { ownerId, token, dsh, wechat };
     server = controlServer(governance, control);
