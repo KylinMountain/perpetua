@@ -11,7 +11,7 @@ import type { Governance } from './governance.js';
 import type { LocalModelPlanner } from './local-planner.js';
 import { applyLocalDeployment, verifyLocalDeployment } from './local-deployments.js';
 import type { LocalDeploymentProbe } from './local-deployments.js';
-import { captureWorkspaceSnapshot, verifiedWorkspaceSnapshot } from './workspace-snapshot.js';
+import { captureWorkspaceSnapshot, snapshotText, verifiedWorkspaceSnapshot } from './workspace-snapshot.js';
 import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
 import { verifyCodexText } from './codex-text.js';
 import type { CodexQuotaReading } from './codex-quota.js';
@@ -19,8 +19,10 @@ import type { CodexQuotaReading } from './codex-quota.js';
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[];
   memories: ProjectMemory[] };
 type Planner = (snapshot: Snapshot, signal: AbortSignal) => Promise<Plan | { wait: string }>;
-export type AdapterControl = { signal?: AbortSignal; recordSession(sessionId: string): boolean };
-type Adapter = { start(execution: Execution, control: AdapterControl): Promise<ExecutionResult> };
+type SnapshotInput = { digest: string; text: string };
+export type AdapterControl = { signal?: AbortSignal; snapshot?: SnapshotInput; recordSession(sessionId: string): boolean };
+type Adapter = { start(execution: Execution, control: AdapterControl): Promise<ExecutionResult>;
+  readSnapshot?(ref: NonNullable<Execution['codexSnapshot']>): Promise<SnapshotInput | undefined> };
 type Verifier = { verify(input: VerificationInput): Promise<VerificationResult> };
 
 const maxArtifactBytes = 65_536;
@@ -49,6 +51,12 @@ async function readFixture(directory: string, ref: string) {
 function samePublication(actual: PublicationReceipt | undefined, expected: PublicationReceipt): boolean {
   return actual?.channelId === expected.channelId && actual.revisionDigest === expected.revisionDigest
     && actual.externalId === expected.externalId && actual.publishedAt === expected.publishedAt;
+}
+
+export async function readCodexSnapshot(directory: string, ref: NonNullable<Execution['codexSnapshot']>): Promise<SnapshotInput | undefined> {
+  const { data, artifact } = await readFixture(directory, ref.artifactRef);
+  const digest = createHash('sha256').update(data).digest('hex');
+  if (digest === ref.evidenceDigest) return { digest, text: snapshotText(artifact?.workspaceSnapshot) };
 }
 
 export const fixturePlanner: Planner = async ({ goals, authorizedGoalIds }) => {
@@ -190,9 +198,11 @@ export class Runtime {
   private async execute(signal?: AbortSignal): Promise<boolean> {
     const execution = this.governance.claimExecution();
     if (!execution) return false;
-    const quota = execution.codexText && this.readCodexQuota ? await this.readCodexQuota(signal).catch(() => undefined) : undefined;
+    const snapshot = execution.codexSnapshot ? await this.adapter.readSnapshot?.(execution.codexSnapshot).catch(() => undefined) : undefined;
+    const inputReady = !execution.codexSnapshot || snapshot !== undefined;
+    const quota = execution.codexText && inputReady && this.readCodexQuota ? await this.readCodexQuota(signal).catch(() => undefined) : undefined;
     if (signal?.aborted && execution.codexText) return false;
-    if (!this.governance.authorizeExecution(execution, quota)) return true;
+    if (!this.governance.authorizeExecution(execution, quota, snapshot?.digest)) return true;
     const stop = execution.dshText || execution.codexText ? new AbortController() : undefined;
     const watcher = stop && setInterval(() => {
       try {
@@ -207,7 +217,7 @@ export class Runtime {
     let result: ExecutionResult;
     try {
       result = await this.adapter.start(execution, {
-        signal: executionSignal, recordSession: sessionId => this.governance.recordDshSession(execution, sessionId),
+        signal: executionSignal, snapshot, recordSession: sessionId => this.governance.recordDshSession(execution, sessionId),
       });
     } catch {
       result = { state: 'unknown' };
