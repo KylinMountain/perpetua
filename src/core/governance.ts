@@ -38,6 +38,8 @@ import { claimGitHubReleasePoll, configureGitHubReleaseSource, finishGitHubRelea
 import type { GitHubPollClaim, GitHubPollResult } from './github-release-observer.js';
 import { snapshotRepository } from './workspace-snapshot.js';
 import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
+import { assessCodexQuota, codexQuotaCeiling } from './codex-quota.js';
+import type { CodexQuotaReading } from './codex-quota.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -72,6 +74,7 @@ type PlanningHold = { reason: string; retryAt?: number };
 type LocalPlanningAdmission = { mode: 'fixture' } | { mode: 'hold'; hold: PlanningHold }
   | { mode: 'model'; model: string; version: number };
 const leaseMs = 30_000;
+const codexLeaseMs = 45_000;
 const agingMs = 3_600_000;
 const publicationRecheckDelays = [1_000, 5_000];
 const planningRetryDelays = [5_000, 30_000];
@@ -886,9 +889,14 @@ export class Governance {
             AND (json_extract(busy.criteria,'$.kind')<>'dshText' OR occupied.state IS NULL)
         ) ORDER BY min(3, p.priority + max(0, (? - t.created_at)/?)) DESC, t.created_at, t.id`)
         .all(now, agingMs) as unknown as DispatchRow[];
+      const codexBusy = queued.some(row => row.task_kind === 'codexText') && !!db.prepare(`SELECT 1 FROM dispatches d
+        JOIN tasks t ON t.id=d.task_id LEFT JOIN local_placements placement ON placement.dispatch_id=d.id
+        WHERE json_extract(t.criteria,'$.kind')='codexText' AND (d.state IN ('claimed','running')
+          OR (d.state='unknown' AND placement.state='release_pending')) LIMIT 1`).get();
       for (const row of queued) {
         const scope = { ownerId: row.owner_id, projectId: row.project_id };
         if (!acceptsLocalTask(offer, scope, row.task_kind)) continue;
+        if (row.task_kind === 'codexText' && codexBusy) continue;
         if (!this.currentAuthority(scope, row, now)) {
           this.cancelQueued(scope, row.id, row.task_id, 'authorization_changed', now);
           continue;
@@ -900,7 +908,7 @@ export class Governance {
         const grantVersion = access.grant?.version ?? null;
         holdLocalPlacement(db, scope, row.id, offer, now, grantVersion);
         db.prepare(`UPDATE dispatches SET state='claimed', lease_epoch=?, lease_expires_at=?, lease_owner=?
-          WHERE id=?`).run(epoch, timeAfter(now, leaseMs), this.leaseOwner, row.id);
+          WHERE id=?`).run(epoch, timeAfter(now, row.task_kind === 'codexText' ? codexLeaseMs : leaseMs), this.leaseOwner, row.id);
         const placement = { nodeId: offer.nodeId, capabilityVersion: offer.capabilityVersion };
         this.recordEvent(scope, 'dispatch.claimed', row.id, { epoch, ...placement, grantVersion }, now);
         const publication = this.publication(scope, 'task_id', row.task_id);
@@ -920,7 +928,7 @@ export class Governance {
     });
   }
 
-  authorizeExecution(execution: Execution): boolean {
+  authorizeExecution(execution: Execution, codexQuota?: CodexQuotaReading): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
@@ -968,6 +976,14 @@ export class Governance {
       const reservation = db.prepare("SELECT 1 FROM reservations WHERE dispatch_id=? AND state='held' AND amount=?")
         .get(row.id, row.reserve_units);
       if (!reservation) throw new Error('Claimed execution has no matching reservation');
+      if (row.task_kind === 'codexText') {
+        const quota = assessCodexQuota(codexQuota, now);
+        this.recordEvent(execution, 'codex.quota_checked', row.id, { ...quota, ceilingPercent: codexQuotaCeiling }, now);
+        if (quota.status !== 'available') {
+          this.cancelQueued(execution, row.id, row.task_id, `codex_quota_${quota.status}`, now);
+          return false;
+        }
+      }
       db.prepare("UPDATE dispatches SET state='running', launch_committed_at=? WHERE id=?").run(now, row.id);
       db.prepare("UPDATE tasks SET state='running', updated_at=? WHERE id=?").run(now, row.task_id);
       if (publication) this.setPublicationState(execution, publication.id, 'publishing');

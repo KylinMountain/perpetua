@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { codexTextArgs } from '../../dist/core/codex-text.js';
+import { codexEnvironment, readCodexQuota } from '../../dist/core/codex-quota.js';
 
 const run = promisify(execFile);
 const enabled = process.env.PERPETUA_RUN_CODEX_PROBE === '1';
@@ -16,8 +15,7 @@ const enabled = process.env.PERPETUA_RUN_CODEX_PROBE === '1';
 async function isolatedOptions(t) {
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-codex-readonly-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  const env = Object.fromEntries(['HOME', 'PATH', 'TMPDIR'].flatMap(key => process.env[key] ? [[key, process.env[key]]] : []));
-  return { cwd, env };
+  return { cwd, env: codexEnvironment() };
 }
 
 test('live Codex completes an isolated synthetic turn and cannot use shell tools', { skip: !enabled, timeout: 125_000 }, async t => {
@@ -57,33 +55,8 @@ test('live Codex completes an isolated synthetic turn and cannot use shell tools
     'TOOL_UNAVAILABLE', hiddenMarker);
 });
 
-test('live Codex reports a provider usage window without retaining account data', { skip: !enabled, timeout: 35_000 }, async t => {
-  const child = spawn('codex', ['app-server', '--listen', 'stdio://', '--disable', 'plugins', '--disable', 'remote_plugin',
-    '--disable', 'hooks', '-c', 'mcp_servers={}'], {
-    ...await isolatedOptions(t), signal: AbortSignal.timeout(30_000), stdio: ['pipe', 'pipe', 'ignore'],
-  });
-  const exited = once(child, 'close');
-  const send = (method, params, id) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params, id }) + '\n');
-  child.stdin.on('error', () => {});
-  let limits;
-  let rpcError;
-  createInterface({ input: child.stdout }).on('line', line => {
-    let event;
-    try { event = JSON.parse(line); } catch { return; }
-    if (event.id === 1 && event.result) {
-      send('initialized');
-      send('account/rateLimits/read', undefined, 2);
-    } else if (event.id === 1 || event.id === 2) {
-      limits = event.result?.rateLimits;
-      rpcError = event.error?.code;
-      child.stdin.end();
-    }
-  });
-  send('initialize', { clientInfo: { name: 'perpetua-probe', version: '0.1.0' } }, 1);
-  const [exit] = await exited;
-  assert.equal(exit, 0);
-  assert.ok(limits, `Codex rate-limit response unavailable (RPC ${rpcError ?? 'unknown'})`);
-  const windows = [limits.primary, limits.secondary].filter(Boolean);
-  assert.ok(windows.some(window => Number.isFinite(window.usedPercent) && Number.isSafeInteger(window.resetsAt)));
-  t.diagnostic(`provider returned ${windows.length} rate-limit windows`);
+test('live Codex reports a provider usage window without retaining account data', { skip: !enabled, timeout: 8_000 }, async t => {
+  const reading = await readCodexQuota('codex', t.signal);
+  assert.ok(reading, 'Codex rate-limit response unavailable');
+  t.diagnostic(`provider returned ${reading.windows.length} rate-limit windows`);
 });

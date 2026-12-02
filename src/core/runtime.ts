@@ -14,6 +14,7 @@ import type { LocalDeploymentProbe } from './local-deployments.js';
 import { captureWorkspaceSnapshot, verifiedWorkspaceSnapshot } from './workspace-snapshot.js';
 import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
 import { verifyCodexText } from './codex-text.js';
+import type { CodexQuotaReading } from './codex-quota.js';
 
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[];
   memories: ProjectMemory[] };
@@ -152,6 +153,7 @@ export class Runtime {
     private readonly executionWorkers = 2,
     private readonly planningTimeoutMs = 20_000,
     private readonly localModel?: { ownerId: string; plan: LocalModelPlanner },
+    private readonly readCodexQuota?: (signal?: AbortSignal) => Promise<CodexQuotaReading | undefined>,
   ) {
     if (!Number.isSafeInteger(planningTimeoutMs) || planningTimeoutMs < 1 || planningTimeoutMs >= planningLeaseMs) {
       throw new RangeError('Planning timeout must be positive and shorter than the planning lease');
@@ -188,7 +190,9 @@ export class Runtime {
   private async execute(signal?: AbortSignal): Promise<boolean> {
     const execution = this.governance.claimExecution();
     if (!execution) return false;
-    if (!this.governance.authorizeExecution(execution)) return true;
+    const quota = execution.codexText && this.readCodexQuota ? await this.readCodexQuota(signal).catch(() => undefined) : undefined;
+    if (signal?.aborted && execution.codexText) return false;
+    if (!this.governance.authorizeExecution(execution, quota)) return true;
     const stop = execution.dshText || execution.codexText ? new AbortController() : undefined;
     const watcher = stop && setInterval(() => {
       try {
