@@ -26,7 +26,14 @@ test('ambiguous Owner messages wait for clarification and exact approval remains
   const view = await fetch(base.replace('/v1', '/'));
   assert.equal(view.status, 200);
   assert.match(view.headers.get('content-security-policy'), /frame-ancestors 'none'/);
-  assert.match(await view.text(), /Owner 工作台/);
+  const page = await view.text();
+  assert.match(page, /<script type="module" src="\/owner\.js">/);
+  assert.match(page, /id="message-form"/);
+  assert.match(page, /id="approval" aria-labelledby="approval-title"/);
+  for (const route of ['secretary', 'dev', 'ops', 'lab', 'settings']) {
+    assert.ok(page.includes('href="#/' + route + '"'));
+    assert.ok(page.includes('id="' + route + '"'));
+  }
   const browserScript = await (await fetch(base.replace('/v1', '/owner.js'))).text();
   assert.doesNotThrow(() => new Script(browserScript));
   assert.equal((await fetch(base + '/inbox')).status, 401);
@@ -91,4 +98,17 @@ test('ambiguous Owner messages wait for clarification and exact approval remains
   assert.equal(kernel.status('owner')[1].state, 'active');
   const feed = await (await fetch(`${base}/owner-messages?after=${received.message.sequence}`, { headers })).json();
   assert.equal(feed.messages.at(-1).state, 'expired');
+  kernel.recordOwnerMessage('another-owner', message('foreign-only', ['foreign'], { type: 'PauseProject' }));
+  const selected = await (await fetch(base + '/owner-messages?ids=clarified,expired,foreign-only', { headers })).json();
+  assert.deepEqual(selected.messages.map(item => [item.messageId, item.state]), [['clarified', 'confirmed'], ['expired', 'expired']]);
+  assert.equal((await fetch(base + '/owner-messages?ids=invalid%20id', { headers })).status, 400);
+  for (let index = 0; index < 101; index++) {
+    kernel.recordOwnerMessage('owner', message('history-' + index, ['studio'], { type: 'PauseProject' }));
+  }
+  const recent = await (await fetch(base + '/owner-messages?recent=1', { headers })).json();
+  assert.equal(recent.messages.length, 100);
+  assert.equal(recent.messages[0].messageId, 'history-1');
+  assert.equal(recent.messages.at(-1).messageId, 'history-100');
+  const next = await (await fetch(base + '/owner-messages?after=' + recent.messages.at(-1).sequence, { headers })).json();
+  assert.deepEqual(next.messages, []);
 });

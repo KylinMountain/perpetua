@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Perpetua · Owner 工作台</title>
+  <link rel="stylesheet" href="/owner.css">
+  <script type="module" src="/owner.js"></script>
+</head>
+<body>
+  <form id="connect" class="card login" method="post">
+    <strong class="brand">Perpetua</strong>
+    <h1>连接本机工作台</h1>
+    <label for="token">控制令牌</label>
+    <div class="actions"><input id="token" type="password" required autocomplete="off" spellcheck="false"><button>连接</button></div>
+  </form>
+  <div id="workspace" hidden>
+    <nav class="sidebar" aria-label="工作台">
+      <strong class="brand">Perpetua</strong>
+      <a href="#/secretary">秘书 <span class="badge" id="secretary-count" hidden></span></a>
+      <p>部门</p>
+      <a href="#/dev">研发部 <span id="dev-count" hidden></span></a>
+      <a href="#/ops">运营部 <span id="ops-count" hidden></span></a>
+      <a href="#/lab">实验室 <span id="lab-count" hidden></span></a>
+      <a class="settings-link" href="#/settings">设置</a>
+    </nav>
+    <main>
+      <header class="topbar"><h1 id="page-title" tabindex="-1">秘书</h1><span id="page-subtitle" class="muted"></span></header>
+      <div class="route" id="secretary">
+        <div class="primary conversation">
+          <div id="secretary-feed" class="feed"></div>
+          <div class="compose-area">
+            <form id="message-form" class="card composer" method="post">
+              <div class="actions message-options">
+                <label>项目 <select id="message-project" required></select></label>
+                <label>动作 <select id="message-action" required>
+                  <option value="">选择动作</option><option value="PauseProject">暂停项目</option>
+                  <option value="ResumeProject">恢复项目</option><option value="SetBudget">设置预算</option>
+                  <option value="UpdatePriority">调整优先级</option>
+                </select></label>
+                <label id="message-value-label" hidden>数值 <input id="message-value" type="number" min="0" step="1"></label>
+              </div>
+              <label class="sr-only" for="message">补充说明</label>
+              <input id="message" placeholder="补充说明（本次连接可见）" maxlength="8000">
+              <button>提交确认</button>
+            </form>
+            <details id="directive-options" class="directive-controls" hidden>
+              <summary>记录项目指令</summary>
+              <form id="directive-form" class="actions" method="post">
+                <label>项目 <select id="directive-project" required></select></label>
+                <label>指令 <select id="directive-kind">
+                  <option value="continue">继续推进</option><option value="pause">暂停</option>
+                  <option value="stop">不再推进</option><option value="handover">转交部门</option>
+                </select></label>
+                <label id="directive-note-label">条件或约束 <input id="directive-note" maxlength="1000"></label>
+                <label id="directive-until-label" hidden>暂停至 <input id="directive-until" type="datetime-local"></label>
+                <label id="directive-department-label" hidden>接手部门 <select id="directive-department">
+                  <option value="engineering">研发部</option><option value="operations">运营部</option><option value="lab">实验室</option>
+                </select></label>
+                <button>查看指令</button>
+              </form>
+            </details>
+          </div>
+        </div>
+        <aside><section><h2>今天</h2><div id="today"></div></section>
+          <section><h2>进行中</h2><div id="running"></div></section></aside>
+      </div>
+      <div class="route" id="dev" hidden>
+        <div class="primary">
+          <section class="card table-wrap" aria-label="研发项目">
+            <table>
+              <thead><tr><th>项目</th><th>状态</th><th>最近进展</th><th>下一步</th><th>会话</th></tr></thead>
+              <tbody id="projects"></tbody>
+            </table>
+            <div id="dev-discovery-status" role="status" hidden></div>
+            <p class="empty" id="projects-empty">暂无项目。</p>
+            <details id="quiet-projects" hidden><summary id="quiet-summary"></summary><div id="quiet-list"></div></details>
+          </section>
+        </div>
+        <aside><section><h2>本周</h2><div id="dev-summary"></div></section>
+          <section><h2>研发部规则</h2><div id="dev-rules"></div><a href="#/settings">查看设置</a></section></aside>
+      </div>
+      <div class="route" id="ops" hidden>
+        <div class="primary">
+          <nav id="channels" class="channels" aria-label="运营渠道"></nav>
+          <h2 id="channel-title" class="section-title">公众号流水线</h2>
+          <div class="board">
+            <section><h3>选题库</h3><p class="empty">暂无选题。</p></section>
+            <section><h3>在做</h3><p class="empty">暂无进行中的内容。</p></section>
+            <section><h3>等你确认</h3><div id="ops-pending"></div></section>
+            <section><h3>已发布</h3><div id="published"></div></section>
+          </div>
+          <section id="fixture-publications" hidden>
+            <h2 class="section-title">其他渠道的模拟发布</h2><div id="fixture-pending"></div>
+          </section>
+        </div>
+        <aside><section><h2>发布复盘</h2><div id="reach"></div></section></aside>
+      </div>
+      <div class="route" id="lab" hidden>
+        <div class="primary full">
+          <form id="idea-form" class="card composer" method="post">
+            <label class="sr-only" for="idea">记个想法</label>
+            <input id="idea" placeholder="记个想法…" maxlength="8000" required><button>记下</button>
+          </form>
+          <div class="board">
+            <section><h3>想法</h3><div id="ideas"></div></section>
+            <section><h3>调研</h3><p class="empty">暂无调研。</p></section>
+            <section><h3>验证</h3><p class="empty">暂无验证。</p></section>
+            <section><h3>等你拍板</h3><p class="empty">暂无待决定的想法。</p></section>
+          </div>
+          <p id="lab-summary" class="muted"></p>
+        </div>
+      </div>
+      <div class="route" id="settings" hidden>
+        <div class="primary settings full">
+          <section class="card"><h2>项目来源</h2>
+            <div id="settings-discovery-status" role="status" hidden></div>
+            <p class="empty" id="sources-empty">项目来源接口尚未接入。</p>
+            <form id="workspace-settings" method="post" hidden>
+              <div id="source-list"></div>
+              <label>项目目录，每行一个绝对路径 <textarea id="roots" rows="3" spellcheck="false"></textarea></label>
+              <label>会话续接窗口（天） <input id="reuse-days" type="number" min="0.041666666666666664" max="365" step="any" required></label>
+              <button>保存项目来源</button>
+            </form>
+          </section>
+          <section class="card"><h2>部门</h2><p class="empty">暂无巡检和渠道流程设置。</p></section>
+          <section class="card"><h2>汇报</h2>
+            <div id="attention"></div>
+            <form id="attention-form" method="post" hidden>
+              <label>汇报间隔（分钟） <input id="attention-interval" type="number" min="1" step="any" required></label>
+              <label>每天汇报上限 <input id="attention-limit" type="number" min="0" max="100" required></label>
+              <label>每次决定上限 <input id="attention-decisions" type="number" min="1" max="50" required></label>
+              <label>时区 <input id="attention-zone" required></label>
+              <div class="actions"><label>早报 <input id="morning-time" type="time" required></label>
+                <label>日报 <input id="evening-time" type="time" required></label></div>
+              <div class="actions"><label>免打扰开始 <input id="quiet-start" type="time"></label>
+                <label>免打扰结束 <input id="quiet-end" type="time"></label></div>
+              <button>保存汇报设置</button>
+            </form>
+          </section>
+          <section class="card"><h2>授权</h2><p class="empty">暂无统一授权设置。项目动作在秘书页确认。</p></section>
+          <section class="card"><h2>Agent 与额度</h2><div id="agent-status"></div></section>
+          <section class="card"><h2>机器</h2><div id="machine-status"></div></section>
+          <section class="card"><h2>渠道账号</h2>
+            <p class="empty" id="wechat-empty">暂无可授权的项目。</p>
+            <form id="wechat-setup" method="post" hidden>
+              <h3>公众号只读接入</h3>
+              <p class="muted">令牌保存在本机服务内存中，服务重启或令牌过期后需重新填写。</p>
+              <label>授权项目 <select id="wechat-project" required></select></label>
+              <label>公众号账号标识 <input id="wechat-account" required autocomplete="off" spellcheck="false"></label>
+              <label>Access Token <input id="wechat-secret" type="password" required autocomplete="off" spellcheck="false"></label>
+              <button>保存并授权读取</button>
+            </form>
+          </section>
+          <section class="card"><h2>本机连接</h2><button id="disconnect" class="secondary">断开</button></section>
+        </div>
+      </div>
+    </main>
+  </div>
+  <div id="feedback" hidden><p id="notice" role="status"></p><button id="retry" class="secondary" hidden>重试刷新</button></div>
+  <dialog id="approval" aria-labelledby="approval-title">
+    <h2 id="approval-title">确认动作</h2><p id="approval-summary"></p>
+    <pre id="approval-preview" class="approval-preview" aria-label="发布内容预览" hidden></pre>
+    <form method="dialog" class="actions"><button class="secondary" value="cancel" autofocus>返回</button><button value="apply">确认执行</button></form>
+  </dialog>
+  <dialog id="session-command" aria-labelledby="session-title">
+    <h2 id="session-title">续接会话</h2><p id="session-note"></p>
+    <textarea id="command" rows="3" readonly aria-label="续接命令"></textarea>
+    <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button><button type="button" id="copy-command">复制命令</button></form>
+  </dialog>
+</body>
+</html>

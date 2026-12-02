@@ -2,7 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z, ZodError } from 'zod';
-import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, ownerMessageJsonSchema } from './domain.js';
+import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, ownerMessageJsonSchema, projectDirectiveRequest } from './domain.js';
 import { CommandConflict } from './governance.js';
 import type { Governance } from './governance.js';
 import { serveOwnerDashboard } from './owner-dashboard.js';
@@ -131,6 +131,19 @@ export function controlServer(governance: Governance, config: {
         const decision = governance.command(config.ownerId, await body(request));
         return json(response, 200, decision);
       }
+      const directiveRoute = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/directives$/.exec(url.pathname);
+      if (directiveRoute && request.method === 'POST') {
+        const { directive, ...data } = projectDirectiveRequest.parse(await body(request));
+        const decision = governance.command(config.ownerId, {
+          ...data, type: 'RecordProjectDirective', projectId: directiveRoute[1], payload: directive,
+        });
+        const status = decision.verdict === 'allow' ? 200 : decision.reason === 'project_not_found' ? 404 : 409;
+        return json(response, status, decision);
+      }
+      if (directiveRoute && request.method === 'GET') {
+        const directives = governance.projectDirectives(config.ownerId, directiveRoute[1]);
+        return directives ? json(response, 200, { directives }) : json(response, 404, { error: 'project_not_found' });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/owner-messages') {
         const result = governance.recordOwnerMessage(config.ownerId, await body(request));
         return json(response, result.status === 'conflict' ? 409 : result.status === 'recorded' ? 202 : 200, result);
@@ -199,6 +212,12 @@ export function controlServer(governance: Governance, config: {
         return respondToObservation(response, result);
       }
       if (request.method === 'GET') {
+        const recent = url.searchParams.get('recent') === '1';
+        const preview = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/publications\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/preview$/.exec(url.pathname);
+        if (preview) {
+          const publication = governance.fixturePublicationPreview(config.ownerId, preview[1], preview[2]);
+          return publication ? json(response, 200, publication) : json(response, 404, { error: 'publication_not_approvable' });
+        }
         const projectExport = /^\/v1\/export-project\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.exec(url.pathname);
         if (projectExport) {
           const result = governance.exportProject(config.ownerId, projectExport[1]);
@@ -237,27 +256,34 @@ export function controlServer(governance: Governance, config: {
             return json(response, 200, { events: governance.events(config.ownerId, cursor(url)) });
           case '/v1/reports':
             return json(response, 200, { reports: governance.reports(config.ownerId, cursor(url)) });
+          case '/v1/department-reports':
+            return json(response, 200, { reports: governance.departmentReports(config.ownerId, cursor(url)) });
+          case '/v1/secretary/feed':
+            return json(response, 200, governance.secretaryFeed(config.ownerId, cursor(url), undefined, recent));
           case '/v1/briefs':
-            return json(response, 200, { briefs: governance.briefs(config.ownerId, cursor(url)) });
+            return json(response, 200, { briefs: governance.briefs(config.ownerId, cursor(url), undefined, recent) });
           case '/v1/finance':
             return json(response, 200, { receipts: governance.finance(config.ownerId, cursor(url)), shared: governance.sharedFinance(config.ownerId) });
           case '/v1/feedback':
             return json(response, 200, { feedback: governance.feedback(config.ownerId, cursor(url)) });
-          case '/v1/owner-messages':
-            return json(response, 200, { messages: governance.ownerMessages(config.ownerId, cursor(url)) });
+          case '/v1/owner-messages': {
+            const ids = url.searchParams.get('ids');
+            const requested = ids === null ? undefined : z.array(id).min(1).max(100).parse(ids.split(','));
+            return json(response, 200, { messages: governance.ownerMessages(config.ownerId, cursor(url), undefined, recent, requested) });
+          }
           case '/v1/experiment-assessments':
             return json(response, 200, { assessments: governance.experimentAssessments(config.ownerId, cursor(url)) });
           case '/v1/publication-reach':
-            return json(response, 200, { reports: governance.publicationReachReports(config.ownerId, cursor(url)) });
+            return json(response, 200, { reports: governance.publicationReachReports(config.ownerId, cursor(url), undefined, recent) });
           case '/v1/wechat/reads':
             return json(response, 200, { reads: governance.wechatReads(config.ownerId, cursor(url)) });
           case '/v1/wechat/backfills':
             return json(response, 200, { backfills: governance.wechatBackfills(config.ownerId, cursor(url)) });
           case '/v1/wechat/reach':
-            return json(response, 200, { reports: governance.wechatReachReports(config.ownerId, cursor(url)) });
+            return json(response, 200, { reports: governance.wechatReachReports(config.ownerId, cursor(url), undefined, recent) });
           case '/v1/attention':
             return json(response, 200, { policy: governance.attentionPolicy(config.ownerId),
-              digests: governance.attention(config.ownerId, cursor(url)) });
+              digests: governance.attention(config.ownerId, cursor(url), undefined, recent) });
           case '/v1/memories':
             return json(response, 200, { memories: governance.memories(config.ownerId, cursor(url)) });
         }

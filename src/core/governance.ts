@@ -1,11 +1,13 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { dshTextAction, fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, isModelText, localDeploymentRunbook, localHealthDeploymentRunbook, ownerCommandSchema,
+import { departmentReportSchema, dshTextAction, fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, isModelText, localDeploymentRunbook, localHealthDeploymentRunbook, ownerCommandSchema,
   ownerMessageConfirmationSchema, ownerMessageSchema, planningLeaseMs, planningResultSchema, systemClock, timeAfter, wechatReadRequestSchema } from './domain.js';
 import type {
   Clock, Decision, Execution, ExecutionResult, FixtureTaskKind, Goal, MeasurementRequest, MeasurementWindow, OwnerCommand, Plan, PlanningInput,
   Project, ProjectScope, PublicationReceipt, PublicationReconciliation, TaskCriterion, VerificationInput, VerificationResult,
 } from './domain.js';
 import type { Storage } from './storage.js';
+import { departmentReports, produceSecretaryBriefs, projectDepartment, projectDirectives, recordDepartmentReport,
+  recordDirective, secretaryFeed, validateDirective } from './secretary.js';
 import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
 import { assessExperiment, authorizeExperiment, experimentAdmittedCount, experimentAssessments, experimentTriggeredByReading, expiredGuardrailReadings, fixtureExperiment,
   projectExperiments } from './fixture-experiments.js';
@@ -163,8 +165,54 @@ export class Governance {
     });
   }
 
-  ownerMessages(ownerId: string, after: number, limit = 100) {
-    return ownerMessages(this.storage.db, ownerId, after, limit, false, this.clock.now());
+  ownerMessages(ownerId: string, after: number, limit = 100, recent = false, ids?: string[]) {
+    return ownerMessages(this.storage.db, ownerId, after, limit, false, this.clock.now(), undefined, recent, ids);
+  }
+
+  // Internal department command. The Owner control API only exposes reports for reading.
+  reportFromDepartment(owner: string, raw: unknown) {
+    const ownerId = id.parse(owner);
+    const report = departmentReportSchema.parse(raw);
+    const scope = { ownerId, projectId: report.projectId };
+    return this.storage.transaction(() => {
+      const now = this.clock.now();
+      const result = recordDepartmentReport(this.storage.db, scope, report, now);
+      if (result.status === 'recorded') this.recordEvent(scope, 'department.report_recorded', report.reportId,
+        { department: report.department, kind: report.kind, causationId: report.causationId }, now);
+      return result;
+    });
+  }
+
+  departmentReports(ownerId: string, after: number, limit = 100) {
+    return departmentReports(this.storage.db, ownerId, after, limit, this.clock.now());
+  }
+
+  secretaryFeed(ownerId: string, after: number, limit = 100, recent = false) {
+    return secretaryFeed(this.storage.db, ownerId, after, limit, this.clock.now(), recent);
+  }
+
+  projectDirectives(ownerId: string, projectId: string) {
+    const scope = { ownerId, projectId };
+    if (this.project(scope)) return projectDirectives(this.storage.db, scope);
+  }
+
+  produceDueSecretary(): boolean {
+    return this.storage.transaction(() => {
+      const db = this.storage.db;
+      const now = this.clock.now();
+      const expired = db.prepare(`SELECT x.owner_id AS ownerId,x.project_id AS projectId FROM project_department x
+        JOIN projects p ON p.owner_id=x.owner_id AND p.id=x.project_id WHERE x.pause_until<=? AND x.stopped_at IS NULL
+          AND p.state='paused' AND NOT EXISTS (SELECT 1 FROM responsibility_transfers t
+            WHERE t.owner_id=x.owner_id AND t.project_id=x.project_id AND t.state='pending')`).all(now) as unknown as Scope[];
+      for (const scope of expired) {
+        db.prepare('UPDATE project_department SET pause_until=NULL WHERE owner_id=? AND project_id=?').run(scope.ownerId, scope.projectId);
+        db.prepare("UPDATE projects SET state='active',version=version+1,updated_at=? WHERE owner_id=? AND id=?")
+          .run(now, scope.ownerId, scope.projectId);
+        this.recordEvent(scope, 'project.directive_pause_elapsed', scope.projectId, {}, now);
+        this.wake(scope, now, 'directive_pause_elapsed');
+      }
+      return produceSecretaryBriefs(db, now) || expired.length > 0;
+    });
   }
 
   workspaceSettings(ownerId: string) {
@@ -280,7 +328,7 @@ export class Governance {
         )
         WHERE p.owner_id=? AND p.project_id=? ORDER BY p.created_at, p.id`).all(ownerId, row.id);
       return {
-        ...fromRow(row), responsibility: this.responsibility(scope) ?? null, commitments, publications, experiments: projectExperiments(db, scope),
+        ...fromRow(row), departmentStatus: projectDepartment(db, scope) ?? null, responsibility: this.responsibility(scope) ?? null, commitments, publications, experiments: projectExperiments(db, scope),
         ...projectDeployments(db, scope),
         workRequests: projectWorkRequests(db, scope, now),
         pendingTransfer: db.prepare(`SELECT id,target_employee_id AS targetEmployeeId,expires_at AS expiresAt
@@ -1648,12 +1696,12 @@ export class Governance {
     return sharedFinance(this.storage.db, ownerId);
   }
 
-  briefs(ownerId: string, after: number, limit = 100) {
-    return projectBriefs(this.storage.db, ownerId, after, limit);
+  briefs(ownerId: string, after: number, limit = 100, recent = false) {
+    return projectBriefs(this.storage.db, ownerId, after, limit, undefined, recent);
   }
 
-  attention(ownerId: string, after: number, limit = 100) {
-    return ownerAttentionDigests(this.storage.db, ownerId, after, limit);
+  attention(ownerId: string, after: number, limit = 100, recent = false) {
+    return ownerAttentionDigests(this.storage.db, ownerId, after, limit, recent);
   }
 
   memories(ownerId: string, after: number, limit = 100) {
@@ -1668,6 +1716,16 @@ export class Governance {
 
   produceDueAttention(): boolean {
     return this.storage.transaction(() => produceOwnerAttention(this.storage.db, this.clock.now()));
+  }
+
+  fixturePublicationPreview(ownerId: string, projectId: string, publicationId: string) {
+    const db = this.storage.db;
+    const decision = pendingOwnerDecisions(db, ownerId, this.clock.now(), projectId, publicationId)[0];
+    if (!decision) return;
+    const preview = db.prepare(`SELECT r.body AS content, project.version AS projectVersion
+      FROM content_revisions r JOIN projects project ON project.owner_id=r.owner_id AND project.id=r.project_id
+      WHERE r.owner_id=? AND r.project_id=? AND r.id=?`).get(ownerId, projectId, decision.revisionId!);
+    if (preview) return { ...decision, ...preview };
   }
 
   inbox(ownerId: string) {
@@ -1690,8 +1748,8 @@ export class Governance {
     return experimentAssessments(this.storage.db, ownerId, after, limit);
   }
 
-  publicationReachReports(ownerId: string, after: number, limit = 100) {
-    return publicationReachReports(this.storage.db, ownerId, after, limit);
+  publicationReachReports(ownerId: string, after: number, limit = 100, recent = false) {
+    return publicationReachReports(this.storage.db, ownerId, after, limit, recent);
   }
 
   hasWechatGrant(ownerId: string, projectId: string, accountId: string, expectedVersion: number) {
@@ -1752,8 +1810,8 @@ export class Governance {
     return wechatBackfillHistory(this.storage.db, ownerId, after, limit);
   }
 
-  wechatReachReports(ownerId: string, after: number, limit = 100) {
-    return wechatReachReports(this.storage.db, ownerId, after, limit);
+  wechatReachReports(ownerId: string, after: number, limit = 100, recent = false) {
+    return wechatReachReports(this.storage.db, ownerId, after, limit, recent);
   }
 
   produceDueBrief(): boolean {
@@ -1933,7 +1991,8 @@ export class Governance {
     }
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
-    if (pendingTransfer && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeLocalPlanner', 'RevokeFixtureSource',
+    if (pendingTransfer && !(command.type === 'RecordProjectDirective' && command.payload.kind === 'stop')
+      && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeLocalPlanner', 'RevokeFixtureSource',
       'RevokeGitHubReleaseSource', 'RevokeDshWorkRequestMandate', 'RevokeWechatArticleRead', 'CancelWechatBackfill',
       'WithdrawProjectMemory', 'StopFixtureExperiment',
       'ReconcileDshDispatch', 'ReconcileCodexDispatch', 'ReconcileClaudeDispatch', 'RecheckFixturePublication', 'RecheckLocalDeployment'].includes(command.type)) {
@@ -2240,6 +2299,7 @@ export class Governance {
         this.recordEvent(scope, 'responsibility.transfer_cancelled', command.payload.transferId, {}, now);
         break;
       case 'ActivateCharter':
+        if (projectDepartment(db, scope)?.stoppedAt != null) return deny('project_stopped');
         if (project.state === 'paused') return deny('project_paused');
         this.activateCharter(scope, command.payload, now);
         this.clearPlanningFailure(scope);
@@ -2548,21 +2608,65 @@ export class Governance {
         if (!revokeFixtureSourceGrant(db, scope, command.payload.sourceId)) return deny('source_grant_not_found');
         this.cancelPlansUsingSource(scope, command.payload.sourceId, 'source_grant_revoked', now);
         break;
+      case 'RecordProjectDirective': {
+        const directive = command.payload;
+        const invalid = validateDirective(db, scope, directive, now);
+        if (invalid) return deny(invalid);
+        if (directive.kind === 'pause' && project.state === 'draft') return deny('project_not_activated');
+        const profile = projectDepartment(db, scope);
+        if (directive.kind === 'handover' && directive.payload.department === profile?.department) return deny('department_unchanged');
+        if (directive.kind === 'pause' || directive.kind === 'stop') {
+          const stoppedAt = directive.kind === 'stop' ? now : null;
+          const pauseUntil = directive.kind === 'pause' ? directive.expiresAt ?? null : null;
+          db.prepare(`INSERT INTO project_department(owner_id,project_id,stopped_at,pause_until) VALUES (?,?,?,?)
+            ON CONFLICT(owner_id,project_id) DO UPDATE SET stopped_at=excluded.stopped_at,pause_until=excluded.pause_until`)
+            .run(ownerId, projectId, stoppedAt, pauseUntil);
+          if (project.state === 'active') this.pauseProject(scope, now);
+          if (directive.kind === 'stop') {
+            this.cancelQueuedForGoal(scope, null, 'project_stopped', now);
+            db.prepare('DELETE FROM wakeups WHERE owner_id=? AND project_id=?').run(ownerId, projectId);
+          }
+        } else if (directive.kind === 'continue') {
+          db.prepare('UPDATE project_department SET stopped_at=NULL,pause_until=NULL WHERE owner_id=? AND project_id=?')
+            .run(ownerId, projectId);
+          if (project.state === 'paused') db.prepare("UPDATE projects SET state='active' WHERE owner_id=? AND id=?").run(ownerId, projectId);
+        } else if (directive.kind === 'handover') {
+          db.prepare(`INSERT INTO project_department(owner_id,project_id,department) VALUES (?,?,?)
+            ON CONFLICT(owner_id,project_id) DO UPDATE SET department=excluded.department`)
+            .run(ownerId, projectId, directive.payload.department);
+          db.prepare('UPDATE responsibilities SET generation=generation+1, updated_at=? WHERE owner_id=? AND project_id=?')
+            .run(now, ownerId, projectId);
+        }
+        if (directive.kind === 'stop' || directive.kind === 'handover') {
+          db.prepare('UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND project_id=? AND superseded_at IS NULL')
+            .run(now, ownerId, projectId);
+        }
+        recordDirective(db, scope, command.commandId, directive, now);
+        this.recordEvent(scope, 'project.directive_recorded', command.commandId, { kind: directive.kind, sourceReportId: directive.sourceReportId }, now);
+        break;
+      }
       case 'PauseProject':
         if (project.state !== 'active') return deny('project_not_active');
-        db.prepare(`UPDATE projects SET state='paused' WHERE owner_id=? AND id=?`).run(ownerId, projectId);
-        db.prepare('UPDATE responsibilities SET generation=generation+1, updated_at=? WHERE owner_id=? AND project_id=?')
-          .run(now, ownerId, projectId);
-        this.requestDshStops(scope, null, 'project_paused', now);
+        this.pauseProject(scope, now);
         break;
       case 'ResumeProject':
+        if (projectDepartment(db, scope)?.stoppedAt != null) return deny('project_stopped');
         if (project.state !== 'paused') return deny('project_not_paused');
-        db.prepare(`UPDATE projects SET state='active' WHERE owner_id=? AND id=?`).run(ownerId, projectId);
+        db.prepare('UPDATE project_department SET pause_until=NULL WHERE owner_id=? AND project_id=?').run(ownerId, projectId);
+        db.prepare("UPDATE projects SET state='active' WHERE owner_id=? AND id=?").run(ownerId, projectId);
         break;
     }
     db.prepare('UPDATE projects SET version=version+1, updated_at=? WHERE owner_id=? AND id=?')
       .run(now, ownerId, projectId);
     return { verdict: 'allow', reason: 'applied', entityVersion: project.version + 1 };
+  }
+
+  private pauseProject(scope: Scope, now: number) {
+    const db = this.storage.db;
+    db.prepare("UPDATE projects SET state='paused' WHERE owner_id=? AND id=?").run(scope.ownerId, scope.projectId);
+    db.prepare('UPDATE responsibilities SET generation=generation+1, updated_at=? WHERE owner_id=? AND project_id=?')
+      .run(now, scope.ownerId, scope.projectId);
+    this.requestDshStops(scope, null, 'project_paused', now);
   }
 
   private cancelPlansUsingSource(scope: Scope, sourceId: string, reason: string, now: number) {
@@ -2623,6 +2727,7 @@ export class Governance {
 
   private wake({ ownerId, projectId }: Scope, dueAt: number, reason: string) {
     const db = this.storage.db;
+    if (projectDepartment(db, { ownerId, projectId })?.stoppedAt != null) return;
     const current = db.prepare('SELECT reasons FROM wakeups WHERE owner_id=? AND project_id=? AND pending=1')
       .get(ownerId, projectId);
     const reasons = current ? JSON.parse(String(current.reasons)) as string[] : [];
