@@ -1512,6 +1512,11 @@ export class Governance {
     return publicationReachReports(this.storage.db, ownerId, after, limit);
   }
 
+  hasWechatGrant(ownerId: string, projectId: string, accountId: string, expectedVersion: number) {
+    const scope = { ownerId, projectId };
+    return this.project(scope)?.version === expectedVersion && !!wechatGrant(this.storage.db, scope, accountId);
+  }
+
   async readWechatArticles(ownerId: string, raw: unknown, adapter?: WechatReader) {
     const request = wechatReadRequestSchema.parse(raw);
     const { accountId, publishedOn } = request;
