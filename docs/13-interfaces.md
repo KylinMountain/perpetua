@@ -23,6 +23,12 @@ source 标识包含 IntegrationInstance。一次被接受的收件可按各项�
 
 微信公众号只读统计由 daemon 通过 `PERPETUA_WECHAT_ACCOUNT_ID` 和 `PERPETUA_WECHAT_ACCESS_TOKEN` 配置。Owner 用 `GrantWechatArticleRead` 将 `accountId` 绑定到项目，`RevokeWechatArticleRead` 结束采集授权。`perpetual employee wechat-read FILE` 接收 `projectId`、`accountId`、`publishedOn`（北京时间的发布日期），通过官方接口读取这一日发布的图文及其累计统计。`wechat-reads [AFTER_SEQUENCE]` 返回版本化文章清单与证据摘要。无凭据、接口错误、延迟和缺失读数分别处理。凭据只配置到 daemon。[官方图文发表总数据](https://developers.weixin.qq.com/doc/subscription/api/wedata/news/api_getarticletotaldetail.html)
 
+桌面 Owner 工作台连接本机 Employee 后，选择已激活的项目，在「公众号只读接入」中填写账号标识和 Access Token，点击「保存并授权读取」。设置接口 `POST /v1/wechat/setup` 需要 Owner 控制令牌和项目当前版本。保存时在本机建立读取配置，返回项目与账号标识。凭据仅保存在守护进程内存，服务重启或令牌过期后可在同一入口重填。已有项目授权沿用原版本，排队补拉可继续使用更新后的令牌。
+
+`ScheduleWechatBackfill` 提交 `backfillId`、`accountId`、`beginOn`、`endOn`，后台从起始日到结束日逐日只读补拉。`wechat-backfills [AFTER_SEQUENCE]` 显示下一待完成日、重试与阻塞原因。接口明确为当前的空文章列表可确认该日完成。若已返回文章却没有统计明细，或任一已返回统计日缺少阅读人数，任务停留在同一发表日并保留快照，原因记为 `wechat_read_users_missing`。明确报告的零阅读可通过；分享、收藏等可选字段缺失时继续保留未知值。延迟和时效未报告的响应留存证据并继续等待。授权错误立即阻塞，普通失败有限重试。Owner 可用 `ResumeWechatBackfill` 或 `CancelWechatBackfill` 提交 `backfillId`。授权轮换或撤销取消旧任务。
+
+`DiagnoseWechatArticleReach` 使用 `accountId`、`target`、`baseline`、`windowDays`（1–30）、`cohortEvidenceDigest` 和 `expectedRevision`（首次为 0）。文章选择器包含 `publishedOn` 和 `articleId`。Owner 提供可比受众证据及同账号的历史文章。报告按北京时间核对同龄累计阅读人数，引用所用来源快照与版本。`perpetual employee wechat-reach [AFTER_SEQUENCE]` 可查历史报告及数据缺口。
+
 Owner 用 `perpetual employee owner-message FILE` 提交 `messageId`、`threadId`、`text`、`projectCandidates` 和可选 `attachmentDigests`、`intent`、`clarifiesMessageId`。当前意图支持暂停、恢复、项目预算和优先级。澄清消息必须属于同一会话。用 `confirm-owner-message FILE` 明确提交 `messageId` 和原 `proposalDigest`，`owner-messages [AFTER_SEQUENCE]` 可查处理历史。`employee schema owner-message` 和 `employee schema owner-message-confirmation` 可导出契约。
 
 Employee daemon 的本机监听地址根路径提供 Owner 工作台。输入 `PERPETUA_CONTROL_TOKEN` 后，页面读取 `/v1/status` 和 `/v1/inbox`，并通过 `/v1/owner-messages/confirm` 提交对话确认。没有令牌时只能访问静态界面资源。
@@ -32,6 +38,10 @@ Employee daemon 的本机监听地址根路径提供 Owner 工作台。输入 `P
 Owner 用 `ConfigureGitHubReleaseSource` 配置 GitHub 公开 Release 轮询，提交 `sourceId`、`repository`（`owner/repo`）、`intervalMs`（至少 300000）和 `maxAgeMs`。`RevokeGitHubReleaseSource` 停止采集，`RebaselineGitHubReleaseSource` 显式恢复有覆盖缺口的来源，两者提交 `sourceId`。三条命令都需要项目当前版本。`perpetual employee sources` 显示 `kind: github_releases`、仓库、健康状态、最近检查时间、下次轮询和本地游标。证据通过 `perpetual employee observations` 查询。
 
 本机 DSH 文本派发处于 unknown 时，Owner 可通过 `ReconcileDshDispatch` 提交核对结论。使用状态查询返回的 `dispatchId`、`operationId` 和本地核对证据的 SHA-256 `evidenceDigest`。证实进程停止时提交 `finding: { kind: 'process_stopped' }`。用量确认则单独提交 `finding: { kind: 'fixture_usage_verified', usedUnits: 0 }`，模拟用量允许 0 或 1。裁决记录证据摘要和 Owner 确认，保留原派发的 unknown 状态。
+
+Codex 文本派发异常中断后，Owner 可提交 `ReconcileCodexDispatch`。命令携带状态查询返回的 `dispatchId`、`operationId`、停止证据的 SHA-256 `evidenceDigest` 与 `finding: { kind: "process_stopped" }`。确认停止后释放本机槽位，原派发保留 unknown 状态，用量预留仍待对账。后续任务按原有授权、额度和预算重新检查。
+
+若守护进程在记账前退出，启动时会先核验仍在运行的派发是否已保存完整用量回执。完整回执按原操作 ID 结算并核验输出。输出摘要不匹配时仍登记真实用量，结果标记验收失败。缺失或无法通过校验的回执继续进入未知状态。
 
 Owner 可用 `ReplaceFixturePublication` 修订尚未启动的渠道发布意图。提交原 `publicationId`、新 `replacementId`、`revisionId`、`content` 和 `expiresAt`。系统沿用目标、渠道和测量窗口，原意图取消与新提议创建同事务。新提议按新的摘要审批。
 
@@ -69,6 +79,8 @@ Owner 用 `RecordLocalPlanningAllowance` 录入多个项目共享的本机规划
 
 Owner 用 `RecordFinanceReceipt` 登记项目财务回执。`sourceId` 与 `receiptId` 在 Owner 范围内标识同一回执，`revision` 从 1 连续递增。每版记录 `currency`、`kind`（`income`、`direct_cost`、`income_refund` 或 `cost_refund`）、`occurredAt`、`evidenceDigest` 和 `reading`。已知金额用非负整数最小货币单位 `amountMinor`，未知金额使用 `quality: unknown`。`perpetual employee finance [AFTER_SEQUENCE]` 按游标读取历史版本。项目状态和经营报告按币种汇总最新版本，金额以十进制字符串保存精度，未知记录数与已知净额单列。
 
+可在新建的 `direct_cost` 回执中用 `codexUsage: {operationId, evidenceDigest}` 关联同一项目的用量证据。操作 ID 与用量摘要取自 `codex.turn_metered` 事件。回执顶层的 `evidenceDigest` 则记录账单来源。每个回合最多关联一条直接费用回执，连续更正须保留同一关联。金额未知时可先登记，收到金额后用下一版本更正。组合订阅账单仍使用共享账单接口。
+
 Owner 用 `RecordCustomerFeedback` 登记已有项目的反馈摘要，提交 `feedbackId`、`sourceId`、`externalRefDigest`、`evidenceDigest`、`observedAt`、`topic` 和 `summary`。使用去标识的简述。入库过滤常见邮箱、号码、IPv4、链接和若干凭据格式。`ReviewCustomerFeedback` 接收 `feedbackId`、`revision`、`disposition`、`reason`，首次裁决从 1 开始，暂缓可续审。`perpetual employee feedback [AFTER_SEQUENCE]` 按收件游标返回最新裁决，裁决变化也可从 `events` 读取。投诉、退款和对外承诺单列在 Owner 收件箱。
 
 共享账单用 `RecordSharedFinanceReceipt`。参数沿用回执标识、币种、时间、证据和读数，使用 `allocations` 提交每个项目的 `projectId` 和 `amountMinor`。请求所属项目用于授权与审计，费用按明细归属。每次更正提交该版本的完整分摊。未知金额的账单使用空分摊。`perpetual employee finance` 返回历史分摊，以及 `shared` 中按币种汇总的已知总额、已分摊金额、待分摊余额和未知账单数。项目状态和经营报告将 `allocatedCostMinor` 单列。
@@ -83,6 +95,8 @@ Owner 用 `RecordProjectMemory` 记录有来源的项目事实或假设。命令
 
 Owner 用 `RecordExperienceCandidate` 从已验收的同项目成果记录经验候选。命令携带 `memoryId`、`sourceOutcomeId`、`text` 和 `validUntil`。复核用 `ReviewExperienceCandidate`，需提供候选登记后同项目同目标版本的验收 `evaluationId`、`verdict` 和 Owner 提供的 `countercheckDigest`。通过的验收支持 `validated`，失败的验收支持 `rejected`。经验只有在复核通过、仍有效且来源目标版本仍匹配时才进入规划上下文。历史状态与来源可通过 `memories` 查看。
 `RequestWorkspaceSnapshot` 使用项目当前 `expectedVersion`，接收 `goalId`、`revision`（40 位 Git 提交 SHA-1）、毫秒时间戳 `expiresAt` 和 `files`。`files` 包含 1–8 个不重复的 `{path, sha256}`，总内容上限 32 KiB。仓库取项目登记的工作区，必须位于守护进程配置的 `PERPETUA_WORKSPACE_ROOT` 下，并使用有独立 `.git` 目录的本机仓库。成功时 `workspace.snapshot_verified` 记录受管产物引用及验收摘要。内容保存在本机产物目录，按项目产物敏感信息处理。
+
+`RequestCodexText` 使用项目当前 `expectedVersion`，接收 `goalId`、`prompt`、`expectedSha256` 和毫秒时间戳 `expiresAt`。授权包括将 `prompt` 发送给本机 CLI 所登录的提供商。可选的 `snapshot: {artifactRef, evidenceDigest}` 显式授权一并发送该快照的提交号、相对路径及 UTF-8 文件内容。两个字段取自同项目、同一目标版本的 `workspace.snapshot_verified` 事件。启动前核对产物原始字节摘要，读取失败时取消派发并释放预留。验收对模型最后回复去除首尾空白后计算 SHA-256。`codex.turn_metered` 关联受管产物、输出验收和运行用量。一个派发结算一个项目执行单位，token 回执供后续计量和对账。
 
 ## 存储
 SQLite WAL 单写者，迁移、备份与失败停止。权威表按 04 聚合建立；另有 inbox,outbox,wakeups,command_receipts,audit_events,action_intents,usage_ledger,resource_grants,schema_migrations,publication_receipts,measurement_specs,control_incarnations,node_enrollment_tokens,node_event_receipts,service_observations,report_revisions。避免重复权威字段；投影可重建。项目/owner 复合 FK；idempotency、source/eventId、dispatch task/attempt、event identity tuple、approval consumption、publication intent、measurement subject/window/metricVersion、usage provider/account/receipt、artifact scope/digest 唯一；active responsibility accountable owner、active cycle generation 唯一。指标 key 必含 subjectRef、窗口、维度、源 revision；读取最新有效版本不累加更正。账本整数非负上限，退款/更正独立类型。秘密仅 secretRef。

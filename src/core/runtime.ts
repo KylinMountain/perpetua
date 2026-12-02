@@ -11,19 +11,23 @@ import type { Governance } from './governance.js';
 import type { LocalModelPlanner } from './local-planner.js';
 import { applyLocalDeployment, verifyLocalDeployment } from './local-deployments.js';
 import type { LocalDeploymentProbe } from './local-deployments.js';
-import { captureWorkspaceSnapshot, verifiedWorkspaceSnapshot } from './workspace-snapshot.js';
+import { captureWorkspaceSnapshot, snapshotText, verifiedWorkspaceSnapshot } from './workspace-snapshot.js';
 import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
+import { verifyCodexText } from './codex-text.js';
+import type { CodexQuotaReading } from './codex-quota.js';
 
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[];
   memories: ProjectMemory[] };
 type Planner = (snapshot: Snapshot, signal: AbortSignal) => Promise<Plan | { wait: string }>;
-export type AdapterControl = { signal?: AbortSignal; recordSession(sessionId: string): boolean };
-type Adapter = { start(execution: Execution, control: AdapterControl): Promise<ExecutionResult> };
+type SnapshotInput = { digest: string; text: string };
+export type AdapterControl = { signal?: AbortSignal; snapshot?: SnapshotInput; recordSession(sessionId: string): boolean };
+type Adapter = { start(execution: Execution, control: AdapterControl): Promise<ExecutionResult>;
+  readSnapshot?(ref: NonNullable<Execution['codexSnapshot']>): Promise<SnapshotInput | undefined> };
 type Verifier = { verify(input: VerificationInput): Promise<VerificationResult> };
 
 const maxArtifactBytes = 65_536;
 type FixtureArtifact = { value?: unknown; publication?: PublicationReceipt; metric?: MetricReceipt;
-  dshReceipt?: { operationId: string; epoch: number; sessionId: string }; workspaceSnapshot?: unknown };
+  dshReceipt?: { operationId: string; epoch: number; sessionId: string }; workspaceSnapshot?: unknown; codexText?: unknown };
 
 async function readFixture(directory: string, ref: string) {
   const file = await open(join(directory, id.parse(ref)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -47,6 +51,12 @@ async function readFixture(directory: string, ref: string) {
 function samePublication(actual: PublicationReceipt | undefined, expected: PublicationReceipt): boolean {
   return actual?.channelId === expected.channelId && actual.revisionDigest === expected.revisionDigest
     && actual.externalId === expected.externalId && actual.publishedAt === expected.publishedAt;
+}
+
+export async function readCodexSnapshot(directory: string, ref: NonNullable<Execution['codexSnapshot']>): Promise<SnapshotInput | undefined> {
+  const { data, artifact } = await readFixture(directory, ref.artifactRef);
+  const digest = createHash('sha256').update(data).digest('hex');
+  if (digest === ref.evidenceDigest) return { digest, text: snapshotText(artifact?.workspaceSnapshot) };
 }
 
 export const fixturePlanner: Planner = async ({ goals, authorizedGoalIds }) => {
@@ -99,6 +109,11 @@ export class FixtureVerifier implements Verifier {
       const { data, artifact } = await readFixture(this.directory, input.artifactRef);
       const evidenceHash = createHash('sha256').update(data).digest('hex');
       const mismatch = { verdict: 'failed' as const, reason: 'criteria_mismatch' as const, evidenceHash };
+      if (input.criteria.kind === 'codexText') {
+        const proof = verifyCodexText(artifact?.codexText, input.artifactRef, input.criteria.expectedSha256);
+        if (!proof) return mismatch;
+        return proof.matches ? { verdict: 'accepted', evidenceHash, codexUsage: proof.usage } : { ...mismatch, codexUsage: proof.usage };
+      }
       if (input.criteria.kind === 'workspaceSnapshot') return verifiedWorkspaceSnapshot(artifact?.workspaceSnapshot, input.criteria.request)
         ? { verdict: 'accepted', evidenceHash } : mismatch;
       if (input.criteria.kind === 'fixturePublication') {
@@ -137,6 +152,13 @@ export async function recoverDshCompletions(governance: Governance, ownerId: str
   }
 }
 
+// Call before generic lease recovery, while holding the daemon directory lock.
+export async function recoverCodexCompletions(governance: Governance, ownerId: string, verifier: FixtureVerifier): Promise<void> {
+  for (const input of governance.pendingCodexCompletions(ownerId)) {
+    governance.submitRecoveredCodexCompletion(input, await verifier.verify(input));
+  }
+}
+
 export class Runtime {
   constructor(
     private readonly governance: Governance,
@@ -146,6 +168,7 @@ export class Runtime {
     private readonly executionWorkers = 2,
     private readonly planningTimeoutMs = 20_000,
     private readonly localModel?: { ownerId: string; plan: LocalModelPlanner },
+    private readonly readCodexQuota?: (signal?: AbortSignal) => Promise<CodexQuotaReading | undefined>,
   ) {
     if (!Number.isSafeInteger(planningTimeoutMs) || planningTimeoutMs < 1 || planningTimeoutMs >= planningLeaseMs) {
       throw new RangeError('Planning timeout must be positive and shorter than the planning lease');
@@ -182,11 +205,17 @@ export class Runtime {
   private async execute(signal?: AbortSignal): Promise<boolean> {
     const execution = this.governance.claimExecution();
     if (!execution) return false;
-    if (!this.governance.authorizeExecution(execution)) return true;
-    const stop = execution.dshText ? new AbortController() : undefined;
+    const snapshot = execution.codexSnapshot ? await this.adapter.readSnapshot?.(execution.codexSnapshot).catch(() => undefined) : undefined;
+    const inputReady = !execution.codexSnapshot || snapshot !== undefined;
+    const quota = execution.codexText && inputReady && this.readCodexQuota ? await this.readCodexQuota(signal).catch(() => undefined) : undefined;
+    if (signal?.aborted && execution.codexText) return false;
+    if (!this.governance.authorizeExecution(execution, quota, snapshot?.digest)) return true;
+    const stop = execution.dshText || execution.codexText ? new AbortController() : undefined;
     const watcher = stop && setInterval(() => {
       try {
-        if (!this.governance.dshExecutionMayContinue(execution)) stop.abort();
+        const permitted = execution.codexText ? this.governance.codexExecutionMayContinue(execution)
+          : this.governance.dshExecutionMayContinue(execution);
+        if (!permitted) stop.abort();
       } catch {
         stop.abort();
       }
@@ -195,7 +224,7 @@ export class Runtime {
     let result: ExecutionResult;
     try {
       result = await this.adapter.start(execution, {
-        signal: executionSignal, recordSession: sessionId => this.governance.recordDshSession(execution, sessionId),
+        signal: executionSignal, snapshot, recordSession: sessionId => this.governance.recordDshSession(execution, sessionId),
       });
     } catch {
       result = { state: 'unknown' };
@@ -265,7 +294,7 @@ export class Runtime {
     return true;
   }
 
-  async run(signal: AbortSignal, observeSource?: (signal: AbortSignal) => Promise<boolean>): Promise<void> {
+  async run(signal: AbortSignal, observeSources: ((signal: AbortSignal) => Promise<boolean>)[] = []): Promise<void> {
     const failure = new AbortController();
     const stopping = AbortSignal.any([signal, failure.signal]);
     const worker = async (step: () => Promise<boolean>) => {
@@ -289,7 +318,7 @@ export class Runtime {
       ...Array.from({ length: this.executionWorkers }, () => worker(() => this.execute(stopping))),
       worker(() => this.verify()), worker(() => this.reconcilePublication()),
       worker(() => this.reconcileDeployment()),
-      ...(observeSource ? [worker(() => observeSource(stopping))] : []),
+      ...observeSources.map(observe => worker(() => observe(stopping))),
     ]);
     for (const result of results) if (result.status === 'rejected') throw result.reason;
   }

@@ -52,6 +52,8 @@ const workspaceSelection = z.strictObject({
   revision: z.string().regex(/^[a-f0-9]{40}$/), files: z.array(workspaceFileSchema).min(1).max(8) });
 export const workspaceSnapshotRequestSchema = workspaceSelection.extend({ repository: z.string().min(1).max(2048) });
 export type WorkspaceSnapshotRequest = z.infer<typeof workspaceSnapshotRequestSchema>;
+const snapshotRef = z.strictObject({ artifactRef: id, evidenceDigest: sha256 });
+export type SnapshotRef = z.infer<typeof snapshotRef>;
 export const ownerMessageSchema = z.strictObject({
   messageId: id, threadId: id, text: description, projectCandidates: z.array(id).max(8),
   attachmentDigests: z.array(sha256).max(8).default([]), clarifiesMessageId: id.optional(),
@@ -61,6 +63,7 @@ export const ownerMessageSchema = z.strictObject({
 });
 export const ownerMessageConfirmationSchema = z.strictObject({ messageId: id, proposalDigest: sha256 });
 export const wechatReadRequestSchema = z.strictObject({ projectId: id, accountId: id, publishedOn: z.iso.date() });
+const wechatArticleSelector = z.strictObject({ publishedOn: z.iso.date(), articleId: z.string().regex(/^\d{1,24}_\d{1,8}$/) });
 export function ownerMessageJsonSchema(confirmation = false) {
   return z.toJSONSchema(confirmation ? ownerMessageConfirmationSchema : ownerMessageSchema, { io: 'input', target: 'draft-2020-12' });
 }
@@ -76,6 +79,9 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
   existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('RequestWorkspaceSnapshot'), payload: workspaceSelection.extend({ goalId: id, expiresAt: positive }) }),
+  existing.extend({ type: z.literal('RequestCodexText'), payload: z.strictObject({
+    goalId: id, prompt: description, expectedSha256: sha256, expiresAt: positive, snapshot: snapshotRef.optional(),
+  }) }),
   existing.extend({ type: z.literal('RecordCustomerFeedback'), payload: z.strictObject({
     feedbackId: id, sourceId: id, externalRefDigest: sha256, evidenceDigest: sha256, observedAt: nat,
     topic: z.enum(['bug', 'feature_request', 'question', 'complaint', 'refund', 'external_commitment']), summary: description.max(1000),
@@ -150,6 +156,7 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     kind: z.enum(['income', 'direct_cost', 'income_refund', 'cost_refund']), evidenceDigest: sha256,
     reading: z.discriminatedUnion('quality', [z.strictObject({ quality: z.literal('known'), amountMinor: nat }),
       z.strictObject({ quality: z.literal('unknown') })]),
+    codexUsage: z.strictObject({ operationId: id, evidenceDigest: sha256 }).optional(),
   }) }),
   existing.extend({ type: z.literal('RecordSharedFinanceReceipt'), payload: financeReceiptInput.extend({
     allocations: z.array(z.strictObject({ projectId: id, amountMinor: positive })).max(100),
@@ -168,6 +175,9 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
       z.strictObject({ kind: z.literal('fixture_usage_verified'), usedUnits: nat.max(1) }),
     ]),
   }) }),
+  existing.extend({ type: z.literal('ReconcileCodexDispatch'), payload: z.strictObject({
+    dispatchId: id, operationId: id, evidenceDigest: sha256, finding: z.strictObject({ kind: z.literal('process_stopped') }),
+  }) }),
   existing.extend({ type: z.literal('GrantFixtureSource'), payload: z.strictObject({ sourceId: id, maxAgeMs: positive }) }),
   existing.extend({ type: z.literal('RevokeFixtureSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('ConfigureGitHubReleaseSource'), payload: z.strictObject({
@@ -175,6 +185,15 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   }) }),
   existing.extend({ type: z.literal('GrantWechatArticleRead'), payload: z.strictObject({ accountId: id }) }),
   existing.extend({ type: z.literal('RevokeWechatArticleRead'), payload: z.strictObject({ accountId: id }) }),
+  existing.extend({ type: z.literal('ScheduleWechatBackfill'), payload: z.strictObject({
+    backfillId: id, accountId: id, beginOn: z.iso.date(), endOn: z.iso.date(),
+  }) }),
+  existing.extend({ type: z.literal('ResumeWechatBackfill'), payload: z.strictObject({ backfillId: id }) }),
+  existing.extend({ type: z.literal('CancelWechatBackfill'), payload: z.strictObject({ backfillId: id }) }),
+  existing.extend({ type: z.literal('DiagnoseWechatArticleReach'), payload: z.strictObject({
+    accountId: id, target: wechatArticleSelector, baseline: z.array(wechatArticleSelector).min(1).max(20),
+    windowDays: positive.max(30), cohortEvidenceDigest: sha256, expectedRevision: nat,
+  }) }),
   existing.extend({ type: z.literal('RevokeGitHubReleaseSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('RebaselineGitHubReleaseSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('PauseProject'), payload: z.strictObject({}) }),
@@ -244,6 +263,7 @@ export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId:
   | { kind: 'fixtureMeasurement'; request: MeasurementRequest }
   | { kind: 'localDeployment'; request: LocalDeploymentRequest }
   | { kind: 'workspaceSnapshot'; request: WorkspaceSnapshotRequest; charterRevision: number; expiresAt: number }
+  | { kind: 'codexText'; expectedSha256: string; charterRevision: number; expiresAt: number; snapshot?: SnapshotRef }
   | { kind: 'fixtureWorkRequest'; requestId: string; expected: string }
   | (Extract<Criterion, { kind: 'dshText' }> & { workRequestId: string })
   | { kind: 'fixtureCommitment'; expected: string; commitmentId: string }
@@ -312,6 +332,8 @@ export type Execution = ProjectScope & {
   leaseOwner: string;
   placement: { nodeId: string; capabilityVersion: string };
   dshText?: true;
+  codexText?: true;
+  codexSnapshot?: SnapshotRef;
   instruction: string;
   publication?: { channelId: string; revisionDigest: string };
   measurement?: MeasurementRequest;
@@ -333,10 +355,13 @@ export type VerificationInput = ProjectScope & {
 
 export type PublicationReconciliation = VerificationInput & { checks: number; checkDueAt: number };
 
+type CodexUsage = { input_tokens: number; output_tokens: number; cached_input_tokens: number };
 export type VerificationResult =
   | { verdict: 'accepted'; evidenceHash: string; publication?: PublicationReceipt; metric?: MetricReceipt;
+    codexUsage?: CodexUsage;
     deployment?: LocalDeploymentRequest; deploymentHealthDigest?: string }
-  | { verdict: 'failed'; reason: 'artifact_missing' | 'invalid_artifact' | 'criteria_mismatch' | 'process_health_unverified'; evidenceHash?: string };
+  | { verdict: 'failed'; reason: 'artifact_missing' | 'invalid_artifact' | 'criteria_mismatch' | 'process_health_unverified';
+    evidenceHash?: string; codexUsage?: CodexUsage };
 
 export const systemClock: Clock = { now: Date.now };
 

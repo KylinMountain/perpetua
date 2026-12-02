@@ -13,10 +13,12 @@ import { checkStagedRestore } from './recovery-check.js';
 import { localFixtureNode } from './local-placement.js';
 import { loopbackModelPlanner } from './local-planner.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
-import { FixtureAdapter, FixtureVerifier, fixturePlanner, recoverDshCompletions, Runtime } from './runtime.js';
+import { FixtureAdapter, FixtureVerifier, fixturePlanner, readCodexSnapshot, recoverCodexCompletions, recoverDshCompletions, Runtime } from './runtime.js';
 import { Storage } from './storage.js';
 import { wechatReader } from './wechat-article-reader.js';
 import { configuredWorkspaceSnapshot, workspaceSnapshotNode } from './workspace-snapshot.js';
+import { codexTextNode, configuredCodexText, runCodexText } from './codex-text.js';
+import { readCodexQuota } from './codex-quota.js';
 
 const usage = `perpetual employee start [PORT]
 perpetual employee backup DIRECTORY
@@ -35,6 +37,8 @@ perpetual employee experiment-assessments [AFTER_SEQUENCE]
 perpetual employee publication-reach [AFTER_SEQUENCE]
 perpetual employee wechat-read JSON_FILE
 perpetual employee wechat-reads [AFTER_SEQUENCE]
+perpetual employee wechat-backfills [AFTER_SEQUENCE]
+perpetual employee wechat-reach [AFTER_SEQUENCE]
 perpetual employee owner-message|confirm-owner-message JSON_FILE
 perpetual employee owner-messages [AFTER_SEQUENCE]
 perpetual employee export-project PROJECT_ID
@@ -43,7 +47,7 @@ Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PE
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
 PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
 PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT,
-PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN, PERPETUA_WORKSPACE_ROOT`;
+PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN, PERPETUA_WORKSPACE_ROOT, PERPETUA_CODEX_BIN`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -84,6 +88,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
   }
   const dshText = configuredDshText();
   const workspace = configuredWorkspaceSnapshot(ownerId, process.env.PERPETUA_WORKSPACE_ROOT);
+  const codex = configuredCodexText(process.env.PERPETUA_CODEX_BIN);
   const wechatAccount = process.env.PERPETUA_WECHAT_ACCOUNT_ID;
   const wechatToken = process.env.PERPETUA_WECHAT_ACCESS_TOKEN;
   if ((wechatAccount === undefined) !== (wechatToken === undefined)) throw new Error('Set the WeChat account and access token together');
@@ -111,25 +116,35 @@ async function start(path: string, port: number, ownerId: string, token: string)
   try {
     storage = await Storage.open(path);
     if (stopping) return;
-    const governance = new Governance(storage, systemClock,
-      workspaceSnapshotNode(localFixtureNode(slots, projects, ownerId, dshText !== undefined, requireGrants === '1'), workspace),
-      healthProbe, workspace);
+    const fixtureNode = localFixtureNode(slots, projects, ownerId, dshText !== undefined, requireGrants === '1');
+    const node = codexTextNode(workspaceSnapshotNode(fixtureNode, workspace), codex);
+    const governance = new Governance(storage, systemClock, node, healthProbe, workspace);
     const artifacts = join(directory, 'employee-artifacts');
+    const verifier = new FixtureVerifier(artifacts, healthProbe);
     await recoverDshCompletions(governance, ownerId, artifacts);
+    await recoverCodexCompletions(governance, ownerId, verifier);
     governance.recover();
     if (stopping) return;
     const fixture = new FixtureAdapter(artifacts, systemClock, workspace);
     const dshAdapter = dshText ? new DshTextAdapter(dshText, join(directory, 'employee-dsh-state'), artifacts) : undefined;
     const runtime = new Runtime(governance, fixturePlanner, {
-      start: (execution, control) => execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution, control),
-    }, new FixtureVerifier(artifacts, healthProbe), slots, undefined, localPlanner);
-    server = controlServer(governance, { ownerId, token, dsh, wechat });
+      readSnapshot: ref => readCodexSnapshot(artifacts, ref),
+      start: (execution, control) => {
+        if (execution.codexText) return codex ? runCodexText(artifacts, codex, execution, control.signal, control.snapshot?.text) : Promise.resolve({ state: 'unknown' });
+        return execution.dshText && dshAdapter ? dshAdapter.start(execution, control) : fixture.start(execution, control);
+      },
+    }, verifier, slots, undefined, localPlanner,
+    codex ? signal => readCodexQuota(codex, signal) : undefined);
+    const control = { ownerId, token, dsh, wechat };
+    server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
     const closed = once(server, 'close');
     print({ kind: 'employee.listening', address: server.address() });
     if (stopping) server.close();
-    const run = runtime.run(controller.signal, signal => observeGitHubReleases(governance, ownerId, signal));
+    const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal)];
+    observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
+    const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
       stop();
       throw error;
@@ -228,6 +243,12 @@ export async function employee([action, argument, eventPath]: string[]): Promise
       break;
     case 'wechat-reads':
       route = `wechat/reads?after=${encodeURIComponent(argument ?? '0')}`;
+      break;
+    case 'wechat-backfills':
+      route = `wechat/backfills?after=${encodeURIComponent(argument ?? '0')}`;
+      break;
+    case 'wechat-reach':
+      route = `wechat/reach?after=${encodeURIComponent(argument ?? '0')}`;
       break;
     case 'ingest':
       if (!argument || !eventPath) throw new Error('Specify a fixture source ID and event JSON file');

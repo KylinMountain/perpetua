@@ -26,7 +26,10 @@ import { feedbackReceipts, pendingSupportReviews, recordCustomerFeedback, review
 import { ownerMessageReceipt, ownerMessages, recordOwnerMessage } from './owner-messages.js';
 import { diagnosePublicationReach, publicationReachReports, recordPublicationEngagement } from './publication-reach.js';
 import { saveWechatRead, validWechatReadDate, wechatGrant, wechatReadHistory } from './wechat-article-reader.js';
-import type { WechatReader } from './wechat-article-reader.js';
+import type { WechatReadGrant, WechatReader, WechatReadResult } from './wechat-article-reader.js';
+import { cancelWechatBackfillsForGrant, claimWechatBackfill, finishWechatBackfill, scheduleWechatBackfill,
+  wechatBackfillHistory } from './wechat-backfill.js';
+import { diagnoseWechatReach, wechatReachReports } from './wechat-reach.js';
 import type { WorkRequestRow } from './work-requests.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
@@ -38,6 +41,8 @@ import { claimGitHubReleasePoll, configureGitHubReleaseSource, finishGitHubRelea
 import type { GitHubPollClaim, GitHubPollResult } from './github-release-observer.js';
 import { snapshotRepository } from './workspace-snapshot.js';
 import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
+import { assessCodexQuota, codexQuotaCeiling } from './codex-quota.js';
+import type { CodexQuotaReading } from './codex-quota.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -72,6 +77,7 @@ type PlanningHold = { reason: string; retryAt?: number };
 type LocalPlanningAdmission = { mode: 'fixture' } | { mode: 'hold'; hold: PlanningHold }
   | { mode: 'model'; model: string; version: number };
 const leaseMs = 30_000;
+const codexLeaseMs = 45_000;
 const agingMs = 3_600_000;
 const publicationRecheckDelays = [1_000, 5_000];
 const planningRetryDelays = [5_000, 30_000];
@@ -830,11 +836,11 @@ export class Governance {
         FROM local_deployments x JOIN dispatches d ON d.task_id=x.task_id
         WHERE x.expires_at<=? AND d.state IN ('queued','claimed')`).all(now) as unknown as (Scope & { id: string; taskId: string })[];
       for (const expired of expiredDeployments) this.cancelQueued(expired, expired.id, expired.taskId, 'deployment_expired', now);
-      const expiredSnapshots = db.prepare(`SELECT d.owner_id AS ownerId,d.project_id AS projectId,d.id,d.task_id AS taskId
+      const expiredLocalTasks = db.prepare(`SELECT d.owner_id AS ownerId,d.project_id AS projectId,d.id,d.task_id AS taskId
         FROM dispatches d JOIN tasks t ON t.id=d.task_id WHERE d.state IN ('queued','claimed')
-        AND json_extract(t.criteria,'$.kind')='workspaceSnapshot' AND json_extract(t.criteria,'$.expiresAt')<=?`)
+        AND json_extract(t.criteria,'$.kind') IN ('workspaceSnapshot','codexText') AND json_extract(t.criteria,'$.expiresAt')<=?`)
         .all(now) as unknown as (Scope & { id: string; taskId: string })[];
-      for (const expired of expiredSnapshots) this.cancelQueued(expired, expired.id, expired.taskId, 'workspace_snapshot_expired', now);
+      for (const expired of expiredLocalTasks) this.cancelQueued(expired, expired.id, expired.taskId, 'authorization_expired', now);
       const expiredWork = db.prepare(`UPDATE work_requests SET expired_at=? WHERE expired_at IS NULL AND evaluation_id IS NULL
         AND cancelled_at IS NULL AND response IS NOT 'rejected' AND deadline<=?
         RETURNING owner_id AS ownerId,project_id AS projectId,id,task_id AS taskId`).all(now, now) as unknown as
@@ -883,12 +889,20 @@ export class Governance {
           SELECT 1 FROM dispatches r JOIN tasks busy ON busy.id=r.task_id
           LEFT JOIN local_placements occupied ON occupied.dispatch_id=r.id
           WHERE r.owner_id=d.owner_id AND r.project_id=d.project_id AND r.state='unknown'
-            AND (json_extract(busy.criteria,'$.kind')<>'dshText' OR occupied.state IS NULL)
+            AND (occupied.state IS NULL OR (
+              json_extract(busy.criteria,'$.kind')<>'dshText'
+              AND (json_extract(busy.criteria,'$.kind')<>'codexText' OR occupied.state<>'released')
+            ))
         ) ORDER BY min(3, p.priority + max(0, (? - t.created_at)/?)) DESC, t.created_at, t.id`)
         .all(now, agingMs) as unknown as DispatchRow[];
+      const codexBusy = queued.some(row => row.task_kind === 'codexText') && !!db.prepare(`SELECT 1 FROM dispatches d
+        JOIN tasks t ON t.id=d.task_id LEFT JOIN local_placements placement ON placement.dispatch_id=d.id
+        WHERE json_extract(t.criteria,'$.kind')='codexText' AND (d.state IN ('claimed','running')
+          OR (d.state='unknown' AND placement.state='release_pending')) LIMIT 1`).get();
       for (const row of queued) {
         const scope = { ownerId: row.owner_id, projectId: row.project_id };
         if (!acceptsLocalTask(offer, scope, row.task_kind)) continue;
+        if (row.task_kind === 'codexText' && codexBusy) continue;
         if (!this.currentAuthority(scope, row, now)) {
           this.cancelQueued(scope, row.id, row.task_id, 'authorization_changed', now);
           continue;
@@ -900,7 +914,7 @@ export class Governance {
         const grantVersion = access.grant?.version ?? null;
         holdLocalPlacement(db, scope, row.id, offer, now, grantVersion);
         db.prepare(`UPDATE dispatches SET state='claimed', lease_epoch=?, lease_expires_at=?, lease_owner=?
-          WHERE id=?`).run(epoch, timeAfter(now, leaseMs), this.leaseOwner, row.id);
+          WHERE id=?`).run(epoch, timeAfter(now, row.task_kind === 'codexText' ? codexLeaseMs : leaseMs), this.leaseOwner, row.id);
         const placement = { nodeId: offer.nodeId, capabilityVersion: offer.capabilityVersion };
         this.recordEvent(scope, 'dispatch.claimed', row.id, { epoch, ...placement, grantVersion }, now);
         const publication = this.publication(scope, 'task_id', row.task_id);
@@ -910,6 +924,8 @@ export class Governance {
         return { ...scope, dispatchId: row.id, operationId: row.operation_id, epoch,
           leaseOwner: this.leaseOwner, placement, instruction: row.instruction,
           ...(row.task_kind === 'dshText' ? { dshText: true } : {}),
+          ...(row.task_kind === 'codexText' ? { codexText: true } : {}),
+          ...(criteria.kind === 'codexText' && criteria.snapshot ? { codexSnapshot: criteria.snapshot } : {}),
           ...(publication ? { publication: { channelId: publication.channel_id, revisionDigest: publication.revision_digest } } : {}),
           ...(measurement ? { measurement: this.measurementRequest(measurement) } : {}),
           ...(deployment ? { deployment: deploymentRequest(deployment) } : {}),
@@ -919,7 +935,7 @@ export class Governance {
     });
   }
 
-  authorizeExecution(execution: Execution): boolean {
+  authorizeExecution(execution: Execution, codexQuota?: CodexQuotaReading, snapshotDigest?: string): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
       const now = this.clock.now();
@@ -931,6 +947,7 @@ export class Governance {
           execution.epoch, execution.leaseOwner, now) as DispatchRow | undefined;
       if (!row || execution.leaseOwner !== this.leaseOwner || row.instruction !== execution.instruction) return false;
       if ((row.task_kind === 'dshText') !== (execution.dshText === true)) return false;
+      if ((row.task_kind === 'codexText') !== (execution.codexText === true)) return false;
       const placement = localPlacement(db, execution, row.id);
       if (placement?.state !== 'held' || placement.nodeId !== execution.placement.nodeId
         || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
@@ -944,6 +961,12 @@ export class Governance {
       const criteria = JSON.parse(row.criteria) as TaskCriterion;
       const snapshot = criteria.kind === 'workspaceSnapshot' ? criteria.request : undefined;
       if (JSON.stringify(snapshot) !== JSON.stringify(execution.workspaceSnapshot)) return false;
+      const attachment = criteria.kind === 'codexText' ? criteria.snapshot : undefined;
+      if (JSON.stringify(attachment) !== JSON.stringify(execution.codexSnapshot)) return false;
+      if (attachment && attachment.evidenceDigest !== snapshotDigest) {
+        this.cancelQueued(execution, row.id, row.task_id, 'codex_snapshot_unavailable', now);
+        return false;
+      }
       if (!this.currentAuthority(execution, row, now)) {
         this.cancelQueued(execution, row.id, row.task_id, 'authorization_changed', now);
         return false;
@@ -966,11 +989,19 @@ export class Governance {
       const reservation = db.prepare("SELECT 1 FROM reservations WHERE dispatch_id=? AND state='held' AND amount=?")
         .get(row.id, row.reserve_units);
       if (!reservation) throw new Error('Claimed execution has no matching reservation');
+      if (row.task_kind === 'codexText') {
+        const quota = assessCodexQuota(codexQuota, now);
+        this.recordEvent(execution, 'codex.quota_checked', row.id, { ...quota, ceilingPercent: codexQuotaCeiling }, now);
+        if (quota.status !== 'available') {
+          this.cancelQueued(execution, row.id, row.task_id, `codex_quota_${quota.status}`, now);
+          return false;
+        }
+      }
       db.prepare("UPDATE dispatches SET state='running', launch_committed_at=? WHERE id=?").run(now, row.id);
       db.prepare("UPDATE tasks SET state='running', updated_at=? WHERE id=?").run(now, row.task_id);
       if (publication) this.setPublicationState(execution, publication.id, 'publishing');
       this.recordEvent(execution, 'dispatch.launch_committed', row.id,
-        { operationId: row.operation_id, epoch: row.lease_epoch }, now);
+        { operationId: row.operation_id, epoch: row.lease_epoch, ...(attachment ? { snapshot: attachment } : {}) }, now);
       return true;
     });
   }
@@ -998,6 +1029,10 @@ export class Governance {
       const criteria = JSON.parse(row.criteria) as Extract<TaskCriterion, { kind: 'workspaceSnapshot' }>;
       return criteria.expiresAt > now && this.responsibility(scope)?.charterRevision === criteria.charterRevision
         && snapshotRepository(this.workspace, scope.ownerId, this.project(scope)?.workspace ?? '') === criteria.request.repository;
+    }
+    if (row.task_kind === 'codexText') {
+      const criteria = JSON.parse(row.criteria) as Extract<TaskCriterion, { kind: 'codexText' }>;
+      return criteria.expiresAt > now && this.responsibility(scope)?.charterRevision === criteria.charterRevision;
     }
     if (row.task_kind === 'localDeployment') {
       const deployment = localDeployment(this.storage.db, scope, 'task_id', row.task_id);
@@ -1084,6 +1119,7 @@ export class Governance {
       const now = this.clock.now();
       db.prepare('UPDATE wakeups SET claim_expires_at=? WHERE claim_token IS NOT NULL').run(now);
       db.exec('UPDATE github_release_sources SET claim_token=NULL,claim_expires_at=NULL WHERE claim_token IS NOT NULL');
+      db.exec('UPDATE wechat_read_backfills SET claim_token=NULL,claim_expires_at=NULL WHERE claim_token IS NOT NULL');
       db.prepare("UPDATE dispatches SET lease_expires_at=? WHERE state IN ('claimed','running')").run(now);
       this.expireExecutions(now);
     });
@@ -1101,6 +1137,39 @@ export class Governance {
     return rows.map(({ nodeId, capabilityVersion, sessionId, ...row }) => ({
       sessionId, execution: { ...row, placement: { nodeId, capabilityVersion }, dshText: true as const },
     }));
+  }
+
+  pendingCodexCompletions(ownerId: string): VerificationInput[] {
+    const rows = this.storage.db.prepare(`SELECT t.id AS taskId,t.owner_id AS ownerId,t.project_id AS projectId,t.criteria,
+      d.id AS dispatchId,d.operation_id AS artifactRef FROM tasks t JOIN dispatches d ON d.task_id=t.id
+      WHERE d.owner_id=? AND d.state='running' AND d.launch_committed_at IS NOT NULL AND t.state='running'
+      AND json_extract(t.criteria,'$.kind')='codexText' ORDER BY d.id`).all(ownerId) as unknown as
+      (Omit<VerificationInput, 'criteria'> & { criteria: string })[];
+    return rows.map(row => ({ ...row, criteria: JSON.parse(row.criteria) }));
+  }
+
+  submitRecoveredCodexCompletion(input: VerificationInput, result: VerificationResult): boolean {
+    if (input.criteria.kind !== 'codexText' || !result.codexUsage || !/^[a-f0-9]{64}$/.test(result.evidenceHash ?? '')) return false;
+    const db = this.storage.db;
+    return this.storage.transaction(() => {
+      const row = db.prepare(`SELECT 1 FROM dispatches d JOIN tasks t ON t.id=d.task_id
+        JOIN reservations r ON r.dispatch_id=d.id AND r.state='held' AND r.amount=1
+        JOIN local_placements pl ON pl.dispatch_id=d.id AND pl.state='held'
+        WHERE d.id=? AND d.owner_id=? AND d.project_id=? AND d.operation_id=? AND t.id=? AND t.criteria=?
+          AND d.state='running' AND d.launch_committed_at IS NOT NULL AND t.state='running'`)
+        .get(input.dispatchId, input.ownerId, input.projectId, input.artifactRef, input.taskId, JSON.stringify(input.criteria));
+      if (!row) return false;
+      const now = this.clock.now();
+      db.prepare("UPDATE dispatches SET state='succeeded',artifact_ref=?,lease_expires_at=NULL,lease_owner=NULL WHERE id=?")
+        .run(input.artifactRef, input.dispatchId);
+      db.prepare("UPDATE tasks SET state='verifying',updated_at=? WHERE id=?").run(now, input.taskId);
+      db.prepare("UPDATE reservations SET state='settled',used=1 WHERE dispatch_id=?").run(input.dispatchId);
+      setLocalPlacementState(db, input, input.dispatchId, 'released', now);
+      this.recordCodexEvaluation(input, result, now);
+      this.recordEvent(input, 'codex.completion_recovered', input.dispatchId,
+        { operationId: input.artifactRef, evidenceDigest: result.evidenceHash }, now);
+      return true;
+    });
   }
 
   private markUnknown(scope: Scope, dispatchId: string, taskId: string, now: number, localStopped = false): void {
@@ -1154,6 +1223,24 @@ export class Governance {
     return !!row && this.dshMandateIsCurrent(execution, row.taskId, row, now) && this.dshNodeGrantIsCurrent(execution, now);
   }
 
+  codexExecutionMayContinue(execution: Execution): boolean {
+    const now = this.clock.now();
+    const db = this.storage.db;
+    const row = db.prepare(`SELECT d.*,t.goal_id,t.goal_version,t.plan_id,t.mandate_version,t.reserve_units,t.instruction,t.criteria,
+      'codexText' AS task_kind,NULL AS commitment_id FROM dispatches d JOIN tasks t ON t.id=d.task_id
+      WHERE d.id=? AND d.owner_id=? AND d.project_id=? AND d.operation_id=? AND d.lease_epoch=? AND d.lease_owner=?
+      AND d.lease_expires_at>? AND d.state='running' AND json_extract(t.criteria,'$.kind')='codexText'
+      AND NOT EXISTS (SELECT 1 FROM responsibility_transfers x WHERE x.owner_id=d.owner_id AND x.project_id=d.project_id AND x.state='pending')`)
+      .get(execution.dispatchId, execution.ownerId, execution.projectId, execution.operationId, execution.epoch, execution.leaseOwner, now) as DispatchRow | undefined;
+    if (!row || this.project(execution)?.state !== 'active' || !this.currentAuthority(execution, row, now)) return false;
+    const offer = this.localNode(now);
+    const placement = localPlacement(db, execution, row.id);
+    const access = localProjectGrant(db, execution, offer, now);
+    return isFreshLocalOffer(offer, now) && acceptsLocalTask(offer, execution, 'codexText') && access.slots > 0
+      && placement?.state === 'held' && placement.capabilityVersion === offer.capabilityVersion
+      && placement.grantVersion === (access.grant?.version ?? null) && this.hasBudget(execution, 0);
+  }
+
   private dshNodeGrantIsCurrent(execution: Execution, now: number): boolean {
     const db = this.storage.db;
     const offer = this.localNode(now);
@@ -1199,11 +1286,13 @@ export class Governance {
           execution.epoch, execution.leaseOwner, now);
       if (!row) return false;
       if ((row.kind === 'dshText') !== (execution.dshText === true)) return false;
+      if ((row.kind === 'codexText') !== (execution.codexText === true)) return false;
       const placement = localPlacement(db, execution, execution.dispatchId);
       if (placement?.state !== 'held' || placement.nodeId !== execution.placement.nodeId
         || placement.capabilityVersion !== execution.placement.capabilityVersion) return false;
       const taskId = String(row.taskId);
-      if (row.stop_requested_at !== null || (execution.dshText && (!this.dshNodeGrantIsCurrent(execution, now)
+      if (row.stop_requested_at !== null || (execution.codexText && !this.codexExecutionMayContinue(execution))
+        || (execution.dshText && (!this.dshNodeGrantIsCurrent(execution, now)
         || !this.dshMandateIsCurrent(execution, taskId, {
           goal_id: String(row.goal_id), mandate_version: Number(row.mandate_version), reserve_units: Number(row.reserve_units),
         }, now)))) {
@@ -1222,7 +1311,7 @@ export class Governance {
         return true;
       }
       if (result.state === 'unknown' || (execution.dshText && !row.dsh_session_id) || result.artifactRef !== execution.operationId
-        || !Number.isSafeInteger(result.used) || result.used < 0) {
+        || !Number.isSafeInteger(result.used) || result.used < 0 || (execution.codexText && result.used !== 1)) {
         this.markUnknown(execution, execution.dispatchId, taskId, now, result.state === 'unknown' && result.localStopped === true);
         return true;
       }
@@ -1389,6 +1478,15 @@ export class Governance {
     return evaluationId;
   }
 
+  private recordCodexEvaluation(input: VerificationInput, result: VerificationResult, now: number): void {
+    const verdict = result.verdict === 'accepted' && !result.codexUsage
+      ? { verdict: 'failed' as const, reason: 'invalid_codex_receipt' } : result;
+    const evaluationId = this.recordEvaluation(input, verdict, result.evidenceHash, now);
+    if (result.codexUsage) this.recordEvent(input, 'codex.turn_metered', input.taskId,
+      { evaluationId, artifactRef: input.artifactRef, evidenceDigest: result.evidenceHash, usage: result.codexUsage }, now);
+    this.wake(input, now, 'evaluation_recorded');
+  }
+
   submitVerification(input: VerificationInput, result: VerificationResult): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
@@ -1399,6 +1497,10 @@ export class Governance {
         .get(input.taskId, input.ownerId, input.projectId, input.dispatchId, input.artifactRef);
       if (!row) return false;
       const now = this.clock.now();
+      if (row.kind === 'codexText') {
+        this.recordCodexEvaluation(input, result, now);
+        return true;
+      }
       const deployment = localDeployment(db, input, 'task_id', input.taskId);
       if (deployment) {
         if (this.validLocalDeploymentResult(input, deployment, result)) this.verifyDeployment(input, deployment, result, now);
@@ -1540,6 +1642,11 @@ export class Governance {
     return publicationReachReports(this.storage.db, ownerId, after, limit);
   }
 
+  hasWechatGrant(ownerId: string, projectId: string, accountId: string, expectedVersion: number) {
+    const scope = { ownerId, projectId };
+    return this.project(scope)?.version === expectedVersion && !!wechatGrant(this.storage.db, scope, accountId);
+  }
+
   async readWechatArticles(ownerId: string, raw: unknown, adapter?: WechatReader) {
     const request = wechatReadRequestSchema.parse(raw);
     const { accountId, publishedOn } = request;
@@ -1556,16 +1663,45 @@ export class Governance {
         return { status: 'denied' as const, reason: 'wechat_read_grant_changed' };
       }
       if (result.status !== 'observed') return result;
-      const capturedAt = this.clock.now();
-      const receipt = saveWechatRead(db, { ...scope, accountId, publishedOn, version: Number(grant.version) }, result, capturedAt);
-      if (receipt.changed) this.recordEvent(scope, 'wechat.articles_observed', accountId,
-        { publishedOn, revision: receipt.revision, sourceDigest: result.sourceDigest, freshness: result.snapshot.freshness }, capturedAt);
-      return { status: receipt.changed ? 'recorded' as const : 'duplicate' as const, sequence: receipt.sequence, revision: receipt.revision };
+      return this.captureWechatRead({ ...scope, accountId, publishedOn, version: Number(grant.version) }, result, this.clock.now());
     });
+  }
+
+  private captureWechatRead(read: WechatReadGrant, result: Extract<WechatReadResult, { status: 'observed' }>, now: number) {
+    const receipt = saveWechatRead(this.storage.db, read, result, now);
+    if (receipt.changed) this.recordEvent(read, 'wechat.articles_observed', read.accountId,
+      { publishedOn: read.publishedOn, revision: receipt.revision, sourceDigest: result.sourceDigest, freshness: result.snapshot.freshness }, now);
+    return { status: receipt.changed ? 'recorded' as const : 'duplicate' as const, sequence: receipt.sequence, revision: receipt.revision };
+  }
+
+  async synchronizeWechat(ownerId: string, reader: WechatReader, stopping: AbortSignal): Promise<boolean> {
+    if (stopping.aborted) return false;
+    const db = this.storage.db;
+    const claim = this.storage.transaction(() => claimWechatBackfill(db, ownerId, reader.accountId, this.clock.now()));
+    if (!claim) return false;
+    const result = await reader.read(claim.publishedOn, this.clock.now(), stopping);
+    if (stopping.aborted) return true;
+    this.storage.transaction(() => {
+      const now = this.clock.now();
+      const next = finishWechatBackfill(db, claim, result, now);
+      if (!next) return;
+      if (result.status === 'observed') this.captureWechatRead(claim, result, now);
+      this.recordEvent(claim, 'wechat.backfill_checked', claim.backfillId,
+        { publishedOn: claim.publishedOn, ...next }, now);
+    });
+    return true;
   }
 
   wechatReads(ownerId: string, after: number, limit = 100) {
     return wechatReadHistory(this.storage.db, ownerId, after, limit);
+  }
+
+  wechatBackfills(ownerId: string, after: number, limit = 100) {
+    return wechatBackfillHistory(this.storage.db, ownerId, after, limit);
+  }
+
+  wechatReachReports(ownerId: string, after: number, limit = 100) {
+    return wechatReachReports(this.storage.db, ownerId, after, limit);
   }
 
   produceDueBrief(): boolean {
@@ -1746,11 +1882,33 @@ export class Governance {
     const pendingTransfer = db.prepare(`SELECT id FROM responsibility_transfers
       WHERE owner_id=? AND project_id=? AND state='pending'`).get(ownerId, projectId);
     if (pendingTransfer && !['CancelResponsibilityTransfer', 'DecideCommitment', 'RevokeMandate', 'RevokeLocalNode', 'RevokeLocalPlanner', 'RevokeFixtureSource',
-      'RevokeGitHubReleaseSource', 'RevokeDshWorkRequestMandate', 'RevokeWechatArticleRead', 'WithdrawProjectMemory', 'StopFixtureExperiment',
-      'ReconcileDshDispatch', 'RecheckFixturePublication', 'RecheckLocalDeployment'].includes(command.type)) {
+      'RevokeGitHubReleaseSource', 'RevokeDshWorkRequestMandate', 'RevokeWechatArticleRead', 'CancelWechatBackfill',
+      'WithdrawProjectMemory', 'StopFixtureExperiment',
+      'ReconcileDshDispatch', 'ReconcileCodexDispatch', 'RecheckFixturePublication', 'RecheckLocalDeployment'].includes(command.type)) {
       return deny('responsibility_transfer_pending');
     }
     switch (command.type) {
+      case 'RequestCodexText': {
+        const data = command.payload;
+        if (project.state !== 'active') return deny('project_not_active');
+        if (data.expiresAt <= now) return deny('codex_text_expired');
+        const goal = this.goals(scope).find(candidate => candidate.id === data.goalId && !candidate.achieved);
+        const responsibility = this.responsibility(scope);
+        if (!goal || !responsibility) return deny('codex_goal_unavailable');
+        if (data.snapshot && !db.prepare(`SELECT 1 FROM evaluations e JOIN tasks t ON t.id=e.task_id
+          WHERE e.owner_id=? AND e.project_id=? AND t.goal_id=? AND t.goal_version=? AND t.state='accepted'
+          AND json_extract(t.criteria,'$.kind')='workspaceSnapshot' AND e.verdict='accepted' AND e.artifact_ref=? AND e.evidence_hash=?`)
+          .get(ownerId, projectId, goal.id, goal.version, data.snapshot.artifactRef, data.snapshot.evidenceDigest)) return deny('codex_snapshot_unverified');
+        const offer = this.localNode(now);
+        if (!isFreshLocalOffer(offer, now) || !acceptsLocalTask(offer, scope, 'codexText')
+          || !localProjectGrant(db, scope, offer, now).slots) return deny('codex_text_unavailable');
+        if (!this.hasBudget(scope, 1)) return deny('insufficient_budget');
+        this.enqueue(scope, goal, { goalId: goal.id, instruction: data.prompt, justification: 'Owner authorized a Codex text turn', units: 1 },
+          { kind: 'codexText', expectedSha256: data.expectedSha256, charterRevision: responsibility.charterRevision, expiresAt: data.expiresAt,
+            ...(data.snapshot ? { snapshot: data.snapshot } : {}) },
+          0, now, command.commandId, 0);
+        break;
+      }
       case 'RequestWorkspaceSnapshot': {
         const data = command.payload;
         if (project.state !== 'active') return deny('project_not_active');
@@ -1779,13 +1937,51 @@ export class Governance {
           WHERE wechat_article_read_grants.project_id=excluded.project_id`).run(ownerId, projectId, accountId).changes) {
           return deny('wechat_account_scope_conflict');
         }
+        cancelWechatBackfillsForGrant(db, scope, accountId);
         break;
       }
       case 'RevokeWechatArticleRead':
         if (!db.prepare(`UPDATE wechat_article_read_grants SET revoked_at=?,version=version+1
           WHERE owner_id=? AND project_id=? AND account_id=? AND revoked_at IS NULL`)
           .run(now, ownerId, projectId, command.payload.accountId).changes) return deny('wechat_grant_not_found');
+        cancelWechatBackfillsForGrant(db, scope, command.payload.accountId);
         break;
+      case 'ScheduleWechatBackfill': {
+        const error = scheduleWechatBackfill(db, scope, command.payload, now);
+        if (error) return deny(error);
+        this.recordEvent(scope, 'wechat.backfill_scheduled', command.payload.backfillId, command.payload, now);
+        return { verdict: 'allow', reason: 'wechat_backfill_scheduled', entityVersion: project.version, unchanged: true };
+      }
+      case 'DiagnoseWechatArticleReach': {
+        const result = diagnoseWechatReach(db, scope, command.payload, now);
+        if ('reason' in result && result.reason) return deny(result.reason);
+        if ('revision' in result) {
+          this.recordEvent(scope, 'wechat.reach_diagnosed', command.payload.accountId, {
+            target: command.payload.target, windowDays: command.payload.windowDays, revision: result.revision, digest: result.digest,
+          }, now);
+        }
+        return { verdict: 'allow', reason: 'revision' in result ? 'wechat_reach_recorded' : 'wechat_reach_unchanged',
+          entityVersion: project.version, unchanged: true };
+      }
+      case 'ResumeWechatBackfill': {
+        const { backfillId } = command.payload;
+        if (!db.prepare(`UPDATE wechat_read_backfills AS q SET state='pending',attempts=0,last_reason=NULL,provider_code=NULL,due_at=?
+          WHERE owner_id=? AND project_id=? AND id=? AND state='blocked' AND EXISTS (SELECT 1 FROM wechat_article_read_grants g
+          WHERE g.owner_id=q.owner_id AND g.project_id=q.project_id AND g.account_id=q.account_id
+            AND g.version=q.grant_version AND g.revoked_at IS NULL)`).run(now, ownerId, projectId, backfillId).changes) {
+          return deny('wechat_backfill_not_resumable');
+        }
+        this.recordEvent(scope, 'wechat.backfill_resumed', backfillId, {}, now);
+        return { verdict: 'allow', reason: 'wechat_backfill_resumed', entityVersion: project.version, unchanged: true };
+      }
+      case 'CancelWechatBackfill': {
+        const { backfillId } = command.payload;
+        if (!db.prepare(`UPDATE wechat_read_backfills SET state='cancelled',last_reason='owner_cancelled',provider_code=NULL,
+          claim_token=NULL,claim_expires_at=NULL WHERE owner_id=? AND project_id=? AND id=? AND state IN ('pending','blocked')`)
+          .run(ownerId, projectId, backfillId).changes) return deny('wechat_backfill_not_cancellable');
+        this.recordEvent(scope, 'wechat.backfill_cancelled', backfillId, {}, now);
+        return { verdict: 'allow', reason: 'wechat_backfill_cancelled', entityVersion: project.version, unchanged: true };
+      }
       case 'RecordCustomerFeedback':
       case 'ReviewCustomerFeedback': {
         if (project.state === 'draft') return deny('project_not_activated');
@@ -1939,7 +2135,7 @@ export class Governance {
         }
         for (const affectedProjectId of result.projectIds) {
           this.recordEvent({ ownerId, projectId: affectedProjectId }, 'finance.receipt_recorded', command.commandId,
-            { sequence: result.sequence }, now);
+            { sequence: result.sequence, ...('codexUsage' in receipt && receipt.codexUsage ? { codexUsage: receipt.codexUsage } : {}) }, now);
         }
         return { verdict: 'allow', reason: 'finance_receipt_recorded', entityVersion: project.version, unchanged: true };
       }
@@ -2265,16 +2461,18 @@ export class Governance {
         this.recordEvent(scope, 'experience.reviewed', memoryId, { evaluationId, verdict, countercheckDigest }, now);
         break;
       }
-      case 'ReconcileDshDispatch': {
+      case 'ReconcileDshDispatch':
+      case 'ReconcileCodexDispatch': {
         const { dispatchId, operationId, evidenceDigest, finding } = command.payload;
+        const adapter = command.type === 'ReconcileCodexDispatch' ? 'codex' : 'dsh';
         const target = db.prepare(`SELECT 1 FROM dispatches d JOIN tasks t ON t.id=d.task_id
           WHERE d.owner_id=? AND d.project_id=? AND d.id=? AND d.operation_id=?
-            AND d.state='unknown' AND json_extract(t.criteria,'$.kind')='dshText'`)
-          .get(ownerId, projectId, dispatchId, operationId);
-        if (!target) return deny('unknown_dsh_dispatch_not_found');
+            AND d.state='unknown' AND json_extract(t.criteria,'$.kind')=?`)
+          .get(ownerId, projectId, dispatchId, operationId, adapter + 'Text');
+        if (!target) return deny(`unknown_${adapter}_dispatch_not_found`);
         if (finding.kind === 'process_stopped') {
           if (localPlacement(db, scope, dispatchId)?.state !== 'release_pending') {
-            return deny('dsh_capacity_not_pending');
+            return deny(`${adapter}_capacity_not_pending`);
           }
           setLocalPlacementState(db, scope, dispatchId, 'released', now);
         } else {

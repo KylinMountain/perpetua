@@ -1194,6 +1194,51 @@ const migrations = [
   CREATE TRIGGER wechat_article_read_retained BEFORE DELETE ON wechat_article_reads
   BEGIN SELECT RAISE(ABORT, 'wechat article observation is immutable'); END;
   `,
+  `
+  CREATE TABLE wechat_read_backfills (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,owner_id TEXT NOT NULL,project_id TEXT NOT NULL,id TEXT NOT NULL,account_id TEXT NOT NULL,
+    grant_version INTEGER NOT NULL CHECK(grant_version>0),begin_on TEXT NOT NULL,end_on TEXT NOT NULL,next_on TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','blocked','completed','cancelled')),due_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0),last_reason TEXT,provider_code INTEGER,checked_at INTEGER,
+    claim_token TEXT,claim_expires_at INTEGER,created_at INTEGER NOT NULL,
+    CHECK(begin_on<=next_on AND next_on<=end_on),CHECK((claim_token IS NULL)=(claim_expires_at IS NULL)),
+    CHECK(claim_token IS NULL OR state='pending'),
+    UNIQUE(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,account_id) REFERENCES wechat_article_read_grants(owner_id,project_id,account_id)
+  ) STRICT;
+  CREATE INDEX wechat_backfills_owner_cursor ON wechat_read_backfills(owner_id,sequence);
+  CREATE INDEX wechat_backfills_due ON wechat_read_backfills(owner_id,account_id,due_at) WHERE state='pending';
+  `,
+  `
+  CREATE TABLE wechat_reach_reports (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL,project_id TEXT NOT NULL,account_id TEXT NOT NULL,
+    article_id TEXT NOT NULL,published_on TEXT NOT NULL,window_days INTEGER NOT NULL CHECK(window_days BETWEEN 1 AND 30),
+    revision INTEGER NOT NULL CHECK(revision>0),digest TEXT NOT NULL,recorded_at INTEGER NOT NULL,report TEXT NOT NULL CHECK(json_valid(report)),
+    UNIQUE(owner_id,account_id,published_on,article_id,window_days,revision),
+    FOREIGN KEY(owner_id,project_id,account_id) REFERENCES wechat_article_read_grants(owner_id,project_id,account_id)
+  ) STRICT;
+  CREATE INDEX wechat_reach_reports_owner_cursor ON wechat_reach_reports(owner_id,sequence);
+  CREATE TRIGGER wechat_reach_reports_revision_guard BEFORE INSERT ON wechat_reach_reports
+  WHEN NEW.revision<>1+(SELECT coalesce(max(revision),0) FROM wechat_reach_reports WHERE owner_id=NEW.owner_id
+    AND account_id=NEW.account_id AND published_on=NEW.published_on AND article_id=NEW.article_id AND window_days=NEW.window_days)
+  BEGIN SELECT RAISE(ABORT, 'wechat reach report requires the next revision'); END;
+  CREATE TRIGGER wechat_reach_reports_immutable BEFORE UPDATE ON wechat_reach_reports
+  BEGIN SELECT RAISE(ABORT, 'wechat reach report is immutable'); END;
+  CREATE TRIGGER wechat_reach_reports_retained BEFORE DELETE ON wechat_reach_reports
+  BEGIN SELECT RAISE(ABORT, 'wechat reach report is immutable'); END;
+  `,
+  `
+  CREATE TABLE codex_finance_usage_links (
+    owner_id TEXT NOT NULL,source_id TEXT NOT NULL,receipt_id TEXT NOT NULL,operation_id TEXT NOT NULL,
+    finance_sequence INTEGER NOT NULL UNIQUE REFERENCES finance_receipts(sequence),
+    usage_sequence INTEGER NOT NULL UNIQUE REFERENCES outbox(sequence),
+    PRIMARY KEY(owner_id,source_id,receipt_id),UNIQUE(owner_id,operation_id)
+  ) STRICT;
+  CREATE TRIGGER codex_finance_usage_link_immutable BEFORE UPDATE ON codex_finance_usage_links
+  BEGIN SELECT RAISE(ABORT, 'codex finance usage link is immutable'); END;
+  CREATE TRIGGER codex_finance_usage_link_retained BEFORE DELETE ON codex_finance_usage_links
+  BEGIN SELECT RAISE(ABORT, 'codex finance usage link is immutable'); END;
+  `,
 ];
 
 export class Storage {
@@ -1230,8 +1275,17 @@ export class Storage {
               throw new Error('Database schema changed while opening. Retry.');
             }
             if (readVersions().length !== versions.length) throw new Error('Database schema changed while opening. Retry.');
+            const applied = new Set(versions);
+            // The Codex preview numbered its finance migration 38 before the
+            // WeChat migrations were integrated. Preserve its rows and timestamp.
+            if (versions.length === 38 && tables.some(row => row.name === 'codex_finance_usage_links')
+              && !tables.some(row => row.name === 'wechat_read_backfills' || row.name === 'wechat_reach_reports')) {
+              db.exec('UPDATE schema_migrations SET version=40 WHERE version=38');
+              applied.delete(38);
+              applied.add(40);
+            }
             for (const [index, sql] of migrations.entries()) {
-              if (index < versions.length) continue;
+              if (applied.has(index + 1)) continue;
               db.exec(sql);
               db.prepare('INSERT INTO schema_migrations VALUES (?, ?)').run(index + 1, Date.now());
             }
