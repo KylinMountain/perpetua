@@ -11,6 +11,8 @@ import type { Governance } from './governance.js';
 import type { LocalModelPlanner } from './local-planner.js';
 import { applyLocalDeployment, verifyLocalDeployment } from './local-deployments.js';
 import type { LocalDeploymentProbe } from './local-deployments.js';
+import { captureWorkspaceSnapshot, verifiedWorkspaceSnapshot } from './workspace-snapshot.js';
+import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
 
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[];
   memories: ProjectMemory[] };
@@ -21,7 +23,7 @@ type Verifier = { verify(input: VerificationInput): Promise<VerificationResult> 
 
 const maxArtifactBytes = 65_536;
 type FixtureArtifact = { value?: unknown; publication?: PublicationReceipt; metric?: MetricReceipt;
-  dshReceipt?: { operationId: string; epoch: number; sessionId: string } };
+  dshReceipt?: { operationId: string; epoch: number; sessionId: string }; workspaceSnapshot?: unknown };
 
 async function readFixture(directory: string, ref: string) {
   const file = await open(join(directory, id.parse(ref)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -58,9 +60,11 @@ export const fixturePlanner: Planner = async ({ goals, authorizedGoalIds }) => {
 };
 
 export class FixtureAdapter implements Adapter {
-  constructor(private readonly directory: string, private readonly clock: Clock = systemClock) {}
+  constructor(private readonly directory: string, private readonly clock: Clock = systemClock,
+    private readonly workspace?: WorkspaceSnapshotConfig) {}
 
-  async start(execution: Execution): Promise<ExecutionResult> {
+  async start(execution: Execution, control?: AdapterControl): Promise<ExecutionResult> {
+    if (execution.workspaceSnapshot) return captureWorkspaceSnapshot(this.directory, execution, this.workspace, control?.signal);
     if (execution.deployment) return applyLocalDeployment(this.directory, execution);
     if (execution.dshText) return { state: 'unknown', localStopped: true };
     try {
@@ -95,6 +99,8 @@ export class FixtureVerifier implements Verifier {
       const { data, artifact } = await readFixture(this.directory, input.artifactRef);
       const evidenceHash = createHash('sha256').update(data).digest('hex');
       const mismatch = { verdict: 'failed' as const, reason: 'criteria_mismatch' as const, evidenceHash };
+      if (input.criteria.kind === 'workspaceSnapshot') return verifiedWorkspaceSnapshot(artifact?.workspaceSnapshot, input.criteria.request)
+        ? { verdict: 'accepted', evidenceHash } : mismatch;
       if (input.criteria.kind === 'fixturePublication') {
         const publication = artifact?.publication;
         return publication?.channelId === input.criteria.channelId && publication.revisionDigest === input.criteria.revisionDigest

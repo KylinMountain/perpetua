@@ -82,6 +82,8 @@ Owner 用 `GrantLocalNode` 为活跃或暂停项目配置本机节点授权，�
 Owner 用 `RecordProjectMemory` 记录有来源的项目事实或假设。命令携带 `memoryId`、`kind`、`text`、`observedAt`、`validUntil`、`evidenceDigest`，以及可选的同项目 `supersedesId`。通过 `perpetual employee memories [AFTER_SEQUENCE]` 查询。规划接收同项目最近 20 条有效记录，派发会复核引用的记录是否仍有效。Owner 用 `WithdrawProjectMemory` 清除当前库中的正文并保留审计元数据。已导出备份及派生产物的保留策略独立处理。
 
 Owner 用 `RecordExperienceCandidate` 从已验收的同项目成果记录经验候选。命令携带 `memoryId`、`sourceOutcomeId`、`text` 和 `validUntil`。复核用 `ReviewExperienceCandidate`，需提供候选登记后同项目同目标版本的验收 `evaluationId`、`verdict` 和 Owner 提供的 `countercheckDigest`。通过的验收支持 `validated`，失败的验收支持 `rejected`。经验只有在复核通过、仍有效且来源目标版本仍匹配时才进入规划上下文。历史状态与来源可通过 `memories` 查看。
+`RequestWorkspaceSnapshot` 使用项目当前 `expectedVersion`，接收 `goalId`、`revision`（40 位 Git 提交 SHA-1）、毫秒时间戳 `expiresAt` 和 `files`。`files` 包含 1–8 个不重复的 `{path, sha256}`，总内容上限 32 KiB。仓库取项目登记的工作区，必须位于守护进程配置的 `PERPETUA_WORKSPACE_ROOT` 下，并使用有独立 `.git` 目录的本机仓库。成功时 `workspace.snapshot_verified` 记录受管产物引用及验收摘要。内容保存在本机产物目录，按项目产物敏感信息处理。
+
 ## 存储
 SQLite WAL 单写者，迁移、备份与失败停止。权威表按 04 聚合建立；另有 inbox,outbox,wakeups,command_receipts,audit_events,action_intents,usage_ledger,resource_grants,schema_migrations,publication_receipts,measurement_specs,control_incarnations,node_enrollment_tokens,node_event_receipts,service_observations,report_revisions。避免重复权威字段；投影可重建。项目/owner 复合 FK；idempotency、source/eventId、dispatch task/attempt、event identity tuple、approval consumption、publication intent、measurement subject/window/metricVersion、usage provider/account/receipt、artifact scope/digest 唯一；active responsibility accountable owner、active cycle generation 唯一。指标 key 必含 subjectRef、窗口、维度、源 revision；读取最新有效版本不累加更正。账本整数非负上限，退款/更正独立类型。秘密仅 secretRef。
 完整机器可读 JSON Schema、SQL migrations、状态转换 guard 与 contract fixtures 是 M0/对应专业阶段交付，不声称此文已是可运行 schema。

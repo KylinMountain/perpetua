@@ -44,6 +44,14 @@ const metricReading = z.discriminatedUnion('quality', [
 ]);
 const request = z.strictObject({ commandId: id, projectId: id, version: z.literal(1) });
 const existing = request.extend({ expectedVersion: positive });
+export const workspaceFileSchema = z.strictObject({
+  path: z.string().max(160).regex(/^(?!(?:\.{1,2}|\.git)(?:\/|$))[A-Za-z0-9_.-]+(?:\/(?!(?:\.{1,2}|\.git)(?:\/|$))[A-Za-z0-9_.-]+)*$/i),
+  sha256,
+});
+const workspaceSelection = z.strictObject({
+  revision: z.string().regex(/^[a-f0-9]{40}$/), files: z.array(workspaceFileSchema).min(1).max(8) });
+export const workspaceSnapshotRequestSchema = workspaceSelection.extend({ repository: z.string().min(1).max(2048) });
+export type WorkspaceSnapshotRequest = z.infer<typeof workspaceSnapshotRequestSchema>;
 export const ownerMessageSchema = z.strictObject({
   messageId: id, threadId: id, text: description, projectCandidates: z.array(id).max(8),
   attachmentDigests: z.array(sha256).max(8).default([]), clarifiesMessageId: id.optional(),
@@ -67,6 +75,7 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('ActivateCharter'), payload: charterInput }),
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
   existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
+  existing.extend({ type: z.literal('RequestWorkspaceSnapshot'), payload: workspaceSelection.extend({ goalId: id, expiresAt: positive }) }),
   existing.extend({ type: z.literal('RecordCustomerFeedback'), payload: z.strictObject({
     feedbackId: id, sourceId: id, externalRefDigest: sha256, evidenceDigest: sha256, observedAt: nat,
     topic: z.enum(['bug', 'feature_request', 'question', 'complaint', 'refund', 'external_commitment']), summary: description.max(1000),
@@ -234,6 +243,7 @@ export type LocalDeploymentRequest = {
 export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId: string; revisionDigest: string }
   | { kind: 'fixtureMeasurement'; request: MeasurementRequest }
   | { kind: 'localDeployment'; request: LocalDeploymentRequest }
+  | { kind: 'workspaceSnapshot'; request: WorkspaceSnapshotRequest; charterRevision: number; expiresAt: number }
   | { kind: 'fixtureWorkRequest'; requestId: string; expected: string }
   | (Extract<Criterion, { kind: 'dshText' }> & { workRequestId: string })
   | { kind: 'fixtureCommitment'; expected: string; commitmentId: string }
@@ -306,10 +316,12 @@ export type Execution = ProjectScope & {
   publication?: { channelId: string; revisionDigest: string };
   measurement?: MeasurementRequest;
   deployment?: LocalDeploymentRequest;
+  workspaceSnapshot?: WorkspaceSnapshotRequest;
 };
 
 export type ExecutionResult =
   | { state: 'succeeded'; used: number; artifactRef: string }
+  | { state: 'snapshot_rejected' }
   | { state: 'unknown'; localStopped?: true };
 
 export type VerificationInput = ProjectScope & {
