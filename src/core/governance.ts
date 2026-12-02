@@ -165,6 +165,11 @@ export class Governance {
     return ownerMessages(this.storage.db, ownerId, after, limit, false, this.clock.now());
   }
 
+  projectWorkspaces(ownerId: string) {
+    return this.storage.db.prepare('SELECT id, workspace FROM projects WHERE owner_id=? ORDER BY id').all(ownerId)
+      .map(row => ({ id: String(row.id), workspace: String(row.workspace) }));
+  }
+
   status(ownerId: string, projectId?: string, now = this.clock.now()) {
     const db = this.storage.db;
     const offer = this.localNode(now);
