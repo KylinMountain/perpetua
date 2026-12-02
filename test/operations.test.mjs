@@ -133,7 +133,7 @@ test('choosing a topic starts one draft and reports the result to the secretary'
 test('a written draft asks the Owner before it is pushed to the draft box on the project publish host', async t => {
   const published = [];
   let outcome = { mediaId: 'media-1', images: 3 };
-  const { operations, kernel, choose, storage } = await setup(t, {
+  const { operations, kernel, choose, storage, clock } = await setup(t, {
     runWriter: async (_writer, directory) => {
       await writeFile(join(directory, 'final.md'), '# 稿件');
       await writeFile(join(directory, 'final.wx.html'), '<p>稿件</p>');
@@ -153,7 +153,10 @@ test('a written draft asks the Owner before it is pushed to the draft box on the
     return kernel.departmentReports('owner', 0).at(-1);
   };
 
+  const latest = () => kernel.departmentReports('owner', 0).at(-1);
+  const publication = draft => operations.overview().publications.find(item => item.draftId === draft);
   const first = await write('topic-1');
+  const firstDraft = operations.overview().drafts[0].directiveId;
   assert.deepEqual([first.kind, first.decision.recommendedOptionId], ['decision', 'publish']);
   assert.match(first.summary, /要推到公众号草稿箱吗/);
   assert.equal(first.decision.options[0].cost, '先在设置里选发布主机');
@@ -161,8 +164,12 @@ test('a written draft asks the Owner before it is pushed to the draft box on the
   assert.equal(choose(first.reportId, 'publish').verdict, 'allow');
   assert.equal(await operations.publishApproved(), true);
   assert.equal(published.length, 0);
-  assert.match(kernel.departmentReports('owner', 0).at(-1).summary, /还没给这个项目选公众号发布主机/);
-  assert.equal(operations.overview().publications[0].state, 'failed');
+  const noHost = latest();
+  assert.deepEqual([noHost.kind, noHost.decision.options.map(option => option.label)], ['decision', ['重新推送', '先不发']]);
+  assert.match(noHost.summary, /第 1 次.*还没给这个项目选公众号发布主机.*要重新推送吗/);
+  assert.deepEqual([publication(firstDraft).state, publication(firstDraft).reportId], ['waiting', noHost.reportId],
+    'a failure asks again instead of stranding the draft');
+  assert.equal(await operations.publishApproved(), false, 'the retry waits for the Owner too');
 
   assert.equal(operations.setPublishHost('wechat', 'aliyun'), 'host_not_found');
   storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
@@ -170,35 +177,40 @@ test('a written draft asks the Owner before it is pushed to the draft box on the
   assert.equal(operations.setPublishHost('wechat', 'aliyun'), 'ok');
   assert.deepEqual(operations.overview().publishHosts.map(row => ({ ...row })), [{ projectId: 'wechat', host: 'aliyun' }]);
 
-  const second = await write('topic-2');
-  assert.equal(second.decision.options[0].cost, '经 阿里云 上传');
-  assert.equal(choose(second.reportId, 'publish').verdict, 'allow');
+  assert.equal(choose(noHost.reportId, 'publish').verdict, 'allow');
   assert.equal(await operations.publishApproved(), true);
   assert.equal(await operations.publishApproved(), false);
   assert.equal(published.length, 1);
   assert.deepEqual([published[0].host, published[0].article.title], ['aliyun', '成稿标题']);
-  assert.match(published[0].directory, /drafts\/2026-11-25-topic-2$/);
+  assert.match(published[0].directory, /drafts\/2026-11-25-topic-1$/);
   assert.match(published[0].id, /^[A-Za-z0-9-]+$/);
-  const done = kernel.departmentReports('owner', 0).at(-1);
-  assert.deepEqual([done.kind, /已推到公众号草稿箱（经 阿里云，上传 3 张图片）/.test(done.summary)], ['result', true]);
-  assert.deepEqual([operations.overview().publications[0].state, operations.overview().publications[0].mediaId], ['published', 'media-1']);
+  assert.deepEqual([latest().kind, /已推到公众号草稿箱（经 阿里云，上传 3 张图片）/.test(latest().summary)], ['result', true]);
+  assert.deepEqual([publication(firstDraft).state, publication(firstDraft).mediaId], ['published', 'media-1']);
 
-  const third = await write('topic-3');
-  assert.equal(choose(third.reportId, 'hold').verdict, 'allow');
+  const second = await write('topic-2');
+  assert.equal(second.decision.options[0].cost, '经 阿里云 上传');
+  assert.equal(choose(second.reportId, 'hold').verdict, 'allow');
   assert.equal(await operations.publishApproved(), true);
   assert.equal(published.length, 1, 'holding never uploads');
   assert.equal(operations.overview().publications[0].state, 'held');
 
   outcome = new Error('公众号接口 draft/add 返回 40007：invalid media_id');
-  const fourth = await write('topic-1', '2026-11-24');
-  assert.equal(choose(fourth.reportId, 'publish').verdict, 'allow');
+  const third = await write('topic-3');
+  const thirdDraft = operations.overview().drafts.find(item => item.optionId === 'topic-3').directiveId;
+  assert.equal(choose(third.reportId, 'publish').verdict, 'allow');
   assert.equal(await operations.publishApproved(), true);
-  assert.match(kernel.departmentReports('owner', 0).at(-1).summary, /40007/);
-  assert.deepEqual([operations.overview().publications[0].state, operations.overview().publications[0].host], ['failed', 'aliyun']);
+  assert.match(latest().summary, /第 1 次.*40007/);
+  assert.equal(choose(latest().reportId, 'publish').verdict, 'allow');
+  assert.equal(await operations.publishApproved(), true);
+  assert.match(latest().summary, /第 2 次.*40007/, 'the same failure twice is still a new question');
+  assert.deepEqual([publication(thirdDraft).state, publication(thirdDraft).host, publication(thirdDraft).reportId],
+    ['waiting', 'aliyun', latest().reportId]);
 
-  storage.db.prepare("UPDATE operations_publications SET state='publishing' WHERE state='published'").run();
-  new Operations(storage.db, kernel, 'owner', {});
-  assert.ok(operations.overview().publications.every(item => item.state !== 'publishing'), 'an interrupted publish is never retried blindly');
+  storage.db.prepare("UPDATE operations_publications SET state='publishing' WHERE draft_id=?").run(thirdDraft);
+  new Operations(storage.db, kernel, 'owner', { now: () => clock.value });
+  assert.equal(publication(thirdDraft).state, 'waiting', 'an interrupted publish is never retried blindly');
+  assert.match(latest().summary, /第 3 次.*服务重启时发布被打断/);
+  assert.equal(published.length, 3);
 });
 
 test('a draft without final.md or without a writer is reported as blocked', async t => {

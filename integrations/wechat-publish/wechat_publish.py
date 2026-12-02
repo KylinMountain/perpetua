@@ -24,6 +24,8 @@ import uuid
 # PERPETUA_WECHAT_API only exists so tests can point the script at a local fake.
 API = os.environ.get('PERPETUA_WECHAT_API', 'https://api.weixin.qq.com/cgi-bin/')
 IMAGE_LIMIT = 1024 * 1024  # media/uploadimg accepts jpg/png up to 1MB
+CONTENT_LIMIT = 20000  # draft/add rejects content of 20,000 characters or more
+URL_ALLOWANCE = 140  # a mmbiz.qpic.cn image URL is about this long
 
 
 class PublishError(Exception):
@@ -93,12 +95,15 @@ def publish(directory):
         article = json.load(handle)
     with open(os.path.join(directory, 'final.wx.html'), encoding='utf-8') as handle:
         html = handle.read()
+    occurrences = [source for source in re.findall(r'<img\b[^>]*?\bsrc\s*=\s*["\']([^"\']+)["\']', html, flags=re.I)
+                   if not re.match(r'^(https?:|data:)', source, flags=re.I)]
+    local = list(dict.fromkeys(occurrences))
+    # Fail before uploading anything when the body cannot fit, counting each image path as the URL it becomes.
+    estimate = len(html) + sum(URL_ALLOWANCE - len(source) for source in occurrences)
+    if estimate >= CONTENT_LIMIT:
+        raise PublishError('正文排版后约 %d 字符，超过公众号草稿 %d 字符的上限，需要精简正文或排版样式' % (estimate, CONTENT_LIMIT))
     access = token(*credentials())
 
-    local = []
-    for source in re.findall(r'<img\b[^>]*?\bsrc\s*=\s*["\']([^"\']+)["\']', html, flags=re.I):
-        if not re.match(r'^(https?:|data:)', source, flags=re.I) and source not in local:
-            local.append(source)
     uploaded = {}
     for source in local:
         data = read(directory, source)
@@ -107,6 +112,8 @@ def publish(directory):
         uploaded[source] = call('media/uploadimg?access_token=' + access, files={'media': (source, data)})['url']
     for source, url in uploaded.items():
         html = re.sub(r'(\bsrc\s*=\s*["\'])' + re.escape(source) + r'(["\'])', lambda m: m.group(1) + url + m.group(2), html)
+    if len(html) >= CONTENT_LIMIT:
+        raise PublishError('正文换成公众号图片地址后有 %d 字符，超过 %d 字符的上限' % (len(html), CONTENT_LIMIT))
 
     cover = article.get('cover') or (local[0] if local else None)
     if not cover:

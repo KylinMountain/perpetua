@@ -6,7 +6,9 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { localImages, publishResult, publishScript, stagePublication } from '../dist/core/wechat-publish.js';
+import { chmod } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { createPublicationRunner, localImages, publishResult, publishScript, stagePublication } from '../dist/core/wechat-publish.js';
 
 const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000'
   + '1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082', 'hex');
@@ -100,4 +102,44 @@ test('the publish script uploads images and the cover, then adds one draft with 
   const article = JSON.parse(raw).articles[0];
   assert.equal(article.thumb_media_id, 'thumb-1');
   assert.equal(article.content, '<p>中文正文<img src="https://mmbiz.qpic.cn/uploaded-2.png"><img src="https://mmbiz.qpic.cn/uploaded-3.png"></p>');
+});
+
+test('src attributes with spaces around = are rewritten too', async t => {
+  const inline = 'data:image/png;base64,' + png.toString('base64');
+  const staging = await stagePublication(await draft(t, `<img src = "${inline}"><IMG SRC= 'shots/c.png'>`), { title: 'x' });
+  t.after(() => rm(staging, { recursive: true, force: true }));
+  assert.equal(await readFile(join(staging, 'final.wx.html'), 'utf8'), `<img src = "images/1-inline.png"><IMG SRC= 'images/2-c.png'>`);
+});
+
+test('publish failures say whether the host was unreachable or the remote step failed, and never crash', async t => {
+  const directory = await draft(t, '<img src="shots/big.png">');
+  // Larger than a pipe buffer, so an ssh that exits without reading makes tar hit EPIPE.
+  await writeFile(join(directory, 'shots', 'big.png'), Buffer.concat([png, randomBytes(400_000)]));
+  const bin = await mkdtemp(join(tmpdir(), 'perpetua-fake-ssh-'));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  const fake = async (name, body) => {
+    const path = join(bin, name);
+    await writeFile(path, '#!/bin/sh\n' + body + '\n');
+    await chmod(path, 0o755);
+    return path;
+  };
+  const refuse = createPublicationRunner({ ssh: await fake('refuse', 'echo "ssh: connect to host x port 22: Connection refused" >&2; exit 255') });
+  await assert.rejects(refuse('aliyun', directory, { title: 'x' }, 'd1'), /连不上发布主机 aliyun：ssh: connect to host x port 22: Connection refused/);
+  const nopython = createPublicationRunner({ ssh: await fake('nopython', 'cat >/dev/null; echo "sh: python3: command not found" >&2; exit 127') });
+  await assert.rejects(nopython('aliyun', directory, { title: 'x' }, 'd1'), /发布主机 aliyun 上执行失败（退出码 127）：sh: python3: command not found/);
+  const hang = createPublicationRunner({ ssh: await fake('hang', 'exec sleep 30'), timeoutMs: 300 });
+  await assert.rejects(hang('aliyun', directory, { title: 'x' }, 'd1'), /发布超过 .* 分钟没有结束/);
+  const ok = createPublicationRunner({ ssh: await fake('ok', 'n=$(wc -c); [ "$n" -gt 400000 ] && echo \'{"mediaId":"m1","images":1}\'') });
+  assert.deepEqual(await ok('aliyun', directory, { title: 'x' }, 'd1'), { mediaId: 'm1', images: 1 });
+  await assert.rejects(ok('-oProxyCommand=x', directory, { title: 'x' }, 'd1'), /别名不合法/);
+});
+
+test('the publish script refuses an article over the content limit before uploading anything', async t => {
+  const staging = await stagePublication(await draft(t, '<p>' + '字'.repeat(19_950) + '</p><img src="shots/c.png">'), { title: '长文' });
+  t.after(() => rm(staging, { recursive: true, force: true }));
+  const result = await new Promise(resolve => execFile('python3', [join(staging, 'wechat_publish.py'), staging],
+    { env: { PATH: process.env.PATH, HOME: staging, PERPETUA_WECHAT_API: 'http://127.0.0.1:9/' } },
+    (error, stdout) => resolve({ code: error?.code ?? 0, stdout })));
+  assert.equal(result.code, 1);
+  assert.match(JSON.parse(result.stdout).error, /超过公众号草稿 20000 字符的上限/);
 });

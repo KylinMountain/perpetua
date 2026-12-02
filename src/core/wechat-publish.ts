@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { platform, tmpdir } from 'node:os';
 import { dirname, join, normalize, sep } from 'node:path';
@@ -14,7 +14,8 @@ export type PublishRun = (host: string, directory: string, article: { title: str
 const imageLimit = 1024 * 1024;
 export const publishScript = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'integrations', 'wechat-publish', 'wechat_publish.py');
 
-const imageSources = (html: string) => [...new Set([...html.matchAll(/<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']/gi)].map(match => match[1]))];
+const imageSource = /(<img\b[^>]*?\bsrc\s*=\s*["'])([^"']+)(["'])/gi;
+const imageSources = (html: string) => [...new Set([...html.matchAll(imageSource)].map(match => match[2]))];
 
 // Images the draft box cannot fetch by itself: files next to the draft and inline data: URIs.
 export function localImages(html: string): string[] {
@@ -32,6 +33,7 @@ export async function stagePublication(directory: string, article: { title: stri
   try {
     let html = await readFile(join(directory, 'final.wx.html'), 'utf8');
     await mkdir(join(staging, 'images'), { recursive: true });
+    const staged = new Map<string, string>();
     for (const [index, source] of localImages(html).entries()) {
       let from: string, base: string;
       const inline = /^data:image\/([a-z+]+);base64,(.*)$/is.exec(source);
@@ -59,8 +61,9 @@ export async function stagePublication(directory: string, article: { title: stri
       } else if (!inline) await copyFile(from, join(staging, name));
       else await rename(from, join(staging, name));
       if (inline && from !== join(staging, name)) await rm(from, { force: true });
-      for (const quote of ['"', "'"]) html = html.split(`=${quote}${source}${quote}`).join(`=${quote}${name}${quote}`);
+      staged.set(source, name);
     }
+    html = html.replace(imageSource, (_match, open: string, source: string, close: string) => open + (staged.get(source) ?? source) + close);
     await writeFile(join(staging, 'final.wx.html'), html);
     await writeFile(join(staging, 'article.json'), JSON.stringify({ title: article.title }));
     await copyFile(publishScript, join(staging, 'wechat_publish.py'));
@@ -80,26 +83,48 @@ export function publishResult(stdout: string): { mediaId: string; images: number
   return { mediaId: parsed.mediaId, images: typeof parsed.images === 'number' ? parsed.images : 0 };
 }
 
-export const runPublication: PublishRun = async (host, directory, article, id, signal) => {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(host)) throw new Error('发布主机别名不合法。');
-  if (!/^[A-Za-z0-9-]{1,80}$/.test(id)) throw new Error('稿件 ID 不合法。');
-  const staging = await stagePublication(directory, article);
-  try {
-    const remote = `d="$HOME/.perpetua/publish/${id}"; rm -rf "$d" && mkdir -p "$d" && tar -C "$d" -xf - && python3 "$d/wechat_publish.py" "$d"`;
-    const tar = spawn('tar', ['-C', staging, '-cf', '-', '.'], { signal });
-    const ssh = spawn('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '--', host, remote], { signal });
-    tar.stdout.pipe(ssh.stdin);
-    let stdout = '', stderr = '';
-    ssh.stdout.on('data', chunk => { stdout += chunk; });
-    ssh.stderr.on('data', chunk => { stderr += chunk; });
-    tar.on('error', () => ssh.kill());
-    const code = await new Promise<number | null>((resolve, reject) => {
-      ssh.on('error', reject);
-      ssh.on('close', resolve);
-    });
-    if (code !== 0 && !stdout.trim()) throw new Error(`连不上发布主机 ${host}：` + (stderr.trim().split('\n').at(-1) ?? '').slice(0, 300));
-    return publishResult(stdout);
-  } finally {
-    await rm(staging, { recursive: true, force: true });
-  }
-};
+const exitCode = (child: ChildProcess) => new Promise<number | null>((resolve, reject) => {
+  child.on('error', reject);
+  child.on('close', resolve);
+});
+
+// ssh exits with 255 for its own failures (unreachable, refused, auth); any other code is the remote command's.
+export function createPublicationRunner(options: { ssh?: string; timeoutMs?: number } = {}): PublishRun {
+  const timeoutMs = options.timeoutMs ?? 10 * 60_000;
+  return async (host, directory, article, id, signal) => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(host)) throw new Error('发布主机别名不合法。');
+    if (!/^[A-Za-z0-9-]{1,80}$/.test(id)) throw new Error('稿件 ID 不合法。');
+    const staging = await stagePublication(directory, article);
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    try {
+      const remote = `d="$HOME/.perpetua/publish/${id}"; rm -rf "$d" && mkdir -p "$d" && tar -C "$d" -xf - && python3 "$d/wechat_publish.py" "$d"`;
+      const tar = spawn('tar', ['-C', staging, '-cf', '-', '.'], { signal: stop, stdio: ['ignore', 'pipe', 'ignore'] });
+      const ssh = spawn(options.ssh ?? 'ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15',
+        '-o', 'ServerAliveCountMax=4', '--', host, remote], { signal: stop });
+      // ssh may exit before reading everything (host refused, remote mkdir failed); its exit code says why.
+      ssh.stdin.on('error', () => {});
+      tar.stdout.on('error', () => {});
+      tar.stdout.pipe(ssh.stdin);
+      // Once ssh is gone nothing drains tar, which would otherwise block on a full pipe forever.
+      ssh.on('close', () => tar.kill());
+      let stdout = '', stderr = '';
+      ssh.stdout.on('data', chunk => { stdout += chunk; });
+      ssh.stderr.on('data', chunk => { stderr += chunk; });
+      const [packed, code] = await Promise.allSettled([exitCode(tar), exitCode(ssh)]);
+      if (timeout.aborted && !signal?.aborted) {
+        throw new Error(`发布超过 ${Math.round(timeoutMs / 60_000)} 分钟没有结束，已中止。草稿箱里可能已经有这篇，请先去后台确认。`);
+      }
+      if (code.status === 'rejected') throw code.reason;
+      if (stdout.trim()) return publishResult(stdout);
+      const reason = (stderr.trim().split('\n').at(-1) ?? '').slice(0, 300);
+      if (code.value === 255) throw new Error(`连不上发布主机 ${host}：` + (reason || 'ssh 连接失败'));
+      if (packed.status === 'rejected' || packed.value !== 0) throw new Error('本机打包稿件失败。');
+      throw new Error(`发布主机 ${host} 上执行失败（退出码 ${code.value}）：` + (reason || '没有输出'));
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+  };
+}
+
+export const runPublication = createPublicationRunner();

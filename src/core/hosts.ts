@@ -102,7 +102,11 @@ export class HostRegistry {
   }
 
   remove(alias: unknown): boolean {
-    return Number(this.db.prepare('DELETE FROM hosts WHERE owner_id=? AND alias=?').run(this.ownerId, text(alias, 64)).changes) > 0;
+    const name = text(alias, 64);
+    const removed = Number(this.db.prepare('DELETE FROM hosts WHERE owner_id=? AND alias=?').run(this.ownerId, name).changes) > 0;
+    // Work that was pointed at this host has no host any more; it must be chosen again rather than revive on re-add.
+    if (removed) this.db.prepare('DELETE FROM operations_publish_hosts WHERE owner_id=? AND host=?').run(this.ownerId, name);
+    return removed;
   }
 
   async check(alias: unknown): Promise<boolean> {
@@ -110,7 +114,7 @@ export class HostRegistry {
     const known = this.db.prepare('SELECT 1 FROM hosts WHERE owner_id=? AND alias=?').get(this.ownerId, name);
     if (!known) return false;
     const result = await this.probe(name);
-    const detail = result.ok ? result.output.split('\n').reverse().join(' · ') : result.output.split('\n').at(-1) ?? '连接失败';
+    const detail = result.ok ? result.output.split('\n').reverse().join(' · ') : result.output.split('\n').at(-1) || '连接失败';
     this.db.prepare('UPDATE hosts SET checked_at=?, reachable=?, detail=? WHERE owner_id=? AND alias=?')
       .run(this.now(), result.ok ? 1 : 0, detail.slice(0, 200), this.ownerId, name);
     return true;

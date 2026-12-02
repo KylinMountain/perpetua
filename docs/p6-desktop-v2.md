@@ -225,7 +225,9 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
   - 每个项目在设置的「部门」卡片里选一台发布主机（`POST /v1/operations/publish-host {projectId, host|null}`），主机必须已登记在「基础设施」里。发布主机的固定 IP 要在公众号接口白名单里，凭据放在那台机器的 `~/.perpetua/wechat.env`（`WECHAT_APP_ID`、`WECHAT_APP_SECRET`，权限 600），不经过 Perpetua。
   - 本机先整理稿件：把 `final.wx.html` 里引用的本地图片和内嵌的 base64 图片拆成文件。公众号正文图片只收 1MB 以内的 PNG/JPEG，超出或其他格式在 macOS 上用 `sips` 转成 JPEG。整理结果连同 `integrations/wechat-publish/wechat_publish.py` 打成 tar，经 `ssh -o BatchMode=yes` 送到发布主机的 `~/.perpetua/publish/<稿件>/` 并运行。
   - 脚本只用 Python 标准库：`stable_token` 取 token（不会让同一账号其他工具的 token 失效），`media/uploadimg` 上传正文图片并替换地址，`material/add_material` 上传封面（默认第一张图），最后 `draft/add` 新建草稿。只进草稿箱，不群发；群发仍由 Owner 在公众号后台操作。
-  - 结果记在 `operations_publications`（`waiting`、`publishing`、`published`、`held`、`failed`），成功或失败都给秘书汇报。服务重启时正在发布的记录标为失败、不自动重试，因为草稿箱里可能已经有这篇。
+  - 结果记在 `operations_publications`（`waiting`、`publishing`、`published`、`held`、`failed`）。成功给秘书一份 `result`。失败（还没选发布主机、连不上、远端执行出错、超过 10 分钟没结束）不会把稿件卡死：秘书收到一个新的决定「第 N 次推送没成功：原因，要重新推送吗？」，选重新推送就再跑一次。服务重启时正在发布的记录也走同样的询问，不自动重试，因为草稿箱里可能已经有这篇。
+  - 错误归类：ssh 退出码 255 报「连不上发布主机」，其他非零退出码报「发布主机上执行失败」并带上远端最后一行输出。脚本在上传任何图片之前先估算正文长度（每张图按公众号图片地址的长度计），超过 2 万字符直接拒绝，不留下多余的素材。
+  - 从基础设施里移除一台主机时，用它发布的项目一并清空发布主机，需要重新选。
 - 尚未实现：
   - KnowLeaf 扫描器适配 X 新页面、保存正文，并自动推送。
   - daemon 重启时，正在写的稿件不会自动续写。

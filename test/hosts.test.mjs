@@ -51,8 +51,9 @@ async function setup(t, probe) {
 }
 
 test('hosts start with the local machine and add ssh aliases as infrastructure', async t => {
-  const { hosts, probes } = await setup(t, async alias => alias === 'aliyun'
-    ? { ok: true, output: 'Linux x86_64\naliyun-host' } : { ok: false, output: 'line one\nssh: connect to host box.local port 22: Connection refused' });
+  const { hosts, probes, storage } = await setup(t, async alias => alias === 'aliyun'
+    ? { ok: true, output: 'Linux x86_64\naliyun-host' } : alias === 'gpu-box' ? { ok: false, output: '' }
+      : { ok: false, output: 'line one\nssh: connect to host box.local port 22: Connection refused' });
   const empty = await hosts.overview();
   assert.deepEqual(empty.hosts.map(host => [host.id, host.kind]), [['local', 'local']]);
   assert.deepEqual(empty.candidates.map(item => [item.alias, item.address]), [['aliyun', 'root@47.0.0.1'], ['box', 'box.local'], ['gpu-box', 'box.local']]);
@@ -76,9 +77,17 @@ test('hosts start with the local machine and add ssh aliases as infrastructure',
     ['box', false, 'ssh: connect to host box.local port 22: Connection refused']);
   assert.ok(!JSON.stringify(overview).includes('secret_key'), 'key paths never leave the ssh config');
 
+  storage.db.prepare("INSERT INTO operations_publish_hosts VALUES ('owner','p1','box',1),('owner','p2','aliyun',1)").run();
   assert.equal(hosts.remove('box'), true);
   assert.equal(hosts.remove('box'), false);
+  assert.deepEqual(storage.db.prepare('SELECT project_id FROM operations_publish_hosts').all().map(row => row.project_id), ['p2'],
+    'a removed host no longer publishes for any project');
   assert.deepEqual((await hosts.overview()).hosts.map(host => host.id), ['local', 'aliyun']);
+
+  assert.equal(hosts.add({ alias: 'gpu-box' }), true);
+  assert.equal(await hosts.check('gpu-box'), true);
+  assert.equal((await hosts.overview()).hosts.find(host => host.id === 'gpu-box').check.detail, '连接失败',
+    'a silent ssh failure still says why');
 });
 
 test('hosts are listed, added, checked and removed over the control API', async t => {

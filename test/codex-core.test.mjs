@@ -159,7 +159,7 @@ test('a Codex cost line links to metered evidence once and keeps its link across
     DROP TABLE topic_rounds;
     DROP TABLE operations_schedules;
     DROP TABLE reading_signals;
-    DELETE FROM schema_migrations WHERE version IN (38,39,41,42,43,44,45,46);
+    DELETE FROM schema_migrations WHERE version IN (38,39,41,42,43,44,45,46,47);
     UPDATE schema_migrations SET version=38 WHERE version=40`);
   storage.close();
   storage = await Storage.open(path);

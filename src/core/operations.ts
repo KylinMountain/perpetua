@@ -201,8 +201,36 @@ export class Operations {
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
     private readonly config: OperationsConfig = {}) {
     // A publish cut short by a restart may or may not have reached the draft box; never retry it blindly.
-    db.prepare(`UPDATE operations_publications SET state='failed',finished_at=?,detail=?
-      WHERE owner_id=? AND state='publishing'`).run(this.now(), '服务重启时发布被打断，公众号草稿箱里可能已经有这篇，请先去后台确认。', ownerId);
+    const interrupted = db.prepare(`SELECT p.draft_id,p.project_id,p.host,d.detail AS title FROM operations_publications p
+      JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
+      WHERE p.owner_id=? AND p.state='publishing'`).all(ownerId) as Record<string, string | null>[];
+    for (const row of interrupted) {
+      this.askToRetry(String(row.draft_id), String(row.project_id), row.title || '未命名稿件', row.host,
+        '服务重启时发布被打断，公众号草稿箱里可能已经有这篇，请先去后台确认再决定是否重推。', 'publish-interrupted-' + row.draft_id);
+    }
+  }
+
+  // A failed publish goes back to the Owner as a new decision, so a transient failure (host down, no host chosen yet)
+  // never strands the draft. Each attempt changes the summary, so the secretary never folds it into the last one.
+  private askToRetry(draftId: string, projectId: string, title: string, host: string | null, reason: string, causationId: string) {
+    const attempts = Number(this.db.prepare('SELECT attempts FROM operations_publications WHERE owner_id=? AND draft_id=?')
+      .get(this.ownerId, draftId)?.attempts ?? 0) + 1;
+    const where = this.publishHost(projectId);
+    const recorded = this.report(projectId, { factKey: 'wechat-publish-' + draftId.slice(0, 32), causationId: causationId.slice(0, 128),
+      kind: 'decision', urgency: 'now', evidenceRefs: [draftId.slice(0, 128)],
+      summary: `《${title}》第 ${attempts} 次推送公众号草稿箱没成功：${reason} 要重新推送吗？`,
+      decision: {
+        options: [
+          { id: 'publish', label: '重新推送', cost: where ? `经 ${where.label} 上传` : '先在设置里选发布主机',
+            consequence: '只进草稿箱，不群发。' },
+          { id: 'hold', label: '先不发', cost: '无', consequence: '稿件留在本地目录，不上传。' },
+        ],
+        recommendedOptionId: 'publish', expiresAt: this.now() + 3 * 86_400_000, safeDefault: 'defer',
+      } });
+    const waiting = recorded.status === 'recorded';
+    this.db.prepare(`UPDATE operations_publications SET state=?,report_id=CASE WHEN ? THEN ? ELSE report_id END,host=?,
+      finished_at=?,detail=?,attempts=? WHERE owner_id=? AND draft_id=?`)
+      .run(waiting ? 'waiting' : 'failed', waiting ? 1 : 0, recorded.reportId, host, this.now(), reason, attempts, this.ownerId, draftId);
   }
 
   private now() { return (this.config.now ?? Date.now)(); }
@@ -311,7 +339,7 @@ export class Operations {
       JOIN project_directives x ON x.owner_id=p.owner_id AND x.kind='choose' AND x.source_report_id=p.report_id
       WHERE p.owner_id=? AND p.state='waiting' ORDER BY x.decided_at LIMIT 1`).get(this.ownerId) as Record<string, string> | undefined;
     if (!row) return false;
-    const finish = (state: 'published' | 'held' | 'failed', detail: string, host: string | null, mediaId: string | null = null) =>
+    const finish = (state: 'published' | 'held', detail: string, host: string | null, mediaId: string | null = null) =>
       this.db.prepare(`UPDATE operations_publications SET state=?,host=?,media_id=?,finished_at=?,detail=? WHERE owner_id=? AND draft_id=?`)
         .run(state, host, mediaId, this.now(), detail, this.ownerId, row.draft_id);
     const title = row.title || '未命名稿件';
@@ -322,9 +350,7 @@ export class Operations {
       return true;
     }
     const fail = (reason: string, host: string | null) => {
-      finish('failed', reason, host);
-      this.report(row.project_id, { factKey, causationId: row.directive_id, kind: 'blocked', urgency: 'now',
-        summary: `《${title}》没推到公众号草稿箱。${reason}`, evidenceRefs });
+      this.askToRetry(row.draft_id, row.project_id, title, host, reason, row.directive_id);
       return true;
     };
     const host = this.publishHost(row.project_id);
@@ -471,7 +497,7 @@ export class Operations {
           recommendedOptionId: 'publish', expiresAt: this.now() + 3 * 86_400_000, safeDefault: 'defer',
         } });
       if (recorded.status === 'recorded') {
-        this.db.prepare("INSERT INTO operations_publications VALUES (?,?,?,?,'waiting',NULL,NULL,?,NULL,NULL)")
+        this.db.prepare("INSERT INTO operations_publications VALUES (?,?,?,?,'waiting',NULL,NULL,?,NULL,NULL,0)")
           .run(this.ownerId, choice.directive_id, choice.project_id, recorded.reportId, this.now());
       }
       return true;

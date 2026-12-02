@@ -285,7 +285,7 @@ export function controlServer(governance: Governance, config: {
         }
         if (url.pathname === '/v1/reading-signals') {
           const timeZone = operations().timeZone();
-          const day = url.searchParams.get('day') ?? localDay(Date.now() - 86_400_000, timeZone);
+          const day = url.searchParams.get('day') ?? localDay((config.now ?? Date.now)() - 86_400_000, timeZone);
           if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json(response, 400, { error: 'invalid_day' });
           return json(response, 200, { day, timeZone, signals: operations().signals(day) });
         }

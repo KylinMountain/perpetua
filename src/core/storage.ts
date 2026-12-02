@@ -1427,6 +1427,9 @@ const migrations = [
     PRIMARY KEY(owner_id,draft_id)
   ) STRICT;
   `,
+  `
+  ALTER TABLE operations_publications ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export class Storage {
