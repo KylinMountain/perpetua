@@ -26,7 +26,14 @@ test('ambiguous Owner messages wait for clarification and exact approval remains
   const view = await fetch(base.replace('/v1', '/'));
   assert.equal(view.status, 200);
   assert.match(view.headers.get('content-security-policy'), /frame-ancestors 'none'/);
-  assert.match(await view.text(), /Owner 工作台/);
+  const page = await view.text();
+  assert.match(page, /<script type="module" src="\/owner\.js">/);
+  assert.match(page, /id="message-form"/);
+  assert.match(page, /id="approval" aria-labelledby="approval-title"/);
+  for (const route of ['secretary', 'dev', 'ops', 'lab', 'settings']) {
+    assert.ok(page.includes('href="#/' + route + '"'));
+    assert.ok(page.includes('id="' + route + '"'));
+  }
   const browserScript = await (await fetch(base.replace('/v1', '/owner.js'))).text();
   assert.doesNotThrow(() => new Script(browserScript));
   assert.equal((await fetch(base + '/inbox')).status, 401);
