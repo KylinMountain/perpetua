@@ -12,6 +12,7 @@ import type { WechatReader } from './wechat-article-reader.js';
 import { wechatReader } from './wechat-article-reader.js';
 import type { AgentRoster } from './agents.js';
 import type { HostRegistry } from './hosts.js';
+import type { SecretaryAgent } from './secretary-agent.js';
 import { localDay, publishHostRequest, scheduleRequest, topicRequest } from './operations.js';
 import type { Operations } from './operations.js';
 
@@ -83,11 +84,16 @@ export function controlServer(governance: Governance, config: {
   operations?: Operations;
   agents?: AgentRoster;
   hosts?: HostRegistry;
+  secretary?: SecretaryAgent;
   now?: () => number;
 }) {
   const agents = () => {
     if (!config.agents) throw new RequestError(404, 'agents_unavailable');
     return config.agents;
+  };
+  const secretary = () => {
+    if (!config.secretary) throw new RequestError(404, 'secretary_unavailable');
+    return config.secretary;
   };
   const hosts = () => {
     if (!config.hosts) throw new RequestError(404, 'hosts_unavailable');
@@ -232,6 +238,16 @@ export function controlServer(governance: Governance, config: {
         return agents().assign(await body(request))
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/secretary/messages') {
+        const data = await body(request) as { text?: unknown } | null;
+        const id = secretary().say(data?.text);
+        return id ? json(response, 200, { id, messages: secretary().messages() }) : json(response, 400, { error: 'empty_message' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/secretary/actions') {
+        const message = secretary().decide(await body(request));
+        return message ? json(response, 200, { message, messages: secretary().messages() })
+          : json(response, 409, { error: 'secretary_action_unavailable' });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/hosts') {
         return hosts().add(await body(request))
           ? json(response, 200, await hosts().overview()) : json(response, 400, { error: 'invalid_host' });
@@ -292,6 +308,8 @@ export function controlServer(governance: Governance, config: {
         if (url.pathname === '/v1/operations') return json(response, 200, operations().overview());
         if (url.pathname === '/v1/agents') return json(response, 200, agents().overview());
         if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
+        if (url.pathname === '/v1/secretary/messages') return json(response, 200, { messages: secretary().messages() });
+        if (url.pathname === '/v1/secretary/memory') return json(response, 200, { session: secretary().session(), memory: await secretary().memory() });
         switch (url.pathname) {
           case '/v1/status':
             return json(response, 200, {
@@ -327,8 +345,12 @@ export function controlServer(governance: Governance, config: {
             return json(response, 200, { reports: governance.reports(config.ownerId, cursor(url)) });
           case '/v1/department-reports':
             return json(response, 200, { reports: governance.departmentReports(config.ownerId, cursor(url)) });
-          case '/v1/secretary/feed':
-            return json(response, 200, governance.secretaryFeed(config.ownerId, cursor(url), undefined, recent));
+          case '/v1/secretary/feed': {
+            const feed = governance.secretaryFeed(config.ownerId, cursor(url), undefined, recent);
+            const notes = config.secretary?.notes(feed.entries.map(entry => entry.sequence));
+            return json(response, 200, notes ? { ...feed, entries: feed.entries.map(entry => notes.has(entry.sequence)
+              ? { ...entry, note: notes.get(entry.sequence) } : entry) } : feed);
+          }
           case '/v1/briefs':
             return json(response, 200, { briefs: governance.briefs(config.ownerId, cursor(url), undefined, recent) });
           case '/v1/finance':

@@ -1430,6 +1430,57 @@ const migrations = [
   `
   ALTER TABLE operations_publications ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
   `,
+  `
+  CREATE TABLE engineering_patrol (
+    owner_id TEXT PRIMARY KEY,
+    last_run_day TEXT NOT NULL,
+    ran_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE engineering_stalls (
+    owner_id TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    raised_at INTEGER NOT NULL,
+    handled_at INTEGER,
+    outcome TEXT,
+    PRIMARY KEY(owner_id,report_id)
+  ) STRICT;
+  `,
+  `
+  CREATE TABLE secretary_messages (
+    owner_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('thinking','answered','failed')),
+    reply TEXT,
+    actions TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(actions)),
+    answered_at INTEGER,
+    PRIMARY KEY(owner_id,id)
+  ) STRICT;
+  CREATE TABLE secretary_brief_notes (
+    owner_id TEXT NOT NULL,
+    feed_sequence INTEGER NOT NULL,
+    text TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,feed_sequence)
+  ) STRICT;
+  CREATE TABLE secretary_notifications (
+    owner_id TEXT PRIMARY KEY,
+    last_sequence INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE secretary_sessions (
+    owner_id TEXT PRIMARY KEY,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    turns INTEGER NOT NULL DEFAULT 0
+  ) STRICT;
+  `,
+  `
+  ALTER TABLE secretary_notifications ADD COLUMN last_immediate_sequence INTEGER NOT NULL DEFAULT 0;
+  UPDATE secretary_notifications SET last_immediate_sequence=last_sequence;
+  `,
 ];
 
 export class Storage {

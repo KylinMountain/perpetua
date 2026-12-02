@@ -22,7 +22,7 @@ export const agentLabels: Record<AgentKind, string> = { claude: 'Claude Code', c
 
 // `wired` says whether anything runs the chosen agent yet. Unwired roles keep the Owner's choice for later.
 export const agentRoles = {
-  secretary: { label: '秘书', department: null, step: null, supported: ['dsh', 'claude', 'codex'], fallback: 'dsh', wired: false },
+  secretary: { label: '秘书', department: null, step: null, supported: ['dsh', 'claude', 'codex'], fallback: 'dsh', wired: true },
   'operations.topics': { label: '选题', department: 'operations', step: 'topics', supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
   'operations.writer': { label: '写稿', department: 'operations', step: 'writer', supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
   // A project with a recent or pinned session continues in that session's own tool; this only names the tool for

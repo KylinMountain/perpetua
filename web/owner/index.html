@@ -30,6 +30,13 @@
         <div class="primary conversation">
           <div id="secretary-feed" class="feed"></div>
           <div class="compose-area">
+            <form id="secretary-form" class="card composer" method="post">
+              <label class="sr-only" for="secretary-text">跟秘书说</label>
+              <input id="secretary-text" placeholder="跟秘书说，比如：某某项目先停一周，那篇稿子推了吧" maxlength="4000" autocomplete="off">
+              <button>发送</button>
+            </form>
+            <details id="message-options" class="directive-controls">
+              <summary>不经秘书，直接选动作</summary>
             <form id="message-form" class="card composer" method="post">
               <div class="actions message-options">
                 <label>项目 <select id="message-project" required></select></label>
@@ -44,6 +51,7 @@
               <input id="message" placeholder="补充说明（本次连接可见）" maxlength="8000">
               <button>提交确认</button>
             </form>
+            </details>
             <details id="directive-options" class="directive-controls" hidden>
               <summary>记录项目指令</summary>
               <form id="directive-form" class="actions" method="post">
@@ -63,7 +71,8 @@
           </div>
         </div>
         <aside><section><h2>今天</h2><div id="today"></div></section>
-          <section><h2>进行中</h2><div id="running"></div></section></aside>
+          <section><h2>进行中</h2><div id="running"></div></section>
+          <section><h2>秘书记得</h2><div id="secretary-memory" class="memory muted">还没有记下什么。</div></section></aside>
       </div>
       <div class="route" id="dev" hidden>
         <div class="primary">

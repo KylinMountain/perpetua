@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
+import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Storage } from '../dist/core/storage.js';
 
 // Run with PERPETUA_PLAYWRIGHT_MODULE=playwright and optionally PERPETUA_BROWSER_EXECUTABLE
@@ -45,6 +48,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.equal(hits('/v1/project-discovery').length, 0);
   assert.equal(hits('/v1/wechat/reach').at(-1).search, '?recent=1');
   assert.equal(await page.locator('#ops-count').textContent(), '1');
+  await page.locator('#message-options summary').click();
   await page.locator('#message').fill('自由输入不应提交');
   await page.getByRole('button', { name: '提交确认' }).click();
   assert.deepEqual(kernel.ownerMessages('owner', 0), []);
@@ -232,11 +236,36 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.getByRole('button', { name: '确认执行' }).click();
   await pendingRejection.waitFor({ state: 'hidden' });
   assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'reject-test').state, 'cancelled');
+  const secretaryWorkspace = await mkdtemp(join(tmpdir(), 'perpetua-desktop-secretary-'));
+  t.after(() => rm(secretaryWorkspace, { recursive: true, force: true }));
+  config.secretary = new SecretaryAgent(storage.db, kernel, config.ownerId, {
+    workspace: secretaryWorkspace,
+    agent: () => ({ kind: 'dsh', bin: '/fixture/dsh' }),
+    turn: async () => {
+      await writeFile(join(secretaryWorkspace, 'memory.md'), '# 记忆\n\n桌面秘书测试记忆');
+      return { sessionId: 'fixture', text: JSON.stringify({
+        reply: '请确认这个想法。', actions: [{ type: 'idea', text: '桌面秘书测试想法' }],
+      }) };
+    },
+  });
+  await page.locator('.sidebar a[href="#/secretary"]').click();
+  await page.locator('#secretary-text').fill('记一个桌面秘书测试想法');
+  await page.locator('#secretary-form').getByRole('button', { name: '发送' }).click();
+  await page.getByText('秘书正在想…', { exact: true }).waitFor();
+  assert.equal(await config.secretary.answerNext(), true);
+  const action = page.locator('.secretary-action').filter({ hasText: '桌面秘书测试想法' });
+  await action.getByRole('button', { name: '确认', exact: true }).waitFor();
+  assert.equal(kernel.ideas('owner').some(idea => idea.text === '桌面秘书测试想法'), false);
+  await action.getByRole('button', { name: '确认', exact: true }).click();
+  await action.getByText('已执行', { exact: true }).waitFor();
+  assert.equal(kernel.ideas('owner').some(idea => idea.text === '桌面秘书测试想法'), true);
+  await page.locator('#secretary-memory').getByText('桌面秘书测试记忆', { exact: true }).waitFor();
   await page.locator('.sidebar a[href="#/settings"]').click();
   await page.getByRole('button', { name: '断开' }).click();
   await page.locator('#connect').waitFor();
   assert.equal(await page.locator('#roots').inputValue(), '');
   assert.equal(await page.locator('#secretary-feed').textContent(), '');
+  assert.equal(await page.locator('#secretary-memory').textContent(), '');
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
   assert.deepEqual(errors, []);
 });

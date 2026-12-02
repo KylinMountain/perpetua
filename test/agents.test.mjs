@@ -119,7 +119,7 @@ test('quota is read in the background, cached, and never for DSH', async t => {
   await roster.refreshQuotas(true);
   assert.equal(reads.length, 4);
   assert.deepEqual(second.roles.map(role => [role.role, role.agent, role.wired]), [
-    ['secretary', 'dsh', false], ['operations.topics', 'claude', true], ['operations.writer', 'claude', true],
+    ['secretary', 'dsh', true], ['operations.topics', 'claude', true], ['operations.writer', 'claude', true],
     ['engineering', 'codex', true], ['lab', 'claude', false]]);
 });
 
