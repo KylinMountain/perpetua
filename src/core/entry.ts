@@ -21,6 +21,7 @@ import { codexTextNode, configuredCodexText, modelTextNode, runCodexText } from 
 import { claudeTextArgs, configuredClaudeText, runClaudeText } from './claude-text.js';
 import { readCodexQuota } from './codex-quota.js';
 import { AgentRoster, locateAgent } from './agents.js';
+import { HostRegistry } from './hosts.js';
 import { discoverWorkspaces } from './project-discovery.js';
 import { configuredTopicAgent, configuredWriter, Operations } from './operations.js';
 import { knowLeafSignals } from './knowleaf.js';
@@ -67,7 +68,7 @@ PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJE
 PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT,
 PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN, PERPETUA_WORKSPACE_ROOT, PERPETUA_CODEX_BIN,
 PERPETUA_CLAUDE_BIN, ANTHROPIC_API_KEY, PERPETUA_TOPIC_AGENT, PERPETUA_TOPIC_AGENT_BIN, PERPETUA_WRITER_BIN,
-PERPETUA_AGENT_CLAUDE_BIN, PERPETUA_AGENT_CODEX_BIN, PERPETUA_AGENT_DSH_BIN, DSH_HOME`;
+PERPETUA_AGENT_CLAUDE_BIN, PERPETUA_AGENT_CODEX_BIN, PERPETUA_AGENT_DSH_BIN, DSH_HOME, PERPETUA_SSH_CONFIG`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -173,7 +174,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins,
       defaults: topicAgent ? { 'operations.topics': topicAgent.kind } : undefined });
     const operations = new Operations(storage.db, governance, ownerId, { agentFor: step => agents.agentFor(step) });
-    const control = { ownerId, token, dsh, wechat, discover, operations, agents };
+    const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
+    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');

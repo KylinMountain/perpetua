@@ -146,7 +146,18 @@
             <p class="muted">每个部门、每个步骤默认用哪个 agent，改完下一次执行就生效。研发部的项目如果有可续接的会话，就在原会话里接着做，用的是那个会话自己的工具；这里只决定新开会话时用谁。</p>
             <div id="agent-roles"></div>
           </section>
-          <section class="card"><h2>机器</h2><div id="machine-status"></div></section>
+          <section class="card"><h2>基础设施</h2>
+            <p class="muted">Perpetua 能用的机器。本机始终在；其他主机按 <code>~/.ssh/config</code> 里的别名加入，Perpetua 只记别名，密钥和地址仍由 ssh 自己解析。之后 agent 可以选在哪台上运行，产出也可以推到这里的主机上。</p>
+            <div id="machine-status"></div>
+            <form id="host-add" method="post">
+              <h3>加入 SSH 主机</h3>
+              <label>SSH 别名 <input id="host-alias" list="host-candidates" required maxlength="64" placeholder="例如 aliyun"></label>
+              <datalist id="host-candidates"></datalist>
+              <label>名称 <input id="host-label" maxlength="40" placeholder="可选，默认用别名"></label>
+              <label>用途说明 <input id="host-note" maxlength="200" placeholder="可选，例如 公众号发布（固定 IP）"></label>
+              <button type="submit">加入并检查</button>
+            </form>
+          </section>
           <section class="card"><h2>渠道账号</h2>
             <p class="empty" id="wechat-empty">暂无可授权的项目。</p>
             <form id="wechat-setup" method="post" hidden>

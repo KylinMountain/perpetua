@@ -114,3 +114,5 @@ dialog p, dialog textarea { margin-bottom:12px }
 .role { display:grid; grid-template-columns:8.5em minmax(0,1fr); gap:8px; align-items:center; margin-top:6px }
 .role select { width:100%; max-width:420px }
 .tag { white-space:nowrap; font-size:12px; color:var(--muted); border:1px solid var(--line); border-radius:6px; padding:0 6px; margin-left:6px }
+.host-actions { display:flex; gap:8px; flex-wrap:wrap }
+.host-actions button { margin-top:7px }

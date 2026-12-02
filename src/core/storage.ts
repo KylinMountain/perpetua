@@ -1392,6 +1392,19 @@ const migrations = [
     PRIMARY KEY(owner_id,role)
   ) STRICT;
   `,
+  `
+  CREATE TABLE hosts (
+    owner_id TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    label TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    added_at INTEGER NOT NULL,
+    checked_at INTEGER,
+    reachable INTEGER CHECK(reachable IN (0,1)),
+    detail TEXT,
+    PRIMARY KEY(owner_id,alias)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

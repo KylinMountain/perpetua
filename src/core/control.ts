@@ -11,6 +11,7 @@ import type { Discovery } from './project-discovery.js';
 import type { WechatReader } from './wechat-article-reader.js';
 import { wechatReader } from './wechat-article-reader.js';
 import type { AgentRoster } from './agents.js';
+import type { HostRegistry } from './hosts.js';
 import { localDay, scheduleRequest, topicRequest } from './operations.js';
 import type { Operations } from './operations.js';
 
@@ -81,11 +82,16 @@ export function controlServer(governance: Governance, config: {
   discover?: (roots: string[], projects: string[]) => Promise<Discovery>;
   operations?: Operations;
   agents?: AgentRoster;
+  hosts?: HostRegistry;
   now?: () => number;
 }) {
   const agents = () => {
     if (!config.agents) throw new RequestError(404, 'agents_unavailable');
     return config.agents;
+  };
+  const hosts = () => {
+    if (!config.hosts) throw new RequestError(404, 'hosts_unavailable');
+    return config.hosts;
   };
   const operations = () => {
     if (!config.operations) throw new RequestError(404, 'operations_unavailable');
@@ -226,6 +232,20 @@ export function controlServer(governance: Governance, config: {
         return agents().assign(await body(request))
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/hosts') {
+        return hosts().add(await body(request))
+          ? json(response, 200, await hosts().overview()) : json(response, 400, { error: 'invalid_host' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/hosts/remove') {
+        const data = await body(request) as { alias?: unknown } | null;
+        return hosts().remove(data?.alias)
+          ? json(response, 200, await hosts().overview()) : json(response, 404, { error: 'host_not_found' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/hosts/check') {
+        const data = await body(request) as { alias?: unknown } | null;
+        return await hosts().check(data?.alias)
+          ? json(response, 200, await hosts().overview()) : json(response, 404, { error: 'host_not_found' });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/agents/quota-refresh') {
         await agents().refreshQuotas(true);
         return json(response, 200, agents().overview());
@@ -266,6 +286,7 @@ export function controlServer(governance: Governance, config: {
         }
         if (url.pathname === '/v1/operations') return json(response, 200, operations().overview());
         if (url.pathname === '/v1/agents') return json(response, 200, agents().overview());
+        if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
         switch (url.pathname) {
           case '/v1/status':
             return json(response, 200, {

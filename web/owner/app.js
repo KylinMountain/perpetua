@@ -29,7 +29,7 @@ const endpoints = [
   ['secretary', '秘书简报', '/v1/secretary/feed?recent=1'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['hosts', '基础设施', '/v1/hosts'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -77,7 +77,7 @@ async function request(path, options = {}, optional = false) {
   const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
     ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
   const result = await response.json();
-  if (optional && response.status === 404 && ['not_found', 'discovery_unavailable', 'agents_unavailable'].includes(result.error)) return null;
+  if (optional && response.status === 404 && ['not_found', 'discovery_unavailable', 'agents_unavailable', 'hosts_unavailable'].includes(result.error)) return null;
   if (!response.ok) throw new Error(response.status === 401 ? '控制令牌无效。'
     : reasons[result.error || result.reason] || (result.error || result.reason || 'HTTP ' + response.status));
   return result;
@@ -87,7 +87,7 @@ const post = (path, body) => request(path, { method: 'POST', body: JSON.stringif
 
 async function loadEndpoint(key, path, collection, inboxTask, session) {
   const history = snapshot[key]?.[collection];
-  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, key === 'settings' || key === 'agents');
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'hosts'].includes(key));
   if (!collection || session !== generation) return value;
   let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
   if (key === 'messages' && history?.length) {
@@ -619,7 +619,50 @@ function renderSettings() {
   }));
   byId('quota-refresh').hidden = !roster;
   renderRoles(roster);
-  fill('machine-status', local ? [entry(local.nodeId, local.ready ? '在线 · ' + local.slots + ' 个执行槽位' : '暂无可用执行槽位')] : [], '暂无机器数据。');
+  renderHosts(local);
+}
+
+function hostCheckText(host) {
+  if (!host.check) return '尚未检查';
+  const when = new Date(host.check.checkedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return (host.check.reachable ? '可连接' : '连不上') + ' · ' + host.check.detail + (host.kind === 'ssh' ? ' · ' + when + ' 检查' : '');
+}
+
+function renderHosts(local) {
+  const slots = local ? (local.ready ? local.slots + ' 个执行槽位' : '暂无可用执行槽位') : '';
+  const data = snapshot.hosts;
+  byId('host-add').hidden = !data;
+  if (!data) {
+    return fill('machine-status', local ? [entry('本机 · ' + local.nodeId, '在线 · ' + slots)] : [], '暂无机器数据。');
+  }
+  byId('host-candidates').replaceChildren(...data.candidates.map(item => new Option(item.address ?? '', item.alias)));
+  fill('machine-status', data.hosts.map(host => {
+    const title = host.label + (host.kind === 'ssh' && host.label !== host.id ? '（' + host.id + '）' : '');
+    const lines = [host.address ?? 'ssh 配置里没有这个别名，按主机名直连', hostCheckText(host)];
+    if (host.kind === 'local' && slots) lines.push(slots);
+    if (host.note) lines.push(host.note);
+    const item = entry(title, lines.join(' · '));
+    if (host.kind === 'ssh') {
+      const actions = node('div', undefined, 'host-actions');
+      const act = (label, path, done) => {
+        const button = node('button', label, 'secondary');
+        button.type = 'button';
+        button.onclick = async () => {
+          const session = generation;
+          button.disabled = true;
+          try {
+            snapshot.hosts = await post(path, { alias: host.id });
+            if (session === generation) { notice(done); renderSettings(); }
+          } catch (error) { if (session === generation) notice(error.message, true); }
+          finally { button.disabled = false; }
+        };
+        return button;
+      };
+      actions.append(act('检查连接', '/v1/hosts/check', host.label + ' 已检查。'), act('移除', '/v1/hosts/remove', host.label + ' 已移除。'));
+      item.append(actions);
+    }
+    return item;
+  }), '暂无机器数据。');
 }
 
 function quotaSummary(agent) {
@@ -723,6 +766,18 @@ function bindForm(id, submit) {
     finally { submitButton.disabled = false; }
   });
 }
+
+bindForm('host-add', async (form, session) => {
+  const alias = byId('host-alias').value.trim();
+  await post('/v1/hosts', { alias, label: byId('host-label').value, note: byId('host-note').value });
+  const checked = await post('/v1/hosts/check', { alias });
+  if (session !== generation) return;
+  snapshot.hosts = checked;
+  form.reset();
+  const host = checked.hosts.find(item => item.id === alias);
+  notice(alias + (host?.check?.reachable ? ' 已加入，可以连接。' : ' 已加入，但现在连不上：' + (host?.check?.detail ?? '')), !host?.check?.reachable);
+  renderSettings();
+});
 
 bindForm('connect', async () => {
   token = byId('token').value.trim();
@@ -872,7 +927,7 @@ byId('disconnect').onclick = () => {
   byId('connect').hidden = false;
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); delete form.dataset.version; }
   for (const id of ['secretary-feed', 'topic-pool', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
-    'ops-pending', 'fixture-pending', 'published', 'reach', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'machine-status', 'message-project',
+    'ops-pending', 'fixture-pending', 'published', 'reach', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'machine-status', 'host-candidates', 'message-project',
     'wechat-project', 'directive-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
   for (const id of ['roots', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';
