@@ -66,7 +66,7 @@ async function verify(root: string, check: string, signal?: AbortSignal) {
       (allow file-write* (literal "/dev/null"))`;
     argv = ['-p', profile, executable, ...args];
   } else if (process.platform === 'linux') {
-    command = 'bwrap';
+    command = '/usr/bin/bwrap';
     argv = ['--unshare-all', '--die-with-parent', '--new-session', '--ro-bind', '/usr', '/usr',
       '--ro-bind-try', '/lib', '/lib', '--ro-bind-try', '/lib64', '/lib64', '--ro-bind', executable, '/node',
       '--dev', '/dev', '--proc', '/proc', '--ro-bind', root, '/workspace', '--tmpfs', '/workspace/.git',
