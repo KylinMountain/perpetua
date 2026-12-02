@@ -141,7 +141,18 @@ test('a Codex cost line links to metered evidence once and keeps its link across
   assert.equal(kernel.finance('other-owner', 0).length, 0);
 
   const originalTimestamp = storage.db.prepare('SELECT applied_at FROM schema_migrations WHERE version=40').get().applied_at;
-  storage.db.exec('DROP TABLE project_session_pins; DROP TABLE workspace_settings; DROP TABLE wechat_reach_reports; DROP TABLE wechat_read_backfills; DELETE FROM schema_migrations WHERE version IN (38,39,41); UPDATE schema_migrations SET version=38 WHERE version=40');
+  storage.db.exec(`DROP TABLE secretary_feed;
+    DROP TABLE secretary_preferences;
+    DROP TABLE project_directives;
+    DROP TABLE department_report_receipts;
+    DROP TABLE department_reports;
+    DROP TABLE project_department;
+    DROP TABLE project_session_pins;
+    DROP TABLE workspace_settings;
+    DROP TABLE wechat_reach_reports;
+    DROP TABLE wechat_read_backfills;
+    DELETE FROM schema_migrations WHERE version IN (38,39,41,42);
+    UPDATE schema_migrations SET version=38 WHERE version=40`);
   storage.close();
   storage = await Storage.open(path);
   const upgraded = new Governance(storage, { now: () => 1_000 });

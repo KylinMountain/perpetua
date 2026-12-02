@@ -2,7 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z, ZodError } from 'zod';
-import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, ownerMessageJsonSchema } from './domain.js';
+import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, ownerMessageJsonSchema, projectDirectiveRequest } from './domain.js';
 import { CommandConflict } from './governance.js';
 import type { Governance } from './governance.js';
 import { serveOwnerDashboard } from './owner-dashboard.js';
@@ -131,6 +131,19 @@ export function controlServer(governance: Governance, config: {
         const decision = governance.command(config.ownerId, await body(request));
         return json(response, 200, decision);
       }
+      const directiveRoute = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/directives$/.exec(url.pathname);
+      if (directiveRoute && request.method === 'POST') {
+        const { directive, ...data } = projectDirectiveRequest.parse(await body(request));
+        const decision = governance.command(config.ownerId, {
+          ...data, type: 'RecordProjectDirective', projectId: directiveRoute[1], payload: directive,
+        });
+        const status = decision.verdict === 'allow' ? 200 : decision.reason === 'project_not_found' ? 404 : 409;
+        return json(response, status, decision);
+      }
+      if (directiveRoute && request.method === 'GET') {
+        const directives = governance.projectDirectives(config.ownerId, directiveRoute[1]);
+        return directives ? json(response, 200, { directives }) : json(response, 404, { error: 'project_not_found' });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/owner-messages') {
         const result = governance.recordOwnerMessage(config.ownerId, await body(request));
         return json(response, result.status === 'conflict' ? 409 : result.status === 'recorded' ? 202 : 200, result);
@@ -237,6 +250,10 @@ export function controlServer(governance: Governance, config: {
             return json(response, 200, { events: governance.events(config.ownerId, cursor(url)) });
           case '/v1/reports':
             return json(response, 200, { reports: governance.reports(config.ownerId, cursor(url)) });
+          case '/v1/department-reports':
+            return json(response, 200, { reports: governance.departmentReports(config.ownerId, cursor(url)) });
+          case '/v1/secretary/feed':
+            return json(response, 200, governance.secretaryFeed(config.ownerId, cursor(url)));
           case '/v1/briefs':
             return json(response, 200, { briefs: governance.briefs(config.ownerId, cursor(url)) });
           case '/v1/finance':

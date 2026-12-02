@@ -44,6 +44,37 @@ const metricReading = z.discriminatedUnion('quality', [
 ]);
 const request = z.strictObject({ commandId: id, projectId: id, version: z.literal(1) });
 const existing = request.extend({ expectedVersion: positive });
+export const department = z.enum(['engineering', 'operations', 'lab']);
+const localMinute = nat.max(1439);
+const reportDecision = z.strictObject({
+  options: z.array(z.strictObject({ id, label: title, cost: title, consequence: description.max(1000) })).min(2).max(4),
+  recommendedOptionId: id,
+  expiresAt: positive,
+  safeDefault: z.literal('defer'),
+}).refine(value => new Set(value.options.map(option => option.id)).size === value.options.length
+  && value.options.some(option => option.id === value.recommendedOptionId), 'invalid_decision_options');
+export const departmentReportSchema = z.strictObject({
+  reportId: id, department, projectId: id, factKey: id, causationId: id, createdAt: nat,
+  kind: z.enum(['result', 'decision', 'blocked', 'stalled', 'risk']),
+  urgency: z.enum(['now', 'digest']), summary: description.max(1000),
+  evidenceRefs: z.array(id).max(16), decision: reportDecision.optional(),
+}).refine(report => report.kind === 'decision' ? !!report.decision : !report.decision || report.kind === 'stalled', 'invalid_report_decision');
+export type DepartmentReport = z.infer<typeof departmentReportSchema>;
+
+const directiveSource = z.strictObject({ sourceReportId: id.optional() });
+export const projectDirective = z.discriminatedUnion('kind', [
+  directiveSource.extend({ kind: z.literal('choose'), sourceReportId: id,
+    payload: z.strictObject({ optionId: id }) }),
+  directiveSource.extend({ kind: z.literal('continue'), expiresAt: positive.optional(),
+    payload: z.strictObject({ constraint: description.max(1000).optional() }) }),
+  directiveSource.extend({ kind: z.literal('pause'), expiresAt: positive.optional(),
+    payload: z.strictObject({ condition: description.max(1000).optional() }) }),
+  directiveSource.extend({ kind: z.literal('stop'), payload: z.strictObject({}) }),
+  directiveSource.extend({ kind: z.literal('handover'), payload: z.strictObject({ department }) }),
+]);
+export const projectDirectiveRequest = existing.omit({ projectId: true }).extend({ directive: projectDirective });
+export type ProjectDirective = z.infer<typeof projectDirective>;
+
 export const workspaceFileSchema = z.strictObject({
   path: z.string().max(160).regex(/^(?!(?:\.{1,2}|\.git)(?:\/|$))[A-Za-z0-9_.-]+(?:\/(?!(?:\.{1,2}|\.git)(?:\/|$))[A-Za-z0-9_.-]+)*$/i),
   sha256,
@@ -196,6 +227,7 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   }) }),
   existing.extend({ type: z.literal('RevokeGitHubReleaseSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('RebaselineGitHubReleaseSource'), payload: z.strictObject({ sourceId: id }) }),
+  existing.extend({ type: z.literal('RecordProjectDirective'), payload: projectDirective }),
   existing.extend({ type: z.literal('PauseProject'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('ResumeProject'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('BeginResponsibilityTransfer'), payload: z.strictObject({
@@ -207,7 +239,8 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     dailyLimit: nat.max(100),
     maxDecisionsPerDigest: positive.max(50),
     timeZone: z.string().min(1).max(100),
-    quietHours: z.strictObject({ startMinute: nat.max(1439), endMinute: nat.max(1439) }).optional(),
+    quietHours: z.strictObject({ startMinute: localMinute, endMinute: localMinute }).optional(),
+    secretary: z.strictObject({ morningMinute: localMinute, eveningMinute: localMinute }).optional(),
   }) }),
   existing.extend({ type: z.literal('RecordProjectMemory'), payload: z.strictObject({
     memoryId: id, kind: z.enum(['fact', 'hypothesis']), text: description,

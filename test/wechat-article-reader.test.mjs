@@ -247,7 +247,16 @@ test('WeChat backfill preserves the first uncompleted date through failure, rest
   assert.equal(kernel.wechatReads('owner', 0).at(-1).snapshot.articles[0].days[0].readUsers, 0);
   const previousJobs = kernel.wechatBackfills('owner', 0);
   const previousReads = kernel.wechatReads('owner', 0);
-  storage.db.exec('DROP TABLE project_session_pins; DROP TABLE workspace_settings; DROP TABLE codex_finance_usage_links; DELETE FROM schema_migrations WHERE version IN (40,41)');
+  storage.db.exec(`DROP TABLE secretary_feed;
+    DROP TABLE secretary_preferences;
+    DROP TABLE project_directives;
+    DROP TABLE department_report_receipts;
+    DROP TABLE department_reports;
+    DROP TABLE project_department;
+    DROP TABLE project_session_pins;
+    DROP TABLE workspace_settings;
+    DROP TABLE codex_finance_usage_links;
+    DELETE FROM schema_migrations WHERE version IN (40,41,42)`);
   storage.close();
   storage = await Storage.open(path);
   kernel = new Governance(storage, clock);

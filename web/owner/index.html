@@ -29,7 +29,7 @@
       <div class="route" id="secretary">
         <div class="primary conversation">
           <div id="secretary-feed" class="feed"></div>
-          <form id="message-form" class="card composer" method="post">
+          <div class="compose-area"><form id="message-form" class="card composer" method="post">
             <label class="sr-only" for="message">跟秘书说</label>
             <input id="message" placeholder="派个活、问个进展、记个想法…" maxlength="8000" required>
             <button>发送</button>
@@ -46,6 +46,22 @@
               </div>
             </details>
           </form>
+          <details id="directive-options" class="directive-controls" hidden>
+            <summary>记录项目指令</summary>
+            <form id="directive-form" class="actions" method="post">
+              <label>项目 <select id="directive-project" required></select></label>
+              <label>指令 <select id="directive-kind">
+                <option value="continue">继续推进</option><option value="pause">暂停</option>
+                <option value="stop">不再推进</option><option value="handover">转交部门</option>
+              </select></label>
+              <label id="directive-note-label">条件或约束 <input id="directive-note" maxlength="1000"></label>
+              <label id="directive-until-label" hidden>暂停至 <input id="directive-until" type="datetime-local"></label>
+              <label id="directive-department-label" hidden>接手部门 <select id="directive-department">
+                <option value="engineering">研发部</option><option value="operations">运营部</option><option value="lab">实验室</option>
+              </select></label>
+              <button>查看指令</button>
+            </form>
+          </details></div>
         </div>
         <aside><section><h2>今天</h2><div id="today"></div></section>
           <section><h2>进行中</h2><div id="running"></div></section></aside>
@@ -111,6 +127,8 @@
               <label>每天汇报上限 <input id="attention-limit" type="number" min="0" max="100" required></label>
               <label>每次决定上限 <input id="attention-decisions" type="number" min="1" max="50" required></label>
               <label>时区 <input id="attention-zone" required></label>
+              <div class="actions"><label>早报 <input id="morning-time" type="time" required></label>
+                <label>日报 <input id="evening-time" type="time" required></label></div>
               <div class="actions"><label>免打扰开始 <input id="quiet-start" type="time"></label>
                 <label>免打扰结束 <input id="quiet-end" type="time"></label></div>
               <button>保存汇报设置</button>

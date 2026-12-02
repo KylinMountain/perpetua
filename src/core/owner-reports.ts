@@ -61,7 +61,8 @@ export function produceProjectBrief(db: DatabaseSync, now: number) {
   const row = db.prepare(`SELECT s.owner_id AS ownerId,s.project_id AS projectId,s.next_at AS earliest,
       s.interval_ms AS intervalMs,s.last_event_sequence AS after,p.title,p.state
     FROM project_brief_schedule s JOIN projects p ON p.owner_id=s.owner_id AND p.id=s.project_id
-    WHERE p.state IN ('active','paused') AND s.next_at<=? AND s.next_at<9007199254740991
+    WHERE p.state IN ('active','paused') AND NOT EXISTS (SELECT 1 FROM project_department x
+      WHERE x.owner_id=p.owner_id AND x.project_id=p.id AND x.stopped_at IS NOT NULL) AND s.next_at<=? AND s.next_at<9007199254740991
     ORDER BY s.next_at,s.owner_id,s.project_id LIMIT 1`).get(now) as
     (ProjectScope & { earliest: number; intervalMs: number; after: number; title: string; state: string }) | undefined;
   if (!row) return;
