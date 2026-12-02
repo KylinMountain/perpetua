@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
@@ -67,6 +68,8 @@ async function verify(root: string, check: string, signal?: AbortSignal) {
     argv = ['-p', profile, executable, ...args];
   } else if (process.platform === 'linux') {
     command = '/usr/bin/bwrap';
+    if (!await access(command, constants.X_OK).then(() => true, () => false))
+      throw new Error('Linux 上的受控验收需要 bubblewrap（/usr/bin/bwrap），请先安装');
     argv = ['--unshare-all', '--die-with-parent', '--new-session', '--ro-bind', '/usr', '/usr',
       '--ro-bind-try', '/lib', '/lib', '--ro-bind-try', '/lib64', '/lib64', '--ro-bind', executable, '/node',
       '--dev', '/dev', '--proc', '/proc', '--ro-bind', root, '/workspace', '--tmpfs', '/workspace/.git',

@@ -9,8 +9,16 @@ import { Governance } from '../dist/core/governance.js';
 import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
 
+// The Linux verifier needs a bubblewrap that can create namespaces; CI runners may lack it or restrict user namespaces.
+function sandboxUnavailable() {
+  if (process.platform === 'darwin') return false;
+  if (process.platform !== 'linux') return '当前平台尚无受控验收环境';
+  try { execFileSync('/usr/bin/bwrap', ['--unshare-all', '--ro-bind', '/', '/', 'true'], { stdio: 'ignore' }); return false; }
+  catch { return '/usr/bin/bwrap 不存在或无法创建隔离环境'; }
+}
+
 test('one approval delivers a tested Git change and verifies it after restart without another model call',
-  {skip: process.platform !== 'darwin' && process.platform !== 'linux'}, async t => {
+  {skip: sandboxUnavailable()}, async t => {
   const root = await mkdtemp(join(tmpdir(),'perpetua-delivery-check-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   const repo = join(root,'repo');
