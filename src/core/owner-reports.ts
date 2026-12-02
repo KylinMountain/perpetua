@@ -16,16 +16,16 @@ export function scheduleProjectBrief(db: DatabaseSync, scope: ProjectScope, inte
     .run(scope.ownerId, scope.projectId, intervalMs, timeAfter(now, intervalMs));
 }
 
-export function pendingOwnerDecisions(db: DatabaseSync, ownerId: string, now: number, projectId: string | null = null) {
+export function pendingOwnerDecisions(db: DatabaseSync, ownerId: string, now: number, projectId: string | null = null, publicationId: string | null = null) {
   return db.prepare(`SELECT p.project_id AS projectId,p.id AS publicationId,p.channel_id AS channelId,
       p.revision_id AS revisionId,p.digest,p.expires_at AS expiresAt,? AS estimatedUnits,'awaiting_owner' AS state
     FROM publications p JOIN projects project ON project.owner_id=p.owner_id AND project.id=p.project_id
     JOIN goals g ON g.owner_id=p.owner_id AND g.project_id=p.project_id AND g.id=p.goal_id AND g.version=p.goal_version
     JOIN responsibilities r ON r.owner_id=p.owner_id AND r.project_id=p.project_id AND r.charter_revision=p.charter_revision
-    WHERE p.owner_id=? AND (? IS NULL OR p.project_id=?) AND project.state='active' AND p.state='proposed' AND p.expires_at>?
+    WHERE p.owner_id=? AND (? IS NULL OR p.project_id=?) AND (? IS NULL OR p.id=?) AND project.state='active' AND p.state='proposed' AND p.expires_at>?
       AND NOT EXISTS (SELECT 1 FROM goal_achievements a WHERE a.owner_id=g.owner_id AND a.project_id=g.project_id
         AND a.goal_id=g.id AND a.goal_version=g.version)
-    ORDER BY p.expires_at,p.project_id,p.id`).all(fixturePublicationUnits, ownerId, projectId, projectId, now);
+    ORDER BY p.expires_at,p.project_id,p.id`).all(fixturePublicationUnits, ownerId, projectId, projectId, publicationId, publicationId, now);
 }
 
 export function ownerRiskSnapshot(db: DatabaseSync, ownerId: string, now: number, projectId: string | null = null) {
@@ -127,12 +127,12 @@ export function produceProjectBrief(db: DatabaseSync, now: number) {
   return { ownerId, projectId, briefId, scheduledAt };
 }
 
-export function projectBriefs(db: DatabaseSync, ownerId: string, after: number, limit: number, projectId?: string) {
-  return db.prepare(`SELECT sequence,id,project_id AS projectId,scheduled_at AS scheduledAt,captured_at AS capturedAt,
+export function projectBriefs(db: DatabaseSync, ownerId: string, after: number, limit: number, projectId?: string, recent = false) {
+  const rows = db.prepare(`SELECT sequence,id,project_id AS projectId,scheduled_at AS scheduledAt,captured_at AS capturedAt,
     from_event_sequence AS fromEventSequence,through_event_sequence AS throughEventSequence,skipped_windows AS skippedWindows,snapshot
-    FROM project_briefs WHERE owner_id=? AND sequence>? AND (? IS NULL OR project_id=?) ORDER BY sequence LIMIT ?`)
-    .all(ownerId, after, projectId ?? null, projectId ?? null, limit)
-    .map(row => ({ ...row, snapshot: JSON.parse(String(row.snapshot)) }));
+    FROM project_briefs WHERE owner_id=? AND sequence>? AND (? IS NULL OR project_id=?) ORDER BY sequence ${recent ? 'DESC' : 'ASC'} LIMIT ?`)
+    .all(ownerId, after, projectId ?? null, projectId ?? null, limit);
+  return (recent ? rows.reverse() : rows).map(row => ({ ...row, snapshot: JSON.parse(String(row.snapshot)) }));
 }
 
 export function latestProjectBriefs(db: DatabaseSync, ownerId: string) {

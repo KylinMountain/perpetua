@@ -72,9 +72,15 @@ test('department reports deduplicate, supersede decisions, and use authenticated
   assert.equal((await fetch(base + '/secretary/feed')).status, 401);
   assert.equal((await post('/department-reports', report)).status, 404);
   assert.deepEqual((await read('/department-reports')).reports.map(item => item.state), ['superseded', 'open']);
+  assert.equal(kernel.reportFromDepartment('owner', { ...updated, reportId: 'extra', factKey: 'progress',
+    kind: 'result', summary: '验收完成', decision: undefined }).status, 'recorded');
   const feed = await read('/secretary/feed');
-  assert.deepEqual(feed.entries.flatMap(item => item.reports.map(r => r.reportId)), ['second']);
+  assert.deepEqual(feed.entries.flatMap(item => item.reports.map(r => r.reportId)), ['second', 'extra']);
   assert.equal(feed.pendingCount, 1);
+  const bounded = kernel.secretaryFeed('owner', 0, 1, true);
+  assert.equal(bounded.entries[0].reports[0].reportId, 'extra');
+  assert.deepEqual(bounded.olderPending.map(item => item.reportId), ['second']);
+  assert.deepEqual((await read('/secretary/feed?recent=1')).olderPending, []);
   const endpoint = '/projects/garden/directives';
   const choose = (commandId, sourceReportId, optionId = 'deliver', expectedVersion = kernel.status('owner')[0].version) =>
     ({ version: 1, commandId, expectedVersion, directive: { kind: 'choose', sourceReportId, payload: { optionId } } });
@@ -95,7 +101,10 @@ test('department reports deduplicate, supersede decisions, and use authenticated
   assert.equal(after.pendingCount, 0);
   assert.equal(after.entries.length, 1);
   assert.equal(after.entries[0].directive.optionLabel, '交付修复');
-  assert.equal(kernel.events('owner', 0).filter(event => event.type === 'department.report_recorded').length, 2);
+  assert.deepEqual(kernel.secretaryFeed('owner', 0, 1, true).olderPending, []);
+  const recent = await read('/secretary/feed?recent=1');
+  assert.equal(recent.entries.flatMap(entry => entry.reports ?? []).find(item => item.reportId === 'second').state, 'answered');
+  assert.equal(kernel.events('owner', 0).filter(event => event.type === 'department.report_recorded').length, 3);
   assert.deepEqual(kernel.secretaryFeed('another', 0).entries, []);
 });
 

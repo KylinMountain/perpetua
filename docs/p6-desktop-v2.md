@@ -146,7 +146,7 @@ MUST NOT 在侧栏或首页显示 Agent、额度、机器等底层信息。它�
 
 每个阶段一个 PR，带测试和截图。
 
-### P6.1 新外壳与现有数据（纯前端）
+### P6.1 新外壳与现有数据
 
 - 实现侧栏、路由、视觉规范、登录，以及五个页面的布局和空状态。
 - 把已有接口接到对应区块：
@@ -155,6 +155,8 @@ MUST NOT 在侧栏或首页显示 Agent、额度、机器等底层信息。它�
   - 运营部：`/v1/publication-reach`。
   - 实验室：`/v1/ideas`。
   - 设置：`/v1/workspace-settings`、`/v1/attention`、`/v1/wechat/setup`。
+- 秘书首页先支持选定项目后的四类动作：暂停、恢复、设置预算和调整优先级。想法在实验室记录。
+- 模拟发布可从秘书页或运营页预览、审批或打回。工作台首次读取最近 100 条历史，后续按游标加载新增记录。项目发现仅在研发部或设置页按五分钟间隔同步，目录、导入或固定会话的改动立即同步。
 - 移除旧工作台页面。旧页面中仍有用的操作（公众号接入、确认对话框）迁移到新位置。
 - 验收：
   - 涉及工作台页面的现有测试（`test/owner-messages.test.mjs`、`test/wechat-article-reader.test.mjs`）改写后通过。
@@ -178,7 +180,7 @@ MUST NOT 在侧栏或首页显示 Agent、额度、机器等底层信息。它�
 P6.2 接口约定
 
 - 部门通过 daemon 内部的 `reportFromDepartment(ownerId, report)` 写入。稳定的 `factKey` 标识同一项目内的同一事项，`causationId` 标记本轮来源。同一事实的重复汇报复用原报告 ID，事实更新则使旧选项失效。
-- `GET /v1/department-reports?after=<sequence>` 查看汇报及其当前状态。`GET /v1/secretary/feed?after=<sequence>` 获取按序可翻页的简报、即时汇报和指令回执。
+- `GET /v1/department-reports?after=<sequence>` 查看汇报及其当前状态。`GET /v1/secretary/feed?after=<sequence>` 获取按序可翻页的简报、即时汇报和指令回执。工作台刷新最近 100 条秘书记录的当前状态，并保留更早的待决定事项。
 - `POST /v1/projects/:id/directives` 接收 `{ version: 1, commandId, expectedVersion, directive }`。选择方案须提供 `sourceReportId` 和 `payload.optionId`。界面在提交前确认，服务端复核项目版本、报告有效期和可选项。项目指令历史可以通过同路径的 `GET` 读取。
 - 早报与日报使用注意力设置的时区，默认 08:30 和 21:00。即时汇报与原注意力提示共用每日上限。超过上限的报告进入下一次简报。免打扰期间暂停投递，开窗后生成仍适用的简报。过期决定以搁置为安全默认，最多在下一份早报重提一次。
 - `stop` 持续禁用项目唤醒，Owner 可通过 `continue` 重新开启。指定结束时间的暂停由 daemon 到期恢复，条件文字保留在指令中供 Owner 或后续部门经营轮次核对。

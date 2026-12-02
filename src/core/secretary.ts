@@ -185,17 +185,29 @@ export function produceSecretaryBriefs(db: DatabaseSync, now: number): boolean {
   return produced;
 }
 
-export function secretaryFeed(db: DatabaseSync, ownerId: string, after: number, limit: number, now: number) {
+export function secretaryFeed(db: DatabaseSync, ownerId: string, after: number, limit: number, now: number, recent = false) {
   const { policy, ...schedule } = secretarySchedule(db, ownerId);
   const rows = db.prepare(`SELECT sequence,kind,created_at AS createdAt,local_day AS localDay,body
-    FROM secretary_feed WHERE owner_id=? AND sequence>? ORDER BY sequence LIMIT ?`).all(ownerId, after, limit) as unknown as FeedRow[];
+    FROM secretary_feed WHERE owner_id=? AND sequence>? ORDER BY sequence ${recent ? 'DESC' : 'ASC'} LIMIT ?`)
+    .all(ownerId, after, limit) as unknown as FeedRow[];
+  if (recent) rows.reverse();
   const liveRows = db.prepare(`${withContext} WHERE r.owner_id=? AND ${isVisible}
     AND r.sequence IN (SELECT value FROM json_each(?))`);
-  const pendingCount = Number(db.prepare(`SELECT count(*) AS count FROM department_reports r
-    WHERE r.owner_id=? AND ${isVisible} AND r.delivered_at IS NOT NULL AND json_extract(r.body,'$.decision.expiresAt')>?
-      AND NOT EXISTS(SELECT 1 FROM project_directives d WHERE d.owner_id=r.owner_id AND d.source_report_id=r.report_id)`).get(ownerId, now)?.count);
-  return { schedule, pendingCount, entries: rows.map(({ body, ...row }) => row.kind === 'directive'
+  const pendingFilter = `WHERE r.owner_id=? AND ${isVisible} AND r.delivered_at IS NOT NULL AND json_extract(r.body,'$.decision.expiresAt')>?
+    AND NOT EXISTS(SELECT 1 FROM project_directives d WHERE d.owner_id=r.owner_id AND d.source_report_id=r.report_id)`;
+  const entries = rows.map(({ body, ...row }) => row.kind === 'directive'
     ? { ...row, directive: JSON.parse(body) as DirectiveReceipt }
     : { ...row, reports: (liveRows.all(ownerId, body) as unknown as ReportRow[]).map(report => reportView(report, now))
-      .sort((a, b) => (a.decision ? 0 : reportOrder[a.kind]) - (b.decision ? 0 : reportOrder[b.kind]) || a.sequence - b.sequence) }) };
+      .sort((a, b) => (a.decision ? 0 : reportOrder[a.kind]) - (b.decision ? 0 : reportOrder[b.kind]) || a.sequence - b.sequence) });
+  if (recent) {
+    // The workbench bounds the history while keeping every open decision reachable.
+    const pending = db.prepare(`${withContext} ${pendingFilter} ORDER BY r.delivered_at,r.sequence`)
+      .all(ownerId, now) as unknown as ReportRow[];
+    const visible = new Set(entries.flatMap(entry => 'reports' in entry ? entry.reports.map(report => report.reportId) : []));
+    const olderPending = pending.filter(report => !visible.has(report.report_id))
+      .map(report => ({ ...reportView(report, now), deliveredAt: report.delivered_at }));
+    return { schedule, pendingCount: pending.length, entries, olderPending };
+  }
+  const pendingCount = Number(db.prepare(`SELECT count(*) AS count FROM department_reports r ${pendingFilter}`).get(ownerId, now)?.count);
+  return { schedule, pendingCount, entries };
 }

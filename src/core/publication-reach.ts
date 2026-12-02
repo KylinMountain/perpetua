@@ -117,8 +117,8 @@ export function diagnosePublicationReach(db: DatabaseSync, scope: ProjectScope, 
   return { revision, digest: reportDigest } as const;
 }
 
-export function publicationReachReports(db: DatabaseSync, ownerId: string, after: number, limit: number) {
-  return db.prepare(`SELECT sequence,project_id AS projectId,commitment_id AS commitmentId,revision,digest,recorded_at AS recordedAt,report
-    FROM publication_reach_reports WHERE owner_id=? AND sequence>? ORDER BY sequence LIMIT ?`).all(ownerId, after, limit)
-    .map(row => ({ ...row, report: JSON.parse(String(row.report)) }));
+export function publicationReachReports(db: DatabaseSync, ownerId: string, after: number, limit: number, recent = false) {
+  const rows = db.prepare(`SELECT sequence,project_id AS projectId,commitment_id AS commitmentId,revision,digest,recorded_at AS recordedAt,report
+    FROM publication_reach_reports WHERE owner_id=? AND sequence>? ORDER BY sequence ${recent ? 'DESC' : 'ASC'} LIMIT ?`).all(ownerId, after, limit);
+  return (recent ? rows.reverse() : rows).map(row => ({ ...row, report: JSON.parse(String(row.report)) }));
 }

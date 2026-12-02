@@ -1,6 +1,9 @@
 const byId = id => document.getElementById(id);
 const names = { secretary: '秘书', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置' };
-const channels = { wechat: '公众号', bilibili: 'B 站', minigame: '微信小游戏', douyin: '抖音' };
+const channels = {
+  wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
+  minigame: { title: '微信小游戏' }, douyin: { title: '抖音' },
+};
 const departments = { engineering: '研发部', operations: '运营部', lab: '实验室' };
 const directives = { choose: '选择方案', continue: '继续推进', pause: '暂停', stop: '不再推进', handover: '转交部门' };
 const reportKinds = { decision: '需要你决定', stalled: '推进停滞', risk: '风险', blocked: '遇到阻塞', result: '进展' };
@@ -8,6 +11,7 @@ const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const actions = { PauseProject: '暂停项目', ResumeProject: '恢复项目', SetBudget: '设置项目预算', UpdatePriority: '调整项目优先级' };
 const reasons = {
   select_one_project: '请指定一个项目', project_unavailable: '项目不可用', action_unspecified: '动作待明确',
+  publication_not_approvable: '这条发布申请已失效，请刷新后查看。',
   invalid_command: '输入不符合要求。', version_conflict: '资料已更新，请刷新后重试。',
   source_report_not_current: '汇报已更新或已有决定，请刷新后查看。',
   report_decision_expired: '决定已过期，请刷新后查看。',
@@ -22,17 +26,20 @@ const reasons = {
 const endpoints = [
   ['status', '项目', '/v1/status'], ['inbox', '待决定事项', '/v1/inbox'],
   ['briefs', '项目简报', '/v1/briefs', 'briefs'], ['attention', '汇报', '/v1/attention', 'digests'],
-  ['secretary', '秘书简报', '/v1/secretary/feed', 'entries'],
+  ['secretary', '秘书简报', '/v1/secretary/feed?recent=1'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['discovery', '项目发现', '/v1/project-discovery'], ['settings', '项目来源', '/v1/workspace-settings'],
+  ['settings', '项目来源', '/v1/workspace-settings'],
 ];
+const historyLimit = 100;
+const discoveryIntervalMs = 5 * 60_000;
 const dayMs = 86_400_000;
 const date = value => value == null ? '暂无记录' : new Date(value).toLocaleString('zh-CN');
 const time = value => value == null ? '' : [Math.floor(value / 60), value % 60].map(part => String(part).padStart(2, '0')).join(':');
 const minute = value => Number(value.slice(0, 2)) * 60 + Number(value.slice(3));
 const shortDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' });
 const ownText = new Map();
+let discoveryTask, discoveryCheckedAt = null, discoveryError = '';
 let token = '', generation = 0, snapshot = {}, refreshTask, proposal, reachKey, failed = false;
 
 function node(tag, text, className) {
@@ -78,18 +85,75 @@ async function request(path, options = {}, optional = false) {
 
 const post = (path, body) => request(path, { method: 'POST', body: JSON.stringify(body) });
 
-async function loadEndpoint(path, collection, optional, session) {
-  const value = await request(path, {}, optional);
-  if (!collection) return value;
-  const rows = value[collection];
-  // Receipts can change state between refreshes, so each read starts at the first page.
-  let previous = rows.at(-1)?.sequence;
-  for (let page = rows; page.length === 100 && session === generation;) {
-    page = (await request(path + '?after=' + previous))[collection];
-    rows.push(...page);
-    previous = page.at(-1)?.sequence;
+async function loadEndpoint(key, path, collection, inboxTask, session) {
+  const history = snapshot[key]?.[collection];
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, key === 'settings');
+  if (!collection || session !== generation) return value;
+  let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
+  if (key === 'messages' && history?.length) {
+    const inbox = await inboxTask.catch(() => null);
+    if (inbox && session === generation) {
+      const pending = new Set(inbox.pendingOwnerMessages.map(message => message.messageId));
+      const disappeared = history.filter(message => ['awaiting_confirmation', 'needs_clarification'].includes(message.state)
+        && rows.some(row => row.messageId === message.messageId) && !pending.has(message.messageId));
+      if (disappeared.length) {
+        const ids = disappeared.map(message => message.messageId).join(',');
+        const updated = await request(path + '?ids=' + encodeURIComponent(ids));
+        rows = latestBy([...rows, ...updated.messages], message => message.messageId);
+      }
+    }
   }
-  return value;
+  return { ...value, [collection]: rows };
+}
+
+function discoveryStatus() {
+  for (const id of ['dev-discovery-status', 'settings-discovery-status']) {
+    const status = byId(id);
+    status.replaceChildren();
+    status.hidden = !discoveryTask && !discoveryError;
+    if (discoveryTask) status.append(node('p', '正在同步项目目录…', 'muted'));
+    else if (discoveryError) status.append(node('p', '项目同步失败：' + discoveryError, 'muted'),
+      button('重试同步', () => refreshDiscovery(true)));
+  }
+}
+
+async function refreshDiscovery(force = false) {
+  if (!token || byId('workspace').hidden) return;
+  const session = generation;
+  if (discoveryTask) {
+    if (!force) return;
+    await discoveryTask;
+    if (session !== generation) return;
+  }
+  if (!force && (discoveryTask || (discoveryCheckedAt !== null && Date.now() - discoveryCheckedAt < discoveryIntervalMs))) return;
+  if (discoveryTask) return discoveryTask;
+  discoveryTask = (async () => {
+    try {
+      const data = await request('/v1/project-discovery', {}, true);
+      if (session !== generation) return;
+      snapshot.discovery = data;
+      discoveryError = '';
+      render();
+    } catch (error) {
+      if (session === generation) discoveryError = error.message;
+    } finally {
+      if (session === generation) {
+        discoveryTask = undefined;
+        discoveryCheckedAt = Date.now();
+        discoveryStatus();
+      }
+    }
+  })();
+  discoveryStatus();
+  return discoveryTask;
+}
+
+async function updateWorkspace(path, payload) {
+  const session = generation;
+  const result = await post(path, payload);
+  const decision = result.results?.[0] ?? result;
+  if (session === generation && (!decision.verdict || decision.verdict === 'allow')) await refreshDiscovery(true);
+  return decision;
 }
 
 function refresh() {
@@ -100,9 +164,10 @@ function refresh() {
     try {
       const initialStatus = byId('workspace').hidden ? await request('/v1/status') : null;
       if (session !== generation) return;
+      const inboxTask = request('/v1/inbox');
       const results = await Promise.allSettled(endpoints.map(([key, , path, collection]) =>
-        key === 'status' && initialStatus ? initialStatus
-          : loadEndpoint(path, collection, key === 'discovery' || key === 'settings', session)));
+        key === 'status' && initialStatus ? initialStatus : key === 'inbox' ? inboxTask
+          : loadEndpoint(key, path, collection, inboxTask, session)));
       if (session !== generation) return;
       const errors = [];
       results.forEach((result, i) => {
@@ -113,6 +178,7 @@ function refresh() {
       byId('connect').hidden = true;
       byId('workspace').hidden = false;
       render();
+      if (['dev', 'settings'].includes(selectRoute().page)) void refreshDiscovery();
       const hadFailure = failed;
       failed = errors.length > 0;
       if (failed || hadFailure) notice(errors.join('；'), failed);
@@ -167,7 +233,7 @@ function render() {
   const engineering = projects().filter(project => !project.departmentStatus?.department || project.departmentStatus.department === 'engineering');
   const activeDevelopment = engineering.filter(project => project.state === 'active');
   count('dev', activeDevelopment.length);
-  count('ops', snapshot.wechatReach ? Number(snapshot.wechatReach.reports.length > 0) : null);
+  count('ops', Object.values(channels).filter(channel => channel.available).length);
   count('lab', ideas?.filter(idea => idea.convertedProjectId === null).length);
   if (page === 'secretary') renderSecretary(active);
   if (page === 'dev') renderDevelopment(engineering, activeDevelopment);
@@ -196,10 +262,12 @@ function describe(message) {
     + change + ' · 项目版本 ' + expectedVersion + ' · 有效至 ' + date(message.expiresAt);
 }
 
-function approve(text, apply) {
+function approve(text, apply, preview) {
   const dialog = byId('approval');
   proposal = apply;
   byId('approval-summary').textContent = text;
+  byId('approval-preview').textContent = preview ?? '';
+  byId('approval-preview').hidden = preview === undefined;
   dialog.returnValue = 'cancel';
   dialog.showModal();
 }
@@ -238,7 +306,7 @@ function reportCard(report) {
 function secretaryTimeline() {
   const feed = snapshot.secretary?.entries ?? [];
   const lastDelivery = new Map(feed.flatMap(item => (item.reports ?? []).map(report => [report.reportId, item.sequence])));
-  return feed.flatMap(item => {
+  const timeline = feed.flatMap(item => {
     if (item.kind === 'directive') {
       const receipt = item.directive;
       const detail = receipt.kind === 'handover' ? departments[receipt.payload.department]
@@ -253,6 +321,39 @@ function secretaryTimeline() {
     group.append(node('p', type + ' · ' + date(item.createdAt), 'muted'), ...reports.map(reportCard));
     return [[item.createdAt, group]];
   });
+  for (const report of snapshot.secretary?.olderPending ?? []) {
+    const group = node('section', undefined, 'reply report-group');
+    group.append(node('p', '待决定 · ' + date(report.deliveredAt), 'muted'), reportCard(report));
+    timeline.push([report.deliveredAt, group]);
+  }
+  return timeline;
+}
+
+function publicationCard(item, className) {
+  const card = entry('模拟发布待审批 · ' + projectName(item.projectId),
+    item.channelId + ' · ' + item.publicationId + ' · 有效至 ' + date(item.expiresAt), className);
+  const review = async (approvePublication, actionButton) => {
+    const session = generation;
+    actionButton.disabled = true;
+    try {
+      const route = '/v1/projects/' + encodeURIComponent(item.projectId) + '/publications/' + encodeURIComponent(item.publicationId) + '/preview';
+      const preview = await request(route);
+      if (session !== generation || byId('approval').open) return;
+      if (preview.digest !== item.digest) throw new Error(reasons.publication_not_approvable);
+      const type = approvePublication ? 'ApproveFixturePublication' : 'CancelFixturePublication';
+      const payload = { publicationId: item.publicationId, ...(approvePublication ? { digest: preview.digest } : {}) };
+      approve((approvePublication ? '批准模拟发布' : '打回模拟发布') + ' · ' + projectName(item.projectId) + ' · ' + item.channelId
+        + ' · 修订 ' + preview.revisionId + ' · 有效至 ' + date(preview.expiresAt), () => post('/v1/commands', {
+        type, version: 1, commandId: crypto.randomUUID(), projectId: item.projectId, expectedVersion: preview.projectVersion, payload,
+      }), preview.content);
+    } catch (error) { if (session === generation) notice(error.message, true); }
+    finally { actionButton.disabled = false; }
+  };
+  const controls = node('div', undefined, 'actions');
+  controls.append(button('预览并审批', event => review(true, event.currentTarget), ''),
+    button('打回', event => review(false, event.currentTarget)));
+  card.append(controls);
+  return card;
 }
 
 function renderSecretary(active) {
@@ -277,7 +378,7 @@ function renderSecretary(active) {
     timeline.push([review.observedAt ?? 0, entry('支持审核 · ' + projectName(review.projectId), review.summary, 'reply card decision')]);
   }
   for (const item of inbox?.pendingDecisions ?? []) {
-    timeline.push([item.createdAt ?? 0, entry('模拟发布待审批 · ' + projectName(item.projectId), item.channelId + ' · ' + item.publicationId, 'reply card decision')]);
+    timeline.push([item.createdAt ?? 0, publicationCard(item, 'reply card decision')]);
   }
   fill('secretary-feed', timeline.sort((a, b) => a[0] - b[0]).map(([, item]) => item), '暂无简报或待决定事项。');
   const schedule = snapshot.secretary?.schedule;
@@ -323,7 +424,7 @@ function sessionChoices(project, expanded) {
   const details = node('details');
   details.open = expanded;
   details.append(node('summary', '会话（' + project.sessions.length + '）'));
-  const setPin = pin => post('/v1/projects/' + encodeURIComponent(project.registeredProjectId) + '/session-pin', { pin });
+  const setPin = pin => updateWorkspace('/v1/projects/' + encodeURIComponent(project.registeredProjectId) + '/session-pin', { pin });
   if (next.reason === 'pinned' || next.missingPin) {
     details.append(button(next.missingPin ? '清除已失效的固定会话' : '取消固定', () =>
       approve('取消固定「' + project.title + '」的会话？', () => setPin(null))));
@@ -372,10 +473,8 @@ function renderDevelopment(engineering, active) {
   byId('quiet-summary').textContent = '另外 ' + quiet.length + ' 个目录只看不动';
   byId('quiet-list').replaceChildren(...quiet.map(project => {
     const row = entry(project.title, project.workspace);
-    row.append(button('导入项目', () => approve('将「' + project.title + '」导入为草稿项目？', async () => {
-      const { results } = await post('/v1/project-discovery/import', { workspaces: [project.workspace] });
-      return results[0];
-    })));
+    row.append(button('导入项目', () => approve('将「' + project.title + '」导入为草稿项目？',
+      () => updateWorkspace('/v1/project-discovery/import', { workspaces: [project.workspace] }))));
     return row;
   }));
   fill('dev-summary', [entry('推进中项目', active.length + ' 个'), node('p', '本周 PR 和花费暂无数据。', 'empty')]);
@@ -388,11 +487,11 @@ function renderOperations(channel) {
   const keyOf = item => [item.projectId, item.accountId, item.publishedOn, item.articleId, item.report.windowDays].join('/');
   const latest = latestBy(reports, keyOf).reverse();
   const current = latest.find(item => keyOf(item) === reachKey) ?? latest[0];
-  byId('channels').replaceChildren(...Object.entries(channels).map(([id, title]) => {
+  byId('channels').replaceChildren(...Object.entries(channels).map(([id, { title, available }]) => {
     const link = node('a', undefined, 'card');
     link.href = '#/ops/' + id;
     if (id === channel) link.setAttribute('aria-current', 'page');
-    link.append(node('h3', title), node('p', id === 'wechat' ? (snapshot.wechatReach?.reports.length ? '已有复盘' : '暂无复盘') : '还没接数据', 'muted'));
+    link.append(node('h3', title), node('p', available ? (snapshot.wechatReach?.reports.length ? '已有复盘' : '暂无复盘') : '还没接数据', 'muted'));
     return link;
   }));
   const addChannel = node('button', '+ 添加渠道', 'secondary');
@@ -400,9 +499,12 @@ function renderOperations(channel) {
   addChannel.disabled = true;
   addChannel.title = '渠道配置将在后续阶段接入';
   byId('channels').append(addChannel);
-  byId('channel-title').textContent = channels[channel] + '流水线';
-  const pending = (snapshot.inbox?.pendingDecisions ?? []).filter(item => item.channelId === channel);
-  fill('ops-pending', pending.map(item => entry(item.publicationId, '模拟发布 · ' + projectName(item.projectId), 'card decision')), '暂无待确认内容。');
+  byId('channel-title').textContent = channels[channel].title + '流水线';
+  const pending = snapshot.inbox?.pendingDecisions ?? [];
+  fill('ops-pending', pending.filter(item => item.channelId === channel).map(item => publicationCard(item, 'card decision')), '暂无待确认内容。');
+  const other = channel === 'wechat' ? pending.filter(item => !Object.hasOwn(channels, item.channelId)) : [];
+  byId('fixture-publications').hidden = !other.length;
+  byId('fixture-pending').replaceChildren(...other.map(item => publicationCard(item, 'card decision')));
   fill('published', latest.map(item => button((item.report.target.title || item.articleId) + ' · ' + item.report.windowDays + ' 天', () => {
     reachKey = keyOf(item);
     renderOperations(channel);
@@ -498,25 +600,27 @@ bindForm('connect', async () => {
 });
 
 bindForm('message-form', async (form, session) => {
-  const text = byId('message').value.trim(), project = byId('message-project').value, action = byId('message-action').value;
-  if (!text) throw new Error('请输入消息。');
-  if (action && !project) throw new Error('请为这个动作指定一个项目。');
+  const project = byId('message-project').value, action = byId('message-action').value;
+  if (!project || !Object.hasOwn(actions, action)) throw new Error('请选择项目和动作。');
+  const text = byId('message').value.trim() || actions[action];
   const messageId = crypto.randomUUID();
-  const intent = action ? { type: action } : undefined;
+  const intent = { type: action };
   if (action === 'SetBudget') intent.units = byId('message-value').valueAsNumber;
   if (action === 'UpdatePriority') intent.priority = byId('message-value').valueAsNumber;
-  const result = await post('/v1/owner-messages', { messageId, threadId: 'secretary', text, projectCandidates: project ? [project] : [], intent });
+  const result = await post('/v1/owner-messages', { messageId, threadId: 'secretary', text, projectCandidates: [project], intent });
   if (session !== generation) return;
+  if (result.message.state !== 'awaiting_confirmation') {
+    throw new Error(reasons[result.message.clarificationReason] ?? '项目动作无法确认，请刷新后重试。');
+  }
   ownText.set(messageId, text);
+  if (ownText.size > historyLimit) ownText.delete(ownText.keys().next().value);
   form.reset();
   byId('message-action').onchange();
-  notice('消息已记录。');
+  notice('项目动作已提交，等待确认。');
   await refreshTask;
   if (session !== generation) return;
-  snapshot.messages = { messages: [...(snapshot.messages?.messages ?? []), result.message] };
-  render();
   await refresh();
-  if (session === generation && result.message.state === 'awaiting_confirmation' && !byId('approval').open) confirmMessage(result.message);
+  if (session === generation && !byId('approval').open) confirmMessage(result.message);
 });
 
 byId('message-action').onchange = () => {
@@ -568,7 +672,7 @@ bindForm('workspace-settings', async () => {
   const days = byId('reuse-days').valueAsNumber;
   const expectedVersion = Number(byId('workspace-settings').dataset.version);
   if (roots.length > 16 || roots.some(path => !path.startsWith('/'))) throw new Error('最多填写 16 个绝对路径。');
-  approve('保存项目目录和会话续接窗口？', () => post('/v1/workspace-settings', {
+  approve('保存项目目录和会话续接窗口？', () => updateWorkspace('/v1/workspace-settings', {
     expectedVersion, roots, sessionReuseMaxAgeMs: Math.round(days * dayMs),
   }));
 });
@@ -610,6 +714,8 @@ byId('approval').addEventListener('close', async event => {
   const apply = proposal;
   proposal = undefined;
   byId('approval-summary').textContent = '';
+  byId('approval-preview').textContent = '';
+  byId('approval-preview').hidden = true;
   if (event.currentTarget.returnValue !== 'apply' || !apply || !token) return;
   const session = generation;
   try {
@@ -627,12 +733,13 @@ byId('disconnect').onclick = () => {
   generation++;
   token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; failed = false;
   ownText.clear();
+  discoveryTask = undefined; discoveryCheckedAt = null; discoveryError = ''; discoveryStatus();
   for (const dialog of document.querySelectorAll('dialog[open]')) { dialog.returnValue = 'cancel'; dialog.close(); }
   byId('workspace').hidden = true;
   byId('connect').hidden = false;
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); delete form.dataset.version; }
   for (const id of ['secretary-feed', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
-    'ops-pending', 'published', 'reach', 'ideas', 'source-list', 'attention', 'agent-status', 'machine-status', 'message-project',
+    'ops-pending', 'fixture-pending', 'published', 'reach', 'ideas', 'source-list', 'attention', 'agent-status', 'machine-status', 'message-project',
     'wechat-project', 'directive-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
   for (const id of ['roots', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';
@@ -655,6 +762,11 @@ byId('copy-command').onclick = async () => {
 };
 
 byId('retry').onclick = () => refresh();
-window.addEventListener('hashchange', () => { if (token && !byId('workspace').hidden) { render(); byId('page-title').focus(); } });
+window.addEventListener('hashchange', () => {
+  if (!token || byId('workspace').hidden) return;
+  render();
+  byId('page-title').focus();
+  if (['dev', 'settings'].includes(selectRoute().page)) void refreshDiscovery();
+});
 window.addEventListener('focus', () => { if (!byId('workspace').hidden) void refresh(); });
 setInterval(() => { if (!byId('workspace').hidden) void refresh(); }, 30_000);

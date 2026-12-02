@@ -165,8 +165,8 @@ export class Governance {
     });
   }
 
-  ownerMessages(ownerId: string, after: number, limit = 100) {
-    return ownerMessages(this.storage.db, ownerId, after, limit, false, this.clock.now());
+  ownerMessages(ownerId: string, after: number, limit = 100, recent = false, ids?: string[]) {
+    return ownerMessages(this.storage.db, ownerId, after, limit, false, this.clock.now(), undefined, recent, ids);
   }
 
   // Internal department command. The Owner control API only exposes reports for reading.
@@ -187,8 +187,8 @@ export class Governance {
     return departmentReports(this.storage.db, ownerId, after, limit, this.clock.now());
   }
 
-  secretaryFeed(ownerId: string, after: number, limit = 100) {
-    return secretaryFeed(this.storage.db, ownerId, after, limit, this.clock.now());
+  secretaryFeed(ownerId: string, after: number, limit = 100, recent = false) {
+    return secretaryFeed(this.storage.db, ownerId, after, limit, this.clock.now(), recent);
   }
 
   projectDirectives(ownerId: string, projectId: string) {
@@ -1692,12 +1692,12 @@ export class Governance {
     return sharedFinance(this.storage.db, ownerId);
   }
 
-  briefs(ownerId: string, after: number, limit = 100) {
-    return projectBriefs(this.storage.db, ownerId, after, limit);
+  briefs(ownerId: string, after: number, limit = 100, recent = false) {
+    return projectBriefs(this.storage.db, ownerId, after, limit, undefined, recent);
   }
 
-  attention(ownerId: string, after: number, limit = 100) {
-    return ownerAttentionDigests(this.storage.db, ownerId, after, limit);
+  attention(ownerId: string, after: number, limit = 100, recent = false) {
+    return ownerAttentionDigests(this.storage.db, ownerId, after, limit, recent);
   }
 
   memories(ownerId: string, after: number, limit = 100) {
@@ -1712,6 +1712,16 @@ export class Governance {
 
   produceDueAttention(): boolean {
     return this.storage.transaction(() => produceOwnerAttention(this.storage.db, this.clock.now()));
+  }
+
+  fixturePublicationPreview(ownerId: string, projectId: string, publicationId: string) {
+    const db = this.storage.db;
+    const decision = pendingOwnerDecisions(db, ownerId, this.clock.now(), projectId, publicationId)[0];
+    if (!decision) return;
+    const preview = db.prepare(`SELECT r.body AS content, project.version AS projectVersion
+      FROM content_revisions r JOIN projects project ON project.owner_id=r.owner_id AND project.id=r.project_id
+      WHERE r.owner_id=? AND r.project_id=? AND r.id=?`).get(ownerId, projectId, decision.revisionId!);
+    if (preview) return { ...decision, ...preview };
   }
 
   inbox(ownerId: string) {
@@ -1734,8 +1744,8 @@ export class Governance {
     return experimentAssessments(this.storage.db, ownerId, after, limit);
   }
 
-  publicationReachReports(ownerId: string, after: number, limit = 100) {
-    return publicationReachReports(this.storage.db, ownerId, after, limit);
+  publicationReachReports(ownerId: string, after: number, limit = 100, recent = false) {
+    return publicationReachReports(this.storage.db, ownerId, after, limit, recent);
   }
 
   hasWechatGrant(ownerId: string, projectId: string, accountId: string, expectedVersion: number) {
@@ -1796,8 +1806,8 @@ export class Governance {
     return wechatBackfillHistory(this.storage.db, ownerId, after, limit);
   }
 
-  wechatReachReports(ownerId: string, after: number, limit = 100) {
-    return wechatReachReports(this.storage.db, ownerId, after, limit);
+  wechatReachReports(ownerId: string, after: number, limit = 100, recent = false) {
+    return wechatReachReports(this.storage.db, ownerId, after, limit, recent);
   }
 
   produceDueBrief(): boolean {
