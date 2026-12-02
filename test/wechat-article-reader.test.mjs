@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
@@ -90,4 +93,95 @@ test('the authorized WeChat reader preserves cumulative windows, zero and unknow
   assert.ok(!JSON.stringify(history).includes(providerToken));
   assert.equal(kernel.events('owner', 0).filter(event => event.type === 'wechat.articles_observed').length, 2);
   assert.equal(kernel.status('owner')[0].tasks.length, 0);
+});
+
+test('WeChat backfill preserves the first uncompleted date through failure, restart, resume and revocation', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'perpetua-wechat-backfill-'));
+  const path = join(directory, 'state.sqlite');
+  let storage = await Storage.open(path);
+  t.after(() => { storage.close(); rmSync(directory, { force: true, recursive: true }); });
+  let now = Date.UTC(2026, 3, 17, 3);
+  const clock = { now: () => now };
+  let kernel = new Governance(storage, clock);
+  let version;
+  let serial = 0;
+  const send = (type, payload, expected = 'allow') => {
+    const decision = kernel.command('owner', { type, payload, projectId: 'garden', version: 1, commandId: `backfill-${++serial}`,
+      ...(version ? { expectedVersion: version } : {}) });
+    assert.equal(decision.verdict, expected, decision.reason);
+    version = decision.entityVersion;
+    return decision;
+  };
+  const accountId = 'backfill-account';
+  const first = '2026-04-12';
+  const last = '2026-04-13';
+  const requested = [];
+  let mode = 'delayed';
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const reader = wechatReader(accountId, 'local-backfill-secret', async (_url, request) => {
+    const range = JSON.parse(request.body);
+    assert.equal(range.begin_date, range.end_date);
+    requested.push(range.begin_date);
+    if (mode === 'blocked') return Response.json({ errcode: 40001, errmsg: 'Invalid credential' });
+    if (mode === 'inflight') { entered.resolve(); await release.promise; }
+    return Response.json({ is_delay: mode === 'delayed', list: [] });
+  });
+  const sync = () => kernel.synchronizeWechat('owner', reader, new AbortController().signal);
+  const job = (id = 'initial') => kernel.wechatBackfills('owner', 0).find(item => item.backfillId === id);
+  send('CreateProject', { title: 'Garden', workspace: '/fixture' });
+  send('ActivateCharter', { purpose: 'Backfill official dates', reportIntervalMs: 10_000 });
+  const input = { backfillId: 'initial', accountId, beginOn: first, endOn: last };
+  assert.equal(send('ScheduleWechatBackfill', input, 'deny').reason, 'wechat_read_not_granted');
+  send('GrantWechatArticleRead', { accountId });
+  assert.equal(send('ScheduleWechatBackfill', { ...input, endOn: '2026-04-17' }, 'deny').reason, 'wechat_backfill_range_invalid');
+  send('ScheduleWechatBackfill', input);
+  assert.equal(await sync(), true);
+  assert.equal(job().nextOn, first);
+  assert.equal(job().lastReason, 'wechat_data_delayed');
+  assert.equal(kernel.wechatReads('owner', 0)[0].snapshot.freshness, 'delayed');
+  assert.equal(await sync(), false);
+
+  now += 30_000;
+  mode = 'current';
+  storage.db.exec(`CREATE TEMP TRIGGER reject_snapshot BEFORE INSERT ON wechat_article_reads
+    BEGIN SELECT RAISE(ABORT, 'snapshot fault'); END`);
+  await assert.rejects(sync(), /snapshot fault/);
+  assert.equal(job().nextOn, first);
+  assert.equal(kernel.wechatReads('owner', 0).length, 1);
+  storage.close();
+  storage = await Storage.open(path);
+  kernel = new Governance(storage, clock);
+  kernel.recover();
+  assert.equal(await sync(), true);
+  assert.equal(job().nextOn, last);
+  assert.equal(kernel.wechatReads('owner', 0)[1].snapshot.freshness, 'current');
+  assert.equal(await sync(), false);
+  now += 1_000;
+  mode = 'blocked';
+  assert.equal(await sync(), true);
+  assert.equal(job().state, 'blocked');
+  assert.equal(job().providerCode, 40001);
+  assert.equal(job().nextOn, last);
+  assert.equal(await sync(), false);
+  send('ResumeWechatBackfill', { backfillId: 'initial' });
+  mode = 'current';
+  assert.equal(await sync(), true);
+  assert.equal(job().state, 'completed');
+  assert.equal(job().dueAt, null);
+  assert.deepEqual(requested, [first, first, first, last, last]);
+  assert.deepEqual(kernel.wechatBackfills('another-owner', 0), []);
+
+  send('ScheduleWechatBackfill', { ...input, backfillId: 'stale' });
+  mode = 'inflight';
+  const pending = sync();
+  await entered.promise;
+  send('RevokeWechatArticleRead', { accountId });
+  send('GrantWechatArticleRead', { accountId });
+  release.resolve();
+  assert.equal(await pending, true);
+  assert.equal(job('stale').state, 'cancelled');
+  assert.equal(job('stale').lastReason, 'wechat_grant_changed');
+  assert.equal(await sync(), false);
+  assert.equal(kernel.wechatReads('owner', 0).length, 3);
 });

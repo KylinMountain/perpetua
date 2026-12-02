@@ -20,9 +20,9 @@ type Snapshot = {
       likeUsers: number | null; commentCount: number | null; collectionUsers: number | null; subscribedUsers: number | null }[];
   }[];
 };
-type ReadResult = { status: 'observed'; sourceDigest: string; snapshot: Snapshot }
+export type WechatReadResult = { status: 'observed'; sourceDigest: string; snapshot: Snapshot }
   | { status: 'unavailable'; reason: string; providerCode?: number };
-export type WechatReader = { accountId: string; read: (publishedOn: string, now: number) => Promise<ReadResult> };
+export type WechatReader = { accountId: string; read: (publishedOn: string, now: number, stopping?: AbortSignal) => Promise<WechatReadResult> };
 export type WechatReadGrant = ProjectScope & { accountId: string; publishedOn: string; version: number };
 
 export function validWechatReadDate(publishedOn: string, now: number): boolean {
@@ -43,14 +43,16 @@ export function wechatReader(accountId: string, token: string, fetcher = fetch):
   id.parse(accountId);
   if (!/^[A-Za-z0-9._-]{1,2048}$/.test(token)) throw new Error('Invalid WeChat access token format');
   let reading = false;
-  return { accountId, async read(publishedOn, now) {
+  return { accountId, async read(publishedOn, now, stopping) {
     if (!validWechatReadDate(publishedOn, now)) return { status: 'unavailable', reason: 'wechat_read_date_invalid' };
     if (reading) return { status: 'unavailable', reason: 'wechat_reader_busy' };
     const url = new URL('https://api.weixin.qq.com/datacube/getarticletotaldetail');
     url.searchParams.set('access_token', token);
     reading = true;
     try {
-      const response = await fetcher(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
+      const timeout = AbortSignal.timeout(10_000);
+      const signal = stopping ? AbortSignal.any([stopping, timeout]) : timeout;
+      const response = await fetcher(url, { method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ begin_date: publishedOn, end_date: publishedOn }) });
       if (!response.ok || !response.body) {
         await response.body?.cancel();
@@ -105,7 +107,7 @@ export function wechatGrant(db: DatabaseSync, scope: ProjectScope, accountId: st
     .get(scope.ownerId, scope.projectId, accountId);
 }
 
-export function saveWechatRead(db: DatabaseSync, read: WechatReadGrant, result: Extract<ReadResult, { status: 'observed' }>, now: number) {
+export function saveWechatRead(db: DatabaseSync, read: WechatReadGrant, result: Extract<WechatReadResult, { status: 'observed' }>, now: number) {
   const { ownerId, projectId, accountId, publishedOn } = read;
   const snapshot = JSON.stringify(result.snapshot);
   const digest = createHash('sha256').update(snapshot).digest('hex');

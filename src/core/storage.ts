@@ -1194,6 +1194,21 @@ const migrations = [
   CREATE TRIGGER wechat_article_read_retained BEFORE DELETE ON wechat_article_reads
   BEGIN SELECT RAISE(ABORT, 'wechat article observation is immutable'); END;
   `,
+  `
+  CREATE TABLE wechat_read_backfills (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,owner_id TEXT NOT NULL,project_id TEXT NOT NULL,id TEXT NOT NULL,account_id TEXT NOT NULL,
+    grant_version INTEGER NOT NULL CHECK(grant_version>0),begin_on TEXT NOT NULL,end_on TEXT NOT NULL,next_on TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','blocked','completed','cancelled')),due_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0),last_reason TEXT,provider_code INTEGER,checked_at INTEGER,
+    claim_token TEXT,claim_expires_at INTEGER,created_at INTEGER NOT NULL,
+    CHECK(begin_on<=next_on AND next_on<=end_on),CHECK((claim_token IS NULL)=(claim_expires_at IS NULL)),
+    CHECK(claim_token IS NULL OR state='pending'),
+    UNIQUE(owner_id,project_id,id),
+    FOREIGN KEY(owner_id,project_id,account_id) REFERENCES wechat_article_read_grants(owner_id,project_id,account_id)
+  ) STRICT;
+  CREATE INDEX wechat_backfills_owner_cursor ON wechat_read_backfills(owner_id,sequence);
+  CREATE INDEX wechat_backfills_due ON wechat_read_backfills(owner_id,account_id,due_at) WHERE state='pending';
+  `,
 ];
 
 export class Storage {
