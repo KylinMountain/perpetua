@@ -54,7 +54,7 @@ async function setup(t) {
 }
 
 test('the daily patrol reports progress and asks about stalled active projects only', async t => {
-  const { kernel, patrol, clock, gitReads } = await setup(t);
+  const { kernel, patrol, clock, gitReads, storage } = await setup(t);
   assert.equal(await patrol.runDue(), false, 'not before 07:45 local time');
   clock.value += 50 * 60_000;
   assert.equal(await patrol.runDue(), true);
@@ -75,6 +75,8 @@ test('the daily patrol reports progress and asks about stalled active projects o
 
   clock.value += day;
   await patrol.runDue();
+  // A delivery scope confirmed for 'new' must not hold back its first stall reminder.
+  storage.db.prepare("INSERT INTO engineering_stalls VALUES ('owner','scope-x','new',?,NULL,NULL)").run(clock.value);
   const again = kernel.departmentReports('owner', 0).filter(report => report.kind === 'stalled');
   assert.equal(again.length, 2, 'a stall is not raised again within three days');
   clock.value += 2 * day;

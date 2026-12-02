@@ -40,14 +40,14 @@ test('one approval delivers a tested Git change and verifies it after restart wi
         calls++;
         assert.match(prompt,/failedCheck/);
         receipt('{"type":"turn.completed","usage":{"input_tokens":17,"output_tokens":8}}');
-        return JSON.stringify({files:[{path:'value.mjs',text:'export default 1;'}]});
+        // Models often wrap the JSON in a fence or a sentence; the reply is still read.
+        return '修好了：\n```json\n' + JSON.stringify({files:[{path:'value.mjs',text:'export default 1;'}]}) + '\n```';
       });
     return {g,delivery,patrol:new EngineeringPatrol(storage.db,g,'owner',{discover:async()=>[],delivery})};
   };
   let {g,delivery,patrol} = open();
   g.command('owner',{version:1,projectId:'demo',type:'CreateProject',commandId:'create',payload:{title:'demo',workspace:repo}});
   storage.db.prepare("UPDATE projects SET state='active' WHERE id='demo'").run();
-  g.command('owner',{version:1,projectId:'demo',type:'SetBudget',commandId:'budget',expectedVersion:1,payload:{units:2}});
   assert.ok(await delivery.setup({projectId:'demo',goal:'value must be 1',files:['value.mjs'],check:'value.test.mjs'}));
   const [report] = g.departmentReports('owner',0);
   assert.equal(await delivery.next(),false);

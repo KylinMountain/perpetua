@@ -94,7 +94,7 @@ const topicResult = z.object({
   unread: z.array(z.string()).max(500).default([]),
 });
 
-function jsonObject(text: string) {
+export function jsonObject(text: string) {
   const start = text.indexOf('{');
   const end = text.lastIndexOf('}');
   if (start < 0 || end <= start) return;
@@ -466,7 +466,7 @@ export class Operations {
         + JSON.stringify(reviews.map(({ evidence, ...review }) => review)) : '');
       let failure = '';
       const text = await departmentCall(this.db, this.ownerId, projectId, 'operations.topics', agent.kind, this.config.checkQuota,
-        record => (this.config.runAgent ?? runTopicAgent)(agent, prompt, signal, record))
+        record => (this.config.runAgent ?? runTopicAgent)(agent, prompt, signal, record), () => this.now())
         .catch(error => { failure = String(error.message ?? error).slice(0, 180); return undefined; });
       const parsed = text === undefined ? undefined : parseTopics(text, items);
       if (!parsed) {
@@ -552,7 +552,7 @@ export class Operations {
     try {
       await mkdir(directory, { recursive: true });
       const text = await departmentCall(this.db, this.ownerId, choice.project_id, 'operations.writer', writer.kind, this.config.checkQuota,
-        record => (this.config.runWriter ?? runWriter)(writer, directory, writerPrompt(topic), signal, record));
+        record => (this.config.runWriter ?? runWriter)(writer, directory, writerPrompt(topic), signal, record), () => this.now());
       if (!existsSync(join(directory, 'final.md')) || !statSync(join(directory, 'final.md')).size) return fail('写稿 agent 结束了，但没有生成 final.md。');
       const parsed = z.object({ title: z.string().trim().min(1).max(160) }).safeParse(text === undefined ? undefined : jsonObject(text));
       const title = parsed.success ? parsed.data.title : topic.title;
@@ -564,7 +564,16 @@ export class Operations {
           summary: `公众号初稿写好了：《${title}》。${where}。没有排版版，暂时推不到草稿箱。`, evidenceRefs: [choice.directive_id.slice(0, 128)] });
         return true;
       }
-      const digest = await draftDigest(directory, title);
+      let digest: string;
+      try { digest = await draftDigest(directory, title); }
+      catch (error) {
+        // The draft itself is written; only its layout cannot be staged for the draft box.
+        finish('written', title);
+        this.report(choice.project_id, { factKey, causationId: choice.directive_id, kind: 'result', urgency: 'now',
+          summary: `公众号初稿写好了：《${title}》。${where}。排版版暂时推不到草稿箱：${String((error as Error).message ?? error).slice(0, 200)}`,
+          evidenceRefs: [choice.directive_id.slice(0, 128)] });
+        return true;
+      }
       const host = this.publishHost(choice.project_id);
       this.governance.departmentTransaction(() => {
         finish('written', title);

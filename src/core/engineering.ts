@@ -112,7 +112,8 @@ export class EngineeringPatrol {
         continue;
       }
       if (project.state !== 'active' || now - Math.max(project.createdAt, last ?? 0) < stallDays * dayMs) continue;
-      const raised = this.db.prepare(`SELECT max(raised_at) AS at FROM engineering_stalls WHERE owner_id=? AND project_id=?`)
+      // Confirming a delivery scope is recorded beside stalls but is not a stall reminder.
+      const raised = this.db.prepare(`SELECT max(raised_at) AS at FROM engineering_stalls WHERE owner_id=? AND project_id=? AND report_id NOT LIKE 'scope-%'`)
         .get(this.ownerId, project.id)?.at as number | null;
       // An answered or ignored stall is not raised again until another stall window has passed.
       if (raised && now - raised < stallDays * dayMs) continue;

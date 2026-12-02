@@ -242,6 +242,10 @@ export function controlServer(governance: Governance, config: {
       if (request.method === 'POST' && url.pathname === '/v1/reading-signals') {
         return json(response, 200, operations().pushSignals(await body(request)));
       }
+      if (request.method === 'POST' && url.pathname === '/v1/agents/call-limits') {
+        agents().setCallLimit(await body(request));
+        return json(response, 200, agents().overview());
+      }
       if (request.method === 'POST' && url.pathname === '/v1/agents/assignments') {
         return agents().assign(await body(request))
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });

@@ -1485,9 +1485,13 @@ const migrations = [
   CREATE TABLE department_calls (
     id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, project_id TEXT, role TEXT NOT NULL, agent TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('held','settled','unknown')), started_at INTEGER NOT NULL,
-    finished_at INTEGER, usage TEXT CHECK(usage IS NULL OR json_valid(usage))
+    finished_at INTEGER, usage TEXT CHECK(usage IS NULL OR json_valid(usage)), day TEXT NOT NULL
   ) STRICT;
-  CREATE INDEX department_exposure ON department_calls(owner_id,project_id,state);
+  CREATE INDEX department_calls_by_day ON department_calls(owner_id,day,role);
+  CREATE TABLE department_call_limits (
+    owner_id TEXT NOT NULL, department TEXT NOT NULL CHECK(department IN ('secretary','engineering','operations')),
+    daily_limit INTEGER NOT NULL CHECK(daily_limit >= 0), PRIMARY KEY(owner_id,department)
+  ) STRICT;
   CREATE TABLE draft_approvals (
     owner_id TEXT NOT NULL, report_id TEXT NOT NULL, digest TEXT NOT NULL, host TEXT,
     PRIMARY KEY(owner_id,report_id)

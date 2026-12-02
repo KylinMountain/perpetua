@@ -9,6 +9,7 @@ import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
 import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
+import { callLimits, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
 
 const at = (iso) => Date.parse(iso);
@@ -36,7 +37,6 @@ async function setup(t, options = {}) {
       ...(current ? { expectedVersion: current.version } : {}), payload });
   };
   assert.equal(command('CreateProject', { title: '公众号', workspace: root }).verdict, 'allow');
-  assert.equal(command('SetBudget', { units: 60 }).verdict, 'allow');
   assert.equal(command('ConfigureOwnerAttention', { intervalMs: 60_000, timeZone: 'Asia/Shanghai', dailyLimit: 3,
     maxDecisionsPerDigest: 5 }).verdict, 'allow');
   const prompts = [];
@@ -234,6 +234,21 @@ test('a draft without final.md or without a writer is reported as blocked', asyn
   assert.match(unconfigured.kernel.departmentReports('owner', 0).at(-1).summary, /找不到可执行文件/);
 });
 
+test('a written draft whose layout references a missing image stays written and says why it cannot be pushed', async t => {
+  const broken = await setup(t, { runWriter: async (_writer, directory) => {
+    await writeFile(join(directory, 'final.md'), '# 稿件');
+    await writeFile(join(directory, 'final.wx.html'), '<img src="shots/none.png">');
+    return '{"title":"缺图稿件"}';
+  } });
+  broken.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  broken.choose((await broken.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  assert.equal(await broken.operations.writeChosenDrafts(), true);
+  const report = broken.kernel.departmentReports('owner', 0).at(-1);
+  assert.deepEqual([report.kind, report.decision], ['result', undefined]);
+  assert.match(report.summary, /《缺图稿件》[\s\S]*排版版暂时推不到草稿箱：.*不存在/);
+  assert.equal(broken.operations.overview().drafts[0].state, 'written');
+});
+
 test('collectors push through the control API, and topics come back over it', async t => {
   const { operations, kernel } = await setup(t);
   const server = controlServer(kernel, { ownerId: 'owner', token: 'loopback-operations', operations });
@@ -292,16 +307,22 @@ test('KnowLeaf records convert into reading signals, and agent output parsing is
     '{"type":"item.completed","item":{"type":"agent_message","text":"b"}}'].join('\n')), 'b');
 });
 
-test('the shared budget stops the writer after the topic call consumes the last unit', async t => {
-  const {operations, command, choose, writes, kernel} = await setup(t);
-  command('SetPortfolioBudget', {units: 1});
+test('a daily call limit stops the writer after the topic call uses the last call, and resets the next day', async t => {
+  const {operations, choose, writes, kernel, storage, clock} = await setup(t);
+  setCallLimit(storage.db, 'owner', 'operations', 1);
   operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
   const round = await operations.topicRound('wechat');
   choose(round.report.reportId,'topic-1');
   await operations.writeChosenDrafts();
   assert.equal(writes.length,0);
-  assert.equal(kernel.portfolioBudget('owner').settledUnits,1);
-  assert.match(operations.overview().drafts[0].detail,/预算/);
+  assert.match(operations.overview().drafts[0].detail,/上限/);
+  assert.equal(kernel.portfolioBudget('owner').committedUnits,0,'agent calls do not use the governed task budget');
+  assert.deepEqual(callLimits(storage.db,'owner',clock.value).find(item => item.department === 'operations'),
+    {department:'operations',dailyLimit:1,usedToday:1});
+  clock.value += 86_400_000;
+  assert.equal(callLimits(storage.db,'owner',clock.value).find(item => item.department === 'operations').usedToday,0);
+  setCallLimit(storage.db, 'owner', 'operations', null);
+  assert.equal(callLimits(storage.db,'owner',clock.value).find(item => item.department === 'operations').dailyLimit,null);
 });
 
 test('changed draft needs fresh approval and publication evidence feeds later topics', async t => {

@@ -12,7 +12,7 @@ import type { Governance } from './governance.js';
 import type { Agent } from './agents.js';
 import { codexTextArgs } from './codex-text.js';
 import { codexEnvironment } from './codex-quota.js';
-import { agentText } from './operations.js';
+import { agentText, jsonObject } from './operations.js';
 
 const exec = promisify(execFile);
 const relative = z.string().min(1).max(240).refine(s => s.split('/').every(part => /^[\w][\w.-]*$/.test(part)));
@@ -233,7 +233,7 @@ export class EngineeringDelivery {
         record => { this.eligible(job); return this.generate(agent,prompt,scratch,signal,record); });
       this.eligible(job);
       const edits = z.object({ files:z.array(z.object({ path:relative, text:z.string().max(65_536) })).min(1).max(12) })
-        .parse(JSON.parse(text ?? '')).files;
+        .parse(jsonObject(text ?? '')).files;
       if (new Set(edits.map(e=>e.path)).size !== edits.length || edits.some(e => !scope.files.includes(e.path))) throw new Error('改动超出授权文件');
       for (const edit of edits) await writeFile(await scopedFile(directory,edit.path),edit.text);
       this.db.prepare("UPDATE engineering_delivery SET state='verify' WHERE owner_id=? AND report_id=?").run(this.owner,job.report_id);

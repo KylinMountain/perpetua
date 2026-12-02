@@ -2479,7 +2479,7 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
     ALTER TABLE wakeups DROP COLUMN claim_due_at;
     ALTER TABLE wakeups DROP COLUMN claim_reasons;
     ALTER TABLE wakeups DROP COLUMN claim_generation;
-    DROP TABLE article_windows; DROP TABLE article_links; DROP TABLE engineering_delivery; DROP TABLE engineering_scopes; DROP TABLE draft_approvals; DROP TABLE department_calls; DROP TABLE secretary_sessions;
+    DROP TABLE article_windows; DROP TABLE article_links; DROP TABLE engineering_delivery; DROP TABLE engineering_scopes; DROP TABLE draft_approvals; DROP TABLE department_call_limits; DROP TABLE department_calls; DROP TABLE secretary_sessions;
     DROP TABLE secretary_notifications;
     DROP TABLE secretary_brief_notes;
     DROP TABLE secretary_messages;

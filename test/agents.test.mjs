@@ -136,7 +136,6 @@ test('the operations department runs whichever agent the Owner picked for each s
       ...(current ? { expectedVersion: current.version } : {}), payload });
   };
   assert.equal(command('CreateProject', { title: '公众号', workspace: root }).verdict, 'allow');
-  assert.equal(command('SetBudget', { units: 60 }).verdict, 'allow');
   assert.equal(command('ConfigureOwnerAttention', { intervalMs: 60_000, timeZone: 'Asia/Shanghai', dailyLimit: 3,
     maxDecisionsPerDigest: 5 }).verdict, 'allow');
   const used = [];
@@ -198,6 +197,14 @@ test('agent settings are read and changed over the control API', async t => {
   const changed = await (await post('/agents/assignments', { role: 'engineering', agent: 'claude' })).json();
   assert.equal(changed.roles.find(role => role.role === 'engineering').agent, 'claude');
   assert.equal((await post('/agents/assignments', { role: 'secretary', agent: 'gpt' })).status, 400);
+  assert.deepEqual(overview.callLimits.map(item => [item.department, item.dailyLimit, item.usedToday]),
+    [['secretary', null, 0], ['engineering', null, 0], ['operations', null, 0]], 'no call is capped until the Owner sets a limit');
+  const limited = await (await post('/agents/call-limits', { department: 'secretary', dailyLimit: 20 })).json();
+  assert.equal(limited.callLimits.find(item => item.department === 'secretary').dailyLimit, 20);
+  const cleared = await (await post('/agents/call-limits', { department: 'secretary', dailyLimit: null })).json();
+  assert.equal(cleared.callLimits.find(item => item.department === 'secretary').dailyLimit, null);
+  assert.equal((await post('/agents/call-limits', { department: 'finance', dailyLimit: 1 })).status, 400);
+  assert.equal((await post('/agents/call-limits', { department: 'secretary', dailyLimit: -1 })).status, 400);
   assert.equal((await post('/agents/assignments', { role: 'engineering', agent: 'gpt' })).status, 400);
   const refreshed = await (await post('/agents/quota-refresh', {})).json();
   assert.equal(refreshed.agents.find(agent => agent.kind === 'codex').quota.windows[0].usedPercent, 90);

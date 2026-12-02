@@ -335,7 +335,7 @@ export class SecretaryAgent {
     const current = saved && saved.agent === agent.kind && saved.turns < maxTurns ? saved.session_id : null;
     const run = (sessionId: string | null) => departmentCall(this.db, this.ownerId, null, 'secretary', agent.kind, this.config.checkQuota,
       record => (this.config.turn ?? runSecretaryTurn)({ agent, record, workspace: this.config.workspace,
-      prompt: sessionId ? prompt : `先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。\n\n${prompt}`, sessionId, signal }).catch(() => undefined));
+      prompt: sessionId ? prompt : `先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。\n\n${prompt}`, sessionId, signal }).catch(() => undefined), () => this.now());
     let result = await run(current);
     if (!result && current && !signal?.aborted) result = await run(null);
     if (!result) return;

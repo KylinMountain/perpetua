@@ -238,7 +238,6 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.getByRole('button', { name: '确认执行' }).click();
   await pendingRejection.waitFor({ state: 'hidden' });
   assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'reject-test').state, 'cancelled');
-  storage.db.prepare('INSERT OR REPLACE INTO portfolio_budget_accounts VALUES (?,?)').run(config.ownerId, 100);
   const secretaryWorkspace = await mkdtemp(join(tmpdir(), 'perpetua-desktop-secretary-'));
   t.after(() => rm(secretaryWorkspace, { recursive: true, force: true }));
   config.secretary = new SecretaryAgent(storage.db, kernel, config.ownerId, {
