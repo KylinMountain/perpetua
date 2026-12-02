@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -20,6 +20,10 @@ export const engineeringScope = z.strictObject({ projectId: id, goal: z.string()
   files: z.array(relative).min(1).max(12), check: relative }).refine(s => !s.files.map(path => path.toLowerCase()).includes(s.check.toLowerCase()))
   .refine(s => s.goal.length + s.check.length + s.files.join('、').length <= 860, '授权范围太长，无法在确认卡上完整显示');
 type Scope = z.infer<typeof engineeringScope>;
+// Finished copies stay this long for review; a copy no job refers to (left by a crash) is removed after a day.
+const keepMs = 14 * 86_400_000;
+const orphanMs = 86_400_000;
+const pruneEveryMs = 3_600_000;
 type Job = { owner_id: string; project_id: string; report_id: string; project_version: number; goal: string; state: string;
   directory: string | null; base: string | null; evidence: string | null; round: number };
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -89,7 +93,7 @@ async function verify(root: string, check: string, signal?: AbortSignal) {
 export class EngineeringDelivery {
   constructor(private db: DatabaseSync, private governance: Governance, private owner: string, private root: string,
     private agent: () => Agent | undefined, private checkQuota?: CheckQuota,
-    private generate: typeof propose = propose, private test: typeof verify = verify) {
+    private generate: typeof propose = propose, private test: typeof verify = verify, private now: () => number = Date.now) {
     db.prepare("UPDATE engineering_delivery SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
   }
 
@@ -168,14 +172,41 @@ export class EngineeringDelivery {
     this.governance.reportFromDepartment(this.owner, { reportId: 'delivery-' + job.report_id, projectId: job.project_id,
       department: 'engineering', kind: state === 'done' ? 'result' : 'blocked', factKey: 'delivery-' + job.report_id,
       causationId: job.report_id, urgency: 'digest', evidenceRefs: [job.report_id],
-      summary: (detail + (job.directory ? '。审查目录 ' + job.directory : '')).slice(0, 1000), createdAt: Date.now() });
-    this.db.prepare('UPDATE engineering_delivery SET state=? WHERE owner_id=? AND report_id=?').run(state, this.owner, job.report_id);
+      summary: (detail + (job.directory ? '。审查目录 ' + job.directory + '，保留 14 天' : '')).slice(0, 1000), createdAt: Date.now() });
+    this.db.prepare('UPDATE engineering_delivery SET state=?,finished_at=? WHERE owner_id=? AND report_id=?').run(state, this.now(), this.owner, job.report_id);
+  }
+
+  private prunedAt = 0;
+
+  // Removes review copies of finished jobs after the keep window, and copies no job refers to.
+  async prune() {
+    if (this.now() - this.prunedAt < pruneEveryMs) return false;
+    this.prunedAt = this.now();
+    const root = await realpath(this.root).catch(() => undefined);
+    if (!root) return false;
+    const inside = (path: string) => path.startsWith(root + sep) && /^delivery-[\w]+$/.test(path.slice(root.length + 1));
+    let removed = false;
+    const expired = this.db.prepare(`SELECT report_id,directory FROM engineering_delivery WHERE owner_id=? AND state IN ('done','blocked')
+      AND directory IS NOT NULL AND finished_at<?`).all(this.owner, this.now() - keepMs) as { report_id: string; directory: string }[];
+    for (const row of expired) {
+      if (inside(row.directory)) { await rm(row.directory, { recursive: true, force: true }); removed = true; }
+      this.db.prepare('UPDATE engineering_delivery SET directory=NULL WHERE owner_id=? AND report_id=?').run(this.owner, row.report_id);
+    }
+    const known = new Set((this.db.prepare('SELECT directory FROM engineering_delivery WHERE directory IS NOT NULL').all())
+      .map(row => String(row.directory)));
+    for (const name of await readdir(root).catch(() => [] as string[])) {
+      const path = join(root, name);
+      if (!inside(path) || known.has(path)) continue;
+      const info = await stat(path).catch(() => undefined);
+      if (info?.isDirectory() && this.now() - info.mtimeMs > orphanMs) { await rm(path, { recursive: true, force: true }); removed = true; }
+    }
+    return removed;
   }
 
   async next(signal?: AbortSignal) {
     const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND state IN ('queued','verify','interrupted')
       ORDER BY rowid LIMIT 1`).get(this.owner) as Job | undefined;
-    if (!job) return false;
+    if (!job) return this.prune();
     try {
       const workspace = this.eligible(job);
       const scope: Scope = JSON.parse(job.goal);

@@ -1500,7 +1500,7 @@ const migrations = [
   CREATE TABLE engineering_delivery (
     owner_id TEXT NOT NULL, report_id TEXT NOT NULL, project_id TEXT NOT NULL, project_version INTEGER NOT NULL,
     goal TEXT NOT NULL, state TEXT NOT NULL, directory TEXT, base TEXT, evidence TEXT, round INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY(owner_id,report_id)
+    finished_at INTEGER, PRIMARY KEY(owner_id,report_id)
   ) STRICT;
   CREATE TABLE article_links (
     owner_id TEXT NOT NULL, project_id TEXT NOT NULL, draft_id TEXT NOT NULL, digest TEXT NOT NULL,

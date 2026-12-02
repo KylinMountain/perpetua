@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, rm, mkdir } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, writeFile, rm, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
@@ -91,4 +91,33 @@ test('one approval delivers a tested Git change and verifies it after restart wi
   assert.ok(await delivery.next());
   assert.equal(storage.db.prepare('SELECT state FROM engineering_delivery WHERE report_id=?').get(report.reportId).state,'blocked');
   assert.equal(calls,1);
+});
+
+test('finished review copies are kept for two weeks and copies no job refers to are removed after a day', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(),'perpetua-delivery-prune-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const storage = await Storage.open(':memory:');
+  t.after(()=>storage.close());
+  const day = 86_400_000;
+  const clock = { value: Date.now() };
+  const delivery = new EngineeringDelivery(storage.db,new Governance(storage),'owner',root,()=>undefined,undefined,undefined,undefined,()=>clock.value);
+  const copy = async name => { await mkdir(join(root,name,'.git'),{recursive:true}); return join(root,name); };
+  const row = (id, state, directory, finishedAt) => storage.db.prepare(`INSERT INTO engineering_delivery
+    (owner_id,report_id,project_id,project_version,goal,state,directory,finished_at) VALUES ('owner',?,'demo',1,'{}',?,?,?)`)
+    .run(id, state, directory, finishedAt);
+  row('old', 'done', await copy('delivery-old'), clock.value);
+  row('fresh', 'blocked', await copy('delivery-fresh'), clock.value + 10 * day);
+  row('running', 'verify', await copy('delivery-running'), null);
+  await copy('delivery-orphan');
+  await mkdir(join(root,'agent'));
+  const dirs = async () => (await readdir(root)).sort();
+
+  assert.equal(await delivery.prune(), false, 'nothing is old enough yet');
+  clock.value += 15 * day;
+  assert.equal(await delivery.prune(), true);
+  assert.deepEqual(await dirs(), ['agent', 'delivery-fresh', 'delivery-running']);
+  assert.equal(storage.db.prepare("SELECT directory FROM engineering_delivery WHERE report_id='old'").get().directory, null);
+  await copy('delivery-later');
+  assert.equal(await delivery.prune(), false, 'pruning runs at most once an hour');
+  assert.ok((await dirs()).includes('delivery-later'));
 });
