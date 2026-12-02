@@ -36,6 +36,7 @@ async function setup(t, options = {}) {
       ...(current ? { expectedVersion: current.version } : {}), payload });
   };
   assert.equal(command('CreateProject', { title: '公众号', workspace: root }).verdict, 'allow');
+  assert.equal(command('SetBudget', { units: 60 }).verdict, 'allow');
   assert.equal(command('ConfigureOwnerAttention', { intervalMs: 60_000, timeZone: 'Asia/Shanghai', dailyLimit: 3,
     maxDecisionsPerDigest: 5 }).verdict, 'allow');
   const prompts = [];
@@ -179,6 +180,9 @@ test('a written draft asks the Owner before it is pushed to the draft box on the
 
   assert.equal(choose(noHost.reportId, 'publish').verdict, 'allow');
   assert.equal(await operations.publishApproved(), true);
+  assert.equal(published.length, 0, 'a newly selected destination requires a fresh approval');
+  assert.equal(choose(latest().reportId, 'publish').verdict, 'allow');
+  assert.equal(await operations.publishApproved(), true);
   assert.equal(await operations.publishApproved(), false);
   assert.equal(published.length, 1);
   assert.deepEqual([published[0].host, published[0].article.title], ['aliyun', '成稿标题']);
@@ -286,4 +290,87 @@ test('KnowLeaf records convert into reading signals, and agent output parsing is
   assert.equal(agentText('claude', JSON.stringify({ is_error: true, result: 'ok' })), undefined);
   assert.equal(agentText('codex', ['{"type":"item.completed","item":{"type":"agent_message","text":"a"}}',
     '{"type":"item.completed","item":{"type":"agent_message","text":"b"}}'].join('\n')), 'b');
+});
+
+test('the shared budget stops the writer after the topic call consumes the last unit', async t => {
+  const {operations, command, choose, writes, kernel} = await setup(t);
+  command('SetPortfolioBudget', {units: 1});
+  operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  const round = await operations.topicRound('wechat');
+  choose(round.report.reportId,'topic-1');
+  await operations.writeChosenDrafts();
+  assert.equal(writes.length,0);
+  assert.equal(kernel.portfolioBudget('owner').settledUnits,1);
+  assert.match(operations.overview().drafts[0].detail,/预算/);
+});
+
+test('changed draft needs fresh approval and publication evidence feeds later topics', async t => {
+  const uploads = [];
+  const {operations, choose, storage, kernel, clock, prompts} = await setup(t, {
+    runWriter:async (_,dir) => {
+      await writeFile(join(dir,'final.md'),'content');
+      await writeFile(join(dir,'final.wx.html'),'<p>approved</p>');
+      return '{"title":"article"}';
+    }, runPublish:async (...args) => {uploads.push(args);return {mediaId:'box-id',images:0};}
+  });
+  storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','test','test','',1)").run();
+  operations.setPublishHost('wechat','test');
+  operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  const round = await operations.topicRound('wechat');
+  choose(round.report.reportId,'topic-1');
+  await operations.writeChosenDrafts();
+  const draft = operations.overview().drafts[0];
+  const latest = () => kernel.departmentReports('owner',0).at(-1);
+  choose(latest().reportId,'publish');
+  await writeFile(join(draft.directory,'final.wx.html'),'<p>revised</p>');
+  await operations.publishApproved();
+  assert.equal(uploads.length,0);
+  choose(latest().reportId,'publish');
+  await operations.publishApproved();
+  assert.equal(uploads.length,1);
+  const subject = {projectId:'wechat',accountId:'demo',articleId:'123_1',draftId:draft.directiveId};
+  assert.equal(operations.followup.link({...subject,publishedAt:clock.value,cohort:'weekly'}),true);
+  const end = clock.value + 6*3600000;
+  const sample = {...subject,hours:6,windowEnd:end,readUsers:0,evidence:'controlled-receipt'};
+  assert.equal(operations.followup.record(sample),false);
+  clock.value = end;
+  await operations.followup.due();
+  assert.equal(operations.followup.reviews().find(x=>x.hours===6).state,'missing');
+  assert.equal(operations.followup.record(sample),true);
+  assert.equal(operations.followup.record({...sample,articleId:'456_1'}),false);
+  assert.equal(operations.followup.record(sample),true);
+  operations.pushSignals({signals:[signal('2','2026-11-24T01:00:00Z')]});
+  await operations.topicRound('wechat');
+  assert.match(prompts.at(-1),/"articleId":"123_1"/);
+  assert.match(prompts.at(-1),/"reads":0/);
+});
+
+test('reviews compare only older known readings for the same account, cohort and window',async t => {
+  const {storage, operations,clock} = await setup(t);
+  for (const [index,reads,cohort] of [[1,20,'news'],[2,40,'news'],[3,999,'other'],[4,0,'news']]) {
+    const draft = 'draft-' + index;
+    const published = clock.value - (8-index)*86400000;
+    storage.db.prepare('INSERT INTO article_links VALUES (?,?,?,?,?,?,?,?)').run('owner','wechat',draft,'revision-'+index,'account',index+'_1',published,cohort);
+    storage.db.prepare("INSERT INTO article_windows VALUES (?,?,6,?,'observed',?,'receipt',?,NULL)").run('owner',draft,published+6*3600000,reads,clock.value);
+  }
+  const review = operations.followup.reviews('wechat')[0];
+  assert.equal(review.baseline,'30');
+  assert.deepEqual(review.peers,['2_1','1_1']);
+  assert.match(review.conclusion,/原因未知/);
+  assert.match(review.suggestion,/仅调整标题角度/);
+});
+
+test('a partial writer directory survives recovery and an explicit retry uses a fresh directory', async t => {
+  const { operations, storage, kernel, clock, choose, writes } = await setup(t);
+  operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  const round = await operations.topicRound('wechat'); choose(round.report.reportId,'topic-1');
+  await operations.writeChosenDrafts();
+  const draft = operations.overview().drafts[0];
+  storage.db.prepare("UPDATE operations_drafts SET state='writing',finished_at=NULL").run();
+  const resumed = new Operations(storage.db,kernel,'owner',{now:()=>clock.value});
+  assert.equal(resumed.overview().drafts[0].state,'failed');
+  assert.equal(await operations.writeChosenDrafts(),false);
+  assert.equal(resumed.retryDraft(draft.directiveId),true);
+  assert.equal(await operations.writeChosenDrafts(),true);
+  assert.notEqual(writes[0].directory,writes[1].directory);
 });

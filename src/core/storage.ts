@@ -1481,6 +1481,34 @@ const migrations = [
   ALTER TABLE secretary_notifications ADD COLUMN last_immediate_sequence INTEGER NOT NULL DEFAULT 0;
   UPDATE secretary_notifications SET last_immediate_sequence=last_sequence;
   `,
+  `
+  CREATE TABLE department_calls (
+    id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, project_id TEXT, role TEXT NOT NULL, agent TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('held','settled','unknown')), started_at INTEGER NOT NULL,
+    finished_at INTEGER, usage TEXT CHECK(usage IS NULL OR json_valid(usage))
+  ) STRICT;
+  CREATE INDEX department_exposure ON department_calls(owner_id,project_id,state);
+  CREATE TABLE draft_approvals (
+    owner_id TEXT NOT NULL, report_id TEXT NOT NULL, digest TEXT NOT NULL, host TEXT,
+    PRIMARY KEY(owner_id,report_id)
+  ) STRICT;
+  CREATE TABLE engineering_scopes (owner_id TEXT NOT NULL, project_id TEXT NOT NULL, spec TEXT NOT NULL, PRIMARY KEY(owner_id,project_id)) STRICT;
+  CREATE TABLE engineering_delivery (
+    owner_id TEXT NOT NULL, report_id TEXT NOT NULL, project_id TEXT NOT NULL, project_version INTEGER NOT NULL,
+    goal TEXT NOT NULL, state TEXT NOT NULL, directory TEXT, base TEXT, evidence TEXT, round INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(owner_id,report_id)
+  ) STRICT;
+  CREATE TABLE article_links (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, draft_id TEXT NOT NULL, digest TEXT NOT NULL,
+    account_id TEXT NOT NULL, article_id TEXT NOT NULL, published_at INTEGER NOT NULL, cohort TEXT NOT NULL,
+    PRIMARY KEY(owner_id,draft_id), UNIQUE(owner_id,account_id,article_id)
+  ) STRICT;
+  CREATE TABLE article_windows (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL, hours INTEGER NOT NULL, due_at INTEGER NOT NULL,
+    state TEXT NOT NULL, read_users INTEGER, source TEXT, recorded_at INTEGER, requested_at INTEGER,
+    PRIMARY KEY(owner_id,draft_id,hours), FOREIGN KEY(owner_id,draft_id) REFERENCES article_links(owner_id,draft_id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

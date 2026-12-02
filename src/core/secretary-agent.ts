@@ -1,3 +1,4 @@
+import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -19,9 +20,10 @@ import { secretarySchedule } from './secretary.js';
 // It keeps its own memory. Changes to Perpetua go through proposals confirmed by the Owner.
 
 export type SecretaryTurn = (input: { agent: TopicAgent; workspace: string; prompt: string; sessionId: string | null;
-  signal?: AbortSignal }) => Promise<{ text: string; sessionId: string | null } | undefined>;
+  signal?: AbortSignal; record?: RecordUsage }) => Promise<{ text: string; sessionId: string | null } | undefined>;
 export type Notify = (title: string, body: string) => Promise<void>;
 export type SecretaryAgentConfig = {
+  checkQuota?: CheckQuota;
   agent: () => TopicAgent | undefined;
   /** The secretary's own directory. */
   workspace: string;
@@ -183,11 +185,16 @@ async function replaceFile(path: string, data: string) {
 
 // One turn of the secretary's session in its own directory. Each agent keeps the session by its own id: DSH and
 // Codex print it as an event, Claude Code in its result.
-export const runSecretaryTurn: SecretaryTurn = async ({ agent, workspace, prompt, sessionId, signal }) => {
+export const runSecretaryTurn: SecretaryTurn = async ({ agent, workspace, prompt, sessionId, signal, record }) => {
+  const invoke = async (args: string[]) => {
+    const stdout = await runCli(agent.bin, args, workspace, prompt, signal);
+    record?.(stdout);
+    return stdout;
+  };
   if (agent.kind === 'dsh') {
     const patch = join(workspace, '.dsh-credentials.patch.yml');
     await replaceFile(patch, dshCredentialsPatch);
-    const events = jsonLines(await runCli(agent.bin, dshHeadlessArgs(patch, sessionId ?? undefined), workspace, prompt, signal));
+    const events = jsonLines(await invoke(dshHeadlessArgs(patch, sessionId ?? undefined)));
     const final = events.findLast(event => event.type === 'final') as { reason?: { kind?: string }; text?: unknown; sessionId?: unknown } | undefined;
     if (final?.reason?.kind !== 'completed' || typeof final.text !== 'string') return;
     return { text: final.text, sessionId: typeof final.sessionId === 'string' ? final.sessionId : sessionId };
@@ -197,7 +204,7 @@ export const runSecretaryTurn: SecretaryTurn = async ({ agent, workspace, prompt
       '--setting-sources', '', '--disable-slash-commands', '--tools', 'Read,Glob,Grep,Edit,Write',
       '--allowedTools', 'Read,Glob,Grep,Edit(./memory.md),Write(./memory.md)',
       '--max-turns', '40', ...(sessionId ? ['--resume', sessionId] : [])];
-    const result = JSON.parse(await runCli(agent.bin, args, workspace, prompt, signal)) as { is_error?: boolean; result?: unknown; session_id?: unknown };
+    const result = JSON.parse(await invoke(args)) as { is_error?: boolean; result?: unknown; session_id?: unknown };
     if (result.is_error !== false || typeof result.result !== 'string') return;
     return { text: result.result, sessionId: typeof result.session_id === 'string' ? result.session_id : sessionId };
   }
@@ -205,7 +212,7 @@ export const runSecretaryTurn: SecretaryTurn = async ({ agent, workspace, prompt
     '--disable', 'remote_plugin', '--disable', 'hooks', '-c', 'sandbox_mode="workspace-write"',
     '-c', 'sandbox_workspace_write.network_access=false', '-c', 'web_search="disabled"', '--skip-git-repo-check',
     ...(sessionId ? ['resume', sessionId] : []), '--json', '-'];
-  const events = jsonLines(await runCli(agent.bin, args, workspace, prompt, signal));
+  const events = jsonLines(await invoke(args));
   const thread = events.find(event => event.type === 'thread.started')?.thread_id;
   const text = events.filter(event => event.type === 'item.completed')
     .map(event => event.item as { type?: string; text?: unknown }).findLast(item => item?.type === 'agent_message')?.text;
@@ -326,8 +333,9 @@ export class SecretaryAgent {
     const saved = this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
       { agent: string; session_id: string; turns: number } | undefined;
     const current = saved && saved.agent === agent.kind && saved.turns < maxTurns ? saved.session_id : null;
-    const run = (sessionId: string | null) => (this.config.turn ?? runSecretaryTurn)({ agent, workspace: this.config.workspace,
-      prompt: sessionId ? prompt : `先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。\n\n${prompt}`, sessionId, signal }).catch(() => undefined);
+    const run = (sessionId: string | null) => departmentCall(this.db, this.ownerId, null, 'secretary', agent.kind, this.config.checkQuota,
+      record => (this.config.turn ?? runSecretaryTurn)({ agent, record, workspace: this.config.workspace,
+      prompt: sessionId ? prompt : `先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。\n\n${prompt}`, sessionId, signal }).catch(() => undefined));
     let result = await run(current);
     if (!result && current && !signal?.aborted) result = await run(null);
     if (!result) return;
@@ -421,7 +429,7 @@ export class SecretaryAgent {
         text = await this.turn(`[Owner 说] ${row.text}\n\n（现在是 ${local}。context/ 刚刷新过。按 AGENTS.md 回复，最后只输出 JSON。）`, signal);
       } catch (error) {
         if (signal?.aborted) return false;
-        finish('failed', `秘书的工作目录出错了，这句没法处理：${(error as Error).message}`.slice(0, 2000));
+        finish('failed', `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));
         return true;
       }
       if (signal?.aborted) return false;

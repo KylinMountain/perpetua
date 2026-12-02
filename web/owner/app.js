@@ -600,6 +600,10 @@ function renderOperations(channel) {
   addChannel.title = '渠道配置将在后续阶段接入';
   byId('channels').append(addChannel);
   byId('channel-title').textContent = channels[channel].title + '流水线';
+  const windows = channel === 'wechat' ? snapshot.operations?.reviews ?? [] : [];
+  fill('article-windows', windows.map(item => entry(item.articleId + ' · ' + item.hours + ' 小时',
+    (item.state === 'pending' ? '到期 ' + date(item.dueAt) : '阅读 ' + (item.reads ?? '未知') + ' · 同类基线 ' + (item.baseline ?? '样本不足'))
+      + (item.suggestion ? ' · ' + item.suggestion : ''))), '暂无已关联文章的分时读数。');
   const delivered = [...(snapshot.secretary?.entries ?? []).flatMap(item => item.reports ?? []), ...(snapshot.secretary?.olderPending ?? [])];
   const topics = channel === 'wechat' ? latestBy(delivered.filter(report => report.department === 'operations'
     && report.factKey.startsWith('wechat-topics-')), report => report.reportId).sort((a, b) => b.createdAt - a.createdAt) : [];
@@ -1050,7 +1054,7 @@ byId('disconnect').onclick = () => {
   byId('connect').hidden = false;
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); delete form.dataset.version; }
   for (const id of ['secretary-feed', 'secretary-memory', 'topic-pool', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
-    'ops-pending', 'fixture-pending', 'published', 'reach', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'machine-status', 'publish-hosts', 'message-project',
+    'ops-pending', 'fixture-pending', 'published', 'reach', 'article-windows', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'machine-status', 'publish-hosts', 'message-project',
     'wechat-project', 'directive-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
   for (const id of ['roots', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';

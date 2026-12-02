@@ -1,3 +1,5 @@
+import { ArticleFollowup } from './article-followup.js';
+import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
@@ -10,7 +12,7 @@ import { id } from './domain.js';
 import type { DepartmentReport } from './domain.js';
 import type { Governance } from './governance.js';
 import { dshCredentialsPatch, dshHeadlessArgs, dshText } from './agents.js';
-import { runPublication, type PublishRun } from './wechat-publish.js';
+import { draftDigest, runPublication, type PublishRun } from './wechat-publish.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
 // a daily schedule turns one day of signals into topic options for the Owner, and an Owner's choice starts a
@@ -23,9 +25,9 @@ type Step = 'operations.topics' | 'operations.writer';
 export type ReadingSignal = { ref: string; source: string; action: string; url: string; title: string | null;
   text: string | null; occurredAt: number };
 export type Topic = { title: string; angle: string; basis: string[] };
-type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal) => Promise<string | undefined>;
-type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal?: AbortSignal) => Promise<string | undefined>;
-export type OperationsConfig = { topicAgent?: TopicAgent; writer?: WriterAgent; runAgent?: AgentRun; runWriter?: WriterRun; runPublish?: PublishRun;
+type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal, record?: RecordUsage) => Promise<string | undefined>;
+type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal?: AbortSignal, record?: RecordUsage) => Promise<string | undefined>;
+export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; runAgent?: AgentRun; runWriter?: WriterRun; runPublish?: PublishRun;
   agentFor?: (step: Step) => { kind: string; bin: string } | undefined; now?: () => number };
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -126,16 +128,16 @@ export function agentText(kind: TopicAgent['kind'], stdout: string): string | un
   return text;
 }
 
-function runCli(bin: string, args: string[], cwd: string, input: string, timeout: number, signal?: AbortSignal) {
+function runCli(bin: string, args: string[], cwd: string, input: string, timeout: number, signal?: AbortSignal, record?: RecordUsage) {
   return new Promise<string>((resolve, reject) => {
     const child = execFile(bin, args, { cwd, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, timeout, signal },
-      (error, stdout) => error ? reject(error) : resolve(stdout));
+      (error, stdout) => { record?.(stdout); if (error) reject(error); else resolve(stdout); });
     child.stdin?.on('error', () => {});
     child.stdin?.end(input);
   });
 }
 
-const runTopicAgent: AgentRun = async (agent, prompt, signal) => {
+const runTopicAgent: AgentRun = async (agent, prompt, signal, record) => {
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-topics-'));
   const patch = join(cwd, 'dsh-credentials.patch.yml');
   if (agent.kind === 'dsh') await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });
@@ -145,7 +147,7 @@ const runTopicAgent: AgentRun = async (agent, prompt, signal) => {
       '--max-turns', '20']
     : ['exec', '--json', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '-'];
   try {
-    return agentText(agent.kind, await runCli(agent.bin, args, cwd, prompt, topicTimeoutMs, signal));
+    return agentText(agent.kind, await runCli(agent.bin, args, cwd, prompt, topicTimeoutMs, signal, record));
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -153,14 +155,14 @@ const runTopicAgent: AgentRun = async (agent, prompt, signal) => {
 
 // The writer runs the Owner's own Claude Code, Codex or DSH, all of which read the Owner's skills from
 // ~/.agents/skills. The draft directory is its working directory; the prompt forbids publishing.
-const runWriter: WriterRun = async (writer, directory, prompt, signal) => {
+const runWriter: WriterRun = async (writer, directory, prompt, signal, record) => {
   if (writer.kind !== 'dsh') return agentText(writer.kind, await runCli(writer.bin, writerArgs(writer.kind, directory), directory, prompt,
-    writerTimeoutMs, signal));
+    writerTimeoutMs, signal, record));
   const scratch = await mkdtemp(join(tmpdir(), 'perpetua-writer-'));
   try {
     const patch = join(scratch, 'dsh-credentials.patch.yml');
     await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });
-    return agentText('dsh', await runCli(writer.bin, dshHeadlessArgs(patch), directory, prompt, writerTimeoutMs, signal));
+    return agentText('dsh', await runCli(writer.bin, dshHeadlessArgs(patch), directory, prompt, writerTimeoutMs, signal, record));
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
@@ -195,11 +197,21 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 type DraftRow = { directive_id: string; project_id: string; payload: string; report_id: string; day: string; topics: string; workspace: string };
 
 export class Operations {
+  readonly followup: ArticleFollowup;
   private roundBusy = false;
   private checkedAt = 0;
 
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
     private readonly config: OperationsConfig = {}) {
+    this.followup = new ArticleFollowup(db, ownerId, governance, () => this.now());
+    const incomplete = db.prepare("SELECT * FROM operations_drafts WHERE owner_id=? AND state='writing'").all(ownerId);
+    for (const row of incomplete) {
+      this.report(String(row.project_id), { kind: 'blocked', urgency: 'now', factKey: ('interrupted-' + row.directive_id).slice(0, 96),
+        causationId: String(row.directive_id), evidenceRefs: [String(row.directive_id)],
+        summary: '写稿中断，请核对目录 ' + row.directory + '。可用 retry-draft 另起目录重写，已有文件会保留。' });
+      db.prepare("UPDATE operations_drafts SET state='failed',detail='interrupted' WHERE owner_id=? AND directive_id=?")
+        .run(ownerId, row.directive_id);
+    }
     // A publish cut short by a restart may or may not have reached the draft box; never retry it blindly.
     const interrupted = db.prepare(`SELECT p.draft_id,p.project_id,p.host,d.detail AS title FROM operations_publications p
       JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
@@ -231,6 +243,15 @@ export class Operations {
     this.db.prepare(`UPDATE operations_publications SET state=?,report_id=CASE WHEN ? THEN ? ELSE report_id END,host=?,
       finished_at=?,detail=?,attempts=? WHERE owner_id=? AND draft_id=?`)
       .run(waiting ? 'waiting' : 'failed', waiting ? 1 : 0, recorded.reportId, host, this.now(), reason, attempts, this.ownerId, draftId);
+  }
+
+  retryDraft(directiveId: string) {
+    return Boolean(this.db.prepare("DELETE FROM operations_drafts WHERE owner_id=? AND directive_id=? AND state='failed' AND detail='interrupted'")
+      .run(this.ownerId, directiveId).changes);
+  }
+
+  private saveApproval(reportId: string, digest: string, host: string | null) {
+    this.db.prepare('INSERT OR REPLACE INTO draft_approvals VALUES (?,?,?,?)').run(this.ownerId, reportId, digest, host);
   }
 
   private now() { return (this.config.now ?? Date.now)(); }
@@ -299,6 +320,8 @@ export class Operations {
 
   overview() {
     return {
+      reviews: this.followup.reviews(),
+      calls: this.db.prepare('SELECT project_id,role,agent,state,started_at,usage FROM department_calls WHERE owner_id=? ORDER BY rowid DESC LIMIT 50').all(this.ownerId),
       timeZone: this.timeZone(), topicAgent: this.agent('operations.topics')?.kind ?? null,
       writer: this.agent('operations.writer')?.kind ?? null,
       schedules: this.db.prepare(`SELECT project_id AS projectId,job,minute,last_run_day AS lastRunDay FROM operations_schedules
@@ -337,7 +360,10 @@ export class Operations {
     const row = this.db.prepare(`SELECT p.draft_id,p.project_id,p.report_id,d.directory,d.detail AS title,x.directive_id,x.payload
       FROM operations_publications p JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
       JOIN project_directives x ON x.owner_id=p.owner_id AND x.kind='choose' AND x.source_report_id=p.report_id
-      WHERE p.owner_id=? AND p.state='waiting' ORDER BY x.decided_at LIMIT 1`).get(this.ownerId) as Record<string, string> | undefined;
+      JOIN projects project ON project.owner_id=p.owner_id AND project.id=p.project_id
+      LEFT JOIN project_department dept ON dept.owner_id=p.owner_id AND dept.project_id=p.project_id
+      WHERE p.owner_id=? AND p.state='waiting' AND project.state!='paused' AND dept.stopped_at IS NULL
+        AND coalesce(dept.department,'operations')='operations' ORDER BY x.decided_at LIMIT 1`).get(this.ownerId) as Record<string, string> | undefined;
     if (!row) return false;
     const finish = (state: 'published' | 'held', detail: string, host: string | null, mediaId: string | null = null) =>
       this.db.prepare(`UPDATE operations_publications SET state=?,host=?,media_id=?,finished_at=?,detail=? WHERE owner_id=? AND draft_id=?`)
@@ -349,27 +375,39 @@ export class Operations {
       finish('held', '你选了先不发。', null);
       return true;
     }
-    const fail = (reason: string, host: string | null) => {
+    const approval = this.db.prepare('SELECT digest,host FROM draft_approvals WHERE owner_id=? AND report_id=?').get(this.ownerId, row.report_id);
+    const fail = (reason: string, host: string | null, digest?: string) => {
       this.askToRetry(row.draft_id, row.project_id, title, host, reason, row.directive_id);
+      const next = this.db.prepare('SELECT report_id FROM operations_publications WHERE owner_id=? AND draft_id=?').get(this.ownerId, row.draft_id);
+      if (next && digest) this.saveApproval(String(next.report_id), digest, host);
       return true;
     };
     const host = this.publishHost(row.project_id);
     if (!host) return fail('设置里还没给这个项目选公众号发布主机。', null);
-    this.db.prepare("UPDATE operations_publications SET state='publishing',host=? WHERE owner_id=? AND draft_id=?")
-      .run(host.alias, this.ownerId, row.draft_id);
+    let digest: string;
+    try { digest = await draftDigest(row.directory, title); }
+    catch (error) { return fail(String(error), host.alias); }
+    if (approval?.digest !== digest || approval.host !== host.alias) return fail('稿件版本或发布主机已变化，请核对新版 ' + digest.slice(0, 12), host.alias, digest);
+    const stillAuthorized = () => this.publishHost(row.project_id)?.alias === host.alias && Boolean(this.db.prepare(`SELECT 1
+      FROM projects p JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
+      WHERE p.owner_id=? AND p.id=? AND p.state!='paused' AND d.department='operations' AND d.stopped_at IS NULL`).get(this.ownerId,row.project_id));
+    if (!stillAuthorized()) return true;
+    const claim = this.db.prepare("UPDATE operations_publications SET state='publishing',host=? WHERE owner_id=? AND draft_id=? AND state='waiting' AND report_id=?")
+      .run(host.alias, this.ownerId, row.draft_id, row.report_id);
+    if (!claim.changes) return false;
     try {
       const id = row.draft_id.replace(/[^A-Za-z0-9-]/g, '-').slice(0, 80);
-      const result = await (this.config.runPublish ?? runPublication)(host.alias, row.directory, { title }, id, signal);
+      const result = await (this.config.runPublish ?? runPublication)(host.alias, row.directory, { title, digest, stillAuthorized }, id, signal);
       finish('published', `已进草稿箱，上传了 ${result.images} 张图片。`, host.alias, result.mediaId);
       this.report(row.project_id, { factKey, causationId: row.directive_id, kind: 'result', urgency: 'now',
         summary: `《${title}》已推到公众号草稿箱（经 ${host.label}，上传 ${result.images} 张图片）。去公众号后台的草稿箱预览，确认后再群发。`, evidenceRefs });
       return true;
     } catch (error) {
       if (signal?.aborted) {
-        this.db.prepare("UPDATE operations_publications SET state='waiting',host=NULL WHERE owner_id=? AND draft_id=?").run(this.ownerId, row.draft_id);
+        // Leave publishing in place for restart reconciliation; the remote outcome is unknown.
         throw error;
       }
-      return fail(String((error as Error).message ?? error).slice(0, 300), host.alias);
+      return fail(String((error as Error).message ?? error).slice(0, 300), host.alias, digest);
     }
   }
 
@@ -390,11 +428,17 @@ export class Operations {
       const items = this.signals(when);
       if (!items.length) return { status: 'empty' as const, day: when };
       const factKey = 'wechat-topics-' + when;
-      const text = await (this.config.runAgent ?? runTopicAgent)(agent, topicPrompt(when, items), signal).catch(() => undefined);
+      const reviews = this.followup.reviews(projectId).filter(review => review.state !== 'pending').slice(0, 3);
+      const prompt = topicPrompt(when, items) + (reviews.length ? '\n上次同项目文章的实测复盘如下。低于基线时至少一个选题只调整建议的一个因素，并在 angle 说明，未知原因不要补全。\n'
+        + JSON.stringify(reviews.map(({ evidence, ...review }) => review)) : '');
+      let failure = '';
+      const text = await departmentCall(this.db, this.ownerId, projectId, 'operations.topics', agent.kind, this.config.checkQuota,
+        record => (this.config.runAgent ?? runTopicAgent)(agent, prompt, signal, record))
+        .catch(error => { failure = String(error.message ?? error).slice(0, 180); return undefined; });
       const parsed = text === undefined ? undefined : parseTopics(text, items);
       if (!parsed) {
         const blocked = this.report(projectId, { factKey, causationId: 'topic-round-' + when, kind: 'blocked', urgency: 'digest',
-          summary: `公众号选题 · ${when}：选题 agent 没有给出可用结果，这一天的 ${items.length} 条记录还没出选题。`, evidenceRefs: [] });
+          summary: `公众号选题 · ${when}：${failure || '选题 agent 没有给出可用结果'}，这一天的 ${items.length} 条记录还没出选题。`, evidenceRefs: [] });
         return { status: 'unparsed' as const, day: when, items: items.length, report: blocked };
       }
       const urls = new Map(items.map(item => [item.ref, item.url]));
@@ -404,7 +448,7 @@ export class Operations {
       const recorded = this.report(projectId, {
         factKey, causationId: 'topic-round-' + when, kind: 'decision', urgency: 'now',
         summary: `公众号选题 · ${when}：${label} 读了你当天收录的 ${items.length} 条${unread}，挑了 ${parsed.topics.length} 个方向，选一个就开始写稿。`,
-        evidenceRefs: [...new Set(parsed.topics.flatMap(topic => topic.basis))].slice(0, 16),
+        evidenceRefs: [...new Set([...reviews.map(r => r.draftId), ...parsed.topics.flatMap(topic => topic.basis)])].slice(0, 16),
         decision: {
           options: parsed.topics.map((topic, index) => ({ id: `topic-${index + 1}`, label: topic.title.slice(0, 160),
             cost: `依据 ${topic.basis.length} 条收录`, consequence: topic.angle.slice(0, 1000) })),
@@ -455,7 +499,8 @@ export class Operations {
     const optionId = String(JSON.parse(choice.payload).optionId);
     const topics = JSON.parse(choice.topics) as (Topic & { urls: string[] })[];
     const topic = topics[Number(optionId.replace('topic-', '')) - 1];
-    const directory = join(choice.workspace, 'drafts', `${choice.day}-${optionId}`);
+    const prefix = join(choice.workspace, 'drafts', `${choice.day}-${optionId}`);
+    const directory = existsSync(prefix) ? prefix + '-' + randomUUID() : prefix;
     const started = this.now();
     this.db.prepare("INSERT INTO operations_drafts VALUES (?,?,?,?,?,'writing',?,?,NULL,NULL)")
       .run(this.ownerId, choice.project_id, choice.directive_id, choice.report_id, optionId, directory, started);
@@ -473,37 +518,43 @@ export class Operations {
     if (!writer) return fail('设置里给写稿选的 agent 在本机找不到可执行文件。');
     try {
       await mkdir(directory, { recursive: true });
-      const text = await (this.config.runWriter ?? runWriter)(writer, directory, writerPrompt(topic), signal);
-      if (!existsSync(join(directory, 'final.md'))) return fail('写稿 agent 结束了，但没有生成 final.md。');
+      const text = await departmentCall(this.db, this.ownerId, choice.project_id, 'operations.writer', writer.kind, this.config.checkQuota,
+        record => (this.config.runWriter ?? runWriter)(writer, directory, writerPrompt(topic), signal, record));
+      if (!existsSync(join(directory, 'final.md')) || !statSync(join(directory, 'final.md')).size) return fail('写稿 agent 结束了，但没有生成 final.md。');
       const parsed = z.object({ title: z.string().trim().min(1).max(160) }).safeParse(text === undefined ? undefined : jsonObject(text));
       const title = parsed.success ? parsed.data.title : topic.title;
       const html = existsSync(join(directory, 'final.wx.html'));
-      finish('written', title);
       const where = `稿件在 ${join(directory, 'final.md')}${html ? '，排版版是 final.wx.html' : ''}`;
       if (!html) {
+        finish('written', title);
         this.report(choice.project_id, { factKey, causationId: choice.directive_id, kind: 'result', urgency: 'now',
           summary: `公众号初稿写好了：《${title}》。${where}。没有排版版，暂时推不到草稿箱。`, evidenceRefs: [choice.directive_id.slice(0, 128)] });
         return true;
       }
+      const digest = await draftDigest(directory, title);
       const host = this.publishHost(choice.project_id);
-      const recorded = this.report(choice.project_id, { factKey, causationId: choice.directive_id, kind: 'decision', urgency: 'now',
-        summary: `公众号初稿写好了：《${title}》。${where}。要推到公众号草稿箱吗？`, evidenceRefs: [choice.directive_id.slice(0, 128)],
-        decision: {
-          options: [
-            { id: 'publish', label: '推到公众号草稿箱', cost: host ? `经 ${host.label} 上传` : '先在设置里选发布主机',
-              consequence: '只进草稿箱，不群发。你在公众号后台预览确认后再群发。' },
-            { id: 'hold', label: '先不发', cost: '无', consequence: '稿件留在本地目录，不上传。' },
-          ],
-          recommendedOptionId: 'publish', expiresAt: this.now() + 3 * 86_400_000, safeDefault: 'defer',
-        } });
-      if (recorded.status === 'recorded') {
-        this.db.prepare("INSERT INTO operations_publications VALUES (?,?,?,?,'waiting',NULL,NULL,?,NULL,NULL,0)")
-          .run(this.ownerId, choice.directive_id, choice.project_id, recorded.reportId, this.now());
-      }
+      this.governance.departmentTransaction(() => {
+        finish('written', title);
+        const recorded = this.report(choice.project_id, { factKey, causationId: choice.directive_id, kind: 'decision', urgency: 'now',
+          summary: `公众号初稿写好了：《${title}》。${where}。版本 ${digest.slice(0, 12)}。要推到公众号草稿箱吗？`, evidenceRefs: [choice.directive_id.slice(0, 128)],
+          decision: {
+            options: [
+              { id: 'publish', label: '推到公众号草稿箱', cost: host ? `经 ${host.label} 上传` : '先在设置里选发布主机',
+                consequence: '只进草稿箱，不群发。你在公众号后台预览确认后再群发。' },
+              { id: 'hold', label: '先不发', cost: '无', consequence: '稿件留在本地目录，不上传。' },
+            ],
+            recommendedOptionId: 'publish', expiresAt: this.now() + 3 * 86_400_000, safeDefault: 'defer',
+          } });
+        if (recorded.status === 'recorded') {
+          this.saveApproval(recorded.reportId, digest, host?.alias ?? null);
+          this.db.prepare("INSERT INTO operations_publications VALUES (?,?,?,?,'waiting',NULL,NULL,?,NULL,NULL,0)")
+            .run(this.ownerId, choice.directive_id, choice.project_id, recorded.reportId, this.now());
+        }
+      });
       return true;
     } catch (error) {
       if (signal?.aborted) {
-        this.db.prepare('DELETE FROM operations_drafts WHERE owner_id=? AND directive_id=?').run(this.ownerId, choice.directive_id);
+        // Startup reconciles this partial directory before offering a retry.
         throw error;
       }
       return fail('写稿 agent 出错：' + String((error as Error).message ?? error).slice(0, 300));

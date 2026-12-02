@@ -1,3 +1,4 @@
+import type { EngineeringDelivery } from './engineering-delivery.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -82,6 +83,7 @@ export function controlServer(governance: Governance, config: {
   ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader;
   discover?: (roots: string[], projects: string[]) => Promise<Discovery>;
   operations?: Operations;
+  delivery?: EngineeringDelivery;
   agents?: AgentRoster;
   hosts?: HostRegistry;
   secretary?: SecretaryAgent;
@@ -270,6 +272,23 @@ export function controlServer(governance: Governance, config: {
         const data = publishHostRequest.parse(await body(request));
         const result = operations().setPublishHost(data.projectId, data.host);
         return result === 'ok' ? json(response, 200, operations().overview()) : json(response, 404, { error: result });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/article') {
+        const ok = operations().followup.link(await body(request));
+        return json(response, ok ? 200 : 409, { ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/window') {
+        const ok = operations().followup.record(await body(request));
+        return json(response, ok ? 200 : 409, { ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/retry-draft') {
+        const { draftId } = z.strictObject({ draftId: id }).parse(await body(request));
+        const ok = operations().retryDraft(draftId);
+        return json(response, ok ? 200 : 409, { ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/scope') {
+        const ok = config.delivery?.setup(await body(request));
+        return json(response, ok ? 200 : 404, { ok: Boolean(ok) });
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/schedule') {
         const data = scheduleRequest.parse(await body(request));

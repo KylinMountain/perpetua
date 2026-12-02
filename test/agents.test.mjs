@@ -136,6 +136,7 @@ test('the operations department runs whichever agent the Owner picked for each s
       ...(current ? { expectedVersion: current.version } : {}), payload });
   };
   assert.equal(command('CreateProject', { title: '公众号', workspace: root }).verdict, 'allow');
+  assert.equal(command('SetBudget', { units: 60 }).verdict, 'allow');
   assert.equal(command('ConfigureOwnerAttention', { intervalMs: 60_000, timeZone: 'Asia/Shanghai', dailyLimit: 3,
     maxDecisionsPerDigest: 5 }).verdict, 'allow');
   const used = [];

@@ -6,7 +6,7 @@ import { delimiter, isAbsolute, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
-import { codexEnvironment } from './codex-quota.js';
+import { codexEnvironment, codexQuotaCeiling } from './codex-quota.js';
 
 // Which local agent CLI each department step uses, and how much of each agent's subscription quota is left.
 // Owners choose per step in the workbench settings; environment variables only name the CLI binaries.
@@ -251,10 +251,10 @@ export class AgentRoster {
 
   // Quota reads start a CLI process, so they run in the background at most every two minutes and the
   // overview returns the last reading straight away.
-  refreshQuotas(force = false) {
+  refreshQuotas(force = false, kinds: readonly ('codex' | 'claude')[] = ['claude', 'codex']) {
     const now = this.now();
     const pending: Promise<void>[] = [];
-    for (const kind of ['claude', 'codex'] as const) {
+    for (const kind of kinds) {
       const bin = this.config.bins[kind];
       if (!bin) continue;
       const running = this.refreshing.get(kind);
@@ -268,6 +268,15 @@ export class AgentRoster {
       pending.push(task);
     }
     return Promise.all(pending).then(() => {});
+  }
+
+  async checkQuota(kind: string) {
+    if (kind === 'dsh') return; // No provider quota API. The finite call budget still applies.
+    if (kind !== 'codex' && kind !== 'claude') throw new Error('未知执行工具');
+    await this.refreshQuotas(false, [kind]);
+    const reading = this.quotas.get(kind);
+    if (!reading || this.now() - reading.observedAt >= quotaFreshMs || !reading.windows.length ||
+        reading.blocked || reading.windows.some(window => window.usedPercent >= (kind === 'codex' ? codexQuotaCeiling : 100))) throw new Error('供应商额度未知或已耗尽');
   }
 
   overview() {

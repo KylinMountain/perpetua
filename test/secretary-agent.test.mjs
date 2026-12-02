@@ -28,6 +28,7 @@ async function setup(t, options = {}) {
     assert.equal(command('CreateProject', { title: id.toUpperCase(), workspace: '/work/' + id }, id).verdict, 'allow');
     storage.db.prepare('UPDATE projects SET state=? WHERE id=?').run(state, id);
   }
+  assert.equal(command('SetPortfolioBudget', { units: 60 }, 'alpha').verdict, 'allow');
   assert.equal(command('ConfigureOwnerAttention', { intervalMs: 60_000, timeZone: 'Asia/Shanghai', dailyLimit: 3,
     maxDecisionsPerDigest: 5 }, 'alpha').verdict, 'allow');
   const report = (projectId, fields) => kernel.reportFromDepartment('owner', { reportId: 'r-' + ++serial, department: 'operations',
