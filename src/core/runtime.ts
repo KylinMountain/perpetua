@@ -13,6 +13,7 @@ import { applyLocalDeployment, verifyLocalDeployment } from './local-deployments
 import type { LocalDeploymentProbe } from './local-deployments.js';
 import { captureWorkspaceSnapshot, verifiedWorkspaceSnapshot } from './workspace-snapshot.js';
 import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
+import { verifyCodexText } from './codex-text.js';
 
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[];
   memories: ProjectMemory[] };
@@ -23,7 +24,7 @@ type Verifier = { verify(input: VerificationInput): Promise<VerificationResult> 
 
 const maxArtifactBytes = 65_536;
 type FixtureArtifact = { value?: unknown; publication?: PublicationReceipt; metric?: MetricReceipt;
-  dshReceipt?: { operationId: string; epoch: number; sessionId: string }; workspaceSnapshot?: unknown };
+  dshReceipt?: { operationId: string; epoch: number; sessionId: string }; workspaceSnapshot?: unknown; codexText?: unknown };
 
 async function readFixture(directory: string, ref: string) {
   const file = await open(join(directory, id.parse(ref)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -99,6 +100,11 @@ export class FixtureVerifier implements Verifier {
       const { data, artifact } = await readFixture(this.directory, input.artifactRef);
       const evidenceHash = createHash('sha256').update(data).digest('hex');
       const mismatch = { verdict: 'failed' as const, reason: 'criteria_mismatch' as const, evidenceHash };
+      if (input.criteria.kind === 'codexText') {
+        const proof = verifyCodexText(artifact?.codexText, input.artifactRef, input.criteria.expectedSha256);
+        if (!proof) return mismatch;
+        return proof.matches ? { verdict: 'accepted', evidenceHash, codexUsage: proof.usage } : { ...mismatch, codexUsage: proof.usage };
+      }
       if (input.criteria.kind === 'workspaceSnapshot') return verifiedWorkspaceSnapshot(artifact?.workspaceSnapshot, input.criteria.request)
         ? { verdict: 'accepted', evidenceHash } : mismatch;
       if (input.criteria.kind === 'fixturePublication') {
@@ -183,10 +189,12 @@ export class Runtime {
     const execution = this.governance.claimExecution();
     if (!execution) return false;
     if (!this.governance.authorizeExecution(execution)) return true;
-    const stop = execution.dshText ? new AbortController() : undefined;
+    const stop = execution.dshText || execution.codexText ? new AbortController() : undefined;
     const watcher = stop && setInterval(() => {
       try {
-        if (!this.governance.dshExecutionMayContinue(execution)) stop.abort();
+        const permitted = execution.codexText ? this.governance.codexExecutionMayContinue(execution)
+          : this.governance.dshExecutionMayContinue(execution);
+        if (!permitted) stop.abort();
       } catch {
         stop.abort();
       }

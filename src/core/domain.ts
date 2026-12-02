@@ -76,6 +76,9 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
   existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('RequestWorkspaceSnapshot'), payload: workspaceSelection.extend({ goalId: id, expiresAt: positive }) }),
+  existing.extend({ type: z.literal('RequestCodexText'), payload: z.strictObject({
+    goalId: id, prompt: description, expectedSha256: sha256, expiresAt: positive,
+  }) }),
   existing.extend({ type: z.literal('RecordCustomerFeedback'), payload: z.strictObject({
     feedbackId: id, sourceId: id, externalRefDigest: sha256, evidenceDigest: sha256, observedAt: nat,
     topic: z.enum(['bug', 'feature_request', 'question', 'complaint', 'refund', 'external_commitment']), summary: description.max(1000),
@@ -244,6 +247,7 @@ export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId:
   | { kind: 'fixtureMeasurement'; request: MeasurementRequest }
   | { kind: 'localDeployment'; request: LocalDeploymentRequest }
   | { kind: 'workspaceSnapshot'; request: WorkspaceSnapshotRequest; charterRevision: number; expiresAt: number }
+  | { kind: 'codexText'; expectedSha256: string; charterRevision: number; expiresAt: number }
   | { kind: 'fixtureWorkRequest'; requestId: string; expected: string }
   | (Extract<Criterion, { kind: 'dshText' }> & { workRequestId: string })
   | { kind: 'fixtureCommitment'; expected: string; commitmentId: string }
@@ -312,6 +316,7 @@ export type Execution = ProjectScope & {
   leaseOwner: string;
   placement: { nodeId: string; capabilityVersion: string };
   dshText?: true;
+  codexText?: true;
   instruction: string;
   publication?: { channelId: string; revisionDigest: string };
   measurement?: MeasurementRequest;
@@ -333,10 +338,13 @@ export type VerificationInput = ProjectScope & {
 
 export type PublicationReconciliation = VerificationInput & { checks: number; checkDueAt: number };
 
+type CodexUsage = { input_tokens: number; output_tokens: number; cached_input_tokens: number };
 export type VerificationResult =
   | { verdict: 'accepted'; evidenceHash: string; publication?: PublicationReceipt; metric?: MetricReceipt;
+    codexUsage?: CodexUsage;
     deployment?: LocalDeploymentRequest; deploymentHealthDigest?: string }
-  | { verdict: 'failed'; reason: 'artifact_missing' | 'invalid_artifact' | 'criteria_mismatch' | 'process_health_unverified'; evidenceHash?: string };
+  | { verdict: 'failed'; reason: 'artifact_missing' | 'invalid_artifact' | 'criteria_mismatch' | 'process_health_unverified';
+    evidenceHash?: string; codexUsage?: CodexUsage };
 
 export const systemClock: Clock = { now: Date.now };
 

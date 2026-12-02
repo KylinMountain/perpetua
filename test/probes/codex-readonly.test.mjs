@@ -8,11 +8,10 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
+import { codexTextArgs } from '../../dist/core/codex-text.js';
 
 const run = promisify(execFile);
 const enabled = process.env.PERPETUA_RUN_CODEX_PROBE === '1';
-const disabled = ['shell_tool', 'unified_exec', 'plugins', 'hooks', 'remote_plugin', 'tool_suggest', 'skill_search',
-  'enable_mcp_apps', 'standalone_web_search', 'request_permissions_tool'];
 
 async function isolatedOptions(t) {
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-codex-readonly-'));
@@ -25,12 +24,8 @@ test('live Codex completes an isolated synthetic turn and cannot use shell tools
   const options = { ...await isolatedOptions(t), timeout: 60_000, maxBuffer: 262_144, encoding: 'utf8' };
   const { stdout: version } = await run('codex', ['--version'], options);
   t.diagnostic(version.trim());
-  const args = ['--ask-for-approval', 'never', 'exec', '--json', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config',
-    '--ignore-rules', '--sandbox', 'read-only', ...disabled.flatMap(name => ['--disable', name]),
-    '-c', 'web_search="disabled"', '-c', 'mcp_servers={}'];
-
   async function checkTurn(prompt, expected, hiddenMarker) {
-    const turn = run('codex', [...args, '-'], options);
+    const turn = run('codex', codexTextArgs, options);
     turn.child.stdin.on('error', () => {});
     turn.child.stdin.end(prompt);
     const { stdout } = await turn.catch(error => {
