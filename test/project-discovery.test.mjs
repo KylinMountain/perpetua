@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
@@ -184,8 +184,11 @@ test('continues a pinned or recent session and starts a new one after the reuse 
   assert.deepEqual(continuation(sessions, undefined, 7 * day, 18 * day), { mode: 'new', reason: 'stale', lastActiveAt: 10 * day });
   assert.deepEqual(continuation(sessions, { projectId: 'p', tool: 'codex', sessionId: 'old' }, 7 * day, 30 * day),
     { mode: 'resume', reason: 'pinned', tool: 'codex', sessionId: 'old', lastActiveAt: 2 * day });
+  // A pin whose session is gone falls back to the age rule and is reported.
+  assert.deepEqual(continuation(sessions, { projectId: 'p', tool: 'dsh', sessionId: 'gone' }, 7 * day, 12 * day),
+    { mode: 'resume', reason: 'recent', tool: 'claude', sessionId: 'new', lastActiveAt: 10 * day, missingPin: { tool: 'dsh', sessionId: 'gone' } });
   assert.deepEqual(continuation(sessions, { projectId: 'p', tool: 'dsh', sessionId: 'gone' }, 7 * day, 30 * day),
-    { mode: 'resume', reason: 'pinned', tool: 'dsh', sessionId: 'gone', lastActiveAt: null });
+    { mode: 'new', reason: 'stale', lastActiveAt: 10 * day, missingPin: { tool: 'dsh', sessionId: 'gone' } });
   assert.deepEqual(continuation([], undefined, 7 * day, 0), { mode: 'new', reason: 'no_sessions', lastActiveAt: null });
 });
 
@@ -239,4 +242,64 @@ test('stores project roots, the reuse window and session pins through the contro
   assert.equal(project().continuation.reason, 'stale');
   assert.deepEqual(kernel.events('owner', 0).map(event => event.type).filter(type => type.startsWith('project.session')),
     ['project.session_pinned', 'project.session_unpinned']);
+});
+
+test('attaches agent worktree sessions to their main checkout and dates DSH sessions by their own files', async t => {
+  const { home, app, solo, options } = fixture(t);
+  const agentWorktree = join(home, '.codex', 'worktrees', 'review', 'app');
+  mkdirSync(dirname(agentWorktree), { recursive: true });
+  git(app, 'worktree', 'add', '-q', agentWorktree);
+  const codex = new DatabaseSync(join(home, '.codex', 'state_5.sqlite'));
+  codex.prepare('INSERT INTO threads (id, cwd, updated_at, archived) VALUES (?, ?, ?, ?)').run('agent', agentWorktree, 4_000, 0);
+  codex.close();
+  const session = join(home, '.dsh', 'sessions', 'encoded-solo', 's2');
+  mkdirSync(session, { recursive: true });
+  writeFileSync(join(session, 'events.jsonl'), '{}\n');
+  utimesSync(join(session, 'events.jsonl'), 50, 50);
+  utimesSync(session, 20, 20);
+  for (const roots of [undefined, [dirname(app)]]) {
+    const { workspaces } = await discoverWorkspaces({ ...options, roots });
+    const byPath = Object.fromEntries(workspaces.map(item => [item.workspace, item]));
+    assert.deepEqual(byPath[app].sessions[0], { tool: 'codex', sessionId: 'agent', title: null, lastActiveAt: 4_000_000 });
+    // s2 has no cache entry; it is dated by its own files, and s1 by its creation time, not the workspace update.
+    assert.deepEqual(byPath[solo].sessions.map(item => [item.sessionId, item.lastActiveAt]), [['s2', 50_000], ['s1', 6_000]]);
+  }
+});
+
+test('keeps readable records when one record file is damaged', async t => {
+  const { home, notes, solo, options } = fixture(t);
+  writeFileSync(join(home, '.claude.json'), '{"projects":');
+  writeFileSync(join(home, '.dsh', 'storages', 'session_projcache.json'), 'not json');
+  const { workspaces, unavailable } = await discoverWorkspaces(options);
+  assert.deepEqual(unavailable, [{ tool: 'claude', reason: 'partially_unreadable' }, { tool: 'dsh', reason: 'partially_unreadable' }]);
+  const byPath = Object.fromEntries(workspaces.map(item => [item.workspace, item]));
+  assert.deepEqual(byPath[notes].sessions.map(item => item.sessionId), ['one']);
+  assert.deepEqual(byPath[solo].sessions.map(item => item.sessionId).sort(), ['s1', 's2']);
+});
+
+test('lists registered projects outside the roots and imports the project ID the owner saw', async t => {
+  const { root, app, notes, options } = fixture(t);
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const kernel = new Governance(storage, { now: () => 1_000 });
+  const server = controlServer(kernel, { ownerId: 'owner', token: 'local-discovery-test-token', now: () => 1_000,
+    discover: (roots, projects) => discoverWorkspaces({ ...options, roots, projects }) });
+  server.listen(0, '127.0.0.1');
+  t.after(() => new Promise(done => server.close(done)));
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}/v1`;
+  const headers = { Authorization: 'Bearer local-discovery-test-token', 'Content-Type': 'application/json' };
+  const post = async (route, body) => (await fetch(`${base}/${route}`, { method: 'POST', headers, body: JSON.stringify(body) })).json();
+  const imported = await post('project-discovery/import', { workspaces: [{ workspace: notes, projectId: 'my-notes' }, app] });
+  assert.deepEqual(imported.results.map(item => [item.projectId, item.reason]), [['my-notes', 'project_created'], ['app', 'project_created']]);
+  await post('projects/my-notes/session-pin', { pin: { tool: 'claude', sessionId: 'one' } });
+  const elsewhere = join(root, 'other-root');
+  mkdirSync(join(elsewhere, 'tool'), { recursive: true });
+  await post('workspace-settings', { expectedVersion: 0, roots: [elsewhere], sessionReuseMaxAgeMs: 86_400_000 });
+  const found = await (await fetch(`${base}/project-discovery`, { headers })).json();
+  const byPath = Object.fromEntries(found.projects.map(item => [item.workspace, item]));
+  assert.deepEqual(Object.keys(byPath).sort(), [app, notes, join(elsewhere, 'tool')].sort());
+  assert.equal(byPath[notes].registeredProjectId, 'my-notes');
+  assert.equal(byPath[notes].continuation.reason, 'pinned');
+  assert.deepEqual(byPath[app].sessions.map(item => item.sessionId), ['b', 'c', 'a', 's3']);
 });

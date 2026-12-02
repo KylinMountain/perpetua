@@ -92,6 +92,10 @@ const ago = value => {
 };
 function nextWork(project) {
   const next = project.continuation;
+  const lost = next.missingPin ? '固定的 ' + tools[next.missingPin.tool] + ' 会话已不在本机记录中，改按时间规则。' : '';
+  return lost + nextStep(project, next);
+}
+function nextStep(project, next) {
   if (next.mode === 'resume') {
     const session = project.sessions.find(item => item.tool === next.tool && item.sessionId === next.sessionId);
     return (next.reason === 'pinned' ? '下次工作：继续固定的 ' : '下次工作：继续最近的 ') + tools[next.tool] + ' 会话「'
@@ -112,14 +116,20 @@ async function pinSession(projectId, pin) {
 }
 function sessionList(project) {
   const details = element('details'), next = project.continuation;
-  details.append(element('summary', '会话（' + project.sessions.length + '）' + (next.reason === 'pinned' ? ' · 已固定' : '')));
-  if (next.reason === 'pinned') {
+  details.append(element('summary', '会话（' + project.sessions.length + '）' + (next.reason === 'pinned' ? ' · 已固定' : next.missingPin ? ' · 固定的会话已失效' : '')));
+  const pin = next.reason === 'pinned' ? next : next.missingPin;
+  if (pin) {
     const clear = element('button', '取消固定', 'secondary'); clear.type = 'button';
     clear.onclick = () => pinSession(project.registeredProjectId, null);
-    const line = element('div', undefined, 'session'); line.append(element('span', '固定：' + tools[next.tool] + ' ' + next.sessionId), clear);
+    const line = element('div', undefined, 'session'); line.append(element('span', '固定：' + tools[pin.tool] + ' ' + pin.sessionId), clear);
     details.append(line);
   }
-  for (const item of project.sessions) {
+  const shown = project.sessions.slice(0, 20);
+  if (next.reason === 'pinned' && !shown.some(item => item.tool === next.tool && item.sessionId === next.sessionId)) {
+    const pinned = project.sessions.find(item => item.tool === next.tool && item.sessionId === next.sessionId);
+    if (pinned) shown.unshift(pinned);
+  }
+  for (const item of shown) {
     const line = element('div', undefined, 'session');
     line.append(element('span', tools[item.tool] + ' · ' + (item.title || item.sessionId) + ' · ' + ago(item.lastActiveAt)));
     const pinned = next.reason === 'pinned' && next.tool === item.tool && next.sessionId === item.sessionId;
@@ -144,7 +154,7 @@ function renderDiscovery() {
   const items = discovery.projects.map(project => {
     const entry = element('div', undefined, 'project-entry');
     const label = element('label', undefined, 'candidate'), box = element('input'), text = element('div');
-    box.type = 'checkbox'; box.value = project.workspace; box.disabled = Boolean(project.registeredProjectId);
+    box.type = 'checkbox'; box.value = project.workspace; box.dataset.projectId = project.suggestedProjectId; box.disabled = Boolean(project.registeredProjectId);
     box.checked = !project.registeredProjectId && project.sources.some(source => source.sessions > 0);
     const used = project.sources.map(source => tools[source.tool] + ' ' + source.sessions + ' 个会话').join(' · ');
     text.append(element('h3', project.title + (project.registeredProjectId ? ' · 已登记为 ' + project.registeredProjectId : ' → ' + project.suggestedProjectId)),
@@ -154,14 +164,14 @@ function renderDiscovery() {
     if (project.registeredProjectId) label.dataset.registered = '';
     label.append(box, text);
     entry.append(label);
-    if (project.registeredProjectId && project.sessions.length) entry.append(sessionList(project));
+    if (project.registeredProjectId && (project.sessions.length || project.continuation.missingPin)) entry.append(sessionList(project));
     else if (!project.registeredProjectId && project.sessions.length) entry.append(element('p', '导入后可选择固定在某个会话上继续。', 'muted'));
     return entry;
   });
   if (!items.length) items.push(element('p', discovery.settings.roots.length ? '根目录下没有项目。' : '没有在本机会话记录中找到项目目录。', 'muted'));
   if (discovery.missingRoots.length) items.push(element('p', '找不到这些根目录：' + discovery.missingRoots.join('、'), 'muted'));
   if (discovery.sessionsOutsideRoots) items.push(element('p', discovery.sessionsOutsideRoots + ' 个会话不在根目录内，已忽略。', 'muted'));
-  const missing = discovery.unavailable.map(item => tools[item.tool] + (item.reason === 'not_installed' ? ' 无本机记录' : ' 记录无法读取'));
+  const missing = discovery.unavailable.map(item => tools[item.tool] + ({not_installed:' 无本机记录', partially_unreadable:' 部分记录文件无法读取，已跳过'}[item.reason] || ' 记录无法读取'));
   if (missing.length) items.push(element('p', missing.join('；'), 'muted'));
   byId('candidates').replaceChildren(...items);
   byId('import').disabled = !discovery.projects.some(project => !project.registeredProjectId);
@@ -317,7 +327,8 @@ byId('workspace-settings').onsubmit = async event => {
 };
 byId('discovered').onsubmit = async event => {
   event.preventDefault();
-  const workspaces = [...byId('candidates').querySelectorAll('input:checked:not(:disabled)')].map(box => box.value);
+  const workspaces = [...byId('candidates').querySelectorAll('input:checked:not(:disabled)')]
+    .map(box => ({ workspace: box.value, projectId: box.dataset.projectId }));
   if (!workspaces.length) { byId('discovery-result').textContent = '请先勾选要导入的项目。'; return; }
   const button = byId('import'), session = generation;
   button.disabled = true;

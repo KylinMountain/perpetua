@@ -59,7 +59,10 @@ function respondToObservation(response: ServerResponse, result: ReturnType<Gover
   return json(response, status, result);
 }
 
-const importRequest = z.strictObject({ workspaces: z.array(z.string().min(1).max(4096)).min(1).max(500) });
+const workspacePath = z.string().min(1).max(4096);
+// A projectId pins the ID the owner saw; without one the current suggestion is used.
+const importRequest = z.strictObject({ workspaces: z.array(z.union([workspacePath,
+  z.strictObject({ workspace: workspacePath, projectId: id })])).min(1).max(500) });
 const dayMs = 24 * 60 * 60 * 1000;
 const settingsRequest = z.strictObject({
   expectedVersion: z.number().int().min(0),
@@ -72,15 +75,16 @@ const pinRequest = z.strictObject({
 
 export function controlServer(governance: Governance, config: {
   ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader;
-  discover?: (roots: string[]) => Promise<Discovery>;
+  discover?: (roots: string[], projects: string[]) => Promise<Discovery>;
   now?: () => number;
 }) {
   const discover = async () => {
     if (!config.discover) throw new RequestError(404, 'discovery_unavailable');
     const settings = governance.workspaceSettings(config.ownerId);
-    const { workspaces, ...rest } = await config.discover(settings.roots);
+    const registered = governance.projectWorkspaces(config.ownerId);
+    const { workspaces, ...rest } = await config.discover(settings.roots, registered.map(project => project.workspace));
     const policy = { pins: governance.sessionPins(config.ownerId), maxAgeMs: settings.sessionReuseMaxAgeMs, now: (config.now ?? Date.now)() };
-    return { settings, projects: discoveredProjects(workspaces, governance.projectWorkspaces(config.ownerId), policy), ...rest };
+    return { settings, projects: discoveredProjects(workspaces, registered, policy), ...rest };
   };
   if (config.dsh && (config.dsh.token === config.token || !/^[\x21-\x7e]{24,}$/.test(config.dsh.token))) {
     throw new Error('The DSH bridge requires a separate token of at least 24 visible ASCII characters');
@@ -168,13 +172,14 @@ export function controlServer(governance: Governance, config: {
       if (request.method === 'POST' && url.pathname === '/v1/project-discovery/import') {
         const { workspaces } = importRequest.parse(await body(request));
         const { projects } = await discover();
-        const results = workspaces.map(workspace => {
+        const results = workspaces.map(item => {
+          const workspace = typeof item === 'string' ? item : item.workspace;
           const project = projects.find(item => item.workspace === workspace);
           if (!project) return { workspace, verdict: 'deny', reason: 'workspace_not_discovered' };
           if (project.registeredProjectId) {
             return { workspace, projectId: project.registeredProjectId, verdict: 'deny', reason: 'workspace_already_registered' };
           }
-          const projectId = project.suggestedProjectId;
+          const projectId = typeof item === 'string' ? project.suggestedProjectId : item.projectId;
           try {
             const decision = governance.command(config.ownerId, {
               version: 1, type: 'CreateProject', projectId, commandId: importCommandId(workspace, projectId),

@@ -13,14 +13,18 @@ export type DiscoverySource = { tool: DiscoveryTool; sessions: number; lastActiv
 export type DiscoveredSession = { tool: DiscoveryTool; sessionId: string; title: string | null; lastActiveAt: number | null };
 export type DiscoveredWorkspace = {
   workspace: string; title: string; lastActiveAt: number | null; sources: DiscoverySource[];
-  /** The most recent sessions, newest first. */
+  /** All recorded sessions, newest first. */
   sessions: DiscoveredSession[];
   git: { remote: string | null; branch: string | null } | null;
 };
 export type SessionPin = { projectId: string; tool: DiscoveryTool; sessionId: string };
-export type Continuation =
+export type Continuation = (
   | { mode: 'resume'; reason: 'pinned' | 'recent'; tool: DiscoveryTool; sessionId: string; lastActiveAt: number | null }
-  | { mode: 'new'; reason: 'no_sessions' | 'stale'; lastActiveAt: number | null };
+  | { mode: 'new'; reason: 'no_sessions' | 'stale'; lastActiveAt: number | null }
+) & {
+  /** A pin whose session is no longer recorded; the age rule applies instead. */
+  missingPin?: { tool: DiscoveryTool; sessionId: string };
+};
 export type DiscoveredProject = DiscoveredWorkspace & {
   suggestedProjectId: string; registeredProjectId: string | null; continuation: Continuation;
 };
@@ -38,6 +42,8 @@ export type DiscoveryOptions = {
   dshHome?: string;
   /** Project roots. Each child directory is a project; without roots, projects come from session directories. */
   roots?: string[];
+  /** Registered project directories, which are always listed and claim their sessions first. */
+  projects?: string[];
   /** Directories whose contents are never projects. Defaults to the system temporary directories. */
   temporaryRoots?: string[];
   git?: (path: string) => Promise<GitInfo | undefined>;
@@ -48,7 +54,6 @@ type Sighting = { tool: DiscoveryTool; path: string; sessionId: string | null; t
 
 const maxHeaderBytes = 64 * 1024;
 const maxWorkspaces = 500;
-const listedSessions = 20;
 const titledClaudeSessions = 20;
 
 function newest(values: (number | null)[]) {
@@ -107,7 +112,12 @@ function sessionHeader(file: string) {
   return header;
 }
 
-function claudeSightings(home: string): Sighting[] {
+/** Reads a JSON file, reporting a damaged or unreadable file instead of discarding the tool's other records. */
+function readJsonFile(path: string, damaged: () => void): unknown {
+  try { return readJson(path); } catch { damaged(); return undefined; }
+}
+
+function claudeSightings(home: string, damaged: () => void): Sighting[] {
   const sightings: Sighting[] = [];
   const projects = join(home, '.claude', 'projects');
   const config = join(home, '.claude.json');
@@ -116,42 +126,62 @@ function claudeSightings(home: string): Sighting[] {
     for (const entry of readdirSync(projects, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const directory = join(projects, entry.name);
-      const files = readdirSync(directory).filter(name => name.endsWith('.jsonl'))
-        .map(name => ({ id: name.slice(0, -'.jsonl'.length), file: join(directory, name), at: statSync(join(directory, name)).mtimeMs }))
-        .sort((a, b) => b.at - a.at);
-      // Each directory holds one working directory's sessions; only the newest headers are read.
-      const headers = files.slice(0, titledClaudeSessions).map(item => sessionHeader(item.file));
-      const path = headers.find(header => header.cwd !== undefined)?.cwd;
-      if (!path) continue;
-      files.forEach((item, index) => sightings.push({ tool: 'claude', path, sessionId: item.id,
-        title: headers[index]?.title ?? null, at: item.at }));
+      try {
+        const files = readdirSync(directory).filter(name => name.endsWith('.jsonl'))
+          .map(name => ({ id: name.slice(0, -'.jsonl'.length), file: join(directory, name), at: statSync(join(directory, name)).mtimeMs }))
+          .sort((a, b) => b.at - a.at);
+        // Each directory holds one working directory's sessions; only the newest headers are read.
+        const headers = files.slice(0, titledClaudeSessions).map(item => sessionHeader(item.file));
+        const path = headers.find(header => header.cwd !== undefined)?.cwd;
+        if (!path) continue;
+        files.forEach((item, index) => sightings.push({ tool: 'claude', path, sessionId: item.id,
+          title: headers[index]?.title ?? null, at: item.at }));
+      } catch { damaged(); }
     }
   }
   if (existsSync(config)) {
-    const known = (readJson(config) as { projects?: Record<string, unknown> }).projects ?? {};
+    const known = (readJsonFile(config, damaged) as { projects?: Record<string, unknown> } | undefined)?.projects ?? {};
     for (const path of Object.keys(known)) sightings.push({ tool: 'claude', path, sessionId: null, title: null, at: null });
   }
   return sightings;
 }
 
-function dshSightings(dshHome: string): Sighting[] {
+/** The newest modification time among a DSH session directory's files, which tracks its last activity. */
+function dshSessionActivity(dshHome: string) {
+  const activity = new Map<string, number>();
+  const sessions = join(dshHome, 'sessions');
+  for (const workspace of childDirectories(sessions)) {
+    for (const session of childDirectories(workspace)) {
+      try {
+        const times = [statSync(session).mtimeMs, ...readdirSync(session).map(name => statSync(join(session, name)).mtimeMs)];
+        activity.set(basename(session), Math.max(...times));
+      } catch { /* A session removed during the scan has no activity. */ }
+    }
+  }
+  return activity;
+}
+
+function dshSightings(dshHome: string, damaged: () => void): Sighting[] {
   const sightings: Sighting[] = [];
   const storages = join(dshHome, 'storages');
   const workspaceFile = join(storages, 'workspace.json');
   const cacheFile = join(storages, 'session_projcache.json');
   if (!existsSync(workspaceFile) && !existsSync(cacheFile)) throw new Error('state_not_found');
+  const activity = dshSessionActivity(dshHome);
   const cached = new Map<string, { cwd?: string; at: number | null }>();
   if (existsSync(cacheFile)) {
-    const tables = (readJson(cacheFile) as { tables?: { sessions?: Record<string, unknown> } }).tables;
+    const tables = (readJsonFile(cacheFile, damaged) as { tables?: { sessions?: Record<string, unknown> } } | undefined)?.tables;
     for (const [sessionId, value] of Object.entries(tables?.sessions ?? {})) {
       const identity = (value as { identity?: { cwd?: unknown; createdAt?: unknown } }).identity;
       cached.set(sessionId, { cwd: typeof identity?.cwd === 'string' ? identity.cwd : undefined,
         at: typeof identity?.createdAt === 'number' ? identity.createdAt : null });
     }
   }
+  // A session's own files or creation time date it; the workspace's update time says nothing about one session.
+  const sessionAt = (sessionId: string) => newest([activity.get(sessionId) ?? null, cached.get(sessionId)?.at ?? null]);
   const listed = new Set<string>();
   if (existsSync(workspaceFile)) {
-    const tables = (readJson(workspaceFile) as { tables?: { workspaces?: Record<string, unknown> } }).tables;
+    const tables = (readJsonFile(workspaceFile, damaged) as { tables?: { workspaces?: Record<string, unknown> } } | undefined)?.tables;
     for (const value of Object.values(tables?.workspaces ?? {})) {
       const workspace = value as { path?: unknown; sessionIds?: unknown; updatedAt?: unknown };
       if (typeof workspace.path !== 'string') continue;
@@ -160,13 +190,12 @@ function dshSightings(dshHome: string): Sighting[] {
       sightings.push({ tool: 'dsh', path: workspace.path, sessionId: null, title: null, at: Number.isFinite(updated) ? updated : null });
       for (const sessionId of sessions) {
         listed.add(sessionId);
-        sightings.push({ tool: 'dsh', path: workspace.path, sessionId, title: null,
-          at: cached.get(sessionId)?.at ?? (Number.isFinite(updated) ? updated : null) });
+        sightings.push({ tool: 'dsh', path: workspace.path, sessionId, title: null, at: sessionAt(sessionId) });
       }
     }
   }
   for (const [sessionId, item] of cached) {
-    if (!listed.has(sessionId) && item.cwd) sightings.push({ tool: 'dsh', path: item.cwd, sessionId, title: null, at: item.at });
+    if (!listed.has(sessionId) && item.cwd) sightings.push({ tool: 'dsh', path: item.cwd, sessionId, title: null, at: sessionAt(sessionId) });
   }
   return sightings;
 }
@@ -266,24 +295,31 @@ export async function discoverWorkspaces(options: DiscoveryOptions): Promise<Dis
   const missingRoots = roots.filter(path => !isDirectory(path));
   const unavailable: Discovery['unavailable'] = [];
   const sightings: Sighting[] = [];
-  const readers: [DiscoveryTool, () => Sighting[]][] = [
+  const readers: [DiscoveryTool, (damaged: () => void) => Sighting[]][] = [
     ['codex', () => codexSightings(home)],
-    ['claude', () => claudeSightings(home)],
-    ['dsh', () => dshSightings(options.dshHome ?? join(home, '.dsh'))],
+    ['claude', damaged => claudeSightings(home, damaged)],
+    ['dsh', damaged => dshSightings(options.dshHome ?? join(home, '.dsh'), damaged)],
   ];
   for (const [tool, read] of readers) {
-    try { sightings.push(...read()); }
-    catch (error) {
+    let partial = false;
+    try {
+      sightings.push(...read(() => { partial = true; }));
+      if (partial) unavailable.push({ tool, reason: 'partially_unreadable' });
+    } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       unavailable.push({ tool, reason: code === 'ENOENT' || (error as Error).message === 'state_not_found' ? 'not_installed' : 'unreadable' });
     }
   }
   const git = options.git ?? gitInfo;
+  // Agent data directories are excluded only after Git mapping, so their worktrees still reach the main checkout.
+  const isTemporary = (path: string) => temporary.some(parent => inside(path, parent));
   const sessionPaths = [...new Set(sightings.map(sighting => sighting.path).filter(path => isAbsolute(path)).map(path => resolve(path))
-    .filter(path => !excluded(path, home, temporary) && isDirectory(path)))];
+    .filter(path => !isTemporary(path) && isDirectory(path)))];
   const configured = roots.length > 0;
-  const projectPaths = configured ? rootProjects(roots.filter(isDirectory)) : [];
-  const infos = new Map(await mapLimited([...new Set([...sessionPaths, ...projectPaths])], 8, async path => [path, await git(path)] as const));
+  const registered = [...new Set((options.projects ?? []).map(path => resolve(path)))];
+  const projectPaths = [...new Set([...(configured ? rootProjects(roots.filter(isDirectory)) : []), ...registered])];
+  const infos = new Map(await mapLimited([...new Set([...sessionPaths, ...projectPaths.filter(isDirectory)])], 8,
+    async path => [path, await git(path)] as const));
   const groups = new Map<string, { git: GitInfo | undefined; sightings: Sighting[] }>();
   for (const path of projectPaths) groups.set(path, { git: infos.get(path), sightings: [] });
   // Longest project path first, so nested projects win over their parents.
@@ -294,15 +330,13 @@ export async function discoverWorkspaces(options: DiscoveryOptions): Promise<Dis
     if (!infos.has(path)) continue;
     const info = infos.get(path);
     const located = info?.root ?? path;
-    let project: string | undefined;
-    if (configured) {
-      // The physical directory decides first; a checkout outside every root falls back to its main checkout.
-      project = byDepth.find(candidate => inside(path, candidate)) ?? byDepth.find(candidate => inside(located, candidate));
-      if (!project) {
-        if (sighting.sessionId) sessionsOutsideRoots++;
-        continue;
-      }
-    } else {
+    // The physical directory decides first; a checkout elsewhere falls back to its main checkout.
+    let project = byDepth.find(candidate => inside(path, candidate)) ?? byDepth.find(candidate => inside(located, candidate));
+    if (!project && configured) {
+      if (sighting.sessionId) sessionsOutsideRoots++;
+      continue;
+    }
+    if (!project) {
       if (excluded(located, home, temporary)) continue;
       project = located;
     }
@@ -320,12 +354,12 @@ export async function discoverWorkspaces(options: DiscoveryOptions): Promise<Dis
     });
     return {
       workspace, title: basename(workspace).slice(0, 160) || workspace.slice(0, 160), sources,
-      sessions: sessions.sort((a, b) => (b.at ?? -1) - (a.at ?? -1)).slice(0, listedSessions)
+      sessions: sessions.sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
         .map(item => ({ tool: item.tool, sessionId: item.sessionId, title: item.title, lastActiveAt: item.at })),
       lastActiveAt: newest(sources.map(source => source.lastActiveAt)),
       git: group.git ? { remote: group.git.remote, branch: group.git.branch } : null,
     };
-  }).filter((item, _, all) => configured || item.git !== null
+  }).filter((item, _, all) => configured || item.git !== null || registered.includes(item.workspace)
     // Without roots, a plain directory that holds other discovered workspaces is a container, not a project.
     || !all.some(other => inside(other.workspace, item.workspace) && other.workspace !== item.workspace))
     .sort((a, b) => (b.lastActiveAt ?? -1) - (a.lastActiveAt ?? -1) || a.workspace.localeCompare(b.workspace));
@@ -337,10 +371,9 @@ export async function discoverWorkspaces(options: DiscoveryOptions): Promise<Dis
  * while it is recent enough, or a new session.
  */
 export function continuation(sessions: DiscoveredSession[], pin: SessionPin | undefined, maxAgeMs: number, now: number): Continuation {
-  if (pin) {
-    const pinned = sessions.find(item => item.tool === pin.tool && item.sessionId === pin.sessionId);
-    return { mode: 'resume', reason: 'pinned', tool: pin.tool, sessionId: pin.sessionId, lastActiveAt: pinned?.lastActiveAt ?? null };
-  }
+  const pinned = pin && sessions.find(item => item.tool === pin.tool && item.sessionId === pin.sessionId);
+  if (pinned) return { mode: 'resume', reason: 'pinned', tool: pinned.tool, sessionId: pinned.sessionId, lastActiveAt: pinned.lastActiveAt };
+  if (pin) return { ...continuation(sessions, undefined, maxAgeMs, now), missingPin: { tool: pin.tool, sessionId: pin.sessionId } };
   const latest = sessions.find(item => item.lastActiveAt !== null);
   if (!latest) return { mode: 'new', reason: 'no_sessions', lastActiveAt: null };
   if (now - latest.lastActiveAt! > maxAgeMs) return { mode: 'new', reason: 'stale', lastActiveAt: latest.lastActiveAt };
@@ -357,14 +390,19 @@ export function discoveredProjects(workspaces: DiscoveredWorkspace[], registered
   policy: { pins: SessionPin[]; maxAgeMs: number; now: number } = { pins: [], maxAgeMs: Number.POSITIVE_INFINITY, now: 0 }): DiscoveredProject[] {
   const byWorkspace = new Map(registered.map(project => [resolve(project.workspace), project.id]));
   const taken = new Set(registered.map(project => project.id));
+  // Suggestions are assigned in path order, so activity changes between a scan and an import do not move them.
+  const suggestions = new Map<string, string>();
+  for (const item of [...workspaces].sort((a, b) => a.workspace.localeCompare(b.workspace))) {
+    if (byWorkspace.has(item.workspace)) continue;
+    const base = slug(item.title, item.workspace);
+    let suggestion = base;
+    for (let suffix = 2; taken.has(suggestion); suffix++) suggestion = `${base}-${suffix}`;
+    taken.add(suggestion);
+    suggestions.set(item.workspace, suggestion);
+  }
   return workspaces.map(item => {
     const registeredProjectId = byWorkspace.get(item.workspace) ?? null;
-    let suggestedProjectId = registeredProjectId ?? slug(item.title, item.workspace);
-    if (!registeredProjectId) {
-      const base = suggestedProjectId;
-      for (let suffix = 2; taken.has(suggestedProjectId); suffix++) suggestedProjectId = `${base}-${suffix}`;
-      taken.add(suggestedProjectId);
-    }
+    const suggestedProjectId = registeredProjectId ?? suggestions.get(item.workspace)!;
     const pin = registeredProjectId ? policy.pins.find(item => item.projectId === registeredProjectId) : undefined;
     return { ...item, suggestedProjectId, registeredProjectId,
       continuation: continuation(item.sessions, pin, policy.maxAgeMs, policy.now) };

@@ -143,7 +143,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
       },
     }, verifier, slots, undefined, localPlanner,
     codex ? signal => readCodexQuota(codex, signal) : undefined);
-    const discover = (roots: string[]) => discoverWorkspaces({ home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots });
+    const discover = (roots: string[], projects: string[]) => discoverWorkspaces({
+      home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots, projects });
     const control = { ownerId, token, dsh, wechat, discover };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
@@ -277,16 +278,20 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
       break;
     case 'import-projects': {
       if (!argument) throw new Error('Specify all or one or more discovered workspace paths');
-      let workspaces = [argument, eventPath, ...rest].filter((value): value is string => value !== undefined).map(path => resolve(path));
+      let workspaces: (string | { workspace: string; projectId: string })[] = [argument, eventPath, ...rest]
+        .filter((value): value is string => value !== undefined).map(path => resolve(path));
       if (argument === 'all') {
         const found = await fetch(`http://127.0.0.1:${port}/v1/project-discovery`, { headers, signal: AbortSignal.timeout(30_000) });
-        const discovery = await found.json() as { projects?: { workspace: string; registeredProjectId: string | null }[] };
+        const discovery = await found.json() as {
+          projects?: { workspace: string; suggestedProjectId: string; registeredProjectId: string | null }[];
+        };
         if (!found.ok) {
           print(discovery);
           process.exitCode = 1;
           return;
         }
-        workspaces = (discovery.projects ?? []).filter(project => !project.registeredProjectId).map(project => project.workspace);
+        workspaces = (discovery.projects ?? []).filter(project => !project.registeredProjectId)
+          .map(project => ({ workspace: project.workspace, projectId: project.suggestedProjectId }));
         if (!workspaces.length) {
           print({ results: [] });
           return;
