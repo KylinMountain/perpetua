@@ -440,7 +440,7 @@ export class Operations {
     if (!row) return false;
     const recorded = this.report(row.project_id, { factKey:'wechat-publish-' + row.draft_id.slice(0,32),
       causationId:row.directive_id, kind:'result', urgency:'now', evidenceRefs:[row.directive_id],
-      summary:`《${row.title}》已推到公众号草稿箱（经 ${row.label}，${row.detail.replace(/^已进草稿箱，|。$/g,'')}）。去公众号后台的草稿箱预览，确认后再群发。` });
+      summary:`《${row.title}》已推到公众号草稿箱（经 ${row.label}，${row.detail.replace(/^已进草稿箱，上传了 /,'上传 ').replace(/。$/,'')}）。去公众号后台的草稿箱预览，确认后再群发。` });
     return recorded.status === 'recorded';
   }
 

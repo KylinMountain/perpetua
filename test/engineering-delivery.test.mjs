@@ -50,7 +50,7 @@ test('one approval delivers a tested Git change and verifies it after restart wi
   assert.ok(await delivery.next());
   assert.equal(calls,1,JSON.stringify(g.departmentReports('owner',0)));
   storage.close(); storage = await Storage.open(path);
-  ({g,delivery} = open());
+  ({g,delivery,patrol} = open());
   assert.ok(await delivery.next());
   const job = storage.db.prepare('SELECT * FROM engineering_delivery').get();
   assert.equal(job.state,'done',JSON.stringify(g.departmentReports('owner',0)));
@@ -79,7 +79,7 @@ test('one approval delivers a tested Git change and verifies it after restart wi
   await writeFile(join(job.directory,'value.mjs'),'export default 0;');
   storage.db.prepare("UPDATE engineering_delivery SET state='running',project_version=? WHERE report_id=?")
     .run(g.status('owner')[0].version,report.reportId);
-  ({g,delivery} = open());
+  ({g,delivery,patrol} = open());
   assert.ok(await delivery.next());
   assert.equal(storage.db.prepare('SELECT state FROM engineering_delivery WHERE report_id=?').get(report.reportId).state,'blocked');
   assert.equal(calls,1);
