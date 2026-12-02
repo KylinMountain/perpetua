@@ -54,6 +54,8 @@ export const workspaceSnapshotRequestSchema = workspaceSelection.extend({ reposi
 export type WorkspaceSnapshotRequest = z.infer<typeof workspaceSnapshotRequestSchema>;
 const snapshotRef = z.strictObject({ artifactRef: id, evidenceDigest: sha256 });
 export type SnapshotRef = z.infer<typeof snapshotRef>;
+const modelTextRequest = z.strictObject({ goalId: id, prompt: description, expectedSha256: sha256,
+  expiresAt: positive, snapshot: snapshotRef.optional() });
 export const ownerMessageSchema = z.strictObject({
   messageId: id, threadId: id, text: description, projectCandidates: z.array(id).max(8),
   attachmentDigests: z.array(sha256).max(8).default([]), clarifiesMessageId: id.optional(),
@@ -79,9 +81,8 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('SetGoal'), payload: goalInput }),
   existing.extend({ type: z.literal('RetryPlanning'), payload: z.strictObject({}) }),
   existing.extend({ type: z.literal('RequestWorkspaceSnapshot'), payload: workspaceSelection.extend({ goalId: id, expiresAt: positive }) }),
-  existing.extend({ type: z.literal('RequestCodexText'), payload: z.strictObject({
-    goalId: id, prompt: description, expectedSha256: sha256, expiresAt: positive, snapshot: snapshotRef.optional(),
-  }) }),
+  existing.extend({ type: z.literal('RequestCodexText'), payload: modelTextRequest }),
+  existing.extend({ type: z.literal('RequestClaudeText'), payload: modelTextRequest }),
   existing.extend({ type: z.literal('RecordCustomerFeedback'), payload: z.strictObject({
     feedbackId: id, sourceId: id, externalRefDigest: sha256, evidenceDigest: sha256, observedAt: nat,
     topic: z.enum(['bug', 'feature_request', 'question', 'complaint', 'refund', 'external_commitment']), summary: description.max(1000),
@@ -178,6 +179,9 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
   existing.extend({ type: z.literal('ReconcileCodexDispatch'), payload: z.strictObject({
     dispatchId: id, operationId: id, evidenceDigest: sha256, finding: z.strictObject({ kind: z.literal('process_stopped') }),
   }) }),
+  existing.extend({ type: z.literal('ReconcileClaudeDispatch'), payload: z.strictObject({
+    dispatchId: id, operationId: id, evidenceDigest: sha256, finding: z.strictObject({ kind: z.literal('process_stopped') }),
+  }) }),
   existing.extend({ type: z.literal('GrantFixtureSource'), payload: z.strictObject({ sourceId: id, maxAgeMs: positive }) }),
   existing.extend({ type: z.literal('RevokeFixtureSource'), payload: z.strictObject({ sourceId: id }) }),
   existing.extend({ type: z.literal('ConfigureGitHubReleaseSource'), payload: z.strictObject({
@@ -263,7 +267,9 @@ export type TaskCriterion = Criterion | { kind: 'fixturePublication'; channelId:
   | { kind: 'fixtureMeasurement'; request: MeasurementRequest }
   | { kind: 'localDeployment'; request: LocalDeploymentRequest }
   | { kind: 'workspaceSnapshot'; request: WorkspaceSnapshotRequest; charterRevision: number; expiresAt: number }
-  | { kind: 'codexText'; expectedSha256: string; charterRevision: number; expiresAt: number; snapshot?: SnapshotRef }
+  | (({ kind: 'codexText' } | { kind: 'claudeText' }) & {
+    expectedSha256: string; charterRevision: number; expiresAt: number; snapshot?: SnapshotRef;
+  })
   | { kind: 'fixtureWorkRequest'; requestId: string; expected: string }
   | (Extract<Criterion, { kind: 'dshText' }> & { workRequestId: string })
   | { kind: 'fixtureCommitment'; expected: string; commitmentId: string }
@@ -325,6 +331,8 @@ const planSchema = z.strictObject({
 export const planningResultSchema = z.union([planSchema, z.strictObject({ wait: description.max(160) })]);
 export type Plan = z.infer<typeof planSchema>;
 
+export type ModelTextKind = 'codexText' | 'claudeText';
+export function isModelText(kind: unknown): kind is ModelTextKind { return kind === 'codexText' || kind === 'claudeText'; }
 export type Execution = ProjectScope & {
   dispatchId: string;
   operationId: string;
@@ -333,7 +341,8 @@ export type Execution = ProjectScope & {
   placement: { nodeId: string; capabilityVersion: string };
   dshText?: true;
   codexText?: true;
-  codexSnapshot?: SnapshotRef;
+  claudeText?: true;
+  modelSnapshot?: SnapshotRef;
   instruction: string;
   publication?: { channelId: string; revisionDigest: string };
   measurement?: MeasurementRequest;
@@ -355,13 +364,13 @@ export type VerificationInput = ProjectScope & {
 
 export type PublicationReconciliation = VerificationInput & { checks: number; checkDueAt: number };
 
-type CodexUsage = { input_tokens: number; output_tokens: number; cached_input_tokens: number };
+type ModelTextUsage = { input_tokens: number; output_tokens: number; cached_input_tokens: number };
 export type VerificationResult =
   | { verdict: 'accepted'; evidenceHash: string; publication?: PublicationReceipt; metric?: MetricReceipt;
-    codexUsage?: CodexUsage;
+    modelUsage?: ModelTextUsage;
     deployment?: LocalDeploymentRequest; deploymentHealthDigest?: string }
   | { verdict: 'failed'; reason: 'artifact_missing' | 'invalid_artifact' | 'criteria_mismatch' | 'process_health_unverified';
-    evidenceHash?: string; codexUsage?: CodexUsage };
+    evidenceHash?: string; modelUsage?: ModelTextUsage };
 
 export const systemClock: Clock = { now: Date.now };
 
