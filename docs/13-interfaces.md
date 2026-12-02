@@ -41,6 +41,8 @@ Owner 用 `ConfigureGitHubReleaseSource` 配置 GitHub 公开 Release 轮询，�
 
 Codex 文本派发异常中断后，Owner 可提交 `ReconcileCodexDispatch`。命令携带状态查询返回的 `dispatchId`、`operationId`、停止证据的 SHA-256 `evidenceDigest` 与 `finding: { kind: "process_stopped" }`。确认停止后释放本机槽位，原派发保留 unknown 状态，用量预留仍待对账。后续任务按原有授权、额度和预算重新检查。
 
+若守护进程在记账前退出，启动时会先核验仍在运行的派发是否已保存完整用量回执。完整回执按原操作 ID 结算并核验输出。输出摘要不匹配时仍登记真实用量，结果标记验收失败。缺失或无法通过校验的回执继续进入未知状态。
+
 Owner 可用 `ReplaceFixturePublication` 修订尚未启动的渠道发布意图。提交原 `publicationId`、新 `replacementId`、`revisionId`、`content` 和 `expiresAt`。系统沿用目标、渠道和测量窗口，原意图取消与新提议创建同事务。新提议按新的摘要审批。
 
 Owner 用 `AuthorizeFixtureExperiment` 冻结模拟发布实验，提交 `experimentId`、`goalId`、`hypothesis`、`evidenceDigest`、`endsAt`、`maxPublications` 和 `guardrail`（`windowMs`、`stopOnUnknown`）。在 `ProposeFixturePublication` 中传入 `experimentId`，发布摘要绑定实验设计，替换提议继承该绑定。`StopFixtureExperiment` 接收 `experimentId` 和 `reason`。状态及经营报告显示冻结设计摘要、停止证据和待核对发布数。

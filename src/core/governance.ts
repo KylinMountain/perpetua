@@ -1139,6 +1139,39 @@ export class Governance {
     }));
   }
 
+  pendingCodexCompletions(ownerId: string): VerificationInput[] {
+    const rows = this.storage.db.prepare(`SELECT t.id AS taskId,t.owner_id AS ownerId,t.project_id AS projectId,t.criteria,
+      d.id AS dispatchId,d.operation_id AS artifactRef FROM tasks t JOIN dispatches d ON d.task_id=t.id
+      WHERE d.owner_id=? AND d.state='running' AND d.launch_committed_at IS NOT NULL AND t.state='running'
+      AND json_extract(t.criteria,'$.kind')='codexText' ORDER BY d.id`).all(ownerId) as unknown as
+      (Omit<VerificationInput, 'criteria'> & { criteria: string })[];
+    return rows.map(row => ({ ...row, criteria: JSON.parse(row.criteria) }));
+  }
+
+  submitRecoveredCodexCompletion(input: VerificationInput, result: VerificationResult): boolean {
+    if (input.criteria.kind !== 'codexText' || !result.codexUsage || !/^[a-f0-9]{64}$/.test(result.evidenceHash ?? '')) return false;
+    const db = this.storage.db;
+    return this.storage.transaction(() => {
+      const row = db.prepare(`SELECT 1 FROM dispatches d JOIN tasks t ON t.id=d.task_id
+        JOIN reservations r ON r.dispatch_id=d.id AND r.state='held' AND r.amount=1
+        JOIN local_placements pl ON pl.dispatch_id=d.id AND pl.state='held'
+        WHERE d.id=? AND d.owner_id=? AND d.project_id=? AND d.operation_id=? AND t.id=? AND t.criteria=?
+          AND d.state='running' AND d.launch_committed_at IS NOT NULL AND t.state='running'`)
+        .get(input.dispatchId, input.ownerId, input.projectId, input.artifactRef, input.taskId, JSON.stringify(input.criteria));
+      if (!row) return false;
+      const now = this.clock.now();
+      db.prepare("UPDATE dispatches SET state='succeeded',artifact_ref=?,lease_expires_at=NULL,lease_owner=NULL WHERE id=?")
+        .run(input.artifactRef, input.dispatchId);
+      db.prepare("UPDATE tasks SET state='verifying',updated_at=? WHERE id=?").run(now, input.taskId);
+      db.prepare("UPDATE reservations SET state='settled',used=1 WHERE dispatch_id=?").run(input.dispatchId);
+      setLocalPlacementState(db, input, input.dispatchId, 'released', now);
+      this.recordCodexEvaluation(input, result, now);
+      this.recordEvent(input, 'codex.completion_recovered', input.dispatchId,
+        { operationId: input.artifactRef, evidenceDigest: result.evidenceHash }, now);
+      return true;
+    });
+  }
+
   private markUnknown(scope: Scope, dispatchId: string, taskId: string, now: number, localStopped = false): void {
     const db = this.storage.db;
     db.prepare("UPDATE dispatches SET state='unknown', lease_expires_at=NULL, lease_owner=NULL WHERE id=?").run(dispatchId);
@@ -1445,6 +1478,15 @@ export class Governance {
     return evaluationId;
   }
 
+  private recordCodexEvaluation(input: VerificationInput, result: VerificationResult, now: number): void {
+    const verdict = result.verdict === 'accepted' && !result.codexUsage
+      ? { verdict: 'failed' as const, reason: 'invalid_codex_receipt' } : result;
+    const evaluationId = this.recordEvaluation(input, verdict, result.evidenceHash, now);
+    if (result.codexUsage) this.recordEvent(input, 'codex.turn_metered', input.taskId,
+      { evaluationId, artifactRef: input.artifactRef, evidenceDigest: result.evidenceHash, usage: result.codexUsage }, now);
+    this.wake(input, now, 'evaluation_recorded');
+  }
+
   submitVerification(input: VerificationInput, result: VerificationResult): boolean {
     const db = this.storage.db;
     return this.storage.transaction(() => {
@@ -1455,6 +1497,10 @@ export class Governance {
         .get(input.taskId, input.ownerId, input.projectId, input.dispatchId, input.artifactRef);
       if (!row) return false;
       const now = this.clock.now();
+      if (row.kind === 'codexText') {
+        this.recordCodexEvaluation(input, result, now);
+        return true;
+      }
       const deployment = localDeployment(db, input, 'task_id', input.taskId);
       if (deployment) {
         if (this.validLocalDeploymentResult(input, deployment, result)) this.verifyDeployment(input, deployment, result, now);
@@ -1484,17 +1530,12 @@ export class Governance {
         || metric.observedAt < Math.max(measurement.windowEnd, Number(row.launch_committed_at))
         || metric.observedAt > Math.min(now, measurement.retryDeadline)
         || !Object.entries(this.measurementRequest(measurement)).every(([key, value]) => Reflect.get(metric, key) === value));
-      const verdict = invalidMeasurement ? { verdict: 'failed' as const, reason: 'invalid_metric_receipt' }
-        : row.kind === 'codexText' && result.verdict === 'accepted' && !result.codexUsage
-          ? { verdict: 'failed' as const, reason: 'invalid_codex_receipt' } : result;
+      const verdict = invalidMeasurement ? { verdict: 'failed' as const, reason: 'invalid_metric_receipt' } : result;
       const evaluationId = this.recordEvaluation(input, verdict, result.evidenceHash, now);
       const work = taskWorkRequest(db, input, input.taskId);
       if (row.kind === 'workspaceSnapshot') {
         if (verdict.verdict === 'accepted') this.recordEvent(input, 'workspace.snapshot_verified', input.taskId,
           { evaluationId, artifactRef: input.artifactRef, evidenceDigest: result.evidenceHash }, now);
-      } else if (row.kind === 'codexText') {
-        if (result.codexUsage) this.recordEvent(input, 'codex.turn_metered', input.taskId,
-          { evaluationId, artifactRef: input.artifactRef, evidenceDigest: result.evidenceHash, usage: result.codexUsage }, now);
       } else if (work) {
         if (verdict.verdict === 'accepted' && this.workRequestAuthority(work, now)) {
           db.prepare('UPDATE work_requests SET evaluation_id=? WHERE owner_id=? AND project_id=? AND id=? AND evaluation_id IS NULL')

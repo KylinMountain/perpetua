@@ -12,7 +12,7 @@ import { codexTextNode, codexTextReceipt, verifyCodexText } from '../dist/core/c
 import { Governance } from '../dist/core/governance.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
 import { Storage } from '../dist/core/storage.js';
-import { FixtureVerifier, readCodexSnapshot } from '../dist/core/runtime.js';
+import { FixtureVerifier, readCodexSnapshot, recoverCodexCompletions } from '../dist/core/runtime.js';
 import { assessCodexQuota, parseCodexQuota } from '../dist/core/codex-quota.js';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -230,6 +230,57 @@ test('a recovered Codex dispatch holds capacity until the Owner confirms stop an
   assert.equal(fresh.projectId, started.projectId);
   assert.notEqual(fresh.operationId, started.operationId);
   assert.equal(kernel.events('owner', 0).filter(event => event.type === 'dispatch.owner_reconciled').length, 1);
+});
+
+test('startup recovers complete Codex receipts without replay and leaves missing receipts unresolved', async t => {
+  for (const scenario of ['matched', 'mismatch', 'missing']) await t.test(scenario, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'perpetua-codex-completion-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const path = join(root, 'employee.sqlite');
+    let storage = await Storage.open(path);
+    t.after(() => storage.close());
+    let now = 1_000;
+    const clock = { now: () => now };
+    const node = codexTextNode(localFixtureNode(), process.execPath);
+    let kernel = new Governance(storage, clock, node);
+    const send = sender(command => kernel.command('owner', command));
+    await activate(send);
+    await send('RequestCodexText', { goalId: goal.goalId, prompt: 'Reply with yes.', expectedSha256: hash('yes'), expiresAt: 2_000 });
+    const execution = kernel.claimExecution();
+    assert.equal(kernel.authorizeExecution(execution, quota()), true);
+    if (scenario !== 'missing') {
+      await writeFile(join(root, execution.operationId), JSON.stringify({ codexText: {
+        operationId: execution.operationId, sessionId: randomUUID(), value: scenario === 'matched' ? 'yes' : 'no',
+        usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 1 },
+      } }));
+    }
+    storage.close();
+    storage = await Storage.open(path);
+    now = 50_000;
+    kernel = new Governance(storage, clock, node);
+    const verifier = new FixtureVerifier(root);
+    await recoverCodexCompletions(kernel, 'other-owner', verifier);
+    assert.equal(kernel.status('owner')[0].tasks[0].dispatchState, 'running');
+    if (scenario === 'matched') {
+      storage.db.exec(`CREATE TEMP TRIGGER interrupt_recovery BEFORE INSERT ON outbox WHEN NEW.type='codex.completion_recovered'
+        BEGIN SELECT RAISE(ABORT, 'simulated recovery interruption'); END`);
+      await assert.rejects(recoverCodexCompletions(kernel, 'owner', verifier), /simulated recovery interruption/);
+      assert.equal(kernel.status('owner')[0].tasks[0].reservationState, 'held');
+      storage.db.exec('DROP TRIGGER interrupt_recovery');
+    }
+    await recoverCodexCompletions(kernel, 'owner', verifier);
+    kernel.recover();
+    await recoverCodexCompletions(kernel, 'owner', verifier);
+    const project = kernel.status('owner')[0];
+    const task = project.tasks[0];
+    assert.deepEqual([task.state, task.dispatchState, task.reservationState, task.placementState], scenario === 'missing'
+      ? ['blocked', 'unknown', 'pending_reconciliation', 'release_pending']
+      : [scenario === 'matched' ? 'accepted' : 'failed', 'succeeded', 'settled', 'released']);
+    assert.equal(project.outcomes.length, 0);
+    const events = kernel.events('owner', 0);
+    assert.equal(events.filter(event => event.type === 'dispatch.launch_committed').length, 1);
+    assert.equal(events.filter(event => event.type === 'codex.turn_metered').length, scenario === 'missing' ? 0 : 1);
+  });
 });
 
 test('the employee daemon sends an approved committed snapshot to Codex and rejects later artifact tampering', {

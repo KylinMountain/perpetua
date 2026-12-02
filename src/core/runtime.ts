@@ -152,6 +152,13 @@ export async function recoverDshCompletions(governance: Governance, ownerId: str
   }
 }
 
+// Call before generic lease recovery, while holding the daemon directory lock.
+export async function recoverCodexCompletions(governance: Governance, ownerId: string, verifier: FixtureVerifier): Promise<void> {
+  for (const input of governance.pendingCodexCompletions(ownerId)) {
+    governance.submitRecoveredCodexCompletion(input, await verifier.verify(input));
+  }
+}
+
 export class Runtime {
   constructor(
     private readonly governance: Governance,
