@@ -84,26 +84,34 @@ export class ArticleFollowup {
   }
 
   async due(reader?: WechatReader) {
-    const row = this.db.prepare('SELECT ' + fields + from + ` WHERE l.owner_id=? AND w.due_at<=? AND w.state='pending'
-      ORDER BY w.due_at LIMIT 1`).get(this.owner,this.now()) as Window | undefined;
+    const row = this.db.prepare('SELECT ' + fields + from + ` WHERE l.owner_id=? AND w.due_at<=? AND w.state='pending' AND (w.requested_at IS NULL OR w.requested_at<=?)
+      ORDER BY w.due_at LIMIT 1`).get(this.owner,this.now(),this.now()-hour) as Window | undefined;
     if (!row) return false;
     const scope = { ownerId:this.owner, projectId:row.project_id };
     const date = new Date(row.published_at + 8 * hour).toISOString().slice(0,10);
-    if (reader && reader.accountId === row.account_id && wechatGrant(this.db,scope,row.account_id) && validWechatReadDate(date,this.now())) {
+    const aligned = (row.due_at + 8 * hour) % (24 * hour) === 0;
+    if (aligned && reader && reader.accountId === row.account_id && wechatGrant(this.db,scope,row.account_id) && validWechatReadDate(date,this.now())) {
       const result = await this.governance.readWechatArticles(this.owner,{ projectId:row.project_id,accountId:row.account_id,publishedOn:date },reader);
       // Daily cumulative data matches an elapsed-hour window only when the boundaries coincide.
-      if ((result.status === 'recorded' || result.status === 'duplicate') && wechatGrant(this.db,scope,row.account_id) && (row.due_at + 8 * hour) % (24 * hour) === 0) {
+      if ((result.status === 'recorded' || result.status === 'duplicate') && wechatGrant(this.db,scope,row.account_id)) {
         const day = new Date(row.due_at + 8 * hour - 1).toISOString().slice(0,10);
         const source = this.db.prepare(`SELECT source_digest,snapshot FROM wechat_article_reads WHERE owner_id=? AND project_id=?
-          AND account_id=? AND published_on=? ORDER BY revision DESC LIMIT 1`).get(this.owner,row.project_id,row.account_id,date);
+          AND account_id=? AND published_on=? AND sequence=?`).get(this.owner,row.project_id,row.account_id,date,result.sequence);
         const snapshot = source ? JSON.parse(String(source.snapshot)) as WechatSnapshot : null;
         const value = snapshot?.articles.find(a=>a.articleId === row.article_id)?.days.find(d=>d.on === day)?.readUsers;
         if (snapshot?.freshness === 'current' && value != null && this.record({ projectId:row.project_id,draftId:row.draft_id,
           accountId:row.account_id,articleId:row.article_id,hours:row.hours,windowEnd:row.due_at,readUsers:value,evidence:String(source!.source_digest) })) return true;
       }
+      if (result.status !== 'denied' && this.now() < row.due_at + 24 * hour) {
+        this.db.prepare("UPDATE article_windows SET requested_at=? WHERE owner_id=? AND draft_id=? AND hours=? AND state='pending'")
+          .run(this.now(), this.owner, row.draft_id, row.hours);
+        return true;
+      }
     }
-    if (this.db.prepare("UPDATE article_windows SET state='missing',requested_at=? WHERE owner_id=? AND draft_id=? AND hours=? AND state='pending'")
-      .run(this.now(),this.owner,row.draft_id,row.hours).changes) this.report({ ...row, state:'missing' });
-    return true;
+    return this.governance.departmentTransaction(() => {
+      if (this.db.prepare("UPDATE article_windows SET state='missing',requested_at=? WHERE owner_id=? AND draft_id=? AND hours=? AND state='pending'")
+        .run(this.now(),this.owner,row.draft_id,row.hours).changes) this.report({ ...row, state:'missing' });
+      return true;
+    });
   }
 }

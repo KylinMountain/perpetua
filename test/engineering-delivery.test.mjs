@@ -40,7 +40,7 @@ test('one approval delivers a tested Git change and verifies it after restart wi
   g.command('owner',{version:1,projectId:'demo',type:'CreateProject',commandId:'create',payload:{title:'demo',workspace:repo}});
   storage.db.prepare("UPDATE projects SET state='active' WHERE id='demo'").run();
   g.command('owner',{version:1,projectId:'demo',type:'SetBudget',commandId:'budget',expectedVersion:1,payload:{units:2}});
-  assert.ok(delivery.setup({projectId:'demo',goal:'value must be 1',files:['value.mjs'],check:'value.test.mjs'}));
+  assert.ok(await delivery.setup({projectId:'demo',goal:'value must be 1',files:['value.mjs'],check:'value.test.mjs'}));
   const [report] = g.departmentReports('owner',0);
   assert.equal(await delivery.next(),false);
   const version = g.status('owner')[0].version;
@@ -60,4 +60,27 @@ test('one approval delivers a tested Git change and verifies it after restart wi
   assert.equal(await delivery.next(),false);
   assert.equal(calls,1);
   assert.equal(JSON.parse(storage.db.prepare('SELECT usage FROM department_calls').get().usage)[0].input_tokens,17);
+
+  // A later commit is not covered by a previously issued decision.
+  const scope = {projectId:'demo',goal:'value must be 1',files:['value.mjs'],check:'value.test.mjs'};
+  assert.ok(await delivery.setup(scope));
+  const newOffer = g.departmentReports('owner',0).at(-1);
+  assert.notEqual(report.reportId,newOffer.reportId);
+  g.command('owner',{version:1,projectId:'demo',expectedVersion:g.status('owner')[0].version,commandId:'again',
+    type:'RecordProjectDirective',payload:{kind:'choose',sourceReportId:newOffer.reportId,payload:{optionId:'continue'}}});
+  assert.ok(patrol.applyAnswers());
+  await writeFile(join(repo,'README'),'New revision');
+  git('add','README'); git('-c','user.email=t@t','-c','user.name=T','commit','-qm','later');
+  assert.ok(await delivery.next());
+  assert.equal(storage.db.prepare('SELECT state FROM engineering_delivery WHERE report_id=?').get(newOffer.reportId).state,'blocked');
+  assert.equal(calls,1);
+
+  // No repeat model request after an interrupted call with no working change.
+  await writeFile(join(job.directory,'value.mjs'),'export default 0;');
+  storage.db.prepare("UPDATE engineering_delivery SET state='running',project_version=? WHERE report_id=?")
+    .run(g.status('owner')[0].version,report.reportId);
+  ({g,delivery} = open());
+  assert.ok(await delivery.next());
+  assert.equal(storage.db.prepare('SELECT state FROM engineering_delivery WHERE report_id=?').get(report.reportId).state,'blocked');
+  assert.equal(calls,1);
 });

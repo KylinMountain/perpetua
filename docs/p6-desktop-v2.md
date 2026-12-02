@@ -305,7 +305,7 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
 {"projectId":"demo","goal":"让示例程序打印文档中的结果","files":["src/example.mjs"],"check":"test/example.test.mjs"}
 ```
 
-秘书会收到一张决定卡。选择「继续推进」后，研发部从当前提交建立独立 Git 副本，运行已有测试。测试已经通过时直接报告结果。失败时只把允许修改的文件和测试失败输出交给所选的 Codex 或 Claude Code，最多两轮。控制端写入返回的文件并独立复测。使用本机 Node 24+；macOS 使用系统沙箱，Linux 需要 bwrap。验收文件应当能离线运行，无需安装依赖。结果卡给出副本目录，使用 `git diff HEAD` 审查改动。每轮测试的基准提交、输出与差异摘要在该副本的 `.git/perpetua-check-N.json`。重启时先核对已有副本；范围、项目状态或版本已变化时会阻止新的执行。
+秘书会收到一张决定卡。选择「继续推进」后，研发部从决定卡绑定的基准提交建立独立 Git 副本，运行已有测试。测试已经通过时直接报告结果。失败时只把允许修改的文件和测试失败输出交给所选的 Codex 或 Claude Code，最多两轮。控制端写入返回的文件并独立复测。使用本机 Node 24+；macOS 使用系统沙箱，Linux 需要 bwrap。验收文件应当能离线运行，无需安装依赖。结果卡给出副本目录，使用 `git diff HEAD` 审查改动。每轮测试的基准提交、输出与差异摘要在该副本的 `.git/perpetua-check-N.json`。模型调用期间中断时先验收已有副本，仍不通过则等待重新授权。范围、项目状态或版本已变化时会阻止新的执行。
 
 ### 公众号核对与选题
 
@@ -315,7 +315,7 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
 {"projectId":"wechat","draftId":"ops-203","accountId":"my-account","articleId":"10001_1","publishedAt":1796256000000,"cohort":"每周工程笔记"}
 ```
 
-守护进程按发表后 6、24、72 小时复核。官方接口按中国自然日返回累计读数，只有窗口边界一致且文章、账号、统计日都匹配时才采用。其他窗口标记缺数。Owner 或其已授权的采集端可通过 `perpetual employee article-window reading.json` 或同一控制 API 补交对应时间截点的后台证据。相同回执可重复提交；冲突值会被拒绝。
+守护进程按发表后 6、24、72 小时复核。官方接口按中国自然日返回累计读数，只有窗口边界一致且文章、账号、统计日都匹配时才采用。窗口边界不匹配时标记缺数。可对应自然日的窗口遇到延迟或接口繁忙时按小时重查，最多到窗口结束后 24 小时。Owner 或其已授权的采集端可通过 `perpetual employee article-window reading.json` 或同一控制 API 补交对应时间截点的后台证据。相同回执可重复提交；冲突值会被拒绝。
 
 ```json
 {"projectId":"wechat","draftId":"ops-203","accountId":"my-account","articleId":"10001_1","hours":6,"windowEnd":1796277600000,"readUsers":0,"evidence":"后台导出记录 203-6h"}

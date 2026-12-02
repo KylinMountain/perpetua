@@ -326,7 +326,14 @@ test('changed draft needs fresh approval and publication evidence feeds later to
   await operations.publishApproved();
   assert.equal(uploads.length,0);
   choose(latest().reportId,'publish');
-  await operations.publishApproved();
+  storage.db.exec(`CREATE TRIGGER fail_upload_report BEFORE INSERT ON department_reports
+    WHEN json_extract(NEW.body,'$.kind')='result' BEGIN SELECT RAISE(ABORT,'report unavailable'); END`);
+  assert.ok(await operations.publishApproved());
+  assert.equal(operations.overview().publications[0].state,'published');
+  storage.db.exec('DROP TRIGGER fail_upload_report');
+  clock.value += 60_000;
+  assert.ok(await operations.publishApproved());
+  assert.equal(await operations.publishApproved(),false);
   assert.equal(uploads.length,1);
   const subject = {projectId:'wechat',accountId:'demo',articleId:'123_1',draftId:draft.directiveId};
   assert.equal(operations.followup.link({...subject,publishedAt:clock.value,cohort:'weekly'}),true);
@@ -373,4 +380,29 @@ test('a partial writer directory survives recovery and an explicit retry uses a 
   assert.equal(resumed.retryDraft(draft.directiveId),true);
   assert.equal(await operations.writeChosenDrafts(),true);
   assert.notEqual(writes[0].directory,writes[1].directory);
+});
+
+test('a delayed daily reading is retried only for an aligned window', async t => {
+  const {operations,storage,clock} = await setup(t);
+  storage.db.prepare("UPDATE projects SET state='active' WHERE id='wechat'").run();
+  storage.db.prepare("INSERT INTO wechat_article_read_grants VALUES ('owner','wechat','demo',1,NULL)").run();
+  const hour = 3600000;
+  const published = at('2026-11-24T16:00:00Z');
+  storage.db.prepare("INSERT INTO article_links VALUES ('owner','wechat','draft','digest','demo','123_1',?,'weekly')").run(published);
+  for (const h of [6,24]) storage.db.prepare("INSERT INTO article_windows VALUES ('owner','draft',?,?,'pending',NULL,NULL,NULL,NULL)")
+    .run(h,published + h*hour);
+  clock.value = published + 24*hour;
+  let calls = 0;
+  const reader = { accountId:'demo',read:async () => ++calls===1 ? {status:'unavailable',reason:'wechat_reader_busy'} :
+    {status:'observed',sourceDigest:'a'.repeat(64),snapshot:{endpoint:'datacube/getarticletotaldetail',freshness:'current',
+      articles:[{articleId:'123_1',title:'测试文章',publicUrl:null,days:[{on:'2026-11-25',readUsers:0}]}]}} };
+  await operations.followup.due(reader);
+  assert.equal(calls,0);
+  await operations.followup.due(reader);
+  assert.equal(calls,1);
+  assert.equal(await operations.followup.due(reader),false);
+  clock.value += hour;
+  assert.equal(await operations.followup.due(reader),true);
+  assert.equal(operations.followup.reviews()[0].reads,0);
+  assert.equal(calls,2);
 });

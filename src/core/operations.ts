@@ -188,7 +188,8 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 
 要求：
 - 当前目录就是本篇的工作区，所有产物都写在这里（sources/、shots/、notes.md、draft.md、final.md）。
-- 写到 final.md 定稿，并按 skill 的说明生成 final.wx.html。
+- 正文约 3000 字，通常 2700～3300 字，标题、图注和来源列表另计。围绕这篇材料里最值得讲清的一件事写，背景放到读者用得上时再讲。证据讲完可以收笔，删去重复的导语、章末总结和例行升华。
+- 写到 final.md 定稿，核对正文长度，并按 skill 的说明生成 final.wx.html。
 - 不要发布，不要推送到公众号，不要修改当前目录以外的文件。
 - 读不到的信源如实写明，不得编造事实。
 - 最后只输出一个 JSON 对象：{"title":"文章标题"}`;
@@ -200,6 +201,7 @@ export class Operations {
   readonly followup: ArticleFollowup;
   private roundBusy = false;
   private checkedAt = 0;
+  private retryReceiptReportAt = 0;
 
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
     private readonly config: OperationsConfig = {}) {
@@ -357,6 +359,7 @@ export class Operations {
 
   // Runs the Owner's answer to a "push to the draft box?" decision: hold it, or publish it on the project's publish host.
   async publishApproved(signal?: AbortSignal): Promise<boolean> {
+    if (this.deliverUploadReceipt()) return true;
     const row = this.db.prepare(`SELECT p.draft_id,p.project_id,p.report_id,d.directory,d.detail AS title,x.directive_id,x.payload
       FROM operations_publications p JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
       JOIN project_directives x ON x.owner_id=p.owner_id AND x.kind='choose' AND x.source_report_id=p.report_id
@@ -369,19 +372,17 @@ export class Operations {
       this.db.prepare(`UPDATE operations_publications SET state=?,host=?,media_id=?,finished_at=?,detail=? WHERE owner_id=? AND draft_id=?`)
         .run(state, host, mediaId, this.now(), detail, this.ownerId, row.draft_id);
     const title = row.title || '未命名稿件';
-    const factKey = 'wechat-publish-' + row.draft_id.slice(0, 32);
-    const evidenceRefs = [row.directive_id.slice(0, 128)];
     if (String(JSON.parse(row.payload).optionId) !== 'publish') {
       finish('held', '你选了先不发。', null);
       return true;
     }
     const approval = this.db.prepare('SELECT digest,host FROM draft_approvals WHERE owner_id=? AND report_id=?').get(this.ownerId, row.report_id);
-    const fail = (reason: string, host: string | null, digest?: string) => {
+    const fail = (reason: string, host: string | null, digest?: string) => this.governance.departmentTransaction(() => {
       this.askToRetry(row.draft_id, row.project_id, title, host, reason, row.directive_id);
       const next = this.db.prepare('SELECT report_id FROM operations_publications WHERE owner_id=? AND draft_id=?').get(this.ownerId, row.draft_id);
       if (next && digest) this.saveApproval(String(next.report_id), digest, host);
       return true;
-    };
+    });
     const host = this.publishHost(row.project_id);
     if (!host) return fail('设置里还没给这个项目选公众号发布主机。', null);
     let digest: string;
@@ -395,13 +396,10 @@ export class Operations {
     const claim = this.db.prepare("UPDATE operations_publications SET state='publishing',host=? WHERE owner_id=? AND draft_id=? AND state='waiting' AND report_id=?")
       .run(host.alias, this.ownerId, row.draft_id, row.report_id);
     if (!claim.changes) return false;
+    let result: Awaited<ReturnType<PublishRun>>;
     try {
       const id = row.draft_id.replace(/[^A-Za-z0-9-]/g, '-').slice(0, 80);
-      const result = await (this.config.runPublish ?? runPublication)(host.alias, row.directory, { title, digest, stillAuthorized }, id, signal);
-      finish('published', `已进草稿箱，上传了 ${result.images} 张图片。`, host.alias, result.mediaId);
-      this.report(row.project_id, { factKey, causationId: row.directive_id, kind: 'result', urgency: 'now',
-        summary: `《${title}》已推到公众号草稿箱（经 ${host.label}，上传 ${result.images} 张图片）。去公众号后台的草稿箱预览，确认后再群发。`, evidenceRefs });
-      return true;
+      result = await (this.config.runPublish ?? runPublication)(host.alias, row.directory, { title, digest, stillAuthorized }, id, signal);
     } catch (error) {
       if (signal?.aborted) {
         // Leave publishing in place for restart reconciliation; the remote outcome is unknown.
@@ -409,6 +407,41 @@ export class Operations {
       }
       return fail(String((error as Error).message ?? error).slice(0, 300), host.alias, digest);
     }
+    // Once the remote receipt exists, only report delivery is retryable.
+    finish('published', `已进草稿箱，上传了 ${result.images} 张图片。`, host.alias, result.mediaId);
+    this.deliverUploadReceipt();
+    return true;
+  }
+
+  private deliverUploadReceipt() {
+    if (this.now() < this.retryReceiptReportAt) return false;
+    try {
+      return this.reportKnownUpload();
+    } catch (error) {
+      // A retained media ID lets the next pass retry this local delivery without another upload.
+      this.retryReceiptReportAt = this.now() + 60_000;
+      console.error('Could not deliver WeChat upload receipt:', (error as Error).message);
+      return false;
+    }
+  }
+
+  private reportKnownUpload() {
+    const row = this.db.prepare(`SELECT p.project_id,p.draft_id,p.detail,p.host,d.detail AS title,x.directive_id,
+        coalesce(h.label,p.host) AS label
+      FROM operations_publications p JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
+      JOIN project_directives x ON x.owner_id=p.owner_id AND x.kind='choose' AND x.source_report_id=p.report_id
+      JOIN project_department dept ON dept.owner_id=p.owner_id AND dept.project_id=p.project_id
+      LEFT JOIN hosts h ON h.owner_id=p.owner_id AND h.alias=p.host
+      WHERE p.owner_id=? AND p.state='published' AND dept.department='operations' AND dept.stopped_at IS NULL
+      AND NOT EXISTS(SELECT 1 FROM department_reports r WHERE r.owner_id=p.owner_id AND r.project_id=p.project_id
+        AND r.department='operations' AND json_extract(r.body,'$.kind')='result'
+        AND json_extract(r.body,'$.causationId')=x.directive_id)
+      ORDER BY p.finished_at LIMIT 1`).get(this.ownerId) as Record<string,string> | undefined;
+    if (!row) return false;
+    const recorded = this.report(row.project_id, { factKey:'wechat-publish-' + row.draft_id.slice(0,32),
+      causationId:row.directive_id, kind:'result', urgency:'now', evidenceRefs:[row.directive_id],
+      summary:`《${row.title}》已推到公众号草稿箱（经 ${row.label}，${row.detail.replace(/^已进草稿箱，|。$/g,'')}）。去公众号后台的草稿箱预览，确认后再群发。` });
+    return recorded.status === 'recorded';
   }
 
   private report(projectId: string, report: Omit<DepartmentReport, 'reportId' | 'department' | 'projectId' | 'createdAt'>) {

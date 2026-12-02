@@ -287,7 +287,7 @@ export function controlServer(governance: Governance, config: {
         return json(response, ok ? 200 : 409, { ok });
       }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/scope') {
-        const ok = config.delivery?.setup(await body(request));
+        const ok = await config.delivery?.setup(await body(request));
         return json(response, ok ? 200 : 404, { ok: Boolean(ok) });
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/schedule') {

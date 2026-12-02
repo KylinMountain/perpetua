@@ -118,24 +118,28 @@ export class EngineeringPatrol {
       if (raised && now - raised < stallDays * dayMs) continue;
       const idle = last === null ? '还没有任何会话或提交记录' : `已经 ${Math.floor((now - last) / dayMs)} 天没有会话也没有提交`;
       const spec = this.config.delivery?.spec(project.id);
-      const recorded = this.report(project.id, {
-        factKey: `engineering-stalled-${project.id}`.slice(0, 128), causationId: `patrol-${day}`, kind: 'stalled', urgency: 'digest',
-        evidenceRefs, summary: `${day} 巡检：「${project.title}」${idle}${activity?.uncommitted ? `，还有 ${activity.uncommitted} 个文件没提交` : ''}。接下来怎么办？`,
-        decision: {
-          options: [
-            { id: 'continue', label: '继续推进', cost: spec ? '最多两次模型调用' : '尚未配置可写范围',
-              consequence: spec ? `独立副本修正「${spec.goal}」，允许改 ${spec.files.join('、')}，用 ${spec.check} 验收。`.slice(0,1000) : `先不打扰，${stallDays} 天后还没动静再问。去研发部页面拿续接命令。` },
-            { id: 'pause', label: `暂停 ${pauseDays} 天`, cost: '无', consequence: `项目暂停，${pauseDays} 天后自动恢复再看。` },
-            { id: 'stop', label: '不再推进', cost: '无', consequence: '项目停止，以后不再巡检、不再提起。' },
-          ],
-          recommendedOptionId: 'continue', expiresAt: now + stallDays * dayMs, safeDefault: 'defer',
-        },
+      const base = spec && await this.config.delivery?.revision(project.workspace).catch(() => undefined);
+      const recorded = this.governance.departmentTransaction(() => {
+        const result = this.report(project.id, {
+          factKey: `engineering-stalled-${project.id}`.slice(0, 128), causationId: `patrol-${day}`, kind: 'stalled', urgency: 'digest',
+          evidenceRefs: base ? [...evidenceRefs,base] : evidenceRefs, summary: `${day} 巡检：「${project.title}」${idle}${activity?.uncommitted ? `，还有 ${activity.uncommitted} 个文件没提交` : ''}。接下来怎么办？`,
+          decision: {
+            options: [
+              { id: 'continue', label: '继续推进', cost: base ? '最多两次模型调用' : '尚未配置可写范围',
+                consequence: spec && base ? `基于 ${base.slice(0,12)} 修正「${spec.goal}」，允许改 ${spec.files.join('、')}，用 ${spec.check} 验收。`.slice(0,1000) : `先不打扰，${stallDays} 天后还没动静再问。去研发部页面拿续接命令。` },
+              { id: 'pause', label: `暂停 ${pauseDays} 天`, cost: '无', consequence: `项目暂停，${pauseDays} 天后自动恢复再看。` },
+              { id: 'stop', label: '不再推进', cost: '无', consequence: '项目停止，以后不再巡检、不再提起。' },
+            ],
+            recommendedOptionId: 'continue', expiresAt: now + stallDays * dayMs, safeDefault: 'defer',
+          },
+        });
+        if (result.status === 'recorded') {
+          if (spec && base) this.config.delivery?.offer(project.id, result.reportId, spec, base);
+          this.db.prepare('INSERT INTO engineering_stalls VALUES (?,?,?,?,NULL,NULL)').run(this.ownerId, result.reportId, project.id, now);
+        }
+        return result;
       });
-      if (recorded.status === 'recorded') {
-        if (spec) this.config.delivery?.offer(project.id, recorded.reportId, spec);
-        this.db.prepare('INSERT INTO engineering_stalls VALUES (?,?,?,?,NULL,NULL)').run(this.ownerId, recorded.reportId, project.id, now);
-        summary.stalled++;
-      }
+      if (recorded.status === 'recorded') summary.stalled++;
     }
     return summary;
   }
