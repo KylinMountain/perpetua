@@ -209,7 +209,7 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
   - 写完报 `result`，失败或没生成 `final.md` 报 `blocked`。都不会发布。
 - Agent 设置：`GET /v1/agents`、`POST /v1/agents/assignments {role, agent|null}`、`POST /v1/agents/quota-refresh`。
   - 可配的步骤：秘书、运营部「选题」「写稿」、研发部「新会话」、实验室「想法验证」。每步只能选它支持的 agent：选题支持 Claude Code、Codex 和 DSH；写稿要用 `wechat-news-writer` skill，只支持 Claude Code 和 Codex。
-  - 默认：研发部新会话用 Codex，其余用 Claude Code。`PERPETUA_TOPIC_AGENT` 仍可改选题的默认值。
+  - 默认：秘书用 DSH，研发部新会话用 Codex，其余用 Claude Code。目前只支持这三个 agent，以后再加。`PERPETUA_TOPIC_AGENT` 仍可改选题的默认值。
   - 研发部的配置只是默认值。项目有可续接的会话（固定的或续接窗口内最近的）时，就在原会话里接着做，用那个会话自己的工具（Claude Code、Codex 或 DSH），研发部页面会标出来源。只有没有会话或会话已超出续接窗口时，「新开会话」才用这里选的 agent。
   - 选题和写稿按设置执行，研发部的设置决定新开会话的命令。秘书和想法验证的设置先保存，界面标「尚未接入」。
   - 可执行文件：先看 `PERPETUA_AGENT_CLAUDE_BIN`、`PERPETUA_AGENT_CODEX_BIN`、`PERPETUA_AGENT_DSH_BIN`，再看旧的 `PERPETUA_WRITER_BIN`、`PERPETUA_TOPIC_AGENT_BIN`、`PERPETUA_CLAUDE_BIN`、`PERPETUA_CODEX_BIN`、`PERPETUA_DSH_TEXT_BIN`，都没有就在 `PATH` 里找，再找已安装应用包里自带的 CLI：DeepSeek Harness 的 `Contents/Resources/runtime/cli/bin/dsh`，ChatGPT 的 `Contents/Resources/codex-cli/bin/codex`。选中的 agent 本机找不到时，选题返回 `unavailable`，写稿报 `blocked`。

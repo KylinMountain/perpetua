@@ -82,12 +82,14 @@ test('each department step keeps its own agent, with defaults and only supported
   assert.equal(roster.chosen('operations.topics'), 'claude');
   assert.equal(roster.chosen('operations.writer'), 'claude');
   assert.equal(roster.chosen('engineering'), 'codex');
-  assert.equal(roster.chosen('secretary'), 'claude');
+  assert.equal(roster.chosen('secretary'), 'dsh');
   assert.equal(roster.assign({ role: 'operations.topics', agent: 'codex' }), true);
   assert.equal(roster.assign({ role: 'operations.writer', agent: 'dsh' }), false);
   assert.equal(roster.assign({ role: 'operations.topics', agent: 'dsh' }), true);
   assert.equal(roster.agentFor('operations.topics'), undefined, 'DSH is not installed in this fixture');
   assert.equal(roster.assign({ role: 'operations.topics', agent: 'codex' }), true);
+  assert.equal(roster.assign({ role: 'secretary', agent: 'claude' }), true);
+  assert.deepEqual(roster.agentFor('secretary'), { kind: 'claude', bin: '/fixture/claude' });
   assert.equal(roster.assign({ role: 'secretary', agent: 'dsh' }), true);
   assert.deepEqual(roster.agentFor('operations.topics'), { kind: 'codex', bin: '/fixture/codex' });
   assert.equal(roster.chosen('operations.writer'), 'claude');
@@ -114,7 +116,7 @@ test('quota is read in the background, cached, and never for DSH', async t => {
   await roster.refreshQuotas(true);
   assert.equal(reads.length, 4);
   assert.deepEqual(second.roles.map(role => [role.role, role.agent, role.wired]), [
-    ['secretary', 'claude', false], ['operations.topics', 'claude', true], ['operations.writer', 'claude', true],
+    ['secretary', 'dsh', false], ['operations.topics', 'claude', true], ['operations.writer', 'claude', true],
     ['engineering', 'codex', true], ['lab', 'claude', false]]);
 });
 
