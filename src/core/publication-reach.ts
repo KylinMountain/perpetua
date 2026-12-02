@@ -38,13 +38,13 @@ export function recordPublicationEngagement(db: DatabaseSync, scope: ProjectScop
   return { revision: reading.revision } as const;
 }
 
-function twiceMedian(values: (number | null)[]) {
+export function twiceMedian(values: (number | null)[]) {
   const known = values.flatMap(value => value === null ? [] : [value]).sort((a, b) => a - b);
   if (known.length < 2) return null;
   return BigInt(known[Math.floor((known.length - 1) / 2)]) + BigInt(known[Math.floor(known.length / 2)]);
 }
 
-function decimalHalf(value: bigint): string {
+export function decimalHalf(value: bigint): string {
   const absolute = value < 0n ? -value : value;
   return (value < 0n ? '-' : '') + String(absolute / 2n) + (absolute % 2n === 0n ? '' : '.5');
 }

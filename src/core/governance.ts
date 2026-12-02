@@ -29,6 +29,7 @@ import { saveWechatRead, validWechatReadDate, wechatGrant, wechatReadHistory } f
 import type { WechatReadGrant, WechatReader, WechatReadResult } from './wechat-article-reader.js';
 import { cancelWechatBackfillsForGrant, claimWechatBackfill, finishWechatBackfill, scheduleWechatBackfill,
   wechatBackfillHistory } from './wechat-backfill.js';
+import { diagnoseWechatReach, wechatReachReports } from './wechat-reach.js';
 import type { WorkRequestRow } from './work-requests.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
@@ -1564,6 +1565,10 @@ export class Governance {
     return wechatBackfillHistory(this.storage.db, ownerId, after, limit);
   }
 
+  wechatReachReports(ownerId: string, after: number, limit = 100) {
+    return wechatReachReports(this.storage.db, ownerId, after, limit);
+  }
+
   produceDueBrief(): boolean {
     return this.storage.transaction(() => {
       const now = this.clock.now();
@@ -1770,6 +1775,17 @@ export class Governance {
         if (error) return deny(error);
         this.recordEvent(scope, 'wechat.backfill_scheduled', command.payload.backfillId, command.payload, now);
         return { verdict: 'allow', reason: 'wechat_backfill_scheduled', entityVersion: project.version, unchanged: true };
+      }
+      case 'DiagnoseWechatArticleReach': {
+        const result = diagnoseWechatReach(db, scope, command.payload, now);
+        if ('reason' in result && result.reason) return deny(result.reason);
+        if ('revision' in result) {
+          this.recordEvent(scope, 'wechat.reach_diagnosed', command.payload.accountId, {
+            target: command.payload.target, windowDays: command.payload.windowDays, revision: result.revision, digest: result.digest,
+          }, now);
+        }
+        return { verdict: 'allow', reason: 'revision' in result ? 'wechat_reach_recorded' : 'wechat_reach_unchanged',
+          entityVersion: project.version, unchanged: true };
       }
       case 'ResumeWechatBackfill': {
         const { backfillId } = command.payload;

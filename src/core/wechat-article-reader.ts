@@ -14,13 +14,13 @@ const responseSchema = z.object({ list: z.array(z.object({ ref_date: z.iso.date(
   title: z.string().max(512), content_url: z.string().max(2048).optional(), detail_list: z.array(daySchema).max(30),
 })).max(500), is_delay: z.union([z.boolean(), z.enum(['true', 'false'])]).optional() });
 
-type Snapshot = {
+export type WechatSnapshot = {
   endpoint: 'datacube/getarticletotaldetail'; freshness: 'current' | 'delayed' | 'unreported'; articles: {
     articleId: string; title: string; publicUrl: string | null; days: { on: string; readUsers: number | null; shareUsers: number | null;
       likeUsers: number | null; commentCount: number | null; collectionUsers: number | null; subscribedUsers: number | null }[];
   }[];
 };
-export type WechatReadResult = { status: 'observed'; sourceDigest: string; snapshot: Snapshot }
+export type WechatReadResult = { status: 'observed'; sourceDigest: string; snapshot: WechatSnapshot }
   | { status: 'unavailable'; reason: string; providerCode?: number };
 export type WechatReader = { accountId: string; read: (publishedOn: string, now: number, stopping?: AbortSignal) => Promise<WechatReadResult> };
 export type WechatReadGrant = ProjectScope & { accountId: string; publishedOn: string; version: number };
@@ -125,5 +125,5 @@ export function wechatReadHistory(db: DatabaseSync, ownerId: string, after: numb
   return db.prepare(`SELECT sequence,project_id AS projectId,account_id AS accountId,published_on AS publishedOn,revision,
     captured_at AS capturedAt,source_digest AS sourceDigest,snapshot FROM wechat_article_reads
     WHERE owner_id=? AND sequence>? ORDER BY sequence LIMIT ?`).all(ownerId, after, limit).map(row => ({ ...row,
-      snapshot: JSON.parse(String(row.snapshot)) as Snapshot }));
+      snapshot: JSON.parse(String(row.snapshot)) as WechatSnapshot }));
 }

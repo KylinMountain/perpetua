@@ -185,3 +185,69 @@ test('WeChat backfill preserves the first uncompleted date through failure, rest
   assert.equal(await sync(), false);
   assert.equal(kernel.wechatReads('owner', 0).length, 3);
 });
+
+test('WeChat reach diagnostics use the exact cumulative window and latest source evidence', async t => {
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const now = Date.UTC(2026, 3, 17, 3);
+  const kernel = new Governance(storage, { now: () => now });
+  let serial = 0;
+  const send = (type, payload, projectId = 'garden') => {
+    const project = kernel.status('owner').find(item => item.id === projectId);
+    return kernel.command('owner', { type, payload, projectId, version: 1, commandId: `wechat-reach-${++serial}`,
+      ...(project ? { expectedVersion: project.version } : {}) });
+  };
+  for (const projectId of ['garden', 'studio']) {
+    assert.equal(send('CreateProject', { title: projectId, workspace: '/fixture' }, projectId).verdict, 'allow');
+    assert.equal(send('ActivateCharter', { purpose: 'Compare authorized WeChat data', reportIntervalMs: 60_000 }, projectId).verdict, 'allow');
+  }
+  const accountId = 'analytics-account';
+  assert.equal(send('GrantWechatArticleRead', { accountId }).verdict, 'allow');
+  const baseline = [{ publishedOn: '2026-04-10', articleId: '101_1' }, { publishedOn: '2026-04-11', articleId: '102_1' }];
+  const target = { publishedOn: '2026-04-12', articleId: '103_1' };
+  let stage = 'delayed';
+  const reader = wechatReader(accountId, 'reach-token-fixture', async (_url, req) => {
+    const date = JSON.parse(req.body).begin_date;
+    const article = [...baseline, target].find(item => item.publishedOn === date);
+    const second = new Date(Date.parse(date) + 86_400_000).toISOString().slice(0, 10);
+    const detail_list = [{ stat_date: date, read_user: 1 }];
+    if (article !== target || stage !== 'missing') detail_list.push({ stat_date: second,
+      read_user: article === target ? 0 : article === baseline[0] ? 10 : 11 });
+    return Response.json({ is_delay: article === target && stage === 'delayed', list: [{ ref_date: date, msgid: article.articleId,
+      title: 'Fixture reading', detail_list }] });
+  });
+  const read = article => kernel.readWechatArticles('owner', { projectId: 'garden', accountId, publishedOn: article.publishedOn }, reader);
+  for (const article of [...baseline, target]) assert.equal((await read(article)).status, 'recorded');
+  const input = { accountId, target, baseline, windowDays: 2, cohortEvidenceDigest: 'a'.repeat(64), expectedRevision: 0 };
+  assert.equal(send('DiagnoseWechatArticleReach', input, 'studio').reason, 'wechat_read_not_granted');
+  assert.equal(send('DiagnoseWechatArticleReach', { ...input, baseline: [baseline[0], baseline[0]] }).reason, 'wechat_reach_baseline_invalid');
+  assert.equal(send('DiagnoseWechatArticleReach', input).verdict, 'allow');
+  const original = kernel.wechatReachReports('owner', 0)[0];
+  assert.equal(original.report.target.quality, 'delayed');
+  assert.equal(original.report.state, 'insufficient_evidence');
+  assert.equal(original.report.medianReadUsers, '10.5');
+  assert.equal(original.report.target.readUsers, null);
+  stage = 'current';
+  assert.equal((await read(target)).revision, 2);
+  assert.equal(send('DiagnoseWechatArticleReach', { ...input, expectedRevision: 1 }).verdict, 'allow');
+  const second = kernel.wechatReachReports('owner', 0)[1];
+  assert.equal(second.report.state, 'below_baseline');
+  assert.equal(second.report.target.readUsers, 0);
+  assert.equal(second.report.target.sourceRevision, 2);
+  assert.equal(second.report.differenceReadUsers, '-10.5');
+  assert.ok(second.report.gaps.includes('comparable_click_through_unavailable'));
+  assert.equal(send('DiagnoseWechatArticleReach', { ...input, baseline: [...baseline].reverse(), expectedRevision: 2 }).reason,
+    'wechat_reach_unchanged');
+  stage = 'missing';
+  assert.equal((await read(target)).revision, 3);
+  assert.equal(send('DiagnoseWechatArticleReach', { ...input, expectedRevision: 2 }).verdict, 'allow');
+  const reports = kernel.wechatReachReports('owner', 0);
+  assert.deepEqual(reports[0], original);
+  assert.deepEqual(reports[1], second);
+  assert.equal(reports[2].report.target.quality, 'statistic_day_missing');
+  assert.equal(reports[2].report.target.readUsers, null);
+  assert.equal(reports[2].report.state, 'insufficient_evidence');
+  assert.deepEqual(kernel.wechatReachReports('another-owner', 0), []);
+  assert.equal(kernel.status('owner')[0].tasks.length, 0);
+  assert.equal(kernel.status('owner')[0].experiments.length, 0);
+});
