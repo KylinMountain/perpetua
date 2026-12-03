@@ -1,6 +1,6 @@
 import { ArticleFollowup } from './article-followup.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
-import { contentReviewPrompt, freezeContent, parseContentReview, type FrozenContent } from './content-review.js';
+import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
@@ -223,10 +223,11 @@ export class Operations {
     db.prepare("UPDATE content_reviews SET state='unknown',finished_at=? WHERE owner_id=? AND state='running'").run(this.now(), ownerId);
     // Review invocations cannot publish or modify the frozen snapshot. Re-entering here only reconciles saved evidence;
     // an interrupted/unknown reviewer requires an explicit retry, never a second writer invocation.
-    db.prepare(`UPDATE operations_draft_jobs SET state=CASE WHEN (SELECT state FROM content_reviews r
+    db.prepare(`UPDATE operations_draft_jobs SET state='pending',reason='review_finalization',updated_at=?
+      WHERE owner_id=? AND stage='review' AND state='running' AND (SELECT state FROM content_reviews r
       WHERE r.owner_id=operations_draft_jobs.owner_id AND r.draft_id=operations_draft_jobs.draft_id
-      ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1)='passed'
-      THEN 'pending' ELSE 'blocked' END,reason='review_interrupted',updated_at=?
+      ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) IN ('passed','rejected')`).run(this.now(), ownerId);
+    db.prepare(`UPDATE operations_draft_jobs SET state='blocked',reason='review_interrupted',updated_at=?
       WHERE owner_id=? AND stage='review' AND state='running'`).run(this.now(), ownerId);
     // A publish cut short by a restart may or may not have reached the draft box; never retry it blindly.
     const interrupted = db.prepare(`SELECT p.draft_id,p.project_id,p.host,d.detail AS title FROM operations_publications p
@@ -270,9 +271,17 @@ export class Operations {
         return true;
       }
       const draft = this.db.prepare('SELECT * FROM operations_drafts WHERE owner_id=? AND directive_id=?').get(this.ownerId, directiveId);
-      if (!draft || draft.state !== 'failed' || (job ? job.stage !== 'write' || job.state !== 'blocked' : draft.detail !== 'interrupted')) return false;
+      if (!draft) return false;
       if (this.db.prepare("SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=? AND state IN ('publishing','published')")
         .get(this.ownerId,directiveId)) return false;
+      // Older review/report failures could leave a written draft with a blocked write job and lose the receipt.
+      // An explicit retry reviews those retained files; it does not repeat the writer or reset its revision limit.
+      if (draft.state === 'written' && job?.stage === 'write' && job.state === 'blocked') {
+        this.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',retry_at=NULL,reason='explicit_review_retry',updated_at=? WHERE owner_id=? AND draft_id=?")
+          .run(this.now(), this.ownerId, directiveId);
+        return true;
+      }
+      if (draft.state !== 'failed' || (job ? job.stage !== 'write' || job.state !== 'blocked' : draft.detail !== 'interrupted')) return false;
       const choice = this.choiceFor(directiveId);
       if (!choice) return false;
       // The Owner explicitly requests another attempt after checking the unknown/failed result. Keep the old
@@ -501,7 +510,8 @@ export class Operations {
   private report(projectId: string, report: Omit<DepartmentReport, 'reportId' | 'department' | 'projectId' | 'createdAt'>) {
     const reportId = report.factKey + '-' + randomUUID().slice(0, 8);
     return { reportId, ...this.governance.reportFromDepartment(this.ownerId,
-      { reportId, department: 'operations', projectId, createdAt: this.now(), ...report }) };
+      { reportId, department: 'operations', projectId, createdAt: this.now(), ...report,
+        summary: report.summary.length > 1000 ? report.summary.slice(0, 999) + '…' : report.summary }) };
   }
 
   async topicRound(projectId: string, requested?: string, signal?: AbortSignal) {
@@ -594,7 +604,7 @@ export class Operations {
   }
 
   private jobReport(job: DraftJob, reason: string, waiting = false) {
-    this.report(job.project_id, { factKey: 'wechat-draft-' + job.draft_id.slice(0, 32), causationId: job.draft_id,
+    return this.report(job.project_id, { factKey: 'wechat-draft-' + job.draft_id.slice(0, 32), causationId: job.draft_id,
       kind: 'blocked', urgency: waiting ? 'digest' : 'now', evidenceRefs: [job.draft_id],
       summary: `公众号${job.stage === 'write' ? '写稿' : '独立审稿'}${waiting ? '等待恢复' : '尚未完成'}：${reason}` });
   }
@@ -625,6 +635,18 @@ export class Operations {
     const optionId = String(JSON.parse(choice.payload).optionId);
     const topics = JSON.parse(choice.topics) as (Topic & { urls: string[] })[];
     return topics[Number(optionId.replace('topic-', '')) - 1];
+  }
+
+  private projectEligible(projectId: string) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM projects p LEFT JOIN project_department dept
+      ON dept.owner_id=p.owner_id AND dept.project_id=p.id WHERE p.owner_id=? AND p.id=?
+      AND p.state!='paused' AND dept.stopped_at IS NULL AND coalesce(dept.department,'operations')='operations'`)
+      .get(this.ownerId, projectId));
+  }
+
+  private suspend(job: DraftJob, reason = job.reason ?? 'project_suspended') {
+    this.updateJob(job, 'pending', reason);
+    return true;
   }
 
   private eligibleJob(): DraftJob | undefined {
@@ -700,28 +722,32 @@ export class Operations {
           this.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',retry_at=NULL,reason=NULL,title=?,updated_at=? WHERE owner_id=? AND draft_id=?")
             .run(title, this.now(), this.ownerId, job!.draft_id);
         });
-        return await this.reviewDraft(this.job(job.draft_id)!, topic, signal);
       } catch (error) {
         if (signal?.aborted) throw error;
+        if (!started && !this.projectEligible(job.project_id)) return this.suspend(job);
         if (!started && isDepartmentUnavailable(error)) return this.wait(job, error.reason, error.retryAt);
         this.db.prepare("UPDATE operations_drafts SET state='failed',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
           .run('writer_result_unknown', this.now(), this.ownerId, job.draft_id);
         return this.block(job, '写稿执行结果无法确认，请先核对已有文件：' + String((error as Error).message ?? error).slice(0, 300));
       }
+      // The writer's saved result is independent of the next stage and its local reporting.
+      return await this.reviewDraft(this.job(job.draft_id)!, topic, signal);
     } finally { this.draftBusy = false; }
   }
 
   private async reviewDraft(job: DraftJob, topic: FrozenContent['topic'], signal?: AbortSignal): Promise<boolean> {
-    const reviewer = this.agent('operations.reviewer');
-    if (!reviewer) return this.wait(job, '尚未配置本机可用的独立审稿 agent', this.now() + 5 * 60_000);
+    if (!this.projectEligible(job.project_id)) return this.suspend(job);
     let frozen: FrozenContent;
     try { frozen = await freezeContent(job.directory, job.title ?? topic.title, topic); }
     catch (error) { return this.block(job, '无法冻结稿件及来源供独立审稿：' + String((error as Error).message ?? error).slice(0, 300)); }
-    const old = this.db.prepare(`SELECT review_id,state,package_digest FROM content_reviews WHERE owner_id=? AND draft_id=?
+    const old = this.db.prepare(`SELECT review_id,state,package_digest,result_json FROM content_reviews WHERE owner_id=? AND draft_id=?
       ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id);
-    if (old?.state === 'passed' && old.package_digest === frozen.packageDigest) {
-      return this.finishReviewedDraft(job, frozen, String(old.review_id));
+    if (old && old.package_digest === frozen.packageDigest && (old.state === 'passed' || job.reason === 'review_finalization')) {
+      const saved = parseContentReview(old.result_json == null ? undefined : String(old.result_json), frozen);
+      if (saved) return this.finalizeReview(job, frozen, String(old.review_id), saved);
     }
+    const reviewer = this.agent('operations.reviewer');
+    if (!reviewer) return this.wait(job, '尚未配置本机可用的独立审稿 agent', this.now() + 5 * 60_000);
     const reuse = old && ['prepared','waiting'].includes(String(old.state)) && old.package_digest === frozen.packageDigest;
     const reviewId = reuse ? String(old.review_id) : 'review-' + randomUUID();
     if (!reuse) this.db.prepare(`INSERT INTO content_reviews(owner_id,draft_id,review_id,state,agent,package_digest,upload_digest,snapshot_json,result_json,created_at,finished_at)
@@ -733,6 +759,7 @@ export class Operations {
       return this.block(job, '没有保存可核查的 sources/ 来源正文；不能把稿件存在当作内容验收通过。补齐来源后可重新审稿。');
     }
     let started = false;
+    let result: ContentReview;
     try {
       const raw = await departmentCall(this.db, this.ownerId, job.project_id, 'operations.reviewer', reviewer.kind, this.config.checkQuota,
         record => {
@@ -742,28 +769,18 @@ export class Operations {
             .run(reviewer.kind, this.ownerId, reviewId);
           return (this.config.runReviewer ?? runReviewAgent)(reviewer, contentReviewPrompt(frozen), signal, record);
         }, () => this.now());
-      const result = parseContentReview(raw, frozen);
+      const parsed = parseContentReview(raw, frozen);
       const unchanged = (await freezeContent(job.directory, frozen.title, topic)).packageDigest === frozen.packageDigest;
-      if (!result || !unchanged) {
+      if (!parsed || !unchanged) {
         this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
           .run(JSON.stringify({ reason: unchanged ? 'invalid_review_evidence' : 'draft_changed_during_review', raw: raw?.slice(0, 32_000) ?? null }),
             this.now(), this.ownerId, reviewId);
         return this.block(job, unchanged ? '审稿回执无法核验（格式、摘要或引用证据不匹配），不会提供上传批准。' : '审稿期间稿件或来源发生变化，需要对新版本重新审稿。');
       }
-      const state = result.verdict === 'pass' ? 'passed' : result.verdict === 'revise' ? 'rejected' : 'unknown';
-      this.db.prepare('UPDATE content_reviews SET state=?,result_json=?,finished_at=? WHERE owner_id=? AND review_id=?')
-        .run(state, JSON.stringify(result), this.now(), this.ownerId, reviewId);
-      if (state === 'passed') return this.finishReviewedDraft(job, frozen, reviewId);
-      const max = Math.max(0, Math.min(1, this.config.maxRevisions ?? 1));
-      if (state === 'rejected' && job.revision < max) {
-        this.db.prepare("UPDATE operations_draft_jobs SET stage='write',state='pending',reason='review_revision',retry_at=NULL,revision=revision+1,updated_at=? WHERE owner_id=? AND draft_id=?")
-          .run(this.now(), this.ownerId, job.draft_id);
-        this.jobReport(job, `独立审稿未通过：${result.summary}。将在原选题授权内修订一次，再重新审稿。`, true);
-        return true;
-      }
-      return this.block(job, `独立审稿${state === 'rejected' ? '未通过，修订次数已到上限' : '无法确认'}：${result.summary}`);
+      result = parsed;
     } catch (error) {
       if (signal?.aborted) throw error;
+      if (!started && !this.projectEligible(job.project_id)) return this.suspend(job);
       if (!started && isDepartmentUnavailable(error)) {
         this.db.prepare("UPDATE content_reviews SET state='waiting' WHERE owner_id=? AND review_id=?").run(this.ownerId, reviewId);
         return this.wait(job, error.reason, error.retryAt);
@@ -773,6 +790,37 @@ export class Operations {
           this.now(), this.ownerId, reviewId);
       return this.block(job, '独立审稿结果未知；稿件已保留，核对后可重新审稿，不会自动重写或上传。');
     }
+    // Once the receipt is verified, failures delivering its report must not erase it or invoke an agent again.
+    this.governance.departmentTransaction(() => {
+      const state = result.verdict === 'pass' ? 'passed' : result.verdict === 'revise' ? 'rejected' : 'unknown';
+      this.db.prepare('UPDATE content_reviews SET state=?,result_json=?,finished_at=? WHERE owner_id=? AND review_id=?')
+        .run(state, JSON.stringify(result), this.now(), this.ownerId, reviewId);
+      this.updateJob(job, 'pending', 'review_finalization');
+    });
+    return this.finalizeReview(job, frozen, reviewId, result);
+  }
+
+  private finalizeReview(job: DraftJob, frozen: FrozenContent, reviewId: string, result: ContentReview): boolean {
+    if (!this.projectEligible(job.project_id)) return this.suspend(job, 'review_finalization');
+    try {
+      if (result.verdict === 'pass') return this.finishReviewedDraft(job, frozen, reviewId);
+      return this.governance.departmentTransaction(() => {
+        const revise = result.verdict === 'revise' && job.revision < Math.max(0, Math.min(1, this.config.maxRevisions ?? 1));
+        const reason = revise ? `独立审稿未通过：${result.summary}。将在原选题授权内修订一次，再重新审稿。`
+          : `独立审稿${result.verdict === 'revise' ? '未通过，修订次数已到上限' : '无法确认'}：${result.summary}`;
+        const recorded = this.jobReport(job, reason, revise);
+        if (recorded.status === 'denied') throw new Error('Review report denied: ' + recorded.reason);
+        if (revise) {
+          this.db.prepare("UPDATE operations_draft_jobs SET stage='write',state='pending',reason='review_revision',retry_at=NULL,revision=revision+1,updated_at=? WHERE owner_id=? AND draft_id=?")
+            .run(this.now(), this.ownerId, job.draft_id);
+        } else this.updateJob(job, 'blocked', reason);
+        return true;
+      });
+    } catch (error) {
+      this.updateJob(job, 'waiting', 'review_finalization', this.now() + 60_000);
+      console.error('Could not finalize WeChat content review:', (error as Error).message);
+      return true;
+    }
   }
 
   private finishReviewedDraft(job: DraftJob, frozen: FrozenContent, reviewId: string): boolean {
@@ -781,7 +829,8 @@ export class Operations {
       const base = { factKey: 'wechat-draft-' + job.draft_id.slice(0, 32), causationId: job.draft_id,
         evidenceRefs: [job.draft_id, reviewId], urgency: 'now' as const };
       if (!frozen.uploadDigest) {
-        this.report(job.project_id, { ...base, kind: 'result', summary: `公众号稿件已通过独立审稿：《${frozen.title}》。稿件在 ${join(job.directory,'final.md')}。没有排版版，暂时推不到草稿箱。` });
+        const recorded = this.report(job.project_id, { ...base, kind: 'result', summary: `公众号稿件已通过独立审稿：《${frozen.title}》。稿件在 ${join(job.directory,'final.md')}。没有排版版，暂时推不到草稿箱。` });
+        if (recorded.status === 'denied') throw new Error('Review report denied: ' + recorded.reason);
       } else {
         const recorded = this.report(job.project_id, { ...base, kind: 'decision',
           summary: `公众号稿件已通过独立审稿：《${frozen.title}》。稿件在 ${join(job.directory,'final.md')}。审稿版本 ${frozen.packageDigest.slice(0,12)}。要推到公众号草稿箱吗？`,
@@ -790,13 +839,12 @@ export class Operations {
               consequence: '只进草稿箱，不群发。你在公众号后台预览确认后再群发。' },
             { id: 'hold', label: '先不发', cost: '无', consequence: '稿件留在本地目录，不上传。' },
           ], recommendedOptionId: 'publish', expiresAt: this.now() + 3 * 86_400_000, safeDefault: 'defer' } });
-        if (recorded.status === 'recorded' || recorded.status === 'duplicate') {
-          this.saveApproval(recorded.reportId, frozen.uploadDigest, host?.alias ?? null);
-          this.db.prepare(`INSERT INTO operations_publications VALUES (?,?,?,?,'waiting',NULL,NULL,?,NULL,NULL,0)
-            ON CONFLICT(owner_id,draft_id) DO UPDATE SET report_id=excluded.report_id,state='waiting',detail=NULL
-            WHERE operations_publications.state NOT IN ('publishing','published')`)
-            .run(this.ownerId, job.draft_id, job.project_id, recorded.reportId, this.now());
-        }
+        if (recorded.status === 'denied') throw new Error('Review report denied: ' + recorded.reason);
+        this.saveApproval(recorded.reportId, frozen.uploadDigest, host?.alias ?? null);
+        this.db.prepare(`INSERT INTO operations_publications VALUES (?,?,?,?,'waiting',NULL,NULL,?,NULL,NULL,0)
+          ON CONFLICT(owner_id,draft_id) DO UPDATE SET report_id=excluded.report_id,state='waiting',detail=NULL
+          WHERE operations_publications.state NOT IN ('publishing','published')`)
+          .run(this.ownerId, job.draft_id, job.project_id, recorded.reportId, this.now());
       }
       this.updateJob(job, 'complete');
     });

@@ -15,6 +15,25 @@ import { Storage } from '../dist/core/storage.js';
 
 const now = () => Date.parse('2026-12-03T01:00:00Z');
 
+async function historicalDatabase(path, version) {
+  // Rebuild the historical schema itself; changing only its version would retain newer columns.
+  const source = await readFile(new URL('../src/core/storage.ts', import.meta.url), 'utf8');
+  const expression = /const migrations = (\[[\s\S]*?\n\]);/.exec(source)?.[1];
+  assert.ok(expression, 'the migration array is available');
+  const migrations = runInNewContext(expression, Object.create(null), { timeout: 1000 });
+  assert.ok(Array.isArray(migrations) && migrations.length >= version);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE');
+    for (const [index, migration] of migrations.slice(0, version).entries()) {
+      db.exec(migration);
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES (?,?)').run(index + 1, 1000 + index);
+    }
+    db.exec('COMMIT; PRAGMA foreign_keys=ON');
+    return db;
+  } catch (error) { db.close(); throw error; }
+}
+
 test('migration 52 upgrades a real v51 disk database while preserving responsibilities and a pre-migration backup', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'perpetua-responsibility-migration-'));
   const path = join(directory, 'employee.sqlite');
@@ -22,23 +41,10 @@ test('migration 52 upgrades a real v51 disk database while preserving responsibi
   let backup;
   t.after(async () => { upgraded?.close(); backup?.close(); await rm(directory, { recursive: true, force: true }); });
 
-  // Construct the actual historical schema from the append-only migrations, rather than deleting a version number
-  // from a current database (which would leave the new columns and make an upgrade test misleading).
-  const source = await readFile(new URL('../src/core/storage.ts', import.meta.url), 'utf8');
-  const expression = /const migrations = (\[[\s\S]*?\n\]);/.exec(source)?.[1];
-  assert.ok(expression, 'the migration array is available');
-  const migrations = runInNewContext(expression, Object.create(null), { timeout: 1000 });
-  assert.ok(Array.isArray(migrations) && migrations.length >= 52);
-  const old = new DatabaseSync(path);
+  const old = await historicalDatabase(path, 51);
   let previous;
   let cursor;
   try {
-    old.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE');
-    for (const [index, migration] of migrations.slice(0, 51).entries()) {
-      old.exec(migration);
-      old.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES (?,?)').run(index + 1, 1000 + index);
-    }
-    old.exec('COMMIT; PRAGMA foreign_keys=ON');
     old.prepare(`INSERT INTO engineering_delivery
       (owner_id,report_id,project_id,project_version,goal,state,check_digest,evidence,finished_at)
       VALUES ('owner','engineering-old','project',3,?,'running','test-digest',?,NULL)`)
@@ -90,6 +96,75 @@ test('migration 52 upgrades a real v51 disk database while preserving responsibi
   assert.deepEqual(backup.prepare('SELECT * FROM engineering_delivery').all().map(row => ({ ...row })), previous.engineering_delivery);
   assert.deepEqual(backup.prepare('PRAGMA foreign_key_check').all(), []);
   assert.equal(backup.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+});
+
+for (const version of [51, 52]) test(`migration 53 corrects unverified legacy completions from v${version} without inventing evidence`, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'perpetua-legacy-completion-'));
+  const path = join(directory, 'employee.sqlite');
+  let upgraded;
+  let backup;
+  t.after(async () => { upgraded?.close(); backup?.close(); await rm(directory, { recursive: true, force: true }); });
+  const old = await historicalDatabase(path, version);
+  const goal = JSON.stringify({ projectId: 'project', goal: 'Existing work', check: 'acceptance.test.mjs' });
+  const unchecked = JSON.stringify({ projectId: 'project', goal: 'Existing work' });
+  const passed = JSON.stringify({ passed: true, output: '# pass 1\n# fail 0' });
+  const checkDigest = 'a'.repeat(64);
+  const cases = [
+    ['unchecked', unchecked, null, null, 'unverified'],
+    ['checked-pass', goal, checkDigest, passed, 'done'],
+    ['checked-missing', goal, checkDigest, null, 'unverified'],
+    ['checked-failed', goal, checkDigest, JSON.stringify({ passed: false, output: '# fail 1' }), 'unverified'],
+    ['numeric-pass', goal, checkDigest, '{"passed":1}', 'unverified'],
+    ['string-pass', goal, checkDigest, '{"passed":"true"}', 'unverified'],
+    ['missing-check', unchecked, checkDigest, passed, 'unverified'],
+    ['missing-digest', goal, null, passed, 'unverified'],
+    ['malformed-evidence', goal, checkDigest, 'not-json', 'unverified'],
+    ['malformed-goal', 'not-json', checkDigest, passed, 'unverified'],
+  ];
+  let previous;
+  let versions;
+  try {
+    for (const [id, scope, digest, evidence] of cases) old.prepare(`INSERT INTO engineering_delivery
+      (owner_id,report_id,project_id,project_version,goal,state,check_digest,evidence,finished_at)
+      VALUES (?,?,'project',3,?,'done',?,?,2000)`)
+      .run(id.startsWith('malformed') ? 'corrupt' : 'owner', id, scope, digest, evidence);
+    previous = old.prepare('SELECT * FROM engineering_delivery ORDER BY report_id').all().map(row => ({ ...row }));
+    versions = old.prepare('SELECT * FROM schema_migrations ORDER BY version').all();
+  } finally { old.close(); }
+
+  upgraded = await Storage.open(path);
+  const rows = upgraded.db.prepare('SELECT * FROM engineering_delivery ORDER BY report_id').all().map(row => ({ ...row }));
+  const expectedStates = new Map(cases.map(([id, , , , state]) => [id, state]));
+  for (const row of rows) {
+    assert.equal(row.state, expectedStates.get(row.report_id), row.report_id);
+    assert.equal(row.attempt_count, 0, 'migration does not invent an Agent invocation');
+    if (version === 51) { delete row.attempt_count; delete row.retry_at; delete row.wait_reason; }
+    const original = previous.find(item => item.report_id === row.report_id);
+    assert.deepEqual(row, { ...original, state: expectedStates.get(row.report_id) }, 'only the completion classification changes');
+  }
+  assert.equal(upgraded.db.prepare('SELECT max(version) AS version FROM schema_migrations').get().version, 53);
+  assert.deepEqual(upgraded.db.prepare('SELECT * FROM schema_migrations WHERE version<=? ORDER BY version').all(version), versions);
+  for (const table of ['engineering_delivery_attempts', 'department_calls', 'department_reports']) {
+    assert.equal(upgraded.db.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0);
+  }
+  const delivery = new EngineeringDelivery(upgraded.db, new Governance(upgraded), 'owner', () => undefined);
+  for (const item of delivery.overview()) assert.equal(item.state, expectedStates.get(item.reportId));
+  assert.equal(await delivery.next(), false, 'historical completions do not enter the execution queue');
+  assert.deepEqual(upgraded.db.prepare('PRAGMA foreign_key_check').all(), []);
+  assert.equal(upgraded.db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+
+  const backups = (await readdir(directory)).filter(name => name.startsWith(`employee.sqlite.before-v${version + 1}.`));
+  assert.equal(backups.length, 1);
+  backup = new DatabaseSync(join(directory, backups[0]), { readOnly: true });
+  assert.deepEqual(backup.prepare('SELECT * FROM engineering_delivery ORDER BY report_id').all().map(row => ({ ...row })), previous);
+  assert.deepEqual(backup.prepare('SELECT * FROM schema_migrations ORDER BY version').all(), versions);
+  const after = upgraded.db.prepare('SELECT * FROM engineering_delivery ORDER BY report_id').all();
+  const applied = upgraded.db.prepare('SELECT * FROM schema_migrations ORDER BY version').all();
+  upgraded.close();
+  upgraded = await Storage.open(path);
+  assert.deepEqual(upgraded.db.prepare('SELECT * FROM engineering_delivery ORDER BY report_id').all(), after);
+  assert.deepEqual(upgraded.db.prepare('SELECT * FROM schema_migrations ORDER BY version').all(), applied);
+  assert.deepEqual((await readdir(directory)).filter(name => name.startsWith('employee.sqlite.before-') && !/-(shm|wal)$/.test(name)), backups);
 });
 
 test('notification recovery and engineering overview APIs authenticate and isolate each Owner', async t => {

@@ -496,7 +496,9 @@ function renderNotifications() {
     priority(a.state) - priority(b.state) || b.feedSequence - a.feedSequence);
   const rows = deliveries.map(item => {
     const reason = item.suppressionReason === 'quiet_hours' ? '免打扰时段'
-      : item.suppressionReason === 'disabled' ? '通知已关闭' : item.lastError;
+      : item.suppressionReason === 'disabled' ? '通知已关闭'
+      : item.suppressionReason === 'decision_not_open' ? '决定已处理或已失效'
+      : item.suppressionReason === 'empty' ? '消息已失效或为空' : item.lastError;
     const row = entry(item.title || ({ immediate: '即时汇报', morning: '早报', evening: '日报' })[item.kind],
       states[item.state] + ' · 已尝试 ' + item.attempts + ' 次'
       + (item.nextAttemptAt != null && item.state === 'pending' ? ' · 下次 ' + date(item.nextAttemptAt) : '')
@@ -677,9 +679,12 @@ function renderOperations(channel) {
   const operations = channel === 'wechat' ? snapshot.operations : null;
   const jobStates = { pending: '等待处理', running: '进行中', waiting: '等待额度恢复', blocked: '需要处理', complete: '已完成审稿' };
   fill('ops-work', (operations?.jobs ?? []).filter(item => item.state !== 'complete').map(item => {
+    const finalizing = item.reason === 'review_finalization';
+    const reason = finalizing ? '审稿结论已保留'
+      : item.reason === 'project_suspended' ? '等待项目恢复推进' : item.reason;
     const row = entry(item.title || projectName(item.projectId), (item.stage === 'review' ? '独立审稿' : '写稿')
-      + ' · ' + (jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
-      + (item.retryAt ? ' · 下次 ' + date(item.retryAt) : '') + (item.reason ? ' · ' + item.reason : ''));
+      + ' · ' + (finalizing ? '等待完成审稿后续处理' : jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
+      + (item.retryAt ? ' · 下次 ' + date(item.retryAt) : '') + (reason ? ' · ' + reason : ''));
     const review = operations.contentReviews?.find(review => review.draftId === item.draftId);
     if (review?.result?.summary) row.append(node('p', review.result.summary, 'muted'));
     if (item.state === 'blocked') row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)

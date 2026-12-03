@@ -1585,6 +1585,17 @@ const migrations = [
       REFERENCES secretary_notification_deliveries(owner_id,feed_sequence)
   );
   `,
+  `
+  -- Earlier delivery code used done even without an acceptance check. Keep the original
+  -- evidence and completion time, but only retain verified status with a saved passing check.
+  UPDATE engineering_delivery SET state='unverified'
+  WHERE state='done' AND CASE WHEN json_valid(goal) THEN
+    CASE WHEN json_type(goal,'$.check')='text' AND length(trim(json_extract(goal,'$.check')))>0
+      AND check_digest IS NOT NULL AND length(trim(check_digest))>0 THEN
+      CASE WHEN json_valid(evidence) THEN json_type(evidence,'$.passed')='true' ELSE 0 END
+    ELSE 0 END
+  ELSE 0 END IS NOT 1;
+  `,
 ];
 
 export class Storage {

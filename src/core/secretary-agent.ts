@@ -632,6 +632,11 @@ export class SecretaryAgent {
       let body: string;
       if (row.kind === 'immediate') {
         const report = reports[0];
+        // A durable retry can outlive the decision it originally asked the Owner to make.
+        if (report.decision && report.state !== 'open') {
+          if (this.notifications.suppress(row.feedSequence, 'decision_not_open')) return true;
+          continue;
+        }
         title = report.decision ? `${departments[report.department]}需要你定一件事` : `${departments[report.department]}有急事`;
         body = report.summary;
       } else {

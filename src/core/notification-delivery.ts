@@ -137,7 +137,7 @@ export class NotificationDeliveries {
     });
   }
 
-  suppress(feedSequence: number, reason: 'quiet_hours' | 'empty' | 'disabled'): boolean {
+  suppress(feedSequence: number, reason: 'quiet_hours' | 'empty' | 'disabled' | 'decision_not_open'): boolean {
     return Number(this.db.prepare(`UPDATE secretary_notification_deliveries SET state='suppressed',suppression_reason=?,
       next_attempt_at=NULL,updated_at=? WHERE owner_id=? AND feed_sequence=? AND state='pending'`)
       .run(reason, this.now(), this.ownerId, feedSequence).changes) === 1;

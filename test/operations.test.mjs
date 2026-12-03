@@ -594,6 +594,175 @@ test('a separate review invocation can request one bounded revision, and another
   assert.equal(JSON.parse(evidence[1].result_json).verdict,'revise');
 });
 
+test('a maximum-length valid review summary schedules one revision and retains the full receipt', async t => {
+  const summary = '需'.repeat(1200);
+  let reviewCalls = 0;
+  const run = await setup(t, { runReviewer: async (_agent, prompt) => {
+    const result = reviewResult(reviewPackage(prompt), ++reviewCalls === 1 ? 'revise' : 'pass');
+    return JSON.stringify({ ...result, summary });
+  } });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const job = run.operations.overview().jobs[0];
+  assert.deepEqual([job.stage, job.state, job.revision], ['write', 'pending', 1]);
+  assert.equal(run.operations.overview().drafts[0].state, 'written');
+  assert.equal(run.operations.overview().contentReviews[0].state, 'rejected');
+  assert.equal(run.operations.overview().contentReviews[0].result.summary, summary);
+  assert.ok(run.kernel.departmentReports('owner', 0).at(-1).summary.length <= 1000);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(run.writes.length, 2);
+  assert.equal(reviewCalls, 2, 'a completed revision is reviewed even when its files have the same digest');
+  assert.equal(run.operations.overview().jobs[0].state, 'complete');
+  assert.equal(await run.operations.writeChosenDrafts(), false);
+});
+
+test('an explicit retry recovers a written draft stranded by an older review-report failure without rewriting it', async t => {
+  let reviewCalls = 0;
+  const run = await setup(t, { runReviewer: async (_agent, prompt) =>
+    JSON.stringify(reviewResult(reviewPackage(prompt), ++reviewCalls === 1 ? 'revise' : 'pass')) });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  await run.operations.writeChosenDrafts();
+  const draft = run.operations.overview().drafts[0];
+  run.storage.db.exec(`UPDATE operations_draft_jobs SET state='blocked',reason='review_failed';
+    UPDATE content_reviews SET state='unknown',result_json='{"reason":"review_failed"}'`);
+  assert.equal(await run.operations.writeChosenDrafts(), false);
+  assert.equal(run.operations.retryDraft(draft.directiveId), true);
+  assert.deepEqual([run.operations.overview().jobs[0].stage, run.operations.overview().jobs[0].revision], ['review', 1]);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.deepEqual([run.writes.length, reviewCalls], [1, 2]);
+  assert.equal(run.operations.overview().drafts[0].directory, draft.directory);
+  assert.equal(run.operations.overview().jobs[0].state, 'complete');
+  assert.equal(run.operations.retryDraft(draft.directiveId), false);
+});
+
+for (const verdict of ['pass', 'revise']) {
+  test(`a saved ${verdict} review survives failed local reporting without repeating an agent`, async t => {
+    for (const restart of [false, true]) await t.test(restart ? 'disk restart' : 'same process', async t => {
+      let writeCalls = 0, reviewCalls = 0;
+      const run = await setup(t, { disk: true, runWriter: async (_agent, directory) => {
+        writeCalls++;
+        await writeFile(join(directory, 'final.md'), '受控正文');
+        await writeFile(join(directory, 'final.wx.html'), '<p>受控正文</p>');
+        return '{"title":"受控稿件"}';
+      }, runReviewer: async (_agent, prompt) => {
+        reviewCalls++;
+        return JSON.stringify(reviewResult(reviewPackage(prompt), verdict));
+      } });
+      run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+      run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+      const reportsBefore = run.kernel.departmentReports('owner', 0);
+      run.storage.db.exec(`CREATE TRIGGER fail_review_report BEFORE INSERT ON department_reports
+        WHEN NEW.fact_key LIKE 'wechat-draft-%' BEGIN SELECT RAISE(ABORT,'review report unavailable'); END`);
+      assert.equal(await run.operations.writeChosenDrafts(), true);
+      const waiting = run.operations.overview().jobs[0];
+      assert.deepEqual([waiting.stage, waiting.state, waiting.revision, waiting.reason], ['review', 'waiting', 0, 'review_finalization']);
+      assert.ok(waiting.retryAt > run.clock.value, 'local report failures wait before retrying');
+      assert.equal(run.operations.overview().drafts[0].state, 'written');
+      assert.equal(run.operations.overview().contentReviews[0].state, verdict === 'pass' ? 'passed' : 'rejected');
+      assert.equal(run.operations.overview().contentReviews[0].result.verdict, verdict);
+      assert.equal(run.operations.overview().publications.length, 0);
+      assert.deepEqual(run.kernel.departmentReports('owner', 0), reportsBefore, 'the failed finalization report rolls back');
+      assert.equal(await run.operations.writeChosenDrafts(), false);
+      let storage = run.storage, kernel = run.kernel, operations = run.operations;
+      if (restart) {
+        storage.close();
+        storage = await Storage.open(run.storagePath); t.after(() => storage.close());
+        kernel = new Governance(storage, { now: () => run.clock.value });
+        operations = new Operations(storage.db, kernel, 'owner', run.config);
+      }
+      run.config.reviewer = undefined;
+      storage.db.exec('DROP TRIGGER fail_review_report');
+      assert.equal(await operations.writeChosenDrafts(), false);
+      run.clock.value = waiting.retryAt;
+      assert.equal(await operations.writeChosenDrafts(), true);
+      assert.deepEqual([writeCalls, reviewCalls], [1, 1], 'only local finalization resumes, even without an available reviewer');
+      const finished = operations.overview().jobs[0];
+      assert.deepEqual([finished.stage, finished.state, finished.revision], verdict === 'pass'
+        ? ['review', 'complete', 0] : ['write', 'pending', 1]);
+      assert.equal(operations.overview().contentReviews.length, 1);
+      assert.equal(operations.overview().publications.length, verdict === 'pass' ? 1 : 0);
+      assert.equal(kernel.departmentReports('owner', 0).length, reportsBefore.length + 1);
+    });
+  });
+}
+
+test('pausing during the writer leaves its completed draft pending review until continue', async t => {
+  let writeCalls = 0;
+  const run = await setup(t, { runWriter: async (_agent, directory) => {
+    writeCalls++;
+    await writeFile(join(directory, 'final.md'), '已写完的正文');
+    assert.equal(run.command('RecordProjectDirective', { kind: 'pause', payload: {} }).verdict, 'allow');
+    return '{"title":"暂停时完成的稿件"}';
+  } });
+  run.storage.db.exec("UPDATE projects SET state='active'");
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const job = run.operations.overview().jobs[0];
+  assert.deepEqual([job.stage, job.state], ['review', 'pending']);
+  assert.equal(run.operations.overview().drafts[0].state, 'written');
+  assert.equal(run.operations.overview().contentReviews.length, 0);
+  assert.equal(await run.operations.writeChosenDrafts(), false);
+  assert.equal(run.command('RecordProjectDirective', { kind: 'continue', payload: {} }).verdict, 'allow');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.deepEqual([writeCalls, run.reviews.length], [1, 1]);
+  assert.equal(run.operations.overview().jobs[0].state, 'complete');
+});
+
+test('pausing during asynchronous writer or reviewer admission resumes only the unstarted stage', async t => {
+  for (const stage of ['write', 'review']) await t.test(stage, async t => {
+    let armed = false;
+    const run = await setup(t, { checkQuota: async kind => {
+      if (armed && kind === (stage === 'write' ? 'claude' : 'codex')) {
+        armed = false;
+        await Promise.resolve();
+        assert.equal(run.command('RecordProjectDirective', { kind: 'pause', payload: {} }).verdict, 'allow');
+      }
+    } });
+    run.storage.db.exec("UPDATE projects SET state='active'");
+    run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+    run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+    armed = true;
+    assert.equal(await run.operations.writeChosenDrafts(), true);
+    const job = run.operations.overview().jobs[0];
+    assert.deepEqual([job.stage, job.state], [stage, 'pending']);
+    assert.equal(run.writes.length, stage === 'write' ? 0 : 1);
+    assert.equal(run.reviews.length, 0);
+    assert.ok(run.operations.overview().contentReviews.every(review => review.state === 'prepared'));
+    assert.equal(await run.operations.writeChosenDrafts(), false);
+    assert.equal(run.command('RecordProjectDirective', { kind: 'continue', payload: {} }).verdict, 'allow');
+    assert.equal(await run.operations.writeChosenDrafts(), true);
+    assert.deepEqual([run.writes.length, run.reviews.length], [1, 1]);
+    assert.equal(run.operations.overview().jobs[0].state, 'complete');
+  });
+});
+
+test('pausing during review preserves its completed receipt for local finalization on continue', async t => {
+  let reviewCalls = 0;
+  const run = await setup(t, { runReviewer: async (_agent, prompt) => {
+    reviewCalls++;
+    assert.equal(run.command('RecordProjectDirective', { kind: 'pause', payload: {} }).verdict, 'allow');
+    return JSON.stringify(reviewResult(reviewPackage(prompt)));
+  } });
+  run.storage.db.exec("UPDATE projects SET state='active'");
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  const reports = () => run.storage.db.prepare('SELECT sequence,body FROM department_reports WHERE owner_id=? ORDER BY sequence').all('owner');
+  const reportsBefore = reports();
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.deepEqual([run.operations.overview().jobs[0].stage, run.operations.overview().jobs[0].state], ['review', 'pending']);
+  assert.equal(run.operations.overview().contentReviews[0].state, 'passed');
+  assert.deepEqual(reports(), reportsBefore, 'pausing preserves existing reports and defers the review report');
+  assert.equal(await run.operations.writeChosenDrafts(), false);
+  run.config.reviewer = undefined;
+  assert.equal(run.command('RecordProjectDirective', { kind: 'continue', payload: {} }).verdict, 'allow');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.deepEqual([run.writes.length, reviewCalls], [1, 1]);
+  assert.equal(run.operations.overview().jobs[0].state, 'complete');
+});
+
 test('edits during review and interrupted reviews cannot reuse a passing verdict or restart the writer', async t => {
   let directory;
   const changed = await setup(t, {runWriter:async (_agent,dir) => {directory=dir;await writeFile(join(dir,'final.md'),'before');return '{"title":"稿件"}';},
