@@ -226,20 +226,28 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.locator('.sidebar a[href="#/secretary"]').click();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   const pendingApproval = page.locator('#secretary-feed .decision').filter({ hasText: 'send-test' });
-  await pendingApproval.getByRole('button', { name: '预览并审批' }).click();
-  await page.getByText('<b>预览 send-test</b>', { exact: true }).waitFor();
-  assert.equal(await page.locator('#approval-preview b').count(), 0);
+  // Approval is asked and answered through the secretary; the card only says so and has nothing to click.
+  await pendingApproval.getByText(/跟秘书说「批准」或「打回」/).waitFor();
+  assert.equal(await pendingApproval.getByRole('button').count(), 0);
   assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'send-test').state, 'proposed');
-  await page.getByRole('button', { name: '确认执行' }).click();
+  const publicationCommand = (type, publicationId, payload) => {
+    const expectedVersion = kernel.status('owner')[0].version;
+    assert.equal(kernel.command('owner', { version: 1, type, projectId: 'garden', commandId: 'secretary-' + publicationId,
+      expectedVersion, payload: { publicationId, ...payload } }).verdict, 'allow');
+  };
+  const { digest } = await (await fetch(preview, { headers: auth })).json();
+  publicationCommand('ApproveFixturePublication', 'send-test', { digest });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await pendingApproval.waitFor({ state: 'hidden' });
   assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'send-test').state, 'authorized');
   assert.equal((await fetch(preview, { headers: auth })).status, 404);
   await page.locator('.sidebar a[href="#/ops"]').click();
   const pendingRejection = page.locator('#fixture-pending .decision').filter({ hasText: 'reject-test' });
-  await pendingRejection.getByRole('button', { name: '打回' }).click();
-  await page.getByRole('dialog', { name: '确认动作' }).getByText(/打回模拟发布/).waitFor();
+  await pendingRejection.getByText(/跟秘书说/).waitFor();
+  assert.equal(await pendingRejection.getByRole('button').count(), 0);
   assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'reject-test').state, 'proposed');
-  await page.getByRole('button', { name: '确认执行' }).click();
+  publicationCommand('CancelFixturePublication', 'reject-test', {});
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await pendingRejection.waitFor({ state: 'hidden' });
   assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'reject-test').state, 'cancelled');
   const secretaryWorkspace = await mkdtemp(join(tmpdir(), 'perpetua-desktop-secretary-'));
@@ -330,9 +338,11 @@ test('Owner assigns a named employee from the roster and reviews their delivery'
   await delivery.next();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   const card = page.locator('#employee-jobs');
-  await card.getByPlaceholder('评审意见（退回时必填）').fill('请补充示例');
-  await card.getByRole('button',{name:'退回修改'}).click();
-  await page.locator('#approval button[value="apply"]').click();
+  // The review is the Owner's words to the secretary; the job card only says it is waiting for them.
+  await card.getByText(/等你评审。跟秘书说/).waitFor();
+  assert.equal(await card.getByRole('button',{name:/验收通过|退回修改/}).count(),0);
+  assert.equal(delivery.review({ reportId:job.id, attempt:1, accepted:false, note:'请补充示例' }),true);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await card.getByLabel('续办工具').selectOption('claude');
   await card.getByRole('button',{name:'继续此工单'}).click();
   await page.locator('#approval button[value="apply"]').click();
@@ -341,8 +351,9 @@ test('Owner assigns a named employee from the roster and reviews their delivery'
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await card.getByText('历次交付（1）').click();
   await card.getByText('第 1 次 · Codex').waitFor();
-  await page.locator('#employee-jobs').getByRole('button',{name:'验收通过'}).click();
-  await page.locator('#approval button[value="apply"]').click();
+  await card.getByText(/等你评审。跟秘书说/).waitFor();
+  assert.equal(delivery.review({ reportId:job.id, attempt:2, accepted:true, note:'' }),true);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await page.locator('#employee-jobs').getByText(/已验收 · 执行工具 Claude Code/).waitFor();
   await operations.writeChosenDrafts();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));

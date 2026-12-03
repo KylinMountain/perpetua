@@ -16,7 +16,13 @@ const usage = `./perpetua 命令
                                    --resume 在那个会话所在的目录接着做；--new 时主目录干净、在主分支、
                                    没人在用就在主目录做，否则从主分支开独立工作区和分支。
                                    --worktree / --main 强制其中一种
-  jobs [项目id]                     研发部的工单和进度
+  jobs [项目id]                     研发部的工单和进度，每行开头是工单 id
+  review 工单id pass               他说验收通过
+  review 工单id return --note "理由"  他说退回修改，带上他的理由
+  publication 项目id 发布id          看一条等他审批的模拟发布的稿子
+  publish 项目id 发布id approve|cancel  他说批准或打回这条模拟发布
+  notifications                    没发出去或不确定发没发出去的系统通知，每行开头是序号
+  notify-retry 序号                  重发这条通知
   pause 项目id [--days N]           暂停项目
   resume 项目id                     恢复暂停的项目
   stop 项目id                       不再推进这个项目（只在他明确说了时用）

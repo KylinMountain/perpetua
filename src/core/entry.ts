@@ -204,7 +204,8 @@ async function start(path: string, port: number, ownerId: string, token: string,
     const secretary = new SecretaryAgent(storage.db, governance, ownerId, { checkQuota, agent: () => agents.agentFor('secretary'),
       workspace: join(directory, 'secretary'), discover: ownWorkspaces,
       notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0',
-      dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId) });
+      dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId),
+      review: input => delivery.review(input) });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     server = controlServer(governance, control);

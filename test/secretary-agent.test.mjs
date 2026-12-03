@@ -48,6 +48,7 @@ async function setup(t, options = {}) {
   const delivery = new EngineeringDelivery(storage.db, kernel, 'owner', () => undefined, undefined, undefined, undefined, now);
   const secretary = new SecretaryAgent(storage.db, kernel, 'owner', { now, agent: () => agent, workspace,
     dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId),
+    review: options.review ?? (input => delivery.review(input)),
     discover: async () => [{ workspace: '/work/alpha', title: 'alpha', lastActiveAt: null, sources: [], git: { remote: null, branch: 'main' },
       sessions: [{ tool: 'codex', sessionId: 's1', title: '修登录', lastActiveAt: clock.value - 2 * 3_600_000 }] }],
     turn: async input => {
@@ -558,4 +559,71 @@ test('while the Owner has the secretary session open elsewhere, her turns wait i
   assert.equal(turns.at(-1).sessionId, session, 'the same session carries on once it is free');
   assert.equal(secretary.waiting(), null);
   assert.equal(secretary.messages().at(-1).reply, '今天两件事。');
+});
+
+test('reviews, simulated publications and notification retries are asked and answered in conversation', async t => {
+  const reviewed = [];
+  const { storage, kernel, secretary, clock, report, prompts, replies, context } = await setup(t, {
+    review: input => { reviewed.push(input); return true; },
+    notify: async () => { throw new Error('desktop unavailable'); },
+  });
+  // A named employee's job is waiting for the Owner's review.
+  storage.db.prepare("INSERT INTO employees(owner_id,id,created_at,is_default,name,department) VALUES ('owner','e1',0,0,'阿禾','engineering')").run();
+  storage.db.prepare(`INSERT INTO engineering_delivery (owner_id,report_id,project_id,project_version,goal,state,employee_id,finished_at,detail)
+    VALUES ('owner','job-1','alpha',1,?,'review','e1',?,'导出修好了，测试通过。')`).run(JSON.stringify({ projectId: 'alpha', goal: '修复导出', employeeId: 'e1' }), clock.value);
+  // And a simulated publication is waiting for approval.
+  let serial = 0;
+  const command = (type, payload) => {
+    const expectedVersion = kernel.status('owner').find(project => project.id === 'gamma').version;
+    const result = kernel.command('owner', { version: 1, type, projectId: 'gamma', commandId: 'pub-' + ++serial, expectedVersion, payload });
+    assert.equal(result.verdict, 'allow', result.reason);
+  };
+  const expiresAt = clock.value + day;
+  command('ActivateCharter', { purpose: 'GAMMA', reportIntervalMs: day });
+  command('SetGoal', { goalId: 'publication', title: '发布计划', baseline: '无', target: '核对内容',
+    criteria: { kind: 'fixtureValue', expected: 'test' }, reviewIntervalMs: 1_000 });
+  command('SetBudget', { units: 2 });
+  command('GrantLocalNode', { maxSlots: 1, expiresAt });
+  for (const publicationId of ['send-1', 'drop-1']) command('ProposeFixturePublication', { publicationId, goalId: 'publication',
+    revisionId: publicationId, content: '稿子 ' + publicationId, channelId: 'fixture-web', expiresAt,
+    windows: [{ metricVersion: 'fixture.receipts.v1', windowMs: 100, dueAfterMs: 40, retryAfterMs: 80 }] });
+
+  assert.equal(await secretary.speakNext(), true);
+  assert.equal(await secretary.speakNext(), false, 'each is raised once');
+  const raised = secretary.messages().at(-1).text;
+  assert.match(raised, /研发部·ALPHA（alpha）：「修复导出」做完了，等他评审。导出修好了，测试通过。（等他定，汇报 job-1：验收用 review job-1 pass/);
+  assert.match(raised, /运营部·GAMMA（gamma）：模拟发布到 fixture-web 等他审批.*publication gamma send-1/);
+  assert.match(raised, /publish gamma drop-1 approve 或 cancel）\n.*publish gamma send-1 approve 或 cancel）$/);
+
+  // A notification that could not be sent.
+  await secretary.notifyNext();
+  report('alpha', { kind: 'risk', urgency: 'now', summary: '主机连不上' });
+  await secretary.notifyNext();
+  const failed = secretary.notificationDeliveries()[0];
+  storage.db.prepare("UPDATE secretary_notification_deliveries SET state='failed' WHERE feed_sequence=?").run(failed.feedSequence);
+
+  const outputs = [];
+  replies.push(async tool => {
+    for (const args of [['jobs'], ['review', 'job-1', 'return'], ['review', 'job-1', 'pass'], ['review', 'nope', 'pass'],
+      ['publication', 'gamma', 'send-1'], ['publish', 'gamma', 'send-1', 'approve'], ['publish', 'gamma', 'drop-1', 'cancel'],
+      ['publish', 'gamma', 'send-1', 'approve'], ['notifications'], ['notify-retry', String(failed.feedSequence)],
+      ['notify-retry', String(failed.feedSequence)]]) outputs.push(await tool(...args));
+    return '都办了。';
+  });
+  assert.equal(await secretary.answerNext(), true);
+  assert.match(prompts[0], /^先读 AGENTS\.md/);
+  assert.match(await context('decisions.md'), /# 模拟发布待审批[\s\S]*- publicationId: send-1[\s\S]*看稿: \.\/perpetua publication gamma send-1/);
+  assert.match(await context('settings.md'), /不确定发没发出去的系统通知: 1 条/);
+  assert.match(outputs[0].out, /^job-1 {2}ALPHA · 「修复导出」 · 做完了，等他评审/);
+  assert.deepEqual(outputs.slice(1).map(item => item.code), [1, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+  assert.match(outputs[1].out, /退回要写 --note/);
+  assert.deepEqual(reviewed, [{ reportId: 'job-1', attempt: 1, accepted: true, note: '' }]);
+  assert.match(outputs[4].out, /^GAMMA · fixture-web · 修订 send-1 · 有效至 .*\n\n稿子 send-1$/);
+  const states = Object.fromEntries(kernel.status('owner').find(project => project.id === 'gamma').publications.map(item => [item.id, item.state]));
+  assert.deepEqual(states, { 'send-1': 'authorized', 'drop-1': 'cancelled' });
+  assert.match(outputs[7].out, /没有等他审批的发布/, 'an approved publication cannot be approved again');
+  assert.match(outputs[8].out, new RegExp('^' + failed.feedSequence + ' {2}.* {2}没发出去，试了 1 次：desktop unavailable$'));
+  assert.equal(secretary.notificationDeliveries().find(row => row.feedSequence === failed.feedSequence).state, 'pending');
+  assert.deepEqual(secretary.messages().at(-1).actions.map(action => [action.type, action.status]),
+    [['review', 'done'], ['publish', 'done'], ['publish', 'done'], ['notify', 'done'], ['notify', 'done']]);
 });

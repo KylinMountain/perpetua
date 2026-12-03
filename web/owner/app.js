@@ -52,7 +52,6 @@ const time = value => value == null ? '' : [Math.floor(value / 60), value % 60].
 const minute = value => Number(value.slice(0, 2)) * 60 + Number(value.slice(3));
 const shortDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' });
 const ownText = new Map();
-const reviewNotes = new Map();
 let discoveryTask, discoveryCheckedAt = null, discoveryError = '';
 let token = '', generation = 0, snapshot = {}, refreshTask, proposal, reachKey, articleDraft, failed = false;
 
@@ -367,23 +366,7 @@ function teamJob(job) {
       } else card.append(node('p','交给运营写稿需要一名运营员工和一个推进中的运营项目。','muted'));
     }
   }
-  if (job.state === 'review') {
-    const note = node('input');
-    note.placeholder = '评审意见（退回时必填）';
-    note.maxLength = 500;
-    note.value = reviewNotes.get(job.id) || '';
-    note.oninput = () => reviewNotes.set(job.id,note.value);
-    const review = accepted => {
-      if (!accepted && !note.value.trim()) { note.focus(); return; }
-      const payload = { reportId: job.id, attempt: job.attempt, accepted, note: note.value.trim() };
-      approve((accepted ? '验收通过' : '退回修改') + ' · ' + job.goal, async () => {
-        const result = await post('/v1/engineering/review', payload);
-        reviewNotes.delete(job.id);
-        return result;
-      }, payload.note);
-    };
-    card.append(note, button('验收通过', () => review(true)), button('退回修改', () => review(false)));
-  }
+  if (job.state === 'review') card.append(node('p', '等你评审。跟秘书说「验收通过」或「退回，因为……」就行。', 'muted'));
   return card;
 }
 
@@ -554,27 +537,8 @@ function secretaryTimeline() {
 function publicationCard(item, className) {
   const card = entry('模拟发布待审批 · ' + projectName(item.projectId),
     item.channelId + ' · ' + item.publicationId + ' · 有效至 ' + date(item.expiresAt), className);
-  const review = async (approvePublication, actionButton) => {
-    const session = generation;
-    actionButton.disabled = true;
-    try {
-      const route = '/v1/projects/' + encodeURIComponent(item.projectId) + '/publications/' + encodeURIComponent(item.publicationId) + '/preview';
-      const preview = await request(route);
-      if (session !== generation || byId('approval').open) return;
-      if (preview.digest !== item.digest) throw new Error(reasons.publication_not_approvable);
-      const type = approvePublication ? 'ApproveFixturePublication' : 'CancelFixturePublication';
-      const payload = { publicationId: item.publicationId, ...(approvePublication ? { digest: preview.digest } : {}) };
-      approve((approvePublication ? '批准模拟发布' : '打回模拟发布') + ' · ' + projectName(item.projectId) + ' · ' + item.channelId
-        + ' · 修订 ' + preview.revisionId + ' · 有效至 ' + date(preview.expiresAt), () => post('/v1/commands', {
-        type, version: 1, commandId: crypto.randomUUID(), projectId: item.projectId, expectedVersion: preview.projectVersion, payload,
-      }), preview.content);
-    } catch (error) { if (session === generation) notice(error.message, true); }
-    finally { actionButton.disabled = false; }
-  };
-  const controls = node('div', undefined, 'actions');
-  controls.append(button('预览并审批', event => review(true, event.currentTarget), ''),
-    button('打回', event => review(false, event.currentTarget)));
-  card.append(controls);
+  // The secretary shows the draft and asks; the Owner answers her in words.
+  card.append(node('p', '跟秘书说「批准」或「打回」就行，想先看稿也跟她说。', 'muted'));
   return card;
 }
 
@@ -685,9 +649,7 @@ function renderNotifications() {
       + (item.nextAttemptAt != null && item.state === 'pending' ? ' · 下次 ' + date(item.nextAttemptAt) : '')
       + (reason ? ' · ' + reason : ''));
     if (item.state === 'accepted') row.append(node('p', '通道接受回执不代表你已读到。', 'muted'));
-    if (['failed', 'unknown'].includes(item.state)) row.append(button('重试通知', () => approve(
-      item.state === 'unknown' ? '上次通知可能已经送达，重试可能重复提醒。确认重试？' : '重新尝试发送这条通知？',
-      () => post('/v1/secretary/notifications/retry', { feedSequence: item.feedSequence }))));
+    if (['failed', 'unknown'].includes(item.state)) row.append(node('p', '要重发就跟秘书说一声。', 'muted'));
     return row;
   });
   const visible = rows.slice(0, 8);
@@ -1481,7 +1443,6 @@ byId('disconnect').onclick = () => {
   clearTimeout(chatPoll);
   chatPoll = undefined;
   ownText.clear();
-  reviewNotes.clear();
   discoveryTask = undefined; discoveryCheckedAt = null; discoveryError = ''; discoveryStatus();
   for (const dialog of document.querySelectorAll('dialog[open]')) { dialog.returnValue = 'cancel'; dialog.close(); }
   byId('workspace').hidden = true;
