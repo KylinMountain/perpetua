@@ -269,7 +269,7 @@ function render() {
   }
 }
 
-const jobStates = { awaiting_resource: '等待额度恢复', unverified: '产物待验证', offered: '等 Owner 批准', queued: '待接单', running: '执行中', interrupted: '执行中断，待核实',
+const jobStates = { unknown_start: '启动待核实', awaiting_worker: '等待原 worker 退出', awaiting_resource: '等待额度恢复', unverified: '产物待验证', offered: '等 Owner 批准', queued: '待接单', running: '执行中', interrupted: '执行中断，待核实',
   blocked: '阻塞', review: '待 Owner 评审', done: '已验收', returned: '退回修改', closed: '已搁置' };
 
 function employeeLink(id) {
@@ -283,6 +283,10 @@ function teamJob(job) {
   const status = job.state === 'queued' && job.attempt > 1 ? '等待续办 · ' + agents[job.requestedRuntime] : job.state === 'running' && !job.runtime ? '已接单，等待启动' : jobStates[job.state] || job.state;
   const card = entry(job.goal, projectName(job.projectId) + ' · ' + status + (job.runtime ? ' · 执行工具 ' + agents[job.runtime] : ''));
   card.append(employeeLink(job.employeeId));
+  if (job.worktree) card.append(node('p', '工作区 · ' + job.worktree));
+  if (job.state === 'unknown_start') card.append(button('核对退出状态', () => approve(
+    '我已在执行主机确认该工单的 worker 已停止。核对原工作区并运行原验收测试？',
+    () => post('/v1/engineering/confirm-stopped', { reportId:job.id, attempt:job.attempt }), job.worktree)));
   if (job.detail) card.append(node('p', job.detail));
   if (job.history?.length) {
     const history = node('details');
@@ -302,6 +306,28 @@ function teamJob(job) {
         () => post('/v1/engineering/resume', { reportId: job.id, attempt: job.attempt, runtime }), job.detail);
     }));
   } else if (job.state === 'returned') card.append(node('p', '缺少上次执行退出的记录，请核对工作区。', 'muted'));
+  if (job.state === 'done' && job.acceptedAt) {
+    const draft = snapshot.team?.drafts?.find(item => item.reportId === job.id);
+    if (draft) {
+      card.append(node('p','内容运营已接手'), employeeLink(draft.employeeId));
+    } else {
+      const editors = snapshot.team?.employees.filter(person => person.department === 'operations') ?? [];
+      const targets = projects().filter(project => project.state === 'active' && project.departmentStatus?.department === 'operations'
+        && project.departmentStatus.stoppedAt == null);
+      if (editors.length && targets.length) {
+        const editor = node('select'), target = node('select');
+        const editorLabel = node('label','写稿员工 '), targetLabel = node('label','运营项目 ');
+        for (const person of editors) editor.add(new Option(person.name,person.id));
+        for (const project of targets) target.add(new Option(project.title,project.id));
+        editorLabel.append(editor); targetLabel.append(target);
+        card.append(editorLabel,targetLabel,button('交给运营写稿', () => {
+          const payload = { reportId:job.id, projectId:target.value, employeeId:editor.value };
+          approve('将「' + job.goal + '」的验收材料交给' + editor.selectedOptions[0].text + '写初稿？',
+            () => post('/v1/engineering/handoff',payload),target.selectedOptions[0].text);
+        }));
+      } else card.append(node('p','交给运营写稿需要一名运营员工和一个推进中的运营项目。','muted'));
+    }
+  }
   if (job.state === 'review') {
     const note = node('input');
     note.placeholder = '评审意见（退回时必填）';
@@ -349,9 +375,20 @@ function renderTeam(active) {
   if (!selected) return;
   byId('employee-title').textContent = selected.name || '待补档案';
   byId('employee-description').textContent = (selected.instructions || '尚未填写工作指令') + ' · 默认工具：' + (agents[selected.runtime] || '沿用部门设置');
-  fill('employee-jobs', jobs.filter(job => job.employeeId === selected.id).map(teamJob), '暂无研发工单。');
+  const assignments = jobs.filter(job => job.employeeId === selected.id).map(teamJob);
+  for (const draft of snapshot.team?.drafts ?? []) if (draft.employeeId === selected.id) {
+    assignments.push(entry('工程复盘 · ' + draft.goal, (draft.stage === 'write' ? '写稿' : '独立审稿')
+      + ' · ' + ({ pending:'待处理',running:'执行中',waiting:'等待资源',blocked:'需处理',complete:'已完成' }[draft.state] || draft.state)
+      + (draft.runtime ? ' · ' + agents[draft.runtime] : '') + ' · ' + (draft.reason || draft.directory)));
+  }
+  fill('employee-jobs',assignments,'暂无工单。');
   byId('employee-assignment').hidden = selected.department !== 'engineering';
   projectOptions('assignment-project', active, '选择项目');
+  projectOptions('assignment-editor',people.filter(p => p.department === 'operations').map(p => ({ id:p.id,title:p.name })), '仅交付研发成果');
+  projectOptions('assignment-content-project', projects().filter(p => p.state === 'active' && p.departmentStatus?.department === 'operations'
+    && p.departmentStatus.stoppedAt == null), '选择运营项目');
+  byId('assignment-editor').onchange();
+
 }
 
 byId('employee-profile').onsubmit = async event => {
@@ -369,13 +406,20 @@ byId('employee-profile').onsubmit = async event => {
   } catch (error) { notice(error.message, true); }
 };
 
+byId('assignment-editor').onchange = () => {
+  const chosen = Boolean(byId('assignment-editor').value);
+  byId('assignment-content-target').hidden = !chosen;
+  byId('assignment-content-project').required = chosen;
+};
+
 byId('employee-assignment').onsubmit = async event => {
   event.preventDefault();
   const form = event.currentTarget;
   const check = form.elements.check.value.trim();
   try {
     await post('/v1/engineering/scope', { projectId: byId('assignment-project').value, employeeId: selectRoute().employeeId,
-      goal: form.elements.goal.value.trim(), ...(check ? { check } : {}) });
+      goal: form.elements.goal.value.trim(), ...(check ? { check } : {}),
+      ...(byId('assignment-editor').value ? { editorial:{ employeeId:byId('assignment-editor').value,projectId:byId('assignment-content-project').value } } : {}) });
     form.reset();
     await refresh();
     notice('派单申请已交秘书，批准后员工可接单。');

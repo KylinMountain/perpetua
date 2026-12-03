@@ -142,7 +142,7 @@ for (const version of [51, 52]) test(`migration 53 corrects unverified legacy co
     const original = previous.find(item => item.report_id === row.report_id);
     assert.deepEqual(Object.fromEntries(Object.keys(original).map(key => [key,row[key]])), { ...original, state: expectedStates.get(row.report_id) }, 'only the completion classification changes');
   }
-  assert.equal(upgraded.db.prepare('SELECT max(version) AS version FROM schema_migrations').get().version, 55);
+  assert.equal(upgraded.db.prepare('SELECT max(version) AS version FROM schema_migrations').get().version, 56);
   assert.deepEqual(upgraded.db.prepare('SELECT * FROM schema_migrations WHERE version<=? ORDER BY version').all(version), versions);
   for (const table of ['engineering_delivery_attempts', 'department_calls', 'department_reports']) {
     assert.equal(upgraded.db.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0);

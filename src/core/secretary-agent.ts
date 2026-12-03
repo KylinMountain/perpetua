@@ -341,7 +341,8 @@ export class SecretaryAgent {
         return `- ${time(row.received_at)} ${departments[row.department]}·${titles.get(row.project_id) ?? row.project_id}·${reportKinds[body.kind] ?? body.kind}：${body.summary}`;
       }).join('\n') : '还没有。'}\n`),
       replaceFile(join(context, 'employees.md'), ['# 员工工单（最近 60 项）',
-        'acceptedAt 为实际接单时间；actualRuntime 有值表示执行程序已启动过，当前进度以 state 为准。', ...assignments].join('\n')),
+        'acceptedAt 为实际接单时间；actualRuntime 有值表示执行程序已启动过，当前进度以 state 为准。', ...assignments, ...team.drafts.slice(0,60).map(item =>
+          JSON.stringify({ 工程来源:item.reportId, 写稿员工:names.get(item.employeeId), 选题:item.goal, 阶段:item.stage, 状态:item.state }))].join('\n')),
       replaceFile(join(context, 'settings.md'), this.settings()),
       replaceFile(join(context, 'ideas.md'), `# 记下的想法\n\n${ideas.length ? ideas.map(idea => `- ${time(idea.createdAt)}：${idea.text}${idea.convertedProjectId ? '（已立项）' : ''}`).join('\n') : '还没有。'}\n`),
     ]);

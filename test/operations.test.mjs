@@ -933,3 +933,43 @@ test('legacy article attestation exposes its immutable identity and preserves el
   assert.equal(publication.publicArticle.windowPolicy,'elapsed');
   assert.equal(publication.publicArticle.legacyAssociation,false);
 });
+
+test('accepted engineering work becomes one named editorial draft with frozen source evidence and independent review', async t => {
+  const { EngineeringDelivery } = await import('../dist/core/engineering-delivery.js');
+  const { EngineeringPatrol } = await import('../dist/core/engineering.js');
+  const { storage, kernel, root, clock, operations, config, command, writes, reviews } = await setup(t,{ disk:true });
+  const now = () => clock.value;
+  const name = '工程编辑';
+  config.agentFor = (step,preferred) => ({ kind:preferred || 'codex', bin:'fixture' });
+  const delivery = new EngineeringDelivery(storage.db,kernel,'owner',() => ({ kind:'codex', bin:'fixture' }),
+    undefined,async (_agent,_workspace,_prompt,_signal,_record,turn) => { turn.started(); return '实现导出并保留了旧格式。'; },
+    undefined,now);
+  const patrol = new EngineeringPatrol(storage.db,kernel,'owner',{ discover:async () => [], delivery, now });
+  assert.equal(command('CreateProject',{ title:'导出项目',workspace:root },'product').verdict,'allow');
+  storage.db.exec("UPDATE projects SET state='active'; INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','wechat','operations')");
+  const engineer = delivery.team.save({ name:'小林',department:'engineering',instructions:'',runtime:'codex' });
+  const employeeId = delivery.team.save({ name,department:'operations',instructions:'写清楚证据',runtime:'claude' });
+  assert.ok(await delivery.setup({ projectId:'product', goal:'修复导出', employeeId:engineer, editorial:{ projectId:'wechat',employeeId } }));
+  const reportId = kernel.departmentReports('owner',0).at(-1).reportId;
+  assert.equal(command('RecordProjectDirective',{ kind:'choose',sourceReportId:reportId,payload:{ optionId:'continue' } },'product').verdict,'allow');
+  assert.ok(patrol.applyAnswers());
+  await delivery.next();
+  const transfer = { reportId,projectId:'wechat',employeeId };
+  assert.equal(operations.handoff(transfer),false);
+  assert.ok(delivery.review({ reportId,accepted:true,note:'已核对旧格式' }));
+  assert.equal(operations.handoff({ ...transfer,employeeId:engineer }),false);
+  // Only the durable approved scope connects the departments; the Owner never re-enters the topic.
+  assert.ok(await operations.writeChosenDrafts());
+  assert.ok(operations.handoff(transfer));
+  assert.equal(writes.length,1);
+  assert.match(writes[0].prompt,/工程编辑.*写清楚证据/);
+  const evidence = JSON.parse(await readFile(join(writes[0].directory,'sources','engineering.json'),'utf8'));
+  assert.equal(evidence.reportId,reportId);
+  assert.match(evidence.review,/已核对旧格式/);
+  assert.equal(reviews[0].sources.some(source => source.path === 'sources/engineering.json'),true);
+  const [draft] = delivery.team.overview().drafts;
+  assert.equal(draft.employeeId,employeeId);
+  assert.equal(draft.runtime,'claude');
+  assert.equal(draft.state,'complete');
+  assert.equal(await operations.writeChosenDrafts(),false);
+});

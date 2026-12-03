@@ -180,7 +180,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins });
     storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
     const checkQuota = (kind: string) => agents.checkQuota(kind);
-    const operations = new Operations(storage.db, governance, ownerId, { checkQuota, agentFor: step => agents.agentFor(step) });
+    const operations = new Operations(storage.db, governance, ownerId, { checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred) });
     const ownWorkspaces = async () => {
       const settings = governance.workspaceSettings(ownerId);
       return (await discover(settings.roots, governance.projectWorkspaces(ownerId).map(project => project.workspace))).workspaces;
@@ -208,7 +208,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
       () => rootProjects.due()];
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
     observers.push(signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
-      signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), signal => delivery.next(signal), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
+      signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
       signal => secretary.answerNext(signal), signal => secretary.writeBrief(signal), () => secretary.notifyNext());
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {

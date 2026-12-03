@@ -290,8 +290,14 @@ test('Owner assigns a named employee from the roster and reviews their delivery'
   const delivery = new EngineeringDelivery(storage.db,g,owner,(kind = 'codex') => ({ kind, bin: 'fixture' }), undefined,
     async (_agent,_workspace,_prompt,_signal,_record,turn) => { turn.started(); return '已提交导出修复'; });
   const patrol = new EngineeringPatrol(storage.db,g,owner,{ discover: async () => [], delivery });
+  const { Operations } = await import('../dist/core/operations.js');
+  const operations = new Operations(storage.db,g,owner,{});
+  const editor = delivery.team.save({ name:'阿禾', department:'operations', instructions:'',runtime:null });
+  g.command(owner,{ version:1,projectId:'content',type:'CreateProject',commandId:'create-content',
+    payload:{ title:'技术文章',workspace:join(directory,'content') } });
+  storage.db.exec("UPDATE projects SET state='active' WHERE id='content'; INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','content','operations')");
   const token = 'fixture-desktop-team-control';
-  const server = controlServer(g,{ ownerId: owner, token, delivery });
+  const server = controlServer(g,{ ownerId: owner, token, delivery, operations });
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -308,11 +314,13 @@ test('Owner assigns a named employee from the roster and reviews their delivery'
   await page.getByRole('button',{name:'保存员工'}).click();
   await page.getByRole('heading',{name:'小林'}).waitFor();
   await page.locator('#assignment-project').selectOption('demo');
+  await page.getByLabel('验收后写稿').selectOption(editor);
+  await page.getByLabel('写稿项目').selectOption('content');
   await page.getByLabel('交付目标').fill('修复导出');
   await page.getByRole('button',{name:'提交派单申请'}).click();
   await page.locator('#employee-jobs').getByText(/等 Owner 批准/).waitFor();
   const job = delivery.team.overview().jobs[0];
-  const decision = g.command(owner,{ version:1, projectId:'demo', expectedVersion:g.status(owner)[0].version, commandId:'approve',
+  const decision = g.command(owner,{ version:1, projectId:'demo', expectedVersion:g.status(owner).find(project => project.id === 'demo').version, commandId:'approve',
     type:'RecordProjectDirective', payload:{ kind:'choose', sourceReportId:job.id, payload:{ optionId:'continue' } } });
   assert.equal(decision.verdict,'allow');
   patrol.applyAnswers();
@@ -333,4 +341,8 @@ test('Owner assigns a named employee from the roster and reviews their delivery'
   await page.locator('#employee-jobs').getByRole('button',{name:'验收通过'}).click();
   await page.locator('#approval button[value="apply"]').click();
   await page.locator('#employee-jobs').getByText(/已验收 · 执行工具 Claude Code/).waitFor();
+  await operations.writeChosenDrafts();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await card.getByRole('link',{name:'阿禾'}).click();
+  await page.locator('#employee-jobs').getByText('工程复盘 · 修复导出').waitFor();
 });

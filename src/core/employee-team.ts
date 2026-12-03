@@ -38,7 +38,7 @@ export class EmployeeTeam {
   overview() {
     const employees = this.db.prepare('SELECT ' + fields + ' FROM employees WHERE owner_id=? ORDER BY created_at,id').all(this.owner);
     const jobs = this.db.prepare(`SELECT j.report_id AS id,j.project_id AS projectId,j.employee_id AS employeeId,
-      json_extract(j.goal,'$.goal') AS goal,j.actual_runtime AS runtime,j.attempt,j.requested_runtime AS requestedRuntime,j.exit_confirmed AS exitConfirmed,j.accepted_at AS acceptedAt,j.detail,
+      json_extract(j.goal,'$.goal') AS goal,j.actual_runtime AS runtime,j.worktree,j.attempt,j.requested_runtime AS requestedRuntime,j.exit_confirmed AS exitConfirmed,j.accepted_at AS acceptedAt,j.detail,
       CASE WHEN j.state='offered' AND (r.superseded_at IS NOT NULL OR json_extract(r.body,'$.decision.expiresAt')<=?
         OR EXISTS (SELECT 1 FROM project_directives x WHERE x.owner_id=j.owner_id AND x.source_report_id=j.report_id
         AND json_extract(x.payload,'$.optionId')!='continue')) THEN 'closed' ELSE j.state END AS state
@@ -52,6 +52,10 @@ export class EmployeeTeam {
       if (!attempts.has(key)) attempts.set(key, []);
       attempts.get(key)!.push(row);
     }
-    return { employees, jobs: jobs.map(job => ({ ...job, history: attempts.get(String(job.id)) ?? [] })) };
+    const drafts = this.db.prepare(`SELECT h.report_id AS reportId,h.draft_id AS draftId,h.employee_id AS employeeId,
+      h.writer_runtime AS runtime,h.project_id AS projectId,json_extract(h.material,'$.goal') AS goal,j.stage,j.state,j.reason,d.directory
+      FROM engineering_editorial_handoffs h JOIN operations_draft_jobs j ON j.owner_id=h.owner_id AND j.draft_id=h.draft_id
+      JOIN operations_drafts d ON d.owner_id=h.owner_id AND d.directive_id=h.draft_id WHERE h.owner_id=? ORDER BY h.rowid DESC`).all(this.owner);
+    return { employees, drafts, jobs: jobs.map(job => ({ ...job, history: attempts.get(String(job.id)) ?? [] })) };
   }
 }

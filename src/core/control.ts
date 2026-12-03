@@ -322,6 +322,14 @@ export function controlServer(governance: Governance, config: {
         }
         return json(response, 200, config.delivery.team.overview());
       }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/confirm-stopped') {
+        const ok = delivery().confirmStopped(await body(request));
+        return json(response, ok ? 200 : 409, { ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/handoff') {
+        const ok = operations().handoff(await body(request));
+        return json(response, ok ? 200 : 409, { ok });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/resume') {
         const ok = config.delivery?.resume(await body(request));
         return json(response, ok ? 200 : 409, ok ? { ok } : { error: 'delivery_resume_conflict' });

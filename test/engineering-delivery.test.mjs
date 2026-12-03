@@ -33,7 +33,7 @@ async function fixture(t) {
         turn.started?.();
         state.lastRun = { prompt, kind: agent.kind, started: turn.started };
         state.calls++;
-        assert.equal(workspace, repo);
+        if (workspace !== repo) assert.ok(workspace.startsWith(realpathSync(path) + '.worktrees/'));
         state.turns.push({ agent, prompt, turn });
         record('{"type":"turn.completed","usage":{"input_tokens":17,"output_tokens":8}}');
         return state.agent(workspace, { agent, prompt, signal, turn });
@@ -615,4 +615,51 @@ test('continuation preserves the original acceptance test and rejects an unconfi
   assert.equal(state.calls, 1);
   assert.equal(job(state.storage,reportId).state, 'blocked');
   assert.match(job(state.storage,reportId).detail, /验收文件.*被改动/);
+});
+
+test('two accepted employees edit the same path in separate worktrees; recovery verifies the original worker tree', async t => {
+  const { repo, state, delivery, g, patrol } = await fixture(t);
+  execFileSync('git',['-C',repo,'add','.']);
+  execFileSync('git',['-C',repo,'-c','user.name=fixture','-c','user.email=fixture@example.org','commit','-qm','base']);
+  const assign = async name => {
+    const employeeId = delivery.team.save({ name, department:'engineering', runtime:'codex', instructions:'' });
+    return approve(g,patrol,{ ...scope,employeeId,goal:'修复 ' + name },delivery);
+  };
+  const first = await assign('A');
+  const second = await assign('B');
+  const workspaces = new Set();
+  let release;
+  const barrier = new Promise(resolve => { release = resolve; });
+  const timeout = setTimeout(release,4000);
+  state.agent = async workspace => {
+    workspaces.add(workspace);
+    if (workspaces.size === 2) release();
+    await barrier;
+    assert.equal(workspaces.size,2);
+    await writeFile(join(workspace,'value.mjs'),'export default 1;');
+    return '已修复';
+  };
+  try { await Promise.all([delivery.next(),delivery.next()]); } finally { clearTimeout(timeout); }
+  for (const id of [first,second]) {
+    const row = job(state.storage,id);
+    assert.equal(row.state,'review',row.detail);
+    assert.ok(workspaces.has(row.worktree));
+  }
+  assert.equal(await readFile(join(repo,'value.mjs'),'utf8'),'export default 0;');
+  state.storage.db.prepare("UPDATE engineering_delivery SET state='running',exit_confirmed=0,worker_pid=? WHERE report_id=?").run(process.pid,first);
+  const reopened = await state.reopen();
+  await reopened.delivery.next();
+  assert.equal(job(state.storage,first).state,'awaiting_worker');
+  state.storage.db.prepare('UPDATE engineering_delivery SET worker_pid=2147483647,retry_at=0 WHERE report_id=?').run(first);
+  await reopened.delivery.next();
+  assert.equal(job(state.storage,first).state,'review');
+  state.storage.db.prepare("UPDATE engineering_delivery SET state='running',exit_confirmed=0,worker_pid=NULL WHERE report_id=?").run(second);
+  const unknown = await state.reopen();
+  await unknown.delivery.next();
+  assert.equal(job(state.storage,second).state,'unknown_start');
+  assert.equal(await unknown.delivery.next(),false);
+  assert.ok(unknown.delivery.confirmStopped({ reportId:second,attempt:1 }));
+  await unknown.delivery.next();
+  assert.equal(job(state.storage,second).state,'review');
+  assert.equal(state.calls,2);
 });

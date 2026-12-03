@@ -1619,6 +1619,17 @@ const migrations = [
     FOREIGN KEY(owner_id,report_id) REFERENCES engineering_delivery(owner_id,report_id)
   ) STRICT;
   `,
+  `
+  ALTER TABLE engineering_delivery ADD COLUMN worktree TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN worker_pid INTEGER;
+  ALTER TABLE engineering_delivery ADD COLUMN artifact_summary TEXT;
+  CREATE TABLE engineering_editorial_handoffs (
+    owner_id TEXT NOT NULL, report_id TEXT NOT NULL, draft_id TEXT NOT NULL, employee_id TEXT NOT NULL,
+    project_id TEXT NOT NULL, material TEXT NOT NULL CHECK(json_valid(material)), writer_runtime TEXT, PRIMARY KEY(owner_id,report_id),
+    UNIQUE(owner_id,draft_id), FOREIGN KEY(owner_id,report_id) REFERENCES engineering_delivery(owner_id,report_id),
+    FOREIGN KEY(owner_id,employee_id) REFERENCES employees(owner_id,id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {
