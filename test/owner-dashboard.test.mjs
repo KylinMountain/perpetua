@@ -48,10 +48,6 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.equal(hits('/v1/project-discovery').length, 0);
   assert.equal(hits('/v1/wechat/reach').at(-1).search, '?recent=1');
   assert.equal(await page.locator('#ops-count').textContent(), '1');
-  await page.locator('#message-options summary').click();
-  await page.locator('#message').fill('自由输入不应提交');
-  await page.getByRole('button', { name: '提交确认' }).click();
-  assert.deepEqual(kernel.ownerMessages('owner', 0), []);
   for (const width of [1440, 1200]) {
     await page.setViewportSize({ width, height: 940 });
     for (const [route, title, empty] of [
@@ -141,10 +137,14 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.equal(await page.locator('#command').inputValue(), "cd -- '" + expectedPath + "' && claude --resume 'my'\\''id'");
   await page.getByRole('button', { name: '关闭', exact: true }).click();
   await page.locator('.sidebar a[href="#/secretary"]').click();
-  await page.locator('#message-project').selectOption('garden');
-  await page.locator('#message-action').selectOption('PauseProject');
-  await page.locator('#message').fill('暂停测试项目');
-  await page.getByRole('button', { name: '提交确认' }).click();
+  // Project actions come from the secretary conversation. Submit one through the API the secretary uses.
+  const pending = await page.evaluate(async credential => (await fetch('/v1/owner-messages', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + credential, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messageId: crypto.randomUUID(), threadId: 'secretary', text: '暂停测试项目', projectCandidates: ['garden'], intent: { type: 'PauseProject' } }),
+  })).json(), token);
+  assert.equal(pending.message.state, 'awaiting_confirmation');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.getByRole('button', { name: '查看并确认' }).click();
   await page.getByRole('dialog', { name: '确认动作' }).waitFor();
   assert.equal(kernel.status('owner')[0].state, 'active');
   if (out) await page.screenshot({ path: out + '/secretary-confirmation.png', fullPage: true });

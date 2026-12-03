@@ -28,7 +28,7 @@ test('ambiguous Owner messages wait for clarification and exact approval remains
   assert.match(view.headers.get('content-security-policy'), /frame-ancestors 'none'/);
   const page = await view.text();
   assert.match(page, /<script type="module" src="\/owner\.js">/);
-  assert.match(page, /id="message-form"/);
+  assert.match(page, /id="secretary-form"/);
   assert.match(page, /id="approval" aria-labelledby="approval-title"/);
   for (const route of ['secretary', 'dev', 'ops', 'lab', 'settings']) {
     assert.ok(page.includes('href="#/' + route + '"'));

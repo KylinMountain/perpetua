@@ -36,39 +36,6 @@
               <input id="secretary-text" placeholder="跟秘书说，比如：某某项目先停一周，那篇稿子推了吧" maxlength="4000" autocomplete="off">
               <button>发送</button>
             </form>
-            <details id="message-options" class="directive-controls">
-              <summary>不经秘书，直接选动作</summary>
-            <form id="message-form" class="card composer" method="post">
-              <div class="actions message-options">
-                <label>项目 <select id="message-project" required></select></label>
-                <label>动作 <select id="message-action" required>
-                  <option value="">选择动作</option><option value="PauseProject">暂停项目</option>
-                  <option value="ResumeProject">恢复项目</option><option value="SetBudget">设置预算</option>
-                  <option value="UpdatePriority">调整优先级</option>
-                </select></label>
-                <label id="message-value-label" hidden>数值 <input id="message-value" type="number" min="0" step="1"></label>
-              </div>
-              <label class="sr-only" for="message">补充说明</label>
-              <input id="message" placeholder="补充说明（本次连接可见）" maxlength="8000">
-              <button>提交确认</button>
-            </form>
-            </details>
-            <details id="directive-options" class="directive-controls" hidden>
-              <summary>记录项目指令</summary>
-              <form id="directive-form" class="actions" method="post">
-                <label>项目 <select id="directive-project" required></select></label>
-                <label>指令 <select id="directive-kind">
-                  <option value="continue">继续推进</option><option value="pause">暂停</option>
-                  <option value="stop">不再推进</option><option value="handover">转交部门</option>
-                </select></label>
-                <label id="directive-note-label">条件或约束 <input id="directive-note" maxlength="1000"></label>
-                <label id="directive-until-label" hidden>暂停至 <input id="directive-until" type="datetime-local"></label>
-                <label id="directive-department-label" hidden>接手部门 <select id="directive-department">
-                  <option value="engineering">研发部</option><option value="operations">运营部</option><option value="lab">实验室</option>
-                </select></label>
-                <button>查看指令</button>
-              </form>
-            </details>
           </div>
         </div>
         <aside><section><h2>今天</h2><div id="today"></div></section>
@@ -102,13 +69,11 @@
       </div>
       <div class="route" id="dev" hidden>
         <div class="primary">
-          <section class="card table-wrap" aria-label="研发项目">
-            <table>
-              <thead><tr><th>项目</th><th>状态</th><th>最近进展</th><th>下一步</th><th>会话</th></tr></thead>
-              <tbody id="projects"></tbody>
-            </table>
+          <section class="card dev-projects" aria-label="研发项目">
+            <div id="projects"></div>
             <div id="dev-discovery-status" role="status" hidden></div>
             <p class="empty" id="projects-empty">暂无项目。</p>
+            <details id="idle-projects" hidden><summary id="idle-summary"></summary><div id="idle-list"></div></details>
             <details id="quiet-projects" hidden><summary id="quiet-summary"></summary><div id="quiet-list"></div></details>
           </section>
           <details id="engineering-setup-panel" class="card work-panel" hidden>
