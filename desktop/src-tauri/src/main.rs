@@ -5,13 +5,10 @@ mod daemon;
 mod endpoint;
 
 use endpoint::{control_port, owns_origin, CONTROL_PORT_ENV};
-use std::{env, io, sync::Mutex};
+use std::{env, io};
 #[cfg(target_os = "macos")]
 use tauri::Manager;
-use tauri::{
-    webview::{NewWindowResponse, PageLoadEvent},
-    WebviewUrl, WebviewWindowBuilder,
-};
+use tauri::{webview::NewWindowResponse, WebviewUrl, WebviewWindowBuilder};
 
 fn configured_port() -> io::Result<u16> {
     match env::var(CONTROL_PORT_ENV) {
@@ -24,20 +21,30 @@ fn configured_port() -> io::Result<u16> {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            let (port, mut bootstrap): (_, Option<String>) = (configured_port()?, None);
+            let port = configured_port()?;
             #[cfg(target_os = "macos")]
-            let port = if env::var_os(CONTROL_PORT_ENV).is_none() {
-                let daemon = daemon::BundledDaemon::start(&app.path().resource_dir()?)?;
-                let port = daemon.port;
-                bootstrap = Some(daemon.token.clone());
-                app.manage(daemon);
-                port
+            let daemon = if env::var_os(CONTROL_PORT_ENV).is_none() {
+                Some(daemon::BundledDaemon::start(&app.path().resource_dir()?)?)
             } else {
-                port
+                None
             };
-            let bootstrap = Mutex::new(bootstrap);
+            #[cfg(target_os = "macos")]
+            let port = daemon.as_ref().map_or(port, |daemon| daemon.port);
             let url = format!("http://127.0.0.1:{port}/").parse()?;
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url));
+            #[cfg(target_os = "macos")]
+            let builder = if let Some(daemon) = daemon {
+                let bootstrap = format!(r#"
+                    if (window.location.origin === 'http://127.0.0.1:{port}' && window.location.pathname === '/') {{
+                        window.__PERPETUA_DESKTOP_TOKEN__ = '{}';
+                    }}
+                "#, daemon.token);
+                app.manage(daemon);
+                builder.initialization_script(bootstrap)
+            } else {
+                builder
+            };
+            builder
                 .title("Perpetua")
                 .visible(true)
                 .inner_size(1024.0, 720.0)
@@ -53,35 +60,6 @@ fn main() {
                     )
                 })
                 .on_new_window(|_, _| NewWindowResponse::Deny)
-                .on_page_load(move |window, payload| {
-                    let url = payload.url();
-                    if payload.event() != PageLoadEvent::Finished || url.path() != "/"
-                        || !owns_origin(port, url.scheme(), url.host_str(), url.port_or_known_default(), url.username(), url.password())
-                    {
-                        return;
-                    }
-                    let Some(token) = bootstrap.lock().expect("desktop bootstrap state").take() else {
-                        return;
-                    };
-                    // Use the workbench's regular form. The token never enters the URL or browser storage.
-                    if let Err(error) = window.eval(format!(r#"
-                        (() => {{
-                            const form = document.getElementById('connect');
-                            const workspace = document.getElementById('workspace');
-                            if (!form || !workspace) return;
-                            new MutationObserver((_, observer) => {{
-                                if (!workspace.hidden) {{
-                                    observer.disconnect();
-                                    document.title = 'Perpetua · 工作台已连接';
-                                }}
-                            }}).observe(workspace, {{ attributes: true, attributeFilter: ['hidden'] }});
-                            document.getElementById('token').value = '{token}';
-                            form.requestSubmit();
-                        }})();
-                    "#)) {
-                        eprintln!("Perpetua could not connect its workbench: {error}");
-                    }
-                })
                 .on_document_title_changed(|_, title| match title.as_str() {
                     "Perpetua · Owner 工作台" => eprintln!("Perpetua Employee workbench loaded"),
                     "Perpetua · 工作台已连接" => eprintln!("Perpetua Employee workbench connected"),

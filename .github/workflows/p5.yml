@@ -7,6 +7,7 @@ name: Desktop P5
       - 'scripts/prepare-macos-daemon.mjs'
       - 'scripts/smoke-macos-package.sh'
       - 'src/core/entry.ts'
+      - 'web/owner/**'
       - '.github/workflows/p5.yml'
   workflow_dispatch:
   # release.yml runs this before packaging, which also covers web and daemon changes skipped above.

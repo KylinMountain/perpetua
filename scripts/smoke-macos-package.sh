@@ -2,7 +2,8 @@
 set -euo pipefail
 
 dmg=${1:?pass the path to the generated DMG}
-scratch=$(mktemp -d)
+# Tauri resolves resources only from a real bundle path. macOS's default TMPDIR is under /var, a symlink.
+scratch=$(mktemp -d /private/tmp/perpetua-package.XXXXXX)
 mount="$scratch/mount"
 app="$scratch/install/Perpetua.app"
 log="$scratch/desktop.log"
@@ -21,10 +22,11 @@ ditto "$mount/Perpetua.app" "$app"
 hdiutil detach "$mount" >/dev/null
 mounted=
 
-lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/perpetua-desktop"
-lipo -verify_arch arm64 x86_64 "$app/Contents/Resources/daemon/node"
+lipo "$app/Contents/MacOS/perpetua-desktop" -verify_arch arm64 x86_64
+lipo "$app/Contents/Resources/daemon/node" -verify_arch arm64 x86_64
 
 # Launch from the copied app with no Node or pnpm on PATH and no external daemon credentials.
+cd "$scratch/install"
 for launch in 1 2; do
   env -u PERPETUA_CONTROL_PORT -u PERPETUA_CONTROL_TOKEN \
     PATH=/usr/bin:/bin:/usr/sbin:/sbin PERPETUA_EMPLOYEE_DB="$scratch/state/employee.sqlite" PERPETUA_NOTIFY=0 \

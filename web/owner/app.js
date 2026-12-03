@@ -1280,12 +1280,25 @@ bindForm('host-add', async (form, session) => {
   renderSettings();
 });
 
-bindForm('connect', async () => {
-  token = byId('token').value.trim();
-  byId('token').value = '';
+async function connect(credential) {
+  token = credential;
   generation++;
-  try { await refresh(); if (!failed) notice(); }
-  catch (error) { token = ''; notice(error.message, true); byId('token').focus(); }
+  try {
+    await refresh();
+    if (!failed) notice();
+    return !byId('workspace').hidden;
+  } catch (error) {
+    token = '';
+    notice(error.message, true);
+    byId('token').focus();
+    return false;
+  }
+}
+
+bindForm('connect', async () => {
+  const credential = byId('token').value.trim();
+  byId('token').value = '';
+  await connect(credential);
 });
 
 bindForm('secretary-form', async (form, session) => {
@@ -1479,3 +1492,12 @@ window.addEventListener('hashchange', () => {
 });
 window.addEventListener('focus', () => { if (!byId('workspace').hidden) void refresh(); });
 setInterval(() => { if (!byId('workspace').hidden) void refresh(); }, 30_000);
+
+// The native webview injects this value into the loopback document at launch.
+const desktopCredential = globalThis.__PERPETUA_DESKTOP_TOKEN__;
+delete globalThis.__PERPETUA_DESKTOP_TOKEN__;
+if (typeof desktopCredential === 'string' && /^[a-f0-9]{64}$/.test(desktopCredential)) {
+  void connect(desktopCredential).then(connected => {
+    if (connected) document.title = 'Perpetua · 工作台已连接';
+  });
+}
