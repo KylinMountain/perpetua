@@ -1,4 +1,13 @@
 # 03 统一架构
+
+## 当前实现与目标架构
+
+下图及“唯一内核”定义目标架构。当前 Employee daemon 在一个进程中装配通用 Runtime，以及研发、运营、秘书 observer；真实部门调用仍使用专用交付表和 `department_calls` 账本，并未全部进入通用 Task/Dispatch/Reservation。新增的有限工程续轮、稿件审查与资源等待、通知 outbox 延续这一过渡结构。它们的恢复契约、入口和保留缺口见 [25](25-responsibility-loops.md)。不能据本图宣称真实部门工作已统一资源仲裁或具备通用远端隔离。
+
+当前代码位于 `src/core`，工作台为 `web/owner` 下的原生 JavaScript/HTML/CSS，桌面外壳为 Tauri；下文包目录与 React 是设计方向。旧 `perpetua daemon` 与新 `perpetua employee start` 入口仍并存，数据库相互独立。
+
+## 目标拓扑
+
 ```mermaid
 flowchart TD
  O[Owner UI / Communication] --> C[Control API / Command Bus]
