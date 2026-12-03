@@ -1,34 +1,43 @@
 <div align="center">
   <img src="docs/assets/perpetua-mark.png" alt="" width="76" />
   <h1>Perpetua</h1>
-  <p><strong>A local workbench for your AI team</strong></p>
-  <p>Give your team a task, see who is working on it, and review what they deliver.</p>
-  <p><a href="#quick-start">Quick start</a> · <a href="docs/README.md">Documentation</a> · <a href="docs/adr/002-employee-work-orders.md">Employee teams</a></p>
+  <p><strong>An always-on AI secretary for your side projects and content</strong></p>
+  <p>Ask for an update, set a direction, or capture an idea in plain language. Perpetua keeps track of the work and brings decisions back to you.</p>
+  <p><a href="#quick-start">Quick start</a> · <a href="docs/README.md">Documentation</a> · <a href="docs/00-vision.md">Product vision</a></p>
 </div>
 
-![Perpetua’s engineering workbench. Two employees are working on export and search in separate Git worktrees, using Codex and Claude Code.](docs/assets/workbench-parallel.png)
+![The Perpetua secretary home screen shows a morning brief, a typed question and reply, and a decision card for a WeChat draft.](docs/assets/workbench-secretary.png)
 
-*The engineering workbench with sample data. Two employees are working on separate orders in the same repository.*
+*The secretary home screen with sample data. Ask a question in the text box, review the answer, and confirm a proposed action when needed.*
 
-## From a side project to a story
+## Start with the secretary
 
-> Fix Markdown export in Notebook. Once I approve the fix, have the editor write up what we learned.
-
-In the employee roster, assign the fix and choose the editor who should receive it after approval. The secretary tracks the order and surfaces decisions. The editor gets the engineering evidence for the draft.
+Try **“What needs my attention today?”**, **“Pause Notebook for a week”**, or **“Save an idea for a reading tracker.”** The secretary is a persistent agent with a conversation and its own memory. It can answer from project reports and propose supported actions for you to confirm. Morning and evening briefs bring together progress, blockers, and decisions.
 
 ```mermaid
 flowchart LR
-    A["You assign the export fix"] --> B["Engineer works in a Git worktree"]
-    B --> C["You review the change and test result"]
-    C -->|Approve| D["Editor drafts from the evidence"]
-    C -->|Request changes| B
+    O["You"] -->|Ask, give direction, save ideas| S["Secretary agent"]
+    S -->|Updates and decisions| O
+    S -->|Confirmed actions| P["Projects and ideas"]
+    P --> E["Engineering"]
+    P --> C["Content operations"]
+    E -->|Evidence and blockers| S
+    C -->|Draft reviews and results| S
 ```
 
-| In the workbench | What you can do |
+| Area | What it does |
 | --- | --- |
-| **Secretary** | Follow progress, see what is blocked, and approve the steps that need your decision. |
-| **Engineering** | Assign named employees using Codex, Claude Code, or DeepSeek Harness. Run two independent orders in separate Git worktrees and review the test results. |
-| **Content operations** | Hand accepted engineering work to an editor. The draft carries the original evidence into independent review and can be sent to the WeChat draft box after approval. |
+| **Project portfolio** | Discover projects from local directories, activate the ones you want to advance, and track their goals and commitments. |
+| **Engineering** | Check project activity, continue a selected Codex, Claude Code, or DeepSeek Harness session, and run approved work against an independent acceptance check. |
+| **Content operations** | Turn reading signals into WeChat topics, draft and independently review articles, approve draft-box uploads, and track reading results after publication. |
+| **Employee roster** | Give engineers and editors a name and working instructions. See who accepted a work order, which agent is executing it, and what is waiting for review. |
+| **Ideas** | Capture ideas from chat and decide which ones to turn into projects. |
+
+## How engineers and editors work together
+
+From the employee roster, assign a scoped order like **“Fix Markdown export in Notebook.”** Two independent orders in the same Git repository can run in separate worktrees. After you accept the fix, a designated editor can receive the test results, review notes, and Git evidence as material for a draft.
+
+![The engineering view shows two work orders running in separate Git worktrees.](docs/assets/workbench-parallel.png)
 
 ## Quick start
 
@@ -42,7 +51,7 @@ printf '%s\n' "$PERPETUA_CONTROL_TOKEN"
 pnpm start employee start
 ```
 
-Open [the local workbench](http://127.0.0.1:7431/) and enter the printed token. Add a project under **设置 → 项目来源**, confirm its charter, and open **员工** to create an employee and assign work.
+Open [the local workbench](http://127.0.0.1:7431/) and enter the printed token. In **设置 → Agents**, choose a local runtime for the secretary. Go to **秘书** and type a message. Add your project directories under **设置 → 项目来源** and activate the projects you want Perpetua to track.
 
 ## Documentation
 
@@ -50,5 +59,5 @@ Open [the local workbench](http://127.0.0.1:7431/) and enter the printed token. 
 | --- | --- |
 | Set up the daemon, project discovery, and reporting | [Employee daemon and operations](docs/employee-operations.md) |
 | Run the desktop app or configure an execution backend | [Desktop setup](docs/p5-desktop.md) · [Agent adapters](docs/07-agent-adapters.md) |
-| Understand approvals, recovery, and how the team is wired | [Employee teams](docs/adr/002-employee-work-orders.md) · [Execution and recovery](docs/25-responsibility-loops.md) |
+| Understand the secretary, approvals, and recovery | [Secretary and departments](docs/24-secretary-departments.md) · [Execution and recovery](docs/25-responsibility-loops.md) |
 | Explore the design or see what's next | [Documentation index](docs/README.md) · [Roadmap](docs/08-roadmap.md) |
