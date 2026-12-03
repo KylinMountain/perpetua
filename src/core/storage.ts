@@ -1523,6 +1523,18 @@ const migrations = [
   ALTER TABLE engineering_delivery ADD COLUMN detail TEXT;
   CREATE INDEX engineering_employee_jobs ON engineering_delivery(owner_id,employee_id);
   `,
+  `
+  ALTER TABLE engineering_delivery ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE engineering_delivery ADD COLUMN requested_runtime TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN exit_confirmed INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE engineering_delivery ADD COLUMN checkout TEXT;
+  CREATE TABLE engineering_attempt_history (
+    owner_id TEXT NOT NULL, report_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+    runtime TEXT, detail TEXT NOT NULL, evidence TEXT, checkout TEXT, finished_at INTEGER,
+    PRIMARY KEY(owner_id,report_id,attempt),
+    FOREIGN KEY(owner_id,report_id) REFERENCES engineering_delivery(owner_id,report_id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

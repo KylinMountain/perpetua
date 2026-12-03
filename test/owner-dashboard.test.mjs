@@ -287,7 +287,7 @@ test('Owner assigns a named employee from the roster and reviews their delivery'
   g.command(owner, { version: 1, projectId: 'demo', type: 'CreateProject', commandId: 'create',
     payload: { title: '导出工具', workspace: directory } });
   storage.db.exec("UPDATE projects SET state='active' WHERE id='demo'");
-  const delivery = new EngineeringDelivery(storage.db,g,owner,() => ({ kind: 'codex', bin: 'fixture' }), undefined,
+  const delivery = new EngineeringDelivery(storage.db,g,owner,(kind = 'codex') => ({ kind, bin: 'fixture' }), undefined,
     async (_agent,_workspace,_prompt,_signal,_record,started) => { started(); return '已提交导出修复'; });
   const patrol = new EngineeringPatrol(storage.db,g,owner,{ discover: async () => [], delivery });
   const token = 'fixture-desktop-team-control';
@@ -318,7 +318,19 @@ test('Owner assigns a named employee from the roster and reviews their delivery'
   patrol.applyAnswers();
   await delivery.next();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const card = page.locator('#employee-jobs');
+  await card.getByPlaceholder('评审意见（退回时必填）').fill('请补充示例');
+  await card.getByRole('button',{name:'退回修改'}).click();
+  await page.locator('#approval button[value="apply"]').click();
+  await card.getByLabel('续办工具').selectOption('claude');
+  await card.getByRole('button',{name:'继续此工单'}).click();
+  await page.locator('#approval button[value="apply"]').click();
+  await card.getByText(/等待续办 · Claude Code/).waitFor();
+  await delivery.next();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await card.getByText('历次交付（1）').click();
+  await card.getByText('第 1 次 · Codex').waitFor();
   await page.locator('#employee-jobs').getByRole('button',{name:'验收通过'}).click();
   await page.locator('#approval button[value="apply"]').click();
-  await page.locator('#employee-jobs').getByText(/已验收 · 执行工具 Codex/).waitFor();
+  await page.locator('#employee-jobs').getByText(/已验收 · 执行工具 Claude Code/).waitFor();
 });

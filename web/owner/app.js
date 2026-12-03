@@ -11,6 +11,7 @@ const reportKinds = { accepted: '员工已接单', review: '待你评审', decis
 const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const actions = { PauseProject: '暂停项目', ResumeProject: '恢复项目', SetBudget: '设置项目预算', UpdatePriority: '调整项目优先级' };
 const reasons = {
+  delivery_resume_conflict: '工单或项目已变化，请刷新并核对当前状态。',
   select_one_project: '请指定一个项目', project_unavailable: '项目不可用', action_unspecified: '动作待明确',
   publication_not_approvable: '这条发布申请已失效，请刷新后查看。',
   invalid_command: '输入不符合要求。', version_conflict: '资料已更新，请刷新后重试。',
@@ -272,10 +273,28 @@ function employeeLink(id) {
 }
 
 function teamJob(job) {
-  const status = job.state === 'running' && !job.runtime ? '已接单，等待启动' : jobStates[job.state] || job.state;
+  const status = job.state === 'queued' && job.attempt > 1 ? '等待续办 · ' + agents[job.requestedRuntime] : job.state === 'running' && !job.runtime ? '已接单，等待启动' : jobStates[job.state] || job.state;
   const card = entry(job.goal, projectName(job.projectId) + ' · ' + status + (job.runtime ? ' · 执行工具 ' + agents[job.runtime] : ''));
   card.append(employeeLink(job.employeeId));
   if (job.detail) card.append(node('p', job.detail));
+  if (job.history?.length) {
+    const history = node('details');
+    history.append(node('summary', '历次交付（' + job.history.length + '）'));
+    for (const prior of job.history) history.append(entry('第 ' + prior.attempt + ' 次 · ' + (agents[prior.runtime] || '工具未记录'), prior.detail));
+    card.append(history);
+  }
+  if (job.state === 'returned' && job.exitConfirmed) {
+    const label = node('label', '续办工具 ');
+    const select = node('select');
+    for (const [kind, title] of Object.entries(agents)) select.add(new Option(title, kind));
+    select.value = job.runtime || 'codex';
+    label.append(select);
+    card.append(label, button('继续此工单', () => {
+      const runtime = select.value;
+      approve('由原员工用 ' + agents[runtime] + ' 继续「' + job.goal + '」，使用一次 agent 调用。',
+        () => post('/v1/engineering/resume', { reportId: job.id, attempt: job.attempt, runtime }), job.detail);
+    }));
+  } else if (job.state === 'returned') card.append(node('p', '缺少上次执行退出的记录，请核对工作区。', 'muted'));
   if (job.state === 'review') {
     const note = node('input');
     note.placeholder = '评审意见（退回时必填）';
@@ -284,7 +303,7 @@ function teamJob(job) {
     note.oninput = () => reviewNotes.set(job.id,note.value);
     const review = accepted => {
       if (!accepted && !note.value.trim()) { note.focus(); return; }
-      const payload = { reportId: job.id, accepted, note: note.value.trim() };
+      const payload = { reportId: job.id, attempt: job.attempt, accepted, note: note.value.trim() };
       approve((accepted ? '验收通过' : '退回修改') + ' · ' + job.goal, async () => {
         const result = await post('/v1/engineering/review', payload);
         reviewNotes.delete(job.id);

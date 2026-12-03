@@ -8,6 +8,9 @@ const profile = z.strictObject({
   id: id.optional(), name: z.string().trim().min(1).max(64), department: z.enum(['engineering', 'operations']),
   instructions: z.string().trim().max(2000), runtime: z.enum(agentKinds).nullable(),
 });
+type TeamJob = { id: string; projectId: string; employeeId: string; goal: string; state: string;
+  runtime: AgentKind | null; acceptedAt: number | null; detail: string | null;
+  attempt: number; requestedRuntime: AgentKind | null; exitConfirmed: number };
 type Employee = { id: string; name: string | null; department: string | null; instructions: string; runtime: AgentKind | null };
 const fields = 'id,name,department,instructions,preferred_runtime AS runtime';
 
@@ -35,12 +38,20 @@ export class EmployeeTeam {
   overview() {
     const employees = this.db.prepare('SELECT ' + fields + ' FROM employees WHERE owner_id=? ORDER BY created_at,id').all(this.owner);
     const jobs = this.db.prepare(`SELECT j.report_id AS id,j.project_id AS projectId,j.employee_id AS employeeId,
-      json_extract(j.goal,'$.goal') AS goal,j.actual_runtime AS runtime,j.accepted_at AS acceptedAt,j.detail,
+      json_extract(j.goal,'$.goal') AS goal,j.actual_runtime AS runtime,j.attempt,j.requested_runtime AS requestedRuntime,j.exit_confirmed AS exitConfirmed,j.accepted_at AS acceptedAt,j.detail,
       CASE WHEN j.state='offered' AND (r.superseded_at IS NOT NULL OR json_extract(r.body,'$.decision.expiresAt')<=?
         OR EXISTS (SELECT 1 FROM project_directives x WHERE x.owner_id=j.owner_id AND x.source_report_id=j.report_id
         AND json_extract(x.payload,'$.optionId')!='continue')) THEN 'closed' ELSE j.state END AS state
       FROM engineering_delivery j JOIN department_reports r ON r.owner_id=j.owner_id AND r.report_id=j.report_id
-      WHERE j.owner_id=? AND j.employee_id IS NOT NULL ORDER BY j.rowid DESC`).all(Date.now(),this.owner);
-    return { employees, jobs };
+      WHERE j.owner_id=? AND j.employee_id IS NOT NULL ORDER BY j.rowid DESC`).all(Date.now(),this.owner) as TeamJob[];
+    const history = this.db.prepare(`SELECT report_id AS jobId,attempt,runtime,detail,finished_at AS finishedAt
+      FROM engineering_attempt_history WHERE owner_id=? ORDER BY report_id,attempt`).all(this.owner);
+    const attempts = new Map<string, typeof history>();
+    for (const row of history) {
+      const key = String(row.jobId);
+      if (!attempts.has(key)) attempts.set(key, []);
+      attempts.get(key)!.push(row);
+    }
+    return { employees, jobs: jobs.map(job => ({ ...job, history: attempts.get(String(job.id)) ?? [] })) };
   }
 }

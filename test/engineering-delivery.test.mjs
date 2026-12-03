@@ -27,7 +27,7 @@ async function fixture(t) {
     const delivery = new EngineeringDelivery(state.storage.db, g, 'owner', (kind = 'codex') => ({ kind, bin: 'fixture' }), undefined,
       async (agent, workspace, prompt, _signal, record, started) => {
         started?.();
-        state.lastRun = { prompt, kind: agent.kind };
+        state.lastRun = { prompt, kind: agent.kind, started };
         state.calls++;
         assert.equal(workspace, repo);
         assert.match(prompt, /不要修改 value\.test\.mjs/);
@@ -137,4 +137,60 @@ test('a named employee claims once, uses their runtime and submits to the Owner 
   assert.ok(reopened.delivery.review({ reportId, accepted: true, note: '复核通过' }));
   assert.equal(reopened.delivery.review({ reportId, accepted: false, note: '过期操作' }), false);
   assert.match(reopened.delivery.team.overview().jobs[0].detail, /已修复导出[\s\S]*复核通过/);
+});
+
+test('returned delivery carries evidence across runtimes and fences prior reviews and startup receipts', async t => {
+  const { repo, state, delivery, g, patrol } = await fixture(t);
+  const employeeId = delivery.team.save({ name: '研发', department: 'engineering', runtime: 'claude', instructions: '核对产物' });
+  state.agent = async () => {
+    await writeFile(join(repo, 'value.mjs'), 'export default 1;');
+    return '成果位于 value.mjs';
+  };
+  const reportId = await approve(g, patrol, { ...scope, employeeId }, delivery);
+  await delivery.next();
+  const firstStarted = state.lastRun.started;
+  assert.ok(delivery.review({ reportId, attempt: 1, accepted: false, note: '补充导出说明' }));
+  const resume = { reportId, attempt: 1, runtime: 'codex' };
+  assert.ok(delivery.resume(resume));
+  assert.equal(delivery.resume(resume), false);
+  firstStarted();
+  const queued = delivery.team.overview().jobs[0];
+  assert.equal(queued.runtime, null);
+  assert.equal(queued.history[0].runtime, 'claude');
+  const reopened = await state.reopen();
+  state.agent = async () => {
+    assert.match(state.lastRun.prompt, /补充导出说明/);
+    assert.match(state.lastRun.prompt, /成果位于 value.mjs/);
+    assert.match(state.lastRun.prompt, /branch.head/);
+    assert.equal(await readFile(join(repo,'value.mjs'),'utf8'), 'export default 1;');
+    return '已补充说明';
+  };
+  await reopened.delivery.next();
+  assert.equal(state.calls, 2);
+  assert.equal(state.lastRun.kind, 'codex');
+  const current = reopened.delivery.team.overview().jobs[0];
+  assert.equal(current.employeeId, employeeId);
+  assert.equal(current.attempt, 2);
+  assert.equal(current.state, 'review');
+  assert.equal(reopened.delivery.review({ reportId, accepted: true, note: '' }), false);
+  assert.ok(reopened.delivery.review({ reportId, attempt: 2, accepted: true, note: '' }));
+});
+
+test('continuation preserves the original acceptance test and rejects an unconfirmed exit', async t => {
+  const { repo, state, delivery, g, patrol } = await fixture(t);
+  const employeeId = delivery.team.save({ name: '研发', department: 'engineering', runtime: 'codex', instructions: '' });
+  state.agent = () => writeFile(join(repo,'value.mjs'),'export default 1;');
+  const reportId = await approve(g, patrol, { ...scope, employeeId }, delivery);
+  await delivery.next();
+  assert.ok(delivery.review({ reportId, accepted: false, note: '补充说明' }));
+  const resume = { reportId, attempt: 1, runtime: 'claude' };
+  state.storage.db.prepare('UPDATE engineering_delivery SET exit_confirmed=0 WHERE report_id=?').run(reportId);
+  assert.equal(delivery.resume(resume), false);
+  state.storage.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1 WHERE report_id=?').run(reportId);
+  await writeFile(join(repo, 'value.test.mjs'), checkSource + '\n');
+  assert.ok(delivery.resume(resume));
+  await delivery.next();
+  assert.equal(state.calls, 1);
+  assert.equal(job(state.storage,reportId).state, 'blocked');
+  assert.match(job(state.storage,reportId).detail, /验收文件已变化/);
 });
