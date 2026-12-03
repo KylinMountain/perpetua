@@ -200,7 +200,7 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
 - 采集与选题分离：采集端（例如 KnowLeaf）把 Owner 转发、收藏、分享的内容推给 Perpetua，Perpetua 只读自己库里的记录。
   - `POST /v1/reading-signals`：参数 `{signals:[{source, externalId, action, url, title?, text?, occurredAt}]}`，每批最多 500 条，可以重复推送。同一条记录再次推送时，补上之前缺的标题和正文。
   - `GET /v1/reading-signals?day=`：按 Owner 时区查某一天的记录。
-  - KnowLeaf 的适配在采集端，不在 daemon 里：`perpetual employee push-knowleaf KNOWLEAF_DB` 读取 KnowLeaf 收件端的库，再通过上面的接口推入。
+  - KnowLeaf 的适配在采集端，不在 daemon 里：`perpetua employee push-knowleaf KNOWLEAF_DB` 读取 KnowLeaf 收件端的库，再通过上面的接口推入。
 - 运营部时间表：`POST /v1/operations/schedule {projectId, time:"HH:MM"|null}`（CLI：`schedule-topics PROJECT_ID HH:MM|off`）。
   - 每天到点后跑一轮，只看一天：选最近一个早于今天、有记录、还没出过选题的日子。
   - 选题用哪个 agent 在设置里选（见下面的「Agent 设置」）。选题结果记为运营部的 `decision` 汇报，`urgency` 为 `now`。agent 没给出可用结果时，记一份 `blocked` 汇报。
@@ -296,11 +296,11 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
 
 ## 已接入的研发交付、调用预算与公众号复盘
 
-秘书和各部门调用 agent 的次数单独记录，不占项目任务的组合预算和项目预算。每个部门（秘书、研发部、运营部）可以在设置的 Agents 页设一个每天调用上限，按 Owner 时区零点重置；不设就不限。每次开始的调用都算当天一次，失败的也算（包括续接失败后的新会话）。项目暂停或停止后，它的选题、写稿和研发调用不再发起。供应商返回的 token 计数另存，缺少回执时保留未知。Codex 在 95% 用量处停止新调用，Claude 在额度耗尽时停止，两者需要新鲜的额度读数；DSH 没有额度接口，只受每天上限约束。用 `perpetual employee operations` 查看近期调用与回执。
+秘书和各部门调用 agent 的次数单独记录，不占项目任务的组合预算和项目预算。每个部门（秘书、研发部、运营部）可以在设置的 Agents 页设一个每天调用上限，按 Owner 时区零点重置；不设就不限。每次开始的调用都算当天一次，失败的也算（包括续接失败后的新会话）。项目暂停或停止后，它的选题、写稿和研发调用不再发起。供应商返回的 token 计数另存，缺少回执时保留未知。Codex 在 95% 用量处停止新调用，Claude 在额度耗尽时停止，两者需要新鲜的额度读数；DSH 没有额度接口，只受每天上限约束。用 `perpetua employee operations` 查看近期调用与回执。
 
 ### 授权研发交付
 
-对已激活的项目，用 `perpetual employee engineering-setup scope.json` 指定目标，可选地再指定一个 Node 验收测试文件。以下是示例配置。
+对已激活的项目，用 `perpetua employee engineering-setup scope.json` 指定目标，可选地再指定一个 Node 验收测试文件。以下是示例配置。
 
 ```json
 {"projectId":"demo","goal":"让示例程序打印文档中的结果","check":"test/example.test.mjs"}
@@ -312,16 +312,16 @@ Perpetua 只做独立验收。开始前记下验收文件的摘要；agent 结�
 
 ### 公众号核对与选题
 
-上传决定绑定文章标题、排版后的正文、所用本地图片和目标主机。稿件或目标主机变化会产生新的确认。上传后的 `mediaId` 标识草稿。人工群发后，通过 `perpetual employee article-published published.json` 关联正式文章；`draftId` 取自 `employee operations` 的 publications。时间为 Unix 毫秒，cohort 为 Owner 指定的可比栏目。以下数值为示例。
+上传决定绑定文章标题、排版后的正文、所用本地图片和目标主机。稿件或目标主机变化会产生新的确认。上传后的 `mediaId` 标识草稿。人工群发后，通过 `perpetua employee article-published published.json` 关联正式文章；`draftId` 取自 `employee operations` 的 publications。时间为 Unix 毫秒，cohort 为 Owner 指定的可比栏目。以下数值为示例。
 
 ```json
 {"projectId":"wechat","draftId":"ops-203","accountId":"my-account","articleId":"10001_1","publishedAt":1796256000000,"cohort":"每周工程笔记"}
 ```
 
-守护进程按发表后 6、24、72 小时复核。官方接口按中国自然日返回累计读数，只有窗口边界一致且文章、账号、统计日都匹配时才采用。窗口边界不匹配时标记缺数。可对应自然日的窗口遇到延迟或接口繁忙时按小时重查，最多到窗口结束后 24 小时。Owner 或其已授权的采集端可通过 `perpetual employee article-window reading.json` 或同一控制 API 补交对应时间截点的后台证据。相同回执可重复提交；冲突值会被拒绝。
+守护进程按发表后 6、24、72 小时复核。官方接口按中国自然日返回累计读数，只有窗口边界一致且文章、账号、统计日都匹配时才采用。窗口边界不匹配时标记缺数。可对应自然日的窗口遇到延迟或接口繁忙时按小时重查，最多到窗口结束后 24 小时。Owner 或其已授权的采集端可通过 `perpetua employee article-window reading.json` 或同一控制 API 补交对应时间截点的后台证据。相同回执可重复提交；冲突值会被拒绝。
 
 ```json
 {"projectId":"wechat","draftId":"ops-203","accountId":"my-account","articleId":"10001_1","hours":6,"windowEnd":1796277600000,"readUsers":0,"evidence":"后台导出记录 203-6h"}
 ```
 
-运营页展示各窗口状态。可比基线取同项目、同账号、同栏目、同窗口的较早文章，至少两篇有读数才计算中位数。低于基线时，下一次选题收到读数、基线和只改标题角度的实验建议。写稿中断会向秘书报告已有目录，核对后用 `perpetual employee retry-draft DRAFT_ID` 在新目录重写。
+运营页展示各窗口状态。可比基线取同项目、同账号、同栏目、同窗口的较早文章，至少两篇有读数才计算中位数。低于基线时，下一次选题收到读数、基线和只改标题角度的实验建议。写稿中断会向秘书报告已有目录，核对后用 `perpetua employee retry-draft DRAFT_ID` 在新目录重写。

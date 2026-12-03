@@ -1,12 +1,12 @@
 [Unit]
-Description=Perpetual task daemon
+Description=Perpetua task daemon
 After=network.target
 
 [Service]
 Type=simple
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-EnvironmentFile=%h/.config/perpetual/daemon.env
-ExecStart=%h/.local/bin/perpetual daemon 4317
+EnvironmentFile=%h/.config/perpetua/daemon.env
+ExecStart=%h/.local/bin/perpetua daemon 4317
 Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=15s

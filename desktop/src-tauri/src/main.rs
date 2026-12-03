@@ -44,5 +44,5 @@ fn main() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("could not open the Perpetual dashboard");
+        .expect("could not open the Perpetua dashboard");
 }

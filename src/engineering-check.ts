@@ -14,9 +14,9 @@ export interface EngineeringCheck {
 }
 
 export function configuredGitChecks(env = process.env): ReadonlySet<string> {
-  if (!env.PERPETUAL_GIT_CHECK_PROJECTS) return new Set();
-  const projects: unknown = JSON.parse(env.PERPETUAL_GIT_CHECK_PROJECTS);
-  if (!Array.isArray(projects)) throw new Error('PERPETUAL_GIT_CHECK_PROJECTS must be a JSON array of project IDs');
+  if (!env.PERPETUA_GIT_CHECK_PROJECTS) return new Set();
+  const projects: unknown = JSON.parse(env.PERPETUA_GIT_CHECK_PROJECTS);
+  if (!Array.isArray(projects)) throw new Error('PERPETUA_GIT_CHECK_PROJECTS must be a JSON array of project IDs');
   return new Set(projects.map(id => required(id, 'project ID', 128)));
 }
 

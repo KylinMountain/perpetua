@@ -25,7 +25,7 @@ const buildTask = (prompt = 'bridge-proof') => ({
 });
 
 async function setup(t) {
-  const root = mkdtempSync(join(tmpdir(),'perpetual-bridge-'));
+  const root = mkdtempSync(join(tmpdir(),'perpetua-bridge-'));
   const workspace = join(root,'work');
   mkdirSync(workspace);
   const store = new Store(join(root, 'state.sqlite'));
@@ -69,12 +69,12 @@ test('DSH ingress keeps dashboard access separate, scopes proposal fields and de
   assert.equal(readFileSync(join(workspace,'proof.txt'),'utf8'), 'bridge-proof');
 });
 
-const binary = process.env.PERPETUAL_TEST_DSH_BIN;
+const binary = process.env.PERPETUA_TEST_DSH_BIN;
 test('real DSH profile mounts the Cordis bridge and calls proposal and status tools', {skip: !binary, timeout: 20_000}, async t => {
   const {origin, store, root, workspace} = await setup(t);
   const plugin = fileURLToPath(new URL('../integrations/dsh-bridge/index.mjs', import.meta.url));
   const patch = join(root, 'bridge.json');
-  writeFileSync(patch, JSON.stringify([{insert: [{id: 'perpetual-dsh-bridge', name: plugin, config: {origin}}]}]));
+  writeFileSync(patch, JSON.stringify([{insert: [{id: 'perpetua-dsh-bridge', name: plugin, config: {origin}}]}]));
   let step = 0;
   const toolResults = [];
   const provider = createServer(async (req, res) => {
@@ -85,11 +85,11 @@ test('real DSH profile mounts the Cordis bridge and calls proposal and status to
     for (const block of content.filter(item => item.type === 'tool_result')) {
       if (!toolResults.some(item => item.tool_use_id === block.tool_use_id)) toolResults.push(block);
     }
-    const next = ['perpetual_propose','perpetual_propose','perpetual_status'][step];
+    const next = ['perpetua_propose','perpetua_propose','perpetua_status'][step];
     const call = next && request.tools?.some(tool => tool.name === next);
     if (call) step++;
     const id = 'toolu_bridge_' + step;
-    const input = {eventId: 'bridge-fixture', ...(next === 'perpetual_propose' ? {task: buildTask()} : {})};
+    const input = {eventId: 'bridge-fixture', ...(next === 'perpetua_propose' ? {task: buildTask()} : {})};
     const usage = {input_tokens:1, output_tokens:1};
     const frames = [
       {type:'message_start', message:{id:'msg-bridge',type:'message',role:'assistant',model:request.model,content:[],stop_reason:null,stop_sequence:null,usage}},
@@ -106,10 +106,10 @@ test('real DSH profile mounts the Cordis bridge and calls proposal and status to
   await once(provider,'listening');
   const env = {
     ...process.env, DSH_HOME:join(root,'dsh'), DEEPSEEK_API_KEY:'fixture-key-only',
-    DEEPSEEK_BASE_URL:'http://127.0.0.1:'+provider.address().port, PERPETUAL_DSH_BRIDGE_TOKEN:bridgeToken,
+    DEEPSEEK_BASE_URL:'http://127.0.0.1:'+provider.address().port, PERPETUA_DSH_BRIDGE_TOKEN:bridgeToken,
   };
   for (const name of ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy']) delete env[name];
-  const child = spawn(binary, ['headless','--patch',patch,'--json','Use the available Perpetual tools'], {
+  const child = spawn(binary, ['headless','--patch',patch,'--json','Use the available Perpetua tools'], {
     cwd:workspace, env, stdio:['ignore','pipe','pipe'],
   });
   const exited = once(child,'exit');
@@ -134,13 +134,13 @@ test('real DSH profile mounts the Cordis bridge and calls proposal and status to
   assert.equal(store.claim('bridge-worker',['fake']),undefined);
 });
 
-const superAgentDir = process.env.PERPETUAL_TEST_SUPERAGENT_DIR;
+const superAgentDir = process.env.PERPETUA_TEST_SUPERAGENT_DIR;
 test('pinned Super Agent bundle and the bridge coexist in a real DSH Web profile', {
   skip: !binary || !superAgentDir, timeout: 45_000,
 }, async t => {
   const {origin, store, root, workspace} = await setup(t);
-  const env = {...process.env, DSH_HOME:join(root,'web-home'), PERPETUAL_DSH_BRIDGE_TOKEN:bridgeToken};
-  const original = 'perpetual-web';
+  const env = {...process.env, DSH_HOME:join(root,'web-home'), PERPETUA_DSH_BRIDGE_TOKEN:bridgeToken};
+  const original = 'perpetua-web';
   async function runDsh(...args) {
     const child = spawn(binary, args, {cwd:workspace, env, stdio:['ignore','pipe','pipe']});
     const exited = once(child,'exit');
@@ -173,7 +173,7 @@ test('pinned Super Agent bundle and the bridge coexist in a real DSH Web profile
     export const inject = ['tools'];
     export function apply(ctx) {
       const observe = () => {
-        if (ctx.tools.get('perpetual_propose') && ctx.tools.get('perpetual_status')) {
+        if (ctx.tools.get('perpetua_propose') && ctx.tools.get('perpetua_status')) {
           writeFileSync(${JSON.stringify(marker)}, 'ready');
         }
       };
@@ -184,8 +184,8 @@ test('pinned Super Agent bundle and the bridge coexist in a real DSH Web profile
   writeFileSync(patch, JSON.stringify([
     {id:'dsh-superagent',config:{stateDir:join(root,'superagent-state')}},
     {insert:[
-      {id:'perpetual-dsh-bridge',name:plugin,config:{origin}},
-      {id:'perpetual-bridge-probe',name:probe},
+      {id:'perpetua-dsh-bridge',name:plugin,config:{origin}},
+      {id:'perpetua-bridge-probe',name:probe},
     ]},
   ]));
   const web = await runDsh(original,'--patch',patch,'--no-open','--host','127.0.0.1','--port',String(port));

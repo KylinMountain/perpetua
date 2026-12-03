@@ -23,7 +23,7 @@ const task = (id, options = {}) => ({
 });
 
 function setup(t, clock) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'perpetual-test-')));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'perpetua-test-')));
   const db = join(root, 'state.sqlite');
   const workspace = join(root, 'workspace');
   mkdirSync(workspace);
@@ -37,7 +37,7 @@ test('ACP cancellation reaches the agent and preserves the unresolved reservatio
   const {store, workspace} = setup(t);
   store.submit('user','cancel-acp',task('cancel-acp',{adapter:'acp',prompt:'Hold for ACP cancellation'}));
   store.authorize('cancel-acp',realNow()+60_000);
-  const adapters = configuredAdapters({PERPETUAL_ACP_BIN:fileURLToPath(new URL('./fixtures/acp.mjs',import.meta.url))});
+  const adapters = configuredAdapters({PERPETUA_ACP_BIN:fileURLToPath(new URL('./fixtures/acp.mjs',import.meta.url))});
   const controller = new AbortController();
   const running = new Runner(store, adapters).once(controller.signal);
   try {
@@ -54,8 +54,8 @@ test('ACP cancellation reaches the agent and preserves the unresolved reservatio
 });
 
 for (const [adapter, variable] of [
-  ['codex-acp', 'PERPETUAL_CODEX_ACP_BIN'],
-  ['claude-acp', 'PERPETUAL_CLAUDE_ACP_BIN'],
+  ['codex-acp', 'PERPETUA_CODEX_ACP_BIN'],
+  ['claude-acp', 'PERPETUA_CLAUDE_ACP_BIN'],
 ]) {
   test(`${adapter} dispatch uses the approved ACP backend and records its session`, async t => {
     const {store} = setup(t);
@@ -206,7 +206,7 @@ test('cancellation fences late evidence and acceptance', t => {
 test('the CLI daemon processes newly authorized work and preserves completion across restart', {timeout: 20_000}, async t => {
   const {db, store} = setup(t);
   const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
-  const env = {...process.env, PERPETUAL_DB: db, PERPETUAL_WORKERS:'2'};
+  const env = {...process.env, PERPETUA_DB: db, PERPETUA_WORKERS:'2'};
   async function startDaemon() {
     const child = spawn(process.execPath, [cli, 'daemon'], {env, stdio:['ignore','pipe','inherit']});
     const lines = createInterface({input: child.stdout});
@@ -283,7 +283,7 @@ test('plans wait for verified prerequisites and failed runs can be retried throu
   assert.deepEqual(store.submitPlan('user', 'plan', input), ['a', 'b']);
   assert.throws(() => store.submitPlan('user', 'different', input.toReversed()), /dependencies listed/);
   for (const id of ['a','b']) store.authorize(id, realNow() + 60_000);
-  const adapters = configuredAdapters({PERPETUAL_ACP_BIN: fileURLToPath(new URL('./fixtures/acp.mjs', import.meta.url))});
+  const adapters = configuredAdapters({PERPETUA_ACP_BIN: fileURLToPath(new URL('./fixtures/acp.mjs', import.meta.url))});
   adapters.set('codex', {execute: async () => ({status: 'failed', usedUnits: 0, detail: 'fixture failure'})});
   const runner = new Runner(store, adapters);
   const signal = new AbortController().signal;
@@ -479,8 +479,8 @@ test('report delivery retries across daemon restart with the same idempotency ke
     await new Promise(done=>receiver.close(done));
   });
   const cli = fileURLToPath(new URL('../dist/cli.js',import.meta.url));
-  const env = {...process.env, PERPETUAL_DB:db,
-    PERPETUAL_REPORT_WEBHOOK_URL:`http://127.0.0.1:${receiver.address().port}/reports`};
+  const env = {...process.env, PERPETUA_DB:db,
+    PERPETUA_REPORT_WEBHOOK_URL:`http://127.0.0.1:${receiver.address().port}/reports`};
   const launch = () => {
     const child = spawn(process.execPath,[cli,'daemon'],{env,stdio:['ignore','ignore','inherit']});
     workers.push(child);
@@ -599,7 +599,7 @@ test('independent daemon authorizes the HTTP dashboard, runs after client discon
   const {db, store} = setup(t);
   const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
   const token = 'a-test-dashboard-token-of-adequate-length';
-  const env = {...process.env, PERPETUAL_DB: db, PERPETUAL_API_TOKEN: token, PERPETUAL_WORKERS: '2'};
+  const env = {...process.env, PERPETUA_DB: db, PERPETUA_API_TOKEN: token, PERPETUA_WORKERS: '2'};
   async function startDaemon() {
     const child = spawn(process.execPath, [cli, 'daemon', '0'], {env, stdio: ['ignore','pipe','inherit']});
     const lines = createInterface({input: child.stdout});

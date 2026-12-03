@@ -18,7 +18,7 @@ export class Store {
     this.transaction(() => {
       const { user_version } = this.get<{user_version: number}>('PRAGMA user_version')!;
       if (user_version === 7) return;
-      if (user_version < 0 || user_version > 7) throw new Error('Unsupported Perpetual database version');
+      if (user_version < 0 || user_version > 7) throw new Error('Unsupported Perpetua database version');
       if (user_version === 0) this.db.exec(`
         CREATE TABLE projects (
           id TEXT PRIMARY KEY, workspace TEXT NOT NULL, limitUnits INTEGER NOT NULL,

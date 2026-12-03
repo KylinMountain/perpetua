@@ -10,6 +10,7 @@ import { zstdCompressSync } from 'node:zlib';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { continuation, discoveredProjects, discoverWorkspaces, displayRemote } from '../dist/core/project-discovery.js';
+import { RootProjects } from '../dist/core/project-roots.js';
 import { Storage } from '../dist/core/storage.js';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' }).toString().trim();
@@ -213,7 +214,7 @@ test('stores project roots, the reuse window and session pins through the contro
 
   assert.deepEqual(await get('workspace-settings'), { roots: [], sessionReuseMaxAgeMs: 7 * 86_400_000, version: 0 });
   const saved = await post('workspace-settings', { expectedVersion: 0, roots: [projects + '/', projects], sessionReuseMaxAgeMs: 86_400_000 });
-  assert.deepEqual(await saved.json(), { roots: [projects], sessionReuseMaxAgeMs: 86_400_000, version: 1 });
+  assert.deepEqual(await saved.json(), { roots: [projects], sessionReuseMaxAgeMs: 86_400_000, version: 1, imported: [] });
   assert.equal((await post('workspace-settings', { expectedVersion: 0, roots: [], sessionReuseMaxAgeMs: 86_400_000 })).status, 409);
   assert.equal((await post('workspace-settings', { expectedVersion: 1, roots: ['relative'], sessionReuseMaxAgeMs: 86_400_000 })).status, 400);
 
@@ -331,4 +332,41 @@ test('lists registered projects outside the roots and imports the project ID the
   assert.equal(byPath[notes].registeredProjectId, 'my-notes');
   assert.equal(byPath[notes].continuation.reason, 'pinned');
   assert.deepEqual(byPath[app].sessions.map(item => item.sessionId), ['b', 'c', 'a', 's3']);
+});
+
+test('directories under a project root become draft projects without an import step', async t => {
+  const { root, projects, app, notes, solo, options } = fixture(t);
+  // A linked worktree inside the root belongs to its main checkout and is not a project of its own.
+  git(app, 'worktree', 'add', '-q', join(projects, 'app-feature'));
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  let now = 10_000_000;
+  const kernel = new Governance(storage, { now: () => now });
+  const discover = (roots, registered) => discoverWorkspaces({ ...options, roots, projects: registered });
+  const rootProjects = new RootProjects(kernel, 'owner', discover, () => now);
+  const server = controlServer(kernel, { ownerId: 'owner', token: 'local-discovery-test-token', discover, rootProjects });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(done => server.close(done)));
+  const base = `http://127.0.0.1:${server.address().port}/v1`;
+  const headers = { Authorization: 'Bearer local-discovery-test-token', 'Content-Type': 'application/json' };
+
+  assert.equal(await rootProjects.due(), false, 'nothing to do without roots');
+  const saved = await (await fetch(`${base}/workspace-settings`, { method: 'POST', headers,
+    body: JSON.stringify({ expectedVersion: 0, roots: [projects], sessionReuseMaxAgeMs: 86_400_000 }) })).json();
+  assert.deepEqual(saved.imported.sort(), ['app', 'notes', 'solo']);
+  const workspaces = () => kernel.projectWorkspaces('owner').map(item => item.workspace).sort();
+  assert.deepEqual(workspaces(), [app, notes, solo].sort());
+  assert.deepEqual(kernel.status('owner').map(project => project.state), ['draft', 'draft', 'draft']);
+
+  // Stopping a project keeps it registered, so the next scan does not bring it back; a new directory is picked up.
+  assert.equal(kernel.command('owner', { version: 1, projectId: 'notes', commandId: 'stop-notes', expectedVersion: kernel.status('owner')
+    .find(project => project.id === 'notes').version, type: 'RecordProjectDirective', payload: { kind: 'stop', payload: {} } }).verdict, 'allow');
+  const docs = join(projects, 'docs');
+  mkdirSync(docs);
+  assert.equal(await rootProjects.due(), false, 'rescans at most hourly');
+  now += 3_600_000;
+  assert.equal(await rootProjects.due(), true);
+  assert.deepEqual(workspaces(), [app, docs, notes, solo].sort());
+  assert.ok(!workspaces().includes(join(root, 'scratch')));
 });

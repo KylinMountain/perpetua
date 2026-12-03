@@ -1,4 +1,5 @@
 import type { EngineeringDelivery } from './engineering-delivery.js';
+import type { RootProjects } from './project-roots.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -85,6 +86,7 @@ export function controlServer(governance: Governance, config: {
   discover?: (roots: string[], projects: string[]) => Promise<Discovery>;
   operations?: Operations;
   delivery?: EngineeringDelivery;
+  rootProjects?: RootProjects;
   agents?: AgentRoster;
   hosts?: HostRegistry;
   secretary?: SecretaryAgent;
@@ -207,7 +209,10 @@ export function controlServer(governance: Governance, config: {
         const { expectedVersion, ...settings } = settingsRequest.parse(await body(request));
         const saved = governance.setWorkspaceSettings(config.ownerId, { ...settings, expectedVersion,
           roots: [...new Set(settings.roots.map(path => path.replace(/(.)\/+$/, '$1')))] });
-        return saved ? json(response, 200, saved) : json(response, 409, { error: 'version_conflict' });
+        if (!saved) return json(response, 409, { error: 'version_conflict' });
+        // Directories under the new roots become draft projects right away instead of waiting for the hourly scan.
+        const imported = await config.rootProjects?.sync() ?? [];
+        return json(response, 200, { ...saved, imported });
       }
       const pin = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/session-pin$/.exec(url.pathname);
       if (pin && request.method === 'POST') {

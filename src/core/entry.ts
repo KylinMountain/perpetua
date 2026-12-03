@@ -1,4 +1,5 @@
 import { EngineeringDelivery } from './engineering-delivery.js';
+import { RootProjects } from './project-roots.js';
 import { once } from 'node:events';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -30,43 +31,43 @@ import { configuredTopicAgent, configuredWriter, Operations } from './operations
 import { defaultSkillDirectory } from './skills.js';
 import { knowLeafSignals } from './knowleaf.js';
 
-const usage = `perpetual employee start [PORT]
-perpetual employee backup DIRECTORY
-perpetual employee verify-backup DIRECTORY
-perpetual employee restore-backup BUNDLE NEW_DIRECTORY
-perpetual employee recovery-status DIRECTORY
-perpetual employee recovery-check DIRECTORY
-perpetual employee command COMMAND_JSON
-perpetual employee status
-perpetual employee ideas|inbox
-perpetual employee schema [owner-command|owner-message|owner-message-confirmation|node-event|fixture-source-event]
-perpetual employee sources
-perpetual employee ingest SOURCE_ID EVENT_JSON
-perpetual employee audit|events|reports|briefs|finance|feedback|observations|attention|memories [AFTER_SEQUENCE]
-perpetual employee experiment-assessments [AFTER_SEQUENCE]
-perpetual employee publication-reach [AFTER_SEQUENCE]
-perpetual employee wechat-read JSON_FILE
-perpetual employee wechat-reads [AFTER_SEQUENCE]
-perpetual employee wechat-backfills [AFTER_SEQUENCE]
-perpetual employee wechat-reach [AFTER_SEQUENCE]
-perpetual employee owner-message|confirm-owner-message JSON_FILE
-perpetual employee owner-messages [AFTER_SEQUENCE]
-perpetual employee export-project PROJECT_ID
-perpetual employee discover-projects
-perpetual employee import-projects all|WORKSPACE...
-perpetual employee workspace-settings
-perpetual employee set-project-roots ROOT...|none
-perpetual employee set-session-reuse-days DAYS
-perpetual employee pin-session PROJECT_ID codex|claude|dsh SESSION_ID
-perpetual employee unpin-session PROJECT_ID
-perpetual employee push-signals JSON_FILE
-perpetual employee push-knowleaf KNOWLEAF_DB
-perpetual employee signals [YYYY-MM-DD]
-perpetual employee operations
-perpetual employee engineering-setup|article-published|article-window JSON_FILE
-perpetual employee retry-draft DRAFT_ID
-perpetual employee schedule-topics PROJECT_ID HH:MM|off
-perpetual employee wechat-topics PROJECT_ID [YYYY-MM-DD]
+const usage = `perpetua employee start [PORT]
+perpetua employee backup DIRECTORY
+perpetua employee verify-backup DIRECTORY
+perpetua employee restore-backup BUNDLE NEW_DIRECTORY
+perpetua employee recovery-status DIRECTORY
+perpetua employee recovery-check DIRECTORY
+perpetua employee command COMMAND_JSON
+perpetua employee status
+perpetua employee ideas|inbox
+perpetua employee schema [owner-command|owner-message|owner-message-confirmation|node-event|fixture-source-event]
+perpetua employee sources
+perpetua employee ingest SOURCE_ID EVENT_JSON
+perpetua employee audit|events|reports|briefs|finance|feedback|observations|attention|memories [AFTER_SEQUENCE]
+perpetua employee experiment-assessments [AFTER_SEQUENCE]
+perpetua employee publication-reach [AFTER_SEQUENCE]
+perpetua employee wechat-read JSON_FILE
+perpetua employee wechat-reads [AFTER_SEQUENCE]
+perpetua employee wechat-backfills [AFTER_SEQUENCE]
+perpetua employee wechat-reach [AFTER_SEQUENCE]
+perpetua employee owner-message|confirm-owner-message JSON_FILE
+perpetua employee owner-messages [AFTER_SEQUENCE]
+perpetua employee export-project PROJECT_ID
+perpetua employee discover-projects
+perpetua employee import-projects all|WORKSPACE...
+perpetua employee workspace-settings
+perpetua employee set-project-roots ROOT...|none
+perpetua employee set-session-reuse-days DAYS
+perpetua employee pin-session PROJECT_ID codex|claude|dsh SESSION_ID
+perpetua employee unpin-session PROJECT_ID
+perpetua employee push-signals JSON_FILE
+perpetua employee push-knowleaf KNOWLEAF_DB
+perpetua employee signals [YYYY-MM-DD]
+perpetua employee operations
+perpetua employee engineering-setup|article-published|article-window JSON_FILE
+perpetua employee retry-draft DRAFT_ID
+perpetua employee schedule-topics PROJECT_ID HH:MM|off
+perpetua employee wechat-topics PROJECT_ID [YYYY-MM-DD]
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
@@ -186,13 +187,14 @@ async function start(path: string, port: number, ownerId: string, token: string)
       const settings = governance.workspaceSettings(ownerId);
       return (await discover(settings.roots, governance.projectWorkspaces(ownerId).map(project => project.workspace))).workspaces;
     };
+    const rootProjects = new RootProjects(governance, ownerId, discover);
     const delivery = new EngineeringDelivery(storage.db, governance, ownerId, () => agents.agentFor('engineering'), checkQuota);
     const patrol = new EngineeringPatrol(storage.db, governance, ownerId, { discover: ownWorkspaces, delivery });
     const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
     const secretary = new SecretaryAgent(storage.db, governance, ownerId, { checkQuota, agent: () => agents.agentFor('secretary'),
       workspace: join(directory, 'secretary'), discover: ownWorkspaces,
       notify: process.env.PERPETUA_NOTIFY === '0' ? async () => {} : undefined });
-    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery,
+    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
@@ -200,7 +202,8 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const closed = once(server, 'close');
     print({ kind: 'employee.listening', address: server.address() });
     if (stopping) server.close();
-    const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal)];
+    const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal),
+      () => rootProjects.due()];
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
     observers.push(signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
       signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), signal => delivery.next(signal), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
@@ -440,7 +443,7 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
       route = `${action}?after=${encodeURIComponent(argument ?? '0')}`;
       break;
     default:
-      throw new Error('Unknown employee command. Run perpetual employee --help.');
+      throw new Error('Unknown employee command. Run perpetua employee --help.');
   }
   const response = await fetch(`http://127.0.0.1:${port}/v1/${route}`, { ...request,
     signal: AbortSignal.timeout(action === 'wechat-topics' ? 11 * 60_000 : action === 'wechat-read' ? 12_000 : action.endsWith('-projects') ? 30_000 : 10_000) });

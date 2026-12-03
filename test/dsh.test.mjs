@@ -14,9 +14,9 @@ import { Store } from '../dist/store.js';
 
 const content = 'written by a real adapter file tool\n';
 const modes = [
-  {adapter: 'dsh', title: 'DSH headless', binary: process.env.PERPETUAL_TEST_DSH_BIN},
-  {adapter: 'acp', title: 'DSH ACP', binary: process.env.PERPETUAL_TEST_DSH_BIN, args: ['--profile','acp']},
-  {adapter: 'claude', title: 'Claude Code', binary: process.env.PERPETUAL_TEST_CLAUDE_BIN, args: ['--allowedTools','Write']},
+  {adapter: 'dsh', title: 'DSH headless', binary: process.env.PERPETUA_TEST_DSH_BIN},
+  {adapter: 'acp', title: 'DSH ACP', binary: process.env.PERPETUA_TEST_DSH_BIN, args: ['--profile','acp']},
+  {adapter: 'claude', title: 'Claude Code', binary: process.env.PERPETUA_TEST_CLAUDE_BIN, args: ['--allowedTools','Write']},
 ];
 for (const {adapter, title, binary, args} of modes) {
   test(`real ${title} completes an approved task using a local provider fixture`,
@@ -26,7 +26,7 @@ for (const {adapter, title, binary, args} of modes) {
 }
 
 async function testAdapter(t, adapter, binary, args) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(),'perpetual-dsh-')));
+  const root = realpathSync(mkdtempSync(join(tmpdir(),'perpetua-dsh-')));
   const ws = join(root, 'workspace');
   const db = join(root, 'state.sqlite');
   mkdirSync(ws);
@@ -84,9 +84,9 @@ child.once('exit', (code, signal) => { process.exitCode = signal ? 1 : (code ?? 
   const baseURL = 'http://127.0.0.1:' + provider.address().port;
   const env = {
     ...process.env,
-    [`PERPETUAL_${adapter.toUpperCase()}_BIN`]: executable,
-    PERPETUAL_DB: db,
-    PERPETUAL_API_TOKEN: 'local-test-dashboard-token-value',
+    [`PERPETUA_${adapter.toUpperCase()}_BIN`]: executable,
+    PERPETUA_DB: db,
+    PERPETUA_API_TOKEN: 'local-test-dashboard-token-value',
     DSH_HOME: join(root, 'dsh'),
     DEEPSEEK_API_KEY: 'fixture-key-only',
     DEEPSEEK_BASE_URL: baseURL,
@@ -128,9 +128,9 @@ child.once('exit', (code, signal) => { process.exitCode = signal ? 1 : (code ?? 
 }
 
 test('cancelling a real DSH turn preserves the session and prevents replay after worker restart', {
-  skip: !process.env.PERPETUAL_TEST_DSH_BIN || process.platform === 'win32', timeout: 20_000,
+  skip: !process.env.PERPETUA_TEST_DSH_BIN || process.platform === 'win32', timeout: 20_000,
 }, async t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(),'perpetual-cancel-dsh-')));
+  const root = realpathSync(mkdtempSync(join(tmpdir(),'perpetua-cancel-dsh-')));
   const workspace = join(root,'workspace');
   const db = join(root,'state.sqlite');
   mkdirSync(workspace);
@@ -147,8 +147,8 @@ test('cancelling a real DSH turn preserves the session and prevents replay after
   const store = new Store(db);
   const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
   const env = {
-    ...process.env, PERPETUAL_DSH_BIN:process.env.PERPETUAL_TEST_DSH_BIN,
-    PERPETUAL_DB:db, DSH_HOME:join(root,'dsh'),
+    ...process.env, PERPETUA_DSH_BIN:process.env.PERPETUA_TEST_DSH_BIN,
+    PERPETUA_DB:db, DSH_HOME:join(root,'dsh'),
     DEEPSEEK_API_KEY:'fixture-key-only',
     DEEPSEEK_BASE_URL:'http://127.0.0.1:' + provider.address().port,
   };

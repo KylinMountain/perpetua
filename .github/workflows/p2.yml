@@ -26,5 +26,5 @@ jobs:
       - name: Verify the real DSH executable and Cordis bridge
         run: |
           npm install --prefix "$RUNNER_TEMP/dsh" --ignore-scripts --no-save @deepseek-ai/dsh@0.2.1-alpha.2
-          PERPETUAL_TEST_DSH_BIN="$RUNNER_TEMP/dsh/node_modules/.bin/dsh" \
-          PERPETUAL_TEST_SUPERAGENT_DIR="$RUNNER_TEMP/dsh-superagent" pnpm test
+          PERPETUA_TEST_DSH_BIN="$RUNNER_TEMP/dsh/node_modules/.bin/dsh" \
+          PERPETUA_TEST_SUPERAGENT_DIR="$RUNNER_TEMP/dsh-superagent" pnpm test

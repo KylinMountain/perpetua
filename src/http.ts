@@ -173,7 +173,7 @@ function respond(res: ServerResponse, status: number, type: string, body: string
 }
 
 export function http(store: Store, token: string, port: number, scope?: BridgeScope) {
-  if (token.length < 24) throw new Error('PERPETUAL_API_TOKEN must contain at least 24 characters');
+  if (token.length < 24) throw new Error('PERPETUA_API_TOKEN must contain at least 24 characters');
   integer(port, 'port', 0, 65535);
   const hash = (value: string) => createHash('sha256').update(value).digest();
   const expected = hash('Bearer ' + token);

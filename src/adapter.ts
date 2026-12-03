@@ -70,7 +70,7 @@ const fake: Adapter = {
 function start(command: string, args: string[], dispatch: Dispatch) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith('PERPETUAL_')) delete env[key];
+    if (key.startsWith('PERPETUA_')) delete env[key];
   }
   return spawn(command, args, {
     cwd: dispatch.workspace,
@@ -185,7 +185,7 @@ function acp(command: string): Adapter {
       child.once('error', () => { spawnFailed = true; });
       child.stdin.on('error', () => {});
       const exited = new Promise<void>(resolveExit => child.once('close', () => resolveExit()));
-      const peer = client({name: 'Perpetual'})
+      const peer = client({name: 'Perpetua'})
         .onRequest(methods.client.session.requestPermission, () => ({outcome: {outcome: 'cancelled'}}))
         .onNotification(methods.client.session.update, () => {})
         // Node's and the SDK's Web Stream declarations differ on the EOF record.
@@ -242,7 +242,7 @@ function acp(command: string): Adapter {
 export function configuredAdapters(env = process.env): Map<AdapterName, Adapter> {
   const adapters = new Map<AdapterName, Adapter>([['fake', fake]]);
   for (const name of ['dsh', 'codex', 'claude', 'acp', 'codex-acp', 'claude-acp'] as const) {
-    const command = env[`PERPETUAL_${name.toUpperCase().replace('-', '_')}_BIN`];
+    const command = env[`PERPETUA_${name.toUpperCase().replace('-', '_')}_BIN`];
     if (!command) continue;
     if (!isAbsolute(command)) throw new Error(`Adapter ${name} requires an absolute executable path`);
     adapters.set(name, name === 'dsh' || name === 'codex' || name === 'claude'

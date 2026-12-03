@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Perpetual",
+  "productName": "Perpetua",
   "version": "0.1.0",
-  "identifier": "com.kylinmountain.perpetual",
+  "identifier": "com.kylinmountain.perpetua",
   "app": {
     "windows": [],
     "security": {
@@ -11,7 +11,7 @@
   },
   "bundle": {
     "active": true,
-    "publisher": "Perpetual",
+    "publisher": "Perpetua",
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
