@@ -11,6 +11,7 @@ import { dshCredentialsPatch, dshHeadlessArgs } from './agents.js';
 import type { Governance } from './governance.js';
 import type { TopicAgent } from './operations.js';
 import { formatter, isQuiet, localTime } from './owner-attention.js';
+import { NotificationDeliveries, NotificationDeliveryError, type NotificationTransport } from './notification-delivery.js';
 import type { DiscoveredWorkspace } from './project-discovery.js';
 import { secretarySchedule } from './secretary.js';
 
@@ -22,7 +23,7 @@ import { secretarySchedule } from './secretary.js';
 
 export type SecretaryTurn = (input: { agent: TopicAgent; workspace: string; prompt: string; sessionId: string | null;
   signal?: AbortSignal; record?: RecordUsage }) => Promise<{ text: string; sessionId: string | null } | undefined>;
-export type Notify = (title: string, body: string) => Promise<void>;
+export type Notify = NotificationTransport;
 export type SecretaryAgentConfig = {
   checkQuota?: CheckQuota;
   agent: () => TopicAgent | undefined;
@@ -31,6 +32,7 @@ export type SecretaryAgentConfig = {
   discover?: () => Promise<DiscoveredWorkspace[]>;
   turn?: SecretaryTurn;
   notify?: Notify;
+  notificationsEnabled?: () => boolean;
   now?: () => number;
 };
 
@@ -222,21 +224,43 @@ export const runSecretaryTurn: SecretaryTurn = async ({ agent, workspace, prompt
   return { text, sessionId: typeof thread === 'string' ? thread : sessionId };
 };
 
-// macOS shows a notification centre banner; Linux desktops use notify-send. Elsewhere nothing is shown.
-export const systemNotify: Notify = (title, body) => new Promise(resolve => {
-  const [bin, args] = process.platform === 'darwin'
-    ? ['osascript', ['-e', 'on run argv', '-e', 'display notification (item 2 of argv) with title (item 1 of argv)', '-e', 'end run', title, body]]
-    : process.platform === 'linux' ? ['notify-send', ['--', title, body]] : [undefined, []];
-  if (!bin) return resolve();
-  execFile(bin, args as string[], { timeout: 10_000 }, () => resolve());
-});
+type NotificationCommand = (bin: string, args: string[], done: (error: (Error & {
+  code?: string | number | null; signal?: string | null; killed?: boolean;
+}) | null) => void) => void;
+
+// A successful command only proves that the system channel accepted it, not that the Owner saw a banner.
+// The injectable command runner also lets tests exercise OS failures without showing real notifications.
+export function createSystemNotify(options: { platform?: NodeJS.Platform; execute?: NotificationCommand } = {}): Notify {
+  const platform = options.platform ?? process.platform;
+  const execute: NotificationCommand = options.execute ?? ((bin, args, done) => {
+    execFile(bin, args, { timeout: 10_000 }, error => done(error));
+  });
+  return (title, body) => new Promise((resolve, reject) => {
+    const command = platform === 'darwin'
+      ? { bin: 'osascript', args: ['-e', 'on run argv', '-e', 'display notification (item 2 of argv) with title (item 1 of argv)', '-e', 'end run', title, body] }
+      : platform === 'linux' ? { bin: 'notify-send', args: ['--', title, body] } : undefined;
+    if (!command) return reject(new NotificationDeliveryError('permanent', `notification_platform_unsupported: ${platform}`));
+    execute(command.bin, command.args, error => {
+      if (!error) return resolve();
+      // Do not persist the full command line: titles and bodies may contain private project information.
+      const detail = error.signal ?? error.code ?? error.name;
+      reject(new NotificationDeliveryError(error.killed || error.signal ? 'unknown' : 'retryable',
+        `notification_command_failed: ${command.bin} (${detail})`));
+    });
+  });
+}
+
+export const systemNotify: Notify = createSystemNotify();
 
 export class SecretaryAgent {
   private busy = false;
   private discovery: { at: number; workspaces: DiscoveredWorkspace[] } | undefined;
+  private readonly notifications: NotificationDeliveries;
 
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
-    private readonly config: SecretaryAgentConfig) {}
+    private readonly config: SecretaryAgentConfig) {
+    this.notifications = new NotificationDeliveries(db, ownerId, { now: () => this.now(), notify: config.notify ?? systemNotify });
+  }
 
   private now() { return (this.config.now ?? Date.now)(); }
 
@@ -583,47 +607,58 @@ export class SecretaryAgent {
 
   // --- Notifications --------------------------------------------------------------------------------------------
 
-  // Runtime observer: urgent department reports and new briefs become system notifications. A brief waits for its
-  // written paragraph, unless the secretary has no agent to write one. On first run only new entries are announced.
+  notificationDeliveries(limit = 50) { return this.notifications.list(limit); }
+
+  notificationAttempts(feedSequence: number) { return this.notifications.attempts(feedSequence); }
+
+  // Queue a deliberate retry; this does not send or bypass quiet hours. An unknown previous attempt may have shown.
+  retryNotification(feedSequence: number) { return this.notifications.retry(feedSequence); }
+
+  // Capturing the feed is independent of sending. Waiting briefs and failed deliveries never hold the feed cursor
+  // or a newer urgent notification. The durable queue owns retries, while this method renders live feed content.
   async notifyNext(): Promise<boolean> {
-    const cursor = this.db.prepare('SELECT last_sequence,last_immediate_sequence FROM secretary_notifications WHERE owner_id=?')
-      .get(this.ownerId);
-    if (!cursor) {
-      const last = Number(this.db.prepare('SELECT coalesce(max(sequence),0) AS sequence FROM secretary_feed WHERE owner_id=?')
-        .get(this.ownerId)?.sequence);
-      this.db.prepare('INSERT INTO secretary_notifications VALUES (?,?,?) ON CONFLICT DO NOTHING').run(this.ownerId, last, last);
-      return false;
-    }
-    const row = this.db.prepare(`SELECT sequence,kind,created_at FROM secretary_feed WHERE owner_id=?
-      AND ((kind='immediate' AND sequence>?) OR (kind IN ('morning','evening') AND sequence>?))
-      ORDER BY kind='immediate' DESC,sequence LIMIT 1`)
-      .get(this.ownerId, cursor.last_immediate_sequence, cursor.last_sequence) as { sequence: number; kind: string; created_at: number } | undefined;
-    if (!row) return false;
-    const save = () => {
-      const column = row.kind === 'immediate' ? 'last_immediate_sequence' : 'last_sequence';
-      this.db.prepare(`UPDATE secretary_notifications SET ${column}=? WHERE owner_id=?`).run(row.sequence, this.ownerId);
-    };
-    // Nothing pops up during quiet hours; what arrived then is in the workbench, not replayed when they end.
+    if (this.notifications.capture().initialized) return false;
+    const recovered = this.notifications.recover();
     const { policy } = secretarySchedule(this.db, this.ownerId);
-    if (isQuiet(policy, localTime(formatter(policy.time_zone), this.now()).minute)) {
-      save();
-      return true;
+    const format = formatter(policy.time_zone);
+    const quiet = isQuiet(policy, localTime(format, this.now()).minute);
+    for (const row of this.notifications.ready()) {
+      if (this.config.notificationsEnabled?.() === false) {
+        if (this.notifications.suppress(row.feedSequence, 'disabled')) return true;
+        continue;
+      }
+      // Quiet hours are an explicit terminal skip, not a delivery error to replay in a burst next morning.
+      if (quiet || isQuiet(policy, localTime(format, row.feedCreatedAt).minute)) {
+        if (this.notifications.suppress(row.feedSequence, 'quiet_hours')) return true;
+        continue;
+      }
+      const entry = this.governance.secretaryFeed(this.ownerId, row.feedSequence - 1, 1).entries.find(item => item.sequence === row.feedSequence);
+      const reports = entry && 'reports' in entry ? entry.reports : [];
+      if (!reports.length) {
+        if (this.notifications.suppress(row.feedSequence, 'empty')) return true;
+        continue;
+      }
+      let title: string;
+      let body: string;
+      if (row.kind === 'immediate') {
+        const report = reports[0];
+        // A durable retry can outlive the decision it originally asked the Owner to make.
+        if (report.decision && report.state !== 'open') {
+          if (this.notifications.suppress(row.feedSequence, 'decision_not_open')) return true;
+          continue;
+        }
+        title = report.decision ? `${departments[report.department]}需要你定一件事` : `${departments[report.department]}有急事`;
+        body = report.summary;
+      } else {
+        const note = this.notes([row.feedSequence]);
+        const waiting = !note.has(row.feedSequence) && this.config.agent() && this.now() - row.feedCreatedAt < 10 * 60_000;
+        if (waiting) continue;
+        const decisions = reports.filter(report => report.decision && report.state === 'open').length;
+        title = row.kind === 'morning' ? '秘书早报' : '秘书日报';
+        body = note.get(row.feedSequence) ?? `${reports.length} 件事${decisions ? `，${decisions} 件要你定` : ''}。`;
+      }
+      if (await this.notifications.send(row.feedSequence, { title, body })) return true;
     }
-    const entry = this.governance.secretaryFeed(this.ownerId, row.sequence - 1, 1).entries.find(item => item.sequence === row.sequence);
-    const reports = entry && 'reports' in entry ? entry.reports : [];
-    const notify = (title: string, body: string) => (this.config.notify ?? systemNotify)(title, body).catch(() => {});
-    if (row.kind === 'immediate') {
-      const report = reports[0];
-      if (report) await notify(report.decision ? `${departments[report.department]}需要你定一件事` : `${departments[report.department]}有急事`, report.summary);
-    } else if (reports.length) {
-      const note = this.notes([row.sequence]);
-      const waiting = !note.has(row.sequence) && this.config.agent() && this.now() - row.created_at < 10 * 60_000;
-      if (waiting) return false;
-      const decisions = reports.filter(report => report.decision && report.state === 'open').length;
-      const fallback = `${reports.length} 件事${decisions ? `，${decisions} 件要你定` : ''}。`;
-      await notify(row.kind === 'morning' ? '秘书早报' : '秘书日报', note.get(row.sequence) ?? fallback);
-    }
-    save();
-    return true;
+    return recovered;
   }
 }

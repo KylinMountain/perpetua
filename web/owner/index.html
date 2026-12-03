@@ -73,6 +73,7 @@
         </div>
         <aside><section><h2>今天</h2><div id="today"></div></section>
           <section><h2>进行中</h2><div id="running"></div></section>
+          <section><h2>通知投递</h2><div id="notification-deliveries"></div></section>
           <section><h2>秘书记得</h2><div id="secretary-memory" class="memory muted">还没有记下什么。</div></section></aside>
       </div>
       <div class="route" id="employees" hidden>
@@ -108,6 +109,23 @@
             <p class="empty" id="projects-empty">暂无项目。</p>
             <details id="quiet-projects" hidden><summary id="quiet-summary"></summary><div id="quiet-list"></div></details>
           </section>
+          <details id="engineering-setup-panel" class="card work-panel" hidden>
+            <summary>设置工程目标与验收</summary>
+            <form id="engineering-setup" class="dialog-form" method="post">
+              <label>项目 <select id="engineering-project" required></select></label>
+              <label>本次目标 <textarea id="engineering-goal" rows="3" maxlength="500" required></textarea></label>
+              <label>验收测试路径 <input id="engineering-check" maxlength="240" placeholder="如 test/acceptance.test.mjs" spellcheck="false"></label>
+              <p class="muted">测试必须已存在于项目内，使用 Node 测试运行器。未设置测试时，产物会标记为待验证。</p>
+              <label>推进方式 <select id="engineering-mode"><option value="once">执行一次</option><option value="bounded">失败后在原目标内修复</option></select></label>
+              <div id="engineering-bounds" class="actions" hidden>
+                <label>最多调用（含首轮） <input id="engineering-attempts" type="number" min="2" max="10" value="3" required></label>
+                <label>授权有效期（小时） <input id="engineering-hours" type="number" min="1" max="168" value="24" required></label>
+              </div>
+              <p class="muted">提交后生成秘书确认卡。确认后按此范围推进；测试通过、授权过期或次数用尽时停止。</p>
+              <button>生成执行确认</button>
+            </form>
+          </details>
+          <section class="work-panel"><h2>执行与验收</h2><div id="engineering-deliveries"></div></section>
         </div>
         <aside><section><h2>员工工单</h2><div id="dev-team-jobs"></div></section><section><h2>本周</h2><div id="dev-summary"></div></section>
           <section><h2>研发部规则</h2><div id="dev-rules"></div><a href="#/settings/agents">查看设置</a></section></aside>
@@ -118,13 +136,14 @@
           <h2 id="channel-title" class="section-title">公众号流水线</h2>
           <div class="board">
             <section><h3>选题库</h3><div id="topic-pool"></div></section>
-            <section><h3>在做</h3><p class="empty">暂无进行中的内容。</p></section>
+            <section><h3>在做与待验证</h3><div id="ops-work"></div></section>
             <section><h3>等你确认</h3><div id="ops-pending"></div></section>
             <section><h3>已发布</h3><div id="published"></div></section>
           </div>
           <section id="fixture-publications" hidden>
             <h2 class="section-title">其他渠道的模拟发布</h2><div id="fixture-pending"></div>
           </section>
+          <section class="work-panel"><h2>草稿箱与公开文章</h2><div id="ops-publications"></div></section>
         </div>
         <aside><section><h2>发布复盘</h2><div id="reach"></div><div id="article-windows"></div></section></aside>
       </div>
@@ -239,6 +258,20 @@
     <h2 id="session-title">续接会话</h2><p id="session-note"></p>
     <textarea id="command" rows="3" readonly aria-label="续接命令"></textarea>
     <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button><button type="button" id="copy-command">复制命令</button></form>
+  </dialog>
+  <dialog id="article-link-dialog" aria-labelledby="article-link-title">
+    <h2 id="article-link-title">关联已公开发布的文章</h2>
+    <p id="article-link-draft" class="muted"></p>
+    <form id="article-link-form" class="dialog-form" method="post">
+      <label>公众号账号标识 <input id="article-account" required maxlength="128" autocomplete="off"></label>
+      <label>文章 ID <input id="article-id" required pattern="[0-9]{1,24}_[0-9]{1,8}" placeholder="如 123456789_1" autocomplete="off"></label>
+      <label>实际发布时间（本地时间） <input id="article-published-at" type="datetime-local" step="1" required></label>
+      <label>同类文章分组 <input id="article-cohort" required maxlength="100" placeholder="如 技术实践"></label>
+      <label>公开文章链接（可选） <input id="article-url" type="url" placeholder="https://mp.weixin.qq.com/s/..." autocomplete="off"></label>
+      <label>确认依据 <textarea id="article-note" rows="3" maxlength="500" required placeholder="说明在哪里核实了文章已公开发布及发布时间"></textarea></label>
+      <p id="article-window-note" class="muted">此处记录你的人工确认。后续按公众号统计日读取发表日、第 3 日、第 7 日的数据。</p>
+      <div class="actions"><button type="submit">记录发布关联</button><button type="button" class="secondary" id="article-link-cancel">取消</button></div>
+    </form>
   </dialog>
 </body>
 </html>

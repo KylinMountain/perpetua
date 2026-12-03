@@ -1513,6 +1513,90 @@ const migrations = [
   ) STRICT;
   `,
   `
+  ALTER TABLE engineering_delivery ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE engineering_delivery ADD COLUMN retry_at INTEGER;
+  ALTER TABLE engineering_delivery ADD COLUMN wait_reason TEXT;
+  CREATE TABLE engineering_delivery_attempts (
+    owner_id TEXT NOT NULL, report_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+    agent TEXT NOT NULL, session_id TEXT, resulting_session_id TEXT,
+    context TEXT NOT NULL CHECK(json_valid(context)), state TEXT NOT NULL,
+    evidence TEXT CHECK(evidence IS NULL OR json_valid(evidence)),
+    started_at INTEGER NOT NULL, finished_at INTEGER,
+    PRIMARY KEY(owner_id,report_id,attempt),
+    FOREIGN KEY(owner_id,report_id) REFERENCES engineering_delivery(owner_id,report_id)
+  ) STRICT;
+  CREATE TABLE operations_draft_jobs (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK(stage IN ('write','review')),
+    state TEXT NOT NULL CHECK(state IN ('pending','running','waiting','blocked','complete')),
+    retry_at INTEGER, reason TEXT, revision INTEGER NOT NULL DEFAULT 0, title TEXT,
+    updated_at INTEGER NOT NULL, PRIMARY KEY(owner_id,draft_id)
+  ) STRICT;
+  CREATE TABLE content_reviews (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL, review_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('prepared','waiting','running','passed','rejected','unknown')),
+    agent TEXT NOT NULL, package_digest TEXT NOT NULL, upload_digest TEXT,
+    snapshot_json TEXT NOT NULL CHECK(json_valid(snapshot_json)),
+    result_json TEXT CHECK(result_json IS NULL OR json_valid(result_json)),
+    created_at INTEGER NOT NULL, finished_at INTEGER,
+    PRIMARY KEY(owner_id,review_id)
+  ) STRICT;
+  CREATE INDEX content_reviews_by_draft ON content_reviews(owner_id,draft_id,created_at);
+  CREATE TABLE article_publication_evidence (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('manual','external')),
+    reference TEXT NOT NULL, evidence_digest TEXT NOT NULL,
+    receipt_json TEXT NOT NULL CHECK(json_valid(receipt_json)),
+    recorded_at INTEGER NOT NULL,
+    window_policy TEXT NOT NULL CHECK(window_policy IN ('calendar','elapsed')),
+    PRIMARY KEY(owner_id,draft_id)
+  ) STRICT;
+  CREATE TABLE article_window_specs (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL, hours INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('calendar','elapsed')),
+    period_days INTEGER, stat_date TEXT, label TEXT NOT NULL,
+    PRIMARY KEY(owner_id,draft_id,hours)
+  ) STRICT;
+  CREATE TABLE secretary_notification_deliveries (
+    owner_id TEXT NOT NULL,
+    feed_sequence INTEGER NOT NULL REFERENCES secretary_feed(sequence),
+    kind TEXT NOT NULL CHECK(kind IN ('immediate','morning','evening')),
+    feed_created_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','sending','accepted','failed','suppressed','unknown')),
+    title TEXT, body TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0),
+    cycle_attempts INTEGER NOT NULL DEFAULT 0 CHECK(cycle_attempts>=0),
+    next_attempt_at INTEGER, last_error TEXT, suppression_reason TEXT, accepted_at INTEGER,
+    claim_token TEXT, lease_until INTEGER,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,feed_sequence)
+  );
+  CREATE INDEX secretary_notification_due
+    ON secretary_notification_deliveries(owner_id,state,next_attempt_at,feed_sequence);
+  CREATE TABLE secretary_notification_attempts (
+    owner_id TEXT NOT NULL, feed_sequence INTEGER NOT NULL,
+    attempt_no INTEGER NOT NULL CHECK(attempt_no>0),
+    attempt_id TEXT NOT NULL UNIQUE,
+    started_at INTEGER NOT NULL, finished_at INTEGER,
+    state TEXT NOT NULL CHECK(state IN ('sending','accepted','failed','unknown')),
+    error TEXT,
+    PRIMARY KEY(owner_id,feed_sequence,attempt_no),
+    FOREIGN KEY(owner_id,feed_sequence)
+      REFERENCES secretary_notification_deliveries(owner_id,feed_sequence)
+  );
+  `,
+  `
+  -- Earlier delivery code used done even without an acceptance check. Keep the original
+  -- evidence and completion time, but only retain verified status with a saved passing check.
+  UPDATE engineering_delivery SET state='unverified'
+  WHERE state='done' AND CASE WHEN json_valid(goal) THEN
+    CASE WHEN json_type(goal,'$.check')='text' AND length(trim(json_extract(goal,'$.check')))>0
+      AND check_digest IS NOT NULL AND length(trim(check_digest))>0 THEN
+      CASE WHEN json_valid(evidence) THEN json_type(evidence,'$.passed')='true' ELSE 0 END
+    ELSE 0 END
+  ELSE 0 END IS NOT 1;
+  `,
+  `
   ALTER TABLE employees ADD COLUMN name TEXT;
   ALTER TABLE employees ADD COLUMN department TEXT;
   ALTER TABLE employees ADD COLUMN instructions TEXT NOT NULL DEFAULT '';
@@ -1572,6 +1656,16 @@ export class Storage {
             }
             if (readVersions().length !== versions.length) throw new Error('Database schema changed while opening. Retry.');
             const applied = new Set(versions);
+            // Employee PR previews used slots 52–53 before main shipped its responsibility-loop migrations.
+            const employeePreview = (versions.length === 52 || versions.length === 53) && !tables.some(row => row.name === 'engineering_delivery_attempts')
+              && db.prepare("SELECT 1 FROM pragma_table_info('engineering_delivery') WHERE name='employee_id'").get();
+            if (employeePreview) {
+              for (const version of versions.filter(v => v >= 52)) {
+                db.prepare('UPDATE schema_migrations SET version=? WHERE version=?').run(version + 2, version);
+                applied.delete(version);
+                applied.add(version + 2);
+              }
+            }
             // The Codex preview numbered its finance migration 38 before the
             // WeChat migrations were integrated. Preserve its rows and timestamp.
             if (versions.length === 38 && tables.some(row => row.name === 'codex_finance_usage_links')
@@ -1585,6 +1679,13 @@ export class Storage {
               db.exec(sql);
               db.prepare('INSERT INTO schema_migrations VALUES (?, ?)').run(index + 1, Date.now());
             }
+            // Main's v53 corrects automated completions without a passing check. A preview Owner
+            // could also explicitly accept an unchecked delivery. Their persisted review is authoritative.
+            if (employeePreview) db.exec(`UPDATE engineering_delivery AS j SET state='done'
+              WHERE j.employee_id IS NOT NULL AND j.state='unverified' AND EXISTS (
+                SELECT 1 FROM department_reports r WHERE r.owner_id=j.owner_id AND r.project_id=j.project_id
+                  AND r.report_id='review-' || j.report_id || CASE WHEN j.attempt=1 THEN '' ELSE '-' || j.attempt END
+                  AND json_extract(r.body,'$.kind')='result' AND json_extract(r.body,'$.causationId')=j.report_id)`);
             if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('SQLite migration violated a foreign key');
           });
         } finally {

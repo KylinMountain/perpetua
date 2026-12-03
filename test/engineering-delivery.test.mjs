@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, rm, mkdir } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { mkdtemp, readFile, writeFile, rm, mkdir, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
-import { EngineeringDelivery, engineeringScope } from '../dist/core/engineering-delivery.js';
+import { EngineeringDelivery, engineeringScope, runDeliveryAgent } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
+import { departmentCall, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 
 const checkSource = "import test from 'node:test'; import assert from 'node:assert/strict'; import value from './value.mjs'; test('value',()=>assert.equal(value,1));";
 
@@ -20,21 +22,24 @@ async function fixture(t) {
   await writeFile(join(repo, 'value.mjs'), 'export default 0;');
   await writeFile(join(repo, 'value.test.mjs'), checkSource);
   const path = join(root, 'employee.sqlite');
-  const state = { storage: await Storage.open(path), calls: 0, agent: async () => {} };
+  const state = { storage: await Storage.open(path), calls: 0, agent: async () => {}, at: Date.now(), turns: [],
+    workspaces: [], quota: async () => {}, available: { codex: 'fixture-codex', claude: 'fixture-claude', dsh: 'fixture-dsh' } };
+  const now = () => state.at;
   t.after(() => state.storage.close());
   state.open = () => {
-    const g = new Governance(state.storage);
-    const delivery = new EngineeringDelivery(state.storage.db, g, 'owner', (kind = 'codex') => ({ kind, bin: 'fixture' }), undefined,
-      async (agent, workspace, prompt, _signal, record, started) => {
-        started?.();
-        state.lastRun = { prompt, kind: agent.kind, started };
+    const g = new Governance(state.storage, { now });
+    const delivery = new EngineeringDelivery(state.storage.db, g, 'owner', (kind = 'codex') => ({ kind, bin: 'fixture-' + kind }),
+      kind => state.quota(kind), async (agent, workspace, prompt, signal, record, turn) => {
+        turn.started?.();
+        state.lastRun = { prompt, kind: agent.kind, started: turn.started };
         state.calls++;
         assert.equal(workspace, repo);
-        assert.match(prompt, /不要修改 value\.test\.mjs/);
+        state.turns.push({ agent, prompt, turn });
         record('{"type":"turn.completed","usage":{"input_tokens":17,"output_tokens":8}}');
-        return state.agent(workspace);
-      });
-    return { g, delivery, patrol: new EngineeringPatrol(state.storage.db, g, 'owner', { discover: async () => [], delivery }) };
+        return state.agent(workspace, { agent, prompt, signal, turn });
+      }, undefined, now, { discover: async () => state.workspaces, agentFor: kind => state.available[kind]
+        ? { kind, bin: state.available[kind] } : undefined });
+    return { g, delivery, patrol: new EngineeringPatrol(state.storage.db, g, 'owner', { discover: async () => [], delivery, now }) };
   };
   state.reopen = async () => { state.storage.close(); state.storage = await Storage.open(path); return state.open(); };
   const opened = state.open();
@@ -54,11 +59,15 @@ async function approve(g, patrol, scope, delivery) {
 
 const scope = { projectId: 'demo', goal: 'value must be 1', check: 'value.test.mjs' };
 const job = (storage, id) => storage.db.prepare('SELECT * FROM engineering_delivery WHERE report_id=?').get(id);
+const finite = (state, maxAttempts = 3) => ({ ...scope, continuation: { maxAttempts, expiresAt: state.at + 86_400_000 } });
+const discovered = (repo, sessions) => ({ workspace: repo, title: 'demo', lastActiveAt: null, sources: [], git: null, sessions });
 
 test('the scope names a goal and an optional acceptance test, not a list of files', () => {
   assert.ok(engineeringScope.safeParse({ projectId: 'demo', goal: 'x' }).success);
   assert.equal(engineeringScope.safeParse({ ...scope, files: ['value.mjs'] }).success, false);
   assert.equal(engineeringScope.safeParse({ ...scope, check: '../outside.test.mjs' }).success, false);
+  assert.equal(engineeringScope.safeParse({ projectId: 'demo', goal: 'x', continuation: { maxAttempts: 2, expiresAt: 1 } }).success, false);
+  assert.equal(engineeringScope.safeParse({ ...scope, continuation: { maxAttempts: 100, expiresAt: 1 } }).success, false);
 });
 
 test('one approval lets the agent work in the project and the unchanged check accepts it', async t => {
@@ -76,6 +85,54 @@ test('one approval lets the agent work in the project and the unchanged check ac
   assert.match(g.departmentReports('owner', 0).at(-1).summary, /独立验收通过[\s\S]*fix-value/);
   assert.equal(JSON.parse(state.storage.db.prepare('SELECT usage FROM department_calls').get().usage)[0].input_tokens, 17);
   assert.equal(await delivery.next(), false);
+});
+
+test('preparing another scope leaves the approved job intact until the new Owner choice is applied', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  state.agent = async workspace => { await writeFile(join(workspace, 'value.mjs'), 'export default 1;'); return '修复完成'; };
+  await delivery.setup(scope);
+  const first = g.departmentReports('owner', 0).at(-1).reportId;
+  assert.equal(delivery.spec('demo'), null, 'an unapproved proposal is not the installed scope');
+  await delivery.setup(scope);
+  assert.equal(g.departmentReports('owner', 0).at(-1).reportId, first, 'the same pending proposal is idempotent');
+  const approved = await approve(g, patrol, scope, delivery);
+  const nextScope = { ...scope, goal: 'another goal awaiting approval' };
+  await delivery.setup(nextScope);
+  const offered = g.departmentReports('owner', 0).at(-1).reportId;
+  assert.deepEqual(delivery.spec('demo'), scope);
+  assert.equal(job(state.storage, approved).state, 'queued');
+  assert.equal(job(state.storage, offered).state, 'offered');
+
+  const reopened = await state.reopen();
+  assert.deepEqual(reopened.delivery.spec('demo'), scope, 'proposal and approved scope remain separate across restart');
+  await reopened.delivery.next();
+  assert.equal(job(state.storage, approved).state, 'done');
+  assert.equal(job(state.storage, offered).state, 'offered');
+  assert.equal(state.calls, 1);
+  assert.equal(await reopened.delivery.next(), false, 'the proposed goal is never dispatched without a choice');
+
+  assert.equal(reopened.g.command('owner', { version: 1, projectId: 'demo', expectedVersion: reopened.g.status('owner')[0].version,
+    commandId: 'approve-replacement', type: 'RecordProjectDirective',
+    payload: { kind: 'choose', sourceReportId: offered, payload: { optionId: 'continue' } } }).verdict, 'allow');
+  assert.ok(reopened.patrol.applyAnswers());
+  assert.deepEqual(reopened.delivery.spec('demo'), nextScope);
+  assert.equal(job(state.storage, offered).state, 'queued');
+});
+
+test('a stale approved proposal cannot replace the installed scope after the project changes', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  await approve(g, patrol, scope, delivery);
+  await delivery.setup({ ...scope, goal: 'new scope' });
+  const offered = g.departmentReports('owner', 0).at(-1).reportId;
+  for (const [commandId, payload] of [
+    ['choose-new-scope', { kind: 'choose', sourceReportId: offered, payload: { optionId: 'continue' } }],
+    ['change-before-apply', { kind: 'continue', payload: { constraint: 'project changed before dispatch' } }],
+  ]) assert.equal(g.command('owner', { version: 1, projectId: 'demo', expectedVersion: g.status('owner')[0].version,
+    commandId, type: 'RecordProjectDirective', payload }).verdict, 'allow');
+  assert.ok(patrol.applyAnswers());
+  assert.equal(job(state.storage, offered).state, 'blocked');
+  assert.deepEqual(delivery.spec('demo'), scope);
+  assert.equal(state.calls, 0);
 });
 
 test('a changed acceptance test or a failing one blocks the delivery', async t => {
@@ -108,6 +165,371 @@ test('after a restart an interrupted delivery is only checked, never sent to the
   assert.ok(await reopened.delivery.next());
   assert.equal(job(state.storage, id).state, 'done');
   assert.equal(state.calls, 1);
+});
+
+test('a normal agent return without a check remains explicitly unverified', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  state.agent = async () => '我完成了';
+  const id = await approve(g, patrol, { projectId: 'demo', goal: 'prepare a design' }, delivery);
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'unverified');
+  const report = g.departmentReports('owner', 0).at(-1);
+  assert.equal(report.kind, 'blocked');
+  assert.match(report.summary, /未配置独立验收，目标尚未确认达成/);
+  assert.equal(delivery.overview()[0].lastAttempt.state, 'unverified');
+  assert.equal(await delivery.next(), false);
+});
+
+test('an unrecognized agent return without a check stays unknown and is never replayed', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  state.agent = async () => undefined;
+  const id = await approve(g, patrol, { projectId: 'demo', goal: 'prepare a design' }, delivery);
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(delivery.overview()[0].lastAttempt.state, 'unknown');
+  assert.equal(state.storage.db.prepare('SELECT state FROM department_calls').get().state, 'unknown');
+  const report = g.departmentReports('owner', 0).at(-1);
+  assert.equal(report.kind, 'blocked');
+  assert.match(report.summary, /未提供可识别的完成回执.*执行结果未知/);
+  assert.doesNotMatch(report.summary, /收到执行输出/);
+  assert.equal(await delivery.next(), false);
+  const reopened = await state.reopen();
+  assert.equal(await reopened.delivery.next(), false);
+  assert.equal(state.calls, 1);
+});
+
+test('an already passing check stops before any call and does not claim a new delivery', async t => {
+  const { repo, state, g, delivery, patrol } = await fixture(t);
+  await writeFile(join(repo, 'value.mjs'), 'export default 1;');
+  const id = await approve(g, patrol, finite(state), delivery);
+  await delivery.next();
+  assert.equal(state.calls, 0);
+  assert.equal(job(state.storage, id).state, 'done');
+  assert.equal(JSON.parse(job(state.storage, id).evidence).phase, 'before_execution');
+  assert.match(g.departmentReports('owner', 0).at(-1).summary, /不将既有结果计作本轮新交付/);
+});
+
+test('one finite approval repairs a failed check using its evidence and stops as soon as it passes', async t => {
+  const { repo, state, g, delivery, patrol } = await fixture(t);
+  state.agent = async (workspace, { turn }) => {
+    if (state.calls === 1) return { text: '第一次尝试仍有问题', sessionId: 'owned-session' };
+    assert.equal(turn.context.previousAttempt.attempt, 1);
+    assert.equal(turn.context.previousAttempt.evidence.passed, false);
+    assert.match(turn.context.previousAttempt.evidence.output, /fail 1/);
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return { text: '根据上一轮验收修复了 value', sessionId: 'owned-session' };
+  };
+  const id = await approve(g, patrol, finite(state), delivery);
+  const approval = g.departmentReports('owner', 0).find(report => report.reportId === id);
+  assert.match(approval.decision.options[0].cost, /最多 3 次/);
+  assert.match(approval.decision.options[0].consequence, /到期.*通过立即停止/);
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'queued');
+  state.workspaces = [discovered(repo, [{ tool: 'codex', sessionId: 'owned-session', title: null, lastActiveAt: state.at, path: repo }])];
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'done');
+  assert.equal(state.calls, 2);
+  assert.equal(state.turns[1].turn.sessionId, 'owned-session');
+  assert.equal(await delivery.next(), false);
+  const attempts = state.storage.db.prepare('SELECT attempt,state,context,evidence FROM engineering_delivery_attempts ORDER BY attempt').all();
+  assert.deepEqual(attempts.map(row => row.state), ['failed_check', 'verified']);
+  assert.equal(JSON.parse(attempts[1].context).previousAttempt.evidence.checkDigest, JSON.parse(attempts[0].evidence).checkDigest);
+  assert.equal(delivery.overview()[0].attempts, 2);
+});
+
+test('finite repair stops at its approved call count, and a queued round survives a restart', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  state.agent = async () => '还没修好';
+  const id = await approve(g, patrol, finite(state, 2), delivery);
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'queued');
+  const reopened = await state.reopen();
+  await reopened.delivery.next();
+  assert.equal(state.calls, 2);
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.match(reopened.g.departmentReports('owner', 0).at(-1).summary, /已用完本次授权的 2 次调用/);
+  assert.equal(await reopened.delivery.next(), false);
+});
+
+test('interruption only verifies current files and never starts the next repair automatically', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  const controller = new AbortController();
+  state.agent = async () => { controller.abort(); throw new Error('process interrupted'); };
+  const id = await approve(g, patrol, finite(state), delivery);
+  await delivery.next(controller.signal);
+  assert.equal(job(state.storage, id).state, 'running');
+  const reopened = await state.reopen();
+  assert.equal(job(state.storage, id).state, 'interrupted');
+  await reopened.delivery.next();
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(state.calls, 1);
+  assert.match(reopened.g.departmentReports('owner', 0).at(-1).summary, /不自动重新派发/);
+  assert.equal(await reopened.delivery.next(), false);
+});
+
+test('daily call admission waits durably and resumes the same approved job after the local day changes', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  setCallLimit(state.storage.db, 'owner', 'engineering', 1);
+  await departmentCall(state.storage.db, 'owner', null, 'engineering', 'codex', undefined, async () => 'previous call', () => state.at);
+  state.agent = async workspace => { await writeFile(join(workspace, 'value.mjs'), 'export default 1;'); return 'fixed'; };
+  const id = await approve(g, patrol, scope, delivery);
+  await delivery.next();
+  const waiting = job(state.storage, id);
+  assert.equal(waiting.state, 'awaiting_resource');
+  assert.equal(waiting.attempt_count, 0);
+  assert.equal(state.calls, 0);
+  assert.ok(waiting.retry_at > state.at);
+  assert.equal(await delivery.next(), false);
+  const reopened = await state.reopen();
+  assert.equal(await reopened.delivery.next(), false);
+  state.at = waiting.retry_at + 1;
+  await reopened.delivery.next();
+  assert.equal(state.calls, 1);
+  assert.equal(job(state.storage, id).state, 'done');
+  assert.equal(job(state.storage, id).attempt_count, 1);
+});
+
+test('provider admission is retryable only before invocation; unknown execution is not replayed', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  state.quota = async () => { throw new DepartmentUnavailable('quota_unknown', state.at + 60_000); };
+  const id = await approve(g, patrol, finite(state), delivery);
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'awaiting_resource');
+  assert.equal(job(state.storage, id).attempt_count, 0);
+  state.at += 60_000;
+  state.quota = async () => {};
+  state.agent = async () => { throw new DepartmentUnavailable('a callback cannot safely request replay', state.at + 60_000); };
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(state.calls, 1);
+  state.at += 60_000;
+  assert.equal(await delivery.next(), false);
+});
+
+test('a pinned session keeps its own agent even when a newer session uses another tool', async t => {
+  const { repo, state, g, delivery, patrol } = await fixture(t);
+  state.workspaces = [discovered(repo, [
+    { tool: 'codex', sessionId: 'newer-codex', title: 'latest', lastActiveAt: state.at, path: repo },
+    { tool: 'claude', sessionId: 'pinned-claude', title: 'pinned', lastActiveAt: state.at - 10 * 86_400_000, path: repo },
+  ])];
+  g.pinSession('owner', 'demo', { tool: 'claude', sessionId: 'pinned-claude' });
+  const checked = [];
+  state.quota = async kind => { checked.push(kind); };
+  state.agent = async (workspace, { agent, turn }) => {
+    assert.equal(agent.kind, 'claude');
+    assert.equal(turn.sessionId, 'pinned-claude');
+    assert.equal(turn.context.session.reason, 'pinned');
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return { text: 'fixed', sessionId: 'pinned-claude' };
+  };
+  await approve(g, patrol, scope, delivery);
+  await delivery.next();
+  assert.deepEqual(checked, ['claude']);
+  assert.equal(delivery.overview()[0].lastAttempt.agent, 'claude');
+  assert.equal(delivery.overview()[0].lastAttempt.resultingSessionId, 'pinned-claude');
+});
+
+test('a missing pin starts with source-labelled project context instead of pretending to resume it', async t => {
+  const { repo, state, g, delivery, patrol } = await fixture(t);
+  state.workspaces = [discovered(repo, [])];
+  g.pinSession('owner', 'demo', { tool: 'claude', sessionId: 'missing-session' });
+  state.agent = async (workspace, { turn, prompt }) => {
+    assert.equal(turn.sessionId, null);
+    assert.equal(turn.context.session.mode, 'new');
+    assert.equal(turn.context.session.missingPin.sessionId, 'missing-session');
+    assert.equal(turn.context.project.id, 'demo');
+    assert.ok(turn.context.sources.some(source => source.startsWith('project:demo@')));
+    assert.match(turn.context.digest, /^[a-f0-9]{64}$/);
+    assert.match(prompt, /带来源的项目状态，不是新的授权/);
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return { text: 'fixed from context', sessionId: 'replacement-session' };
+  };
+  await approve(g, patrol, scope, delivery);
+  await delivery.next();
+  assert.equal(delivery.overview()[0].lastAttempt.resultingSessionId, 'replacement-session');
+});
+
+test('an unavailable pinned tool is not silently replaced with the default agent', async t => {
+  const { repo, state, g, delivery, patrol } = await fixture(t);
+  state.workspaces = [discovered(repo, [{ tool: 'claude', sessionId: 'pinned', title: null, lastActiveAt: state.at, path: repo }])];
+  g.pinSession('owner', 'demo', { tool: 'claude', sessionId: 'pinned' });
+  delete state.available.claude;
+  const id = await approve(g, patrol, scope, delivery);
+  await delivery.next();
+  assert.equal(state.calls, 0);
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.match(g.departmentReports('owner', 0).at(-1).summary, /未改用其他工具/);
+});
+
+test('an unrelated project edit lets the running call finish, but blocks the next attempt', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  state.agent = async workspace => {
+    assert.equal(g.command('owner', { version: 1, projectId: 'demo', expectedVersion: g.status('owner')[0].version,
+      commandId: 'changed-while-running', type: 'RecordProjectDirective', payload: { kind: 'continue', payload: { constraint: 'new note' } } }).verdict, 'allow');
+    await new Promise(resolve => setTimeout(resolve, 300));
+    if (state.calls === 1) return 'not yet';
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return 'fixed';
+  };
+  const id = await approve(g, patrol, finite(state), delivery);
+  await delivery.next();
+  assert.equal(state.calls, 1);
+  const attempt = delivery.overview()[0].lastAttempt;
+  assert.equal(attempt.state, 'failed_check');
+  assert.equal(job(state.storage, id).state, 'queued');
+  await delivery.next();
+  assert.equal(state.calls, 1);
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.match(g.departmentReports('owner', 0).at(-1).summary, /项目版本/);
+});
+
+test('pausing the project cancels the running call', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  state.agent = async (_workspace, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    state.storage.db.prepare("UPDATE projects SET state='paused' WHERE id='demo'").run();
+  });
+  const id = await approve(g, patrol, finite(state), delivery);
+  await delivery.next();
+  assert.equal(state.calls, 1);
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(delivery.overview()[0].lastAttempt.state, 'unknown');
+  assert.equal(await delivery.next(), false);
+});
+
+test('a session started outside the workspace is not resumed there; one inside is resumed in its own directory', async t => {
+  const { repo, state, g, delivery, patrol } = await fixture(t);
+  const worktree = await mkdtemp(join(tmpdir(), 'perpetua-worktree-'));
+  t.after(() => rm(worktree, { recursive: true, force: true }));
+  const sub = join(repo, 'packages', 'app');
+  await mkdir(sub, { recursive: true });
+  state.workspaces = [discovered(repo, [{ tool: 'claude', sessionId: 'from-worktree', title: null, lastActiveAt: state.at, path: worktree }])];
+  state.agent = async (_workspace, { agent, turn }) => {
+    assert.equal(agent.kind, 'codex');
+    assert.equal(turn.sessionId, null);
+    assert.equal(turn.cwd, undefined);
+    assert.equal(turn.context.session.reason, 'session_outside_workspace');
+    return 'not fixed';
+  };
+  await approve(g, patrol, scope, delivery);
+  await delivery.next();
+  assert.equal(state.calls, 1);
+
+  state.workspaces = [discovered(repo, [{ tool: 'claude', sessionId: 'from-subdirectory', title: null, lastActiveAt: state.at, path: sub }])];
+  state.agent = async (workspace, { agent, turn }) => {
+    assert.equal(agent.kind, 'claude');
+    assert.equal(turn.sessionId, 'from-subdirectory');
+    assert.equal(turn.cwd, realpathSync(sub));
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return 'fixed';
+  };
+  await approve(g, patrol, { ...scope, goal: 'resume in the subdirectory' }, delivery);
+  await delivery.next();
+  assert.equal(state.calls, 2);
+  assert.equal(delivery.overview()[0].state, 'done');
+});
+
+test('a repair attempt that passes on the next pre-check is credited to the earlier call', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  state.agent = async workspace => {
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return 'fixed';
+  };
+  // The first acceptance run fails once (for example a flaky check); the work is already there before attempt two.
+  let checks = 0;
+  const { runCheck } = await import('../dist/core/engineering-delivery.js');
+  const id = await approve(g, patrol, finite(state), delivery);
+  delivery.check = async (workspace, check, signal) => ++checks === 2 ? { passed: false, output: 'flaky' } : runCheck(workspace, check, signal);
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'queued');
+  await delivery.next();
+  assert.equal(state.calls, 1);
+  assert.equal(job(state.storage, id).state, 'done');
+  assert.match(g.departmentReports('owner', 0).at(-1).summary, /第 1 次调用结束时.*复核已通过/);
+});
+
+test('an interrupted call is still checked after its finite authorization expires', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  const id = await approve(g, patrol, finite(state), delivery);
+  const controller = new AbortController();
+  state.agent = async workspace => {
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    controller.abort();
+    throw new Error('process interrupted');
+  };
+  await delivery.next(controller.signal);
+  assert.equal(job(state.storage, id).state, 'running');
+  state.at += 2 * 86_400_000;
+  const reopened = await state.reopen();
+  assert.equal(job(state.storage, id).state, 'interrupted');
+  await reopened.delivery.next();
+  assert.equal(job(state.storage, id).state, 'done');
+  assert.equal(JSON.parse(job(state.storage, id).evidence).phase, 'recovery');
+});
+
+test('scope, project version, expiry and a changed frozen check stop later attempts', async t => {
+  const { repo, state, g, delivery, patrol } = await fixture(t);
+  state.agent = async () => 'still failing';
+  let id = await approve(g, patrol, finite(state), delivery);
+  await delivery.next();
+  await writeFile(join(repo, 'value.test.mjs'), checkSource + '\n// changed');
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(state.calls, 1);
+
+  await writeFile(join(repo, 'value.test.mjs'), checkSource);
+  id = await approve(g, patrol, { ...finite(state), goal: 'retry with an explicit expiry' }, delivery);
+  await delivery.next();
+  state.at += 86_400_000;
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(state.calls, 2);
+  assert.match(g.departmentReports('owner', 0).at(-1).summary, /已到期/);
+
+  id = await approve(g, patrol, { ...finite(state), goal: 'respect project directives' }, delivery);
+  state.agent = async () => {
+    const result = g.command('owner', { version: 1, projectId: 'demo', expectedVersion: g.status('owner')[0].version,
+      commandId: 'new-instruction', type: 'RecordProjectDirective', payload: { kind: 'continue', payload: { constraint: 'changed' } } });
+    assert.equal(result.verdict, 'allow');
+    return 'I returned after the project version changed';
+  };
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'queued');
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(state.calls, 3);
+  assert.match(g.departmentReports('owner', 0).at(-1).summary, /项目版本/);
+
+  id = await approve(g, patrol, { ...finite(state), goal: 'original finite scope' }, delivery);
+  await approve(g, patrol, { ...scope, goal: 'a newly approved replacement scope' }, delivery);
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(state.calls, 3);
+});
+
+test('the real CLI wrapper uses the repository-supported resume arguments and captures session receipts', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perpetua-agent-args-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bin = join(root, 'fake-agent');
+  await writeFile(bin, `#!${process.execPath}\nimport { writeFileSync } from 'node:fs';
+const args = process.argv.slice(2); writeFileSync('args.json', JSON.stringify(args));
+process.stdin.resume(); process.stdin.on('end', () => {
+  if (args.includes('--profile')) console.log(JSON.stringify({type:'final',reason:{kind:'completed'},text:'ok',sessionId:'reported-dsh'}));
+  else if (args.includes('--output-format')) console.log(JSON.stringify({is_error:false,result:'ok',session_id:'reported-claude'}));
+  else { console.log(JSON.stringify({type:'thread.started',thread_id:'reported-codex'})); console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'ok'}})); }
+});\n`);
+  await chmod(bin, 0o755);
+  for (const kind of ['codex', 'claude', 'dsh']) {
+    const recorded = [];
+    const reply = await runDeliveryAgent({ kind, bin }, root, 'do the approved work', undefined, () => {},
+      { sessionId: 'prior-' + kind, context: {}, recordSession: id => recorded.push(id) });
+    const args = JSON.parse(await readFile(join(root, 'args.json'), 'utf8'));
+    const flag = kind === 'codex' ? 'resume' : kind === 'claude' ? '--resume' : '--session-id';
+    assert.equal(args[args.indexOf(flag) + 1], 'prior-' + kind);
+    assert.equal(args.includes('--no-session-persistence'), false);
+    assert.equal(reply.sessionId, 'reported-' + kind);
+    assert.deepEqual(recorded, ['reported-' + kind]);
+  }
 });
 
 test('a named employee claims once, uses their runtime and submits to the Owner for review', async t => {
@@ -179,7 +601,7 @@ test('returned delivery carries evidence across runtimes and fences prior review
 test('continuation preserves the original acceptance test and rejects an unconfirmed exit', async t => {
   const { repo, state, delivery, g, patrol } = await fixture(t);
   const employeeId = delivery.team.save({ name: '研发', department: 'engineering', runtime: 'codex', instructions: '' });
-  state.agent = () => writeFile(join(repo,'value.mjs'),'export default 1;');
+  state.agent = async () => { await writeFile(join(repo,'value.mjs'),'export default 1;'); return '已处理'; };
   const reportId = await approve(g, patrol, { ...scope, employeeId }, delivery);
   await delivery.next();
   assert.ok(delivery.review({ reportId, accepted: false, note: '补充说明' }));
@@ -192,5 +614,5 @@ test('continuation preserves the original acceptance test and rejects an unconfi
   await delivery.next();
   assert.equal(state.calls, 1);
   assert.equal(job(state.storage,reportId).state, 'blocked');
-  assert.match(job(state.storage,reportId).detail, /验收文件已变化/);
+  assert.match(job(state.storage,reportId).detail, /验收文件.*被改动/);
 });

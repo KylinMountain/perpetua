@@ -288,7 +288,7 @@ test('Owner assigns a named employee from the roster and reviews their delivery'
     payload: { title: '导出工具', workspace: directory } });
   storage.db.exec("UPDATE projects SET state='active' WHERE id='demo'");
   const delivery = new EngineeringDelivery(storage.db,g,owner,(kind = 'codex') => ({ kind, bin: 'fixture' }), undefined,
-    async (_agent,_workspace,_prompt,_signal,_record,started) => { started(); return '已提交导出修复'; });
+    async (_agent,_workspace,_prompt,_signal,_record,turn) => { turn.started(); return '已提交导出修复'; });
   const patrol = new EngineeringPatrol(storage.db,g,owner,{ discover: async () => [], delivery });
   const token = 'fixture-desktop-team-control';
   const server = controlServer(g,{ ownerId: owner, token, delivery });

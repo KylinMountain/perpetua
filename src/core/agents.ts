@@ -7,7 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { codexEnvironment, codexQuotaCeiling } from './codex-quota.js';
-import { callDepartments, callLimits, setCallLimit } from './resource-budget.js';
+import { callDepartments, callLimits, DepartmentUnavailable, setCallLimit } from './resource-budget.js';
 
 // Which local agent CLI each department step uses, and how much of each agent's subscription quota is left.
 // Owners choose per step in the workbench settings; environment variables only name the CLI binaries.
@@ -26,6 +26,7 @@ export const agentRoles = {
   secretary: { label: '秘书', department: null, step: null, supported: ['dsh', 'claude', 'codex'], fallback: 'dsh', wired: true },
   'operations.topics': { label: '选题', department: 'operations', step: 'topics', supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
   'operations.writer': { label: '写稿', department: 'operations', step: 'writer', supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
+  'operations.reviewer': { label: '审稿', department: 'operations', step: 'reviewer', supported: ['codex', 'claude', 'dsh'], fallback: 'codex', wired: true },
   // A project with a recent or pinned session continues in that session's own tool; this only names the tool for
   // a new session.
   engineering: { label: '新会话', department: 'engineering', step: null, supported: ['codex', 'claude', 'dsh'], fallback: 'codex', wired: true },
@@ -283,7 +284,11 @@ export class AgentRoster {
     await this.refreshQuotas(false, [kind]);
     const reading = this.quotas.get(kind);
     if (!reading || this.now() - reading.observedAt >= quotaFreshMs || !reading.windows.length ||
-        reading.blocked || reading.windows.some(window => window.usedPercent >= (kind === 'codex' ? codexQuotaCeiling : 100))) throw new Error('供应商额度未知或已耗尽');
+        reading.blocked || reading.windows.some(window => window.usedPercent >= (kind === 'codex' ? codexQuotaCeiling : 100))) {
+      // The CLI's displayed reset label is not a reliable timestamp. Recheck its read-only quota at
+      // the cache boundary; no model call is made while the allowance remains unknown or exhausted.
+      throw new DepartmentUnavailable('provider_quota', this.now() + quotaFreshMs, '供应商额度未知或已耗尽');
+    }
   }
 
   overview() {

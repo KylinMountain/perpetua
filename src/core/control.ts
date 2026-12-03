@@ -105,6 +105,10 @@ export function controlServer(governance: Governance, config: {
     if (!config.secretary) throw new RequestError(404, 'secretary_unavailable');
     return config.secretary;
   };
+  const delivery = () => {
+    if (!config.delivery) throw new RequestError(404, 'engineering_unavailable');
+    return config.delivery;
+  };
   const hosts = () => {
     if (!config.hosts) throw new RequestError(404, 'hosts_unavailable');
     return config.hosts;
@@ -266,6 +270,13 @@ export function controlServer(governance: Governance, config: {
         return message ? json(response, 200, { message, messages: secretary().messages() })
           : json(response, 409, { error: 'secretary_action_unavailable' });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/secretary/notifications/retry') {
+        const { feedSequence } = z.strictObject({ feedSequence: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) })
+          .parse(await body(request));
+        const result = secretary().retryNotification(feedSequence);
+        return result ? json(response, 200, { delivery: result })
+          : json(response, 409, { error: 'notification_not_retryable' });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/hosts') {
         return hosts().add(await body(request))
           ? json(response, 200, await hosts().overview()) : json(response, 400, { error: 'invalid_host' });
@@ -320,7 +331,7 @@ export function controlServer(governance: Governance, config: {
         return json(response, ok ? 200 : 409, { ok: Boolean(ok) });
       }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/scope') {
-        const ok = await config.delivery?.setup(await body(request));
+        const ok = await delivery().setup(await body(request));
         return json(response, ok ? 200 : 404, { ok: Boolean(ok) });
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/schedule') {
@@ -358,11 +369,23 @@ export function controlServer(governance: Governance, config: {
           return json(response, 200, { day, timeZone, signals: operations().signals(day) });
         }
         if (url.pathname === '/v1/operations') return json(response, 200, operations().overview());
+        if (url.pathname === '/v1/engineering') {
+          const projectId = url.searchParams.get('projectId');
+          return json(response, 200, { deliveries: delivery().overview(projectId === null ? undefined : id.parse(projectId)) });
+        }
         if (url.pathname === '/v1/agents') return json(response, 200, agents().overview());
         if (url.pathname === '/v1/skills') return json(response, 200, await scanSkills(skills()));
         if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
         if (url.pathname === '/v1/secretary/messages') return json(response, 200, { messages: secretary().messages() });
         if (url.pathname === '/v1/secretary/memory') return json(response, 200, { session: secretary().session(), memory: await secretary().memory() });
+        if (url.pathname === '/v1/secretary/notifications') {
+          return json(response, 200, { deliveries: secretary().notificationDeliveries() });
+        }
+        const notification = /^\/v1\/secretary\/notifications\/([1-9][0-9]*)\/attempts$/.exec(url.pathname);
+        if (notification) {
+          const feedSequence = z.number().int().positive().max(Number.MAX_SAFE_INTEGER).parse(Number(notification[1]));
+          return json(response, 200, { attempts: secretary().notificationAttempts(feedSequence) });
+        }
         switch (url.pathname) {
           case '/v1/status':
             return json(response, 200, {

@@ -50,7 +50,7 @@ async function setup(t, options = {}) {
       if (reply === undefined || reply === null) return;
       return { text: reply, sessionId: input.sessionId ?? 'sess-' + ++sessions };
     },
-    notify: async (title, body) => { notices.push([title, body]); } });
+    notify: options.notify ?? (async (title, body) => { notices.push([title, body]); }) });
   const context = name => readFile(join(workspace, 'context', name), 'utf8');
   return { storage, kernel, secretary, clock, report, prompts, turns, replies, notices, workspace, context,
     setAgent: value => { agent = value; } };
@@ -246,6 +246,175 @@ test('a brief is still announced with counts when the agent writes nothing', asy
   assert.equal(await secretary.writeBrief(), true);
   assert.equal(await secretary.notifyNext(), true);
   assert.deepEqual(notices, [['秘书早报', '1 件事，1 件要你定。']]);
+});
+
+test('a failed urgent notification does not block the next report and is retried from its durable queue', async t => {
+  let failFirst = true;
+  const accepted = [];
+  const { storage, secretary, clock, report } = await setup(t, { notify: async (title, body) => {
+    if (body === '第一件事' && failFirst) { failFirst = false; throw new Error('desktop unavailable'); }
+    accepted.push([title, body]);
+  } });
+  await secretary.notifyNext();
+  report('alpha', { kind: 'risk', urgency: 'now', summary: '第一件事' });
+  report('gamma', { kind: 'risk', urgency: 'now', summary: '第二件事' });
+  assert.equal(await secretary.notifyNext(), true);
+  const failed = secretary.notificationDeliveries().find(row => row.attempts === 1);
+  assert.deepEqual([failed.state, failed.lastError, failed.nextAttemptAt], ['pending', 'desktop unavailable', clock.value + 30_000]);
+  assert.ok(storage.db.prepare('SELECT last_immediate_sequence FROM secretary_notifications').get().last_immediate_sequence > failed.feedSequence,
+    'the feed cursor has already captured the second notification without losing the first');
+  assert.equal(await secretary.notifyNext(), true);
+  assert.deepEqual(accepted.map(item => item[1]), ['第二件事']);
+  assert.equal(await secretary.notifyNext(), false);
+  clock.value += 30_000;
+  assert.equal(await secretary.notifyNext(), true);
+  assert.deepEqual(accepted.map(item => item[1]), ['第二件事', '第一件事']);
+  assert.deepEqual(secretary.notificationAttempts(failed.feedSequence).map(row => row.state), ['failed', 'accepted']);
+  assert.equal(secretary.retryNotification(failed.feedSequence), undefined);
+});
+
+for (const [kind, state] of [['decision', 'answered'], ['decision', 'expired'], ['decision', 'superseded'], ['stalled', 'answered']]) {
+  test(`a failed immediate ${kind} notification is suppressed after its decision is ${state}`, async t => {
+    let calls = 0;
+    const accepted = [];
+    const notify = async (title, body) => {
+      if (++calls === 1) throw new Error('desktop unavailable');
+      accepted.push([title, body]);
+    };
+    const { storage, kernel, secretary, clock, report, workspace } = await setup(t, { agent: null, notify });
+    assert.equal(await secretary.notifyNext(), false);
+    const reportId = 'retry-decision';
+    assert.equal(report('alpha', { reportId, factKey: 'retry-fact', kind, urgency: 'now', summary: '要推送吗？',
+      decision: decision(clock.value + (state === 'expired' ? 30_000 : day)) }).status, 'recorded');
+    assert.equal(await secretary.notifyNext(), true);
+    const pending = secretary.notificationDeliveries()[0];
+    assert.deepEqual([pending.state, pending.attempts, pending.nextAttemptAt], ['pending', 1, clock.value + 30_000]);
+
+    if (state === 'answered') {
+      assert.equal(kernel.command('owner', { version: 1, commandId: 'answer-before-retry', projectId: 'alpha',
+        expectedVersion: kernel.status('owner').find(project => project.id === 'alpha').version,
+        type: 'RecordProjectDirective', payload: { kind: 'choose', sourceReportId: reportId, payload: { optionId: 'hold' } },
+      }).verdict, 'allow');
+    } else if (state === 'superseded') {
+      assert.equal(report('alpha', { factKey: 'retry-fact', kind: 'result', urgency: 'digest', summary: '已改为先不发。' }).status, 'recorded');
+    }
+    clock.value += 30_000;
+    assert.equal(kernel.departmentReports('owner', 0).find(item => item.reportId === reportId).state, state);
+    const live = kernel.secretaryFeed('owner', pending.feedSequence - 1, 1).entries[0];
+    assert.equal(live.reports.length, state === 'superseded' ? 0 : 1, 'superseded reports are removed from live feed content');
+
+    const restarted = new SecretaryAgent(storage.db, kernel, 'owner', {
+      now: () => clock.value, workspace, agent: () => undefined, notify,
+    });
+    assert.equal(await restarted.notifyNext(), true);
+    const suppressed = restarted.notificationDeliveries()[0];
+    assert.deepEqual([suppressed.state, suppressed.suppressionReason, suppressed.nextAttemptAt, suppressed.acceptedAt],
+      ['suppressed', state === 'superseded' ? 'empty' : 'decision_not_open', null, null]);
+    assert.deepEqual([suppressed.attempts, suppressed.cycleAttempts, suppressed.title, suppressed.body, suppressed.lastError],
+      [1, 1, pending.title, pending.body, 'desktop unavailable'], 'suppression preserves the original failed attempt');
+    assert.deepEqual(restarted.notificationAttempts(pending.feedSequence).map(item => item.state), ['failed']);
+    assert.equal(restarted.retryNotification(pending.feedSequence), undefined, 'a closed decision cannot be manually replayed');
+    clock.value += 120_000;
+    assert.equal(await restarted.notifyNext(), false, 'terminal suppression removes future retry work');
+    assert.equal(calls, 1);
+    assert.deepEqual(accepted, []);
+  });
+}
+
+for (const kind of ['decision', 'stalled', 'result']) {
+  test(`a current immediate ${kind} notification is retried after a transport failure and secretary restart`, async t => {
+    let calls = 0;
+    const accepted = [];
+    const notify = async (title, body) => {
+      if (++calls === 1) throw new Error('desktop unavailable');
+      accepted.push([title, body]);
+    };
+    const { storage, kernel, secretary, clock, report, workspace } = await setup(t, { agent: null, notify });
+    await secretary.notifyNext();
+    assert.equal(report('alpha', { kind, urgency: 'now', summary: '新的进展。',
+      ...(kind === 'result' ? {} : { decision: decision(clock.value + day) }) }).status, 'recorded');
+    assert.equal(await secretary.notifyNext(), true);
+    const pending = secretary.notificationDeliveries()[0];
+    assert.deepEqual([pending.state, pending.attempts], ['pending', 1]);
+    clock.value += 30_000;
+    const restarted = new SecretaryAgent(storage.db, kernel, 'owner', {
+      now: () => clock.value, workspace, agent: () => undefined, notify,
+    });
+    assert.equal(await restarted.notifyNext(), true);
+    assert.deepEqual(accepted, [[kind === 'result' ? '运营部有急事' : '运营部需要你定一件事', '新的进展。']]);
+    const delivered = restarted.notificationDeliveries()[0];
+    assert.deepEqual([delivered.state, delivered.attempts, delivered.suppressionReason, delivered.acceptedAt],
+      ['accepted', 2, null, clock.value]);
+    assert.deepEqual(restarted.notificationAttempts(pending.feedSequence).map(item => item.state), ['failed', 'accepted']);
+    assert.equal(await restarted.notifyNext(), false);
+    assert.equal(calls, 2);
+  });
+}
+
+test('an urgent notification can be accepted while the secretary model is still writing a brief', async t => {
+  const { storage, kernel, clock, report, workspace, notices } = await setup(t);
+  let announceStarted;
+  let release;
+  const started = new Promise(resolve => { announceStarted = resolve; });
+  const secretary = new SecretaryAgent(storage.db, kernel, 'owner', {
+    now: () => clock.value, workspace, agent: () => ({ kind: 'dsh', bin: '/bin/dsh' }),
+    turn: async () => { announceStarted(); await new Promise(resolve => { release = resolve; }); return { text: '早报写好了。', sessionId: 'brief' }; },
+    notify: async (title, body) => { notices.push([title, body]); },
+  });
+  await secretary.notifyNext();
+  report('gamma', { kind: 'result', urgency: 'digest', summary: '选题已整理。' });
+  clock.value += 95 * 60_000;
+  kernel.produceDueSecretary();
+  const writing = secretary.writeBrief();
+  await started;
+  report('alpha', { kind: 'risk', urgency: 'now', summary: '主机断线。' });
+  assert.equal(await secretary.notifyNext(), true);
+  assert.deepEqual(notices, [['运营部有急事', '主机断线。']]);
+  assert.equal(await secretary.notifyNext(), false, 'the brief itself still waits for the model');
+  release();
+  assert.equal(await writing, true);
+  assert.equal(await secretary.notifyNext(), true);
+  assert.deepEqual(notices[1], ['秘书早报', '早报写好了。']);
+});
+
+test('a retry reaching quiet hours is explicitly suppressed and does not replay after the quiet period', async t => {
+  let calls = 0;
+  const { storage, secretary, clock, report } = await setup(t, { notify: async () => { calls++; throw new Error('desktop unavailable'); } });
+  await secretary.notifyNext();
+  report('alpha', { kind: 'risk', urgency: 'now', summary: '待处理。' });
+  await secretary.notifyNext();
+  const sequence = secretary.notificationDeliveries()[0].feedSequence;
+  storage.db.prepare('UPDATE owner_attention_policies SET quiet_start=?,quiet_end=? WHERE owner_id=?')
+    .run(7 * 60 + 1, 8 * 60, 'owner');
+  clock.value += 60_000;
+  assert.equal(await secretary.notifyNext(), true);
+  assert.deepEqual([secretary.notificationDeliveries()[0].state, secretary.notificationDeliveries()[0].suppressionReason],
+    ['suppressed', 'quiet_hours']);
+  assert.equal(calls, 1);
+  assert.equal(secretary.retryNotification(sequence), undefined, 'explicit quiet policy is not a failed transport');
+  clock.value += 2 * 3_600_000;
+  assert.equal(await secretary.notifyNext(), false);
+  assert.equal(calls, 1);
+  assert.equal(secretary.notificationAttempts(sequence).length, 1);
+});
+
+test('disabled notifications are explicitly suppressed without invoking a successful no-op transport', async t => {
+  const { storage, kernel, clock, report, workspace } = await setup(t);
+  let enabled = false;
+  let calls = 0;
+  const secretary = new SecretaryAgent(storage.db, kernel, 'owner', {
+    now: () => clock.value, workspace, agent: () => undefined, notificationsEnabled: () => enabled,
+    notify: async () => { calls++; },
+  });
+  await secretary.notifyNext();
+  report('alpha', { kind: 'risk', urgency: 'now', summary: '留在工作台。' });
+  assert.equal(await secretary.notifyNext(), true);
+  const delivery = secretary.notificationDeliveries()[0];
+  assert.deepEqual([delivery.state, delivery.suppressionReason, delivery.attempts, delivery.acceptedAt], ['suppressed', 'disabled', 0, null]);
+  assert.deepEqual(secretary.notificationAttempts(delivery.feedSequence), []);
+  enabled = true;
+  assert.equal(await secretary.notifyNext(), false, 'enabling notifications does not replay explicitly suppressed history');
+  assert.equal(calls, 0);
 });
 
 test('the secretary is reached over the control API', async t => {

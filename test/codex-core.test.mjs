@@ -141,7 +141,14 @@ test('a Codex cost line links to metered evidence once and keeps its link across
   assert.equal(kernel.finance('other-owner', 0).length, 0);
 
   const originalTimestamp = storage.db.prepare('SELECT applied_at FROM schema_migrations WHERE version=40').get().applied_at;
-  storage.db.exec(`DROP TABLE secretary_feed;
+  storage.db.exec(`DROP TABLE secretary_notification_attempts;
+    DROP TABLE secretary_notification_deliveries;
+    DROP TABLE engineering_delivery_attempts;
+    DROP TABLE article_window_specs;
+    DROP TABLE article_publication_evidence;
+    DROP TABLE content_reviews;
+    DROP TABLE operations_draft_jobs;
+    DROP TABLE secretary_feed;
     DROP TABLE secretary_preferences;
     DROP TABLE project_directives;
     DROP TABLE department_report_receipts;
