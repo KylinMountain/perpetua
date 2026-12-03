@@ -2,10 +2,10 @@ import { ArticleFollowup } from './article-followup.js';
 import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
@@ -51,24 +51,6 @@ export function localDay(timestamp: number, timeZone: string) {
 function localMinute(timestamp: number, timeZone: string) {
   const parts = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(timestamp));
   return Number(parts.find(part => part.type === 'hour')?.value) * 60 + Number(parts.find(part => part.type === 'minute')?.value);
-}
-
-function executable(bin: string | undefined, name: string) {
-  if (!bin || !isAbsolute(bin)) throw new Error(name + ' must be an absolute CLI path');
-  const actual = realpathSync(bin);
-  if (!statSync(actual).isFile()) throw new Error(name + ' is not a file');
-  accessSync(actual, constants.X_OK);
-  return actual;
-}
-
-export function configuredTopicAgent(kind: string | undefined, bin: string | undefined): TopicAgent | undefined {
-  if (kind === undefined && bin === undefined) return;
-  if (kind !== 'claude' && kind !== 'codex') throw new Error('PERPETUA_TOPIC_AGENT must be claude or codex');
-  return { kind, bin: executable(bin, 'PERPETUA_TOPIC_AGENT_BIN') };
-}
-
-export function configuredWriter(bin: string | undefined): WriterAgent | undefined {
-  return bin === undefined ? undefined : { kind: 'claude', bin: executable(bin, 'PERPETUA_WRITER_BIN') };
 }
 
 export function topicPrompt(when: string, items: ReadingSignal[]) {

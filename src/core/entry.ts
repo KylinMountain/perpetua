@@ -27,7 +27,7 @@ import { HostRegistry } from './hosts.js';
 import { EngineeringPatrol } from './engineering.js';
 import { SecretaryAgent } from './secretary-agent.js';
 import { discoverWorkspaces } from './project-discovery.js';
-import { configuredTopicAgent, configuredWriter, Operations } from './operations.js';
+import { Operations } from './operations.js';
 import { defaultSkillDirectory } from './skills.js';
 import { knowLeafSignals } from './knowleaf.js';
 
@@ -74,7 +74,7 @@ PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANT
 PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJECT,
 PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT,
 PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN, PERPETUA_WORKSPACE_ROOT, PERPETUA_CODEX_BIN,
-PERPETUA_CLAUDE_BIN, ANTHROPIC_API_KEY, PERPETUA_TOPIC_AGENT, PERPETUA_TOPIC_AGENT_BIN, PERPETUA_WRITER_BIN,
+PERPETUA_CLAUDE_BIN, ANTHROPIC_API_KEY,
 PERPETUA_AGENT_CLAUDE_BIN, PERPETUA_AGENT_CODEX_BIN, PERPETUA_AGENT_DSH_BIN, DSH_HOME, PERPETUA_SSH_CONFIG`;
 
 function portNumber(value: string): number {
@@ -118,15 +118,11 @@ async function start(path: string, port: number, ownerId: string, token: string)
   const workspace = configuredWorkspaceSnapshot(ownerId, process.env.PERPETUA_WORKSPACE_ROOT);
   const codex = configuredCodexText(process.env.PERPETUA_CODEX_BIN);
   const claude = configuredClaudeText(process.env.PERPETUA_CLAUDE_BIN, process.env.ANTHROPIC_API_KEY);
-  const topicAgent = configuredTopicAgent(process.env.PERPETUA_TOPIC_AGENT, process.env.PERPETUA_TOPIC_AGENT_BIN);
-  const writer = configuredWriter(process.env.PERPETUA_WRITER_BIN);
   const env = process.env;
   const agentBins = {
-    claude: locateAgent(env.PERPETUA_AGENT_CLAUDE_BIN ?? writer?.bin ?? (topicAgent?.kind === 'claude' ? topicAgent.bin : undefined)
-      ?? env.PERPETUA_CLAUDE_BIN, 'claude'),
-    codex: locateAgent(env.PERPETUA_AGENT_CODEX_BIN ?? (topicAgent?.kind === 'codex' ? topicAgent.bin : undefined)
-      ?? env.PERPETUA_CODEX_BIN, 'codex'),
-    dsh: locateAgent(env.PERPETUA_AGENT_DSH_BIN ?? env.PERPETUA_DSH_TEXT_BIN, 'dsh'),
+    claude: locateAgent(env.PERPETUA_AGENT_CLAUDE_BIN, 'claude'),
+    codex: locateAgent(env.PERPETUA_AGENT_CODEX_BIN, 'codex'),
+    dsh: locateAgent(env.PERPETUA_AGENT_DSH_BIN, 'dsh'),
   };
   const wechatAccount = process.env.PERPETUA_WECHAT_ACCOUNT_ID;
   const wechatToken = process.env.PERPETUA_WECHAT_ACCESS_TOKEN;
@@ -178,8 +174,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
     codex ? signal => readCodexQuota(codex, signal) : undefined);
     const discover = (roots: string[], projects: string[]) => discoverWorkspaces({
       home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots, projects });
-    const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins,
-      defaults: topicAgent ? { 'operations.topics': topicAgent.kind } : undefined });
+    const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins });
     storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
     const checkQuota = (kind: string) => agents.checkQuota(kind);
     const operations = new Operations(storage.db, governance, ownerId, { checkQuota, agentFor: step => agents.agentFor(step) });
