@@ -16,3 +16,5 @@ Owner 导入带来源摘要的反馈后，投诉、退款和对外承诺进入�
 WorkRequest: from/toRole, project, responsibility/goal, evidence, deliverable, criteria, deadline, cost, dependencies, risk。接收/拒绝/阻塞有持久状态；转换现有 Plan/Task，交接有验收，超时回经营轮次；依赖 DAG 禁环、委派深度/次数上限。独立 QA 隔离上下文和写权限。按责任贡献、质量、成本评价，不按派单数。
 
 本机交接支持同项目已登记请求作为依赖，每个请求最多八项依赖，最长链三层。接受凭据绑定单项请求，工作仍走同一派发、预算和验收路径。依赖项只有在截止前通过独立验收才放行下游。逾期取消未启动的派发并唤醒项目，迟到证据留存。M4 的真实 Adapter 交付、风险策略及跨角色协作仍按阶段验收。
+
+关于接单员工身份、秘书回执、跨 runtime 续办和工程并行恢复，见[员工工单设计提案](adr/002-employee-work-orders.md)。
