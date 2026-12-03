@@ -516,8 +516,11 @@ test('a decision that needs the Owner now is put to him in conversation, and his
   const recorded = report('alpha', { kind: 'decision', urgency: 'now', summary: '《DSH》写好了，要推送吗？', decision: decision(clock.value + day) });
   assert.equal(recorded.status, 'recorded');
   const reportId = storage.db.prepare("SELECT report_id FROM department_reports WHERE json_extract(body,'$.summary')=?").get('《DSH》写好了，要推送吗？').report_id;
+  report('beta', { kind: 'risk', urgency: 'now', summary: '发布主机连不上了。' });
   assert.equal(await secretary.speakNext(), true);
   assert.equal(await secretary.speakNext(), false, 'each report is raised once');
+  assert.equal(secretary.messages().filter(item => item.origin === 'department').length, 1, 'waiting reports are raised together');
+  assert.match(secretary.messages().at(-1).text, /\n运营部·BETA（beta）：发布主机连不上了。$/);
   replies.push('运营部问 DSH 那篇推不推送，部门推荐推送。推吗？');
   assert.equal(await secretary.answerNext(), true);
   assert.match(prompts[0], new RegExp('\\[部门汇报\\] 运营部·ALPHA（alpha）：《DSH》写好了，要推送吗？（等他定，汇报 ' + reportId + '：publish=推送'));
@@ -533,4 +536,26 @@ test('a decision that needs the Owner now is put to him in conversation, and his
   assert.equal(await secretary.answerNext(), true);
   assert.equal(new Set(storage.db.prepare('SELECT session_id FROM secretary_sessions').all().map(row => row.session_id)).size, 1);
   assert.deepEqual(kernel.projectDirectives('owner', 'alpha').map(item => [item.kind, item.payload.optionId]), [['choose', 'publish']]);
+});
+
+test('while the Owner has the secretary session open elsewhere, her turns wait instead of starting another session', async t => {
+  const { storage, secretary, clock, turns, replies } = await setup(t);
+  secretary.say('你好');
+  replies.push('你好。');
+  assert.equal(await secretary.answerNext(), true);
+  const session = storage.db.prepare('SELECT session_id FROM secretary_sessions').get().session_id;
+  secretary.say('今天有什么');
+  replies.push(() => { throw new Error(`Command failed\ndsh: session "${session}" is already owned by an active write handle`); });
+  assert.equal(await secretary.answerNext(), false);
+  assert.equal(secretary.messages().at(-1).state, 'thinking', 'the message keeps waiting');
+  assert.match(secretary.waiting(), /正在 DSH 里打开着/);
+  assert.equal(turns.length, 2, 'no second session was started');
+  assert.equal(await secretary.answerNext(), false, 'it does not hammer the locked session');
+  assert.equal(turns.length, 2);
+  clock.value += 30_000;
+  replies.push('今天两件事。');
+  assert.equal(await secretary.answerNext(), true);
+  assert.equal(turns.at(-1).sessionId, session, 'the same session carries on once it is free');
+  assert.equal(secretary.waiting(), null);
+  assert.equal(secretary.messages().at(-1).reply, '今天两件事。');
 });

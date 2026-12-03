@@ -63,6 +63,45 @@ function node(tag, text, className) {
   return item;
 }
 
+// The secretary writes light Markdown. It is rendered as DOM nodes, never as HTML, so report text cannot inject markup.
+function inline(parent, text) {
+  for (const part of text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/)) {
+    if (!part) continue;
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) parent.append(node('strong', part.slice(2, -2)));
+    else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) parent.append(node('code', part.slice(1, -1)));
+    else parent.append(document.createTextNode(part));
+  }
+  return parent;
+}
+
+function markdown(text, className) {
+  const root = node('div', undefined, 'markdown' + (className ? ' ' + className : ''));
+  let list = null;
+  let item = null;
+  let paragraph = null;
+  const close = () => { list = null; item = null; paragraph = null; };
+  for (const raw of String(text ?? '').split('\n')) {
+    const line = raw.trimEnd();
+    if (!line.trim()) { close(); continue; }
+    const heading = /^#{1,6}\s+(.*)$/.exec(line);
+    const bullet = /^\s*(?:[-*•–—]|\d+[.)、])\s+(.*)$/.exec(line);
+    if (heading) { close(); root.append(inline(node('p', undefined, 'markdown-heading'), heading[1])); continue; }
+    if (bullet) {
+      const ordered = /^\s*\d/.test(line);
+      if (!list || list.tagName !== (ordered ? 'OL' : 'UL')) { list = node(ordered ? 'ol' : 'ul'); root.append(list); }
+      item = inline(node('li'), bullet[1]);
+      list.append(item);
+      paragraph = null;
+      continue;
+    }
+    if (item && /^\s+/.test(raw)) { item.append(node('br')); inline(item, line.trim()); continue; }
+    list = null; item = null;
+    if (paragraph) { paragraph.append(node('br')); inline(paragraph, line); }
+    else { paragraph = inline(node('p'), line); root.append(paragraph); }
+  }
+  return root;
+}
+
 function button(text, click, className = 'secondary') {
   const item = node('button', text, className);
   item.type = 'button';
@@ -499,7 +538,7 @@ function secretaryTimeline() {
     const type = { morning: '早报', evening: '日报', immediate: '部门汇报' }[item.kind];
     const group = node('section', undefined, 'reply report-group');
     group.append(node('p', type + ' · ' + date(item.createdAt), 'muted'));
-    if (item.note) group.append(node('p', item.note, 'brief-note'));
+    if (item.note) group.append(markdown(item.note, 'brief-note'));
     group.append(...reports.map(reportCard));
     return [[item.createdAt, group]];
   });
@@ -541,17 +580,21 @@ function publicationCard(item, className) {
 
 const actionStates = { done: '已执行', denied: '没执行', dismissed: '不用了', expired: '已过期，要做就再跟秘书说一次' };
 
+// What the secretary was handed carries project and option ids for her tools; the Owner reads only the words.
+const noteText = text => text.split('\n').map(line => line.replace(/（等他定，汇报 [^）]*）$/, '').replace(/（[\w.-]+）：/, '：')).join('\n');
+
 function secretaryChat() {
   return (snapshot.secretaryChat?.messages ?? []).flatMap(message => {
     // Department reports and briefs are not the Owner's words; they show as small notes above what she says about them.
     const items = [[message.createdAt, message.origin === 'owner' ? node('p', message.text, 'owner-message')
-      : node('p', message.text, (message.origin === 'event' ? 'event-note' : 'department-report') + ' muted')]];
+      : node('p', noteText(message.text), (message.origin === 'event' ? 'event-note' : 'department-report') + ' muted')]];
     if (message.state === 'thinking') {
-      items.push([message.createdAt + 1, node('p', message.origin === 'department' ? '秘书在看部门交上来的事…' : '秘书正在想…', 'reply muted')]);
+      items.push([message.createdAt + 1, node('p', snapshot.secretaryChat?.waiting
+        ?? (message.origin === 'department' ? '秘书在看部门交上来的事…' : '秘书正在想…'), 'reply muted')]);
       return items;
     }
     const reply = node('section', undefined, 'reply secretary-reply');
-    reply.append(node('p', message.reply, message.state === 'failed' ? 'muted' : undefined));
+    reply.append(markdown(message.reply, message.state === 'failed' ? 'muted' : undefined));
     // What she did during the turn, as plain notes. Nothing here waits for a click.
     for (const action of message.actions) {
       const row = node('div', undefined, 'secretary-action');

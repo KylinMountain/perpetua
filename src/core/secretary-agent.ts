@@ -53,6 +53,9 @@ const discoveryFreshMs = 5 * 60_000;
 const proposalTtlMs = dayMs;
 // A session this long is retired; memory.md carries what matters into the next one.
 const maxTurns = 200;
+const busyRetryMs = 20_000;
+const busyError = /already owned by an active write handle|session.*(is )?(locked|in use)/i;
+class SessionBusy extends Error { constructor() { super('秘书的会话正在另一个窗口里打开着'); } }
 const projectStates: Record<string, string> = { active: '推进中', draft: '安静', paused: '暂停', stopped: '不再推进' };
 const departments: Record<string, string> = { engineering: '研发部', operations: '运营部', lab: '实验室' };
 const reportKinds: Record<string, string> = { accepted: '接单', review: '待评审', result: '进展', decision: '待定', blocked: '卡住', stalled: '停滞', risk: '风险' };
@@ -402,13 +405,20 @@ export class SecretaryAgent {
   }
 
   private async agentTurn(agent: TopicAgent, prompt: string, signal?: AbortSignal): Promise<string | undefined> {
+    if (this.busySince !== null && this.now() - this.busyCheckedAt < busyRetryMs) throw new SessionBusy();
     const saved = this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
       { agent: string; session_id: string; turns: number } | undefined;
     const current = saved && saved.agent === agent.kind && saved.turns < maxTurns ? saved.session_id : null;
     const run = (sessionId: string | null) => departmentCall(this.db, this.ownerId, null, 'secretary', agent.kind, this.config.checkQuota,
       record => (this.config.turn ?? runSecretaryTurn)({ agent, record, workspace: this.config.workspace,
-      prompt: sessionId ? prompt : `先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。\n\n${prompt}`, sessionId, signal }).catch(() => undefined), () => this.now());
+      prompt: sessionId ? prompt : `先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。\n\n${prompt}`, sessionId, signal })
+      .catch(error => { if (sessionId && busyError.test(String((error as Error)?.message))) busy = true; return undefined; }), () => this.now());
+    let busy = false;
     let result = await run(current);
+    // The Owner has this session open in the agent's own app, which holds its write lock. Starting another session would
+    // split the conversation, so the turn waits until he closes it.
+    if (!result && busy) { this.busyCheckedAt = this.now(); this.busySince ??= this.now(); throw new SessionBusy(); }
+    this.busySince = null;
     if (!result && current && !signal?.aborted) result = await run(null);
     if (!result) return;
     if (result.sessionId) {
@@ -560,6 +570,15 @@ export class SecretaryAgent {
   }
 
   // Runtime observer: a finished piece of work the secretary handed over comes back to it as a message to relay.
+  private busySince: number | null = null;
+  private busyCheckedAt = 0;
+
+  /** Why the secretary's turns are waiting, if they are. */
+  waiting() {
+    return this.busySince === null ? null
+      : '秘书的会话正在 DSH 里打开着，被那个窗口占用。在 DSH 里关掉这个会话，她就接着回你。';
+  }
+
   relayNext(): Promise<boolean> {
     const row = this.db.prepare(`SELECT j.report_id,j.project_id,j.goal,j.state,j.detail,j.worktree,p.title FROM engineering_delivery j
       JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE j.owner_id=? AND j.requested_session IS NOT NULL
@@ -579,19 +598,22 @@ export class SecretaryAgent {
   // is put to him in conversation by the secretary instead of waiting as a card. Digest reports wait for the next brief,
   // and work the secretary handed over comes back through relayNext.
   speakNext(): Promise<boolean> {
-    const row = this.db.prepare(`SELECT r.report_id,r.project_id,r.department,r.body,p.title FROM department_reports r
+    // Everything waiting is raised together, so several reports become one message and one answer, not one each.
+    const rows = this.db.prepare(`SELECT r.report_id,r.project_id,r.department,r.body,p.title FROM department_reports r
       JOIN projects p ON p.owner_id=r.owner_id AND p.id=r.project_id WHERE r.owner_id=? AND r.superseded_at IS NULL AND r.received_at>?
       AND json_extract(r.body,'$.urgency')='now' AND json_extract(r.body,'$.kind') IN ('decision','stalled','blocked','risk')
       AND r.report_id NOT LIKE 'work-%' AND r.fact_key NOT LIKE 'delivery-work-%'
       AND NOT EXISTS (SELECT 1 FROM secretary_spoken s WHERE s.owner_id=r.owner_id AND s.report_id=r.report_id)
-      ORDER BY r.sequence LIMIT 1`).get(this.ownerId, this.now() - dayMs) as
-      { report_id: string; project_id: string; department: string; body: string; title: string } | undefined;
-    if (!row) return Promise.resolve(false);
-    const body = JSON.parse(row.body) as { summary: string; kind: string; decision?: { options: Array<{ id: string; label: string; cost: string; consequence: string }>; recommendedOptionId?: string } };
-    this.db.prepare('INSERT INTO secretary_spoken VALUES (?,?,?) ON CONFLICT DO NOTHING').run(this.ownerId, row.report_id, this.now());
-    const text = `${departments[row.department] ?? row.department}·${row.title}（${row.project_id}）：${body.summary}${reportChoices(row.report_id, body.decision)}`.slice(0, 4000);
+      ORDER BY r.sequence LIMIT 10`).all(this.ownerId, this.now() - dayMs) as
+      Array<{ report_id: string; project_id: string; department: string; body: string; title: string }>;
+    if (!rows.length) return Promise.resolve(false);
+    const lines = rows.map(row => {
+      const body = JSON.parse(row.body) as { summary: string; decision?: { options: Array<{ id: string; label: string; cost: string; consequence: string }>; recommendedOptionId?: string } };
+      this.db.prepare('INSERT INTO secretary_spoken VALUES (?,?,?) ON CONFLICT DO NOTHING').run(this.ownerId, row.report_id, this.now());
+      return `${departments[row.department] ?? row.department}·${row.title}（${row.project_id}）：${body.summary}${reportChoices(row.report_id, body.decision)}`;
+    });
     this.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state,origin) VALUES (?,?,?,?,'thinking','department')")
-      .run(this.ownerId, randomUUID(), this.now(), text);
+      .run(this.ownerId, randomUUID(), this.now(), lines.join('\n').slice(0, 4000));
     return Promise.resolve(true);
   }
 
@@ -670,7 +692,7 @@ export class SecretaryAgent {
         const said = row.origin === 'department' ? `[部门汇报] ${row.text}` : `[Owner 说] ${row.text}`;
         text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过。需要就用 ./perpetua 查或办，按 AGENTS.md 直接回复他。）`, signal, performed);
       } catch (error) {
-        if (signal?.aborted) return false;
+        if (signal?.aborted || error instanceof SessionBusy) return false; // The message stays waiting and is retried.
         finish('failed', `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));
         return true;
       }
@@ -776,8 +798,8 @@ export class SecretaryAgent {
           '结合 memory.md 里他在意的事。只根据汇报和你查到的说，不要编造。直接说给他听，口语，不要 JSON，不要标题。',
         ].join('\n'), signal);
       } catch (error) {
-        // The brief keeps its plain list; the daemon keeps running.
-        if (signal?.aborted) return false;
+        // The brief keeps its plain list; the daemon keeps running. A busy session is retried later.
+        if (signal?.aborted || error instanceof SessionBusy) return false;
         text = undefined;
       }
       if (signal?.aborted) return false;

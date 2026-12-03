@@ -27,17 +27,32 @@ export type FrozenContent = {
   sources: Source[]; uploadDigest: string | null; packageDigest: string;
 };
 
+// Each inline image becomes a short marker naming its type, size and digest, so the reviewer still sees where images
+// sit and the marker changes whenever the image does.
+export function withoutInlineImages(html: string) {
+  let count = 0;
+  return html.replace(/data:(image\/[\w.+-]+);base64,([A-Za-z0-9+/=\s]+)/g, (_match, type: string, data: string) => {
+    const bytes = Math.floor(data.replace(/\s/g, '').length * 3 / 4);
+    return `data:${type};base64,[内联图片 ${++count}，${Math.max(1, Math.round(bytes / 1024))}KB，sha256 ${digest(data.replace(/\s/g, '')).slice(0, 16)}]`;
+  });
+}
+
 export async function freezeContent(directory: string, title: string, topic: FrozenContent['topic']): Promise<FrozenContent> {
   const root = await realpath(directory);
   let bytes = 0;
-  const read = async (name: string) => {
+  // The digest always covers the whole file. The reviewer gets `shown` instead of the raw text when one is given:
+  // formatted HTML embeds its images as base64, which a reviewer cannot read and which would blow the size budget.
+  const read = async (name: string, shown?: (text: string) => string) => {
     const path = join(root, name);
     const metadata = await lstat(path);
     if (!metadata.isFile() || metadata.isSymbolicLink()) throw new Error('审稿材料必须是普通文件：' + name);
     if (!(await realpath(path)).startsWith(root + sep)) throw new Error('审稿材料超出稿件目录');
-    if (metadata.size > 256 * 1024 || (bytes += metadata.size) > 768 * 1024) throw new Error('审稿材料超过冻结大小上限');
-    const text = await readFile(path, 'utf8');
-    return { digest: digest(text), text };
+    if (metadata.size > (shown ? 16 * 1024 * 1024 : 256 * 1024)) throw new Error('审稿材料超过冻结大小上限：' + name);
+    const raw = await readFile(path, 'utf8');
+    const text = shown ? shown(raw) : raw;
+    const size = Buffer.byteLength(text);
+    if (size > 256 * 1024 || (bytes += size) > 768 * 1024) throw new Error('审稿材料超过冻结大小上限：' + name);
+    return { digest: digest(raw), text };
   };
   const markdown = await read('final.md');
   if (!markdown.text.trim()) throw new Error('稿件为空');
@@ -67,7 +82,7 @@ export async function freezeContent(directory: string, title: string, topic: Fro
     if (error.code === 'ENOENT') return undefined;
     throw error;
   });
-  const html = hasHtml ? await read('final.wx.html') : null;
+  const html = hasHtml ? await read('final.wx.html', withoutInlineImages) : null;
   const body = { version: 1 as const, title,
     topic: { title: topic.title, angle: topic.angle, urls: [...topic.urls] },
     standards: contentStandards, standardsDigest: digest(JSON.stringify(contentStandards)), markdown, html, sources,

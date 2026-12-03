@@ -999,3 +999,21 @@ test('accepted engineering work becomes one named editorial draft with frozen so
   assert.equal(draft.state,'complete');
   assert.equal(await operations.writeChosenDrafts(),false);
 });
+
+test('formatted HTML with large inline images can still be frozen for review', async t => {
+  const { freezeContent } = await import('../dist/core/content-review.js');
+  const { createHash } = await import('node:crypto');
+  const dir = await mkdtemp(join(tmpdir(), 'perpetua-freeze-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const image = Buffer.alloc(300 * 1024, 7).toString('base64');
+  const html = `<h1>标题</h1><p>正文</p><img src="data:image/png;base64,${image}"><img src="data:image/jpeg;base64,${image}">`;
+  await writeFile(join(dir, 'final.md'), '# 标题\n\n正文');
+  await writeFile(join(dir, 'final.wx.html'), html);
+  const frozen = await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] });
+  assert.equal(frozen.html.digest, createHash('sha256').update(html).digest('hex'), 'the digest still binds the whole file');
+  assert.ok(frozen.html.text.length < 1000);
+  assert.match(frozen.html.text, /data:image\/png;base64,\[内联图片 1，300KB，sha256 [a-f0-9]{16}\]/);
+  assert.match(frozen.html.text, /\[内联图片 2，300KB/);
+  await writeFile(join(dir, 'final.md'), 'x'.repeat(300 * 1024));
+  await assert.rejects(freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] }), /超过冻结大小上限：final\.md/);
+});

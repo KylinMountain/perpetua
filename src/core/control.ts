@@ -384,7 +384,7 @@ export function controlServer(governance: Governance, config: {
         if (url.pathname === '/v1/agents') return json(response, 200, agents().overview());
         if (url.pathname === '/v1/skills') return json(response, 200, await scanSkills(skills()));
         if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
-        if (url.pathname === '/v1/secretary/messages') return json(response, 200, { messages: secretary().messages() });
+        if (url.pathname === '/v1/secretary/messages') return json(response, 200, { messages: secretary().messages(), waiting: secretary().waiting() });
         if (url.pathname === '/v1/secretary/memory') return json(response, 200, { session: secretary().session(), memory: await secretary().memory() });
         if (url.pathname === '/v1/secretary/notifications') {
           return json(response, 200, { deliveries: secretary().notificationDeliveries() });
