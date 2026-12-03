@@ -67,16 +67,20 @@ export function topicPrompt(when: string, items: ReadingSignal[]) {
 ${lines.join('\n')}
 
 要求：
-1. 提出 3 个面向中文公众号读者的选题方向，按推荐顺序排列。每个选题写清楚标题和一句话角度（为什么值得写、写给谁）。
-2. 每个选题在 basis 中列出它依据的 ref，只能使用上面给出的 ref。
-3. 可以打开链接或搜索来了解内容。打不开、读不到正文的条目，把 ref 放进 unread。不得编造你没有读到的帖子内容。
-4. 只输出一个 JSON 对象，不要输出其他文字：
-{"topics":[{"title":"不超过 40 字","angle":"不超过 120 字","basis":["ref"]}],"unread":["ref"]}`;
+1. 把值得写成面向中文公众号读者文章的方向都列出来作为候选，不要只挑几个；相近的合并成一个，最多 12 个，至少 2 个。按你推荐的程度排序。
+   每个候选写清楚标题和一句话角度（为什么值得写、写给谁）。你最推荐的 1 到 3 个，recommended 写 true，其余写 false。
+   Owner 会看到全部候选，自己决定写哪个，你的推荐只是参考。
+2. 每个候选在 basis 中列出它依据的 ref，只能使用上面给出的 ref。
+3. 没变成任何候选的条目，放进 skipped，用一句话写为什么不值得写（例如太浅、重复、离读者太远）。
+4. 可以打开链接或搜索来了解内容。打不开、读不到正文的条目，把 ref 放进 unread。不得编造你没有读到的帖子内容。
+5. 只输出一个 JSON 对象，不要输出其他文字：
+{"topics":[{"title":"不超过 40 字","angle":"不超过 120 字","basis":["ref"],"recommended":true}],"skipped":[{"ref":"ref","reason":"不超过 60 字"}],"unread":["ref"]}`;
 }
 
 const topicResult = z.object({
   topics: z.array(z.object({ title: z.string().trim().min(1).max(80), angle: z.string().trim().min(1).max(400),
-    basis: z.array(z.string()).max(16) })).min(2).max(4),
+    basis: z.array(z.string()).max(16), recommended: z.boolean().default(false) })).min(2).max(12),
+  skipped: z.array(z.object({ ref: z.string(), reason: z.string().trim().min(1).max(200) })).max(500).default([]),
   unread: z.array(z.string()).max(500).default([]),
 });
 
@@ -93,7 +97,12 @@ export function parseTopics(text: string, items: ReadingSignal[]) {
   const known = new Set(items.map(item => item.ref));
   const topics = parsed.data.topics.map(topic => ({ ...topic, basis: [...new Set(topic.basis.filter(ref => known.has(ref)))] }));
   if (topics.some(topic => !topic.basis.length)) return;
-  return { topics, unread: [...new Set(parsed.data.unread.filter(ref => known.has(ref)))] };
+  // Without a flag the first three stand as the recommendation, as when only three topics were asked for.
+  if (!topics.some(topic => topic.recommended)) topics.slice(0, 3).forEach(topic => { topic.recommended = true; });
+  const used = new Set(topics.flatMap(topic => topic.basis));
+  const skipped = parsed.data.skipped.filter((item, index, all) => known.has(item.ref) && !used.has(item.ref)
+    && all.findIndex(other => other.ref === item.ref) === index);
+  return { topics, skipped, unread: [...new Set(parsed.data.unread.filter(ref => known.has(ref)))] };
 }
 
 export function agentText(kind: TopicAgent['kind'], stdout: string): string | undefined {
@@ -593,24 +602,27 @@ export class Operations {
         return { status: 'unparsed' as const, day: when, items: items.length, report: blocked };
       }
       const urls = new Map(items.map(item => [item.ref, item.url]));
+      const titles = new Map(items.map(item => [item.ref, (item.title || item.url).slice(0, 40)]));
       const label = agentNames[agent.kind];
       const unread = parsed.unread.length ? `，其中 ${parsed.unread.length} 条没读到正文` : '';
       const now = this.now();
       const recorded = this.report(projectId, {
         factKey, causationId: 'topic-round-' + when, kind: 'decision', urgency: 'now',
-        summary: `公众号选题 · ${when}：${label} 读了你当天收录的 ${items.length} 条${unread}，挑了 ${parsed.topics.length} 个方向，选一个就开始写稿。`,
+        summary: (`公众号选题 · ${when}：${label} 读了你当天收录的 ${items.length} 条${unread}，列了 ${parsed.topics.length} 个候选，推荐`
+          + parsed.topics.filter(topic => topic.recommended).map(topic => `「${topic.title}」`).join('') + '，选一个就开始写稿。'
+          + (parsed.skipped.length ? `没写成候选的 ${parsed.skipped.length} 条：` + parsed.skipped.map(item => `${titles.get(item.ref) ?? item.ref}（${item.reason}）`).join('；') : '')).slice(0, 1000),
         evidenceRefs: [...new Set([...reviews.map(r => r.draftId), ...parsed.topics.flatMap(topic => topic.basis)])].slice(0, 16),
         decision: {
           options: parsed.topics.map((topic, index) => ({ id: `topic-${index + 1}`, label: topic.title.slice(0, 160),
-            cost: `依据 ${topic.basis.length} 条收录`, consequence: topic.angle.slice(0, 1000) })),
-          recommendedOptionId: 'topic-1', expiresAt: now + 24 * 3_600_000, safeDefault: 'defer',
+            cost: (topic.recommended ? '推荐 · ' : '') + `依据 ${topic.basis.length} 条收录`, consequence: topic.angle.slice(0, 1000) })),
+          recommendedOptionId: `topic-${parsed.topics.findIndex(topic => topic.recommended) + 1}`, expiresAt: now + 24 * 3_600_000, safeDefault: 'defer',
         },
       });
       if (recorded.status === 'recorded') {
         this.db.prepare('INSERT INTO topic_rounds VALUES (?,?,?,?,?,?,?)').run(this.ownerId, projectId, recorded.reportId, when, agent.kind,
           JSON.stringify(parsed.topics.map(topic => ({ ...topic, urls: topic.basis.map(ref => urls.get(ref)) }))), now);
       }
-      return { status: recorded.status, day: when, items: items.length, topics: parsed.topics, unread: parsed.unread, report: recorded };
+      return { status: recorded.status, day: when, items: items.length, topics: parsed.topics, skipped: parsed.skipped, unread: parsed.unread, report: recorded };
     } finally {
       this.roundBusy = false;
     }

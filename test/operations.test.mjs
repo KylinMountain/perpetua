@@ -104,6 +104,7 @@ test('a topic round turns the latest unplanned day into an operations decision a
   const [report] = kernel.departmentReports('owner', 0);
   assert.deepEqual([report.department, report.kind, report.urgency, report.factKey], ['operations', 'decision', 'now', 'wechat-topics-2026-11-25']);
   assert.deepEqual(report.decision.options.map(option => option.label), ['选题一', '选题二', '选题三']);
+  assert.match(report.summary, /列了 3 个候选，推荐「选题一」「选题二」「选题三」/);
   assert.equal(kernel.secretaryFeed('owner', 0).pendingCount, 1);
   assert.equal((await operations.topicRound('wechat')).day, '2026-11-24');
   assert.equal((await operations.topicRound('wechat')).status, 'empty');
@@ -113,6 +114,27 @@ test('a topic round turns the latest unplanned day into an operations decision a
   const failed = await broken.operations.topicRound('wechat');
   assert.equal(failed.status, 'unparsed');
   assert.deepEqual(broken.kernel.departmentReports('owner', 0).map(item => item.kind), ['blocked']);
+});
+
+test('a topic round shows every candidate, which ones are recommended, and why the rest of the day was left out', async t => {
+  const reply = refs => JSON.stringify({ topics: [
+    ...['一', '二', '三', '四', '五', '六'].map((n, index) => ({ title: '选题' + n, angle: '角度' + n, basis: [refs[index % refs.length]], recommended: index === 1 || index === 4 })),
+  ], skipped: [{ ref: refs.at(-1), reason: '只是转发，没有内容' }, { ref: refs[0], reason: '已经是候选的依据' }, { ref: 'invented', reason: 'x' }] });
+  const { operations, kernel, prompts } = await setup(t, { runAgent: async (_agent, prompt) => { prompts.push(prompt); return reply(promptRefs(prompt)); } });
+  operations.pushSignals({ signals: ['1', '2', '3', '4', '5', '6', '7'].map(id => signal(id, '2026-11-25T01:00:00Z', { title: '收录' + id })) });
+  const round = await operations.topicRound('wechat');
+  assert.equal(round.status, 'recorded');
+  assert.match(prompts[0], /都列出来作为候选，不要只挑几个/);
+  assert.match(prompts[0], /Owner 会看到全部候选，自己决定写哪个/);
+  const [report] = kernel.departmentReports('owner', 0);
+  assert.deepEqual(report.decision.options.map(option => option.label), ['选题一', '选题二', '选题三', '选题四', '选题五', '选题六']);
+  assert.deepEqual(report.decision.options.filter(option => option.cost.startsWith('推荐')).map(option => option.id), ['topic-2', 'topic-5']);
+  assert.equal(report.decision.recommendedOptionId, 'topic-2');
+  assert.match(report.summary, /列了 6 个候选，推荐「选题二」「选题五」/);
+  assert.match(report.summary, /没写成候选的 1 条：收录7（只是转发，没有内容）/);
+  assert.deepEqual(round.skipped.map(item => item.reason), ['只是转发，没有内容'], 'refs already used, and made-up refs, are dropped');
+  assert.deepEqual(parseTopics(JSON.stringify({ topics: [1, 2, 3, 4].map(n => ({ title: 't' + n, angle: 'a', basis: ['s1'] })) }), [{ ref: 's1' }])
+    .topics.map(topic => topic.recommended), [true, true, true, false], 'without flags the first three stand as the recommendation');
 });
 
 test('the channel schedule runs once a day after its local time', async t => {

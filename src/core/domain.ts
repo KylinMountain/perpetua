@@ -47,7 +47,8 @@ const existing = request.extend({ expectedVersion: positive });
 export const department = z.enum(['engineering', 'operations', 'lab']);
 const localMinute = nat.max(1439);
 const reportDecision = z.strictObject({
-  options: z.array(z.strictObject({ id, label: title, cost: title, consequence: description.max(1000) })).min(2).max(4),
+  // Usually 2 to 4; a list the Owner should see whole (every topic candidate) may have up to 12.
+  options: z.array(z.strictObject({ id, label: title, cost: title, consequence: description.max(1000) })).min(2).max(12),
   recommendedOptionId: id,
   expiresAt: positive,
   safeDefault: z.literal('defer'),

@@ -470,7 +470,8 @@ function reportCard(report, compact = false) {
     // The Owner answers in conversation; the secretary records his choice. Nothing here waits for a click.
     const options = node('ol', undefined, 'report-options');
     for (const option of report.decision.options) {
-      const recommended = option.id === report.decision.recommendedOptionId;
+      // A topic round may recommend several candidates; each says so in its cost.
+      const recommended = option.id === report.decision.recommendedOptionId || option.cost.startsWith('推荐');
       const item = node('li', option.label + (recommended ? ' · 部门推荐' : ''), recommended ? 'recommended' : undefined);
       if (!compact) item.append(node('small', ' 代价 ' + option.cost + ' · ' + option.consequence, 'muted'));
       options.append(item);
