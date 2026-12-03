@@ -22,6 +22,7 @@ const reasons = {
   host_not_found: '这台主机不在基础设施里，请刷新后再选。', invalid_host: 'SSH 别名只能用字母、数字和 ._-，且不能以 - 开头。',
   owner_message_not_confirmable: '这条决定已失效，请刷新后查看。',
   secretary_action_unavailable: '这条提案已失效，请查看最新状态。',
+  notification_not_retryable: '这条通知已在投递或不能重试，请刷新后查看。',
   wechat_reader_busy: '正在读取公众号数据，请稍后重试。',
   wechat_account_already_configured: '本机服务已配置另一个公众号。切换账号需先重启服务。',
   wechat_account_scope_conflict: '这个公众号已授权给另一个项目。',
@@ -32,6 +33,8 @@ const endpoints = [
   ['secretary', '秘书简报', '/v1/secretary/feed?recent=1'],
   ['secretaryChat', '秘书对话', '/v1/secretary/messages'],
   ['secretaryMemory', '秘书记忆', '/v1/secretary/memory'],
+  ['notifications', '通知投递', '/v1/secretary/notifications'],
+  ['engineering', '工程执行', '/v1/engineering'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
   ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'],
@@ -40,12 +43,16 @@ const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
 const dayMs = 86_400_000;
 const date = value => value == null ? '暂无记录' : new Date(value).toLocaleString('zh-CN');
+const localDateInput = value => {
+  const instant = new Date(value);
+  return new Date(value - instant.getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
+};
 const time = value => value == null ? '' : [Math.floor(value / 60), value % 60].map(part => String(part).padStart(2, '0')).join(':');
 const minute = value => Number(value.slice(0, 2)) * 60 + Number(value.slice(3));
 const shortDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' });
 const ownText = new Map();
 let discoveryTask, discoveryCheckedAt = null, discoveryError = '';
-let token = '', generation = 0, snapshot = {}, refreshTask, proposal, reachKey, failed = false;
+let token = '', generation = 0, snapshot = {}, refreshTask, proposal, reachKey, articleDraft, failed = false;
 
 function node(tag, text, className) {
   const item = document.createElement(tag);
@@ -82,7 +89,7 @@ async function request(path, options = {}, optional = false) {
   const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
     ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
   const result = await response.json();
-  if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'skills_unavailable', 'hosts_unavailable', 'operations_unavailable'].includes(result.error)) return null;
+  if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'skills_unavailable', 'hosts_unavailable', 'operations_unavailable', 'engineering_unavailable'].includes(result.error)) return null;
   if (!response.ok) throw new Error(response.status === 401 ? '控制令牌无效。'
     : reasons[result.error || result.reason] || (result.error || result.reason || 'HTTP ' + response.status));
   return result;
@@ -92,7 +99,7 @@ const post = (path, body) => request(path, { method: 'POST', body: JSON.stringif
 
 async function loadEndpoint(key, path, collection, inboxTask, session) {
   const history = snapshot[key]?.[collection];
-  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'skills', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory'].includes(key));
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'skills', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory', 'notifications', 'engineering'].includes(key));
   if (!collection || session !== generation) return value;
   let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
   if (key === 'messages' && history?.length) {
@@ -342,8 +349,9 @@ function secretaryTimeline() {
   });
   for (const report of snapshot.secretary?.olderPending ?? []) {
     const group = node('section', undefined, 'reply report-group');
-    group.append(node('p', '待决定 · ' + date(report.deliveredAt), 'muted'), reportCard(report));
-    timeline.push([report.deliveredAt, group]);
+    const at = report.deliveredAt ?? report.createdAt;
+    group.append(node('p', '待决定 · ' + date(at), 'muted'), reportCard(report));
+    timeline.push([at, group]);
   }
   return timeline;
 }
@@ -475,9 +483,37 @@ function renderSecretary(active) {
     return item;
   }));
   fill('running', running, '暂无进行中的任务。');
+  renderNotifications();
   projectOptions('message-project', projects(), '选择项目');
   projectOptions('directive-project', projects(), '选择项目');
   byId('directive-options').hidden = !projects().length;
+}
+
+function renderNotifications() {
+  const states = { pending: '等待投递', sending: '正在投递', accepted: '系统通道已接受', failed: '发送失败', suppressed: '已跳过', unknown: '投递结果待核对' };
+  const priority = state => ['failed', 'unknown'].includes(state) ? 0 : ['pending', 'sending'].includes(state) ? 1 : 2;
+  const deliveries = [...(snapshot.notifications?.deliveries ?? [])].sort((a, b) =>
+    priority(a.state) - priority(b.state) || b.feedSequence - a.feedSequence);
+  const rows = deliveries.map(item => {
+    const reason = item.suppressionReason === 'quiet_hours' ? '免打扰时段'
+      : item.suppressionReason === 'disabled' ? '通知已关闭' : item.lastError;
+    const row = entry(item.title || ({ immediate: '即时汇报', morning: '早报', evening: '日报' })[item.kind],
+      states[item.state] + ' · 已尝试 ' + item.attempts + ' 次'
+      + (item.nextAttemptAt != null && item.state === 'pending' ? ' · 下次 ' + date(item.nextAttemptAt) : '')
+      + (reason ? ' · ' + reason : ''));
+    if (item.state === 'accepted') row.append(node('p', '通道接受回执不代表你已读到。', 'muted'));
+    if (['failed', 'unknown'].includes(item.state)) row.append(button('重试通知', () => approve(
+      item.state === 'unknown' ? '上次通知可能已经送达，重试可能重复提醒。确认重试？' : '重新尝试发送这条通知？',
+      () => post('/v1/secretary/notifications/retry', { feedSequence: item.feedSequence }))));
+    return row;
+  });
+  const visible = rows.slice(0, 8);
+  if (rows.length > 8) {
+    const detail = node('details');
+    detail.append(node('summary', '更多投递记录（' + (rows.length - 8) + '）'), ...rows.slice(8));
+    visible.push(detail);
+  }
+  fill('notification-deliveries', visible, snapshot.notifications ? '暂无通知投递记录。' : '通知投递状态尚未接入。');
 }
 
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -590,6 +626,26 @@ function renderDevelopment(engineering, active) {
   fill('dev-summary', [entry('推进中项目', active.length + ' 个'), node('p', '本周 PR 和花费暂无数据。', 'empty')]);
   fill('dev-rules', snapshot.settings ? [entry('会话续接窗口', String(snapshot.settings.sessionReuseMaxAgeMs / dayMs) + ' 天')]
     : [], '项目发现和续接设置尚未接入。');
+  const eligible = active.filter(project => project.departmentStatus?.stoppedAt == null);
+  byId('engineering-setup-panel').hidden = !snapshot.engineering || !eligible.length;
+  projectOptions('engineering-project', eligible, '选择项目');
+  const states = { offered: '等待确认', queued: '等待执行', running: '执行中', interrupted: '等待核对中断结果',
+    awaiting_resource: '等待额度恢复', unverified: '产物待验证', done: '验收通过', blocked: '已停止，需处理阻塞' };
+  fill('engineering-deliveries', (snapshot.engineering?.deliveries ?? []).map(item => {
+    const row = entry(projectName(item.projectId) + ' · ' + item.goal,
+      (states[item.state] || item.state) + ' · 已调用 ' + item.attempts + '/' + item.maxAttempts + ' 次'
+      + (item.retryAt != null ? ' · 下次检查资源 ' + date(item.retryAt) : '')
+      + (item.expiresAt != null ? ' · 授权到期 ' + date(item.expiresAt) : ''));
+    const last = item.lastAttempt;
+    if (last) row.append(node('p', (agents[last.agent] || last.agent)
+      + (last.sessionId ? ' · 续接会话 ' + last.sessionId : ' · 使用项目状态恢复上下文'), 'muted'));
+    if (item.evidence || last?.evidence) {
+      const detail = node('details');
+      detail.append(node('summary', '查看验收依据'), node('pre', JSON.stringify(item.evidence || last.evidence, null, 2)));
+      row.append(detail);
+    }
+    return row;
+  }), '暂无工程执行记录。');
 }
 
 function renderOperations(channel) {
@@ -611,13 +667,54 @@ function renderOperations(channel) {
   byId('channels').append(addChannel);
   byId('channel-title').textContent = channels[channel].title + '流水线';
   const windows = channel === 'wechat' ? snapshot.operations?.reviews ?? [] : [];
-  fill('article-windows', windows.map(item => entry(item.articleId + ' · ' + item.hours + ' 小时',
+  fill('article-windows', windows.map(item => entry(item.articleId + ' · ' + (item.windowLabel || item.hours + ' 小时'),
     (item.state === 'pending' ? '到期 ' + date(item.dueAt) : '阅读 ' + (item.reads ?? '未知') + ' · 同类基线 ' + (item.baseline ?? '样本不足'))
       + (item.suggestion ? ' · ' + item.suggestion : ''))), '暂无已关联文章的分时读数。');
   const delivered = [...(snapshot.secretary?.entries ?? []).flatMap(item => item.reports ?? []), ...(snapshot.secretary?.olderPending ?? [])];
   const topics = channel === 'wechat' ? latestBy(delivered.filter(report => report.department === 'operations'
     && report.factKey.startsWith('wechat-topics-')), report => report.reportId).sort((a, b) => b.createdAt - a.createdAt) : [];
   fill('topic-pool', topics.slice(0, 3).map(report => reportCard(report, true)), '暂无选题。');
+  const operations = channel === 'wechat' ? snapshot.operations : null;
+  const jobStates = { pending: '等待处理', running: '进行中', waiting: '等待额度恢复', blocked: '需要处理', complete: '已完成审稿' };
+  fill('ops-work', (operations?.jobs ?? []).filter(item => item.state !== 'complete').map(item => {
+    const row = entry(item.title || projectName(item.projectId), (item.stage === 'review' ? '独立审稿' : '写稿')
+      + ' · ' + (jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
+      + (item.retryAt ? ' · 下次 ' + date(item.retryAt) : '') + (item.reason ? ' · ' + item.reason : ''));
+    const review = operations.contentReviews?.find(review => review.draftId === item.draftId);
+    if (review?.result?.summary) row.append(node('p', review.result.summary, 'muted'));
+    if (item.state === 'blocked') row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
+      + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId }))));
+    return row;
+  }), '暂无进行中的内容。');
+  const phases = { waiting_review: '等待独立审稿', awaiting_upload_approval: '审稿通过，等待上传确认', uploading_draft: '正在上传草稿',
+    draft_uploaded: '已进入公众号草稿箱', public_published: '已关联公开文章', held: '暂缓上传', failed: '上传失败' };
+  fill('ops-publications', (operations?.publications ?? []).map(item => {
+    const draft = operations.drafts?.find(draft => draft.directiveId === item.draftId);
+    const row = entry(projectName(item.projectId) + ' · ' + (draft?.detail || item.draftId), phases[item.phase] || item.state);
+    const review = operations.contentReviews?.find(review => review.draftId === item.draftId && review.state === 'passed');
+    if (review) row.append(node('p', '审稿通过 · ' + (agents[review.agent] || review.agent) + ' · ' + date(review.finishedAt), 'muted'));
+    if (item.publicArticle?.evidenceAssurance) row.append(node('p', item.publicArticle.articleId + ' · ' + date(item.publicArticle.publishedAt)
+      + ' · ' + (item.publicArticle.evidenceAssurance === 'owner_attested' ? 'Owner 人工确认' : '已核对统计来源中的文章身份'), 'muted'));
+    else if (item.phase === 'draft_uploaded' && item.mediaId) {
+      row.append(node('p', '公开发布后再关联文章，才能跟踪后续阅读数据。', 'muted'));
+      row.append(button('关联已发布文章', () => {
+        articleDraft = item;
+        byId('article-link-form').reset();
+        byId('article-link-draft').textContent = projectName(item.projectId) + ' · ' + (draft?.detail || item.draftId);
+        const previous = item.publicArticle;
+        for (const [id, value] of [['article-account', previous?.accountId], ['article-id', previous?.articleId],
+          ['article-published-at', previous ? localDateInput(previous.publishedAt) : ''], ['article-cohort', previous?.cohort]]) {
+          byId(id).value = value ?? '';
+          byId(id).readOnly = Boolean(previous);
+        }
+        byId('article-window-note').textContent = previous?.legacyAssociation
+          ? '为历史关联补充人工确认依据，保留原文章身份、发布时间和既有小时窗口。'
+          : '此处记录你的人工确认。后续按公众号统计日读取发表日、第 3 日、第 7 日的数据。';
+        byId('article-link-dialog').showModal();
+      }));
+    }
+    return row;
+  }), '暂无草稿上传记录。');
   const pending = snapshot.inbox?.pendingDecisions ?? [];
   fill('ops-pending', pending.filter(item => item.channelId === channel).map(item => publicationCard(item, 'card decision')), '暂无待确认内容。');
   const other = channel === 'wechat' ? pending.filter(item => !Object.hasOwn(channels, item.channelId)) : [];
@@ -949,6 +1046,57 @@ function bindForm(id, submit) {
   });
 }
 
+byId('engineering-mode').onchange = () => {
+  const bounded = byId('engineering-mode').value === 'bounded';
+  byId('engineering-bounds').hidden = !bounded;
+  byId('engineering-check').required = bounded;
+  byId('engineering-attempts').disabled = !bounded;
+  byId('engineering-hours').disabled = !bounded;
+};
+byId('engineering-mode').onchange();
+
+bindForm('engineering-setup', async (_form, session) => {
+  const check = byId('engineering-check').value.trim();
+  const bounded = byId('engineering-mode').value === 'bounded';
+  const scope = { projectId: byId('engineering-project').value, goal: byId('engineering-goal').value.trim(),
+    ...(check ? { check } : {}), ...(bounded ? { continuation: {
+      maxAttempts: byId('engineering-attempts').valueAsNumber,
+      expiresAt: Date.now() + byId('engineering-hours').valueAsNumber * 3_600_000,
+    } } : {}) };
+  await post('/v1/engineering/scope', scope);
+  if (session !== generation) return;
+  await refreshTask;
+  if (session !== generation) return;
+  await refresh();
+  if (session !== generation) return;
+  location.hash = '#/secretary';
+  notice('已生成工程执行确认卡，请核对目标、验收和授权范围。');
+});
+
+byId('article-link-cancel').onclick = () => byId('article-link-dialog').close();
+byId('article-link-dialog').addEventListener('close', () => { articleDraft = undefined; });
+bindForm('article-link-form', async () => {
+  const draft = articleDraft;
+  if (!draft) return;
+  const accountId = byId('article-account').value.trim(), articleId = byId('article-id').value.trim();
+  const publishedAt = draft.publicArticle?.publishedAt ?? new Date(byId('article-published-at').value).getTime();
+  if (!Number.isSafeInteger(publishedAt) || publishedAt > Date.now()) throw new Error('请填写已经发生的发布时间。');
+  const publicUrl = byId('article-url').value.trim();
+  const note = byId('article-note').value.trim();
+  const payload = { projectId: draft.projectId, draftId: draft.draftId, accountId, articleId, publishedAt,
+    cohort: byId('article-cohort').value.trim(), windowPolicy: draft.publicArticle?.windowPolicy
+      ?? (draft.publicArticle?.legacyAssociation ? 'elapsed' : 'calendar'), evidence: {
+      kind: 'manual', reference: 'owner-confirmation:' + crypto.randomUUID(), receipt: {
+        accountId, articleId, publishedAt, mediaId: draft.mediaId, note, ...(publicUrl ? { publicUrl } : {}),
+      },
+    } };
+  byId('article-link-dialog').close();
+  approve('确认这篇文章已在公众号公开发布，并记录人工核实依据？',
+    () => post('/v1/operations/article', payload),
+    '公众号：' + accountId + '\n文章：' + articleId + '\n发布时间：' + date(publishedAt)
+      + '\n分组：' + payload.cohort + '\n依据：' + note + (publicUrl ? '\n链接：' + publicUrl : ''));
+});
+
 bindForm('host-add', async (form, session) => {
   const alias = (byId('host-alias').value === '__custom' ? byId('host-custom').value : byId('host-alias').value).trim();
   await post('/v1/hosts', { alias, label: byId('host-label').value, note: byId('host-note').value });
@@ -1112,7 +1260,7 @@ byId('approval').addEventListener('close', async event => {
 
 byId('disconnect').onclick = () => {
   generation++;
-  token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; failed = false;
+  token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; articleDraft = undefined; failed = false;
   clearTimeout(chatPoll);
   chatPoll = undefined;
   ownText.clear();
@@ -1121,7 +1269,7 @@ byId('disconnect').onclick = () => {
   byId('workspace').hidden = true;
   byId('connect').hidden = false;
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); delete form.dataset.version; }
-  for (const id of ['secretary-feed', 'secretary-memory', 'topic-pool', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
+  for (const id of ['secretary-feed', 'secretary-memory', 'notification-deliveries', 'topic-pool', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'engineering-deliveries', 'engineering-project', 'ops-work', 'ops-publications', 'article-link-draft', 'channels',
     'ops-pending', 'fixture-pending', 'published', 'reach', 'article-windows', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'call-limits', 'machine-status', 'publish-hosts', 'message-project',
     'wechat-project', 'directive-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
@@ -1130,6 +1278,9 @@ byId('disconnect').onclick = () => {
   byId('message-options').open = false;
   byId('directive-kind').onchange();
   byId('directive-options').open = false;
+  byId('engineering-mode').onchange();
+  byId('engineering-setup-panel').open = false;
+  byId('article-link-form').reset();
   for (const page of ['secretary', 'dev', 'ops', 'lab']) count(page, null);
   notice('已断开连接。');
   byId('token').focus();
