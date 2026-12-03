@@ -234,8 +234,7 @@ export class AgentRoster {
   }
 
   // The agent to run for a step, or undefined when its CLI is not on this machine.
-  agentFor(role: AgentRole): Agent | undefined {
-    const kind = this.chosen(role);
+  agentFor(role: AgentRole, kind: AgentKind = this.chosen(role)): Agent | undefined {
     const bin = this.config.bins[kind];
     return bin ? { kind, bin } : undefined;
   }

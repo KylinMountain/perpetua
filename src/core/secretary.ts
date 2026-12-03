@@ -7,7 +7,7 @@ import type { AttentionPolicy } from './owner-attention.js';
 const defaultMorning = 8 * 60 + 30;
 const defaultEvening = 21 * 60;
 const defaultAttentionLimit = 3;
-const reportOrder = { decision: 0, risk: 1, blocked: 2, stalled: 3, result: 4 };
+const reportOrder = { decision: 0, risk: 1, blocked: 2, stalled: 3, review: 3, result: 4, accepted: 5 };
 const hash = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 
 type ReportRow = { sequence: number; report_id: string; body: string; fact_digest: string; received_at: number;

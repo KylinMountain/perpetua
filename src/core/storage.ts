@@ -1512,6 +1512,17 @@ const migrations = [
     PRIMARY KEY(owner_id,draft_id,hours), FOREIGN KEY(owner_id,draft_id) REFERENCES article_links(owner_id,draft_id)
   ) STRICT;
   `,
+  `
+  ALTER TABLE employees ADD COLUMN name TEXT;
+  ALTER TABLE employees ADD COLUMN department TEXT;
+  ALTER TABLE employees ADD COLUMN instructions TEXT NOT NULL DEFAULT '';
+  ALTER TABLE employees ADD COLUMN preferred_runtime TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN employee_id TEXT REFERENCES employees(id);
+  ALTER TABLE engineering_delivery ADD COLUMN actual_runtime TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN accepted_at INTEGER;
+  ALTER TABLE engineering_delivery ADD COLUMN detail TEXT;
+  CREATE INDEX engineering_employee_jobs ON engineering_delivery(owner_id,employee_id);
+  `,
 ];
 
 export class Storage {

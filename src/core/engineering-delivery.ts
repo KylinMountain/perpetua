@@ -9,7 +9,8 @@ import { z } from 'zod';
 import { id } from './domain.js';
 import { departmentCall, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
-import { dshCredentialsPatch, dshHeadlessArgs, type Agent } from './agents.js';
+import { dshCredentialsPatch, dshHeadlessArgs, type Agent, type AgentKind } from './agents.js';
+import { EmployeeTeam } from './employee-team.js';
 import { agentText } from './operations.js';
 
 // 研发部 hands an approved goal to the Owner's chosen agent, which works in the project itself and manages its own
@@ -17,12 +18,12 @@ import { agentText } from './operations.js';
 
 const exec = promisify(execFile);
 const relative = z.string().min(1).max(240).refine(s => s.split('/').every(part => /^[\w][\w.-]*$/.test(part)));
-export const engineeringScope = z.strictObject({ projectId: id, goal: z.string().trim().min(1).max(500), check: relative.optional() })
+export const engineeringScope = z.strictObject({ projectId: id, goal: z.string().trim().min(1).max(500), check: relative.optional(), employeeId: id.optional() })
   .refine(s => s.goal.length + (s.check?.length ?? 0) <= 860, '授权范围太长，无法在确认卡上完整显示');
 type Scope = z.infer<typeof engineeringScope>;
 type Job = { owner_id: string; project_id: string; report_id: string; project_version: number; goal: string; state: string;
-  check_digest: string | null };
-export type AgentRun = (agent: Agent, workspace: string, prompt: string, signal: AbortSignal | undefined, record: RecordUsage) =>
+  employee_id: string | null; check_digest: string | null };
+export type AgentRun = (agent: Agent, workspace: string, prompt: string, signal: AbortSignal | undefined, record: RecordUsage, started?: () => void) =>
   Promise<string | undefined>;
 export type CheckRun = (workspace: string, check: string, signal?: AbortSignal) => Promise<{ passed: boolean; output: string }>;
 
@@ -40,7 +41,7 @@ ${scope.check ? `- 完成后运行 \`node --test ${scope.check}\` 确认通过�
 - 最后用两三句话说明做了什么、改动在哪个分支或提交上。`;
 }
 
-export const runDeliveryAgent: AgentRun = async (agent, workspace, prompt, signal, record) => {
+export const runDeliveryAgent: AgentRun = async (agent, workspace, prompt, signal, record, started) => {
   const scratch = await mkdtemp(join(tmpdir(), 'perpetua-engineering-'));
   try {
     let args: string[];
@@ -53,6 +54,7 @@ export const runDeliveryAgent: AgentRun = async (agent, workspace, prompt, signa
         '--allowedTools', 'Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch', '--max-turns', '200'];
     } else args = ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write', '-C', workspace, '-'];
     const child = exec(agent.bin, args, { cwd: workspace, signal, timeout: agentTimeoutMs, maxBuffer: 16_000_000 });
+    if (started) child.child.once('spawn', started);
     child.child.stdin?.on('error', () => {});
     child.child.stdin?.end(prompt);
     try {
@@ -83,9 +85,12 @@ export const runCheck: CheckRun = async (workspace, check, signal) => {
 };
 
 export class EngineeringDelivery {
+  readonly team: EmployeeTeam;
+
   constructor(private db: DatabaseSync, private governance: Governance, private owner: string,
-    private agent: () => Agent | undefined, private checkQuota?: CheckQuota,
+    private agent: (kind?: AgentKind) => Agent | undefined, private checkQuota?: CheckQuota,
     private run: AgentRun = runDeliveryAgent, private check: CheckRun = runCheck, private now: () => number = Date.now) {
+    this.team = new EmployeeTeam(db, owner);
     db.prepare("UPDATE engineering_delivery SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
   }
 
@@ -93,6 +98,7 @@ export class EngineeringDelivery {
     const scope = engineeringScope.parse(raw);
     return this.governance.departmentTransaction(() => {
       if (!this.db.prepare("SELECT 1 FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner, scope.projectId)) return false;
+      if (scope.employeeId && this.team.employee(scope.employeeId)?.department !== 'engineering') return false;
       return this.configure(scope);
     });
   }
@@ -101,7 +107,7 @@ export class EngineeringDelivery {
     const goal = JSON.stringify(scope);
     const active = this.db.prepare(`SELECT 1 FROM engineering_delivery j JOIN department_reports r
       ON r.owner_id=j.owner_id AND r.report_id=j.report_id WHERE j.owner_id=? AND j.project_id=? AND j.goal=?
-      AND (j.state IN ('queued','running','interrupted') OR (j.state='offered' AND r.superseded_at IS NULL
+      AND (j.state IN ('queued','running','interrupted','review') OR (j.state='offered' AND r.superseded_at IS NULL
       AND json_extract(r.body,'$.decision.expiresAt')>? AND NOT EXISTS (SELECT 1 FROM project_directives x
         WHERE x.owner_id=j.owner_id AND x.source_report_id=j.report_id AND json_extract(x.payload,'$.optionId')!='continue')))`)
       .get(this.owner, scope.projectId, goal, this.now());
@@ -109,9 +115,10 @@ export class EngineeringDelivery {
     this.db.prepare('INSERT INTO engineering_scopes VALUES (?,?,?) ON CONFLICT(owner_id,project_id) DO UPDATE SET spec=excluded.spec')
       .run(this.owner, scope.projectId, goal);
     const reportId = 'scope-' + randomUUID();
+    const assignee = scope.employeeId && this.team.employee(scope.employeeId)?.name;
     const recorded = this.governance.reportFromDepartment(this.owner, { reportId, projectId: scope.projectId, department: 'engineering',
       kind: 'decision', factKey: 'engineering-scope', causationId: reportId, evidenceRefs: [reportId], createdAt: this.now(), urgency: 'now',
-      summary: ('开始研发「' + scope.goal + '」？' + plan(scope)).slice(0, 1000),
+      summary: ((assignee ? '交给' + assignee + '研发「' : '开始研发「') + scope.goal + '」？' + plan(scope)).slice(0, 1000),
       decision: { options: [{ id: 'continue', label: '继续推进', cost: '一次 agent 调用', consequence: plan(scope).slice(0, 1000) },
         { id: 'defer', label: '暂缓', cost: '无', consequence: '本次不执行。' }], recommendedOptionId: 'continue',
         expiresAt: this.now() + 86_400_000, safeDefault: 'defer' } });
@@ -131,8 +138,8 @@ export class EngineeringDelivery {
   }
 
   offer(project: string, report: string, spec: Scope) {
-    this.db.prepare("INSERT INTO engineering_delivery(owner_id,report_id,project_id,project_version,goal,state) VALUES (?,?,?,0,?,'offered')")
-      .run(this.owner, report, project, JSON.stringify(spec));
+    this.db.prepare("INSERT INTO engineering_delivery(owner_id,report_id,project_id,project_version,goal,state,employee_id) VALUES (?,?,?,0,?,'offered',?)")
+      .run(this.owner, report, project, JSON.stringify(spec), spec.employeeId ?? null);
   }
 
   authorize(report: string, version: number) {
@@ -149,12 +156,36 @@ export class EngineeringDelivery {
   }
 
   private finish(job: Job, state: 'done' | 'blocked', detail: string) {
+    const employee = job.employee_id && this.team.employee(job.employee_id);
+    const waiting = employee && state === 'done';
+    const summary = employee ? employee.name + ' · ' + (waiting ? '提交 Owner 评审。' : '') + detail : detail;
     this.governance.departmentTransaction(() => {
       this.governance.reportFromDepartment(this.owner, { reportId: 'delivery-' + job.report_id, projectId: job.project_id,
-        department: 'engineering', kind: state === 'done' ? 'result' : 'blocked', factKey: 'delivery-' + job.report_id,
-        causationId: job.report_id, urgency: 'digest', evidenceRefs: [job.report_id], summary: detail.slice(0, 1000), createdAt: this.now() });
-      this.db.prepare('UPDATE engineering_delivery SET state=?,finished_at=? WHERE owner_id=? AND report_id=?')
-        .run(state, this.now(), this.owner, job.report_id);
+        department: 'engineering', kind: waiting ? 'review' : state === 'done' ? 'result' : 'blocked', factKey: 'delivery-' + job.report_id,
+        causationId: job.report_id, urgency: 'digest', evidenceRefs: [job.report_id], summary: summary.slice(0, 1000), createdAt: this.now() });
+      this.db.prepare('UPDATE engineering_delivery SET state=?,finished_at=?,detail=? WHERE owner_id=? AND report_id=?')
+        .run(waiting ? 'review' : state, this.now(), summary.slice(0,1000), this.owner, job.report_id);
+    });
+  }
+
+  review(raw: unknown) {
+    const { reportId, accepted, note } = z.strictObject({ reportId: id, accepted: z.boolean(),
+      note: z.string().trim().max(500) }).parse(raw);
+    if (!accepted && !note) return false;
+    return this.governance.departmentTransaction(() => {
+      const job = this.db.prepare("SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state='review'")
+        .get(this.owner,reportId) as Job | undefined;
+      if (!job) return false;
+      const scope = engineeringScope.parse(JSON.parse(job.goal));
+      const name = this.team.employee(job.employee_id!)?.name;
+      const summary = name + ' · 「' + scope.goal + '」' + (accepted ? '已由 Owner 验收。' : '退回修改。') + note;
+      const report = this.governance.reportFromDepartment(this.owner, { reportId: 'review-' + reportId, projectId: job.project_id,
+        department: 'engineering', kind: accepted ? 'result' : 'blocked', factKey: 'delivery-' + reportId, causationId: reportId,
+        urgency: 'digest', evidenceRefs: [reportId], summary: summary.slice(0,1000), createdAt: this.now() });
+      if (report.status === 'denied') return false;
+      this.db.prepare("UPDATE engineering_delivery SET state=?,detail=coalesce(detail || char(10),'') || ? WHERE owner_id=? AND report_id=?")
+        .run(accepted ? 'done' : 'returned',summary,this.owner,reportId);
+      return true;
     });
   }
 
@@ -185,15 +216,32 @@ export class EngineeringDelivery {
         await this.accept(job, scope, workspace, '上次调用被中断，以下是项目当前状态的验收结果。', signal);
         return true;
       }
-      const agent = this.agent();
+      const employee = job.employee_id ? this.team.employee(job.employee_id) : undefined;
+      const claimed = this.governance.departmentTransaction(() => {
+        if (!this.db.prepare(`UPDATE engineering_delivery SET state='running',accepted_at=?
+          WHERE owner_id=? AND report_id=? AND state='queued'`).run(this.now(),this.owner,job.report_id).changes) return false;
+        if (employee) {
+          const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'accepted-' + job.report_id,
+            projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'accepted-' + job.report_id,
+            causationId: job.report_id, evidenceRefs: [job.report_id], createdAt: this.now(), urgency: 'digest',
+            summary: employee.name + '已接单「' + scope.goal + '」，下一步在项目目录执行并提交评审。' });
+          if (receipt.status === 'denied') throw new Error(receipt.reason);
+        }
+        return true;
+      });
+      if (!claimed) return false;
+      const agent = this.agent(employee?.runtime ?? undefined);
       if (!agent) throw new Error('设置里给研发部选的 agent 在本机找不到可执行文件');
       if (scope.check) {
         job.check_digest = await digest(join(workspace, scope.check)).catch(() => { throw new Error('验收文件不存在：' + scope.check); });
       }
       this.db.prepare("UPDATE engineering_delivery SET state='running',check_digest=? WHERE owner_id=? AND report_id=?")
         .run(job.check_digest, this.owner, job.report_id);
+      const prompt = deliveryPrompt(scope) + (employee ? '\n接单员工：' + employee.name + '\n工作指令：' + employee.instructions : '');
+      const started = () => this.db.prepare("UPDATE engineering_delivery SET actual_runtime=? WHERE owner_id=? AND report_id=? AND state='running'")
+        .run(agent.kind,this.owner,job.report_id);
       const said = await departmentCall(this.db, this.owner, job.project_id, 'engineering', agent.kind, this.checkQuota,
-        record => this.run(agent, workspace, deliveryPrompt(scope), signal, record), this.now);
+        record => this.run(agent, workspace, prompt, signal, record, started), this.now);
       await this.accept(job, scope, workspace, said, signal);
     } catch (error) {
       if (!signal?.aborted) this.finish(job, 'blocked', String((error as Error).message ?? error).slice(0, 650));

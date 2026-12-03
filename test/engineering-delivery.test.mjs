@@ -24,8 +24,10 @@ async function fixture(t) {
   t.after(() => state.storage.close());
   state.open = () => {
     const g = new Governance(state.storage);
-    const delivery = new EngineeringDelivery(state.storage.db, g, 'owner', () => ({ kind: 'codex', bin: 'fixture' }), undefined,
-      async (_agent, workspace, prompt, _signal, record) => {
+    const delivery = new EngineeringDelivery(state.storage.db, g, 'owner', (kind = 'codex') => ({ kind, bin: 'fixture' }), undefined,
+      async (agent, workspace, prompt, _signal, record, started) => {
+        started?.();
+        state.lastRun = { prompt, kind: agent.kind };
         state.calls++;
         assert.equal(workspace, repo);
         assert.match(prompt, /不要修改 value\.test\.mjs/);
@@ -106,4 +108,33 @@ test('after a restart an interrupted delivery is only checked, never sent to the
   assert.ok(await reopened.delivery.next());
   assert.equal(job(state.storage, id).state, 'done');
   assert.equal(state.calls, 1);
+});
+
+test('a named employee claims once, uses their runtime and submits to the Owner for review', async t => {
+  const { state, delivery, g, patrol } = await fixture(t);
+  const profile = { name: '小林', department: 'engineering', runtime: 'claude', instructions: '先复现再修改' };
+  const employeeId = delivery.team.save(profile);
+  const writerId = delivery.team.save({ ...profile, name: '阿禾', department: 'operations' });
+  assert.equal(await delivery.setup({ ...scope, employeeId: writerId }), false);
+  assert.equal(await delivery.setup({ ...scope, employeeId: 'missing' }), false);
+  const reportId = await approve(g, patrol, { ...scope, employeeId }, delivery);
+  assert.equal(delivery.team.overview().jobs[0].runtime, null);
+  state.agent = async workspace => {
+    const job = delivery.team.overview().jobs[0];
+    assert.equal(job.employeeId, employeeId);
+    assert.equal(job.state, 'running');
+    assert.equal(job.runtime, 'claude');
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return '已修复导出';
+  };
+  await Promise.all([delivery.next(), delivery.next()]);
+  assert.equal(state.calls, 1);
+  assert.match(state.lastRun.prompt, /小林[\s\S]*先复现再修改/);
+  assert.equal(g.departmentReports('owner', 0).filter(report => report.kind === 'accepted').length, 1);
+  assert.equal(g.departmentReports('owner', 0).at(-1).kind, 'review');
+  const reopened = await state.reopen();
+  assert.equal(reopened.delivery.team.overview().jobs[0].state, 'review');
+  assert.ok(reopened.delivery.review({ reportId, accepted: true, note: '复核通过' }));
+  assert.equal(reopened.delivery.review({ reportId, accepted: false, note: '过期操作' }), false);
+  assert.match(reopened.delivery.team.overview().jobs[0].detail, /已修复导出[\s\S]*复核通过/);
 });

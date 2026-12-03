@@ -18,6 +18,7 @@
     <nav class="sidebar" aria-label="工作台">
       <strong class="brand">Perpetua</strong>
       <a href="#/secretary">秘书 <span class="badge" id="secretary-count" hidden></span></a>
+      <a href="#/employees">员工</a>
       <p>部门</p>
       <a href="#/dev">研发部 <span id="dev-count" hidden></span></a>
       <a href="#/ops">运营部 <span id="ops-count" hidden></span></a>
@@ -74,6 +75,28 @@
           <section><h2>进行中</h2><div id="running"></div></section>
           <section><h2>秘书记得</h2><div id="secretary-memory" class="memory muted">还没有记下什么。</div></section></aside>
       </div>
+      <div class="route" id="employees" hidden>
+        <div class="primary">
+          <section class="card"><h2>员工名册</h2><div id="team-list"></div></section>
+          <section class="card" id="employee-detail" hidden>
+            <h2 id="employee-title"></h2><p id="employee-description"></p>
+            <div id="employee-jobs"></div>
+            <form id="employee-assignment" class="dialog-form" method="post">
+              <label>研发项目 <select id="assignment-project" required></select></label>
+              <label>交付目标 <input name="goal" maxlength="500" required></label>
+              <label>验收测试（可选） <input name="check" maxlength="240" placeholder="test/export.test.mjs"></label>
+              <button>提交派单申请</button>
+            </form>
+          </section>
+        </div>
+        <aside><section><h2 id="profile-heading">创建员工</h2><form id="employee-profile" class="dialog-form" method="post">
+          <label>姓名 <input name="name" maxlength="64" required></label>
+          <label>部门 <select name="department"><option value="engineering">研发部</option><option value="operations">运营部</option></select></label>
+          <label>默认工具 <select name="runtime"><option value="">沿用部门设置</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="dsh">DSH</option></select></label>
+          <label>工作指令 <textarea name="instructions" maxlength="2000"></textarea></label>
+          <button>保存员工</button> <a href="#/employees">新建员工</a>
+        </form></section></aside>
+      </div>
       <div class="route" id="dev" hidden>
         <div class="primary">
           <section class="card table-wrap" aria-label="研发项目">
@@ -86,7 +109,7 @@
             <details id="quiet-projects" hidden><summary id="quiet-summary"></summary><div id="quiet-list"></div></details>
           </section>
         </div>
-        <aside><section><h2>本周</h2><div id="dev-summary"></div></section>
+        <aside><section><h2>员工工单</h2><div id="dev-team-jobs"></div></section><section><h2>本周</h2><div id="dev-summary"></div></section>
           <section><h2>研发部规则</h2><div id="dev-rules"></div><a href="#/settings/agents">查看设置</a></section></aside>
       </div>
       <div class="route" id="ops" hidden>

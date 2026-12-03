@@ -1885,7 +1885,7 @@ export class Governance {
         WHERE d.owner_id=? AND d.project_id=? AND (d.state IN ('claimed','running')
           OR t.state='verifying' OR (d.state='unknown' AND (p.state IS NOT 'released' OR r.state IS NOT 'settled'))) LIMIT 1`)
         .get(ownerId, scope.projectId)) return false;
-      if (!employee) db.prepare('INSERT INTO employees VALUES (?,?,?,0)').run(ownerId, target, now);
+      if (!employee) db.prepare('INSERT INTO employees(owner_id,id,created_at,is_default) VALUES (?,?,?,0)').run(ownerId, target, now);
       db.prepare(`UPDATE responsibilities SET employee_id=?,generation=generation+1,updated_at=? WHERE owner_id=? AND project_id=?`)
         .run(target, now, ownerId, scope.projectId);
       db.prepare(`UPDATE responsibility_transfers SET state='accepted',resolved_at=? WHERE owner_id=? AND id=?`)
@@ -2693,7 +2693,7 @@ export class Governance {
   private activateCharter(scope: Scope, data: Extract<OwnerCommand, { type: 'ActivateCharter' }>['payload'], now: number) {
     const { ownerId, projectId } = scope;
     const db = this.storage.db;
-    db.prepare(`INSERT INTO employees VALUES (?, ?, ?, 1) ON CONFLICT DO NOTHING`).run(ownerId, randomUUID(), now);
+    db.prepare(`INSERT INTO employees(owner_id,id,created_at,is_default) VALUES (?, ?, ?, 1) ON CONFLICT DO NOTHING`).run(ownerId, randomUUID(), now);
     db.prepare(`INSERT INTO responsibilities
       (owner_id, project_id, id, employee_id, charter_revision, generation, created_at, updated_at)
       SELECT p.owner_id, p.id, p.steward_id, e.id, 1, 1, ?, ? FROM projects p

@@ -55,7 +55,7 @@ const reportDecision = z.strictObject({
   && value.options.some(option => option.id === value.recommendedOptionId), 'invalid_decision_options');
 export const departmentReportSchema = z.strictObject({
   reportId: id, department, projectId: id, factKey: id, causationId: id, createdAt: nat,
-  kind: z.enum(['result', 'decision', 'blocked', 'stalled', 'risk']),
+  kind: z.enum(['result', 'decision', 'blocked', 'stalled', 'risk', 'accepted', 'review']),
   urgency: z.enum(['now', 'digest']), summary: description.max(1000),
   evidenceRefs: z.array(id).max(16), decision: reportDecision.optional(),
 }).refine(report => report.kind === 'decision' ? !!report.decision : !report.decision || report.kind === 'stalled', 'invalid_report_decision');

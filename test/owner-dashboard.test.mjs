@@ -273,3 +273,52 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
   assert.deepEqual(errors, []);
 });
+
+test('Owner assigns a named employee from the roster and reviews their delivery', { skip: !playwrightModule }, async t => {
+  const { chromium } = await import(playwrightModule);
+  const { EngineeringDelivery } = await import('../dist/core/engineering-delivery.js');
+  const { EngineeringPatrol } = await import('../dist/core/engineering.js');
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const g = new Governance(storage);
+  const owner = 'owner';
+  const directory = await mkdtemp(join(tmpdir(), 'perpetua-roster-ui-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  g.command(owner, { version: 1, projectId: 'demo', type: 'CreateProject', commandId: 'create',
+    payload: { title: '导出工具', workspace: directory } });
+  storage.db.exec("UPDATE projects SET state='active' WHERE id='demo'");
+  const delivery = new EngineeringDelivery(storage.db,g,owner,() => ({ kind: 'codex', bin: 'fixture' }), undefined,
+    async (_agent,_workspace,_prompt,_signal,_record,started) => { started(); return '已提交导出修复'; });
+  const patrol = new EngineeringPatrol(storage.db,g,owner,{ discover: async () => [], delivery });
+  const token = 'fixture-desktop-team-control';
+  const server = controlServer(g,{ ownerId: owner, token, delivery });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  await page.goto('http://127.0.0.1:' + server.address().port + '/');
+  await page.locator('#token').fill(token);
+  await page.locator('#connect button').click();
+  await page.getByRole('link',{name:'员工',exact:true}).click();
+  await page.getByLabel('姓名').fill('小林');
+  await page.getByLabel('工作指令').fill('先复现问题');
+  await page.getByRole('button',{name:'保存员工'}).click();
+  await page.getByRole('heading',{name:'小林'}).waitFor();
+  await page.locator('#assignment-project').selectOption('demo');
+  await page.getByLabel('交付目标').fill('修复导出');
+  await page.getByRole('button',{name:'提交派单申请'}).click();
+  await page.locator('#employee-jobs').getByText(/等 Owner 批准/).waitFor();
+  const job = delivery.team.overview().jobs[0];
+  const decision = g.command(owner,{ version:1, projectId:'demo', expectedVersion:g.status(owner)[0].version, commandId:'approve',
+    type:'RecordProjectDirective', payload:{ kind:'choose', sourceReportId:job.id, payload:{ optionId:'continue' } } });
+  assert.equal(decision.verdict,'allow');
+  patrol.applyAnswers();
+  await delivery.next();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.locator('#employee-jobs').getByRole('button',{name:'验收通过'}).click();
+  await page.locator('#approval button[value="apply"]').click();
+  await page.locator('#employee-jobs').getByText(/已验收 · 执行工具 Codex/).waitFor();
+});

@@ -302,6 +302,19 @@ export function controlServer(governance: Governance, config: {
         const ok = operations().retryDraft(draftId);
         return json(response, ok ? 200 : 409, { ok });
       }
+      if (url.pathname === '/v1/employees' && (request.method === 'GET' || request.method === 'POST')) {
+        if (!config.delivery) throw new RequestError(404, 'not_found');
+        if (request.method === 'POST') {
+          const savedId = config.delivery.team.save(await body(request));
+          return savedId ? json(response, 200, { savedId, ...config.delivery.team.overview() })
+            : json(response, 409, { error: 'employee_profile_conflict' });
+        }
+        return json(response, 200, config.delivery.team.overview());
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/review') {
+        const ok = config.delivery?.review(await body(request));
+        return json(response, ok ? 200 : 409, { ok: Boolean(ok) });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/scope') {
         const ok = await config.delivery?.setup(await body(request));
         return json(response, ok ? 200 : 404, { ok: Boolean(ok) });

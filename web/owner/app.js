@@ -1,5 +1,5 @@
 const byId = id => document.getElementById(id);
-const names = { secretary: '秘书', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置' };
+const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置' };
 const settingsTabs = ['sources', 'attention', 'departments', 'agents', 'skills', 'hosts', 'channels', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
@@ -7,7 +7,7 @@ const channels = {
 };
 const departments = { engineering: '研发部', operations: '运营部', lab: '实验室' };
 const directives = { choose: '选择方案', continue: '继续推进', pause: '暂停', stop: '不再推进', handover: '转交部门' };
-const reportKinds = { decision: '需要你决定', stalled: '推进停滞', risk: '风险', blocked: '遇到阻塞', result: '进展' };
+const reportKinds = { accepted: '员工已接单', review: '待你评审', decision: '需要你决定', stalled: '推进停滞', risk: '风险', blocked: '遇到阻塞', result: '进展' };
 const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const actions = { PauseProject: '暂停项目', ResumeProject: '恢复项目', SetBudget: '设置项目预算', UpdatePriority: '调整项目优先级' };
 const reasons = {
@@ -27,7 +27,7 @@ const reasons = {
   wechat_account_scope_conflict: '这个公众号已授权给另一个项目。',
 };
 const endpoints = [
-  ['status', '项目', '/v1/status'], ['inbox', '待决定事项', '/v1/inbox'],
+  ['team', '员工', '/v1/employees'], ['status', '项目', '/v1/status'], ['inbox', '待决定事项', '/v1/inbox'],
   ['briefs', '项目简报', '/v1/briefs', 'briefs'], ['attention', '汇报', '/v1/attention', 'digests'],
   ['secretary', '秘书简报', '/v1/secretary/feed?recent=1'],
   ['secretaryChat', '秘书对话', '/v1/secretary/messages'],
@@ -44,6 +44,7 @@ const time = value => value == null ? '' : [Math.floor(value / 60), value % 60].
 const minute = value => Number(value.slice(0, 2)) * 60 + Number(value.slice(3));
 const shortDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' });
 const ownText = new Map();
+const reviewNotes = new Map();
 let discoveryTask, discoveryCheckedAt = null, discoveryError = '';
 let token = '', generation = 0, snapshot = {}, refreshTask, proposal, reachKey, failed = false;
 
@@ -92,7 +93,7 @@ const post = (path, body) => request(path, { method: 'POST', body: JSON.stringif
 
 async function loadEndpoint(key, path, collection, inboxTask, session) {
   const history = snapshot[key]?.[collection];
-  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['settings', 'agents', 'skills', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory'].includes(key));
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['team', 'settings', 'agents', 'skills', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory'].includes(key));
   if (!collection || session !== generation) return value;
   let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
   if (key === 'messages' && history?.length) {
@@ -209,8 +210,8 @@ function projectOptions(id, items, placeholder) {
 function selectRoute() {
   const [prefix, root, child, ...rest] = location.hash.split('/');
   const page = prefix === '#' && Object.hasOwn(names, root) && !rest.length
-    && (!child || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) ? root : 'secretary';
-  return { page, channel: page === 'ops' && child ? child : 'wechat', tab: page === 'settings' && child ? child : settingsTabs[0] };
+    && (!child || (root === 'employees' && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) ? root : 'secretary';
+  return { page, employeeId: page === 'employees' ? child : undefined, channel: page === 'ops' && child ? child : 'wechat', tab: page === 'settings' && child ? child : settingsTabs[0] };
 }
 
 function count(id, value) {
@@ -227,7 +228,7 @@ function render() {
   byId('page-title').textContent = names[page];
   byId('page-title').dataset.page = page;
   byId('page-subtitle').textContent = {
-    secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
+    employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
     ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台',
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
@@ -243,7 +244,11 @@ function render() {
   count('ops', Object.values(channels).filter(channel => channel.available).length);
   count('lab', ideas?.filter(idea => idea.convertedProjectId === null).length);
   if (page === 'secretary') renderSecretary(active);
-  if (page === 'dev') renderDevelopment(engineering, activeDevelopment);
+  if (page === 'employees') renderTeam(activeDevelopment);
+  if (page === 'dev') {
+    renderDevelopment(engineering, activeDevelopment);
+    fill('dev-team-jobs', (snapshot.team?.jobs ?? []).filter(job => !['done','closed'].includes(job.state)).map(teamJob), '暂无具名员工的研发单。');
+  }
   if (page === 'ops') renderOperations(channel);
   if (page === 'lab') renderLab(ideas ?? []);
   if (page === 'settings') {
@@ -255,6 +260,101 @@ function render() {
     renderSettings();
   }
 }
+
+const jobStates = { offered: '等 Owner 批准', queued: '待接单', running: '执行中', interrupted: '执行中断，待核实',
+  blocked: '阻塞', review: '待 Owner 评审', done: '已验收', returned: '退回修改', closed: '已搁置' };
+
+function employeeLink(id) {
+  const person = snapshot.team?.employees.find(item => item.id === id);
+  const link = node('a', person?.name || '员工 ' + id);
+  link.href = '#/employees/' + id;
+  return link;
+}
+
+function teamJob(job) {
+  const status = job.state === 'running' && !job.runtime ? '已接单，等待启动' : jobStates[job.state] || job.state;
+  const card = entry(job.goal, projectName(job.projectId) + ' · ' + status + (job.runtime ? ' · 执行工具 ' + agents[job.runtime] : ''));
+  card.append(employeeLink(job.employeeId));
+  if (job.detail) card.append(node('p', job.detail));
+  if (job.state === 'review') {
+    const note = node('input');
+    note.placeholder = '评审意见（退回时必填）';
+    note.maxLength = 500;
+    note.value = reviewNotes.get(job.id) || '';
+    note.oninput = () => reviewNotes.set(job.id,note.value);
+    const review = accepted => {
+      if (!accepted && !note.value.trim()) { note.focus(); return; }
+      const payload = { reportId: job.id, accepted, note: note.value.trim() };
+      approve((accepted ? '验收通过' : '退回修改') + ' · ' + job.goal, async () => {
+        const result = await post('/v1/engineering/review', payload);
+        reviewNotes.delete(job.id);
+        return result;
+      }, payload.note);
+    };
+    card.append(note, button('验收通过', () => review(true)), button('退回修改', () => review(false)));
+  }
+  return card;
+}
+
+function renderTeam(active) {
+  const people = snapshot.team?.employees ?? [];
+  const jobs = snapshot.team?.jobs ?? [];
+  const selected = people.find(item => item.id === selectRoute().employeeId);
+  fill('team-list', people.map(person => {
+    const row = node('div', undefined, 'entry');
+    const open = jobs.filter(job => job.employeeId === person.id && !['done','closed'].includes(job.state));
+    row.append(employeeLink(person.id), node('p', (departments[person.department] || '待补档案') + ' · ' + open.length + ' 项在办'));
+    return row;
+  }), '暂无员工。');
+  byId('employee-detail').hidden = !selected;
+  const form = byId('employee-profile');
+  const key = selected?.id || 'new';
+  if (form.dataset.version !== key) {
+    form.reset();
+    form.elements.name.value = selected?.name || '';
+    form.elements.department.value = selected?.department || 'engineering';
+    form.elements.department.disabled = Boolean(selected?.department);
+    form.elements.runtime.value = selected?.runtime || '';
+    form.elements.instructions.value = selected?.instructions || '';
+    form.dataset.version = key;
+    byId('employee-assignment').reset();
+  }
+  byId('profile-heading').textContent = selected ? '编辑档案' : '创建员工';
+  if (!selected) return;
+  byId('employee-title').textContent = selected.name || '待补档案';
+  byId('employee-description').textContent = (selected.instructions || '尚未填写工作指令') + ' · 默认工具：' + (agents[selected.runtime] || '沿用部门设置');
+  fill('employee-jobs', jobs.filter(job => job.employeeId === selected.id).map(teamJob), '暂无研发工单。');
+  byId('employee-assignment').hidden = selected.department !== 'engineering';
+  projectOptions('assignment-project', active, '选择项目');
+}
+
+byId('employee-profile').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const id = selectRoute().employeeId;
+  try {
+    snapshot.team = await post('/v1/employees', { ...(id ? { id } : {}), name: form.elements.name.value,
+      department: form.elements.department.value, instructions: form.elements.instructions.value, runtime: form.elements.runtime.value || null });
+    const saved = snapshot.team.savedId;
+    delete form.dataset.version;
+    if (saved) location.hash = '#/employees/' + saved;
+    render();
+    notice('员工档案已保存。');
+  } catch (error) { notice(error.message, true); }
+};
+
+byId('employee-assignment').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const check = form.elements.check.value.trim();
+  try {
+    await post('/v1/engineering/scope', { projectId: byId('assignment-project').value, employeeId: selectRoute().employeeId,
+      goal: form.elements.goal.value.trim(), ...(check ? { check } : {}) });
+    form.reset();
+    await refresh();
+    notice('派单申请已交秘书，批准后员工可接单。');
+  } catch (error) { notice(error.message,true); }
+};
 
 function briefText(brief) {
   const { verifiedOutputs, fulfilledCommitments, outcomes } = brief.snapshot;
@@ -299,6 +399,8 @@ function reportCard(report, compact = false) {
     'card' + (report.state === 'open' ? ' decision' : ''))
     : entry(subject + ' · ' + reportKinds[report.kind], report.summary, 'card' + (report.state === 'open' ? ' decision' : ''));
   if (!compact) card.append(node('p', '上报于 ' + date(report.createdAt), 'muted'));
+  const work = snapshot.team?.jobs.find(job => job.id === report.causationId || job.id === report.reportId);
+  if (!compact && work) card.append(employeeLink(work.employeeId));
   const refs = report.evidenceRefs;
   if (!compact) card.append(node('p', refs.length ? '证据 · ' + refs.slice(0, 3).join('、') + (refs.length > 3 ? ' 等 ' + refs.length + ' 项' : '') : '证据未知', 'muted'));
   if (report.state === 'open') {
@@ -1116,12 +1218,13 @@ byId('disconnect').onclick = () => {
   clearTimeout(chatPoll);
   chatPoll = undefined;
   ownText.clear();
+  reviewNotes.clear();
   discoveryTask = undefined; discoveryCheckedAt = null; discoveryError = ''; discoveryStatus();
   for (const dialog of document.querySelectorAll('dialog[open]')) { dialog.returnValue = 'cancel'; dialog.close(); }
   byId('workspace').hidden = true;
   byId('connect').hidden = false;
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); delete form.dataset.version; }
-  for (const id of ['secretary-feed', 'secretary-memory', 'topic-pool', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
+  for (const id of ['team-list', 'employee-title', 'employee-description', 'employee-jobs', 'assignment-project', 'dev-team-jobs', 'secretary-feed', 'secretary-memory', 'topic-pool', 'today', 'running', 'projects', 'quiet-list', 'dev-summary', 'dev-rules', 'channels',
     'ops-pending', 'fixture-pending', 'published', 'reach', 'article-windows', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'call-limits', 'machine-status', 'publish-hosts', 'message-project',
     'wechat-project', 'directive-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';

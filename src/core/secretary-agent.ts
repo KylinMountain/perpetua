@@ -1,3 +1,4 @@
+import { EmployeeTeam } from './employee-team.js';
 import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -43,7 +44,7 @@ const proposalTtlMs = dayMs;
 const maxTurns = 200;
 const projectStates: Record<string, string> = { active: '推进中', draft: '安静', paused: '暂停', stopped: '不再推进' };
 const departments: Record<string, string> = { engineering: '研发部', operations: '运营部', lab: '实验室' };
-const reportKinds: Record<string, string> = { result: '进展', decision: '待定', blocked: '卡住', stalled: '停滞', risk: '风险' };
+const reportKinds: Record<string, string> = { accepted: '接单', review: '待评审', result: '进展', decision: '待定', blocked: '卡住', stalled: '停滞', risk: '风险' };
 const toolNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const reasons: Record<string, string> = {
   project_not_activated: '项目还在安静状态，没有在推进', project_not_active: '项目没有在推进', project_not_paused: '项目没有暂停',
@@ -89,6 +90,7 @@ export const secretaryInstructions = `# 你是谁
   - projects.md：项目、状态、目录、最近会话。
   - decisions.md：等他定的事和选项。
   - reports.md：各部门最近的汇报。
+  - employees.md：具名员工最近的研发工单、实际执行工具和评审状态。
   - ideas.md：记下的想法。
   - settings.md：早报日报时间、免打扰时段。
 - 你可以读他电脑上的项目目录（路径在 projects.md），也可以跑 git log、git status、git diff 看进度。
@@ -294,6 +296,12 @@ export class SecretaryAgent {
         ...(sessions?.length ? [`- 最近会话: ${sessions.join('；')}`] : []),
         ...(latest.has(item.id) ? [`- 最近汇报: ${latest.get(item.id)!.summary}`] : []), ''].join('\n');
     };
+    const team = new EmployeeTeam(this.db, this.ownerId).overview();
+    const names = new Map(team.employees.map(employee => [employee.id, employee.name ?? employee.id]));
+    const assignments = team.jobs.filter(job => job.state !== 'closed').slice(0, 60).map(job =>
+      JSON.stringify({ project: titles.get(String(job.projectId)) ?? job.projectId, goal: job.goal,
+        assignee: names.get(job.employeeId), state: job.state, acceptedAt: job.acceptedAt,
+        actualRuntime: job.runtime, lastReport: job.detail }));
     const decisions = this.decisions();
     const reports = this.db.prepare(`SELECT r.received_at,r.project_id,r.department,r.body FROM department_reports r WHERE r.owner_id=?
       AND r.superseded_at IS NULL ORDER BY r.sequence DESC LIMIT 40`).all(this.ownerId) as Array<{ received_at: number; project_id: string; department: string; body: string }>;
@@ -308,6 +316,8 @@ export class SecretaryAgent {
         const body = JSON.parse(row.body) as { kind: string; summary: string };
         return `- ${time(row.received_at)} ${departments[row.department]}·${titles.get(row.project_id) ?? row.project_id}·${reportKinds[body.kind] ?? body.kind}：${body.summary}`;
       }).join('\n') : '还没有。'}\n`),
+      replaceFile(join(context, 'employees.md'), ['# 员工工单（最近 60 项）',
+        'acceptedAt 为实际接单时间；actualRuntime 有值表示执行程序已启动过，当前进度以 state 为准。', ...assignments].join('\n')),
       replaceFile(join(context, 'settings.md'), this.settings()),
       replaceFile(join(context, 'ideas.md'), `# 记下的想法\n\n${ideas.length ? ideas.map(idea => `- ${time(idea.createdAt)}：${idea.text}${idea.convertedProjectId ? '（已立项）' : ''}`).join('\n') : '还没有。'}\n`),
     ]);
