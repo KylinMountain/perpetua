@@ -29,6 +29,8 @@ type WaitValue = {
 };
 
 export type DshDesktop = {
+  // Resolve (idempotently create) the workspace registered over a directory, returning its id.
+  workspaceFor(path: string): Promise<string>;
   // Create a session owned by a DSH workspace (so it shows under that group) or a plain directory.
   create(target: { workspaceId?: string; cwd?: string }): Promise<string>;
   // Queue one prompt on an existing session and return the assistant's final text, as the CLI's `final.text`.
@@ -110,6 +112,10 @@ export async function connectDshDesktop(
 
   const call = (endpoint: string, request?: unknown, signal?: AbortSignal) => unary(port, secret, endpoint, request, signal);
   return {
+    async workspaceFor(path) {
+      const value = await call('workspace/create', { path }) as { workspace: { workspaceId: string } };
+      return value.workspace.workspaceId;
+    },
     async create(target) {
       const value = await call('session/create', target) as { sessionId: string };
       return value.sessionId;

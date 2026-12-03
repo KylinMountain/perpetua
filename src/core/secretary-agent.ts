@@ -234,7 +234,10 @@ export const runSecretaryTurn: SecretaryTurn = async ({ agent, workspace, prompt
     // Reach the same session through the app's own API instead; fall back to headless only when no app answers.
     const desktop = await connectDshDesktop({ totalMs: turnTimeoutMs }).catch(() => undefined);
     if (desktop) {
-      const sid = sessionId ?? await desktop.create({ cwd: workspace });
+      // A new session is created inside the workspace registered over the secretary's directory, so the
+      // conversation shows under that group in the app; an existing session is reached by its id as-is.
+      const workspaceId = sessionId ? undefined : await desktop.workspaceFor(workspace).catch(() => undefined);
+      const sid = sessionId ?? await desktop.create(workspaceId ? { workspaceId } : { cwd: workspace });
       const result = await desktop.prompt(sid, prompt, signal);
       record?.('');
       return result;

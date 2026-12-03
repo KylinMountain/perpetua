@@ -73,6 +73,19 @@ test('desktop API: create joins a workspace and returns the new session id', asy
   server.close();
 });
 
+test('desktop API: workspaceFor resolves a workspace id by directory path', async () => {
+  const home = await fakeHome();
+  let path;
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'workspace/create': ({ request }) => { path = request.path; return { workspace: { workspaceId: 'ws-9' }, created: false }; },
+  });
+  const desktop = await connectDshDesktop({ home, discover: async () => [server.address().port] });
+  assert.equal(await desktop.workspaceFor('/x/secretary'), 'ws-9');
+  assert.equal(path, '/x/secretary');
+  server.close();
+});
+
 test('desktop API: no secret means no desktop client, so the caller falls back to headless', async () => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-empty-'));
   const desktop = await connectDshDesktop({ home, discover: async () => [1] });
