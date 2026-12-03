@@ -534,11 +534,30 @@ function secretaryTimeline() {
   return timeline;
 }
 
+const openDrafts = new Map();
 function publicationCard(item, className) {
   const card = entry('模拟发布待审批 · ' + projectName(item.projectId),
     item.channelId + ' · ' + item.publicationId + ' · 有效至 ' + date(item.expiresAt), className);
-  // The secretary shows the draft and asks; the Owner answers her in words.
-  card.append(node('p', '跟秘书说「批准」或「打回」就行，想先看稿也跟她说。', 'muted'));
+  // The Owner can read the exact draft here; approving or sending it back is said to the secretary.
+  // Refreshes redraw the card, so an open draft and its text are remembered by publication.
+  const key = item.projectId + '/' + item.publicationId + '/' + item.digest;
+  const draft = node('details', undefined, 'publication-draft');
+  const content = node('pre', openDrafts.get(key) ?? '正在读取原稿…');
+  draft.append(node('summary', '看原稿'), content);
+  draft.open = openDrafts.has(key);
+  draft.ontoggle = async () => {
+    if (!draft.open) { openDrafts.delete(key); return; }
+    if (openDrafts.get(key)) return;
+    openDrafts.set(key, '');
+    try {
+      const preview = await request('/v1/projects/' + encodeURIComponent(item.projectId) + '/publications/'
+        + encodeURIComponent(item.publicationId) + '/preview');
+      if (preview.digest !== item.digest) throw new Error(reasons.publication_not_approvable);
+      content.textContent = preview.content;
+      if (openDrafts.has(key)) openDrafts.set(key, preview.content);
+    } catch (error) { content.textContent = error.message; }
+  };
+  card.append(draft, node('p', '看过后跟秘书说「批准」或「打回」就行。', 'muted'));
   return card;
 }
 

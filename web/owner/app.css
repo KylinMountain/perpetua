@@ -170,6 +170,6 @@ button.small { padding:4px 10px; font-size:13px }
 .work-panel { margin-top:18px }
 .work-panel form { margin-top:12px; max-width:720px }
 .work-panel > summary { font-weight:600 }
-.work-panel pre { max-height:240px; overflow:auto; white-space:pre-wrap; font-size:12px }
+.work-panel pre, .publication-draft pre { max-height:240px; overflow:auto; white-space:pre-wrap; font-size:12px }
 #notification-deliveries .entry { font-size:12px }
 .role-note { display:block; color:var(--muted); font-size:12px; font-weight:400 }

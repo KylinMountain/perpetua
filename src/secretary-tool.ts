@@ -22,7 +22,7 @@ const usage = `./perpetua 命令
   publication 项目id 发布id          看一条等他审批的模拟发布的稿子
   publish 项目id 发布id approve|cancel  他说批准或打回这条模拟发布
   notifications                    没发出去或不确定发没发出去的系统通知，每行开头是序号
-  notify-retry 序号                  重发这条通知
+  notify-retry 序号 [--again]        重发这条通知；不确定发没发出去的要加 --again（他知道可能重复提醒后）
   pause 项目id [--days N]           暂停项目
   resume 项目id                     恢复暂停的项目
   stop 项目id                       不再推进这个项目（只在他明确说了时用）

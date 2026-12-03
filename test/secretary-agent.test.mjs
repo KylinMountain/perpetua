@@ -608,6 +608,9 @@ test('reviews, simulated publications and notification retries are asked and ans
       ['publication', 'gamma', 'send-1'], ['publish', 'gamma', 'send-1', 'approve'], ['publish', 'gamma', 'drop-1', 'cancel'],
       ['publish', 'gamma', 'send-1', 'approve'], ['notifications'], ['notify-retry', String(failed.feedSequence)],
       ['notify-retry', String(failed.feedSequence)]]) outputs.push(await tool(...args));
+    // A notification that may already have shown is only sent again once he knows it may repeat.
+    storage.db.prepare("UPDATE secretary_notification_deliveries SET state='unknown' WHERE feed_sequence=?").run(failed.feedSequence);
+    for (const args of [['notify-retry', String(failed.feedSequence)], ['notify-retry', String(failed.feedSequence), '--again']]) outputs.push(await tool(...args));
     return '都办了。';
   });
   assert.equal(await secretary.answerNext(), true);
@@ -615,7 +618,8 @@ test('reviews, simulated publications and notification retries are asked and ans
   assert.match(await context('decisions.md'), /# 模拟发布待审批[\s\S]*- publicationId: send-1[\s\S]*看稿: \.\/perpetua publication gamma send-1/);
   assert.match(await context('settings.md'), /不确定发没发出去的系统通知: 1 条/);
   assert.match(outputs[0].out, /^job-1 {2}ALPHA · 「修复导出」 · 做完了，等他评审/);
-  assert.deepEqual(outputs.slice(1).map(item => item.code), [1, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+  assert.deepEqual(outputs.slice(1).map(item => item.code), [1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  assert.match(outputs[11].out, /重发可能重复提醒.*--again/);
   assert.match(outputs[1].out, /退回要写 --note/);
   assert.deepEqual(reviewed, [{ reportId: 'job-1', attempt: 1, accepted: true, note: '' }]);
   assert.match(outputs[4].out, /^GAMMA · fixture-web · 修订 send-1 · 有效至 .*\n\n稿子 send-1$/);
@@ -625,5 +629,22 @@ test('reviews, simulated publications and notification retries are asked and ans
   assert.match(outputs[8].out, new RegExp('^' + failed.feedSequence + ' {2}.* {2}没发出去，试了 1 次：desktop unavailable$'));
   assert.equal(secretary.notificationDeliveries().find(row => row.feedSequence === failed.feedSequence).state, 'pending');
   assert.deepEqual(secretary.messages().at(-1).actions.map(action => [action.type, action.status]),
-    [['review', 'done'], ['publish', 'done'], ['publish', 'done'], ['notify', 'done'], ['notify', 'done']]);
+    [['review', 'done'], ['publish', 'done'], ['publish', 'done'], ['notify', 'done'], ['notify', 'done'], ['notify', 'done']]);
+});
+
+test('waiting reviews past the first ten are still raised, and a long batch is split without losing any ids', async t => {
+  const { storage, secretary, clock } = await setup(t);
+  storage.db.prepare("INSERT INTO employees(owner_id,id,created_at,is_default,name,department) VALUES ('owner','e1',0,0,'阿禾','engineering')").run();
+  const insert = storage.db.prepare(`INSERT INTO engineering_delivery (owner_id,report_id,project_id,project_version,goal,state,employee_id,finished_at,detail)
+    VALUES ('owner',?,'alpha',1,?,'review','e1',?,?)`);
+  for (let i = 1; i <= 14; i++) insert.run('job-' + i, JSON.stringify({ projectId: 'alpha', goal: '任务 ' + i, employeeId: 'e1' }), clock.value + i, '细节'.repeat(300));
+  const raised = [];
+  while (await secretary.speakNext()) raised.push(secretary.messages().at(-1).text);
+  assert.ok(raised.length > 1, 'a batch longer than one message is split');
+  for (const text of raised) {
+    assert.ok(text.length <= 4000);
+    for (const line of text.split('\n')) assert.match(line, /return --note）$/, 'no line loses its ids');
+  }
+  const asked = raised.join('\n').match(/汇报 job-\d+/g);
+  assert.deepEqual(asked, Array.from({ length: 14 }, (_, i) => '汇报 job-' + (i + 1)), 'every waiting review is raised once, in order');
 });
