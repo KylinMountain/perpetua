@@ -186,7 +186,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
       const settings = governance.workspaceSettings(ownerId);
       return (await discover(settings.roots, governance.projectWorkspaces(ownerId).map(project => project.workspace))).workspaces;
     };
-    const delivery = new EngineeringDelivery(storage.db, governance, ownerId, join(directory, 'engineering'), () => agents.agentFor('engineering'), checkQuota);
+    const delivery = new EngineeringDelivery(storage.db, governance, ownerId, () => agents.agentFor('engineering'), checkQuota);
     const patrol = new EngineeringPatrol(storage.db, governance, ownerId, { discover: ownWorkspaces, delivery });
     const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
     const secretary = new SecretaryAgent(storage.db, governance, ownerId, { checkQuota, agent: () => agents.agentFor('secretary'),
