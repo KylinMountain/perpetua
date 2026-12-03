@@ -50,14 +50,25 @@ aside { padding:20px; border-left:1px solid var(--line); min-height:100%; displa
 .reply::before { content:"秘"; position:absolute; left:-42px; top:0; width:30px; height:30px; display:grid; place-items:center; border-radius:50%; color:var(--accent); background:var(--accent-soft); font-weight:700 }
 .owner-message { justify-self:end; max-width:85%; padding:9px 14px; background:var(--accent-soft); border-radius:14px 14px 4px 14px; white-space:pre-wrap; overflow-wrap:anywhere }
 .decision { border-left:3px solid #e9b25a }
+.department-report, .event-note { margin-left:42px; font-size:12px; white-space:pre-wrap }
 .entry { padding:8px 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
 .entry:last-child { border-bottom:0 }
 .entry button { margin-top:7px }
 .composer { display:flex; align-items:center; gap:9px; flex-wrap:wrap; max-width:820px; box-shadow:0 4px 16px #1e1e140a }
 .composer > input { flex:1; border-color:transparent }
-.message-options { flex-basis:100%; font-size:12px }
-.message-options input { width:100px }
 .table-wrap { overflow-x:auto }
+.project-row { display:grid; grid-template-columns:minmax(0,1fr) 240px; gap:16px; padding:14px 0; border-bottom:1px solid var(--line) }
+.project-row:last-child { border-bottom:0 }
+.project-row h3 { display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:14px }
+.project-row.compact { padding:10px 0 }
+.project-row.compact h3 { font-size:13px }
+.project-summary { margin:4px 0 2px }
+.project-session button { margin-top:6px }
+.tier { font-size:12px; font-weight:500; padding:0 8px; border-radius:6px; background:var(--accent-soft); color:var(--accent) }
+.tier.needs { background:var(--attn-bg); color:var(--attn) }
+#idle-projects, #quiet-projects { margin-top:10px }
+#idle-projects > summary, #quiet-projects > summary { padding:6px 0 }
+@media (max-width:760px) { .project-row { grid-template-columns:1fr; gap:6px } }
 table { width:100%; border-collapse:collapse; text-align:left }
 th, td { padding:10px 8px; border-bottom:1px solid var(--line); vertical-align:top }
 th { color:var(--muted); font-size:12px }
@@ -89,6 +100,10 @@ dialog p, dialog textarea { margin-bottom:12px }
   .route { grid-template-columns:minmax(0,1fr) }
   .conversation { min-height:auto }
   aside { border-left:0; border-top:1px solid var(--line); min-height:auto }
+  /* Narrow: the side facts go above the conversation so the composer stays its last thing. */
+  #secretary > aside { order:-1; position:static; max-height:none; border-top:0; border-bottom:1px solid var(--line);
+    grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:16px 24px; padding:16px 28px }
+  #secretary .memory { max-height:160px }
 }
 @media (max-width:740px) {
   #workspace { grid-template-columns:minmax(0,1fr) }
@@ -101,20 +116,24 @@ dialog p, dialog textarea { margin-bottom:12px }
   .settings-tabs { position:static; display:flex; overflow-x:auto; gap:4px; padding-bottom:4px }
 }
 
-.compose-area { max-width:820px }
-.directive-controls { margin-top:8px; padding:3px 12px; font-size:12px }
-.directive-controls form { padding-top:8px }
+.compose-area { max-width:820px; position:sticky; bottom:0; z-index:1; padding:14px 0 16px; background:linear-gradient(to bottom, transparent, var(--bg) 35%) }
+/* Today's schedule and memory stay in view beside a long conversation instead of scrolling away. */
+#secretary > aside { position:sticky; top:0; max-height:100vh; overflow:auto }
 .report-group { display:grid; gap:8px }
 .brief-note { margin:0; line-height:1.7 }
 .memory { white-space:pre-wrap; font-size:13px; line-height:1.6; max-height:320px; overflow:auto }
 .secretary-reply { display:grid; gap:8px }
 .secretary-reply > p { margin:0 }
+.markdown { display:grid; gap:8px; line-height:1.7; white-space:normal }
+.markdown p, .markdown ul, .markdown ol { margin:0 }
+.markdown ul, .markdown ol { padding-left:1.4em; display:grid; gap:4px }
+.markdown .markdown-heading { font-weight:600 }
+.markdown code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.92em; background:var(--side); padding:1px 5px; border-radius:5px }
 .secretary-action { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 12px; border:1px solid var(--line); border-radius:10px; background:var(--surface) }
 .secretary-action > span { flex:1; min-width:12em }
-.report-options { display:grid; gap:7px; margin-top:10px }
-.report-options button { width:100%; text-align:left }
-.report-options .recommended { background:var(--accent-soft); border-color:var(--accent) }
-.report-options small { display:block; color:var(--muted); font-weight:400 }
+.report-options { display:grid; gap:4px; margin:10px 0 4px; padding-left:20px }
+.report-options .recommended { font-weight:600 }
+.report-options small { display:block; font-weight:400 }
 .approval-preview { max-height:240px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; padding:12px; border:1px solid var(--line); border-radius:8px }
 
 .agent-heading { margin-top:16px }
@@ -151,6 +170,6 @@ button.small { padding:4px 10px; font-size:13px }
 .work-panel { margin-top:18px }
 .work-panel form { margin-top:12px; max-width:720px }
 .work-panel > summary { font-weight:600 }
-.work-panel pre { max-height:240px; overflow:auto; white-space:pre-wrap; font-size:12px }
+.work-panel pre, .publication-draft pre { max-height:240px; overflow:auto; white-space:pre-wrap; font-size:12px }
 #notification-deliveries .entry { font-size:12px }
 .role-note { display:block; color:var(--muted); font-size:12px; font-weight:400 }

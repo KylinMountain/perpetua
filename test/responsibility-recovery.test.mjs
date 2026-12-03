@@ -15,7 +15,7 @@ import { Storage } from '../dist/core/storage.js';
 
 const now = () => Date.parse('2026-12-03T01:00:00Z');
 
-async function historicalDatabase(path, version) {
+async function historicalDatabase(path, version, employeePreview = false) {
   // Rebuild the historical schema itself; changing only its version would retain newer columns.
   const source = await readFile(new URL('../src/core/storage.ts', import.meta.url), 'utf8');
   const expression = /const migrations = (\[[\s\S]*?\n\]);/.exec(source)?.[1];
@@ -25,7 +25,7 @@ async function historicalDatabase(path, version) {
   const db = new DatabaseSync(path);
   try {
     db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE');
-    for (const [index, migration] of migrations.slice(0, version).entries()) {
+    for (const [index, migration] of (employeePreview ? [...migrations.slice(0,51), ...migrations.slice(53, version + 2)] : migrations.slice(0, version)).entries()) {
       db.exec(migration);
       db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES (?,?)').run(index + 1, 1000 + index);
     }
@@ -79,7 +79,7 @@ test('migration 52 upgrades a real v51 disk database while preserving responsibi
       assert.equal(actual[0].wait_reason, null);
       for (const row of actual) { delete row.attempt_count; delete row.retry_at; delete row.wait_reason; }
     }
-    assert.deepEqual(actual, rows, `${table} retains its original work and evidence`);
+    assert.deepEqual(actual.map(row => Object.fromEntries(Object.keys(rows[0]).map(key => [key,row[key]]))), rows, `${table} retains its original work and evidence`);
   }
   assert.equal(upgraded.db.prepare('SELECT last_immediate_sequence FROM secretary_notifications').get().last_immediate_sequence, cursor);
   for (const table of ['engineering_delivery_attempts', 'operations_draft_jobs', 'content_reviews', 'article_publication_evidence',
@@ -140,9 +140,9 @@ for (const version of [51, 52]) test(`migration 53 corrects unverified legacy co
     assert.equal(row.attempt_count, 0, 'migration does not invent an Agent invocation');
     if (version === 51) { delete row.attempt_count; delete row.retry_at; delete row.wait_reason; }
     const original = previous.find(item => item.report_id === row.report_id);
-    assert.deepEqual(row, { ...original, state: expectedStates.get(row.report_id) }, 'only the completion classification changes');
+    assert.deepEqual(Object.fromEntries(Object.keys(original).map(key => [key,row[key]])), { ...original, state: expectedStates.get(row.report_id) }, 'only the completion classification changes');
   }
-  assert.equal(upgraded.db.prepare('SELECT max(version) AS version FROM schema_migrations').get().version, 53);
+  assert.equal(upgraded.db.prepare('SELECT max(version) AS version FROM schema_migrations').get().version, 58);
   assert.deepEqual(upgraded.db.prepare('SELECT * FROM schema_migrations WHERE version<=? ORDER BY version').all(version), versions);
   for (const table of ['engineering_delivery_attempts', 'department_calls', 'department_reports']) {
     assert.equal(upgraded.db.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0);
@@ -240,4 +240,28 @@ test('notification recovery and engineering overview APIs authenticate and isola
     [['Private goal of owner-a', 'owner-a', 'owner-a']]);
   assert.deepEqual(await (await a.request('/engineering?projectId=missing')).json(), { deliveries: [] });
   assert.equal((await a.request('/engineering?projectId=../invalid')).status, 400);
+});
+
+for (const version of [52,53]) test('merging main preserves employee preview database v' + version, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'perpetua-employee-preview-'));
+  t.after(() => rm(directory,{ recursive:true, force:true }));
+  const path = join(directory,'employee.sqlite');
+  const preview = await historicalDatabase(path, version, true);
+  preview.exec("INSERT INTO employees(owner_id,id,created_at,is_default,name) VALUES ('owner','person',1,1,'小林')");
+  preview.exec(`INSERT INTO projects(owner_id,id,title,workspace,steward_id,state,version,priority,created_at,updated_at)
+    VALUES ('owner','demo','Demo','/tmp/demo','steward','active',1,0,1,1);
+    INSERT INTO engineering_delivery(owner_id,report_id,project_id,project_version,goal,state,employee_id)
+    VALUES ('owner','job','demo',1,'{"projectId":"demo","goal":"write"}','done','person');
+    INSERT INTO department_reports(owner_id,project_id,report_id,department,fact_key,fact_digest,received_at,body)
+    VALUES ('owner','demo','review-job','engineering','delivery-job','digest',1,'{"kind":"result","causationId":"job"}')`);
+  preview.close();
+  const merged = await Storage.open(path);
+  t.after(() => merged.close());
+  assert.equal(merged.db.prepare('SELECT state FROM engineering_delivery').get().state, 'done');
+  assert.equal(merged.db.prepare('SELECT name FROM employees').get().name, '小林');
+  assert.equal(merged.db.prepare('SELECT applied_at FROM schema_migrations WHERE version=54').get().applied_at,1051);
+  if (version === 53) assert.equal(merged.db.prepare('SELECT applied_at FROM schema_migrations WHERE version=55').get().applied_at,1052);
+  assert.equal(merged.db.prepare('SELECT count(*) AS n FROM engineering_delivery_attempts').get().n,0);
+  assert.equal(merged.db.prepare('SELECT count(*) AS n FROM engineering_attempt_history').get().n,0);
+  assert.deepEqual(merged.db.prepare('PRAGMA foreign_key_check').all(), []);
 });

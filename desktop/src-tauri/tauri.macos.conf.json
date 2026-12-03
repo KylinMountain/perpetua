@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "resources": {
+      "daemon/": "daemon/"
+    },
+    "macOS": {
+      "signingIdentity": "-"
+    }
+  }
+}

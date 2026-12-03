@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -48,10 +49,6 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.equal(hits('/v1/project-discovery').length, 0);
   assert.equal(hits('/v1/wechat/reach').at(-1).search, '?recent=1');
   assert.equal(await page.locator('#ops-count').textContent(), '1');
-  await page.locator('#message-options summary').click();
-  await page.locator('#message').fill('自由输入不应提交');
-  await page.getByRole('button', { name: '提交确认' }).click();
-  assert.deepEqual(kernel.ownerMessages('owner', 0), []);
   for (const width of [1440, 1200]) {
     await page.setViewportSize({ width, height: 940 });
     for (const [route, title, empty] of [
@@ -141,10 +138,14 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.equal(await page.locator('#command').inputValue(), "cd -- '" + expectedPath + "' && claude --resume 'my'\\''id'");
   await page.getByRole('button', { name: '关闭', exact: true }).click();
   await page.locator('.sidebar a[href="#/secretary"]').click();
-  await page.locator('#message-project').selectOption('garden');
-  await page.locator('#message-action').selectOption('PauseProject');
-  await page.locator('#message').fill('暂停测试项目');
-  await page.getByRole('button', { name: '提交确认' }).click();
+  // Project actions come from the secretary conversation. Submit one through the API the secretary uses.
+  const pending = await page.evaluate(async credential => (await fetch('/v1/owner-messages', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + credential, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messageId: crypto.randomUUID(), threadId: 'secretary', text: '暂停测试项目', projectCandidates: ['garden'], intent: { type: 'PauseProject' } }),
+  })).json(), token);
+  assert.equal(pending.message.state, 'awaiting_confirmation');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.getByRole('button', { name: '查看并确认' }).click();
   await page.getByRole('dialog', { name: '确认动作' }).waitFor();
   assert.equal(kernel.status('owner')[0].state, 'active');
   if (out) await page.screenshot({ path: out + '/secretary-confirmation.png', fullPage: true });
@@ -166,12 +167,15 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
     ], recommendedOptionId: 'repair', expiresAt: createdAt + 900_000, safeDefault: 'defer' },
   }).status, 'recorded');
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await page.getByRole('button', { name: /先修复 · 推荐/ }).click();
-  assert.equal(kernel.projectDirectives('owner', 'garden').length, 0);
-  if (out) await page.screenshot({ path: out + '/secretary-p6.2-confirmation.png', fullPage: true });
-  await page.getByRole('button', { name: '确认执行' }).click();
+  // The options are read, not clicked: the Owner tells the secretary, who records the choice.
+  await page.locator('.report-options li', { hasText: '先修复 · 部门推荐' }).waitFor();
+  assert.equal(await page.locator('.report-options button').count(), 0);
+  if (out) await page.screenshot({ path: out + '/secretary-p6.2-decision.png', fullPage: true });
+  assert.equal(kernel.command('owner', { version: 1, commandId: 'web-choose', projectId: 'garden', type: 'RecordProjectDirective',
+    expectedVersion: kernel.status('owner')[0].version, payload: { kind: 'choose', sourceReportId: 'web-decision', payload: { optionId: 'repair' } } }).verdict, 'allow');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await page.getByRole('heading', { name: '指令回执 · 测试项目' }).waitFor();
-  await page.getByRole('button', { name: /先修复 · 推荐/ }).waitFor({ state: 'hidden' });
+  await page.locator('.report-options li', { hasText: '先修复 · 部门推荐' }).waitFor({ state: 'hidden' });
   await page.getByText('已决定', { exact: true }).waitFor();
   assert.ok(hits('/v1/secretary/feed').length > 1);
   assert.ok(hits('/v1/secretary/feed').every(url => url.search === '?recent=1'));
@@ -222,20 +226,28 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.locator('.sidebar a[href="#/secretary"]').click();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   const pendingApproval = page.locator('#secretary-feed .decision').filter({ hasText: 'send-test' });
-  await pendingApproval.getByRole('button', { name: '预览并审批' }).click();
-  await page.getByText('<b>预览 send-test</b>', { exact: true }).waitFor();
-  assert.equal(await page.locator('#approval-preview b').count(), 0);
+  // Approval is asked and answered through the secretary; the card only says so and has nothing to click.
+  await pendingApproval.getByText(/跟秘书说「批准」或「打回」/).waitFor();
+  assert.equal(await pendingApproval.getByRole('button').count(), 0);
   assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'send-test').state, 'proposed');
-  await page.getByRole('button', { name: '确认执行' }).click();
+  const publicationCommand = (type, publicationId, payload) => {
+    const expectedVersion = kernel.status('owner')[0].version;
+    assert.equal(kernel.command('owner', { version: 1, type, projectId: 'garden', commandId: 'secretary-' + publicationId,
+      expectedVersion, payload: { publicationId, ...payload } }).verdict, 'allow');
+  };
+  const { digest } = await (await fetch(preview, { headers: auth })).json();
+  publicationCommand('ApproveFixturePublication', 'send-test', { digest });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await pendingApproval.waitFor({ state: 'hidden' });
   assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'send-test').state, 'authorized');
   assert.equal((await fetch(preview, { headers: auth })).status, 404);
   await page.locator('.sidebar a[href="#/ops"]').click();
   const pendingRejection = page.locator('#fixture-pending .decision').filter({ hasText: 'reject-test' });
-  await pendingRejection.getByRole('button', { name: '打回' }).click();
-  await page.getByRole('dialog', { name: '确认动作' }).getByText(/打回模拟发布/).waitFor();
+  await pendingRejection.getByText(/跟秘书说/).waitFor();
+  assert.equal(await pendingRejection.getByRole('button').count(), 0);
   assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'reject-test').state, 'proposed');
-  await page.getByRole('button', { name: '确认执行' }).click();
+  publicationCommand('CancelFixturePublication', 'reject-test', {});
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await pendingRejection.waitFor({ state: 'hidden' });
   assert.equal(kernel.status('owner')[0].publications.find(item => item.id === 'reject-test').state, 'cancelled');
   const secretaryWorkspace = await mkdtemp(join(tmpdir(), 'perpetua-desktop-secretary-'));
@@ -245,9 +257,10 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
     agent: () => ({ kind: 'dsh', bin: '/fixture/dsh' }),
     turn: async () => {
       await writeFile(join(secretaryWorkspace, 'memory.md'), '# 记忆\n\n桌面秘书测试记忆');
-      return { sessionId: 'fixture', text: JSON.stringify({
-        reply: '请确认这个想法。', actions: [{ type: 'idea', text: '桌面秘书测试想法' }],
-      }) };
+      // The agent records the idea itself with its ./perpetua tool; nothing waits for a click.
+      await new Promise((resolve, reject) => execFile(join(secretaryWorkspace, 'perpetua'), ['idea', '桌面秘书测试想法'],
+        { cwd: secretaryWorkspace }, error => error ? reject(error) : resolve()));
+      return { sessionId: 'fixture', text: '记下了。' };
     },
   });
   await page.locator('.sidebar a[href="#/secretary"]').click();
@@ -256,10 +269,8 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.getByText('秘书正在想…', { exact: true }).waitFor();
   assert.equal(await config.secretary.answerNext(), true);
   const action = page.locator('.secretary-action').filter({ hasText: '桌面秘书测试想法' });
-  await action.getByRole('button', { name: '确认', exact: true }).waitFor();
-  assert.equal(kernel.ideas('owner').some(idea => idea.text === '桌面秘书测试想法'), false);
-  await action.getByRole('button', { name: '确认', exact: true }).click();
   await action.getByText('已执行', { exact: true }).waitFor();
+  assert.equal(await action.getByRole('button').count(), 0);
   assert.equal(kernel.ideas('owner').some(idea => idea.text === '桌面秘书测试想法'), true);
   await page.locator('#secretary-memory').getByText('桌面秘书测试记忆', { exact: true }).waitFor();
   await page.locator('.sidebar a[href="#/settings"]').click();
@@ -272,4 +283,80 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.equal(await page.locator('#secretary-memory').textContent(), '');
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
   assert.deepEqual(errors, []);
+});
+
+test('Owner assigns a named employee from the roster and reviews their delivery', { skip: !playwrightModule }, async t => {
+  const { chromium } = await import(playwrightModule);
+  const { EngineeringDelivery } = await import('../dist/core/engineering-delivery.js');
+  const { EngineeringPatrol } = await import('../dist/core/engineering.js');
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const g = new Governance(storage);
+  const owner = 'owner';
+  const directory = await mkdtemp(join(tmpdir(), 'perpetua-roster-ui-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  g.command(owner, { version: 1, projectId: 'demo', type: 'CreateProject', commandId: 'create',
+    payload: { title: '导出工具', workspace: directory } });
+  storage.db.exec("UPDATE projects SET state='active' WHERE id='demo'");
+  const delivery = new EngineeringDelivery(storage.db,g,owner,(kind = 'codex') => ({ kind, bin: 'fixture' }), undefined,
+    async (_agent,_workspace,_prompt,_signal,_record,turn) => { turn.started(); return '已提交导出修复'; });
+  const patrol = new EngineeringPatrol(storage.db,g,owner,{ discover: async () => [], delivery });
+  const { Operations } = await import('../dist/core/operations.js');
+  const operations = new Operations(storage.db,g,owner,{});
+  const editor = delivery.team.save({ name:'阿禾', department:'operations', instructions:'',runtime:null });
+  g.command(owner,{ version:1,projectId:'content',type:'CreateProject',commandId:'create-content',
+    payload:{ title:'技术文章',workspace:join(directory,'content') } });
+  storage.db.exec("UPDATE projects SET state='active' WHERE id='content'; INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','content','operations')");
+  const token = 'fixture-desktop-team-control';
+  const server = controlServer(g,{ ownerId: owner, token, delivery, operations });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  await page.goto('http://127.0.0.1:' + server.address().port + '/');
+  await page.locator('#token').fill(token);
+  await page.locator('#connect button').click();
+  await page.getByRole('link',{name:'员工',exact:true}).click();
+  await page.getByLabel('姓名').fill('小林');
+  await page.getByLabel('工作指令').fill('先复现问题');
+  await page.getByRole('button',{name:'保存员工'}).click();
+  await page.getByRole('heading',{name:'小林'}).waitFor();
+  await page.locator('#assignment-project').selectOption('demo');
+  await page.getByLabel('验收后写稿').selectOption(editor);
+  await page.getByLabel('写稿项目').selectOption('content');
+  await page.getByLabel('交付目标').fill('修复导出');
+  await page.getByRole('button',{name:'提交派单申请'}).click();
+  await page.locator('#employee-jobs').getByText(/等 Owner 批准/).waitFor();
+  const job = delivery.team.overview().jobs[0];
+  const decision = g.command(owner,{ version:1, projectId:'demo', expectedVersion:g.status(owner).find(project => project.id === 'demo').version, commandId:'approve',
+    type:'RecordProjectDirective', payload:{ kind:'choose', sourceReportId:job.id, payload:{ optionId:'continue' } } });
+  assert.equal(decision.verdict,'allow');
+  patrol.applyAnswers();
+  await delivery.next();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const card = page.locator('#employee-jobs');
+  // The review is the Owner's words to the secretary; the job card only says it is waiting for them.
+  await card.getByText(/等你评审。跟秘书说/).waitFor();
+  assert.equal(await card.getByRole('button',{name:/验收通过|退回修改/}).count(),0);
+  assert.equal(delivery.review({ reportId:job.id, attempt:1, accepted:false, note:'请补充示例' }),true);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await card.getByLabel('续办工具').selectOption('claude');
+  await card.getByRole('button',{name:'继续此工单'}).click();
+  await page.locator('#approval button[value="apply"]').click();
+  await card.getByText(/等待续办 · Claude Code/).waitFor();
+  await delivery.next();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await card.getByText('历次交付（1）').click();
+  await card.getByText('第 1 次 · Codex').waitFor();
+  await card.getByText(/等你评审。跟秘书说/).waitFor();
+  assert.equal(delivery.review({ reportId:job.id, attempt:2, accepted:true, note:'' }),true);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.locator('#employee-jobs').getByText(/已验收 · 执行工具 Claude Code/).waitFor();
+  await operations.writeChosenDrafts();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await card.getByRole('link',{name:'阿禾'}).click();
+  await page.locator('#employee-jobs').getByText('工程复盘 · 修复导出').waitFor();
 });

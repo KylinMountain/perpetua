@@ -313,6 +313,31 @@ export function controlServer(governance: Governance, config: {
         const ok = operations().retryDraft(draftId);
         return json(response, ok ? 200 : 409, { ok });
       }
+      if (url.pathname === '/v1/employees' && (request.method === 'GET' || request.method === 'POST')) {
+        if (!config.delivery) throw new RequestError(404, 'not_found');
+        if (request.method === 'POST') {
+          const savedId = config.delivery.team.save(await body(request));
+          return savedId ? json(response, 200, { savedId, ...config.delivery.team.overview() })
+            : json(response, 409, { error: 'employee_profile_conflict' });
+        }
+        return json(response, 200, config.delivery.team.overview());
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/confirm-stopped') {
+        const ok = delivery().confirmStopped(await body(request));
+        return json(response, ok ? 200 : 409, { ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/handoff') {
+        const ok = operations().handoff(await body(request));
+        return json(response, ok ? 200 : 409, { ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/resume') {
+        const ok = config.delivery?.resume(await body(request));
+        return json(response, ok ? 200 : 409, ok ? { ok } : { error: 'delivery_resume_conflict' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/review') {
+        const ok = config.delivery?.review(await body(request));
+        return json(response, ok ? 200 : 409, { ok: Boolean(ok) });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/scope') {
         const ok = await delivery().setup(await body(request));
         return json(response, ok ? 200 : 404, { ok: Boolean(ok) });
@@ -359,7 +384,7 @@ export function controlServer(governance: Governance, config: {
         if (url.pathname === '/v1/agents') return json(response, 200, agents().overview());
         if (url.pathname === '/v1/skills') return json(response, 200, await scanSkills(skills()));
         if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
-        if (url.pathname === '/v1/secretary/messages') return json(response, 200, { messages: secretary().messages() });
+        if (url.pathname === '/v1/secretary/messages') return json(response, 200, { messages: secretary().messages(), waiting: secretary().waiting() });
         if (url.pathname === '/v1/secretary/memory') return json(response, 200, { session: secretary().session(), memory: await secretary().memory() });
         if (url.pathname === '/v1/secretary/notifications') {
           return json(response, 200, { deliveries: secretary().notificationDeliveries() });

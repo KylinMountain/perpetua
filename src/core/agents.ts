@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -47,6 +47,26 @@ export const dshCredentialsPatch = `- id: credentials
   name: "@deepseek-ai/dsh-credentials-local"
   disabled: false
 `;
+
+// Headless runs boot their own profile, which knows only DeepSeek's paid API. The Owner picks providers (a local
+// gateway, say) and a default model in the desktop app; both are copied from its patch layer so every unattended run
+// uses the same model. A default whose provider the copy does not define is left out rather than breaking the run.
+export function desktopModelEntries(patch: string) {
+  const entries = patch.split(/^(?=- )/m).filter(entry => entry.startsWith('- '));
+  const id = (entry: string) => /^- id:\s*["']?([\w-]+)/.exec(entry)?.[1];
+  const providers = entries.find(entry => id(entry) === 'llm-pi-ai');
+  const model = entries.find(entry => id(entry) === 'agent-default-model');
+  const provider = model && /^\s+provider:\s*["']?([^"'\s]+)/m.exec(model)?.[1];
+  const known = provider === 'deepseek-official'
+    || (!!provider && !!providers && providers.split('\n').some(line => line.trim().replace(/["']/g, '') === provider + ':'));
+  return [providers, known ? model : undefined].filter(Boolean).map(entry => entry!.trimEnd() + '\n').join('');
+}
+
+export function dshPatch(home = process.env.DSH_HOME || join(homedir(), '.dsh')) {
+  let desktop = '';
+  try { desktop = readFileSync(join(home, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8'); } catch { /* no desktop app */ }
+  return dshCredentialsPatch + desktopModelEntries(desktop);
+}
 
 // Nobody answers approval prompts in an unattended run, so requests outside the working directory sandbox
 // are refused instead of waiting.
@@ -235,8 +255,7 @@ export class AgentRoster {
   }
 
   // The agent to run for a step, or undefined when its CLI is not on this machine.
-  agentFor(role: AgentRole): Agent | undefined {
-    const kind = this.chosen(role);
+  agentFor(role: AgentRole, kind: AgentKind = this.chosen(role)): Agent | undefined {
     const bin = this.config.bins[kind];
     return bin ? { kind, bin } : undefined;
   }

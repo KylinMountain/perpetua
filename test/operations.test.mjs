@@ -104,6 +104,7 @@ test('a topic round turns the latest unplanned day into an operations decision a
   const [report] = kernel.departmentReports('owner', 0);
   assert.deepEqual([report.department, report.kind, report.urgency, report.factKey], ['operations', 'decision', 'now', 'wechat-topics-2026-11-25']);
   assert.deepEqual(report.decision.options.map(option => option.label), ['选题一', '选题二', '选题三']);
+  assert.match(report.summary, /列了 3 个候选，推荐「选题一」「选题二」「选题三」/);
   assert.equal(kernel.secretaryFeed('owner', 0).pendingCount, 1);
   assert.equal((await operations.topicRound('wechat')).day, '2026-11-24');
   assert.equal((await operations.topicRound('wechat')).status, 'empty');
@@ -113,6 +114,27 @@ test('a topic round turns the latest unplanned day into an operations decision a
   const failed = await broken.operations.topicRound('wechat');
   assert.equal(failed.status, 'unparsed');
   assert.deepEqual(broken.kernel.departmentReports('owner', 0).map(item => item.kind), ['blocked']);
+});
+
+test('a topic round shows every candidate, which ones are recommended, and why the rest of the day was left out', async t => {
+  const reply = refs => JSON.stringify({ topics: [
+    ...['一', '二', '三', '四', '五', '六'].map((n, index) => ({ title: '选题' + n, angle: '角度' + n, basis: [refs[index % refs.length]], recommended: index === 1 || index === 4 })),
+  ], skipped: [{ ref: refs.at(-1), reason: '只是转发，没有内容' }, { ref: refs[0], reason: '已经是候选的依据' }, { ref: 'invented', reason: 'x' }] });
+  const { operations, kernel, prompts } = await setup(t, { runAgent: async (_agent, prompt) => { prompts.push(prompt); return reply(promptRefs(prompt)); } });
+  operations.pushSignals({ signals: ['1', '2', '3', '4', '5', '6', '7'].map(id => signal(id, '2026-11-25T01:00:00Z', { title: '收录' + id })) });
+  const round = await operations.topicRound('wechat');
+  assert.equal(round.status, 'recorded');
+  assert.match(prompts[0], /都列出来作为候选，不要只挑几个/);
+  assert.match(prompts[0], /Owner 会看到全部候选，自己决定写哪个/);
+  const [report] = kernel.departmentReports('owner', 0);
+  assert.deepEqual(report.decision.options.map(option => option.label), ['选题一', '选题二', '选题三', '选题四', '选题五', '选题六']);
+  assert.deepEqual(report.decision.options.filter(option => option.cost.startsWith('推荐')).map(option => option.id), ['topic-2', 'topic-5']);
+  assert.equal(report.decision.recommendedOptionId, 'topic-2');
+  assert.match(report.summary, /列了 6 个候选，推荐「选题二」「选题五」/);
+  assert.match(report.summary, /没写成候选的 1 条：收录7（只是转发，没有内容）/);
+  assert.deepEqual(round.skipped.map(item => item.reason), ['只是转发，没有内容'], 'refs already used, and made-up refs, are dropped');
+  assert.deepEqual(parseTopics(JSON.stringify({ topics: [1, 2, 3, 4].map(n => ({ title: 't' + n, angle: 'a', basis: ['s1'] })) }), [{ ref: 's1' }])
+    .topics.map(topic => topic.recommended), [true, true, true, false], 'without flags the first three stand as the recommendation');
 });
 
 test('the channel schedule runs once a day after its local time', async t => {
@@ -932,4 +954,66 @@ test('legacy article attestation exposes its immutable identity and preserves el
   assert.equal(publication.publicArticle.cohort,'legacy-cohort');
   assert.equal(publication.publicArticle.windowPolicy,'elapsed');
   assert.equal(publication.publicArticle.legacyAssociation,false);
+});
+
+test('accepted engineering work becomes one named editorial draft with frozen source evidence and independent review', async t => {
+  const { EngineeringDelivery } = await import('../dist/core/engineering-delivery.js');
+  const { EngineeringPatrol } = await import('../dist/core/engineering.js');
+  const { storage, kernel, root, clock, operations, config, command, writes, reviews } = await setup(t,{ disk:true });
+  const now = () => clock.value;
+  const name = '工程编辑';
+  config.agentFor = (step,preferred) => ({ kind:preferred || 'codex', bin:'fixture' });
+  const delivery = new EngineeringDelivery(storage.db,kernel,'owner',() => ({ kind:'codex', bin:'fixture' }),
+    undefined,async (_agent,_workspace,_prompt,_signal,_record,turn) => { turn.started(); return '实现导出并保留了旧格式。'; },
+    undefined,now);
+  const patrol = new EngineeringPatrol(storage.db,kernel,'owner',{ discover:async () => [], delivery, now });
+  assert.equal(command('CreateProject',{ title:'导出项目',workspace:root },'product').verdict,'allow');
+  storage.db.exec("UPDATE projects SET state='active'; INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','wechat','operations')");
+  const engineer = delivery.team.save({ name:'小林',department:'engineering',instructions:'',runtime:'codex' });
+  const employeeId = delivery.team.save({ name,department:'operations',instructions:'写清楚证据',runtime:'claude' });
+  assert.ok(await delivery.setup({ projectId:'product', goal:'修复导出', employeeId:engineer, editorial:{ projectId:'wechat',employeeId } }));
+  const reportId = kernel.departmentReports('owner',0).at(-1).reportId;
+  assert.equal(command('RecordProjectDirective',{ kind:'choose',sourceReportId:reportId,payload:{ optionId:'continue' } },'product').verdict,'allow');
+  assert.ok(patrol.applyAnswers());
+  delivery.team.save({ id:employeeId,name,department:'operations',instructions:'只给未来的选题使用',runtime:'dsh' });
+  await delivery.next();
+  const transfer = { reportId,projectId:'wechat',employeeId };
+  assert.equal(operations.handoff(transfer),false);
+  assert.ok(delivery.review({ reportId,accepted:true,note:'已核对旧格式' }));
+  assert.equal(operations.handoff({ ...transfer,employeeId:engineer }),false);
+  // Only the durable approved scope connects the departments; the Owner never re-enters the topic.
+  assert.ok(await operations.writeChosenDrafts());
+  assert.ok(operations.handoff(transfer));
+  assert.equal(writes.length,1);
+  assert.match(writes[0].prompt,/工程编辑.*写清楚证据/);
+  assert.doesNotMatch(writes[0].prompt,/未来的选题/);
+  const savedProfile = storage.db.prepare('SELECT employee_snapshot FROM engineering_editorial_handoffs').get().employee_snapshot;
+  assert.equal(JSON.parse(savedProfile).instructions,'写清楚证据');
+  const evidence = JSON.parse(await readFile(join(writes[0].directory,'sources','engineering.json'),'utf8'));
+  assert.equal(evidence.reportId,reportId);
+  assert.match(evidence.review,/已核对旧格式/);
+  assert.equal(reviews[0].sources.some(source => source.path === 'sources/engineering.json'),true);
+  const [draft] = delivery.team.overview().drafts;
+  assert.equal(draft.employeeId,employeeId);
+  assert.equal(draft.runtime,'claude');
+  assert.equal(draft.state,'complete');
+  assert.equal(await operations.writeChosenDrafts(),false);
+});
+
+test('formatted HTML with large inline images can still be frozen for review', async t => {
+  const { freezeContent } = await import('../dist/core/content-review.js');
+  const { createHash } = await import('node:crypto');
+  const dir = await mkdtemp(join(tmpdir(), 'perpetua-freeze-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const image = Buffer.alloc(300 * 1024, 7).toString('base64');
+  const html = `<h1>标题</h1><p>正文</p><img src="data:image/png;base64,${image}"><img src="data:image/jpeg;base64,${image}">`;
+  await writeFile(join(dir, 'final.md'), '# 标题\n\n正文');
+  await writeFile(join(dir, 'final.wx.html'), html);
+  const frozen = await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] });
+  assert.equal(frozen.html.digest, createHash('sha256').update(html).digest('hex'), 'the digest still binds the whole file');
+  assert.ok(frozen.html.text.length < 1000);
+  assert.match(frozen.html.text, /data:image\/png;base64,\[内联图片 1，300KB，sha256 [a-f0-9]{16}\]/);
+  assert.match(frozen.html.text, /\[内联图片 2，300KB/);
+  await writeFile(join(dir, 'final.md'), 'x'.repeat(300 * 1024));
+  await assert.rejects(freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] }), /超过冻结大小上限：final\.md/);
 });

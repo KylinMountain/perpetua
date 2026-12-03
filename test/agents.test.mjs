@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { AgentRoster, claudeResetLabel, dshCredentialsPatch, dshHeadlessArgs, dshText, locateAgent, parseClaudeUsage, parseCodexUsage } from '../dist/core/agents.js';
+import { AgentRoster, claudeResetLabel, desktopModelEntries, dshCredentialsPatch, dshPatch, dshHeadlessArgs, dshText, locateAgent, parseClaudeUsage, parseCodexUsage } from '../dist/core/agents.js';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { Operations } from '../dist/core/operations.js';
@@ -217,4 +217,35 @@ test('agent settings are read and changed over the control API', async t => {
   t.after(() => bare.close());
   const response = await fetch('http://127.0.0.1:' + bare.address().port + '/v1/agents', { headers });
   assert.deepEqual([response.status, (await response.json()).error], [404, 'agents_unavailable']);
+});
+
+test('headless DSH runs use the providers and default model picked in the desktop app', async t => {
+  const providers = `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      gateway:
+        api: openai-completions
+        baseURL: http://127.0.0.1:3425/v1
+`;
+  const model = provider => `- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: ${provider}
+    model: local-model
+`;
+  const ui = `- id: ui-chat
+  config:
+    transcriptView: standard
+`;
+  assert.equal(desktopModelEntries(ui + providers + model('gateway')), providers + model('gateway'));
+  assert.equal(desktopModelEntries(providers + model('deepseek-official')), providers + model('deepseek-official'));
+  assert.equal(desktopModelEntries(providers + model('deepseek-account')), providers, 'a provider the headless run cannot define is left out');
+  assert.equal(desktopModelEntries(''), '');
+  const home = await mkdtemp(join(tmpdir(), 'perpetua-dsh-home-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  assert.equal(dshPatch(home), dshCredentialsPatch, 'without the desktop app the patch only enables stored credentials');
+  await mkdir(join(home, 'profiles', 'desktop'), { recursive: true });
+  await writeFile(join(home, 'profiles', 'desktop', 'cordis.patch.yml'), '# comment\n' + ui + providers + model('gateway'));
+  assert.equal(dshPatch(home), dshCredentialsPatch + providers + model('gateway'));
 });

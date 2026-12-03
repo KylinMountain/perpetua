@@ -1,5 +1,7 @@
 import { EngineeringDelivery } from './engineering-delivery.js';
 import { RootProjects } from './project-roots.js';
+import { randomBytes } from 'node:crypto';
+
 import { once } from 'node:events';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -103,7 +105,7 @@ function acquireDirectoryLock(directory: string) {
   }
 }
 
-async function start(path: string, port: number, ownerId: string, token: string): Promise<void> {
+async function start(path: string, port: number, ownerId: string, token: string, desktop = false): Promise<void> {
   if (await isBundleDatabase(path)) throw new Error('Use restore-backup to stage an Employee backup bundle');
   const slots = Number(process.env.PERPETUA_LOCAL_SLOTS ?? '2');
   if (!Number.isInteger(slots) || slots < 1 || slots > 16) throw new Error('PERPETUA_LOCAL_SLOTS must be an integer from 1 to 16');
@@ -151,6 +153,10 @@ async function start(path: string, port: number, ownerId: string, token: string)
   };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
+  if (desktop) {
+    process.stdin.once('end', stop);
+    process.stdin.resume();
+  }
   try {
     storage = await Storage.open(path);
     if (stopping) return;
@@ -180,14 +186,16 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins });
     storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
     const checkQuota = (kind: string) => agents.checkQuota(kind);
-    const operations = new Operations(storage.db, governance, ownerId, { checkQuota, agentFor: step => agents.agentFor(step) });
+    const operations = new Operations(storage.db, governance, ownerId, { checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred),
+      defaultWriterRuntime: () => agents.chosen('operations.writer') });
     const ownWorkspaces = async () => {
       const settings = governance.workspaceSettings(ownerId);
       return (await discover(settings.roots, governance.projectWorkspaces(ownerId).map(project => project.workspace))).workspaces;
     };
     const rootProjects = new RootProjects(governance, ownerId, discover);
-    const delivery = new EngineeringDelivery(storage.db, governance, ownerId, () => agents.agentFor('engineering'), checkQuota,
-      undefined, undefined, undefined, { discover: ownWorkspaces, agentFor: kind => {
+    const delivery = new EngineeringDelivery(storage.db, governance, ownerId, kind => agents.agentFor('engineering', kind), checkQuota,
+      undefined, undefined, undefined, { discover: ownWorkspaces, defaultRuntime: () => agents.chosen('engineering'),
+        defaultWriterRuntime: () => agents.chosen('operations.writer'), agentFor: kind => {
         const bin = agentBins[kind];
         return bin ? { kind, bin } : undefined;
       } });
@@ -195,21 +203,23 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
     const secretary = new SecretaryAgent(storage.db, governance, ownerId, { checkQuota, agent: () => agents.agentFor('secretary'),
       workspace: join(directory, 'secretary'), discover: ownWorkspaces,
-      notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0' });
+      notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0',
+      dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId),
+      review: input => delivery.review(input) });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
     const closed = once(server, 'close');
-    print({ kind: 'employee.listening', address: server.address() });
+    print({ kind: 'employee.listening', address: server.address(), ...(desktop ? { desktopToken: token } : {}) });
     if (stopping) server.close();
     const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal),
       () => rootProjects.due()];
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
     observers.push(signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
-      signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), signal => delivery.next(signal), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
-      signal => secretary.answerNext(signal), signal => secretary.writeBrief(signal), () => secretary.notifyNext());
+      signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
+      signal => secretary.answerNext(signal), () => secretary.relayNext(), () => secretary.speakNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext());
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
       stop();
@@ -217,6 +227,10 @@ async function start(path: string, port: number, ownerId: string, token: string)
     })]);
     for (const result of settled) if (result.status === 'rejected') throw result.reason;
   } finally {
+    if (desktop) {
+      process.stdin.removeListener('end', stop);
+      process.stdin.pause();
+    }
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
     storage?.close();
@@ -278,11 +292,13 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
     } finally { lock.close(); }
     return;
   }
-  const token = process.env.PERPETUA_CONTROL_TOKEN;
+  // The macOS launcher owns this child through its private stdin/stdout pipes.
+  const desktop = action === 'start' && process.env.PERPETUA_DESKTOP_CHILD === '1';
+  const token = desktop ? randomBytes(32).toString('hex') : process.env.PERPETUA_CONTROL_TOKEN;
   if (!token || /[^\x21-\x7e]/.test(token)) throw new Error('PERPETUA_CONTROL_TOKEN must be a nonempty visible ASCII token');
   const port = portNumber((action === 'start' ? argument : undefined) ?? process.env.PERPETUA_CONTROL_PORT ?? '7431');
   if (action === 'start') {
-    await start(employeeDatabasePath(), port, id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner'), token);
+    await start(employeeDatabasePath(), port, id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner'), token, desktop);
     return;
   }
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` };

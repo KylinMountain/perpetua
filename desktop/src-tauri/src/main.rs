@@ -1,9 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod daemon;
 mod endpoint;
 
 use endpoint::{control_port, owns_origin, CONTROL_PORT_ENV};
 use std::{env, io};
+#[cfg(target_os = "macos")]
+use tauri::Manager;
 use tauri::{webview::NewWindowResponse, WebviewUrl, WebviewWindowBuilder};
 
 fn configured_port() -> io::Result<u16> {
@@ -18,8 +22,29 @@ fn main() {
     tauri::Builder::default()
         .setup(|app| {
             let port = configured_port()?;
+            #[cfg(target_os = "macos")]
+            let daemon = if env::var_os(CONTROL_PORT_ENV).is_none() {
+                Some(daemon::BundledDaemon::start(&app.path().resource_dir()?)?)
+            } else {
+                None
+            };
+            #[cfg(target_os = "macos")]
+            let port = daemon.as_ref().map_or(port, |daemon| daemon.port);
             let url = format!("http://127.0.0.1:{port}/").parse()?;
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url));
+            #[cfg(target_os = "macos")]
+            let builder = if let Some(daemon) = daemon {
+                let bootstrap = format!(r#"
+                    if (window.location.origin === 'http://127.0.0.1:{port}' && window.location.pathname === '/') {{
+                        window.__PERPETUA_DESKTOP_TOKEN__ = '{}';
+                    }}
+                "#, daemon.token);
+                app.manage(daemon);
+                builder.initialization_script(bootstrap)
+            } else {
+                builder
+            };
+            builder
                 .title("Perpetua")
                 .visible(true)
                 .inner_size(1024.0, 720.0)
@@ -35,10 +60,10 @@ fn main() {
                     )
                 })
                 .on_new_window(|_, _| NewWindowResponse::Deny)
-                .on_document_title_changed(|_, title| {
-                    if title == "Perpetua · Owner 工作台" {
-                        eprintln!("Perpetua Employee workbench loaded");
-                    }
+                .on_document_title_changed(|_, title| match title.as_str() {
+                    "Perpetua · Owner 工作台" => eprintln!("Perpetua Employee workbench loaded"),
+                    "Perpetua · 工作台已连接" => eprintln!("Perpetua Employee workbench connected"),
+                    _ => {}
                 })
                 .build()?;
             Ok(())

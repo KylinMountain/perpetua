@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), Array.from({ length: 53 }, (_, index) => index + 1));
+      .map(row => row.version), Array.from({ length: 58 }, (_, index) => index + 1));
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -2486,7 +2486,7 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
     ALTER TABLE wakeups DROP COLUMN claim_due_at;
     ALTER TABLE wakeups DROP COLUMN claim_reasons;
     ALTER TABLE wakeups DROP COLUMN claim_generation;
-    DROP TABLE article_windows; DROP TABLE article_links; DROP TABLE engineering_delivery; DROP TABLE engineering_scopes; DROP TABLE draft_approvals; DROP TABLE department_call_limits; DROP TABLE department_calls; DROP TABLE secretary_sessions;
+    DROP TABLE article_windows; DROP TABLE article_links; DROP TABLE engineering_editorial_handoffs; DROP TABLE engineering_attempt_history; DROP TABLE engineering_delivery; DROP TABLE engineering_scopes; DROP TABLE draft_approvals; DROP TABLE department_call_limits; DROP TABLE department_calls; DROP TABLE secretary_sessions;
     DROP TABLE secretary_notifications;
     DROP TABLE secretary_brief_notes;
     DROP TABLE secretary_messages;
@@ -2963,4 +2963,37 @@ test('experience candidates require later scoped evaluation evidence and are wit
   assert.equal(kernel.authorizeExecution(execution), false);
   assert.equal(kernel.memories('owner', 0)[0].state, 'withdrawn');
   assert.equal(kernel.memories('owner', 0)[0].text, null);
+});
+
+test('the desktop daemon supplies a private startup credential and exits when its launcher closes stdin', { timeout: 20_000 }, async t => {
+  const directory = tempdir(t);
+  const env = { ...process.env, PERPETUA_DESKTOP_CHILD: '1', PERPETUA_NOTIFY: '0',
+    PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite'), PERPETUA_CONTROL_TOKEN: 'external-token' };
+  let child;
+  t.after(() => child?.kill('SIGKILL'));
+  const credentials = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    child = spawn(process.execPath, ['dist/cli.js', 'employee', 'start', '0'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const closed = once(child, 'close');
+    const lines = createInterface({ input: child.stdout });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const ready = await Promise.race([
+      once(lines, 'line').then(([line]) => JSON.parse(line)),
+      closed.then(([code]) => { throw new Error(`Desktop daemon exited ${code}: ${stderr}`); }),
+    ]);
+    assert.equal(ready.kind, 'employee.listening');
+    assert.equal(ready.address.address, '127.0.0.1');
+    assert.match(ready.desktopToken, /^[a-f0-9]{64}$/);
+    credentials.push(ready.desktopToken);
+    const endpoint = `http://127.0.0.1:${ready.address.port}/v1/status`;
+    assert.equal((await fetch(endpoint, { headers: { Authorization: 'Bearer external-token' } })).status, 401);
+    const response = await fetch(endpoint, { headers: { Authorization: 'Bearer ' + ready.desktopToken } });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).projects, []);
+    child.stdin.end();
+    assert.equal((await closed)[0], 0, stderr);
+    child = undefined;
+  }
+  assert.notEqual(...credentials);
 });

@@ -1596,6 +1596,57 @@ const migrations = [
     ELSE 0 END
   ELSE 0 END IS NOT 1;
   `,
+  `
+  ALTER TABLE employees ADD COLUMN name TEXT;
+  ALTER TABLE employees ADD COLUMN department TEXT;
+  ALTER TABLE employees ADD COLUMN instructions TEXT NOT NULL DEFAULT '';
+  ALTER TABLE employees ADD COLUMN preferred_runtime TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN employee_id TEXT REFERENCES employees(id);
+  ALTER TABLE engineering_delivery ADD COLUMN actual_runtime TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN accepted_at INTEGER;
+  ALTER TABLE engineering_delivery ADD COLUMN detail TEXT;
+  CREATE INDEX engineering_employee_jobs ON engineering_delivery(owner_id,employee_id);
+  `,
+  `
+  ALTER TABLE engineering_delivery ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE engineering_delivery ADD COLUMN requested_runtime TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN exit_confirmed INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE engineering_delivery ADD COLUMN checkout TEXT;
+  CREATE TABLE engineering_attempt_history (
+    owner_id TEXT NOT NULL, report_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+    runtime TEXT, detail TEXT NOT NULL, evidence TEXT, checkout TEXT, finished_at INTEGER,
+    PRIMARY KEY(owner_id,report_id,attempt),
+    FOREIGN KEY(owner_id,report_id) REFERENCES engineering_delivery(owner_id,report_id)
+  ) STRICT;
+  `,
+  `
+  ALTER TABLE engineering_delivery ADD COLUMN worktree TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN worker_pid INTEGER;
+  ALTER TABLE engineering_delivery ADD COLUMN artifact_summary TEXT;
+  CREATE TABLE engineering_editorial_handoffs (
+    owner_id TEXT NOT NULL, report_id TEXT NOT NULL, draft_id TEXT NOT NULL, employee_id TEXT NOT NULL,
+    project_id TEXT NOT NULL, material TEXT NOT NULL CHECK(json_valid(material)), writer_runtime TEXT, PRIMARY KEY(owner_id,report_id),
+    UNIQUE(owner_id,draft_id), FOREIGN KEY(owner_id,report_id) REFERENCES engineering_delivery(owner_id,report_id),
+    FOREIGN KEY(owner_id,employee_id) REFERENCES employees(owner_id,id)
+  ) STRICT;
+  `,
+  `
+  ALTER TABLE engineering_delivery ADD COLUMN employee_snapshot TEXT CHECK(employee_snapshot IS NULL OR json_valid(employee_snapshot));
+  ALTER TABLE engineering_delivery ADD COLUMN editor_snapshot TEXT CHECK(editor_snapshot IS NULL OR json_valid(editor_snapshot));
+  ALTER TABLE engineering_delivery_attempts ADD COLUMN employee_snapshot TEXT CHECK(employee_snapshot IS NULL OR json_valid(employee_snapshot));
+  ALTER TABLE engineering_editorial_handoffs ADD COLUMN employee_snapshot TEXT CHECK(employee_snapshot IS NULL OR json_valid(employee_snapshot));
+  `,
+  `
+  ALTER TABLE engineering_delivery ADD COLUMN requested_session TEXT CHECK(requested_session IS NULL OR json_valid(requested_session));
+  ALTER TABLE engineering_delivery ADD COLUMN relayed_at INTEGER;
+  ALTER TABLE secretary_messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'owner';
+  CREATE TABLE IF NOT EXISTS secretary_spoken (
+    owner_id TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    spoken_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,report_id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {
@@ -1633,6 +1684,16 @@ export class Storage {
             }
             if (readVersions().length !== versions.length) throw new Error('Database schema changed while opening. Retry.');
             const applied = new Set(versions);
+            // Employee PR previews used slots 52–53 before main shipped its responsibility-loop migrations.
+            const employeePreview = (versions.length === 52 || versions.length === 53) && !tables.some(row => row.name === 'engineering_delivery_attempts')
+              && db.prepare("SELECT 1 FROM pragma_table_info('engineering_delivery') WHERE name='employee_id'").get();
+            if (employeePreview) {
+              for (const version of versions.filter(v => v >= 52)) {
+                db.prepare('UPDATE schema_migrations SET version=? WHERE version=?').run(version + 2, version);
+                applied.delete(version);
+                applied.add(version + 2);
+              }
+            }
             // The Codex preview numbered its finance migration 38 before the
             // WeChat migrations were integrated. Preserve its rows and timestamp.
             if (versions.length === 38 && tables.some(row => row.name === 'codex_finance_usage_links')
@@ -1646,6 +1707,13 @@ export class Storage {
               db.exec(sql);
               db.prepare('INSERT INTO schema_migrations VALUES (?, ?)').run(index + 1, Date.now());
             }
+            // Main's v53 corrects automated completions without a passing check. A preview Owner
+            // could also explicitly accept an unchecked delivery. Their persisted review is authoritative.
+            if (employeePreview) db.exec(`UPDATE engineering_delivery AS j SET state='done'
+              WHERE j.employee_id IS NOT NULL AND j.state='unverified' AND EXISTS (
+                SELECT 1 FROM department_reports r WHERE r.owner_id=j.owner_id AND r.project_id=j.project_id
+                  AND r.report_id='review-' || j.report_id || CASE WHEN j.attempt=1 THEN '' ELSE '-' || j.attempt END
+                  AND json_extract(r.body,'$.kind')='result' AND json_extract(r.body,'$.causationId')=j.report_id)`);
             if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('SQLite migration violated a foreign key');
           });
         } finally {

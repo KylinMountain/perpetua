@@ -1,18 +1,19 @@
+import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { ArticleFollowup } from './article-followup.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
 import type { DepartmentReport } from './domain.js';
 import type { Governance } from './governance.js';
-import { dshCredentialsPatch, dshHeadlessArgs, dshText } from './agents.js';
+import { dshPatch, dshHeadlessArgs, dshText } from './agents.js';
 import { draftDigest, runPublication, type PublishRun } from './wechat-publish.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
@@ -30,7 +31,8 @@ type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal, record
 type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal?: AbortSignal, record?: RecordUsage) => Promise<string | undefined>;
 export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
   runAgent?: AgentRun; runWriter?: WriterRun; runReviewer?: AgentRun; runPublish?: PublishRun; maxRevisions?: number;
-  agentFor?: (step: Step) => { kind: string; bin: string } | undefined; now?: () => number };
+  defaultWriterRuntime?: () => WriterAgent['kind'];
+  agentFor?: (step: Step, preferred?: WriterAgent['kind']) => { kind: string; bin: string } | undefined; now?: () => number };
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const topicTimeoutMs = 10 * 60_000;
@@ -65,16 +67,20 @@ export function topicPrompt(when: string, items: ReadingSignal[]) {
 ${lines.join('\n')}
 
 要求：
-1. 提出 3 个面向中文公众号读者的选题方向，按推荐顺序排列。每个选题写清楚标题和一句话角度（为什么值得写、写给谁）。
-2. 每个选题在 basis 中列出它依据的 ref，只能使用上面给出的 ref。
-3. 可以打开链接或搜索来了解内容。打不开、读不到正文的条目，把 ref 放进 unread。不得编造你没有读到的帖子内容。
-4. 只输出一个 JSON 对象，不要输出其他文字：
-{"topics":[{"title":"不超过 40 字","angle":"不超过 120 字","basis":["ref"]}],"unread":["ref"]}`;
+1. 把值得写成面向中文公众号读者文章的方向都列出来作为候选，不要只挑几个；相近的合并成一个，最多 12 个，至少 2 个。按你推荐的程度排序。
+   每个候选写清楚标题和一句话角度（为什么值得写、写给谁）。你最推荐的 1 到 3 个，recommended 写 true，其余写 false。
+   Owner 会看到全部候选，自己决定写哪个，你的推荐只是参考。
+2. 每个候选在 basis 中列出它依据的 ref，只能使用上面给出的 ref。
+3. 没变成任何候选的条目，放进 skipped，用一句话写为什么不值得写（例如太浅、重复、离读者太远）。
+4. 可以打开链接或搜索来了解内容。打不开、读不到正文的条目，把 ref 放进 unread。不得编造你没有读到的帖子内容。
+5. 只输出一个 JSON 对象，不要输出其他文字：
+{"topics":[{"title":"不超过 40 字","angle":"不超过 120 字","basis":["ref"],"recommended":true}],"skipped":[{"ref":"ref","reason":"不超过 60 字"}],"unread":["ref"]}`;
 }
 
 const topicResult = z.object({
   topics: z.array(z.object({ title: z.string().trim().min(1).max(80), angle: z.string().trim().min(1).max(400),
-    basis: z.array(z.string()).max(16) })).min(2).max(4),
+    basis: z.array(z.string()).max(16), recommended: z.boolean().default(false) })).min(2).max(12),
+  skipped: z.array(z.object({ ref: z.string(), reason: z.string().trim().min(1).max(200) })).max(500).default([]),
   unread: z.array(z.string()).max(500).default([]),
 });
 
@@ -91,7 +97,12 @@ export function parseTopics(text: string, items: ReadingSignal[]) {
   const known = new Set(items.map(item => item.ref));
   const topics = parsed.data.topics.map(topic => ({ ...topic, basis: [...new Set(topic.basis.filter(ref => known.has(ref)))] }));
   if (topics.some(topic => !topic.basis.length)) return;
-  return { topics, unread: [...new Set(parsed.data.unread.filter(ref => known.has(ref)))] };
+  // Without a flag the first three stand as the recommendation, as when only three topics were asked for.
+  if (!topics.some(topic => topic.recommended)) topics.slice(0, 3).forEach(topic => { topic.recommended = true; });
+  const used = new Set(topics.flatMap(topic => topic.basis));
+  const skipped = parsed.data.skipped.filter((item, index, all) => known.has(item.ref) && !used.has(item.ref)
+    && all.findIndex(other => other.ref === item.ref) === index);
+  return { topics, skipped, unread: [...new Set(parsed.data.unread.filter(ref => known.has(ref)))] };
 }
 
 export function agentText(kind: TopicAgent['kind'], stdout: string): string | undefined {
@@ -124,7 +135,7 @@ function runCli(bin: string, args: string[], cwd: string, input: string, timeout
 const runTopicAgent: AgentRun = async (agent, prompt, signal, record) => {
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-topics-'));
   const patch = join(cwd, 'dsh-credentials.patch.yml');
-  if (agent.kind === 'dsh') await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });
+  if (agent.kind === 'dsh') await writeFile(patch, dshPatch(), { mode: 0o600 });
   const args = agent.kind === 'dsh' ? dshHeadlessArgs(patch) : agent.kind === 'claude'
     ? ['-p', '--output-format', 'json', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       '--no-chrome', '--tools', 'WebSearch,WebFetch', '--allowedTools', 'WebSearch,WebFetch', '--permission-mode', 'dontAsk',
@@ -142,7 +153,7 @@ export const runReviewAgent: AgentRun = async (agent, prompt, signal, record) =>
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-review-'));
   try {
     const patch = join(cwd, 'dsh-credentials.patch.yml');
-    if (agent.kind === 'dsh') await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });
+    if (agent.kind === 'dsh') await writeFile(patch, dshPatch(), { mode: 0o600 });
     const args = agent.kind === 'dsh' ? dshHeadlessArgs(patch) : agent.kind === 'claude'
       ? ['-p', '--output-format', 'json', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
         '--setting-sources', '', '--disable-slash-commands', '--tools', '', '--permission-mode', 'dontAsk', '--max-turns', '1']
@@ -160,7 +171,7 @@ const runWriter: WriterRun = async (writer, directory, prompt, signal, record) =
   const scratch = await mkdtemp(join(tmpdir(), 'perpetua-writer-'));
   try {
     const patch = join(scratch, 'dsh-credentials.patch.yml');
-    await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });
+    await writeFile(patch, dshPatch(), { mode: 0o600 });
     return agentText('dsh', await runCli(writer.bin, dshHeadlessArgs(patch), directory, prompt, writerTimeoutMs, signal, record));
   } finally {
     await rm(scratch, { recursive: true, force: true });
@@ -262,6 +273,53 @@ export class Operations {
       .run(waiting ? 'waiting' : 'failed', waiting ? 1 : 0, recorded.reportId, host, this.now(), reason, attempts, this.ownerId, draftId);
   }
 
+  handoff(raw: unknown) {
+    const { reportId, projectId, employeeId } = z.strictObject({ reportId:id, projectId:id, employeeId:id }).parse(raw);
+    return this.governance.departmentTransaction(() => {
+      const existing = this.db.prepare('SELECT * FROM engineering_editorial_handoffs WHERE owner_id=? AND report_id=?')
+        .get(this.ownerId,reportId);
+      if (existing) return existing.project_id === projectId && existing.employee_id === employeeId;
+      const team = new EmployeeTeam(this.db,this.ownerId);
+      const editor = team.employee(employeeId);
+      const target = this.db.prepare(`SELECT p.workspace FROM projects p JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
+        WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.department='operations' AND d.stopped_at IS NULL`).get(this.ownerId,projectId);
+      const source = this.db.prepare(`SELECT j.*,e.name FROM engineering_delivery j JOIN employees e ON e.owner_id=j.owner_id AND e.id=j.employee_id
+        WHERE j.owner_id=? AND j.report_id=? AND j.state='done' AND EXISTS (SELECT 1 FROM department_reports r
+        WHERE r.owner_id=j.owner_id AND r.project_id=j.project_id AND json_extract(r.body,'$.kind')='result'
+        AND r.report_id='review-' || j.report_id || CASE WHEN j.attempt=1 THEN '' ELSE '-' || j.attempt END)`).get(this.ownerId,reportId);
+      if (!target || !source || editor?.department !== 'operations') return false;
+      const scope = JSON.parse(String(source.goal));
+      const planned = scope.editorial?.projectId === projectId && scope.editorial.employeeId === employeeId;
+      const approved: EmployeeSnapshot | null = planned && source.editor_snapshot ? JSON.parse(String(source.editor_snapshot)) : null;
+      const editorSnapshot = approved ?? team.snapshot(employeeId,this.defaultWriterRuntime());
+      if (!editorSnapshot) return false;
+      const draftId = 'draft-' + randomUUID();
+      const material = { reportId, projectId:source.project_id, engineer:source.name, goal:scope.goal,
+        review:source.detail, check:source.evidence && JSON.parse(String(source.evidence)),
+        artifact:source.artifact_summary ? JSON.parse(String(source.artifact_summary)) : source.checkout && JSON.parse(String(source.checkout)) };
+      const report = this.report(projectId,{ kind:'accepted',factKey:draftId,causationId:reportId,evidenceRefs:[reportId,draftId],
+        urgency:'digest',summary: editorSnapshot.name + '接手研发交付「' + material.goal + '」的复盘初稿。' });
+      if (report.status !== 'recorded') return false;
+      this.db.prepare('INSERT INTO engineering_editorial_handoffs(owner_id,report_id,draft_id,employee_id,project_id,material,employee_snapshot) VALUES (?,?,?,?,?,?,?)')
+        .run(this.ownerId,reportId,draftId,employeeId,projectId,JSON.stringify(material,null,2),JSON.stringify(editorSnapshot));
+      this.db.prepare("INSERT INTO operations_drafts VALUES (?,?,?,?,'engineering','failed',?,?,NULL,'pending')")
+        .run(this.ownerId,projectId,draftId,report.reportId,join(String(target.workspace),'drafts',draftId),this.now());
+      this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at)
+        VALUES (?,?,'write','pending',?)`).run(this.ownerId,draftId,this.now());
+      return true;
+    });
+  }
+
+  private defaultWriterRuntime() {
+    return this.config.defaultWriterRuntime?.() ?? this.agent('operations.writer')?.kind;
+  }
+
+  private editorial(draftId: string) {
+    return this.db.prepare(`SELECT material,employee_id AS employeeId,employee_snapshot AS snapshot
+      FROM engineering_editorial_handoffs WHERE owner_id=? AND draft_id=?`).get(this.ownerId,draftId) as
+        { material: string; employeeId: string; snapshot: string | null } | undefined;
+  }
+
   retryDraft(directiveId: string) {
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare('SELECT stage,state FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId);
@@ -283,10 +341,10 @@ export class Operations {
       }
       if (draft.state !== 'failed' || (job ? job.stage !== 'write' || job.state !== 'blocked' : draft.detail !== 'interrupted')) return false;
       const choice = this.choiceFor(directiveId);
-      if (!choice) return false;
+      if (!choice && !this.editorial(directiveId)) return false;
       // The Owner explicitly requests another attempt after checking the unknown/failed result. Keep the old
       // directory and an immutable report linking it to this draft; never clear the blocked job in the observer.
-      const directory = join(choice.workspace,'drafts',`${choice.day}-${draft.option_id}-${randomUUID()}`);
+      const directory = join(dirname(String(draft.directory)), `${choice?.day ?? directiveId}-${draft.option_id}-${randomUUID()}`);
       const recorded = this.report(String(draft.project_id), { factKey: 'wechat-draft-retry-' + randomUUID(),
         causationId: directiveId, evidenceRefs: [directiveId], kind: 'result', urgency: 'digest',
         summary: `已按 Owner 显式要求另起目录重写。上次状态：${draft.detail}；上次目录完整保留：${draft.directory}` });
@@ -307,9 +365,10 @@ export class Operations {
 
   private now() { return (this.config.now ?? Date.now)(); }
 
-  private agent(step: Step): TopicAgent | undefined {
-    if (!this.config.agentFor) return step === 'operations.topics' ? this.config.topicAgent : step === 'operations.writer' ? this.config.writer : this.config.reviewer;
-    const agent = this.config.agentFor(step);
+  private agent(step: Step, preferred?: WriterAgent['kind']): TopicAgent | undefined {
+    const agent = this.config.agentFor ? this.config.agentFor(step, preferred)
+      : step === 'operations.topics' ? this.config.topicAgent : step === 'operations.writer' ? this.config.writer : this.config.reviewer;
+    if (preferred && agent?.kind !== preferred) return;
     return agent && ['claude', 'codex', 'dsh'].includes(agent.kind) ? { kind: agent.kind as TopicAgent['kind'], bin: agent.bin } : undefined;
   }
 
@@ -543,24 +602,27 @@ export class Operations {
         return { status: 'unparsed' as const, day: when, items: items.length, report: blocked };
       }
       const urls = new Map(items.map(item => [item.ref, item.url]));
+      const titles = new Map(items.map(item => [item.ref, (item.title || item.url).slice(0, 40)]));
       const label = agentNames[agent.kind];
       const unread = parsed.unread.length ? `，其中 ${parsed.unread.length} 条没读到正文` : '';
       const now = this.now();
       const recorded = this.report(projectId, {
         factKey, causationId: 'topic-round-' + when, kind: 'decision', urgency: 'now',
-        summary: `公众号选题 · ${when}：${label} 读了你当天收录的 ${items.length} 条${unread}，挑了 ${parsed.topics.length} 个方向，选一个就开始写稿。`,
+        summary: (`公众号选题 · ${when}：${label} 读了你当天收录的 ${items.length} 条${unread}，列了 ${parsed.topics.length} 个候选，推荐`
+          + parsed.topics.filter(topic => topic.recommended).map(topic => `「${topic.title}」`).join('') + '，选一个就开始写稿。'
+          + (parsed.skipped.length ? `没写成候选的 ${parsed.skipped.length} 条：` + parsed.skipped.map(item => `${titles.get(item.ref) ?? item.ref}（${item.reason}）`).join('；') : '')).slice(0, 1000),
         evidenceRefs: [...new Set([...reviews.map(r => r.draftId), ...parsed.topics.flatMap(topic => topic.basis)])].slice(0, 16),
         decision: {
           options: parsed.topics.map((topic, index) => ({ id: `topic-${index + 1}`, label: topic.title.slice(0, 160),
-            cost: `依据 ${topic.basis.length} 条收录`, consequence: topic.angle.slice(0, 1000) })),
-          recommendedOptionId: 'topic-1', expiresAt: now + 24 * 3_600_000, safeDefault: 'defer',
+            cost: (topic.recommended ? '推荐 · ' : '') + `依据 ${topic.basis.length} 条收录`, consequence: topic.angle.slice(0, 1000) })),
+          recommendedOptionId: `topic-${parsed.topics.findIndex(topic => topic.recommended) + 1}`, expiresAt: now + 24 * 3_600_000, safeDefault: 'defer',
         },
       });
       if (recorded.status === 'recorded') {
         this.db.prepare('INSERT INTO topic_rounds VALUES (?,?,?,?,?,?,?)').run(this.ownerId, projectId, recorded.reportId, when, agent.kind,
           JSON.stringify(parsed.topics.map(topic => ({ ...topic, urls: topic.basis.map(ref => urls.get(ref)) }))), now);
       }
-      return { status: recorded.status, day: when, items: items.length, topics: parsed.topics, unread: parsed.unread, report: recorded };
+      return { status: recorded.status, day: when, items: items.length, topics: parsed.topics, skipped: parsed.skipped, unread: parsed.unread, report: recorded };
     } finally {
       this.roundBusy = false;
     }
@@ -683,6 +745,17 @@ export class Operations {
     if (this.draftBusy) return false;
     this.draftBusy = true;
     try {
+      const pending = this.db.prepare(`SELECT j.report_id AS reportId,d.project_id AS projectId,e.id AS employeeId
+        FROM engineering_delivery j JOIN employees e ON e.owner_id=j.owner_id AND e.id=json_extract(j.goal,'$.editorial.employeeId')
+        JOIN project_department d ON d.owner_id=j.owner_id AND d.project_id=json_extract(j.goal,'$.editorial.projectId')
+        JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
+        JOIN department_reports r ON r.owner_id=j.owner_id AND r.project_id=j.project_id AND
+          r.report_id='review-' || j.report_id || CASE WHEN j.attempt=1 THEN '' ELSE '-' || j.attempt END
+        WHERE j.owner_id=? AND j.state='done' AND j.employee_id IS NOT NULL AND e.department='operations'
+        AND json_extract(r.body,'$.kind')='result' AND p.state='active' AND d.department='operations' AND d.stopped_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM engineering_editorial_handoffs h WHERE h.owner_id=j.owner_id AND h.report_id=j.report_id)
+        ORDER BY j.rowid LIMIT 1`).get(this.ownerId);
+      if (pending) this.handoff(pending);
       this.adoptLegacyDraft();
       let job = this.eligibleJob();
       if (!job) {
@@ -700,14 +773,35 @@ export class Operations {
         job = this.job(choice.directive_id)!;
       }
       const choice = this.choiceFor(job.draft_id);
-      const topic = choice && this.chosenTopic(choice);
+      const editorial = this.editorial(job.draft_id);
+      const topic = editorial ? { title: String(JSON.parse(editorial.material).goal), angle: '工程实践复盘', urls: [] }
+        : choice && this.chosenTopic(choice);
       if (!topic) return this.block(job, '找不到原来选定的选题。');
       if (job.stage === 'review') return await this.reviewDraft(job, topic, signal);
-      const writer = this.agent('operations.writer');
+      const editor: EmployeeSnapshot | null = !editorial ? null : editorial.snapshot ? JSON.parse(editorial.snapshot)
+        : new EmployeeTeam(this.db,this.ownerId).snapshot(editorial.employeeId,this.defaultWriterRuntime());
+      if (editorial && !editor) return this.block(job,'找不到交接工单的写稿员工。');
+      if (editorial && editor && !editorial.snapshot) {
+        this.db.prepare('UPDATE engineering_editorial_handoffs SET employee_snapshot=? WHERE owner_id=? AND draft_id=?')
+          .run(JSON.stringify(editor),this.ownerId,job.draft_id);
+      }
+      const writer = this.agent('operations.writer',editor?.runtime ?? editor?.defaultRuntime ?? undefined);
       if (!writer) return this.wait(job, '本机暂时找不到已选择的写稿 agent', this.now() + 5 * 60_000);
       let started = false;
       try {
         await mkdir(job.directory, { recursive: true });
+        let prompt = writerPrompt(topic);
+        if (editorial && editor) {
+          const sources = join(job.directory,'sources');
+          await mkdir(sources,{ recursive:true });
+          if (!(await lstat(sources)).isDirectory()) throw new Error('来源目录已被替换');
+          await writeFile(join(sources,'engineering.json'),editorial.material,{ flag:'wx' }).catch(error => {
+            if (error.code !== 'EEXIST') throw error;
+          });
+          prompt = '你是内容运营员工' + editor.name + '。工作指令：' + editor.instructions +
+            '\n请依据 sources/engineering.json 中的研发交付、测试和评审记录写一篇工程复盘。保留来源快照，' +
+            '未记录的设计取舍标为待作者补充。只在当前目录生成 final.md，可附 final.wx.html。不要发布。最后以 JSON 返回 title。';
+        }
         const previous = this.db.prepare(`SELECT result_json FROM content_reviews WHERE owner_id=? AND draft_id=? AND state='rejected'
           ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id);
         const revision = job.revision && previous ? '\n独立审稿要求修订（只修改本篇，保存来源快照，禁止发布）：\n' + previous.result_json : '';
@@ -715,9 +809,11 @@ export class Operations {
           record => {
             started = true;
             this.updateJob(job!, 'running');
+            if (editorial) this.db.prepare('UPDATE engineering_editorial_handoffs SET writer_runtime=? WHERE owner_id=? AND draft_id=?')
+              .run(writer.kind,this.ownerId,job!.draft_id);
             this.db.prepare("UPDATE operations_drafts SET state='writing',finished_at=NULL WHERE owner_id=? AND directive_id=?")
               .run(this.ownerId, job!.draft_id);
-            return (this.config.runWriter ?? runWriter)(writer, job!.directory, writerPrompt(topic) + revision, signal, record);
+            return (this.config.runWriter ?? runWriter)(writer, job!.directory, prompt + revision, signal, record);
           }, () => this.now());
         if (!existsSync(join(job.directory, 'final.md')) || !statSync(join(job.directory, 'final.md')).size) {
           this.db.prepare("UPDATE operations_drafts SET state='failed',detail='missing_final',finished_at=? WHERE owner_id=? AND directive_id=?")
@@ -750,6 +846,9 @@ export class Operations {
     let frozen: FrozenContent;
     try { frozen = await freezeContent(job.directory, job.title ?? topic.title, topic); }
     catch (error) { return this.block(job, '无法冻结稿件及来源供独立审稿：' + String((error as Error).message ?? error).slice(0, 300)); }
+    const editorial = this.editorial(job.draft_id);
+    if (editorial && !frozen.sources.some(source => source.path === 'sources/engineering.json' && source.text === editorial.material))
+      return this.block(job, '稿件中的研发来源与已验收的交接记录不符。');
     const old = this.db.prepare(`SELECT review_id,state,package_digest,result_json FROM content_reviews WHERE owner_id=? AND draft_id=?
       ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id);
     if (old && old.package_digest === frozen.packageDigest && (old.state === 'passed' || job.reason === 'review_finalization')) {
