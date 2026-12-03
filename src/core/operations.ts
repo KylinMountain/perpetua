@@ -1,4 +1,4 @@
-import { EmployeeTeam } from './employee-team.js';
+import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { ArticleFollowup } from './article-followup.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
@@ -31,6 +31,7 @@ type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal, record
 type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal?: AbortSignal, record?: RecordUsage) => Promise<string | undefined>;
 export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
   runAgent?: AgentRun; runWriter?: WriterRun; runReviewer?: AgentRun; runPublish?: PublishRun; maxRevisions?: number;
+  defaultWriterRuntime?: () => WriterAgent['kind'];
   agentFor?: (step: Step, preferred?: WriterAgent['kind']) => { kind: string; bin: string } | undefined; now?: () => number };
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -269,7 +270,8 @@ export class Operations {
       const existing = this.db.prepare('SELECT * FROM engineering_editorial_handoffs WHERE owner_id=? AND report_id=?')
         .get(this.ownerId,reportId);
       if (existing) return existing.project_id === projectId && existing.employee_id === employeeId;
-      const editor = new EmployeeTeam(this.db,this.ownerId).employee(employeeId);
+      const team = new EmployeeTeam(this.db,this.ownerId);
+      const editor = team.employee(employeeId);
       const target = this.db.prepare(`SELECT p.workspace FROM projects p JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
         WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.department='operations' AND d.stopped_at IS NULL`).get(this.ownerId,projectId);
       const source = this.db.prepare(`SELECT j.*,e.name FROM engineering_delivery j JOIN employees e ON e.owner_id=j.owner_id AND e.id=j.employee_id
@@ -277,15 +279,20 @@ export class Operations {
         WHERE r.owner_id=j.owner_id AND r.project_id=j.project_id AND json_extract(r.body,'$.kind')='result'
         AND r.report_id='review-' || j.report_id || CASE WHEN j.attempt=1 THEN '' ELSE '-' || j.attempt END)`).get(this.ownerId,reportId);
       if (!target || !source || editor?.department !== 'operations') return false;
+      const scope = JSON.parse(String(source.goal));
+      const planned = scope.editorial?.projectId === projectId && scope.editorial.employeeId === employeeId;
+      const approved: EmployeeSnapshot | null = planned && source.editor_snapshot ? JSON.parse(String(source.editor_snapshot)) : null;
+      const editorSnapshot = approved ?? team.snapshot(employeeId,this.defaultWriterRuntime());
+      if (!editorSnapshot) return false;
       const draftId = 'draft-' + randomUUID();
-      const material = { reportId, projectId:source.project_id, engineer:source.name, goal:JSON.parse(String(source.goal)).goal,
+      const material = { reportId, projectId:source.project_id, engineer:source.name, goal:scope.goal,
         review:source.detail, check:source.evidence && JSON.parse(String(source.evidence)),
         artifact:source.artifact_summary ? JSON.parse(String(source.artifact_summary)) : source.checkout && JSON.parse(String(source.checkout)) };
       const report = this.report(projectId,{ kind:'accepted',factKey:draftId,causationId:reportId,evidenceRefs:[reportId,draftId],
-        urgency:'digest',summary: editor.name + '接手研发交付「' + material.goal + '」的复盘初稿。' });
+        urgency:'digest',summary: editorSnapshot.name + '接手研发交付「' + material.goal + '」的复盘初稿。' });
       if (report.status !== 'recorded') return false;
-      this.db.prepare('INSERT INTO engineering_editorial_handoffs(owner_id,report_id,draft_id,employee_id,project_id,material) VALUES (?,?,?,?,?,?)')
-        .run(this.ownerId,reportId,draftId,employeeId,projectId,JSON.stringify(material,null,2));
+      this.db.prepare('INSERT INTO engineering_editorial_handoffs(owner_id,report_id,draft_id,employee_id,project_id,material,employee_snapshot) VALUES (?,?,?,?,?,?,?)')
+        .run(this.ownerId,reportId,draftId,employeeId,projectId,JSON.stringify(material,null,2),JSON.stringify(editorSnapshot));
       this.db.prepare("INSERT INTO operations_drafts VALUES (?,?,?,?,'engineering','failed',?,?,NULL,'pending')")
         .run(this.ownerId,projectId,draftId,report.reportId,join(String(target.workspace),'drafts',draftId),this.now());
       this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at)
@@ -294,11 +301,14 @@ export class Operations {
     });
   }
 
+  private defaultWriterRuntime() {
+    return this.config.defaultWriterRuntime?.() ?? this.agent('operations.writer')?.kind;
+  }
+
   private editorial(draftId: string) {
-    return this.db.prepare(`SELECT h.material,e.instructions,e.name,e.preferred_runtime AS runtime
-      FROM engineering_editorial_handoffs h JOIN employees e ON e.owner_id=h.owner_id AND e.id=h.employee_id
-      WHERE h.owner_id=? AND h.draft_id=?`).get(this.ownerId,draftId) as
-        { material:string; instructions:string; name:string; runtime:WriterAgent['kind'] | null } | undefined;
+    return this.db.prepare(`SELECT material,employee_id AS employeeId,employee_snapshot AS snapshot
+      FROM engineering_editorial_handoffs WHERE owner_id=? AND draft_id=?`).get(this.ownerId,draftId) as
+        { material: string; employeeId: string; snapshot: string | null } | undefined;
   }
 
   retryDraft(directiveId: string) {
@@ -347,8 +357,9 @@ export class Operations {
   private now() { return (this.config.now ?? Date.now)(); }
 
   private agent(step: Step, preferred?: WriterAgent['kind']): TopicAgent | undefined {
-    if (!this.config.agentFor) return step === 'operations.topics' ? this.config.topicAgent : step === 'operations.writer' ? this.config.writer : this.config.reviewer;
-    const agent = this.config.agentFor(step, preferred);
+    const agent = this.config.agentFor ? this.config.agentFor(step, preferred)
+      : step === 'operations.topics' ? this.config.topicAgent : step === 'operations.writer' ? this.config.writer : this.config.reviewer;
+    if (preferred && agent?.kind !== preferred) return;
     return agent && ['claude', 'codex', 'dsh'].includes(agent.kind) ? { kind: agent.kind as TopicAgent['kind'], bin: agent.bin } : undefined;
   }
 
@@ -755,20 +766,27 @@ export class Operations {
         : choice && this.chosenTopic(choice);
       if (!topic) return this.block(job, '找不到原来选定的选题。');
       if (job.stage === 'review') return await this.reviewDraft(job, topic, signal);
-      const writer = this.agent('operations.writer',editorial?.runtime ?? undefined);
+      const editor: EmployeeSnapshot | null = !editorial ? null : editorial.snapshot ? JSON.parse(editorial.snapshot)
+        : new EmployeeTeam(this.db,this.ownerId).snapshot(editorial.employeeId,this.defaultWriterRuntime());
+      if (editorial && !editor) return this.block(job,'找不到交接工单的写稿员工。');
+      if (editorial && editor && !editorial.snapshot) {
+        this.db.prepare('UPDATE engineering_editorial_handoffs SET employee_snapshot=? WHERE owner_id=? AND draft_id=?')
+          .run(JSON.stringify(editor),this.ownerId,job.draft_id);
+      }
+      const writer = this.agent('operations.writer',editor?.runtime ?? editor?.defaultRuntime ?? undefined);
       if (!writer) return this.wait(job, '本机暂时找不到已选择的写稿 agent', this.now() + 5 * 60_000);
       let started = false;
       try {
         await mkdir(job.directory, { recursive: true });
         let prompt = writerPrompt(topic);
-        if (editorial) {
+        if (editorial && editor) {
           const sources = join(job.directory,'sources');
           await mkdir(sources,{ recursive:true });
           if (!(await lstat(sources)).isDirectory()) throw new Error('来源目录已被替换');
           await writeFile(join(sources,'engineering.json'),editorial.material,{ flag:'wx' }).catch(error => {
             if (error.code !== 'EEXIST') throw error;
           });
-          prompt = '你是内容运营员工' + editorial.name + '。工作指令：' + editorial.instructions +
+          prompt = '你是内容运营员工' + editor.name + '。工作指令：' + editor.instructions +
             '\n请依据 sources/engineering.json 中的研发交付、测试和评审记录写一篇工程复盘。保留来源快照，' +
             '未记录的设计取舍标为待作者补充。只在当前目录生成 final.md，可附 final.wx.html。不要发布。最后以 JSON 返回 title。';
         }

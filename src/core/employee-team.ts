@@ -12,6 +12,7 @@ type TeamJob = { id: string; projectId: string; employeeId: string; goal: string
   runtime: AgentKind | null; acceptedAt: number | null; detail: string | null;
   attempt: number; requestedRuntime: AgentKind | null; exitConfirmed: number };
 type Employee = { id: string; name: string | null; department: string | null; instructions: string; runtime: AgentKind | null };
+export type EmployeeSnapshot = Pick<Employee, 'id' | 'name' | 'instructions' | 'runtime'> & { defaultRuntime: AgentKind | null };
 const fields = 'id,name,department,instructions,preferred_runtime AS runtime';
 
 export class EmployeeTeam {
@@ -19,6 +20,13 @@ export class EmployeeTeam {
 
   employee(id: string) {
     return this.db.prepare('SELECT ' + fields + ' FROM employees WHERE owner_id=? AND id=?').get(this.owner,id) as Employee | undefined;
+  }
+
+  snapshot(id: string, defaultRuntime: AgentKind | undefined): EmployeeSnapshot | null {
+    const employee = this.employee(id);
+    if (!employee) return null;
+    const { name, instructions, runtime } = employee;
+    return { id, name, instructions, runtime, defaultRuntime: defaultRuntime ?? null };
   }
 
   save(raw: unknown) {

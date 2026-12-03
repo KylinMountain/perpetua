@@ -112,7 +112,7 @@ export class EngineeringPatrol {
         continue;
       }
       if (project.state !== 'active' || now - Math.max(project.createdAt, last ?? 0) < stallDays * dayMs) continue;
-      // An authorized repair or resource wait already owns the next action; another stall decision would ask
+      // An open work order already owns the next action; another stall decision would ask
       // the Owner to approve the same work again and could invalidate its pinned project version.
       if (this.config.delivery?.pending(project.id)) continue;
       // Confirming a delivery scope is recorded beside stalls but is not a stall reminder.

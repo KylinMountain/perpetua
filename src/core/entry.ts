@@ -180,14 +180,16 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins });
     storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
     const checkQuota = (kind: string) => agents.checkQuota(kind);
-    const operations = new Operations(storage.db, governance, ownerId, { checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred) });
+    const operations = new Operations(storage.db, governance, ownerId, { checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred),
+      defaultWriterRuntime: () => agents.chosen('operations.writer') });
     const ownWorkspaces = async () => {
       const settings = governance.workspaceSettings(ownerId);
       return (await discover(settings.roots, governance.projectWorkspaces(ownerId).map(project => project.workspace))).workspaces;
     };
     const rootProjects = new RootProjects(governance, ownerId, discover);
     const delivery = new EngineeringDelivery(storage.db, governance, ownerId, kind => agents.agentFor('engineering', kind), checkQuota,
-      undefined, undefined, undefined, { discover: ownWorkspaces, agentFor: kind => {
+      undefined, undefined, undefined, { discover: ownWorkspaces, defaultRuntime: () => agents.chosen('engineering'),
+        defaultWriterRuntime: () => agents.chosen('operations.writer'), agentFor: kind => {
         const bin = agentBins[kind];
         return bin ? { kind, bin } : undefined;
       } });

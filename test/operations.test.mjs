@@ -953,6 +953,7 @@ test('accepted engineering work becomes one named editorial draft with frozen so
   const reportId = kernel.departmentReports('owner',0).at(-1).reportId;
   assert.equal(command('RecordProjectDirective',{ kind:'choose',sourceReportId:reportId,payload:{ optionId:'continue' } },'product').verdict,'allow');
   assert.ok(patrol.applyAnswers());
+  delivery.team.save({ id:employeeId,name,department:'operations',instructions:'只给未来的选题使用',runtime:'dsh' });
   await delivery.next();
   const transfer = { reportId,projectId:'wechat',employeeId };
   assert.equal(operations.handoff(transfer),false);
@@ -963,6 +964,9 @@ test('accepted engineering work becomes one named editorial draft with frozen so
   assert.ok(operations.handoff(transfer));
   assert.equal(writes.length,1);
   assert.match(writes[0].prompt,/工程编辑.*写清楚证据/);
+  assert.doesNotMatch(writes[0].prompt,/未来的选题/);
+  const savedProfile = storage.db.prepare('SELECT employee_snapshot FROM engineering_editorial_handoffs').get().employee_snapshot;
+  assert.equal(JSON.parse(savedProfile).instructions,'写清楚证据');
   const evidence = JSON.parse(await readFile(join(writes[0].directory,'sources','engineering.json'),'utf8'));
   assert.equal(evidence.reportId,reportId);
   assert.match(evidence.review,/已核对旧格式/);

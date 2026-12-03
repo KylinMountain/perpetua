@@ -569,7 +569,11 @@ test('returned delivery carries evidence across runtimes and fences prior review
     return '成果位于 value.mjs';
   };
   const reportId = await approve(g, patrol, { ...scope, employeeId }, delivery);
+  delivery.team.save({ id: employeeId, name: '研发', department: 'engineering', runtime: 'dsh', instructions: '新工单指令' });
   await delivery.next();
+  assert.equal(state.lastRun.kind,'claude');
+  assert.match(state.lastRun.prompt,/核对产物/);
+  assert.doesNotMatch(state.lastRun.prompt,/新工单指令/);
   const firstStarted = state.lastRun.started;
   assert.ok(delivery.review({ reportId, attempt: 1, accepted: false, note: '补充导出说明' }));
   const resume = { reportId, attempt: 1, runtime: 'codex' };
@@ -590,6 +594,9 @@ test('returned delivery carries evidence across runtimes and fences prior review
   await reopened.delivery.next();
   assert.equal(state.calls, 2);
   assert.equal(state.lastRun.kind, 'codex');
+  assert.match(state.lastRun.prompt,/核对产物/);
+  assert.deepEqual(state.storage.db.prepare('SELECT agent,employee_snapshot FROM engineering_delivery_attempts ORDER BY attempt')
+    .all().map(row => [row.agent,JSON.parse(row.employee_snapshot).instructions]), [['claude','核对产物'],['codex','核对产物']]);
   const current = reopened.delivery.team.overview().jobs[0];
   assert.equal(current.employeeId, employeeId);
   assert.equal(current.attempt, 2);
@@ -662,4 +669,18 @@ test('two accepted employees edit the same path in separate worktrees; recovery 
   await unknown.delivery.next();
   assert.equal(job(state.storage,second).state,'review');
   assert.equal(state.calls,2);
+});
+
+test('the engineering patrol leaves projects with a human decision or worker recovery pending', async t => {
+  const { state, g, patrol, delivery } = await fixture(t);
+  const employeeId = delivery.team.save({ name:'小林',department:'engineering',instructions:'',runtime:null });
+  const reportId = await approve(g, patrol, { ...scope, employeeId }, delivery);
+  const setState = state.storage.db.prepare('UPDATE engineering_delivery SET state=? WHERE report_id=?');
+  state.at += 4 * 86_400_000;
+  for (const status of ['review','returned','unknown_start','awaiting_worker']) {
+    setState.run(status,reportId);
+    assert.equal((await patrol.patrol('2026-12-07')).stalled,0,status);
+  }
+  setState.run('done',reportId);
+  assert.equal((await patrol.patrol('2026-12-07')).stalled,1);
 });

@@ -12,7 +12,7 @@ import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUs
 import type { Governance } from './governance.js';
 import { agentKinds, dshCredentialsPatch, dshHeadlessArgs, type Agent, type AgentKind } from './agents.js';
 import { worktreeBase, prepareWorktree, engineeringArtifact } from './engineering-worktree.js';
-import { EmployeeTeam } from './employee-team.js';
+import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { agentText } from './operations.js';
 import { continuation, type DiscoveredWorkspace } from './project-discovery.js';
 import { engineeringContext, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
@@ -31,7 +31,7 @@ export const engineeringScope = z.strictObject({ projectId: id, goal: z.string()
 type Scope = z.infer<typeof engineeringScope>;
 type Job = { owner_id: string; project_id: string; report_id: string; project_version: number; goal: string; state: string;
   exit_confirmed: number; worktree: string | null; worker_pid: number | null; attempt: number; requested_runtime: AgentKind | null; employee_id: string | null; accepted_at: number | null;
-  check_digest: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null; evidence: string | null };
+  employee_snapshot: string | null; editor_snapshot: string | null; check_digest: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null; evidence: string | null };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 export type EngineeringTurn = { sessionId: string | null; cwd?: string; context: EngineeringContext; started?(pid?: number): void; recordSession?(sessionId: string): void };
 export type EngineeringReply = string | { text: string; sessionId: string | null };
@@ -40,6 +40,8 @@ export type AgentRun = (agent: Agent, workspace: string, prompt: string, signal:
 export type CheckRun = (workspace: string, check: string, signal?: AbortSignal) => Promise<{ passed: boolean; output: string }>;
 export type EngineeringConfig = {
   discover?: () => Promise<DiscoveredWorkspace[]>;
+  defaultRuntime?: () => AgentKind;
+  defaultWriterRuntime?: () => AgentKind;
   /** Resolve a discovered session's own tool; never silently resume it with a different agent. */
   agentFor?: (kind: AgentKind) => Agent | undefined;
 };
@@ -215,9 +217,19 @@ export class EngineeringDelivery {
     return parsed.success ? parsed.data : null;
   }
 
+  private employeeSnapshot(employeeId: string | null) {
+    return employeeId ? this.team.snapshot(employeeId,this.config.defaultRuntime?.() ?? this.agent()?.kind) : null;
+  }
+
+  private editorSnapshot(scope: Scope) {
+    return scope.editorial ? this.team.snapshot(scope.editorial.employeeId,this.config.defaultWriterRuntime?.()) : null;
+  }
+
   offer(project: string, report: string, spec: Scope) {
-    this.db.prepare("INSERT INTO engineering_delivery(owner_id,report_id,project_id,project_version,goal,state,employee_id) VALUES (?,?,?,0,?,'offered',?)")
-      .run(this.owner, report, project, JSON.stringify(spec), spec.employeeId ?? null);
+    this.db.prepare(`INSERT INTO engineering_delivery
+      (owner_id,report_id,project_id,project_version,goal,state,employee_id,employee_snapshot,editor_snapshot)
+      VALUES (?,?,?,0,?,'offered',?,?,?)`).run(this.owner, report, project, JSON.stringify(spec), spec.employeeId ?? null,
+        JSON.stringify(this.employeeSnapshot(spec.employeeId ?? null)), JSON.stringify(this.editorSnapshot(spec)));
   }
 
   private compatibleVersion(job: Job, version: number, current: number) {
@@ -247,15 +259,17 @@ export class EngineeringDelivery {
       }
       if (!scope.baseCommit) this.db.prepare('INSERT INTO engineering_scopes VALUES (?,?,?) ON CONFLICT(owner_id,project_id) DO UPDATE SET spec=excluded.spec')
         .run(this.owner, job.project_id, job.goal);
-      this.db.prepare("UPDATE engineering_delivery SET state='queued',project_version=? WHERE owner_id=? AND report_id=? AND state='offered'")
-        .run(version, this.owner, report);
+      const employee = job.employee_snapshot ?? JSON.stringify(this.employeeSnapshot(job.employee_id));
+      const editor = job.editor_snapshot ?? JSON.stringify(this.editorSnapshot(scope));
+      this.db.prepare(`UPDATE engineering_delivery SET state='queued',project_version=?,employee_snapshot=?,editor_snapshot=?
+        WHERE owner_id=? AND report_id=? AND state='offered'`).run(version,employee,editor,this.owner,report);
       return true;
     });
   }
 
   pending(project: string) {
     return !!this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND project_id=?
-      AND state IN ('queued','running','interrupted','awaiting_resource')`).get(this.owner, project);
+      AND state IN ('queued','running','interrupted','awaiting_resource','awaiting_worker','unknown_start','review','returned')`).get(this.owner, project);
   }
 
   cost(project: string) { const scope = this.spec(project); return scope ? cost(scope) : '无'; }
@@ -468,7 +482,11 @@ export class EngineeringDelivery {
         return true;
       }
       if (job.attempt === 1 && job.attempt_count >= maxAttempts(scope)) throw new Error('已达到本次授权的 Agent 调用次数上限');
-      const employee = job.employee_id ? this.team.employee(job.employee_id) : undefined;
+      const employee: EmployeeSnapshot | null = job.employee_snapshot ? JSON.parse(job.employee_snapshot) : this.employeeSnapshot(job.employee_id);
+      if (employee && !job.employee_snapshot) {
+        this.db.prepare('UPDATE engineering_delivery SET employee_snapshot=? WHERE owner_id=? AND report_id=?')
+          .run(JSON.stringify(employee),this.owner,job.report_id);
+      }
       let handoff = '';
       if (job.attempt > 1) {
         const prior = this.db.prepare(`SELECT runtime,detail,evidence,checkout FROM engineering_attempt_history
@@ -512,7 +530,7 @@ export class EngineeringDelivery {
         if (!sessionCwd) selection = { mode: 'new', reason: 'session_outside_workspace', lastActiveAt: chosen.lastActiveAt,
           ...(chosen.missingPin ? { missingPin: chosen.missingPin } : {}) };
       }
-      const fallback = this.agent(preferred);
+      const fallback = this.agent(preferred ?? employee?.defaultRuntime ?? undefined);
       const agent = selection.mode === 'resume'
         ? this.config.agentFor?.(selection.tool) ?? (fallback?.kind === selection.tool ? fallback : undefined) : fallback;
       if (!agent || (selection.mode === 'resume' && agent.kind !== selection.tool))
@@ -548,8 +566,8 @@ export class EngineeringDelivery {
                 .run(this.now(), this.owner, job.report_id);
             }
             this.db.prepare(`INSERT INTO engineering_delivery_attempts
-              (owner_id,report_id,attempt,agent,session_id,context,state,started_at) VALUES (?,?,?,?,?,?,'running',?)`)
-              .run(this.owner, job.report_id, attempt, agent.kind, sessionId, JSON.stringify(context), this.now());
+              (owner_id,report_id,attempt,agent,session_id,context,state,started_at,employee_snapshot) VALUES (?,?,?,?,?,?,'running',?,?)`)
+              .run(this.owner, job.report_id, attempt, agent.kind, sessionId, JSON.stringify(context), this.now(), employee && JSON.stringify(employee));
           });
           job.attempt_count = attempt;
           invoked = true;
@@ -613,6 +631,7 @@ export class EngineeringDelivery {
         waitReason: job.wait_reason, evidence: job.evidence ? JSON.parse(job.evidence) : null,
         lastAttempt: last ? { attempt: Number(last.attempt), agent: String(last.agent), sessionId: last.session_id,
           resultingSessionId: last.resulting_session_id, context: JSON.parse(String(last.context)), state: last.state,
+          employee: last.employee_snapshot ? JSON.parse(String(last.employee_snapshot)) : null,
           evidence: last.evidence ? JSON.parse(String(last.evidence)) : null, startedAt: last.started_at, finishedAt: last.finished_at } : null };
     });
   }

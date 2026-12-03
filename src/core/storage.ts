@@ -1630,6 +1630,12 @@ const migrations = [
     FOREIGN KEY(owner_id,employee_id) REFERENCES employees(owner_id,id)
   ) STRICT;
   `,
+  `
+  ALTER TABLE engineering_delivery ADD COLUMN employee_snapshot TEXT CHECK(employee_snapshot IS NULL OR json_valid(employee_snapshot));
+  ALTER TABLE engineering_delivery ADD COLUMN editor_snapshot TEXT CHECK(editor_snapshot IS NULL OR json_valid(editor_snapshot));
+  ALTER TABLE engineering_delivery_attempts ADD COLUMN employee_snapshot TEXT CHECK(employee_snapshot IS NULL OR json_valid(employee_snapshot));
+  ALTER TABLE engineering_editorial_handoffs ADD COLUMN employee_snapshot TEXT CHECK(employee_snapshot IS NULL OR json_valid(employee_snapshot));
+  `,
 ];
 
 export class Storage {
