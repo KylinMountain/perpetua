@@ -25,9 +25,36 @@ export type CheckQuota = (kind: string) => Promise<void>;
 export const callDepartments = ['secretary', 'engineering', 'operations'] as const;
 export type CallDepartment = typeof callDepartments[number];
 
+// Only admission failures raised before a model invocation are safe to retry automatically.
+// Once run() starts, its errors must not acquire this classification: its external result may be unknown.
+export class DepartmentUnavailable extends Error {
+  constructor(readonly reason: string, readonly retryAt: number, message = '执行资源暂不可用，等待恢复后继续') {
+    super(message);
+    this.name = 'DepartmentUnavailable';
+    if (!Number.isSafeInteger(retryAt) || retryAt < 0) throw new Error('Invalid department retry time');
+  }
+}
+
+export function isDepartmentUnavailable(error: unknown): error is DepartmentUnavailable {
+  return error instanceof DepartmentUnavailable;
+}
+
 const callDepartment = (role: string) => role.split('.')[0] as CallDepartment;
 const today = (db: DatabaseSync, ownerId: string, now: number) =>
   localTime(formatter(secretarySchedule(db, ownerId).timeZone), now).day;
+
+// Find the next local calendar boundary rather than assuming every local day is 24 hours.
+export function nextDepartmentDay(db: DatabaseSync, ownerId: string, now: number) {
+  const format = formatter(secretarySchedule(db, ownerId).timeZone);
+  const day = localTime(format, now).day;
+  let low = Math.floor(now), high = low + 48 * 60 * 60_000;
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (localTime(format, middle).day === day) low = middle;
+    else high = middle;
+  }
+  return high;
+}
 
 export function callLimits(db: DatabaseSync, ownerId: string, now = Date.now()) {
   const day = today(db, ownerId, now);
@@ -65,12 +92,16 @@ export function usageReceipt(kind: string, stdout: string) {
 export async function departmentCall<T>(db: DatabaseSync, ownerId: string, projectId: string | null, role: string,
   agent: string, check: CheckQuota | undefined, run: (record: RecordUsage) => Promise<T>, now: () => number = Date.now) {
   const department = callDepartment(role);
+  if (!(callDepartments as readonly string[]).includes(department)) throw new Error('Unknown call department');
   const checkLimit = () => {
     if (projectId && !db.prepare(`SELECT 1 FROM projects p LEFT JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
       WHERE p.owner_id=? AND p.id=? AND p.state!='paused' AND d.stopped_at IS NULL`).get(ownerId, projectId))
       throw new Error('项目已暂停或已停止');
     const limit = callLimits(db, ownerId, now()).find(item => item.department === department);
-    if (limit?.dailyLimit != null && limit.usedToday >= limit.dailyLimit) throw new Error(`今天的调用次数已到上限（${limit.dailyLimit} 次），明天恢复`);
+    if (limit?.dailyLimit != null && limit.usedToday >= limit.dailyLimit) {
+      throw new DepartmentUnavailable('daily_call_limit', nextDepartmentDay(db, ownerId, now()),
+        `今天的调用次数已到上限（${limit.dailyLimit} 次），恢复后继续`);
+    }
   };
   checkLimit();
   await check?.(agent);
@@ -88,6 +119,10 @@ export async function departmentCall<T>(db: DatabaseSync, ownerId: string, proje
     const result = await run(stdout => { usage = usageReceipt(agent, stdout); });
     if (result !== undefined) state = 'settled';
     return result;
+  } catch (error) {
+    // A downstream runner cannot turn a started invocation into a retryable admission failure.
+    if (isDepartmentUnavailable(error)) throw new Error(error.message, { cause: error });
+    throw error;
   } finally {
     db.prepare('UPDATE department_calls SET state=?,usage=?,finished_at=? WHERE id=?').run(state, usage, now(), id);
   }

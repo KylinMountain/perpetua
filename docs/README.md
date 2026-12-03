@@ -1,5 +1,8 @@
 # Perpetua — 统一产品与实施规范
 本目录为唯一规范入口，取代此前 v1–v4 逐轮追加的主文档。历史通过 Git 保留；旧阶段交付、差距报告、研究与 ADR 为参考，不证明当前实现符合规范。设计从 Owner 愿景推导，允许以 DSH、Paperclip、Multica、Orca、Octop 固定版本源码为参考，不以 Perpetua 现有业务代码为依据。
+
+实现与目标的差异、有限持续推进和恢复契约见 [25：持续责任闭环的当前实现](25-responsibility-loops.md)。该文记录实际行为及验证边界，不将目标规范视为已交付能力。
+
 ## 阅读顺序
 - [愿景](00-vision.md) / [产品需求](01-requirements.md)
 - [架构](03-architecture.md) / [领域模型与权威状态](04-domain-model.md)

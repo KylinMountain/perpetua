@@ -368,7 +368,7 @@ test('Node SQLite migration, project foreign keys and online backup are verified
     kernel.command('owner', create);
     assert.equal(storage.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
     assert.deepEqual(storage.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all()
-      .map(row => row.version), Array.from({ length: 51 }, (_, index) => index + 1));
+      .map(row => row.version), Array.from({ length: 53 }, (_, index) => index + 1));
     assert.throws(() => storage.db.prepare('INSERT INTO mandates VALUES (?, ?, ?, ?, ?, ?, NULL, 1)')
       .run('other', 'garden', 'missing', 'fixture.write', 4, 1_000), /FOREIGN KEY/);
     await storage.backupTo(backupPath);
@@ -2431,6 +2431,13 @@ test('v13 upgrade resumes an interrupted planning claim without consuming the ne
   assert.equal(first.status('owner')[0].wake.dueAt, 61_000);
   // Re-create the v13 disk shape, where the original claim was kept only in outbox.
   initial.db.exec(`DROP TRIGGER dispatch_state_guard;
+    DROP TABLE secretary_notification_attempts;
+    DROP TABLE secretary_notification_deliveries;
+    DROP TABLE engineering_delivery_attempts;
+    DROP TABLE article_window_specs;
+    DROP TABLE article_publication_evidence;
+    DROP TABLE content_reviews;
+    DROP TABLE operations_draft_jobs;
     DROP TRIGGER task_state_guard;
     DROP TABLE customer_feedback_reviews;
     DROP TABLE customer_feedback;

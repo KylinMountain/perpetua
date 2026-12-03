@@ -193,15 +193,20 @@ export function secretaryFeed(db: DatabaseSync, ownerId: string, after: number, 
   if (recent) rows.reverse();
   const liveRows = db.prepare(`${withContext} WHERE r.owner_id=? AND ${isVisible}
     AND r.sequence IN (SELECT value FROM json_each(?))`);
-  const pendingFilter = `WHERE r.owner_id=? AND ${isVisible} AND r.delivered_at IS NOT NULL AND json_extract(r.body,'$.decision.expiresAt')>?
+  // A proactive notification is constrained by the attention policy. Opening the workbench is an Owner read:
+  // its actionable inbox must include decisions that have not been announced yet, without marking them delivered.
+  // Keep the incremental feed contract restricted to already-announced decisions for non-workbench consumers.
+  const pendingFilter = `WHERE r.owner_id=? AND ${isVisible} ${recent ? '' : 'AND r.delivered_at IS NOT NULL'}
+    AND json_extract(r.body,'$.decision.expiresAt')>?
     AND NOT EXISTS(SELECT 1 FROM project_directives d WHERE d.owner_id=r.owner_id AND d.source_report_id=r.report_id)`;
   const entries = rows.map(({ body, ...row }) => row.kind === 'directive'
     ? { ...row, directive: JSON.parse(body) as DirectiveReceipt }
     : { ...row, reports: (liveRows.all(ownerId, body) as unknown as ReportRow[]).map(report => reportView(report, now))
       .sort((a, b) => (a.decision ? 0 : reportOrder[a.kind]) - (b.decision ? 0 : reportOrder[b.kind]) || a.sequence - b.sequence) });
   if (recent) {
-    // The workbench bounds the history while keeping every open decision reachable.
-    const pending = db.prepare(`${withContext} ${pendingFilter} ORDER BY r.delivered_at,r.sequence`)
+    // Only the history is bounded. olderPending also contains unannounced decisions (deliveredAt=null), and has
+    // no LIMIT: a new batch of feed entries must not hide an older unanswered decision or a new quiet-hours request.
+    const pending = db.prepare(`${withContext} ${pendingFilter} ORDER BY coalesce(r.delivered_at,r.received_at),r.sequence`)
       .all(ownerId, now) as unknown as ReportRow[];
     const visible = new Set(entries.flatMap(entry => 'reports' in entry ? entry.reports.map(report => report.reportId) : []));
     const olderPending = pending.filter(report => !visible.has(report.report_id))

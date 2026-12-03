@@ -112,25 +112,30 @@ export class EngineeringPatrol {
         continue;
       }
       if (project.state !== 'active' || now - Math.max(project.createdAt, last ?? 0) < stallDays * dayMs) continue;
+      // An authorized repair or resource wait already owns the next action; another stall decision would ask
+      // the Owner to approve the same work again and could invalidate its pinned project version.
+      if (this.config.delivery?.pending(project.id)) continue;
       // Confirming a delivery scope is recorded beside stalls but is not a stall reminder.
       const raised = this.db.prepare(`SELECT max(raised_at) AS at FROM engineering_stalls WHERE owner_id=? AND project_id=? AND report_id NOT LIKE 'scope-%'`)
         .get(this.ownerId, project.id)?.at as number | null;
       // An answered or ignored stall is not raised again until another stall window has passed.
       if (raised && now - raised < stallDays * dayMs) continue;
       const idle = last === null ? '还没有任何会话或提交记录' : `已经 ${Math.floor((now - last) / dayMs)} 天没有会话也没有提交`;
-      const spec = this.config.delivery?.spec(project.id);
+      const configured = this.config.delivery?.spec(project.id);
+      const spec = configured?.continuation && configured.continuation.expiresAt <= now ? null : configured;
       const recorded = this.governance.departmentTransaction(() => {
         const result = this.report(project.id, {
           factKey: `engineering-stalled-${project.id}`.slice(0, 128), causationId: `patrol-${day}`, kind: 'stalled', urgency: 'digest',
           evidenceRefs, summary: `${day} 巡检：「${project.title}」${idle}${activity?.uncommitted ? `，还有 ${activity.uncommitted} 个文件没提交` : ''}。接下来怎么办？`,
           decision: {
             options: [
-              { id: 'continue', label: '继续推进', cost: spec ? '一次 agent 调用' : '无',
-                consequence: spec ? `由研发部选的 agent 在项目里继续「${spec.goal}」${spec.check ? `，完成后用 ${spec.check} 独立验收` : ''}。`.slice(0,1000) : `先不打扰，${stallDays} 天后还没动静再问。去研发部页面拿续接命令。` },
+              { id: 'continue', label: '继续推进', cost: spec ? this.config.delivery!.cost(project.id) : '无',
+                consequence: spec ? `在项目里继续「${spec.goal}」${spec.check ? `，用 ${spec.check} 独立验收` : '；没有验收配置，只记录未验收输出'}。${spec.continuation ? `验收失败时可继续，最多 ${spec.continuation.maxAttempts} 次调用（含首轮），${new Date(spec.continuation.expiresAt).toISOString()} 到期，通过立即停止。` : ''}`.slice(0,1000) : `先不打扰，${stallDays} 天后还没动静再问。去研发部页面拿续接命令。` },
               { id: 'pause', label: `暂停 ${pauseDays} 天`, cost: '无', consequence: `项目暂停，${pauseDays} 天后自动恢复再看。` },
               { id: 'stop', label: '不再推进', cost: '无', consequence: '项目停止，以后不再巡检、不再提起。' },
             ],
-            recommendedOptionId: 'continue', expiresAt: now + stallDays * dayMs, safeDefault: 'defer',
+            recommendedOptionId: 'continue', expiresAt: Math.min(now + stallDays * dayMs,
+              spec?.continuation?.expiresAt ?? Number.MAX_SAFE_INTEGER), safeDefault: 'defer',
           },
         });
         if (result.status === 'recorded') {
