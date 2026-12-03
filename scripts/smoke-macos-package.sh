@@ -22,6 +22,10 @@ ditto "$mount/Perpetua.app" "$app"
 hdiutil detach "$mount" >/dev/null
 mounted=
 
+# An unsealed bundle has no stable identity, so macOS forgets privacy grants and asks again.
+codesign --verify --deep --strict "$app"
+signature=$(codesign -dv "$app" 2>&1)
+grep -Fxq 'Identifier=com.kylinmountain.perpetua' <<<"$signature"
 lipo "$app/Contents/MacOS/perpetua-desktop" -verify_arch arm64 x86_64
 lipo "$app/Contents/Resources/daemon/node" -verify_arch arm64 x86_64
 
