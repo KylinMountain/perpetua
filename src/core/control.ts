@@ -211,7 +211,8 @@ export function controlServer(governance: Governance, config: {
           roots: [...new Set(settings.roots.map(path => path.replace(/(.)\/+$/, '$1')))] });
         if (!saved) return json(response, 409, { error: 'version_conflict' });
         // Directories under the new roots become draft projects right away instead of waiting for the hourly scan.
-        const imported = await config.rootProjects?.sync() ?? [];
+        // The settings are saved either way; a failed scan is retried by the hourly one.
+        const imported = await config.rootProjects?.sync().catch(() => []) ?? [];
         return json(response, 200, { ...saved, imported });
       }
       const pin = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/session-pin$/.exec(url.pathname);
