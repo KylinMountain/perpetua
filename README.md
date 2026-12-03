@@ -41,7 +41,13 @@ From the employee roster, assign a scoped order like **“Fix Markdown export in
 
 ## Quick start
 
-Requires Node.js 24 or later and pnpm 11. From the checkout, run:
+### Desktop installers
+
+The [GitHub Releases page](https://github.com/KylinMountain/perpetua/releases) is where desktop installers will appear once a release is published. The release workflow builds a universal macOS `.dmg`, Windows `.msi` and setup `.exe`, and Linux `.deb` and `.AppImage`. These packages install the desktop window, which connects to a separately running Perpetua daemon on port `7431` by default. [Desktop packaging and setup](docs/p5-desktop.md#桌面壳)
+
+### Run the daemon from source
+
+Use the source checkout to start the daemon for the browser workbench or desktop app. You'll need Node.js 24 or later and pnpm 11.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -51,7 +57,7 @@ printf '%s\n' "$PERPETUA_CONTROL_TOKEN"
 pnpm start employee start
 ```
 
-Open [the local workbench](http://127.0.0.1:7431/) and enter the printed token. In **设置 → Agents**, choose a local runtime for the secretary. Go to **秘书** and type a message. Add your project directories under **设置 → 项目来源** and activate the projects you want Perpetua to track.
+With the daemon running, open [the local workbench](http://127.0.0.1:7431/) in your browser, or launch the desktop app if you have installed it. Enter the printed token. In **设置 → Agents**, choose a local runtime for the secretary. Go to **秘书** and type a message. Add your project directories under **设置 → 项目来源** and activate the projects you want Perpetua to track.
 
 ## Documentation
 
