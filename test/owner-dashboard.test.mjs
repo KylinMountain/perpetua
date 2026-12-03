@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -245,9 +246,10 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
     agent: () => ({ kind: 'dsh', bin: '/fixture/dsh' }),
     turn: async () => {
       await writeFile(join(secretaryWorkspace, 'memory.md'), '# 记忆\n\n桌面秘书测试记忆');
-      return { sessionId: 'fixture', text: JSON.stringify({
-        reply: '请确认这个想法。', actions: [{ type: 'idea', text: '桌面秘书测试想法' }],
-      }) };
+      // The agent records the idea itself with its ./perpetua tool; nothing waits for a click.
+      await new Promise((resolve, reject) => execFile(join(secretaryWorkspace, 'perpetua'), ['idea', '桌面秘书测试想法'],
+        { cwd: secretaryWorkspace }, error => error ? reject(error) : resolve()));
+      return { sessionId: 'fixture', text: '记下了。' };
     },
   });
   await page.locator('.sidebar a[href="#/secretary"]').click();
@@ -256,10 +258,8 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.getByText('秘书正在想…', { exact: true }).waitFor();
   assert.equal(await config.secretary.answerNext(), true);
   const action = page.locator('.secretary-action').filter({ hasText: '桌面秘书测试想法' });
-  await action.getByRole('button', { name: '确认', exact: true }).waitFor();
-  assert.equal(kernel.ideas('owner').some(idea => idea.text === '桌面秘书测试想法'), false);
-  await action.getByRole('button', { name: '确认', exact: true }).click();
   await action.getByText('已执行', { exact: true }).waitFor();
+  assert.equal(await action.getByRole('button').count(), 0);
   assert.equal(kernel.ideas('owner').some(idea => idea.text === '桌面秘书测试想法'), true);
   await page.locator('#secretary-memory').getByText('桌面秘书测试记忆', { exact: true }).waitFor();
   await page.locator('.sidebar a[href="#/settings"]').click();

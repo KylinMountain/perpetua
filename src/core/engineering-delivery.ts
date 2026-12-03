@@ -10,11 +10,11 @@ import { z } from 'zod';
 import { id } from './domain.js';
 import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
-import { agentKinds, dshCredentialsPatch, dshHeadlessArgs, type Agent, type AgentKind } from './agents.js';
-import { worktreeBase, prepareWorktree, engineeringArtifact } from './engineering-worktree.js';
+import { agentKinds, dshPatch, dshHeadlessArgs, type Agent, type AgentKind } from './agents.js';
+import { worktreeBase, prepareWorktree, engineeringArtifact, uncommittedFiles, defaultBranch, currentBranch, linkedCheckout } from './engineering-worktree.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { agentText } from './operations.js';
-import { continuation, type DiscoveredWorkspace } from './project-discovery.js';
+import { continuation, type Continuation, type DiscoveredWorkspace } from './project-discovery.js';
 import { engineeringContext, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
 
 // 研发部 hands an approved goal to the Owner's chosen agent, which works in the project itself and manages its own
@@ -24,15 +24,38 @@ import { engineeringContext, type EngineeringContext, type PreviousEngineeringAt
 const exec = promisify(execFile);
 const relative = z.string().min(1).max(240).refine(s => s.split('/').every(part => /^[\w][\w.-]*$/.test(part)));
 export const engineeringScope = z.strictObject({ projectId: id, goal: z.string().trim().min(1).max(500), check: relative.optional(), employeeId: id.optional(), baseCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
+  branch: z.string().regex(/^perpetua\/[a-z0-9-]{1,80}$/).optional(),
+  checkout: z.string().startsWith('/').max(4096).optional(),
   editorial: z.strictObject({ projectId:id, employeeId:id }).optional(),
   continuation: z.strictObject({ maxAttempts: z.number().int().min(2).max(10), expiresAt: z.number().int().positive() }).optional(),
 }).refine(s => s.goal.length + (s.check?.length ?? 0) <= 860, '授权范围太长，无法在确认卡上完整显示')
   .refine(s => !s.continuation || !!s.check, '持续推进必须配置独立验收测试');
 type Scope = z.infer<typeof engineeringScope>;
 type Job = { owner_id: string; project_id: string; report_id: string; project_version: number; goal: string; state: string;
-  exit_confirmed: number; worktree: string | null; worker_pid: number | null; attempt: number; requested_runtime: AgentKind | null; employee_id: string | null; accepted_at: number | null;
+  exit_confirmed: number; worktree: string | null; worker_pid: number | null; attempt: number; requested_runtime: AgentKind | null; employee_id: string | null; accepted_at: number | null; requested_session: string | null;
   employee_snapshot: string | null; editor_snapshot: string | null; check_digest: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null; evidence: string | null };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
+const sessionRequest = z.discriminatedUnion('mode', [
+  z.strictObject({ mode: z.literal('resume'), tool: z.enum(agentKinds), sessionId: z.string().trim().min(1).max(200) }),
+  z.strictObject({ mode: z.literal('new'), tool: z.enum(agentKinds).optional() }),
+]);
+export const dispatchInput = z.strictObject({ projectId: id, goal: z.string().trim().min(1).max(500), session: sessionRequest,
+  workspace: z.enum(['auto','main','worktree']).default('auto') });
+/** A session active this recently in the project directory may still be open in the Owner's own window. */
+const busyWindowMs = 10 * 60_000;
+const agentNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
+const slug = (text: string) => { const ascii = text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  return ascii ? '-' + ascii : ''; };
+
+// The secretary names a session it saw in its context. If that session has since gone, a new one starts with the
+// project context instead of silently continuing somewhere else.
+function requestedSelection(request: z.infer<typeof sessionRequest>, sessions: DiscoveredWorkspace['sessions']): Continuation {
+  if (request.mode === 'new') return { mode: 'new', reason: 'secretary_new', lastActiveAt: null };
+  const found = sessions.find(item => item.tool === request.tool && item.sessionId === request.sessionId);
+  return found ? { mode: 'resume', tool: found.tool, sessionId: found.sessionId, lastActiveAt: found.lastActiveAt, reason: 'secretary' }
+    : { mode: 'new', reason: 'secretary_session_missing', lastActiveAt: null };
+}
+
 export type EngineeringTurn = { sessionId: string | null; cwd?: string; context: EngineeringContext; started?(pid?: number): void; recordSession?(sessionId: string): void };
 export type EngineeringReply = string | { text: string; sessionId: string | null };
 export type AgentRun = (agent: Agent, workspace: string, prompt: string, signal: AbortSignal | undefined, record: RecordUsage,
@@ -102,7 +125,7 @@ export const runDeliveryAgent: AgentRun = async (agent, workspace, prompt, signa
     let args: string[];
     if (agent.kind === 'dsh') {
       const patch = join(scratch, 'dsh-credentials.patch.yml');
-      await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });
+      await writeFile(patch, dshPatch(), { mode: 0o600 });
       args = dshHeadlessArgs(patch, sessionId ?? undefined);
     } else if (agent.kind === 'claude') {
       args = ['-p', '--output-format', 'json', '--permission-mode', 'dontAsk',
@@ -157,6 +180,92 @@ export class EngineeringDelivery {
     this.team = new EmployeeTeam(db, owner);
     db.prepare("UPDATE engineering_delivery SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
     db.prepare("UPDATE engineering_delivery_attempts SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
+  }
+
+  // The secretary hands over work it understood from the Owner's words. It starts at once, in the session the secretary
+  // picked or a new one; nothing waits for a confirmation card. Like Orca or Multica, the work shares the project
+  // directory only while nobody else is in it: uncommitted changes, a session that was active minutes ago or other work
+  // still running there send it to its own Git worktree and branch instead. The result comes back as a department
+  // report that the secretary relays in conversation.
+  async dispatch(raw: unknown) {
+    const input = dispatchInput.parse(raw);
+    const project = this.db.prepare("SELECT workspace FROM projects WHERE owner_id=? AND id=? AND state='active'")
+      .get(this.owner, input.projectId);
+    if (!project) return { status: 'denied' as const, reason: 'project_not_active' };
+    const root = String(project.workspace);
+    const place = await this.placement(input, root);
+    return this.governance.departmentTransaction(() => {
+      const current = this.db.prepare(`SELECT p.version FROM projects p LEFT JOIN project_department d
+        ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
+        AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, input.projectId);
+      if (!current) return { status: 'denied' as const, reason: 'project_not_active' };
+      const same = this.db.prepare(`SELECT report_id FROM engineering_delivery WHERE owner_id=? AND project_id=?
+        AND json_extract(goal,'$.goal')=? AND requested_session IS NOT NULL
+        AND state IN ('queued','running','interrupted','awaiting_worker','awaiting_resource')`)
+        .get(this.owner, input.projectId, input.goal);
+      if (same) return { status: 'duplicate' as const, reportId: String(same.report_id) };
+      const reportId = 'work-' + randomUUID();
+      const branch = place.base ? 'perpetua/' + reportId.slice(5, 13) + slug(input.goal) : undefined;
+      const goal = JSON.stringify({ projectId: input.projectId, goal: input.goal, ...(place.base ? { baseCommit: place.base, branch } : {}),
+        ...(place.checkout ? { checkout: place.checkout } : {}) });
+      // A session started in the project directory cannot be resumed from another checkout; the new one gets its context.
+      const session = place.base && input.session.mode === 'resume' ? { mode: 'new' as const, tool: input.session.tool } : input.session;
+      const tool = (kind?: string) => kind ? agentNames[kind] ?? kind : '默认 Agent';
+      const where = place.checkout
+        ? place.why + '，续接 ' + tool(session.tool) + ' 会话 ' + (session.mode === 'resume' ? session.sessionId : '')
+        : place.base
+        ? place.why + '，从 ' + place.from + ' 开独立工作区，分支 ' + branch + '，' + (input.session.mode === 'resume'
+          ? '新开 ' + tool(input.session.tool) + ' 会话接着会话 ' + input.session.sessionId + ' 的背景做'
+          : '新开 ' + tool(session.tool) + ' 会话')
+        : place.why + '，在项目目录里' + (session.mode === 'resume'
+          ? '续接 ' + tool(session.tool) + ' 会话 ' + session.sessionId : '新开 ' + tool(session.tool) + ' 会话');
+      const recorded = this.governance.reportFromDepartment(this.owner, { reportId, projectId: input.projectId, department: 'engineering',
+        kind: 'accepted', factKey: reportId, causationId: reportId, evidenceRefs: [reportId], createdAt: this.now(), urgency: 'digest',
+        summary: ('研发部接了「' + input.goal + '」：' + where + '。').slice(0, 1000) });
+      if (recorded.status === 'denied') return { status: 'denied' as const, reason: recorded.reason };
+      this.db.prepare(`INSERT INTO engineering_delivery (owner_id,report_id,project_id,project_version,goal,state,requested_session,requested_runtime)
+        VALUES (?,?,?,?,?,'queued',?,?)`).run(this.owner, reportId, input.projectId, Number(current.version), goal,
+        JSON.stringify(session), session.tool ?? null);
+      return { status: 'queued' as const, reportId, where, ...(branch ? { branch } : {}) };
+    });
+  }
+
+  // Where secretary work runs, decided before the agent starts because its working directory cannot change later.
+  // The secretary has already judged whether the work belongs to an existing session. Work that does carries on where
+  // that session lives, uncommitted changes included, since they are that session's. New work shares the project
+  // directory only when it is clean, on the default branch and nobody else is in it; otherwise it gets its own worktree
+  // cut from the default branch, so it neither sees nor disturbs what is going on there. `base` set: a new worktree
+  // from that commit. `checkout` set: an existing linked worktree of the project.
+  private async placement(input: z.infer<typeof dispatchInput>, root: string):
+    Promise<{ base?: string; from?: string; checkout?: string; why: string }> {
+    const top = await worktreeBase(root);
+    const start = top ? await defaultBranch(root) : undefined;
+    const fresh = (why: string) => top ? { base: start?.commit ?? top, from: start?.name ?? '当前提交', why } : { why: why + '，但项目目录不是 Git 仓库根目录，只能在主目录做' };
+    if (input.workspace === 'main') return { why: '按要求用主目录' };
+    if (input.workspace === 'worktree') return fresh('按要求');
+    const sessions = (await this.config.discover?.() ?? []).find(item => resolve(item.workspace) === resolve(root))?.sessions ?? [];
+    if (input.session.mode === 'resume') {
+      const { tool, sessionId } = input.session;
+      const picked = sessions.find(item => item.tool === tool && item.sessionId === sessionId);
+      if (picked) {
+        const checkout = top ? await linkedCheckout(root, picked.path) : undefined;
+        if (checkout) return { checkout, why: '这件事接着会话 ' + sessionId + ' 做，它在独立工作区 ' + checkout + ' 里，就在那里接着做' };
+        if (sessionDirectory(picked.path, root)) return { why: '这件事接着会话 ' + sessionId + ' 做，它就在主目录里' };
+      }
+    }
+    if (!top) return { why: '项目目录不是 Git 仓库根目录，在主目录做' };
+    const dirty = await uncommittedFiles(root);
+    if (dirty) return fresh(`主目录有 ${dirty} 个文件没提交，是别的事`);
+    const branch = await currentBranch(root);
+    if (start && branch !== start.name) return fresh(`主目录在${branch ? '分支 ' + branch + ' ' : '游离的提交'}上做别的事`);
+    const running = this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND project_id=? AND worktree IS NULL
+      AND json_extract(goal,'$.checkout') IS NULL AND state IN ('queued','running','interrupted','awaiting_worker','awaiting_resource')`)
+      .get(this.owner, input.projectId);
+    if (running) return fresh('主目录里还有别的活在做');
+    const busy = sessions.filter(item => item.lastActiveAt !== null && this.now() - item.lastActiveAt < busyWindowMs && sessionDirectory(item.path, root))
+      .sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0))[0];
+    if (busy) return fresh(`${Math.max(1, Math.round((this.now() - busy.lastActiveAt!) / 60_000))} 分钟前主目录还有 ${agentNames[busy.tool] ?? busy.tool} 会话在动`);
+    return { why: '主目录干净，在' + (branch ? ' ' + branch : '') + ' 上，没人在用' };
   }
 
   async setup(raw: unknown) {
@@ -281,7 +390,7 @@ export class EngineeringDelivery {
     const project = this.db.prepare(`SELECT p.workspace,p.version FROM projects p LEFT JOIN project_department d
       ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
       AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
-    if (!project || (!JSON.parse(job.goal).baseCommit && JSON.stringify(this.spec(job.project_id)) !== job.goal)
+    if (!project || (!JSON.parse(job.goal).baseCommit && !job.requested_session && JSON.stringify(this.spec(job.project_id)) !== job.goal)
       || (phase === 'dispatch' && !this.compatibleVersion(job,job.project_version,Number(project.version)))) throw new Error('项目版本、研发目标或部门已变化');
     const scope = engineeringScope.parse(JSON.parse(job.goal));
     if (phase === 'dispatch' && scope.continuation && scope.continuation.expiresAt <= this.now())
@@ -433,10 +542,14 @@ export class EngineeringDelivery {
     const args = [this.owner, this.now(), this.now()];
     const candidates = this.db.prepare(query + ' ORDER BY rowid').iterate(...args);
     let job: Job | undefined;
+    // Secretary work in the same project may run side by side when it is in different checkouts.
+    const placed = (item: Job) => { const goal = JSON.parse(item.goal); return goal.baseCommit ? 'worktree' : goal.checkout ?? ''; };
     for (const row of candidates) {
       const candidate = row as Job;
-      if (!this.active.has(candidate.report_id) && inFlight.every(other => other.employee_id !== candidate.employee_id
-        && JSON.parse(other.goal).baseCommit && JSON.parse(candidate.goal).baseCommit)) { job = candidate; break; }
+      if (!this.active.has(candidate.report_id) && inFlight.every(other => (other.employee_id !== candidate.employee_id
+        && JSON.parse(other.goal).baseCommit && JSON.parse(candidate.goal).baseCommit)
+        || (other.requested_session && candidate.requested_session && (other.project_id !== candidate.project_id
+          || placed(other) !== placed(candidate) || (placed(other) && placed(other) === 'worktree'))))) { job = candidate; break; }
     }
     if (!job) return false;
     return this.executeJob(job, signal);
@@ -449,6 +562,8 @@ export class EngineeringDelivery {
       const recovering = ['interrupted','awaiting_worker'].includes(job.state);
       let workspace = this.eligible(job, recovering ? 'execution' : 'dispatch');
       const scope = engineeringScope.parse(JSON.parse(job.goal));
+      const root = workspace;
+      if (scope.checkout) workspace = await prepareWorktree(root, scope.checkout, '', false);
       if (scope.baseCommit) {
         if (!job.worktree) {
           const database = String(this.db.prepare('PRAGMA database_list').get()?.file || '');
@@ -456,7 +571,7 @@ export class EngineeringDelivery {
           job.worktree = join(database + '.worktrees',job.report_id);
           this.db.prepare('UPDATE engineering_delivery SET worktree=? WHERE owner_id=? AND report_id=?').run(job.worktree,this.owner,job.report_id);
         }
-        workspace = await prepareWorktree(workspace,job.worktree,scope.baseCommit,job.attempt_count === 0);
+        workspace = await prepareWorktree(workspace,job.worktree,scope.baseCommit,job.attempt_count === 0,scope.branch);
         if (recovering && !job.exit_confirmed) {
           if (!job.worker_pid) {
             this.finish(job,'unknown_start','启动回执缺失。请在执行主机确认 worker 已停止，再核对原工作区。');
@@ -514,12 +629,15 @@ export class EngineeringDelivery {
       const workspaces = await this.config.discover?.() ?? [];
       signal?.throwIfAborted();
       this.eligible(job);
-      const sessions = workspaces.find(item => resolve(item.workspace) === resolve(workspace))?.sessions ?? [];
-      let selection = continuation(sessions, this.governance.sessionPins(this.owner).find(pin => pin.projectId === job.project_id),
-        this.governance.workspaceSettings(this.owner).sessionReuseMaxAgeMs, this.now());
+      const sessions = workspaces.find(item => resolve(item.workspace) === resolve(scope.checkout ? root : workspace))?.sessions ?? [];
+      const requested = job.requested_session ? sessionRequest.parse(JSON.parse(job.requested_session)) : null;
+      let selection = requested
+        ? requestedSelection(requested, sessions)
+        : continuation(sessions, this.governance.sessionPins(this.owner).find(pin => pin.projectId === job.project_id),
+          this.governance.workspaceSettings(this.owner).sessionReuseMaxAgeMs, this.now());
       let sessionCwd: string | undefined;
       const preferred = job.requested_runtime ?? employee?.runtime ?? undefined;
-      if (selection.mode === 'resume' && (job.requested_runtime || (preferred && preferred !== selection.tool))) {
+      if (!requested && selection.mode === 'resume' && (job.requested_runtime || (preferred && preferred !== selection.tool))) {
         selection = { mode: 'new', reason: 'employee_runtime_selected', lastActiveAt: selection.lastActiveAt };
       }
       if (selection.mode === 'resume') {

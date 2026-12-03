@@ -552,38 +552,21 @@ const actionStates = { done: '已执行', denied: '没执行', dismissed: '不�
 
 function secretaryChat() {
   return (snapshot.secretaryChat?.messages ?? []).flatMap(message => {
-    const items = [[message.createdAt, node('p', message.text, 'owner-message')]];
+    // Work the secretary handed over comes back as a department report; she relays it in her own words.
+    const items = [[message.createdAt, message.origin === 'department'
+      ? node('p', '研发部交回：' + message.text, 'department-report muted') : node('p', message.text, 'owner-message')]];
     if (message.state === 'thinking') {
-      items.push([message.createdAt + 1, node('p', '秘书正在想…', 'reply muted')]);
+      items.push([message.createdAt + 1, node('p', message.origin === 'department' ? '秘书在看研发部交回的结果…' : '秘书正在想…', 'reply muted')]);
       return items;
     }
     const reply = node('section', undefined, 'reply secretary-reply');
     reply.append(node('p', message.reply, message.state === 'failed' ? 'muted' : undefined));
-    message.actions.forEach((action, index) => {
+    // What she did during the turn, as plain notes. Nothing here waits for a click.
+    for (const action of message.actions) {
       const row = node('div', undefined, 'secretary-action');
-      row.append(node('span', action.label));
-      if (action.status === 'proposed') {
-        const decide = confirm => async event => {
-          const session = generation;
-          event.currentTarget.disabled = true;
-          try {
-            const result = await post('/v1/secretary/actions', { messageId: message.id, index, confirm });
-            if (session !== generation) return;
-            snapshot.secretaryChat = { messages: result.messages };
-            const done = result.message.actions[index];
-            notice(done.status === 'denied' ? '没执行：' + (done.reason ?? '') : '', done.status === 'denied');
-            await refresh();
-          } catch (error) {
-            if (session === generation) {
-              notice(error.message, true);
-              await refresh();
-            }
-          }
-        };
-        row.append(button('确认', decide(true), ''), button('不用', decide(false)));
-      } else row.append(node('small', actionStates[action.status] + (action.reason ? '：' + action.reason : ''), 'muted'));
+      row.append(node('span', action.label), node('small', (actionStates[action.status] ?? action.status) + (action.reason ? '：' + action.reason : ''), 'muted'));
       reply.append(row);
-    });
+    }
     items.push([message.answeredAt ?? message.createdAt + 1, reply]);
     return items;
   });
@@ -599,7 +582,9 @@ function pollSecretary() {
       const result = await request('/v1/secretary/messages');
       if (session !== generation) return;
       snapshot.secretaryChat = result;
-      render();
+      // A finished turn may have changed projects, ideas, work or memory through the secretary's tools.
+      if (result.messages.some(message => message.state === 'thinking')) render();
+      else await refresh();
     } catch { /* the next full refresh retries */ }
   }, 2000);
 }

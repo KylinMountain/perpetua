@@ -203,7 +203,8 @@ async function start(path: string, port: number, ownerId: string, token: string,
     const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
     const secretary = new SecretaryAgent(storage.db, governance, ownerId, { checkQuota, agent: () => agents.agentFor('secretary'),
       workspace: join(directory, 'secretary'), discover: ownWorkspaces,
-      notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0' });
+      notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0',
+      dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId) });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     server = controlServer(governance, control);
@@ -217,7 +218,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
     observers.push(signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
       signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
-      signal => secretary.answerNext(signal), signal => secretary.writeBrief(signal), () => secretary.notifyNext());
+      signal => secretary.answerNext(signal), () => secretary.relayNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext());
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
       stop();

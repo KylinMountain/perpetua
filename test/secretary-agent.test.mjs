@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
+import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { Governance } from '../dist/core/governance.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Storage } from '../dist/core/storage.js';
@@ -40,19 +42,25 @@ async function setup(t, options = {}) {
   const notices = [];
   let agent = options.agent === undefined ? { kind: 'dsh', bin: '/bin/dsh' } : options.agent;
   let sessions = 0;
+  // A scripted reply may be a function that uses the secretary's real ./perpetua tool, as the agent would.
+  const tool = (...args) => new Promise(resolve => execFile(join(workspace, 'perpetua'), args, { cwd: workspace, encoding: 'utf8' },
+    (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: (stdout + stderr).trim() })));
+  const delivery = new EngineeringDelivery(storage.db, kernel, 'owner', () => undefined, undefined, undefined, undefined, now);
   const secretary = new SecretaryAgent(storage.db, kernel, 'owner', { now, agent: () => agent, workspace,
+    dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId),
     discover: async () => [{ workspace: '/work/alpha', title: 'alpha', lastActiveAt: null, sources: [], git: { remote: null, branch: 'main' },
       sessions: [{ tool: 'codex', sessionId: 's1', title: '修登录', lastActiveAt: clock.value - 2 * 3_600_000 }] }],
     turn: async input => {
       prompts.push(input.prompt);
       turns.push({ sessionId: input.sessionId, agent: input.agent.kind, workspace: input.workspace });
-      const reply = replies.shift();
+      const scripted = replies.shift();
+      const reply = typeof scripted === 'function' ? await scripted(tool) : scripted;
       if (reply === undefined || reply === null) return;
       return { text: reply, sessionId: input.sessionId ?? 'sess-' + ++sessions };
     },
     notify: options.notify ?? (async (title, body) => { notices.push([title, body]); }) });
   const context = name => readFile(join(workspace, 'context', name), 'utf8');
-  return { storage, kernel, secretary, clock, report, prompts, turns, replies, notices, workspace, context,
+  return { storage, kernel, secretary, clock, report, prompts, turns, replies, notices, workspace, context, delivery,
     setAgent: value => { agent = value; } };
 }
 
@@ -61,87 +69,101 @@ const decision = (expiresAt) => ({ options: [
   { id: 'hold', label: '先不发', cost: '无', consequence: '留着' },
 ], recommendedOptionId: 'publish', expiresAt, safeDefault: 'defer' });
 
-test('the secretary turns plain words into actions the Owner confirms one by one', async t => {
+test('the secretary acts on plain words with its own tools and says what it did', async t => {
   const { storage, kernel, secretary, clock, report, prompts, turns, replies, workspace, context } = await setup(t);
   assert.equal(report('gamma', { kind: 'decision', urgency: 'digest', summary: '《DSH》写好了，要推送吗？',
     decision: decision(clock.value + day) }).status, 'recorded');
   const reportId = kernel.departmentReports('owner', 0)[0].reportId;
   assert.equal(secretary.say('   '), undefined);
-  const id = secretary.say('alpha 先停一周，beta 接着做，DSH 那篇推了吧，另外记个想法：做个读书笔记工具');
+  secretary.say('alpha 先停一周，beta 接着做，DSH 那篇推了吧，另外记个想法：做个读书笔记工具');
   assert.equal(secretary.messages()[0].state, 'thinking');
-  replies.push('好的，下面这几件事你点一下确认 {可选}：\n' + JSON.stringify({ reply: '好的，这几件你确认一下。', actions: [
-    { type: 'pause', projectId: 'alpha', days: 7 }, { type: 'resume', projectId: 'beta' },
-    { type: 'choose', reportId, optionId: 'publish' }, { type: 'idea', text: '做个读书笔记工具' },
-    { type: 'stop', projectId: 'made-up' }, { type: 'choose', reportId, optionId: 'nope' }, { type: 'launch', projectId: 'alpha' },
-  ] }));
+  const outputs = [];
+  replies.push(async tool => {
+    for (const args of [['projects'], ['pause', 'alpha', '--days', '7'], ['resume', 'beta'], ['choose', reportId, 'publish'],
+      ['idea', '做个读书笔记工具'], ['stop', 'made-up'], ['choose', reportId, 'nope'], ['launch', 'alpha']]) outputs.push(await tool(...args));
+    return '都办好了：alpha 停一周，beta 接着做，那篇推了，想法也记下了。';
+  });
   assert.equal(await secretary.answerNext(), true);
   assert.equal(await secretary.answerNext(), false);
+  assert.match(outputs[0].out, /^alpha {2}ALPHA {2}\[推进中 · 研发部\]\n {2}目录 \/work\/alpha · 分支 main\n {2}最近会话 Codex「修登录」，2 小时前/);
+  assert.deepEqual(outputs.slice(1).map(item => item.code), [0, 0, 0, 0, 1, 1, 1], 'made-up ids and unknown commands fail');
+  assert.match(outputs.at(-1).out, /没有这个命令：launch/);
   assert.match(prompts[0], /^先读 AGENTS\.md 和 memory\.md/, 'a new session starts by reading its instructions');
   assert.match(prompts[0], /\[Owner 说\] alpha 先停一周/);
   assert.deepEqual(turns[0], { sessionId: null, agent: 'dsh', workspace });
-  assert.match(await readFile(join(workspace, 'AGENTS.md'), 'utf8'), /你是 Owner 的私人秘书，一直在线/);
+  const instructions = await readFile(join(workspace, 'AGENTS.md'), 'utf8');
+  assert.match(instructions, /你是 Owner 的私人秘书，一直在线/);
+  assert.match(instructions, /运行 \.\/perpetua/);
+  assert.doesNotMatch(instructions, /只输出一个 JSON/);
   assert.match(await readFile(join(workspace, 'memory.md'), 'utf8'), /还没有记下什么/);
   const projects = await context('projects.md');
   assert.match(projects, /## ALPHA\n- id: alpha\n- 状态: 推进中\n- 部门: 研发部\n- 目录: \/work\/alpha\n- 分支: main\n- 最近会话: Codex「修登录」，2 小时前/);
-  assert.match(projects, /## BETA\n- id: beta\n- 状态: 暂停/);
   assert.match(await context('decisions.md'), new RegExp('## GAMMA：《DSH》写好了，要推送吗？\\n- reportId: ' + reportId));
-  assert.match(await context('decisions.md'), /- 选项 publish「推送」：进草稿箱（部门推荐）/);
-  assert.match(await context('reports.md'), /运营部·GAMMA·待定：《DSH》写好了/);
   const message = secretary.messages()[0];
   assert.equal(message.state, 'answered');
-  assert.equal(message.reply, '好的，这几件你确认一下。');
-  assert.deepEqual(message.actions.map(action => action.label), ['暂停「ALPHA」 7 天', '恢复「BETA」', '「GAMMA」选「推送」', '记下想法：做个读书笔记工具'],
-    'actions with made-up ids or unknown types are dropped');
-  assert.deepEqual(message.actions.map(action => action.status), ['proposed', 'proposed', 'proposed', 'proposed']);
-  assert.deepEqual(kernel.ideas('owner'), []);
-
-  const decide = (index, confirm) => secretary.decide({ messageId: id, index, confirm });
-  assert.equal(decide(0, true).actions[0].status, 'done');
+  assert.equal(message.reply, '都办好了：alpha 停一周，beta 接着做，那篇推了，想法也记下了。');
+  assert.deepEqual(message.actions.map(action => [action.label, action.status]), [['暂停「ALPHA」 7 天', 'done'], ['恢复「BETA」', 'done'],
+    ['「GAMMA」选「推送」', 'done'], ['记下想法：做个读书笔记工具', 'done']], 'nothing waits for a confirmation');
   const state = projectId => storage.db.prepare('SELECT p.state,d.pause_until FROM projects p LEFT JOIN project_department d ON d.project_id=p.id WHERE p.id=?').get(projectId);
   assert.deepEqual({ ...state('alpha') }, { state: 'paused', pause_until: clock.value + 7 * day });
-  assert.equal(decide(1, true).actions[1].status, 'done');
   assert.equal(state('beta').state, 'active');
-  assert.equal(decide(2, true).actions[2].status, 'done');
   assert.equal(kernel.departmentReports('owner', 0)[0].state, 'answered');
-  assert.equal(decide(3, true).actions[3].status, 'done');
   assert.deepEqual(kernel.ideas('owner').map(idea => idea.text), ['做个读书笔记工具']);
-  assert.equal(decide(3, false), undefined, 'a captured idea is not decided again');
-  assert.equal(decide(0, true), undefined, 'an action is decided once');
-  assert.equal(decide(9, true), undefined);
+  assert.equal(secretary.decide({ messageId: message.id, index: 0, confirm: true }), undefined, 'there is nothing left to confirm');
 
   secretary.say('gamma 停一下');
-  replies.push(JSON.stringify({ reply: '好。', actions: [{ type: 'pause', projectId: 'gamma' }, { type: 'dismiss', reportId }] }));
+  replies.push(async tool => (await tool('pause', 'gamma')).out);
   await secretary.answerNext();
   assert.equal(turns[1].sessionId, 'sess-1', 'the next turn continues the same session');
   assert.doesNotMatch(prompts[1], /先读 AGENTS/);
-  assert.match(await context('ideas.md'), /做个读书笔记工具/);
   const second = secretary.messages().at(-1);
-  const denied = secretary.decide({ messageId: second.id, index: 0, confirm: true }).actions[0];
-  assert.deepEqual([denied.status, denied.reason], ['denied', '项目还在安静状态，没有在推进']);
+  assert.equal(second.reply, '没办成：暂停「GAMMA」。项目还在安静状态，没有在推进');
+  assert.deepEqual(second.actions.map(action => action.status), ['denied']);
   assert.deepEqual(secretary.session(), { agent: 'dsh', sessionId: 'sess-1', startedAt: clock.value, turns: 2 });
 });
 
-test('confirmation rejects invalid input, stale project proposals and expired actions', async t => {
-  const { storage, secretary, clock, replies } = await setup(t);
-  const first = secretary.say('alpha 可以暂停，另记一个想法');
-  replies.push(JSON.stringify({ reply: '请确认。', actions: [
-    { type: 'pause', projectId: 'alpha' }, { type: 'idea', text: '另一个想法' },
-  ] }));
+test('the secretary hands work to 研发部 in the session it picks and relays the result', async t => {
+  const { storage, secretary, clock, replies, prompts } = await setup(t);
+  secretary.say('alpha 把登录修完，gamma 也开始做个首页');
+  const outputs = [];
+  replies.push(async tool => {
+    for (const args of [['sessions', 'alpha'], ['work', 'alpha', '--goal', '把登录修完'], ['work', 'alpha', '--goal', '把登录修完', '--resume', 'codex:s1'],
+      ['work', 'alpha', '--goal', '把登录修完', '--resume', 'codex:s1'], ['work', 'gamma', '--goal', '做个首页', '--new', 'claude'], ['jobs']]) outputs.push(await tool(...args));
+    return '交给研发部了：alpha 接着「修登录」那个 Codex 会话做，gamma 新开 Claude Code 会话做首页。';
+  });
   await secretary.answerNext();
-  assert.equal(secretary.decide({ messageId: first, index: null, confirm: true }), undefined);
-  assert.equal(secretary.decide({ messageId: first, index: 0, confirm: 'true' }), undefined);
-  storage.db.prepare("UPDATE projects SET version=version+1 WHERE id='alpha'").run();
-  const denied = secretary.decide({ messageId: first, index: 0, confirm: true }).actions[0];
-  assert.deepEqual([denied.status, denied.reason], ['denied', '项目刚有变化，请重新说一次']);
-  for (let i = 0; i < 30; i++) secretary.say('新的消息');
-  assert.equal(secretary.decide({ messageId: first, index: 1, confirm: false }).actions[1].status, 'dismissed');
+  assert.match(outputs[0].out, /^codex:s1 {2}「修登录」 {2}2 小时前$/);
+  assert.deepEqual(outputs.slice(1, 5).map(item => item.code), [1, 0, 0, 0]);
+  assert.match(outputs[1].out, /--resume 工具:会话id 或 --new/);
+  assert.match(outputs[3].out, /同样的活已经在做了/);
+  assert.match(outputs[5].out, /ALPHA · 「把登录修完」 · 排队中/);
+  const jobs = storage.db.prepare('SELECT project_id,goal,state,requested_session FROM engineering_delivery ORDER BY rowid').all()
+    .map(row => [row.project_id, JSON.parse(row.goal).goal, row.state, JSON.parse(row.requested_session)]);
+  assert.deepEqual(jobs, [['alpha', '把登录修完', 'queued', { mode: 'resume', tool: 'codex', sessionId: 's1' }],
+    ['gamma', '做个首页', 'queued', { mode: 'new', tool: 'claude' }]]);
+  assert.equal(storage.db.prepare("SELECT state FROM projects WHERE id='gamma'").get().state, 'active', 'a quiet project is brought in to work on');
+  assert.deepEqual(secretary.messages()[0].actions.map(action => [action.label, action.status]),
+    [['交给研发部：ALPHA「把登录修完」', 'done'], ['交给研发部：GAMMA「做个首页」', 'done']]);
 
-  replies.push(JSON.stringify({ reply: '请确认。', actions: [{ type: 'pause', projectId: 'alpha' }] }));
+  assert.equal(await secretary.relayNext(), false, 'nothing to relay while the work is running');
+  storage.db.prepare("UPDATE engineering_delivery SET state='done',detail='登录修好了，测试通过。',finished_at=? WHERE project_id='alpha'").run(clock.value);
+  assert.equal(await secretary.relayNext(), true);
+  assert.equal(await secretary.relayNext(), false, 'each result is relayed once');
+  const relayed = secretary.messages().at(-1);
+  assert.deepEqual([relayed.origin, relayed.state], ['department', 'thinking']);
+  replies.push('alpha 的登录修好了，测试也过了。');
   await secretary.answerNext();
-  const pending = secretary.messages()[0];
-  clock.value += day + 1;
-  assert.equal(secretary.messages()[0].actions[0].status, 'expired');
-  assert.equal(secretary.decide({ messageId: pending.id, index: 0, confirm: true }), undefined);
+  assert.match(prompts.at(-1), /^\[研发部汇报\] ALPHA（alpha）「把登录修完」做完了，验收通过。登录修好了，测试通过。/);
+  assert.equal(secretary.messages().at(-1).reply, 'alpha 的登录修好了，测试也过了。');
+});
+
+test('a reply in the former JSON format keeps only its words', async t => {
+  const { secretary, replies } = await setup(t);
+  const first = secretary.say('alpha 可以暂停');
+  replies.push(JSON.stringify({ reply: '好的。', actions: [{ type: 'pause', projectId: 'alpha' }] }));
+  await secretary.answerNext();
+  assert.deepEqual([secretary.messages()[0].reply, secretary.messages()[0].actions], ['好的。', []]);
+  assert.equal(secretary.decide({ messageId: first, index: 0, confirm: true }), undefined);
 });
 
 test('the secretary keeps talking when it cannot follow the format, and starts over when its session is gone', async t => {
@@ -428,12 +450,11 @@ test('the secretary is reached over the control API', async t => {
   const post = (path, value) => fetch(base + path, { method: 'POST', headers, body: JSON.stringify(value) });
   assert.equal((await post('/secretary/messages', { text: ' ' })).status, 400);
   const { id } = await (await post('/secretary/messages', { text: 'alpha 停了吧' })).json();
-  replies.push(JSON.stringify({ reply: '好。', actions: [{ type: 'stop', projectId: 'alpha' }] }));
+  replies.push(async tool => { await tool('stop', 'alpha'); return '好，alpha 不再推进了。'; });
   await secretary.answerNext();
   const listed = await (await fetch(base + '/secretary/messages', { headers })).json();
-  assert.deepEqual(listed.messages.map(message => [message.text, message.state, message.actions[0].label]), [['alpha 停了吧', 'answered', '不再推进「ALPHA」']]);
-  const done = await (await post('/secretary/actions', { messageId: id, index: 0, confirm: true })).json();
-  assert.equal(done.message.actions[0].status, 'done');
+  assert.deepEqual(listed.messages.map(message => [message.text, message.state, message.actions[0].label, message.actions[0].status]),
+    [['alpha 停了吧', 'answered', '不再推进「ALPHA」', 'done']]);
   assert.equal((await post('/secretary/actions', { messageId: id, index: 0, confirm: true })).status, 409);
   assert.ok(storage.db.prepare("SELECT stopped_at FROM project_department WHERE project_id='alpha'").get().stopped_at);
 
@@ -453,20 +474,18 @@ test('quiet hours the Owner asks for are really set, and nothing pops up during 
   const { storage, kernel, secretary, clock, report, replies, notices, context } = await setup(t);
   await secretary.notifyNext();
   secretary.say('以后晚上十点以后别给我发通知');
-  replies.push(JSON.stringify({ reply: '请确认免打扰时间。', actions: [{ type: 'quiet', from: '22:00', to: '08:00' },
-    { type: 'quiet', from: '22:00', to: null }] }));
+  const results = [];
+  replies.push(async tool => { results.push(await tool('quiet', '22:00'), await tool('quiet', '22:00', '08:00')); return '好，晚上十点到早上八点不打扰你。'; });
   await secretary.answerNext();
   const message = secretary.messages()[0];
-  assert.deepEqual(message.actions.map(action => [action.label, action.status]), [['免打扰改成 22:00–08:00', 'proposed']],
-    'half-specified quiet hours are dropped');
-  assert.equal(storage.db.prepare('SELECT quiet_start FROM owner_attention_policies').get().quiet_start, null);
-  assert.equal(secretary.decide({ messageId: message.id, index: 0, confirm: true }).actions[0].status, 'done');
+  assert.deepEqual(results.map(item => item.code), [1, 0], 'half-specified quiet hours are refused');
+  assert.deepEqual(message.actions.map(action => [action.label, action.status]), [['免打扰改成 22:00–08:00', 'done']]);
   const policy = storage.db.prepare('SELECT quiet_start,quiet_end,time_zone,daily_limit FROM owner_attention_policies').get();
   assert.deepEqual({ ...policy }, { quiet_start: 22 * 60, quiet_end: 8 * 60, time_zone: 'Asia/Shanghai', daily_limit: 3 });
   assert.equal(kernel.secretaryFeed('owner', 0, 1).schedule.morningMinute, 8 * 60 + 30, 'brief times are kept');
 
   secretary.say('在吗');
-  replies.push(JSON.stringify({ reply: '在。', actions: [] }));
+  replies.push('在。');
   await secretary.answerNext();
   assert.match(await context('settings.md'), /- 免打扰: 22:00–08:00/);
 

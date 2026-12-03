@@ -13,7 +13,7 @@ import { z } from 'zod';
 import { id } from './domain.js';
 import type { DepartmentReport } from './domain.js';
 import type { Governance } from './governance.js';
-import { dshCredentialsPatch, dshHeadlessArgs, dshText } from './agents.js';
+import { dshPatch, dshHeadlessArgs, dshText } from './agents.js';
 import { draftDigest, runPublication, type PublishRun } from './wechat-publish.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
@@ -126,7 +126,7 @@ function runCli(bin: string, args: string[], cwd: string, input: string, timeout
 const runTopicAgent: AgentRun = async (agent, prompt, signal, record) => {
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-topics-'));
   const patch = join(cwd, 'dsh-credentials.patch.yml');
-  if (agent.kind === 'dsh') await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });
+  if (agent.kind === 'dsh') await writeFile(patch, dshPatch(), { mode: 0o600 });
   const args = agent.kind === 'dsh' ? dshHeadlessArgs(patch) : agent.kind === 'claude'
     ? ['-p', '--output-format', 'json', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       '--no-chrome', '--tools', 'WebSearch,WebFetch', '--allowedTools', 'WebSearch,WebFetch', '--permission-mode', 'dontAsk',
@@ -144,7 +144,7 @@ export const runReviewAgent: AgentRun = async (agent, prompt, signal, record) =>
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-review-'));
   try {
     const patch = join(cwd, 'dsh-credentials.patch.yml');
-    if (agent.kind === 'dsh') await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });
+    if (agent.kind === 'dsh') await writeFile(patch, dshPatch(), { mode: 0o600 });
     const args = agent.kind === 'dsh' ? dshHeadlessArgs(patch) : agent.kind === 'claude'
       ? ['-p', '--output-format', 'json', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
         '--setting-sources', '', '--disable-slash-commands', '--tools', '', '--permission-mode', 'dontAsk', '--max-turns', '1']
@@ -162,7 +162,7 @@ const runWriter: WriterRun = async (writer, directory, prompt, signal, record) =
   const scratch = await mkdtemp(join(tmpdir(), 'perpetua-writer-'));
   try {
     const patch = join(scratch, 'dsh-credentials.patch.yml');
-    await writeFile(patch, dshCredentialsPatch, { mode: 0o600 });
+    await writeFile(patch, dshPatch(), { mode: 0o600 });
     return agentText('dsh', await runCli(writer.bin, dshHeadlessArgs(patch), directory, prompt, writerTimeoutMs, signal, record));
   } finally {
     await rm(scratch, { recursive: true, force: true });

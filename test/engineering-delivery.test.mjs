@@ -684,3 +684,93 @@ test('the engineering patrol leaves projects with a human decision or worker rec
   setState.run('done',reportId);
   assert.equal((await patrol.patrol('2026-12-07')).stalled,1);
 });
+
+test('secretary work follows the session it continues, and new work only shares a clean default branch', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' }).trim();
+  git('add', '-A');
+  git('commit', '-qm', 'init');
+  const main = git('symbolic-ref', '--short', 'HEAD');
+  const minutes = n => state.at - n * 60_000;
+  state.workspaces = [discovered(repo, [
+    { tool: 'claude', sessionId: 'older', title: '别的事', lastActiveAt: minutes(30), path: repo },
+    { tool: 'codex', sessionId: 'login', title: '修登录', lastActiveAt: minutes(60), path: repo },
+  ])];
+  const summary = id => state.storage.db.prepare('SELECT body FROM department_reports WHERE report_id=?').get(id).body;
+  assert.deepEqual(await delivery.dispatch({ projectId: 'missing', goal: 'x', session: { mode: 'new' } }), { status: 'denied', reason: 'project_not_active' });
+
+  // Clean, on the default branch, nobody in it: new work happens in the project itself.
+  const first = await delivery.dispatch({ projectId: 'demo', goal: '把登录修完', session: { mode: 'new', tool: 'codex' } });
+  assert.equal((await delivery.dispatch({ projectId: 'demo', goal: '把登录修完', session: { mode: 'new' } })).status, 'duplicate');
+  assert.match(summary(first.reportId), new RegExp('主目录干净，在 ' + main + ' 上，没人在用，在项目目录里新开 Codex 会话'));
+  state.agent = async workspace => {
+    assert.equal(workspace, repo);
+    await writeFile(join(repo, 'value.mjs'), 'export default 1;');
+    return '改好了。';
+  };
+  assert.equal(await delivery.next(), true);
+  assert.equal(job(state.storage, first.reportId).worktree, null);
+
+  // value.mjs is now uncommitted. Work the secretary ties to the session in the project directory continues there anyway.
+  const related = await delivery.dispatch({ projectId: 'demo', goal: '登录再加个记住我', session: { mode: 'resume', tool: 'codex', sessionId: 'login' } });
+  assert.match(summary(related.reportId), /接着会话 login 做，它就在主目录里，在项目目录里续接 Codex 会话 login/);
+  state.agent = async workspace => { assert.equal(workspace, repo); return '加好了。'; };
+  assert.equal(await delivery.next(), true);
+  assert.deepEqual([state.turns[1].agent.kind, state.turns[1].turn.sessionId], ['codex', 'login']);
+
+  // Unrelated new work does not land on top of those changes: its own worktree, cut from the default branch.
+  const isolated = await delivery.dispatch({ projectId: 'demo', goal: 'Write a README', session: { mode: 'new', tool: 'codex' } });
+  assert.match(isolated.branch, /^perpetua\/[a-f0-9]{8}-write-a-readme$/);
+  assert.match(summary(isolated.reportId), new RegExp('主目录有 1 个文件没提交，是别的事，从 ' + main + ' 开独立工作区，分支 perpetua/.*新开 Codex 会话'));
+  let used;
+  state.agent = async workspace => { used = workspace; await writeFile(join(workspace, 'README.md'), '# demo'); return '写好了。'; };
+  assert.equal(await delivery.next(), true);
+  assert.notEqual(used, repo);
+  assert.equal(execFileSync('git', ['-C', used, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim(), isolated.branch);
+  assert.equal(await readFile(join(used, 'value.mjs'), 'utf8'), 'export default 0;', 'the worktree starts from the default branch');
+  assert.equal(await readFile(join(repo, 'value.mjs'), 'utf8'), 'export default 1;', "the project's uncommitted change is untouched");
+  await assert.rejects(readFile(join(repo, 'README.md')), 'the work stays on its branch');
+
+  // A session that works in that worktree is continued there.
+  state.workspaces[0].sessions.push({ tool: 'claude', sessionId: 'readme', title: 'README', lastActiveAt: minutes(20), path: used });
+  const followUp = await delivery.dispatch({ projectId: 'demo', goal: 'README 加安装说明', session: { mode: 'resume', tool: 'claude', sessionId: 'readme' } });
+  assert.match(summary(followUp.reportId), /它在独立工作区 .* 里，就在那里接着做，续接 Claude Code 会话 readme/);
+  state.agent = async workspace => { assert.equal(workspace, used); return '加好了。'; };
+  assert.equal(await delivery.next(), true);
+  assert.deepEqual([state.turns[3].agent.kind, state.turns[3].turn.sessionId], ['claude', 'readme']);
+
+  // A clean project directory on another branch is busy with something else too.
+  git('add', '-A');
+  git('commit', '-qm', 'value');
+  git('checkout', '-qb', 'feature');
+  const offBranch = await delivery.dispatch({ projectId: 'demo', goal: '改文案', session: { mode: 'new' } });
+  assert.match(summary(offBranch.reportId), new RegExp('主目录在分支 feature 上做别的事，从 ' + main + ' 开独立工作区'));
+
+  // Asked for explicitly, the project directory is used; a session that has gone starts anew.
+  const forced = await delivery.dispatch({ projectId: 'demo', goal: '写测试', session: { mode: 'resume', tool: 'codex', sessionId: 'gone' }, workspace: 'main' });
+  assert.match(summary(forced.reportId), /按要求用主目录/);
+});
+
+test('a session that was active minutes ago keeps secretary work out of the project directory', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
+  state.workspaces = [discovered(repo, [{ tool: 'claude', sessionId: 'live', title: '正在改', lastActiveAt: state.at - 3 * 60_000, path: repo }])];
+  const queued = await delivery.dispatch({ projectId: 'demo', goal: '加个开关', session: { mode: 'new', tool: 'claude' } });
+  assert.match(state.storage.db.prepare('SELECT body FROM department_reports WHERE report_id=?').get(queued.reportId).body,
+    /3 分钟前主目录还有 Claude Code 会话在动，从 \S+ 开独立工作区/);
+  // Two pieces of work in their own worktrees do not wait for each other.
+  const second = await delivery.dispatch({ projectId: 'demo', goal: '改文案', session: { mode: 'new' }, workspace: 'worktree' });
+  assert.ok(second.branch);
+  const seen = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  state.agent = async workspace => { seen.push(workspace); if (seen.length === 1) await gate; return 'ok'; };
+  const first = delivery.next();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(await delivery.next(), true);
+  release();
+  await first;
+  assert.equal(new Set(seen).size, 2);
+  assert.ok(seen.every(workspace => workspace !== repo));
+});
