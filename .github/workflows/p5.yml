@@ -1,6 +1,10 @@
 name: Desktop P5
 'on':
+  # The desktop shell rarely changes; release packages are built by release.yml when a version tag is pushed.
   pull_request:
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/p5.yml'
   workflow_dispatch:
 permissions:
   contents: read
