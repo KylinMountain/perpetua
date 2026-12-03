@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, writeFile, rm, mkdir, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -222,7 +223,7 @@ test('one finite approval repairs a failed check using its evidence and stops as
   assert.match(approval.decision.options[0].consequence, /到期.*通过立即停止/);
   await delivery.next();
   assert.equal(job(state.storage, id).state, 'queued');
-  state.workspaces = [discovered(repo, [{ tool: 'codex', sessionId: 'owned-session', title: null, lastActiveAt: state.at }])];
+  state.workspaces = [discovered(repo, [{ tool: 'codex', sessionId: 'owned-session', title: null, lastActiveAt: state.at, path: repo }])];
   await delivery.next();
   assert.equal(job(state.storage, id).state, 'done');
   assert.equal(state.calls, 2);
@@ -306,8 +307,8 @@ test('provider admission is retryable only before invocation; unknown execution 
 test('a pinned session keeps its own agent even when a newer session uses another tool', async t => {
   const { repo, state, g, delivery, patrol } = await fixture(t);
   state.workspaces = [discovered(repo, [
-    { tool: 'codex', sessionId: 'newer-codex', title: 'latest', lastActiveAt: state.at },
-    { tool: 'claude', sessionId: 'pinned-claude', title: 'pinned', lastActiveAt: state.at - 10 * 86_400_000 },
+    { tool: 'codex', sessionId: 'newer-codex', title: 'latest', lastActiveAt: state.at, path: repo },
+    { tool: 'claude', sessionId: 'pinned-claude', title: 'pinned', lastActiveAt: state.at - 10 * 86_400_000, path: repo },
   ])];
   g.pinSession('owner', 'demo', { tool: 'claude', sessionId: 'pinned-claude' });
   const checked = [];
@@ -348,7 +349,7 @@ test('a missing pin starts with source-labelled project context instead of prete
 
 test('an unavailable pinned tool is not silently replaced with the default agent', async t => {
   const { repo, state, g, delivery, patrol } = await fixture(t);
-  state.workspaces = [discovered(repo, [{ tool: 'claude', sessionId: 'pinned', title: null, lastActiveAt: state.at }])];
+  state.workspaces = [discovered(repo, [{ tool: 'claude', sessionId: 'pinned', title: null, lastActiveAt: state.at, path: repo }])];
   g.pinSession('owner', 'demo', { tool: 'claude', sessionId: 'pinned' });
   delete state.available.claude;
   const id = await approve(g, patrol, scope, delivery);
@@ -358,18 +359,110 @@ test('an unavailable pinned tool is not silently replaced with the default agent
   assert.match(g.departmentReports('owner', 0).at(-1).summary, /未改用其他工具/);
 });
 
-test('a project change cancels the running call and cannot authorize another attempt', async t => {
+test('an unrelated project edit lets the running call finish, but blocks the next attempt', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  state.agent = async workspace => {
+    assert.equal(g.command('owner', { version: 1, projectId: 'demo', expectedVersion: g.status('owner')[0].version,
+      commandId: 'changed-while-running', type: 'RecordProjectDirective', payload: { kind: 'continue', payload: { constraint: 'new note' } } }).verdict, 'allow');
+    await new Promise(resolve => setTimeout(resolve, 300));
+    if (state.calls === 1) return 'not yet';
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return 'fixed';
+  };
+  const id = await approve(g, patrol, finite(state), delivery);
+  await delivery.next();
+  assert.equal(state.calls, 1);
+  const attempt = delivery.overview()[0].lastAttempt;
+  assert.equal(attempt.state, 'failed_check');
+  assert.equal(job(state.storage, id).state, 'queued');
+  await delivery.next();
+  assert.equal(state.calls, 1);
+  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.match(g.departmentReports('owner', 0).at(-1).summary, /项目版本/);
+});
+
+test('pausing the project cancels the running call', async t => {
   const { state, g, delivery, patrol } = await fixture(t);
   state.agent = async (_workspace, { signal }) => new Promise((_resolve, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-    assert.equal(g.command('owner', { version: 1, projectId: 'demo', expectedVersion: g.status('owner')[0].version,
-      commandId: 'changed-while-running', type: 'RecordProjectDirective', payload: { kind: 'continue', payload: { constraint: 'new scope' } } }).verdict, 'allow');
+    state.storage.db.prepare("UPDATE projects SET state='paused' WHERE id='demo'").run();
   });
   const id = await approve(g, patrol, finite(state), delivery);
   await delivery.next();
   assert.equal(state.calls, 1);
   assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(delivery.overview()[0].lastAttempt.state, 'unknown');
   assert.equal(await delivery.next(), false);
+});
+
+test('a session started outside the workspace is not resumed there; one inside is resumed in its own directory', async t => {
+  const { repo, state, g, delivery, patrol } = await fixture(t);
+  const worktree = await mkdtemp(join(tmpdir(), 'perpetua-worktree-'));
+  t.after(() => rm(worktree, { recursive: true, force: true }));
+  const sub = join(repo, 'packages', 'app');
+  await mkdir(sub, { recursive: true });
+  state.workspaces = [discovered(repo, [{ tool: 'claude', sessionId: 'from-worktree', title: null, lastActiveAt: state.at, path: worktree }])];
+  state.agent = async (_workspace, { agent, turn }) => {
+    assert.equal(agent.kind, 'codex');
+    assert.equal(turn.sessionId, null);
+    assert.equal(turn.cwd, undefined);
+    assert.equal(turn.context.session.reason, 'session_outside_workspace');
+    return 'not fixed';
+  };
+  await approve(g, patrol, scope, delivery);
+  await delivery.next();
+  assert.equal(state.calls, 1);
+
+  state.workspaces = [discovered(repo, [{ tool: 'claude', sessionId: 'from-subdirectory', title: null, lastActiveAt: state.at, path: sub }])];
+  state.agent = async (workspace, { agent, turn }) => {
+    assert.equal(agent.kind, 'claude');
+    assert.equal(turn.sessionId, 'from-subdirectory');
+    assert.equal(turn.cwd, realpathSync(sub));
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return 'fixed';
+  };
+  await approve(g, patrol, { ...scope, goal: 'resume in the subdirectory' }, delivery);
+  await delivery.next();
+  assert.equal(state.calls, 2);
+  assert.equal(delivery.overview()[0].state, 'done');
+});
+
+test('a repair attempt that passes on the next pre-check is credited to the earlier call', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  state.agent = async workspace => {
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return 'fixed';
+  };
+  // The first acceptance run fails once (for example a flaky check); the work is already there before attempt two.
+  let checks = 0;
+  const { runCheck } = await import('../dist/core/engineering-delivery.js');
+  const id = await approve(g, patrol, finite(state), delivery);
+  delivery.check = async (workspace, check, signal) => ++checks === 2 ? { passed: false, output: 'flaky' } : runCheck(workspace, check, signal);
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'queued');
+  await delivery.next();
+  assert.equal(state.calls, 1);
+  assert.equal(job(state.storage, id).state, 'done');
+  assert.match(g.departmentReports('owner', 0).at(-1).summary, /第 1 次调用结束时.*复核已通过/);
+});
+
+test('an interrupted call is still checked after its finite authorization expires', async t => {
+  const { state, g, delivery, patrol } = await fixture(t);
+  const id = await approve(g, patrol, finite(state), delivery);
+  const controller = new AbortController();
+  state.agent = async workspace => {
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    controller.abort();
+    throw new Error('process interrupted');
+  };
+  await delivery.next(controller.signal);
+  assert.equal(job(state.storage, id).state, 'running');
+  state.at += 2 * 86_400_000;
+  const reopened = await state.reopen();
+  assert.equal(job(state.storage, id).state, 'interrupted');
+  await reopened.delivery.next();
+  assert.equal(job(state.storage, id).state, 'done');
+  assert.equal(JSON.parse(job(state.storage, id).evidence).phase, 'recovery');
 });
 
 test('scope, project version, expiry and a changed frozen check stop later attempts', async t => {
@@ -398,6 +491,8 @@ test('scope, project version, expiry and a changed frozen check stop later attem
     assert.equal(result.verdict, 'allow');
     return 'I returned after the project version changed';
   };
+  await delivery.next();
+  assert.equal(job(state.storage, id).state, 'queued');
   await delivery.next();
   assert.equal(job(state.storage, id).state, 'blocked');
   assert.equal(state.calls, 3);

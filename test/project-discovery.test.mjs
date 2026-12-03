@@ -77,7 +77,8 @@ test('discovers workspaces from Codex, Claude Code and DSH session records', asy
     { tool: 'dsh', sessions: 1, lastActiveAt: 4_000 },
   ]);
   assert.deepEqual(repository.git, { remote: 'https://example.invalid/team/app.git', branch: 'main' });
-  assert.deepEqual(repository.sessions[0], { tool: 'codex', sessionId: 'b', title: 'Fix the build', lastActiveAt: 3_000_000 });
+  // Each session keeps the directory it was started in, so it can be resumed there.
+  assert.deepEqual(repository.sessions[0], { tool: 'codex', sessionId: 'b', title: 'Fix the build', lastActiveAt: 3_000_000, path: join(app, 'src') });
   assert.ok(!repository.sessions.some(item => ['guardian', 'spawned'].includes(item.sessionId)));
   assert.equal(plain.git, null);
   assert.deepEqual(plain.sources, [{ tool: 'claude', sessions: 1, lastActiveAt: 5_000 }]);
@@ -262,7 +263,7 @@ test('attaches agent worktree sessions to their main checkout and dates DSH sess
   for (const roots of [undefined, [dirname(app)]]) {
     const { workspaces } = await discoverWorkspaces({ ...options, roots });
     const byPath = Object.fromEntries(workspaces.map(item => [item.workspace, item]));
-    assert.deepEqual(byPath[app].sessions[0], { tool: 'codex', sessionId: 'agent', title: null, lastActiveAt: 4_000_000 });
+    assert.deepEqual(byPath[app].sessions[0], { tool: 'codex', sessionId: 'agent', title: null, lastActiveAt: 4_000_000, path: agentWorktree });
     // s2 has no cache entry; it is dated by its own files, and s1 by its creation time, not the workspace update.
     assert.deepEqual(byPath[solo].sessions.map(item => [item.sessionId, item.lastActiveAt]), [['s2', 50_000], ['s1', 6_000]]);
   }

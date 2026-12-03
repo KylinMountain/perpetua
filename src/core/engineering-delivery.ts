@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -27,7 +28,8 @@ export const engineeringScope = z.strictObject({ projectId: id, goal: z.string()
 type Scope = z.infer<typeof engineeringScope>;
 type Job = { owner_id: string; project_id: string; report_id: string; project_version: number; goal: string; state: string;
   check_digest: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null; evidence: string | null };
-export type EngineeringTurn = { sessionId: string | null; context: EngineeringContext; recordSession?(sessionId: string): void };
+/** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
+export type EngineeringTurn = { sessionId: string | null; cwd?: string; context: EngineeringContext; recordSession?(sessionId: string): void };
 export type EngineeringReply = string | { text: string; sessionId: string | null };
 export type AgentRun = (agent: Agent, workspace: string, prompt: string, signal: AbortSignal | undefined, record: RecordUsage,
   turn?: EngineeringTurn) => Promise<EngineeringReply | undefined>;
@@ -86,7 +88,7 @@ export const runDeliveryAgent: AgentRun = async (agent, workspace, prompt, signa
         ...(sessionId ? ['--resume', sessionId] : [])];
     } else args = ['--ask-for-approval', 'never', 'exec', '--skip-git-repo-check', '-c', 'sandbox_mode="workspace-write"',
       ...(sessionId ? ['resume', sessionId] : []), '--json', '-'];
-    const child = exec(agent.bin, args, { cwd: workspace, signal, timeout: agentTimeoutMs, maxBuffer: 16_000_000 });
+    const child = exec(agent.bin, args, { cwd: turn?.cwd ?? workspace, signal, timeout: agentTimeoutMs, maxBuffer: 16_000_000 });
     child.child.stdin?.on('error', () => {});
     child.child.stdin?.end(prompt);
     try {
@@ -209,13 +211,18 @@ export class EngineeringDelivery {
 
   cost(project: string) { const scope = this.spec(project); return scope ? cost(scope) : '无'; }
 
-  private eligible(job: Job) {
-    const project = this.db.prepare(`SELECT p.workspace FROM projects p LEFT JOIN project_department d
-      ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.version=? AND p.state='active'
-      AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id, job.project_version);
-    if (!project || JSON.stringify(this.spec(job.project_id)) !== job.goal) throw new Error('项目版本、研发目标或部门已变化');
+  // Starting an agent call needs the project version and authorization window the Owner approved. Once a call has
+  // started, and while checking what an interrupted call left, only pausing or stopping the project, moving it to
+  // another department or replacing the goal ends the work: unrelated project edits and expiry do not discard it.
+  private eligible(job: Job, phase: 'dispatch' | 'execution' = 'dispatch') {
+    const project = this.db.prepare(`SELECT p.workspace,p.version FROM projects p LEFT JOIN project_department d
+      ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
+      AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
+    if (!project || JSON.stringify(this.spec(job.project_id)) !== job.goal
+      || (phase === 'dispatch' && Number(project.version) !== job.project_version)) throw new Error('项目版本、研发目标或部门已变化');
     const scope = engineeringScope.parse(JSON.parse(job.goal));
-    if (scope.continuation && scope.continuation.expiresAt <= this.now()) throw new Error('本次持续授权已到期，需要重新确认范围');
+    if (phase === 'dispatch' && scope.continuation && scope.continuation.expiresAt <= this.now())
+      throw new Error('本次持续授权已到期，需要重新确认范围');
     return String(project.workspace);
   }
 
@@ -249,24 +256,25 @@ export class EngineeringDelivery {
     return evidence;
   }
 
-  private async verifiedCheck(job: Job, scope: Scope, workspace: string, signal?: AbortSignal) {
-    this.eligible(job);
+  private async verifiedCheck(job: Job, scope: Scope, workspace: string, signal?: AbortSignal,
+    phase: 'dispatch' | 'execution' = 'execution') {
+    this.eligible(job, phase);
     const file = join(workspace, scope.check!);
     if (!job.check_digest || await digest(file).catch(() => null) !== job.check_digest)
       throw new Error(`验收文件 ${scope.check} 被改动或删除了，结果不能作数。`);
     const result = await this.check(workspace, scope.check!, signal);
     signal?.throwIfAborted();
-    this.eligible(job);
+    this.eligible(job, phase);
     if (await digest(file).catch(() => null) !== job.check_digest)
       throw new Error(`验收文件 ${scope.check} 被改动或删除了，结果不能作数。`);
-    this.eligible(job);
+    this.eligible(job, phase);
     return result;
   }
 
   // An interrupted invocation is never replayed, even if its finite repair authorization has calls left.
   private async accept(job: Job, scope: Scope, workspace: string, said: string | undefined, signal?: AbortSignal,
     recover = false, completed = true) {
-    this.eligible(job);
+    this.eligible(job, 'execution');
     const note = said?.trim() ? '\nagent 说明：' + said.trim().slice(0, 500) : '';
     if (!scope.check) {
       this.db.prepare(`UPDATE engineering_delivery_attempts SET state=?,finished_at=?
@@ -298,7 +306,7 @@ export class EngineeringDelivery {
     this.busy = true;
     let invoked = false;
     try {
-      const workspace = this.eligible(job);
+      const workspace = this.eligible(job, job.state === 'interrupted' ? 'execution' : 'dispatch');
       const scope = engineeringScope.parse(JSON.parse(job.goal));
       if (job.state === 'interrupted') {
         // The agent may or may not have finished; check what is there instead of asking it again.
@@ -313,10 +321,13 @@ export class EngineeringDelivery {
           this.db.prepare('UPDATE engineering_delivery SET check_digest=? WHERE owner_id=? AND report_id=?')
             .run(job.check_digest, this.owner, job.report_id);
         }
-        const before = await this.verifiedCheck(job, scope, workspace, signal);
+        const before = await this.verifiedCheck(job, scope, workspace, signal, 'dispatch');
         this.recordEvidence(job, before, 'before_execution');
         if (before.passed) {
-          this.finish(job, 'done', `「${scope.goal}」在调用 Agent 前已通过 ${scope.check}，未启动新的执行，也不将既有结果计作本轮新交付。`);
+          // Before the first call a pass is not this authorization's work. After a failed call, a later pass is.
+          this.finish(job, 'done', job.attempt_count
+            ? `「${scope.goal}」第 ${job.attempt_count} 次调用结束时 ${scope.check} 未通过，派发下一次调用前复核已通过，停止后续调用。`
+            : `「${scope.goal}」在调用 Agent 前已通过 ${scope.check}，未启动新的执行，也不将既有结果计作本轮新交付。`);
           return true;
         }
       }
@@ -324,8 +335,17 @@ export class EngineeringDelivery {
       signal?.throwIfAborted();
       this.eligible(job);
       const sessions = workspaces.find(item => resolve(item.workspace) === resolve(workspace))?.sessions ?? [];
-      const selection = continuation(sessions, this.governance.sessionPins(this.owner).find(pin => pin.projectId === job.project_id),
+      let selection = continuation(sessions, this.governance.sessionPins(this.owner).find(pin => pin.projectId === job.project_id),
         this.governance.workspaceSettings(this.owner).sessionReuseMaxAgeMs, this.now());
+      let sessionCwd: string | undefined;
+      if (selection.mode === 'resume') {
+        const chosen = selection;
+        sessionCwd = sessionDirectory(sessions.find(item => item.tool === chosen.tool && item.sessionId === chosen.sessionId)?.path, workspace);
+        // A session from a linked worktree or another checkout edits files that acceptance does not check; a new
+        // session in the workspace receives the project context instead.
+        if (!sessionCwd) selection = { mode: 'new', reason: 'session_outside_workspace', lastActiveAt: chosen.lastActiveAt,
+          ...(chosen.missingPin ? { missingPin: chosen.missingPin } : {}) };
+      }
       const fallback = this.agent();
       const agent = selection.mode === 'resume'
         ? this.config.agentFor?.(selection.tool) ?? (fallback?.kind === selection.tool ? fallback : undefined) : fallback;
@@ -359,16 +379,16 @@ export class EngineeringDelivery {
           job.attempt_count = attempt;
           invoked = true;
           watcher = setInterval(() => {
-            try { this.eligible(job); } catch (error) { stopped.abort(error); }
+            try { this.eligible(job, 'execution'); } catch (error) { stopped.abort(error); }
           }, 100);
-          return this.run(agent, workspace, deliveryPrompt(scope, context, attempt), executionSignal, record, { sessionId, context,
+          return this.run(agent, workspace, deliveryPrompt(scope, context, attempt), executionSignal, record, { sessionId, cwd: sessionCwd, context,
             recordSession: actual => {
               if (validSessionId(actual)) this.db.prepare(`UPDATE engineering_delivery_attempts SET resulting_session_id=?
                 WHERE owner_id=? AND report_id=? AND attempt=?`).run(actual, this.owner, job.report_id, attempt);
             } });
         }, this.now);
       } finally { if (watcher) clearInterval(watcher); }
-      this.eligible(job);
+      this.eligible(job, 'execution');
       signal?.throwIfAborted();
       const said = typeof reply === 'string' ? reply : reply?.text;
       const resultingSessionId = typeof reply === 'object' && validSessionId(reply.sessionId) ? reply.sessionId : null;
@@ -410,6 +430,15 @@ export class EngineeringDelivery {
           evidence: last.evidence ? JSON.parse(String(last.evidence)) : null, startedAt: last.started_at, finishedAt: last.finished_at } : null };
     });
   }
+}
+
+/** The directory to resume a session in: where it was started, if that is the workspace or inside it. */
+function sessionDirectory(path: string | undefined, workspace: string) {
+  if (!path) return;
+  try {
+    const real = realpathSync(path), root = realpathSync(workspace);
+    return real === root || real.startsWith(root.endsWith(sep) ? root : root + sep) ? real : undefined;
+  } catch { return; }
 }
 
 function cost(scope: Scope) { return scope.continuation ? `最多 ${scope.continuation.maxAttempts} 次 agent 调用（含首轮）` : '一次 agent 调用'; }

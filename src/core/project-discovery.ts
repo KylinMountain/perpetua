@@ -11,7 +11,8 @@ const run = promisify(execFile);
 export const discoveryTools = ['codex', 'claude', 'dsh'] as const;
 export type DiscoveryTool = typeof discoveryTools[number];
 export type DiscoverySource = { tool: DiscoveryTool; sessions: number; lastActiveAt: number | null };
-export type DiscoveredSession = { tool: DiscoveryTool; sessionId: string; title: string | null; lastActiveAt: number | null };
+/** `path` is the directory the session was started in; it may be a subdirectory or a linked worktree of the workspace. */
+export type DiscoveredSession = { tool: DiscoveryTool; sessionId: string; title: string | null; lastActiveAt: number | null; path: string };
 export type DiscoveredWorkspace = {
   workspace: string; title: string; lastActiveAt: number | null; sources: DiscoverySource[];
   /** All recorded sessions, newest first. */
@@ -21,7 +22,7 @@ export type DiscoveredWorkspace = {
 export type SessionPin = { projectId: string; tool: DiscoveryTool; sessionId: string };
 export type Continuation = (
   | { mode: 'resume'; reason: 'pinned' | 'recent'; tool: DiscoveryTool; sessionId: string; lastActiveAt: number | null }
-  | { mode: 'new'; reason: 'no_sessions' | 'stale'; lastActiveAt: number | null }
+  | { mode: 'new'; reason: 'no_sessions' | 'stale' | 'session_outside_workspace'; lastActiveAt: number | null }
 ) & {
   /** A pin whose session is no longer recorded; the age rule applies instead. */
   missingPin?: { tool: DiscoveryTool; sessionId: string };
@@ -395,7 +396,7 @@ export async function discoverWorkspaces(options: DiscoveryOptions): Promise<Dis
     return {
       workspace, title: basename(workspace).slice(0, 160) || workspace.slice(0, 160), sources,
       sessions: sessions.sort((a, b) => (b.at ?? -1) - (a.at ?? -1))
-        .map(item => ({ tool: item.tool, sessionId: item.sessionId, title: item.title, lastActiveAt: item.at })),
+        .map(item => ({ tool: item.tool, sessionId: item.sessionId, title: item.title, lastActiveAt: item.at, path: item.path })),
       lastActiveAt: newest(sources.map(source => source.lastActiveAt)),
       git: group.git ? { remote: group.git.remote, branch: group.git.branch } : null,
     };

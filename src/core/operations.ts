@@ -138,7 +138,7 @@ const runTopicAgent: AgentRun = async (agent, prompt, signal, record) => {
 };
 
 // A fresh, separate invocation receives only the frozen review package. It is never given the writer's session.
-const runReviewAgent: AgentRun = async (agent, prompt, signal, record) => {
+export const runReviewAgent: AgentRun = async (agent, prompt, signal, record) => {
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-review-'));
   try {
     const patch = join(cwd, 'dsh-credentials.patch.yml');
@@ -384,9 +384,13 @@ export class Operations {
         .map(({ result_json, ...row }) => ({ ...row, result: result_json ? JSON.parse(String(result_json)) : null })),
       schedules: this.db.prepare(`SELECT project_id AS projectId,job,minute,last_run_day AS lastRunDay FROM operations_schedules
         WHERE owner_id=? ORDER BY project_id`).all(this.ownerId),
-      drafts: this.db.prepare(`SELECT project_id AS projectId,directive_id AS directiveId,report_id AS reportId,option_id AS optionId,
-        state,directory,started_at AS startedAt,finished_at AS finishedAt,detail FROM operations_drafts WHERE owner_id=?
-        ORDER BY started_at DESC LIMIT 20`).all(this.ownerId),
+      // A draft row is stored as failed/pending until its writer starts; its job is what says whether it has failed.
+      drafts: this.db.prepare(`SELECT d.project_id AS projectId,d.directive_id AS directiveId,d.report_id AS reportId,d.option_id AS optionId,
+        CASE WHEN d.state='failed' AND j.stage='write' AND j.state IN ('pending','waiting','running') THEN 'queued' ELSE d.state END AS state,
+        d.directory,d.started_at AS startedAt,d.finished_at AS finishedAt,
+        CASE WHEN d.state='failed' AND d.detail='pending' THEN NULL ELSE d.detail END AS detail
+        FROM operations_drafts d LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
+        WHERE d.owner_id=? ORDER BY d.started_at DESC LIMIT 20`).all(this.ownerId),
       publishHosts: this.db.prepare(`SELECT project_id AS projectId,host FROM operations_publish_hosts WHERE owner_id=?
         ORDER BY project_id`).all(this.ownerId),
       publications: this.db.prepare(`SELECT draft_id AS draftId,project_id AS projectId,report_id AS reportId,state,host,media_id AS mediaId,
@@ -611,7 +615,10 @@ export class Operations {
 
   private wait(job: DraftJob, reason: string, retryAt: number) {
     const retry = Math.max(this.now() + 1_000, retryAt);
+    const unchanged = job.state === 'waiting' && job.reason === reason;
     this.updateJob(job, 'waiting', reason, retry);
+    // Rechecks of the same wait stay silent; the Owner is told once when the job starts waiting or the cause changes.
+    if (unchanged) return true;
     const explanation = reason === 'daily_call_limit' ? '今天的部门调用次数已达上限'
       : /^[a-z_]+$/.test(reason) ? 'Agent 额度暂不可用，或暂时无法确认额度' : reason;
     this.jobReport(job, `${explanation}；下次检查 ${new Date(retry).toISOString()}，原稿件会自动继续，无需重新选题。`, true);
@@ -659,11 +666,14 @@ export class Operations {
     return row ? this.job(String(row.draft_id)) : undefined;
   }
 
+  // A written draft from before independent review that never reached an upload decision is reviewed once.
+  // Drafts that already have a publication row (held, waiting, failed) keep the Owner's earlier choice; choosing
+  // to upload one of them later asks for a review first (see hasCurrentReview).
   private adoptLegacyDraft() {
     const row = this.db.prepare(`SELECT d.directive_id,d.detail FROM operations_drafts d
       LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
       LEFT JOIN operations_publications p ON p.owner_id=d.owner_id AND p.draft_id=d.directive_id
-      WHERE d.owner_id=? AND d.state='written' AND j.draft_id IS NULL AND coalesce(p.state,'') NOT IN ('publishing','published') LIMIT 1`)
+      WHERE d.owner_id=? AND d.state='written' AND j.draft_id IS NULL AND p.draft_id IS NULL LIMIT 1`)
       .get(this.ownerId);
     if (row) this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,retry_at,reason,revision,title,updated_at)
       VALUES (?,?,'review','pending',NULL,'legacy_draft_requires_review',0,?,?)`).run(this.ownerId, row.directive_id, row.detail, this.now());

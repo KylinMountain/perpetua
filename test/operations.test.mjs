@@ -256,6 +256,43 @@ test('a missing final.md blocks, while a missing writer waits before any invocat
   assert.equal(unconfigured.operations.overview().jobs[0].state, 'waiting');
 });
 
+test('a waiting draft is reported once per cause and is shown as queued, not failed', async t => {
+  const run = await setup(t, { writer: null });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const reports = () => run.kernel.departmentReports('owner', 0).filter(report => /等待恢复/.test(report.summary)).length;
+  assert.equal(reports(), 1);
+  assert.deepEqual([run.operations.overview().drafts[0].state, run.operations.overview().drafts[0].detail], ['queued', null]);
+  for (let i = 0; i < 3; i++) {
+    run.clock.value = run.operations.overview().jobs[0].retryAt;
+    assert.equal(await run.operations.writeChosenDrafts(), true);
+  }
+  assert.equal(reports(), 1, 'rechecking the same wait stays silent');
+  assert.equal(run.operations.overview().jobs[0].state, 'waiting');
+  run.clock.value = run.operations.overview().jobs[0].retryAt;
+  run.config.checkQuota = async () => { throw new DepartmentUnavailable('provider_quota', run.clock.value + 60_000); };
+  run.config.writer = { kind: 'claude', bin: '/fixture/claude' };
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(reports(), 2, 'a different cause is reported');
+});
+
+test('legacy drafts that already have an upload decision keep the Owner choice; only undecided ones are reviewed', async t => {
+  const run = await setup(t);
+  const insertDraft = (id, detail) => run.storage.db.prepare(`INSERT INTO operations_drafts VALUES
+    ('owner','wechat',?,'legacy-report','topic-1','written',?,?,?,?)`).run(id, join(run.root, id), run.clock.value, run.clock.value, detail);
+  insertDraft('held-draft', '已暂缓的稿件');
+  run.storage.db.prepare(`INSERT INTO operations_publications VALUES ('owner','held-draft','wechat','legacy-decision','held',NULL,NULL,?,?,NULL,0)`)
+    .run(run.clock.value, run.clock.value);
+  assert.equal(await run.operations.writeChosenDrafts(), false);
+  assert.deepEqual(run.operations.overview().jobs, []);
+  assert.equal(run.reviews.length, 0);
+
+  insertDraft('undecided-draft', '没有上传决定的稿件');
+  await run.operations.writeChosenDrafts();
+  assert.deepEqual(run.operations.overview().jobs.map(job => job.draftId), ['undecided-draft']);
+});
+
 test('a written draft whose layout references a missing image stays written and says why it cannot be pushed', async t => {
   const broken = await setup(t, { runWriter: async (_writer, directory) => {
     await writeFile(join(directory, 'final.md'), '# 稿件');
