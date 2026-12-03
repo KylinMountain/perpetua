@@ -103,7 +103,7 @@
             <h2 class="section-title">其他渠道的模拟发布</h2><div id="fixture-pending"></div>
           </section>
         </div>
-        <aside><section><h2>发布复盘</h2><div id="reach"></div></section></aside>
+        <aside><section><h2>发布复盘</h2><div id="reach"></div><div id="article-windows"></div></section></aside>
       </div>
       <div class="route" id="lab" hidden>
         <div class="primary full">
@@ -164,6 +164,9 @@
             <h3 class="agent-heading">谁来做</h3>
             <p class="muted">每个部门、每个步骤默认用哪个 agent，改完下一次执行就生效。研发部的项目如果有可续接的会话，就在原会话里接着做，用的是那个会话自己的工具；这里只决定新开会话时用谁。</p>
             <div id="agent-roles"></div>
+            <h3 class="agent-heading">每天调用上限</h3>
+            <p class="muted">秘书和各部门每天最多调用几次 agent，按你的时区零点重置。留空就是不限。失败的调用也算一次。</p>
+            <div id="call-limits"></div>
           </section>
           <section class="card" data-tab="skills">
             <div class="card-head"><h2>Skills</h2><button type="button" id="skills-rescan" class="secondary small">重新扫描</button></div>

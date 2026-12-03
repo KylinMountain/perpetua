@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { platform, tmpdir } from 'node:os';
 import { dirname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 // directory is staged locally, piped over ssh as a tar stream, and the host runs
 // integrations/wechat-publish/wechat_publish.py with its own credentials.
 
-export type PublishRun = (host: string, directory: string, article: { title: string }, id: string, signal?: AbortSignal)
+export type PublishRun = (host: string, directory: string, article: { title: string; digest?: string; stillAuthorized?: () => boolean }, id: string, signal?: AbortSignal)
   => Promise<{ mediaId: string; images: number }>;
 
 const imageLimit = 1024 * 1024;
@@ -31,7 +32,13 @@ const run = (command: string, args: string[]) => new Promise<void>((resolve, rej
 export async function stagePublication(directory: string, article: { title: string }) {
   const staging = await mkdtemp(join(tmpdir(), 'perpetua-publish-'));
   try {
-    let html = await readFile(join(directory, 'final.wx.html'), 'utf8');
+    const root = await realpath(directory);
+    const inside = async (path: string) => {
+      const resolved = await realpath(path);
+      if (!resolved.startsWith(root + sep)) throw new Error('稿件文件在目录外');
+      return resolved;
+    };
+    let html = await readFile(await inside(join(directory, 'final.wx.html')), 'utf8');
     await mkdir(join(staging, 'images'), { recursive: true });
     const staged = new Map<string, string>();
     for (const [index, source] of localImages(html).entries()) {
@@ -46,7 +53,7 @@ export async function stagePublication(directory: string, article: { title: stri
       } else {
         const relative = normalize(decodeURI(source));
         if (relative.startsWith('..') || relative.startsWith(sep)) throw new Error('稿件引用了稿件目录外的图片：' + source);
-        from = join(directory, relative);
+        from = await inside(join(directory, relative)).catch(() => { throw new Error('稿件引用的图片不存在或位于目录外：' + source); });
         await stat(from).catch(() => { throw new Error('稿件引用的图片不存在：' + source); });
         base = `${index + 1}-${relative.split(sep).pop()!.replace(/[^A-Za-z0-9._-]/g, '_')}`;
       }
@@ -74,6 +81,19 @@ export async function stagePublication(directory: string, article: { title: stri
   }
 }
 
+async function stagedDigest(staging: string) {
+  const files = ['article.json', 'final.wx.html', ...(await readdir(join(staging, 'images'))).sort().map(name => 'images/' + name)];
+  const manifest = await Promise.all(files.map(async name =>
+    [name, createHash('sha256').update(await readFile(join(staging, name))).digest('hex')]));
+  return createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
+}
+
+export async function draftDigest(directory: string, title: string) {
+  const staging = await stagePublication(directory, { title });
+  try { return await stagedDigest(staging); }
+  finally { await rm(staging, { recursive: true, force: true }); }
+}
+
 export function publishResult(stdout: string): { mediaId: string; images: number } {
   const line = stdout.trim().split('\n').at(-1) ?? '';
   let parsed: { mediaId?: unknown; images?: unknown; error?: unknown };
@@ -98,6 +118,8 @@ export function createPublicationRunner(options: { ssh?: string; timeoutMs?: num
     const timeout = AbortSignal.timeout(timeoutMs);
     const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
     try {
+      if (article.digest && await stagedDigest(staging) !== article.digest) throw new Error('稿件内容已变化，需要重新确认');
+      if (article.stillAuthorized && !article.stillAuthorized()) throw new Error('项目状态或目标主机已变化');
       const remote = `d="$HOME/.perpetua/publish/${id}"; rm -rf "$d" && mkdir -p "$d" && tar -C "$d" -xf - && python3 "$d/wechat_publish.py" "$d"`;
       const tar = spawn('tar', ['-C', staging, '-cf', '-', '.'], { signal: stop, stdio: ['ignore', 'pipe', 'ignore'] });
       const ssh = spawn(options.ssh ?? 'ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15',

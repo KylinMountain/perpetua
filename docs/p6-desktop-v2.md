@@ -241,9 +241,9 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
   - 已创建至少 3 天的推进中项目，如果最近 3 天没有会话或提交，生成一条 `stalled` 决定。选项有三个：继续推进、暂停 7 天、不再推进。
     - 同一项目 3 天内不会重复问。
     - 安静的项目从不催。
-  - Owner 的回答由巡检按回答时的项目版本落实：暂停（回答后 7 天到期）或停止。选继续就等下一个 3 天窗口再看。
+  - Owner 的回答由巡检按回答时的项目版本落实：暂停（回答后 7 天到期）或停止。已配置研发范围时，可选择继续并启动受控交付。其他项目等下一个 3 天窗口再看。
 - 还没做：PR 和 CI 状态。
-- 还没做：自主推进。这需要 Codex 或 Claude Code 在独立 worktree 中写代码并开 PR，先单独评审授权方案（目前 Codex 文本执行为只读）。
+- 已配置目标的项目可以授权研发部的 agent 直接在项目里推进，并用验收测试独立验收，详见下文。未配置范围的项目继续使用巡检提醒。开 PR 由 Owner 决定。
 - 验收：标记为「不再推进」的项目被跳过；停滞 3 天的项目在早报中出现，并带选项。
 
 ### P6.5 常驻秘书
@@ -293,3 +293,35 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
 | `assets/desktop-v2/dev.html` / `.png` | 研发部 |
 | `assets/desktop-v2/lab.html` / `.png` | 实验室 |
 | `assets/desktop-v2/settings-old.html` | 上一版设置页，只参考内容，不参考视觉 |
+
+## 已接入的研发交付、调用预算与公众号复盘
+
+秘书和各部门调用 agent 的次数单独记录，不占项目任务的组合预算和项目预算。每个部门（秘书、研发部、运营部）可以在设置的 Agents 页设一个每天调用上限，按 Owner 时区零点重置；不设就不限。每次开始的调用都算当天一次，失败的也算（包括续接失败后的新会话）。项目暂停或停止后，它的选题、写稿和研发调用不再发起。供应商返回的 token 计数另存，缺少回执时保留未知。Codex 在 95% 用量处停止新调用，Claude 在额度耗尽时停止，两者需要新鲜的额度读数；DSH 没有额度接口，只受每天上限约束。用 `perpetual employee operations` 查看近期调用与回执。
+
+### 授权研发交付
+
+对已激活的项目，用 `perpetual employee engineering-setup scope.json` 指定目标，可选地再指定一个 Node 验收测试文件。以下是示例配置。
+
+```json
+{"projectId":"demo","goal":"让示例程序打印文档中的结果","check":"test/example.test.mjs"}
+```
+
+秘书会收到一张决定卡。选择「继续推进」后，研发部选的 agent（Codex、Claude Code 或 DSH）直接在项目目录里工作，和 Owner 平时开的会话一样：怎么改、开不开分支、何时提交都由它按项目惯例决定，Perpetua 不复制项目，也不限制可改文件。agent 被要求不推送、不发布、不开 PR。
+
+Perpetua 只做独立验收。开始前记下验收文件的摘要；agent 结束后，验收文件被改动或删除则判为受阻，否则在项目目录里运行 `node --test`，至少一个用例通过且没有失败才算完成。结果卡附上 agent 自己的说明（改了什么、在哪个分支或提交）。没有配置验收文件时，只转述 agent 的说明。agent 调用期间进程中断时，重启后只验收项目当前状态，不再调用 agent。范围、项目状态或版本已变化时会阻止新的执行。
+
+### 公众号核对与选题
+
+上传决定绑定文章标题、排版后的正文、所用本地图片和目标主机。稿件或目标主机变化会产生新的确认。上传后的 `mediaId` 标识草稿。人工群发后，通过 `perpetual employee article-published published.json` 关联正式文章；`draftId` 取自 `employee operations` 的 publications。时间为 Unix 毫秒，cohort 为 Owner 指定的可比栏目。以下数值为示例。
+
+```json
+{"projectId":"wechat","draftId":"ops-203","accountId":"my-account","articleId":"10001_1","publishedAt":1796256000000,"cohort":"每周工程笔记"}
+```
+
+守护进程按发表后 6、24、72 小时复核。官方接口按中国自然日返回累计读数，只有窗口边界一致且文章、账号、统计日都匹配时才采用。窗口边界不匹配时标记缺数。可对应自然日的窗口遇到延迟或接口繁忙时按小时重查，最多到窗口结束后 24 小时。Owner 或其已授权的采集端可通过 `perpetual employee article-window reading.json` 或同一控制 API 补交对应时间截点的后台证据。相同回执可重复提交；冲突值会被拒绝。
+
+```json
+{"projectId":"wechat","draftId":"ops-203","accountId":"my-account","articleId":"10001_1","hours":6,"windowEnd":1796277600000,"readUsers":0,"evidence":"后台导出记录 203-6h"}
+```
+
+运营页展示各窗口状态。可比基线取同项目、同账号、同栏目、同窗口的较早文章，至少两篇有读数才计算中位数。低于基线时，下一次选题收到读数、基线和只改标题角度的实验建议。写稿中断会向秘书报告已有目录，核对后用 `perpetual employee retry-draft DRAFT_ID` 在新目录重写。

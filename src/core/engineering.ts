@@ -1,3 +1,4 @@
+import type { EngineeringDelivery } from './engineering-delivery.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
@@ -16,6 +17,7 @@ export type GitReader = (workspace: string, since: number, signal?: AbortSignal)
 export type PatrolConfig = {
   discover: () => Promise<DiscoveredWorkspace[]>;
   git?: GitReader;
+  delivery?: EngineeringDelivery;
   now?: () => number;
   /** Local minute of day the patrol runs; before the 08:30 morning brief by default. */
   minute?: number;
@@ -110,28 +112,34 @@ export class EngineeringPatrol {
         continue;
       }
       if (project.state !== 'active' || now - Math.max(project.createdAt, last ?? 0) < stallDays * dayMs) continue;
-      const raised = this.db.prepare(`SELECT max(raised_at) AS at FROM engineering_stalls WHERE owner_id=? AND project_id=?`)
+      // Confirming a delivery scope is recorded beside stalls but is not a stall reminder.
+      const raised = this.db.prepare(`SELECT max(raised_at) AS at FROM engineering_stalls WHERE owner_id=? AND project_id=? AND report_id NOT LIKE 'scope-%'`)
         .get(this.ownerId, project.id)?.at as number | null;
       // An answered or ignored stall is not raised again until another stall window has passed.
       if (raised && now - raised < stallDays * dayMs) continue;
       const idle = last === null ? '还没有任何会话或提交记录' : `已经 ${Math.floor((now - last) / dayMs)} 天没有会话也没有提交`;
-      const recorded = this.report(project.id, {
-        factKey: `engineering-stalled-${project.id}`.slice(0, 128), causationId: `patrol-${day}`, kind: 'stalled', urgency: 'digest',
-        evidenceRefs, summary: `${day} 巡检：「${project.title}」${idle}${activity?.uncommitted ? `，还有 ${activity.uncommitted} 个文件没提交` : ''}。接下来怎么办？`,
-        decision: {
-          options: [
-            { id: 'continue', label: '继续推进', cost: '需要你或 agent 接着做',
-              consequence: `先不打扰，${stallDays} 天后还没动静再问。去研发部页面拿续接命令。` },
-            { id: 'pause', label: `暂停 ${pauseDays} 天`, cost: '无', consequence: `项目暂停，${pauseDays} 天后自动恢复再看。` },
-            { id: 'stop', label: '不再推进', cost: '无', consequence: '项目停止，以后不再巡检、不再提起。' },
-          ],
-          recommendedOptionId: 'continue', expiresAt: now + stallDays * dayMs, safeDefault: 'defer',
-        },
+      const spec = this.config.delivery?.spec(project.id);
+      const recorded = this.governance.departmentTransaction(() => {
+        const result = this.report(project.id, {
+          factKey: `engineering-stalled-${project.id}`.slice(0, 128), causationId: `patrol-${day}`, kind: 'stalled', urgency: 'digest',
+          evidenceRefs, summary: `${day} 巡检：「${project.title}」${idle}${activity?.uncommitted ? `，还有 ${activity.uncommitted} 个文件没提交` : ''}。接下来怎么办？`,
+          decision: {
+            options: [
+              { id: 'continue', label: '继续推进', cost: spec ? '一次 agent 调用' : '无',
+                consequence: spec ? `由研发部选的 agent 在项目里继续「${spec.goal}」${spec.check ? `，完成后用 ${spec.check} 独立验收` : ''}。`.slice(0,1000) : `先不打扰，${stallDays} 天后还没动静再问。去研发部页面拿续接命令。` },
+              { id: 'pause', label: `暂停 ${pauseDays} 天`, cost: '无', consequence: `项目暂停，${pauseDays} 天后自动恢复再看。` },
+              { id: 'stop', label: '不再推进', cost: '无', consequence: '项目停止，以后不再巡检、不再提起。' },
+            ],
+            recommendedOptionId: 'continue', expiresAt: now + stallDays * dayMs, safeDefault: 'defer',
+          },
+        });
+        if (result.status === 'recorded') {
+          if (spec) this.config.delivery?.offer(project.id, result.reportId, spec);
+          this.db.prepare('INSERT INTO engineering_stalls VALUES (?,?,?,?,NULL,NULL)').run(this.ownerId, result.reportId, project.id, now);
+        }
+        return result;
       });
-      if (recorded.status === 'recorded') {
-        this.db.prepare('INSERT INTO engineering_stalls VALUES (?,?,?,?,NULL,NULL)').run(this.ownerId, recorded.reportId, project.id, now);
-        summary.stalled++;
-      }
+      if (recorded.status === 'recorded') summary.stalled++;
     }
     return summary;
   }
@@ -146,6 +154,7 @@ export class EngineeringPatrol {
     const choice = String(JSON.parse(String(row.payload)).optionId);
     const now = this.now();
     let outcome = choice;
+    if (choice === 'continue') this.config.delivery?.authorize(String(row.report_id), Number(row.entity_version));
     if (choice === 'pause' || choice === 'stop') {
       const result = this.governance.command(this.ownerId, {
         version: 1, commandId: `patrol-${String(row.report_id)}`.slice(0, 128), type: 'RecordProjectDirective', projectId: String(row.project_id),

@@ -169,12 +169,16 @@ export class Governance {
     return ownerMessages(this.storage.db, ownerId, after, limit, false, this.clock.now(), undefined, recent, ids);
   }
 
+  departmentTransaction<T>(operation: () => T): T {
+    return this.storage.db.isTransaction ? operation() : this.storage.transaction(operation);
+  }
+
   // Internal department command. The Owner control API only exposes reports for reading.
   reportFromDepartment(owner: string, raw: unknown) {
     const ownerId = id.parse(owner);
     const report = departmentReportSchema.parse(raw);
     const scope = { ownerId, projectId: report.projectId };
-    return this.storage.transaction(() => {
+    return this.departmentTransaction(() => {
       const now = this.clock.now();
       const result = recordDepartmentReport(this.storage.db, scope, report, now);
       if (result.status === 'recorded') this.recordEvent(scope, 'department.report_recorded', report.reportId,

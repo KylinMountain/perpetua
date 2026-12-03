@@ -1,4 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { formatter, localTime } from './owner-attention.js';
+import { secretarySchedule } from './secretary.js';
 
 export function budgetExposure(db: DatabaseSync, ownerId: string, projectId?: string) {
   const row = db.prepare(`SELECT
@@ -11,4 +14,81 @@ export function budgetExposure(db: DatabaseSync, ownerId: string, projectId?: st
   const heldUnits = Number(row?.heldUnits);
   const unknownUnits = Number(row?.unknownUnits);
   return { settledUnits, heldUnits, unknownUnits, committedUnits: settledUnits + heldUnits + unknownUnits };
+}
+
+// Agent calls made by the secretary and the departments are counted apart from the governed task budget above.
+// Each department may have a daily call limit in the Owner's time zone; with no limit set, calls are not capped.
+// Every started call counts for its day, including failed ones, and the count starts over the next day.
+// Provider token counters are kept as receipts only.
+export type RecordUsage = (stdout: string) => void;
+export type CheckQuota = (kind: string) => Promise<void>;
+export const callDepartments = ['secretary', 'engineering', 'operations'] as const;
+export type CallDepartment = typeof callDepartments[number];
+
+const callDepartment = (role: string) => role.split('.')[0] as CallDepartment;
+const today = (db: DatabaseSync, ownerId: string, now: number) =>
+  localTime(formatter(secretarySchedule(db, ownerId).timeZone), now).day;
+
+export function callLimits(db: DatabaseSync, ownerId: string, now = Date.now()) {
+  const day = today(db, ownerId, now);
+  return callDepartments.map(department => {
+    const limit = db.prepare('SELECT daily_limit FROM department_call_limits WHERE owner_id=? AND department=?').get(ownerId, department);
+    const used = db.prepare("SELECT count(*) AS n FROM department_calls WHERE owner_id=? AND day=? AND (role=? OR role LIKE ? || '.%')")
+      .get(ownerId, day, department, department);
+    return { department, dailyLimit: limit ? Number(limit.daily_limit) : null, usedToday: Number(used?.n ?? 0) };
+  });
+}
+
+export function setCallLimit(db: DatabaseSync, ownerId: string, department: CallDepartment, dailyLimit: number | null) {
+  if (dailyLimit === null) db.prepare('DELETE FROM department_call_limits WHERE owner_id=? AND department=?').run(ownerId, department);
+  else db.prepare(`INSERT INTO department_call_limits VALUES (?,?,?)
+    ON CONFLICT(owner_id,department) DO UPDATE SET daily_limit=excluded.daily_limit`).run(ownerId, department, dailyLimit);
+}
+
+export function usageReceipt(kind: string, stdout: string) {
+  const lines = kind === 'claude' ? [stdout] : stdout.trim().split('\n');
+  const receipts: Record<string, number>[] = [];
+  for (const line of lines) {
+    try {
+      const event = JSON.parse(line);
+      const usage = kind === 'claude' || event.type === 'turn.completed' || event.type === 'final' ? event.usage : null;
+      if (!usage) continue;
+      const counters = Object.fromEntries(Object.entries(usage).filter(([key, value]) =>
+        /^(input_tokens|output_tokens|cached_input_tokens|cache_creation_input_tokens|cache_read_input_tokens|total_tokens)$/.test(key)
+        && typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)) as Record<string, number>;
+      if (Object.keys(counters).length) receipts.push(counters);
+    } catch { /* Non-event CLI output has no usage receipt. */ }
+  }
+  return receipts.length ? JSON.stringify(receipts) : null;
+}
+
+export async function departmentCall<T>(db: DatabaseSync, ownerId: string, projectId: string | null, role: string,
+  agent: string, check: CheckQuota | undefined, run: (record: RecordUsage) => Promise<T>, now: () => number = Date.now) {
+  const department = callDepartment(role);
+  const checkLimit = () => {
+    if (projectId && !db.prepare(`SELECT 1 FROM projects p LEFT JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
+      WHERE p.owner_id=? AND p.id=? AND p.state!='paused' AND d.stopped_at IS NULL`).get(ownerId, projectId))
+      throw new Error('项目已暂停或已停止');
+    const limit = callLimits(db, ownerId, now()).find(item => item.department === department);
+    if (limit?.dailyLimit != null && limit.usedToday >= limit.dailyLimit) throw new Error(`今天的调用次数已到上限（${limit.dailyLimit} 次），明天恢复`);
+  };
+  checkLimit();
+  await check?.(agent);
+  const id = randomUUID();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    checkLimit();
+    db.prepare("INSERT INTO department_calls VALUES (?,?,?,?,?,'held',?,NULL,NULL,?)")
+      .run(id, ownerId, projectId, role, agent, now(), today(db, ownerId, now()));
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
+  let usage: string | null = null;
+  let state = 'unknown';
+  try {
+    const result = await run(stdout => { usage = usageReceipt(agent, stdout); });
+    if (result !== undefined) state = 'settled';
+    return result;
+  } finally {
+    db.prepare('UPDATE department_calls SET state=?,usage=?,finished_at=? WHERE id=?').run(state, usage, now(), id);
+  }
 }

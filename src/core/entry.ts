@@ -1,3 +1,4 @@
+import { EngineeringDelivery } from './engineering-delivery.js';
 import { once } from 'node:events';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -62,6 +63,8 @@ perpetual employee push-signals JSON_FILE
 perpetual employee push-knowleaf KNOWLEAF_DB
 perpetual employee signals [YYYY-MM-DD]
 perpetual employee operations
+perpetual employee engineering-setup|article-published|article-window JSON_FILE
+perpetual employee retry-draft DRAFT_ID
 perpetual employee schedule-topics PROJECT_ID HH:MM|off
 perpetual employee wechat-topics PROJECT_ID [YYYY-MM-DD]
 
@@ -176,17 +179,20 @@ async function start(path: string, port: number, ownerId: string, token: string)
       home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots, projects });
     const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins,
       defaults: topicAgent ? { 'operations.topics': topicAgent.kind } : undefined });
-    const operations = new Operations(storage.db, governance, ownerId, { agentFor: step => agents.agentFor(step) });
+    storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
+    const checkQuota = (kind: string) => agents.checkQuota(kind);
+    const operations = new Operations(storage.db, governance, ownerId, { checkQuota, agentFor: step => agents.agentFor(step) });
     const ownWorkspaces = async () => {
       const settings = governance.workspaceSettings(ownerId);
       return (await discover(settings.roots, governance.projectWorkspaces(ownerId).map(project => project.workspace))).workspaces;
     };
-    const patrol = new EngineeringPatrol(storage.db, governance, ownerId, { discover: ownWorkspaces });
+    const delivery = new EngineeringDelivery(storage.db, governance, ownerId, () => agents.agentFor('engineering'), checkQuota);
+    const patrol = new EngineeringPatrol(storage.db, governance, ownerId, { discover: ownWorkspaces, delivery });
     const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
-    const secretary = new SecretaryAgent(storage.db, governance, ownerId, { agent: () => agents.agentFor('secretary'),
+    const secretary = new SecretaryAgent(storage.db, governance, ownerId, { checkQuota, agent: () => agents.agentFor('secretary'),
       workspace: join(directory, 'secretary'), discover: ownWorkspaces,
       notify: process.env.PERPETUA_NOTIFY === '0' ? async () => {} : undefined });
-    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary,
+    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
@@ -197,7 +203,7 @@ async function start(path: string, port: number, ownerId: string, token: string)
     const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal)];
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
     observers.push(signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
-      signal => operations.publishApproved(signal), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
+      signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), signal => delivery.next(signal), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
       signal => secretary.answerNext(signal), signal => secretary.writeBrief(signal), () => secretary.notifyNext());
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
@@ -328,6 +334,16 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
     }
     case 'signals':
       route = 'reading-signals' + (argument ? '?day=' + encodeURIComponent(argument) : '');
+      break;
+    case 'engineering-setup':
+    case 'article-published':
+    case 'article-window':
+    case 'retry-draft':
+      if (!argument) throw new Error('Specify a JSON file, or the interrupted draft ID for retry-draft');
+      route = { 'engineering-setup':'engineering/scope', 'article-published':'operations/article',
+        'article-window':'operations/window', 'retry-draft':'operations/retry-draft' }[action];
+      request = { method:'POST', headers:{ ...headers, 'Content-Type':'application/json' },
+        body:action === 'retry-draft' ? JSON.stringify({ draftId:argument }) : readFileSync(argument,'utf8') };
       break;
     case 'operations':
       route = 'operations';

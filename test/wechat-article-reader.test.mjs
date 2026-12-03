@@ -248,7 +248,7 @@ test('WeChat backfill preserves the first uncompleted date through failure, rest
   const previousJobs = kernel.wechatBackfills('owner', 0);
   const previousReads = kernel.wechatReads('owner', 0);
   storage.db.exec(`DROP TABLE engineering_stalls;
-    DROP TABLE secretary_sessions;
+    DROP TABLE article_windows; DROP TABLE article_links; DROP TABLE engineering_delivery; DROP TABLE engineering_scopes; DROP TABLE draft_approvals; DROP TABLE department_call_limits; DROP TABLE department_calls; DROP TABLE secretary_sessions;
     DROP TABLE secretary_notifications;
     DROP TABLE secretary_brief_notes;
     DROP TABLE secretary_messages;
