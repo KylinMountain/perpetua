@@ -218,7 +218,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
     observers.push(signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
       signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
-      signal => secretary.answerNext(signal), () => secretary.relayNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext());
+      signal => secretary.answerNext(signal), () => secretary.relayNext(), () => secretary.speakNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext());
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
       stop();

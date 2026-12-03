@@ -456,13 +456,6 @@ function approve(text, apply, preview) {
   dialog.showModal();
 }
 
-function submitDirective(project, directive, detail) {
-  approve(project.title + ' · ' + directives[directive.kind] + ' · 项目版本 ' + project.version + (detail ? ' · ' + detail : ''),
-    () => post('/v1/projects/' + encodeURIComponent(project.id) + '/directives', {
-      version: 1, commandId: crypto.randomUUID(), expectedVersion: project.version, directive,
-    }));
-}
-
 function reportCard(report, compact = false) {
   const subject = departments[report.department] + ' · ' + projectName(report.projectId);
   const card = compact ? entry(report.factKey.replace('wechat-topics-', '') + ' 的选题', '来自 ' + report.evidenceRefs.length + ' 条收录',
@@ -474,18 +467,15 @@ function reportCard(report, compact = false) {
   const refs = report.evidenceRefs;
   if (!compact) card.append(node('p', refs.length ? '证据 · ' + refs.slice(0, 3).join('、') + (refs.length > 3 ? ' 等 ' + refs.length + ' 项' : '') : '证据未知', 'muted'));
   if (report.state === 'open') {
-    const options = node('div', undefined, 'report-options');
+    // The Owner answers in conversation; the secretary records his choice. Nothing here waits for a click.
+    const options = node('ol', undefined, 'report-options');
     for (const option of report.decision.options) {
       const recommended = option.id === report.decision.recommendedOptionId;
-      const choose = button(option.label + (recommended ? ' · 推荐' : ''), () =>
-        submitDirective({ id: report.projectId, title: projectName(report.projectId), version: report.projectVersion },
-          { kind: 'choose', sourceReportId: report.reportId, payload: { optionId: option.id } },
-          option.label + ' · 代价 ' + option.cost + ' · ' + option.consequence + ' · 有效至 ' + date(report.decision.expiresAt)),
-        'secondary' + (recommended ? ' recommended' : ''));
-      if (!compact) choose.append(node('small', '代价 ' + option.cost + ' · ' + option.consequence));
-      options.append(choose);
+      const item = node('li', option.label + (recommended ? ' · 部门推荐' : ''), recommended ? 'recommended' : undefined);
+      if (!compact) item.append(node('small', ' 代价 ' + option.cost + ' · ' + option.consequence, 'muted'));
+      options.append(item);
     }
-    card.append(options);
+    card.append(options, node('p', '跟秘书说你选哪个，' + date(report.decision.expiresAt) + ' 前有效。', 'muted'));
   } else if (report.state === 'answered' || report.state === 'expired') {
     card.append(node('p', report.state === 'answered' ? '已决定' : '决定已过期，已搁置。', 'muted'));
   }
@@ -552,11 +542,11 @@ const actionStates = { done: '已执行', denied: '没执行', dismissed: '不�
 
 function secretaryChat() {
   return (snapshot.secretaryChat?.messages ?? []).flatMap(message => {
-    // Work the secretary handed over comes back as a department report; she relays it in her own words.
-    const items = [[message.createdAt, message.origin === 'department'
-      ? node('p', '研发部交回：' + message.text, 'department-report muted') : node('p', message.text, 'owner-message')]];
+    // Department reports and briefs are not the Owner's words; they show as small notes above what she says about them.
+    const items = [[message.createdAt, message.origin === 'owner' ? node('p', message.text, 'owner-message')
+      : node('p', message.text, (message.origin === 'event' ? 'event-note' : 'department-report') + ' muted')]];
     if (message.state === 'thinking') {
-      items.push([message.createdAt + 1, node('p', message.origin === 'department' ? '秘书在看研发部交回的结果…' : '秘书正在想…', 'reply muted')]);
+      items.push([message.createdAt + 1, node('p', message.origin === 'department' ? '秘书在看部门交上来的事…' : '秘书正在想…', 'reply muted')]);
       return items;
     }
     const reply = node('section', undefined, 'reply secretary-reply');

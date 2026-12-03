@@ -1640,6 +1640,12 @@ const migrations = [
   ALTER TABLE engineering_delivery ADD COLUMN requested_session TEXT CHECK(requested_session IS NULL OR json_valid(requested_session));
   ALTER TABLE engineering_delivery ADD COLUMN relayed_at INTEGER;
   ALTER TABLE secretary_messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'owner';
+  CREATE TABLE IF NOT EXISTS secretary_spoken (
+    owner_id TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    spoken_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,report_id)
+  ) STRICT;
   `,
 ];
 

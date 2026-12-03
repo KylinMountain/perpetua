@@ -167,12 +167,15 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
     ], recommendedOptionId: 'repair', expiresAt: createdAt + 900_000, safeDefault: 'defer' },
   }).status, 'recorded');
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await page.getByRole('button', { name: /先修复 · 推荐/ }).click();
-  assert.equal(kernel.projectDirectives('owner', 'garden').length, 0);
-  if (out) await page.screenshot({ path: out + '/secretary-p6.2-confirmation.png', fullPage: true });
-  await page.getByRole('button', { name: '确认执行' }).click();
+  // The options are read, not clicked: the Owner tells the secretary, who records the choice.
+  await page.locator('.report-options li', { hasText: '先修复 · 部门推荐' }).waitFor();
+  assert.equal(await page.locator('.report-options button').count(), 0);
+  if (out) await page.screenshot({ path: out + '/secretary-p6.2-decision.png', fullPage: true });
+  assert.equal(kernel.command('owner', { version: 1, commandId: 'web-choose', projectId: 'garden', type: 'RecordProjectDirective',
+    expectedVersion: kernel.status('owner')[0].version, payload: { kind: 'choose', sourceReportId: 'web-decision', payload: { optionId: 'repair' } } }).verdict, 'allow');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await page.getByRole('heading', { name: '指令回执 · 测试项目' }).waitFor();
-  await page.getByRole('button', { name: /先修复 · 推荐/ }).waitFor({ state: 'hidden' });
+  await page.locator('.report-options li', { hasText: '先修复 · 部门推荐' }).waitFor({ state: 'hidden' });
   await page.getByText('已决定', { exact: true }).waitFor();
   assert.ok(hits('/v1/secretary/feed').length > 1);
   assert.ok(hits('/v1/secretary/feed').every(url => url.search === '?recent=1'));

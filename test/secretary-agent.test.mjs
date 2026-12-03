@@ -153,7 +153,7 @@ test('the secretary hands work to 研发部 in the session it picks and relays t
   assert.deepEqual([relayed.origin, relayed.state], ['department', 'thinking']);
   replies.push('alpha 的登录修好了，测试也过了。');
   await secretary.answerNext();
-  assert.match(prompts.at(-1), /^\[研发部汇报\] ALPHA（alpha）「把登录修完」做完了，验收通过。登录修好了，测试通过。/);
+  assert.match(prompts.at(-1), /^\[部门汇报\] 研发部交回：ALPHA（alpha）「把登录修完」做完了，验收通过。登录修好了，测试通过。/);
   assert.equal(secretary.messages().at(-1).reply, 'alpha 的登录修好了，测试也过了。');
 });
 
@@ -251,8 +251,13 @@ test('urgent notifications bypass a waiting brief and keep their place across re
   assert.equal(await secretary.writeBrief(), true);
   assert.equal(await secretary.writeBrief(), false);
   assert.match(prompts[0], /\[事件\] 早报时间到了/);
-  assert.match(prompts[0], /写成一段给他的早报/);
-  assert.match(prompts[0], /\[运营部·GAMMA\] 《DSH》写好了，要推送吗？（等他定：推送 \/ 先不发）/);
+  assert.match(prompts[0], /全部 2 条汇报/);
+  assert.match(prompts[0], /先一句话说一共几件.*一件不漏/);
+  assert.match(prompts[0], /你不替他决定/);
+  assert.match(prompts[0], /\[运营部·GAMMA\] 《DSH》写好了，要推送吗？（等他定，汇报 r-\d+：publish=推送，代价 无，部门推荐；hold=先不发，代价 无）/);
+  const said = secretary.messages().at(-1);
+  assert.deepEqual([said.origin, said.text, said.reply], ['event', '早报：2 条汇报', '早上好。DSH 那篇写好了等你点头推送；选题会出了三个题。'],
+    'the brief is said in the conversation, where he can answer it');
   assert.deepEqual([...secretary.notes([brief.sequence])], [[brief.sequence, '早上好。DSH 那篇写好了等你点头推送；选题会出了三个题。']]);
   assert.equal(await restarted.notifyNext(), true);
   assert.equal(await restarted.notifyNext(), false);
@@ -501,4 +506,31 @@ test('quiet hours the Owner asks for are really set, and nothing pops up during 
   assert.equal(await secretary.notifyNext(), true);
   assert.equal(await secretary.notifyNext(), false);
   assert.equal(notices.length, 1, 'nothing is shown during quiet hours');
+});
+
+test('a decision that needs the Owner now is put to him in conversation, and his one-word answer is recorded', async t => {
+  const { storage, kernel, secretary, clock, report, prompts, replies } = await setup(t);
+  report('alpha', { kind: 'result', urgency: 'now', summary: '修好了。' });
+  report('alpha', { kind: 'decision', urgency: 'digest', summary: '下周做什么？', decision: decision(clock.value + day) });
+  assert.equal(await secretary.speakNext(), false, 'results and digest decisions wait for the brief');
+  const recorded = report('alpha', { kind: 'decision', urgency: 'now', summary: '《DSH》写好了，要推送吗？', decision: decision(clock.value + day) });
+  assert.equal(recorded.status, 'recorded');
+  const reportId = storage.db.prepare("SELECT report_id FROM department_reports WHERE json_extract(body,'$.summary')=?").get('《DSH》写好了，要推送吗？').report_id;
+  assert.equal(await secretary.speakNext(), true);
+  assert.equal(await secretary.speakNext(), false, 'each report is raised once');
+  replies.push('运营部问 DSH 那篇推不推送，部门推荐推送。推吗？');
+  assert.equal(await secretary.answerNext(), true);
+  assert.match(prompts[0], new RegExp('\\[部门汇报\\] 运营部·ALPHA（alpha）：《DSH》写好了，要推送吗？（等他定，汇报 ' + reportId + '：publish=推送'));
+  const asked = secretary.messages().at(-1);
+  assert.deepEqual([asked.origin, asked.reply], ['department', '运营部问 DSH 那篇推不推送，部门推荐推送。推吗？']);
+
+  // The same session carries on: his short answer is understood from the question before it.
+  secretary.say('推吧');
+  replies.push(async tool => {
+    assert.equal((await tool('choose', reportId, 'publish')).code, 0);
+    return '好，推送。';
+  });
+  assert.equal(await secretary.answerNext(), true);
+  assert.equal(new Set(storage.db.prepare('SELECT session_id FROM secretary_sessions').all().map(row => row.session_id)).size, 1);
+  assert.deepEqual(kernel.projectDirectives('owner', 'alpha').map(item => [item.kind, item.payload.optionId]), [['choose', 'publish']]);
 });

@@ -146,11 +146,28 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 直接用中文跟他说话，口语，简短，像当面说话。不要输出 JSON。
 id 只用 ./perpetua 或 context/ 里出现的，不要编造。
 
+# 你排轻重，他拍板
+
+- 你可以说你觉得什么重要、为什么，但方向、继续还是停、选哪个题、发不发，都由他定。不要替他选，也不要自己把项目停掉。
+- 他明确交代的事，你直接办，这不算替他拍板。
+- 一次说好几件事时，先说一共几件、每件一句话，再说你觉得最要紧的一两件和理由。不要只说你挑过的，他要能看出你漏了什么。
+- 要他定的事，用一句话问他，让他回一句就能定，比如「选题选第几个？」「这个项目还继续吗？」。他回了，就用 choose、continue、pause 或 stop 去办（汇报 id 和选项 id 在消息里或 context/decisions.md）。
+- 这是一场一直接着的对话。他回你的话可能是在接着上一件事说，先想想他指的是什么。
+
 # 汇报和事件
 
-- 以 [研发部汇报] 开头的消息是部门交回来的结果。用一两句话转告他：做成了什么、验收过没有、要不要他看一眼或拍板。拿不准就先用 ./perpetua jobs 或去项目目录看一眼再说。
+- 以 [部门汇报] 开头的消息是部门交上来的，没有他的话。
+  - 研发部交回的活：用一两句话转告他做成了什么、验收过没有、改动在哪、要不要他看一眼。拿不准就先用 ./perpetua jobs 或去项目目录看一眼。
+  - 要他定的、停滞、卡住、风险：说清是哪个项目、怎么了、有哪些选择和各自代价，然后用一句话问他。
 - 以 [事件] 开头的消息是 Perpetua 发来的，比如早报时间到了。按事件里的要求回复。
 `;
+
+// Report and option ids let the secretary act on the Owner's one-word answer with `choose`.
+function reportChoices(reportId: string, decision?: { options: Array<{ id: string; label: string; cost?: string; consequence?: string }>; recommendedOptionId?: string }) {
+  if (!decision?.options.length) return '';
+  return `（等他定，汇报 ${reportId}：` + decision.options.map(option => `${option.id}=${option.label}`
+    + (option.cost ? `，代价 ${option.cost}` : '') + (option.id === decision.recommendedOptionId ? '，部门推荐' : '')).join('；') + '）';
+}
 
 // The reply object is looked for from its own opening brace first, so braces in prose before it do not break it.
 function jsonObject(text: string) {
@@ -551,8 +568,28 @@ export class SecretaryAgent {
     if (!row) return Promise.resolve(false);
     const { goal, branch } = JSON.parse(row.goal) as { goal: string; branch?: string };
     const where = branch && row.worktree ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
-    const text = `${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${row.detail ?? ''}`.slice(0, 4000);
+    const text = `研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${row.detail ?? ''}`.slice(0, 4000);
     this.db.prepare('UPDATE engineering_delivery SET relayed_at=? WHERE owner_id=? AND report_id=?').run(this.now(), this.ownerId, row.report_id);
+    this.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state,origin) VALUES (?,?,?,?,'thinking','department')")
+      .run(this.ownerId, randomUUID(), this.now(), text);
+    return Promise.resolve(true);
+  }
+
+  // Runtime observer: a department report that needs the Owner now (a decision, a stalled project, a blocker or a risk)
+  // is put to him in conversation by the secretary instead of waiting as a card. Digest reports wait for the next brief,
+  // and work the secretary handed over comes back through relayNext.
+  speakNext(): Promise<boolean> {
+    const row = this.db.prepare(`SELECT r.report_id,r.project_id,r.department,r.body,p.title FROM department_reports r
+      JOIN projects p ON p.owner_id=r.owner_id AND p.id=r.project_id WHERE r.owner_id=? AND r.superseded_at IS NULL AND r.received_at>?
+      AND json_extract(r.body,'$.urgency')='now' AND json_extract(r.body,'$.kind') IN ('decision','stalled','blocked','risk')
+      AND r.report_id NOT LIKE 'work-%' AND r.fact_key NOT LIKE 'delivery-work-%'
+      AND NOT EXISTS (SELECT 1 FROM secretary_spoken s WHERE s.owner_id=r.owner_id AND s.report_id=r.report_id)
+      ORDER BY r.sequence LIMIT 1`).get(this.ownerId, this.now() - dayMs) as
+      { report_id: string; project_id: string; department: string; body: string; title: string } | undefined;
+    if (!row) return Promise.resolve(false);
+    const body = JSON.parse(row.body) as { summary: string; kind: string; decision?: { options: Array<{ id: string; label: string; cost: string; consequence: string }>; recommendedOptionId?: string } };
+    this.db.prepare('INSERT INTO secretary_spoken VALUES (?,?,?) ON CONFLICT DO NOTHING').run(this.ownerId, row.report_id, this.now());
+    const text = `${departments[row.department] ?? row.department}·${row.title}（${row.project_id}）：${body.summary}${reportChoices(row.report_id, body.decision)}`.slice(0, 4000);
     this.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state,origin) VALUES (?,?,?,?,'thinking','department')")
       .run(this.ownerId, randomUUID(), this.now(), text);
     return Promise.resolve(true);
@@ -630,7 +667,7 @@ export class SecretaryAgent {
       try {
         await this.prepare();
         const local = new Date(this.now()).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false, weekday: 'short' });
-        const said = row.origin === 'department' ? `[研发部汇报] ${row.text}` : `[Owner 说] ${row.text}`;
+        const said = row.origin === 'department' ? `[部门汇报] ${row.text}` : `[Owner 说] ${row.text}`;
         text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过。需要就用 ./perpetua 查或办，按 AGENTS.md 直接回复他。）`, signal, performed);
       } catch (error) {
         if (signal?.aborted) return false;
@@ -730,11 +767,13 @@ export class SecretaryAgent {
         const titles = new Map(projects.map(project => [project.id, project.title]));
         const name = row.kind === 'morning' ? '早报' : '日报';
         text = await this.turn([
-          `[事件] ${name}时间到了。下面是这次要告诉他的汇报：`,
-          ...reports.map(report => `- [${departments[report.department]}·${titles.get(report.projectId) ?? report.projectId}] ${report.summary}${report.decision && report.state === 'open' ? `（等他定：${report.decision.options.map(option => option.label).join(' / ')}）` : ''}`),
+          `[事件] ${name}时间到了。下面是这次要告诉他的全部 ${reports.length} 条汇报：`,
+          ...reports.map(report => `- [${departments[report.department]}·${titles.get(report.projectId) ?? report.projectId}] ${report.summary}`
+            + (report.decision && report.state === 'open' ? reportChoices(report.reportId, report.decision) : '')),
           '',
-          `把它们写成一段给他的${name}：中文，口语，像当面跟他说；3 到 6 句；先说要他拍板的，再说进展，最后说停滞和风险，没有的就不提。`,
-          '结合 memory.md 里他在意的事。只根据汇报和你查到的写，不要编造。只输出这段话本身，不要 JSON，不要标题和列表。',
+          `给他说这次${name}：先一句话说一共几件，再按「要他定的、停滞和风险、进展」每件一句话列出来，一件不漏；`,
+          '然后说你觉得最要紧的一两件和理由；要他定的，最后用一句话问他。你不替他决定。',
+          '结合 memory.md 里他在意的事。只根据汇报和你查到的说，不要编造。直接说给他听，口语，不要 JSON，不要标题。',
         ].join('\n'), signal);
       } catch (error) {
         // The brief keeps its plain list; the daemon keeps running.
@@ -744,6 +783,10 @@ export class SecretaryAgent {
       if (signal?.aborted) return false;
       this.db.prepare('INSERT INTO secretary_brief_notes VALUES (?,?,?,?) ON CONFLICT DO NOTHING')
         .run(this.ownerId, row.sequence, text?.trim().slice(0, 4000) || null, now);
+      // The brief is said in the conversation too, so he can answer it there in a word.
+      if (text?.trim()) this.db.prepare(`INSERT INTO secretary_messages(owner_id,id,created_at,text,state,reply,answered_at,origin)
+        VALUES (?,?,?,?,'answered',?,?,'event')`).run(this.ownerId, randomUUID(), now, (row.kind === 'morning' ? '早报' : '日报') + `：${reports.length} 条汇报`,
+        text.trim().slice(0, 4000), now);
       return true;
     }, false);
   }

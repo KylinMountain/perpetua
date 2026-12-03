@@ -50,7 +50,7 @@ aside { padding:20px; border-left:1px solid var(--line); min-height:100%; displa
 .reply::before { content:"秘"; position:absolute; left:-42px; top:0; width:30px; height:30px; display:grid; place-items:center; border-radius:50%; color:var(--accent); background:var(--accent-soft); font-weight:700 }
 .owner-message { justify-self:end; max-width:85%; padding:9px 14px; background:var(--accent-soft); border-radius:14px 14px 4px 14px; white-space:pre-wrap; overflow-wrap:anywhere }
 .decision { border-left:3px solid #e9b25a }
-.department-report { margin-left:42px; font-size:12px; white-space:pre-wrap }
+.department-report, .event-note { margin-left:42px; font-size:12px; white-space:pre-wrap }
 .entry { padding:8px 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
 .entry:last-child { border-bottom:0 }
 .entry button { margin-top:7px }
@@ -120,10 +120,9 @@ dialog p, dialog textarea { margin-bottom:12px }
 .secretary-reply > p { margin:0 }
 .secretary-action { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 12px; border:1px solid var(--line); border-radius:10px; background:var(--surface) }
 .secretary-action > span { flex:1; min-width:12em }
-.report-options { display:grid; gap:7px; margin-top:10px }
-.report-options button { width:100%; text-align:left }
-.report-options .recommended { background:var(--accent-soft); border-color:var(--accent) }
-.report-options small { display:block; color:var(--muted); font-weight:400 }
+.report-options { display:grid; gap:4px; margin:10px 0 4px; padding-left:20px }
+.report-options .recommended { font-weight:600 }
+.report-options small { display:block; font-weight:400 }
 .approval-preview { max-height:240px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; padding:12px; border:1px solid var(--line); border-radius:8px }
 
 .agent-heading { margin-top:16px }
