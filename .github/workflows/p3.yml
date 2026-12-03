@@ -2,6 +2,8 @@ name: Adapters P3
 'on':
   pull_request:
   workflow_dispatch:
+  # release.yml runs this before packaging.
+  workflow_call:
 permissions:
   contents: read
 jobs:
