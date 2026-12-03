@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { dshPatch, dshHeadlessArgs } from './agents.js';
+import { connectDshDesktop } from './dsh-desktop.js';
 import type { Governance } from './governance.js';
 import type { TopicAgent } from './operations.js';
 import { formatter, isQuiet, localTime } from './owner-attention.js';
@@ -229,6 +230,15 @@ export const runSecretaryTurn: SecretaryTurn = async ({ agent, workspace, prompt
     return stdout;
   };
   if (agent.kind === 'dsh') {
+    // When the DSH desktop app is running it holds the session's write lock, so a headless resume would fail.
+    // Reach the same session through the app's own API instead; fall back to headless only when no app answers.
+    const desktop = await connectDshDesktop({ totalMs: turnTimeoutMs }).catch(() => undefined);
+    if (desktop) {
+      const sid = sessionId ?? await desktop.create({ cwd: workspace });
+      const result = await desktop.prompt(sid, prompt, signal);
+      record?.('');
+      return result;
+    }
     const patch = join(workspace, '.dsh-credentials.patch.yml');
     await replaceFile(patch, dshPatch());
     const events = jsonLines(await invoke(dshHeadlessArgs(patch, sessionId ?? undefined)));
