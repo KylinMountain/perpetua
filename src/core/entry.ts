@@ -64,6 +64,9 @@ perpetua employee push-signals JSON_FILE
 perpetua employee push-knowleaf KNOWLEAF_DB
 perpetua employee signals [YYYY-MM-DD]
 perpetua employee operations
+perpetua employee engineering [PROJECT_ID]
+perpetua employee notifications
+perpetua employee retry-notification FEED_SEQUENCE
 perpetua employee engineering-setup|article-published|article-window JSON_FILE
 perpetua employee retry-draft DRAFT_ID
 perpetua employee schedule-topics PROJECT_ID HH:MM|off
@@ -183,12 +186,16 @@ async function start(path: string, port: number, ownerId: string, token: string)
       return (await discover(settings.roots, governance.projectWorkspaces(ownerId).map(project => project.workspace))).workspaces;
     };
     const rootProjects = new RootProjects(governance, ownerId, discover);
-    const delivery = new EngineeringDelivery(storage.db, governance, ownerId, () => agents.agentFor('engineering'), checkQuota);
+    const delivery = new EngineeringDelivery(storage.db, governance, ownerId, () => agents.agentFor('engineering'), checkQuota,
+      undefined, undefined, undefined, { discover: ownWorkspaces, agentFor: kind => {
+        const bin = agentBins[kind];
+        return bin ? { kind, bin } : undefined;
+      } });
     const patrol = new EngineeringPatrol(storage.db, governance, ownerId, { discover: ownWorkspaces, delivery });
     const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
     const secretary = new SecretaryAgent(storage.db, governance, ownerId, { checkQuota, agent: () => agents.agentFor('secretary'),
       workspace: join(directory, 'secretary'), discover: ownWorkspaces,
-      notify: process.env.PERPETUA_NOTIFY === '0' ? async () => {} : undefined });
+      notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0' });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     server = controlServer(governance, control);
@@ -344,7 +351,18 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
         body:action === 'retry-draft' ? JSON.stringify({ draftId:argument }) : readFileSync(argument,'utf8') };
       break;
     case 'operations':
-      route = 'operations';
+    case 'notifications':
+    case 'engineering':
+      route = action === 'notifications' ? 'secretary/notifications'
+        : action === 'engineering' ? 'engineering' + (argument ? '?projectId=' + encodeURIComponent(id.parse(argument)) : '') : 'operations';
+      break;
+    case 'retry-notification':
+      if (!argument || !/^[1-9][0-9]*$/.test(argument) || !Number.isSafeInteger(Number(argument))) {
+        throw new Error('Specify a positive notification feed sequence');
+      }
+      route = 'secretary/notifications/retry';
+      request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ feedSequence: Number(argument) }) };
       break;
     case 'schedule-topics':
       if (!argument || !eventPath) throw new Error('Specify the WeChat channel project ID and HH:MM or off');

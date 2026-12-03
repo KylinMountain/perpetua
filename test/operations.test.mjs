@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,7 +9,7 @@ import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
 import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
-import { callLimits, setCallLimit } from '../dist/core/resource-budget.js';
+import { callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
 
 const at = (iso) => Date.parse(iso);
@@ -21,12 +21,23 @@ const topics = refs => JSON.stringify({ topics: [
   { title: '选题三', angle: '角度三', basis: refs },
 ], unread: [refs.at(-1), 'invented'] });
 const promptRefs = prompt => [...new Set(prompt.match(/"ref":"(s\d+)"/g).map(match => match.slice(7, -1)))];
+const reviewPackage = prompt => JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
+const reviewResult = (frozen, verdict = 'pass') => ({ version: 1, packageDigest: frozen.packageDigest,
+  standardsDigest: frozen.standardsDigest, verdict, summary: verdict === 'pass' ? '受控独立审稿通过' : '需修订事实表述',
+  checks: Object.keys(frozen.standards.criteria).map(criterion => ({ criterion,
+    status: verdict === 'revise' && criterion === 'factual_support' ? 'fail' : 'pass', detail: '受控评审证据' })),
+  claims: [{ claim: frozen.markdown.text.trim().slice(0, 80), sourceId: frozen.sources[0].id, quote: frozen.sources[0].text.trim().slice(0, 80) }],
+  issues: verdict === 'revise' ? ['核对并修订事实表述'] : [] });
+const manualEvidence = (subject, publishedAt, mediaId, extra = {}) => ({ kind: 'manual', reference: 'owner-confirmation:test',
+  receipt: { accountId: subject.accountId, articleId: subject.articleId, publishedAt, mediaId,
+    note: 'Owner 在受控测试中核对了发表回执与草稿的关联。', ...extra } });
 
 async function setup(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'perpetua-operations-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const storage = await Storage.open(':memory:');
-  t.after(() => storage.close());
+  const storagePath = options.disk ? join(root, 'employee.sqlite') : ':memory:';
+  const storage = await Storage.open(storagePath);
+  t.after(() => { try { storage.close(); } catch { /* A restart test already closed this connection. */ } });
   const clock = { value: at('2026-11-26T00:30:00Z') };
   const now = () => clock.value;
   const kernel = new Governance(storage, { now });
@@ -41,18 +52,28 @@ async function setup(t, options = {}) {
     maxDecisionsPerDigest: 5 }).verdict, 'allow');
   const prompts = [];
   const writes = [];
-  const operations = new Operations(storage.db, kernel, 'owner', {
+  const reviews = [];
+  const config = {
     topicAgent: { kind: 'claude', bin: '/fixture/claude' }, writer: options.writer === null ? undefined : { kind: 'claude', bin: '/fixture/claude' }, now,
+    reviewer: options.reviewer === null ? undefined : { kind: 'codex', bin: '/fixture/codex' }, maxRevisions: options.maxRevisions,
+    checkQuota: options.checkQuota,
     runAgent: options.runAgent ?? (async (_agent, prompt) => { prompts.push(prompt); return topics(promptRefs(prompt)); }),
     runPublish: options.runPublish,
-    runWriter: options.runWriter ?? (async (_writer, directory, prompt) => {
+    runReviewer: options.runReviewer ?? (async (_agent, prompt) => { reviews.push(reviewPackage(prompt)); return JSON.stringify(reviewResult(reviewPackage(prompt))); }),
+    runWriter: async (writer, directory, prompt, signal, record) => {
+      if (options.sources !== false) {
+        await mkdir(join(directory, 'sources'), { recursive: true });
+        await writeFile(join(directory, 'sources', 'source.md'), '受控测试来源：文章素材在测试中固定，不是实号内容验真。');
+      }
+      if (options.runWriter) return options.runWriter(writer, directory, prompt, signal, record);
       writes.push({ directory, prompt });
       await writeFile(join(directory, 'final.md'), '# 稿件');
       return '{"title":"成稿标题"}';
-    }),
-  });
+    },
+  };
+  const operations = new Operations(storage.db, kernel, 'owner', config);
   const choose = (reportId, optionId) => command('RecordProjectDirective', { kind: 'choose', sourceReportId: reportId, payload: { optionId } });
-  return { root, storage, kernel, operations, clock, prompts, writes, choose, command };
+  return { root, storage, storagePath, kernel, operations, clock, prompts, writes, reviews, config, choose, command };
 }
 
 test('reading signals are pushed idempotently and grouped by the Owner local day', async t => {
@@ -217,7 +238,7 @@ test('a written draft asks the Owner before it is pushed to the draft box on the
   assert.equal(published.length, 3);
 });
 
-test('a draft without final.md or without a writer is reported as blocked', async t => {
+test('a missing final.md blocks, while a missing writer waits before any invocation starts', async t => {
   const silent = await setup(t, { runWriter: async () => '{"title":"x"}' });
   silent.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
   silent.choose((await silent.operations.topicRound('wechat')).report.reportId, 'topic-1');
@@ -231,7 +252,8 @@ test('a draft without final.md or without a writer is reported as blocked', asyn
   unconfigured.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
   unconfigured.choose((await unconfigured.operations.topicRound('wechat')).report.reportId, 'topic-1');
   assert.equal(await unconfigured.operations.writeChosenDrafts(), true);
-  assert.match(unconfigured.kernel.departmentReports('owner', 0).at(-1).summary, /找不到可执行文件/);
+  assert.match(unconfigured.kernel.departmentReports('owner', 0).at(-1).summary, /找不到.*写稿 agent/);
+  assert.equal(unconfigured.operations.overview().jobs[0].state, 'waiting');
 });
 
 test('a written draft whose layout references a missing image stays written and says why it cannot be pushed', async t => {
@@ -244,8 +266,8 @@ test('a written draft whose layout references a missing image stays written and 
   broken.choose((await broken.operations.topicRound('wechat')).report.reportId, 'topic-1');
   assert.equal(await broken.operations.writeChosenDrafts(), true);
   const report = broken.kernel.departmentReports('owner', 0).at(-1);
-  assert.deepEqual([report.kind, report.decision], ['result', undefined]);
-  assert.match(report.summary, /《缺图稿件》[\s\S]*排版版暂时推不到草稿箱：.*不存在/);
+  assert.deepEqual([report.kind, report.decision], ['blocked', undefined]);
+  assert.match(report.summary, /无法冻结稿件.*不存在/);
   assert.equal(broken.operations.overview().drafts[0].state, 'written');
 });
 
@@ -307,22 +329,36 @@ test('KnowLeaf records convert into reading signals, and agent output parsing is
     '{"type":"item.completed","item":{"type":"agent_message","text":"b"}}'].join('\n')), 'b');
 });
 
-test('a daily call limit stops the writer after the topic call uses the last call, and resets the next day', async t => {
-  const {operations, choose, writes, kernel, storage, clock} = await setup(t);
+test('a selected draft resumes across a disk restart and daily limits without repeating its writer', async t => {
+  const {operations, choose, writes, reviews, kernel, storage, storagePath, config, clock} = await setup(t, { disk: true });
   setCallLimit(storage.db, 'owner', 'operations', 1);
   operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
   const round = await operations.topicRound('wechat');
   choose(round.report.reportId,'topic-1');
   await operations.writeChosenDrafts();
   assert.equal(writes.length,0);
-  assert.match(operations.overview().drafts[0].detail,/上限/);
+  const waiting = operations.overview().jobs[0];
+  assert.deepEqual([waiting.stage,waiting.state,waiting.reason], ['write','waiting','daily_call_limit']);
+  assert.equal(waiting.retryAt, at('2026-11-26T16:00:00Z'));
   assert.equal(kernel.portfolioBudget('owner').committedUnits,0,'agent calls do not use the governed task budget');
   assert.deepEqual(callLimits(storage.db,'owner',clock.value).find(item => item.department === 'operations'),
     {department:'operations',dailyLimit:1,usedToday:1});
-  clock.value += 86_400_000;
-  assert.equal(callLimits(storage.db,'owner',clock.value).find(item => item.department === 'operations').usedToday,0);
-  setCallLimit(storage.db, 'owner', 'operations', null);
-  assert.equal(callLimits(storage.db,'owner',clock.value).find(item => item.department === 'operations').dailyLimit,null);
+  storage.close();
+  const reopened = await Storage.open(storagePath); t.after(() => reopened.close());
+  const restored = new Operations(reopened.db, new Governance(reopened,{now:()=>clock.value}), 'owner', config);
+  assert.equal(await restored.writeChosenDrafts(),false);
+  clock.value = waiting.retryAt;
+  assert.equal(await restored.writeChosenDrafts(),true);
+  assert.equal(writes.length,1);
+  assert.equal(reviews.length,0);
+  const reviewWait = restored.overview().jobs[0];
+  assert.deepEqual([reviewWait.draftId,reviewWait.stage,reviewWait.state],[waiting.draftId,'review','waiting']);
+  clock.value = reviewWait.retryAt;
+  assert.equal(await restored.writeChosenDrafts(),true);
+  assert.equal(writes.length,1,'only the pending review resumes on the third day');
+  assert.equal(reviews.length,1);
+  assert.equal(restored.overview().jobs[0].state,'complete');
+  assert.equal(await restored.writeChosenDrafts(),false);
 });
 
 test('changed draft needs fresh approval and publication evidence feeds later topics', async t => {
@@ -346,7 +382,9 @@ test('changed draft needs fresh approval and publication evidence feeds later to
   await writeFile(join(draft.directory,'final.wx.html'),'<p>revised</p>');
   await operations.publishApproved();
   assert.equal(uploads.length,0);
-  choose(latest().reportId,'publish');
+  assert.equal(operations.overview().publications[0].phase,'waiting_review');
+  assert.equal(await operations.writeChosenDrafts(),true);
+  assert.equal(choose(latest().reportId,'publish').verdict,'allow');
   storage.db.exec(`CREATE TRIGGER fail_upload_report BEFORE INSERT ON department_reports
     WHEN json_extract(NEW.body,'$.kind')='result' BEGIN SELECT RAISE(ABORT,'report unavailable'); END`);
   assert.ok(await operations.publishApproved());
@@ -357,7 +395,8 @@ test('changed draft needs fresh approval and publication evidence feeds later to
   assert.equal(await operations.publishApproved(),false);
   assert.equal(uploads.length,1);
   const subject = {projectId:'wechat',accountId:'demo',articleId:'123_1',draftId:draft.directiveId};
-  assert.equal(operations.followup.link({...subject,publishedAt:clock.value,cohort:'weekly'}),true);
+  assert.equal(operations.followup.link({...subject,publishedAt:clock.value,cohort:'weekly',windowPolicy:'elapsed',
+    evidence:manualEvidence(subject,clock.value,'box-id')}),true);
   const end = clock.value + 6*3600000;
   const sample = {...subject,hours:6,windowEnd:end,readUsers:0,evidence:'controlled-receipt'};
   assert.equal(operations.followup.record(sample),false);
@@ -403,6 +442,52 @@ test('a partial writer directory survives recovery and an explicit retry uses a 
   assert.notEqual(writes[0].directory,writes[1].directory);
 });
 
+test('blocked writes require an explicit atomic retry, retaining the previous directory and its audit report', async t => {
+  for (const failure of ['writer_result_unknown','missing_final']) {
+    const attempts = [];
+    const run = await setup(t, {runWriter:async (_agent,directory) => {
+      attempts.push(directory);
+      if (attempts.length === 1) {
+        await writeFile(join(directory,'partial.md'),'retain the first attempt');
+        if (failure === 'writer_result_unknown') throw new Error('writer transport closed after starting');
+      } else await writeFile(join(directory,'final.md'),'a new explicitly requested draft');
+      return '{"title":"重试稿件"}';
+    }});
+    const {operations,storage,kernel,clock,choose} = run;
+    operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+    choose((await operations.topicRound('wechat')).report.reportId,'topic-1');
+    await operations.writeChosenDrafts();
+    const before = operations.overview();
+    const draft = before.drafts[0];
+    assert.equal(draft.detail,failure);
+    assert.equal(before.jobs[0].state,'blocked');
+    clock.value += 3*86400000;
+    assert.equal(await operations.writeChosenDrafts(),false);
+    assert.equal(attempts.length,1);
+    const reportsBefore = kernel.departmentReports('owner',0);
+    storage.db.exec(`CREATE TRIGGER fail_explicit_draft_retry BEFORE UPDATE ON operations_draft_jobs
+      WHEN NEW.reason='explicit_write_retry' BEGIN SELECT RAISE(ABORT,'retry unavailable'); END`);
+    assert.throws(() => operations.retryDraft(draft.directiveId),/retry unavailable/);
+    assert.deepEqual(operations.overview().drafts,before.drafts);
+    assert.deepEqual(operations.overview().jobs,before.jobs);
+    assert.deepEqual(kernel.departmentReports('owner',0),reportsBefore);
+    storage.db.exec('DROP TRIGGER fail_explicit_draft_retry');
+    assert.equal(operations.retryDraft(draft.directiveId),true);
+    assert.equal(operations.retryDraft(draft.directiveId),false,'a repeated request cannot restart a pending attempt');
+    const pending = operations.overview();
+    assert.equal(pending.jobs[0].state,'pending');
+    assert.notEqual(pending.drafts[0].directory,draft.directory);
+    assert.equal(attempts.length,1,'the explicit request schedules a new attempt without invoking the writer inline');
+    assert.ok(kernel.departmentReports('owner',0).some(report => report.summary.includes(draft.directory)
+      && report.summary.includes(failure) && report.evidenceRefs.includes(draft.directiveId)));
+    assert.equal(await operations.writeChosenDrafts(),true);
+    assert.equal(attempts.length,2);
+    assert.equal(operations.overview().jobs[0].state,'complete');
+    assert.equal(await readFile(join(draft.directory,'partial.md'),'utf8'),'retain the first attempt');
+    assert.notEqual(attempts[0],attempts[1]);
+  }
+});
+
 test('a delayed daily reading is retried only for an aligned window', async t => {
   const {operations,storage,clock} = await setup(t);
   storage.db.prepare("UPDATE projects SET state='active' WHERE id='wechat'").run();
@@ -426,4 +511,219 @@ test('a delayed daily reading is retried only for an aligned window', async t =>
   assert.equal(await operations.followup.due(reader),true);
   assert.equal(operations.followup.reviews()[0].reads,0);
   assert.equal(calls,2);
+});
+
+test('only a typed preflight refusal can resume automatically; a started writer with an unknown outcome never replays', async t => {
+  let unavailable = false;
+  const ready = await setup(t, { checkQuota: async kind => {
+    if (unavailable && kind === 'claude') throw new DepartmentUnavailable('provider_temporarily_unavailable', ready.clock.value + 120_000);
+  } });
+  ready.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  ready.choose((await ready.operations.topicRound('wechat')).report.reportId,'topic-1');
+  unavailable = true;
+  await ready.operations.writeChosenDrafts();
+  const waiting = ready.operations.overview().jobs[0];
+  assert.equal(waiting.state,'waiting');
+  assert.equal(ready.writes.length,0);
+  assert.equal(await ready.operations.writeChosenDrafts(),false);
+  unavailable = false; ready.clock.value = waiting.retryAt;
+  await ready.operations.writeChosenDrafts();
+  assert.equal(ready.writes.length,1);
+  assert.equal(ready.operations.overview().jobs[0].state,'complete');
+
+  let started = 0;
+  const uncertain = await setup(t, {runWriter:async (_agent, directory) => {
+    started++;
+    await writeFile(join(directory,'partial.md'),'preserve this partial result');
+    throw new DepartmentUnavailable('provider_temporarily_unavailable',at('2026-11-27T00:00:00Z'));
+  }});
+  uncertain.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  uncertain.choose((await uncertain.operations.topicRound('wechat')).report.reportId,'topic-1');
+  await uncertain.operations.writeChosenDrafts();
+  assert.equal(uncertain.operations.overview().jobs[0].state,'blocked');
+  uncertain.clock.value += 3*86400000;
+  assert.equal(await uncertain.operations.writeChosenDrafts(),false);
+  assert.equal(started,1);
+  assert.equal(await readFile(join(uncertain.operations.overview().drafts[0].directory,'partial.md'),'utf8'),'preserve this partial result');
+});
+
+test('a missing source snapshot or an invalid review receipt never offers an upload decision', async t => {
+  for (const options of [
+    {sources:false},
+    {runReviewer:async (_agent,prompt) => JSON.stringify({...reviewResult(reviewPackage(prompt)),packageDigest:'0'.repeat(64)})},
+    {runReviewer:async (_agent,prompt) => {
+      const result = reviewResult(reviewPackage(prompt)); result.claims[0].quote = 'This passage is not in the saved source';
+      return JSON.stringify(result);
+    }},
+  ]) {
+    const run = await setup(t, {...options,runWriter:async (_agent,directory) => {
+      await writeFile(join(directory,'final.md'),'受控正文'); await writeFile(join(directory,'final.wx.html'),'<p>受控正文</p>');
+      return '{"title":"有待核验的稿件"}';
+    }});
+    run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+    run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1');
+    await run.operations.writeChosenDrafts();
+    assert.equal(run.operations.overview().jobs[0].state,'blocked');
+    assert.equal(run.operations.overview().publications.length,0);
+    assert.equal(run.operations.overview().contentReviews[0].state,'unknown');
+    assert.equal(run.kernel.departmentReports('owner',0).at(-1).kind,'blocked');
+  }
+});
+
+test('a separate review invocation can request one bounded revision, and another rejection stops the workflow', async t => {
+  let writeCalls = 0;
+  const run = await setup(t, {runWriter:async (_agent,directory) => {
+    writeCalls++;
+    await writeFile(join(directory,'final.md'),'正文版本 '+writeCalls);
+    await writeFile(join(directory,'final.wx.html'),'<p>正文版本 '+writeCalls+'</p>');
+    return '{"title":"受控稿件"}';
+  },runReviewer:async (_agent,prompt) => JSON.stringify(reviewResult(reviewPackage(prompt),'revise'))});
+  run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1');
+  await run.operations.writeChosenDrafts();
+  assert.deepEqual([run.operations.overview().jobs[0].stage,run.operations.overview().jobs[0].revision],['write',1]);
+  assert.equal(run.operations.overview().publications.length,0);
+  await run.operations.writeChosenDrafts();
+  assert.equal(writeCalls,2);
+  assert.equal(run.operations.overview().jobs[0].state,'blocked');
+  assert.equal(await run.operations.writeChosenDrafts(),false);
+  const evidence = run.storage.db.prepare('SELECT package_digest,snapshot_json,result_json FROM content_reviews ORDER BY rowid').all();
+  assert.equal(evidence.length,2);
+  assert.notEqual(evidence[0].package_digest,evidence[1].package_digest);
+  assert.equal(JSON.parse(evidence[0].snapshot_json).markdown.text,'正文版本 1','the first frozen package survives revision');
+  assert.equal(JSON.parse(evidence[1].result_json).verdict,'revise');
+});
+
+test('edits during review and interrupted reviews cannot reuse a passing verdict or restart the writer', async t => {
+  let directory;
+  const changed = await setup(t, {runWriter:async (_agent,dir) => {directory=dir;await writeFile(join(dir,'final.md'),'before');return '{"title":"稿件"}';},
+    runReviewer:async (_agent,prompt) => {
+      const result = reviewResult(reviewPackage(prompt)); await writeFile(join(directory,'final.md'),'changed during review'); return JSON.stringify(result);
+    }});
+  changed.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  changed.choose((await changed.operations.topicRound('wechat')).report.reportId,'topic-1');
+  await changed.operations.writeChosenDrafts();
+  assert.equal(changed.operations.overview().contentReviews[0].result.reason,'draft_changed_during_review');
+  assert.equal(changed.operations.overview().jobs[0].state,'blocked');
+
+  const run = await setup(t);
+  run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1');
+  await run.operations.writeChosenDrafts();
+  const draftId = run.operations.overview().drafts[0].directiveId;
+  run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
+  run.storage.db.prepare("UPDATE operations_draft_jobs SET state='running'").run();
+  const restored = new Operations(run.storage.db,run.kernel,'owner',run.config);
+  assert.equal(restored.overview().jobs[0].state,'blocked');
+  assert.equal(restored.overview().contentReviews[0].state,'unknown');
+  assert.equal(await restored.writeChosenDrafts(),false);
+  assert.equal(restored.retryDraft(draftId),true);
+  assert.equal(await restored.writeChosenDrafts(),true);
+  assert.equal(run.writes.length,1);
+  assert.equal(run.reviews.length,2);
+});
+
+test('calendar measurement windows and publication evidence distinguish a draft upload from a public article', async t => {
+  const run = await setup(t, {runWriter:async (_agent,dir) => {
+    await writeFile(join(dir,'final.md'),'正文'); await writeFile(join(dir,'final.wx.html'),'<p>正文</p>'); return '{"title":"稿件"}';
+  },runPublish:async () => ({mediaId:'uploaded-media',images:0})});
+  const {operations,storage,clock,choose,kernel} = run;
+  storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','host','host','',1)").run();
+  operations.setPublishHost('wechat','host');
+  operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  choose((await operations.topicRound('wechat')).report.reportId,'topic-1');
+  await operations.writeChosenDrafts();
+  choose(kernel.departmentReports('owner',0).at(-1).reportId,'publish');
+  await operations.publishApproved();
+  const upload = operations.overview().publications[0];
+  assert.equal(upload.phase,'draft_uploaded');
+  assert.equal(upload.publicArticle,null);
+  clock.value = at('2026-11-26T02:15:00Z');
+  const subject = {projectId:'wechat',draftId:upload.draftId,accountId:'demo',articleId:'123_1'};
+  const request = {...subject,publishedAt:clock.value,cohort:'news',evidence:manualEvidence(subject,clock.value,'uploaded-media')};
+  assert.equal(operations.followup.link({...request,evidence:manualEvidence(subject,clock.value,'wrong-media')}),false);
+  assert.throws(() => operations.followup.link({...subject,publishedAt:clock.value,cohort:'news'}));
+  assert.equal(operations.followup.link(request),true);
+  assert.equal(operations.followup.link(request),true);
+  assert.equal(operations.overview().publications[0].phase,'public_published');
+  assert.equal(operations.overview().publications[0].publicArticle.evidenceAssurance,'owner_attested');
+  const windows = operations.followup.reviews().sort((a,b)=>a.dueAt-b.dueAt);
+  assert.deepEqual(windows.map(w=>[w.windowKind,w.periodDays,w.hours]),[['calendar',1,24],['calendar',3,72],['calendar',7,168]]);
+  assert.equal(windows[0].dueAt,at('2026-11-26T16:00:00Z'));
+  assert.equal(windows[0].statDate,'2026-11-26');
+  assert.match(windows[0].windowLabel,/自然日/);
+  assert.equal(windows[0].dueAt-clock.value,13.75*3600000,'this is explicitly a calendar boundary, not an elapsed 24-hour measurement');
+  assert.equal(windows.some(w=>w.hours===6),false);
+  storage.db.prepare("UPDATE projects SET state='active' WHERE id='wechat'").run();
+  storage.db.prepare("INSERT INTO wechat_article_read_grants VALUES ('owner','wechat','demo',1,NULL)").run();
+  clock.value=windows[0].dueAt;
+  const reader = {accountId:'demo',read:async date => {
+    assert.equal(date,'2026-11-26');
+    return {status:'observed',sourceDigest:'b'.repeat(64),snapshot:{endpoint:'datacube/getarticletotaldetail',freshness:'current',
+      articles:[{articleId:'123_1',title:'稿件',publicUrl:null,days:[{on:'2026-11-26',readUsers:0}]}]}};
+  }};
+  assert.equal(await operations.followup.due(reader),true);
+  const measured = operations.followup.reviews().find(w=>w.periodDays===1);
+  assert.deepEqual([measured.state,measured.reads,measured.evidence],['observed',0,'b'.repeat(64)]);
+});
+
+test('external publication evidence must resolve a stored observation with matching identities', async t => {
+  const {operations,storage,clock} = await setup(t);
+  const publishedAt = clock.value-86400000;
+  storage.db.prepare("INSERT INTO draft_approvals VALUES ('owner','approved','digest','host')").run();
+  storage.db.prepare("INSERT INTO operations_publications VALUES ('owner','draft','wechat','approved','published','host','media',1,1,'uploaded',0)").run();
+  const subject = {projectId:'wechat',draftId:'draft',accountId:'demo',articleId:'123_1'};
+  const request = {...subject,publishedAt,cohort:'news',evidence:{kind:'external',reference:'wechat-read:99',
+    receipt:{accountId:'demo',articleId:'123_1',publishedAt,mediaId:'media'}}};
+  assert.equal(operations.followup.link(request),false);
+  const snapshot = {endpoint:'datacube/getarticletotaldetail',freshness:'current',articles:[{articleId:'123_1',title:'observed',publicUrl:null,days:[]}]};
+  storage.db.prepare("INSERT INTO wechat_article_read_grants VALUES ('owner','wechat','demo',1,NULL)").run();
+  storage.db.prepare(`INSERT INTO wechat_article_reads(sequence,owner_id,project_id,account_id,published_on,revision,captured_at,source_digest,snapshot_digest,snapshot)
+    VALUES (99,'owner','wechat','demo','2026-11-25',1,?,'source-digest','snapshot-digest',?)`).run(clock.value,JSON.stringify(snapshot));
+  assert.equal(operations.followup.link(request),true);
+  assert.equal(operations.followup.publication('draft').evidenceAssurance,'source_identity_verified');
+  assert.equal(operations.followup.publication('draft').sourceDigest,'source-digest');
+  assert.equal(operations.followup.link({...request,articleId:'456_1'}),false);
+  storage.db.prepare("INSERT INTO operations_publications VALUES ('owner','another-draft','wechat','approved','published','host','media',1,1,'uploaded',0)").run();
+  assert.equal(operations.followup.link({...request,draftId:'another-draft'}),false);
+  assert.equal(storage.db.prepare("SELECT 1 FROM article_publication_evidence WHERE owner_id='owner' AND draft_id='another-draft'").get(),undefined);
+});
+
+test('legacy article attestation exposes its immutable identity and preserves elapsed windows and readings on replay', async t => {
+  const {operations,storage,clock} = await setup(t);
+  const publishedAt = clock.value-4*86400000;
+  storage.db.prepare("INSERT INTO draft_approvals VALUES ('owner','approved','digest','host')").run();
+  storage.db.prepare("INSERT INTO operations_publications VALUES ('owner','draft','wechat','approved','published','host','media',1,1,'uploaded',0)").run();
+  storage.db.prepare('INSERT INTO article_links VALUES (?,?,?,?,?,?,?,?)')
+    .run('owner','wechat','draft','digest','demo','123_1',publishedAt,'legacy-cohort');
+  storage.db.prepare("INSERT INTO article_windows VALUES ('owner','draft',6,?,'observed',23,'legacy-source',?,NULL)")
+    .run(publishedAt+6*3600000,publishedAt+6*3600000);
+  for (const hours of [24,72]) storage.db.prepare("INSERT INTO article_windows VALUES ('owner','draft',?,?,'pending',NULL,NULL,NULL,?)")
+    .run(hours,publishedAt+hours*3600000,clock.value);
+  const originalLink = storage.db.prepare('SELECT * FROM article_links').all();
+  const originalWindows = storage.db.prepare('SELECT * FROM article_windows ORDER BY hours').all();
+  const old = operations.followup.publication('draft');
+  assert.deepEqual([old.accountId,old.articleId,old.publishedAt,old.cohort,old.windowPolicy,old.legacyAssociation],
+    ['demo','123_1',publishedAt,'legacy-cohort','elapsed',true]);
+  assert.equal(operations.overview().publications[0].phase,'draft_uploaded');
+  const subject = {projectId:'wechat',draftId:'draft',accountId:old.accountId,articleId:old.articleId};
+  const request = {...subject,publishedAt:old.publishedAt,cohort:old.cohort,windowPolicy:old.windowPolicy,
+    evidence:manualEvidence(subject,publishedAt,'media')};
+  assert.equal(operations.followup.link({...request,windowPolicy:'calendar'}),false);
+  assert.equal(operations.followup.link(request),true);
+  const evidence = storage.db.prepare('SELECT * FROM article_publication_evidence').all();
+  clock.value += 86400000;
+  assert.equal(operations.followup.link(request),true);
+  assert.equal(operations.followup.link({...request,windowPolicy:'calendar'}),false);
+  assert.equal(operations.followup.link({...request,cohort:'different-cohort'}),false);
+  assert.deepEqual(storage.db.prepare('SELECT * FROM article_links').all(),originalLink);
+  assert.deepEqual(storage.db.prepare('SELECT * FROM article_windows ORDER BY hours').all(),originalWindows);
+  assert.deepEqual(storage.db.prepare('SELECT * FROM article_publication_evidence').all(),evidence);
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM article_window_specs').get().n,0);
+  assert.deepEqual(operations.followup.reviews().map(row=>row.windowKind),['elapsed','elapsed','elapsed']);
+  const publication = operations.overview().publications[0];
+  assert.equal(publication.phase,'public_published');
+  assert.equal(publication.publicArticle.cohort,'legacy-cohort');
+  assert.equal(publication.publicArticle.windowPolicy,'elapsed');
+  assert.equal(publication.publicArticle.legacyAssociation,false);
 });

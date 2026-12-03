@@ -82,6 +82,7 @@ test('each department step keeps its own agent, with defaults and only supported
   const { roster } = await setup(t);
   assert.equal(roster.chosen('operations.topics'), 'claude');
   assert.equal(roster.chosen('operations.writer'), 'claude');
+  assert.equal(roster.chosen('operations.reviewer'), 'codex');
   assert.equal(roster.chosen('engineering'), 'codex');
   assert.equal(roster.chosen('secretary'), 'dsh');
   assert.equal(roster.assign({ role: 'operations.topics', agent: 'codex' }), true);
@@ -120,6 +121,7 @@ test('quota is read in the background, cached, and never for DSH', async t => {
   assert.equal(reads.length, 4);
   assert.deepEqual(second.roles.map(role => [role.role, role.agent, role.wired]), [
     ['secretary', 'dsh', true], ['operations.topics', 'claude', true], ['operations.writer', 'claude', true],
+    ['operations.reviewer', 'codex', true],
     ['engineering', 'codex', true], ['lab', 'claude', false]]);
 });
 
