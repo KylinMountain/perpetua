@@ -2,6 +2,8 @@ name: Adapters P3
 'on':
   pull_request:
   workflow_dispatch:
+  # release.yml runs this before packaging.
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -20,5 +22,5 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/dsh" --ignore-scripts --no-save @deepseek-ai/dsh@0.2.1-alpha.2
           npm install --prefix "$RUNNER_TEMP/claude" --ignore-scripts --no-save @anthropic-ai/claude-code@2.1.332
           node "$RUNNER_TEMP/claude/node_modules/@anthropic-ai/claude-code/install.cjs"
-          PERPETUAL_TEST_DSH_BIN="$RUNNER_TEMP/dsh/node_modules/.bin/dsh" \
-          PERPETUAL_TEST_CLAUDE_BIN="$RUNNER_TEMP/claude/node_modules/.bin/claude" pnpm test
+          PERPETUA_TEST_DSH_BIN="$RUNNER_TEMP/dsh/node_modules/.bin/dsh" \
+          PERPETUA_TEST_CLAUDE_BIN="$RUNNER_TEMP/claude/node_modules/.bin/claude" pnpm test

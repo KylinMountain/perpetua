@@ -1,4 +1,4 @@
-export const name = 'perpetual-dsh-bridge';
+export const name = 'perpetua-dsh-bridge';
 export const inject = ['tools'];
 
 const text = {type: 'string'};
@@ -9,10 +9,10 @@ export function apply(ctx, config) {
   const origin = new URL(config?.origin);
   if (origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1' || !origin.port ||
       origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) {
-    throw new Error('Perpetual bridge requires an explicit loopback HTTP origin');
+    throw new Error('Perpetua bridge requires an explicit loopback HTTP origin');
   }
-  const token = process.env.PERPETUAL_DSH_BRIDGE_TOKEN;
-  if (typeof token !== 'string' || token.length < 24) throw new Error('Missing Perpetual bridge token');
+  const token = process.env.PERPETUA_DSH_BRIDGE_TOKEN;
+  if (typeof token !== 'string' || token.length < 24) throw new Error('Missing Perpetua bridge token');
   const endpoint = new URL('/api/dsh/v1', origin);
   const shutdown = new AbortController();
   async function request(params, signal, proposal) {
@@ -27,7 +27,7 @@ export function apply(ctx, config) {
     });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error('Perpetual bridge returned HTTP ' + response.status);
+      throw new Error('Perpetua bridge returned HTTP ' + response.status);
     }
     return response.json();
   }
@@ -37,8 +37,8 @@ export function apply(ctx, config) {
     render: (_args, value) => [{type: 'text', text: JSON.stringify(value)}],
   };
   const removeProposal = ctx.tools.register({
-    name: 'perpetual_propose',
-    description: 'Propose a task in the configured Perpetual project. Use a stable eventId for retries. The operator must authorize the proposal separately.',
+    name: 'perpetua_propose',
+    description: 'Propose a task in the configured Perpetua project. Use a stable eventId for retries. The operator must authorize the proposal separately.',
     parameters: object({
       eventId: text,
       task: object({
@@ -51,8 +51,8 @@ export function apply(ctx, config) {
     execute: (args, execution) => request(args, execution.signal, true),
   });
   const removeStatus = ctx.tools.register({
-    name: 'perpetual_status',
-    description: 'Look up the current status of a proposal previously sent through this Perpetual bridge.',
+    name: 'perpetua_status',
+    description: 'Look up the current status of a proposal previously sent through this Perpetua bridge.',
     parameters: object({eventId: text}, ['eventId']),
     output,
     execute: (args, execution) => request(args, execution.signal, false),

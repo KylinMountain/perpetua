@@ -4271,14 +4271,14 @@ An always-on, goal-driven Super Agent built on DeepSeek Harness, designed to aut
 <!-- turn 8 -->
 
 You said:
-可以啊，我觉得可以转成项目还是干，就这个 Perpetual 就可以，但是底下这个模块不需要叫什么 Perpetual Core，就是 Core Governance One Time 之类。
+可以啊，我觉得可以转成项目还是干，就这个 Perpetua 就可以，但是底下这个模块不需要叫什么 Perpetua Core，就是 Core Governance One Time 之类。
 ChatGPT said:
 
-正式确定项目名称为 Perpetual，不是 Perpetua。
+正式确定项目名称为 Perpetua，不是 Perpetua。
 
 模块命名也统一采用简洁的领域名称，不重复添加项目名前缀。我理解你说的 One Time 是 Runtime。
 
-Perpetual
+Perpetua
 
 The Always-On Super Agent
 
@@ -4289,7 +4289,7 @@ Keep your ideas moving forward.
 初步采用以下目录结构：
 
 Plain text
-perpetual/
+perpetua/
 ├── packages/
 │   ├── core/
 │   ├── governance/
@@ -4389,19 +4389,19 @@ P0–P5 里程碑及验收标准
 
 项目的核心原则：模型负责思考与提议，治理内核负责约束与裁决，执行 Agent 负责具体工作。
 
-Perpetual 将成为独立的开源项目，而不是简单的 DSH 插件集合。
+Perpetua 将成为独立的开源项目，而不是简单的 DSH 插件集合。
 
-关于转成 ChatGPT 项目，目前我无法直接创建 Projects 并迁移当前对话。你可以在侧边栏新建一个名为 Perpetual 的项目，然后通过当前对话菜单选择「移至项目」。
+关于转成 ChatGPT 项目，目前我无法直接创建 Projects 并迁移当前对话。你可以在侧边栏新建一个名为 Perpetua 的项目，然后通过当前对话菜单选择「移至项目」。
 
-之后我们就在 Perpetual 项目中持续推进，从源码级技术调研正式开始。
+之后我们就在 Perpetua 项目中持续推进，从源码级技术调研正式开始。
 
 <!-- turn 9 -->
 
 You said:
-已经转移到一个perpetual的项目里了
+已经转移到一个perpetua的项目里了
 ChatGPT said:
 
-好，那我们正式启动 Perpetual 项目。后续在这里集中推进产品设计、技术调研、架构设计和开发实施。
+好，那我们正式启动 Perpetua 项目。后续在这里集中推进产品设计、技术调研、架构设计和开发实施。
 
 当前阶段：P0 — Research & Design
 
@@ -4511,14 +4511,14 @@ DeepSeek Harness、Super Agent Prototype、Paperclip、Multica、Orca、Octop。
 
 第二，前沿 Agent 架构研究。
 
-结合 DeepSeek Super Agent、Anthropic Always-On Agents、OpenAI Harness Engineering 等技术文章，建立 Perpetual 自己的架构设计依据。
+结合 DeepSeek Super Agent、Anthropic Always-On Agents、OpenAI Harness Engineering 等技术文章，建立 Perpetua 自己的架构设计依据。
 
 第三，确定我们的核心创新。
 
 长期目标驱动、项目组合经营、确定性治理、资源约束、注意力管理，以及基于真实证据的成果评价。
 
 当前项目状态
-Perpetual
+Perpetua
 P0 设计阶段
 The Always-On Super Agent
 
@@ -4540,16 +4540,16 @@ GitHub 仓库初始化
 
 目前尚未初始化代码仓库，也没有锁定技术栈和模块边界。这些都应该由 P0 的研究结果决定。
 
-下一步直接开展源码级调研。 不再停留于产品介绍，而是深入各个参考工程的目录结构、核心实现、运行机制、依赖关系及代码复用可行性，为 Perpetual 建立真正可落地的技术基础。
+下一步直接开展源码级调研。 不再停留于产品介绍，而是深入各个参考工程的目录结构、核心实现、运行机制、依赖关系及代码复用可行性，为 Perpetua 建立真正可落地的技术基础。
 
 <!-- turn 10 -->
 
 You said:
 好 开始吧
 ChatGPT said:
-Perpetual · P0 技术调研
+Perpetua · P0 技术调研
 
-本阶段的目标是确定哪些能力直接继承 DSH，哪些可以复用其他开源项目的实现，哪些必须由 Perpetual 自主开发。
+本阶段的目标是确定哪些能力直接继承 DSH，哪些可以复用其他开源项目的实现，哪些必须由 Perpetua 自主开发。
 
 先确立三个架构约束：
 
@@ -4577,7 +4577,7 @@ DSH Super Agent 的价值不仅在于 DSH 集成，而在于它已经建立了�
 
 	
 
-Perpetual 处理方式
+Perpetua 处理方式
 
 
 
@@ -4874,7 +4874,7 @@ Worker 默认以操作者的系统用户身份执行命令。
 GitHub
 +2
 
-Perpetual 可以继承它的授权与事件模型，但不能直接把现有 Worker 的安全机制视为生产级能力。
+Perpetua 可以继承它的授权与事件模型，但不能直接把现有 Worker 的安全机制视为生产级能力。
 
 2. Paperclip：异构 Agent 执行与控制平面
 
@@ -4924,7 +4924,7 @@ adapter/
 特别值得注意的是，当前 Claude Code 和 Codex Adapter 还支持在满足条件时使用 ACP 引擎，获取更丰富的结构化运行事件。
 GitHub
 
-这意味着 Perpetual 的 Codex 和 Claude Code 管理能力，可以优先研究如何移植 Paperclip 的实现，而不是从零解析各种 CLI 输出格式。
+这意味着 Perpetua 的 Codex 和 Claude Code 管理能力，可以优先研究如何移植 Paperclip 的实现，而不是从零解析各种 CLI 输出格式。
 
 不过，需要进一步检查 Adapter 对 Paperclip 数据库、执行上下文及内部 API 的耦合程度，才能决定直接引用、抽取代码还是重新实现接口。
 
@@ -4932,7 +4932,7 @@ GitHub
 
 来源：Multica GitHub
 
-这次调研发现一个会直接影响 Perpetual 开源路线的问题。
+这次调研发现一个会直接影响 Perpetua 开源路线的问题。
 
 Multica 并非标准 Apache 2.0 授权，而是基于 Apache 2.0 附加额外限制的 Multica License。
 
@@ -4948,9 +4948,9 @@ Multica 作为设计参考，但暂时禁止直接迁移其源代码。
 Multica Daemon 负责发现本地已安装的 Agent CLI、向服务端注册运行环境、领取任务以及执行工作。它还提供多 Profile 隔离和操作系统服务管理。
 GitHub
 
-这些设计对于未来 Perpetual 的多机器部署很有价值。
+这些设计对于未来 Perpetua 的多机器部署很有价值。
 
-Perpetual Control Plane
+Perpetua Control Plane
 
 目标、治理、调度、执行记录
 
@@ -4972,7 +4972,7 @@ Daemon
 
 Codex / CC
 
-Perpetual 未来可以实现的分布式执行模式，不依赖 Multica 本身。
+Perpetua 未来可以实现的分布式执行模式，不依赖 Multica 本身。
 
 不过，第一版不应该引入分布式执行复杂度。先支持单机，再验证远程 Worker。
 
@@ -5045,7 +5045,7 @@ Decision Gate
 其编排机制目前仍属于实验性功能。
 Orca Docs
 
-其中 Task 与 Dispatch 的分离，我认为必须引入 Perpetual。
+其中 Task 与 Dispatch 的分离，我认为必须引入 Perpetua。
 
 例如，一个开发任务第一次交给 Codex 执行失败了，然后交给 Claude Code 重试。逻辑任务不应该重新创建，但两次运行必须独立记录。
 
@@ -5339,7 +5339,7 @@ Octop / Paperclip
 
 	
 
-Perpetual
+Perpetua
 
 	
 
@@ -5352,7 +5352,7 @@ Perpetual
 
 	
 
-Perpetual
+Perpetua
 
 	
 
@@ -5365,7 +5365,7 @@ Perpetual
 
 	
 
-Perpetual
+Perpetua
 
 	
 
@@ -5378,7 +5378,7 @@ Perpetual
 
 	
 
-Perpetual
+Perpetua
 
 	
 
@@ -5391,7 +5391,7 @@ Perpetual
 
 	
 
-Perpetual
+Perpetua
 
 	
 
@@ -5474,17 +5474,17 @@ Orca
 
 暂不迁移代码
 
-Perpetual 自身推荐采用 MIT License，但尚未正式锁定。
+Perpetua 自身推荐采用 MIT License，但尚未正式锁定。
 
 任何第三方代码引入时，都应该记录来源仓库、Commit SHA、原始文件路径、许可证、版权声明和修改内容。
 
 不能把开源仓库简单当作无约束的代码素材库。
 
-7. Perpetual Architecture v0.1
+7. Perpetua Architecture v0.1
 
 经过第一轮调研，我建议进一步精简架构。
 
-Perpetual
+Perpetua
 Goal-driven · Always-on · Governed
 
 Web
@@ -5560,9 +5560,9 @@ SQLite WAL · Artifacts · Audit Events · Memory
 
 这里不再将 Scheduler、Memory 等过早拆成独立服务。第一版采用模块化单体架构，保持清晰的职责边界即可。
 
-8. Perpetual 的核心领域模型
+8. Perpetua 的核心领域模型
 
-我认为 Perpetual 与其他 Agent 编排平台最大的区别，是必须建立从长期目标到实际成果的完整关联。
+我认为 Perpetua 与其他 Agent 编排平台最大的区别，是必须建立从长期目标到实际成果的完整关联。
 
 Idea
 
@@ -5783,7 +5783,7 @@ Paperclip Budget → Enforcement
 
 本轮调研已经确认了架构方向和 Multica 的许可证风险，但仍然属于公开文档、仓库结构及源码入口级研究。尚未 Clone 全部仓库、逐函数检查实现、锁定 Commit 或执行测试，因此不能将上面的复用策略视为最终结论，也尚未将正式文档提交到 GitHub。
 
-Perpetual 的技术方向已经初步确定：继承 DSH 的自治工作机制，吸收 Paperclip 的异构执行能力，自研以长期目标为中心的 Governance 与 Core。
+Perpetua 的技术方向已经初步确定：继承 DSH 的自治工作机制，吸收 Paperclip 的异构执行能力，自研以长期目标为中心的 Governance 与 Core。
 
 <!-- turn 11 -->
 
@@ -5791,11 +5791,11 @@ You said:
 需要搞rust吗？方便后面搞桌面？还是ts
 ChatGPT said:
 
-我建议 Perpetual 采用 TypeScript 为主、Rust 按需引入的技术路线。 不需要为了未来支持桌面端，现在就用 Rust 编写整个系统。
+我建议 Perpetua 采用 TypeScript 为主、Rust 按需引入的技术路线。 不需要为了未来支持桌面端，现在就用 Rust 编写整个系统。
 
 但桌面端确实应该从第一天就纳入架构考虑。
 
-一、Rust 和 TypeScript 在 Perpetual 中的适用性
+一、Rust 和 TypeScript 在 Perpetua 中的适用性
 
 维度
 
@@ -5937,15 +5937,15 @@ MVP 开发效率
 
 相对较低
 
-Perpetual 的主要工作负载是事件处理、数据库操作、网络通信、Agent 调度以及外部进程管理，而不是高性能计算。
+Perpetua 的主要工作负载是事件处理、数据库操作、网络通信、Agent 调度以及外部进程管理，而不是高性能计算。
 
 因此，Rust 带来的性能收益，在第一阶段并不是核心竞争力。
 
 二、我更倾向于 Tauri + TypeScript
 
-未来桌面端可以采用 Tauri 2，将 TypeScript 实现的 Perpetual 服务作为独立 Sidecar 运行。
+未来桌面端可以采用 Tauri 2，将 TypeScript 实现的 Perpetua 服务作为独立 Sidecar 运行。
 
-Perpetual Desktop
+Perpetua Desktop
 
 React + TypeScript
 
@@ -5955,7 +5955,7 @@ Tauri · Rust
 
 系统托盘、原生通知、开机启动、系统集成
 Local API / IPC
-Perpetual Daemon
+Perpetua Daemon
 TypeScript / Node.js · 独立常驻服务
 
 Core
@@ -5978,7 +5978,7 @@ Claude Code
 
 关闭桌面窗口不影响后台 Agent 持续工作。
 
-这个架构的优势是同一套 Perpetual Core 可以支持四种使用方式：
+这个架构的优势是同一套 Perpetua Core 可以支持四种使用方式：
 
 DSH Bundle
 DeepSeek 生态原生入口
@@ -5996,13 +5996,13 @@ Headless
 
 这个比选择 Rust 还是 TypeScript 更重要。
 
-Perpetual 是一个 Always-On Agent，不能依赖桌面窗口存活，也不能依赖某个 DSH Session 存活。
+Perpetua 是一个 Always-On Agent，不能依赖桌面窗口存活，也不能依赖某个 DSH Session 存活。
 
 例如：
 
-Mac mini 上运行 Perpetual Daemon。
+Mac mini 上运行 Perpetua Daemon。
 
-MacBook 上安装 Perpetual Desktop。
+MacBook 上安装 Perpetua Desktop。
 
 手机通过 Web 或 IM 查看项目进展。
 
@@ -6015,7 +6015,7 @@ MacBook 上安装 Perpetual Desktop。
 采用 Monorepo，但允许多语言共存。
 
 Plain text
-perpetual/
+perpetua/
 ├── apps/
 │   ├── daemon/          # TypeScript
 │   ├── cli/             # TypeScript
@@ -6171,7 +6171,7 @@ Web 与桌面端共享 UI
 SQLite WAL
 本地持久化、事务、状态恢复
 
-我的建议是将以下四条写入 Perpetual 的架构决策记录：
+我的建议是将以下四条写入 Perpetua 的架构决策记录：
 
 DSH Native：原生融入 DeepSeek 生态。
 
@@ -6183,7 +6183,7 @@ Rust Where Necessary：仅在系统级能力需要时引入 Rust。
 
 目前仍需通过 P0 实验验证 DSH Bundle 与独立 Daemon 的集成方式，以及 Node.js Sidecar 的跨平台打包和升级机制。
 
-不过，技术路线不必因此阻塞。先用 TypeScript 实现最小可信闭环，未来增加 Rust 桌面端，不需要重写整个 Perpetual。
+不过，技术路线不必因此阻塞。先用 TypeScript 实现最小可信闭环，未来增加 Rust 桌面端，不需要重写整个 Perpetua。
 
 <!-- turn 12 -->
 
@@ -6192,15 +6192,15 @@ You said:
 可以 那就开始吧 文档都要落地 也需要git commit
 ChatGPT said:
 
-可以。此次先建立 Perpetual 的正式工程基线，将此前讨论的产品定位、架构原则、技术选型、治理机制和实施路线全部落到 Markdown 文档中，并纳入 Git 版本管理。
+可以。此次先建立 Perpetua 的正式工程基线，将此前讨论的产品定位、架构原则、技术选型、治理机制和实施路线全部落到 Markdown 文档中，并纳入 Git 版本管理。
 
-第一笔提交采用 docs: establish Perpetual architecture and project baseline。尚未验证的第三方实现与技术假设会明确标记，不会当作已完成的能力。
+第一笔提交采用 docs: establish Perpetua architecture and project baseline。尚未验证的第三方实现与技术假设会明确标记，不会当作已完成的能力。
 
 1. Git 初始提交已完成
 Initial Commit
 成功
 
-docs: establish Perpetual architecture and project baseline
+docs: establish Perpetua architecture and project baseline
 
 Commit: 3ddda97a7606d3a26fd73b6c3e9dd42ffb61b7af
 分支
@@ -6212,7 +6212,7 @@ main
 Working tree clean · Git Bundle 验证通过
 2. 已落地的文档
 Plain text
-perpetual/
+perpetua/
 ├── README.md
 ├── THIRD_PARTY_NOTICES.md
 ├── .gitignore
@@ -6234,23 +6234,23 @@ perpetual/
 
 3. 工程文件下载
 
-perpetual.bundle⁠
+perpetua.bundle⁠
 
 完整 Git 仓库，包含提交历史，推荐使用
 
-perpetual.tar.gz⁠
+perpetua.tar.gz⁠
 
 普通工程文件压缩包，不含 Git 历史
 
 下载 Bundle 后，可以直接恢复仓库：
 
 Bash
-git clone perpetual.bundle perpetual
-cd perpetual
+git clone perpetua.bundle perpetua
+cd perpetua
 git log --oneline
 4. 后续 Git 提交规范
 
-Perpetual 后续采用小步提交，每项可独立验证的工作对应一个 Commit。
+Perpetua 后续采用小步提交，每项可独立验证的工作对应一个 Commit。
 
 前缀
 
@@ -6331,7 +6331,7 @@ research:
 
 下一步将开展参考工程的函数级源码审计，以及 DSH Bundle 与独立 Daemon 的最小集成实验。
 
-你可以在 GitHub 上创建一个 KylinMountain/perpetual 仓库，把地址发给我。 后续我们就以远程仓库为工程事实来源，而不是仅依赖 ChatGPT 对话中的设计记录。
+你可以在 GitHub 上创建一个 KylinMountain/perpetua 仓库，把地址发给我。 后续我们就以远程仓库为工程事实来源，而不是仅依赖 ChatGPT 对话中的设计记录。
 
 <!-- turn 13 -->
 
@@ -6343,13 +6343,13 @@ ChatGPT said:
 
 你只需要打开：
 
-创建 Perpetual GitHub 仓库
+创建 Perpetua GitHub 仓库
 
 建议配置：
 
 Owner：KylinMountain
 
-Repository name：perpetual
+Repository name：perpetua
 
 Description：An always-on, goal-driven Super Agent with deterministic governance.
 
@@ -6366,7 +6366,7 @@ You said:
 思考了 1m 19s
 ChatGPT said:
 
-已经确认 KylinMountain/perpetual 创建成功。
+已经确认 KylinMountain/perpetua 创建成功。
 
 仓库类型：Public
 
@@ -6380,19 +6380,19 @@ GitHub 写入权限：已确认
 
 GitHub 文档提交成功
 
-Perpetual · Initial Baseline
+Perpetua · Initial Baseline
 
 已提交
 
 Commit 1
 
-docs: initialize Perpetual
+docs: initialize Perpetua
 
 8d4743e
 
 Commit 2
 
-docs: establish Perpetual architecture and project baseline
+docs: establish Perpetua architecture and project baseline
 
 2d398fd
 
@@ -6514,7 +6514,7 @@ ADR-001
 
 后续工程约定
 
-从现在开始，以 GitHub 仓库作为 Perpetual 的唯一工程事实来源。
+从现在开始，以 GitHub 仓库作为 Perpetua 的唯一工程事实来源。
 
 所有架构决策必须落地文档。
 
@@ -6538,7 +6538,7 @@ ChatGPT said:
 
 继续推进 P0。这次重点是 DSH Super Agent 和 Paperclip 的源码审计，而不是再增加一轮概念设计。
 
-研究结果将按固定源码版本、实际文件路径、调用链、依赖关系和复用风险记录，并提交到 Perpetual 的 GitHub 仓库。
+研究结果将按固定源码版本、实际文件路径、调用链、依赖关系和复用风险记录，并提交到 Perpetua 的 GitHub 仓库。
 
 本轮遇到一个需要明确的执行限制：目前尚未实际读取两个参考仓库的源码，因此不能宣称源码审计已经完成，也没有生成新的 Git Commit。
 
@@ -6775,7 +6775,7 @@ src/executor/dsh.ts
 
 src/executor/background.ts
 
-已经读取的领域文档和部分源码揭示了三个值得 Perpetual 借鉴的设计：
+已经读取的领域文档和部分源码揭示了三个值得 Perpetua 借鉴的设计：
 
 授权与上下文分离：接收到消息不代表获得新的执行权限。
 
@@ -6822,7 +6822,7 @@ You said:
 思考了 23s
 ChatGPT said:
 
-继续沿 DSH 的 Intake → Eval → Ticket → Assignment → Executor 调用链研究，重点确定哪些模块可以直接复用，哪些必须为 Perpetual 的多项目、目标驱动和预算治理重新设计。
+继续沿 DSH 的 Intake → Eval → Ticket → Assignment → Executor 调用链研究，重点确定哪些模块可以直接复用，哪些必须为 Perpetua 的多项目、目标驱动和预算治理重新设计。
 
 P0.1：DSH 源码审计
 
@@ -6845,7 +6845,7 @@ DSH 设计
 
 	
 
-Perpetual 处理方式
+Perpetua 处理方式
 
 
 
@@ -6933,7 +6933,7 @@ P0.2：Paperclip 源码审计
 
 第一，Paperclip 的 Adapter 并不是简单的 CLI 封装。 它包含认证管理、远程执行环境、Session 恢复、用量统计、限额错误分类、进程管理及沙箱配置等大量工程逻辑。直接复制整个 Adapter 会引入较多 Paperclip 内部依赖，因此更适合优先评估协议解析、参数构造和错误分类模块。
 
-第二，预算预留与最终执行授权是分开的。 budget-reservations.ts 中的 recheckRunBudgetReservationInTransaction 会在实际启动 Provider 前重新检查预算、取消状态、Agent 生命周期及执行所有权。这一点值得直接纳入 Perpetual 的治理规范：获得预算预留不等于永久获得执行权限。
+第二，预算预留与最终执行授权是分开的。 budget-reservations.ts 中的 recheckRunBudgetReservationInTransaction 会在实际启动 Provider 前重新检查预算、取消状态、Agent 生命周期及执行所有权。这一点值得直接纳入 Perpetua 的治理规范：获得预算预留不等于永久获得执行权限。
 
 本轮 Paperclip 研究尚未完成完整调用链审计，因此还没有提交对应研究文档。
 
@@ -7431,7 +7431,7 @@ You said:
 思考了 2m 5s
 ChatGPT said:
 
-这次直接从产品愿景出发，编写 Perpetual 的完整设计与实施规范，不以 DSH、Paperclip 或当前仓库的实现为设计基准。
+这次直接从产品愿景出发，编写 Perpetua 的完整设计与实施规范，不以 DSH、Paperclip 或当前仓库的实现为设计基准。
 
 文档采用自顶向下的设计顺序：产品定位 → 用户体验 → 领域模型 → 系统架构 → 自主经营机制 → 治理机制 → 运行时 → 实施路线 → 验收标准。
 

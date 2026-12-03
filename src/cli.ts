@@ -16,7 +16,7 @@ import { configureReportDelivery } from './report-delivery.js';
 import { Runner } from './runner.js';
 import { Store } from './store.js';
 
-const usage = `perpetual COMMAND
+const usage = `perpetua COMMAND
 
   employee start|command|status|audit|events
   project add ID WORKSPACE BUDGET_UNITS
@@ -44,12 +44,12 @@ const usage = `perpetual COMMAND
   run-once
   daemon [HTTP_PORT]
 
-Environment: PERPETUAL_DB, PERPETUAL_API_TOKEN, PERPETUAL_WORKERS, PERPETUAL_PLANNING_CATALOG,
-PERPETUAL_GIT_CHECK_PROJECTS,
-PERPETUAL_REPORT_WEBHOOK_URL, PERPETUAL_REPORT_WEBHOOK_TOKEN,
-PERPETUAL_DSH_BIN, PERPETUAL_CODEX_BIN, PERPETUAL_CLAUDE_BIN, PERPETUAL_ACP_BIN,
-PERPETUAL_CODEX_ACP_BIN, PERPETUAL_CLAUDE_ACP_BIN,
-PERPETUAL_DSH_BRIDGE_PROJECT, PERPETUAL_DSH_BRIDGE_TOKEN`;
+Environment: PERPETUA_DB, PERPETUA_API_TOKEN, PERPETUA_WORKERS, PERPETUA_PLANNING_CATALOG,
+PERPETUA_GIT_CHECK_PROJECTS,
+PERPETUA_REPORT_WEBHOOK_URL, PERPETUA_REPORT_WEBHOOK_TOKEN,
+PERPETUA_DSH_BIN, PERPETUA_CODEX_BIN, PERPETUA_CLAUDE_BIN, PERPETUA_ACP_BIN,
+PERPETUA_CODEX_ACP_BIN, PERPETUA_CLAUDE_ACP_BIN,
+PERPETUA_DSH_BRIDGE_PROJECT, PERPETUA_DSH_BRIDGE_TOKEN`;
 
 function numberArg(value: string | undefined, field: string, min = 0, max = Number.MAX_SAFE_INTEGER) {
   if (!value || !/^\d+$/.test(value)) throw new Error(`Invalid ${field}`);
@@ -63,7 +63,7 @@ async function daemon(store: Store, port: string | undefined): Promise<void> {
   const gitChecks = configuredGitChecks();
   const planningWorker = configurePlanningWorker(store);
   const reportDelivery = configureReportDelivery(store);
-  const count = numberArg(process.env.PERPETUAL_WORKERS ?? '1', 'worker count', 1, 16);
+  const count = numberArg(process.env.PERPETUA_WORKERS ?? '1', 'worker count', 1, 16);
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.once('SIGINT', stop);
@@ -71,13 +71,13 @@ async function daemon(store: Store, port: string | undefined): Promise<void> {
   let server: ReturnType<typeof http> | undefined;
   try {
     if (port !== undefined) {
-      const bridgeProject = process.env.PERPETUAL_DSH_BRIDGE_PROJECT;
-      const bridgeToken = process.env.PERPETUAL_DSH_BRIDGE_TOKEN;
+      const bridgeProject = process.env.PERPETUA_DSH_BRIDGE_PROJECT;
+      const bridgeToken = process.env.PERPETUA_DSH_BRIDGE_TOKEN;
       const bridge = bridgeProject !== undefined || bridgeToken !== undefined ? {
         projectId: required(bridgeProject, 'DSH bridge project', 128),
         token: required(bridgeToken, 'DSH bridge token'),
       } : undefined;
-      server = http(store, required(process.env.PERPETUAL_API_TOKEN, 'API token'),
+      server = http(store, required(process.env.PERPETUA_API_TOKEN, 'API token'),
         numberArg(port, 'port', 0, 65535), bridge);
       await once(server, 'listening');
       print({kind: 'daemon.listening', address: server.address()});
@@ -120,7 +120,7 @@ async function main([command, ...args]: string[]): Promise<void> {
     return;
   }
   if (command === 'employee') return employee(args);
-  const path = resolve(process.env.PERPETUAL_DB ?? join(homedir(), '.perpetual', 'state.sqlite'));
+  const path = resolve(process.env.PERPETUA_DB ?? join(homedir(), '.perpetua', 'state.sqlite'));
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const store = new Store(path);
   try {
@@ -224,7 +224,7 @@ async function main([command, ...args]: string[]): Promise<void> {
         await daemon(store, a);
         break;
       default:
-        throw new Error('Unknown command. Run perpetual --help.');
+        throw new Error('Unknown command. Run perpetua --help.');
     }
   } finally {
     store.close();

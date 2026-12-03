@@ -5,10 +5,10 @@ import { propose } from './planner.js';
 import type { Store } from './store.js';
 
 export function configurePlanningWorker(store: Store, env = process.env) {
-  const file = env.PERPETUAL_PLANNING_CATALOG;
+  const file = env.PERPETUA_PLANNING_CATALOG;
   if (!file) return undefined;
-  required(env.PERPETUAL_PLANNER_URL, 'PERPETUAL_PLANNER_URL');
-  required(env.PERPETUAL_PLANNER_MODEL, 'PERPETUAL_PLANNER_MODEL');
+  required(env.PERPETUA_PLANNER_URL, 'PERPETUA_PLANNER_URL');
+  required(env.PERPETUA_PLANNER_MODEL, 'PERPETUA_PLANNER_MODEL');
   const input: unknown = JSON.parse(readFileSync(file, 'utf8'));
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('Expected a planning catalog keyed by goal ID');

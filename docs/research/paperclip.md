@@ -2,7 +2,7 @@
 
 审计固定在 [629281b](https://github.com/paperclipai/paperclip/tree/629281b1e8a4bae014d682a99aa6cd790508414d)。根许可证为 MIT，版权归 Paperclip AI（2025）。本次查阅源码和协议，未运行其 PostgreSQL 集成套件或引入源码。
 
-| 边界 | 核对结果 | Perpetual 决定 |
+| 边界 | 核对结果 | Perpetua 决定 |
 |---|---|---|
 | 唤醒 | `heartbeat.ts` 的 `enqueueWakeup` 委托统一队列。运行前 issue checkout 检查任务归属。 | 写入持久 inbox，再由 worker 领取；调度器不直接调用 adapter。 |
 | 预算 | `budget-reservations.ts` 的 `reserveRunBudget` 锁定账务控制、run 及恢复归属，将已用额和未结算预留计入限额。唯一 run 预留记录阻止重复启动。 | 用 SQLite 写事务实现项目和组合预算；按 dispatch 预留，未知结果保留额度，结算与终态原子提交。 |

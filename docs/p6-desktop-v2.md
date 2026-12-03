@@ -200,7 +200,7 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
 - 采集与选题分离：采集端（例如 KnowLeaf）把 Owner 转发、收藏、分享的内容推给 Perpetua，Perpetua 只读自己库里的记录。
   - `POST /v1/reading-signals`：参数 `{signals:[{source, externalId, action, url, title?, text?, occurredAt}]}`，每批最多 500 条，可以重复推送。同一条记录再次推送时，补上之前缺的标题和正文。
   - `GET /v1/reading-signals?day=`：按 Owner 时区查某一天的记录。
-  - KnowLeaf 的适配在采集端，不在 daemon 里：`perpetual employee push-knowleaf KNOWLEAF_DB` 读取 KnowLeaf 收件端的库，再通过上面的接口推入。
+  - KnowLeaf 的适配在采集端，不在 daemon 里：`perpetua employee push-knowleaf KNOWLEAF_DB` 读取 KnowLeaf 收件端的库，再通过上面的接口推入。
 - 运营部时间表：`POST /v1/operations/schedule {projectId, time:"HH:MM"|null}`（CLI：`schedule-topics PROJECT_ID HH:MM|off`）。
   - 每天到点后跑一轮，只看一天：选最近一个早于今天、有记录、还没出过选题的日子。
   - 选题用哪个 agent 在设置里选（见下面的「Agent 设置」）。选题结果记为运营部的 `decision` 汇报，`urgency` 为 `now`。agent 没给出可用结果时，记一份 `blocked` 汇报。
@@ -210,10 +210,10 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
   - 写完报 `result`，失败或没生成 `final.md` 报 `blocked`。都不会发布。
 - Agent 设置：`GET /v1/agents`、`POST /v1/agents/assignments {role, agent|null}`、`POST /v1/agents/quota-refresh`。
   - 可配的步骤：秘书、运营部「选题」「写稿」、研发部「新会话」、实验室「想法验证」。目前每一步都可以选这三个 agent。DSH 没有真浏览器工具，写稿时只能用网页搜索和 HTTP 抓取采集信源，拿不到需要登录或脚本渲染的页面截图。
-  - 默认：秘书用 DSH，研发部新会话用 Codex，其余用 Claude Code。目前只支持这三个 agent，以后再加。`PERPETUA_TOPIC_AGENT` 仍可改选题的默认值。
+  - 默认：秘书用 DSH，研发部新会话用 Codex，其余用 Claude Code。目前只支持这三个 agent，以后再加。
   - 研发部的配置只是默认值。项目有可续接的会话（固定的或续接窗口内最近的）时，就在原会话里接着做，用那个会话自己的工具（Claude Code、Codex 或 DSH），研发部页面会标出来源。只有没有会话或会话已超出续接窗口时，「新开会话」才用这里选的 agent。
   - 选题和写稿按设置执行，研发部的设置决定新开会话的命令。秘书已接上 agent（见 P6.5）。想法验证还没有自动执行，它的设置先保存，界面注明「想法验证上线后生效」。下拉框只列 agent 名称，本机找不到的标「本机未找到」并不可选；额度只在上方 agent 列表里显示。
-  - 可执行文件：先看 `PERPETUA_AGENT_CLAUDE_BIN`、`PERPETUA_AGENT_CODEX_BIN`、`PERPETUA_AGENT_DSH_BIN`，再看旧的 `PERPETUA_WRITER_BIN`、`PERPETUA_TOPIC_AGENT_BIN`、`PERPETUA_CLAUDE_BIN`、`PERPETUA_CODEX_BIN`、`PERPETUA_DSH_TEXT_BIN`，都没有就在 `PATH` 里找，再找已安装应用包里自带的 CLI：DeepSeek Harness 的 `Contents/Resources/runtime/cli/bin/dsh`，ChatGPT 的 `Contents/Resources/codex-cli/bin/codex`。选中的 agent 本机找不到时，选题返回 `unavailable`，写稿报 `blocked`。
+  - 可执行文件：先看 `PERPETUA_AGENT_CLAUDE_BIN`、`PERPETUA_AGENT_CODEX_BIN`、`PERPETUA_AGENT_DSH_BIN`，没有就在 `PATH` 里找，再找已安装应用包里自带的 CLI：DeepSeek Harness 的 `Contents/Resources/runtime/cli/bin/dsh`，ChatGPT 的 `Contents/Resources/codex-cli/bin/codex`。选中的 agent 本机找不到时，选题返回 `unavailable`，写稿报 `blocked`。
   - DSH 会话由 DeepSeek Harness 桌面应用管理：它的 `desktop` profile 只能由应用启动，应用也只支持 `dsh://open` 这一个深链（把窗口调到前台）。所以研发部页面对 DSH 会话不生成 `dsh tui --resume` 命令，而是给出 `open 'dsh://open'`，并提示项目目录和会话 ID，由 Owner 在应用里继续。
   - DSH 自动执行用 `dsh --profile headless --patch <补丁> --json -`，任务从 stdin 读入，最后一行 `{type:"final", reason:{kind:"completed"}, text}` 就是结果；加 `--session-id` 可以续接已有会话。DSH 自带的 `headless` profile 关掉了本地凭据插件（`credentials: disabled: true`），默认只认环境变量 `DEEPSEEK_API_KEY`。Perpetua 每次运行都带一个补丁把它重新打开，这样直接用 Owner 在桌面应用里存的凭据，Perpetua 不接触 key。已在本机验证：单次任务、续接会话，以及用 DSH 对 11 月 25 日的 15 条收录出选题，都能跑通。
   - 额度：Claude Code 读 `claude -p /usage`，Codex 读 `app-server` 的 `account/rateLimits/read`，都显示 5 小时和本周两个窗口。这两种读取都不消耗模型调用。后台最多两分钟读一次。Codex 账号不能用时（例如工作区额度用完）单独标出。DSH 不显示额度。
@@ -296,11 +296,11 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
 
 ## 已接入的研发交付、调用预算与公众号复盘
 
-秘书和各部门调用 agent 的次数单独记录，不占项目任务的组合预算和项目预算。每个部门（秘书、研发部、运营部）可以在设置的 Agents 页设一个每天调用上限，按 Owner 时区零点重置；不设就不限。每次开始的调用都算当天一次，失败的也算（包括续接失败后的新会话）。项目暂停或停止后，它的选题、写稿和研发调用不再发起。供应商返回的 token 计数另存，缺少回执时保留未知。Codex 在 95% 用量处停止新调用，Claude 在额度耗尽时停止，两者需要新鲜的额度读数；DSH 没有额度接口，只受每天上限约束。用 `perpetual employee operations` 查看近期调用与回执。
+秘书和各部门调用 agent 的次数单独记录，不占项目任务的组合预算和项目预算。每个部门（秘书、研发部、运营部）可以在设置的 Agents 页设一个每天调用上限，按 Owner 时区零点重置；不设就不限。每次开始的调用都算当天一次，失败的也算（包括续接失败后的新会话）。项目暂停或停止后，它的选题、写稿和研发调用不再发起。供应商返回的 token 计数另存，缺少回执时保留未知。Codex 在 95% 用量处停止新调用，Claude 在额度耗尽时停止，两者需要新鲜的额度读数；DSH 没有额度接口，只受每天上限约束。用 `perpetua employee operations` 查看近期调用与回执。
 
 ### 授权研发交付
 
-对已激活的项目，用 `perpetual employee engineering-setup scope.json` 指定目标，可选地再指定一个 Node 验收测试文件。以下是示例配置。
+对已激活的项目，用 `perpetua employee engineering-setup scope.json` 指定目标，可选地再指定一个 Node 验收测试文件。以下是示例配置。
 
 ```json
 {"projectId":"demo","goal":"让示例程序打印文档中的结果","check":"test/example.test.mjs"}
@@ -312,16 +312,16 @@ Perpetua 只做独立验收。开始前记下验收文件的摘要；agent 结�
 
 ### 公众号核对与选题
 
-上传决定绑定文章标题、排版后的正文、所用本地图片和目标主机。稿件或目标主机变化会产生新的确认。上传后的 `mediaId` 标识草稿。人工群发后，通过 `perpetual employee article-published published.json` 关联正式文章；`draftId` 取自 `employee operations` 的 publications。时间为 Unix 毫秒，cohort 为 Owner 指定的可比栏目。以下数值为示例。
+上传决定绑定文章标题、排版后的正文、所用本地图片和目标主机。稿件或目标主机变化会产生新的确认。上传后的 `mediaId` 标识草稿。人工群发后，通过 `perpetua employee article-published published.json` 关联正式文章；`draftId` 取自 `employee operations` 的 publications。时间为 Unix 毫秒，cohort 为 Owner 指定的可比栏目。以下数值为示例。
 
 ```json
 {"projectId":"wechat","draftId":"ops-203","accountId":"my-account","articleId":"10001_1","publishedAt":1796256000000,"cohort":"每周工程笔记"}
 ```
 
-守护进程按发表后 6、24、72 小时复核。官方接口按中国自然日返回累计读数，只有窗口边界一致且文章、账号、统计日都匹配时才采用。窗口边界不匹配时标记缺数。可对应自然日的窗口遇到延迟或接口繁忙时按小时重查，最多到窗口结束后 24 小时。Owner 或其已授权的采集端可通过 `perpetual employee article-window reading.json` 或同一控制 API 补交对应时间截点的后台证据。相同回执可重复提交；冲突值会被拒绝。
+守护进程按发表后 6、24、72 小时复核。官方接口按中国自然日返回累计读数，只有窗口边界一致且文章、账号、统计日都匹配时才采用。窗口边界不匹配时标记缺数。可对应自然日的窗口遇到延迟或接口繁忙时按小时重查，最多到窗口结束后 24 小时。Owner 或其已授权的采集端可通过 `perpetua employee article-window reading.json` 或同一控制 API 补交对应时间截点的后台证据。相同回执可重复提交；冲突值会被拒绝。
 
 ```json
 {"projectId":"wechat","draftId":"ops-203","accountId":"my-account","articleId":"10001_1","hours":6,"windowEnd":1796277600000,"readUsers":0,"evidence":"后台导出记录 203-6h"}
 ```
 
-运营页展示各窗口状态。可比基线取同项目、同账号、同栏目、同窗口的较早文章，至少两篇有读数才计算中位数。低于基线时，下一次选题收到读数、基线和只改标题角度的实验建议。写稿中断会向秘书报告已有目录，核对后用 `perpetual employee retry-draft DRAFT_ID` 在新目录重写。
+运营页展示各窗口状态。可比基线取同项目、同账号、同栏目、同窗口的较早文章，至少两篇有读数才计算中位数。低于基线时，下一次选题收到读数、基线和只改标题角度的实验建议。写稿中断会向秘书报告已有目录，核对后用 `perpetua employee retry-draft DRAFT_ID` 在新目录重写。

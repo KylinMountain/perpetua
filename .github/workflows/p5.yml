@@ -1,7 +1,13 @@
 name: Desktop P5
 'on':
+  # The desktop shell rarely changes; release packages are built by release.yml when a version tag is pushed.
   pull_request:
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/p5.yml'
   workflow_dispatch:
+  # release.yml runs this before packaging, which also covers web and daemon changes skipped above.
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -30,20 +36,22 @@ jobs:
         working-directory: desktop
         run: |
           target=$(cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 | jq -r .target_directory)
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          next="${version%.*}.$(( ${version##*.} + 1 ))"
           pnpm dlx @tauri-apps/cli@2.13.0 bundle --bundles deb
-          initial=$(find "$target/release/bundle/deb" -name '*_0.1.0_*.deb' -print -quit)
+          initial=$(find "$target/release/bundle/deb" -name "*_${version}_*.deb" -print -quit)
           test -n "$initial"
           package=$(dpkg-deb -f "$initial" Package)
           sudo dpkg -i "$initial"
-          dpkg-query --show "$package" | grep -F '0.1.0'
-          pnpm dlx @tauri-apps/cli@2.13.0 bundle --bundles deb --config '{"version":"0.1.1"}'
-          upgrade=$(find "$target/release/bundle/deb" -name '*_0.1.1_*.deb' -print -quit)
+          dpkg-query --show "$package" | grep -F "$version"
+          pnpm dlx @tauri-apps/cli@2.13.0 bundle --bundles deb --config "{\"version\":\"$next\"}"
+          upgrade=$(find "$target/release/bundle/deb" -name "*_${next}_*.deb" -print -quit)
           test -n "$upgrade"
           sudo dpkg -i "$upgrade"
-          dpkg-query --show "$package" | grep -F '0.1.1'
+          dpkg-query --show "$package" | grep -F "$next"
           executable=$(dpkg -L "$package" | awk '/^\/usr\/bin\/[^/]+$/ { print; exit }')
           test -x "$executable"
-          printf 'PERPETUAL_DESKTOP_EXECUTABLE=%s\n' "$executable" >> "$GITHUB_ENV"
+          printf 'PERPETUA_DESKTOP_EXECUTABLE=%s\n' "$executable" >> "$GITHUB_ENV"
       - name: Open and close the native window while the daemon keeps serving
         working-directory: desktop
         run: |
@@ -64,8 +72,8 @@ jobs:
               sleep 0.25
             done
             curl -fsS "$origin/" | grep -F "<form id=\"connect\""
-            desktop_log="$RUNNER_TEMP/perpetual-desktop.log"
-            "$PERPETUAL_DESKTOP_EXECUTABLE" >"$desktop_log" 2>&1 &
+            desktop_log="$RUNNER_TEMP/perpetua-desktop.log"
+            "$PERPETUA_DESKTOP_EXECUTABLE" >"$desktop_log" 2>&1 &
             desktop=$!
             trap "kill $desktop $daemon 2>/dev/null || true" EXIT
             for attempt in {1..80}; do

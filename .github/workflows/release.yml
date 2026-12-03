@@ -1,0 +1,112 @@
+name: Release
+# Pushing a version tag such as v0.2.0 runs the full test suite, then builds the desktop packages on all three platforms
+# and attaches them to a draft GitHub release. The tag must match the version committed in the repository
+# (scripts/set-version.mjs updates it). The Owner reviews the draft and publishes it by hand. Packages are not
+# code-signed yet.
+'on':
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag against the committed versions
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # Windows installers only accept numeric versions, so pre-release suffixes are refused.
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME must look like v1.2.3"
+            exit 1
+          fi
+          for found in "package.json=$(jq -r .version package.json)" \
+            "desktop/src-tauri/tauri.conf.json=$(jq -r .version desktop/src-tauri/tauri.conf.json)" \
+            "desktop/src-tauri/Cargo.toml=$(sed -n 's/^version = "\(.*\)"$/\1/p' desktop/src-tauri/Cargo.toml | head -1)"; do
+            if [ "${found#*=}" != "$version" ]; then
+              echo "::error::${found%%=*} is at ${found#*=}, not $version. Run node scripts/set-version.mjs $version and commit first."
+              exit 1
+            fi
+          done
+  core:
+    needs: version
+    uses: ./.github/workflows/p1.yml
+  dsh:
+    needs: version
+    uses: ./.github/workflows/p2.yml
+  adapters:
+    needs: version
+    uses: ./.github/workflows/p3.yml
+  desktop:
+    needs: version
+    uses: ./.github/workflows/p5.yml
+  package:
+    needs: [core, dsh, adapters, desktop]
+    name: Package (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-15
+            args: --target universal-apple-darwin
+          - platform: windows-latest
+            args: ''
+          - platform: ubuntu-24.04
+            args: ''
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+      - name: Install Tauri build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev
+      - name: Add both macOS architectures
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build release packages
+        working-directory: desktop
+        shell: bash
+        env:
+          # The AppImage tooling runs without FUSE on hosted runners.
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: pnpm dlx @tauri-apps/cli@2.13.0 build ${{ matrix.args }}
+      - name: Collect packages
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/packages"
+          find desktop/src-tauri/target -path '*/release/bundle/*' -type f \( -name '*.dmg' -o -name '*.msi' \
+            -o -name '*-setup.exe' -o -name '*.deb' -o -name '*.AppImage' \) -exec cp {} "$RUNNER_TEMP/packages/" \;
+          ls -l "$RUNNER_TEMP/packages"
+          test -n "$(ls -A "$RUNNER_TEMP/packages")"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.platform }}
+          path: ${{ runner.temp }}/packages/*
+          if-no-files-found: error
+  release:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Create a draft release with the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l packages
+          gh release create "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Perpetua $GITHUB_REF_NAME" --generate-notes

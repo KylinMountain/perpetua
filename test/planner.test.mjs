@@ -15,7 +15,7 @@ import { Store } from '../dist/store.js';
 const sha = input => createHash('sha256').update(input).digest('hex');
 
 test('model proposes a plan within fixed boundaries, and one explicit approval starts the plan', {timeout: 20_000}, async t => {
-  const root = mkdtempSync(join(tmpdir(), 'perpetual-plan-'));
+  const root = mkdtempSync(join(tmpdir(), 'perpetua-plan-'));
   const db = join(root, 'state.sqlite');
   const ws = join(root, 'workspace');
   mkdirSync(ws);
@@ -44,8 +44,8 @@ test('model proposes a plan within fixed boundaries, and one explicit approval s
   });
   const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
   const env = {
-    ...process.env, PERPETUAL_DB: db, PERPETUAL_PLANNER_MODEL: 'fixture-model',
-    PERPETUAL_PLANNER_URL: `http://127.0.0.1:${server.address().port}/v1/chat/completions`,
+    ...process.env, PERPETUA_DB: db, PERPETUA_PLANNER_MODEL: 'fixture-model',
+    PERPETUA_PLANNER_URL: `http://127.0.0.1:${server.address().port}/v1/chat/completions`,
   };
   const file = join(root, 'goal.json');
   const goal = {
@@ -124,8 +124,8 @@ test('daemon plans two configured rounds across restart using verified completio
     id, evidencePath:id+'.txt', expectedSha256:sha(id), adapter:'fake', reserveUnits:0,
   }])}));
   const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
-  const env = {...process.env, PERPETUAL_DB:db, PERPETUAL_PLANNING_CATALOG:file,
-    PERPETUAL_PLANNER_URL:`http://127.0.0.1:${server.address().port}`, PERPETUAL_PLANNER_MODEL:'fixture'};
+  const env = {...process.env, PERPETUA_DB:db, PERPETUA_PLANNING_CATALOG:file,
+    PERPETUA_PLANNER_URL:`http://127.0.0.1:${server.address().port}`, PERPETUA_PLANNER_MODEL:'fixture'};
   function launch() {
     const child = spawn(process.execPath, [cli,'daemon'], {env, stdio:['ignore','ignore','inherit']});
     children.push(child);
@@ -162,7 +162,7 @@ test('daemon plans two configured rounds across restart using verified completio
 });
 
 test('database upgrade reconstructs the existing plan membership and retains queued tasks', t => {
-  const root = mkdtempSync(join(tmpdir(), 'perpetual-upgrade-'));
+  const root = mkdtempSync(join(tmpdir(), 'perpetua-upgrade-'));
   t.after(() => rmSync(root,{recursive:true,force:true}));
   const db = join(root,'state.sqlite');
   const store = new Store(db);

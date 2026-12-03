@@ -38,15 +38,15 @@ export async function propose(input: unknown, env = process.env, shutdown?: Abor
     artifacts.set(spec.id, spec);
   }
 
-  const endpoint = new URL(required(env.PERPETUAL_PLANNER_URL, 'PERPETUAL_PLANNER_URL'));
+  const endpoint = new URL(required(env.PERPETUA_PLANNER_URL, 'PERPETUA_PLANNER_URL'));
   const local = ['localhost','127.0.0.1','[::1]'].includes(endpoint.hostname);
   if (!(endpoint.protocol === 'https:' || local && endpoint.protocol === 'http:') ||
       endpoint.username || endpoint.password || endpoint.hash || endpoint.search) {
     throw new Error('Planner requires an HTTPS or loopback HTTP API endpoint without embedded credentials');
   }
-  const model = required(env.PERPETUAL_PLANNER_MODEL, 'PERPETUAL_PLANNER_MODEL', 128);
-  const key = env.PERPETUAL_PLANNER_API_KEY;
-  if (!local && !key) throw new Error('PERPETUAL_PLANNER_API_KEY is required for a remote planner');
+  const model = required(env.PERPETUA_PLANNER_MODEL, 'PERPETUA_PLANNER_MODEL', 128);
+  const key = env.PERPETUA_PLANNER_API_KEY;
+  if (!local && !key) throw new Error('PERPETUA_PLANNER_API_KEY is required for a remote planner');
   const response = await fetch(endpoint, {
     method: 'POST',
     redirect: 'error',

@@ -6,7 +6,7 @@
 
 ## 导入已确认用量
 
-操作者先将提供方账单或长期记录中的一笔运行汇总为如下 JSON，再执行 `perpetual confirm-usage receipt.json`。运行 ID 可从 `report` 查询。
+操作者先将提供方账单或长期记录中的一笔运行汇总为如下 JSON，再执行 `perpetua confirm-usage receipt.json`。运行 ID 可从 `report` 查询。
 
 ```json
 {

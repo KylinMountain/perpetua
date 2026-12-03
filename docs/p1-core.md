@@ -9,7 +9,7 @@ pnpm install --frozen-lockfile
 pnpm test
 p1_demo=$(mktemp -d)
 mkdir "$p1_demo/work"
-export PERPETUAL_DB="$p1_demo/state.sqlite"
+export PERPETUA_DB="$p1_demo/state.sqlite"
 node dist/cli.js project add demo "$p1_demo/work" 10
 cat > "$p1_demo/task.json" <<'JSON'
 {
@@ -26,7 +26,7 @@ node dist/cli.js report
 node dist/cli.js events
 ```
 
-任务应进入 `completed`。期望摘要在审批前固定，结果中包括 `dispatch.finished` 和证据。常驻使用 `node dist/cli.js daemon`。并发 worker 数用 `PERPETUAL_WORKERS` 设置，默认为 1。
+任务应进入 `completed`。期望摘要在审批前固定，结果中包括 `dispatch.finished` 和证据。常驻使用 `node dist/cli.js daemon`。并发 worker 数用 `PERPETUA_WORKERS` 设置，默认为 1。
 
 ## 验收边界
 
