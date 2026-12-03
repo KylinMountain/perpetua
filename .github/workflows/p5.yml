@@ -1,9 +1,12 @@
 name: Desktop P5
 'on':
-  # The desktop shell rarely changes; release packages are built by release.yml when a version tag is pushed.
+  # Test the installer when the launcher or its daemon startup contract changes.
   pull_request:
     paths:
       - 'desktop/**'
+      - 'scripts/prepare-macos-daemon.mjs'
+      - 'scripts/smoke-macos-package.sh'
+      - 'src/core/entry.ts'
       - '.github/workflows/p5.yml'
   workflow_dispatch:
   # release.yml runs this before packaging, which also covers web and daemon changes skipped above.
@@ -94,7 +97,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [macos-15, windows-latest]
+        platform: [windows-latest]
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 20
     steps:
@@ -106,3 +109,30 @@ jobs:
       - name: Compile native window
         working-directory: desktop
         run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle
+
+  macos-package:
+    name: macOS installer smoke test
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: node scripts/prepare-macos-daemon.mjs
+      - name: Build the universal installer
+        working-directory: desktop
+        run: pnpm dlx @tauri-apps/cli@2.13.0 build --target universal-apple-darwin --bundles dmg
+      - name: Install from the DMG and open the authenticated workbench
+        run: |
+          dmg=$(find desktop/src-tauri/target -path '*/bundle/dmg/*.dmg' -print -quit)
+          test -n "$dmg"
+          bash scripts/smoke-macos-package.sh "$dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-macos-15
+          path: desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error

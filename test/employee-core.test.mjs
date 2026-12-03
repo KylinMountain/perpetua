@@ -2964,3 +2964,36 @@ test('experience candidates require later scoped evaluation evidence and are wit
   assert.equal(kernel.memories('owner', 0)[0].state, 'withdrawn');
   assert.equal(kernel.memories('owner', 0)[0].text, null);
 });
+
+test('the desktop daemon supplies a private startup credential and exits when its launcher closes stdin', { timeout: 20_000 }, async t => {
+  const directory = tempdir(t);
+  const env = { ...process.env, PERPETUA_DESKTOP_CHILD: '1', PERPETUA_NOTIFY: '0',
+    PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite'), PERPETUA_CONTROL_TOKEN: 'external-token' };
+  let child;
+  t.after(() => child?.kill('SIGKILL'));
+  const credentials = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    child = spawn(process.execPath, ['dist/cli.js', 'employee', 'start', '0'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const closed = once(child, 'close');
+    const lines = createInterface({ input: child.stdout });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const ready = await Promise.race([
+      once(lines, 'line').then(([line]) => JSON.parse(line)),
+      closed.then(([code]) => { throw new Error(`Desktop daemon exited ${code}: ${stderr}`); }),
+    ]);
+    assert.equal(ready.kind, 'employee.listening');
+    assert.equal(ready.address.address, '127.0.0.1');
+    assert.match(ready.desktopToken, /^[a-f0-9]{64}$/);
+    credentials.push(ready.desktopToken);
+    const endpoint = `http://127.0.0.1:${ready.address.port}/v1/status`;
+    assert.equal((await fetch(endpoint, { headers: { Authorization: 'Bearer external-token' } })).status, 401);
+    const response = await fetch(endpoint, { headers: { Authorization: 'Bearer ' + ready.desktopToken } });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).projects, []);
+    child.stdin.end();
+    assert.equal((await closed)[0], 0, stderr);
+    child = undefined;
+  }
+  assert.notEqual(...credentials);
+});

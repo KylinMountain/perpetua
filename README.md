@@ -41,13 +41,15 @@ From the employee roster, assign a scoped order like **“Fix Markdown export in
 
 ## Quick start
 
-### Desktop installers
+### Install on macOS
 
-The [GitHub Releases page](https://github.com/KylinMountain/perpetua/releases) is where desktop installers will appear once a release is published. The release workflow builds a universal macOS `.dmg`, Windows `.msi` and setup `.exe`, and Linux `.deb` and `.AppImage`. These packages install the desktop window, which connects to a separately running Perpetua daemon on port `7431` by default. [Desktop packaging and setup](docs/p5-desktop.md#桌面壳)
+When a release is published, download the universal `.dmg` from [GitHub Releases](https://github.com/KylinMountain/perpetua/releases), drag Perpetua to Applications, and open it. The app starts its bundled daemon and connects to the workbench automatically. In **设置 → Agents**, choose an installed runtime for the secretary, then type a message in **秘书**.
+
+Windows and Linux desktop packages connect to a separately running daemon. [Desktop setup](docs/p5-desktop.md#桌面壳)
 
 ### Run the daemon from source
 
-Use the source checkout to start the daemon for the browser workbench or desktop app. You'll need Node.js 24 or later and pnpm 11.
+Use the source checkout for development or to run the daemon on its own. You'll need Node.js 24 or later and pnpm 11.
 
 ```sh
 pnpm install --frozen-lockfile
