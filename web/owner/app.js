@@ -41,10 +41,12 @@ const reasons = {
   workspace_in_use:'项目仍有在途或待核对的执行，处理完成后才能切换目录。',
   workspace_execution_unknown:'原执行尚未核对，暂时不能迁移目录。',
   workspace_has_pending_execution:'项目仍有在途或待核对的执行，确认停止后才能切换目录。',
-  workspace_migration_required:'已登记目录需要通过明确的迁移方式变更。',
+  workspace_migration_required:'已经有文件夹了，用「换文件夹」搬过去。',
   workspace_migration_evidence_mismatch:'新目录的材料与原目录不一致，请先核对迁移结果。',
   workspace_migration_overlap:'新旧目录不能互相包含，请选择独立的目标目录。',
-  workspace_ownership_conflict:'该目录已经归属其他工作区，请选择当前项目的独立目录。',
+  workspace_ownership_conflict:'这个文件夹已经被别的项目用了，换一个。',
+  unsafe_workspace_root:'这个文件夹把 Perpetua 自己的数据也包进去了，换一个。',
+  project_already_exists:'已经有同名项目了。',
   code_workspace_path_required:'代码项目需要填写已有项目目录。',
   invalid_workspace_path:'请填写完整目录路径，不使用上级目录跳转。',
   workspace_unavailable:'目录暂时不可读取，已有记录仍保留。',
@@ -2085,8 +2087,8 @@ function renderProjectWorkspaces() {
   fill('content-workspace-list',of(['content']).map(row),'还没有内容运营项目。跟秘书说一声就能建。');
   const labs=of(['lab','research']).map(row);
   if(!labs.length) {
-    const empty=entry('实验室','还没定研究资料放在哪');
-    empty.append(button('选择文件夹…',()=>chooseLabFolder()));
+    const empty=entry('研究资料文件夹','未设置');empty.classList.add('root-row');
+    empty.append(button('选择…',()=>chooseLabFolder()));
     labs.push(empty);
   }
   fill('lab-workspace-list',labs,'');
@@ -2503,25 +2505,19 @@ async function saveRoots(roots, message) {
 
 /** Opens the system folder chooser on the Owner's machine. Returns a path, null when the Owner cancelled, or
  * undefined when this machine has no chooser and the path has to be typed instead. */
-// The first research folder: a quiet 实验室 project that owns it. Research there still starts only on the Owner's word.
-async function chooseLabFolder() {
-  const path = await chooseFolder('研究资料放在哪个文件夹？');
-  if (!path) { if (path === undefined) notice('打不开选择文件夹的窗口。', true); return; }
-  try {
-    const created = await post('/v1/commands', { type: 'CreateProject', version: 1, commandId: crypto.randomUUID(), projectId: 'lab',
-      payload: { title: '实验室', workspace: path } });
-    if (created.verdict && created.verdict !== 'allow') throw new Error(created.reason || '没建成实验室项目。');
-    const configured = await post('/v1/projects/lab/workspace', { kind: 'lab', path, expectedVersion: 0 });
-    if (configured.status === 'denied') throw new Error(configured.reason || '这个文件夹用不了。');
-    await refresh(); notice('研究资料放在 ' + path + '。');
-  } catch (error) { notice(error.message, true); }
-}
-
 async function chooseFolder(prompt) {
   try {
     const result = await post('/v1/folder-picker', { prompt });
     return result.cancelled ? null : result.path ?? null;
   } catch { return undefined; }
+}
+
+// The research folder. The server creates the 实验室 project only once the folder is usable.
+async function chooseLabFolder() {
+  const path = await chooseFolder('选择研究资料文件夹');
+  if (!path) { if (path === undefined) notice('打不开选择文件夹的窗口。', true); return; }
+  try { await post('/v1/lab/folder', { path }); await refresh(); notice('已保存。'); }
+  catch (error) { notice(error.message, true); }
 }
 
 function addRoot(path) {

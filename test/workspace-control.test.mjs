@@ -163,3 +163,19 @@ test('the folder chooser returns the Owner choice, a cancel, or says it is unava
   const none=await serve({});
   assert.deepEqual(await none({prompt:'x'}),{status:404,body:{error:'folder_picker_unavailable'}});
 });
+
+test('the research folder creates the 实验室 project only when the folder is usable', async t => {
+  const { root, repo, dataDirectory, governance, registry, request } = await setup(t);
+  const refused = await request('/lab/folder', { path: root });
+  assert.equal(refused.status, 409); assert.equal(refused.body.reason, 'unsafe_workspace_root');
+  const taken = await request('/lab/folder', { path: repo });
+  assert.equal(taken.status, 409); assert.equal(taken.body.reason, 'workspace_ownership_conflict');
+  assert.ok(!governance.status('owner').some(project => project.id === 'lab'), 'a refused folder leaves no project behind');
+  const folder = join(root, 'research');
+  const saved = await request('/lab/folder', { path: folder });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body)); assert.equal(saved.body.projectId, 'lab');
+  assert.equal(registry.projectFolder('lab').purpose, 'lab');
+  assert.equal((await request('/lab/folder', { path: folder })).status, 200, 'choosing the same folder again is harmless');
+  const moved = await request('/lab/folder', { path: join(root, 'elsewhere') });
+  assert.equal(moved.status, 409); assert.equal(moved.body.reason, 'workspace_migration_required');
+});

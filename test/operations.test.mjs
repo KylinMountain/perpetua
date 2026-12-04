@@ -1170,11 +1170,32 @@ test('an unknown writer keeps its materials and native reference and cannot be r
   const session = config.workspaces.sessions({ taskRef })[0];
   assert.equal(session.nativeSessionId, 'uncertain-writer'); assert.equal(session.state, 'unknown');
   assert.ok(config.workspaces.artifacts({ taskRef }).some(item => item.relativePath.endsWith('/files/final.md')));
+  assert.equal(operations.overview().drafts[0].state, 'failed');
+  await writeFile(join(draft.directory, 'final.wx.html'), '<p>laid out after final.md</p>');
   assert.equal(operations.retryDraft(draft.directiveId, true), true, 'the Owner checked the folder and says the writer is done');
   assert.notEqual(config.workspaces.sessions({ taskRef })[0].state, 'unknown');
   const checked = operations.overview().drafts[0];
   assert.equal(checked.state, 'written'); assert.equal(checked.detail, 'The partial file is not an exit receipt');
   assert.equal(writes, 1, 'the article already in the folder goes to review instead of being written again');
+});
+
+test('a checked retry does not send a final.md the writer never laid out to review', async t => {
+  const { operations, config, command, choose } = await setup(t, { workspaceRegistry: true,
+    runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'cut-off-writer');
+      await writeFile(join(directory, 'final.md'), '# Half an article');
+      return undefined;
+    },
+  });
+  assert.equal(command('ActivateCharter', { purpose: 'Bounded writing with retained unknown results', reportIntervalMs: 60000 }).verdict, 'allow');
+  operations.pushSignals({ signals: [signal('cut-1', '2026-11-25T01:00:00Z'), signal('cut-2', '2026-11-25T02:00:00Z')] });
+  const round = await operations.topicRound('wechat');
+  choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
+  const draft = operations.overview().drafts[0];
+  operations.retryDraft(draft.directiveId, true);
+  assert.notEqual(config.workspaces.sessions({ taskRef: 'draft:' + draft.directiveId })[0].state, 'unknown');
+  assert.notEqual(operations.overview().drafts.find(item => item.directiveId === draft.directiveId)?.state, 'written',
+    'without a layout written after it, final.md may be cut off');
 });
 
 test('the Owner can read a draft at any stage, and only the article file inside its own folder', async t => {

@@ -4,7 +4,7 @@ import { ArticleFollowup } from './article-followup.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
@@ -172,6 +172,8 @@ export const contentReviewRequestInput = z.strictObject({ draftId:id,employeeId:
   expectedPackageDigest:z.string().regex(/^[a-f0-9]{64}$/).optional(),operationId:id.optional() });
 type DraftJob = { draft_id: string; stage: 'write' | 'review'; state: string; retry_at: number | null; reason: string | null;
   revision: number; title: string | null; directory: string; originalDirectory?: string; project_id: string };
+
+class DraftNotClosed extends Error {}
 
 export class Operations {
   readonly followup: ArticleFollowup;
@@ -456,17 +458,32 @@ export class Operations {
   retryDraft(directiveId: string, checked = false) {
     if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || !this.currentMaterial(directiveId)) return false;
     const registry = this.config.workspaces;
-    let sessions = registry?.sessions({ taskRef: 'draft:' + directiveId }) ?? [];
+    const sessions = registry?.sessions({ taskRef: 'draft:' + directiveId }) ?? [];
     if (sessions.some(session => session.state === 'busy')) return false;
     if (sessions.some(session => session.state === 'unknown')) {
       if (!checked || !registry) return false;
-      for (const session of sessions) for (const use of session.uses.filter(use => use.state === 'unknown' || use.state === 'launching')) {
-        const result = registry.reconcileSession(session.sessionRef, { operationId: use.operationId, processStopped: true,
-          evidence: 'Owner 核对了稿件目录，确认写稿已经结束。' }) as { status?: string };
-        if (result.status !== 'recorded') return false;
-      }
-      sessions = registry.sessions({ taskRef: 'draft:' + directiveId });
-      if (sessions.some(session => session.state === 'busy' || session.state === 'unknown')) return false;
+      // Every unconfirmed turn of this draft is closed, or none is.
+      const closed = (() => {
+        this.db.exec('SAVEPOINT close_draft_turns');
+        try {
+          (() => {
+            for (const session of sessions) for (const use of session.uses.filter(use => use.state === 'unknown' || use.state === 'launching')) {
+              const result = registry.reconcileSession(session.sessionRef, { operationId: use.operationId, processStopped: true,
+                evidence: 'Owner 核对了稿件目录，确认写稿已经结束。' }) as { status?: string };
+              if (result.status !== 'recorded') throw new DraftNotClosed();
+            }
+            if (registry.sessions({ taskRef: 'draft:' + directiveId }).some(session => session.state === 'busy' || session.state === 'unknown'))
+              throw new DraftNotClosed();
+          })();
+          this.db.exec('RELEASE close_draft_turns');
+          return true;
+        } catch (error) {
+          this.db.exec('ROLLBACK TO close_draft_turns'); this.db.exec('RELEASE close_draft_turns');
+          if (error instanceof DraftNotClosed) return false;
+          throw error;
+        }
+      })();
+      if (!closed) return false;
     }
     if (checked && this.finishedArticle(directiveId)) return true;
     return this.governance.departmentTransaction(() => {
@@ -528,9 +545,9 @@ export class Operations {
         .get(this.ownerId, directiveId) as { project_id: string; directory: string | null; state: string } | undefined;
       const job = this.db.prepare('SELECT stage,state,title FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null } | undefined;
       if (!draft?.directory || draft.state !== 'failed' || job?.stage !== 'write' || job.state !== 'blocked') return false;
-      const final = join(this.projectPath(draft.project_id, draft.directory), 'final.md');
-      if (!existsSync(final) || !statSync(final).isFile() || !statSync(final).size) return false;
-      const heading = /^#\s+(.+)$/m.exec(readFileSync(final, 'utf8'))?.[1]?.trim().slice(0, 160);
+      const article = this.completedArticle(this.projectPath(draft.project_id, draft.directory));
+      if (article === undefined) return false;
+      const heading = /^#\s+(.+)$/m.exec(article)?.[1]?.trim().slice(0, 160);
       const title = heading || job.title || directiveId;
       this.db.prepare("UPDATE operations_drafts SET state='written',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
         .run(title, this.now(), this.ownerId, directiveId);
@@ -538,6 +555,19 @@ export class Operations {
         .run(title, this.now(), this.ownerId, directiveId);
       return true;
     });
+  }
+
+  // final.md counts as finished only once the writer went on to lay it out: final.wx.html is written after it.
+  // A turn cut off while writing final.md leaves no newer layout, so that draft is written again instead.
+  private completedArticle(directory: string) {
+    try {
+      const root = realpathSync(directory), final = join(root, 'final.md'), layout = join(root, 'final.wx.html');
+      const text = lstatSync(final), html = lstatSync(layout);
+      if (!text.isFile() || !html.isFile() || !text.size || !html.size || text.size > 1024 * 1024) return;
+      if (html.mtimeMs < text.mtimeMs) return;
+      if (!realpathSync(final).startsWith(root + sep)) return;
+      return readFileSync(final, 'utf8');
+    } catch { return; }
   }
 
   /** The article as the writer left it, for the Owner to read whatever stage the draft is in. */

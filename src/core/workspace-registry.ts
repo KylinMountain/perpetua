@@ -351,6 +351,28 @@ export class WorkspaceRegistry {
     } finally { try { unlinkSync(temporary); } catch { /* published */ } }
   }
 
+  /** Why a project could not use this folder, checked without changing anything. */
+  folderProblem(projectId:string,path:string):string|undefined {
+    try {
+      const target=canonical(path,true);
+      if (inside(this.dataDirectory,target)) fail('unsafe_workspace_root');
+      const old=this.projectLocation(projectId);
+      if (old && old.path!==target) fail('workspace_migration_required');
+      this.ownership(target,projectId,null,old?[String(old.id)]:[]);
+      // Projects whose folder is not registered yet still own it.
+      for (const row of this.db.prepare('SELECT id,workspace FROM projects WHERE owner_id=? AND id<>?').all(this.ownerId,projectId) as Row[]) {
+        let other:string; try { other=canonical(String(row.workspace),true); } catch { continue; }
+        if (inside(target,other) || inside(other,target)) fail('workspace_ownership_conflict');
+      }
+    } catch (error) { if (error instanceof WorkspaceRegistryError) return error.reason; throw error; }
+  }
+
+  /** The registered folder of a project, if it has one. */
+  projectFolder(projectId:string) {
+    const row=this.projectLocation(projectId);
+    return row ? {path:String(row.path),purpose:String(row.purpose),version:Number(row.version)} : undefined;
+  }
+
   /** Registers the already-authoritative path without changing it, initializing
    * Git or inferring authorization. Safe while that existing job is running. */
   projectDirectory(projectId:string):WorkspaceRecord {

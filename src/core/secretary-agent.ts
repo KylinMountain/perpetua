@@ -216,7 +216,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 工程完成后写稿：work 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 验收：./perpetua review 工单id pass --shown 展示id，或 review 工单id return --shown 展示id --note "他说的理由"。展示id从context/decisions.md中已向Owner展示的版本取，不能临时查询新版代替旧问答。
 - 单独核查：qa 工单id --attempt 轮次 [--employee QAid]；review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
-- 续办与取消：resume-work 工单id --attempt 轮次 --runtime 工具；confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；handoff 工单id --project 运营项目id [--employee 编辑id]。
+- 续办与取消：resume-work 工单id --attempt 轮次 --runtime 工具；confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；Owner 明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
 - 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria、maxUnits、maxAttempts、deadline、reviewAt，必要时mode与prototype。先读idea-detail和实验室授权，不猜新的权限或追加预算。
 - 实验室预算：lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只办理Owner明确给出的配置。
@@ -239,7 +239,8 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   3. 用 work 派出去。--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
   4. 告诉他交给了研发部、在哪个会话里做、在主目录还是独立工作区（work 的输出里有）。做完研发部会汇报，你再转告他。
 - 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
-- 运营部汇报写稿或审稿被卡住（「执行结果无法确认」「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
+- 运营部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
+- 运营部汇报写稿「执行结果无法确认」：不要自己重试。告诉他哪篇卡住了、稿件目录在哪，请他看一眼写稿是不是已经停了；他说停了，再用 retry-draft 稿件id --checked。
 - 给他看选题：一轮的候选全部列出来，每个一句角度，推荐的标上「推荐」并说为什么；没写成候选的收录也说一句一共几条、为什么没选。不要只给推荐的那几个。
 - 暂停、恢复、继续推进、记想法、免打扰：直接用对应命令办。项目还在安静状态时，continue、work、topics 都会先把它启动。
 - 不可撤回的事（stop 不再推进、choose 替他做决定、review 验收或退回、publish 批准或打回发布）：只在他明确说了时才做。意思不清楚就在回复里问他一句，等他回话。退回要带上他说的理由。
@@ -848,8 +849,9 @@ export class SecretaryAgent {
       if (!draftId) return fail('需要稿件 id，在运营部汇报的证据里。');
       // Picks a stuck draft back up from what was already written: a blocked review is run again, a write whose
       // output was kept goes on to review. Only a draft with nothing usable is written again, in a new directory.
-      return this.config.operations.retryDraft(draftId, true) ? { ok: true, output: '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
-        : fail('这篇稿子现在不能接着走：可能还在写、已取消、已发出去，或者找不到。');
+      // --checked only on the Owner's own word that the writing is over: it closes a turn whose end was never seen.
+      return this.config.operations.retryDraft(draftId, flags.get('checked') === true) ? { ok: true, output: '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
+        : fail('这篇稿子现在不能接着走：可能还在写、已取消、已发出去，或者找不到。上一轮写稿结束没有被确认时，要他看过稿件目录、说写稿已经停了，再加 --checked。');
     }
     if (['qa','resume-work','confirm-stopped','cancel-work','handoff','review-draft','cancel-draft','confirm-draft-stopped'].includes(name!)) {
       const reportId = positional[0], attempt = Number(text('attempt'));

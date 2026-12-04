@@ -239,6 +239,25 @@ export function controlServer(governance: Governance, config: {
         if (path === undefined) return json(response, 503, { error: 'folder_picker_failed' });
         return json(response, 200, path === null ? { cancelled: true } : { path });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/lab/folder') {
+        // The research folder: the 实验室 project is created only once the folder is known to be usable, so a
+        // refused folder leaves nothing behind. Research there still starts only on the Owner's word.
+        const { path } = z.strictObject({ path: workspacePath }).parse(await body(request));
+        const registry = workspaces(), existing = new Set(governance.status(config.ownerId).map(project => project.id));
+        const research = (projectId: string) => ['lab', 'research'].includes(registry.projectFolder(projectId)?.purpose ?? 'lab');
+        // A project already called lab that holds code keeps its folder; the research folder gets a project of its own.
+        const projectId = !existing.has('lab') || research('lab') ? 'lab' : 'lab-' + randomUUID().slice(0, 8);
+        const problem = registry.folderProblem(projectId, path);
+        if (problem) return json(response, 409, { status: 'denied', reason: problem, projectId });
+        if (!existing.has(projectId)) {
+          const decision = governance.command(config.ownerId, { version: 1, type: 'CreateProject', projectId,
+            commandId: 'lab-folder-' + createHash('sha256').update(projectId + '\n' + path).digest('hex').slice(0, 32),
+            payload: { title: '实验室', workspace: path } });
+          if (decision.verdict !== 'allow') return json(response, 409, { status: 'denied', reason: decision.reason, projectId });
+        }
+        const result = registry.configureProject({ projectId, kind: 'lab', path, expectedVersion: registry.projectFolder(projectId)?.version ?? 0 });
+        return json(response, result.status === 'denied' ? 409 : 200, { ...result, projectId });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/workspace-settings') {
         const { expectedVersion, ...settings } = settingsRequest.parse(await body(request));
         const saved = governance.setWorkspaceSettings(config.ownerId, { ...settings, expectedVersion,
