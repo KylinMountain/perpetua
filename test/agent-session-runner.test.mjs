@@ -1,0 +1,172 @@
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { agentSessionArguments, runAgentSession } from '../dist/core/agent-session-runner.js';
+import { EmployeeTeam } from '../dist/core/employee-team.js';
+import { Storage } from '../dist/core/storage.js';
+import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
+
+async function fixture(t,name) {
+  const root=await mkdtemp(join(tmpdir(),'perpetua-agent-session-'+name+'-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const cwd=join(root,'project');await mkdir(cwd);
+  return {root,cwd};
+}
+
+async function fakeCli(root,body) {
+  const bin=join(root,'fixture-cli.mjs');
+  await writeFile(bin,'#!/usr/bin/env node\n'+
+    "import {writeFileSync} from 'node:fs';\n"+
+    "import {join} from 'node:path';\n"+
+    "let prompt='';for await(const chunk of process.stdin)prompt+=chunk;\n"+
+    "writeFileSync(join(process.cwd(),'invocation.json'),JSON.stringify({cwd:process.cwd(),args:process.argv.slice(2),prompt}));\n"+
+    body+'\n',{mode:0o700});
+  return bin;
+}
+
+test('Codex streams and durably reports the real thread ID before an interrupted CLI finishes',async t=>{
+  const {root,cwd}=await fixture(t,'early-id');
+  const bin=await fakeCli(root,"process.stdout.write('{\"type\":\"thread.started\",');\n"+
+    "setTimeout(()=>process.stdout.write('\"thread_id\":\"native-before-abort\"}\\n'),10);\n"+
+    'setInterval(()=>{},1000);');
+  const controller=new AbortController(),receipts=[],started=[],nativeFile=join(root,'native-receipt.json');
+  let usage;
+  await assert.rejects(runAgentSession({agent:{kind:'codex',bin},mode:'engineering',cwd,prompt:'A bounded fixture task.',
+    signal:controller.signal,timeoutMs:10_000,record:stdout=>{usage=stdout;},turn:{
+      onStarted:pid=>started.push(pid),onNative:receipt=>{
+        receipts.push(receipt);writeFileSync(nativeFile,JSON.stringify(receipt));controller.abort();
+      },
+    }}),error=>error.name==='AbortError');
+  assert.equal(started.length,1);assert.ok(started[0]>0);
+  assert.equal(receipts[0].nativeSessionId,'native-before-abort');
+  assert.equal(JSON.parse(await readFile(nativeFile,'utf8')).nativeSessionId,'native-before-abort');
+  assert.equal(receipts[0].cwd,cwd);assert.equal(receipts[0].backend,'codex');
+  assert.match(usage,/native-before-abort/,'failure still reports the available usage/output evidence');
+  const invoked=JSON.parse(await readFile(join(cwd,'invocation.json'),'utf8'));
+  assert.equal(invoked.prompt,'A bounded fixture task.');assert.ok(invoked.args.includes('--json'));
+  assert.equal(invoked.args.includes('--ephemeral'),false);
+});
+
+test('persistent CLI turns use the actual canonical cwd, resume ID and role-specific tool restrictions',async t=>{
+  for(const kind of ['codex','claude']) await t.test(kind,async t=>{
+    const {root,cwd}=await fixture(t,kind),alias=join(root,'project-alias');await symlink(cwd,alias,'dir');
+    const sessionId='native-'+kind+'-existing';
+    const output=kind==='codex'
+      ? JSON.stringify({type:'thread.started',thread_id:sessionId})+'\n'+JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'Saved reply.'}})+'\n'
+      : JSON.stringify({session_id:sessionId,is_error:false,result:'Saved reply.'});
+    const bin=await fakeCli(root,'process.stdout.write('+JSON.stringify(output)+');');
+    const native=[];
+    const result=await runAgentSession({agent:{kind,bin},mode:'writer',cwd:root,prompt:'First line.\nSecond line with `literal` syntax.',
+      timeoutMs:10_000,turn:{cwd:alias,sessionId,onNative:receipt=>native.push(receipt)}});
+    assert.equal(result.text,'Saved reply.');assert.equal(result.sessionId,sessionId);assert.equal(result.receipt.cwd,cwd);
+    assert.equal(result.receipt.capabilities.persistent,true);assert.equal(result.receipt.capabilities.resumable,true);
+    assert.equal(result.receipt.capabilities.historyReadable,false,'retaining a native ID does not fabricate history-reading support');
+    assert.equal(result.receipt.capabilities.openable,false);
+    assert.ok(native.every(receipt=>receipt.nativeSessionId===sessionId));
+    const invoked=JSON.parse(await readFile(join(cwd,'invocation.json'),'utf8'));
+    assert.equal(invoked.cwd,cwd);assert.equal(invoked.prompt,'First line.\nSecond line with `literal` syntax.');
+    assert.equal(invoked.args.includes('--ephemeral'),false);assert.equal(invoked.args.includes('--no-session-persistence'),false);
+    if(kind==='codex') {
+      const resume=invoked.args.indexOf('resume');assert.ok(resume>=0);assert.equal(invoked.args[resume+1],sessionId);
+      assert.ok(invoked.args.includes('sandbox_mode="workspace-write"'));assert.ok(invoked.args.includes('--json'));
+    } else {
+      assert.equal(invoked.args[invoked.args.indexOf('--resume')+1],sessionId);
+      assert.equal(invoked.args[invoked.args.indexOf('--output-format')+1],'json');
+      assert.equal(invoked.args[invoked.args.indexOf('--permission-mode')+1],'dontAsk');
+    }
+  });
+});
+
+test('Claude preserves its reported native ID even when the process exits with an error',async t=>{
+  const {root,cwd}=await fixture(t,'claude-error');
+  const bin=await fakeCli(root,'process.stdout.write('+JSON.stringify(JSON.stringify({session_id:'claude-failed-native',is_error:true,result:'No final output.'}))+');process.exitCode=7;');
+  let receipt;
+  await assert.rejects(runAgentSession({agent:{kind:'claude',bin},mode:'research',cwd,prompt:'Read one supplied source.',
+    timeoutMs:10_000,turn:{onNative:value=>{receipt=value;writeFileSync(join(root,'failed-receipt.json'),JSON.stringify(value));}}}),error=>error.code===7);
+  assert.equal(receipt.nativeSessionId,'claude-failed-native');
+  assert.equal(JSON.parse(await readFile(join(root,'failed-receipt.json'),'utf8')).nativeSessionId,'claude-failed-native');
+});
+
+test('a Codex failure frame does not turn an earlier assistant fragment into a successful delivery',async t=>{
+  const {root,cwd}=await fixture(t,'codex-failed-turn');
+  const output=[{type:'thread.started',thread_id:'codex-incomplete-thread'},
+    {type:'item.completed',item:{type:'agent_message',text:'An intermediate fragment, not a completed delivery.'}},
+    {type:'turn.failed',error:{message:'The provider stopped before completion.'}}].map(frame=>JSON.stringify(frame)).join('\n')+'\n';
+  const bin=await fakeCli(root,'process.stdout.write('+JSON.stringify(output)+');'),receipts=[];
+  const result=await runAgentSession({agent:{kind:'codex',bin},mode:'engineering',cwd,prompt:'A fixture task with no complete result.',
+    timeoutMs:10_000,turn:{onNative:receipt=>receipts.push(receipt)}});
+  assert.equal(result,undefined,'an assistant fragment preceding turn.failed is not a success receipt');
+  assert.equal(receipts.length,1,'the early and final parse of the same native receipt is notified once');
+  assert.equal(receipts[0].nativeSessionId,'codex-incomplete-thread');
+});
+
+test('independent review rejects resume before invoking either a CLI or the Desktop backend',async t=>{
+  const {root,cwd}=await fixture(t,'review');
+  const bin=await fakeCli(root,"process.stdout.write('unexpected invocation');");
+  let desktopConnections=0;
+  for(const kind of ['codex','claude','dsh']) await assert.rejects(runAgentSession({agent:{kind,bin},mode:'review',cwd,prompt:'Review only.',
+    turn:{sessionId:'an-author-session'},connectDesktop:async()=>{desktopConnections++;return undefined;}}),/Independent review/);
+  assert.equal(desktopConnections,0);await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
+  const codex=agentSessionArguments('codex','review',null),claude=agentSessionArguments('claude','review',null);
+  assert.ok(codex.includes('sandbox_mode="read-only"'));assert.ok(codex.includes('--ignore-user-config'));
+  assert.equal(claude[claude.indexOf('--tools')+1],'');assert.ok(claude.includes('--strict-mcp-config'));
+});
+
+async function desktopFixture(t) {
+  const {root}=await fixture(t,'desktop'),storage=await Storage.open(':memory:');t.after(()=>storage.close());
+  const team=new EmployeeTeam(storage.db,'owner');team.initializeDefaults();
+  const employee=team.resolveRecipient({role:'secretary'});assert.equal(employee.status,'resolved');
+  const registry=new WorkspaceRegistry(storage.db,'owner',{dataDirectory:join(root,'data')});
+  const cwd=registry.employeeHome(employee.employeeId).path,operationId='desktop:turn';
+  const prepared=registry.beginSession({operationId,employeeId:employee.employeeId,scopeKind:'owner',taskRef:'secretary:'+employee.employeeId,
+    backend:'dsh',cwd,contextDigest:'c'.repeat(64),mode:'new'});
+  assert.equal(prepared.status,'ready',JSON.stringify(prepared));
+  assert.equal(registry.markLaunching(prepared.session.sessionRef,{operationId}).status,'ready');
+  const bin=await fakeCli(root,"process.stdout.write('unexpected headless fallback');");
+  const oldDshHome=process.env.DSH_HOME;process.env.DSH_HOME=join(root,'isolated-dsh-home');
+  t.after(()=>{if(oldDshHome===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=oldDshHome;});
+  return {root,cwd,registry,bin,operationId,sessionRef:prepared.session.sessionRef};
+}
+
+test('Desktop creation commits native identity before prompt submission and retains that identity when submission is uncertain',async t=>{
+  for(const outcome of ['completed','no_receipt','rpc_lost']) await t.test(outcome,async t=>{
+    const {cwd,registry,bin,operationId,sessionRef}=await desktopFixture(t),order=[];
+    const desktop={
+      workspaceFor:async path=>{order.push('workspace');assert.equal(path,cwd);return 'desktop-workspace';},
+      create:async target=>{order.push('create');assert.deepEqual(target,{workspaceId:'desktop-workspace'});return 'desktop-native';},
+      prompt:async(sessionId,text)=>{
+        order.push('prompt');assert.equal(sessionId,'desktop-native');assert.equal(text,'Owner request.');
+        const persisted=registry.session(sessionRef);
+        assert.equal(persisted.nativeSessionId,'desktop-native','the receipt must already be durable when a prompt can start');
+        assert.equal(persisted.nativeWorkspaceId,'desktop-workspace');
+        assert.equal(persisted.capabilities.desktopGrouped,true);
+        if(outcome==='rpc_lost')throw new Error('fixture_prompt_reply_lost');
+        if(outcome==='no_receipt')return undefined;
+        return {sessionId,text:'Desktop result.'};
+      },
+    };
+    const running=runAgentSession({agent:{kind:'dsh',bin},mode:'secretary',cwd,prompt:'Owner request.',connectDesktop:async()=>desktop,
+      turn:{onNative:receipt=>{order.push('native');assert.equal(registry.recordNative(sessionRef,{...receipt,operationId}).status,'recorded');},
+        onStarted:()=>order.push('started')}});
+    let result;
+    if(outcome==='rpc_lost')await assert.rejects(running,/fixture_prompt_reply_lost/);else result=await running;
+    assert.deepEqual(order,['workspace','create','native','started','prompt']);
+    if(outcome==='completed')assert.equal(result.text,'Desktop result.');else assert.equal(result,undefined);
+    assert.equal(registry.session(sessionRef).nativeSessionId,'desktop-native');
+    await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'},'an uncertain Desktop submission must never start a fallback CLI');
+    assert.equal(registry.finishSession(sessionRef,{operationId,outcome:outcome==='completed'?'completed':'unknown',
+      evidence:outcome==='completed'?{text:result.text}:undefined}).status,'recorded');
+    assert.equal(registry.session(sessionRef).state,outcome==='completed'?'available':'unknown');
+  });
+});
+
+test('Desktop does not submit a prompt or fall back if saving its native receipt fails',async t=>{
+  const {cwd,bin}=await desktopFixture(t);let prompts=0;
+  await assert.rejects(runAgentSession({agent:{kind:'dsh',bin},mode:'secretary',cwd,prompt:'Do not submit without a durable receipt.',
+    connectDesktop:async()=>({workspaceFor:async()=> 'workspace-before-save',create:async()=> 'created-before-save',
+      prompt:async()=>{prompts++;return undefined;}}),turn:{onNative:()=>{throw new Error('fixture_receipt_write_failed');}}}),/fixture_receipt_write_failed/);
+  assert.equal(prompts,0);await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
+});

@@ -1,6 +1,6 @@
 const byId = id => document.getElementById(id);
 const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置' };
-const settingsTabs = ['sources', 'team', 'attention', 'departments', 'agents', 'skills', 'hosts', 'channels', 'connection'];
+const settingsTabs = ['sources', 'workspaces', 'team', 'attention', 'departments', 'agents', 'skills', 'hosts', 'channels', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
   minigame: { title: '微信小游戏' }, douyin: { title: '抖音' },
@@ -37,6 +37,27 @@ const reasons = {
   publication_not_approvable: '这条发布申请已失效，请刷新后查看。',
   invalid_command: '输入不符合要求。', version_conflict: '资料已更新，请刷新后重试。',
   source_report_not_current: '汇报已更新或已有决定，请刷新后查看。',
+  workspace_version_conflict:'项目目录设置已变化，请读取当前设置后再操作。',
+  workspace_in_use:'项目仍有在途或待核对的执行，处理完成后才能切换目录。',
+  workspace_execution_unknown:'原执行尚未核对，暂时不能迁移目录。',
+  workspace_has_pending_execution:'项目仍有在途或待核对的执行，确认停止后才能切换目录。',
+  workspace_migration_required:'已登记目录需要通过明确的迁移方式变更。',
+  workspace_migration_evidence_mismatch:'新目录的材料与原目录不一致，请先核对迁移结果。',
+  workspace_migration_overlap:'新旧目录不能互相包含，请选择独立的目标目录。',
+  workspace_ownership_conflict:'该目录已经归属其他工作区，请选择当前项目的独立目录。',
+  code_workspace_path_required:'代码项目需要填写已有项目目录。',
+  invalid_workspace_path:'请填写完整目录路径，不使用上级目录跳转。',
+  workspace_unavailable:'目录暂时不可读取，已有记录仍保留。',
+  workspace_not_found:'没有找到对应的工作区记录。',
+  artifact_not_found:'没有找到这份材料的记录。',session_not_found:'没有找到这段会话的记录。',
+  artifact_changed:'材料内容已变化，不能将它作为原版本打开。',
+  artifact_digest_mismatch:'材料内容与已保存的摘要不符，请先核对原版本。',
+  artifact_unavailable:'材料暂时不可读取，原记录仍保留。',
+  session_operation_conflict:'这段会话的执行已变化，请重新打开会话，核对当前执行后再操作。',
+  session_operation_mismatch:'这次执行与已打开的会话不符，请重新打开当前会话后核对。',
+  session_receipt_conflict:'这次执行已有不同的核对记录，请重新打开会话查看。',
+  session_not_pending_reconciliation:'这次执行目前不需要停止核对，请读取最新会话记录。',
+  session_reconciliation_required:'原执行仍需核对停止后，才能继续使用这段会话。',
   report_decision_expired: '决定已过期，请刷新后查看。',
   project_stopped: '项目已停止，需通过「继续推进」重新开启。',
   invalid_secretary_schedule: '早报时间须早于日报时间。',
@@ -58,6 +79,7 @@ const endpoints = [
   ['notifications', '通知投递', '/v1/secretary/notifications'],
   ['engineering', '工程执行', '/v1/engineering'],
   ['lab', '实验室', '/v1/lab'],
+  ['workspaces','材料与会话','/v1/workspaces'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
   ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'],
@@ -77,6 +99,7 @@ const ownText = new Map();
 let discoveryTask, discoveryCheckedAt = null, discoveryError = '';
 let token = '', generation = 0, snapshot = {}, refreshTask, proposal, reachKey, articleDraft, failed = false;
 let teamProfileId, teamRenderKey, labDetail, labDetailTask, labDetailKey, labRequestedId, labCapture, employeeMemoryKey;
+let workspaceFormSnapshot, workspaceInspector, workspaceReadSequence=0;
 const employeeMemories = new Map();
 const employeeMemoryRequests = new Map();
 
@@ -154,7 +177,7 @@ async function request(path, options = {}, optional = false) {
   const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
     ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
   const result = await response.json();
-  if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'skills_unavailable', 'hosts_unavailable', 'operations_unavailable', 'engineering_unavailable', 'lab_unavailable'].includes(result.error)) return null;
+  if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'skills_unavailable', 'hosts_unavailable', 'operations_unavailable', 'engineering_unavailable', 'lab_unavailable','workspaces_unavailable'].includes(result.error)) return null;
   if (!response.ok) throw new Error(response.status === 401 ? '控制令牌无效。'
     : reasons[result.error || result.reason] || (result.error || result.reason || 'HTTP ' + response.status));
   return result;
@@ -164,7 +187,7 @@ const post = (path, body) => request(path, { method: 'POST', body: JSON.stringif
 
 async function loadEndpoint(key, path, collection, inboxTask, session) {
   const history = snapshot[key]?.[collection];
-  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['team', 'settings', 'agents', 'skills', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory', 'notifications', 'engineering', 'lab'].includes(key));
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['team', 'settings', 'agents', 'skills', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory', 'notifications', 'engineering', 'lab','workspaces'].includes(key));
   if (!collection || session !== generation) return value;
   let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
   if (key === 'messages' && history?.length) {
@@ -270,6 +293,165 @@ function refresh() {
 function projects() { return snapshot.status?.projects ?? []; }
 function projectName(id) { return projects().find(project => project.id === id)?.title ?? id; }
 function latestBy(items, key) { return [...new Map(items.map(item => [key(item), item])).values()]; }
+
+const workspaceKinds={code:'代码项目',content:'内容运营',research:'纯研究',lab:'实验室想法',employee:'员工个人空间',idea:'想法材料',execution:'任务目录'};
+const workspaceSessionStates={available:'可用',prepared:'等待启动',busy:'正在使用',unknown:'原执行待核对',closed:'已关闭',unavailable:'不可用',unassigned:'归属未确认'};
+function workspaceReason(value) {
+  return reasons[value] || ({not_reported:'后端未报告此能力',ephemeral:'本次只保留输入、输出与证据',
+    native_session_missing:'原生会话不可用',context_changed:'原上下文已变化，继续工作时需重新构建',
+    session_busy:'原会话仍有执行占用',execution_unknown:'原执行结果尚未核对',session_result_unknown:'原执行结果尚未核对',
+    history_not_retained:'未保留完整原生历史',session_context_changed:'员工、权限或工作上下文已变化，需由原工单重新核对',
+    new_task_context:'为这项任务创建的会话',context_or_backend_changed:'上下文或执行工具已变更，保留与原会话的关联',
+    independent_review:'由独立复核人执行',
+    artifact_missing:'材料文件已不可用',workspace_missing:'目录暂时不可用',workspace_migrated:'项目目录已迁移，历史会话保留原目录引用',
+    process_stop_reconciled:'已人工核对执行停止；业务结果仍由原工单处理',unassigned:'历史归属尚未确认'}[value]) || value;
+}
+function workspaceLink(filters,title='材料与会话') {
+  const control=actionButton(title,()=>openWorkspaceInspector(filters,title),'secondary small');
+  control.disabled=!snapshot.workspaces;
+  if (!snapshot.workspaces) control.title='工作区服务尚未接入';
+  return control;
+}
+function workspaceFacts(values) {
+  const table=node('dl');
+  for(const [label,value] of values) if(value !== undefined && value !== null && value !== '') table.append(node('dt',label),node('dd',String(value)));
+  return table;
+}
+function workspaceRecordCard(item) {
+  const row=entry(workspaceKinds[item.purpose] || workspaceKinds[item.kind] || '工作目录',item.canonicalPath || item.path);
+  row.append(workspaceFacts([['项目',item.projectId ? projectName(item.projectId) : undefined],
+    ['成员',item.employeeId ? snapshot.team?.employees?.find(person=>person.id===item.employeeId)?.name || item.employeeId : undefined],
+    ['所在节点',item.nodeId],['材料状态',item.available ? '目录可读取' : workspaceReason(item.unavailableReason) || '目录不可用'],
+    ['目录管理',item.managed ? 'Perpetua 管理' : '沿用已有目录']]));
+  return row;
+}
+function sessionRecordCard(item,expanded=false) {
+  const employee=snapshot.team?.employees?.find(person=>person.id===item.employeeId);
+  const scope=item.scopeKind==='owner' ? 'Owner 协调' : item.projectId ? projectName(item.projectId) : item.ideaId ? '想法 '+item.ideaId : '历史归属未确认';
+  const card=entry((employee?.name || (item.employeeId ? '成员 '+item.employeeId : '执行人未记录'))+' · '+scope,
+    (agents[item.backend] || (item.backend==='tool' ? '确定性工具' : item.backend))+' · '+(workspaceSessionStates[item.state] || item.state));
+  const capability=item.capabilities || {};
+  const waiting={unknown:'先核对原执行是否停止，再由原工单办理',busy:'正在执行，不能同时开始新的会话写入',
+    prepared:'启动意图已登记，等待原工单核对或启动'}[item.state];
+  card.append(workspaceFacts([['工作目录',item.cwd],['所在节点',item.nodeId],['原生会话',item.nativeSessionId || '未记录；可查看已保存的执行证据'],
+    ['历史保留',capability.persistent ? '后端声明保留原生历史' : '未声明保留完整原生历史'],
+    ['历史读取',capability.historyReadable ? '后端声明支持读取' : '当前不支持读取完整原生历史'],
+    ['继续工作',waiting || (capability.resumable ? '具备续接能力，仍需原工单的有效授权' : '无法直接续接；由原工单核对后恢复')],
+    ['查看入口',capability.openable ? '后端声明可打开；下方查看已保存记录' : '仅查看 Perpetua 已保存记录'],
+    ['会话说明',workspaceReason(item.reason)],['后端限制',workspaceReason(capability.reason)],['原会话',item.predecessorSessionRef]]));
+  if(expanded) {
+    card.append(workspaceFacts([['工作引用',item.taskRef],['工单',item.workRequestId],['当前执行',item.activeOperationId],
+      ['节点集成',item.integrationRef],['后端版本',item.backendVersion],['桌面分组',item.nativeWorkspaceId]]));
+    const uses=node('section'); uses.append(node('h3','历次执行'));
+    for(const use of item.uses ?? []) {
+      const row=entry('第 '+(use.attempt ?? '未记录')+' 次 · '+({prepared:'等待启动',launching:'启动中',finished:'已结束',unknown:'待核对'}[use.state] || use.state),
+        date(use.launchedAt ?? use.createdAt)+(use.finishedAt ? ' — '+date(use.finishedAt) : ''));
+      if(use.receipt) {
+        row.append(node('p',({completed:'已收到完成回执',failed:'执行失败',unknown:'执行结果待核对',not_started:'没有启动'}[use.receipt.outcome] || use.receipt.outcome)
+          +(use.receipt.reason ? ' · '+workspaceReason(use.receipt.reason) : '')));
+        if(use.receipt.evidence || use.receipt.checkpoint) {
+          const evidence=node('details');evidence.append(node('summary','查看已保存的执行依据'),node('pre',JSON.stringify(use.receipt.evidence ?? use.receipt.checkpoint,null,2)));
+          row.append(evidence);
+        }
+      }
+      uses.append(row);
+    }
+    if(!item.uses?.length) uses.append(node('p','没有关联的执行回执。','empty'));
+    card.append(uses);
+    if(['unknown','busy'].includes(item.state) && item.activeOperationId) card.append(sessionReconciliationForm(item));
+  } else card.append(actionButton('查看会话记录',()=>openWorkspaceSession(item.sessionRef || item.id),'secondary small'));
+  return card;
+}
+function sessionReconciliationForm(item) {
+  const section=node('details');section.append(node('summary','核对执行'));
+  section.append(node('p','请先到上述后端与目录核对这次执行已停止。保存核对依据只解除这次会话的占用，不代表原工单通过验收；后续仍由原工单处理。','muted'));
+  const form=node('form',undefined,'dialog-form'),fields=node('fieldset');form.append(fields);
+  const confirmation=node('label'),stopped=node('input');stopped.type='checkbox';stopped.required=true;
+  confirmation.append(stopped,document.createTextNode('我已在执行端核对这次执行已经停止'));
+  const label=node('label','核对依据'),evidence=node('textarea');evidence.required=true;evidence.maxLength=8000;evidence.rows=3;
+  evidence.placeholder='例如：已检查对应进程和执行日志，确认不再写入；附检查时间和结果。';label.append(evidence);
+  const submit=node('button','保存停止核对');fields.append(confirmation,label,submit);
+  form.onsubmit=async event=>{
+    event.preventDefault();if(fields.disabled || !stopped.checked || !evidence.value.trim())return;
+    const currentGeneration=generation,readSequence=workspaceReadSequence;fields.disabled=true;
+    try {
+      await mutation('/v1/workspaces/sessions/'+encodeURIComponent(item.sessionRef || item.id)+'/reconcile',
+        {operationId:item.activeOperationId,processStopped:true,evidence:evidence.value.trim()},'已保存停止核对。原工单的验收或继续工作仍需单独处理。');
+      if(currentGeneration===generation && readSequence===workspaceReadSequence && byId('workspace-inspector').open)
+        await openWorkspaceSession(item.sessionRef || item.id);
+    } catch(error){if(currentGeneration===generation)notice(error.message,true);}
+    finally{if(currentGeneration===generation)fields.disabled=false;}
+  };
+  section.append(form);return section;
+}
+function artifactRecordCard(item) {
+  const card=entry(item.relativePath || '已保存材料',item.available ? '内容已登记 · '+item.size+' 字节' : workspaceReason(item.unavailableReason) || '材料不可用');
+  card.append(workspaceFacts([['位置',item.path || item.storageRef],['版本摘要',item.digest],['来源',item.sourceRef],['保存时间',date(item.createdAt)]]));
+  const open=actionButton('查看材料',()=>openWorkspaceArtifact(item.id),'secondary small');
+  open.disabled=!item.available;card.append(open);return card;
+}
+function workspaceSection(title,items,renderRow,empty) {
+  const section=node('section');section.append(node('h3',title));
+  section.append(...(items.length ? items.map(renderRow) : [node('p',empty,'empty')]));return section;
+}
+function workspaceReadStart(title) {
+  const dialog=byId('workspace-inspector');
+  byId('workspace-inspector-title').textContent=title;
+  byId('workspace-inspector-content').replaceChildren(node('p','正在读取已保存记录…','muted'));
+  if(!dialog.open) dialog.showModal();
+  return {generation,sequence:++workspaceReadSequence};
+}
+function currentWorkspaceRead(read) { return read.generation===generation && read.sequence===workspaceReadSequence && byId('workspace-inspector').open; }
+async function openWorkspaceInspector(filters,title='材料与会话') {
+  workspaceInspector={filters,title};
+  const read=workspaceReadStart(title);
+  try {
+    const query=new URLSearchParams(Object.entries(filters).filter(([,value])=>value != null && value !== ''));
+    const data=await request('/v1/workspaces'+(query.size ? '?'+query.toString() : ''));
+    if(!currentWorkspaceRead(read)) return;
+    const roots=[...(data.personalSpaces ?? []),...(data.workspaces ?? [])];
+    const unique=[...new Map(roots.map(item=>[item.id,item])).values()];
+    const items=[workspaceSection('工作目录',unique,workspaceRecordCard,'尚无已登记目录；现有项目路径不会在查看时被改写。'),
+      workspaceSection('任务会话',data.sessions ?? [],item=>sessionRecordCard(item),'尚无关联会话记录。'),
+      workspaceSection('材料清单',data.artifacts ?? [],artifactRecordCard,'尚无已登记材料。')];
+    if(filters.projectId && !unique.some(item=>item.kind==='project')) {
+      const old=projects().find(item=>item.id===filters.projectId);
+      if(old?.workspace) items.unshift(entry('现有项目路径 · 尚未登记',old.workspace));
+    }
+    byId('workspace-inspector-content').replaceChildren(...items);
+  } catch(error) { if(currentWorkspaceRead(read)) byId('workspace-inspector-content').replaceChildren(node('p',error.message,'muted')); }
+}
+async function openWorkspaceSession(sessionRef) {
+  const previous=workspaceInspector;
+  const read=workspaceReadStart('会话记录');
+  try {
+    const [session,related]=await Promise.all([request('/v1/workspaces/sessions/'+encodeURIComponent(sessionRef)),
+      request('/v1/workspaces?sessionRef='+encodeURIComponent(sessionRef))]);
+    if(!currentWorkspaceRead(read)) return;
+    const back=actionButton('返回材料与会话',()=>openWorkspaceInspector(previous?.filters ?? {},previous?.title),'secondary small');
+    byId('workspace-inspector-content').replaceChildren(back,sessionRecordCard(session,true),
+      workspaceSection('本会话保存的材料',related.artifacts ?? [],artifactRecordCard,'没有关联的材料文件。'));
+  } catch(error) { if(currentWorkspaceRead(read)) byId('workspace-inspector-content').replaceChildren(node('p',error.message,'muted')); }
+}
+async function openWorkspaceArtifact(artifactId) {
+  const previous=workspaceInspector,read=workspaceReadStart('材料内容');
+  try {
+    const result=checkedResult(await request('/v1/workspaces/artifacts/'+encodeURIComponent(artifactId)+'/content'));
+    if(!currentWorkspaceRead(read)) return;
+    const card=artifactRecordCard(result.artifact);
+    card.querySelector('button')?.remove();
+    const content=result.encoding==='utf8' ? node('pre',result.content) : node('p','这是二进制材料，可以下载已核对版本。','muted');
+    const download=button('下载已核对材料',()=>{
+      const bytes=result.encoding==='base64' ? Uint8Array.from(atob(result.content),character=>character.charCodeAt(0)) : result.content;
+      const url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
+      const link=node('a');link.href=url;link.download=result.artifact.relativePath.split(/[\\/]/).at(-1) || 'artifact';link.click();
+      setTimeout(()=>URL.revokeObjectURL(url),1000);
+    },'secondary small');
+    byId('workspace-inspector-content').replaceChildren(actionButton('返回材料与会话',()=>openWorkspaceInspector(previous?.filters ?? {},previous?.title),'secondary small'),card,content,download);
+  } catch(error) { if(currentWorkspaceRead(read)) byId('workspace-inspector-content').replaceChildren(node('p',error.message,'muted')); }
+}
+byId('workspace-inspector-reload').onclick=()=>workspaceInspector && openWorkspaceInspector(workspaceInspector.filters,workspaceInspector.title);
+byId('workspace-inspector').addEventListener('close',()=>{workspaceReadSequence++;byId('workspace-inspector-content').replaceChildren();});
 
 function projectOptions(id, items, placeholder) {
   const select = byId(id);
@@ -402,6 +584,7 @@ function teamJob(job) {
   const status = job.state === 'queued' && job.attempt > 1 ? '等待续办 · ' + agents[job.requestedRuntime] : job.state === 'running' && !job.runtime ? '已接单，等待启动' : jobStates[job.state] || job.state;
   const card = entry(job.goal, projectName(job.projectId) + ' · ' + status + (job.runtime ? ' · 执行工具 ' + agents[job.runtime] : ''));
   card.append(employeeLink(job.employeeId));
+  card.append(workspaceLink({taskRef:'engineering:'+job.id},'工单材料与会话'));
   if (job.worktree) card.append(node('p', '工作区 · ' + job.worktree));
   if (job.state === 'unknown_start') card.append(button('核对退出状态', () => approve(
     '我已在执行主机确认该工单的 worker 已停止。核对原工作区并运行原验收测试？',
@@ -477,6 +660,9 @@ function renderTeam(active) {
   byId('employee-title').textContent = selected.name || '待补档案';
   byId('employee-description').textContent = rolesText(selected) + ' · ' + (memberStatuses[selected.status] || '待补档案') + ' · '
     + (selected.instructions || '尚未填写工作指令') + ' · 默认工具：' + (agents[selected.runtime] || '沿用部门设置');
+  const personal=snapshot.workspaces?.personalSpaces?.find(item=>item.employeeId===selected.id);
+  byId('employee-workspace-summary').replaceChildren(node('p',personal ? '个人空间 · '+personal.canonicalPath : '个人空间尚未登记。','muted'),
+    workspaceLink({employeeId:selected.id},'查看成员的材料与会话'));
   const assignments = jobs.filter(job => job.employeeId === selected.id || job.qaEmployeeId === selected.id).map(teamJob);
   for (const draft of snapshot.team?.drafts ?? []) if (draft.employeeId === selected.id) {
     assignments.push(entry('工程复盘 · ' + draft.goal, (draft.stage === 'write' ? '写稿' : '独立审稿')
@@ -485,9 +671,10 @@ function renderTeam(active) {
   }
   for (const job of snapshot.operations?.jobs ?? []) if (job.leadEmployeeId === selected.id || job.reviewerEmployeeId === selected.id) {
     const review = snapshot.operations.contentReviews?.find(item => item.draftId === job.draftId);
-    assignments.push(entry(job.title || projectName(job.projectId), (job.reviewerEmployeeId === selected.id ? '内容审稿' : '内容写作')
+    const row=entry(job.title || projectName(job.projectId), (job.reviewerEmployeeId === selected.id ? '内容审稿' : '内容写作')
       + ' · ' + ({ pending:'待处理',running:'执行中',waiting:'等待资源',blocked:'需处理',complete:'已完成' }[job.state] || job.state)
-      + (review?.agent ? ' · 实际工具 ' + agents[review.agent] : '')));
+      + (review?.agent ? ' · 实际工具 ' + agents[review.agent] : ''));
+    row.append(workspaceLink({taskRef:'draft:'+job.draftId},'工单材料与会话'));assignments.push(row);
   }
   for (const delivery of snapshot.engineering?.deliveries ?? []) for (const request of delivery.qaRequests ?? []) if (request.employeeId === selected.id) {
     assignments.push(entry('QA · ' + delivery.goal,'第 ' + request.attempt + ' 轮 · '
@@ -782,6 +969,7 @@ function renderMemberWorkRequests(person) {
     const row=entry(work.deliverable,project.title+' · '+({proposed:'等待接受',accepted:'已接受',blocked:'需处理',completed:'已交付',cancelled:'已取消',expired:'已到期',rejected:'未接受'}[work.state]||work.state)
       +' · 责任版本 '+work.assignmentVersion);
     row.append(node('p','验收要求 · '+work.expected),node('p','原预算 '+work.maxUnits+' 单位 · 截止 '+date(work.deadline),'muted'));
+    row.append(workspaceLink({workRequestId:work.id},'工单材料与会话'));
     if(work.leadEmployeeId){const lead=node('p','当前牵头 · ');lead.append(employeeLink(work.leadEmployeeId));row.append(lead);}
     for(const change of work.assignmentHistory ?? [])row.append(node('p',date(change.createdAt)+' · '+(change.fromSnapshot?.name||change.fromEmployeeId)
       +' → '+(change.toSnapshot?.name||change.toEmployeeId)+' · '+change.reason,'muted'));
@@ -1204,6 +1392,7 @@ function renderDevelopment(engineering, active) {
       main.append(link);
     }
     main.append(node('p', found?.workspace ?? project.workspace, 'muted'));
+    main.append(workspaceLink({projectId:project.id},'项目材料与会话'));
     row.append(main, sessionCell(found, project, expanded));
     return row;
   }));
@@ -1216,6 +1405,7 @@ function renderDevelopment(engineering, active) {
     const main = node('div');
     main.append(node('h3', project.title), node('p', (project.departmentStatus?.stoppedAt != null ? '已停止 · ' : '')
       + (sessionAt != null ? '上次会话 ' + date(sessionAt) : '还没有会话') + ' · ' + (found?.workspace ?? project.workspace), 'muted'));
+    main.append(workspaceLink({projectId:project.id},'项目材料与会话'));
     row.append(main, sessionCell(found, project, expanded));
     return row;
   }));
@@ -1244,6 +1434,7 @@ function renderDevelopment(engineering, active) {
     const last = item.lastAttempt;
     if (item.leadEmployeeId) { const lead = node('p','牵头 · '); lead.append(employeeLink(item.leadEmployeeId)); row.append(lead); }
     if (item.qaEmployeeId) { const qa = node('p','独立 QA · '); qa.append(employeeLink(item.qaEmployeeId)); row.append(qa); }
+    row.append(workspaceLink({taskRef:'engineering:'+item.reportId},'工单材料与会话'));
     if (last) row.append(node('p', '开发步骤 · 实际工具 ' + (agents[last.agent] || last.agent)
       + (last.sessionId ? ' · 续接会话 ' + last.sessionId : ' · 使用项目状态恢复上下文'), 'muted'));
     if (item.evidence || last?.evidence) {
@@ -1296,6 +1487,8 @@ function renderOperations(channel) {
   addChannel.title = '渠道配置将在后续阶段接入';
   byId('channels').append(addChannel);
   byId('channel-title').textContent = channels[channel].title + '流水线';
+  byId('ops-workspace-links').replaceChildren(...projects().filter(project=>project.departmentStatus?.department==='operations')
+    .map(project=>workspaceLink({projectId:project.id},project.title+' · 材料与会话')));
   const windows = channel === 'wechat' ? snapshot.operations?.reviews ?? [] : [];
   fill('article-windows', windows.map(item => {
     const row = entry(item.articleId + ' · ' + (item.windowLabel || item.hours + ' 小时'),
@@ -1309,7 +1502,9 @@ function renderOperations(channel) {
     && report.factKey.startsWith('wechat-topics-')), report => report.reportId).sort((a, b) => b.createdAt - a.createdAt) : [];
   fill('topic-pool', topics.slice(0, 3).map(report => {
     const row = reportCard(report, true);
-    row.append(channelOperatorLine(snapshot.operations?.topicRounds?.find(item => item.reportId === report.reportId)));
+    const round=snapshot.operations?.topicRounds?.find(item => item.reportId === report.reportId);
+    row.append(channelOperatorLine(round));
+    if(round?.taskRef)row.append(workspaceLink({taskRef:round.taskRef},'选题材料与会话'));
     return row;
   }), '暂无选题。');
   const operations = channel === 'wechat' ? snapshot.operations : null;
@@ -1325,6 +1520,7 @@ function renderOperations(channel) {
     const assigned = item.stage === 'review' ? item.reviewerEmployeeId : item.leadEmployeeId;
     if (assigned) { const member = node('p',item.stage === 'review' ? '审稿成员 · ' : '牵头作者 · '); member.append(employeeLink(assigned)); row.append(member); }
     if (item.actualRuntime) row.append(node('p','实际工具 · ' + (agents[item.actualRuntime] || item.actualRuntime),'muted'));
+    row.append(workspaceLink({taskRef:'draft:'+item.draftId},'工单材料与会话'));
     if (review?.result?.summary) row.append(node('p', review.result.summary, 'muted'));
     if (item.state === 'blocked') row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
       + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId }))));
@@ -1336,6 +1532,7 @@ function renderOperations(channel) {
     const draft = operations.drafts?.find(draft => draft.directiveId === item.draftId);
     const row = entry(projectName(item.projectId) + ' · ' + (draft?.detail || item.draftId), phases[item.phase] || item.state);
     row.append(channelOperatorLine(item));
+    row.append(workspaceLink({taskRef:'draft:'+item.draftId},'稿件材料与会话'));
     const review = operations.contentReviews?.find(review => review.draftId === item.draftId && review.state === 'passed');
     if (review) row.append(node('p', '审稿通过 · ' + (agents[review.agent] || review.agent) + ' · ' + date(review.finishedAt), 'muted'));
     if (item.publicArticle?.evidenceAssurance) row.append(node('p', item.publicArticle.articleId + ' · ' + date(item.publicArticle.publishedAt)
@@ -1503,6 +1700,7 @@ function renderLabDetail(detail) {
   const version = node('p',undefined,'muted'); version.id = 'lab-view-version'; panel.append(header,version);
   const runs = detail.explorations ?? [], latest = (detail.reports ?? []).find(report => report.id === detail.latestReportId);
   panel.append(node('p',labPhaseText(detail) + ' · 记录于 ' + date(detail.createdAt),'muted'));
+  panel.append(workspaceLink({ideaId:detail.id},'想法材料与会话'));
   if (detail.condition || detail.reviewAt) panel.append(entry('复查约定', [detail.condition,detail.reviewAt ? date(detail.reviewAt) : ''].filter(Boolean).join(' · ')));
   for (const run of runs) {
     const section = node('section',undefined,'exploration-record');
@@ -1684,6 +1882,7 @@ byId('lab-policy-form').onsubmit = async event => {
 };
 
 function renderSettings() {
+  renderProjectWorkspaces();
   const settings = snapshot.settings, policy = snapshot.attention?.policy;
   const local = snapshot.status?.localNode;
   const workspaceForm = byId('workspace-settings'), attentionForm = byId('attention-form');
@@ -1732,6 +1931,94 @@ function renderSettings() {
   renderHosts(local);
   renderPublishHosts();
 }
+
+function registeredProjectWorkspace(projectId) {
+  return snapshot.workspaces?.workspaces?.find(item=>item.projectId===projectId && item.kind==='project');
+}
+function workspaceProjectDefaults(projectId) {
+  return snapshot.workspaces?.projects?.find(item=>item.projectId===projectId);
+}
+function loadWorkspaceForm() {
+  const projectId=byId('project-workspace-project').value,project=projects().find(item=>item.id===projectId);
+  if(!project) {workspaceFormSnapshot=undefined;return;}
+  const current=registeredProjectWorkspace(projectId),defaults=workspaceProjectDefaults(projectId);
+  const kind=current?.purpose || ({operations:'content',lab:'lab'}[project.departmentStatus?.department]) || 'code';
+  workspaceFormSnapshot={projectId,version:current?.version ?? 0,path:current?.canonicalPath ?? current?.path ?? null,kind};
+  const form=byId('project-workspace-form');form.dataset.project=projectId;
+  delete form.dataset.requestId;delete form.dataset.requestPayload;
+  byId('project-workspace-purpose').value=Object.hasOwn(workspaceKinds,kind) ? kind : 'code';
+  byId('project-workspace-purpose').disabled=Boolean(current);
+  byId('project-workspace-mode').value=current?.managed && current.canonicalPath===defaults?.suggestedManagedPath ? 'managed' : 'existing';
+  byId('project-workspace-path').value=current?.path || defaults?.configuredPath || project.workspace || '';
+  byId('project-workspace-migration-mode').value='copy';
+  updateWorkspaceForm();
+}
+function updateWorkspaceForm() {
+  const frozen=workspaceFormSnapshot;if(!frozen) return;
+  const current=registeredProjectWorkspace(frozen.projectId),defaults=workspaceProjectDefaults(frozen.projectId);
+  const purpose=byId('project-workspace-purpose').value,mode=byId('project-workspace-mode');
+  mode.querySelector('option[value="managed"]').disabled=purpose==='code' || !defaults?.suggestedManagedPath;
+  if(mode.value==='managed' && mode.querySelector('option[value="managed"]').disabled) mode.value='existing';
+  const managed=mode.value==='managed';
+  const target=managed ? defaults?.suggestedManagedPath : byId('project-workspace-path').value.trim();
+  byId('project-workspace-path-label').hidden=managed;
+  byId('project-workspace-path').required=!managed;
+  byId('project-workspace-destination').textContent=managed ? '准备使用：'+target : target ? '准备使用：'+target : '填写已有目录的完整路径。';
+  const moving=Boolean(frozen.version && target && target!==frozen.path);
+  byId('project-workspace-migration').hidden=!moving;
+  const stale=(current?.version ?? 0)!==frozen.version || (current?.canonicalPath ?? current?.path ?? null)!==frozen.path;
+  byId('project-workspace-version').textContent=stale ? '目录设置已有更新。请先读取当前设置，再继续保存。'
+    : moving ? '将从 '+frozen.path+' 切换到 '+target+'。' : frozen.version ? '正在编辑已读取的目录设置。' : '当前项目尚未登记稳定工作区。';
+  const submit=byId('project-workspace-submit');submit.disabled=stale || !target || byId('project-workspace-form').dataset.pending==='true';
+  submit.textContent=moving ? '迁移并切换目录' : '保存项目目录';
+  const project=projects().find(item=>item.id===frozen.projectId);
+  byId('project-workspace-current').replaceChildren(current ? workspaceRecordCard(current)
+    : entry('现有项目路径 · 尚未登记',defaults?.configuredPath || project?.workspace || '尚无目录记录'),
+    workspaceLink({projectId:frozen.projectId},'查看项目材料与会话'));
+}
+function renderProjectWorkspaces() {
+  const available=Boolean(snapshot.workspaces),list=projects();
+  byId('project-workspace-unavailable').hidden=available;
+  byId('project-workspace-form').hidden=!available || !list.length;
+  if(!available) {byId('project-workspace-list').replaceChildren();return;}
+  const selected=byId('project-workspace-project').value;
+  projectOptions('project-workspace-project',list);
+  if(!workspaceFormSnapshot || selected!==byId('project-workspace-project').value
+    || workspaceFormSnapshot.projectId!==byId('project-workspace-project').value) loadWorkspaceForm();
+  else updateWorkspaceForm();
+  fill('project-workspace-list',list.map(project=>{
+    const record=registeredProjectWorkspace(project.id),defaults=workspaceProjectDefaults(project.id);
+    const row=entry(project.title,record ? (record.available ? '已登记 · ' : '暂不可用 · ')+record.canonicalPath
+      : '现有路径，尚未登记 · '+(defaults?.configuredPath || project.workspace));
+    row.append(workspaceLink({projectId:project.id},'材料与会话'));return row;
+  }),'先通过秘书建立项目，再为它选择稳定目录。');
+}
+byId('project-workspace-project').onchange=loadWorkspaceForm;
+byId('project-workspace-purpose').onchange=updateWorkspaceForm;
+byId('project-workspace-mode').onchange=updateWorkspaceForm;
+byId('project-workspace-path').oninput=updateWorkspaceForm;
+byId('project-workspace-reload').onclick=async()=>{
+  const session=generation;
+  try {const data=await request('/v1/workspaces');if(session!==generation)return;snapshot.workspaces=data;loadWorkspaceForm();}
+  catch(error){if(session===generation)notice(error.message,true);}
+};
+byId('project-workspace-form').onsubmit=async event=>{
+  event.preventDefault();const form=event.currentTarget,frozen=workspaceFormSnapshot;
+  if(!frozen || form.dataset.pending==='true' || byId('project-workspace-submit').disabled)return;
+  const managed=byId('project-workspace-mode').value==='managed';
+  const destination=managed ? workspaceProjectDefaults(frozen.projectId)?.suggestedManagedPath : byId('project-workspace-path').value.trim();
+  if(!destination || !destination.startsWith('/')){notice('请填写可用的绝对目录路径。',true);return;}
+  const moving=Boolean(frozen.version && destination!==frozen.path);
+  const payload=moving ? {expectedVersion:frozen.version,destination,mode:byId('project-workspace-migration-mode').value}
+    : {expectedVersion:frozen.version,kind:byId('project-workspace-purpose').value,...(!managed ? {path:destination} : {})};
+  const session=generation;form.dataset.pending='true';byId('project-workspace-submit').disabled=true;
+  try {
+    await mutation('/v1/projects/'+encodeURIComponent(frozen.projectId)+'/workspace'+(moving ? '/migrate' : ''),
+      {...payload,operationId:stableRequestId(form,{projectId:frozen.projectId,...payload})},moving ? '目录已切换，原材料与历史引用保留。' : '项目目录已保存。');
+    if(session===generation)loadWorkspaceForm();
+  } catch(error){if(session===generation)notice(error.message,true);}
+  finally{if(session===generation){delete form.dataset.pending;updateWorkspaceForm();}}
+};
 
 function renderPublishHosts() {
   const operations = snapshot.operations, hosts = snapshot.hosts?.hosts.filter(host => host.kind === 'ssh') ?? [];
@@ -2153,6 +2440,7 @@ byId('approval').addEventListener('close', async event => {
 byId('disconnect').onclick = () => {
   generation++;
   token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; articleDraft = undefined; failed = false;
+  workspaceFormSnapshot=undefined;workspaceInspector=undefined;workspaceReadSequence++;
   teamProfileId = undefined; teamRenderKey = undefined; labDetail = undefined; labDetailTask = undefined;
   labDetailKey = undefined; labRequestedId = undefined; labCapture = undefined; employeeMemoryKey = undefined; employeeMemories.clear(); employeeMemoryRequests.clear();
   clearTimeout(chatPoll);
@@ -2165,6 +2453,7 @@ byId('disconnect').onclick = () => {
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); for (const key of Object.keys(form.dataset)) delete form.dataset[key]; for(const button of form.querySelectorAll('button')) button.disabled=false; }
   delete byId('team-defaults').dataset.dirty; delete byId('role-defaults').dataset.dirty;
   for (const id of ['settings-team-list','team-defaults','role-defaults','team-memory-list','employee-memory-list','employee-review-work','employee-transfer-work',
+    'employee-workspace-summary','ops-workspace-links','project-workspace-current','project-workspace-list','project-workspace-project','workspace-inspector-content',
     'dev-team','ops-team','lab-team','lab-detail','lab-policies','lab-access','lab-policy-project','lab-research','lab-validation','lab-decisions','lab-parked']) byId(id).replaceChildren();
   delete byId('employee-review-work').dataset.employee;
   delete byId('employee-transfer-work').dataset.employee;

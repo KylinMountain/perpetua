@@ -1,0 +1,171 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { dshHeadlessArgs, dshPatch, type Agent, type AgentKind } from './agents.js';
+import { connectDshDesktop, type DshDesktop } from './dsh-desktop.js';
+import type { RecordUsage } from './resource-budget.js';
+import type { SessionCapabilities } from './workspace-registry.js';
+
+export type AgentSessionMode = 'engineering' | 'writer' | 'topics' | 'review' | 'research' | 'secretary';
+export type NativeSessionReceipt = { backend:AgentKind; cwd:string; nativeSessionId:string|null;
+  nativeWorkspaceId?:string|null; capabilities:SessionCapabilities; openTarget?:string|null };
+export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDesktop?:boolean;
+  onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void };
+export type AgentSessionReply = { text:string; sessionId:string|null; receipt:NativeSessionReceipt };
+export type AgentSessionRequest = { agent:Agent; mode:AgentSessionMode; cwd:string; prompt:string;
+  signal?:AbortSignal; record?:RecordUsage; turn?:AgentSessionTurn; timeoutMs?:number;
+  /** Test seam. Runtime callers use the existing authenticated desktop adapter. */
+  connectDesktop?:()=>Promise<DshDesktop|undefined> };
+
+const validId = (value:unknown):value is string => typeof value==='string' && /^[\w][\w.:-]{0,255}$/.test(value);
+
+export function nativeSessionCapabilities(nativeSessionId:string|null, desktopGrouped=false):SessionCapabilities {
+  return { persistent:true,historyReadable:false,resumable:nativeSessionId!==null,openable:false,desktopGrouped,
+    reason:nativeSessionId ? 'native_history_managed_by_backend' : 'native_session_id_not_reported' };
+}
+
+/** Modes preserve the existing tool restrictions; persistence does not grant more tools. */
+export function agentSessionArguments(kind:'claude'|'codex',mode:AgentSessionMode,sessionId:string|null):string[] {
+  if (sessionId && !validId(sessionId)) throw new Error('Invalid native session ID');
+  if (mode==='review' && sessionId) throw new Error('Independent review cannot resume an author or previous review session');
+  const resume=sessionId ? ['--resume',sessionId] : [];
+  if (kind==='claude') {
+    const prefix=['-p','--output-format','json'];
+    if (mode==='engineering') return [...prefix,'--permission-mode','dontAsk','--allowedTools',
+      'Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch','--max-turns','200',...resume];
+    if (mode==='writer') return [...prefix,'--permission-mode','dontAsk','--allowedTools',
+      'Skill,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash,mcp__chrome-devtools','--max-turns','200',...resume];
+    const constrained=[...prefix,'--strict-mcp-config','--mcp-config','{"mcpServers":{}}'];
+    if (mode==='secretary') return [...constrained,'--permission-mode','dontAsk','--setting-sources','','--disable-slash-commands',
+      '--tools','Read,Glob,Grep,Edit,Write,Bash','--allowedTools','Read,Glob,Grep,Edit(./memory.md),Write(./memory.md),Bash(./perpetua:*)',
+      '--max-turns','40',...resume];
+    if (mode==='review') return [...constrained,'--setting-sources','','--disable-slash-commands','--tools','',
+      '--permission-mode','dontAsk','--max-turns','1'];
+    return [...constrained,'--no-chrome','--tools','WebSearch,WebFetch','--allowedTools','WebSearch,WebFetch',
+      '--permission-mode','dontAsk','--max-turns','20',...resume];
+  }
+  const prefix=['--ask-for-approval','never','exec'];
+  const isolation=mode==='review' || mode==='secretary'
+    ? ['--ignore-user-config','--disable','plugins','--disable','remote_plugin','--disable','hooks'] : [];
+  const write=mode==='writer' || mode==='engineering' || mode==='secretary';
+  const config=['--skip-git-repo-check','-c',`sandbox_mode="${write?'workspace-write':'read-only'}"`,
+    ...(mode==='writer' ? ['-c','sandbox_workspace_write.network_access=true'] : []),
+    ...(mode==='secretary' ? ['-c','sandbox_workspace_write.network_access=false'] : []),
+    ...(mode==='review' || mode==='secretary' ? ['-c','web_search="disabled"'] : [])];
+  return [...prefix,...isolation,...config,...(sessionId ? ['resume',sessionId] : []),'--json','-'];
+}
+
+function frames(stdout:string):Record<string,unknown>[] {
+  return stdout.split('\n').flatMap(line=>{ try { const value=JSON.parse(line);return value && typeof value==='object' ? [value] : []; } catch { return []; } });
+}
+
+export function parseAgentSession(kind:AgentKind,stdout:string) {
+  let nativeSessionId:string|null=null,nativeWorkspaceId:string|null=null,text:string|undefined;
+  const events=kind==='claude' ? (()=>{ try { return [JSON.parse(stdout) as Record<string,unknown>]; } catch { return []; } })() : frames(stdout);
+  for (const event of events) {
+    const candidate=kind==='claude' ? event.session_id : kind==='codex' && event.type==='thread.started'
+      ? event.thread_id : kind==='dsh' ? event.sessionId : undefined;
+    if (validId(candidate)) nativeSessionId=candidate;
+    if (kind==='dsh' && validId(event.workspaceId)) nativeWorkspaceId=event.workspaceId;
+    if (kind==='claude' && event.is_error===false && typeof event.result==='string') text=event.result;
+    if (kind==='codex' && event.type==='item.completed') {
+      const item=event.item as {type?:string;text?:unknown}|undefined;
+      if (item?.type==='agent_message' && typeof item.text==='string') text=item.text;
+    }
+    if (kind==='codex' && event.type==='turn.failed') text=undefined;
+    if (kind==='dsh' && event.type==='final') text=(event.reason as {kind?:string}|undefined)?.kind==='completed'
+      && typeof event.text==='string' ? event.text : undefined;
+  }
+  return {text,nativeSessionId,nativeWorkspaceId};
+}
+
+/** The caller owns admission, durable launch intent and settlement. This runner only invokes the selected tool. */
+export async function runAgentSession(request:AgentSessionRequest):Promise<AgentSessionReply|undefined> {
+  const {agent,mode,prompt,signal,record,turn}=request;
+  signal?.throwIfAborted();
+  const cwd=await realpath(turn?.cwd ?? request.cwd);
+  const requested=turn?.sessionId ?? null;
+  if (requested && !validId(requested)) throw new Error('Invalid native session ID');
+  if (mode==='review' && requested) throw new Error('Independent review requires a fresh session');
+  const timeout=request.timeoutMs ?? (mode==='engineering' || mode==='writer' ? 60*60_000 : 10*60_000);
+  let receipt:NativeSessionReceipt={backend:agent.kind,cwd,nativeSessionId:null,capabilities:nativeSessionCapabilities(null)};
+  let reportedReceipt:string|undefined;
+  const report=(nativeSessionId:string|null,nativeWorkspaceId:string|null=null,desktopGrouped=false) => {
+    receipt={backend:agent.kind,cwd,nativeSessionId,nativeWorkspaceId,
+      capabilities:nativeSessionCapabilities(nativeSessionId,desktopGrouped)};
+    const key=JSON.stringify(receipt);
+    if (reportedReceipt===key) return;
+    turn?.onNative?.(receipt);
+    reportedReceipt=key;
+  };
+
+  // Desktop execution retains the secretary's established integration. Other modes keep the CLI's
+  // enforced workspace/approval flags; a desktop grouping must not silently widen those permissions.
+  if (agent.kind==='dsh' && mode==='secretary' && turn?.allowDesktop!==false) {
+    const desktop=await (request.connectDesktop ?? (()=>connectDshDesktop({totalMs:timeout})))().catch(()=>undefined);
+    if (desktop) {
+      const workspaceId=requested ? undefined : await desktop.workspaceFor(cwd).catch(()=>undefined);
+      signal?.throwIfAborted();
+      const sid=requested ?? await desktop.create(workspaceId ? {workspaceId} : {cwd});
+      if (!validId(sid)) throw new Error('DSH returned an invalid session ID');
+      // Commit the real session reference before submitting a prompt. Failures from here never fall back
+      // to a second headless invocation: the first prompt may already have been accepted by the backend.
+      report(sid,workspaceId ?? null,!!workspaceId);
+      turn?.onStarted?.();
+      const result=await desktop.prompt(sid,prompt,signal);
+      record?.('');
+      if (!result) return;
+      if (result.sessionId!==sid) throw new Error('DSH returned a different session');
+      return {text:result.text,sessionId:sid,receipt};
+    }
+  }
+
+  let scratch:string|undefined;
+  try {
+    let args:string[];
+    if (agent.kind==='dsh') {
+      scratch=await mkdtemp(join(tmpdir(),'perpetua-session-'));
+      const patch=join(scratch,'dsh-credentials.patch.yml');
+      await writeFile(patch,dshPatch(),{mode:0o600});
+      args=dshHeadlessArgs(patch,requested ?? undefined);
+    } else args=agentSessionArguments(agent.kind,mode,requested);
+    signal?.throwIfAborted();
+    const stdout=await new Promise<string>((resolve,reject)=>{
+      let pending='',callbackError:unknown,reported:string|null=null;
+      const notify=(data:string) => {
+        const parsed=parseAgentSession(agent.kind,data);
+        if (parsed.nativeSessionId && parsed.nativeSessionId!==reported) {
+          report(parsed.nativeSessionId,parsed.nativeWorkspaceId,false);
+          reported=parsed.nativeSessionId;
+        }
+      };
+      const child=execFile(agent.bin,args,{cwd,encoding:'utf8',signal,timeout,maxBuffer:16*1024*1024},(error,output)=>{
+        try { record?.(output);notify(output); } catch (e) { callbackError ??=e; }
+        if (callbackError) reject(callbackError);
+        else if (error) reject(error);
+        else resolve(output);
+      });
+      child.once('spawn',()=>{try{turn?.onStarted?.(child.pid);}catch(error){callbackError=error;child.kill();}});
+      child.stdout?.on('data',(chunk:string)=>{
+        if (callbackError || agent.kind==='claude') return;
+        pending+=chunk;
+        let newline:number;
+        while ((newline=pending.indexOf('\n'))>=0) {
+          const line=pending.slice(0,newline);pending=pending.slice(newline+1);
+          try { notify(line); } catch (error) { callbackError=error;child.kill();return; }
+        }
+      });
+      child.stdin?.on('error',()=>{});
+      child.stdin?.end(prompt);
+    });
+    const parsed=parseAgentSession(agent.kind,stdout);
+    const sid=parsed.nativeSessionId ?? requested;
+    report(sid,parsed.nativeWorkspaceId,false);
+    if (parsed.text===undefined) return;
+    return {text:parsed.text,sessionId:sid,receipt};
+  } finally {
+    // This directory contains only the runner's credential patch, never task artifacts or history.
+    if (scratch) await rm(scratch,{recursive:true,force:true});
+  }
+}

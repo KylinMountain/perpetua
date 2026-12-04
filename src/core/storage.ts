@@ -7,6 +7,7 @@ import { deliveryReviewMigration } from './delivery-review-schema.js';
 import { ideaExplorationMigration } from './idea-exploration-schema.js';
 import { secretaryTeamMigration } from './secretary-team-schema.js';
 import { workRequestAssignmentMigration } from './work-request-assignment-schema.js';
+import { workspaceRegistryMigration } from './workspace-registry-schema.js';
 
 const migrations = [
   `
@@ -1657,6 +1658,7 @@ const migrations = [
   ideaExplorationMigration,
   secretaryTeamMigration,
   workRequestAssignmentMigration,
+  workspaceRegistryMigration,
 ];
 
 export class Storage {

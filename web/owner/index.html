@@ -47,6 +47,7 @@
           <section class="card"><h2>成员工单</h2><p class="muted">查看具名牵头人的工作与验收记录。<a href="#/settings/team">管理团队与成员</a></p><div id="team-list"></div></section>
           <section class="card" id="employee-detail" hidden>
             <h2 id="employee-title"></h2><p id="employee-description"></p>
+            <div id="employee-workspace-summary" class="workspace-summary"></div>
             <div id="employee-jobs"></div>
             <form id="employee-assignment" class="dialog-form" method="post">
               <label>研发项目 <select id="assignment-project" required></select></label>
@@ -97,6 +98,7 @@
         <div class="primary">
           <nav id="channels" class="channels" aria-label="运营渠道"></nav>
           <h2 id="channel-title" class="section-title">公众号流水线</h2>
+          <div id="ops-workspace-links" class="actions workspace-links"></div>
           <div class="board">
             <section><h3>选题库</h3><div id="topic-pool"></div></section>
             <section><h3>在做与待验证</h3><div id="ops-work"></div></section>
@@ -138,7 +140,7 @@
       <div class="route" id="settings" hidden>
         <div class="primary settings-page full">
           <nav class="settings-tabs" aria-label="设置分类">
-            <a href="#/settings/sources">项目来源</a><a href="#/settings/team">团队</a><a href="#/settings/attention">汇报</a><a href="#/settings/departments">部门</a>
+            <a href="#/settings/sources">项目来源</a><a href="#/settings/workspaces">项目目录</a><a href="#/settings/team">团队</a><a href="#/settings/attention">汇报</a><a href="#/settings/departments">部门</a>
             <a href="#/settings/agents">Agents</a><a href="#/settings/skills">Skills</a><a href="#/settings/hosts">基础设施</a>
             <a href="#/settings/channels">渠道账号</a><a href="#/settings/connection">连接与授权</a>
           </nav>
@@ -173,6 +175,25 @@
               <label>会话续接窗口（天） <input id="reuse-days" type="number" min="0.041666666666666664" max="365" step="any" required></label>
               <button>保存项目来源</button>
             </form>
+          </section>
+          <section class="card" data-tab="workspaces" hidden><h2>项目目录</h2>
+            <p class="muted">已有代码仓库沿用原目录。内容、实验室和纯研究项目可选择自己的目录，或由 Perpetua 准备稳定的材料目录。</p>
+            <p id="project-workspace-unavailable" class="empty">工作区服务尚未接入。</p>
+            <form id="project-workspace-form" class="dialog-form" method="post" hidden>
+              <label>项目 <select id="project-workspace-project" required></select></label>
+              <div id="project-workspace-current" class="workspace-summary"></div>
+              <label>工作类型 <select id="project-workspace-purpose"><option value="code">代码项目</option><option value="content">内容运营</option><option value="lab">实验室想法</option><option value="research">纯研究</option></select></label>
+              <label>目录来源 <select id="project-workspace-mode"><option value="existing">使用已有目录</option><option value="managed">使用 Perpetua 材料目录</option></select></label>
+              <label id="project-workspace-path-label">目录的完整路径 <input id="project-workspace-path" maxlength="4096" placeholder="例如 /Users/me/projects/my-project" spellcheck="false"></label>
+              <p id="project-workspace-destination" class="muted"></p>
+              <div id="project-workspace-migration" hidden>
+                <label>变更方式 <select id="project-workspace-migration-mode"><option value="copy">复制材料后切换目录</option><option value="relink">登记已迁移的目录</option></select></label>
+                <p class="muted">原路径与材料记录会保留。仍在写入或尚未核对的执行须先处理，才能切换目录。</p>
+              </div>
+              <p id="project-workspace-version" class="muted" role="status"></p>
+              <div class="actions"><button id="project-workspace-submit">保存项目目录</button><button type="button" id="project-workspace-reload" class="secondary">读取当前设置</button></div>
+            </form>
+            <div id="project-workspace-list"></div>
           </section>
           <section class="card" data-tab="departments"><h2>部门</h2>
             <h3>运营部 · 公众号发布主机</h3>
@@ -252,6 +273,12 @@
     <h2 id="session-title">续接会话</h2><p id="session-note"></p>
     <textarea id="command" rows="3" readonly aria-label="续接命令"></textarea>
     <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button><button type="button" id="copy-command">复制命令</button></form>
+  </dialog>
+  <dialog id="workspace-inspector" class="workspace-inspector" aria-labelledby="workspace-inspector-title">
+    <div class="card-head"><h2 id="workspace-inspector-title">材料与会话</h2><button id="workspace-inspector-reload" type="button" class="secondary small">刷新记录</button></div>
+    <p class="muted">这里查看已保存的记录和材料。继续工作请通过秘书或原工单办理。</p>
+    <div id="workspace-inspector-content" aria-live="polite"></div>
+    <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button></form>
   </dialog>
   <dialog id="article-link-dialog" aria-labelledby="article-link-title">
     <h2 id="article-link-title">关联已公开发布的文章</h2>

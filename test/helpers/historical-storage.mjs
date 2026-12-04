@@ -7,6 +7,7 @@ import {deliveryReviewMigration} from '../../dist/core/delivery-review-schema.js
 import {ideaExplorationMigration} from '../../dist/core/idea-exploration-schema.js';
 import {secretaryTeamMigration} from '../../dist/core/secretary-team-schema.js';
 import {workRequestAssignmentMigration} from '../../dist/core/work-request-assignment-schema.js';
+import {workspaceRegistryMigration} from '../../dist/core/workspace-registry-schema.js';
 
 const quote=name=>'"'+name.replaceAll('"','""')+'"';
 let definitions;
@@ -15,7 +16,7 @@ export async function historicalMigrations() {
     const expression=/const migrations = (\[[\s\S]*?\n\]);/.exec(source)?.[1];
     assert.ok(expression,'the product migration array is available');
     const values=runInNewContext(expression,{employeeTeamMigration,deliveryReviewMigration,ideaExplorationMigration,
-      secretaryTeamMigration,workRequestAssignmentMigration},{timeout:1000});
+      secretaryTeamMigration,workRequestAssignmentMigration,workspaceRegistryMigration},{timeout:1000});
     assert.ok(Array.isArray(values) && values.every(value=>typeof value==='string'));
     return Object.freeze(Array.from(values));
   });
