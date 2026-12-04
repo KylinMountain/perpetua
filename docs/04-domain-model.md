@@ -3,7 +3,7 @@
 | 聚合 | 关键字段 | 权威状态 |
 |---|---|---|
 | Portfolio | priorities, resourcePolicy | owner 管理 |
-| Employee | ownerId, roleRefs, capabilityRefs | configured/active/suspended/retired |
+| Employee | ownerId, departmentRef, roleRefs, instructionVersion, capabilityRefs | configured/active/suspended/retired |
 | Project | charterRevision, workspaceRefs, health | draft/active/paused/archived |
 | Idea | origin, text, linkedProject | captured/triaged/proposed/parked/converted/discarded |
 | Charter | project, goals, delegation, budgets, constraints | draft/active/superseded |
@@ -29,7 +29,8 @@
 | 实体 | 关键字段 | 权威状态 |
 |---|---|---|
 | Department/Role/RoleAssignment | function, responsibilities, projectScope, version | enabled/disabled or active/revoked |
-| WorkRequest | from/to, taskId, goalId, criteria, dependencies | proposed/accepted/blocked/completed/cancelled |
+| Team | departmentRef, intakeEmployeeId, memberRoleRefs, version | enabled/disabled |
+| WorkRequest | from/toRole, recipientType(employee/team), recipientId, leadEmployeeId, responsibilityId, goalId, commitmentId, taskId, correlationId, criteria, dependencies | proposed/accepted/blocked/completed/cancelled |
 | ChannelAccount/ChannelStrategy | integrationRef, accountScope, audience, editorialPolicy, version | configured/active/paused/revoked; strategy draft/active/superseded |
 | Content/ContentRevision | projectId, immutable artifactHash, revision | idea/draft/review/ready/archived; revisions immutable |
 | Publication | contentRevisionId, channelAccountId, intentId, externalId, target, approvalRef | proposed/authorized/scheduled/publishing/published/failed/unknown/cancelled/withdrawn |
@@ -47,5 +48,7 @@
 | Artifact | digest, bytes, project, producer, storageRef | staged/verified/retained/deleted |
 | FinanceEntry | sourceReceipt, project/allocation, currency, amount, kind | append-only posted/correction; unknown exposure separate |
 ## 状态与权威约束
+员工 Agent 对应 Employee，执行后端与 Session 独立记录。Team 为部门内的派单对象，成员和默认收单人关系不授予权限。WorkRequest 接受时具有唯一 leadEmployeeId；直接派人由本人牵头，团队收单后记录具名牵头人，请人协助保留原牵头人。牵头转交须有接受回执并校验版本，不隐式转移项目 Responsibility。整体委托按 correlationId 关联现有目标、承诺和工单，各记录保留项目作用域；汇总进度为读模型，跨项目交接分别验证授权。执行和验收记录实际员工、轮次与产物版本，作者不能签署自己产物的独立验收。以上为 [26](26-secretary-led-team.md) 的目标契约，具体迁移与场景仍待实现。
+
 Goal 类型见 14：持续目标按窗口评价不自动 achieved。每项责任唯一 accountable Employee；转交更新 generation。任务 accepted 仅表示冻结标准通过，不等于目标完成。Task 重试须新 Dispatch/attempt；Dispatch 是唯一执行状态，Placement 只管理容量绑定，Session 只记录上下文。Dispatch queued→claimed→running→terminal/unknown；unknown 仅经可信核对转 terminal，不允许自动转 queued。过期授权或计划不得启动新动作。Approval 仅由授权主体裁决，单次消费与 intent 同事务；拒绝及撤回不删除审计。所有外部动作使用唯一 intent，实际结果 unknown 禁止盲重放。
 Content 创作状态不被发布、测量覆盖。Publication 独立于 Content，一稿可多账号多次发布；每次 intent 绑定不可变 revision 与授权。published/withdrawn 是历史事实；编辑/撤回为新受治理动作。测量窗口一个 Commitment，具 MeasurementSpec；晚到数据更正 Outcome/报告而非重写已兑现承诺。ManagedService desired/observed 分离；currentDeployment 仅验证后 CAS 更新。Role、Node、Integration、记忆均非授权来源。完整转换 guard、SQL/JSON Schema 和 fixtures 在 M0 按本契约实现，不能凭空新增竞争状态。
