@@ -22,7 +22,7 @@ async function git(workspace: string, args: string[], signal?: AbortSignal) {
   try {
     const { stdout } = await exec('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', workspace, ...args],
       { signal, timeout: 10_000, maxBuffer: 1_000_000 });
-    return stdout.trim();
+    return args.includes('-z') ? stdout : stdout.trim();
   } catch (error) {
     if (signal?.aborted) throw error;
     return null;
@@ -119,8 +119,9 @@ export async function engineeringArtifactDigest(workspace: string, signal?: Abor
 /** Compatibility for synchronous approval callers. Production UI uses the async verifier. */
 export function engineeringArtifactDigestSync(workspace:string, excludedPaths:string[] = []) {
   const git = (args:string[]) => {
-    try { return execFileSync('git',['--no-optional-locks','-c','core.fsmonitor=false','-C',workspace,...args],
-      {encoding:'utf8',timeout:10_000,maxBuffer:1_000_000,stdio:['ignore','pipe','pipe']}).trim(); } catch { return null; }
+    try { const output=execFileSync('git',['--no-optional-locks','-c','core.fsmonitor=false','-C',workspace,...args],
+      {encoding:'utf8',timeout:10_000,maxBuffer:1_000_000,stdio:['ignore','pipe','pipe']});
+      return args.includes('-z') ? output : output.trim(); } catch { return null; }
   };
   const hash=createHash('sha256');
   const listing=git(['ls-files','-z','--cached','--others','--exclude-standard']);
