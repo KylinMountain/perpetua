@@ -342,7 +342,7 @@ test('a populated project cannot silently switch to managed storage on first reg
     operationId:'explicit-content-migration',destination:target,mode:'copy'}));
   assert.equal(migrated.workspace.path,target);
   assert.equal(await readFile(join(target,'published.md'),'utf8'),'original authored content');
-  assert.equal(f.registry.resolveProjectPath('existing-content',join(original,'published.md')),join(target,'published.md'));
+  assert.equal(f.registry.resolveProjectPath('existing-content',original),target);
 });
 
 test('a Git-backed content project stores private prompts and inputs outside its checkout',async t=>{
