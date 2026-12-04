@@ -3,3 +3,6 @@ dist/
 .env
 *.sqlite*
 coverage/
+
+# Local design drafts and notes, never published
+/private/
