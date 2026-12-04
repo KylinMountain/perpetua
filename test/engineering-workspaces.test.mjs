@@ -9,7 +9,7 @@ import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
 import { EngineeringDelivery, runCheck } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
-import { engineeringArtifactDigest } from '../dist/core/engineering-context.js';
+import { engineeringArtifactDigest, engineeringArtifactDigestSync } from '../dist/core/engineering-context.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 
 const checkSource = "import test from 'node:test'; import assert from 'node:assert/strict'; import value from './value.mjs'; test('value',()=>assert.equal(value,1));";
@@ -307,4 +307,54 @@ test('memory withdrawn while quota admission is awaiting does not enter the new 
   assert.ok(saved); const material = registry.readArtifact(saved.id);
   assert.equal(material.status, 'read'); assert.doesNotMatch(material.content, /WITHDRAWN_DURING_ENGINEERING_QUOTA/);
   assert.match(material.content, /CURRENT_ENGINEERING_NOTE/);
+});
+
+test('patrol correlation IDs are not misinterpreted as accepted WorkRequest IDs', async t => {
+  const { repo, state, registry, delivery, input, row } = await fixture(t);
+  state.run = async (workspace, { turn }) => {
+    native(turn, 'patrol-correlation-session');
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return { text: 'Completed the patrol-related work.', sessionId: 'patrol-correlation-session' };
+  };
+  // Patrol stores a Goal/Commitment ID for traceability, not a WorkRequest.
+  const assigned = await delivery.dispatch({ ...input, parentRequestId: 'goal-or-commitment' });
+  assert.equal(assigned.status, 'queued');
+  assert.equal(await delivery.next(), true);
+  assert.equal(row(assigned.reportId).state, 'done');
+  const nativeSession = registry.sessions({taskRef:'engineering:'+assigned.reportId}).find(item=>item.backend==='codex');
+  assert.ok(nativeSession);
+  assert.equal(nativeSession.workRequestId,null,'ambient goal correlation does not invent a WorkRequest acceptance');
+  assert.equal(state.turns.length,1);
+});
+
+test('failed engineering native execution retains bounded raw stdout outside the Git checkout', async t => {
+  const { repo, state, registry, delivery, input, row } = await fixture(t);
+  const nativeText='{"type":"thread.started","thread_id":"partial-native"}';
+  state.run=async (_workspace,{turn})=>{
+    native(turn,'partial-native');
+    throw new Error('provider exited with an incomplete result');
+  };
+  const assigned=await delivery.dispatch({...input,check:undefined,goal:'Save a failed attempt without replay'});
+  assert.equal(assigned.status,'queued');
+  await delivery.next();
+  assert.equal(row(assigned.reportId).state,'blocked');
+  const artifacts=registry.artifacts({taskRef:'engineering:'+assigned.reportId});
+  const raw=artifacts.find(item=>item.relativePath.endsWith('/native-output.txt'));
+  assert.ok(raw,'the invocation callback provides native stdout even if the provider fails');
+  assert.ok(!raw.path.startsWith(repo+'/'),'the raw log must stay outside the repository');
+  assert.match(registry.readArtifact(raw.id).content,/turn.completed/);
+  assert.ok(registry.sessions({taskRef:'engineering:'+assigned.reportId}).some(item=>item.state==='unknown'));
+});
+
+test('Git filenames beginning with spaces cannot bypass asynchronous or synchronous artifact digests',async t=>{
+  const {repo}=await fixture(t),name=' important.mjs';
+  await writeFile(join(repo,name),'export default 1;\n');
+  execFileSync('git',['-C',repo,'add',name]);
+  execFileSync('git',['-C',repo,'-c','user.name=fixture','-c','user.email=fixture@example.invalid','commit','-qm','extra']);
+  const beforeAsync=await engineeringArtifactDigest(repo),beforeSync=engineeringArtifactDigestSync(repo);
+  assert.equal(beforeAsync,beforeSync);
+  await writeFile(join(repo,name),'export default 2;\n');
+  const afterAsync=await engineeringArtifactDigest(repo),afterSync=engineeringArtifactDigestSync(repo);
+  assert.equal(afterAsync,afterSync);
+  assert.notEqual(afterAsync,beforeAsync);
 });
