@@ -386,6 +386,7 @@ select option { background:var(--surface-2); color:var(--ink) }
 .relay-status.live { color:var(--green); background:var(--green-bg); display:inline-flex; align-items:center; gap:5px }
 .relay-status.live::before { content:""; width:8px; height:8px; border-radius:50%; border:1.5px solid currentColor; border-top-color:transparent; animation:relay-spin .9s linear infinite }
 .relay-status.denied { color:var(--red); background:var(--red-bg) }
+.relay-status.stalled { color:var(--attn); background:var(--attn-bg) }
 .relay-status.proposed { color:var(--attn); background:var(--attn-bg) }
 .relay-chain { display:none; align-items:center; gap:3px }
 .relay-chain i { --tone:var(--accent); width:22px; height:22px; border-radius:7px; display:grid; place-items:center; font-style:normal; font-size:10.5px; font-weight:700;
@@ -412,6 +413,10 @@ select option { background:var(--surface-2); color:var(--ink) }
 .relay-stop.done .relay-face::before { content:"✓"; position:absolute; right:-5px; bottom:-5px; width:17px; height:17px; border-radius:50%; font-size:10px; display:grid; place-items:center;
   background:var(--green); color:var(--accent-ink); border:2px solid var(--surface) }
 .relay-stop.stopped .relay-state { color:var(--attn) }
+.relay-stop.waiting .relay-state { color:var(--attn) }
+.relay-stop.waiting .relay-face { box-shadow:0 0 0 3px color-mix(in srgb, var(--attn) 22%, transparent) }
+.relay-stop.idle { opacity:.45 }
+.relay-stop.stalled .relay-state { color:var(--attn) }
 .relay.denied .relay-stop.stopped .relay-state { color:var(--red) }
 .relay-stop.arrive .relay-face { animation:relay-pop .45s cubic-bezier(.2,.9,.3,1.5) }
 .relay-link { flex:1; min-width:24px; height:46px; position:relative }

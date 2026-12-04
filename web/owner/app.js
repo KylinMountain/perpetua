@@ -118,7 +118,7 @@ function inline(parent, text) {
     if (!part) continue;
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) parent.append(node('strong', part.slice(2, -2)));
     else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) parent.append(node('code', part.slice(1, -1)));
-    else parent.append(document.createTextNode(part));
+    else parent.append(document.createTextNode(reasonWords(part)));
   }
   return parent;
 }
@@ -129,7 +129,7 @@ function markdown(text, className) {
   let item = null;
   let paragraph = null;
   const close = () => { list = null; item = null; paragraph = null; };
-  for (const raw of humanize(String(text ?? '')).split('\n')) {
+  for (const raw of commandFailure(String(text ?? '')).split('\n')) {
     const line = raw.trimEnd();
     if (!line.trim()) { close(); continue; }
     const heading = /^#{1,6}\s+(.*)$/.exec(line);
@@ -175,17 +175,19 @@ const rawReasons = {
   requested_version_changed: '稿件版本已变化', cancelled_or_source_changed: '已取消或来源已变化', no_reply: 'agent 没有回话',
   interrupted: '执行被中断', admission_failed: '没能启动执行',
 };
-function humanize(text) {
-  if (typeof text !== 'string') return text;
-  let out = text;
-  if (/Command failed:/.test(out)) {
-    const why = /getcwd|Operation not permitted/.test(out) ? '工作目录没有访问权限（getcwd）'
-      : /ENOENT|not found/i.test(out) ? '找不到执行工具' : /timed? ?out/i.test(out) ? '超时' : '启动失败';
-    out = out.replace(/Command failed:[\s\S]*$/, '执行工具没能运行：' + why + '。原始输出在「材料与会话」里。');
-  }
-  out = out.replace(/DSH Desktop turn did not finish; its outcome needs checking/g, 'DSH 这一轮没有正常结束，结果待核对')
+function commandFailure(text) {
+  if (!/Command failed:/.test(text)) return text;
+  const why = /getcwd|Operation not permitted/.test(text) ? '工作目录没有访问权限（getcwd）'
+    : /ENOENT|not found/i.test(text) ? '找不到执行工具' : /timed? ?out/i.test(text) ? '超时' : '启动失败';
+  return text.replace(/Command failed:[\s\S]*$/, '执行工具没能运行：' + why + '。原始输出在「材料与会话」里。');
+}
+// Only plain prose is rewritten: code spans keep their identifiers (markdown applies this outside `code`).
+function reasonWords(text) {
+  return text.replace(/DSH Desktop turn did not finish; its outcome needs checking/g, 'DSH 这一轮没有正常结束，结果待核对')
     .replace(/\b[a-z]+(?:_[a-z]+)+\b/g, code => rawReasons[code] ?? reasons[code] ?? code);
-  return out;
+}
+function humanize(text) {
+  return typeof text === 'string' ? reasonWords(commandFailure(text)) : text;
 }
 // A work order's first clause names it; the full instructions stay one click away.
 function headline(text, limit = 48) {
@@ -1139,18 +1141,21 @@ function secretaryTimeline() {
 
 const openDrafts = new Map();
 // The article as written so far, readable at any stage, in a reader wide enough for long-form text.
+let articleTicket = 0;
 function articleReader(draftId, title) {
   return button('看稿', async () => {
     const dialog = byId('article-reader');
+    const ticket = ++articleTicket;
     byId('article-reader-title').textContent = title || '看稿';
     const body = byId('article-reader-body');
     body.replaceChildren(node('p', '正在读取稿子…', 'muted'));
     if (!dialog.open) dialog.showModal();
     try {
       const article = await request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/text');
-      body.replaceChildren(markdown(article.text));
+      if (ticket === articleTicket) body.replaceChildren(markdown(article.text));
     } catch (error) {
-      body.replaceChildren(node('p', error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message, 'muted'));
+      // A slower answer for an article the Owner already left must not replace the one now open.
+      if (ticket === articleTicket) body.replaceChildren(node('p', error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message, 'muted'));
     }
   }, 'secondary small');
 }
@@ -1240,16 +1245,17 @@ function replyOf(message) {
 }
 
 // ---------- Relay: what the secretary handed to whom, drawn as a hand-off from you to the person doing it ----------
-const pageOpenedAt = Date.now();
 const relayIcons = {
   engineering:'<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>',
   operations:'<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>',
   lab:'<svg viewBox="0 0 24 24"><path d="M9 3h6M10 3v6l-5.5 9.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3"/><path d="M7.5 15h9"/></svg>',
 };
 const relayTones = { engineering:'var(--accent)', operations:'var(--attn)', lab:'var(--purple)' };
-const liveJobStates = new Set(['queued','running','awaiting_resource','awaiting_worker','unknown_start','interrupted']);
+const liveJobStates = new Set(['queued','running','awaiting_resource','awaiting_worker','unknown_start']);
 const relayPlayed = new Set(), relayNodes = new Map(), relayOpen = new Map();
 let relayLatest = null;
+// The newest answeredAt in the first snapshot; only replies answered after it play their hand-off.
+let relaySeenUpTo = null;
 
 function teamMember(id) { return id ? (snapshot.team?.employees ?? []).find(person => person.id === id) : undefined; }
 function secretaryName() { return (snapshot.team?.employees ?? []).find(person => person.department === 'secretary')?.name || '秘书'; }
@@ -1272,8 +1278,10 @@ function relayOf(action) {
   const directive = { choose:'记下你的选择', continue:'继续推进', pause:'暂停', resume:'恢复推进', stop:'不再推进' }[action.type];
   const department = action.type === 'idea' ? 'lab' : action.type === 'publish' || action.type === 'topics' ? 'operations'
     : projectDepartment(actionProject(action)) ?? (action.type === 'work' || action.type === 'review' ? 'engineering' : null);
-  const job = action.type === 'work' || action.type === 'review'
-    ? (snapshot.team?.jobs ?? []).find(item => item.projectId === action.projectId && (action.type === 'review' || item.goal === action.goal)) : undefined;
+  // Jobs come newest first. Older actions carry no job id, so a work order falls back to its project and goal; a review never guesses.
+  const jobs = snapshot.team?.jobs ?? [];
+  const job = action.jobId ? jobs.find(item => item.id === action.jobId)
+    : action.type === 'work' ? jobs.find(item => item.projectId === action.projectId && item.goal?.trim() === action.goal?.trim()) : undefined;
   const worker = directive ? undefined : teamMember(job?.employeeId) ?? (department ? teamLead(department) : undefined);
   const tool = agents[job?.runtime ?? job?.requestedRuntime];
   const doing = action.type === 'work' ? (job ? (jobStates[job.state] ?? job.state) : '待接单')
@@ -1282,7 +1290,8 @@ function relayOf(action) {
   const project = actionProject(action);
   const title = action.type === 'idea' ? '想法' : project ? projectName(project) : '';
   const outcome = action.status === 'denied' ? 'denied' : action.status === 'proposed' ? 'proposed'
-    : action.status === 'done' && job && liveJobStates.has(job.state) ? 'live' : action.status === 'done' ? 'done' : 'off';
+    : action.status === 'done' && job && liveJobStates.has(job.state) ? 'live'
+    : action.status === 'done' && job?.state === 'interrupted' ? 'stalled' : action.status === 'done' ? 'done' : 'off';
   const handed = { work:'派工', review:'转达评审', publish:'交运营', topics:'交运营', idea:'交实验室' }[action.type] ?? directive ?? '';
   return { department, worker, tool, doing, title, outcome, handed, directive,
     label:headline(action.label, 60), reason:action.reason ? humanize(action.reason) : '' };
@@ -1320,7 +1329,7 @@ function relayCard(flow) {
     if (face.startsWith('<svg')) chip.innerHTML = face; else chip.textContent = face;
     chain.append(chip);
   });
-  const status = { done:'✓ 已交出', live:'进行中', denied:'没办成', proposed:'等你说一声', off:'' }[flow.outcome];
+  const status = { done:'✓ 已交出', live:'进行中', stalled:'中断了', denied:'没办成', proposed:'等你说一声', off:'' }[flow.outcome];
   head.append(node('span', '▾', 'relay-toggle'), chain, node('strong', flow.title || flow.handed, 'relay-title'), node('span', flow.label, 'relay-summary'));
   if (status) head.append(node('span', status, 'relay-status ' + flow.outcome));
   const track = node('div', undefined, 'relay-track');
@@ -1345,12 +1354,17 @@ function relayStates(card, flow) {
   const stops = card.querySelectorAll('.relay-stop'), last = stops.length - 1;
   const words = ['', flow.outcome === 'denied' ? flow.reason || '没办成' : flow.outcome === 'proposed' ? '等你说一声再办' : flow.handed];
   if (stops.length > 2) words.push(flow.worker ? '牵头：' + flow.worker.name : flow.directive ?? '');
-  if (stops.length > 3) words.push(flow.doing);
+  if (stops.length > 3) words.push(flow.outcome === 'stalled' ? '执行被中断' : flow.doing);
   stops.forEach((stop, index) => {
     stop.querySelector('.relay-state').textContent = words[index] ?? '';
     stop.classList.toggle('busy', index === last && flow.outcome === 'live');
-    stop.classList.toggle('done', index < last || flow.outcome === 'done');
-    stop.classList.toggle('stopped', index === 1 && (flow.outcome === 'denied' || flow.outcome === 'proposed'));
+    // Until the Owner says yes, nothing has left the secretary: only "you" is done, she waits, the rest stays idle.
+    const reached = flow.outcome === 'proposed' ? index < 1 : index < last || flow.outcome === 'done';
+    stop.classList.toggle('done', reached);
+    stop.classList.toggle('waiting', flow.outcome === 'proposed' && index === 1);
+    stop.classList.toggle('idle', flow.outcome === 'proposed' && index > 1);
+    stop.classList.toggle('stalled', flow.outcome === 'stalled' && index === last);
+    stop.classList.toggle('stopped', index === 1 && flow.outcome === 'denied');
   });
   card.classList.toggle('denied', flow.outcome === 'denied');
 }
@@ -1377,7 +1391,8 @@ async function relayPlay(card, flow) {
 function relays(message) {
   const flows = (message.actions ?? []).map(relayOf).filter(Boolean);
   if (!flows.length) return [];
-  const fresh = (message.answeredAt ?? 0) >= pageOpenedAt - 2000;
+  // Both sides of the comparison are the daemon's clock, so a skewed client clock neither hides nor replays a hand-off.
+  const fresh = relaySeenUpTo !== null && (message.answeredAt ?? 0) > relaySeenUpTo;
   const motion = !matchMedia('(prefers-reduced-motion: reduce)').matches;
   return flows.map((flow, index) => {
     const key = message.id + ':' + index;
@@ -1397,6 +1412,8 @@ function relays(message) {
 }
 
 // Who is at work right now, by department, from the jobs and drafts the daemon recorded.
+// A hand-off names its writer: she is at work only while the draft is pending or running in the write stage, not when blocked or under review.
+const draftActive = new Set(['pending','running']);
 function renderTeamNow() {
   const people = snapshot.team?.employees ?? [];
   const jobs = snapshot.team?.jobs ?? [], drafts = snapshot.team?.drafts ?? [];
@@ -1412,7 +1429,7 @@ function renderTeamNow() {
     let busy = 0;
     for (const person of members) {
       const job = jobs.find(item => item.employeeId === person.id && liveJobStates.has(item.state));
-      const draft = drafts.find(item => item.employeeId === person.id && item.state && item.state !== 'complete');
+      const draft = drafts.find(item => item.employeeId === person.id && item.stage === 'write' && draftActive.has(item.state));
       const doing = job ? headline(job.goal, 14) + (job.runtime ? ' · ' + agents[job.runtime] : '') : draft ? '写稿' + (draft.runtime ? ' · ' + agents[draft.runtime] : '') : '空闲';
       if (job || draft) busy++;
       const mate = node('a', undefined, 'team-now-mate' + (job || draft ? ' working' : ''));
@@ -1431,7 +1448,8 @@ function renderTeamNow() {
 }
 function pulseTeam(key) {
   if (!key) return;
-  const target = byId('team-now')?.querySelector(`[data-department="${key}"], [data-employee="${key}"]`);
+  const value = CSS.escape(key);
+  const target = byId('team-now')?.querySelector(`[data-department="${value}"], [data-employee="${value}"]`);
   if (!target) return;
   target.classList.remove('pulse'); void target.offsetWidth; target.classList.add('pulse');
   target.closest('.team-now-row')?.classList.add('pulse');
@@ -1457,6 +1475,11 @@ function pollSecretary() {
 
 function renderSecretary(active) {
   const inbox = snapshot.inbox;
+  if (relaySeenUpTo === null && snapshot.secretaryChat) relaySeenUpTo = Math.max(0, ...(snapshot.secretaryChat?.messages ?? []).map(message => message.answeredAt ?? 0));
+  // Cards of messages no longer in the conversation are dropped, so the caches stay as long as the chat.
+  const shownIds = new Set((snapshot.secretaryChat?.messages ?? []).map(message => message.id + ':'));
+  for (const cache of [relayNodes, relayOpen]) for (const key of cache.keys()) if (!shownIds.has(key.slice(0, key.lastIndexOf(':') + 1))) cache.delete(key);
+  for (const key of relayPlayed) if (!shownIds.has(key.slice(0, key.lastIndexOf(':') + 1))) relayPlayed.delete(key);
   relayLatest = (snapshot.secretaryChat?.messages ?? []).filter(message => message.actions?.some(relayOf)).at(-1)?.id ?? null;
   const timeline = [...secretaryTimeline(), ...secretaryChat()];
   pollSecretary();
@@ -1511,6 +1534,7 @@ function renderSecretary(active) {
 }
 
 let secretaryLanded = false;
+let secretaryLeft = null;
 function renderOverview(active, runningCount, schedule) {
   const inbox = snapshot.inbox;
   const waiting = (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
@@ -2955,13 +2979,16 @@ renderSecretaryPanel();
 window.addEventListener('hashchange', () => {
   if (!token || byId('workspace').hidden) return;
   const shown = byId('page-title').dataset.page;
+  if (shown === 'secretary') secretaryLeft = { y: window.scrollY, latest: (snapshot.secretaryChat?.messages ?? []).at(-1)?.id ?? null };
   render();
   const { page } = selectRoute();
   // Moving to another page puts focus on its title for screen readers; switching settings tabs keeps it on the tab.
   if (page !== shown) {
     byId('page-title').focus();
-    // Pages share one scroll; a new page starts at its top, and the conversation at its latest turn.
-    window.scrollTo(0, page === 'secretary' ? document.documentElement.scrollHeight : 0);
+    // Pages share one scroll; a new page starts at its top. The conversation keeps the reading position,
+    // unless a newer message arrived meanwhile, then it opens on the latest turn.
+    const latest = (snapshot.secretaryChat?.messages ?? []).at(-1)?.id ?? null;
+    window.scrollTo(0, page !== 'secretary' ? 0 : secretaryLeft && secretaryLeft.latest === latest ? secretaryLeft.y : document.documentElement.scrollHeight);
   }
   if (['dev', 'settings'].includes(page)) void refreshDiscovery();
 });

@@ -152,7 +152,7 @@ type Proposed = z.infer<typeof proposed>;
 type ActionMeta = { label: string; status: 'proposed' | 'done' | 'denied' | 'dismissed' | 'expired'; expectedVersion?: number; reason?: string };
 type ProposedAction = Proposed & ActionMeta;
 // What she did straight away with a tool; none of these ever waits for a confirmation.
-type DirectAction = ({ type: 'work'; projectId: string; goal: string } & ActionMeta) | ({ type: 'review' | 'publish' | 'topics'; projectId: string } & ActionMeta)
+type DirectAction = ({ type: 'work'; projectId: string; goal: string; jobId?: string } & ActionMeta) | ({ type: 'review'; projectId: string; jobId?: string } & ActionMeta) | ({ type: 'publish' | 'topics'; projectId: string } & ActionMeta)
   | ({ type: 'notify'; feedSequence: number } & ActionMeta);
 export type SecretaryAction = ProposedAction | DirectAction;
 const proposable = (action: SecretaryAction): action is ProposedAction => !['work', 'review', 'publish', 'topics', 'notify'].includes(action.type);
@@ -961,7 +961,7 @@ export class SecretaryAgent {
         performed.push({ type: 'work', projectId: project.id, goal, label, status: 'denied', reason });
         return fail(reason);
       }
-      if (result.status === 'queued') performed.push({ type: 'work', projectId: project.id, goal, label, status: 'done' });
+      if (result.status === 'queued') performed.push({ type: 'work', projectId: project.id, goal, label, status: 'done', ...('reportId' in result && result.reportId ? { jobId: String(result.reportId) } : {}) });
       return { ok: true, output: result.status === 'duplicate' ? '同样的活已经在做了。'
         : `研发部接了：${result.where ?? '在 ' + project.workspace + ' 里做'}。做完会有 [研发部汇报]。` };
     }
@@ -987,7 +987,7 @@ export class SecretaryAgent {
       const ok = await this.config.review({ reportId: job.reportId, attempt: Number(shown.payload.attempt), accepted, note,
         ...(typeof shown.payload.artifactDigest === 'string' ? { expectedArtifactDigest: shown.payload.artifactDigest } : {}) });
       if (ok) this.presentations.consume(shown);
-      performed.push({ type: 'review', projectId: job.projectId, label, status: ok ? 'done' : 'denied', ...(ok ? {} : { reason: '工单刚有变化' }) });
+      performed.push({ type: 'review', projectId: job.projectId, jobId: job.reportId, label, status: ok ? 'done' : 'denied', ...(ok ? {} : { reason: '工单刚有变化' }) });
       return ok ? { ok: true, output: '办好了：' + label } : fail(`没办成：${label}。工单刚有变化，用 jobs 再看一眼。`);
     }
     if (name === 'publication' || name === 'publish') {
@@ -1286,6 +1286,11 @@ export class SecretaryAgent {
         return true;
       }
       if (signal?.aborted) return false;
+      if ((text === undefined || workingNotes(text)) && performed.some(item => item.status !== 'denied')) {
+        // The words were lost but the work was dispatched: say so instead of claiming nothing happened.
+        finish('answered', '已经交代下去了，进展见下面的交接。', performed);
+        return true;
+      }
       if (text === undefined || workingNotes(text)) {
         finish('failed', '秘书这次没有回应，可能是 agent 出错或超时。再说一次试试。', performed);
         return true;
