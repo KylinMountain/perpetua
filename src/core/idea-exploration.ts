@@ -772,7 +772,7 @@ export class IdeaExploration {
           original: this.db.prepare('SELECT text,source,created_at FROM ideas WHERE owner_id=? AND id=?').get(run.owner_id, run.idea_id),
           specification: JSON.parse(run.spec),
           question: run.question, criteria: run.criteria, deadline: run.deadline, operationId: attempt.operation_id,
-          sourceKind: 'authorized_engineering_assistance' }, 'prototype-input');
+          sourceKind: 'authorized_engineering_assistance' }, 'prototype-input', {storage:'registry'});
       this.transaction(() => this.launch(run, attempt, 'engineering'));
       launched = true;
       const reply = await this.config.prototype!.submit({ ownerId: run.owner_id, ideaId: run.idea_id, explorationId: run.id,
@@ -795,7 +795,8 @@ export class IdeaExploration {
         const failure = { launched, reason: error instanceof Error ? error.message : String(error),
           operationId: attempt.operation_id, externalRef: this.attempts(run).find(item => item.id === attempt.id)?.external_ref ?? null };
         preserveContentMaterial(this.config.workspaces, this.materialScope(run, attempt),
-          this.materialPath(run, attempt) + '/prototype-failures/' + contentDigest(failure) + '.json', failure, 'prototype-failure-' + contentDigest(failure));
+          this.materialPath(run, attempt) + '/prototype-failures/' + contentDigest(failure) + '.json', failure,
+          'prototype-failure-' + contentDigest(failure), {storage:'registry'});
       } catch { /* Original business receipt and the authorized workspace are retained. */ }
       this.transaction(() => { if (launched && error instanceof PrototypeNotStarted) {
           this.db.prepare('UPDATE idea_exploration_attempts SET output=? WHERE id=?').run(JSON.stringify({ started: false, reason: error.reason }), attempt.id);
@@ -845,7 +846,7 @@ export class IdeaExploration {
           reportId: attempt.external_ref, operationId: attempt.operation_id, status };
         preserveContentMaterial(this.config.workspaces, this.materialScope(run, attempt),
           this.materialPath(run, attempt) + '/prototype-receipts/' + contentDigest(material) + '.json',
-          material, 'prototype-receipt-' + contentDigest(material));
+          material, 'prototype-receipt-' + contentDigest(material), {storage:'registry'});
       } catch { this.transaction(() => this.wait(run, 'prototype_material_save_failed')); continue; }
       if (['queued', 'running'].includes(status.state)) {
         if (attempt.state === 'running') this.db.prepare("UPDATE dispatches SET lease_expires_at=? WHERE id=? AND state='running' AND lease_owner=?")
