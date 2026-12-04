@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile, chmod } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
@@ -10,6 +10,7 @@ import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { IdeaExploration, PrototypeNotStarted, runResearchAgent } from '../dist/core/idea-exploration.js';
 import { DepartmentUnavailable } from '../dist/core/resource-budget.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
+import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const report = {
@@ -33,9 +34,11 @@ async function fixture(t, extra = {}) {
   const open = () => {
     const g = new Governance(state.storage, { now }, state.node ?? localFixtureNode(4));
     const team = new EmployeeTeam(state.storage.db, 'owner', now); team.initializeDefaults();
+    state.registry = state.workspaceRegistry ? new WorkspaceRegistry(state.storage.db, 'owner', { dataDirectory: join(directory, 'data'), now }) : undefined;
     const lab = new IdeaExploration(state.storage.db, g, { now, leaseMs: 10_000,
       agentFor: kind => ({ kind: kind ?? 'codex', bin: 'fixture-' + (kind ?? 'codex') }),
       checkQuota: kind => state.quota(kind), prototype: state.prototype,
+      workspaces: state.registry,
       runAgent: async (...args) => { state.calls.push({ kind: args[0].kind, prompt: args[1] }); return state.agent(...args); } });
     return { g, team, lab };
   };
@@ -47,7 +50,9 @@ async function fixture(t, extra = {}) {
     assert.equal(result.verdict, 'allow', result.reason); return result;
   };
   for (const [projectId, department] of [['lab', 'lab'], ['engineering', 'engineering']]) {
-    send(projectId, 'CreateProject', { title: projectId, workspace: directory });
+    const workspace = state.workspaceRegistry ? join(directory, projectId) : directory;
+    await mkdir(workspace, { recursive: true });
+    send(projectId, 'CreateProject', { title: projectId, workspace });
     send(projectId, 'ActivateCharter', { purpose: 'Bounded authorized ' + department + ' work', reportIntervalMs: 60_000 });
     send(projectId, 'SetBudget', { units: 30 });
     send(projectId, 'RecordProjectDirective', { kind: 'handover', payload: { department } });
@@ -259,7 +264,7 @@ test('a minimal prototype uses one durable engineering operation and shares the 
   const submitted = [], stopped = []; let status = { state: 'running' };
   const prototype = { submit: async request => { submitted.push(request); return { reportId: 'engineering-prototype' }; },
     inspect: () => status, stop: (...args) => { stopped.push(args); } };
-  const { lab, state, start, g } = await fixture(t, { prototype });
+  const { lab, state, start, g } = await fixture(t, { prototype, workspaceRegistry: true });
   start('prototype', { mode: 'prototype', maxUnits: 4, maxAttempts: 3,
     prototype: { projectId: 'engineering', goal: 'Export one document.', check: 'export.test.mjs', maxUnits: 2 } });
   assert.equal(g.claimExecution(), undefined);
@@ -271,6 +276,11 @@ test('a minimal prototype uses one durable engineering operation and shares the 
   const ready = lab.detail('owner', 'prototype');
   assert.equal(ready.explorations[0].budget.committedUnits, 4); assert.equal(ready.reports[0].verdict, 'accepted');
   assert.match(state.calls[0].prompt, /tested prototype|frozenDigest/);
+  assert.ok(ready.materials.some(item => item.relativePath.endsWith('/prototype-input.json')));
+  assert.ok(ready.materials.some(item => item.relativePath.endsWith('/prototype-reference.json')));
+  const result = ready.materials.find(item => item.relativePath.includes('/prototype-receipts/')
+    && state.registry.readArtifact(item.id).content.includes('"completed"'));
+  assert.ok(result); assert.match(state.registry.readArtifact(result.id).content, /engineering-prototype/);
 });
 
 test('parked prototypes are stopped, keep uncertain usage reserved, and retain later evidence without advancement', async t => {
@@ -380,7 +390,7 @@ test('external commitment cancellation and required project grants cannot be byp
 });
 
 test('a retry and a post-quota launch load current project memories instead of the old employee snapshot', async t => {
-  const { lab, state, start, team } = await fixture(t);
+  const { lab, state, start, team } = await fixture(t, { workspaceRegistry: true });
   const researcher = team.resolveRecipient({ role: 'researcher' }).employeeId;
   for (const [memoryId, projectId, text, validUntil] of [
     ['withdraw-before-launch', 'lab', 'WITHDRAWN_PRIVATE_NOTE', state.at + 60_000],
@@ -400,11 +410,126 @@ test('a retry and a post-quota launch load current project memories instead of t
   await lab.tick(); assert.equal(lab.detail('owner', 'memory').reports.at(-1).verdict, 'accepted');
 });
 
-test('a real selected research backend receives read-only fresh-context flags and structured text is parsed', async t => {
+test('the selected research runner retains a native session while preserving read-only fresh-context flags', async t => {
   const root = await mkdtemp(join(tmpdir(), 'perpetua-research-backend-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const bin = join(root, 'fixture-codex');
-  await writeFile(bin, `#!/usr/bin/env node\nlet prompt='';for await(const chunk of process.stdin)prompt+=chunk;const args=process.argv.slice(2);if(!args.includes('--ephemeral')||!args.includes('read-only')||!prompt.includes('Frozen question'))process.exit(2);console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'bounded answer'}}));\n`);
+  await writeFile(bin, `#!/usr/bin/env node\nlet prompt='';for await(const chunk of process.stdin)prompt+=chunk;const args=process.argv.slice(2);if(args.includes('--ephemeral')||!args.some(value=>value.includes('read-only'))||args.includes('resume')||!prompt.includes('Frozen question'))process.exit(2);console.log(JSON.stringify({type:'thread.started',thread_id:'retained-research-thread'}));console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'bounded answer'}}));\n`);
   await chmod(bin, 0o755);
-  assert.equal(await runResearchAgent({ kind: 'codex', bin }, 'Frozen question'), 'bounded answer');
+  const receipts = [];
+  assert.equal(await runResearchAgent({ kind: 'codex', bin }, 'Frozen question', undefined, undefined,
+    { cwd: root, sessionId: null, onNative: receipt => receipts.push(receipt) }), 'bounded answer');
+  assert.equal(receipts.at(-1).nativeSessionId, 'retained-research-thread');
+  assert.equal(receipts.at(-1).cwd, root);
+});
+
+const researchNativeReceipt = (agent, turn, nativeSessionId) => {
+  assert.ok(turn?.cwd, 'research receives a registered directory');
+  turn.onNative?.({ backend: agent.kind, cwd: turn.cwd, nativeSessionId,
+    capabilities: { persistent: true, historyReadable: false, resumable: true, openable: false, reason: 'fixture_native_history' } });
+};
+
+test('Idea materials are created only for authorized work and retain versioned sources, reports and independent native sessions after restart and parking', async t => {
+  const native = [];
+  const { lab, state, directory, start, reopen } = await fixture(t, { workspaceRegistry: true,
+    agent: async (agent, prompt, _signal, _record, turn) => {
+      const review = prompt.includes('独立内容审稿人'), nativeSessionId = review ? 'research-review-native' : 'research-author-native';
+      assert.equal(turn.sessionId, null);
+      researchNativeReceipt(agent, turn, nativeSessionId); native.push({ review, cwd: turn.cwd });
+      return JSON.stringify(review ? accepted : report);
+    },
+  });
+  lab.capture('owner', { ideaId: 'durable', messageId: 'durable-message', text: 'Explore a small export capability', originalText: 'Keep the original question unchanged.' });
+  await assert.rejects(stat(join(directory, 'lab', 'ideas', 'durable')), { code: 'ENOENT' });
+  assert.equal(start('durable', { evidenceRefs: [{ ref: 'https://example.test/release', text: 'A supplied excerpt from the release.' }] }).status, 'accepted');
+  await lab.tick(); await lab.tick();
+  const ready = lab.detail('owner', 'durable'); assert.equal(ready.reports[0].verdict, 'accepted');
+  assert.equal(ready.sessions.length, 2); assert.equal(new Set(ready.sessions.map(item => item.employeeId)).size, 2);
+  assert.deepEqual(ready.sessions.map(item => item.nativeSessionId).sort(), ['research-author-native', 'research-review-native']);
+  assert.notEqual(native[0].cwd, native[1].cwd);
+  for (const item of ready.materials) assert.ok(item.path.startsWith(join(directory, 'lab', 'ideas', 'durable') + '/'));
+  const source = ready.materials.find(item => item.relativePath.endsWith('/sources.json'));
+  const sources = JSON.parse(state.registry.readArtifact(source.id).content);
+  assert.equal(sources.references[0].kind, 'provided_excerpt');
+  assert.equal(sources.references[0].text, 'A supplied excerpt from the release.');
+  const input = ready.materials.find(item => item.relativePath.endsWith('/input.json'));
+  assert.match(state.registry.readArtifact(input.id).content, /Keep the original question unchanged/);
+  const reportArtifact = ready.materials.find(item => item.relativePath.endsWith('/report.json'));
+  const before = await readFile(reportArtifact.path, 'utf8');
+  assert.ok(ready.materials.some(item => item.relativePath.endsWith('/report-source-references.json')));
+  const outcome = lab.decide('owner', { decisionId: 'park-durable', ideaId: 'durable', expectedVersion: ready.version,
+    action: 'park', reason: 'Preserve the evidence while the Owner decides when to continue.', reportDigest: ready.latestReportDigest });
+  assert.equal(outcome.state, 'parked');
+  const recovered = await reopen(), retained = recovered.lab.detail('owner', 'durable');
+  assert.equal(retained.state, 'parked'); assert.equal(retained.materials.length, ready.materials.length);
+  assert.equal(await readFile(reportArtifact.path, 'utf8'), before);
+  assert.equal(await recovered.lab.tick(), false); assert.equal(state.calls.length, 2);
+});
+
+test('a saved research session receipt recovers local bookkeeping without a new invocation or budget charge', async t => {
+  const { lab, state, start, reopen } = await fixture(t, { workspaceRegistry: true,
+    agent: async (agent, prompt, _signal, _record, turn) => {
+      researchNativeReceipt(agent, turn, 'saved-before-local-finalization'); return JSON.stringify(report);
+    },
+  });
+  start('receipt-gap', { verifier: 'owner' });
+  state.storage.db.exec("CREATE TRIGGER fail_local_research_report BEFORE INSERT ON idea_reports BEGIN SELECT RAISE(ABORT,'local receipt write interrupted'); END");
+  await lab.tick();
+  const failed = lab.detail('owner', 'receipt-gap');
+  assert.equal(failed.explorations[0].attempts[0].state, 'unknown');
+  assert.equal(failed.sessions[0].uses[0].receipt.outcome, 'completed');
+  assert.equal(failed.reports.length, 0); assert.equal(state.calls.length, 1);
+  state.storage.db.exec('DROP TRIGGER fail_local_research_report');
+  const recovered = await reopen();
+  assert.equal(await recovered.lab.tick(), true);
+  const ready = recovered.lab.detail('owner', 'receipt-gap');
+  assert.equal(ready.reports.length, 1); assert.equal(ready.explorations[0].budget.committedUnits, 1);
+  assert.equal(state.calls.length, 1); assert.equal(state.storage.db.prepare("SELECT count(*) AS n FROM department_calls WHERE role='lab.research'").get().n, 1);
+  assert.equal(ready.explorations[0].attempts[0].operation_id, failed.explorations[0].attempts[0].operation_id);
+});
+
+test('an unknown research call retains its indexed native reference and inputs without automatic replay after restart', async t => {
+  const { lab, state, start, reopen } = await fixture(t, { workspaceRegistry: true,
+    agent: async (agent, _prompt, _signal, recordUsage, turn) => {
+      researchNativeReceipt(agent, turn, 'research-still-unknown');
+      recordUsage?.('{"type":"thread.started","thread_id":"research-still-unknown"}');
+      return undefined;
+    },
+  });
+  start('unknown-session'); await lab.tick();
+  const unknown = lab.detail('owner', 'unknown-session');
+  assert.equal(unknown.sessions[0].state, 'unknown');
+  assert.equal(unknown.sessions[0].nativeSessionId, 'research-still-unknown');
+  assert.ok(unknown.materials.some(item => item.relativePath.endsWith('/input.json')));
+  assert.ok(unknown.materials.some(item => item.relativePath.endsWith('/native-output.txt')));
+  const recovered = await reopen();
+  assert.equal(await recovered.lab.tick(), false); assert.equal(state.calls.length, 1);
+  assert.equal(recovered.lab.detail('owner', 'unknown-session').explorations[0].budget.committedUnits, 1);
+});
+
+test('a prelaunch material failure retains its input and a retry after memory withdrawal creates a clean successor context', async t => {
+  const { lab, state, start, team } = await fixture(t, { workspaceRegistry: true });
+  const researcher = team.resolveRecipient({ role: 'researcher' }).employeeId;
+  assert.equal(team.memories.record({ employeeId: researcher, memoryId: 'withdraw-on-material-fault', projectId: 'lab',
+    text: 'PRIVATE_NOTE_WITHDRAWN_BEFORE_EXECUTION', sourceRef: 'owner:note', sourceDigest: digest('owner:note'),
+    validUntil: state.at + 60_000 }).status, 'recorded');
+  const save = state.registry.saveArtifact.bind(state.registry);
+  let fail = true;
+  state.registry.saveArtifact = input => {
+    if (fail && input.relativePath.endsWith('/prompt.txt')) { fail = false; throw new Error('fixture material write failure'); }
+    return save(input);
+  };
+  start('material-fault', { verifier: 'owner' }); await lab.tick();
+  const interrupted = lab.detail('owner', 'material-fault');
+  assert.equal(state.calls.length, 0); assert.equal(interrupted.explorations[0].budget.committedUnits, 0);
+  assert.ok(interrupted.materials.some(item => item.relativePath.endsWith('/input.json')));
+  const oldRef = interrupted.sessions[0].sessionRef;
+  team.memories.withdraw({ employeeId: researcher, memoryId: 'withdraw-on-material-fault' });
+  await lab.tick();
+  const delivered = lab.detail('owner', 'material-fault');
+  assert.equal(state.calls.length, 1); assert.doesNotMatch(state.calls[0].prompt, /PRIVATE_NOTE_WITHDRAWN_BEFORE_EXECUTION/);
+  const successor = delivered.sessions.find(item => item.predecessorSessionRef === oldRef);
+  assert.ok(successor); assert.equal(delivered.reports.length, 1);
+  const prompts = delivered.materials.filter(item => item.sessionRef === successor.sessionRef && item.relativePath.endsWith('/prompt.txt'));
+  assert.equal(prompts.length, 1); assert.doesNotMatch(state.registry.readArtifact(prompts[0].id).content, /PRIVATE_NOTE_WITHDRAWN_BEFORE_EXECUTION/);
 });

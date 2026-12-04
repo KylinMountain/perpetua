@@ -214,6 +214,20 @@ button.small { padding:4px 10px; font-size:13px }
 .dialog-form { display:grid; gap:10px }
 .dialog-form label { display:grid; gap:4px; font-size:13px }
 .dialog-form .actions { justify-content:flex-end }
+.workspace-summary { margin:12px 0; padding:12px; background:var(--side); border-radius:8px; overflow-wrap:anywhere }
+.workspace-summary p:last-child { margin-bottom:0 }
+.workspace-links { margin-bottom:14px; flex-wrap:wrap }
+.workspace-inspector { width:min(900px,calc(100% - 32px)); max-height:85vh }
+.workspace-inspector section { margin:18px 0 }
+.workspace-inspector dl, .workspace-summary dl { display:grid; grid-template-columns:minmax(90px,auto) minmax(0,1fr); gap:6px 14px; font-size:13px }
+.workspace-inspector dt, .workspace-summary dt { color:var(--muted) }
+.workspace-inspector dd, .workspace-summary dd { margin:0; white-space:pre-wrap; overflow-wrap:anywhere }
+.workspace-inspector pre { padding:12px; background:var(--side); border-radius:8px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:45vh; overflow:auto }
+.workspace-inspector .entry { padding:12px 0 }
+.workspace-inspector fieldset { border:0; margin:0; padding:12px 0; display:grid; gap:12px; min-width:0 }
+.workspace-inspector label:has(input[type="checkbox"]) { display:flex; align-items:flex-start; gap:8px }
+#project-workspace-migration label { display:grid; gap:4px }
+#project-workspace-list { margin-top:18px }
 .work-panel { margin-top:18px }
 .work-panel form { margin-top:12px; max-width:720px }
 .work-panel > summary { font-weight:600 }

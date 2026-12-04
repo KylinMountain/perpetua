@@ -21,9 +21,9 @@ export type DiscoveredWorkspace = {
 };
 export type SessionPin = { projectId: string; tool: DiscoveryTool; sessionId: string };
 export type Continuation = (
-  | { mode: 'resume'; reason: 'pinned' | 'recent' | 'secretary'; tool: DiscoveryTool; sessionId: string; lastActiveAt: number | null }
+  | { mode: 'resume'; reason: 'pinned' | 'recent' | 'secretary' | 'employee_task_session'; tool: DiscoveryTool; sessionId: string; lastActiveAt: number | null }
   | { mode: 'new'; reason: 'no_sessions' | 'stale' | 'session_outside_workspace' | 'employee_runtime_selected' | 'secretary_new'
-    | 'secretary_session_missing'; lastActiveAt: number | null }
+    | 'secretary_session_missing' | 'employee_task_context'; lastActiveAt: number | null }
 ) & {
   /** A pin whose session is no longer recorded; the age rule applies instead. */
   missingPin?: { tool: DiscoveryTool; sessionId: string };

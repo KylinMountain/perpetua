@@ -1,6 +1,7 @@
 import type { EngineeringDelivery } from './engineering-delivery.js';
 import type { IdeaExploration } from './idea-exploration.js';
 import type { RootProjects } from './project-roots.js';
+import { WorkspaceRegistryError, type WorkspaceRegistry } from './workspace-registry.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -81,6 +82,15 @@ const settingsRequest = z.strictObject({
 const pinRequest = z.strictObject({
   pin: z.strictObject({ tool: z.enum(discoveryTools), sessionId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/) }).nullable(),
 });
+const projectWorkspaceRequest = z.strictObject({ kind:z.enum(['code','content','research','lab']),
+  path:workspacePath.optional(),nodeId:id.optional(),expectedVersion:z.number().int().nonnegative(),operationId:z.string().min(1).max(512).optional() });
+const workspaceMigrationRequest = z.strictObject({ expectedVersion:z.number().int().positive(),operationId:z.string().min(1).max(512),
+  destination:workspacePath,mode:z.enum(['copy','relink']),nodeId:id.optional() });
+const workspaceFilters = z.strictObject({ employeeId:id.optional(),projectId:id.optional(),ideaId:id.optional(),
+  taskRef:z.string().min(1).max(512).optional(),workRequestId:id.optional(),taskId:id.optional(),sessionRef:z.string().min(1).max(512).optional() });
+const sessionReconciliationRequest = z.strictObject({ operationId:z.string().min(1).max(512),processStopped:z.literal(true),
+  evidence:z.string().trim().min(1).max(8000),outcome:z.enum(['completed','failed','not_started']).optional(),
+  outputRef:z.string().min(1).max(4096).optional(),checkpoint:z.unknown().optional() });
 
 export function controlServer(governance: Governance, config: {
   ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader;
@@ -89,6 +99,7 @@ export function controlServer(governance: Governance, config: {
   delivery?: EngineeringDelivery;
   exploration?: IdeaExploration;
   rootProjects?: RootProjects;
+  workspaces?: WorkspaceRegistry;
   agents?: AgentRoster;
   hosts?: HostRegistry;
   secretary?: SecretaryAgent;
@@ -122,6 +133,10 @@ export function controlServer(governance: Governance, config: {
   const operations = () => {
     if (!config.operations) throw new RequestError(404, 'operations_unavailable');
     return config.operations;
+  };
+  const workspaces = () => {
+    if (!config.workspaces) throw new RequestError(404,'workspaces_unavailable');
+    return config.workspaces;
   };
   const discover = async () => {
     if (!config.discover) throw new RequestError(404, 'discovery_unavailable');
@@ -224,6 +239,35 @@ export function controlServer(governance: Governance, config: {
         // The settings are saved either way; a failed scan is retried by the hourly one.
         const imported = await config.rootProjects?.sync().catch(() => []) ?? [];
         return json(response, 200, { ...saved, imported });
+      }
+      const projectWorkspace = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/workspace(\/migrate)?$/.exec(url.pathname);
+      if (projectWorkspace && request.method === 'POST') {
+        const result=projectWorkspace[2]
+          ? await workspaces().migrateProject({...workspaceMigrationRequest.parse(await body(request)),projectId:projectWorkspace[1]})
+          : await workspaces().configureProject({...projectWorkspaceRequest.parse(await body(request)),projectId:projectWorkspace[1]});
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'GET' && url.pathname === '/v1/workspaces') {
+        const filters=workspaceFilters.parse(Object.fromEntries(url.searchParams));
+        return json(response,200,workspaces().overview(filters));
+      }
+      const sessionRecord = /^\/v1\/workspaces\/sessions\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(\/reconcile)?$/.exec(url.pathname);
+      if (sessionRecord?.[2] && request.method === 'POST') {
+        const result=workspaces().reconcileSession(sessionRecord[1],sessionReconciliationRequest.parse(await body(request)));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (sessionRecord && !sessionRecord[2] && request.method === 'GET') {
+        const result=workspaces().session(sessionRecord[1]);
+        return result ? json(response,200,result) : json(response,404,{error:'session_not_found'});
+      }
+      const workspaceArtifact = /^\/v1\/workspaces\/artifacts\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(\/content)?$/.exec(url.pathname);
+      if (workspaceArtifact && request.method === 'GET') {
+        if (workspaceArtifact[2]) {
+          const result=await workspaces().readArtifact(workspaceArtifact[1]);
+          return json(response,result.status === 'denied' ? 409 : 200,result);
+        }
+        const result=workspaces().artifact(workspaceArtifact[1]);
+        return result ? json(response,200,result) : json(response,404,{error:'artifact_not_found'});
       }
       const pin = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/session-pin$/.exec(url.pathname);
       if (pin && request.method === 'POST') {
@@ -536,6 +580,7 @@ export function controlServer(governance: Governance, config: {
       json(response, 404, { error: 'not_found' });
     } catch (error) {
       if (error instanceof RequestError) return json(response, error.status, { error: error.code });
+      if (error instanceof WorkspaceRegistryError) return json(response,409,{error:error.reason});
       if (error instanceof CommandConflict) return json(response, 409, { error: error.message });
       if (error instanceof ZodError) {
         return json(response, 400, {

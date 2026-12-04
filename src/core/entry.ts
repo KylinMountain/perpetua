@@ -1,5 +1,6 @@
 import { EngineeringDelivery } from './engineering-delivery.js';
 import { EmployeeTeam } from './employee-team.js';
+import { WorkspaceRegistry } from './workspace-registry.js';
 import { IdeaExploration, PrototypeNotStarted, type PrototypeBridge } from './idea-exploration.js';
 import { RootProjects } from './project-roots.js';
 import { randomBytes } from 'node:crypto';
@@ -187,9 +188,14 @@ async function start(path: string, port: number, ownerId: string, token: string,
       home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots, projects });
     const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins });
     new EmployeeTeam(storage.db,ownerId).initializeDefaults();
+    const workspaceRegistry = new WorkspaceRegistry(storage.db,ownerId,{dataDirectory:directory});
+    workspaceRegistry.recoverLaunching();
+    for (const employee of new EmployeeTeam(storage.db,ownerId).overview().employees) {
+      if (employee.status !== 'retired') workspaceRegistry.employeeHome(employee.id);
+    }
     storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
     const checkQuota = (kind: string) => agents.checkQuota(kind);
-    const operations = new Operations(storage.db, governance, ownerId, { checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred),
+    const operations = new Operations(storage.db, governance, ownerId, { workspaces:workspaceRegistry, checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred),
       defaultWriterRuntime: () => agents.chosen('operations.writer') });
     const ownWorkspaces = async () => {
       const settings = governance.workspaceSettings(ownerId);
@@ -197,7 +203,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
     };
     const rootProjects = new RootProjects(governance, ownerId, discover);
     const delivery = new EngineeringDelivery(storage.db, governance, ownerId, kind => agents.agentFor('engineering', kind), checkQuota,
-      undefined, undefined, undefined, { discover: ownWorkspaces, defaultRuntime: () => agents.chosen('engineering'),
+      undefined, undefined, undefined, { workspaces:workspaceRegistry, discover: ownWorkspaces, defaultRuntime: () => agents.chosen('engineering'),
         defaultWriterRuntime: () => agents.chosen('operations.writer'), agentFor: kind => {
         const bin = agentBins[kind];
         return bin ? { kind, bin } : undefined;
@@ -248,9 +254,9 @@ async function start(path: string, port: number, ownerId: string, token: string,
         if (job) delivery.cancel({ reportId, attempt: Number(job.attempt), note: reason });
       },
     };
-    const exploration = new IdeaExploration(storage.db,governance,{ checkQuota, agentFor: preferred => agents.agentFor('lab',preferred), prototype });
+    const exploration = new IdeaExploration(storage.db,governance,{ workspaces:workspaceRegistry, checkQuota, agentFor: preferred => agents.agentFor('lab',preferred), prototype });
     const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
-    const secretary = new SecretaryAgent(storage.db, governance, ownerId, { checkQuota, agent: () => {
+    const secretary = new SecretaryAgent(storage.db, governance, ownerId, { workspaces:workspaceRegistry, checkQuota, agent: () => {
       const assigned=new EmployeeTeam(storage!.db,ownerId).resolveRecipient({role:'secretary'});
       return assigned.status === 'resolved' ? agents.agentFor('secretary',assigned.employee.runtime ?? undefined) : undefined;
     },
@@ -260,6 +266,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
       dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId),
       review: input => delivery.reviewVerified(input) });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects, exploration,
+      workspaces:workspaceRegistry,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');

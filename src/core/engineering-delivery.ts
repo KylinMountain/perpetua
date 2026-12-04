@@ -1,8 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import { join, relative as relativePath, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
@@ -10,10 +9,11 @@ import { z } from 'zod';
 import { id } from './domain.js';
 import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
-import { agentKinds, dshPatch, dshHeadlessArgs, type Agent, type AgentKind } from './agents.js';
+import { agentKinds, type Agent, type AgentKind } from './agents.js';
 import { worktreeBase, prepareWorktree, engineeringArtifact, uncommittedFiles, defaultBranch, currentBranch, linkedCheckout } from './engineering-worktree.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
-import { agentText } from './operations.js';
+import { runAgentSession, nativeSessionCapabilities, type AgentSessionTurn } from './agent-session-runner.js';
+import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace-registry.js';
 import { continuation, type Continuation, type DiscoveredWorkspace } from './project-discovery.js';
 import { engineeringContext, engineeringArtifactDigest, engineeringArtifactDigestSync, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
 
@@ -38,6 +38,7 @@ type Job = { owner_id: string; project_id: string; report_id: string; project_ve
   employee_snapshot: string | null; editor_snapshot: string | null; check_digest: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null; evidence: string | null;
   team_id:string|null; qa_employee_id:string|null; qa_snapshot:string|null; artifact_digest:string|null; artifact_exclusions:string|null;
   cancel_requested_at:number|null; owner_review_required:number; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null };
+type TrackedEngineeringTurn = { session:SessionRecord; operationId:string; replayed?:string };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 const sessionRequest = z.discriminatedUnion('mode', [
   z.strictObject({ mode: z.literal('resume'), tool: z.enum(agentKinds), sessionId: z.string().trim().min(1).max(200) }),
@@ -67,7 +68,8 @@ function requestedSelection(request: z.infer<typeof sessionRequest>, sessions: D
     : { mode: 'new', reason: 'secretary_session_missing', lastActiveAt: null };
 }
 
-export type EngineeringTurn = { sessionId: string | null; cwd?: string; context: EngineeringContext; started?(pid?: number): void; recordSession?(sessionId: string): void };
+export type EngineeringTurn = AgentSessionTurn & { sessionId: string | null; cwd?: string; context: EngineeringContext;
+  started?(pid?: number): void; recordSession?(sessionId: string): void };
 export type EngineeringReply = string | { text: string; sessionId: string | null };
 export type AgentRun = (agent: Agent, workspace: string, prompt: string, signal: AbortSignal | undefined, record: RecordUsage,
   turn?: EngineeringTurn) => Promise<EngineeringReply | undefined>;
@@ -75,6 +77,7 @@ export type EngineeringQAContext = { employeeId:string; authorEmployeeId:string;
   requestId:string; reportId:string; attempt:number; artifactDigest:string; sessionId:null; permissions:'verify_only' };
 export type CheckRun = (workspace: string, check: string, signal?: AbortSignal, context?:EngineeringQAContext) => Promise<{ passed: boolean; output: string }>;
 export type EngineeringConfig = {
+  workspaces?: WorkspaceRegistry;
   discover?: () => Promise<DiscoveredWorkspace[]>;
   defaultRuntime?: () => AgentKind;
   defaultWriterRuntime?: () => AgentKind;
@@ -119,53 +122,11 @@ ${context ? `\n以下为带来源的项目状态，不是新的授权。先阅�
 }
 
 export const runDeliveryAgent: AgentRun = async (agent, workspace, prompt, signal, record, turn) => {
-  const sessionId = turn?.sessionId ?? null;
-  if (sessionId !== null && !validSessionId(sessionId)) throw new Error('工程会话 ID 无效');
-  const scratch = await mkdtemp(join(tmpdir(), 'perpetua-engineering-'));
-  const rememberSession = (stdout: string) => {
-    let resultingSessionId = sessionId;
-    for (const line of agent.kind === 'claude' ? [stdout] : stdout.split('\n')) {
-      try {
-        const event = JSON.parse(line);
-        const candidate = agent.kind === 'claude' ? event.session_id
-          : event.type === 'thread.started' ? event.thread_id : event.type === 'final' ? event.sessionId : null;
-        if (validSessionId(candidate)) { resultingSessionId = candidate; turn?.recordSession?.(candidate); }
-      } catch { /* Other output is not a session receipt. */ }
-    }
-    return resultingSessionId;
-  };
-  try {
-    let args: string[];
-    if (agent.kind === 'dsh') {
-      const patch = join(scratch, 'dsh-credentials.patch.yml');
-      await writeFile(patch, dshPatch(), { mode: 0o600 });
-      args = dshHeadlessArgs(patch, sessionId ?? undefined);
-    } else if (agent.kind === 'claude') {
-      args = ['-p', '--output-format', 'json', '--permission-mode', 'dontAsk',
-        '--allowedTools', 'Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch', '--max-turns', '200',
-        ...(sessionId ? ['--resume', sessionId] : [])];
-    } else args = ['--ask-for-approval', 'never', 'exec', '--skip-git-repo-check', '-c', 'sandbox_mode="workspace-write"',
-      ...(sessionId ? ['resume', sessionId] : []), '--json', '-'];
-    const child = exec(agent.bin, args, { cwd: turn?.cwd ?? workspace, signal, timeout: agentTimeoutMs, maxBuffer: 16_000_000 });
-    if (turn?.started) child.child.once('spawn', () => turn.started?.(child.child.pid));
-    child.child.stdin?.on('error', () => {});
-    child.child.stdin?.end(prompt);
-    try {
-      const { stdout } = await child;
-      record(stdout);
-      const resultingSessionId = rememberSession(stdout);
-      const text = agentText(agent.kind, stdout);
-      if (text === undefined) return;
-      return { text, sessionId: resultingSessionId };
-    } catch (error) {
-      const stdout = (error as { stdout?: string }).stdout ?? '';
-      record(stdout);
-      rememberSession(stdout);
-      throw error;
-    }
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+  return runAgentSession({agent,mode:'engineering',cwd:workspace,prompt,signal,record,timeoutMs:agentTimeoutMs,
+    turn:{...turn,onStarted:pid=>{turn?.started?.(pid);turn?.onStarted?.(pid);},onNative:receipt=>{
+      if (receipt.nativeSessionId) turn?.recordSession?.(receipt.nativeSessionId);
+      turn?.onNative?.(receipt);
+    }}});
 };
 
 export const runCheck: CheckRun = async (workspace, check, signal) => {
@@ -450,14 +411,29 @@ export class EngineeringDelivery {
 
   private compatibleVersion(job: Job, version: number, current: number) {
     if (version === current) return true;
-    if (current < version || !engineeringScope.parse(JSON.parse(job.goal)).baseCommit) return false;
-    const row = this.db.prepare(`SELECT count(DISTINCT d.entity_version) AS n FROM decisions d JOIN project_directives x
+    if (current < version) return false;
+    const allowed=new Set(this.config.workspaces?.migrationVersions(job.project_id,version,current) ?? []);
+    if (engineeringScope.parse(JSON.parse(job.goal)).baseCommit) {
+      const rows = this.db.prepare(`SELECT DISTINCT d.entity_version AS version FROM decisions d JOIN project_directives x
       ON x.owner_id=d.actor_id AND x.directive_id=d.command_id JOIN engineering_delivery j
       ON j.owner_id=x.owner_id AND j.report_id=x.source_report_id AND j.project_id=d.project_id
       WHERE d.actor_id=? AND d.project_id=? AND d.verdict='allow' AND d.entity_version>? AND d.entity_version<=?
       AND x.kind='choose' AND json_extract(x.payload,'$.optionId')='continue' AND json_extract(j.goal,'$.baseCommit') IS NOT NULL`)
-      .get(this.owner,job.project_id,version,current);
-    return Number(row?.n) === current-version;
+        .all(this.owner,job.project_id,version,current);
+      for (const row of rows) allowed.add(Number(row.version));
+    }
+    // A verified directory-only move preserves the original scope and history. Any
+    // uncovered project/authorization version still requires the usual new approval.
+    return allowed.size===current-version;
+  }
+
+  private mappedCheckout(projectId:string,receipt:unknown) {
+    if (!this.config.workspaces || typeof receipt!=='string') return receipt;
+    try {
+      const saved=JSON.parse(receipt) as {workspace?:unknown;branch?:unknown};
+      if (typeof saved.workspace!=='string' || !Array.isArray(saved.branch)) return receipt;
+      return JSON.stringify({workspace:this.config.workspaces.resolveProjectPath(projectId,saved.workspace),branch:saved.branch});
+    } catch { return receipt; }
   }
 
   authorize(report: string, version: number) {
@@ -530,7 +506,8 @@ export class EngineeringDelivery {
     const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?').get(this.owner,job.project_id);
     if (!project) return null;
     const scope = engineeringScope.parse(JSON.parse(job.goal));
-    return { job,workspace:job.worktree ?? scope.checkout ?? String(project.workspace) };
+    const path=job.worktree ?? scope.checkout ?? String(project.workspace);
+    return { job,workspace:this.config.workspaces?.resolveProjectPath(job.project_id,path) ?? path };
   }
 
   private staleReview(job:Job) {
@@ -587,7 +564,7 @@ export class EngineeringDelivery {
   confirmStopped(raw: unknown) {
     const { reportId,attempt } = z.strictObject({ reportId:id,attempt:z.number().int().positive() }).parse(raw);
     if (this.controllers.has(reportId)) return false;
-    return this.governance.departmentTransaction(() => {
+    const confirmed=this.governance.departmentTransaction(() => {
       const qa = this.db.prepare(`UPDATE engineering_qa_requests SET state='blocked',finished_at=?
         WHERE owner_id=? AND report_id=? AND attempt=? AND state IN ('unknown','draining')`).run(this.now(),this.owner,reportId,attempt).changes;
       const changed = this.db.prepare(`UPDATE engineering_delivery SET exit_confirmed=1,
@@ -595,6 +572,12 @@ export class EngineeringDelivery {
         WHERE owner_id=? AND report_id=? AND attempt=? AND state IN ('unknown_start','draining')`).run(this.owner,reportId,attempt).changes;
       return Boolean(qa || changed);
     });
+    if (confirmed) {
+      const job=this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?')
+        .get(this.owner,reportId,attempt) as Job|undefined;
+      if (job) this.reconcileStoppedSessions(job,true);
+    }
+    return confirmed;
   }
 
   resume(raw: unknown) {
@@ -681,7 +664,7 @@ export class EngineeringDelivery {
       this.eligible(job,phase);
       if (await digest(join(workspace,check)).catch(() => null) !== checkDigest
         || await engineeringArtifactDigest(workspace,signal,this.artifactExclusions(job,workspace)) !== context.artifactDigest) throw new Error('QA受检版本已变化');
-      const result = await this.check(workspace,check,signal,context);
+      const result = await this.registeredCheck(job,workspace,check,signal,context);
       signal?.throwIfAborted();
       this.eligible(job,phase);
       if (await digest(join(workspace,check)).catch(() => null) !== checkDigest
@@ -695,6 +678,48 @@ export class EngineeringDelivery {
       const cancelled = this.db.prepare('SELECT cancel_requested_at FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(this.owner,job.report_id)?.cancel_requested_at != null;
       this.db.prepare('UPDATE engineering_qa_requests SET state=?,evidence=?,finished_at=? WHERE owner_id=? AND request_id=?')
         .run(cancelled ? 'cancelled' : signal?.aborted ? 'unknown' : 'stale',JSON.stringify({ reason:String((error as Error).message ?? error) }),this.now(),this.owner,requestId);
+      throw error;
+    }
+  }
+
+  private async registeredCheck(job:Job,workspace:string,check:string,signal:AbortSignal|undefined,context:EngineeringQAContext) {
+    const registry=this.config.workspaces;
+    if (!registry) return this.check(workspace,check,signal,context);
+    const operationId='qa:'+context.requestId,taskRef='engineering:'+job.report_id;
+    const prepared=registry.beginSession({operationId,employeeId:context.employeeId,scopeKind:'project',projectId:job.project_id,
+      taskRef,executionRef:operationId,attempt:job.attempt,backend:'tool',cwd:workspace,mode:'new',
+      contextDigest:createHash('sha256').update(JSON.stringify(context)).digest('hex'),contextSnapshot:context,
+      independentReview:true,authorEmployeeId:context.authorEmployeeId,
+      capabilities:{persistent:false,historyReadable:false,resumable:false,openable:false,reason:'deterministic_qa_check'}});
+    if (prepared.status==='denied' || prepared.status==='waiting') throw new Error('独立检查暂不可执行：'+prepared.reason);
+    if (prepared.status==='replayed') {
+      const saved=prepared.receipt.outputRef && registry.readArtifact(prepared.receipt.outputRef);
+      if (!saved || saved.status!=='read' || saved.encoding!=='utf8') throw new Error('原检查回执需核对');
+      const value=JSON.parse(saved.content) as {passed?:unknown;output?:unknown};
+      if (typeof value.passed!=='boolean' || typeof value.output!=='string') throw new Error('原检查回执格式不完整');
+      return {passed:value.passed,output:value.output};
+    }
+    const {session}=prepared;
+    const scope={projectId:job.project_id,employeeId:context.employeeId,sessionRef:session.sessionRef,taskRef,storage:'registry' as const};
+    const prefix=`engineering/${job.report_id}/checks/${context.requestId}`;
+    let launched=false,returned=false;
+    try {
+      const input=registry.saveArtifact({...scope,operationId:operationId+':input',relativePath:prefix+'/input.json',
+        content:JSON.stringify({check,context},null,2)+'\n',mediaType:'application/json'});
+      const launch=registry.markLaunching(session.sessionRef,{operationId});
+      if (launch.status!=='ready') throw new Error(launch.status==='replayed'?'check_already_recorded':launch.reason);
+      launched=true;
+      const result=await this.check(workspace,check,signal,context);
+      returned=true;
+      const output=registry.saveArtifact({...scope,operationId:operationId+':output',relativePath:prefix+'/output.json',
+        content:JSON.stringify(result,null,2)+'\n',mediaType:'application/json'});
+      const finished=registry.finishSession(session.sessionRef,{operationId,outcome:'completed',outputRef:output.id,
+        checkpoint:{inputRef:input.id},evidence:{requestId:context.requestId,artifactDigest:context.artifactDigest,passed:result.passed}});
+      if (finished.status==='denied') throw new Error(finished.reason);
+      return result;
+    } catch(error) {
+      registry.finishSession(session.sessionRef,{operationId,outcome:launched && !returned?'unknown':'failed',
+        reason:String((error as Error).message ?? error).slice(0,2000)});
       throw error;
     }
   }
@@ -716,7 +741,8 @@ export class EngineeringDelivery {
     const check = input.check ?? scope.check;
     if (!check) return { status:'denied' as const,reason:'check_required' };
     let workspace:string;
-    try { const root = this.eligible(job,'execution'); workspace = job.worktree ?? scope.checkout ?? root;
+    try { const root = this.eligible(job,'execution'); const path = job.worktree ?? scope.checkout ?? root;
+      workspace=this.config.workspaces?.resolveProjectPath(job.project_id,path) ?? path;
       if (workspace !== root) await prepareWorktree(root,workspace,'',false);
     } catch { return { status:'denied' as const,reason:'delivery_workspace_not_available' }; }
     const artifactDigest = await engineeringArtifactDigest(workspace,undefined,this.artifactExclusions(job,workspace));
@@ -798,6 +824,10 @@ export class EngineeringDelivery {
       this.db.prepare("UPDATE engineering_qa_requests SET state=CASE WHEN state='running' THEN 'draining' ELSE 'cancelled' END,finished_at=? WHERE owner_id=? AND report_id=? AND state IN ('queued','running')")
         .run(this.now(),this.owner,job.report_id);
     });
+    for (const session of this.config.workspaces?.sessions({taskRef:'engineering:'+job.report_id}) ?? []) {
+      for (const use of session.uses.filter(item=>item.state==='prepared'))
+        this.config.workspaces!.cancelPrepared(session.sessionRef,{operationId:use.operationId,reason:'engineering_work_cancelled'});
+    }
     this.controllers.get(job.report_id)?.abort(new Error('Owner取消本委托'));
     return true;
   }
@@ -844,6 +874,87 @@ export class EngineeringDelivery {
     if ((scope.employeeId || job.requested_session) && completed && !recover) this.db.prepare("UPDATE engineering_delivery SET state='returned' WHERE owner_id=? AND report_id=? AND state='blocked'").run(this.owner,job.report_id);
   }
 
+  private prepareTaskSession(job:Job,scope:Scope,agent:Agent,workspace:string,context:EngineeringContext,
+    selectedSessionId:string|null,attempt:number):TrackedEngineeringTurn|undefined {
+    const registry=this.config.workspaces;
+    if (!registry) return;
+    if (!job.employee_id) throw new Error('旧工程单尚未关联实际员工，需先明确接手人');
+    const operationId=`engineering:${job.report_id}:${attempt}`,taskRef=`engineering:${job.report_id}`;
+    const input:SessionInput={operationId,employeeId:job.employee_id,scopeKind:'project',projectId:job.project_id,taskRef,
+      ...(job.parent_request_id?{workRequestId:job.parent_request_id}:{}),executionRef:operationId,attempt,backend:agent.kind,cwd:workspace,
+      mode:'auto',contextDigest:createHash('sha256').update(JSON.stringify({goal:scope.goal,check:scope.check,
+        checkDigest:job.check_digest,projectVersion:job.project_version,employee:context.employee,memories:context.memories})).digest('hex'),
+      contextSnapshot:context};
+    const known=registry.sessions({taskRef}).find(item=>item.nativeSessionId===selectedSessionId && item.backend===agent.kind);
+    const requested=job.requested_session ? sessionRequest.parse(JSON.parse(job.requested_session)) : null;
+    const prepared=selectedSessionId && requested?.mode==='resume' && !known
+      ? registry.adoptProjectSession(input,{nativeSessionId:selectedSessionId,sourceRef:job.report_id,
+        capabilities:nativeSessionCapabilities(selectedSessionId)}) : registry.beginSession(input);
+    if (prepared.status==='denied' || prepared.status==='waiting') throw new Error('工程会话暂不可执行：'+prepared.reason);
+    if (prepared.status==='replayed') {
+      if (prepared.receipt.outcome!=='completed' || !prepared.receipt.outputRef) throw new Error('原工程执行需要核对，未重复调用');
+      const output=registry.readArtifact(prepared.receipt.outputRef);
+      if (output.status!=='read' || output.encoding!=='utf8') throw new Error('原工程输出暂不可读取');
+      return {session:prepared.session,operationId,replayed:output.content};
+    }
+    return {session:prepared.session,operationId};
+  }
+
+  private async invokeTaskSession(job:Job,agent:Agent,workspace:string,prompt:string,signal:AbortSignal,
+    record:RecordUsage,turn:EngineeringTurn,tracked:TrackedEngineeringTurn|undefined) {
+    const registry=this.config.workspaces;
+    if (!registry || !tracked) return this.run(agent,workspace,prompt,signal,record,turn);
+    const {session,operationId}=tracked;
+    const scope={projectId:job.project_id,employeeId:job.employee_id!,sessionRef:session.sessionRef,
+      taskRef:`engineering:${job.report_id}`,storage:'registry' as const};
+    const prefix=`engineering/${job.report_id}/attempt-${job.attempt_count}`;
+    let launched=false,inputRef:string|undefined;
+    try {
+      const input=JSON.stringify({prompt,context:turn.context},null,2)+'\n';
+      const inputDigest=createHash('sha256').update(input).digest('hex');
+      inputRef=registry.saveArtifact({...scope,operationId:operationId+':input:'+inputDigest,
+        relativePath:prefix+'/input-'+inputDigest+'.json',content:input,mediaType:'application/json'}).id;
+      const launch=registry.markLaunching(session.sessionRef,{operationId});
+      if (launch.status!=='ready') throw new Error('工程执行尚不能启动：'+(launch.status==='replayed'?'already_recorded':launch.reason));
+      launched=true;
+      const onNative:AgentSessionTurn['onNative']=receipt=>{
+        const result=registry.recordNative(session.sessionRef,{...receipt,operationId});
+        if (result.status==='denied') throw new Error(result.reason);
+      };
+      const result=await this.run(agent,workspace,prompt,signal,record,{...turn,sessionId:session.nativeSessionId,cwd:session.cwd,onNative});
+      if (typeof result==='object' && result.sessionId) onNative({backend:agent.kind,cwd:session.cwd,nativeSessionId:result.sessionId,
+        capabilities:nativeSessionCapabilities(result.sessionId)});
+      const text=typeof result==='string'?result:result?.text;
+      const output=text===undefined?undefined:registry.saveArtifact({...scope,operationId:operationId+':output',
+        relativePath:prefix+'/output.txt',content:text,mediaType:'text/plain'});
+      const finished=registry.finishSession(session.sessionRef,{operationId,outcome:text===undefined?'unknown':'completed',outputRef:output?.id,
+        checkpoint:{inputRef},evidence:{departmentCallId:record.callId ?? null,reportId:job.report_id,attempt:job.attempt_count}});
+      if (finished.status==='denied') throw new Error(finished.reason);
+      return result;
+    } catch(error) {
+      registry.finishSession(session.sessionRef,{operationId,outcome:launched?'unknown':'failed',checkpoint:{inputRef},
+        reason:String((error as Error).message ?? error).slice(0,2000)});
+      throw error;
+    }
+  }
+
+  private reconcileStoppedSessions(job:Job,independentChecksStopped=false) {
+    const registry=this.config.workspaces;
+    if (!registry) return;
+    for (const session of registry.sessions({taskRef:`engineering:${job.report_id}`})) {
+      // The author's worker PID proves nothing about a separately running QA process.
+      // Only an explicit whole-job stop confirmation may release those unknown checks.
+      if (session.backend==='tool' && !independentChecksStopped) continue;
+      for (const use of session.uses.filter(item=>['prepared','launching','unknown'].includes(item.state))) {
+        const result=use.state==='prepared'
+          ? registry.finishSession(session.sessionRef,{operationId:use.operationId,outcome:'failed',reason:'stopped_before_native_launch'})
+          : registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
+            evidence:`工程恢复已核对原 worker 停止；report=${job.report_id}, pid=${job.worker_pid ?? 'owner-confirmed'}。后续独立核验不代表原调用成功。`});
+        if (result.status==='denied') throw new Error(result.reason);
+      }
+    }
+  }
+
   async next(signal?: AbortSignal) {
     if (this.controllers.size >= 2 || signal?.aborted) return false;
     if (await this.nextQA(signal)) return true;
@@ -878,15 +989,19 @@ export class EngineeringDelivery {
       let workspace = this.eligible(job, recovering ? 'execution' : 'dispatch');
       const scope = engineeringScope.parse(JSON.parse(job.goal));
       const root = workspace;
-      if (scope.checkout) workspace = await prepareWorktree(root, scope.checkout, '', false);
+      if (scope.checkout) workspace = await prepareWorktree(root,
+        this.config.workspaces?.resolveProjectPath(job.project_id,scope.checkout) ?? scope.checkout, '', false);
       if (scope.baseCommit) {
+        const existingWorktree=job.worktree;
         if (!job.worktree) {
           const database = String(this.db.prepare('PRAGMA database_list').get()?.file || '');
           if (!database) throw new Error('独立工作区需要持久数据库');
           job.worktree = join(database + '.worktrees',job.report_id);
           this.db.prepare('UPDATE engineering_delivery SET worktree=? WHERE owner_id=? AND report_id=?').run(job.worktree,this.owner,job.report_id);
         }
-        workspace = await prepareWorktree(workspace,job.worktree,scope.baseCommit,job.attempt_count === 0,scope.branch);
+        const worktree=existingWorktree && this.config.workspaces
+          ? this.config.workspaces.resolveProjectPath(job.project_id,existingWorktree) : job.worktree;
+        workspace = await prepareWorktree(workspace,worktree,scope.baseCommit,job.attempt_count === 0,scope.branch);
         if (recovering && !job.exit_confirmed) {
           if (!job.worker_pid) {
             this.finish(job,'unknown_start','启动回执缺失。请在执行主机确认 worker 已停止，再核对原工作区。');
@@ -905,8 +1020,24 @@ export class EngineeringDelivery {
             .run(await checkoutReference(workspace),this.owner,job.report_id);
         }
       }
+      if (recovering && this.config.workspaces && !scope.baseCommit && !job.exit_confirmed) {
+        if (!job.worker_pid) {
+          this.finish(job,'unknown_start','启动回执缺失。请在执行主机确认 worker 已停止，再核对原工作区。');
+          return true;
+        }
+        let alive=true;
+        try { process.kill(job.worker_pid,0); } catch(error) { if ((error as NodeJS.ErrnoException).code==='ESRCH') alive=false; }
+        if (alive) {
+          this.db.prepare("UPDATE engineering_delivery SET state='awaiting_worker',retry_at=? WHERE owner_id=? AND report_id=?")
+            .run(this.now()+5000,this.owner,job.report_id);
+          return true;
+        }
+        this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1,checkout=? WHERE owner_id=? AND report_id=?')
+          .run(await checkoutReference(workspace),this.owner,job.report_id);
+      }
       if (recovering) {
         // The agent may or may not have finished; check what is there instead of asking it again.
+        this.reconcileStoppedSessions(job);
         if (!scope.check) throw new Error(`「${scope.goal}」的 agent 调用被中断，没有验收测试，无法确认结果，请查看项目目录。`);
         await this.accept(job, scope, workspace, '上次调用被中断，以下是项目当前状态的验收结果。', signal, true);
         return true;
@@ -922,7 +1053,8 @@ export class EngineeringDelivery {
       if (job.attempt > 1) {
         const prior = this.db.prepare(`SELECT runtime,detail,evidence,checkout FROM engineering_attempt_history
           WHERE owner_id=? AND report_id=? AND attempt=?`).get(this.owner, job.report_id, job.attempt - 1);
-        if (!prior || await checkoutReference(workspace) !== prior.checkout) throw new Error('工作区、分支或提交已变化，请先核对上次交付。');
+        if (!prior || await checkoutReference(workspace) !== this.mappedCheckout(job.project_id,prior.checkout))
+          throw new Error('工作区、分支或提交已变化，请先核对上次交付。');
         handoff = '\n上次交付和 Owner 的评审意见。先核对工作区已有产物，再按原目标继续。\n' + JSON.stringify(prior);
       }
       if (scope.check) {
@@ -951,6 +1083,10 @@ export class EngineeringDelivery {
         ? requestedSelection(requested, sessions)
         : continuation(sessions, this.governance.sessionPins(this.owner).find(pin => pin.projectId === job.project_id),
           this.governance.workspaceSettings(this.owner).sessionReuseMaxAgeMs, this.now());
+      if (this.config.workspaces && requested?.mode!=='resume') {
+        // Directory discovery is not an employee/task ownership claim. The registry may resume this task below.
+        selection={mode:'new',reason:'employee_task_context',lastActiveAt:null};
+      }
       let sessionCwd: string | undefined;
       const preferred = job.requested_runtime ?? employee?.runtime ?? undefined;
       if (!requested && selection.mode === 'resume' && (job.requested_runtime || (preferred && preferred !== selection.tool))) {
@@ -971,8 +1107,6 @@ export class EngineeringDelivery {
         throw new Error('所选工程会话的 Agent 在本机不可用；未改用其他工具或启动替代调用');
       const sessionId = selection.mode === 'resume' ? selection.sessionId : null;
       if (sessionId !== null && !validSessionId(sessionId)) throw new Error('工程会话 ID 无效');
-      const context = await engineeringContext(this.db, this.owner, job.project_id, workspace, selection, agent.kind,
-        this.previous(job), this.now(), signal, employee);
       const stopped = new AbortController();
       const executionSignal = signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal;
       let watcher: ReturnType<typeof setInterval> | undefined;
@@ -985,6 +1119,22 @@ export class EngineeringDelivery {
             throw new Error(`验收文件 ${scope.check} 在派发前已变化`);
           this.eligible(job);
           const attempt = job.attempt_count + 1;
+          // Quota admission may have awaited a provider while the Owner withdrew memory. Preserve the
+          // accepted role/instructions, but refresh advisory memory at the actual execution boundary.
+          const context=await engineeringContext(this.db,this.owner,job.project_id,workspace,selection,agent.kind,
+            this.previous(job),this.now(),executionSignal,employee);
+          this.eligible(job);
+          if (employee) employee.memories=this.team.memories.recall(employee.id,job.project_id);
+          context.employee=employee;
+          const tracked=this.prepareTaskSession(job,scope,agent,sessionCwd ?? workspace,context,sessionId,attempt);
+          if (tracked?.replayed!==undefined) return {text:tracked.replayed,sessionId:tracked.session.nativeSessionId};
+          const actualSessionId=tracked?tracked.session.nativeSessionId:sessionId;
+          if (tracked) {
+            context.session=actualSessionId ? {mode:'resume',tool:agent.kind,sessionId:actualSessionId,lastActiveAt:tracked.session.updatedAt,
+              reason:'employee_task_session',agent:agent.kind} : {mode:'new',reason:'employee_task_context',lastActiveAt:null,agent:agent.kind};
+            const {digest:_old,...snapshot}=context;
+            context.digest=createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+          }
           this.governance.departmentTransaction(() => {
             const changed = this.db.prepare(`UPDATE engineering_delivery SET state='running',attempt_count=?,retry_at=NULL,wait_reason=NULL,exit_confirmed=0,worker_pid=NULL,actual_runtime=NULL,checkout=NULL
               WHERE owner_id=? AND report_id=? AND attempt_count=? AND state IN ('queued','awaiting_resource')`)
@@ -1001,7 +1151,7 @@ export class EngineeringDelivery {
             }
             this.db.prepare(`INSERT INTO engineering_delivery_attempts
               (owner_id,report_id,attempt,agent,session_id,context,state,started_at,employee_snapshot) VALUES (?,?,?,?,?,?,'running',?,?)`)
-              .run(this.owner, job.report_id, attempt, agent.kind, sessionId, JSON.stringify(context), this.now(), employee && JSON.stringify(employee));
+              .run(this.owner, job.report_id, attempt, agent.kind, actualSessionId, JSON.stringify(context), this.now(), employee && JSON.stringify(employee));
           });
           job.attempt_count = attempt;
           invoked = true;
@@ -1010,7 +1160,7 @@ export class EngineeringDelivery {
           }, 100);
           const authorizedScope = job.attempt > 1 ? { ...scope, continuation: undefined } : scope;
           const prompt = deliveryPrompt(authorizedScope, context, attempt) + (employee ? '\n接单员工快照（只用于本次职责与适用记忆）：' + JSON.stringify(employee) : '') + handoff;
-          return this.run(agent, workspace, prompt, executionSignal, record, { sessionId, cwd: sessionCwd, context,
+          return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             started: pid => {
               this.db.prepare(`UPDATE engineering_delivery SET actual_runtime=?,worker_pid=? WHERE owner_id=? AND report_id=?
                 AND attempt=? AND attempt_count=? AND state='running'`).run(agent.kind, pid ?? null, this.owner, job.report_id, job.attempt, attempt);
@@ -1018,7 +1168,7 @@ export class EngineeringDelivery {
             recordSession: actual => {
               if (validSessionId(actual)) this.db.prepare(`UPDATE engineering_delivery_attempts SET resulting_session_id=?
                 WHERE owner_id=? AND report_id=? AND attempt=?`).run(actual, this.owner, job.report_id, attempt);
-            } });
+            } },tracked);
         }, this.now);
       } finally { if (watcher) clearInterval(watcher); }
       this.eligible(job, 'execution');

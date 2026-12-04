@@ -42,29 +42,43 @@
 
 ## 6 当前工作目录、会话与存储
 
-本节核对实现提交 `f5124f2`。员工身份和记忆已经持久化，但默认七名成员不等于七个固定 DSH workspace 或七条长期模型会话。[28](28-workspaces-and-sessions.md) 记录后续目标，不代表以下能力已被补齐。
+本轮在 `f5124f2` 的实现基础上接入 [28](28-workspaces-and-sessions.md) 的工作区、材料与会话登记。员工个人空间、项目文件和任务会话分别保存；默认七名成员不等于七个常驻进程，也不要求为每名员工固定一条模型对话。以下描述源码已接入的行为，真实后端与产品验收边界见下一节。
+
+`WorkspaceRegistry` 按 Owner、节点和稳定 ID 登记目录。员工个人空间默认位于 `<dataDir>/employees/<employeeId>/`；原秘书继续使用 `<dataDir>/secretary/`，保留 `memory.md` 和既有会话引用。个人档案只包含有效通用记忆，项目记忆在任务授权后另行装载。已有项目使用原路径；内容、研究和实验室项目可显式配置受管默认目录 `<dataDir>/projects/<projectId>/`，不要求初始化 Git。缺失的历史目录可以登记，但显示不可用，执行前仍需通过路径核验。普通读取不会顺便创建目录、认领历史员工或启动任务。[登记实现](../src/core/workspace-registry.ts)、[单一数据库迁移](../src/core/workspace-registry-schema.ts)
 
 | 岗位或步骤 | 实际工作目录 | 当前会话行为 |
 | --- | --- | --- |
-| 秘书 | 数据库父目录下的 `secretary/`，默认 `~/.perpetua/secretary/` | `secretary_sessions` 保存工具、session ID 与轮数；通常续接，换工具、达到轮数上限或部分续接失败时开启新会话。DSH Desktop 可用时显式注册工作区并在其中创建会话。 |
-| 工程师 | 已登记项目仓库、关联 worktree 或受管新 worktree；可使用原会话的项目子目录 | 可以新建或续接 Claude／Codex／DSH 会话；`engineering_delivery_attempts` 保存调用前后 session ID、上下文与证据。没有固定工程师个人目录。 |
-| 工程 QA | 被核验版本所在的项目目录或 worktree | 默认执行 `node --test`，保存独立 QA 身份、受检版本摘要和检查回执；当前不另开长期 QA 模型会话，完整产物快照保留和强制只读隔离仍待验收。 |
-| 编辑／写稿 | `<运营项目.workspace>/drafts/<日期-选题标识>/`，必要时附加唯一后缀 | 文件保留；每次新调用，不传 resume，也不记录写稿 session ID。Claude 关闭会话持久化；Codex／DSH 可能保留原生历史，但 Perpetua 未统一索引。 |
-| 选题、内容审稿 | `perpetua-topics-*`、`perpetua-review-*` 临时目录，结束清理 | Claude 使用 `--no-session-persistence`，Codex 使用 `--ephemeral`；DSH headless 新调用。保存业务结果或冻结审稿包，不记录用于续接的 session ID。 |
-| 研究／探索 | `perpetua-research-*` 临时目录，结束清理 | 与上述临时调用相似；数据库保存探索尝试、报告版本和证据记录，尚无稳定 Idea 材料目录。原型通过工程桥接在授权项目的新会话和 worktree 中执行。 |
+| 秘书 | 既有 `secretary/` 个人空间，默认 `~/.perpetua/secretary/` | 使用显式 Owner 协调作用域；Owner 消息和早晚报分别以稳定操作 ID 记录调用，输入与完整输出作为该员工会话的材料保存。同作用域和有效上下文可以续接，换后端、轮数上限或上下文失效时建立新上下文。`secretary_sessions` 兼容保留原引用，未知调用须先核对。 |
+| 工程师 | 已登记项目仓库、明确关联的 checkout／worktree；个人空间独立存在 | 会话绑定员工、项目与工程工单。自动续接只使用该任务已登记会话；Owner 明确选择的旧会话依据派单来源建立关联。输入、输出与 QA 回执保存在 `<dataDir>/workspace-evidence/<projectId>/`，避免将登记材料写进受检代码树。 |
+| 工程 QA | 被核验版本所在的项目目录或 worktree | 默认执行 `node --test`，以 `tool` 执行记录保存独立 QA 身份、受检摘要和检查回执，不伪造模型 session ID。当前仍无操作系统级只读隔离，也未保存完整代码文件快照。 |
+| 编辑／写稿 | 保留既有 `drafts/<日期-选题标识>/` 目录；调用材料另存项目的 `draft-history/` | 写稿原生会话引用纳入统一索引。调用输入、输出、稿件和本地媒体另存有摘要的材料；已完成操作重试读取原回执，实际新调用仍受原业务授权约束。 |
+| 选题、内容审稿 | 项目 `topics/<日期>/execution/` 或 `draft-history/…/reviews/<reviewId>/execution/` | 采用稳定执行目录；输入、来源、冻结审稿包和输出按会话独立归档。审稿使用不同员工和全新会话，不能续接作者上下文；保留会话引用不改变审稿工具限制。 |
+| 研究／探索 | 实验室根下 `ideas/<ideaId>/explorations/<runId>/v<generation>/attempts/<attemptId>/` | 执行目录与各 session 的材料归档分开；保存输入、来源类型、报告版本、原型引用和原生会话回执。仅捕获想法不建目录或启动研究；暂存、放弃和转化保留历史材料。原型仍由已授权工程项目协助。 |
 
-入口与运行参数见 [启动装配](../src/core/entry.ts)、[秘书](../src/core/secretary-agent.ts)、[工程与 QA](../src/core/engineering-delivery.ts)、[内容运营](../src/core/operations.ts)、[研究](../src/core/idea-exploration.ts)。选题、审稿和研究清理 scratch 不等于删除 DSH 原生会话：代码未显式关闭 DSH 持久化，也未删除其原生历史；准确边界是 Perpetua 不追踪、续接这些会话。
+入口与运行参数见 [启动装配](../src/core/entry.ts)、[秘书](../src/core/secretary-agent.ts)、[工程与 QA](../src/core/engineering-delivery.ts)、[内容运营](../src/core/operations.ts)、[研究](../src/core/idea-exploration.ts)。[内容与研究材料接线](../src/core/content-session.ts) 在现有预算准入与业务执行账本中登记会话，不另建调度器。原执行的 Task／Dispatch／attempt、承诺、额度和验收仍由专业流程负责。
 
-Perpetua 业务数据库默认在 `~/.perpetua/employee.sqlite`，可用 `PERPETUA_EMPLOYEE_DB` 改位置；这里保存成员与记忆、工单、秘书问答、部分会话引用和结构化证据，不是所有后端的完整 transcript 归档。秘书目录随数据库父目录配置，并保留 `memory.md`。项目发现读取 Claude 的 `~/.claude/projects/`、Codex 的线程索引，以及 DSH 的 `sessions/` 与 `storages/`；DSH 默认根为 `~/.dsh/`，支持 `DSH_HOME`。这些读取用于发现，不替代后端的历史管理。[会话发现](../src/core/project-discovery.ts)
+会话调用先保存 `prepared` 意图，真实调用前标记 `launching`，获得原生 ID 后登记回执；启动时只将上次未结束的 `launching` 标为 `unknown`，不推断原进程已停止。相同操作的已完成结果可以重放，已知未启动的操作可以重新准入；未知或仍被占用的会话保持等待。显式核对要求匹配原操作 ID、停止确认和证据，且不等于业务验收通过。专业取消入口通过 `cancelPrepared` 关闭已知未启动的意图，不能清除在途或未知占用。员工或有效记忆变化时，新执行重建上下文；旧会话和当时材料保留原归属。
 
-只有秘书显式调用 DSH Desktop 的工作区注册与会话接口；其他岗位走 headless CLI，现有工程会话可被发现和续接，但没有全员统一的 Desktop 分组保证。[DSH Desktop 接入](../src/core/dsh-desktop.ts)
+材料按不可变内容与 SHA-256 摘要登记，并保存版本化 manifest。读取入口只接受已登记 artifact ID，核验当前路径边界、大小和摘要，不提供任意路径读文件。秘书的 prompt、当次档案和完整输出存入个人空间的 `session-history/`，以匹配的 Owner 协调会话和 employeeId 关联，不借一个空项目 ID 绕过项目隔离；完成回执只保存材料引用和小摘要，重启重放先核验原材料。内容稿件和研究材料有实际文件留存；外部链接仍标明为外部引用，不能当作已备份全文。工程这里只归档可观察输入、输出与检查证据，不宣称已备份整个仓库。
 
-待补项包括：稳定员工个人空间的幂等配置、非代码项目的默认目录配置、持久 Idea 材料目录、跨岗位的员工／项目／工单／会话索引、后端历史能力展示，以及统一的续接、换工具和目录迁移。已有内容稿件目录与工程会话记录可被迁移复用；不能把文档中的默认路径当作已经部署的目录。
+Perpetua 业务数据库默认在 `~/.perpetua/employee.sqlite`，可用 `PERPETUA_EMPLOYEE_DB` 改位置；这里保存成员与记忆、工单、秘书问答、工作区映射、会话引用和结构化证据。材料文件另存其已登记目录，数据库备份不包含这些文件或后端完整 transcript。项目发现读取 Claude 的 `~/.claude/projects/`、Codex 的线程索引，以及 DSH 的 `sessions/` 与 `storages/`；DSH 默认根为 `~/.dsh/`，支持 `DSH_HOME`。发现记录不能仅因 cwd 相同就被认领为某员工的历史。[会话发现](../src/core/project-discovery.ts)
+
+共享 [会话运行器](../src/core/agent-session-runner.ts) 回报实际 cwd、backend、原生 ID 和能力；Claude／Codex 不再为这些持久任务默认关闭会话保存。只有秘书使用 DSH Desktop 的自动工作区查找／注册和会话接口，其他岗位继续走 headless CLI，保留各自原有工具与工作区权限约束。Desktop 创建已取得原生 ID 后先登记再提交 prompt；提交结果未知时不再自动回退为第二次 headless 执行。完整 transcript 读取、导出和原生会话打开入口尚未实现，当前明确显示 `historyReadable=false`、`openable=false`；可见原生 ID 不代表完整历史已被备份。[DSH Desktop 接入](../src/core/dsh-desktop.ts)
+
+员工、项目、工程／内容工单和 Idea 详情提供统一的目录、会话及材料面板。`GET /v1/workspaces` 与会话／材料详情均为只读；按员工、项目、工单或会话过滤时不混入其他项目根目录。项目设置通过 `/v1/projects/:id/workspace` 登记，首次版本为 0；`/workspace/migrate` 使用冻结版本和操作 ID 显式复制或关联目标目录。`/v1/workspaces/sessions/:id/reconcile` 提供未知会话核对，后续执行仍回到原业务入口。[工作台](../web/owner/app.js)、[控制接口](../src/core/control.ts)
+
+目录迁移目前限本机：拒绝不同 nodeId，先检查 registry 与工程、QA、内容及通用执行的在途／未知写入，再校验目标内容和路径。复制保留源目录、空目录与普通权限位，材料 ID 和摘要保持；旧会话 cwd 不被改写，历史项目内路径通过已验证映射解析。成功回执保存迁移前后项目版本与源、目的路径；工程续办按这些已验证的纯目录变更核对版本及历史 checkout，不因迁移本身使原工单永久失效，也不改写原授权版本或历史字段。其他授权、目标、分支或提交变化仍走原有核验。含 `.git` 指针的 linked worktree 或仍管理 linked worktrees 的仓库不能直接复制迁移，返回需修复 Git 关联的明确原因。跨节点迁移、后端原生历史迁移、自动修复 Git 管理路径仍未实现。
 
 ## 7 验证入口与剩余边界
 
 受控验证入口包括：[成员与记忆](../test/employee-team.test.mjs)、[通用工单移交](../test/work-request-assignment.test.mjs)、[团队 API](../test/team-control.test.mjs)、[工程交付](../test/engineering-delivery.test.mjs)、[内容](../test/operations.test.mjs)、[实验室](../test/idea-exploration.test.mjs)、[秘书与版本](../test/secretary-agent.test.mjs)、[工作台](../test/owner-dashboard.test.mjs)。这些文件覆盖重启、重复输入、版本变化、额度与取消等场景；通过数量以该次实际运行结果为准。
 
-本次环境未验收真实 Codex／Claude Code／DSH 调用、公众号实际上传或长期业务效果。浏览器运行时二进制缺失且下载被拒绝，工作台目前只有脚本语法和 DOM 目标检查，浏览器用例不能算作已通过。
+本轮新增 [工作区登记与迁移](../test/workspace-registry.test.mjs)、[HTTP 目录／材料／核对入口](../test/workspace-control.test.mjs)、[原生会话运行器](../test/agent-session-runner.test.mjs)、[工程接线](../test/engineering-workspaces.test.mjs) 和 [秘书接线](../test/secretary-workspaces.test.mjs)；内容与实验室测试也增加了实际材料目录、会话隔离、未知恢复和已完成回执重放。登记模块的旧库升级、秘书兼容、跨作用域拒绝、摘要与路径核验、撤回记忆后重建、未启动取消和普通 Git 复制已通过受控专项。整个集成版本的结果以统一编译后的运行记录为准，不将有测试文件等同于全部验收通过。
+
+2026-12-04 统一验证：`tsc -p tsconfig.json` 通过；`node --test test/*.test.mjs` 共 **438 项，418 通过、20 项因环境条件跳过、0 失败**。新增回归包括原生 ID 在进程中断前保存、DSH Desktop 提交未知不回退重发、记忆撤回后更换上下文、已完成输出恢复不重复调用、长秘书答复完整留存、作者退出不能解除独立 QA 未知占用，以及验证后的目录迁移可续办而无关项目版本变化仍被拒绝。工作台脚本语法和 `git diff --check` 也已通过。
+
+本次环境未验收真实 Codex／Claude Code／DSH 调用、公众号实际上传或长期业务效果。原生 ID、cwd、续接和故障时序目前使用受控 CLI／Desktop 替身验证，仍须对实际安装的后端版本验证。浏览器运行时二进制缺失，工作台只有脚本语法、DOM 目标和 HTTP 入口检查，浏览器用例不能算作已通过。
+
+[28 的验收场景](28-workspaces-and-sessions.md#8-验收场景) 继续作为目标契约。尚未完成的边界包括全员 DSH Desktop 分组、原生完整 transcript 的读取／导出／打开、跨节点及原生历史的备份恢复、工程完整代码快照和操作系统级 QA 只读隔离。当前 QA 仍是具名工具检查；目录和会话可追溯不等于具备这些隔离或备份能力。
 
 工程已具备按工作区冲突选择独立 worktree 的能力；自动 PR、合并及通用 CI 证据采集仍未提供。自由拆解任意长期目标、周报、更多运营渠道、内容来源真实性的全面独立核验和多项目长期试点仍需后续工作。工程与内容的部门调用账本也尚未全部并入通用 Reservation／Dispatch；实验室复用通用预算不代表所有资源治理已经统一。

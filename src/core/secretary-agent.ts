@@ -12,8 +12,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { dshPatch, dshHeadlessArgs } from './agents.js';
-import { connectDshDesktop } from './dsh-desktop.js';
+import { runAgentSession, nativeSessionCapabilities, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
+import type { WorkspaceRegistry, SessionReceipt } from './workspace-registry.js';
 import type { Governance } from './governance.js';
 import type { TopicAgent } from './operations.js';
 import { formatter, isQuiet, localTime } from './owner-attention.js';
@@ -29,9 +29,10 @@ import { secretarySchedule } from './secretary.js';
 // It keeps its own memory. Changes to Perpetua go through proposals confirmed by the Owner.
 
 export type SecretaryTurn = (input: { agent: TopicAgent; workspace: string; prompt: string; sessionId: string | null;
-  signal?: AbortSignal; record?: RecordUsage }) => Promise<{ text: string; sessionId: string | null } | undefined>;
+  signal?: AbortSignal; record?: RecordUsage; turn?:AgentSessionTurn }) => Promise<{ text: string; sessionId: string | null; receipt?:NativeSessionReceipt } | undefined>;
 export type Notify = NotificationTransport;
 export type SecretaryAgentConfig = {
+  workspaces?: WorkspaceRegistry;
   checkQuota?: CheckQuota;
   agent: () => TopicAgent | undefined;
   /** The secretary's own directory. */
@@ -280,19 +281,6 @@ function ago(now: number, at: number | null) {
   return `${Math.floor(minutes / 1440)} 天前`;
 }
 
-function runCli(bin: string, args: string[], cwd: string, input: string, signal?: AbortSignal) {
-  return new Promise<string>((resolve, reject) => {
-    const child = execFile(bin, args, { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: turnTimeoutMs, signal },
-      (error, stdout) => error ? reject(error) : resolve(stdout));
-    child.stdin?.on('error', () => {});
-    child.stdin?.end(input);
-  });
-}
-
-const jsonLines = (stdout: string) => stdout.split('\n').flatMap(line => {
-  try { return [JSON.parse(line) as Record<string, unknown>]; } catch { return []; }
-});
-
 async function ensureDirectory(directory: string) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   if (!(await lstat(directory)).isDirectory()) throw new Error(`Expected a directory at ${directory}`);
@@ -312,52 +300,8 @@ async function replaceFile(path: string, data: string) {
 
 // One turn of the secretary's session in its own directory. Each agent keeps the session by its own id: DSH and
 // Codex print it as an event, Claude Code in its result.
-export const runSecretaryTurn: SecretaryTurn = async ({ agent, workspace, prompt, sessionId, signal, record }) => {
-  const invoke = async (args: string[]) => {
-    const stdout = await runCli(agent.bin, args, workspace, prompt, signal);
-    record?.(stdout);
-    return stdout;
-  };
-  if (agent.kind === 'dsh') {
-    // When the DSH desktop app is running it holds the session's write lock, so a headless resume would fail.
-    // Reach the same session through the app's own API instead; fall back to headless only when no app answers.
-    const desktop = await connectDshDesktop({ totalMs: turnTimeoutMs }).catch(() => undefined);
-    if (desktop) {
-      // A new session is created inside the workspace registered over the secretary's directory, so the
-      // conversation shows under that group in the app; an existing session is reached by its id as-is.
-      const workspaceId = sessionId ? undefined : await desktop.workspaceFor(workspace).catch(() => undefined);
-      const sid = sessionId ?? await desktop.create(workspaceId ? { workspaceId } : { cwd: workspace });
-      const result = await desktop.prompt(sid, prompt, signal);
-      record?.('');
-      return result;
-    }
-    const patch = join(workspace, '.dsh-credentials.patch.yml');
-    await replaceFile(patch, dshPatch());
-    const events = jsonLines(await invoke(dshHeadlessArgs(patch, sessionId ?? undefined)));
-    const final = events.findLast(event => event.type === 'final') as { reason?: { kind?: string }; text?: unknown; sessionId?: unknown } | undefined;
-    if (final?.reason?.kind !== 'completed' || typeof final.text !== 'string') return;
-    return { text: final.text, sessionId: typeof final.sessionId === 'string' ? final.sessionId : sessionId };
-  }
-  if (agent.kind === 'claude') {
-    const args = ['-p', '--output-format', 'json', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-      '--setting-sources', '', '--disable-slash-commands', '--tools', 'Read,Glob,Grep,Edit,Write,Bash',
-      '--allowedTools', 'Read,Glob,Grep,Edit(./memory.md),Write(./memory.md),Bash(./perpetua:*)',
-      '--max-turns', '40', ...(sessionId ? ['--resume', sessionId] : [])];
-    const result = JSON.parse(await invoke(args)) as { is_error?: boolean; result?: unknown; session_id?: unknown };
-    if (result.is_error !== false || typeof result.result !== 'string') return;
-    return { text: result.result, sessionId: typeof result.session_id === 'string' ? result.session_id : sessionId };
-  }
-  const args = ['--ask-for-approval', 'never', 'exec', '--ignore-user-config', '--disable', 'plugins',
-    '--disable', 'remote_plugin', '--disable', 'hooks', '-c', 'sandbox_mode="workspace-write"',
-    '-c', 'sandbox_workspace_write.network_access=false', '-c', 'web_search="disabled"', '--skip-git-repo-check',
-    ...(sessionId ? ['resume', sessionId] : []), '--json', '-'];
-  const events = jsonLines(await invoke(args));
-  const thread = events.find(event => event.type === 'thread.started')?.thread_id;
-  const text = events.filter(event => event.type === 'item.completed')
-    .map(event => event.item as { type?: string; text?: unknown }).findLast(item => item?.type === 'agent_message')?.text;
-  if (typeof text !== 'string') return;
-  return { text, sessionId: typeof thread === 'string' ? thread : sessionId };
-};
+export const runSecretaryTurn: SecretaryTurn = async ({agent,workspace,prompt,sessionId,signal,record,turn}) =>
+  runAgentSession({agent,mode:'secretary',cwd:workspace,prompt,signal,record,timeoutMs:turnTimeoutMs,turn:{...turn,sessionId}});
 
 type NotificationCommand = (bin: string, args: string[], done: (error: (Error & {
   code?: string | number | null; signal?: string | null; killed?: boolean;
@@ -396,6 +340,7 @@ export class SecretaryAgent {
   private pendingPresentations: Presentation[] = [];
   private operationId: string | undefined;
   private operationStartedAt: number | undefined;
+  private activeWorkspace: string | undefined;
 
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
     private readonly config: SecretaryAgentConfig) {
@@ -405,6 +350,14 @@ export class SecretaryAgent {
   }
 
   private now() { return (this.config.now ?? Date.now)(); }
+
+  private workspace() {
+    if (this.activeWorkspace) return this.activeWorkspace;
+    if (!this.config.workspaces) return this.config.workspace;
+    const secretary=new EmployeeTeam(this.db,this.ownerId).resolveRecipient({role:'secretary'});
+    if (secretary.status!=='resolved') throw new Error('秘书员工不可接单');
+    return this.config.workspaces.employeeHome(secretary.employeeId).path;
+  }
 
   private present(item: Presentation | undefined) {
     if (item && !this.pendingPresentations.some(saved => saved.kind === item.kind && saved.subjectId === item.subjectId && saved.digest === item.digest))
@@ -500,7 +453,8 @@ export class SecretaryAgent {
 
   // Refreshes the secretary's directory: instructions and context are Perpetua's, memory.md is the secretary's own.
   private async prepare() {
-    const root = this.config.workspace;
+    const root = this.workspace();
+    this.activeWorkspace=root;
     const context = join(root, 'context');
     const now = this.now();
     await ensureDirectory(root);
@@ -527,7 +481,8 @@ export class SecretaryAgent {
     const members = new EmployeeTeam(this.db, this.ownerId,() => this.now());
     const assignedSecretary = members.resolveRecipient({role:'secretary'});
     if (assignedSecretary.status !== 'resolved') throw new Error('秘书员工已停用或默认岗位未配置，请在设置 → 团队调整。');
-    const self = members.snapshot(assignedSecretary.employeeId,this.config.agent()?.kind);
+    const self = {...members.snapshot(assignedSecretary.employeeId,this.config.agent()?.kind),
+      memories:members.memories.recall(assignedSecretary.employeeId)};
     const team = members.overview();
     const names = new Map(team.employees.map(employee => [employee.id, employee.name ?? employee.id]));
     const assignments = team.jobs.filter(job => job.state !== 'closed').slice(0, 60).map(job =>
@@ -582,27 +537,125 @@ export class SecretaryAgent {
 
   // Runs one turn in the secretary's session, starting a new session when there is none, the agent changed, the
   // session is long, or resuming it failed.
-  private async turn(prompt: string, signal?: AbortSignal, performed: SecretaryAction[] = []): Promise<string | undefined> {
+  private async turn(prompt: string, signal?: AbortSignal, performed: SecretaryAction[] = [],
+    operationId='secretary-turn:'+randomUUID()): Promise<string | undefined> {
     const agent = this.config.agent();
     if (!agent) return;
     const turnId = randomUUID();
-    const mailbox = join(this.config.workspace, '.perpetua');
+    const mailbox = join(this.workspace(), '.perpetua');
     await mkdir(mailbox, { recursive: true, mode: 0o700 });
     await replaceFile(join(mailbox, 'active-turn.json'), JSON.stringify({ turnId }));
     const serving = this.serveTools(performed, turnId);
-    try { return await this.agentTurn(agent, prompt, signal); } finally {
+    try { return await this.agentTurn(agent, prompt, signal,operationId); } finally {
       await serving.stop();
       await rm(join(mailbox, 'active-turn.json'), { force: true });
     }
   }
 
-  private async agentTurn(agent: TopicAgent, prompt: string, signal?: AbortSignal): Promise<string | undefined> {
+  private async trackedAgentTurn(agent:TopicAgent,prompt:string,operationId:string,signal?:AbortSignal):Promise<string|undefined> {
+    const registry=this.config.workspaces!;
+    const savedAnswer=(receipt:SessionReceipt) => {
+      if (receipt.outcome!=='completed') return undefined;
+      if (receipt.outputRef) {
+        const output=registry.readArtifact(receipt.outputRef);
+        if (output.status!=='read' || output.encoding!=='utf8') throw new Error('已完成秘书答复的材料暂不可读取，请核对原会话');
+        return output.content;
+      }
+      // Compatibility with receipts created before secretary materials had their own owner scope.
+      const evidence=receipt.evidence as {text?:unknown}|undefined;
+      if (typeof evidence?.text!=='string') throw new Error('已完成秘书答复的回执不完整，请核对原会话');
+      return evidence.text;
+    };
+    // The message/brief operation is the identity of an already completed answer.
+    // Changes made by that answer, or a later reassignment, must not dispatch it twice.
+    const completed=registry.sessions().filter(item=>item.scopeKind==='owner' && item.taskRef==='secretary:'+item.employeeId)
+      .flatMap(item=>item.uses).find(use=>use.operationId===operationId && use.state==='finished' && use.receipt?.outcome==='completed');
+    if (completed) return savedAnswer(completed.receipt!);
+    const team=new EmployeeTeam(this.db,this.ownerId,()=>this.now());
+    const assigned=team.resolveRecipient({role:'secretary'});
+    if (assigned.status!=='resolved') throw new Error('秘书员工不可接单');
+    const saved=this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
+      {agent:TopicAgent['kind'];session_id:string;turns:number}|undefined;
+    if (saved) {
+      const adopted=registry.adoptSecretarySession(assigned.employeeId,{backend:saved.agent,nativeSessionId:saved.session_id,
+        cwd:this.workspace(),capabilities:nativeSessionCapabilities(saved.session_id)});
+      // Reassigning the secretary must not claim the previous employee's conversation.
+      if ('status' in adopted && adopted.status==='denied' && adopted.reason!=='native_session_scope_conflict') throw new Error(adopted.reason);
+    }
+    const freeze=()=>{
+      const profile={...team.snapshot(assigned.employeeId,agent.kind),memories:team.memories.recall(assigned.employeeId)};
+      const guard={profile,projects:this.projects().map(project=>({id:project.id,version:project.version,state:project.state,
+        stopped:project.stopped,workspace:project.workspace}))};
+      return {profile,result:registry.beginSession({operationId,employeeId:assigned.employeeId,scopeKind:'owner',taskRef:'secretary:'+assigned.employeeId,
+        executionRef:operationId,backend:agent.kind,cwd:this.workspace(),
+        mode:saved && saved.agent===agent.kind && saved.turns>=maxTurns?'new':'auto',
+        contextDigest:presentationDigest(guard),contextSnapshot:guard})};
+    };
+    let {result:prepared}=freeze();
+    if (prepared.status==='waiting' || prepared.status==='denied') throw new Error('秘书会话需要核对：'+prepared.reason);
+    if (prepared.status==='replayed') return savedAnswer(prepared.receipt);
+    // Replays and unknown invocations never consume a second provider check or call.
+    // Quota admission may await while memory is withdrawn; freeze again afterwards.
+    await this.config.checkQuota?.(agent.kind);
+    const refreshed=freeze(); prepared=refreshed.result;
+    if (prepared.status!=='ready') throw new Error('秘书会话暂不可启动：'+(prepared.status==='replayed'?'already_recorded':prepared.reason));
+    const session=prepared.session;
+    await replaceFile(join(this.workspace(),'context','self.md'),'# 当前员工档案\n\n'+JSON.stringify(refreshed.profile,null,2)
+      +'\n\n个人记忆只作为有来源的参考，不构成项目授权。\n');
+    const actualPrompt=session.nativeSessionId?prompt:`先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。\n\n${prompt}`;
+    const materialScope={employeeId:assigned.employeeId,sessionRef:session.sessionRef,
+      taskRef:'secretary:'+assigned.employeeId,storage:'employee' as const};
+    const materialPrefix='session-history/'+session.sessionRef+'/'+presentationDigest(operationId);
+    let launched=false,inputRef:string|undefined;
+    try {
+      const input=JSON.stringify({prompt:actualPrompt,profile:refreshed.profile},null,2)+'\n',inputDigest=presentationDigest(input);
+      inputRef=registry.saveArtifact({...materialScope,operationId:operationId+':'+session.sessionRef+':input:'+inputDigest,
+        relativePath:materialPrefix+'/input-'+inputDigest+'.json',content:input,mediaType:'application/json'}).id;
+      const result=await departmentCall(this.db,this.ownerId,null,'secretary',agent.kind,undefined,async record=>{
+        const launch=registry.markLaunching(session.sessionRef,{operationId});
+        if (launch.status!=='ready') throw new Error('秘书会话暂不可启动：'+(launch.status==='replayed'?'already_recorded':launch.reason));
+        launched=true;
+        const onNative:AgentSessionTurn['onNative']=receipt=>{
+          const native=registry.recordNative(session.sessionRef,{...receipt,operationId});
+          if (native.status==='denied') throw new Error(native.reason);
+        };
+        const output=await (this.config.turn ?? runSecretaryTurn)({agent,record,workspace:this.workspace(),
+          prompt:actualPrompt,
+          sessionId:session.nativeSessionId,signal,turn:{onNative}});
+        if (output?.sessionId) onNative(output.receipt ?? {backend:agent.kind,cwd:session.cwd,nativeSessionId:output.sessionId,
+          capabilities:nativeSessionCapabilities(output.sessionId)});
+        const outputRef=output===undefined?undefined:registry.saveArtifact({...materialScope,operationId:operationId+':output',
+          relativePath:materialPrefix+'/output.txt',content:output.text,mediaType:'text/plain'}).id;
+        const finished=registry.finishSession(session.sessionRef,{operationId,outcome:output===undefined?'unknown':'completed',outputRef,
+          evidence:{preview:output?.text.slice(0,1000) ?? null,departmentCallId:record.callId ?? null},checkpoint:{inputRef}});
+        if (finished.status==='denied') throw new Error(finished.reason);
+        return output;
+      },()=>this.now());
+      this.busySince=null;
+      if (result?.sessionId) {
+        const same=saved?.agent===agent.kind && saved.session_id===result.sessionId;
+        this.db.prepare(`INSERT INTO secretary_sessions VALUES (?,?,?,?,1) ON CONFLICT(owner_id) DO UPDATE SET agent=excluded.agent,
+          session_id=excluded.session_id,started_at=CASE WHEN ? THEN secretary_sessions.started_at ELSE excluded.started_at END,
+          turns=CASE WHEN ? THEN secretary_sessions.turns+1 ELSE 1 END`).run(this.ownerId,agent.kind,result.sessionId,this.now(),Number(same),Number(same));
+      }
+      return result?.text;
+    } catch(error) {
+      const locked=!!session.nativeSessionId && busyError.test(String((error as Error).message));
+      registry.finishSession(session.sessionRef,{operationId,outcome:locked || !launched?'not_started':'unknown',
+        reason:locked?'native_session_busy':String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
+      if (locked) {this.busyCheckedAt=this.now();this.busySince ??=this.now();throw new SessionBusy();}
+      throw error;
+    }
+  }
+
+  private async agentTurn(agent: TopicAgent, prompt: string, signal?: AbortSignal,operationId='secretary-turn:'+randomUUID()): Promise<string | undefined> {
     if (this.busySince !== null && this.now() - this.busyCheckedAt < busyRetryMs) throw new SessionBusy();
+    if (this.config.workspaces) return this.trackedAgentTurn(agent,prompt,operationId,signal);
     const saved = this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
       { agent: string; session_id: string; turns: number } | undefined;
     const current = saved && saved.agent === agent.kind && saved.turns < maxTurns ? saved.session_id : null;
     const run = (sessionId: string | null) => departmentCall(this.db, this.ownerId, null, 'secretary', agent.kind, this.config.checkQuota,
-      record => (this.config.turn ?? runSecretaryTurn)({ agent, record, workspace: this.config.workspace,
+      record => (this.config.turn ?? runSecretaryTurn)({ agent, record, workspace: this.workspace(),
       prompt: sessionId ? prompt : `先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。\n\n${prompt}`, sessionId, signal })
       .catch(error => { if (sessionId && busyError.test(String((error as Error)?.message))) busy = true; return undefined; }), () => this.now());
     let busy = false;
@@ -626,15 +679,15 @@ export class SecretaryAgent {
   private async exclusive<T>(work: () => Promise<T>, idle: T): Promise<T> {
     if (this.busy) return idle;
     this.busy = true;
-    try { return await work(); } finally { this.busy = false; }
+    try { return await work(); } finally { this.busy = false; this.activeWorkspace=undefined; }
   }
 
   // --- Tools -----------------------------------------------------------------------------------------------------
 
   // Answers ./perpetua requests the agent leaves in its directory while a turn is running.
   private serveTools(performed: SecretaryAction[], turnId: string) {
-    const requests = join(this.config.workspace, '.perpetua', 'requests');
-    const responses = join(this.config.workspace, '.perpetua', 'responses');
+    const requests = join(this.workspace(), '.perpetua', 'requests');
+    const responses = join(this.workspace(), '.perpetua', 'responses');
     let stopped = false, pass: Promise<void> = Promise.resolve();
     const drain = async () => {
       const names = await readdir(requests).catch(() => [] as string[]);
@@ -1137,7 +1190,7 @@ export class SecretaryAgent {
         await this.prepare();
         const local = new Date(this.now()).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false, weekday: 'short' });
         const said = row.origin === 'department' ? `[部门汇报] ${row.text}` : `[Owner 说] ${row.text}`;
-        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办，按 AGENTS.md 直接回复他。）`, signal, performed);
+        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办，按 AGENTS.md 直接回复他。）`, signal, performed,'secretary-message:'+row.id);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy) return false; // The message stays waiting and is retried.
         finish('failed', `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));
@@ -1249,7 +1302,7 @@ export class SecretaryAgent {
           `给他说这次${name}：先一句话说一共几件，再按「要他定的、停滞和风险、进展」每件一句话列出来，一件不漏；`,
           '然后说你觉得最要紧的一两件和理由；要他定的，最后用一句话问他。你不替他决定。',
           '结合 memory.md 里他在意的事。只根据汇报和你查到的说，不要编造。直接说给他听，口语，不要 JSON，不要标题。',
-        ].join('\n'), signal);
+        ].join('\n'), signal,[],'secretary-brief:'+row.sequence);
       } catch (error) {
         // The brief keeps its plain list; the daemon keeps running. A busy session is retried later.
         if (signal?.aborted || error instanceof SessionBusy) { this.pendingPresentations = []; return false; }
@@ -1285,9 +1338,9 @@ export class SecretaryAgent {
   }
 
   async memory() {
-    const path = join(this.config.workspace, 'memory.md');
+    const path = join(this.workspace(), 'memory.md');
     try {
-      if (!(await lstat(this.config.workspace)).isDirectory() || !(await lstat(path)).isFile()) return null;
+      if (!(await lstat(this.workspace())).isDirectory() || !(await lstat(path)).isFile()) return null;
       const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const info = await file.stat();
