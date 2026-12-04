@@ -44,6 +44,7 @@ const usage = `./perpetua 命令
   resume 项目id                     恢复暂停的项目
   stop 项目id                       不再推进这个项目（只在他明确说了时用）
   continue 项目id [--note "要求"]   记下让项目继续推进
+  topics 运营项目id [--day 日期]     让运营部马上出选题（默认最近一天还没出题的收录）
   choose 汇报id 选项id [--shown 展示id]  回答此前实际展示的部门决定与方案版本
   idea "想法"                       记下一个想法
   ideas                            想法、研究进度与实验室额度

@@ -59,6 +59,7 @@ async function setup(t, options = {}) {
       if (reply === undefined || reply === null) return;
       return { text: reply, sessionId: input.sessionId ?? 'sess-' + ++sessions };
     },
+    ...(options.operations ? { operations: options.operations } : {}),
     notify: options.notify ?? (async (title, body) => { notices.push([title, body]); }) };
   const restartSecretary = () => new SecretaryAgent(storage.db, kernel, 'owner', secretaryConfig);
   const secretary = restartSecretary();
@@ -128,6 +129,38 @@ test('the secretary acts on plain words with its own tools and says what it did'
   assert.equal(second.reply, '没办成：暂停「GAMMA」。项目还在安静状态，没有在推进');
   assert.deepEqual(second.actions.map(action => action.status), ['denied']);
   assert.deepEqual(secretary.session(), { agent: 'dsh', sessionId: 'sess-1', startedAt: clock.value, turns: 3 });
+});
+
+test('asking for topics starts a quiet 运营 project and hands the round to 运营部 at once', async t => {
+  const rounds = [];
+  let finish;
+  const operations = { topicRound: (projectId, day) => { rounds.push([projectId, day]); return new Promise(resolve => { finish = resolve; }); } };
+  const { storage, secretary, replies } = await setup(t, { operations });
+  storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','gamma','operations')").run();
+  const outputs = [];
+  secretary.say('有什么题可写，我打算写一篇公众号');
+  replies.push(async tool => {
+    for (const args of [['topics', 'alpha'], ['topics', 'gamma', '--day', '12-03'], ['topics', 'gamma']]) outputs.push(await tool(...args));
+    return '交给运营部出题了，出完给你看全部候选。';
+  });
+  await secretary.answerNext();
+  assert.deepEqual(outputs.map(item => item.code), [1, 1, 0]);
+  assert.match(outputs[0].out, /不归运营部/);
+  assert.match(outputs[2].out, /列出所有候选并标出推荐/);
+  assert.deepEqual(rounds, [['gamma', undefined]], 'the round runs without blocking the reply');
+  assert.equal(storage.db.prepare("SELECT state FROM projects WHERE id='gamma'").get().state, 'active', 'a quiet project is started first');
+  assert.deepEqual(secretary.messages().at(-1).actions.map(action => [action.label, action.status]), [['交给运营部出选题：GAMMA', 'done']]);
+  finish({ status: 'recorded' });
+});
+
+test('continue starts a project that was never started', async t => {
+  const { storage, secretary, replies } = await setup(t);
+  const outputs = [];
+  secretary.say('gamma 继续推进吧');
+  replies.push(async tool => { outputs.push(await tool('continue', 'gamma')); return '好，gamma 开始推进了。'; });
+  await secretary.answerNext();
+  assert.equal(outputs[0].code, 0, outputs[0].out);
+  assert.equal(storage.db.prepare("SELECT state FROM projects WHERE id='gamma'").get().state, 'active');
 });
 
 test('the secretary hands work to 研发部 in the session it picks and relays the result', async t => {

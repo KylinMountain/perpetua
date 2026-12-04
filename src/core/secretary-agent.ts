@@ -152,10 +152,10 @@ type Proposed = z.infer<typeof proposed>;
 type ActionMeta = { label: string; status: 'proposed' | 'done' | 'denied' | 'dismissed' | 'expired'; expectedVersion?: number; reason?: string };
 type ProposedAction = Proposed & ActionMeta;
 // What she did straight away with a tool; none of these ever waits for a confirmation.
-type DirectAction = ({ type: 'work'; projectId: string; goal: string } & ActionMeta) | ({ type: 'review' | 'publish'; projectId: string } & ActionMeta)
+type DirectAction = ({ type: 'work'; projectId: string; goal: string } & ActionMeta) | ({ type: 'review' | 'publish' | 'topics'; projectId: string } & ActionMeta)
   | ({ type: 'notify'; feedSequence: number } & ActionMeta);
 export type SecretaryAction = ProposedAction | DirectAction;
-const proposable = (action: SecretaryAction): action is ProposedAction => !['work', 'review', 'publish', 'notify'].includes(action.type);
+const proposable = (action: SecretaryAction): action is ProposedAction => !['work', 'review', 'publish', 'topics', 'notify'].includes(action.type);
 
 type Project = { id: string; title: string; state: string; version: number; workspace: string; department: string | null; stopped: number };
 type OpenDecision = { reportId: string; projectId: string; version: number; summary: string; options: { id: string; label: string; consequence: string }[];
@@ -238,7 +238,9 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   2. 用 sessions 看这个项目的会话。哪个会话做的就是这件事或紧密相关的事，就 --resume 那个；都不相关就 --new。新开时用他在这个项目上常用的工具，看不出来就不写。
   3. 用 work 派出去。--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
   4. 告诉他交给了研发部、在哪个会话里做、在主目录还是独立工作区（work 的输出里有）。做完研发部会汇报，你再转告他。
-- 暂停、恢复、继续推进、记想法、免打扰：直接用对应命令办。
+- 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
+- 给他看选题：一轮的候选全部列出来，每个一句角度，推荐的标上「推荐」并说为什么；没写成候选的收录也说一句一共几条、为什么没选。不要只给推荐的那几个。
+- 暂停、恢复、继续推进、记想法、免打扰：直接用对应命令办。项目还在安静状态时，continue、work、topics 都会先把它启动。
 - 不可撤回的事（stop 不再推进、choose 替他做决定、review 验收或退回、publish 批准或打回发布）：只在他明确说了时才做。意思不清楚就在回复里问他一句，等他回话。退回要带上他说的理由。
 - 他说重发通知：先用 notifications 看。状态是「不确定发没发出去」的，告诉他重发可能重复提醒，他还要才用 notify-retry 序号 --again。
 - 新想法：先保留原话和来源。“先记一下”只记录；明确要求研究或原型时，在已有实验室范围、预算与期限内直接安排。仅影响方法的假设写清楚，不反复要求相同授权。范围、项目或额度缺失时集中说明缺什么。
@@ -776,7 +778,7 @@ export class SecretaryAgent {
     const { name,positional,flags } = parseToolArgs(args);
     const text = (key: string) => { const value = flags.get(key); return typeof value === 'string' ? value : undefined; };
     const now = this.operationStartedAt ?? this.now();
-    const projects = this.projects();
+    let projects = this.projects();
     const findProject = (projectId: string | undefined) => projects.find(project => project.id === projectId);
     const workspaces = await this.workspaces();
     const found = (project: Project) => workspaces.find(item => item.workspace === project.workspace);
@@ -1009,6 +1011,35 @@ export class SecretaryAgent {
       const retried = this.notifications.retry(feedSequence);
       performed.push({ type: 'notify', feedSequence, label, status: retried ? 'done' : 'denied', ...(retried ? {} : { reason: '这条已经发出去或不用发了' }) });
       return retried ? { ok: true, output: '办好了：' + label + '，马上会再发一次。' } : fail(`没办成：${label}。这条已经发出去或不用发了。`);
+    }
+    if (name === 'topics') {
+      const project = findProject(positional[0]);
+      if (!project) return fail('找不到项目 ' + (positional[0] ?? '') + '，用 projects 看 id。');
+      if (project.department !== 'operations') return fail(`「${project.title}」不归运营部。`);
+      if (project.stopped) return fail(`「${project.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
+      const day = text('day');
+      if (day !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(day)) return fail('--day 要写成 2026-12-03 这样的日期。');
+      const operations = this.config.operations;
+      if (!operations) return fail('运营部还没接上。');
+      const label = `交给运营部出选题：${project.title}${day ? '（' + day + ' 的收录）' : ''}`;
+      const ready = this.ready(project);
+      if (ready) {
+        performed.push({ type: 'topics', projectId: project.id, label, status: 'denied', reason: ready });
+        return fail(ready);
+      }
+      // A round reads every item of the day and can take minutes; its result comes back as a 运营部 report.
+      void operations.topicRound(project.id, day).catch(() => undefined);
+      performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
+      return { ok: true, output: '运营部开始出选题了：会读完那天的全部收录，列出所有候选并标出推荐。出完会有 [运营部汇报]。' };
+    }
+    // Asking a project that was never started to move on starts it, the same way handing it work does.
+    if (name === 'continue') {
+      const project = findProject(positional[0]);
+      if (project?.state === 'draft') {
+        const ready = this.ready(project);
+        if (ready) return fail(ready);
+        projects = this.projects();
+      }
     }
     const raw = name === 'pause' ? { type: 'pause', projectId: positional[0], ...(text('days') ? { days: Number(text('days')) } : {}) }
       : name === 'resume' || name === 'stop' ? { type: name, projectId: positional[0] }

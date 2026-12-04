@@ -2041,7 +2041,13 @@ function renderProjectWorkspaces() {
     }));
     return row;
   });
-  fill('project-workspace-list',[...rows,...quiet],'还没有项目。添加一个放代码的文件夹，或者跟秘书说一声就能建。');
+  // Projects whose folder the Owner can choose come first; code projects simply use their repository.
+  const settable=rows.filter((_,index)=>projectWorkKind(list[index])!=='code'),code=rows.filter((_,index)=>projectWorkKind(list[index])==='code');
+  const hasLab=list.some(project=>['lab','research'].includes(projectWorkKind(project)));
+  const groups=[node('h4','内容运营与研究 · 可以换目录'),...settable,
+    ...(hasLab ? [] : [node('p','实验室还没有研究项目。第一次开始研究时会建一个，到时就在这里改它的目录。','muted')])];
+  if(code.length || quiet.length) groups.push(node('h4','代码项目 · 自动用仓库目录'),...code,...quiet);
+  fill('project-workspace-list',list.length || quiet.length ? groups : [],'还没有项目。添加一个放代码的文件夹，或者跟秘书说一声就能建。');
 }
 byId('project-workspace-project').onchange=loadWorkspaceForm;
 byId('project-workspace-cancel').onclick=()=>{workspaceEditing=null;workspaceFormSnapshot=undefined;renderProjectWorkspaces();};
