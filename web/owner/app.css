@@ -586,3 +586,23 @@ a.button-link:hover { border-color:var(--accent); color:var(--accent) }
 .topic-draft-top span { color:var(--blue); white-space:nowrap }
 .topic-draft small { color:var(--muted); font-size:12px }
 .topic-draft.stuck small { color:var(--attn) }
+
+.records-footer { margin-top:28px; padding-top:16px; border-top:1px solid var(--line) }
+.project-stuck { color:var(--attn); font-size:13px; margin:4px 0 }
+.ops-work-row { display:grid; gap:4px }
+.ops-work-row.stuck { border-color:color-mix(in srgb, var(--attn) 40%, var(--line)) }
+.ops-work-title { color:var(--ink); font-weight:600; text-decoration:none; line-height:1.5 }
+.ops-work-title:hover { color:var(--accent) }
+.ops-work-row p { margin:0; font-size:12.5px }
+.ops-work-reason { color:var(--attn) }
+.ops-work-row > button { justify-self:start; margin-top:4px }
+.topic-report { display:grid; gap:4px; padding:12px 14px; border:1px solid var(--line); border-radius:12px; background:var(--surface-2); color:var(--ink); text-decoration:none }
+.topic-report:hover { border-color:var(--accent) }
+.topic-report.open { border-color:color-mix(in srgb, var(--attn) 45%, var(--line)) }
+.topic-report-head { display:flex; justify-content:space-between; gap:8px; align-items:center }
+.topic-report-head strong { font-size:13.5px }
+.topic-report-state { font-size:11.5px; color:var(--muted); white-space:nowrap }
+.topic-report-state.open, .topic-report-state.stuck { color:var(--attn) }
+.topic-report small { color:var(--muted); font-size:12px }
+.topic-report-chosen { font-size:12.5px; line-height:1.5 }
+.topic-report-go { font-size:12px; color:var(--accent) }

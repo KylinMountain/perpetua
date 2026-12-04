@@ -588,11 +588,13 @@ function employeeLink(id) {
 
 function hasRole(person, role) { return person?.role === role || person?.roles?.includes(role); }
 function availablePeople(role) { return (snapshot.team?.employees ?? []).filter(person => person.status === 'active' && hasRole(person, role)); }
+// "研发工程师 · 研发工程师" says nothing twice: the role is shown only when the name is not already the role.
+function roleBesideName(person) { const roles = rolesText(person); return roles === person.name ? '' : roles; }
 function rolesText(person) { return (person.roles?.length ? person.roles : person.role ? [person.role] : []).map(role => memberRoles[role]?.[0] || role).join('、') || '待明确岗位'; }
 function renderDepartmentTeam(target, department) {
   fill(target, (snapshot.team?.employees ?? []).filter(person => person.department === department).map(person => {
     const row = node('div', undefined, 'member-row');
-    row.append(employeeLink(person.id), node('span', rolesText(person) + ' · ' + (memberStatuses[person.status] || '待补档案'), 'muted'));
+    row.append(employeeLink(person.id), node('span', [roleBesideName(person), memberStatuses[person.status] || '待补档案'].filter(Boolean).join(' · '), 'muted'));
     return row;
   }), '暂无已关联成员。');
 }
@@ -704,8 +706,8 @@ function renderTeam(active) {
   fill('team-list', people.map(person => {
     const row = node('div', undefined, 'entry');
     const open = jobs.filter(job => job.employeeId === person.id && !['done','closed'].includes(job.state));
-    row.append(employeeLink(person.id), node('p', (departments[person.department] || '待补档案') + ' · ' + rolesText(person) + ' · '
-      + (memberStatuses[person.status] || '待补档案') + ' · ' + open.length + ' 项研发在办'));
+    row.append(employeeLink(person.id), node('p', [departments[person.department] || '待补档案', roleBesideName(person),
+      memberStatuses[person.status] || '待补档案', open.length ? open.length + ' 张工单在办' : ''].filter(Boolean).join(' · ')));
     return row;
   }), '暂无员工。');
   byId('employee-detail').hidden = !selected;
@@ -1094,16 +1096,32 @@ function approve(text, apply, preview) {
   dialog.showModal();
 }
 
-function reportCard(report, compact = false) {
+// A topic round is one line wherever it appears; its candidates, reasons and article live on the 选题 page.
+function topicReportCard(report) {
+  const card = node('a', undefined, 'topic-report' + (report.state === 'open' ? ' open' : ''));
+  card.href = '#/topics/' + encodeURIComponent(report.reportId);
+  const options = report.decision?.options ?? [];
+  const recommended = options.filter(option => option.id === report.decision?.recommendedOptionId || option.cost?.startsWith('推荐')).length;
+  const round = (snapshot.topicRounds?.rounds ?? []).find(item => item.reportId === report.reportId);
+  const chosen = options.find(option => option.id === (round?.chosenOptionId ?? (snapshot.operations?.drafts ?? []).find(item => item.reportId === report.reportId)?.optionId));
+  const [status, tone] = topicStatus({ ...report, chosenOptionId: chosen?.id ?? round?.chosenOptionId ?? null });
+  const head = node('span', undefined, 'topic-report-head');
+  head.append(node('strong', dayLabel(topicDay(report)) + ' 的选题'), node('span', status, 'topic-report-state ' + tone));
+  card.append(head, node('small', options.length + ' 个候选 · 推荐 ' + recommended + ' 个'
+    + (report.state === 'open' ? ' · ' + date(report.decision.expiresAt) + ' 前选' : '')));
+  if (chosen) card.append(node('span', '已选「' + chosen.label + '」', 'topic-report-chosen'));
+  card.append(node('span', '看选题 →', 'topic-report-go'));
+  return card;
+}
+const isTopicReport = report => report.department === 'operations' && report.factKey?.startsWith('wechat-topics-');
+
+function reportCard(report) {
+  if (isTopicReport(report)) return topicReportCard(report);
   const subject = departments[report.department] + ' · ' + projectName(report.projectId);
-  const card = compact ? entry(report.factKey.replace('wechat-topics-', '') + ' 的选题', '来自 ' + report.evidenceRefs.length + ' 条收录',
-    'card' + (report.state === 'open' ? ' decision' : ''))
-    : entry(subject + ' · ' + reportKinds[report.kind], report.summary, 'card' + (report.state === 'open' ? ' decision' : ''));
-  if (!compact) card.append(node('p', '上报于 ' + date(report.createdAt), 'muted'));
+  const card = entry(subject + ' · ' + reportKinds[report.kind], report.summary, 'card' + (report.state === 'open' ? ' decision' : ''));
+  card.append(node('p', '上报于 ' + date(report.createdAt), 'muted'));
   const work = snapshot.team?.jobs.find(job => job.id === report.causationId || job.id === report.reportId);
-  if (!compact && work) card.append(employeeLink(work.employeeId));
-  const refs = report.evidenceRefs;
-  if (!compact) card.append(node('p', refs.length ? '依据 ' + refs.length + ' 项 · 详见后台记录' : '依据未记录', 'muted'));
+  if (work) card.append(employeeLink(work.employeeId));
   if (report.state === 'open') {
     // The Owner answers in conversation; the secretary records his choice. Nothing here waits for a click.
     const options = node('ol', undefined, 'report-options');
@@ -1111,7 +1129,7 @@ function reportCard(report, compact = false) {
       // A topic round may recommend several candidates; each says so in its cost.
       const recommended = option.id === report.decision.recommendedOptionId || option.cost.startsWith('推荐');
       const item = node('li', option.label + (recommended ? ' · 部门推荐' : ''), recommended ? 'recommended' : undefined);
-      if (!compact) item.append(node('small', ' 代价 ' + option.cost + ' · ' + option.consequence, 'muted'));
+      item.append(node('small', ' 代价 ' + option.cost + ' · ' + option.consequence, 'muted'));
       options.append(item);
     }
     card.append(options, node('p', '跟秘书说你选哪个，' + date(report.decision.expiresAt) + ' 前有效。', 'muted'));
@@ -1141,7 +1159,7 @@ function secretaryTimeline() {
     group.append(node('p', type + ' · ' + date(item.createdAt), 'muted'));
     // A brief the secretary spoke is already in the conversation as her reply; show its words once.
     if (item.note && !spokenBriefs.has(item.note.trim())) group.append(markdown(item.note, 'brief-note'));
-    group.append(...reports.map(reportCard));
+    group.append(...reports.map(report => reportCard(report)));
     return [[item.createdAt, group]];
   });
   for (const report of snapshot.secretary?.olderPending ?? []) {
@@ -1233,7 +1251,7 @@ const workingNotes = text => {
 function replyOf(message) {
   const reply = node('section', undefined, 'reply secretary-reply');
   const notes = workingNotes(message.reply ?? '');
-  reply.append(markdown(notes ? '这次秘书没有整理成话，原始汇报见上方。' : message.reply,
+  reply.append(markdown(notes ? '秘书没有另外总结，汇报在上面。' : message.reply,
     message.state === 'failed' || notes ? 'muted' : undefined));
   // What she handed on is drawn as a relay to the person doing it; anything else stays a plain note. Nothing here waits for a click.
   reply.append(...relays(message));
@@ -1465,7 +1483,7 @@ function pulseTeam(key) {
 // ---- 选题：one round's full candidate list, what was recommended and why, what was left out, and what became an article.
 function topicReports() { return snapshot.topicRounds?.rounds ?? []; }
 const topicDay = report => report.factKey.replace('wechat-topics-', '');
-const dayLabel = day => { const [y, m, d] = day.split('-').map(Number); return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', weekday: 'short' }).format(new Date(y, m - 1, d)); };
+const dayLabel = day => { const [y, m, d] = day.split('-').map(Number); return m + '/' + d + ' ' + new Intl.DateTimeFormat('zh-CN', { weekday: 'short' }).format(new Date(y, m - 1, d)); };
 // One line per round: still to choose, what the chosen article is doing now, or left to expire.
 function topicStatus(report) {
   if (report.state === 'open') return ['待你选', 'open'];
@@ -1954,7 +1972,7 @@ function continuationButton(project, session = project?.continuation?.mode === '
   const { tool, sessionId, lastActiveAt } = session;
   const command = { claude: 'claude --resume', codex: 'codex resume', dsh: openDsh }[tool];
   if (!command) return null;
-  return button('打开', () => {
+  return button('续接会话', () => {
     byId('session-note').textContent = agents[tool] + ' · ' + date(lastActiveAt);
     if (tool === 'dsh') byId('session-note').textContent += ' · 这个会话在 DeepSeek Harness 应用里。命令会打开应用，请在 '
       + project.workspace + ' 下找会话 ' + sessionId.replace(/^session-/, '').slice(0, 8) + '。';
@@ -2066,6 +2084,10 @@ function renderDevelopment(engineering, active) {
     main.append(title);
     const summary = projectSummary(delivery, brief, found);
     if (summary) main.append(node('p', summary, 'project-summary'));
+    // What stops it, in words, right where the Owner sees that it stopped.
+    const stuck = delivery && ['blocked', 'interrupted'].includes(delivery.state)
+      ? (snapshot.team?.jobs ?? []).find(job => job.id === delivery.reportId)?.detail : null;
+    if (stuck) main.append(node('p', '卡在：' + humanize(String(stuck)).split('\n')[0].replace(/^[^·：]{1,20} · /, '').replace(/原始输出在「后台记录」里。?$/, '').trim(), 'project-stuck'));
     if (tier === 'needs') {
       // Decisions are gathered by the secretary; the department page only points there.
       const link = node('a', '去秘书处处理');
@@ -2117,7 +2139,7 @@ function renderDevelopment(engineering, active) {
     if (item.qaEmployeeId) { const qa = node('p','独立 QA · '); qa.append(employeeLink(item.qaEmployeeId)); row.append(qa); }
     row.append(workspaceLink({taskRef:'engineering:'+item.reportId},'后台记录'));
     if (last) row.append(node('p', '开发步骤 · 实际工具 ' + (agents[last.agent] || last.agent)
-      + (last.sessionId ? ' · 续接会话 ' + last.sessionId : ' · 使用项目状态恢复上下文'), 'muted'));
+      + (last.sessionId ? ' · 接着上次的会话' : ' · 从项目状态重新开始'), 'muted'));
     if (item.evidence || last?.evidence) {
       const evidence = item.evidence || last.evidence;
       const detail = node('details');
@@ -2182,13 +2204,7 @@ function renderOperations(channel) {
   const topics = channel === 'wechat' ? latestBy(delivered.filter(report => report.department === 'operations'
     && report.factKey.startsWith('wechat-topics-')), report => report.reportId).sort((a, b) => b.createdAt - a.createdAt) : [];
   fill('topic-pool', topics.slice(0, 3).map(report => {
-    const row = reportCard(report, true);
-    const round=snapshot.operations?.topicRounds?.find(item => item.reportId === report.reportId);
-    row.append(channelOperatorLine(round));
-    const open = node('a', '看选题', 'button-link secondary small');
-    open.href = '#/topics/' + encodeURIComponent(report.reportId);
-    row.append(open);
-    return row;
+    return topicReportCard(report);
   }), '暂无选题。');
   const operations = channel === 'wechat' ? snapshot.operations : null;
   const jobStates = { pending: '等待处理', running: '进行中', waiting: '等待额度恢复', blocked: '需要处理', complete: '已完成审稿' };
@@ -2196,16 +2212,16 @@ function renderOperations(channel) {
     const finalizing = item.reason === 'review_finalization';
     const reason = finalizing ? '审稿结论已保留'
       : item.reason === 'project_suspended' ? '等待项目恢复推进' : item.reason;
-    const row = entry(item.title || projectName(item.projectId), (item.stage === 'review' ? '独立审稿' : '写稿')
-      + ' · ' + (finalizing ? '等待完成审稿后续处理' : jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
-      + (item.retryAt ? ' · 下次 ' + date(item.retryAt) : '') + (reason ? ' · ' + reason : ''));
-    const review = operations.contentReviews?.find(review => review.draftId === item.draftId);
+    // The title opens the article page, which holds the text, the review and the records; the row says only where it is.
+    const row = node('div', undefined, 'entry ops-work-row' + (item.state === 'blocked' ? ' stuck' : ''));
+    const title = node('a', item.title || projectName(item.projectId), 'ops-work-title');
+    title.href = '#/article/' + encodeURIComponent(item.draftId);
+    row.append(title, node('p', (item.stage === 'review' ? '审稿' : '写稿') + ' · '
+      + (finalizing ? '等待完成审稿后续处理' : jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
+      + (item.retryAt ? ' · 下次 ' + date(item.retryAt) : ''), 'muted'));
+    if (reason) row.append(node('p', humanize(reason), 'ops-work-reason'));
     const assigned = item.stage === 'review' ? item.reviewerEmployeeId : item.leadEmployeeId;
-    if (assigned) { const member = node('p',item.stage === 'review' ? '审稿成员 · ' : '牵头作者 · '); member.append(employeeLink(assigned)); row.append(member); }
-    if (item.actualRuntime) row.append(node('p','实际工具 · ' + (agents[item.actualRuntime] || item.actualRuntime),'muted'));
-    if (item.stage === 'review' || item.state === 'blocked') row.append(articleReader(item.draftId, item.title));
-    row.append(workspaceLink({taskRef:'draft:'+item.draftId},'后台记录'));
-    if (review?.result?.summary) row.append(node('p', review.result.summary, 'muted'));
+    if (assigned) { const member = node('p',item.stage === 'review' ? '审稿 · ' : '执笔 · ','muted'); member.append(employeeLink(assigned)); row.append(member); }
     if (item.state === 'blocked') row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
       + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId, checked: true }))));
     return row;
@@ -2354,15 +2370,14 @@ function renderLab(ideas) {
     if (idea.employeeId) card.append(employeeLink(idea.employeeId));
     if (idea.waitReason) card.append(node('p',labWaits[idea.waitReason] || '等待条件满足；查看记录了解原因。','muted'));
     if (idea.reviewAt) card.append(node('p','复查 ' + date(idea.reviewAt),'muted'));
-    const link = node('a','打开记录与操作'); link.href = '#/lab/' + idea.id; card.append(link); buckets[target].push(card);
+    const link = node('a','打开'); link.href = '#/lab/' + idea.id; card.append(link); buckets[target].push(card);
   }
   for (const [id,items] of Object.entries(buckets)) fill(id,items,({ideas:'暂无想法。','lab-research':'暂无调研。',
     'lab-validation':'暂无验证。','lab-decisions':'暂无待决定的想法。','lab-parked':'暂无暂存或归档想法。'})[id]);
   renderDepartmentTeam('lab-team','lab');
   const eligible = authorizedLabProjects();
-  byId('lab-access').textContent = !snapshot.lab ? '实验室执行接口尚未接入。可以保留已记录的想法。'
-    : !eligible.length ? '还没有已授权的实验室项目。可以先记下想法；跟秘书明确项目目标并完成授权后，再配置预算和发起探索。'
-    : '探索仅使用已授权实验室项目的额度。原型另需研发项目授权；既有项目承诺继续按原优先级推进。';
+  byId('lab-access').textContent = !snapshot.lab ? '实验室执行未接入' : !eligible.length ? '还没有授权的实验室项目' : '';
+  byId('lab-access').hidden = Boolean(snapshot.lab && eligible.length);
   byId('idea-form').querySelector('button').disabled = !snapshot.lab;
   byId('lab-summary').textContent = '共 ' + ideas.length + ' 个想法 · 已转入项目 ' + ideas.filter(idea => idea.state === 'converted' || idea.convertedProjectId).length + ' 个';
   byId('lab-policy-form').hidden = !snapshot.lab || !eligible.length;
@@ -2703,7 +2718,7 @@ function renderProjectWorkspaces() {
     const path=record ? record.canonicalPath : (defaults?.configuredPath || project.workspace || '');
     const item=entry(project.title,(record && !record.available ? '文件夹现在打不开 · ' : '')
       +(path || (kind==='code' ? '还没有目录' : '第一次干活时 Perpetua 自动准备')));
-    const actions=node('div',undefined,'actions');actions.append(workspaceLink({projectId:project.id},'后台记录'));
+    const actions=node('div',undefined,'actions');
     if(kind!=='code') {
       const change=node('button','换文件夹','secondary small');change.type='button';
       change.onclick=()=>{workspaceEditing=project.id;workspaceFormSnapshot=undefined;renderProjectWorkspaces();
