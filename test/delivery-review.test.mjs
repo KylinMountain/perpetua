@@ -97,6 +97,10 @@ test('named QA binds exact artifact and author; authorized handoff and retries c
   assert.equal(calls.engineer,1); assert.equal(calls.checks.length,2);
   for(const context of calls.checks){assert.equal(context.employeeId,assigned.qaEmployeeId);assert.equal(context.authorEmployeeId,assigned.leadEmployeeId);assert.equal(context.sessionId,null);assert.equal(context.permissions,'verify_only');}
   assert.equal(jobs()[0].evidence.artifactDigest,jobs()[0].artifactDigest);
+  assert.equal(jobs()[0].evidence.qaEmployeeId,assigned.qaEmployeeId);
+  assert.equal(jobs()[0].evidence.context,undefined,'the QA profile and memories stay out of shared delivery evidence');
+  const privateQA=storage.db.prepare("SELECT evidence FROM engineering_qa_requests WHERE state='passed' LIMIT 1").get();
+  assert.ok(JSON.parse(privateQA.evidence).context,'the QA request keeps its own context');
   assert.equal((await delivery.dispatch(input)).reportId,assigned.reportId,'completed message replay does not redispatch');
   assert.equal((await delivery.dispatch({...input,goal:'another goal'})).reason,'operation_payload_conflict');
   assert.ok(await operations.writeChosenDrafts());
@@ -109,6 +113,8 @@ test('named QA binds exact artifact and author; authorized handoff and retries c
   assert.equal(operations.handoff({reportId:assigned.reportId,projectId:'ops'}),true);
   assert.equal(await operations.writeChosenDrafts(),false);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_editorial_handoffs').get().n,1);
+  assert.equal(JSON.parse(storage.db.prepare('SELECT material FROM engineering_editorial_handoffs').get().material).check.context,undefined,
+    'editorial source material never carries the QA reviewer profile');
   assert.equal(jobs()[0].overallState,'done'); assert.equal(jobs()[0].dependencies[0].draftId,draft.draftId);
 });
 

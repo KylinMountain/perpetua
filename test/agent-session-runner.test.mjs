@@ -152,9 +152,12 @@ test('Desktop creation commits native identity before prompt submission and reta
       turn:{onNative:receipt=>{order.push('native');assert.equal(registry.recordNative(sessionRef,{...receipt,operationId}).status,'recorded');},
         onStarted:()=>order.push('started')}});
     let result;
-    if(outcome==='rpc_lost')await assert.rejects(running,/fixture_prompt_reply_lost/);else result=await running;
+    if(outcome==='rpc_lost')await assert.rejects(running,/fixture_prompt_reply_lost/);
+    // A Desktop prompt with no result may still be running: it surfaces as an error without a known process end.
+    else if(outcome==='no_receipt')await assert.rejects(running,error=>/did not finish/.test(error.message) && error.processExited!==true);
+    else result=await running;
     assert.deepEqual(order,['workspace','create','native','started','prompt']);
-    if(outcome==='completed')assert.equal(result.text,'Desktop result.');else assert.equal(result,undefined);
+    if(outcome==='completed')assert.equal(result.text,'Desktop result.');
     assert.equal(registry.session(sessionRef).nativeSessionId,'desktop-native');
     await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'},'an uncertain Desktop submission must never start a fallback CLI');
     assert.equal(registry.finishSession(sessionRef,{operationId,outcome:outcome==='completed'?'completed':'unknown',

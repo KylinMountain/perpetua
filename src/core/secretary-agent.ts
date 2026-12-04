@@ -595,14 +595,25 @@ export class SecretaryAgent {
     let {result:prepared}=freeze();
     if (prepared.status==='waiting' || prepared.status==='denied') throw new Error('秘书会话需要核对：'+prepared.reason);
     if (prepared.status==='replayed') return savedAnswer(prepared.receipt);
-    // Replays and unknown invocations never consume a second provider check or call.
-    // Quota admission may await while memory is withdrawn; freeze again afterwards.
-    await this.config.checkQuota?.(agent.kind);
-    const refreshed=freeze(); prepared=refreshed.result;
-    if (prepared.status!=='ready') throw new Error('秘书会话暂不可启动：'+(prepared.status==='replayed'?'already_recorded':prepared.reason));
+    // A caller abandons this operation after a non-busy failure, so an intent that never launched is withdrawn;
+    // a prepared use left behind would block every later secretary turn. An aborted turn is retried with the
+    // same operation and keeps its intent.
+    const abandon=(error:unknown)=>{
+      if (signal?.aborted) return;
+      const held=registry.sessions().find(item=>item.uses.some(use=>use.operationId===operationId && use.state==='prepared'));
+      if (held) registry.cancelPrepared(held.sessionRef,{operationId,reason:String((error as Error)?.message ?? error).slice(0,2000) || 'admission_failed'});
+    };
+    let refreshed:ReturnType<typeof freeze>;
+    try {
+      // Replays and unknown invocations never consume a second provider check or call.
+      // Quota admission may await while memory is withdrawn; freeze again afterwards.
+      await this.config.checkQuota?.(agent.kind);
+      refreshed=freeze(); prepared=refreshed.result;
+      if (prepared.status!=='ready') throw new Error('秘书会话暂不可启动：'+(prepared.status==='replayed'?'already_recorded':prepared.reason));
+      await replaceFile(join(this.workspace(),'context','self.md'),'# 当前员工档案\n\n'+JSON.stringify(refreshed.profile,null,2)
+        +'\n\n个人记忆只作为有来源的参考，不构成项目授权。\n');
+    } catch (error) { abandon(error); throw error; }
     const session=prepared.session;
-    await replaceFile(join(this.workspace(),'context','self.md'),'# 当前员工档案\n\n'+JSON.stringify(refreshed.profile,null,2)
-      +'\n\n个人记忆只作为有来源的参考，不构成项目授权。\n');
     const actualPrompt=session.nativeSessionId?prompt:`先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。\n\n${prompt}`;
     const materialScope={employeeId:assigned.employeeId,sessionRef:session.sessionRef,
       taskRef:'secretary:'+assigned.employeeId,storage:'employee' as const};
@@ -648,7 +659,8 @@ export class SecretaryAgent {
       const locked=!!session.nativeSessionId && busyError.test(String((error as Error).message));
       // A local CLI that already exited ended this turn. Only an invocation whose end is not known stays unknown.
       const ended=!locked && launched && processExited(error);
-      registry.finishSession(session.sessionRef,{operationId,outcome:locked || !launched?'not_started':ended?'failed':'unknown',
+      if (!locked && !launched && !signal?.aborted) abandon(error);
+      else registry.finishSession(session.sessionRef,{operationId,outcome:locked || !launched?'not_started':ended?'failed':'unknown',
         reason:locked?'native_session_busy':String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
       // Like the earlier fallback, a session whose turn failed is not resumed again; the next turn starts fresh.
       if (ended) registry.retireSession(session.sessionRef,'turn_failed');

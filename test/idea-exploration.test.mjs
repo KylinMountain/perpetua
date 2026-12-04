@@ -608,3 +608,18 @@ test('a prototype check must already be a path engineering dispatch accepts', as
   assert.throws(() => start('bad-check', { mode: 'prototype', maxUnits: 6, maxAttempts: 6,
     prototype: { projectId: 'engineering', goal: 'Build the smallest export', check: '/abs/test.sh', maxUnits: 2 } }));
 });
+
+test('a claim released by recovery keeps its held reservation and is not admitted against the budget twice', async t => {
+  const { lab, state, start } = await fixture(t);
+  assert.equal(start('recovered-claim').status, 'accepted');
+  const db = state.storage.db;
+  const attempt = db.prepare(`SELECT a.dispatch_id AS dispatchId,t.reserve_units AS reserve,x.id AS runId FROM idea_exploration_attempts a
+    JOIN tasks t ON t.id=a.task_id JOIN idea_explorations x ON x.id=a.exploration_id ORDER BY a.started_at DESC LIMIT 1`).get();
+  // Recovery returns the dispatch to queued and leaves the reservation held; the run has room for exactly that one reservation.
+  db.prepare("INSERT INTO reservations(dispatch_id,owner_id,project_id,amount,state) VALUES(?,?,?,?,'held')")
+    .run(attempt.dispatchId, 'owner', 'lab', attempt.reserve);
+  db.prepare('UPDATE idea_explorations SET max_units=? WHERE id=?').run(attempt.reserve, attempt.runId);
+  assert.equal(await lab.tick(), true);
+  assert.equal(state.calls.length, 1, 'the recovered attempt runs instead of stopping at its own reservation');
+  assert.notEqual(lab.detail('owner', 'recovered-claim').explorations[0].stop_reason, 'budget_limit');
+});

@@ -617,7 +617,10 @@ export class EngineeringDelivery {
   }
 
   private recordEvidence(job: Job, result: { passed: boolean; output: string }, phase: 'before_execution' | 'after_execution' | 'recovery') {
-    const evidence = { ...result, output: result.output.slice(-2500), phase, observedAt: this.now(),
+    // QA context carries the reviewer's private profile and memories. It stays in the QA request record only:
+    // delivery evidence feeds the author's next turn and editorial source material.
+    const { context: _qaContext, ...shared } = result as typeof result & { context?: unknown };
+    const evidence = { ...shared, output: result.output.slice(-2500), phase, observedAt: this.now(),
       attempt: job.attempt_count, checkDigest: job.check_digest };
     this.db.prepare('UPDATE engineering_delivery SET evidence=? WHERE owner_id=? AND report_id=? AND attempt=? AND cancel_requested_at IS NULL')
       .run(JSON.stringify(evidence),this.owner,job.report_id,job.attempt);
