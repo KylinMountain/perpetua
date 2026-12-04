@@ -15,6 +15,7 @@
 - [员工 daemon 使用指南](employee-operations.md)
 - [秘书与部门](24-secretary-departments.md) / [P6 桌面改版](p6-desktop-v2.md)
 - [个人助手与员工团队设计提案](adr/002-employee-work-orders.md)
+- [秘书接单、默认团队与持续交付（产品需求与验收）](26-secretary-led-team.md)
 - [实施路线](08-roadmap.md) / [验收矩阵](17-acceptance.md)
 - [外部源码论证](02-reference-research.md) / [许可证](09-license-review.md) / [修订追踪](18-review-v2.md)
 ## 规范规则
