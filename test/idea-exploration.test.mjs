@@ -276,7 +276,10 @@ test('a minimal prototype uses one durable engineering operation and shares the 
   const ready = lab.detail('owner', 'prototype');
   assert.equal(ready.explorations[0].budget.committedUnits, 4); assert.equal(ready.reports[0].verdict, 'accepted');
   assert.match(state.calls[0].prompt, /tested prototype|frozenDigest/);
-  assert.ok(ready.materials.some(item => item.relativePath.endsWith('/prototype-input.json')));
+  const privatePrototype = ready.materials.find(item => item.relativePath.endsWith('/prototype-input.json'));
+  assert.ok(privatePrototype);
+  assert.ok(privatePrototype.path.startsWith(join(state.registry.dataDirectory, 'workspace-evidence', 'lab') + '/'),
+    'the original Owner idea and authorized prototype scope must remain outside the project root');
   assert.ok(ready.materials.some(item => item.relativePath.endsWith('/prototype-reference.json')));
   const result = ready.materials.find(item => item.relativePath.includes('/prototype-receipts/')
     && state.registry.readArtifact(item.id).content.includes('"completed"'));
