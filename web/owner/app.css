@@ -372,3 +372,88 @@ select option { background:var(--surface-2); color:var(--ink) }
 .skill-mark { width:28px; height:28px; flex-shrink:0; display:grid; place-items:center; border-radius:8px; font-weight:700; font-size:13px;
   color:var(--accent); background:var(--accent-soft); border:1px solid var(--accent-line) }
 .skill-card .skill-desc { margin:0; color:var(--muted); font-size:12.5px; line-height:1.6; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden }
+
+/* Relay: a hand-off from the Owner through the secretary to the person doing the work */
+.relay { --tone:var(--accent); margin-top:4px; border:1px solid var(--line); border-radius:14px; padding:12px 16px; white-space:normal;
+  background:radial-gradient(520px 140px at 15% 0%, color-mix(in srgb, var(--tone) 7%, transparent), transparent 70%), var(--surface) }
+.relay-head { all:unset; box-sizing:border-box; display:flex; align-items:center; gap:8px; width:100%; cursor:pointer; font-size:12.5px; color:var(--muted) }
+.relay-head:focus-visible { outline:2px solid var(--accent-line); outline-offset:4px; border-radius:6px }
+.relay-toggle { color:var(--faint); font-size:11px; transition:transform .2s }
+.relay-title { color:var(--ink); font-weight:600; white-space:nowrap }
+.relay-summary { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.relay-status { font-size:11px; padding:1px 8px; border-radius:999px; white-space:nowrap }
+.relay-status.done { color:var(--green); background:var(--green-bg) }
+.relay-status.live { color:var(--green); background:var(--green-bg); display:inline-flex; align-items:center; gap:5px }
+.relay-status.live::before { content:""; width:8px; height:8px; border-radius:50%; border:1.5px solid currentColor; border-top-color:transparent; animation:relay-spin .9s linear infinite }
+.relay-status.denied { color:var(--red); background:var(--red-bg) }
+.relay-status.proposed { color:var(--attn); background:var(--attn-bg) }
+.relay-chain { display:none; align-items:center; gap:3px }
+.relay-chain i { --tone:var(--accent); width:22px; height:22px; border-radius:7px; display:grid; place-items:center; font-style:normal; font-size:10.5px; font-weight:700;
+  color:var(--tone); background:color-mix(in srgb, var(--tone) 14%, transparent); border:1px solid color-mix(in srgb, var(--tone) 32%, transparent) }
+.relay-chain i svg { width:12px; height:12px }
+.relay-chain em { width:9px; height:1.5px; background:var(--line-strong) }
+.relay svg { fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+.relay-track { display:flex; align-items:flex-start; margin-top:14px }
+.relay.compact { padding:8px 12px }
+.relay.compact .relay-track { display:none }
+.relay.compact .relay-chain { display:inline-flex }
+.relay.compact .relay-toggle { transform:rotate(-90deg) }
+.relay-stop { --tone:var(--accent); width:92px; flex-shrink:0; display:grid; justify-items:center; text-align:center; transition:opacity .4s, filter .4s, transform .45s cubic-bezier(.2,.9,.3,1.35) }
+.relay-stop.dim { opacity:.25; filter:grayscale(1); transform:scale(.9) }
+.relay-face { width:46px; height:46px; border-radius:14px; display:grid; place-items:center; font-weight:700; font-size:16px; margin-bottom:6px; position:relative;
+  color:var(--tone); background:color-mix(in srgb, var(--tone) 13%, transparent); border:1px solid color-mix(in srgb, var(--tone) 36%, transparent) }
+.relay-face svg { width:22px; height:22px }
+.relay-stop strong { font-size:12.5px; font-weight:620; line-height:1.3 }
+.relay-stop small { font-size:10.5px; color:var(--faint); line-height:1.4 }
+.relay-tool { margin-top:3px; font-size:10px; padding:0 6px; border-radius:5px; background:var(--surface-3); color:var(--muted) }
+.relay-state { margin-top:5px; font-size:11px; line-height:1.4; color:var(--tone); min-height:15px }
+.relay-stop.busy .relay-face { box-shadow:0 0 0 4px color-mix(in srgb, var(--tone) 10%, transparent), 0 0 22px color-mix(in srgb, var(--tone) 35%, transparent) }
+.relay-stop.busy .relay-face::after { content:""; position:absolute; inset:-6px; border-radius:18px; border:2px solid transparent; border-top-color:var(--tone); border-right-color:var(--tone); animation:relay-spin 1.1s linear infinite }
+.relay-stop.done .relay-face::before { content:"✓"; position:absolute; right:-5px; bottom:-5px; width:17px; height:17px; border-radius:50%; font-size:10px; display:grid; place-items:center;
+  background:var(--green); color:var(--accent-ink); border:2px solid var(--surface) }
+.relay-stop.stopped .relay-state { color:var(--attn) }
+.relay.denied .relay-stop.stopped .relay-state { color:var(--red) }
+.relay-stop.arrive .relay-face { animation:relay-pop .45s cubic-bezier(.2,.9,.3,1.5) }
+.relay-link { flex:1; min-width:24px; height:46px; position:relative }
+.relay-link i { position:absolute; font-style:normal }
+.relay-line { left:4px; right:4px; top:22px; height:2px; border-radius:2px; background:var(--line-strong) }
+.relay-fill { left:4px; top:22px; height:2px; width:calc(100% - 8px); border-radius:2px; background:linear-gradient(90deg, color-mix(in srgb, var(--tone) 40%, transparent), var(--tone)) }
+.relay-dot { top:18px; left:4px; width:10px; height:10px; border-radius:50%; background:var(--tone); box-shadow:0 0 14px 2px var(--tone); opacity:0 }
+.relay-back { right:4px; top:35px; width:0; border-top:1.5px dashed var(--attn); opacity:.8 }
+.relay-label { position:absolute; bottom:30px; left:50%; transform:translateX(-50%); font-size:10.5px; color:var(--muted); white-space:nowrap }
+.relay.playing .relay-fill { width:0; transition:width .55s cubic-bezier(.5,0,.3,1) }
+.relay.playing .relay-label { opacity:0; transition:opacity .3s .2s }
+.relay.playing .relay-link.go .relay-fill { width:calc(100% - 8px) }
+.relay.playing .relay-link.go .relay-label { opacity:1 }
+.relay.playing .relay-link.go .relay-dot { animation:relay-travel .55s cubic-bezier(.5,0,.3,1) forwards }
+.relay.playing .relay-link.back .relay-back { width:calc(100% - 8px); transition:width .3s }
+@keyframes relay-travel { 0% { left:4px; opacity:1 } 85% { opacity:1 } 100% { left:calc(100% - 14px); opacity:0 } }
+@keyframes relay-spin { to { transform:rotate(360deg) } }
+@keyframes relay-pop { from { transform:scale(.6) } }
+
+/* The secretary is thinking */
+.typing { display:flex; align-items:center; gap:4px; white-space:normal }
+.typing i { width:6px; height:6px; border-radius:50%; background:var(--muted); animation:typing-bob 1s infinite }
+.typing i:nth-of-type(2) { animation-delay:.15s } .typing i:nth-of-type(3) { animation-delay:.3s }
+.typing span { margin-left:6px; font-size:12.5px; color:var(--faint) }
+@keyframes typing-bob { 0%,60%,100% { transform:none; opacity:.45 } 30% { transform:translateY(-4px); opacity:1 } }
+
+/* Who is at work right now */
+.team-now { display:grid; gap:8px }
+.team-now-row { --tone:var(--accent); border:1px solid var(--line); border-radius:10px; background:var(--surface-2); padding:8px 10px; transition:border-color .3s, box-shadow .3s }
+.team-now-row.pulse { border-color:color-mix(in srgb, var(--tone) 55%, transparent); box-shadow:0 0 0 3px color-mix(in srgb, var(--tone) 12%, transparent) }
+.team-now-head { display:flex; align-items:center; gap:6px; font-size:11.5px; font-weight:600; color:var(--tone); margin-bottom:6px }
+.team-now-head svg { width:13px; height:13px; display:block; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+.team-now-head small { margin-left:auto; font-weight:500; color:var(--faint) }
+.team-now-grid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:6px }
+.team-now-mate { display:grid; grid-template-columns:26px minmax(0, 1fr); gap:6px; align-items:center; color:var(--ink); text-decoration:none }
+.team-now-mate i { width:26px; height:26px; border-radius:8px; display:grid; place-items:center; font-style:normal; font-size:11px; font-weight:700; position:relative;
+  color:var(--tone); background:color-mix(in srgb, var(--tone) 13%, transparent); border:1px solid color-mix(in srgb, var(--tone) 30%, transparent); transition:transform .3s, box-shadow .3s }
+.team-now-mate:not(.working) i { filter:grayscale(.85); opacity:.55 }
+.team-now-mate.working i::after { content:""; position:absolute; inset:-4px; border-radius:10px; border:1.5px solid var(--tone); animation:team-ring 1.8s infinite }
+.team-now-mate.pulse i { transform:scale(1.18); box-shadow:0 0 16px var(--tone) }
+.team-now-mate strong { display:block; font-size:11.5px; font-weight:600; line-height:1.25 }
+.team-now-mate small { display:block; font-size:10px; color:var(--faint); line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.team-now-mate.working small { color:var(--tone) }
+@keyframes team-ring { from { transform:scale(.85); opacity:.8 } to { transform:scale(1.35); opacity:0 } }
+@media (prefers-reduced-motion: reduce) { .relay *, .typing i, .team-now * { animation:none !important; transition:none !important } }

@@ -1206,8 +1206,10 @@ function secretaryChat() {
       : message.origin === 'department' ? departmentNote(message.text)
       : node('p', noteText(message.text), 'event-note muted')]];
     if (message.state === 'thinking') {
-      items.push([message.createdAt + 1, node('p', snapshot.secretaryChat?.waiting
-        ?? (message.origin === 'department' ? '秘书在看部门交上来的事…' : '秘书正在想…'), 'reply muted')]);
+      const typing = node('p', undefined, 'reply typing');
+      typing.append(node('i'), node('i'), node('i'), node('span', snapshot.secretaryChat?.waiting
+        ?? (message.origin === 'department' ? '秘书在看部门交上来的事…' : '秘书正在想…')));
+      items.push([message.createdAt + 1, typing]);
       return items;
     }
     items.push([message.answeredAt ?? message.createdAt + 1, replyOf(message)]);
@@ -1227,13 +1229,213 @@ function replyOf(message) {
   const notes = workingNotes(message.reply ?? '');
   reply.append(markdown(notes ? '这次秘书没有整理成话，原始汇报见上方。' : message.reply,
     message.state === 'failed' || notes ? 'muted' : undefined));
-  // What she did during the turn, as plain notes. Nothing here waits for a click.
-  for (const action of message.actions) {
+  // What she handed on is drawn as a relay to the person doing it; anything else stays a plain note. Nothing here waits for a click.
+  reply.append(...relays(message));
+  for (const action of message.actions.filter(item => !relayOf(item))) {
     const row = node('div', undefined, 'secretary-action');
     row.append(node('span', action.label), node('small', (actionStates[action.status] ?? action.status) + (action.reason ? '：' + action.reason : ''), 'muted'));
     reply.append(row);
   }
   return reply;
+}
+
+// ---------- Relay: what the secretary handed to whom, drawn as a hand-off from you to the person doing it ----------
+const pageOpenedAt = Date.now();
+const relayIcons = {
+  engineering:'<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>',
+  operations:'<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>',
+  lab:'<svg viewBox="0 0 24 24"><path d="M9 3h6M10 3v6l-5.5 9.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3"/><path d="M7.5 15h9"/></svg>',
+};
+const relayTones = { engineering:'var(--accent)', operations:'var(--attn)', lab:'var(--purple)' };
+const liveJobStates = new Set(['queued','running','awaiting_resource','awaiting_worker','unknown_start','interrupted']);
+const relayPlayed = new Set(), relayNodes = new Map(), relayOpen = new Map();
+let relayLatest = null;
+
+function teamMember(id) { return id ? (snapshot.team?.employees ?? []).find(person => person.id === id) : undefined; }
+function secretaryName() { return (snapshot.team?.employees ?? []).find(person => person.department === 'secretary')?.name || '秘书'; }
+// A choice names the report it answers; the report says which project it belongs to.
+function actionProject(action) {
+  if (action.projectId) return action.projectId;
+  const reports = [...(snapshot.secretary?.entries ?? []).flatMap(item => item.reports ?? []), ...(snapshot.secretary?.olderPending ?? [])];
+  return reports.find(report => report.reportId === action.reportId)?.projectId ?? null;
+}
+function projectDepartment(id) { return projects().find(project => project.id === id)?.departmentStatus?.department ?? null; }
+function teamLead(department) {
+  const team = (snapshot.team?.teams ?? []).find(item => item.department === department && item.enabled);
+  return teamMember(team?.defaultEmployeeId);
+}
+const initial = name => [...String(name || '?').trim()][0];
+
+// Reads only recorded facts: the action she took, the project's department and, for engineering work, the job and its worker.
+function relayOf(action) {
+  if (action.type === 'notify' || action.type === 'quiet') return null;
+  const directive = { choose:'记下你的选择', continue:'继续推进', pause:'暂停', resume:'恢复推进', stop:'不再推进' }[action.type];
+  const department = action.type === 'idea' ? 'lab' : action.type === 'publish' || action.type === 'topics' ? 'operations'
+    : projectDepartment(actionProject(action)) ?? (action.type === 'work' || action.type === 'review' ? 'engineering' : null);
+  const job = action.type === 'work' || action.type === 'review'
+    ? (snapshot.team?.jobs ?? []).find(item => item.projectId === action.projectId && (action.type === 'review' || item.goal === action.goal)) : undefined;
+  const worker = directive ? undefined : teamMember(job?.employeeId) ?? (department ? teamLead(department) : undefined);
+  const tool = agents[job?.runtime ?? job?.requestedRuntime];
+  const doing = action.type === 'work' ? (job ? (jobStates[job.state] ?? job.state) : '待接单')
+    : action.type === 'review' ? '收到你的评审' : action.type === 'publish' ? '上传草稿' : action.type === 'topics' ? '出选题'
+    : action.type === 'idea' ? '只记原话，不调研' : '';
+  const project = actionProject(action);
+  const title = action.type === 'idea' ? '想法' : project ? projectName(project) : '';
+  const outcome = action.status === 'denied' ? 'denied' : action.status === 'proposed' ? 'proposed'
+    : action.status === 'done' && job && liveJobStates.has(job.state) ? 'live' : action.status === 'done' ? 'done' : 'off';
+  const handed = { work:'派工', review:'转达评审', publish:'交运营', topics:'交运营', idea:'交实验室' }[action.type] ?? directive ?? '';
+  return { department, worker, tool, doing, title, outcome, handed, directive,
+    label:headline(action.label, 60), reason:action.reason ? humanize(action.reason) : '' };
+}
+
+function relayStop(tone, face, name, role, extra) {
+  const stop = node('div', undefined, 'relay-stop');
+  stop.style.setProperty('--tone', tone);
+  const avatar = node('div', undefined, 'relay-face');
+  if (face.startsWith('<svg')) avatar.innerHTML = face; else avatar.textContent = face;
+  stop.append(avatar, node('strong', name), node('small', role));
+  if (extra) stop.append(node('span', extra, 'relay-tool'));
+  stop.append(node('span', '', 'relay-state'));
+  return stop;
+}
+function relayLink(label) {
+  const link = node('div', undefined, 'relay-link');
+  link.append(node('i', '', 'relay-line'), node('i', '', 'relay-fill'), node('i', '', 'relay-dot'), node('i', '', 'relay-back'), node('span', label, 'relay-label'));
+  return link;
+}
+
+function relayCard(flow) {
+  const card = node('section', undefined, 'relay');
+  const tone = relayTones[flow.department] ?? 'var(--accent)';
+  card.style.setProperty('--tone', tone);
+  const head = node('button', undefined, 'relay-head');
+  head.type = 'button';
+  const chain = node('span', undefined, 'relay-chain');
+  const people = [['你', 'var(--blue)'], [initial(secretaryName()), 'var(--accent)']];
+  if (flow.department && flow.outcome !== 'denied') people.push([relayIcons[flow.department] ?? '', tone]);
+  if (flow.worker && flow.outcome !== 'denied') people.push([initial(flow.worker.name), tone]);
+  people.forEach(([face, color], index) => {
+    if (index) chain.append(node('em'));
+    const chip = node('i'); chip.style.setProperty('--tone', color);
+    if (face.startsWith('<svg')) chip.innerHTML = face; else chip.textContent = face;
+    chain.append(chip);
+  });
+  const status = { done:'✓ 已交出', live:'进行中', denied:'没办成', proposed:'等你说一声', off:'' }[flow.outcome];
+  head.append(node('span', '▾', 'relay-toggle'), chain, node('strong', flow.title || flow.handed, 'relay-title'), node('span', flow.label, 'relay-summary'));
+  if (status) head.append(node('span', status, 'relay-status ' + flow.outcome));
+  const track = node('div', undefined, 'relay-track');
+  const stops = [relayStop('var(--blue)', '你', '你', 'Owner'), relayStop('var(--accent)', initial(secretaryName()), secretaryName(), '秘书')];
+  const links = [relayLink('你的话')];
+  if (flow.department && flow.outcome !== 'denied') {
+    links.push(relayLink(flow.handed));
+    stops.push(relayStop(tone, relayIcons[flow.department] ?? '', departments[flow.department], flow.directive ? '记入项目' : '找承办人'));
+  }
+  if (flow.worker && flow.outcome !== 'denied') {
+    links.push(relayLink(flow.directive ? '' : '承办'));
+    stops.push(relayStop(tone, initial(flow.worker.name), flow.worker.name, rolesText(flow.worker), flow.tool));
+  }
+  stops.forEach((stop, index) => { if (index) track.append(links[index - 1]); track.append(stop); });
+  card.append(head, track);
+  head.onclick = () => { card.classList.toggle('compact'); relayOpen.set(card.dataset.key, !card.classList.contains('compact')); };
+  return card;
+}
+
+// States are written straight onto the stops, so a refresh updates a running hand-off without replaying it.
+function relayStates(card, flow) {
+  const stops = card.querySelectorAll('.relay-stop'), last = stops.length - 1;
+  const words = ['', flow.outcome === 'denied' ? flow.reason || '没办成' : flow.outcome === 'proposed' ? '等你说一声再办' : flow.handed];
+  if (stops.length > 2) words.push(flow.worker ? '牵头：' + flow.worker.name : flow.directive ?? '');
+  if (stops.length > 3) words.push(flow.doing);
+  stops.forEach((stop, index) => {
+    stop.querySelector('.relay-state').textContent = words[index] ?? '';
+    stop.classList.toggle('busy', index === last && flow.outcome === 'live');
+    stop.classList.toggle('done', index < last || flow.outcome === 'done');
+    stop.classList.toggle('stopped', index === 1 && (flow.outcome === 'denied' || flow.outcome === 'proposed'));
+  });
+  card.classList.toggle('denied', flow.outcome === 'denied');
+}
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function relayPlay(card, flow) {
+  card.classList.add('playing');
+  const stops = [...card.querySelectorAll('.relay-stop')], links = [...card.querySelectorAll('.relay-link')];
+  stops.forEach(stop => stop.classList.add('dim'));
+  stops[0].classList.remove('dim');
+  for (let index = 0; index < links.length; index++) {
+    links[index].classList.add('go');
+    pulseTeam(index === 1 ? flow.department : index === 2 ? flow.worker?.id : null);
+    await pause(560);
+    stops[index + 1].classList.remove('dim');
+    stops[index + 1].classList.add('arrive');
+    await pause(420);
+  }
+  if (flow.outcome === 'done') for (const link of links.slice().reverse()) { link.classList.add('back'); await pause(300); }
+  card.classList.remove('playing');
+}
+
+// One card per thing she handed on. The newest reply's cards stay open; earlier ones fold into a one-line receipt.
+function relays(message) {
+  const flows = (message.actions ?? []).map(relayOf).filter(Boolean);
+  if (!flows.length) return [];
+  const fresh = (message.answeredAt ?? 0) >= pageOpenedAt - 2000;
+  const motion = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  return flows.map((flow, index) => {
+    const key = message.id + ':' + index;
+    let card = relayNodes.get(key);
+    if (!card || card.dataset.shape !== JSON.stringify([flow.department, flow.worker?.id, flow.outcome === 'denied'])) {
+      card = relayCard(flow);
+      card.dataset.key = key;
+      card.dataset.shape = JSON.stringify([flow.department, flow.worker?.id, flow.outcome === 'denied']);
+      relayNodes.set(key, card);
+    }
+    relayStates(card, flow);
+    card.classList.toggle('compact', !(relayOpen.get(key) ?? message.id === relayLatest));
+    if (fresh && motion && !relayPlayed.has(key)) { relayPlayed.add(key); void relayPlay(card, flow); }
+    relayPlayed.add(key);
+    return card;
+  });
+}
+
+// Who is at work right now, by department, from the jobs and drafts the daemon recorded.
+function renderTeamNow() {
+  const people = snapshot.team?.employees ?? [];
+  const jobs = snapshot.team?.jobs ?? [], drafts = snapshot.team?.drafts ?? [];
+  const sections = ['engineering', 'operations', 'lab'].map(department => {
+    const members = people.filter(person => person.department === department && person.status === 'active');
+    if (!members.length) return null;
+    const row = node('div', undefined, 'team-now-row');
+    row.dataset.department = department;
+    row.style.setProperty('--tone', relayTones[department]);
+    const head = node('div', undefined, 'team-now-head');
+    const icon = node('span'); icon.innerHTML = relayIcons[department];
+    const grid = node('div', undefined, 'team-now-grid');
+    let busy = 0;
+    for (const person of members) {
+      const job = jobs.find(item => item.employeeId === person.id && liveJobStates.has(item.state));
+      const draft = drafts.find(item => item.employeeId === person.id && item.state && item.state !== 'complete');
+      const doing = job ? headline(job.goal, 14) + (job.runtime ? ' · ' + agents[job.runtime] : '') : draft ? '写稿' + (draft.runtime ? ' · ' + agents[draft.runtime] : '') : '空闲';
+      if (job || draft) busy++;
+      const mate = node('a', undefined, 'team-now-mate' + (job || draft ? ' working' : ''));
+      mate.href = '#/employees/' + person.id;
+      mate.dataset.employee = person.id;
+      const text = node('span');
+      text.append(node('strong', person.name), node('small', doing));
+      mate.append(node('i', initial(person.name)), text);
+      grid.append(mate);
+    }
+    head.append(icon, node('span', departments[department]), node('small', busy ? busy + ' 人在做' : '都空闲'));
+    row.append(head, grid);
+    return row;
+  }).filter(Boolean);
+  fill('team-now', sections, '还没有部门成员。');
+}
+function pulseTeam(key) {
+  if (!key) return;
+  const target = byId('team-now')?.querySelector(`[data-department="${key}"], [data-employee="${key}"]`);
+  if (!target) return;
+  target.classList.remove('pulse'); void target.offsetWidth; target.classList.add('pulse');
+  target.closest('.team-now-row')?.classList.add('pulse');
+  setTimeout(() => { target.classList.remove('pulse'); target.closest('.team-now-row')?.classList.remove('pulse'); }, 1400);
 }
 
 let chatPoll;
@@ -1255,6 +1457,7 @@ function pollSecretary() {
 
 function renderSecretary(active) {
   const inbox = snapshot.inbox;
+  relayLatest = (snapshot.secretaryChat?.messages ?? []).filter(message => message.actions?.some(relayOf)).at(-1)?.id ?? null;
   const timeline = [...secretaryTimeline(), ...secretaryChat()];
   pollSecretary();
   const receipts = latestBy([...(snapshot.messages?.messages ?? []), ...(inbox?.pendingOwnerMessages ?? [])], item => item.messageId);
@@ -1298,6 +1501,7 @@ function renderSecretary(active) {
   }));
   fill('running', running, '暂无进行中的任务。');
   renderNotifications();
+  renderTeamNow();
   renderOverview(active, running.length, schedule);
   // The conversation reads oldest to newest; land on the latest turn once, not on every 30-second refresh.
   if (!secretaryLanded && timeline.length) {
