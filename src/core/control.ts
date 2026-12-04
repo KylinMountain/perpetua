@@ -252,7 +252,7 @@ export function controlServer(governance: Governance, config: {
         if (!existing.has(projectId)) {
           const decision = governance.command(config.ownerId, { version: 1, type: 'CreateProject', projectId,
             commandId: 'lab-folder-' + createHash('sha256').update(projectId + '\n' + path).digest('hex').slice(0, 32),
-            payload: { title: '实验室', workspace: path } });
+            payload: { title: projectId === 'lab' ? '实验室' : '实验室 · 研究', workspace: path } });
           if (decision.verdict !== 'allow') return json(response, 409, { status: 'denied', reason: decision.reason, projectId });
         }
         const result = registry.configureProject({ projectId, kind: 'lab', path, expectedVersion: registry.projectFolder(projectId)?.version ?? 0 });
@@ -260,19 +260,25 @@ export function controlServer(governance: Governance, config: {
         // Choosing the research folder is the Owner's word that the lab may work there: the project is
         // activated and handed to the 实验室. Each idea's research still starts only when the Owner asks.
         const current = () => governance.status(config.ownerId).find(project => project.id === projectId);
+        // Activation needs an active secretary to hold the project; without one it throws, which is a refusal the
+        // Owner can act on, not a server error. The folder stays saved, so choosing it again finishes the job.
+        const authorize = (command: Parameters<Governance['command']>[1]) => {
+          try { const decision = governance.command(config.ownerId, command); return decision.verdict === 'allow' ? undefined : decision.reason ?? 'denied'; }
+          catch (error) { if (error instanceof Error && error.message === 'active_secretary_required_for_charter') return error.message; throw error; }
+        };
         let project = current();
         if (project?.state === 'draft') {
-          const activated = governance.command(config.ownerId, { version: 1, type: 'ActivateCharter', projectId,
+          const refused = authorize({ version: 1, type: 'ActivateCharter', projectId,
             commandId: 'lab-activate-' + randomUUID(), expectedVersion: project.version,
             payload: { purpose: '实验室：调查和验证想法', reportIntervalMs: dayMs } });
-          if (activated.verdict !== 'allow') return json(response, 409, { status: 'denied', reason: activated.reason, projectId });
+          if (refused) return json(response, 409, { status: 'denied', reason: refused, projectId });
           project = current();
         }
         if (project && project.departmentStatus?.department !== 'lab') {
-          const handed = governance.command(config.ownerId, { version: 1, type: 'RecordProjectDirective', projectId,
+          const refused = authorize({ version: 1, type: 'RecordProjectDirective', projectId,
             commandId: 'lab-handover-' + randomUUID(), expectedVersion: project.version,
             payload: { kind: 'handover', payload: { department: 'lab' } } });
-          if (handed.verdict !== 'allow') return json(response, 409, { status: 'denied', reason: handed.reason, projectId });
+          if (refused) return json(response, 409, { status: 'denied', reason: refused, projectId });
         }
         return json(response, 200, { ...result, projectId });
       }

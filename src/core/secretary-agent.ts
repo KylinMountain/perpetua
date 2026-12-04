@@ -1286,7 +1286,7 @@ export class SecretaryAgent {
         return true;
       }
       if (signal?.aborted) return false;
-      if ((text === undefined || workingNotes(text)) && performed.some(item => item.status !== 'denied')) {
+      if ((text === undefined || workingNotes(text)) && performed.some(item => item.status === 'done')) {
         // The words were lost but the work was dispatched: say so instead of claiming nothing happened.
         finish('answered', '已经交代下去了，进展见下面的交接。', performed);
         return true;

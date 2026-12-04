@@ -14,6 +14,7 @@ const reportKinds = { accepted: '员工已接单', review: '待你评审', decis
 const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const actions = { PauseProject: '暂停项目', ResumeProject: '恢复项目', SetBudget: '设置项目预算', UpdatePriority: '调整项目优先级' };
 const reasons = {
+  active_secretary_required_for_charter: '秘书不在岗，先在团队设置里恢复秘书，再选一次文件夹。',
   employee_inactive: '该成员已停用，请选择在岗成员。', employee_version_conflict: '成员档案已变化，请重新打开后再操作。',
   employee_suspended: '该成员已停用，请选择在岗成员。', employee_retired: '该成员已经离职。',
   employee_profile_conflict: '成员档案版本或岗位配置已变化。请重新打开档案；调整岗位前先处理对应的默认收单设置。',
@@ -328,7 +329,7 @@ function refresh() {
         if (result.status === 'fulfilled') snapshot[key] = result.value;
         else errors.push(label + '：' + result.reason.message);
       });
-      employeeMemories.clear(); employeeMemoryRequests.clear();
+      employeeMemories.clear(); employeeMemoryRequests.clear(); projectDeliveries.clear();
       byId('connect').hidden = true;
       byId('workspace').hidden = false;
       render();
@@ -1489,11 +1490,22 @@ function topicLeftOut(summary) {
     .map(([, name, why]) => ({ name, why }));
 }
 function renderTopics(reportId) {
-  const rounds = topicReports();
+  const all = topicReports();
   // Without a day in the address the page opens on the newest round, which is today's when today has one.
-  const report = reportId ? rounds.find(item => item.reportId === reportId) : rounds[0];
+  const report = reportId ? all.find(item => item.reportId === reportId) : all[0];
+  // Each WeChat project has its own rounds for the same days, so the strip and the picker follow one project at a time.
+  const channel = report?.projectId ?? all[0]?.projectId;
+  const rounds = all.filter(item => item.projectId === channel);
+  const channels = [...new Set(all.map(item => item.projectId))];
   const page = byId('topics-body');
-  byId('topic-days').replaceChildren(...rounds.slice(0, 14).map(item => {
+  const switcher = channels.length > 1 ? [node('span', undefined, 'topic-channels')] : [];
+  for (const projectId of channels.length > 1 ? channels : []) {
+    const link = node('a', projectName(projectId), 'topic-channel');
+    link.href = '#/topics/' + encodeURIComponent(all.find(item => item.projectId === projectId).reportId);
+    if (projectId === channel) link.setAttribute('aria-current', 'page');
+    switcher[0].append(link);
+  }
+  byId('topic-days').replaceChildren(...switcher, ...rounds.slice(0, 14).map(item => {
     const [label, tone] = topicStatus(item);
     const chip = node('a', undefined, 'topic-day ' + tone);
     chip.href = '#/topics/' + encodeURIComponent(item.reportId);
@@ -1502,6 +1514,7 @@ function renderTopics(reportId) {
     return chip;
   }));
   const pick = byId('topic-day-pick');
+  pick.dataset.project = channel ?? '';
   if (rounds.length) { pick.min = topicDay(rounds.at(-1)); pick.max = topicDay(rounds[0]); }
   if (report && document.activeElement !== pick) pick.value = topicDay(report);
   if (!report) {
@@ -1573,7 +1586,8 @@ function renderTopics(reportId) {
   byId('topics-records').onclick = () => openWorkspaceInspector({ taskRef: round.taskRef }, '这轮选题的会话与收录');
 }
 byId('topic-day-pick').onchange = event => {
-  const day = event.target.value, round = topicReports().find(item => topicDay(item) === day);
+  const day = event.target.value, channel = event.target.dataset.project;
+  const round = topicReports().find(item => topicDay(item) === day && (!channel || item.projectId === channel));
   if (round) location.hash = '#/topics/' + encodeURIComponent(round.reportId);
   else if (day) notice('这天没有选题。');
 }
@@ -2129,9 +2143,11 @@ function stuckReason(detail) {
 }
 
 const jobSteps = ['交代', '执行', '验收测试', '等你验收', '完成'];
+// A shelved job ('closed') never reached 完成, so it gets no step at all rather than a finished bar.
 function jobProgress(state) {
-  const at = { offered: 0, unverified: 2, review: 3, done: 5, closed: 5 }[state] ?? 1;
-  return { at, stuck: ['blocked', 'interrupted', 'unknown_start'].includes(state) };
+  if (state === 'closed') return { at: -1, stuck: false, shelved: true };
+  const at = { offered: 0, unverified: 2, review: 3, done: 5 }[state] ?? 1;
+  return { at, stuck: ['blocked', 'interrupted', 'unknown_start'].includes(state), shelved: false };
 }
 
 function pipelineSteps(target, steps, at, stuck) {
@@ -2144,10 +2160,27 @@ function pipelineSteps(target, steps, at, stuck) {
   return target;
 }
 
+// The overview carries only the newest deliveries across all projects, so a project page also reads its own.
+// Anything in the overview is newer than anything it left out, so its rows (the freshest) come first.
+const projectDeliveries = new Map();
+const projectDeliveriesMs = 30_000;
+function loadProjectDeliveries(projectId) {
+  const cached = projectDeliveries.get(projectId);
+  if (cached && (cached.loading || Date.now() - cached.at < projectDeliveriesMs)) return;
+  const entry = { at: Date.now(), list: cached?.list ?? [], loading: true };
+  projectDeliveries.set(projectId, entry);
+  const session = generation;
+  request('/v1/engineering?projectId=' + encodeURIComponent(projectId))
+    .then(result => { entry.list = result.deliveries ?? []; })
+    .catch(() => { /* the overview still shows what it has; the next visit retries */ })
+    .finally(() => { entry.loading = false; entry.at = Date.now(); if (session === generation && selectRoute().projectId === projectId) render(); });
+}
 function projectFacts(projectId) {
   const project = projects().find(item => item.id === projectId);
   const found = (snapshot.discovery?.projects ?? []).find(item => item.registeredProjectId === projectId);
-  const deliveries = (snapshot.engineering?.deliveries ?? []).filter(item => item.projectId === projectId);
+  const recent = (snapshot.engineering?.deliveries ?? []).filter(item => item.projectId === projectId);
+  const seen = new Set(recent.map(item => item.reportId));
+  const deliveries = [...recent, ...(projectDeliveries.get(projectId)?.list ?? []).filter(item => !seen.has(item.reportId))];
   const jobs = (snapshot.team?.jobs ?? []).filter(item => item.projectId === projectId);
   const brief = (snapshot.briefs?.briefs ?? []).find(item => item.projectId === projectId);
   const delivery = deliveries[0], job = delivery ? jobs.find(item => item.id === delivery.reportId) : jobs[0];
@@ -2169,14 +2202,18 @@ function renderProjectJob({ delivery, job }) {
   if (!delivery && !job) { box.replaceChildren(node('p', '还没有工单。跟秘书说要做什么就行。', 'muted')); return; }
   const goal = delivery?.goal ?? job.goal, state = job?.state ?? delivery.state;
   const progress = jobProgress(state);
-  const reason = job?.detail && progress.stuck ? stuckReason(job.detail) : '';
+  // The team job carries the failure in the Owner's words; without one, the delivery's own record says why.
+  const failure = job?.detail || delivery?.waitReason || delivery?.lastAttempt?.evidence?.reason || delivery?.evidence?.reason
+    || delivery?.lastAttempt?.evidence?.output || '';
+  const reason = failure && progress.stuck ? stuckReason(failure) : '';
   const items = [node('h3', headline(goal, 80))];
   if (headline(goal, 80) !== goal) { const full = node('details', undefined, 'order-text'); full.append(node('summary', '工单原文'), node('p', goal)); items.push(full); }
-  items.push(pipelineSteps(node('ol', undefined, 'article-pipeline'), jobSteps, progress.at, progress.stuck ? '卡住了' : ''));
+  if (progress.shelved) items.push(node('p', '已搁置，没有验收。', 'muted'));
+  else items.push(pipelineSteps(node('ol', undefined, 'article-pipeline'), jobSteps, progress.at, progress.stuck ? '卡住了' : ''));
   if (reason) {
     const stuck = node('div', undefined, 'project-stuck-box');
     stuck.append(node('p', '卡在：' + reason, 'project-stuck'));
-    const full = humanize(String(job.detail));
+    const full = humanize(String(failure));
     if (full.trim() !== reason) { const more = node('details'); more.append(node('summary', '完整原因'), node('pre', full, 'evidence-text')); stuck.append(more); }
     items.push(stuck);
   }
@@ -2228,7 +2265,8 @@ function renderProjectJob({ delivery, job }) {
   for (const summary of box.querySelectorAll('details > summary')) if (opened.has(summary.textContent)) summary.parentElement.open = true;
 }
 
-const projectPrefix = title => '关于项目「' + title + '」：';
+// The id keeps two projects with the same title apart, for the thread and for the secretary.
+const projectPrefix = (title, projectId) => '关于项目「' + title + '」（' + projectId + '）：';
 // An unsent instruction belongs to the page it was typed on: moving to another project or idea clears it,
 // so it can never be sent under the wrong name.
 function scopeComposer(formId, sayId, target) {
@@ -2241,6 +2279,7 @@ function scopeComposer(formId, sayId, target) {
 
 function renderProject(projectId) {
   scopeComposer('project-talk', 'project-say', projectId ?? '');
+  if (projectId) loadProjectDeliveries(projectId);
   const facts = projectFacts(projectId), { project, found, deliveries, delivery, job, brief, title } = facts;
   byId('project-title').textContent = title;
   const meta = byId('project-meta');
@@ -2308,11 +2347,14 @@ function renderProject(projectId) {
   sessions.replaceChildren(...items);
 
   byId('project-records').onclick = () => openWorkspaceInspector({ projectId }, title + ' · 后台记录');
-  const prefix = projectPrefix(title);
-  const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith(prefix)).slice(-3);
+  const prefix = projectPrefix(title, projectId);
+  // Messages sent before the id was added name the title only; they still belong here when no other project has it.
+  const legacy = '关于项目「' + title + '」：';
+  const unique = projects().filter(item => item.title === title).length === 1;
+  const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith(prefix) || unique && message.text.startsWith(legacy)).slice(-3);
   byId('project-thread').replaceChildren(...said.map(message => {
     const turn = node('div', undefined, 'article-turn');
-    turn.append(node('p', message.text.slice(prefix.length), 'mine'));
+    turn.append(node('p', message.text.slice(message.text.startsWith(prefix) ? prefix.length : legacy.length), 'mine'));
     if (message.state === 'thinking') turn.append(node('p', '秘书在处理…', 'muted'));
     else if (message.reply) turn.append(markdown(message.reply, 'theirs'));
     return turn;
@@ -2604,7 +2646,8 @@ function renderLabTalk(idea) {
   const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith('关于想法「') && message.text.includes('（' + idea.id + '）：')).slice(-3);
   byId('lab-thread').replaceChildren(...said.map(message => {
     const turn = node('div', undefined, 'article-turn');
-    turn.append(node('p', message.text.slice(message.text.indexOf('）：') + 2), 'mine'));
+    const marker = '（' + idea.id + '）：';
+    turn.append(node('p', message.text.slice(message.text.indexOf(marker) + marker.length), 'mine'));
     if (message.state === 'thinking') turn.append(node('p', '秘书在处理…', 'muted'));
     else if (message.reply) turn.append(markdown(message.reply, 'theirs'));
     return turn;
@@ -3414,7 +3457,8 @@ bindForm('topics-talk', async (form, session) => {
 bindForm('project-talk', async (form, session) => {
   const say = byId('project-say').value.trim();
   if (!say) return;
-  const text = projectPrefix(projectFacts(selectRoute().projectId).title) + say;
+  const projectId = selectRoute().projectId;
+  const text = projectPrefix(projectFacts(projectId).title, projectId) + say;
   const messageId = stableRequestId(form, { text }, 'message');
   const result = await post('/v1/secretary/messages', { text, messageId });
   if (session !== generation) return;
@@ -3576,7 +3620,7 @@ byId('disconnect').onclick = () => {
   token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; articleDraft = undefined; failed = false;
   workspaceFormSnapshot=undefined;workspaceInspector=undefined;workspaceReadSequence++;
   teamProfileId = undefined; teamRenderKey = undefined; labDetail = undefined; labDetailTask = undefined;
-  labDetailKey = undefined; labRequestedId = undefined; labCapture = undefined; employeeMemoryKey = undefined; employeeMemories.clear(); employeeMemoryRequests.clear();
+  labDetailKey = undefined; labRequestedId = undefined; labCapture = undefined; employeeMemoryKey = undefined; employeeMemories.clear(); employeeMemoryRequests.clear(); projectDeliveries.clear();
   clearTimeout(chatPoll);
   chatPoll = undefined;
   ownText.clear();

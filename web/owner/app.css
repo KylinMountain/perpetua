@@ -561,6 +561,9 @@ a.button-link:hover { border-color:var(--accent); color:var(--accent) }
 .sidebar a.sub-link { padding-left:40px; font-size:13px }
 .topic-days { display:flex; align-items:stretch; gap:10px; margin:4px 0 20px }
 .topic-days-row { display:flex; gap:8px; overflow-x:auto; flex:1; padding-bottom:4px }
+.topic-channels { flex:none; display:grid; gap:4px; align-content:center; padding-right:10px; border-right:1px solid var(--line) }
+.topic-channel { font-size:13px; color:var(--muted); text-decoration:none }
+.topic-channel[aria-current] { color:var(--ink); font-weight:600 }
 .topic-day { flex:none; display:grid; gap:2px; min-width:86px; padding:8px 12px; border:1px solid var(--line); border-radius:10px; background:var(--surface); color:var(--ink); text-decoration:none }
 .topic-day strong { font-size:13px; font-weight:600 }
 .topic-day small { font-size:11.5px; color:var(--muted) }
