@@ -51,7 +51,7 @@ The Owner comes here to see what the content team is doing and what waits on the
 | # | Problem | Fix |
 |---|---------|-----|
 | E1 | Every employee shows "0 项研发在办", including the content team, who never take engineering jobs. | Show open work only when there is some, and call it 工单. |
-| E2 | The page offers an "授权并派单" form. The agreed model is that the Owner gives work through the secretary. | Later: decide with the Owner whether this form stays. |
+| E2 | The page offers an "授权并派单" form. The agreed model is that the Owner gives work through the secretary. | Removed. The Owner tells the secretary who does what; the secretary can name an employee, a check and a writing handoff. |
 
 ## 设置 · 项目
 
@@ -65,8 +65,4 @@ Already reworked on 2026-12-04/05 (own pages, pictures, layout preview, day stri
 
 ## Done in this pass
 
-S1–S4, D1–D5, O1–O3, L1–L5, E1, P1.
-
-## Left for later
-
-- E2: the direct dispatch form on employee pages.
+S1–S4, D1–D5, O1–O3, L1–L5, E1–E2, P1.

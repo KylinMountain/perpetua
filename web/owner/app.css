@@ -191,7 +191,6 @@ button.small { padding:4px 10px; font-size:13px }
 .default-recipient label { display:grid; grid-template-columns:9em minmax(160px,1fr); align-items:center; gap:10px; flex:1 }
 .default-recipient select { width:100% }
 #employee-detail, #employee-profile, #team-memory { margin-top:18px }
-#employee-assignment { margin-top:20px; border-top:1px solid var(--line); padding-top:16px }
 #employee-review-work { display:grid; gap:10px; margin-top:20px }
 #employee-review-work input { max-width:100%; display:block; margin-top:8px }
 #lab-access { margin:16px 0; color:var(--muted); font-size:13px }

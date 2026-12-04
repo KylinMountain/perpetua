@@ -554,7 +554,7 @@ function render() {
   count('ops', Object.values(channels).filter(channel => channel.available).length);
   count('lab', ideas?.filter(idea => idea.convertedProjectId === null).length);
   if (page === 'secretary') renderSecretary(active);
-  if (page === 'employees') renderTeam(activeDevelopment);
+  if (page === 'employees') renderTeam();
   if (page === 'dev') {
     renderDepartmentTeam('dev-team', 'engineering');
     renderDevelopment(engineering, activeDevelopment);
@@ -706,7 +706,7 @@ function jobActions(job) {
   return [card];
 }
 
-function renderTeam(active) {
+function renderTeam() {
   const people = snapshot.team?.employees ?? [];
   const jobs = snapshot.team?.jobs ?? [];
   const selected = people.find(item => item.id === selectRoute().employeeId);
@@ -718,11 +718,6 @@ function renderTeam(active) {
     return row;
   }), '暂无员工。');
   byId('employee-detail').hidden = !selected;
-  const key = selected?.id || 'none';
-  if (byId('employee-assignment').dataset.employee !== key) {
-    byId('employee-assignment').dataset.employee = key;
-    byId('employee-assignment').reset();
-  }
   byId('employee-memory-panel').hidden = !selected;
   if (!selected) return;
   byId('employee-title').textContent = selected.name || '待补档案';
@@ -754,12 +749,6 @@ function renderTeam(active) {
     const link = node('a', '查看探索工单'); link.href = '#/lab/' + idea.id; row.append(link); assignments.push(row);
   }
   fill('employee-jobs',assignments,'暂无工单。');
-  byId('employee-assignment').hidden = !hasRole(selected, 'engineer') || selected.status !== 'active';
-  projectOptions('assignment-project', active.filter(project => project.responsibility && project.departmentStatus?.stoppedAt == null), '选择已授权项目');
-  projectOptions('assignment-editor',availablePeople('editor').map(p => ({ id:p.id,title:p.name })), '仅交付研发成果');
-  projectOptions('assignment-content-project', projects().filter(p => p.state === 'active' && p.departmentStatus?.department === 'operations'
-    && p.departmentStatus.stoppedAt == null), '选择运营项目');
-  byId('assignment-editor').onchange();
   renderIndependentReviews(selected);
   renderMemberWorkRequests(selected);
   renderEmployeeMemories(selected.id, 'employee-memory-list');
@@ -787,32 +776,6 @@ byId('employee-profile').onsubmit = async event => {
     render();
     notice('员工档案已保存。');
   } catch (error) { if (session === generation) notice(error.message, true); }
-  finally { if (session === generation) submit.disabled = false; }
-};
-
-byId('assignment-editor').onchange = () => {
-  const chosen = Boolean(byId('assignment-editor').value);
-  byId('assignment-content-target').hidden = !chosen;
-  byId('assignment-content-project').required = chosen;
-};
-
-byId('employee-assignment').onsubmit = async event => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const check = form.elements.check.value.trim();
-  const payload = { projectId: byId('assignment-project').value, employeeId: selectRoute().employeeId,
-    goal: form.elements.goal.value.trim(), session: { mode:'new', ...(form.elements.runtime.value ? { tool:form.elements.runtime.value } : {}) },
-    workspace:'auto', ...(check ? { check } : {}),
-    ...(byId('assignment-editor').value ? { editorial:{ employeeId:byId('assignment-editor').value,projectId:byId('assignment-content-project').value } } : {}) };
-  const operationId = stableRequestId(form, payload);
-  const session = generation;
-  const submit = form.querySelector('button'); submit.disabled = true;
-  try {
-    await mutation('/v1/engineering/dispatch', { ...payload, operationId }, '工单已提交，具名成员按授权范围执行。');
-    if (session !== generation) return;
-    form.reset();
-    delete form.dataset.requestPayload;
-  } catch (error) { if (session === generation) notice(error.message,true); }
   finally { if (session === generation) submit.disabled = false; }
 };
 
@@ -3597,7 +3560,7 @@ byId('disconnect').onclick = () => {
     'dev-team','ops-team','lab-team','lab-detail','lab-policies','lab-access','lab-policy-project','lab-thread','lab-chips']) byId(id).replaceChildren();
   delete byId('employee-review-work').dataset.employee;
   delete byId('employee-transfer-work').dataset.employee;
-  for (const id of ['team-list', 'employee-title', 'employee-description', 'employee-jobs', 'assignment-project', 'secretary-feed', 'secretary-memory', 'notification-deliveries', 'topic-pool', 'today', 'running', 'projects', 'idle-list', 'quiet-list', 'dev-summary', 'dev-rules', 'engineering-project', 'ops-work', 'ops-publications', 'article-link-draft', 'channels',
+  for (const id of ['team-list', 'employee-title', 'employee-description', 'employee-jobs', 'secretary-feed', 'secretary-memory', 'notification-deliveries', 'topic-pool', 'today', 'running', 'projects', 'idle-list', 'quiet-list', 'dev-summary', 'dev-rules', 'engineering-project', 'ops-work', 'ops-publications', 'article-link-draft', 'channels',
     'ops-pending', 'fixture-pending', 'published', 'reach', 'article-windows', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'call-limits', 'machine-status', 'publish-hosts',
     'wechat-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'idle-summary', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';

@@ -298,7 +298,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.deepEqual(errors, []);
 });
 
-test('Owner manages the default team in Settings, directly assigns a named employee and preserves delivery review', { skip: !playwrightModule }, async t => {
+test('Owner manages the default team in Settings, sees a named employee work and preserves delivery review', { skip: !playwrightModule }, async t => {
   const { chromium } = await import(playwrightModule);
   const { EngineeringDelivery } = await import('../dist/core/engineering-delivery.js');
   const { EngineeringPatrol } = await import('../dist/core/engineering.js');
@@ -344,19 +344,14 @@ test('Owner manages the default team in Settings, directly assigns a named emplo
   await page.getByRole('button',{name:'保存成员档案'}).click();
   await page.locator('#settings-team-list').getByRole('link',{name:'小林',exact:true}).click();
   await page.locator('#employee-title').getByText('小林',{exact:true}).waitFor();
-  await page.locator('#assignment-project').selectOption('demo');
-  await page.getByLabel('验收后写稿').selectOption(editor);
-  await page.getByLabel('写稿项目').selectOption('content');
-  await page.getByLabel('交付目标').fill('修复导出');
-  const sent = page.waitForRequest(request => request.url().endsWith('/v1/engineering/dispatch'));
-  await page.getByRole('button',{name:'授权并派单'}).click();
-  const submitted = (await sent).postDataJSON();
-  assert.equal(submitted.employeeId,engineer);
-  assert.deepEqual(submitted.session,{mode:'new'});
-  assert.ok(submitted.operationId);
+  // Work is given through the secretary; the employee page has no dispatch form.
+  assert.equal(await page.getByRole('button',{name:'授权并派单'}).count(),0);
+  const dispatched = await delivery.dispatch({ projectId:'demo', employeeId:engineer, goal:'修复导出', session:{mode:'new'}, workspace:'auto',
+    operationId:'dispatch-export', editorial:{ employeeId:editor, projectId:'content' } });
+  assert.equal(dispatched.status,'queued');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await page.locator('#employee-jobs').getByText(/待接单/).waitFor();
-  assert.equal(await page.locator('#approval[open]').count(),0,'explicit Owner submit directly dispatches the frozen scope');
-  const job = delivery.team.overview().jobs[0];
+    const job = delivery.team.overview().jobs[0];
   await delivery.next();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   const card = page.locator('#employee-jobs');
