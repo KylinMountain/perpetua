@@ -10,6 +10,7 @@ import {Storage} from '../dist/core/storage.js';
 import {Governance} from '../dist/core/governance.js';
 import {EmployeeTeam} from '../dist/core/employee-team.js';
 import {WorkspaceRegistry,WorkspaceRegistryError} from '../dist/core/workspace-registry.js';
+import {preservedAgentCall} from '../dist/core/content-session.js';
 import {historicalDatabase,currentSchemaVersion} from './helpers/historical-storage.mjs';
 
 const hash=value=>createHash('sha256').update(value).digest('hex');
@@ -326,4 +327,58 @@ test('a task-scoped overview does not present unrelated employee spaces and proj
   const scoped=f.registry.overview({sessionRef:first.session.id});assert.deepEqual(scoped.workspaces.map(item=>item.projectId),['a']);
   assert.deepEqual(scoped.personalSpaces.map(item=>item.employeeId),[f.person('engineer')]);assert.equal(scoped.projects.length,1);
   assert.equal(f.registry.overview({taskRef:'missing'}).workspaces.length,0);
+});
+
+test('a populated project cannot silently switch to managed storage on first registration',async t=>{
+  const f=await fixture(t),original=await f.project('existing-content','content');
+  await writeFile(join(original,'published.md'),'original authored content');
+  denied(f.registry.configureProject({projectId:'existing-content',kind:'content',expectedVersion:0}),
+    'workspace_migration_required');
+  assert.equal(f.storage.db.prepare('SELECT workspace FROM projects WHERE id=?').get('existing-content').workspace,original);
+  assert.equal(await readFile(join(original,'published.md'),'utf8'),'original authored content');
+  const registered=ready(f.registry.configureProject({projectId:'existing-content',kind:'content',path:original,expectedVersion:0})).workspace;
+  const target=join(f.dataDirectory,'projects','existing-content');
+  const migrated=ready(f.registry.migrateProject({projectId:'existing-content',expectedVersion:registered.version,
+    operationId:'explicit-content-migration',destination:target,mode:'copy'}));
+  assert.equal(migrated.workspace.path,target);
+  assert.equal(await readFile(join(target,'published.md'),'utf8'),'original authored content');
+  assert.equal(f.registry.resolveProjectPath('existing-content',join(original,'published.md')),join(target,'published.md'));
+});
+
+test('a Git-backed content project stores private prompts and inputs outside its checkout',async t=>{
+  const f=await fixture(t),root=await f.project('git-content','content'),editor=f.person('editor');
+  execFileSync('git',['init','--quiet',root]);
+  const secret='NEVER_COMMIT_PERSONAL_EMPLOYEE_MEMORY';
+  const cwd=join(root,'drafts','draft-one');await mkdir(cwd,{recursive:true});
+  const text=await preservedAgentCall({
+    registry:f.registry,
+    session:{operationId:'private-invocation',employeeId:editor,scopeKind:'project',projectId:'git-content',
+      taskRef:'draft:private',executionRef:'private-invocation',attempt:1,backend:'codex',cwd,contextDigest:hash(secret)},
+    relativePath:'draft-history/draft-one',prompt:'Write an article. '+secret,
+    input:{employee:{memories:[secret]},sources:[secret]},
+    admit:invoke=>invoke(()=>{}),
+    invoke:async(_turn,record)=>{record('{"type":"thread.started","thread_id":"private-invocation"}');return 'finished';},
+  });
+  assert.equal(text,'finished');
+  const indexed=f.registry.artifacts({taskRef:'draft:private'});
+  assert.ok(indexed.some(item=>item.relativePath.endsWith('/input.json')));
+  assert.ok(indexed.some(item=>item.relativePath.endsWith('/prompt.txt')));
+  assert.ok(indexed.every(item=>!item.path.startsWith(root+'/')), 'no private session material enters the project checkout');
+  assert.deepEqual((await readdir(cwd)),[]);
+  assert.equal(execFileSync('git',['-C',root,'ls-files','--others','--exclude-standard'],{encoding:'utf8'}),'');
+  const output=indexed.find(item=>item.relativePath.endsWith('/output.txt'));
+  assert.equal(f.registry.readArtifact(output.id).content,'finished');
+});
+
+test('filtered material listings do not eagerly hash content, but explicit reads verify the stored digest',async t=>{
+  const f=await fixture(t);await f.project('first');await f.project('second');
+  const first=f.registry.saveArtifact({operationId:'first-artifact',projectId:'first',storage:'registry',
+    relativePath:'data/secret.txt',content:'original'});
+  const second=f.registry.saveArtifact({operationId:'second-artifact',projectId:'second',storage:'registry',
+    relativePath:'data/other.txt',content:'other'});
+  assert.deepEqual(f.registry.artifacts({projectId:'first'}).map(item=>item.id),[first.id]);
+  assert.deepEqual(f.registry.artifacts({projectId:'second'},1).map(item=>item.id),[second.id]);
+  await writeFile(first.path,'tampered');
+  assert.equal(f.registry.artifacts({projectId:'first'},1).length,1,'metadata refresh remains bounded and does not read full files');
+  assert.equal(f.registry.readArtifact(first.id).status,'denied','an explicit read still checks the full digest');
 });
