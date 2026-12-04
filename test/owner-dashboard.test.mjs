@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,16 +9,29 @@ import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Storage } from '../dist/core/storage.js';
+import { IdeaExploration } from '../dist/core/idea-exploration.js';
 
 // Run with PERPETUA_PLAYWRIGHT_MODULE=playwright and optionally PERPETUA_BROWSER_EXECUTABLE
 // and PERPETUA_SCREENSHOT_DIR after building. The browser tooling is development-only.
 const playwrightModule = process.env.PERPETUA_PLAYWRIGHT_MODULE;
+test('workbench controls have unique DOM targets and preserve legacy employee links without a primary employee tab', async () => {
+  const html = await readFile(new URL('../web/owner/index.html',import.meta.url),'utf8');
+  const source = await readFile(new URL('../web/owner/app.js',import.meta.url),'utf8');
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match=>match[1]);
+  assert.equal(new Set(ids).size,ids.length,'duplicate IDs would route Owner actions to the wrong control');
+  const dynamicIds = new Set(['lab-view-version']);
+  for (const [,id] of source.matchAll(/\bbyId\('([^']+)'\)/g)) assert.ok(ids.includes(id) || dynamicIds.has(id),'missing control: ' + id);
+  const sidebar = html.match(/<nav class="sidebar"[\s\S]*?<\/nav>/)[0];
+  assert.equal(sidebar.includes('href="#/employees"'),false);
+  assert.ok(html.includes('href="#/settings/team"'));
+  assert.ok(html.includes('id="employees"'),'old employee links retain a real route');
+});
 test('desktop v2 renders every route and preserves the local Owner approval flows', { skip: !playwrightModule }, async t => {
   const { chromium } = await import(playwrightModule);
   const storage = await Storage.open(':memory:');
   const kernel = new Governance(storage);
   const token = 'fixture-desktop-v2-control';
-  const config = { ownerId: 'owner', token };
+  const config = { ownerId: 'owner', token, exploration: new IdeaExploration(storage.db,kernel) };
   const server = controlServer(kernel, config);
   const out = process.env.PERPETUA_SCREENSHOT_DIR;
   if (out) await mkdir(out, { recursive: true });
@@ -285,7 +298,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.deepEqual(errors, []);
 });
 
-test('Owner assigns a named employee from the roster and reviews their delivery', { skip: !playwrightModule }, async t => {
+test('Owner manages the default team in Settings, directly assigns a named employee and preserves delivery review', { skip: !playwrightModule }, async t => {
   const { chromium } = await import(playwrightModule);
   const { EngineeringDelivery } = await import('../dist/core/engineering-delivery.js');
   const { EngineeringPatrol } = await import('../dist/core/engineering.js');
@@ -297,9 +310,10 @@ test('Owner assigns a named employee from the roster and reviews their delivery'
   t.after(() => rm(directory, { recursive: true, force: true }));
   g.command(owner, { version: 1, projectId: 'demo', type: 'CreateProject', commandId: 'create',
     payload: { title: '导出工具', workspace: directory } });
-  storage.db.exec("UPDATE projects SET state='active' WHERE id='demo'");
   const delivery = new EngineeringDelivery(storage.db,g,owner,(kind = 'codex') => ({ kind, bin: 'fixture' }), undefined,
-    async (_agent,_workspace,_prompt,_signal,_record,turn) => { turn.started(); return '已提交导出修复'; });
+    async (_agent,workspace,_prompt,_signal,_record,turn) => { turn.started(); await writeFile(join(workspace,'result.txt'),'已提交导出修复'); return '已提交导出修复'; });
+  assert.equal(g.command(owner,{version:1,projectId:'demo',type:'ActivateCharter',commandId:'activate',expectedVersion:1,
+    payload:{purpose:'交付可靠的导出工具',reportIntervalMs:60000}}).verdict,'allow');
   const patrol = new EngineeringPatrol(storage.db,g,owner,{ discover: async () => [], delivery });
   const { Operations } = await import('../dist/core/operations.js');
   const operations = new Operations(storage.db,g,owner,{});
@@ -319,22 +333,30 @@ test('Owner assigns a named employee from the roster and reviews their delivery'
   await page.goto('http://127.0.0.1:' + server.address().port + '/');
   await page.locator('#token').fill(token);
   await page.locator('#connect button').click();
-  await page.getByRole('link',{name:'员工',exact:true}).click();
+  assert.equal(await page.locator('.sidebar a[href="#/employees"]').count(),0);
+  await page.locator('.sidebar a[href="#/settings"]').click();
+  await page.locator('.settings-tabs a[href="#/settings/team"]').click();
+  const engineer = delivery.team.resolveRecipient({role:'engineer'}).employeeId;
+  assert.equal(delivery.team.overview().teams.length,3);
+  await page.locator('#settings-team-list .member-row').filter({has:page.locator('a[href="#/employees/' + engineer + '"]')}).getByRole('button',{name:'编辑档案'}).click();
   await page.getByLabel('姓名').fill('小林');
   await page.getByLabel('工作指令').fill('先复现问题');
-  await page.getByRole('button',{name:'保存员工'}).click();
-  await page.getByRole('heading',{name:'小林'}).waitFor();
+  await page.getByRole('button',{name:'保存成员档案'}).click();
+  await page.locator('#settings-team-list').getByRole('link',{name:'小林',exact:true}).click();
+  await page.locator('#employee-title').getByText('小林',{exact:true}).waitFor();
   await page.locator('#assignment-project').selectOption('demo');
   await page.getByLabel('验收后写稿').selectOption(editor);
   await page.getByLabel('写稿项目').selectOption('content');
   await page.getByLabel('交付目标').fill('修复导出');
-  await page.getByRole('button',{name:'提交派单申请'}).click();
-  await page.locator('#employee-jobs').getByText(/等 Owner 批准/).waitFor();
+  const sent = page.waitForRequest(request => request.url().endsWith('/v1/engineering/dispatch'));
+  await page.getByRole('button',{name:'授权并派单'}).click();
+  const submitted = (await sent).postDataJSON();
+  assert.equal(submitted.employeeId,engineer);
+  assert.deepEqual(submitted.session,{mode:'new'});
+  assert.ok(submitted.operationId);
+  await page.locator('#employee-jobs').getByText(/待接单/).waitFor();
+  assert.equal(await page.locator('#approval[open]').count(),0,'explicit Owner submit directly dispatches the frozen scope');
   const job = delivery.team.overview().jobs[0];
-  const decision = g.command(owner,{ version:1, projectId:'demo', expectedVersion:g.status(owner).find(project => project.id === 'demo').version, commandId:'approve',
-    type:'RecordProjectDirective', payload:{ kind:'choose', sourceReportId:job.id, payload:{ optionId:'continue' } } });
-  assert.equal(decision.verdict,'allow');
-  patrol.applyAnswers();
   await delivery.next();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   const card = page.locator('#employee-jobs');
@@ -359,4 +381,76 @@ test('Owner assigns a named employee from the roster and reviews their delivery'
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await card.getByRole('link',{name:'阿禾'}).click();
   await page.locator('#employee-jobs').getByText('工程复盘 · 修复导出').waitFor();
+});
+
+test('lab capture retries keep their message identity and research commands use the version the Owner opened', {skip:!playwrightModule},async t => {
+  const {chromium} = await import(playwrightModule);
+  const {EngineeringDelivery} = await import('../dist/core/engineering-delivery.js');
+  const storage = await Storage.open(':memory:'); t.after(()=>storage.close());
+  const g = new Governance(storage), owner = 'owner';
+  const delivery = new EngineeringDelivery(storage.db,g,owner,()=>({kind:'codex',bin:'fixture'}));
+  const exploration = new IdeaExploration(storage.db,g);
+  const token = 'fixture-lab-workbench';
+  const server = controlServer(g,{ownerId:owner,token,delivery,exploration}); server.listen(0,'127.0.0.1');
+  await once(server,'listening'); t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const browser = await chromium.launch({executablePath:process.env.PERPETUA_BROWSER_EXECUTABLE}); t.after(()=>browser.close());
+  const page = await browser.newPage({viewport:{width:1440,height:940}}); page.setDefaultTimeout(8000);
+  const errors = []; page.on('pageerror',error=>errors.push(error));
+  await page.goto('http://127.0.0.1:' + server.address().port + '/');
+  await page.locator('#token').fill(token); await page.locator('#connect button').click();
+  await page.locator('.sidebar a[href="#/lab"]').click();
+  await page.locator('#lab-access').getByText(/还没有已授权的实验室项目/).waitFor();
+  const captures = []; let loseReply = true;
+  await page.route('**/v1/lab/capture',async route => {
+    captures.push(route.request().postDataJSON());
+    const reply = await route.fetch();
+    if (loseReply) { loseReply = false; await route.fulfill({status:503,json:{error:'fixture_reply_lost'}}); }
+    else await route.fulfill({response:reply});
+  });
+  await page.locator('#idea').fill('先记下：验证本地导出的可行性');
+  await page.locator('#idea-form button').click();
+  await page.locator('#notice').getByText('fixture_reply_lost').waitFor();
+  await page.locator('#idea-form button').click();
+  await page.locator('#ideas').getByRole('heading',{name:'先记下：验证本地导出的可行性'}).waitFor();
+  assert.equal(captures.length,2); assert.equal(captures[0].messageId,captures[1].messageId);
+  assert.equal(exploration.list(owner).length,1);
+  const ideaId = exploration.list(owner)[0].id;
+  assert.equal(exploration.detail(owner,ideaId).explorations.length,0,'capture alone never authorizes research');
+  const command = (type,payload) => {
+    const version = g.status(owner).find(project=>project.id==='lab')?.version;
+    const result = g.command(owner,{version:1,projectId:'lab',commandId:'lab-'+type,type,payload,...(version ? {expectedVersion:version} : {})});
+    assert.equal(result.verdict,'allow',result.reason);
+  };
+  command('CreateProject',{title:'实验室授权项目',workspace:'/fixture-lab'});
+  command('ActivateCharter',{purpose:'在固定预算内研究不确定性',reportIntervalMs:60000});
+  command('SetBudget',{units:20});
+  command('RecordProjectDirective',{kind:'handover',payload:{department:'lab'}});
+  assert.equal(exploration.configure(owner,{projectId:'lab',weeklyUnits:10,maxConcurrent:1}).status,'configured');
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await page.locator('#ideas a[href="#/lab/' + ideaId + '"]').click();
+  const start = page.locator('#lab-detail form').filter({has:page.getByRole('heading',{name:'授权有限探索',exact:true})});
+  await start.getByLabel('使用哪个已授权实验室项目').selectOption('lab');
+  await start.getByLabel('怎样算完成').fill('读到一手来源，列明事实、反例和未知。');
+  assert.equal(exploration.decide(owner,{ideaId,decisionId:'elsewhere',expectedVersion:1,action:'park',reason:'Owner 在别处暂存'}).status,'decided');
+  const staleRequest = page.waitForRequest(request=>request.url().endsWith('/v1/lab/start'));
+  await start.getByRole('button',{name:'按此范围开始探索'}).click();
+  assert.equal((await staleRequest).postDataJSON().expectedVersion,1,'submit does not fetch and substitute a newer version');
+  await page.locator('#notice').getByText(/想法已变化/).waitFor();
+  assert.equal(exploration.detail(owner,ideaId).explorations.length,0);
+  await page.getByRole('button',{name:'打开最新版本'}).click();
+  await page.locator('#lab-view-version').getByText(/已打开版本 2/).waitFor();
+  const observation = page.locator('#lab-detail form').filter({has:page.getByRole('heading',{name:'补充新证据',exact:true})});
+  await observation.getByLabel('证据内容与来源').fill('来源：本地样例。已核对导出支持两种嵌套表格。');
+  await observation.getByRole('button',{name:'保存这条证据'}).click();
+  const resume = page.locator('#lab-detail form').filter({has:page.getByRole('heading',{name:'明确恢复这个想法',exact:true})});
+  await resume.getByLabel('恢复依据').fill('有了新的本地样例，授权重新明确研究范围。');
+  await resume.getByRole('button',{name:'恢复探索意图'}).click();
+  await page.locator('#lab-view-version').getByText(/已打开版本 3/).waitFor();
+  await start.getByLabel('使用哪个已授权实验室项目').selectOption('lab');
+  await start.getByLabel('怎样算完成').fill('列出已核实事实、反例和未知。');
+  const accepted = page.waitForResponse(response=>response.url().endsWith('/v1/lab/start') && response.status()===200);
+  await start.getByRole('button',{name:'按此范围开始探索'}).click(); await accepted;
+  await page.locator('#lab-detail').getByText(/最多 3 次执行/).waitFor();
+  assert.equal(exploration.detail(owner,ideaId).explorations.length,1);
+  assert.deepEqual(errors,[]);
 });

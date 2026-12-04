@@ -14,6 +14,7 @@ import { localFixtureNode } from '../dist/core/local-placement.js';
 import { Storage } from '../dist/core/storage.js';
 import { FixtureVerifier, readCodexSnapshot, recoverModelTextCompletions } from '../dist/core/runtime.js';
 import { assessCodexQuota, parseCodexQuota } from '../dist/core/codex-quota.js';
+import { captureDatabase, rebuildHistoricalDatabase } from './helpers/historical-storage.mjs';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
 const goal = { goalId: 'inspect', title: 'Inspect', baseline: 'Pending', target: 'Verified',
@@ -141,42 +142,15 @@ test('a Codex cost line links to metered evidence once and keeps its link across
   assert.equal(kernel.finance('other-owner', 0).length, 0);
 
   const originalTimestamp = storage.db.prepare('SELECT applied_at FROM schema_migrations WHERE version=40').get().applied_at;
-  storage.db.exec(`DROP TABLE secretary_notification_attempts;
-    DROP TABLE secretary_notification_deliveries;
-    DROP TABLE engineering_delivery_attempts;
-    DROP TABLE article_window_specs;
-    DROP TABLE article_publication_evidence;
-    DROP TABLE content_reviews;
-    DROP TABLE operations_draft_jobs;
-    DROP TABLE secretary_feed;
-    DROP TABLE secretary_preferences;
-    DROP TABLE project_directives;
-    DROP TABLE department_report_receipts;
-    DROP TABLE department_reports;
-    DROP TABLE project_department;
-    DROP TABLE project_session_pins;
-    DROP TABLE workspace_settings;
-    DROP TABLE wechat_reach_reports;
-    DROP TABLE wechat_read_backfills;
-    DROP TABLE engineering_stalls;
-    ALTER TABLE employees DROP COLUMN name; ALTER TABLE employees DROP COLUMN department;
-    ALTER TABLE employees DROP COLUMN instructions; ALTER TABLE employees DROP COLUMN preferred_runtime;
-    DROP TABLE article_windows; DROP TABLE article_links; DROP TABLE engineering_editorial_handoffs; DROP TABLE engineering_attempt_history; DROP TABLE engineering_delivery; DROP TABLE engineering_scopes; DROP TABLE draft_approvals; DROP TABLE department_call_limits; DROP TABLE department_calls; DROP TABLE secretary_sessions;
-    DROP TABLE secretary_notifications;
-    DROP TABLE secretary_brief_notes;
-    DROP TABLE secretary_messages;
-    DROP TABLE engineering_patrol;
-    DROP TABLE operations_publications;
-    DROP TABLE operations_publish_hosts;
-    DROP TABLE hosts;
-    DROP TABLE agent_assignments;
-    DROP TABLE operations_drafts;
-    DROP TABLE topic_rounds;
-    DROP TABLE operations_schedules;
-    DROP TABLE reading_signals;
-    DELETE FROM schema_migrations WHERE version>=38 AND version<>40;
-    UPDATE schema_migrations SET version=38 WHERE version=40`);
+  const historicalData = captureDatabase(storage.db);
   storage.close();
+  // The Codex preview shipped the main v40 finance SQL in its own migration slot 38.
+  // Build that actual historical schema instead of deleting a subset of today's columns and tables.
+  const preview = await rebuildHistoricalDatabase(path, 38, historicalData,
+    { migrationVersions: [...Array.from({ length: 37 }, (_, index) => index + 1), 40] });
+  assert.equal(preview.prepare("SELECT 1 FROM pragma_table_info('employees') WHERE name='role'").get(), undefined);
+  assert.equal(preview.prepare('SELECT applied_at FROM schema_migrations WHERE version=38').get().applied_at, originalTimestamp);
+  preview.close();
   storage = await Storage.open(path);
   const upgraded = new Governance(storage, { now: () => 1_000 });
   assert.equal(storage.db.prepare('SELECT applied_at FROM schema_migrations WHERE version=40').get().applied_at, originalTimestamp);

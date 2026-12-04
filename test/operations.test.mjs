@@ -116,6 +116,79 @@ test('a topic round turns the latest unplanned day into an operations decision a
   assert.deepEqual(broken.kernel.departmentReports('owner', 0).map(item => item.kind), ['blocked']);
 });
 
+test('topic rounds use the named channel operator runtime, instructions and current project memory',async t=>{
+  const {operations,config,clock,prompts,command}=await setup(t);
+  const team=operations.team, operator=team.resolveRecipient({role:'channel_operator'}).employee;
+  assert.ok(team.save({id:operator.id,name:'选题同事',department:'operations',role:'channel_operator',runtime:'codex',instructions:'先查来源，再确认读者'}));
+  assert.equal(command('CreateProject',{title:'私有项目',workspace:'/private-channel'},'private-channel').verdict,'allow');
+  const memory={employeeId:operator.id,sourceRef:'channel:test',sourceDigest:'a'.repeat(64),validUntil:clock.value+86_400_000};
+  assert.equal(team.memories.record({...memory,memoryId:'relevant',projectId:'wechat',text:'本项目读者需要清晰的操作步骤'}).status,'recorded');
+  assert.equal(team.memories.record({...memory,memoryId:'private',projectId:'private-channel',text:'其它项目的秘密选题'}).status,'recorded');
+  const actual=[];
+  config.agentFor=(_step,preferred)=>({kind:preferred ?? 'claude',bin:'fixture'});
+  config.runAgent=async(agent,prompt)=>{actual.push(agent.kind);prompts.push(prompt);return topics(promptRefs(prompt));};
+  operations.pushSignals({signals:[signal('named-1','2026-11-25T01:00:00Z'),signal('named-2','2026-11-24T01:00:00Z')]});
+  await operations.topicRound('wechat','2026-11-25');
+  assert.equal(actual[0],'codex'); assert.match(prompts[0],/选题同事/); assert.match(prompts[0],/先查来源，再确认读者/);
+  assert.match(prompts[0],/本项目读者需要清晰的操作步骤/); assert.doesNotMatch(prompts[0],/其它项目的秘密选题/);
+  const first=operations.overview().topicRounds[0];
+  assert.deepEqual([first.operatorEmployeeId,first.operatorName,first.operatorRuntime],[operator.id,'选题同事','codex']);
+  assert.ok(team.memories.withdraw({employeeId:operator.id,memoryId:'relevant'}));
+  await operations.topicRound('wechat','2026-11-24');
+  assert.doesNotMatch(prompts[1],/本项目读者需要清晰的操作步骤/);
+  assert.equal(operations.overview().channelActions[0].snapshot.memories.length,0);
+});
+
+test('a disabled channel default cannot start topics or be bypassed after asynchronous quota admission',async t=>{
+  let operations,checks=0;
+  const context=await setup(t,{checkQuota:async()=>{
+    checks++;
+    const employee=operations.team.resolveRecipient({role:'channel_operator'}).employee;
+    assert.equal(operations.team.setStatus({employeeId:employee.id,status:'suspended',expectedVersion:employee.version}).status,'updated');
+  }});
+  operations=context.operations;
+  operations.pushSignals({signals:[signal('disabled-channel','2026-11-25T01:00:00Z')]});
+  assert.equal((await operations.topicRound('wechat')).status,'unparsed');
+  assert.equal(checks,1); assert.equal(context.prompts.length,0); assert.equal(operations.overview().channelActions.length,0);
+  operations.team.save({name:'其它渠道同事',department:'operations',role:'channel_operator',runtime:'claude',instructions:''});
+  assert.equal((await operations.topicRound('wechat')).status,'unavailable','an inactive configured default is not silently replaced');
+  operations.setSchedule('wechat','08:00');
+  assert.equal(await operations.runDueRounds(),false);
+  assert.equal(operations.overview().schedules[0].lastRunDay,null); assert.equal(checks,1);
+});
+
+test('draft upload and existing followup retain named channel ownership while legacy rows stay unrecorded',async t=>{
+  const uploads=[];
+  const {operations,storage,kernel,clock,choose}=await setup(t,{
+    runWriter:async(_writer,directory)=>{await writeFile(join(directory,'final.md'),'# 渠道稿件');await writeFile(join(directory,'final.wx.html'),'<p>渠道稿件</p>');return '{"title":"渠道稿件"}';},
+    runPublish:async(...args)=>{uploads.push(args);return {mediaId:'named-channel-media',images:0};},
+  });
+  storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','channel-host','渠道主机','',1)").run();
+  assert.equal(operations.setPublishHost('wechat','channel-host'),'ok');
+  operations.pushSignals({signals:[signal('channel-upload','2026-11-25T01:00:00Z')]});
+  const round=await operations.topicRound('wechat'); assert.equal(choose(round.report.reportId,'topic-1').verdict,'allow');
+  await operations.writeChosenDrafts();
+  assert.equal(choose(kernel.departmentReports('owner',0).at(-1).reportId,'publish').verdict,'allow');
+  const employeeId=operations.team.resolveRecipient({role:'channel_operator'}).employeeId;
+  const status=value=>operations.team.setStatus({employeeId,status:value,expectedVersion:operations.team.employee(employeeId).version});
+  status('suspended'); assert.equal(await operations.publishApproved(),false); assert.equal(uploads.length,0);
+  status('active'); assert.equal(await operations.publishApproved(),true); assert.equal(uploads.length,1);
+  const publication=operations.overview().publications[0];
+  assert.deepEqual([publication.operatorEmployeeId,publication.operatorRuntime],[employeeId,'wechat-publish']);
+  const subject={projectId:'wechat',draftId:publication.draftId,accountId:'named-account',articleId:'321_1'};
+  assert.ok(operations.followup.link({...subject,publishedAt:clock.value,cohort:'news',windowPolicy:'elapsed',
+    evidence:manualEvidence(subject,clock.value,'named-channel-media')}));
+  clock.value+=6*3_600_000;
+  status('suspended'); assert.equal(await operations.followup.due(),false);
+  assert.equal(operations.overview().reviews.find(row=>row.hours===6).state,'pending');
+  status('active'); assert.equal(await operations.followup.due(),true);
+  const reviewed=operations.overview().reviews.find(row=>row.hours===6);
+  assert.deepEqual([reviewed.operatorEmployeeId,reviewed.operatorRuntime,reviewed.state],[employeeId,'article-followup','missing']);
+  storage.db.prepare('INSERT INTO article_links VALUES (?,?,?,?,?,?,?,?)').run('owner','wechat','legacy-channel','legacy-digest','legacy-account','322_1',clock.value-86_400_000,'news');
+  storage.db.prepare("INSERT INTO article_windows VALUES (?,?,6,?,'observed',?,'legacy-source',?,NULL)").run('owner','legacy-channel',clock.value-1000,15,clock.value);
+  assert.equal(operations.overview().reviews.find(row=>row.draftId==='legacy-channel').operatorEmployeeId,null);
+});
+
 test('a topic round shows every candidate, which ones are recommended, and why the rest of the day was left out', async t => {
   const reply = refs => JSON.stringify({ topics: [
     ...['一', '二', '三', '四', '五', '六'].map((n, index) => ({ title: '选题' + n, angle: '角度' + n, basis: [refs[index % refs.length]], recommended: index === 1 || index === 4 })),

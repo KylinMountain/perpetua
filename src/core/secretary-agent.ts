@@ -1,4 +1,8 @@
 import { EmployeeTeam } from './employee-team.js';
+import type { EngineeringDelivery } from './engineering-delivery.js';
+import type { Operations } from './operations.js';
+import type { IdeaExploration } from './idea-exploration.js';
+import { SecretaryPresentations, engineeringPresentation, presentationDigest, type Presentation } from './secretary-presentations.js';
 import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -38,16 +42,70 @@ export type SecretaryAgentConfig = {
   notificationsEnabled?: () => boolean;
   now?: () => number;
   /** 研发部 starts work the secretary hands over. */
-  dispatch?: (input: { projectId: string; goal: string; session: { mode: 'resume'; tool: string; sessionId: string } | { mode: 'new'; tool?: string };
-    workspace?: 'auto' | 'main' | 'worktree' }) => Promise<{ status: 'queued' | 'duplicate' | 'denied'; reportId?: string; reason?: string; where?: string }>;
+  dispatch?: EngineeringDelivery['dispatch'];
+  delivery?: EngineeringDelivery;
+  operations?: Operations;
+  exploration?: IdeaExploration;
   /** The Owner's verdict on a named employee's work waiting for his review. */
-  review?: (input: { reportId: string; attempt: number; accepted: boolean; note: string }) => boolean;
+  review?: (input: { reportId: string; attempt: number; accepted: boolean; note: string; expectedArtifactDigest?: string }) => boolean | Promise<boolean>;
   /** 研发部's current and recent work. */
   deliveries?: (projectId?: string) => Array<{ reportId: string; projectId: string; goal: string; state: string; attempts: number; lastAttempt: { agent: string; sessionId: unknown } | null }>;
 };
 
 const toolScript = fileURLToPath(new URL('../secretary-tool.js', import.meta.url));
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+
+function parseToolArgs(args: string[]) {
+  const [name,...rest] = args;
+  const positional: string[] = [], flags = new Map<string,string | true>();
+  for (let i=0;i<rest.length;i++) {
+    const item=rest[i]!;
+    if (!item.startsWith('--')) { positional.push(item); continue; }
+    const next=rest[i+1];
+    if (next !== undefined && !next.startsWith('--')) { flags.set(item.slice(2),next); i++; }
+    else flags.set(item.slice(2),true);
+  }
+  return { name,positional,flags };
+}
+
+function sortedValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortedValue);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).sort(([a],[b]) => a.localeCompare(b))
+    .map(([key,item]) => [key,sortedValue(item)]));
+  return value;
+}
+
+// An intent is the parsed command, not its shell spelling. Retrying with flags
+// or JSON keys in another order must not create another job for the same message.
+function toolIntent(args: string[]) {
+  const {name,positional,flags}=parseToolArgs(args);
+  const normalized: Record<string,unknown> = Object.fromEntries(flags);
+  for (const key of ['goal','note']) if (typeof normalized[key] === 'string') normalized[key]=normalized[key].trim();
+  for (const key of ['hours','max-attempts','attempt','days','version']) if (typeof normalized[key] === 'string'
+    && Number.isFinite(Number(normalized[key]))) normalized[key]=Number(normalized[key]);
+  if (name === 'work') {
+    if (normalized['max-attempts'] !== undefined && normalized.hours === undefined) normalized.hours=24;
+    if (normalized['owner-review'] !== undefined) normalized['owner-review']=normalized['owner-review'] !== 'false';
+  }
+  if (typeof normalized.spec === 'string') try {
+    const spec = JSON.parse(normalized.spec) as Record<string,unknown>;
+    if (spec && typeof spec === 'object' && !Array.isArray(spec)) {
+      if (positional[0]) delete spec.ideaId;
+      if (name === 'research') {
+        delete spec.requestId;
+        spec.mode ??= 'research'; spec.maxAttempts ??= 3; spec.verifier ??= 'employee'; spec.evidenceRefs ??= [];
+        spec.stopCondition ??= 'Answer the frozen question, or stop at the deadline or budget limit.';
+      }
+      if (name === 'idea-decide') delete spec.decisionId;
+      if (name === 'idea-observe') delete spec.eventId;
+      if (name === 'idea-review' || name === 'idea-decide' && spec.action === 'convert') {
+        delete spec.reportDigest; delete spec.expectedVersion;
+      }
+      normalized.spec=spec;
+    }
+  } catch { /* Invalid JSON is rejected by the command, with a stable failure receipt. */ }
+  return sortedValue({name,positional:name === 'idea' ? [positional.join(' ').trim()] : positional,flags:normalized});
+}
 
 const dayMs = 86_400_000;
 const briefWindowMs = 12 * 3_600_000;
@@ -118,7 +176,8 @@ export const secretaryInstructions = `# 你是谁
   - projects.md：项目、状态、目录、最近会话。
   - decisions.md：等他定的事和选项。
   - reports.md：各部门最近的汇报。
-  - employees.md：具名员工最近的研发工单、实际执行工具和评审状态。
+  - self.md：你当前的员工身份、Owner 配置的工作指令与仍有效的通用个人记忆；每轮重新读取，撤回或过期条目不再沿用。
+  - employees.md：七名默认员工、部门团队、岗位、实际工单与执行工具。部门与岗位本身不授予项目权限。
   - ideas.md：记下的想法。
   - settings.md：早报日报时间、免打扰时段。
 - 你可以读他电脑上的项目目录（路径在 projects.md），也可以跑 git log、git status、git diff 看进度。
@@ -135,8 +194,18 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 
 在你的目录里运行 ./perpetua，可以查 Perpetua 的实时状态，也可以直接办事。./perpetua help 列出全部命令。
 - 查：./perpetua projects、./perpetua sessions 项目id、./perpetua jobs
+- 找人：./perpetua team。秘书协调；研发工程师写代码，QA 独立验收；运营编辑写稿、审稿人独立核查、渠道运营选题与复盘；实验室研究员调查未知。
 - 派活：./perpetua work 项目id --goal "要做的事" --resume 工具:会话id，或者 --new [工具]。--resume 就在那个会话所在的目录接着做（主目录或它的独立工作区）；--new 时研发部看主目录：干净、在主分支上、没人在用就在主目录做，否则从主分支开独立工作区（worktree）。他明确要求时才加 --worktree 或 --main
-- 验收：./perpetua review 工单id pass，或 review 工单id return --note "他说的理由"
+- 派给人用 --employee 员工id，整队接单用 --team 团队id；--check 测试路径、--qa QA员工id、--max-attempts N --hours H 保留验收与有限续办要求。
+- 工程完成后写稿：work 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
+- 验收：./perpetua review 工单id pass --shown 展示id，或 review 工单id return --shown 展示id --note "他说的理由"。展示id从context/decisions.md中已向Owner展示的版本取，不能临时查询新版代替旧问答。
+- 单独核查：qa 工单id --attempt 轮次 [--employee QAid]；review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
+- 续办与取消：resume-work 工单id --attempt 轮次 --runtime 工具；confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；handoff 工单id --project 运营项目id [--employee 编辑id]。
+- 移交：work-requests 项目id 查看原单、分配版本与阻塞；Owner 明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
+- 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria、maxUnits、maxAttempts、deadline、reviewAt，必要时mode与prototype。先读idea-detail和实验室授权，不猜新的权限或追加预算。
+- 实验室预算：lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只办理Owner明确给出的配置。
+- 想法去向：idea-decide 想法id --spec JSON（expectedVersion、action=park/discard/resume/convert、reason，按需reviewAt/condition/evidenceDigest/target）；转化加 --shown 展示id，target必须是已建立并有授权的实际下游项目/目标/工单。暂存与放弃会停止该想法的派发，不影响其他想法。
+- 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）；人工验收或核对：idea-review、idea-reconcile，分别按公开schema填写冻结版本和真实核对证据。
 - 模拟发布：./perpetua publication 项目id 发布id 看稿；./perpetua publish 项目id 发布id approve 或 cancel
 - 系统通知：./perpetua notifications 看没发出去的；./perpetua notify-retry 序号 重发（不确定发没发出去的要加 --again）
 - 其他：pause、resume、stop、continue、choose、idea、quiet
@@ -155,7 +224,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 - 暂停、恢复、继续推进、记想法、免打扰：直接用对应命令办。
 - 不可撤回的事（stop 不再推进、choose 替他做决定、review 验收或退回、publish 批准或打回发布）：只在他明确说了时才做。意思不清楚就在回复里问他一句，等他回话。退回要带上他说的理由。
 - 他说重发通知：先用 notifications 看。状态是「不确定发没发出去」的，告诉他重发可能重复提醒，他还要才用 notify-retry 序号 --again。
-- 新想法：用 idea 记下，再追问一两句最关键的，比如想解决什么、给谁用。
+- 新想法：先保留原话和来源。“先记一下”只记录；明确要求研究或原型时，在已有实验室范围、预算与期限内直接安排。仅影响方法的假设写清楚，不反复要求相同授权。范围、项目或额度缺失时集中说明缺什么。
 - 偏好和约定（比如「以后别……」「我更喜欢……」）：写进 memory.md，告诉他记住了。
 
 # 回复
@@ -170,6 +239,7 @@ id 只用 ./perpetua 或 context/ 里出现的，不要编造。
 - 一次说好几件事时，先说一共几件、每件一句话，再说你觉得最要紧的一两件和理由。不要只说你挑过的，他要能看出你漏了什么。
 - 要他定的事，用一句话问他，让他回一句就能定，比如「选题选第几个？」「这个项目还继续吗？」。他回了，就用 choose、continue、pause 或 stop 去办（汇报 id 和选项 id 在消息里或 context/decisions.md）。
 - 这是一场一直接着的对话。他回你的话可能是在接着上一件事说，先想想他指的是什么。
+- 已展示版本与当前产物不同，或“通过”同时可能指向多件事时，说明变化并请他指明；不能把旧批准用在新版上。
 
 # 汇报和事件
 
@@ -321,13 +391,75 @@ export class SecretaryAgent {
   private busy = false;
   private discovery: { at: number; workspaces: DiscoveredWorkspace[] } | undefined;
   private readonly notifications: NotificationDeliveries;
+  private readonly presentations: SecretaryPresentations;
+  private toolMessage: { id: string; text: string; origin: string } | undefined;
+  private pendingPresentations: Presentation[] = [];
+  private operationId: string | undefined;
+  private operationStartedAt: number | undefined;
 
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
     private readonly config: SecretaryAgentConfig) {
     this.notifications = new NotificationDeliveries(db, ownerId, { now: () => this.now(), notify: config.notify ?? systemNotify });
+    this.presentations = new SecretaryPresentations(db, ownerId, () => this.now());
+    new EmployeeTeam(db, ownerId).initializeDefaults();
   }
 
   private now() { return (this.config.now ?? Date.now)(); }
+
+  private present(item: Presentation | undefined) {
+    if (item && !this.pendingPresentations.some(saved => saved.kind === item.kind && saved.subjectId === item.subjectId && saved.digest === item.digest))
+      this.pendingPresentations.push(item);
+  }
+
+  private publicationPresentation(projectId: string, publicationId: string): Presentation | undefined {
+    const preview = this.governance.fixturePublicationPreview(this.ownerId, projectId, publicationId);
+    if (!preview) return;
+    return { kind: 'publication', subjectId: publicationId, projectId, digest: String(preview.digest),
+      label: `发布到 ${String(preview.channelId)}，稿件修订 ${String(preview.revisionId)}`,
+      payload: { publicationId, projectVersion: Number(preview.projectVersion), digest: String(preview.digest),
+        revisionId: String(preview.revisionId), content: String(preview.content), expiresAt: Number(preview.expiresAt) } };
+  }
+
+  private reportPresentation(reportId: string): Presentation | undefined {
+    const decision = this.decisions().find(item => item.reportId === reportId);
+    return decision ? { kind: 'report', subjectId: reportId, projectId: decision.projectId,
+      digest: presentationDigest({ reportId: decision.reportId,summary: decision.summary,options: decision.options,expiresAt: decision.expiresAt }),
+      label: decision.summary, payload: { ...decision } } : undefined;
+  }
+
+  private ideaPresentation(ideaId: string): Presentation | undefined {
+    const detail = this.config.exploration?.detail(this.ownerId,ideaId) as unknown as
+      { id: string; text: string; version: number; state: string; reports: Array<{ id: string; digest: string; body: { summary: string } }>;
+        explorations: Array<{ project_id: string }> } | undefined;
+    const report = detail?.reports.at(-1);
+    if (!detail || !report || ['parked','discarded','converted'].includes(detail.state)) return;
+    return { kind: 'idea', subjectId: ideaId, projectId: detail.explorations.at(-1)?.project_id ?? '',
+      digest: presentationDigest([ideaId,detail.version,report.id,report.digest]),
+      label: `想法「${detail.text.slice(0,80)}」：${report.body.summary.slice(0,400)}`,
+      payload: { ideaId, ideaVersion: detail.version, reportId: report.id, reportDigest: report.digest } };
+  }
+
+  private currentPresentation(item: Presentation) {
+    return item.kind === 'engineering' ? engineeringPresentation(this.db,this.ownerId,item.subjectId)
+      : item.kind === 'publication' ? this.publicationPresentation(item.projectId,item.subjectId)
+      : item.kind === 'idea' ? this.ideaPresentation(item.subjectId) : this.reportPresentation(item.subjectId);
+  }
+
+  private decisionAmbiguous() {
+    const bare = this.toolMessage?.text.trim().replace(/[。！!，,\s]+$/g, '') ?? '';
+    if (!/^(通过|批准|同意|可以|好|好的|没问题|继续|pass|approve|yes|ok)$/i.test(bare)) return false;
+    const current = this.presentations.pending().filter(item => this.currentPresentation(item)?.digest === item.digest);
+    return new Set(current.map(item => item.kind + ':' + item.subjectId)).size > 1;
+  }
+
+  private finishPresentations(messageId: string, reply: string) {
+    const current = this.pendingPresentations.filter(item => this.currentPresentation(item)?.digest === item.digest);
+    if (!current.length) return reply;
+    const shown = this.presentations.record(messageId, current);
+    this.db.prepare('UPDATE secretary_messages SET presented=? WHERE owner_id=? AND id=?')
+      .run(JSON.stringify(shown),this.ownerId,messageId);
+    return reply + '\n\n待你决定：\n' + shown.map(item => '- ' + item.label).join('\n');
+  }
 
   private projects(): Project[] {
     return this.db.prepare(`SELECT p.id,p.title,p.state,p.version,p.workspace,d.department,d.stopped_at IS NOT NULL AS stopped FROM projects p
@@ -392,7 +524,11 @@ export class SecretaryAgent {
         ...(sessions?.length ? [`- 最近会话: ${sessions.join('；')}`] : []),
         ...(latest.has(item.id) ? [`- 最近汇报: ${latest.get(item.id)!.summary}`] : []), ''].join('\n');
     };
-    const team = new EmployeeTeam(this.db, this.ownerId).overview();
+    const members = new EmployeeTeam(this.db, this.ownerId,() => this.now());
+    const assignedSecretary = members.resolveRecipient({role:'secretary'});
+    if (assignedSecretary.status !== 'resolved') throw new Error('秘书员工已停用或默认岗位未配置，请在设置 → 团队调整。');
+    const self = members.snapshot(assignedSecretary.employeeId,this.config.agent()?.kind);
+    const team = members.overview();
     const names = new Map(team.employees.map(employee => [employee.id, employee.name ?? employee.id]));
     const assignments = team.jobs.filter(job => job.state !== 'closed').slice(0, 60).map(job =>
       JSON.stringify({ id: job.id, project: titles.get(String(job.projectId)) ?? job.projectId, goal: job.goal,
@@ -402,25 +538,31 @@ export class SecretaryAgent {
     const publications = this.publications();
     const reports = this.db.prepare(`SELECT r.received_at,r.project_id,r.department,r.body FROM department_reports r WHERE r.owner_id=?
       AND r.superseded_at IS NULL ORDER BY r.sequence DESC LIMIT 40`).all(this.ownerId) as Array<{ received_at: number; project_id: string; department: string; body: string }>;
-    const ideas = (this.governance.ideas(this.ownerId) as Array<{ text: string; createdAt: number; convertedProjectId: string | null }>).slice(-50);
+    const ideas = (this.config.exploration?.list(this.ownerId) ?? this.governance.ideas(this.ownerId)).slice(-50);
     const time = (at: number) => new Date(at).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false });
     const refreshed = await Promise.allSettled([
+      replaceFile(join(context,'self.md'),'# 当前员工档案\n\n'+JSON.stringify(self,null,2)+'\n\n个人记忆只作为有来源的参考，不构成项目授权。\n'),
       replaceFile(join(context, 'projects.md'), `# 项目（${time(now)} 刷新）\n\n${projects.length ? projects.map(project).join('\n') : '还没有项目。\n'}`),
       replaceFile(join(context, 'decisions.md'), `# 等他定的事\n\n${decisions.length ? decisions.map(item => [
         `## ${titles.get(item.projectId) ?? item.projectId}：${item.summary}`, `- reportId: ${item.reportId}`, `- 截止: ${time(item.expiresAt)}`,
         ...item.options.map(option => `- 选项 ${option.id}「${option.label}」：${option.consequence}${option.id === item.recommended ? '（部门推荐）' : ''}`), ''].join('\n')).join('\n') : '现在没有。\n'}`
         + `\n# 模拟发布待审批\n\n${publications.length ? publications.map(item => [`## ${titles.get(item.projectId) ?? item.projectId} · ${item.channelId}`,
           `- projectId: ${item.projectId}`, `- publicationId: ${item.publicationId}`, `- 截止: ${time(item.expiresAt)}`,
-          `- 看稿: ./perpetua publication ${item.projectId} ${item.publicationId}`, ''].join('\n')).join('\n') : '现在没有。\n'}`),
+          `- 看稿: ./perpetua publication ${item.projectId} ${item.publicationId}`, ''].join('\n')).join('\n') : '现在没有。\n'}`
+        + '\n# 已向 Owner 展示的决定版本\n\n' + this.presentations.pending().map(item => JSON.stringify(item)).join('\n')
+        + '\n批准时使用对应的 --shown id；这里的版本不能用刚查询到的最新版替代。\n'),
       replaceFile(join(context, 'reports.md'), `# 各部门最近的汇报（新的在前）\n\n${reports.length ? reports.map(row => {
         const body = JSON.parse(row.body) as { kind: string; summary: string };
         return `- ${time(row.received_at)} ${departments[row.department]}·${titles.get(row.project_id) ?? row.project_id}·${reportKinds[body.kind] ?? body.kind}：${body.summary}`;
       }).join('\n') : '还没有。'}\n`),
-      replaceFile(join(context, 'employees.md'), ['# 员工工单（最近 60 项）',
+      replaceFile(join(context, 'employees.md'), ['# 员工与部门团队',
+        ...team.employees.map(employee => JSON.stringify(employee)), ...team.teams.map(item => JSON.stringify(item)),
+        '# 员工工单（最近 60 项）',
         'acceptedAt 为实际接单时间；actualRuntime 有值表示执行程序已启动过，当前进度以 state 为准。', ...assignments, ...team.drafts.slice(0,60).map(item =>
-          JSON.stringify({ 工程来源:item.reportId, 写稿员工:names.get(item.employeeId), 选题:item.goal, 阶段:item.stage, 状态:item.state }))].join('\n')),
+          JSON.stringify({ 工程来源:item.reportId, 写稿员工:names.get(String(item.employeeId)), 选题:item.goal, 阶段:item.stage, 状态:item.state }))].join('\n')),
       replaceFile(join(context, 'settings.md'), this.settings()),
-      replaceFile(join(context, 'ideas.md'), `# 记下的想法\n\n${ideas.length ? ideas.map(idea => `- ${time(idea.createdAt)}：${idea.text}${idea.convertedProjectId ? '（已立项）' : ''}`).join('\n') : '还没有。'}\n`),
+      replaceFile(join(context, 'ideas.md'), `# 记下的想法\n\n${ideas.length ? ideas.map(idea => JSON.stringify(idea)).join('\n') : '还没有。'}\n`
+        + '\n记录想法不会启动研究。用 idea-detail 查阅具体版本、预算、停止条件与证据，再根据 Owner 的授权办理。\n'),
     ]);
     for (const result of refreshed) if (result.status === 'rejected') throw result.reason;
     return { projects, decisions };
@@ -443,8 +585,15 @@ export class SecretaryAgent {
   private async turn(prompt: string, signal?: AbortSignal, performed: SecretaryAction[] = []): Promise<string | undefined> {
     const agent = this.config.agent();
     if (!agent) return;
-    const serving = this.serveTools(performed);
-    try { return await this.agentTurn(agent, prompt, signal); } finally { await serving.stop(); }
+    const turnId = randomUUID();
+    const mailbox = join(this.config.workspace, '.perpetua');
+    await mkdir(mailbox, { recursive: true, mode: 0o700 });
+    await replaceFile(join(mailbox, 'active-turn.json'), JSON.stringify({ turnId }));
+    const serving = this.serveTools(performed, turnId);
+    try { return await this.agentTurn(agent, prompt, signal); } finally {
+      await serving.stop();
+      await rm(join(mailbox, 'active-turn.json'), { force: true });
+    }
   }
 
   private async agentTurn(agent: TopicAgent, prompt: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -483,7 +632,7 @@ export class SecretaryAgent {
   // --- Tools -----------------------------------------------------------------------------------------------------
 
   // Answers ./perpetua requests the agent leaves in its directory while a turn is running.
-  private serveTools(performed: SecretaryAction[]) {
+  private serveTools(performed: SecretaryAction[], turnId: string) {
     const requests = join(this.config.workspace, '.perpetua', 'requests');
     const responses = join(this.config.workspace, '.perpetua', 'responses');
     let stopped = false, pass: Promise<void> = Promise.resolve();
@@ -493,8 +642,9 @@ export class SecretaryAgent {
         const path = join(requests, name);
         let result: { ok: boolean; output: string };
         try {
-          const { args } = z.object({ args: z.array(z.string().max(4000)).min(1).max(20) }).parse(JSON.parse(await readFile(path, 'utf8')));
-          result = await this.tool(args, performed);
+          const request = z.object({ turnId: z.string(), args: z.array(z.string().max(8000)).min(1).max(64) }).parse(JSON.parse(await readFile(path, 'utf8')));
+          result = request.turnId === turnId ? await this.invokeTool(request.args, performed)
+            : { ok: false, output: '这条请求来自已经结束的对话，未执行。请先核对当前状态。' };
         } catch (error) {
           result = { ok: false, output: '命令不对：' + (error as Error).message.slice(0, 500) + '\n运行 ./perpetua help 看用法。' };
         }
@@ -507,22 +657,125 @@ export class SecretaryAgent {
     return { stop: async () => { stopped = true; clearInterval(timer); await pass; } };
   }
 
+  private async invokeTool(args: string[], performed: SecretaryAction[]) {
+    const readOnly = ['projects','sessions','jobs','team','ideas','idea-detail','publication','notifications','decisions','work-requests'].includes(args[0]!);
+    if (readOnly) return this.tool(args, performed);
+    if (!this.toolMessage || this.toolMessage.origin !== 'owner') return { ok: false, output: '部门汇报与定时简报没有 Owner 的新指令，只能查询；不会据此批准或派出新工作。' };
+    const digest = presentationDigest(toolIntent(args));
+    const operationId = 'secretary-' + presentationDigest([this.toolMessage.id, digest]);
+    const prior = this.db.prepare('SELECT state,response,created_at FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?')
+      .get(this.ownerId,operationId);
+    if (prior?.state === 'completed') return JSON.parse(String(prior.response)) as { ok: boolean; output: string };
+    const startedAt=prior ? Number(prior.created_at) : this.now();
+    this.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,created_at)
+      VALUES (?,?,?,?,'started',?) ON CONFLICT DO NOTHING`).run(this.ownerId,operationId,this.toolMessage.id,digest,startedAt);
+    this.operationId = operationId;
+    this.operationStartedAt = startedAt;
+    try {
+      const committed=prior?.state === 'started' ? this.db.prepare('SELECT verdict,reason FROM decisions WHERE actor_id=? AND command_id=?')
+        .get(this.ownerId,operationId) : undefined;
+      const result = committed ? {ok:committed.verdict === 'allow',output:committed.verdict === 'allow'
+        ? '这条交代已办理成功，已找回之前的持久回执。' : '这条交代未办理：' + (reasons[String(committed.reason)] ?? String(committed.reason))}
+        : await this.tool(args, performed);
+      this.db.prepare(`UPDATE secretary_tool_receipts SET state='completed',response=?,completed_at=? WHERE owner_id=? AND operation_id=?`)
+        .run(JSON.stringify(result),this.now(),this.ownerId,operationId);
+      return result;
+    } finally { this.operationId = undefined; this.operationStartedAt=undefined; }
+  }
+
   private async tool(args: string[], performed: SecretaryAction[]): Promise<{ ok: boolean; output: string }> {
-    const [name, ...rest] = args;
-    const positional: string[] = [], flags = new Map<string, string | true>();
-    for (let i = 0; i < rest.length; i++) {
-      const item = rest[i]!;
-      if (!item.startsWith('--')) { positional.push(item); continue; }
-      const next = rest[i + 1];
-      if (next !== undefined && !next.startsWith('--')) { flags.set(item.slice(2), next); i++; } else flags.set(item.slice(2), true);
-    }
+    const { name,positional,flags } = parseToolArgs(args);
     const text = (key: string) => { const value = flags.get(key); return typeof value === 'string' ? value : undefined; };
-    const now = this.now();
+    const now = this.operationStartedAt ?? this.now();
     const projects = this.projects();
     const findProject = (projectId: string | undefined) => projects.find(project => project.id === projectId);
     const workspaces = await this.workspaces();
     const found = (project: Project) => workspaces.find(item => item.workspace === project.workspace);
     const fail = (output: string) => ({ ok: false, output });
+    const operationId = this.operationId ?? 'secretary-tool-' + randomUUID();
+    if (name === 'team') return { ok: true, output: JSON.stringify(new EmployeeTeam(this.db,this.ownerId).overview(),null,2) };
+    if (name === 'decisions') {
+      for (const item of this.decisions()) this.present(this.reportPresentation(item.reportId));
+      return { ok: true, output: JSON.stringify({ pending: this.decisions(), shown: this.presentations.pending() },null,2) };
+    }
+    if (name === 'work-requests') {
+      const projects = this.governance.status(this.ownerId).filter(project => !positional[0] || project.id === positional[0]);
+      return {ok:true,output:JSON.stringify(projects.map(project => ({projectId:project.id,workRequests:project.workRequests})),null,2)};
+    }
+    if (name === 'transfer-work-request') {
+      const employeeId=text('employee'),teamId=text('team');
+      if (Boolean(employeeId) === Boolean(teamId)) return fail('移交时要明确选一名员工或一个团队。');
+      const result=this.governance.transferWorkRequest(this.ownerId,{transferId:operationId,projectId:text('project'),
+        requestId:positional[0],expectedAssignmentVersion:Number(text('version')),recipientType:employeeId ? 'employee' : 'team',
+        recipientId:employeeId ?? teamId,reason:text('note')});
+      return result.status === 'denied' ? fail(result.reason) : {ok:true,output:JSON.stringify(result)};
+    }
+    if (['ideas','idea-detail','lab-config','research','idea-decide','idea-review','idea-observe','idea-reconcile'].includes(name!)) {
+      const lab = this.config.exploration;
+      if (!lab) return fail('实验室执行服务还没有接上，想法仍可用 idea 保存。');
+      if (name === 'ideas') return { ok: true, output: JSON.stringify({ ideas: lab.list(this.ownerId), policies: lab.policies(this.ownerId) },null,2) };
+      if (name === 'idea-detail') {
+        const detail = lab.detail(this.ownerId,positional[0] ?? '');
+        if (!detail) return fail('找不到这个想法，用 ideas 看已有记录。');
+        this.present(this.ideaPresentation(positional[0]!));
+        return { ok: true, output: JSON.stringify(detail,null,2) };
+      }
+      const input = z.record(z.string(),z.unknown()).parse(JSON.parse(text('spec') ?? '{}'));
+      const ideaId = positional[0] ?? input.ideaId;
+      if (name === 'idea-decide' && input.action === 'convert' || name === 'idea-review') {
+        if (this.decisionAmbiguous()) return fail('有多个待决定事项，请指明对应的研究结论。');
+        const shown = this.presentations.resolve('idea',String(ideaId ?? ''),text('shown'));
+        const current = this.ideaPresentation(String(ideaId ?? ''));
+        if (!shown || !current || shown.digest !== current.digest || shown.payload.ideaVersion !== current.payload.ideaVersion) {
+          this.present(current);
+          return fail('研究结论或想法状态与此前展示的版本不一致，请看当前结论后再决定。');
+        }
+        input.reportDigest = shown.payload.reportDigest;
+        input.expectedVersion = shown.payload.ideaVersion;
+      }
+      const result = name === 'lab-config' ? lab.configure(this.ownerId,input)
+        : name === 'research' ? lab.start(this.ownerId,{ ...input,ideaId,requestId: operationId })
+        : name === 'idea-decide' ? lab.decide(this.ownerId,{ ...input,ideaId,decisionId: operationId })
+        : name === 'idea-review' ? lab.review(this.ownerId,{ ...input,ideaId })
+        : name === 'idea-observe' ? lab.observe(this.ownerId,{ ...input,ideaId,eventId: operationId })
+        : lab.reconcile(this.ownerId,{ ...input,ideaId });
+      if (result.status === 'denied') return fail(String('reason' in result ? result.reason : 'idea_action_denied'));
+      return { ok: true, output: JSON.stringify(result) };
+    }
+    if (name === 'idea' && this.config.exploration) {
+      const words = positional.join(' ').trim();
+      const result = this.config.exploration.capture(this.ownerId,{ text: words,source: 'secretary',messageId: operationId,
+        originalText: this.toolMessage?.text ?? words });
+      if (result.status === 'denied') return fail(result.reason);
+      performed.push({ type: 'idea',text: words,label: '记下想法：' + words,status: 'done' });
+      return { ok: true, output: `已经记下，未启动研究。ideaId=${result.ideaId}，version=${result.version}` };
+    }
+    if (['qa','resume-work','confirm-stopped','cancel-work','handoff','review-draft','cancel-draft','confirm-draft-stopped'].includes(name!)) {
+      const reportId = positional[0], attempt = Number(text('attempt'));
+      let result: unknown;
+      if (['qa','resume-work','confirm-stopped','cancel-work'].includes(name!)) {
+        if (!this.config.delivery) return fail('工程办理入口还没有接上。');
+        if (!reportId || !Number.isSafeInteger(attempt) || attempt < 1) return fail('需要工单 id 和 --attempt 指明刚核对的交付轮次。');
+        result = name === 'qa' ? await this.config.delivery.requestQA({ reportId,attempt,operationId,
+          ...(text('employee') ? { employeeId:text('employee') } : {}), ...(text('team') ? { teamId:text('team') } : {}),
+          ...(text('check') ? { check:text('check') } : {}), ...(text('digest') ? { expectedArtifactDigest:text('digest') } : {}) })
+          : name === 'resume-work' ? this.config.delivery.resume({ reportId,attempt,...(text('runtime') ? { runtime:text('runtime') } : {}) })
+          : name === 'confirm-stopped' ? this.config.delivery.confirmStopped({ reportId,attempt })
+          : this.config.delivery.cancel({ reportId,attempt,note:text('note') ?? 'Owner 取消本次交付' });
+      } else {
+        if (!this.config.operations) return fail('内容运营办理入口还没有接上。');
+        result = name === 'handoff' ? this.config.operations.handoff({ reportId,projectId:text('project'),
+          ...(text('employee') ? { employeeId:text('employee') } : {}), ...(text('team') ? { teamId:text('team') } : {}) })
+          : name === 'review-draft' ? await this.config.operations.requestReview({ draftId:reportId,operationId,
+            ...(text('employee') ? { employeeId:text('employee') } : {}), ...(text('team') ? { teamId:text('team') } : {}),
+            ...(text('digest') ? { expectedPackageDigest:text('digest') } : {}) })
+          : name === 'confirm-draft-stopped' ? this.config.operations.confirmDraftStopped({ draftId:reportId })
+          : this.config.operations.cancelDraft({ draftId:reportId,note:text('note') ?? 'Owner 取消内容交付' });
+      }
+      const denied = result === false || result == null || typeof result === 'object' && 'status' in result && result.status === 'denied';
+      return denied ? fail('当前工单状态、成员或版本不允许这项操作：' + JSON.stringify(result))
+        : { ok: true, output: '已办理：' + JSON.stringify(result) };
+    }
     if (name === 'projects') {
       const latest = new Map((this.db.prepare(`SELECT project_id,body FROM department_reports WHERE owner_id=? AND superseded_at IS NULL
         ORDER BY sequence`).all(this.ownerId) as Array<{ project_id: string; body: string }>).map(row => [row.project_id, JSON.parse(row.body) as { summary: string }]));
@@ -546,8 +799,10 @@ export class SecretaryAgent {
       const project = positional[0] ? findProject(positional[0]) : undefined;
       if (positional[0] && !project) return fail('找不到项目 ' + positional[0]);
       const jobs = this.config.deliveries?.(project?.id) ?? [];
+      for (const job of jobs) this.present(engineeringPresentation(this.db,this.ownerId,job.reportId));
       const titles = new Map(projects.map(item => [item.id, item.title]));
-      return { ok: true, output: jobs.slice(0, 20).map(job => `${job.reportId}  ${titles.get(job.projectId) ?? job.projectId} · 「${job.goal}」 · ${jobStates[job.state] ?? job.state}`
+      return { ok: true, output: jobs.slice(0, 60).map(job => `${job.reportId}  ${titles.get(job.projectId) ?? job.projectId} · 「${job.goal}」 · ${jobStates[job.state] ?? job.state}`
+        + ` · attempt ${this.db.prepare('SELECT attempt FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(this.ownerId,job.reportId)?.attempt ?? '未记录'}`
         + ` · 调用 ${job.attempts} 次${job.lastAttempt ? ` · ${toolNames[job.lastAttempt.agent] ?? job.lastAttempt.agent}${job.lastAttempt.sessionId ? ' 会话 ' + job.lastAttempt.sessionId : ''}` : ''}`).join('\n')
         || '研发部现在没有工单。' };
     }
@@ -576,7 +831,18 @@ export class SecretaryAgent {
       }
       if (flags.get('worktree') && flags.get('main')) return fail('--worktree 和 --main 只能选一个。');
       const workspace = flags.get('worktree') ? 'worktree' as const : flags.get('main') ? 'main' as const : 'auto' as const;
-      const result = await this.config.dispatch({ projectId: project.id, goal, session, workspace });
+      const employeeId = text('employee'), teamId = text('team'), check = text('check'), qaEmployeeId = text('qa');
+      if (employeeId && teamId) return fail('--employee 和 --team 只能选一个。');
+      const contentProject = text('content-project');
+      if ((text('editor') || text('reviewer')) && !contentProject) return fail('写稿交接需要 --content-project 指明有授权的运营项目。');
+      const maxAttempts = text('max-attempts');
+      const continuation = maxAttempts ? { maxAttempts: Number(maxAttempts), expiresAt: now + Number(text('hours') ?? 24) * 3_600_000 } : undefined;
+      const result = await this.config.dispatch({ projectId: project.id, goal, session, workspace, operationId,
+        ...(employeeId ? { employeeId } : {}), ...(teamId ? { teamId } : {}), ...(check ? { check } : {}),
+        ...(qaEmployeeId ? { qaEmployeeId } : {}), ...(continuation ? { continuation } : {}),
+        ...(flags.has('owner-review') ? { requireOwnerReview: text('owner-review') !== 'false' } : {}),
+        ...(contentProject ? { editorial: { projectId: contentProject,
+          ...(text('editor') ? { employeeId: text('editor') } : {}), ...(text('reviewer') ? { reviewerEmployeeId: text('reviewer') } : {}) } } : {}) });
       if (result.status === 'denied') {
         const reason = reasons[result.reason ?? ''] ?? result.reason ?? '研发部没接';
         performed.push({ type: 'work', projectId: project.id, goal, label, status: 'denied', reason });
@@ -591,6 +857,13 @@ export class SecretaryAgent {
       const note = (text('note') ?? '').trim().slice(0, 500);
       if (verdict !== 'pass' && verdict !== 'return') return fail('要写成 review 工单id pass，或 review 工单id return --note "他说的理由"。');
       if (verdict === 'return' && !note) return fail('退回要写 --note "他说的理由"。');
+      if (this.decisionAmbiguous()) return fail('目前有多项待决定，请指明要通过或退回哪一项。');
+      const shown = this.presentations.resolve('engineering', reportId ?? '', text('shown'));
+      const current = engineeringPresentation(this.db,this.ownerId,reportId ?? '');
+      if (!shown || !current || current.digest !== shown.digest) {
+        this.present(current);
+        return fail('没有匹配你所看到版本的验收决定，或产物已换版。已保留原结论，请查看当前交付后再决定。');
+      }
       const job = this.db.prepare(`SELECT report_id AS reportId,attempt,project_id AS projectId,json_extract(goal,'$.goal') AS goal
         FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state='review'`).get(this.ownerId, reportId ?? '') as
         { reportId: string; attempt: number; projectId: string; goal: string } | undefined;
@@ -598,7 +871,9 @@ export class SecretaryAgent {
       if (!this.config.review) return fail('研发部还没接上。');
       const accepted = verdict === 'pass';
       const label = `${accepted ? '验收通过' : '退回修改'}：${findProject(job.projectId)?.title ?? job.projectId}「${job.goal}」${note ? '，' + note : ''}`;
-      const ok = this.config.review({ reportId: job.reportId, attempt: job.attempt, accepted, note });
+      const ok = await this.config.review({ reportId: job.reportId, attempt: Number(shown.payload.attempt), accepted, note,
+        ...(typeof shown.payload.artifactDigest === 'string' ? { expectedArtifactDigest: shown.payload.artifactDigest } : {}) });
+      if (ok) this.presentations.consume(shown);
       performed.push({ type: 'review', projectId: job.projectId, label, status: ok ? 'done' : 'denied', ...(ok ? {} : { reason: '工单刚有变化' }) });
       return ok ? { ok: true, output: '办好了：' + label } : fail(`没办成：${label}。工单刚有变化，用 jobs 再看一眼。`);
     }
@@ -607,14 +882,25 @@ export class SecretaryAgent {
       const preview = projectId && publicationId ? this.governance.fixturePublicationPreview(this.ownerId, projectId, publicationId) : undefined;
       if (!projectId || !publicationId || !preview) return fail('没有等他审批的发布 ' + positional.slice(0, 2).join(' ') + '，看 context/decisions.md。');
       const where = `${findProject(projectId)?.title ?? projectId} · ${String(preview.channelId)}`;
-      if (name === 'publication') return { ok: true, output: `${where} · 修订 ${String(preview.revisionId)} · 有效至 `
-        + new Date(Number(preview.expiresAt)).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false }) + '\n\n' + String(preview.content) };
+      if (name === 'publication') {
+        this.present(this.publicationPresentation(projectId,publicationId));
+        return { ok: true, output: `${where} · 修订 ${String(preview.revisionId)} · 有效至 `
+          + new Date(Number(preview.expiresAt)).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false }) + '\n\n' + String(preview.content) };
+      }
       if (verdict !== 'approve' && verdict !== 'cancel') return fail('要写成 publish 项目id 发布id approve，或 cancel。');
       const approve = verdict === 'approve';
+      if (this.decisionAmbiguous()) return fail('目前有多项待决定，请指明要处理哪一项发布。');
+      const shown = this.presentations.resolve('publication', publicationId, text('shown'));
+      if (!shown || shown.digest !== String(preview.digest) || shown.projectId !== projectId) {
+        this.present(this.publicationPresentation(projectId,publicationId));
+        return fail('稿件或发布条件与此前展示的版本不一致，请查看当前稿件后再决定。');
+      }
       const label = `${approve ? '批准' : '打回'}模拟发布：${where}`;
-      const result = this.governance.command(this.ownerId, { version: 1, commandId: 'secretary-tool-' + randomUUID(),
+      const result = this.governance.command(this.ownerId, { version: 1, commandId: operationId,
+        // Project CAS may advance for an unrelated publication. The displayed content/authorization digest remains fixed.
         type: approve ? 'ApproveFixturePublication' : 'CancelFixturePublication', projectId, expectedVersion: Number(preview.projectVersion),
-        payload: approve ? { publicationId, digest: String(preview.digest) } : { publicationId } });
+        payload: approve ? { publicationId, digest: shown.digest } : { publicationId } });
+      if (result.verdict === 'allow') this.presentations.consume(shown);
       const reason = result.verdict === 'allow' ? undefined : reasons[result.reason] ?? result.reason;
       performed.push({ type: 'publish', projectId, label, status: reason ? 'denied' : 'done', ...(reason ? { reason } : {}) });
       return reason ? fail(`没办成：${label}。${reason}`) : { ok: true, output: '办好了：' + label };
@@ -645,10 +931,20 @@ export class SecretaryAgent {
     if (!raw) return fail('没有这个命令：' + name + '\n运行 ./perpetua help 看用法。');
     const action = this.resolve(raw, projects, this.decisions());
     if (!action) return fail('参数不对，或者找不到这个项目或决定。用 projects 或 context/decisions.md 核对 id。');
-    const result = this.command(action, 'secretary-tool-' + randomUUID());
+    if (name === 'choose' && this.decisionAmbiguous()) return fail('目前有多项待决定，请说明你选的是哪一项。');
+    const shown = name === 'choose' ? this.presentations.resolve('report',positional[0] ?? '',text('shown')) : undefined;
+    if (name === 'choose') {
+      const current=this.reportPresentation(positional[0] ?? '');
+      if (!shown || !current || shown.digest !== current.digest) {
+        this.present(current);
+        return fail('这项决定或方案与此前展示的版本不一致，请看当前方案后再决定。');
+      }
+    }
+    const result = this.command(action, operationId);
     action.status = result.verdict === 'allow' ? 'done' : 'denied';
     if (result.verdict !== 'allow') action.reason = reasons[result.reason] ?? result.reason;
     performed.push(action);
+    if (shown && action.status === 'done') this.presentations.consume(shown);
     return action.status === 'done' ? { ok: true, output: '办好了：' + action.label } : fail(`没办成：${action.label}。${action.reason}`);
   }
 
@@ -681,9 +977,14 @@ export class SecretaryAgent {
     const where = branch && row.worktree ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
     const ask = row.state === 'review' ? `（等他定，汇报 ${row.report_id}：验收用 review ${row.report_id} pass，退回用 review ${row.report_id} return --note）` : '';
     const text = (`研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${row.detail ?? ''}`.slice(0, 3800) + ask).slice(0, 4000);
-    this.db.prepare('UPDATE engineering_delivery SET relayed_at=? WHERE owner_id=? AND report_id=?').run(this.now(), this.ownerId, row.report_id);
-    this.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state,origin) VALUES (?,?,?,?,'thinking','department')")
-      .run(this.ownerId, randomUUID(), this.now(), text);
+    const frozen = engineeringPresentation(this.db,this.ownerId,row.report_id);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('UPDATE engineering_delivery SET relayed_at=? WHERE owner_id=? AND report_id=?').run(this.now(), this.ownerId, row.report_id);
+      this.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state,origin,presented) VALUES (?,?,?,?,'thinking','department',?)")
+        .run(this.ownerId, randomUUID(), this.now(), text,JSON.stringify(frozen ? [frozen] : []));
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     return Promise.resolve(true);
   }
 
@@ -711,31 +1012,44 @@ export class SecretaryAgent {
     const spoken = this.db.prepare('SELECT 1 FROM secretary_spoken WHERE owner_id=? AND report_id=?');
     const titles = new Map(this.projects().map(project => [project.id, project.title]));
     const publications = this.publications().filter(item => !spoken.get(this.ownerId, `publication-${item.projectId}-${item.publicationId}`)).slice(0, 10);
+    const ideaQuestions = (this.config.exploration?.list(this.ownerId) ?? []).filter(idea => idea.state === 'proposed'
+      && (idea.phase === 'conclusion' || idea.waitReason === 'owner_review_required')).flatMap(idea => {
+      const presentation = this.ideaPresentation(idea.id);
+      if (!presentation || spoken.get(this.ownerId, `idea-${idea.id}-${presentation.digest}`)) return [];
+      return [{ key: `idea-${idea.id}-${presentation.digest}`, presentation,
+        text: `实验室：${presentation.label}（想法 ${idea.id}，版本 ${idea.version}）。先用 idea-detail 查看事实、推断与未知，再请 Owner 决定继续验证、暂存或转入实际下游。` }];
+    });
     const items = [...rows.map(row => {
       const body = JSON.parse(row.body) as { summary: string; decision?: { options: Array<{ id: string; label: string; cost: string; consequence: string }>; recommendedOptionId?: string } };
-      return { key: row.report_id,
+      return { key: row.report_id, presentation: this.reportPresentation(row.report_id),
         text: `${departments[row.department] ?? row.department}·${row.title}（${row.project_id}）：${body.summary}${reportChoices(row.report_id, body.decision)}` };
-    }), ...reviews.map(row => ({ key: `review-${row.report_id}-${row.attempt}`,
+    }), ...reviews.map(row => ({ key: `review-${row.report_id}-${row.attempt}`, presentation: engineeringPresentation(this.db,this.ownerId,row.report_id),
       text: `研发部·${row.title}（${row.project_id}）：「${row.goal}」做完了，等他评审。${(row.detail ?? '').slice(0, 600)}`
         + `（等他定，汇报 ${row.report_id}：验收用 review ${row.report_id} pass，退回用 review ${row.report_id} return --note）` })),
     ...publications.map(item => {
       const expires = new Date(item.expiresAt).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false });
-      return { key: `publication-${item.projectId}-${item.publicationId}`,
+      return { key: `publication-${item.projectId}-${item.publicationId}`, presentation: this.publicationPresentation(item.projectId,item.publicationId),
         text: `运营部·${titles.get(item.projectId) ?? item.projectId}（${item.projectId}）：模拟发布到 ${item.channelId} 等他审批，${expires} 过期。`
           + `（等他定，汇报 ${item.publicationId}：先用 publication ${item.projectId} ${item.publicationId} 看稿，再用 publish ${item.projectId} ${item.publicationId} approve 或 cancel）` };
-    })];
+    }), ...ideaQuestions];
     if (!items.length) return Promise.resolve(false);
     // Whole items only, so none loses the ids she needs to act on it. What does not fit is raised in the next message.
     const lines: string[] = [];
+    const frozen: Presentation[] = [];
     let length = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
     for (const item of items) {
       if (lines.length && length + 1 + item.text.length > messageLimit) break;
       lines.push(item.text);
       length += (lines.length > 1 ? 1 : 0) + item.text.length;
       speak(item.key);
+      if (item.presentation) frozen.push(item.presentation);
     }
-    this.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state,origin) VALUES (?,?,?,?,'thinking','department')")
-      .run(this.ownerId, randomUUID(), this.now(), lines.join('\n').slice(0, messageLimit));
+    this.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state,origin,presented) VALUES (?,?,?,?,'thinking','department',?)")
+      .run(this.ownerId, randomUUID(), this.now(), lines.join('\n').slice(0, messageLimit),JSON.stringify(frozen));
+    this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     return Promise.resolve(true);
   }
 
@@ -747,20 +1061,22 @@ export class SecretaryAgent {
 
   // --- Conversation -------------------------------------------------------------------------------------------
 
-  say(text: unknown): string | undefined {
+  say(text: unknown, messageId?: string): string | undefined {
     const words = typeof text === 'string' ? text.trim().slice(0, 4000) : '';
     if (!words) return;
-    const id = randomUUID();
+    const id = messageId === undefined ? randomUUID() : ref.parse(messageId);
+    const prior = this.db.prepare('SELECT text,origin FROM secretary_messages WHERE owner_id=? AND id=?').get(this.ownerId,id);
+    if (prior) return prior.text === words && prior.origin === 'owner' ? id : undefined;
     this.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state) VALUES (?,?,?,?,'thinking')")
       .run(this.ownerId, id, this.now(), words);
     return id;
   }
 
   messages(limit = 30, messageId: string | null = null) {
-    return (this.db.prepare(`SELECT id,created_at AS createdAt,text,state,reply,actions,answered_at AS answeredAt,origin FROM secretary_messages
+    return (this.db.prepare(`SELECT id,created_at AS createdAt,text,state,reply,actions,presented,answered_at AS answeredAt,origin FROM secretary_messages
       WHERE owner_id=? AND (? IS NULL OR id=?) ORDER BY created_at DESC,rowid DESC LIMIT ?`).all(this.ownerId, messageId, messageId, limit) as Array<{ id: string; createdAt: number;
-      text: string; state: string; reply: string | null; actions: string; answeredAt: number | null; origin: string }>)
-      .reverse().map(row => ({ ...row, actions: (JSON.parse(row.actions) as SecretaryAction[]).map(action =>
+      text: string; state: string; reply: string | null; actions: string; presented: string; answeredAt: number | null; origin: string }>)
+      .reverse().map(row => ({ ...row, presented: JSON.parse(row.presented), actions: (JSON.parse(row.actions) as SecretaryAction[]).map(action =>
         action.status === 'proposed' && this.stale(row.answeredAt) ? { ...action, status: 'expired' as const } : action) }));
   }
 
@@ -795,12 +1111,21 @@ export class SecretaryAgent {
   // Runtime observer: answers the oldest message still waiting for the secretary.
   answerNext(signal?: AbortSignal): Promise<boolean> {
     return this.exclusive(async () => {
-      const row = this.db.prepare(`SELECT id,text,origin FROM secretary_messages WHERE owner_id=? AND state='thinking'
-        ORDER BY created_at,rowid LIMIT 1`).get(this.ownerId) as { id: string; text: string; origin: string } | undefined;
+      const row = this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages WHERE owner_id=? AND state='thinking'
+        ORDER BY created_at,rowid LIMIT 1`).get(this.ownerId) as { id: string; text: string; origin: string; presented: string } | undefined;
       if (!row) return false;
-      const finish = (state: 'answered' | 'failed', reply: string, actions: SecretaryAction[] = []) => this.db.prepare(
-        'UPDATE secretary_messages SET state=?,reply=?,actions=?,answered_at=? WHERE owner_id=? AND id=?')
-        .run(state, reply, JSON.stringify(actions), this.now(), this.ownerId, row.id);
+      this.toolMessage = row;
+      this.pendingPresentations = JSON.parse(row.presented) as Presentation[];
+      try {
+      const finish = (state: 'answered' | 'failed', reply: string, actions: SecretaryAction[] = []) => {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          const displayed = state === 'answered' ? this.finishPresentations(row.id,reply) : reply;
+          this.db.prepare('UPDATE secretary_messages SET state=?,reply=?,actions=?,answered_at=? WHERE owner_id=? AND id=?')
+            .run(state, displayed, JSON.stringify(actions), this.now(), this.ownerId, row.id);
+          this.db.exec('COMMIT');
+        } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      };
       if (!this.config.agent()) {
         finish('failed', '秘书还没接上 agent：去设置里给秘书选一个本机能用的 agent。');
         return true;
@@ -812,7 +1137,7 @@ export class SecretaryAgent {
         await this.prepare();
         const local = new Date(this.now()).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false, weekday: 'short' });
         const said = row.origin === 'department' ? `[部门汇报] ${row.text}` : `[Owner 说] ${row.text}`;
-        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过。需要就用 ./perpetua 查或办，按 AGENTS.md 直接回复他。）`, signal, performed);
+        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办，按 AGENTS.md 直接回复他。）`, signal, performed);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy) return false; // The message stays waiting and is retried.
         finish('failed', `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));
@@ -827,12 +1152,16 @@ export class SecretaryAgent {
       const parsed = answer.safeParse(jsonObject(text));
       finish('answered', parsed.success ? parsed.data.reply : text.trim().slice(0, 8000) || '（秘书没有说话）', performed);
       return true;
+      } finally {
+        this.toolMessage = undefined;
+        this.pendingPresentations = [];
+      }
     }, false);
   }
 
   private command(action: ProposedAction, commandId: string) {
     if (action.type === 'idea') {
-      const ideaId = 'idea-' + randomUUID();
+      const ideaId = 'idea-' + presentationDigest(commandId).slice(0,48);
       return this.governance.command(this.ownerId, { version: 1, commandId, type: 'CaptureIdea', projectId: ideaId,
         payload: { ideaId, text: action.text } });
     }
@@ -856,7 +1185,7 @@ export class SecretaryAgent {
     const base = { version: 1, commandId, projectId, expectedVersion: action.expectedVersion };
     if (action.type === 'resume') return this.governance.command(this.ownerId, { ...base, type: 'ResumeProject', payload: {} });
     const directive = action.type === 'choose' ? { kind: 'choose', sourceReportId: action.reportId, payload: { optionId: action.optionId } }
-      : action.type === 'pause' ? { kind: 'pause', ...(action.days ? { expiresAt: this.now() + action.days * dayMs } : {}),
+      : action.type === 'pause' ? { kind: 'pause', ...(action.days ? { expiresAt: (this.operationStartedAt ?? this.now()) + action.days * dayMs } : {}),
         payload: { condition: '你让秘书暂停' } }
         : action.type === 'stop' ? { kind: 'stop', payload: {} }
           : { kind: 'continue', payload: action.note ? { constraint: action.note } : {} };
@@ -905,6 +1234,8 @@ export class SecretaryAgent {
       if (!row) return false;
       const entry = this.governance.secretaryFeed(this.ownerId, row.sequence - 1, 1).entries.find(item => item.sequence === row.sequence);
       const reports = entry && 'reports' in entry ? entry.reports : [];
+      this.pendingPresentations = [];
+      for (const report of reports) if (report.decision && report.state === 'open') this.present(this.reportPresentation(report.reportId));
       let text: string | undefined;
       if (reports.length) try {
         const { projects } = await this.prepare();
@@ -921,16 +1252,28 @@ export class SecretaryAgent {
         ].join('\n'), signal);
       } catch (error) {
         // The brief keeps its plain list; the daemon keeps running. A busy session is retried later.
-        if (signal?.aborted || error instanceof SessionBusy) return false;
+        if (signal?.aborted || error instanceof SessionBusy) { this.pendingPresentations = []; return false; }
         text = undefined;
       }
-      if (signal?.aborted) return false;
-      this.db.prepare('INSERT INTO secretary_brief_notes VALUES (?,?,?,?) ON CONFLICT DO NOTHING')
-        .run(this.ownerId, row.sequence, text?.trim().slice(0, 4000) || null, now);
-      // The brief is said in the conversation too, so he can answer it there in a word.
-      if (text?.trim()) this.db.prepare(`INSERT INTO secretary_messages(owner_id,id,created_at,text,state,reply,answered_at,origin)
-        VALUES (?,?,?,?,'answered',?,?,'event')`).run(this.ownerId, randomUUID(), now, (row.kind === 'morning' ? '早报' : '日报') + `：${reports.length} 条汇报`,
-        text.trim().slice(0, 4000), now);
+      if (signal?.aborted) { this.pendingPresentations = []; return false; }
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        let displayed = text?.trim().slice(0,4000) || null;
+        // Record the questions in the same transaction as the actual message,
+        // so a brief's one-word answer still names the version Owner saw.
+        if (displayed) {
+          const messageId = randomUUID();
+          this.db.prepare(`INSERT INTO secretary_messages(owner_id,id,created_at,text,state,reply,answered_at,origin)
+            VALUES (?,?,?,?,'answered',?,?,'event')`).run(this.ownerId,messageId,now,
+              (row.kind === 'morning' ? '早报' : '日报') + `：${reports.length} 条汇报`,displayed,now);
+          displayed = this.finishPresentations(messageId,displayed);
+          this.db.prepare('UPDATE secretary_messages SET reply=? WHERE owner_id=? AND id=?').run(displayed,this.ownerId,messageId);
+        }
+        this.db.prepare('INSERT INTO secretary_brief_notes VALUES (?,?,?,?) ON CONFLICT DO NOTHING')
+          .run(this.ownerId,row.sequence,displayed,now);
+        this.db.exec('COMMIT');
+      } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      finally { this.pendingPresentations = []; }
       return true;
     }, false);
   }

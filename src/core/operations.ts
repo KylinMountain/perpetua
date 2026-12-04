@@ -1,9 +1,10 @@
+import { engineeringArtifactDigest, engineeringArtifactDigestSync } from './engineering-context.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { ArticleFollowup } from './article-followup.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -207,6 +208,10 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 }
 
 type DraftRow = { directive_id: string; project_id: string; payload: string; report_id: string; day: string; topics: string; workspace: string };
+type DraftAssignment = { author_employee_id:string; reviewer_employee_id:string; author_snapshot:string; reviewer_snapshot:string;
+  team_id:string|null; cancellation_state:string; cancel_requested_at:number|null; exit_confirmed:number };
+export const contentReviewRequestInput = z.strictObject({ draftId:id,employeeId:id.optional(),teamId:id.optional(),
+  expectedPackageDigest:z.string().regex(/^[a-f0-9]{64}$/).optional(),operationId:id.optional() });
 type DraftJob = { draft_id: string; stage: 'write' | 'review'; state: string; retry_at: number | null; reason: string | null;
   revision: number; title: string | null; directory: string; project_id: string };
 
@@ -216,10 +221,25 @@ export class Operations {
   private checkedAt = 0;
   private retryReceiptReportAt = 0;
   private draftBusy = false;
+  private activeDrafts = new Map<string,AbortController>();
+  readonly team:EmployeeTeam;
 
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
     private readonly config: OperationsConfig = {}) {
-    this.followup = new ArticleFollowup(db, ownerId, governance, () => this.now());
+    this.team = new EmployeeTeam(db,ownerId,() => this.now());
+    this.team.initializeDefaults();
+    db.prepare("UPDATE operations_draft_assignments SET cancellation_state='unknown' WHERE owner_id=? AND cancellation_state='draining' AND exit_confirmed=0").run(ownerId);
+    this.followup = new ArticleFollowup(db, ownerId, governance, () => this.now(),(projectId,draftId,hours,runtime) => {
+      const employee=this.channelOperator(projectId);
+      if (!employee) return;
+      let actionId:string|undefined;
+      return { current:() => this.channelCurrent(employee.id), record:(reportId?:string) => {
+        if (!actionId) actionId=this.channelAction('followup',projectId,draftId+':'+hours,
+          {...employee,memories:this.team.memories.recall(employee.id,projectId)},runtime,reportId);
+        else if (reportId) this.db.prepare('UPDATE operations_channel_actions SET report_id=? WHERE owner_id=? AND action_id=?')
+          .run(reportId,this.ownerId,actionId);
+      } };
+    });
     const incomplete = db.prepare("SELECT * FROM operations_drafts WHERE owner_id=? AND state='writing'").all(ownerId);
     for (const row of incomplete) {
       this.report(String(row.project_id), { kind: 'blocked', urgency: 'now', factKey: ('interrupted-' + row.directive_id).slice(0, 96),
@@ -274,39 +294,177 @@ export class Operations {
   }
 
   handoff(raw: unknown) {
-    const { reportId, projectId, employeeId } = z.strictObject({ reportId:id, projectId:id, employeeId:id }).parse(raw);
+    const { reportId,projectId,employeeId,teamId,reviewerEmployeeId,expectedArtifactDigest } = z.strictObject({ reportId:id,projectId:id,
+      employeeId:id.optional(),teamId:id.optional(),reviewerEmployeeId:id.optional(),expectedArtifactDigest:z.string().regex(/^[a-f0-9]{64}$/).optional() }).parse(raw);
     return this.governance.departmentTransaction(() => {
-      const existing = this.db.prepare('SELECT * FROM engineering_editorial_handoffs WHERE owner_id=? AND report_id=?')
-        .get(this.ownerId,reportId);
-      if (existing) return existing.project_id === projectId && existing.employee_id === employeeId;
-      const team = new EmployeeTeam(this.db,this.ownerId);
-      const editor = team.employee(employeeId);
+      const existing = this.db.prepare('SELECT * FROM engineering_editorial_handoffs WHERE owner_id=? AND report_id=?').get(this.ownerId,reportId);
+      if (existing) return existing.project_id === projectId && (!employeeId || existing.employee_id === employeeId)
+        && (!expectedArtifactDigest || existing.source_digest === expectedArtifactDigest) && this.currentMaterial(String(existing.draft_id));
+      const editor = this.team.resolveRecipient({ employeeId,teamId,role:'editor' });
+      if (editor.status !== 'resolved') return false;
+      const reviewer = this.team.resolveRecipient({ employeeId:reviewerEmployeeId,role:'reviewer',excludeEmployeeIds:[editor.employeeId] });
+      if (reviewer.status !== 'resolved') return false;
       const target = this.db.prepare(`SELECT p.workspace FROM projects p JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
         WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.department='operations' AND d.stopped_at IS NULL`).get(this.ownerId,projectId);
       const source = this.db.prepare(`SELECT j.*,e.name FROM engineering_delivery j JOIN employees e ON e.owner_id=j.owner_id AND e.id=j.employee_id
-        WHERE j.owner_id=? AND j.report_id=? AND j.state='done' AND EXISTS (SELECT 1 FROM department_reports r
-        WHERE r.owner_id=j.owner_id AND r.project_id=j.project_id AND json_extract(r.body,'$.kind')='result'
-        AND r.report_id='review-' || j.report_id || CASE WHEN j.attempt=1 THEN '' ELSE '-' || j.attempt END)`).get(this.ownerId,reportId);
-      if (!target || !source || editor?.department !== 'operations') return false;
+        WHERE j.owner_id=? AND j.report_id=? AND j.state='done' AND j.cancel_requested_at IS NULL`).get(this.ownerId,reportId);
+      if (!target || !source || (expectedArtifactDigest && source.artifact_digest !== expectedArtifactDigest)) return false;
+      const sourceProject=this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?').get(this.ownerId,source.project_id);
+      if (!sourceProject || !source.artifact_digest) return false;
+      const sourceScope=JSON.parse(String(source.goal));
+      try { if (engineeringArtifactDigestSync(String(source.worktree ?? sourceScope.checkout ?? sourceProject.workspace),JSON.parse(String(source.artifact_exclusions ?? '[]'))) !== source.artifact_digest) return false; }
+      catch { return false; }
+      const ownerAccepted = Boolean(this.db.prepare(`SELECT 1 FROM department_reports WHERE owner_id=? AND project_id=? AND report_id=?
+        AND json_extract(body,'$.kind')='result'`).get(this.ownerId,source.project_id,'review-'+reportId+(source.attempt === 1 ? '' : '-'+source.attempt)));
+      const qaAccepted = Boolean(source.artifact_digest && this.db.prepare(`SELECT 1 FROM engineering_qa_requests WHERE owner_id=? AND report_id=? AND attempt=?
+        AND artifact_digest=? AND state='passed' AND employee_id!=?`).get(this.ownerId,reportId,source.attempt,source.artifact_digest,source.employee_id));
+      if (source.owner_review_required ? !ownerAccepted : !qaAccepted && !ownerAccepted) return false;
       const scope = JSON.parse(String(source.goal));
-      const planned = scope.editorial?.projectId === projectId && scope.editorial.employeeId === employeeId;
-      const approved: EmployeeSnapshot | null = planned && source.editor_snapshot ? JSON.parse(String(source.editor_snapshot)) : null;
-      const editorSnapshot = approved ?? team.snapshot(employeeId,this.defaultWriterRuntime());
-      if (!editorSnapshot) return false;
+      const planned = scope.editorial?.projectId === projectId && scope.editorial.employeeId === editor.employeeId;
+      const approved:EmployeeSnapshot|null = planned && source.editor_snapshot ? JSON.parse(String(source.editor_snapshot)) : null;
+      const editorSnapshot = approved ?? this.team.snapshot(editor.employeeId,this.defaultWriterRuntime(),projectId);
+      const reviewerSnapshot = this.team.snapshot(reviewer.employeeId,this.agent('operations.reviewer')?.kind,projectId);
+      if (!editorSnapshot || !reviewerSnapshot) return false;
       const draftId = 'draft-' + randomUUID();
-      const material = { reportId, projectId:source.project_id, engineer:source.name, goal:scope.goal,
-        review:source.detail, check:source.evidence && JSON.parse(String(source.evidence)),
+      const material = { reportId,projectId:source.project_id,attempt:source.attempt,artifactDigest:source.artifact_digest,
+        engineerEmployeeId:source.employee_id,engineer:source.name,goal:scope.goal,review:source.detail,check:source.evidence && JSON.parse(String(source.evidence)),
         artifact:source.artifact_summary ? JSON.parse(String(source.artifact_summary)) : source.checkout && JSON.parse(String(source.checkout)) };
       const report = this.report(projectId,{ kind:'accepted',factKey:draftId,causationId:reportId,evidenceRefs:[reportId,draftId],
-        urgency:'digest',summary: editorSnapshot.name + '接手研发交付「' + material.goal + '」的复盘初稿。' });
+        urgency:'digest',summary:editorSnapshot.name + '接手研发交付「' + material.goal + '」的复盘初稿。' });
       if (report.status !== 'recorded') return false;
-      this.db.prepare('INSERT INTO engineering_editorial_handoffs(owner_id,report_id,draft_id,employee_id,project_id,material,employee_snapshot) VALUES (?,?,?,?,?,?,?)')
-        .run(this.ownerId,reportId,draftId,employeeId,projectId,JSON.stringify(material,null,2),JSON.stringify(editorSnapshot));
+      this.db.prepare(`INSERT INTO engineering_editorial_handoffs(owner_id,report_id,draft_id,employee_id,project_id,material,employee_snapshot,source_attempt,source_digest)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(this.ownerId,reportId,draftId,editor.employeeId,projectId,JSON.stringify(material,null,2),JSON.stringify(editorSnapshot),source.attempt,source.artifact_digest);
       this.db.prepare("INSERT INTO operations_drafts VALUES (?,?,?,?,'engineering','failed',?,?,NULL,'pending')")
         .run(this.ownerId,projectId,draftId,report.reportId,join(String(target.workspace),'drafts',draftId),this.now());
-      this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at)
-        VALUES (?,?,'write','pending',?)`).run(this.ownerId,draftId,this.now());
+      this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at) VALUES (?,?,'write','pending',?)`).run(this.ownerId,draftId,this.now());
+      this.db.prepare(`INSERT INTO operations_draft_assignments
+        (owner_id,draft_id,author_employee_id,reviewer_employee_id,author_snapshot,reviewer_snapshot,team_id,correlation_id,parent_request_id)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(this.ownerId,draftId,editor.employeeId,reviewer.employeeId,JSON.stringify(editorSnapshot),JSON.stringify(reviewerSnapshot),
+          editor.teamId ?? null,source.correlation_id ?? reportId,reportId);
       return true;
+    });
+  }
+
+  private assignment(draftId:string) {
+    return this.db.prepare('SELECT * FROM operations_draft_assignments WHERE owner_id=? AND draft_id=?').get(this.ownerId,draftId) as DraftAssignment|undefined;
+  }
+
+  private ensureAssignment(job:DraftJob) {
+    const prior = this.assignment(job.draft_id);
+    if (prior) return prior;
+    const editorial = this.editorial(job.draft_id);
+    const author = this.team.resolveRecipient({ employeeId:editorial?.employeeId,role:'editor' });
+    if (author.status !== 'resolved') return;
+    const reviewer = this.team.resolveRecipient({ role:'reviewer',excludeEmployeeIds:[author.employeeId] });
+    if (reviewer.status !== 'resolved') return;
+    const snapshot = editorial?.snapshot ? JSON.parse(editorial.snapshot) : this.team.snapshot(author.employeeId,this.defaultWriterRuntime(),job.project_id);
+    this.db.prepare(`INSERT INTO operations_draft_assignments
+      (owner_id,draft_id,author_employee_id,reviewer_employee_id,author_snapshot,reviewer_snapshot,team_id) VALUES (?,?,?,?,?,?,?)`)
+      .run(this.ownerId,job.draft_id,author.employeeId,reviewer.employeeId,JSON.stringify(snapshot),
+        JSON.stringify(this.team.snapshot(reviewer.employeeId,this.agent('operations.reviewer')?.kind,job.project_id)),author.teamId ?? null);
+    return this.assignment(job.draft_id);
+  }
+
+  private currentMaterial(draftId:string) {
+    const row = this.db.prepare(`SELECT h.material_state,h.source_attempt,h.source_digest,j.attempt,j.artifact_digest,j.cancel_requested_at
+      FROM engineering_editorial_handoffs h JOIN engineering_delivery j ON j.owner_id=h.owner_id AND j.report_id=h.report_id
+      WHERE h.owner_id=? AND h.draft_id=?`).get(this.ownerId,draftId);
+    if (!row) return true;
+    const current = row.material_state === 'current' && row.source_attempt === row.attempt && row.source_digest === row.artifact_digest;
+    if (!current) this.db.prepare("UPDATE engineering_editorial_handoffs SET material_state='stale' WHERE owner_id=? AND draft_id=?").run(this.ownerId,draftId);
+    return current;
+  }
+
+  private async currentSource(draftId:string) {
+    if (!this.currentMaterial(draftId)) return false;
+    const row=this.db.prepare(`SELECT h.source_digest,j.worktree,j.goal,j.artifact_exclusions,p.workspace FROM engineering_editorial_handoffs h
+      JOIN engineering_delivery j ON j.owner_id=h.owner_id AND j.report_id=h.report_id
+      JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE h.owner_id=? AND h.draft_id=?`).get(this.ownerId,draftId);
+    if (!row) return true;
+    const workspace=String(row.worktree ?? JSON.parse(String(row.goal)).checkout ?? row.workspace);
+    const actual=await engineeringArtifactDigest(workspace,undefined,JSON.parse(String(row.artifact_exclusions ?? '[]'))).catch(()=>null);
+    if (actual === row.source_digest) return true;
+    this.db.prepare("UPDATE engineering_editorial_handoffs SET material_state='stale' WHERE owner_id=? AND draft_id=?").run(this.ownerId,draftId);
+    return false;
+  }
+
+  private draftCurrent(job:DraftJob) {
+    return (this.assignment(job.draft_id)?.cancellation_state ?? 'none') === 'none' && this.currentMaterial(job.draft_id);
+  }
+
+  private draftEligible(job:DraftJob) { return this.projectEligible(job.project_id) && this.draftCurrent(job); }
+
+  cancelDraft(raw:unknown) {
+    const { draftId,note } = z.strictObject({ draftId:id,note:z.string().trim().max(500).optional() }).parse(raw);
+    const job = this.job(draftId);
+    if (!job) return false;
+    const assignment = this.ensureAssignment(job);
+    if (!assignment) return false;
+    if (assignment.cancellation_state !== 'none') return true;
+    const inFlight = this.activeDrafts.has(draftId) || job.state === 'running' || Boolean(this.db.prepare("SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=? AND state='publishing'").get(this.ownerId,draftId));
+    this.governance.departmentTransaction(() => {
+      this.db.prepare('UPDATE operations_draft_assignments SET cancellation_state=?,cancel_requested_at=?,exit_confirmed=? WHERE owner_id=? AND draft_id=?')
+        .run(inFlight ? 'draining' : 'cancelled',this.now(),inFlight ? 0 : 1,this.ownerId,draftId);
+      this.updateJob(job,'blocked',inFlight ? 'cancellation_pending' : 'cancelled');
+      this.db.prepare("UPDATE operations_publications SET state='held',detail=? WHERE owner_id=? AND draft_id=? AND state IN ('waiting','failed')")
+        .run(note ?? 'Owner取消本篇文章',this.ownerId,draftId);
+    });
+    this.activeDrafts.get(draftId)?.abort(new Error('Owner取消本篇文章'));
+    return true;
+  }
+
+  confirmDraftStopped(raw:unknown) {
+    const { draftId } = z.strictObject({ draftId:id }).parse(raw);
+    if (this.activeDrafts.has(draftId)) return false;
+    const changed = this.db.prepare("UPDATE operations_draft_assignments SET cancellation_state='cancelled',exit_confirmed=1 WHERE owner_id=? AND draft_id=? AND cancellation_state IN ('draining','unknown')")
+      .run(this.ownerId,draftId).changes;
+    if (changed) this.db.prepare("UPDATE operations_draft_jobs SET state='blocked',reason='cancelled',retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?").run(this.now(),this.ownerId,draftId);
+    return Boolean(changed);
+  }
+
+  async requestReview(raw:unknown) {
+    const input = contentReviewRequestInput.parse(raw);
+    const requestDigest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+    if (input.operationId) {
+      const old = this.db.prepare('SELECT review_id,request_digest,reviewer_employee_id FROM content_reviews WHERE owner_id=? AND operation_id=?').get(this.ownerId,input.operationId);
+      if (old) return old.request_digest === requestDigest ? { status:'queued' as const,reviewId:String(old.review_id),reviewerEmployeeId:String(old.reviewer_employee_id),duplicate:true }
+        : { status:'denied' as const,reason:'operation_payload_conflict' };
+    }
+    const job = this.job(input.draftId);
+    if (!job || !this.draftEligible(job) || !await this.currentSource(input.draftId) || this.activeDrafts.has(input.draftId) || job.state === 'running') return { status:'denied' as const,reason:'draft_not_reviewable' };
+    const assignment = this.ensureAssignment(job);
+    if (!assignment) return { status:'denied' as const,reason:'author_missing' };
+    const assigned = this.team.resolveRecipient({ employeeId:input.employeeId,teamId:input.teamId,role:'reviewer',excludeEmployeeIds:[assignment.author_employee_id] });
+    if (assigned.status !== 'resolved') return assigned;
+    const editorial = this.editorial(input.draftId);
+    const choice = this.choiceFor(input.draftId);
+    const topic = editorial ? { title:String(JSON.parse(editorial.material).goal),angle:'工程实践复盘',urls:[] } : choice && this.chosenTopic(choice);
+    if (!topic) return { status:'denied' as const,reason:'draft_source_missing' };
+    let frozen:FrozenContent;
+    try { frozen = await freezeContent(job.directory,job.title ?? topic.title,topic); }
+    catch { return { status:'denied' as const,reason:'draft_not_written' }; }
+    if (input.expectedPackageDigest && input.expectedPackageDigest !== frozen.packageDigest) return { status:'denied' as const,reason:'draft_version_changed' };
+    const snapshot = this.team.snapshot(assigned.employeeId,this.agent('operations.reviewer')?.kind,job.project_id)!;
+    const reviewId = 'review-' + randomUUID();
+    const context = { employeeId:assigned.employeeId,authorEmployeeId:assignment.author_employee_id,sessionId:null,permissions:'read_frozen_material',packageDigest:frozen.packageDigest };
+    return this.governance.departmentTransaction(() => {
+      if (input.operationId) {
+        const old=this.db.prepare('SELECT review_id,request_digest,reviewer_employee_id FROM content_reviews WHERE owner_id=? AND operation_id=?').get(this.ownerId,input.operationId);
+        if (old) return old.request_digest === requestDigest ? {status:'queued' as const,reviewId:String(old.review_id),reviewerEmployeeId:String(old.reviewer_employee_id),duplicate:true}
+          : {status:'denied' as const,reason:'operation_payload_conflict'};
+      }
+      if (!this.draftEligible(job) || this.activeDrafts.has(job.draft_id) || this.job(job.draft_id)?.state === 'running') return {status:'denied' as const,reason:'draft_not_reviewable'};
+      const current=this.team.resolveRecipient({employeeId:assigned.employeeId,teamId:assigned.teamId,role:'reviewer',excludeEmployeeIds:[assignment.author_employee_id]});
+      if (current.status !== 'resolved') return current;
+      this.db.prepare('UPDATE operations_draft_assignments SET reviewer_employee_id=?,reviewer_snapshot=? WHERE owner_id=? AND draft_id=?')
+        .run(assigned.employeeId,JSON.stringify(snapshot),this.ownerId,input.draftId);
+      this.db.prepare(`INSERT INTO content_reviews
+        (owner_id,draft_id,review_id,state,agent,package_digest,upload_digest,snapshot_json,created_at,author_employee_id,reviewer_employee_id,reviewer_snapshot,execution_context,operation_id,request_digest)
+        VALUES (?,?,?,'prepared',?,?,?,?,?,?,?,?,?,?,?)`).run(this.ownerId,input.draftId,reviewId,snapshot.runtime ?? snapshot.defaultRuntime ?? 'codex',
+          frozen.packageDigest,frozen.uploadDigest,JSON.stringify(frozen),this.now(),assignment.author_employee_id,assigned.employeeId,JSON.stringify(snapshot),JSON.stringify(context),input.operationId ?? null,requestDigest);
+      this.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',reason='direct_review',retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?")
+        .run(this.now(),this.ownerId,input.draftId);
+      return {status:'queued' as const,reviewId,leadEmployeeId:assignment.author_employee_id,reviewerEmployeeId:assigned.employeeId,packageDigest:frozen.packageDigest};
     });
   }
 
@@ -321,6 +479,7 @@ export class Operations {
   }
 
   retryDraft(directiveId: string) {
+    if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || !this.currentMaterial(directiveId)) return false;
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare('SELECT stage,state FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId);
       if (job?.stage === 'review' && job.state === 'blocked') {
@@ -370,6 +529,30 @@ export class Operations {
       : step === 'operations.topics' ? this.config.topicAgent : step === 'operations.writer' ? this.config.writer : this.config.reviewer;
     if (preferred && agent?.kind !== preferred) return;
     return agent && ['claude', 'codex', 'dsh'].includes(agent.kind) ? { kind: agent.kind as TopicAgent['kind'], bin: agent.bin } : undefined;
+  }
+
+  private channelOperator(projectId?:string,employeeId?:string,defaultRuntime?:TopicAgent['kind']) {
+    const resolved=this.team.resolveRecipient({role:'channel_operator',...(employeeId ? {employeeId} : {})});
+    return resolved.status === 'resolved' ? this.team.snapshot(resolved.employeeId,defaultRuntime,projectId) : null;
+  }
+
+  private channelCurrent(employeeId:string) {
+    return this.team.resolveRecipient({employeeId,role:'channel_operator'}).status === 'resolved';
+  }
+
+  private channelAction(kind:'topics'|'upload'|'followup',projectId:string,subjectRef:string,employee:EmployeeSnapshot,runtime:string,reportId?:string) {
+    const actionId='channel-'+randomUUID();
+    this.db.prepare(`INSERT INTO operations_channel_actions(owner_id,action_id,project_id,kind,subject_ref,report_id,employee_id,employee_snapshot,runtime,started_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(this.ownerId,actionId,projectId,kind,subjectRef,reportId ?? null,employee.id,JSON.stringify(employee),runtime,this.now());
+    return actionId;
+  }
+
+  private channelActor(kind:'topics'|'upload'|'followup',subjectRef:string,reportId?:string) {
+    const row=this.db.prepare(`SELECT employee_id AS operatorEmployeeId,json_extract(employee_snapshot,'$.name') AS operatorName,
+      runtime AS operatorRuntime FROM operations_channel_actions WHERE owner_id=? AND kind=? AND subject_ref=?
+      ${reportId ? 'AND report_id=?' : ''} ORDER BY started_at DESC,rowid DESC LIMIT 1`)
+      .get(this.ownerId,kind,subjectRef,...(reportId ? [reportId] : []));
+    return row ?? {operatorEmployeeId:null,operatorName:null,operatorRuntime:null};
   }
 
   timeZone() { return this.governance.secretaryFeed(this.ownerId, 0, 1).schedule.timeZone; }
@@ -430,15 +613,30 @@ export class Operations {
 
   overview() {
     return {
-      reviews: this.followup.reviews(),
+      reviews: this.followup.reviews().map(row=>({...row,...this.channelActor('followup',row.draftId+':'+row.hours)})),
+      topicRounds:this.db.prepare(`SELECT project_id AS projectId,report_id AS reportId,day,agent AS actualRuntime FROM topic_rounds
+        WHERE owner_id=? ORDER BY rowid DESC LIMIT 50`).all(this.ownerId).map(row=>({...row,...this.channelActor('topics',String(row.day),String(row.reportId))})),
+      channelActions:this.db.prepare(`SELECT action_id AS actionId,project_id AS projectId,kind,subject_ref AS subjectRef,report_id AS reportId,
+        employee_id AS operatorEmployeeId,json_extract(employee_snapshot,'$.name') AS operatorName,employee_snapshot AS snapshot,
+        runtime AS operatorRuntime,started_at AS startedAt FROM operations_channel_actions WHERE owner_id=? ORDER BY rowid DESC LIMIT 50`)
+        .all(this.ownerId).map(({snapshot,...row})=>({...row,snapshot:JSON.parse(String(snapshot))})),
       calls: this.db.prepare('SELECT project_id,role,agent,state,started_at,usage FROM department_calls WHERE owner_id=? ORDER BY rowid DESC LIMIT 50').all(this.ownerId),
       timeZone: this.timeZone(), topicAgent: this.agent('operations.topics')?.kind ?? null,
       writer: this.agent('operations.writer')?.kind ?? null, reviewer: this.agent('operations.reviewer')?.kind ?? null,
       jobs: this.db.prepare(`SELECT j.draft_id AS draftId,d.project_id AS projectId,j.stage,j.state,j.retry_at AS retryAt,
-        j.reason,j.revision,j.title,j.updated_at AS updatedAt FROM operations_draft_jobs j JOIN operations_drafts d
-        ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id WHERE j.owner_id=? ORDER BY j.updated_at DESC LIMIT 50`).all(this.ownerId),
+        j.reason,j.revision,j.title,j.updated_at AS updatedAt,a.author_employee_id AS leadEmployeeId,a.author_employee_id AS authorEmployeeId,
+        (SELECT r.package_digest FROM content_reviews r WHERE r.owner_id=j.owner_id AND r.draft_id=j.draft_id ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) AS packageDigest,
+        a.reviewer_employee_id AS reviewerEmployeeId,a.team_id AS teamId,a.cancellation_state AS cancellationState,a.exit_confirmed AS exitConfirmed,
+        a.correlation_id AS correlationId,a.parent_request_id AS parentRequestId,h.material_state AS materialState,
+        CASE WHEN j.stage='write' THEN coalesce(a.writer_runtime,h.writer_runtime) ELSE
+          (SELECT CASE WHEN r.state IN ('running','passed','rejected') THEN r.agent ELSE NULL END FROM content_reviews r
+          WHERE r.owner_id=j.owner_id AND r.draft_id=j.draft_id ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) END AS actualRuntime
+        FROM operations_draft_jobs j JOIN operations_drafts d ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id
+        LEFT JOIN operations_draft_assignments a ON a.owner_id=j.owner_id AND a.draft_id=j.draft_id
+        LEFT JOIN engineering_editorial_handoffs h ON h.owner_id=j.owner_id AND h.draft_id=j.draft_id WHERE j.owner_id=? ORDER BY j.updated_at DESC LIMIT 50`).all(this.ownerId),
       contentReviews: this.db.prepare(`SELECT draft_id AS draftId,review_id AS reviewId,state,agent,package_digest AS packageDigest,
-        upload_digest AS uploadDigest,created_at AS createdAt,finished_at AS finishedAt,result_json FROM content_reviews
+        upload_digest AS uploadDigest,created_at AS createdAt,finished_at AS finishedAt,author_employee_id AS authorEmployeeId,
+        reviewer_employee_id AS reviewerEmployeeId,reviewer_snapshot AS reviewerSnapshot,execution_context AS executionContext,result_json FROM content_reviews
         WHERE owner_id=? ORDER BY created_at DESC,rowid DESC LIMIT 50`).all(this.ownerId)
         .map(({ result_json, ...row }) => ({ ...row, result: result_json ? JSON.parse(String(result_json)) : null })),
       schedules: this.db.prepare(`SELECT project_id AS projectId,job,minute,last_run_day AS lastRunDay FROM operations_schedules
@@ -459,7 +657,7 @@ export class Operations {
           const phase = row.state === 'published' ? (publicArticle?.evidenceAssurance ? 'public_published' : 'draft_uploaded')
             : row.detail === 'waiting_review' ? 'waiting_review' : row.state === 'publishing' ? 'uploading_draft'
               : row.state === 'waiting' ? 'awaiting_upload_approval' : String(row.state);
-          return { ...row, phase, publicArticle };
+          return { ...row, phase, publicArticle,...this.channelActor('upload',String(row.draftId)) };
         }),
     };
   }
@@ -493,6 +691,10 @@ export class Operations {
       WHERE p.owner_id=? AND p.state='waiting' AND project.state!='paused' AND dept.stopped_at IS NULL
         AND coalesce(dept.department,'operations')='operations' ORDER BY x.decided_at LIMIT 1`).get(this.ownerId) as Record<string, string> | undefined;
     if (!row) return false;
+    if ((this.assignment(row.draft_id)?.cancellation_state ?? 'none') !== 'none' || !this.currentMaterial(row.draft_id)) {
+      this.db.prepare("UPDATE operations_publications SET state='held',detail='cancelled_or_source_changed' WHERE owner_id=? AND draft_id=?").run(this.ownerId,row.draft_id);
+      return true;
+    }
     const finish = (state: 'published' | 'held', detail: string, host: string | null, mediaId: string | null = null) =>
       this.db.prepare(`UPDATE operations_publications SET state=?,host=?,media_id=?,finished_at=?,detail=? WHERE owner_id=? AND draft_id=?`)
         .run(state, host, mediaId, this.now(), detail, this.ownerId, row.draft_id);
@@ -501,6 +703,8 @@ export class Operations {
       finish('held', '你选了先不发。', null);
       return true;
     }
+    const operator=this.channelOperator(row.project_id);
+    if (!operator) return false;
     if (!await this.hasCurrentReview(row.draft_id, row.directory)) return this.requireReview(row.draft_id, row.project_id, title);
     const approval = this.db.prepare('SELECT digest,host FROM draft_approvals WHERE owner_id=? AND report_id=?').get(this.ownerId, row.report_id);
     const fail = (reason: string, host: string | null, digest?: string) => this.governance.departmentTransaction(() => {
@@ -515,26 +719,41 @@ export class Operations {
     try { digest = await draftDigest(row.directory, title); }
     catch (error) { return fail(String(error), host.alias); }
     if (approval?.digest !== digest || approval.host !== host.alias) return fail('稿件版本或发布主机已变化，请核对新版 ' + digest.slice(0, 12), host.alias, digest);
-    const stillAuthorized = () => this.publishHost(row.project_id)?.alias === host.alias && Boolean(this.db.prepare(`SELECT 1
+    const stillAuthorized = () => this.channelCurrent(operator.id) && (this.assignment(row.draft_id)?.cancellation_state ?? 'none') === 'none' && this.currentMaterial(row.draft_id)
+      && this.publishHost(row.project_id)?.alias === host.alias && Boolean(this.db.prepare(`SELECT 1
       FROM projects p JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
       WHERE p.owner_id=? AND p.id=? AND p.state!='paused' AND d.department='operations' AND d.stopped_at IS NULL`).get(this.ownerId,row.project_id));
     if (!stillAuthorized()) return true;
-    const claim = this.db.prepare("UPDATE operations_publications SET state='publishing',host=? WHERE owner_id=? AND draft_id=? AND state='waiting' AND report_id=?")
-      .run(host.alias, this.ownerId, row.draft_id, row.report_id);
-    if (!claim.changes) return false;
+    const claimed=this.governance.departmentTransaction(()=>{
+      const current=this.channelOperator(row.project_id,operator.id);
+      if (!current || !stillAuthorized()) return false;
+      const claim = this.db.prepare("UPDATE operations_publications SET state='publishing',host=? WHERE owner_id=? AND draft_id=? AND state='waiting' AND report_id=?")
+        .run(host.alias, this.ownerId, row.draft_id, row.report_id);
+      if (!claim.changes) return false;
+      this.channelAction('upload',row.project_id,row.draft_id,current,'wechat-publish',row.report_id);
+      return true;
+    });
+    if (!claimed) return false;
     let result: Awaited<ReturnType<PublishRun>>;
+    const stopped = new AbortController();
+    this.activeDrafts.set(row.draft_id,stopped);
+    const publicationSignal = signal ? AbortSignal.any([signal,stopped.signal]) : stopped.signal;
     try {
       const id = row.draft_id.replace(/[^A-Za-z0-9-]/g, '-').slice(0, 80);
-      result = await (this.config.runPublish ?? runPublication)(host.alias, row.directory, { title, digest, stillAuthorized }, id, signal);
+      result = await (this.config.runPublish ?? runPublication)(host.alias, row.directory, { title, digest, stillAuthorized }, id, publicationSignal);
     } catch (error) {
-      if (signal?.aborted) {
-        // Leave publishing in place for restart reconciliation; the remote outcome is unknown.
-        throw error;
+      if ((this.assignment(row.draft_id)?.cancellation_state ?? 'none') !== 'none') {
+        this.db.prepare("UPDATE operations_publications SET state='failed',detail='cancelled_upload_outcome_unknown',finished_at=? WHERE owner_id=? AND draft_id=?")
+          .run(this.now(),this.ownerId,row.draft_id);
+        this.db.prepare("UPDATE operations_draft_assignments SET cancellation_state='unknown',exit_confirmed=0 WHERE owner_id=? AND draft_id=?").run(this.ownerId,row.draft_id);
+        return true;
       }
-      return fail(String((error as Error).message ?? error).slice(0, 300), host.alias, digest);
-    }
+      if (signal?.aborted) throw error;
+      return fail(String((error as Error).message ?? error).slice(0,300),host.alias,digest);
+    } finally { this.activeDrafts.delete(row.draft_id); }
     // Once the remote receipt exists, only report delivery is retryable.
     finish('published', `已进草稿箱，上传了 ${result.images} 张图片。`, host.alias, result.mediaId);
+    this.db.prepare("UPDATE operations_draft_assignments SET cancellation_state='cancelled',exit_confirmed=1 WHERE owner_id=? AND draft_id=? AND cancellation_state='draining'").run(this.ownerId,row.draft_id);
     this.deliverUploadReceipt();
     return true;
   }
@@ -578,8 +797,9 @@ export class Operations {
   }
 
   async topicRound(projectId: string, requested?: string, signal?: AbortSignal) {
-    const agent = this.agent('operations.topics');
-    if (!agent) return { status: 'unavailable' as const };
+    let employee=this.channelOperator(projectId);
+    const agent=employee && this.agent('operations.topics',employee.runtime ?? employee.defaultRuntime ?? undefined);
+    if (!employee || !agent) return { status: 'unavailable' as const };
     if (this.roundBusy) return { status: 'busy' as const };
     this.roundBusy = true;
     try {
@@ -592,8 +812,15 @@ export class Operations {
       const prompt = topicPrompt(when, items) + (reviews.length ? '\n上次同项目文章的实测复盘如下。低于基线时至少一个选题只调整建议的一个因素，并在 angle 说明，未知原因不要补全。\n'
         + JSON.stringify(reviews.map(({ evidence, ...review }) => review)) : '');
       let failure = '';
+      let actionId:string|undefined;
       const text = await departmentCall(this.db, this.ownerId, projectId, 'operations.topics', agent.kind, this.config.checkQuota,
-        record => (this.config.runAgent ?? runTopicAgent)(agent, prompt, signal, record), () => this.now())
+        record => {
+          const current=this.channelOperator(projectId,employee!.id,agent.kind);
+          if (!current || (current.runtime && current.runtime !== agent.kind)) throw new Error('渠道运营成员已停用或工具设置已变化');
+          signal?.throwIfAborted(); employee=current;
+          actionId=this.channelAction('topics',projectId,when,current,agent.kind);
+          return (this.config.runAgent ?? runTopicAgent)(agent,'具名渠道运营与本次适用记忆：'+JSON.stringify(current)+'\n'+prompt,signal,record);
+        }, () => this.now())
         .catch(error => { failure = String(error.message ?? error).slice(0, 180); return undefined; });
       const parsed = text === undefined ? undefined : parseTopics(text, items);
       if (!parsed) {
@@ -603,7 +830,7 @@ export class Operations {
       }
       const urls = new Map(items.map(item => [item.ref, item.url]));
       const titles = new Map(items.map(item => [item.ref, (item.title || item.url).slice(0, 40)]));
-      const label = agentNames[agent.kind];
+      const label = employee.name+'（'+agentNames[agent.kind]+'）';
       const unread = parsed.unread.length ? `，其中 ${parsed.unread.length} 条没读到正文` : '';
       const now = this.now();
       const recorded = this.report(projectId, {
@@ -621,6 +848,7 @@ export class Operations {
       if (recorded.status === 'recorded') {
         this.db.prepare('INSERT INTO topic_rounds VALUES (?,?,?,?,?,?,?)').run(this.ownerId, projectId, recorded.reportId, when, agent.kind,
           JSON.stringify(parsed.topics.map(topic => ({ ...topic, urls: topic.basis.map(ref => urls.get(ref)) }))), now);
+        if (actionId) this.db.prepare('UPDATE operations_channel_actions SET report_id=? WHERE owner_id=? AND action_id=?').run(recorded.reportId,this.ownerId,actionId);
       }
       return { status: recorded.status, day: when, items: items.length, topics: parsed.topics, skipped: parsed.skipped, unread: parsed.unread, report: recorded };
     } finally {
@@ -632,7 +860,8 @@ export class Operations {
     const now = this.now();
     if (now - this.checkedAt < checkIntervalMs) return false;
     this.checkedAt = now;
-    if (!this.agent('operations.topics')) return false;
+    const employee=this.channelOperator();
+    if (!employee || !this.agent('operations.topics',employee.runtime ?? employee.defaultRuntime ?? undefined)) return false;
     const timeZone = this.timeZone();
     const today = localDay(now, timeZone);
     const minute = localMinute(now, timeZone);
@@ -714,6 +943,8 @@ export class Operations {
   }
 
   private suspend(job: DraftJob, reason = job.reason ?? 'project_suspended') {
+    if ((this.assignment(job.draft_id)?.cancellation_state ?? 'none') !== 'none') { this.updateJob(job,'blocked','cancellation_pending'); return true; }
+    if (!this.currentMaterial(job.draft_id)) { this.updateJob(job,'blocked','upstream_material_changed'); return true; }
     this.updateJob(job, 'pending', reason);
     return true;
   }
@@ -723,6 +954,7 @@ export class Operations {
       ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
       LEFT JOIN project_department dept ON dept.owner_id=p.owner_id AND dept.project_id=p.id
       WHERE j.owner_id=? AND j.state IN ('pending','waiting') AND (j.retry_at IS NULL OR j.retry_at<=?)
+      AND NOT EXISTS (SELECT 1 FROM operations_draft_assignments a WHERE a.owner_id=j.owner_id AND a.draft_id=j.draft_id AND a.cancellation_state!='none')
       AND p.state!='paused' AND dept.stopped_at IS NULL AND coalesce(dept.department,'operations')='operations'
       ORDER BY j.updated_at,j.rowid LIMIT 1`).get(this.ownerId, this.now());
     return row ? this.job(String(row.draft_id)) : undefined;
@@ -744,18 +976,26 @@ export class Operations {
   async writeChosenDrafts(signal?: AbortSignal): Promise<boolean> {
     if (this.draftBusy) return false;
     this.draftBusy = true;
+    let activeDraftId:string|undefined;
+    let watcher:ReturnType<typeof setInterval>|undefined;
+    const externalSignal = signal;
     try {
-      const pending = this.db.prepare(`SELECT j.report_id AS reportId,d.project_id AS projectId,e.id AS employeeId
-        FROM engineering_delivery j JOIN employees e ON e.owner_id=j.owner_id AND e.id=json_extract(j.goal,'$.editorial.employeeId')
-        JOIN project_department d ON d.owner_id=j.owner_id AND d.project_id=json_extract(j.goal,'$.editorial.projectId')
-        JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
-        JOIN department_reports r ON r.owner_id=j.owner_id AND r.project_id=j.project_id AND
-          r.report_id='review-' || j.report_id || CASE WHEN j.attempt=1 THEN '' ELSE '-' || j.attempt END
-        WHERE j.owner_id=? AND j.state='done' AND j.employee_id IS NOT NULL AND e.department='operations'
-        AND json_extract(r.body,'$.kind')='result' AND p.state='active' AND d.department='operations' AND d.stopped_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM engineering_editorial_handoffs h WHERE h.owner_id=j.owner_id AND h.report_id=j.report_id)
-        ORDER BY j.rowid LIMIT 1`).get(this.ownerId);
-      if (pending) this.handoff(pending);
+      this.db.prepare(`UPDATE engineering_editorial_handoffs AS h SET material_state='stale' WHERE h.owner_id=? AND EXISTS
+        (SELECT 1 FROM engineering_delivery j WHERE j.owner_id=h.owner_id AND j.report_id=h.report_id
+          AND (j.attempt!=h.source_attempt OR j.artifact_digest IS NOT h.source_digest))`).run(this.ownerId);
+      this.db.prepare(`UPDATE operations_draft_jobs SET state='blocked',reason='upstream_material_changed',retry_at=NULL,updated_at=?
+        WHERE owner_id=? AND EXISTS (SELECT 1 FROM engineering_editorial_handoffs h WHERE h.owner_id=operations_draft_jobs.owner_id
+        AND h.draft_id=operations_draft_jobs.draft_id AND h.material_state='stale')`).run(this.now(),this.ownerId);
+      this.db.prepare(`UPDATE operations_publications SET state='held',detail='upstream_material_changed' WHERE owner_id=? AND state='waiting'
+        AND EXISTS (SELECT 1 FROM engineering_editorial_handoffs h WHERE h.owner_id=operations_publications.owner_id
+        AND h.draft_id=operations_publications.draft_id AND h.material_state='stale')`).run(this.ownerId);
+      const pending = this.db.prepare(`SELECT j.report_id AS reportId,json_extract(j.goal,'$.editorial.projectId') AS projectId,
+        json_extract(j.goal,'$.editorial.employeeId') AS employeeId,json_extract(j.goal,'$.editorial.reviewerEmployeeId') AS reviewerEmployeeId
+        FROM engineering_delivery j WHERE j.owner_id=? AND j.state='done' AND j.cancel_requested_at IS NULL
+        AND json_extract(j.goal,'$.editorial.projectId') IS NOT NULL AND NOT EXISTS
+        (SELECT 1 FROM engineering_editorial_handoffs h WHERE h.owner_id=j.owner_id AND h.report_id=j.report_id) ORDER BY j.rowid LIMIT 1`).get(this.ownerId);
+      if (pending) this.handoff({ reportId:pending.reportId,projectId:pending.projectId,
+        ...(pending.employeeId ? { employeeId:pending.employeeId } : {}),...(pending.reviewerEmployeeId ? { reviewerEmployeeId:pending.reviewerEmployeeId } : {}) });
       this.adoptLegacyDraft();
       let job = this.eligibleJob();
       if (!job) {
@@ -772,14 +1012,23 @@ export class Operations {
         });
         job = this.job(choice.directive_id)!;
       }
+      const assignment = this.ensureAssignment(job);
+      if (!assignment) return this.block(job,'找不到不同身份的编辑与审稿员工。');
+      if (!this.draftEligible(job) || !await this.currentSource(job.draft_id)) return this.suspend(job);
+      const stopped = new AbortController();
+      activeDraftId = job.draft_id;
+      this.activeDrafts.set(job.draft_id,stopped);
+      signal = signal ? AbortSignal.any([signal,stopped.signal]) : stopped.signal;
+      const guardedJob = job;
+      watcher = setInterval(() => { if (!this.draftCurrent(guardedJob)) stopped.abort(new Error('稿件授权或来源已变化')); },100);
       const choice = this.choiceFor(job.draft_id);
       const editorial = this.editorial(job.draft_id);
       const topic = editorial ? { title: String(JSON.parse(editorial.material).goal), angle: '工程实践复盘', urls: [] }
         : choice && this.chosenTopic(choice);
       if (!topic) return this.block(job, '找不到原来选定的选题。');
       if (job.stage === 'review') return await this.reviewDraft(job, topic, signal);
-      const editor: EmployeeSnapshot | null = !editorial ? null : editorial.snapshot ? JSON.parse(editorial.snapshot)
-        : new EmployeeTeam(this.db,this.ownerId).snapshot(editorial.employeeId,this.defaultWriterRuntime());
+      const savedEditor = JSON.parse(assignment.author_snapshot) as EmployeeSnapshot;
+      const editor = { ...savedEditor,memories:this.team.memories.recall(savedEditor.id,job.project_id) };
       if (editorial && !editor) return this.block(job,'找不到交接工单的写稿员工。');
       if (editorial && editor && !editorial.snapshot) {
         this.db.prepare('UPDATE engineering_editorial_handoffs SET employee_snapshot=? WHERE owner_id=? AND draft_id=?')
@@ -790,7 +1039,7 @@ export class Operations {
       let started = false;
       try {
         await mkdir(job.directory, { recursive: true });
-        let prompt = writerPrompt(topic);
+        let prompt = '具名编辑与冻结的适用记忆：' + JSON.stringify(editor) + '\n' + writerPrompt(topic);
         if (editorial && editor) {
           const sources = join(job.directory,'sources');
           await mkdir(sources,{ recursive:true });
@@ -798,7 +1047,7 @@ export class Operations {
           await writeFile(join(sources,'engineering.json'),editorial.material,{ flag:'wx' }).catch(error => {
             if (error.code !== 'EEXIST') throw error;
           });
-          prompt = '你是内容运营员工' + editor.name + '。工作指令：' + editor.instructions +
+          prompt = '你是内容运营员工' + editor.name + '。工作指令：' + editor.instructions + '\n冻结员工快照：' + JSON.stringify(editor) +
             '\n请依据 sources/engineering.json 中的研发交付、测试和评审记录写一篇工程复盘。保留来源快照，' +
             '未记录的设计取舍标为待作者补充。只在当前目录生成 final.md，可附 final.wx.html。不要发布。最后以 JSON 返回 title。';
         }
@@ -807,7 +1056,10 @@ export class Operations {
         const revision = job.revision && previous ? '\n独立审稿要求修订（只修改本篇，保存来源快照，禁止发布）：\n' + previous.result_json : '';
         const text = await departmentCall(this.db, this.ownerId, job.project_id, 'operations.writer', writer.kind, this.config.checkQuota,
           record => {
+            signal?.throwIfAborted();
+            if (!this.draftEligible(job!)) throw new Error('稿件已取消或来源过期');
             started = true;
+            this.db.prepare('UPDATE operations_draft_assignments SET exit_confirmed=0,writer_runtime=? WHERE owner_id=? AND draft_id=?').run(writer.kind,this.ownerId,job!.draft_id);
             this.updateJob(job!, 'running');
             if (editorial) this.db.prepare('UPDATE engineering_editorial_handoffs SET writer_runtime=? WHERE owner_id=? AND draft_id=?')
               .run(writer.kind,this.ownerId,job!.draft_id);
@@ -815,6 +1067,8 @@ export class Operations {
               .run(this.ownerId, job!.draft_id);
             return (this.config.runWriter ?? runWriter)(writer, job!.directory, prompt + revision, signal, record);
           }, () => this.now());
+        if (!this.draftCurrent(job)) return this.suspend(job);
+        signal?.throwIfAborted();
         if (!existsSync(join(job.directory, 'final.md')) || !statSync(join(job.directory, 'final.md')).size) {
           this.db.prepare("UPDATE operations_drafts SET state='failed',detail='missing_final',finished_at=? WHERE owner_id=? AND directive_id=?")
             .run(this.now(), this.ownerId, job.draft_id);
@@ -829,7 +1083,8 @@ export class Operations {
             .run(title, this.now(), this.ownerId, job!.draft_id);
         });
       } catch (error) {
-        if (signal?.aborted) throw error;
+        if (!this.draftCurrent(job)) return this.suspend(job);
+        if (externalSignal?.aborted) throw error;
         if (!started && !this.projectEligible(job.project_id)) return this.suspend(job);
         if (!started && isDepartmentUnavailable(error)) return this.wait(job, error.reason, error.retryAt);
         this.db.prepare("UPDATE operations_drafts SET state='failed',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
@@ -838,30 +1093,53 @@ export class Operations {
       }
       // The writer's saved result is independent of the next stage and its local reporting.
       return await this.reviewDraft(this.job(job.draft_id)!, topic, signal);
-    } finally { this.draftBusy = false; }
+    } finally {
+      if (watcher) clearInterval(watcher);
+      if (activeDraftId) {
+        this.activeDrafts.delete(activeDraftId);
+        this.db.prepare(`UPDATE operations_draft_assignments SET exit_confirmed=1,
+          cancellation_state=CASE WHEN cancellation_state='draining' THEN 'cancelled' ELSE cancellation_state END
+          WHERE owner_id=? AND draft_id=?`).run(this.ownerId,activeDraftId);
+        if (this.assignment(activeDraftId)?.cancellation_state === 'cancelled') this.db.prepare("UPDATE operations_draft_jobs SET state='blocked',reason='cancelled',retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?").run(this.now(),this.ownerId,activeDraftId);
+      }
+      this.draftBusy = false;
+    }
   }
 
   private async reviewDraft(job: DraftJob, topic: FrozenContent['topic'], signal?: AbortSignal): Promise<boolean> {
-    if (!this.projectEligible(job.project_id)) return this.suspend(job);
+    if (!this.draftEligible(job) || !await this.currentSource(job.draft_id)) return this.suspend(job);
+    const assignment = this.ensureAssignment(job);
+    if (!assignment || assignment.author_employee_id === assignment.reviewer_employee_id) return this.block(job,'内容作者不能审验自己的稿件。');
+    const savedReviewer = JSON.parse(assignment.reviewer_snapshot) as EmployeeSnapshot;
+    const reviewerSnapshot = { ...savedReviewer,memories:this.team.memories.recall(savedReviewer.id,job.project_id) };
     let frozen: FrozenContent;
     try { frozen = await freezeContent(job.directory, job.title ?? topic.title, topic); }
     catch (error) { return this.block(job, '无法冻结稿件及来源供独立审稿：' + String((error as Error).message ?? error).slice(0, 300)); }
     const editorial = this.editorial(job.draft_id);
     if (editorial && !frozen.sources.some(source => source.path === 'sources/engineering.json' && source.text === editorial.material))
       return this.block(job, '稿件中的研发来源与已验收的交接记录不符。');
-    const old = this.db.prepare(`SELECT review_id,state,package_digest,result_json FROM content_reviews WHERE owner_id=? AND draft_id=?
+    const old = this.db.prepare(`SELECT review_id,state,package_digest,result_json,reviewer_employee_id,operation_id FROM content_reviews WHERE owner_id=? AND draft_id=?
       ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id);
-    if (old && old.package_digest === frozen.packageDigest && (old.state === 'passed' || job.reason === 'review_finalization')) {
+    if (old && old.package_digest === frozen.packageDigest && old.reviewer_employee_id === assignment.reviewer_employee_id && (old.state === 'passed' || job.reason === 'review_finalization')) {
       const saved = parseContentReview(old.result_json == null ? undefined : String(old.result_json), frozen);
       if (saved) return this.finalizeReview(job, frozen, String(old.review_id), saved);
     }
-    const reviewer = this.agent('operations.reviewer');
+    if (old?.operation_id && ['prepared','waiting'].includes(String(old.state)) && old.package_digest !== frozen.packageDigest) {
+      this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?").run(JSON.stringify({reason:'requested_version_changed'}),this.now(),this.ownerId,old.review_id);
+      return this.block(job,'直接审稿委托所指的稿件版本已变化，请核对新版本。');
+    }
+    const reviewer = this.agent('operations.reviewer',reviewerSnapshot.runtime ?? reviewerSnapshot.defaultRuntime ?? undefined);
     if (!reviewer) return this.wait(job, '尚未配置本机可用的独立审稿 agent', this.now() + 5 * 60_000);
-    const reuse = old && ['prepared','waiting'].includes(String(old.state)) && old.package_digest === frozen.packageDigest;
+    const reuse = old && ['prepared','waiting'].includes(String(old.state)) && old.package_digest === frozen.packageDigest && old.reviewer_employee_id === assignment.reviewer_employee_id;
     const reviewId = reuse ? String(old.review_id) : 'review-' + randomUUID();
-    if (!reuse) this.db.prepare(`INSERT INTO content_reviews(owner_id,draft_id,review_id,state,agent,package_digest,upload_digest,snapshot_json,result_json,created_at,finished_at)
-      VALUES (?,?,?,'prepared',?,?,?,?,NULL,?,NULL)`).run(this.ownerId, job.draft_id, reviewId, reviewer.kind, frozen.packageDigest,
-      frozen.uploadDigest, JSON.stringify(frozen), this.now());
+    const executionContext = { employeeId:assignment.reviewer_employee_id,authorEmployeeId:assignment.author_employee_id,
+      sessionId:null,permissions:'read_frozen_material',packageDigest:frozen.packageDigest,source:this.editorial(job.draft_id)?.material ?? null };
+    if (!reuse) this.db.prepare(`INSERT INTO content_reviews
+      (owner_id,draft_id,review_id,state,agent,package_digest,upload_digest,snapshot_json,result_json,created_at,finished_at,
+      author_employee_id,reviewer_employee_id,reviewer_snapshot,execution_context)
+      VALUES (?,?,?,'prepared',?,?,?,?,NULL,?,NULL,?,?,?,?)`).run(this.ownerId,job.draft_id,reviewId,reviewer.kind,frozen.packageDigest,
+        frozen.uploadDigest,JSON.stringify(frozen),this.now(),assignment.author_employee_id,assignment.reviewer_employee_id,
+        JSON.stringify(reviewerSnapshot),JSON.stringify(executionContext));
     if (!frozen.sources.some(source => source.text.trim())) {
       this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
         .run(JSON.stringify({ reason: 'source_evidence_missing' }), this.now(), this.ownerId, reviewId);
@@ -872,12 +1150,20 @@ export class Operations {
     try {
       const raw = await departmentCall(this.db, this.ownerId, job.project_id, 'operations.reviewer', reviewer.kind, this.config.checkQuota,
         record => {
+          signal?.throwIfAborted();
+          if (!this.draftEligible(job)) throw new Error('稿件已取消或来源过期');
           started = true;
+          this.db.prepare('UPDATE operations_draft_assignments SET exit_confirmed=0 WHERE owner_id=? AND draft_id=?').run(this.ownerId,job.draft_id);
           this.updateJob(job, 'running');
-          this.db.prepare("UPDATE content_reviews SET state='running',agent=? WHERE owner_id=? AND review_id=?")
-            .run(reviewer.kind, this.ownerId, reviewId);
-          return (this.config.runReviewer ?? runReviewAgent)(reviewer, contentReviewPrompt(frozen), signal, record);
+          this.db.prepare("UPDATE content_reviews SET state='running',agent=?,reviewer_snapshot=?,execution_context=? WHERE owner_id=? AND review_id=?")
+            .run(reviewer.kind,JSON.stringify(reviewerSnapshot),JSON.stringify(executionContext),this.ownerId,reviewId);
+          return (this.config.runReviewer ?? runReviewAgent)(reviewer, contentReviewPrompt(frozen,{ reviewer:reviewerSnapshot,authorEmployeeId:assignment.author_employee_id,executionContext }), signal, record);
         }, () => this.now());
+      if (!this.draftCurrent(job) || !await this.currentSource(job.draft_id)) {
+        this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?").run(JSON.stringify({reason:'cancelled_or_source_changed'}),this.now(),this.ownerId,reviewId);
+        return this.suspend(job);
+      }
+      signal?.throwIfAborted();
       const parsed = parseContentReview(raw, frozen);
       const unchanged = (await freezeContent(job.directory, frozen.title, topic)).packageDigest === frozen.packageDigest;
       if (!parsed || !unchanged) {
@@ -888,6 +1174,11 @@ export class Operations {
       }
       result = parsed;
     } catch (error) {
+      if (!started && !this.projectEligible(job.project_id)) return this.suspend(job);
+      if (!this.draftCurrent(job)) {
+        this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?").run(JSON.stringify({reason:'cancelled_or_source_changed'}),this.now(),this.ownerId,reviewId);
+        return this.suspend(job);
+      }
       if (signal?.aborted) throw error;
       if (!started && !this.projectEligible(job.project_id)) return this.suspend(job);
       if (!started && isDepartmentUnavailable(error)) {
@@ -910,7 +1201,7 @@ export class Operations {
   }
 
   private finalizeReview(job: DraftJob, frozen: FrozenContent, reviewId: string, result: ContentReview): boolean {
-    if (!this.projectEligible(job.project_id)) return this.suspend(job, 'review_finalization');
+    if (!this.draftEligible(job)) return this.suspend(job, 'review_finalization');
     try {
       if (result.verdict === 'pass') return this.finishReviewedDraft(job, frozen, reviewId);
       return this.governance.departmentTransaction(() => {
@@ -961,6 +1252,7 @@ export class Operations {
   }
 
   private async hasCurrentReview(draftId: string, directory: string) {
+    if ((this.assignment(draftId)?.cancellation_state ?? 'none') !== 'none' || !await this.currentSource(draftId)) return false;
     const row = this.db.prepare(`SELECT state,package_digest,snapshot_json FROM content_reviews WHERE owner_id=? AND draft_id=?
       ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, draftId);
     if (!row || row.state !== 'passed') return false;

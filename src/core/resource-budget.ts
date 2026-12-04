@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { formatter, localTime } from './owner-attention.js';
 import { secretarySchedule } from './secretary.js';
+import { callDepartments, type CallDepartment } from './agent-definitions.js';
+export { callDepartments, type CallDepartment } from './agent-definitions.js';
 
 export function budgetExposure(db: DatabaseSync, ownerId: string, projectId?: string) {
   const row = db.prepare(`SELECT
@@ -22,8 +24,6 @@ export function budgetExposure(db: DatabaseSync, ownerId: string, projectId?: st
 // Provider token counters are kept as receipts only.
 export type RecordUsage = (stdout: string) => void;
 export type CheckQuota = (kind: string) => Promise<void>;
-export const callDepartments = ['secretary', 'engineering', 'operations'] as const;
-export type CallDepartment = typeof callDepartments[number];
 
 // Only admission failures raised before a model invocation are safe to retry automatically.
 // Once run() starts, its errors must not acquire this classification: its external result may be unknown.

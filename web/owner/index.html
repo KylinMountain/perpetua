@@ -18,7 +18,6 @@
     <nav class="sidebar" aria-label="工作台">
       <strong class="brand">Perpetua</strong>
       <a href="#/secretary">秘书 <span class="badge" id="secretary-count" hidden></span></a>
-      <a href="#/employees">员工</a>
       <p>部门</p>
       <a href="#/dev">研发部 <span id="dev-count" hidden></span></a>
       <a href="#/ops">运营部 <span id="ops-count" hidden></span></a>
@@ -45,7 +44,7 @@
       </div>
       <div class="route" id="employees" hidden>
         <div class="primary">
-          <section class="card"><h2>员工名册</h2><div id="team-list"></div></section>
+          <section class="card"><h2>成员工单</h2><p class="muted">查看具名牵头人的工作与验收记录。<a href="#/settings/team">管理团队与成员</a></p><div id="team-list"></div></section>
           <section class="card" id="employee-detail" hidden>
             <h2 id="employee-title"></h2><p id="employee-description"></p>
             <div id="employee-jobs"></div>
@@ -53,19 +52,16 @@
               <label>研发项目 <select id="assignment-project" required></select></label>
               <label>交付目标 <input name="goal" maxlength="500" required></label>
               <label>验收测试（可选） <input name="check" maxlength="240" placeholder="test/export.test.mjs"></label>
+              <label>本次执行工具 <select name="runtime"><option value="">按成员设置</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="dsh">DSH</option></select></label>
               <label>验收后写稿 <select id="assignment-editor"></select></label>
               <label id="assignment-content-target" hidden>写稿项目 <select id="assignment-content-project"></select></label>
-              <button>提交派单申请</button>
+              <p class="muted">提交即授权这位成员执行上述目标；使用新会话，保留具名牵头责任。</p><button>授权并派单</button>
             </form>
+            <section id="employee-review-work"></section>
+            <section id="employee-transfer-work" class="work-panel"></section>
           </section>
         </div>
-        <aside><section><h2 id="profile-heading">创建员工</h2><form id="employee-profile" class="dialog-form" method="post">
-          <label>姓名 <input name="name" maxlength="64" required></label>
-          <label>部门 <select name="department"><option value="engineering">研发部</option><option value="operations">运营部</option></select></label>
-          <label>默认工具 <select name="runtime"><option value="">沿用部门设置</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="dsh">DSH</option></select></label>
-          <label>工作指令 <textarea name="instructions" maxlength="2000"></textarea></label>
-          <button>保存员工</button> <a href="#/employees">新建员工</a>
-        </form></section></aside>
+        <aside><section><h2>协作与续办</h2><p class="muted">可跟秘书说清楚原工单、续办工具或交接对象；执行仍沿用该工单的权限与验收范围。</p><a href="#/secretary">与秘书对话</a></section><section id="employee-memory-panel" hidden><h2>成员经验</h2><p class="muted">经验按项目范围使用，不代表项目授权。</p><div id="employee-memory-list"></div></section></aside>
       </div>
       <div class="route" id="dev" hidden>
         <div class="primary">
@@ -94,7 +90,7 @@
           </details>
           <section class="work-panel"><h2>执行与验收</h2><div id="engineering-deliveries"></div></section>
         </div>
-        <aside><section><h2>员工工单</h2><div id="dev-team-jobs"></div></section><section><h2>本周</h2><div id="dev-summary"></div></section>
+        <aside><section><h2>研发团队</h2><div id="dev-team"></div></section><section><h2>员工工单</h2><div id="dev-team-jobs"></div></section><section><h2>本周</h2><div id="dev-summary"></div></section>
           <section><h2>研发部规则</h2><div id="dev-rules"></div><a href="#/settings/agents">查看设置</a></section></aside>
       </div>
       <div class="route" id="ops" hidden>
@@ -112,7 +108,7 @@
           </section>
           <section class="work-panel"><h2>草稿箱与公开文章</h2><div id="ops-publications"></div></section>
         </div>
-        <aside><section><h2>发布复盘</h2><div id="reach"></div><div id="article-windows"></div></section></aside>
+        <aside><section><h2>运营部内容团队</h2><div id="ops-team"></div></section><section><h2>发布复盘</h2><div id="reach"></div><div id="article-windows"></div></section></aside>
       </div>
       <div class="route" id="lab" hidden>
         <div class="primary full">
@@ -120,23 +116,54 @@
             <label class="sr-only" for="idea">记个想法</label>
             <input id="idea" placeholder="记个想法…" maxlength="8000" required><button>记下</button>
           </form>
-          <div class="board">
+          <p class="muted">「记下」只保存原话。调研、验证与原型需要你另外给出范围和预算。</p>
+          <div id="lab-access" class="card" role="status"></div>
+          <div class="board lab-board">
             <section><h3>想法</h3><div id="ideas"></div></section>
-            <section><h3>调研</h3><p class="empty">暂无调研。</p></section>
-            <section><h3>验证</h3><p class="empty">暂无验证。</p></section>
-            <section><h3>等你拍板</h3><p class="empty">暂无待决定的想法。</p></section>
+            <section><h3>调研</h3><div id="lab-research"></div></section>
+            <section><h3>验证</h3><div id="lab-validation"></div></section>
+            <section><h3>等你决定</h3><div id="lab-decisions"></div></section>
+            <section><h3>暂存与归档</h3><div id="lab-parked"></div></section>
           </div>
           <p id="lab-summary" class="muted"></p>
+          <section id="lab-detail" class="card work-panel" hidden aria-live="polite"></section>
+          <details class="card work-panel"><summary>实验室预算与团队</summary><div id="lab-team"></div><div id="lab-policies"></div><form id="lab-policy-form" class="dialog-form" method="post">
+            <label>已授权实验室项目 <select id="lab-policy-project" required></select></label>
+            <label>每周最多调用单位 <input name="weeklyUnits" type="number" min="1" max="10000" value="10" required></label>
+            <label>同时执行上限 <input name="maxConcurrent" type="number" min="1" max="16" value="1" required></label>
+            <p id="lab-policy-version" class="muted"></p><div class="actions"><button>保存实验室预算</button><button id="reload-lab-policy" type="button" class="secondary">读取当前设置</button></div>
+          </form></details>
         </div>
       </div>
       <div class="route" id="settings" hidden>
         <div class="primary settings-page full">
           <nav class="settings-tabs" aria-label="设置分类">
-            <a href="#/settings/sources">项目来源</a><a href="#/settings/attention">汇报</a><a href="#/settings/departments">部门</a>
+            <a href="#/settings/sources">项目来源</a><a href="#/settings/team">团队</a><a href="#/settings/attention">汇报</a><a href="#/settings/departments">部门</a>
             <a href="#/settings/agents">Agents</a><a href="#/settings/skills">Skills</a><a href="#/settings/hosts">基础设施</a>
             <a href="#/settings/channels">渠道账号</a><a href="#/settings/connection">连接与授权</a>
           </nav>
           <div class="settings">
+          <section class="card" data-tab="team" hidden><h2>团队管理</h2><p class="muted">秘书协调；研发、运营内容和实验室团队由具名成员负责。岗位、工作指令和经验随成员保留，执行工具可切换。</p>
+            <div id="settings-team-list"></div><div class="card-head section-title"><h3>默认收单</h3><button id="reload-team-defaults" type="button" class="secondary small">读取当前设置</button></div><div id="team-defaults"></div><div id="role-defaults"></div>
+            <div class="card-head section-title"><h3 id="profile-heading">创建员工</h3><button type="button" id="new-employee" class="secondary small">新建成员</button></div>
+            <form id="employee-profile" class="dialog-form" method="post">
+              <p id="employee-profile-version" class="muted"></p>
+              <label>姓名 <input name="name" maxlength="64" required></label>
+              <label>部门 <select name="department"><option value="engineering">研发部</option><option value="operations">运营部</option><option value="lab">实验室</option><option value="secretary">秘书</option></select></label>
+              <label>岗位 <select name="role" required></select></label>
+              <label>默认执行工具 <select name="runtime"><option value="">沿用部门设置</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="dsh">DSH</option></select></label>
+              <label>工作指令 <textarea name="instructions" maxlength="2000" rows="4"></textarea></label>
+              <button>保存成员档案</button>
+            </form>
+            <section id="team-memory" class="work-panel" hidden><h3>有来源的成员经验</h3><div id="team-memory-list"></div><form id="employee-memory-form" class="dialog-form" method="post">
+              <label>适用范围 <select id="memory-project"><option value="">通用工作习惯</option></select></label>
+              <label>经验内容 <textarea name="text" maxlength="4000" required></textarea></label>
+              <label>来源说明或链接 <input name="sourceRef" maxlength="500" required></label>
+              <label>已核对的来源内容 <textarea name="sourceText" maxlength="8000" required></textarea></label>
+              <label>有效至 <input name="validUntil" type="datetime-local" required></label>
+              <button>保存经验</button>
+            </form></section>
+          </section>
           <section class="card" data-tab="sources"><h2>项目来源</h2>
             <div id="settings-discovery-status" role="status" hidden></div>
             <p class="empty" id="sources-empty">项目来源接口尚未接入。</p>
