@@ -113,23 +113,26 @@ function node(tag, text, className) {
 }
 
 // The secretary writes light Markdown. It is rendered as DOM nodes, never as HTML, so report text cannot inject markup.
-function inline(parent, text) {
+function inline(parent, text, authored = false) {
   for (const part of text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/)) {
     if (!part) continue;
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) parent.append(node('strong', part.slice(2, -2)));
     else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) parent.append(node('code', part.slice(1, -1)));
-    else parent.append(document.createTextNode(reasonWords(part)));
+    else parent.append(document.createTextNode(authored ? part : reasonWords(part)));
   }
   return parent;
 }
 
-function markdown(text, className, images) {
+// An article is the writer's text and is shown as written; only operational messages get their tool errors
+// and reason codes turned into plain words.
+function markdown(text, className, images, authored = false) {
   const root = node('div', undefined, 'markdown' + (className ? ' ' + className : ''));
   let list = null;
   let item = null;
   let paragraph = null;
   const close = () => { list = null; item = null; paragraph = null; };
-  for (const raw of commandFailure(String(text ?? '')).split('\n')) {
+  const words = (parent, value) => inline(parent, value, authored);
+  for (const raw of (authored ? String(text ?? '') : commandFailure(String(text ?? ''))).split('\n')) {
     const line = raw.trimEnd();
     if (!line.trim()) { close(); continue; }
     const picture = /^!\[([^\]]*)\]\(([^)\s]+)\)$/.exec(line.trim());
@@ -144,7 +147,7 @@ function markdown(text, className, images) {
     }
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     const bullet = /^\s*(?:[-*•–—]|\d+[.)、])\s+(.*)$/.exec(line);
-    if (heading) { close(); const title = inline(node('p', undefined, 'markdown-heading'), heading[2]); title.dataset.level = String(heading[1].length); root.append(title); continue; }
+    if (heading) { close(); const title = words(node('p', undefined, 'markdown-heading'), heading[2]); title.dataset.level = String(heading[1].length); root.append(title); continue; }
     if (bullet) {
       const ordered = /^\s*\d/.test(line);
       if (!list || list.tagName !== (ordered ? 'OL' : 'UL')) {
@@ -152,15 +155,15 @@ function markdown(text, className, images) {
         // Items separated by blank lines start a new list; keep the number the text gave instead of restarting at 1.
         if (ordered) list.start = Number(/\d+/.exec(line)[0]);
       }
-      item = inline(node('li'), bullet[1]);
+      item = words(node('li'), bullet[1]);
       list.append(item);
       paragraph = null;
       continue;
     }
-    if (item && /^\s+/.test(raw)) { item.append(node('br')); inline(item, line.trim()); continue; }
+    if (item && /^\s+/.test(raw)) { item.append(node('br')); words(item, line.trim()); continue; }
     list = null; item = null;
-    if (paragraph) { paragraph.append(node('br')); inline(paragraph, line); }
-    else { paragraph = inline(node('p'), line); root.append(paragraph); }
+    if (paragraph) { paragraph.append(node('br')); words(paragraph, line); }
+    else { paragraph = words(node('p'), line); root.append(paragraph); }
   }
   return root;
 }
@@ -1415,6 +1418,10 @@ const draftActive = new Set(['pending','running']);
 function renderTeamNow() {
   const people = snapshot.team?.employees ?? [];
   const jobs = snapshot.team?.jobs ?? [], drafts = snapshot.team?.drafts ?? [];
+  // Ordinary articles are content jobs: the author is at work while it is written, the reviewer while it is reviewed.
+  const articles = snapshot.operations?.jobs ?? [];
+  const articleFor = person => articles.find(item => draftActive.has(item.state)
+    && (item.stage === 'write' ? item.leadEmployeeId : item.reviewerEmployeeId) === person.id);
   const sections = ['engineering', 'operations', 'lab'].map(department => {
     const members = people.filter(person => person.department === department && person.status === 'active');
     if (!members.length) return null;
@@ -1428,9 +1435,12 @@ function renderTeamNow() {
     for (const person of members) {
       const job = jobs.find(item => item.employeeId === person.id && liveJobStates.has(item.state));
       const draft = drafts.find(item => item.employeeId === person.id && item.stage === 'write' && draftActive.has(item.state));
-      const doing = job ? headline(job.goal, 14) + (job.runtime ? ' · ' + agents[job.runtime] : '') : draft ? '写稿' + (draft.runtime ? ' · ' + agents[draft.runtime] : '') : '空闲';
-      if (job || draft) busy++;
-      const mate = node('a', undefined, 'team-now-mate' + (job || draft ? ' working' : ''));
+      const article = draft ? undefined : articleFor(person);
+      const doing = job ? headline(job.goal, 14) + (job.runtime ? ' · ' + agents[job.runtime] : '') : draft ? '写稿' + (draft.runtime ? ' · ' + agents[draft.runtime] : '')
+        : article ? (article.stage === 'write' ? '写稿' : '审稿') + (article.actualRuntime ? ' · ' + agents[article.actualRuntime] : '') : '空闲';
+      const working = Boolean(job || draft || article);
+      if (working) busy++;
+      const mate = node('a', undefined, 'team-now-mate' + (working ? ' working' : ''));
       mate.href = '#/employees/' + person.id;
       mate.dataset.employee = person.id;
       const text = node('span');
@@ -1455,8 +1465,12 @@ function pulseTeam(key) {
 }
 
 // ---- 选题：one round's full candidate list, what was recommended and why, what was left out, and what became an article.
-function topicReports() { return snapshot.topicRounds?.rounds ?? []; }
-const topicDay = report => report.factKey.replace('wechat-topics-', '');
+// Rounds arrive in the order they were made, which is not the order of their days when a backlog is caught up,
+// so every user of this list gets them newest day first.
+function topicReports() {
+  return [...(snapshot.topicRounds?.rounds ?? [])].sort((left, right) => topicDay(right).localeCompare(topicDay(left)));
+}
+function topicDay(report) { return report.factKey.replace('wechat-topics-', ''); }
 const dayLabel = day => { const [y, m, d] = day.split('-').map(Number); return m + '/' + d + ' ' + new Intl.DateTimeFormat('zh-CN', { weekday: 'short' }).format(new Date(y, m - 1, d)); };
 // One line per round: still to choose, what the chosen article is doing now, or left to expire.
 function topicStatus(report) {
@@ -1672,7 +1686,7 @@ function renderArticle(draftId) {
     articleShown = { draftId, data, error: loaded.error };
     const failed = node('p', loaded.error ?? '正在读取稿子…', 'muted');
     if (loaded.error) failed.append(' ', button('重试', () => { loadArticle(draftId, version, true); render(); }, 'secondary small'));
-    textBox.replaceChildren(data ? markdown(text, 'article-text', data.images) : failed);
+    textBox.replaceChildren(data ? markdown(text, 'article-text', data.images, true) : failed);
     const screen = byId('article-screen');
     (screen.shadowRoot ?? screen.attachShadow({ mode: 'open' })).replaceChildren(data?.layout ? layoutPreview(data.layout, data.images) : document.createTextNode(''));
   }
@@ -2215,7 +2229,18 @@ function renderProjectJob({ delivery, job }) {
 }
 
 const projectPrefix = title => '关于项目「' + title + '」：';
+// An unsent instruction belongs to the page it was typed on: moving to another project or idea clears it,
+// so it can never be sent under the wrong name.
+function scopeComposer(formId, sayId, target) {
+  const form = byId(formId);
+  if (form.dataset.target === target) return;
+  form.dataset.target = target;
+  byId(sayId).value = '';
+  delete form.dataset.messagePayload;
+}
+
 function renderProject(projectId) {
+  scopeComposer('project-talk', 'project-say', projectId ?? '');
   const facts = projectFacts(projectId), { project, found, deliveries, delivery, job, brief, title } = facts;
   byId('project-title').textContent = title;
   const meta = byId('project-meta');
@@ -2573,6 +2598,7 @@ function renderLab(ideas) {
 
 const labPrefix = idea => '关于想法「' + headline(idea.text, 40) + '」（' + idea.id + '）：';
 function renderLabTalk(idea) {
+  scopeComposer('lab-talk', 'lab-say', idea?.id ?? '');
   byId('lab-talk').hidden = !idea;
   if (!idea) { byId('lab-thread').replaceChildren(); return; }
   const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith('关于想法「') && message.text.includes('（' + idea.id + '）：')).slice(-3);
