@@ -377,6 +377,11 @@ export class WorkspaceRegistry {
       if (old && old.path!==path) fail('workspace_migration_required');
       this.ownership(path,input.projectId,null,old?[String(old.id)]:[]);
       const existingPath=canonical(String(project.workspace),true);
+      // First registration must not silently discard a populated original directory.
+      // Empty or not-yet-created project roots may use the managed location; a
+      // populated root must first be registered, then explicitly migrated.
+      if (!old && existingPath!==path && existsSync(existingPath) && readdirSync(existingPath).length)
+        fail('workspace_migration_required');
       if (existingPath!==path && this.pendingProject(input.projectId).length) fail('workspace_has_pending_execution');
       if (managed) {
         this.ensureDataDirectory();
@@ -668,12 +673,22 @@ export class WorkspaceRegistry {
       sourceRef:row.source_ref as string|null,state,activeOperationId:active?.operationId ?? null,createdAt:Number(row.created_at),updatedAt:Number(row.updated_at),uses};
   }
 
-  sessions(filters:RegistryFilter={}):SessionRecord[] {
-    const rows=this.db.prepare('SELECT id FROM workspace_sessions WHERE owner_id=? ORDER BY updated_at DESC,id').all(this.ownerId);
-    return rows.map(row=>this.session(String(row.id))!).filter(item=>(!filters.employeeId || item.employeeId===filters.employeeId)
-      && (!filters.projectId || item.projectId===filters.projectId) && (!filters.ideaId || item.ideaId===filters.ideaId)
-      && (!filters.taskRef || item.taskRef===filters.taskRef) && (!filters.workRequestId || item.workRequestId===filters.workRequestId)
-      && (!filters.taskId || item.taskId===filters.taskId) && (!filters.sessionRef || item.sessionRef===filters.sessionRef));
+  sessions(filters:RegistryFilter={},limit?:number):SessionRecord[] {
+    const columns:Record<keyof RegistryFilter,string>={employeeId:'employee_id',projectId:'project_id',
+      ideaId:'idea_id',taskRef:'task_ref',workRequestId:'work_request_id',taskId:'task_id',sessionRef:'id'};
+    const where=['owner_id=?'],parameters:Array<string|number>=[this.ownerId];
+    for (const [field,column] of Object.entries(columns) as Array<[keyof RegistryFilter,string]>) {
+      if (filters[field]) { where.push(column+'=?'); parameters.push(filters[field]!); }
+    }
+    if (limit!==undefined) parameters.push(Math.max(1,Math.min(limit,500)));
+    const rows=this.db.prepare('SELECT id FROM workspace_sessions WHERE '+where.join(' AND ')
+      +' ORDER BY updated_at DESC,id DESC'+(limit===undefined?'':' LIMIT ?')).all(...parameters);
+    return rows.map(row=>this.session(String(row.id))!);
+  }
+
+  sessionForOperation(operationId:string):SessionRecord|undefined {
+    const use=this.use(operationId);
+    return use ? this.session(String(use.session_ref)) : undefined;
   }
 
   private sessionScope(input:SessionInput) {
@@ -1022,18 +1037,27 @@ export class WorkspaceRegistry {
     return this.db.prepare('SELECT * FROM workspace_artifacts WHERE owner_id=? AND id=?').get(this.ownerId,artifactId) as Row|undefined;
   }
 
-  artifact(artifactId:string):ArtifactRecord|undefined {
+  artifact(artifactId:string,verifyContent=true):ArtifactRecord|undefined {
     const row=this.artifactRow(artifactId); if (!row) return;
     let unavailableReason:string|null=null;
     try {
       this.local(String(row.node_id));
       const workspace=this.location(String(row.workspace_id)) ?? fail('artifact_workspace_missing');
-      if (workspace.project_id!==row.project_id || workspace.idea_id!==row.idea_id) fail('artifact_scope_conflict');
+      const isRegistryEvidence=workspace.kind==='execution' && workspace.purpose==='evidence';
+      if (workspace.project_id!==row.project_id || (!isRegistryEvidence && workspace.idea_id!==row.idea_id))
+        fail('artifact_scope_conflict');
       if (row.project_id===null && (workspace.kind!=='employee' || workspace.employee_id!==row.employee_id)) fail('artifact_scope_conflict');
       const expected=join(String(workspace.path),relativePath(String(row.relative_path)));
       if (row.path!==expected) fail('artifact_path_escape');
-      const bytes=readBounded(String(workspace.path),String(row.path),this.maxArtifactBytes);
-      if (bytes.length!==Number(row.size) || hash(bytes)!==row.digest) fail('artifact_digest_mismatch');
+      if (verifyContent) {
+        const bytes=readBounded(String(workspace.path),String(row.path),this.maxArtifactBytes);
+        if (bytes.length!==Number(row.size) || hash(bytes)!==row.digest) fail('artifact_digest_mismatch');
+      } else {
+        // Listing only checks indexed metadata and filesystem presence. Actual
+        // bytes are verified on explicit read/download, never on every poll.
+        const entry=lstatSync(String(row.path));
+        if (!entry.isFile() || entry.isSymbolicLink() || entry.nlink!==1) fail('artifact_not_regular');
+      }
     } catch (error) { unavailableReason=error instanceof WorkspaceRegistryError?error.reason:'artifact_unavailable'; }
     return {id:String(row.id),ownerId:this.ownerId,operationId:String(row.operation_id),workspaceId:String(row.workspace_id),
       projectId:row.project_id as string|null,ideaId:row.idea_id as string|null,employeeId:row.employee_id as string|null,
@@ -1043,13 +1067,22 @@ export class WorkspaceRegistry {
       createdAt:Number(row.created_at),available:unavailableReason===null,unavailableReason};
   }
 
-  artifacts(filters:RegistryFilter={}):ArtifactRecord[] {
-    const sessionRefs=(filters.workRequestId || filters.taskId)?new Set(this.sessions(filters).map(item=>item.sessionRef)):null;
-    return this.db.prepare('SELECT id FROM workspace_artifacts WHERE owner_id=? ORDER BY created_at DESC,id').all(this.ownerId)
-      .map(row=>this.artifact(String(row.id))!).filter(item=>(!filters.employeeId || item.employeeId===filters.employeeId)
-        && (!filters.projectId || item.projectId===filters.projectId) && (!filters.ideaId || item.ideaId===filters.ideaId)
-        && (!filters.taskRef || item.taskRef===filters.taskRef) && (!filters.sessionRef || item.sessionRef===filters.sessionRef)
-        && (!sessionRefs || (!!item.sessionRef && sessionRefs.has(item.sessionRef))));
+  artifacts(filters:RegistryFilter={},limit?:number):ArtifactRecord[] {
+    const where=['a.owner_id=?'],parameters:Array<string|number>=[this.ownerId];
+    for (const [value,column] of [[filters.employeeId,'employee_id'],[filters.projectId,'project_id'],
+      [filters.ideaId,'idea_id'],[filters.taskRef,'task_ref'],[filters.sessionRef,'session_ref']] as Array<[string|undefined,string]>) {
+      if (value) { where.push('a.'+column+'=?'); parameters.push(value); }
+    }
+    if (filters.workRequestId || filters.taskId) {
+      const scope=['s.owner_id=a.owner_id','s.id=a.session_ref'];
+      if (filters.workRequestId) { scope.push('s.work_request_id=?'); parameters.push(filters.workRequestId); }
+      if (filters.taskId) { scope.push('s.task_id=?'); parameters.push(filters.taskId); }
+      where.push('EXISTS (SELECT 1 FROM workspace_sessions s WHERE '+scope.join(' AND ')+')');
+    }
+    if (limit!==undefined) parameters.push(Math.max(1,Math.min(limit,500)));
+    const rows=this.db.prepare('SELECT a.id FROM workspace_artifacts a WHERE '+where.join(' AND ')
+      +' ORDER BY a.created_at DESC,a.id DESC'+(limit===undefined?'':' LIMIT ?')).all(...parameters);
+    return rows.map(row=>this.artifact(String(row.id),false)!);
   }
 
   readArtifact(artifactId:string):{status:'read';artifact:ArtifactRecord;content:string;encoding:'utf8'|'base64'}|RegistryDenial {
@@ -1092,7 +1125,9 @@ export class WorkspaceRegistry {
       if (!saved.available) fail(saved.unavailableReason!);
       return saved;
     }
-    if (input.storage==='registry' && input.ideaId) fail('idea_requires_idea_artifact_storage');
+    // Private evidence can be stored outside a project checkout while still
+    // being indexed to its authorized Idea. Verify that Idea's lab scope first.
+    if (input.storage==='registry' && input.ideaId) this.ideaDirectory(input.projectId!,input.ideaId);
     const workspace=input.storage==='employee'?this.employeeHome(input.employeeId!)
       :input.storage==='registry'?this.evidenceDirectory(input.projectId!)
       :input.ideaId?this.ideaDirectory(input.projectId!,input.ideaId):this.projectDirectory(input.projectId!);
@@ -1149,7 +1184,7 @@ export class WorkspaceRegistry {
   overview(filters:RegistryFilter={}) {
     const all=(this.db.prepare('SELECT * FROM workspace_locations WHERE owner_id=? ORDER BY kind,path').all(this.ownerId) as Row[])
       .map(row=>this.workspace(row));
-    const sessions=this.sessions(filters),artifacts=this.artifacts(filters),constrained=Object.values(filters).some(Boolean);
+    const sessions=this.sessions(filters,200),artifacts=this.artifacts(filters,200),constrained=Object.values(filters).some(Boolean);
     const projectIds=new Set([...(filters.projectId?[filters.projectId]:[]),...sessions.map(item=>item.projectId),...artifacts.map(item=>item.projectId)].filter(nonempty));
     const employeeIds=new Set([...(filters.employeeId?[filters.employeeId]:[]),...sessions.map(item=>item.employeeId),...artifacts.map(item=>item.employeeId)].filter(nonempty));
     const workspaceIds=new Set([...sessions.map(item=>item.workspaceId),...artifacts.map(item=>item.workspaceId)].filter(nonempty));
