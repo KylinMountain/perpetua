@@ -141,7 +141,7 @@
       <div class="route" id="settings" hidden>
         <div class="primary settings-page full">
           <nav class="settings-tabs" aria-label="设置分类">
-            <a href="#/settings/projects">项目</a><a href="#/settings/team">团队</a><a href="#/settings/attention">汇报</a><a href="#/settings/departments">部门</a>
+            <a href="#/settings/projects">项目</a><a href="#/settings/content">内容运营</a><a href="#/settings/lab">实验室</a><a href="#/settings/team">团队</a><a href="#/settings/attention">汇报</a>
             <a href="#/settings/agents">Agents</a><a href="#/settings/skills">Skills</a><a href="#/settings/hosts">基础设施</a>
             <a href="#/settings/channels">渠道账号</a><a href="#/settings/connection">连接与授权</a>
           </nav>
@@ -186,30 +186,38 @@
                 </form>
               </details>
             </div>
-            <h3>所有项目</h3>
-            <p class="muted">代码项目就用它自己的仓库，不用设置。内容运营和研究项目可以换成你自己的文件夹，或交给 Perpetua 管理。</p>
+            <h3>代码项目</h3>
+            <p class="muted">每个代码项目就用它自己的仓库目录，不用设置。</p>
             <p id="project-workspace-unavailable" class="empty">工作区服务尚未接入。</p>
             <form id="project-workspace-form" class="dialog-form" method="post" hidden>
               <h3 id="project-workspace-heading"></h3>
               <label hidden>项目 <select id="project-workspace-project" required></select></label>
               <div id="project-workspace-current" class="workspace-summary"></div>
               <label hidden>工作类型 <select id="project-workspace-purpose"><option value="code">代码项目</option><option value="content">内容运营</option><option value="lab">实验室想法</option><option value="research">纯研究</option></select></label>
-              <label>目录来源 <select id="project-workspace-mode"><option value="existing">用我自己的文件夹</option><option value="managed">交给 Perpetua 管理</option></select></label>
+              <label>放在哪 <select id="project-workspace-mode"><option value="existing">用我自己的文件夹</option><option value="managed">交给 Perpetua 管理</option></select></label>
               <div id="project-workspace-path-label" class="path-pick"><label>文件夹 <input id="project-workspace-path" maxlength="4096" placeholder="点右边按钮选择，或粘贴完整路径" spellcheck="false"></label><button type="button" id="project-workspace-browse" class="secondary">选择文件夹…</button></div>
               <p id="project-workspace-destination" class="muted"></p>
               <div id="project-workspace-migration" hidden>
-                <label>变更方式 <select id="project-workspace-migration-mode"><option value="copy">复制材料后切换目录</option><option value="relink">登记已迁移的目录</option></select></label>
-                <p class="muted">原路径与材料记录会保留。仍在写入或尚未核对的执行须先处理，才能切换目录。</p>
+                <label>现有资料 <select id="project-workspace-migration-mode"><option value="copy">把现有资料复制过去</option><option value="relink">我已经自己搬好了</option></select></label>
+                <p class="muted">原来的文件夹会留着不动。有活正在写这个文件夹时，要等它做完才能换。</p>
               </div>
               <p id="project-workspace-version" class="muted" role="status"></p>
               <div class="actions"><button id="project-workspace-submit">保存项目目录</button><button type="button" id="project-workspace-reload" class="secondary" hidden>读取当前设置</button><button type="button" id="project-workspace-cancel" class="secondary">取消</button></div>
             </form>
             <div id="project-workspace-list"></div>
           </section>
-          <section class="card" data-tab="departments"><h2>部门</h2>
-            <h3>运营部 · 公众号发布主机</h3>
-            <p class="muted">稿件写好后秘书会问你要不要推到公众号草稿箱。同意后，稿件经这里选的主机上传：那台机器的固定 IP 要在公众号的接口白名单里，凭据放在它的 <code>~/.perpetua/wechat.env</code>，不经过 Perpetua。只进草稿箱，不群发。</p>
+          <section class="card" data-tab="content"><h2>内容运营</h2>
+            <h3>稿子放在哪</h3>
+            <p class="muted">每个内容项目的选题、稿件和来源都存在它的文件夹里。可以换成你自己的文件夹，比如笔记软件同步的目录。</p>
+            <div id="content-workspace-list"></div>
+            <h3>公众号草稿用哪台机器上传</h3>
+            <p class="muted">你同意推送后，稿子从这台机器传到公众号草稿箱，只进草稿箱，不群发。这台机器的 IP 要加进公众号后台的接口白名单，公众号的密钥放在它的 <code>~/.perpetua/wechat.env</code> 里，Perpetua 不经手。</p>
             <div id="publish-hosts"></div>
+          </section>
+          <section class="card" data-tab="lab"><h2>实验室</h2>
+            <h3>研究资料放在哪</h3>
+            <p class="muted">每个研究项目的调研记录、报告和原型都存在它的文件夹里，可以换成你自己的文件夹。</p>
+            <div id="lab-workspace-list"></div>
           </section>
           <section class="card" data-tab="attention"><h2>汇报</h2>
             <div id="attention"></div>

@@ -492,11 +492,11 @@ test('workspace views keep inspection inert, bind stop confirmation to the shown
   await page.goto('http://127.0.0.1:'+server.address().port+'/');
   await page.locator('#token').fill(token);await page.locator('#connect button').click();
   await page.locator('.sidebar a[href="#/settings"]').click();
-  await page.locator('.settings-tabs a[href="#/settings/projects"]').click();
+  await page.locator('.settings-tabs a[href="#/settings/lab"]').click();
   assert.equal(await page.locator('#project-workspace-form').isHidden(),true,'a project needs no directory setup until the Owner asks to change it');
-  await page.locator('#project-workspace-list').getByRole('button',{name:'更改目录'}).first().click();
-  await page.locator('#project-workspace-current').getByText(repo,{exact:true}).first().waitFor();
-  await page.locator('#project-workspace-current').getByRole('button',{name:'查看项目材料与会话'}).click();
+  await page.locator('#lab-workspace-list').getByRole('button',{name:'换文件夹'}).first().click();
+  await page.locator('#project-workspace-current').getByText('现在用的：'+repo,{exact:true}).waitFor();
+  await page.locator('#lab-workspace-list').getByRole('button',{name:'材料与会话'}).first().click();
   const dialog=page.locator('#workspace-inspector');
   await dialog.getByRole('button',{name:'查看会话记录'}).click();
   await dialog.getByText('actual-codex-session',{exact:true}).waitFor();
