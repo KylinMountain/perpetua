@@ -158,7 +158,7 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 要求：
 - 当前目录就是本篇的工作区，所有产物都写在这里（sources/、shots/、notes.md、draft.md、final.md）。
 - sources/ 必须保存实际读到的文本来源快照（.md/.txt/.json/.html），标明原始 URL 和读取时间；链接列表不能代替来源正文。独立审稿会核对正文与这些快照。
-- 正文约 3000 字，通常 2700～3300 字，标题、图注和来源列表另计。围绕这篇材料里最值得讲清的一件事写，背景放到读者用得上时再讲。证据讲完可以收笔，删去重复的导语、章末总结和例行升华。
+- Owner 指定篇幅时按其要求写。平常依照写作 skill 取舍材料，复杂选题写到约 3000 字也合适。证据讲完即可收笔。
 - 写到 final.md 定稿，核对正文长度，并按 skill 的说明生成 final.wx.html。
 - 不要发布，不要推送到公众号，不要修改当前目录以外的文件。
 - 读不到的信源如实写明，不得编造事实。
@@ -584,6 +584,37 @@ export class Operations {
         return { name, text: await readFile(path, 'utf8') };
       } catch { /* not written yet */ }
     }
+  }
+
+  /**
+   * The article as the Owner reads it on its own page: the text, its pictures (only image files inside the draft folder),
+   * and the WeChat layout when one was written after the text it lays out.
+   */
+  async draftArticle(draftId: string): Promise<{ name: string; text: string; layout: string | null; images: Record<string, string> } | undefined> {
+    const article = await this.draftText(draftId);
+    if (!article) return;
+    const draft = this.db.prepare('SELECT project_id,directory FROM operations_drafts WHERE owner_id=? AND directive_id=?')
+      .get(this.ownerId, draftId) as { project_id: string; directory: string };
+    const root = await realpath(this.projectPath(draft.project_id, draft.directory));
+    const inside = async (name: string, limit: number) => {
+      const path = join(root, name), metadata = await lstat(path);
+      if (!metadata.isFile() || metadata.size > limit || !(await realpath(path)).startsWith(root + sep)) throw new Error('outside');
+      return { path, metadata };
+    };
+    const types: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+    const images: Record<string, string> = {};
+    for (const [, target] of article.text.matchAll(/!\[[^\]\n]*\]\(([^)\s]+)\)/g)) {
+      const type = types[/\.([a-z]+)$/i.exec(target)?.[1]?.toLowerCase() ?? ''];
+      if (!type || target in images || Object.keys(images).length >= 40 || /^[a-z]+:|^\/|(^|\/)\.\.(\/|$)/i.test(target)) continue;
+      try { images[target] = 'data:' + type + ';base64,' + (await readFile((await inside(target, 6 * 1024 * 1024)).path)).toString('base64'); }
+      catch { /* a missing or outside picture is shown as its caption */ }
+    }
+    let layout: string | null = null;
+    try {
+      const html = await inside('final.wx.html', 12 * 1024 * 1024), text = await lstat(join(root, article.name));
+      if (html.metadata.mtimeMs >= text.mtimeMs) layout = await readFile(html.path, 'utf8');
+    } catch { /* not laid out yet */ }
+    return { ...article, layout, images };
   }
 
   private projectPath(projectId: string, path: string) { return this.config.workspaces?.resolveProjectPath(projectId, path) ?? path; }

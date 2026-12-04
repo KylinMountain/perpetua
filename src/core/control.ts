@@ -524,6 +524,11 @@ export function controlServer(governance: Governance, config: {
           const text = await operations().draftText(id.parse(decodeURIComponent(draftText[1])));
           return text ? json(response, 200, text) : json(response, 404, { error: 'draft_text_not_found' });
         }
+        const draftArticle = /^\/v1\/operations\/drafts\/([^/]+)\/article$/.exec(url.pathname);
+        if (draftArticle) {
+          const article = await operations().draftArticle(id.parse(decodeURIComponent(draftArticle[1])));
+          return article ? json(response, 200, article) : json(response, 404, { error: 'draft_text_not_found' });
+        }
         if (url.pathname === '/v1/engineering') {
           const projectId = url.searchParams.get('projectId');
           return json(response, 200, { deliveries: delivery().overview(projectId === null ? undefined : id.parse(projectId)) });

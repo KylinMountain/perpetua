@@ -113,9 +113,41 @@
           <section id="fixture-publications" hidden>
             <h2 class="section-title">其他渠道的模拟发布</h2><div id="fixture-pending"></div>
           </section>
+          <section class="work-panel"><h2>稿件</h2><div id="ops-drafts" class="draft-shelf"></div></section>
           <section class="work-panel"><h2>草稿箱与公开文章</h2><div id="ops-publications"></div></section>
         </div>
         <aside><section><h2>运营部内容团队</h2><div id="ops-team"></div></section><section><h2>发布复盘</h2><div id="reach"></div><div id="article-windows"></div></section></aside>
+      </div>
+      <div class="route article-page" id="article" hidden>
+        <div class="article-main">
+          <header class="article-top">
+            <a id="article-back" class="article-back" href="#/ops">← 运营部</a>
+            <h2 id="article-title"></h2>
+            <p id="article-meta" class="article-meta"></p>
+            <ol id="article-pipeline" class="article-pipeline" aria-label="稿件进度"></ol>
+          </header>
+          <div class="article-modes" role="tablist" aria-label="看稿方式">
+            <button type="button" role="tab" data-mode="read" aria-selected="true">阅读</button>
+            <button type="button" role="tab" data-mode="layout" aria-selected="false">公众号排版</button>
+          </div>
+          <article id="article-text" class="article-body" aria-live="polite"></article>
+          <div id="article-phone" class="article-phone" hidden><div id="article-screen" class="article-screen" role="document" aria-label="公众号排版预览"></div></div>
+          <button type="button" id="article-quote" class="article-quote" hidden>就这段说</button>
+        </div>
+        <aside class="article-side">
+          <section class="card"><h2>审稿</h2><div id="article-review"></div></section>
+          <section class="card article-talk">
+            <h2>跟秘书说</h2>
+            <div id="article-thread" class="article-thread"></div>
+            <form id="article-form">
+              <div id="article-quoted" class="article-quoted" hidden><span></span><button type="button" class="secondary small" aria-label="取消引用">×</button></div>
+              <label class="sr-only" for="article-say">关于这篇稿子要跟秘书说的话</label>
+              <textarea id="article-say" rows="3" placeholder="比如：第二节太长，压到一半"></textarea>
+              <div id="article-chips" class="article-chips"></div>
+              <button>发给秘书</button>
+            </form>
+          </section>
+        </aside>
       </div>
       <div class="route" id="lab" hidden>
         <div class="primary full">
@@ -302,10 +334,6 @@
     <p class="muted">这里查看已保存的记录和材料。继续工作请通过秘书或原工单办理。</p>
     <div id="workspace-inspector-content" aria-live="polite"></div>
     <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button></form>
-  </dialog>
-  <dialog id="article-reader" class="article-reader" aria-labelledby="article-reader-title">
-    <div class="card-head"><h2 id="article-reader-title">看稿</h2><button type="button" class="secondary small" id="article-reader-close">关闭</button></div>
-    <article id="article-reader-body" class="article-body"></article>
   </dialog>
   <dialog id="article-link-dialog" aria-labelledby="article-link-title">
     <h2 id="article-link-title">关联已公开发布的文章</h2>

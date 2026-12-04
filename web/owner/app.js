@@ -1,5 +1,5 @@
 const byId = id => document.getElementById(id);
-const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置' };
+const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿' };
 const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
@@ -123,7 +123,7 @@ function inline(parent, text) {
   return parent;
 }
 
-function markdown(text, className) {
+function markdown(text, className, images) {
   const root = node('div', undefined, 'markdown' + (className ? ' ' + className : ''));
   let list = null;
   let item = null;
@@ -132,9 +132,19 @@ function markdown(text, className) {
   for (const raw of commandFailure(String(text ?? '')).split('\n')) {
     const line = raw.trimEnd();
     if (!line.trim()) { close(); continue; }
-    const heading = /^#{1,6}\s+(.*)$/.exec(line);
+    const picture = /^!\[([^\]]*)\]\(([^)\s]+)\)$/.exec(line.trim());
+    if (picture) {
+      // Pictures come only as data the daemon read from the draft folder; nothing is loaded from the address itself.
+      close();
+      const figure = node('figure', undefined, 'markdown-figure');
+      if (images?.[picture[2]]) { const image = node('img'); image.src = images[picture[2]]; image.alt = picture[1]; image.loading = 'lazy'; figure.append(image); }
+      if (picture[1]) figure.append(node('figcaption', picture[1]));
+      root.append(figure);
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     const bullet = /^\s*(?:[-*•–—]|\d+[.)、])\s+(.*)$/.exec(line);
-    if (heading) { close(); root.append(inline(node('p', undefined, 'markdown-heading'), heading[1])); continue; }
+    if (heading) { close(); const title = inline(node('p', undefined, 'markdown-heading'), heading[2]); title.dataset.level = String(heading[1].length); root.append(title); continue; }
     if (bullet) {
       const ordered = /^\s*\d/.test(line);
       if (!list || list.tagName !== (ordered ? 'OL' : 'UL')) {
@@ -507,8 +517,9 @@ function selectRoute() {
   const child = root === 'settings' && ['sources', 'workspaces'].includes(rawChild) ? 'projects'
     : root === 'settings' && rawChild === 'departments' ? 'content' : rawChild;
   const page = prefix === '#' && Object.hasOwn(names, root) && !rest.length
-    && (!child || (['employees','lab'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) ? root : 'secretary';
+    && (!child || (['employees','lab','article'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (root !== 'article' || child) ? root : 'secretary';
   return { page, employeeId: page === 'employees' ? child : undefined, ideaId: page === 'lab' ? child : undefined,
+    draftId: page === 'article' ? child : undefined,
     channel: page === 'ops' && child ? child : 'wechat', tab: page === 'settings' && child ? child : settingsTabs[0] };
 }
 
@@ -527,11 +538,11 @@ function render() {
   byId('page-title').dataset.page = page;
   byId('page-subtitle').textContent = {
     employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
-    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台',
+    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '',
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
   for (const link of document.querySelectorAll('.sidebar a')) {
-    if (link.hash === '#/' + page) link.setAttribute('aria-current', 'page');
+    if (link.hash === '#/' + (page === 'article' ? 'ops' : page)) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
   count('secretary', (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
@@ -551,6 +562,7 @@ function render() {
   }
   if (page === 'ops') { renderDepartmentTeam('ops-team', 'operations'); renderOperations(channel); }
   if (page === 'lab') renderLab(ideas ?? []);
+  if (page === 'article') renderArticle(selectRoute().draftId);
   if (page === 'settings') {
     for (const section of document.querySelectorAll('#settings [data-tab]')) section.hidden = section.dataset.tab !== tab;
     for (const link of document.querySelectorAll('.settings-tabs a')) {
@@ -1141,25 +1153,12 @@ function secretaryTimeline() {
 
 const openDrafts = new Map();
 // The article as written so far, readable at any stage, in a reader wide enough for long-form text.
-let articleTicket = 0;
-function articleReader(draftId, title) {
-  return button('看稿', async () => {
-    const dialog = byId('article-reader');
-    const ticket = ++articleTicket;
-    byId('article-reader-title').textContent = title || '看稿';
-    const body = byId('article-reader-body');
-    body.replaceChildren(node('p', '正在读取稿子…', 'muted'));
-    if (!dialog.open) dialog.showModal();
-    try {
-      const article = await request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/text');
-      if (ticket === articleTicket) body.replaceChildren(markdown(article.text));
-    } catch (error) {
-      // A slower answer for an article the Owner already left must not replace the one now open.
-      if (ticket === articleTicket) body.replaceChildren(node('p', error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message, 'muted'));
-    }
-  }, 'secondary small');
+// Every finished or half-written article opens on its own page; title is kept for the call sites' wording.
+function articleReader(draftId) {
+  const link = node('a', '看稿', 'button-link secondary small');
+  link.href = '#/article/' + encodeURIComponent(draftId);
+  return link;
 }
-byId('article-reader-close').onclick = () => byId('article-reader').close();
 function publicationCard(item, className) {
   const card = entry('模拟发布待审批 · ' + projectName(item.projectId),
     item.channelId + ' · ' + item.publicationId + ' · 有效至 ' + date(item.expiresAt), className);
@@ -1455,6 +1454,199 @@ function pulseTeam(key) {
   target.closest('.team-now-row')?.classList.add('pulse');
   setTimeout(() => { target.classList.remove('pulse'); target.closest('.team-now-row')?.classList.remove('pulse'); }, 1400);
 }
+
+// ---- 看稿：one article on its own page, read as text or as the WeChat layout, with the review and a line to the secretary.
+const articleSteps = ['选题', '写稿', '排版', '审稿', '你确认', '草稿箱', '发表'];
+const reviewCriteria = { factual_support: '事实有据', scope: '不越出选题', uncertainty: '不确定处写明', readability: '好读' };
+const reviewVerdicts = { pass: ['通过', 'pass'], revise: ['要改', 'revise'], unknown: ['没有结论', 'unknown'] };
+const articleCache = new Map();
+let articleMode = 'read', articleShown = null, articleQuote = '';
+
+function articleFacts(draftId) {
+  const operations = snapshot.operations ?? {};
+  const draft = operations.drafts?.find(item => item.directiveId === draftId);
+  const job = operations.jobs?.find(item => item.draftId === draftId);
+  const review = operations.contentReviews?.find(item => item.draftId === draftId);
+  const publication = operations.publications?.find(item => item.draftId === draftId);
+  return { draft, job, review, publication, title: draft?.detail || job?.title || '稿件' };
+}
+
+// Where the article is in 选题 → 发表, from the recorded job, review and upload only; a stuck step says why.
+function articleProgress({ job, review, publication }, laidOut) {
+  if (publication) {
+    const at = { waiting_review: 3, awaiting_upload_approval: 4, uploading_draft: 5, draft_uploaded: 6, public_published: 7 }[publication.phase] ?? 5;
+    return { at, stuck: ['failed', 'held'].includes(publication.phase) ? (publication.phase === 'held' ? '暂缓上传' : '上传失败') : '' };
+  }
+  if (job?.stage === 'write') return { at: laidOut ? 2 : 1, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
+  if (job?.stage === 'review' && job.state !== 'complete') return { at: 3, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
+  if (review?.result?.verdict === 'pass' || review?.state === 'passed') return { at: 4, stuck: '' };
+  return { at: laidOut ? 3 : 1, stuck: '' };
+}
+
+// The WeChat layout is shown as the reader's phone would, without running anything in it: only text, layout tags,
+// inline styles (copied through CSSOM) and embedded pictures survive; scripts, links and remote resources are dropped.
+const layoutTags = new Set(['SECTION','DIV','P','SPAN','STRONG','EM','B','I','U','S','BR','HR','IMG','H1','H2','H3','H4','H5','H6','BLOCKQUOTE',
+  'UL','OL','LI','FIGURE','FIGCAPTION','TABLE','THEAD','TBODY','TFOOT','TR','TD','TH','COLGROUP','COL','PRE','CODE','SUP','SUB','A','BODY']);
+const droppedTags = new Set(['SCRIPT','STYLE','IFRAME','OBJECT','EMBED','TITLE','META','LINK','HEAD','TEMPLATE','NOSCRIPT','SVG','MATH','FORM','INPUT','BUTTON','TEXTAREA','SELECT','VIDEO','AUDIO']);
+function layoutPreview(html) {
+  const copy = source => {
+    if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.data);
+    if (source.nodeType !== Node.ELEMENT_NODE || droppedTags.has(source.tagName.toUpperCase())) return null;
+    const children = [...source.childNodes].map(copy).filter(Boolean);
+    if (!layoutTags.has(source.tagName)) { const group = document.createDocumentFragment(); group.append(...children); return group; }
+    const element = document.createElement(source.tagName === 'A' ? 'span' : source.tagName === 'BODY' ? 'div' : source.tagName.toLowerCase());
+    const style = source.getAttribute('style');
+    if (style) element.style.cssText = style;
+    if (source.tagName === 'IMG') {
+      const src = source.getAttribute('src') ?? '';
+      if (/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(src)) element.src = src;
+      element.alt = source.getAttribute('alt') ?? '';
+      if (!element.style.maxWidth) element.style.maxWidth = '100%';
+    }
+    for (const name of ['colspan', 'rowspan']) if (/^\d{1,2}$/.test(source.getAttribute(name) ?? '')) element.setAttribute(name, source.getAttribute(name));
+    element.append(...children);
+    return element;
+  };
+  return copy(new DOMParser().parseFromString(html, 'text/html').body) ?? document.createTextNode('');
+}
+
+function loadArticle(draftId, version) {
+  const cached = articleCache.get(draftId);
+  if (cached && (cached.version === version || cached.loading)) return cached;
+  const entry = { version, loading: true, data: cached?.data ?? null, error: null };
+  articleCache.set(draftId, entry);
+  const session = generation;
+  request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/article')
+    .then(data => { entry.data = data; entry.error = null; })
+    .catch(error => { entry.error = error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message; })
+    .finally(() => { entry.loading = false; if (session === generation && selectRoute().draftId === draftId) render(); });
+  return entry;
+}
+
+const articlePrefix = title => '关于稿件《' + title + '》：';
+function renderArticle(draftId) {
+  const facts = articleFacts(draftId), { draft, job, review, title } = facts;
+  const version = [draft?.state, draft?.finishedAt, job?.stage, job?.state, job?.revision, review?.reviewId].join('|');
+  const loaded = loadArticle(draftId, version), data = loaded.data;
+  byId('article-title').textContent = title;
+  byId('article-back').href = '#/ops';
+
+  const text = data?.text ?? '';
+  const words = text.replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/[#>*`_\-\[\]()|]/g, '').replace(/\s+/g, '').length;
+  const pictures = (text.match(/^!\[/gm) ?? []).length;
+  const meta = byId('article-meta');
+  meta.replaceChildren();
+  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), typeof value === 'string' ? document.createTextNode(value) : value); meta.append(item); };
+  if (data) { fact('字数', words.toLocaleString('zh-CN')); fact('配图', pictures + ' 张'); }
+  if (job?.leadEmployeeId) fact('执笔', employeeLink(job.leadEmployeeId));
+  if (review?.reviewerEmployeeId) fact('审稿', employeeLink(review.reviewerEmployeeId));
+  if (job?.actualRuntime) fact('工具', agents[job.actualRuntime] ?? job.actualRuntime);
+  fact('更新', draft?.finishedAt ? date(draft.finishedAt) : '');
+
+  const progress = articleProgress(facts, Boolean(data?.layout));
+  byId('article-pipeline').replaceChildren(...articleSteps.map((step, index) => {
+    const item = node('li', undefined, index < progress.at ? 'done' : index === progress.at ? (progress.stuck ? 'current stuck' : 'current') : '');
+    item.append(node('i'), node('span', step));
+    if (index === progress.at && progress.stuck) item.append(node('small', progress.stuck));
+    return item;
+  }));
+
+  // The text is redrawn only when a new version arrives, so a refresh keeps the selection and the reading position.
+  const textBox = byId('article-text'), phone = byId('article-phone');
+  if (articleShown?.draftId !== draftId || articleShown.data !== data || articleShown.error !== loaded.error) {
+    if (articleShown?.draftId !== draftId) { articleMode = 'read'; articleQuote = ''; byId('article-say').value = ''; }
+    articleShown = { draftId, data, error: loaded.error };
+    textBox.replaceChildren(data ? markdown(text, 'article-text', data.images) : node('p', loaded.error ?? '正在读取稿子…', 'muted'));
+    const screen = byId('article-screen');
+    (screen.shadowRoot ?? screen.attachShadow({ mode: 'open' })).replaceChildren(data?.layout ? layoutPreview(data.layout) : document.createTextNode(''));
+  }
+  const layoutTab = document.querySelector('.article-modes [data-mode="layout"]');
+  layoutTab.disabled = !data?.layout;
+  layoutTab.title = data?.layout ? '' : '还没排版';
+  if (!data?.layout) articleMode = 'read';
+  for (const tab of document.querySelectorAll('.article-modes [data-mode]')) tab.setAttribute('aria-selected', String(tab.dataset.mode === articleMode));
+  textBox.hidden = articleMode !== 'read';
+  phone.hidden = articleMode !== 'layout';
+
+  renderArticleReview(facts);
+  renderArticleTalk(facts, progress);
+}
+
+function renderArticleReview({ job, review }) {
+  const box = byId('article-review');
+  if (!review) { box.replaceChildren(node('p', job?.stage === 'write' ? '写完后交给独立审稿人。' : '还没审稿。', 'muted')); return; }
+  const result = review.result;
+  const [label, tone] = reviewVerdicts[result?.verdict ?? 'unknown'];
+  const head = node('div', undefined, 'article-verdict');
+  head.append(node('span', label, 'verdict ' + tone));
+  const who = node('small', [teamMember(review.reviewerEmployeeId)?.name, agents[review.agent] ?? review.agent, review.finishedAt ? date(review.finishedAt) : ''].filter(Boolean).join(' · '));
+  head.append(who);
+  const parts = [head];
+  if (!result) {
+    parts.push(node('p', job?.stage === 'review' && job.reason ? humanize(job.reason) : '这次审稿没有留下结论，需要重新审。', 'muted'));
+  } else {
+    parts.push(node('p', result.summary));
+    const checks = node('ul', undefined, 'article-checks');
+    for (const check of result.checks ?? []) {
+      const item = node('li', undefined, check.status);
+      item.append(node('i', check.status === 'pass' ? '✓' : check.status === 'fail' ? '!' : '?'));
+      const words = node('span');
+      words.append(node('strong', reviewCriteria[check.criterion] ?? check.criterion), node('small', check.detail));
+      item.append(words);
+      checks.append(item);
+    }
+    parts.push(checks);
+    if (result.issues?.length) {
+      parts.push(node('h3', '要改的地方'));
+      const issues = node('ol', undefined, 'article-issues');
+      for (const issue of result.issues) issues.append(node('li', issue));
+      parts.push(issues);
+    }
+  }
+  box.replaceChildren(...parts);
+}
+
+function renderArticleTalk({ title, review, job }, progress) {
+  const prefix = articlePrefix(title);
+  const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.includes('《' + title + '》')).slice(-3);
+  byId('article-thread').replaceChildren(...said.map(message => {
+    const turn = node('div', undefined, 'article-turn');
+    turn.append(node('p', message.text.startsWith(prefix) ? message.text.slice(prefix.length) : message.text, 'mine'));
+    if (message.state === 'thinking') turn.append(node('p', '秘书在处理…', 'muted'));
+    else if (message.reply) turn.append(markdown(message.reply, 'theirs'));
+    return turn;
+  }));
+  const chips = [];
+  if (progress.at === 4) chips.push('可以，传到草稿箱');
+  if (review?.result?.issues?.length) chips.push('按审稿意见改一版');
+  if (job?.state === 'blocked' && job.stage === 'review') chips.push('重新审一遍');
+  chips.push('这篇先放着');
+  byId('article-chips').replaceChildren(...chips.map(words => button(words, () => {
+    const say = byId('article-say');
+    say.value = say.value.trim() ? say.value.trim() + '；' + words : words;
+    say.focus();
+  }, 'secondary small')));
+  const quoted = byId('article-quoted');
+  quoted.hidden = !articleQuote;
+  quoted.querySelector('span').textContent = articleQuote ? '「' + (articleQuote.length > 60 ? articleQuote.slice(0, 60) + '…' : articleQuote) + '」' : '';
+  pollSecretary();
+}
+
+for (const tab of document.querySelectorAll('.article-modes [data-mode]')) tab.onclick = () => { articleMode = tab.dataset.mode; render(); };
+byId('article-quoted').querySelector('button').onclick = () => { articleQuote = ''; render(); };
+// Selecting a passage offers to talk about exactly that passage.
+byId('article-text').addEventListener('mouseup', () => {
+  const selection = getSelection(), words = selection?.toString().trim() ?? '';
+  const quote = byId('article-quote');
+  if (words.length < 2 || words.length > 800 || !byId('article-text').contains(selection.anchorNode)) { quote.hidden = true; return; }
+  const box = selection.getRangeAt(0).getBoundingClientRect();
+  quote.style.left = Math.max(12, box.left + box.width / 2 - 44) + 'px';
+  quote.style.top = Math.max(12, box.top - 42) + 'px';
+  quote.hidden = false;
+  quote.onclick = () => { articleQuote = words; quote.hidden = true; selection.removeAllRanges(); render(); byId('article-say').focus(); };
+});
+document.addEventListener('mousedown', event => { if (event.target !== byId('article-quote')) byId('article-quote').hidden = true; });
+window.addEventListener('scroll', () => { byId('article-quote').hidden = true; }, { passive: true });
 
 let chatPoll;
 function pollSecretary() {
@@ -1882,6 +2074,19 @@ function renderOperations(channel) {
       + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId, checked: true }))));
     return row;
   }), '暂无进行中的内容。');
+  // Every article the team wrote, newest first; each opens on its own reading page.
+  const draftStates = { written: '已写完', queued: '排队写稿', running: '写稿中', failed: '没写成' };
+  fill('ops-drafts', (operations?.drafts ?? []).map(item => {
+    const facts = articleFacts(item.directiveId), progress = articleProgress(facts, item.state === 'written');
+    const card = node('a', undefined, 'draft-tile' + (progress.stuck ? ' stuck' : ''));
+    card.href = '#/article/' + encodeURIComponent(item.directiveId);
+    const bar = node('span', undefined, 'draft-steps');
+    articleSteps.forEach((step, index) => bar.append(node('i', '', index < progress.at ? 'done' : index === progress.at ? 'current' : '')));
+    card.append(node('strong', facts.title), bar,
+      node('small', (progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : articleSteps[Math.min(progress.at, 6)] + (progress.at >= 7 ? ' · 已完成' : ''))
+        + ' · ' + (draftStates[item.state] ?? item.state) + ' · ' + date(item.finishedAt ?? item.startedAt)));
+    return card;
+  }), '还没有稿件。');
   const phases = { waiting_review: '等待独立审稿', awaiting_upload_approval: '审稿通过，等待上传确认', uploading_draft: '正在上传草稿',
     draft_uploaded: '已进入公众号草稿箱', public_published: '已关联公开文章', held: '暂缓上传', failed: '上传失败' };
   fill('ops-publications', (operations?.publications ?? []).map(item => {
@@ -2669,7 +2874,7 @@ byId('quota-refresh').onclick = async () => {
 function bindForm(id, submit) {
   byId(id).addEventListener('submit', async event => {
     event.preventDefault();
-    const form = event.currentTarget, submitButton = form.querySelector('button');
+    const form = event.currentTarget, submitButton = form.querySelector('button:not([type="button"])');
     const session = generation;
     submitButton.disabled = true;
     try { await submit(form, session); }
@@ -2770,6 +2975,22 @@ bindForm('secretary-form', async (form, session) => {
   const result = await post('/v1/secretary/messages', { text,messageId });
   if (session !== generation) return;
   form.reset();
+  delete form.dataset.messagePayload;
+  snapshot.secretaryChat = { messages: result.messages };
+  render();
+});
+
+// What the Owner says about an article goes to the secretary as an ordinary message naming the article; she decides what to do.
+bindForm('article-form', async (form, session) => {
+  const say = byId('article-say').value.trim();
+  if (!say && !articleQuote) return;
+  const { title } = articleFacts(selectRoute().draftId);
+  const text = articlePrefix(title) + (articleQuote ? '「' + articleQuote + '」' : '') + say;
+  const messageId = stableRequestId(form, { text }, 'message');
+  const result = await post('/v1/secretary/messages', { text, messageId });
+  if (session !== generation) return;
+  byId('article-say').value = '';
+  articleQuote = '';
   delete form.dataset.messagePayload;
   snapshot.secretaryChat = { messages: result.messages };
   render();
@@ -2983,7 +3204,7 @@ window.addEventListener('hashchange', () => {
   render();
   const { page } = selectRoute();
   // Moving to another page puts focus on its title for screen readers; switching settings tabs keeps it on the tab.
-  if (page !== shown) {
+  if (page !== shown || page === 'article') {
     byId('page-title').focus();
     // Pages share one scroll; a new page starts at its top. The conversation keeps the reading position,
     // unless a newer message arrived meanwhile, then it opens on the latest turn.
