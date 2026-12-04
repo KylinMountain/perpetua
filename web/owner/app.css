@@ -446,6 +446,7 @@ a.button-link:hover { border-color:var(--accent); color:var(--accent) }
 .relay-title { color:var(--ink); font-weight:600; white-space:nowrap }
 .relay-summary { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 .relay-status { font-size:11px; padding:1px 8px; border-radius:999px; white-space:nowrap }
+.relay-status[hidden] { display:none }
 .relay-status.done { color:var(--green); background:var(--green-bg) }
 .relay-status.live { color:var(--green); background:var(--green-bg); display:inline-flex; align-items:center; gap:5px }
 .relay-status.live::before { content:""; width:8px; height:8px; border-radius:50%; border:1.5px solid currentColor; border-top-color:transparent; animation:relay-spin .9s linear infinite }

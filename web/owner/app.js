@@ -1328,9 +1328,9 @@ function relayCard(flow) {
     if (face.startsWith('<svg')) chip.innerHTML = face; else chip.textContent = face;
     chain.append(chip);
   });
-  const status = { done:'✓ 已交出', live:'进行中', stalled:'中断了', denied:'没办成', proposed:'等你说一声', off:'' }[flow.outcome];
-  head.append(node('span', '▾', 'relay-toggle'), chain, node('strong', flow.title || flow.handed, 'relay-title'), node('span', flow.label, 'relay-summary'));
-  if (status) head.append(node('span', status, 'relay-status ' + flow.outcome));
+  // The status is filled in by relayStates, so a reused card follows the job as it finishes or stops.
+  head.append(node('span', '▾', 'relay-toggle'), chain, node('strong', flow.title || flow.handed, 'relay-title'), node('span', flow.label, 'relay-summary'),
+    node('span', '', 'relay-status'));
   const track = node('div', undefined, 'relay-track');
   const stops = [relayStop('var(--blue)', '你', '你', 'Owner'), relayStop('var(--accent)', initial(secretaryName()), secretaryName(), '秘书')];
   const links = [relayLink('你的话')];
@@ -1349,7 +1349,12 @@ function relayCard(flow) {
 }
 
 // States are written straight onto the stops, so a refresh updates a running hand-off without replaying it.
+const relayStatusWords = { done:'✓ 已交出', live:'进行中', stalled:'中断了', denied:'没办成', proposed:'等你说一声', off:'' };
 function relayStates(card, flow) {
+  const status = card.querySelector('.relay-status');
+  status.textContent = relayStatusWords[flow.outcome];
+  status.className = 'relay-status ' + flow.outcome;
+  status.hidden = !status.textContent;
   const stops = card.querySelectorAll('.relay-stop'), last = stops.length - 1;
   const words = ['', flow.outcome === 'denied' ? flow.reason || '没办成' : flow.outcome === 'proposed' ? '等你说一声再办' : flow.handed];
   if (stops.length > 2) words.push(flow.worker ? '牵头：' + flow.worker.name : flow.directive ?? '');
@@ -1488,7 +1493,7 @@ function articleProgress({ job, review, publication }, laidOut) {
 const layoutTags = new Set(['SECTION','DIV','P','SPAN','STRONG','EM','B','I','U','S','BR','HR','IMG','H1','H2','H3','H4','H5','H6','BLOCKQUOTE',
   'UL','OL','LI','FIGURE','FIGCAPTION','TABLE','THEAD','TBODY','TFOOT','TR','TD','TH','COLGROUP','COL','PRE','CODE','SUP','SUB','A','BODY']);
 const droppedTags = new Set(['SCRIPT','STYLE','IFRAME','OBJECT','EMBED','TITLE','META','LINK','HEAD','TEMPLATE','NOSCRIPT','SVG','MATH','FORM','INPUT','BUTTON','TEXTAREA','SELECT','VIDEO','AUDIO']);
-function layoutPreview(html) {
+function layoutPreview(html, images = {}) {
   const copy = source => {
     if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.data);
     if (source.nodeType !== Node.ELEMENT_NODE || droppedTags.has(source.tagName.toUpperCase())) return null;
@@ -1498,8 +1503,10 @@ function layoutPreview(html) {
     const style = source.getAttribute('style');
     if (style) element.style.cssText = style;
     if (source.tagName === 'IMG') {
-      const src = source.getAttribute('src') ?? '';
+      // Inline pictures as they are; draft-relative ones only as the data the daemon read from the draft folder.
+      const src = source.getAttribute('src') ?? '', local = Object.hasOwn(images, src) ? images[src] : '';
       if (/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(src)) element.src = src;
+      else if (/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(local)) element.src = local;
       element.alt = source.getAttribute('alt') ?? '';
       if (!element.style.maxWidth) element.style.maxWidth = '100%';
     }
@@ -1510,15 +1517,18 @@ function layoutPreview(html) {
   return copy(new DOMParser().parseFromString(html, 'text/html').body) ?? document.createTextNode('');
 }
 
-function loadArticle(draftId, version) {
+// A failed read is retried on the next refresh after a short pause, on reopening the article, or from its retry button.
+const articleRetryMs = 10_000;
+function loadArticle(draftId, version, retry = false) {
   const cached = articleCache.get(draftId);
-  if (cached && (cached.version === version || cached.loading)) return cached;
+  if (cached?.loading) return cached;
+  if (cached && cached.version === version && (!cached.error || (!retry && Date.now() - cached.failedAt < articleRetryMs))) return cached;
   const entry = { version, loading: true, data: cached?.data ?? null, error: null };
   articleCache.set(draftId, entry);
   const session = generation;
   request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/article')
     .then(data => { entry.data = data; entry.error = null; })
-    .catch(error => { entry.error = error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message; })
+    .catch(error => { entry.error = error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message; entry.failedAt = Date.now(); })
     .finally(() => { entry.loading = false; if (session === generation && selectRoute().draftId === draftId) render(); });
   return entry;
 }
@@ -1527,7 +1537,7 @@ const articlePrefix = title => '关于稿件《' + title + '》：';
 function renderArticle(draftId) {
   const facts = articleFacts(draftId), { draft, job, review, title } = facts;
   const version = [draft?.state, draft?.finishedAt, job?.stage, job?.state, job?.revision, review?.reviewId].join('|');
-  const loaded = loadArticle(draftId, version), data = loaded.data;
+  const loaded = loadArticle(draftId, version, articleShown?.draftId !== draftId), data = loaded.data;
   byId('article-title').textContent = title;
   byId('article-back').href = '#/ops';
 
@@ -1556,9 +1566,11 @@ function renderArticle(draftId) {
   if (articleShown?.draftId !== draftId || articleShown.data !== data || articleShown.error !== loaded.error) {
     if (articleShown?.draftId !== draftId) { articleMode = 'read'; articleQuote = ''; byId('article-say').value = ''; }
     articleShown = { draftId, data, error: loaded.error };
-    textBox.replaceChildren(data ? markdown(text, 'article-text', data.images) : node('p', loaded.error ?? '正在读取稿子…', 'muted'));
+    const failed = node('p', loaded.error ?? '正在读取稿子…', 'muted');
+    if (loaded.error) failed.append(' ', button('重试', () => { loadArticle(draftId, version, true); render(); }, 'secondary small'));
+    textBox.replaceChildren(data ? markdown(text, 'article-text', data.images) : failed);
     const screen = byId('article-screen');
-    (screen.shadowRoot ?? screen.attachShadow({ mode: 'open' })).replaceChildren(data?.layout ? layoutPreview(data.layout) : document.createTextNode(''));
+    (screen.shadowRoot ?? screen.attachShadow({ mode: 'open' })).replaceChildren(data?.layout ? layoutPreview(data.layout, data.images) : document.createTextNode(''));
   }
   const layoutTab = document.querySelector('.article-modes [data-mode="layout"]');
   layoutTab.disabled = !data?.layout;

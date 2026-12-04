@@ -14,7 +14,7 @@ import { id } from './domain.js';
 import type { DepartmentReport } from './domain.js';
 import type { Governance } from './governance.js';
 import { dshText } from './agents.js';
-import { draftDigest, runPublication, type PublishRun } from './wechat-publish.js';
+import { draftDigest, localImages, runPublication, type PublishRun } from './wechat-publish.js';
 import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.js';
 import type { WorkspaceRegistry } from './workspace-registry.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from './content-session.js';
@@ -601,19 +601,22 @@ export class Operations {
       if (!metadata.isFile() || metadata.size > limit || !(await realpath(path)).startsWith(root + sep)) throw new Error('outside');
       return { path, metadata };
     };
-    const types: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
-    const images: Record<string, string> = {};
-    for (const [, target] of article.text.matchAll(/!\[[^\]\n]*\]\(([^)\s]+)\)/g)) {
-      const type = types[/\.([a-z]+)$/i.exec(target)?.[1]?.toLowerCase() ?? ''];
-      if (!type || target in images || Object.keys(images).length >= 40 || /^[a-z]+:|^\/|(^|\/)\.\.(\/|$)/i.test(target)) continue;
-      try { images[target] = 'data:' + type + ';base64,' + (await readFile((await inside(target, 6 * 1024 * 1024)).path)).toString('base64'); }
-      catch { /* a missing or outside picture is shown as its caption */ }
-    }
     let layout: string | null = null;
     try {
       const html = await inside('final.wx.html', 12 * 1024 * 1024), text = await lstat(join(root, article.name));
       if (html.metadata.mtimeMs >= text.mtimeMs) layout = await readFile(html.path, 'utf8');
     } catch { /* not laid out yet */ }
+    const types: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+    const images: Record<string, string> = {};
+    // Pictures the text names and pictures only the layout names (publishing uploads those from the same folder).
+    const targets = [...[...article.text.matchAll(/!\[[^\]\n]*\]\(([^)\s]+)\)/g)].map(match => match[1]),
+      ...(layout ? localImages(layout).filter(source => !/^data:/i.test(source)) : [])];
+    for (const target of targets) {
+      const type = types[/\.([a-z]+)$/i.exec(target)?.[1]?.toLowerCase() ?? ''];
+      if (!type || target in images || Object.keys(images).length >= 40 || /^[a-z]+:|^\/|(^|\/)\.\.(\/|$)/i.test(target)) continue;
+      try { images[target] = 'data:' + type + ';base64,' + (await readFile((await inside(target, 6 * 1024 * 1024)).path)).toString('base64'); }
+      catch { /* a missing or outside picture is shown as its caption */ }
+    }
     return { ...article, layout, images };
   }
 

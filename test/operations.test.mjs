@@ -1233,6 +1233,10 @@ test('the article page gets its pictures and a layout written after the text, ne
   const later = new Date(Date.now() + 5_000);
   await writeFile(join(folder, 'final.wx.html'), '<p>排版</p>');await utimes(join(folder, 'final.wx.html'), later, later);
   assert.equal((await run.operations.draftArticle('article-draft')).layout, '<p>排版</p>');
+  await writeFile(join(folder, 'shots', 'only-layout.jpg'), 'jpg-bytes');
+  await writeFile(join(folder, 'final.wx.html'), '<p>排版</p><img src="shots/only-layout.jpg"><img src="../secret.png">');await utimes(join(folder, 'final.wx.html'), later, later);
+  assert.deepEqual(Object.keys((await run.operations.draftArticle('article-draft')).images), ['shots/a.png', 'shots/only-layout.jpg'],
+    'pictures only the layout names are read too, still never from outside the draft');
   const earlier = new Date(Date.now() - 60_000);
   await utimes(join(folder, 'final.wx.html'), earlier, earlier);
   assert.equal((await run.operations.draftArticle('article-draft')).layout, null, 'a layout older than the text lays out an earlier version');
