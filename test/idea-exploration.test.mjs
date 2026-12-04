@@ -447,7 +447,14 @@ test('Idea materials are created only for authorized work and retain versioned s
   assert.equal(ready.sessions.length, 2); assert.equal(new Set(ready.sessions.map(item => item.employeeId)).size, 2);
   assert.deepEqual(ready.sessions.map(item => item.nativeSessionId).sort(), ['research-author-native', 'research-review-native']);
   assert.notEqual(native[0].cwd, native[1].cwd);
-  for (const item of ready.materials) assert.ok(item.path.startsWith(join(directory, 'lab', 'ideas', 'durable') + '/'));
+  // Only intentionally published research material stays inside the lab's
+  // project root. Prompts, snapshots, excerpts and native receipts live in
+  // separate Owner-scoped evidence outside potentially Git-backed projects.
+  const ideaRoot = join(directory, 'lab', 'ideas', 'durable') + '/';
+  const evidenceRoot = join(directory, 'data', 'workspace-evidence', 'lab') + '/';
+  for (const item of ready.materials) assert.ok(item.path.startsWith(ideaRoot) || item.path.startsWith(evidenceRoot));
+  assert.ok(ready.materials.filter(item => /\/(input|prompt|sources|native-output)\./.test(item.relativePath))
+    .every(item => item.path.startsWith(evidenceRoot)));
   const source = ready.materials.find(item => item.relativePath.endsWith('/sources.json'));
   const sources = JSON.parse(state.registry.readArtifact(source.id).content);
   assert.equal(sources.references[0].kind, 'provided_excerpt');
@@ -532,4 +539,33 @@ test('a prelaunch material failure retains its input and a retry after memory wi
   assert.ok(successor); assert.equal(delivered.reports.length, 1);
   const prompts = delivered.materials.filter(item => item.sessionRef === successor.sessionRef && item.relativePath.endsWith('/prompt.txt'));
   assert.equal(prompts.length, 1); assert.doesNotMatch(state.registry.readArtifact(prompts[0].id).content, /PRIVATE_NOTE_WITHDRAWN_BEFORE_EXECUTION/);
+});
+
+test('reconciled unknown native research releases exactly its own session writer for bounded retry', async t => {
+  let count = 0;
+  const { lab, state, start, reopen } = await fixture(t, { workspaceRegistry: true,
+    agent: async (agent, prompt, _signal, _record, turn) => {
+      count++;
+      const reviewing = prompt.includes('独立内容审稿人');
+      researchNativeReceipt(agent, turn, 'reconcile-native-' + count);
+      return count === 1 ? undefined : JSON.stringify(reviewing ? accepted : report);
+    },
+  });
+  start('native-recovery', { maxAttempts: 4 });
+  await lab.tick();
+  const interrupted = lab.detail('owner', 'native-recovery');
+  const attempt = interrupted.explorations[0].attempts[0];
+  const old = interrupted.sessions.find(item => item.uses.some(use => use.operationId === attempt.operation_id));
+  assert.equal(old.state, 'unknown');
+  const restarted = await reopen();
+  assert.equal(await restarted.lab.tick(), false, 'unknown native execution cannot start twice after restart');
+  const evidence = digest('verified old native PID has stopped');
+  assert.equal(restarted.lab.reconcile('owner', { ideaId: 'native-recovery', attemptId: attempt.id,
+    evidenceDigest: evidence, processStopped: true, usedUnits: 1 }).status, 'reconciled');
+  const settled = state.registry.session(old.sessionRef);
+  assert.equal(settled.uses[0].state, 'finished', 'the same native writer must be reconciled before a new attempt starts');
+  assert.equal(settled.uses[0].receipt.reason, 'process_stop_reconciled');
+  await restarted.lab.tick(); await restarted.lab.tick();
+  assert.equal(count, 3, 'research retries once and independent review remains a separate call');
+  assert.equal(restarted.lab.detail('owner', 'native-recovery').reports[0].verdict, 'accepted');
 });
