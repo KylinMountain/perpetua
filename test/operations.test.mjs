@@ -28,7 +28,7 @@ const reviewResult = (frozen, verdict = 'pass') => ({ version: 1, packageDigest:
   checks: Object.keys(frozen.standards.criteria).map(criterion => ({ criterion,
     status: verdict === 'revise' && criterion === 'factual_support' ? 'fail' : 'pass', detail: '受控评审证据' })),
   claims: [{ claim: frozen.markdown.text.trim().slice(0, 80), sourceId: frozen.sources[0].id, quote: frozen.sources[0].text.trim().slice(0, 80) }],
-  issues: verdict === 'revise' ? ['核对并修订事实表述'] : [] });
+  styleFindings: [], issues: verdict === 'revise' ? ['核对并修订事实表述'] : [] });
 const manualEvidence = (subject, publishedAt, mediaId, extra = {}) => ({ kind: 'manual', reference: 'owner-confirmation:test',
   receipt: { accountId: subject.accountId, articleId: subject.articleId, publishedAt, mediaId,
     note: 'Owner 在受控测试中核对了发表回执与草稿的关联。', ...extra } });
@@ -99,7 +99,7 @@ test('reading signals are pushed idempotently and grouped by the Owner local day
 });
 
 test('a topic round turns the latest unplanned day into an operations decision and blocks on unusable output', async t => {
-  const { operations, kernel, prompts } = await setup(t);
+  const { operations, kernel, prompts, choose } = await setup(t);
   assert.deepEqual(await operations.topicRound('wechat'), { status: 'empty' });
   operations.pushSignals({ signals: [signal('1', '2026-11-24T01:00:00Z'), signal('2', '2026-11-25T01:00:00Z'),
     signal('3', '2026-11-25T02:00:00Z'), signal('4', '2026-11-26T00:10:00Z')] });
@@ -117,6 +117,10 @@ test('a topic round turns the latest unplanned day into an operations decision a
   assert.equal(kernel.secretaryFeed('owner', 0).pendingCount, 1);
   assert.equal((await operations.topicRound('wechat')).day, '2026-11-24');
   assert.equal((await operations.topicRound('wechat')).status, 'empty');
+  assert.equal(choose(report.reportId, report.decision.options[1].id).verdict, 'allow');
+  // Every round stays reachable from the 选题 page, newest first, with the option the Owner chose.
+  assert.deepEqual(kernel.topicRounds('owner').map(item => [item.factKey, item.state, item.chosenOptionId]),
+    [['wechat-topics-2026-11-24', 'open', null], ['wechat-topics-2026-11-25', 'answered', report.decision.options[1].id]]);
 
   const broken = await setup(t, { runAgent: async () => 'not json' });
   broken.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
@@ -713,12 +717,21 @@ test('a missing source snapshot or an invalid review receipt never offers an upl
 
 test('a separate review invocation can request one bounded revision, and another rejection stops the workflow', async t => {
   let writeCalls = 0;
-  const run = await setup(t, {runWriter:async (_agent,directory) => {
+  const reason = '这句话只报版本，读者仍不知道改了什么。';
+  const run = await setup(t, {runWriter:async (_agent,directory,prompt) => {
     writeCalls++;
+    if (writeCalls === 2) assert.ok(prompt.includes(reason));
     await writeFile(join(directory,'final.md'),'正文版本 '+writeCalls);
     await writeFile(join(directory,'final.wx.html'),'<p>正文版本 '+writeCalls+'</p>');
     return '{"title":"受控稿件"}';
-  },runReviewer:async (_agent,prompt) => JSON.stringify(reviewResult(reviewPackage(prompt),'revise'))});
+  },runReviewer:async (_agent,prompt) => {
+    const frozen = reviewPackage(prompt), result = reviewResult(frozen);
+    result.verdict = 'revise';
+    result.summary = '删改正文版本提示';
+    result.checks.find(check => check.criterion === 'editorial_style').status = 'fail';
+    result.styleFindings.push({quote: frozen.markdown.text, reason, edit: '删去版本提示。'});
+    return JSON.stringify(result);
+  }});
   run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
   run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1');
   await run.operations.writeChosenDrafts();
@@ -1098,6 +1111,33 @@ test('formatted HTML with large inline images can still be frozen for review', a
   assert.match(frozen.html.text, /\[内联图片 2，300KB/);
   await writeFile(join(dir, 'final.md'), 'x'.repeat(300 * 1024));
   await assert.rejects(freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] }), /超过冻结大小上限：final\.md/);
+});
+
+test('a style-only revision needs verbatim editorial evidence and cannot pass as clean', async t => {
+  const { freezeContent, parseContentReview } = await import('../dist/core/content-review.js');
+  const dir = await mkdtemp(join(tmpdir(), 'perpetua-style-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sentence = '这件事意义重大。';
+  await writeFile(join(dir, 'final.md'), '上传中断后必须重传。' + sentence);
+  await mkdir(join(dir, 'sources'));
+  await writeFile(join(dir, 'sources/record.md'), '上传中断后必须重传。');
+  const frozen = await freezeContent(dir, '文件上传', { title: '文件上传', angle: '中断的后果', urls: [] });
+  const receipt = reviewResult(frozen);
+  receipt.claims[0].claim = '上传中断后必须重传。';
+  const parse = () => parseContentReview(JSON.stringify(receipt), frozen);
+  assert.equal(parse().verdict, 'pass');
+  const style = receipt.checks.find(check => check.criterion === 'editorial_style');
+  receipt.verdict = 'revise';
+  style.status = 'fail';
+  assert.equal(parse(), undefined);
+  receipt.styleFindings.push({quote: sentence, reason: '上一句已说明中断的后果，这句没有补充影响。', edit: '删掉。'});
+  assert.equal(parse().verdict, 'revise');
+  receipt.styleFindings[0].quote = '这是重要的变化。';
+  assert.equal(parse(), undefined);
+  receipt.styleFindings[0].quote = sentence;
+  style.status = 'pass';
+  receipt.verdict = 'pass';
+  assert.equal(parse(), undefined);
 });
 
 test('content sessions preserve project materials and separate writer and reviewer native context on the same backend', async t => {

@@ -519,6 +519,7 @@ export function controlServer(governance: Governance, config: {
           return json(response, 200, { day, timeZone, signals: operations().signals(day) });
         }
         if (url.pathname === '/v1/operations') return json(response, 200, operations().overview());
+        if (url.pathname === '/v1/topic-rounds') return json(response, 200, { rounds: governance.topicRounds(config.ownerId) });
         const draftText = /^\/v1\/operations\/drafts\/([^/]+)\/text$/.exec(url.pathname);
         if (draftText) {
           const text = await operations().draftText(id.parse(decodeURIComponent(draftText[1])));

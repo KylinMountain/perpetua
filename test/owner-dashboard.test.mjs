@@ -20,7 +20,7 @@ test('workbench controls have unique DOM targets and preserve legacy employee li
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match=>match[1]);
   assert.equal(new Set(ids).size,ids.length,'duplicate IDs would route Owner actions to the wrong control');
   const dynamicIds = new Set(['lab-view-version']);
-  for (const [,id] of source.matchAll(/\bbyId\('([^']+)'\)/g)) assert.ok(ids.includes(id) || dynamicIds.has(id),'missing control: ' + id);
+  for (const [,id] of source.matchAll(/\b(?:byId|bindForm)\('([^']+)'/g)) assert.ok(ids.includes(id) || dynamicIds.has(id),'missing control: ' + id);
   const sidebar = html.match(/<nav class="sidebar"[\s\S]*?<\/nav>/)[0];
   assert.equal(sidebar.includes('href="#/employees"'),false);
   assert.ok(html.includes('href="#/settings/team"'));

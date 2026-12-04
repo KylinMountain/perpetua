@@ -84,7 +84,7 @@ const endpoints = [
   ['workspaces','后台记录','/v1/workspaces'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -517,7 +517,7 @@ function selectRoute() {
   const child = root === 'settings' && ['sources', 'workspaces'].includes(rawChild) ? 'projects'
     : root === 'settings' && rawChild === 'departments' ? 'content' : rawChild;
   const page = prefix === '#' && Object.hasOwn(names, root) && !rest.length
-    && (!child || (['employees','lab','article','topics'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (!['article','topics'].includes(root) || child) ? root : 'secretary';
+    && (!child || (['employees','lab','article','topics'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (root !== 'article' || child) ? root : 'secretary';
   return { page, employeeId: page === 'employees' ? child : undefined, ideaId: page === 'lab' ? child : undefined,
     draftId: page === 'article' ? child : undefined, topicReportId: page === 'topics' ? child : undefined,
     channel: page === 'ops' && child ? child : 'wechat', tab: page === 'settings' && child ? child : settingsTabs[0] };
@@ -542,7 +542,7 @@ function render() {
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
   for (const link of document.querySelectorAll('.sidebar a')) {
-    if (link.hash === '#/' + (['article','topics'].includes(page) ? 'ops' : page)) link.setAttribute('aria-current', 'page');
+    if (link.hash === '#/' + (page === 'article' ? 'ops' : page)) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
   count('secretary', (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
@@ -562,6 +562,7 @@ function render() {
   }
   if (page === 'ops') { renderDepartmentTeam('ops-team', 'operations'); renderOperations(channel); }
   if (page === 'lab') renderLab(ideas ?? []);
+  count('topics', (snapshot.topicRounds?.rounds ?? []).filter(round => round.state === 'open').length || null);
   if (page === 'article') renderArticle(selectRoute().draftId);
   if (page === 'topics') renderTopics(selectRoute().topicReportId);
   if (page === 'settings') {
@@ -1462,9 +1463,17 @@ function pulseTeam(key) {
 }
 
 // ---- 选题：one round's full candidate list, what was recommended and why, what was left out, and what became an article.
-function topicReports() {
-  return [...(snapshot.secretary?.entries ?? []).flatMap(item => item.reports ?? []), ...(snapshot.secretary?.olderPending ?? [])]
-    .filter(report => report.department === 'operations' && report.factKey?.startsWith('wechat-topics-'));
+function topicReports() { return snapshot.topicRounds?.rounds ?? []; }
+const topicDay = report => report.factKey.replace('wechat-topics-', '');
+const dayLabel = day => { const [y, m, d] = day.split('-').map(Number); return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', weekday: 'short' }).format(new Date(y, m - 1, d)); };
+// One line per round: still to choose, what the chosen article is doing now, or left to expire.
+function topicStatus(report) {
+  if (report.state === 'open') return ['待你选', 'open'];
+  if (report.state === 'expired') return ['过期', 'expired'];
+  const draft = (snapshot.operations?.drafts ?? []).find(item => item.reportId === report.reportId && (!report.chosenOptionId || item.optionId === report.chosenOptionId));
+  if (!draft) return [report.state === 'answered' ? '已选' : '只是汇报', 'answered'];
+  const progress = articleProgress(articleFacts(draft.directiveId), draft.state === 'written');
+  return progress.stuck ? ['卡在' + articleSteps[progress.at], 'stuck'] : progress.at >= 7 ? ['已发表', 'answered'] : [articleSteps[progress.at] + '中', 'answered'];
 }
 // The round's summary is the only record of the readings left out; each is "name（reason）" separated by "；".
 function topicLeftOut(summary) {
@@ -1474,13 +1483,31 @@ function topicLeftOut(summary) {
     .map(([, name, why]) => ({ name, why }));
 }
 function renderTopics(reportId) {
-  const report = topicReports().find(item => item.reportId === reportId);
+  const rounds = topicReports();
+  // Without a day in the address the page opens on the newest round, which is today's when today has one.
+  const report = reportId ? rounds.find(item => item.reportId === reportId) : rounds[0];
   const page = byId('topics-body');
-  if (!report) { byId('topics-title').textContent = '选题'; byId('topics-meta').replaceChildren(); page.replaceChildren(node('p', '这轮选题不在最近的汇报里了。', 'muted')); return; }
-  const day = report.factKey.replace('wechat-topics-', '');
+  byId('topic-days').replaceChildren(...rounds.slice(0, 14).map(item => {
+    const [label, tone] = topicStatus(item);
+    const chip = node('a', undefined, 'topic-day ' + tone);
+    chip.href = '#/topics/' + encodeURIComponent(item.reportId);
+    if (item === report) chip.setAttribute('aria-current', 'page');
+    chip.append(node('strong', dayLabel(topicDay(item))), node('small', label));
+    return chip;
+  }));
+  const pick = byId('topic-day-pick');
+  if (rounds.length) { pick.min = topicDay(rounds.at(-1)); pick.max = topicDay(rounds[0]); }
+  if (report && document.activeElement !== pick) pick.value = topicDay(report);
+  if (!report) {
+    byId('topics-title').textContent = '选题'; byId('topics-meta').replaceChildren();
+    page.replaceChildren(node('p', rounds.length ? '找不到这轮选题。' : '还没有选题。', 'muted'));
+    byId('topics-talk').hidden = true; byId('topics-records').hidden = true;
+    return;
+  }
+  const day = topicDay(report);
   byId('topics-title').textContent = day + ' 的选题';
-  const round = snapshot.operations?.topicRounds?.find(item => item.reportId === reportId);
-  const drafts = (snapshot.operations?.drafts ?? []).filter(item => item.reportId === reportId);
+  const round = snapshot.operations?.topicRounds?.find(item => item.reportId === report.reportId);
+  const drafts = (snapshot.operations?.drafts ?? []).filter(item => item.reportId === report.reportId);
   const options = report.decision?.options ?? [];
   const recommended = option => option.id === report.decision?.recommendedOptionId || option.cost?.startsWith('推荐');
   const read = /读了[^，。]*?(\d+)\s*条/.exec(report.summary ?? '')?.[1], unread = /(\d+)\s*条没读到正文/.exec(report.summary ?? '')?.[1];
@@ -1497,18 +1524,29 @@ function renderTopics(reportId) {
   const grid = node('div', undefined, 'topic-grid');
   options.forEach((option, index) => {
     const draft = drafts.find(item => item.optionId === option.id);
-    const card = node('article', undefined, 'topic-card' + (recommended(option) ? ' recommended' : '') + (draft ? ' chosen' : ''));
+    const picked = report.chosenOptionId === option.id || Boolean(draft);
+    const card = node('article', undefined, 'topic-card' + (recommended(option) ? ' recommended' : '') + (picked ? ' chosen' : ''));
     const head = node('div', undefined, 'topic-card-head');
     head.append(node('span', String(index + 1).padStart(2, '0'), 'topic-no'));
-    if (draft) head.append(node('span', '已选', 'topic-badge chosen'));
+    if (picked) head.append(node('span', '已选', 'topic-badge chosen'));
     else if (recommended(option)) head.append(node('span', '推荐', 'topic-badge'));
     card.append(head, node('h3', option.label), node('p', option.consequence));
     const basis = option.cost?.replace(/^推荐\s*·\s*/, '');
     if (basis) card.append(node('small', basis, 'muted'));
     if (draft) {
-      const link = node('a', '看稿 →', 'button-link secondary small');
-      link.href = '#/article/' + encodeURIComponent(draft.directiveId);
-      card.append(link);
+      // The chosen topic carries its article's progress, and the whole strip opens the article.
+      const facts = articleFacts(draft.directiveId), progress = articleProgress(facts, draft.state === 'written');
+      const strip = node('a', undefined, 'topic-draft' + (progress.stuck ? ' stuck' : ''));
+      strip.href = '#/article/' + encodeURIComponent(draft.directiveId);
+      const bar = node('span', undefined, 'draft-steps');
+      articleSteps.forEach((step, at) => bar.append(node('i', '', at < progress.at ? 'done' : at === progress.at ? 'current' : '')));
+      const where = progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : progress.at >= 7 ? '已发表' : articleSteps[progress.at] + '中';
+      const top = node('span', undefined, 'topic-draft-top');
+      top.append(node('strong', facts.title), node('span', '看稿 →'));
+      strip.append(top, bar, node('small', where));
+      card.append(strip);
+    } else if (picked) {
+      card.append(node('small', '已选，还没开始写。', 'muted'));
     } else if (report.state === 'open') {
       card.append(button('就写这个', () => { const say = byId('topics-say'); say.value = '选题就写「' + option.label + '」'; say.focus(); }, 'secondary small'));
     }
@@ -1527,6 +1565,11 @@ function renderTopics(reportId) {
   byId('topics-talk').hidden = report.state !== 'open';
   byId('topics-records').hidden = !round?.taskRef;
   byId('topics-records').onclick = () => openWorkspaceInspector({ taskRef: round.taskRef }, '这轮选题的会话与收录');
+}
+byId('topic-day-pick').onchange = event => {
+  const day = event.target.value, round = topicReports().find(item => topicDay(item) === day);
+  if (round) location.hash = '#/topics/' + encodeURIComponent(round.reportId);
+  else if (day) notice('这天没有选题。');
 }
 
 // ---- 看稿：one article on its own page, read as text or as the WeChat layout, with the review and a line to the secretary.
@@ -3090,7 +3133,7 @@ bindForm('article-form', async (form, session) => {
 });
 
 // Picking a topic is said to the secretary in plain words, like every other decision.
-bindForm('topics-form', async (form, session) => {
+bindForm('topics-talk', async (form, session) => {
   const text = byId('topics-say').value.trim();
   if (!text) return;
   const messageId = stableRequestId(form, { text }, 'message');

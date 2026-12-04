@@ -566,3 +566,23 @@ a.button-link:hover { border-color:var(--accent); color:var(--accent) }
 .topics-talk label { font-size:13px; color:var(--muted) }
 .topics-talk-row { display:grid; grid-template-columns:1fr auto; gap:10px; align-items:end }
 .topics-records-line { margin-top:28px }
+
+.sidebar a.sub-link { padding-left:40px; font-size:13px }
+.topic-days { display:flex; align-items:stretch; gap:10px; margin:4px 0 20px }
+.topic-days-row { display:flex; gap:8px; overflow-x:auto; flex:1; padding-bottom:4px }
+.topic-day { flex:none; display:grid; gap:2px; min-width:86px; padding:8px 12px; border:1px solid var(--line); border-radius:10px; background:var(--surface); color:var(--ink); text-decoration:none }
+.topic-day strong { font-size:13px; font-weight:600 }
+.topic-day small { font-size:11.5px; color:var(--muted) }
+.topic-day.open small { color:var(--attn) }
+.topic-day.stuck small { color:var(--attn) }
+.topic-day.expired { opacity:.6 }
+.topic-day:hover { border-color:var(--line-strong) }
+.topic-day[aria-current="page"] { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 10%, var(--surface)) }
+.topic-day-pick { flex:none; display:flex; align-items:center }
+.topic-day-pick input { height:100%; min-height:44px; color-scheme:dark }
+.topic-draft { display:grid; gap:6px; margin-top:4px; padding:10px 12px; border-radius:10px; background:color-mix(in srgb, var(--blue) 10%, var(--surface-2)); color:var(--ink); text-decoration:none }
+.topic-draft:hover { box-shadow:0 0 0 1px var(--blue) inset }
+.topic-draft-top { display:flex; justify-content:space-between; gap:10px; font-size:12.5px }
+.topic-draft-top span { color:var(--blue); white-space:nowrap }
+.topic-draft small { color:var(--muted); font-size:12px }
+.topic-draft.stuck small { color:var(--attn) }
