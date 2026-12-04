@@ -501,7 +501,8 @@ export class WorkspaceRegistry {
       LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
       WHERE d.owner_id=? AND d.project_id=? AND (d.state='writing' OR j.state IN ('pending','running','waiting') OR a.exit_confirmed=0)`);
     collect('review',`SELECT r.review_id AS id FROM content_reviews r JOIN operations_drafts d ON d.owner_id=r.owner_id AND d.directive_id=r.draft_id
-      WHERE r.owner_id=? AND d.project_id=? AND r.state IN ('prepared','running','waiting','unknown')`);
+      WHERE r.owner_id=? AND d.project_id=? AND (r.state IN ('prepared','running','waiting') OR (r.state='unknown' AND r.finished_at IS NULL))`);
+    // Every writer of a review's 'unknown' also stamps finished_at; that review is over and only waits for an explicit retry.
     return result;
   }
 
