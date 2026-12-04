@@ -250,3 +250,4 @@ button.small { padding:4px 10px; font-size:13px }
 .more-settings { margin-top:12px }
 .more-settings summary { cursor:pointer; color:var(--muted, #666) }
 [data-tab="projects"] > h3 { margin-top:24px }
+#notice { cursor:pointer; margin:0 }

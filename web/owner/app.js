@@ -166,12 +166,18 @@ function fill(id, items, empty) {
   byId(id).replaceChildren(...(items.length ? items : [node('p', empty, 'empty')]));
 }
 
+let noticeTimer;
+// A toast: confirmations fade after a few seconds, errors stay a little longer, and a failed refresh with its
+// retry button stays until it is retried. Clicking the message dismisses it at once.
 function notice(text = '', error = false) {
+  clearTimeout(noticeTimer);
   byId('notice').textContent = text;
   byId('feedback').hidden = !text;
   byId('feedback').toggleAttribute('data-error', error);
   byId('retry').hidden = !failed || !token;
+  if (text && byId('retry').hidden) noticeTimer = setTimeout(() => notice(), error ? 8000 : 4000);
 }
+byId('notice').onclick = () => notice();
 
 async function request(path, options = {}, optional = false) {
   const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
