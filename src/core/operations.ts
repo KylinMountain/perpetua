@@ -1204,7 +1204,8 @@ export class Operations {
       const cwd = contentExecutionDirectory(this.config.workspaces, scope, relativePath, material, 'review')
         ?? await mkdtemp(join(tmpdir(), 'perpetua-review-'));
       await preserveDraftFiles(this.config.workspaces, scope, job.directory, relativePath);
-      preserveContentMaterial(this.config.workspaces, scope, relativePath + '/frozen-package.json', frozen, 'frozen-package', { sourceDigest: frozen.packageDigest });
+      preserveContentMaterial(this.config.workspaces, scope, relativePath + '/frozen-package.json', frozen, 'frozen-package',
+        { sourceDigest: frozen.packageDigest, storage:'registry' });
       const prompt = contentReviewPrompt(frozen, { reviewer: reviewerSnapshot, authorEmployeeId: assignment.author_employee_id, executionContext });
       const raw = await preservedAgentCall({ registry: this.config.workspaces,
         session: { ...scope, scopeKind: 'project', executionRef: reviewId, attempt: job.revision + 1,
