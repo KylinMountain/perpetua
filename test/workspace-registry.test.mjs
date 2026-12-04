@@ -382,3 +382,22 @@ test('filtered material listings do not eagerly hash content, but explicit reads
   assert.equal(f.registry.artifacts({projectId:'first'},1).length,1,'metadata refresh remains bounded and does not read full files');
   assert.equal(f.registry.readArtifact(first.id).status,'denied','an explicit read still checks the full digest');
 });
+
+test('retiring the old default secretary cannot assign fresh project responsibility back to that employee',async t=>{
+  const f=await fixture(t);
+  const original=f.person('secretary');
+  const replacement=f.team.save({name:'Replacement secretary',department:'secretary',role:'secretary',
+    instructions:'Serve the owner without inheriting the previous employee session',runtime:'codex'});
+  assert.ok(replacement);
+  assert.equal(f.team.setRoleDefault({role:'secretary',employeeId:replacement,enabled:true}),true);
+  const originalProfile=f.team.employee(original);
+  const retired=f.team.setStatus({employeeId:original,status:'retired',expectedVersion:originalProfile.version});
+  assert.equal(retired.status,'updated');
+  assert.equal(f.storage.db.prepare('SELECT is_default FROM employees WHERE id=?').get(original).is_default,1,
+    'retiring an employee does not rewrite historical identity flags');
+  await f.project('post-retirement');
+  const responsibility=f.storage.db.prepare('SELECT employee_id FROM responsibilities WHERE owner_id=? AND project_id=?')
+    .get('owner','post-retirement');
+  assert.equal(responsibility.employee_id,replacement);
+  assert.notEqual(responsibility.employee_id,original);
+});
