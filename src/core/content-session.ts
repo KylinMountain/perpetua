@@ -51,7 +51,8 @@ export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined
   const walk = async (local: string, depth: number) => {
     if (depth > 8) throw new ContentSessionBlocked('draft_material_depth_limit');
     for (const entry of (await readdir(join(root, local), { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (['.git', 'node_modules', '.cache'].includes(entry.name)) continue;
+      // Hidden directories hold tool state (a browser profile for screenshots, caches, virtualenvs), not material.
+      if (entry.name === 'node_modules' || (entry.name.startsWith('.') && entry.isDirectory())) continue;
       const name = local ? local + '/' + entry.name : entry.name, path = join(root, name);
       if (entry.isSymbolicLink()) throw new ContentSessionBlocked('draft_material_symlink');
       if (entry.isDirectory()) { await walk(name, depth + 1); continue; }

@@ -124,6 +124,33 @@ test('desktop API: a reply that only echoes the reasoning is asked for again onc
   server.close();
 });
 
+test('desktop API: a turn cut off by a busy model is resumed in the same session after a wait', async () => {
+  const home = await fakeHome();
+  const prompts = [];
+  const cut = { event: { data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'look up sessions' },
+    { type: 'tool-call', id: 'call-1', name: 'run_code', arguments: '{}' }] } } } };
+  const answer = { event: { data: { message: { role: 'assistant', content: [{ type: 'text', text: '是那个会话，我接着派。' }] } } } };
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: prompts.length * 10 }),
+    'session/prompt': ({ request }) => { prompts.push(request.content[0].text); return { accepted: true }; },
+    'session/wait': () => ({ reason: 'idle', output: { records: [prompts.length < 3 ? cut : answer] } }),
+  });
+  const desktop = await connectDshDesktop({ home, totalMs: 5000, backoffMs: [10, 10, 10], discover: async () => [server.address().port] });
+  assert.deepEqual(await desktop.prompt('session-x', '不是这个会话吗？', undefined), { text: '是那个会话，我接着派。', sessionId: 'session-x' });
+  assert.equal(prompts.length, 3, 'two interrupted turns are each continued once');
+  assert.match(prompts[1], /模型那边忙/);
+  const stuck = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 0 }),
+    'session/prompt': () => ({ accepted: true }),
+    'session/wait': () => ({ reason: 'idle', output: { records: [cut] } }),
+  });
+  const busy = await connectDshDesktop({ home, totalMs: 5000, backoffMs: [10], discover: async () => [stuck.address().port] });
+  assert.deepEqual(await busy.prompt('session-y', '在吗', undefined), { noReply: true, sessionId: 'session-y' }, 'retries are bounded');
+  server.close(); stuck.close();
+});
+
 test('desktop API: a turn that ends without a usable reply is reported as finished, not unknown', async () => {
   const home = await fakeHome();
   let prompts = 0;

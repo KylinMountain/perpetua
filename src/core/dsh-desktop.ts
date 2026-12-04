@@ -89,9 +89,12 @@ async function unary(port: number, secret: Buffer, endpoint: string, request?: u
   return envelope.result.value;
 }
 
-function finalReply(records: WaitValue['output']['records']): { text: string } | 'none' | 'reasoning_echo' {
+function finalReply(records: WaitValue['output']['records']): { text: string } | 'none' | 'reasoning_echo' | 'interrupted' {
   // Records arrive newest first; the last assistant message of the turn is the first assistant record here.
   const message = records.find(record => record.event?.data?.message?.role === 'assistant')?.event?.data?.message;
+  // A turn that stopped right after asking for a tool never got to answer: the model call failed, typically because
+  // the provider takes one request at a time and another department's session was using it.
+  if (message?.content?.at(-1)?.type === 'tool-call') return 'interrupted';
   const joined = (type: string) => (message?.content ?? []).filter(part => part.type === type && typeof part.text === 'string')
     .map(part => part.text as string).join('');
   const text = joined('text'), reasoning = joined('reasoning');
@@ -104,11 +107,14 @@ function finalReply(records: WaitValue['output']['records']): { text: string } |
 }
 
 const replyAgain = '你上一条只写了自己的思考过程，他看不到也看不懂。不要再写思考，需要查的先查完，然后直接写要对他说的话。';
+const carryOn = '刚才模型那边忙，这一轮没做完就断了。接着把它做完，然后直接回复。';
+/** Waits before asking an interrupted turn to carry on: the provider is usually busy with another session's turn. */
+export const interruptedBackoffMs = [15_000, 30_000, 45_000, 60_000, 60_000, 60_000];
 
 // Connect to a running DSH desktop app, or return null when none is reachable (no app, no secret, no auth).
 // `totalMs` bounds the whole prompt-and-wait round trip.
 export async function connectDshDesktop(
-  options: { home?: string; totalMs?: number; discover?: () => Promise<number[]> } = {},
+  options: { home?: string; totalMs?: number; discover?: () => Promise<number[]>; backoffMs?: readonly number[] } = {},
 ): Promise<DshDesktop | undefined> {
   const home = options.home ?? dshHome();
   const totalMs = options.totalMs ?? 8 * 60_000;
@@ -138,7 +144,7 @@ export async function connectDshDesktop(
           content: [{ type: 'text', text: content }] }, signal);
         return before.cursor;
       };
-      let cursor = await submit(text), askedAgain = false;
+      let cursor = await submit(text), askedAgain = false, interruptions = 0;
       const deadline = Date.now() + totalMs;
       while (Date.now() < deadline) {
         const wait = await call('session/wait',
@@ -149,6 +155,13 @@ export async function connectDshDesktop(
           if (typeof reply === 'object') return { text: reply.text, sessionId };
           // Ask once for the actual answer in the same conversation; a second miss ends the turn without a reply.
           if (reply === 'reasoning_echo' && !askedAgain) { askedAgain = true; cursor = await submit(replyAgain); continue; }
+          if (reply === 'interrupted' && interruptions < (options.backoffMs ?? interruptedBackoffMs).length
+            && Date.now() + (options.backoffMs ?? interruptedBackoffMs)[interruptions] < deadline) {
+            await new Promise(resolve => setTimeout(resolve, (options.backoffMs ?? interruptedBackoffMs)[interruptions++]));
+            signal?.throwIfAborted();
+            cursor = await submit(carryOn);
+            continue;
+          }
           return { noReply: true, sessionId };
         }
         if (wait.reason === 'input-required') return undefined;

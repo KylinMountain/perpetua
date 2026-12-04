@@ -10,7 +10,7 @@ import {Storage} from '../dist/core/storage.js';
 import {Governance} from '../dist/core/governance.js';
 import {EmployeeTeam} from '../dist/core/employee-team.js';
 import {WorkspaceRegistry,WorkspaceRegistryError} from '../dist/core/workspace-registry.js';
-import {preservedAgentCall} from '../dist/core/content-session.js';
+import {preservedAgentCall,preserveDraftFiles} from '../dist/core/content-session.js';
 import {historicalDatabase,currentSchemaVersion} from './helpers/historical-storage.mjs';
 
 const hash=value=>createHash('sha256').update(value).digest('hex');
@@ -414,4 +414,14 @@ test('a finished department call that ended unknown does not block migration, wh
   denied(f.registry.migrateProject(move),'workspace_has_pending_execution');
   f.storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE id='call-held'").run();
   ready(f.registry.migrateProject(move));
+});
+
+test('saving a draft keeps the article and skips tool state such as a deep browser profile',async t=>{
+  const f=await fixture(t);await f.project('newsletter','content');
+  const draft=join(f.directory,'draft');await mkdir(join(draft,'shots'),{recursive:true});
+  await writeFile(join(draft,'final.md'),'# Article\n');await writeFile(join(draft,'shots','one.png'),'png');
+  const deep=join(draft,'.chrome-tmp4',...Array.from({length:12},(_,index)=>'level'+index));
+  await mkdir(deep,{recursive:true});await writeFile(join(deep,'state'),'browser');
+  const files=await preserveDraftFiles(f.registry,{operationId:'draft-op',projectId:'newsletter',employeeId:f.person('editor'),taskRef:'draft:one'},draft,'drafts/one');
+  assert.deepEqual(files.map(file=>file.name),['final.md','shots/one.png']);
 });

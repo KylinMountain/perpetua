@@ -135,7 +135,11 @@ function markdown(text, className) {
     if (heading) { close(); root.append(inline(node('p', undefined, 'markdown-heading'), heading[1])); continue; }
     if (bullet) {
       const ordered = /^\s*\d/.test(line);
-      if (!list || list.tagName !== (ordered ? 'OL' : 'UL')) { list = node(ordered ? 'ol' : 'ul'); root.append(list); }
+      if (!list || list.tagName !== (ordered ? 'OL' : 'UL')) {
+        list = node(ordered ? 'ol' : 'ul'); root.append(list);
+        // Items separated by blank lines start a new list; keep the number the text gave instead of restarting at 1.
+        if (ordered) list.start = Number(/\d+/.exec(line)[0]);
+      }
       item = inline(node('li'), bullet[1]);
       list.append(item);
       paragraph = null;
@@ -1143,7 +1147,11 @@ function departmentNote(text) {
 }
 
 function secretaryChat() {
+  // A report that already shows as a card in the timeline needs no second line for the same words.
+  const carded = (snapshot.secretary?.entries ?? []).flatMap(item => item.reports ?? []).map(report => report.summary?.slice(0, 40)).filter(Boolean);
   return (snapshot.secretaryChat?.messages ?? []).flatMap(message => {
+    if (message.origin === 'department' && message.state !== 'thinking' && carded.some(summary => noteText(message.text).includes(summary)))
+      return message.reply ? [[message.answeredAt ?? message.createdAt + 1, replyOf(message)]] : [];
     // Department reports and briefs are not the Owner's words; they show as small notes above what she says about them.
     const items = [[message.createdAt, message.origin === 'owner' ? node('p', message.text, 'owner-message')
       : message.origin === 'department' ? departmentNote(message.text)
@@ -1153,17 +1161,21 @@ function secretaryChat() {
         ?? (message.origin === 'department' ? '秘书在看部门交上来的事…' : '秘书正在想…'), 'reply muted')]);
       return items;
     }
-    const reply = node('section', undefined, 'reply secretary-reply');
-    reply.append(markdown(message.reply, message.state === 'failed' ? 'muted' : undefined));
-    // What she did during the turn, as plain notes. Nothing here waits for a click.
-    for (const action of message.actions) {
-      const row = node('div', undefined, 'secretary-action');
-      row.append(node('span', action.label), node('small', (actionStates[action.status] ?? action.status) + (action.reason ? '：' + action.reason : ''), 'muted'));
-      reply.append(row);
-    }
-    items.push([message.answeredAt ?? message.createdAt + 1, reply]);
+    items.push([message.answeredAt ?? message.createdAt + 1, replyOf(message)]);
     return items;
   });
+}
+
+function replyOf(message) {
+  const reply = node('section', undefined, 'reply secretary-reply');
+  reply.append(markdown(message.reply, message.state === 'failed' ? 'muted' : undefined));
+  // What she did during the turn, as plain notes. Nothing here waits for a click.
+  for (const action of message.actions) {
+    const row = node('div', undefined, 'secretary-action');
+    row.append(node('span', action.label), node('small', (actionStates[action.status] ?? action.status) + (action.reason ? '：' + action.reason : ''), 'muted'));
+    reply.append(row);
+  }
+  return reply;
 }
 
 let chatPoll;

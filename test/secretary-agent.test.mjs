@@ -153,6 +153,19 @@ test('asking for topics starts a quiet 运营 project and hands the round to 运
   finish({ status: 'recorded' });
 });
 
+test('a stuck draft is picked back up from what was already written', async t => {
+  const retried = [];
+  const operations = { retryDraft: draftId => { retried.push(draftId); return draftId === 'draft-1'; } };
+  const { secretary, replies } = await setup(t, { operations });
+  const outputs = [];
+  secretary.say('写好了吗');
+  replies.push(async tool => { for (const id of ['draft-1', 'gone']) outputs.push(await tool('retry-draft', id)); return '稿子写好了，卡在保存，已经接着去审稿了。'; });
+  await secretary.answerNext();
+  assert.deepEqual(outputs.map(item => item.code), [0, 1]);
+  assert.match(outputs[0].out, /直接去审稿/);
+  assert.deepEqual(retried, ['draft-1', 'gone']);
+});
+
 test('continue starts a project that was never started', async t => {
   const { storage, secretary, replies } = await setup(t);
   const outputs = [];
