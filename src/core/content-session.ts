@@ -15,16 +15,18 @@ export class ContentSessionBlocked extends Error {
 }
 
 export function needsNativeCall(registry: WorkspaceRegistry | undefined, taskRef: string, operationId: string) {
-  return !(registry?.sessions({ taskRef }).some(session => session.uses.some(use => use.operationId === operationId && use.state !== 'prepared')));
+  const use = registry?.sessionForOperation(operationId)?.uses.find(item => item.operationId === operationId);
+  return !use || use.state === 'prepared';
 }
 
 type MaterialScope = { operationId: string; projectId: string; ideaId?: string; employeeId: string; taskRef: string; sessionRef?: string };
 export function preserveContentMaterial(registry: WorkspaceRegistry | undefined, scope: MaterialScope,
-  relativePath: string, value: unknown, name: string, options: { text?: boolean; sourceRef?: string; sourceDigest?: string } = {}) {
+  relativePath: string, value: unknown, name: string, options: { text?: boolean; sourceRef?: string; sourceDigest?: string; storage?: 'project' | 'registry' } = {}) {
   if (!registry) return undefined;
   return registry.saveArtifact({ ...scope, operationId: scope.operationId + ':' + name,
     relativePath, content: options.text ? String(value) : JSON.stringify(value, null, 2) + '\n',
-    mediaType: options.text ? 'text/plain' : 'application/json', sourceRef: options.sourceRef, sourceDigest: options.sourceDigest });
+    mediaType: options.text ? 'text/plain' : 'application/json', sourceRef: options.sourceRef, sourceDigest: options.sourceDigest,
+    storage: options.storage });
 }
 
 export function contentExecutionDirectory(registry: WorkspaceRegistry | undefined, scope: MaterialScope,
@@ -61,7 +63,7 @@ export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined
       const content = await readFile(path), sourceDigest = createHash('sha256').update(content).digest('hex');
       const operationId = scope.operationId + ':file:' + contentDigest(name).slice(0, 24), previous = saved.get(operationId);
       if (previous && (!previous.available || previous.digest !== sourceDigest)) throw new ContentSessionBlocked('saved_draft_material_changed');
-      const artifact = previous ?? registry.saveArtifact({ ...scope, operationId,
+      const artifact = previous ?? registry.saveArtifact({ ...scope, operationId, storage:'registry',
         relativePath: relativePath + '/files/' + name.split('/').map(contentSegment).join('/'), content,
         mediaType: /\.(md|txt|html?|json|ya?ml|csv)$/i.test(name) ? 'text/plain' : 'application/octet-stream',
         sourceRef: canonical, sourceDigest });
@@ -69,7 +71,7 @@ export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined
     }
   };
   await walk('', 0);
-  preserveContentMaterial(registry, scope, relativePath + '/file-manifest.json', { kind: 'saved_files', files: manifest }, 'file-manifest');
+  preserveContentMaterial(registry, scope, relativePath + '/file-manifest.json', { kind: 'saved_files', files: manifest }, 'file-manifest', { storage:'registry' });
   return manifest;
 }
 
@@ -89,7 +91,7 @@ export async function preservedAgentCall(options: {
   });
   // Returning an old output is not resuming its context. Changed current memory
   // does not erase a completed receipt, and must not cause the same task call twice.
-  const prior = registry.sessions({ taskRef: input.taskRef }).find(session => session.uses.some(use => use.operationId === input.operationId));
+  const prior = registry.sessionForOperation(input.operationId);
   const priorUse = prior?.uses.find(use => use.operationId === input.operationId);
   if (prior && priorUse?.state === 'finished') {
     if (prior.employeeId !== input.employeeId || prior.projectId !== (input.projectId ?? null) || prior.ideaId !== (input.ideaId ?? null)
@@ -115,8 +117,9 @@ export async function preservedAgentCall(options: {
   const scope = { operationId: input.operationId + ':' + session.sessionRef, projectId: input.projectId!, ideaId: input.ideaId,
     employeeId: input.employeeId, taskRef: input.taskRef, sessionRef: session.sessionRef };
   const materialPath = options.relativePath + '/sessions/' + contentSegment(session.sessionRef);
+  // Keep private prompts, context, raw outputs and review receipts outside checkout roots.
   const save = (name: string, value: unknown, text = false) => preserveContentMaterial(registry, scope,
-    materialPath + '/' + name + (text ? '.txt' : '.json'), value, name, { text })!;
+    materialPath + '/' + name + (text ? '.txt' : '.json'), value, name, { text, storage:'registry' })!;
   let invoked = false, finished = false, raw = '', callId: string | undefined, native: NativeSessionReceipt | undefined;
   try {
     save('input', options.input);
@@ -157,7 +160,7 @@ export async function preservedAgentCall(options: {
         evidence = preserveContentMaterial(registry, scope,
           materialPath + '/failures/' + contentDigest([invoked, String(error)]) + '.json',
           { invoked, reason: error instanceof Error ? error.message : String(error), nativeSessionId: native?.nativeSessionId ?? null },
-          'failure-' + contentDigest([invoked, String(error)]));
+          'failure-' + contentDigest([invoked, String(error)]), { storage:'registry' });
       } catch { /* The live directory and registry intent are retained if saving also failed. */ }
       registry.finishSession(session.sessionRef, { operationId: input.operationId, outcome: invoked ? 'unknown' : 'not_started',
         reason: error instanceof Error ? error.message : String(error), evidence: { materialRef: evidence?.id ?? null, departmentCallId: callId ?? null } });
