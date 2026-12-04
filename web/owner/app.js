@@ -807,13 +807,6 @@ function renderTeamSettings() {
       const details = node('div'); details.append(employeeLink(person.id), node('p', [rolesText(person) === person.name ? '' : rolesText(person), memberStatuses[person.status] || '待补档案',
         person.runtime ? '默认工具 ' + agents[person.runtime] : ''].filter(Boolean).join(' · '), 'muted'));
       const controls = node('div', undefined, 'actions'); controls.append(button('编辑档案', () => openEmployeeProfile(person.id)));
-      if (person.status !== 'retired') {
-        const next = person.status === 'active' ? 'suspended' : 'active';
-        controls.append(actionButton(next === 'suspended' ? '停用新收单' : '恢复收单', () => mutation('/v1/employees/status',
-          { employeeId:person.id,status:next,expectedVersion:person.version }, next === 'suspended' ? '成员已停用，新任务将拒绝派给该成员；在办工作保留。' : '成员已恢复收单。')));
-        if (person.status === 'suspended') controls.append(actionButton('完成离职', () => mutation('/v1/employees/status',
-          { employeeId:person.id,status:'retired',expectedVersion:person.version }, '成员已离职，档案与历史工作保留。')));
-      }
       row.append(details,controls); group.append(row);
     }
     return group;
@@ -848,14 +841,25 @@ function renderTeamSettings() {
     byId('employee-memory-form').elements.validUntil.value = localDateInput(Date.now() + 90 * dayMs).slice(0,16);
   }
   byId('profile-heading').textContent = selected ? '编辑 ' + selected.name : '创建员工';
-  byId('employee-profile-version').textContent = selected ? '已打开档案版本 ' + form.dataset.version
-    + (String(selected.version) !== form.dataset.version ? '；档案已更新，请重新点击「编辑档案」后保存。' : '') : '明确指定部门和岗位；成员身份不会授予项目权限。';
+  byId('employee-profile-version').textContent = selected && String(selected.version) !== form.dataset.version
+    ? '档案已更新，请重新点击「编辑档案」后保存。' : '';
   form.querySelector('button:not([type])').disabled = selected?.status === 'retired';
+  fill('employee-status-actions', selected && selected.status !== 'retired' ? memberStatusActions(selected) : [], '');
   byId('team-memory').hidden = !selected;
   if (selected) {
     projectOptions('memory-project',projects(),'通用工作习惯');
     renderEmployeeMemories(selected.id, 'team-memory-list');
   }
+}
+
+// Stopping or retiring a member is rare, so it sits in the member's profile, not on every row.
+function memberStatusActions(person) {
+  const next = person.status === 'active' ? 'suspended' : 'active';
+  const actions = [actionButton(next === 'suspended' ? '停用新收单' : '恢复收单', () => mutation('/v1/employees/status',
+    { employeeId:person.id,status:next,expectedVersion:person.version }, next === 'suspended' ? '成员已停用，新任务将拒绝派给该成员；在办工作保留。' : '成员已恢复收单。'))];
+  if (person.status === 'suspended') actions.push(actionButton('完成离职', () => mutation('/v1/employees/status',
+    { employeeId:person.id,status:'retired',expectedVersion:person.version }, '成员已离职，档案与历史工作保留。')));
+  return actions;
 }
 
 function defaultRecipientRow(title, candidates, selectedId, enabled, path, frozen) {
@@ -2828,7 +2832,7 @@ function renderSettings() {
     row.append(button('移除', () => saveRoots(settings.roots.filter(item => item !== root), '已移除 ' + root + '。')));
     return row;
   }), '还没有添加文件夹。点「添加文件夹」选一个放代码的文件夹。');
-  fill('attention', policy ? [entry('下次汇报', date(policy.nextAt))] : [], '尚未设置汇报节奏。');
+  fill('attention', policy ? [entry('下次汇报', date(policy.nextAt))] : [], '');
   attentionForm.hidden = !projects().some(project => project.state !== 'draft');
   const schedule = snapshot.secretary?.schedule;
   const policyKey = JSON.stringify({ policy: policy ? { ...policy, nextAt: undefined } : null, schedule });
@@ -2935,6 +2939,7 @@ function renderProjectWorkspaces() {
     const path=record ? record.canonicalPath : (defaults?.configuredPath || project.workspace || '');
     const item=entry(project.title,(record && !record.available ? '文件夹现在打不开 · ' : '')
       +(path || (kind==='code' ? '还没有目录' : '第一次干活时 Perpetua 自动准备')));
+    if(kind==='code') item.querySelector('h3').replaceChildren(projectPageLink(project));
     const actions=node('div',undefined,'actions');
     if(kind!=='code') {
       const change=node('button','换文件夹','secondary small');change.type='button';
@@ -2954,8 +2959,8 @@ function renderProjectWorkspaces() {
     }));
     return found;
   });
-  fill('project-workspace-list',[...of(['code']).map(row),...quiet],'还没有代码项目。添加一个放代码的文件夹，或者跟秘书说一声就能建。');
-  fill('content-workspace-list',of(['content']).map(row),'还没有内容运营项目。跟秘书说一声就能建。');
+  fill('project-workspace-list',[...of(['code']).map(row),...quiet],'还没有代码项目。添加一个放代码的文件夹。');
+  fill('content-workspace-list',of(['content']).map(row),'还没有内容运营项目。');
   const labs=of(['lab','research']).map(row);
   if(!labs.length) {
     const empty=entry('研究资料文件夹','未设置');empty.classList.add('root-row');
@@ -3555,7 +3560,7 @@ byId('disconnect').onclick = () => {
   byId('connect').hidden = false;
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); for (const key of Object.keys(form.dataset)) delete form.dataset[key]; for(const button of form.querySelectorAll('button')) button.disabled=false; }
   delete byId('team-defaults').dataset.dirty; delete byId('role-defaults').dataset.dirty;
-  for (const id of ['settings-team-list','team-defaults','role-defaults','team-memory-list','employee-memory-list','employee-review-work','employee-transfer-work',
+  for (const id of ['settings-team-list','employee-status-actions','team-defaults','role-defaults','team-memory-list','employee-memory-list','employee-review-work','employee-transfer-work',
     'employee-workspace-summary','ops-workspace-links','project-workspace-current','project-workspace-list','project-workspace-project','workspace-inspector-content',
     'dev-team','ops-team','lab-team','lab-detail','lab-policies','lab-access','lab-policy-project','lab-thread','lab-chips']) byId(id).replaceChildren();
   delete byId('employee-review-work').dataset.employee;

@@ -228,13 +228,13 @@
             <a href="#/settings/channels">渠道账号</a><a href="#/settings/connection">连接与授权</a>
           </nav>
           <div class="settings">
-          <section class="card" data-tab="team" hidden><h2>团队管理</h2><p class="muted">秘书协调；研发、运营内容和实验室团队由具名成员负责。岗位、工作指令和经验随成员保留，执行工具可切换。</p>
+          <section class="card" data-tab="team" hidden><h2>团队管理</h2>
             <div id="settings-team-list"></div>
             <details id="team-defaults-panel" class="settings-fold"><summary>默认收单 · 新工作默认交给谁</summary>
-              <div class="card-head"><p class="muted">每个团队、每个岗位默认由谁接新工作。</p><button id="reload-team-defaults" type="button" class="secondary small">读取当前设置</button></div>
+              <div class="card-head"><span></span><button id="reload-team-defaults" type="button" class="secondary small">读取当前设置</button></div>
               <div id="team-defaults"></div><div id="role-defaults"></div></details>
             <details id="team-profile-panel" class="settings-fold"><summary id="profile-heading">创建员工</summary>
-            <div class="card-head"><p class="muted">新成员或编辑档案。</p><button type="button" id="new-employee" class="secondary small">新建成员</button></div>
+            <div class="card-head"><span></span><button type="button" id="new-employee" class="secondary small">新建成员</button></div>
             <form id="employee-profile" class="dialog-form" method="post">
               <p id="employee-profile-version" class="muted"></p>
               <label>姓名 <input name="name" maxlength="64" required></label>
@@ -244,6 +244,7 @@
               <label>工作指令 <textarea name="instructions" maxlength="2000" rows="4"></textarea></label>
               <button>保存成员档案</button>
             </form>
+            <div id="employee-status-actions" class="actions"></div>
             <section id="team-memory" class="work-panel" hidden><h3>有来源的成员经验</h3><div id="team-memory-list"></div><form id="employee-memory-form" class="dialog-form" method="post">
               <label>适用范围 <select id="memory-project"><option value="">通用工作习惯</option></select></label>
               <label>经验内容 <textarea name="text" maxlength="4000" required></textarea></label>
@@ -258,7 +259,6 @@
             <p class="empty" id="sources-empty">项目来源接口尚未接入。</p>
             <div id="workspace-settings" hidden>
               <h3>从哪些文件夹找项目</h3>
-              <p class="muted">Perpetua 会在这些文件夹里找代码仓库，找到的项目都列在下面。</p>
               <div id="source-list"></div>
               <div class="actions"><button type="button" id="root-add">添加文件夹</button></div>
               <form id="root-manual" class="path-pick" method="post" hidden>
@@ -273,7 +273,6 @@
               </details>
             </div>
             <h3>代码项目</h3>
-            <p class="muted">每个代码项目就用它自己的仓库目录，不用设置。</p>
             <p id="project-workspace-unavailable" class="empty">工作区服务尚未接入。</p>
             <form id="project-workspace-form" class="dialog-form" method="post" hidden>
               <h3 id="project-workspace-heading"></h3>
@@ -296,7 +295,7 @@
             <h3>稿件文件夹</h3>
             <div id="content-workspace-list"></div>
             <h3>公众号草稿用哪台机器上传</h3>
-            <p class="muted">你同意推送后，稿子从这台机器传到公众号草稿箱，只进草稿箱，不群发。这台机器的 IP 要加进公众号后台的接口白名单，公众号的密钥放在它的 <code>~/.perpetua/wechat.env</code> 里，Perpetua 不经手。</p>
+            <p class="muted">只进草稿箱，不群发。机器 IP 需在公众号接口白名单里，密钥放在它的 <code>~/.perpetua/wechat.env</code>。</p>
             <div id="publish-hosts"></div>
           </section>
           <section class="card" data-tab="lab"><h2>实验室</h2>
@@ -307,7 +306,7 @@
             <form id="attention-form" method="post" hidden>
               <label>汇报间隔（分钟） <input id="attention-interval" type="number" min="1" step="any" required></label>
               <label>每天汇报上限 <input id="attention-limit" type="number" min="0" max="100" required></label>
-              <label>每次决定上限 <input id="attention-decisions" type="number" min="1" max="50" required></label>
+              <label>每次最多几件待决定 <input id="attention-decisions" type="number" min="1" max="50" required></label>
               <label>时区 <input id="attention-zone" required></label>
               <div class="actions"><label>早报 <input id="morning-time" type="time" required></label>
                 <label>日报 <input id="evening-time" type="time" required></label></div>
@@ -320,10 +319,10 @@
             <div id="agent-status"></div>
             <button type="button" id="quota-refresh" class="secondary">刷新额度</button>
             <h3 class="agent-heading">谁来做</h3>
-            <p class="muted">每个部门、每个步骤默认用哪个 agent，改完下一次执行就生效。研发部的项目如果有可续接的会话，就在原会话里接着做，用的是那个会话自己的工具；这里只决定新开会话时用谁。</p>
+            <p class="muted">新开会话时用谁；续接的会话沿用它自己的工具。</p>
             <div id="agent-roles"></div>
             <h3 class="agent-heading">每天调用上限</h3>
-            <p class="muted">秘书和各部门每天最多调用几次 agent，按你的时区零点重置。留空就是不限。失败的调用也算一次。</p>
+            <p class="muted">零点重置，留空不限，失败也算一次。</p>
             <div id="call-limits"></div>
           </section>
           <section class="card" data-tab="skills">

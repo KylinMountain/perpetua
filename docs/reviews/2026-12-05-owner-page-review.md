@@ -59,10 +59,26 @@ The Owner comes here to see what the content team is doing and what waits on the
 |---|---------|-----|
 | P1 | 28 projects, each with its own 后台记录 button: a wall of identical buttons. | Remove them from the settings list; records are reached from the project in 研发部. |
 
+## 设置 · 其他分页
+
+| # | Problem | Fix |
+|---|---------|-----|
+| T1 | 团队: every member row carries 编辑档案 and 停用新收单, a wall of buttons for a rare action. | Rows keep only 编辑档案; 停用新收单 / 恢复收单 / 完成离职 move into the member's profile. |
+| T2 | 团队: "已打开档案版本 3" shows a raw version number. | Say something only when the profile changed under the Owner. |
+| T3 | 项目: code project names lead nowhere. | Each name opens the project page. |
+| T4 | 项目 / 内容运营: empty states say "跟秘书说一声就能建", but the secretary cannot create projects. | Drop the claim. |
+| T5 | 汇报: "尚未设置汇报节奏。" above a form that already holds the current values; "每次决定上限" is unclear. | Drop the line; rename to "每次最多几件待决定". |
+| T6 | 团队, 项目, 内容运营, Agents: paragraphs of explanation above the controls. | Cut to a few words or remove. |
+| T7 | 实验室: choosing the research folder creates a draft 实验室 project with no department or responsibility, so the lab page keeps saying "还没有授权的实验室项目", and the secretary has no command to authorize one. | Open: needs the Owner's call on how a lab project gets authorized. |
+
 ## 看稿 / 选题
 
 Already reworked on 2026-12-04/05 (own pages, pictures, layout preview, day strip, date picker, article progress). No new problems found.
 
 ## Done in this pass
 
-S1–S4, D1–D5, O1–O3, L1–L5, E1–E2, P1.
+S1–S4, D1–D5, O1–O3, L1–L5, E1–E2, P1, T1–T6.
+
+## Left for later
+
+- T7: how a 实验室 project gets authorized.
