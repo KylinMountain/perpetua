@@ -416,6 +416,22 @@ test('a finished department call that ended unknown does not block migration, wh
   ready(f.registry.migrateProject(move));
 });
 
+test('a review that finished unknown does not block migration, while a running review still does',async t=>{
+  const f=await fixture(t);await f.project('project');const workspace=f.registry.projectDirectory('project');
+  f.storage.db.prepare(`INSERT INTO operations_drafts(owner_id,project_id,directive_id,report_id,option_id,state,directory,started_at,finished_at)
+    VALUES ('owner','project','draft','report','option','written',?,?,?)`).run(join(f.directory,'draft'),f.at,f.at);
+  const review=(id,state,finishedAt)=>f.storage.db.prepare(`INSERT INTO content_reviews(owner_id,draft_id,review_id,state,agent,package_digest,snapshot_json,created_at,finished_at)
+    VALUES ('owner','draft',?,?,'dsh','digest','{}',?,?)`).run(id,state,f.at,finishedAt);
+  review('review-finished-unknown','unknown',f.at);
+  assert.equal(f.registry.pendingProject('project').some(item=>item.kind==='review'),false);
+  review('review-running','running',null);
+  assert.deepEqual(f.registry.pendingProject('project').filter(item=>item.kind==='review').map(item=>item.id),['review-running']);
+  const move={projectId:'project',expectedVersion:workspace.version,operationId:'move-after-unknown-review',destination:join(f.directory,'moved'),mode:'copy'};
+  denied(f.registry.migrateProject(move),'workspace_has_pending_execution');
+  f.storage.db.prepare("UPDATE content_reviews SET state='unknown',finished_at=? WHERE review_id='review-running'").run(f.at);
+  ready(f.registry.migrateProject(move));
+});
+
 test('saving a draft keeps the article and skips tool state such as a deep browser profile',async t=>{
   const f=await fixture(t);await f.project('newsletter','content');
   const draft=join(f.directory,'draft');await mkdir(join(draft,'shots'),{recursive:true});

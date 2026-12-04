@@ -8,7 +8,7 @@ import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
-import { SecretaryAgent } from '../dist/core/secretary-agent.js';
+import { SecretaryAgent, workingNotes } from '../dist/core/secretary-agent.js';
 import { IdeaExploration } from '../dist/core/idea-exploration.js';
 
 const conclusion = { summary: 'The result is unchanged: demand is still unverified.', facts: [], inferences: ['A small validation may help.'],
@@ -119,4 +119,11 @@ test('a crash after bounded dispatch commits preserves the first absolute deadli
   assert.equal(recovered.request_digest, original.request_digest);
   assert.equal(JSON.parse(recovered.goal).continuation.expiresAt, JSON.parse(original.goal).continuation.expiresAt,
     'a restart never extends the original finite authorization');
+});
+
+test('agent working notes are never shown as the secretary speaking', () => {
+  assert.equal(workingNotes('Now the time is 2026-12-04T13:42 (Friday). The event says 早报 with 1 report. Let me check context/decisions.md fresh — maybe still there, and check ./perpetua for status.'), true);
+  assert.equal(workingNotes('今天共 2 件事要你定：公众号选题和 AlphaAgents 的方向。我建议先定选题，Let me know 也行。'), false);
+  assert.equal(workingNotes('写好了，文章在 drafts/2026-12-03-topic-3，final.md 12K，需要你看一眼。'), false);
+  assert.equal(workingNotes('OK'), false);
 });

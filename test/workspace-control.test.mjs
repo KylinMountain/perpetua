@@ -164,6 +164,15 @@ test('the folder chooser returns the Owner choice, a cancel, or says it is unava
   assert.deepEqual(await none({prompt:'x'}),{status:404,body:{error:'folder_picker_unavailable'}});
 });
 
+test('the research folder is refused in plain words, not a server error, while no secretary is in post', async t => {
+  const { root, storage, governance, request } = await setup(t);
+  storage.db.prepare("UPDATE employees SET status='suspended' WHERE id IN (SELECT employee_id FROM employee_roles WHERE role='secretary')").run();
+  const refused = await request('/lab/folder', { path: join(root, 'research') });
+  assert.equal(refused.status, 409, JSON.stringify(refused.body));
+  assert.equal(refused.body.reason, 'active_secretary_required_for_charter');
+  assert.equal(governance.status('owner').find(project => project.id === 'lab')?.state, 'draft', 'nothing is authorized without a secretary');
+});
+
 test('the research folder creates the 实验室 project only when the folder is usable', async t => {
   const { root, repo, dataDirectory, governance, registry, request } = await setup(t);
   const refused = await request('/lab/folder', { path: root });
@@ -175,7 +184,13 @@ test('the research folder creates the 实验室 project only when the folder is 
   const saved = await request('/lab/folder', { path: folder });
   assert.equal(saved.status, 200, JSON.stringify(saved.body)); assert.equal(saved.body.projectId, 'lab');
   assert.equal(registry.projectFolder('lab').purpose, 'lab');
+  const lab = () => governance.status('owner').find(project => project.id === 'lab');
+  assert.equal(lab().state, 'active', 'choosing the folder authorizes the lab project');
+  assert.equal(lab().departmentStatus?.department, 'lab');
+  assert.ok(lab().responsibility);
+  const version = lab().version;
   assert.equal((await request('/lab/folder', { path: folder })).status, 200, 'choosing the same folder again is harmless');
+  assert.equal(lab().version, version, 'choosing it again changes nothing');
   const moved = await request('/lab/folder', { path: join(root, 'elsewhere') });
   assert.equal(moved.status, 409); assert.equal(moved.body.reason, 'workspace_migration_required');
 });

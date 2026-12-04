@@ -9,20 +9,22 @@
 </head>
 <body>
   <form id="connect" class="card login" method="post">
-    <strong class="brand">Perpetua</strong>
+    <strong class="brand"><i class="brand-mark" aria-hidden="true"></i>Perpetua</strong>
     <h1>连接本机工作台</h1>
     <label for="token">控制令牌</label>
     <div class="actions"><input id="token" type="password" required autocomplete="off" spellcheck="false"><button>连接</button></div>
   </form>
   <div id="workspace" hidden>
     <nav class="sidebar" aria-label="工作台">
-      <strong class="brand">Perpetua</strong>
-      <a href="#/secretary">秘书 <span class="badge" id="secretary-count" hidden></span></a>
+      <strong class="brand"><i class="brand-mark" aria-hidden="true"></i>Perpetua</strong>
+      <p>办公室</p>
+      <a href="#/secretary"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"/><path d="M8.5 11h7M8.5 14h4"/></svg>秘书 <span class="badge" id="secretary-count" hidden></span></a>
       <p>部门</p>
-      <a href="#/dev">研发部 <span id="dev-count" hidden></span></a>
-      <a href="#/ops">运营部 <span id="ops-count" hidden></span></a>
-      <a href="#/lab">实验室 <span id="lab-count" hidden></span></a>
-      <a class="settings-link" href="#/settings">设置</a>
+      <a href="#/dev"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>研发部 <span id="dev-count" hidden></span></a>
+      <a href="#/ops"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>运营部 <span id="ops-count" hidden></span></a>
+      <a class="sub-link" href="#/topics">选题 <span class="badge" id="topics-count" hidden></span></a>
+      <a href="#/lab"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6M10 3v6l-5.5 9.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3"/><path d="M7.5 15h9"/></svg>实验室 <span id="lab-count" hidden></span></a>
+      <a class="settings-link" href="#/settings"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>设置</a>
     </nav>
     <main>
       <header class="topbar"><h1 id="page-title" tabindex="-1">秘书</h1><span id="page-subtitle" class="muted"></span></header>
@@ -38,6 +40,9 @@
           </div>
         </div>
         <aside id="secretary-panel"><button type="button" id="secretary-panel-toggle" class="secondary small panel-toggle" aria-controls="secretary-panel"></button>
+          <section class="overview" aria-labelledby="overview-greeting"><h2 id="overview-greeting" class="greeting"></h2>
+            <p id="overview-line" class="overview-line"></p><div id="overview-stats" class="stats"></div></section>
+          <section><h2>公司此刻</h2><div id="team-now" class="team-now"></div></section>
           <section><h2>今天</h2><div id="today"></div></section>
           <section><h2>进行中</h2><div id="running"></div></section>
           <section><h2>通知投递</h2><div id="notification-deliveries"></div></section>
@@ -50,15 +55,6 @@
             <h2 id="employee-title"></h2><p id="employee-description"></p>
             <div id="employee-workspace-summary" class="workspace-summary"></div>
             <div id="employee-jobs"></div>
-            <form id="employee-assignment" class="dialog-form" method="post">
-              <label>研发项目 <select id="assignment-project" required></select></label>
-              <label>交付目标 <input name="goal" maxlength="500" required></label>
-              <label>验收测试（可选） <input name="check" maxlength="240" placeholder="test/export.test.mjs"></label>
-              <label>本次执行工具 <select name="runtime"><option value="">按成员设置</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="dsh">DSH</option></select></label>
-              <label>验收后写稿 <select id="assignment-editor"></select></label>
-              <label id="assignment-content-target" hidden>写稿项目 <select id="assignment-content-project"></select></label>
-              <p class="muted">提交即授权这位成员执行上述目标；使用新会话，保留具名牵头责任。</p><button>授权并派单</button>
-            </form>
             <section id="employee-review-work"></section>
             <section id="employee-transfer-work" class="work-panel"></section>
           </section>
@@ -90,16 +86,40 @@
               <button>生成执行确认</button>
             </form>
           </details>
-          <section class="work-panel"><h2>执行与验收</h2><div id="engineering-deliveries"></div></section>
         </div>
-        <aside><section><h2>研发团队</h2><div id="dev-team"></div></section><section><h2>员工工单</h2><div id="dev-team-jobs"></div></section><section><h2>本周</h2><div id="dev-summary"></div></section>
+        <aside><section><h2>研发团队</h2><div id="dev-team"></div></section><section><h2>本周</h2><div id="dev-summary"></div></section>
           <section><h2>研发部规则</h2><div id="dev-rules"></div><a href="#/settings/agents">查看设置</a></section></aside>
+      </div>
+      <div class="route article-page project-page" id="project" hidden>
+        <div class="article-main">
+          <header class="article-top">
+            <a class="article-back" href="#/dev">← 研发部</a>
+            <h2 id="project-title"></h2>
+            <p id="project-meta" class="article-meta"></p>
+          </header>
+          <section class="card project-job"><h2>当前工单</h2><div id="project-job"></div></section>
+          <section class="card" id="project-earlier-panel" hidden><h2>之前的工单</h2><div id="project-earlier"></div></section>
+          <section class="card" id="project-brief-panel" hidden><h2>简报</h2><div id="project-brief"></div></section>
+          <p class="topics-records-line"><button type="button" id="project-records" class="secondary small">后台记录</button></p>
+        </div>
+        <aside class="article-side">
+          <section class="card article-talk">
+            <h2>跟秘书说</h2>
+            <div id="project-thread" class="article-thread"></div>
+            <form id="project-talk">
+              <label class="sr-only" for="project-say">关于这个项目要跟秘书说的话</label>
+              <textarea id="project-say" rows="3" placeholder="比如：先把权限问题修好再继续"></textarea>
+              <div id="project-chips" class="article-chips"></div>
+              <button>发给秘书</button>
+            </form>
+          </section>
+          <section class="card"><h2>会话</h2><div id="project-sessions"></div></section>
+        </aside>
       </div>
       <div class="route" id="ops" hidden>
         <div class="primary">
           <nav id="channels" class="channels" aria-label="运营渠道"></nav>
           <h2 id="channel-title" class="section-title">公众号流水线</h2>
-          <div id="ops-workspace-links" class="actions workspace-links"></div>
           <div class="board">
             <section><h3>选题库</h3><div id="topic-pool"></div></section>
             <section><h3>在做与待验证</h3><div id="ops-work"></div></section>
@@ -109,33 +129,95 @@
           <section id="fixture-publications" hidden>
             <h2 class="section-title">其他渠道的模拟发布</h2><div id="fixture-pending"></div>
           </section>
+          <section class="work-panel"><h2>稿件</h2><div id="ops-drafts" class="draft-shelf"></div></section>
           <section class="work-panel"><h2>草稿箱与公开文章</h2><div id="ops-publications"></div></section>
+          <div id="ops-workspace-links" class="actions workspace-links records-footer"></div>
         </div>
         <aside><section><h2>运营部内容团队</h2><div id="ops-team"></div></section><section><h2>发布复盘</h2><div id="reach"></div><div id="article-windows"></div></section></aside>
       </div>
+      <div class="route topics-page" id="topics" hidden>
+        <div class="article-main">
+          <header class="article-top">
+            <a class="article-back" href="#/ops">← 运营部</a>
+            <h2 id="topics-title"></h2>
+            <p id="topics-meta" class="article-meta"></p>
+            <nav class="topic-days" aria-label="选题日期"><div id="topic-days" class="topic-days-row"></div>
+              <label class="topic-day-pick"><span class="sr-only">跳到某一天</span><input type="date" id="topic-day-pick"></label></nav>
+          </header>
+          <div id="topics-body"></div>
+          <form id="topics-talk" class="topics-talk card">
+            <label for="topics-say">跟秘书说选哪个</label>
+            <div class="topics-talk-row"><textarea id="topics-say" rows="2" placeholder="比如：写第 2 个，角度偏实操"></textarea><button>发给秘书</button></div>
+          </form>
+          <p class="topics-records-line"><button type="button" id="topics-records" class="secondary small" hidden>后台记录</button></p>
+        </div>
+      </div>
+      <div class="route article-page" id="article" hidden>
+        <div class="article-main">
+          <header class="article-top">
+            <a id="article-back" class="article-back" href="#/ops">← 运营部</a>
+            <h2 id="article-title"></h2>
+            <p id="article-meta" class="article-meta"></p>
+            <ol id="article-pipeline" class="article-pipeline" aria-label="稿件进度"></ol>
+          </header>
+          <div class="article-modes" role="tablist" aria-label="看稿方式">
+            <button type="button" role="tab" data-mode="read" aria-selected="true">阅读</button>
+            <button type="button" role="tab" data-mode="layout" aria-selected="false">公众号排版</button>
+          </div>
+          <article id="article-text" class="article-body" aria-live="polite"></article>
+          <div id="article-phone" class="article-phone" hidden><div id="article-screen" class="article-screen" role="document" aria-label="公众号排版预览"></div></div>
+          <button type="button" id="article-quote" class="article-quote" hidden>就这段说</button>
+        </div>
+        <aside class="article-side">
+          <section class="card"><h2>审稿</h2><div id="article-review"></div></section>
+          <section class="card article-talk">
+            <h2>跟秘书说</h2>
+            <div id="article-thread" class="article-thread"></div>
+            <form id="article-form">
+              <div id="article-quoted" class="article-quoted" hidden><span></span><button type="button" class="secondary small" aria-label="取消引用">×</button></div>
+              <label class="sr-only" for="article-say">关于这篇稿子要跟秘书说的话</label>
+              <textarea id="article-say" rows="3" placeholder="比如：第二节太长，压到一半"></textarea>
+              <div id="article-chips" class="article-chips"></div>
+              <button>发给秘书</button>
+            </form>
+          </section>
+        </aside>
+      </div>
       <div class="route" id="lab" hidden>
         <div class="primary full">
-          <form id="idea-form" class="card composer" method="post">
-            <label class="sr-only" for="idea">记个想法</label>
-            <input id="idea" placeholder="记个想法…" maxlength="8000" required><button>记下</button>
-          </form>
-          <p class="muted">「记下」只保存原话。调研、验证与原型需要你另外给出范围和预算。</p>
-          <div id="lab-access" class="card" role="status"></div>
-          <div class="board lab-board">
-            <section><h3>想法</h3><div id="ideas"></div></section>
-            <section><h3>调研</h3><div id="lab-research"></div></section>
-            <section><h3>验证</h3><div id="lab-validation"></div></section>
-            <section><h3>等你决定</h3><div id="lab-decisions"></div></section>
-            <section><h3>暂存与归档</h3><div id="lab-parked"></div></section>
+          <div id="lab-home">
+            <form id="idea-form" class="card composer" method="post">
+              <label class="sr-only" for="idea">记个想法</label>
+              <input id="idea" placeholder="记个想法…" maxlength="8000" required><button>记下</button>
+            </form>
+            <div id="lab-access" class="card" role="status"></div>
+            <section class="card lab-list" aria-label="想法"><div id="ideas"></div></section>
+            <p id="lab-summary" class="muted"></p>
+            <details class="card work-panel"><summary>实验室预算与团队</summary><div id="lab-team"></div><div id="lab-policies"></div><form id="lab-policy-form" class="dialog-form" method="post">
+              <label>已授权实验室项目 <select id="lab-policy-project" required></select></label>
+              <label>每周最多调用单位 <input name="weeklyUnits" type="number" min="1" max="10000" value="10" required></label>
+              <label>同时执行上限 <input name="maxConcurrent" type="number" min="1" max="16" value="1" required></label>
+              <p id="lab-policy-version" class="muted"></p><div class="actions"><button>保存实验室预算</button><button id="reload-lab-policy" type="button" class="secondary">读取当前设置</button></div>
+            </form></details>
           </div>
-          <p id="lab-summary" class="muted"></p>
-          <section id="lab-detail" class="card work-panel" hidden aria-live="polite"></section>
-          <details class="card work-panel"><summary>实验室预算与团队</summary><div id="lab-team"></div><div id="lab-policies"></div><form id="lab-policy-form" class="dialog-form" method="post">
-            <label>已授权实验室项目 <select id="lab-policy-project" required></select></label>
-            <label>每周最多调用单位 <input name="weeklyUnits" type="number" min="1" max="10000" value="10" required></label>
-            <label>同时执行上限 <input name="maxConcurrent" type="number" min="1" max="16" value="1" required></label>
-            <p id="lab-policy-version" class="muted"></p><div class="actions"><button>保存实验室预算</button><button id="reload-lab-policy" type="button" class="secondary">读取当前设置</button></div>
-          </form></details>
+          <div id="lab-page" class="lab-page" hidden>
+            <div class="lab-page-main">
+              <a class="article-back" href="#/lab">← 实验室</a>
+              <section id="lab-detail" aria-live="polite"></section>
+            </div>
+            <aside class="article-side lab-page-side">
+              <section class="card article-talk">
+                <h2>跟秘书说</h2>
+                <div id="lab-thread" class="article-thread"></div>
+                <form id="lab-talk">
+                  <label class="sr-only" for="lab-say">关于这个想法要跟秘书说的话</label>
+                  <textarea id="lab-say" rows="3" placeholder="比如：先调研一下有没有人做过"></textarea>
+                  <div id="lab-chips" class="article-chips"></div>
+                  <button>发给秘书</button>
+                </form>
+              </section>
+            </aside>
+          </div>
         </div>
       </div>
       <div class="route" id="settings" hidden>
@@ -146,9 +228,13 @@
             <a href="#/settings/channels">渠道账号</a><a href="#/settings/connection">连接与授权</a>
           </nav>
           <div class="settings">
-          <section class="card" data-tab="team" hidden><h2>团队管理</h2><p class="muted">秘书协调；研发、运营内容和实验室团队由具名成员负责。岗位、工作指令和经验随成员保留，执行工具可切换。</p>
-            <div id="settings-team-list"></div><div class="card-head section-title"><h3>默认收单</h3><button id="reload-team-defaults" type="button" class="secondary small">读取当前设置</button></div><div id="team-defaults"></div><div id="role-defaults"></div>
-            <div class="card-head section-title"><h3 id="profile-heading">创建员工</h3><button type="button" id="new-employee" class="secondary small">新建成员</button></div>
+          <section class="card" data-tab="team" hidden><h2>团队管理</h2>
+            <div id="settings-team-list"></div>
+            <details id="team-defaults-panel" class="settings-fold"><summary>默认收单 · 新工作默认交给谁</summary>
+              <div class="card-head"><span></span><button id="reload-team-defaults" type="button" class="secondary small">读取当前设置</button></div>
+              <div id="team-defaults"></div><div id="role-defaults"></div></details>
+            <details id="team-profile-panel" class="settings-fold"><summary id="profile-heading">创建员工</summary>
+            <div class="card-head"><span></span><button type="button" id="new-employee" class="secondary small">新建成员</button></div>
             <form id="employee-profile" class="dialog-form" method="post">
               <p id="employee-profile-version" class="muted"></p>
               <label>姓名 <input name="name" maxlength="64" required></label>
@@ -158,6 +244,7 @@
               <label>工作指令 <textarea name="instructions" maxlength="2000" rows="4"></textarea></label>
               <button>保存成员档案</button>
             </form>
+            <div id="employee-status-actions" class="actions"></div>
             <section id="team-memory" class="work-panel" hidden><h3>有来源的成员经验</h3><div id="team-memory-list"></div><form id="employee-memory-form" class="dialog-form" method="post">
               <label>适用范围 <select id="memory-project"><option value="">通用工作习惯</option></select></label>
               <label>经验内容 <textarea name="text" maxlength="4000" required></textarea></label>
@@ -165,14 +252,13 @@
               <label>已核对的来源内容 <textarea name="sourceText" maxlength="8000" required></textarea></label>
               <label>有效至 <input name="validUntil" type="datetime-local" required></label>
               <button>保存经验</button>
-            </form></section>
+            </form></section></details>
           </section>
           <section class="card" data-tab="projects"><h2>项目</h2>
             <div id="settings-discovery-status" role="status" hidden></div>
             <p class="empty" id="sources-empty">项目来源接口尚未接入。</p>
             <div id="workspace-settings" hidden>
               <h3>从哪些文件夹找项目</h3>
-              <p class="muted">Perpetua 会在这些文件夹里找代码仓库，找到的项目都列在下面。</p>
               <div id="source-list"></div>
               <div class="actions"><button type="button" id="root-add">添加文件夹</button></div>
               <form id="root-manual" class="path-pick" method="post" hidden>
@@ -187,7 +273,6 @@
               </details>
             </div>
             <h3>代码项目</h3>
-            <p class="muted">每个代码项目就用它自己的仓库目录，不用设置。</p>
             <p id="project-workspace-unavailable" class="empty">工作区服务尚未接入。</p>
             <form id="project-workspace-form" class="dialog-form" method="post" hidden>
               <h3 id="project-workspace-heading"></h3>
@@ -210,7 +295,7 @@
             <h3>稿件文件夹</h3>
             <div id="content-workspace-list"></div>
             <h3>公众号草稿用哪台机器上传</h3>
-            <p class="muted">你同意推送后，稿子从这台机器传到公众号草稿箱，只进草稿箱，不群发。这台机器的 IP 要加进公众号后台的接口白名单，公众号的密钥放在它的 <code>~/.perpetua/wechat.env</code> 里，Perpetua 不经手。</p>
+            <p class="muted">只进草稿箱，不群发。机器 IP 需在公众号接口白名单里，密钥放在它的 <code>~/.perpetua/wechat.env</code>。</p>
             <div id="publish-hosts"></div>
           </section>
           <section class="card" data-tab="lab"><h2>实验室</h2>
@@ -221,7 +306,7 @@
             <form id="attention-form" method="post" hidden>
               <label>汇报间隔（分钟） <input id="attention-interval" type="number" min="1" step="any" required></label>
               <label>每天汇报上限 <input id="attention-limit" type="number" min="0" max="100" required></label>
-              <label>每次决定上限 <input id="attention-decisions" type="number" min="1" max="50" required></label>
+              <label>每次最多几件待决定 <input id="attention-decisions" type="number" min="1" max="50" required></label>
               <label>时区 <input id="attention-zone" required></label>
               <div class="actions"><label>早报 <input id="morning-time" type="time" required></label>
                 <label>日报 <input id="evening-time" type="time" required></label></div>
@@ -230,21 +315,20 @@
               <button>保存汇报设置</button>
             </form>
           </section>
-          <section class="card" data-tab="connection"><h2>授权</h2><p class="empty">暂无统一授权设置。项目动作在秘书页确认。</p></section>
           <section class="card" data-tab="agents"><h2>Agents</h2>
             <div id="agent-status"></div>
             <button type="button" id="quota-refresh" class="secondary">刷新额度</button>
             <h3 class="agent-heading">谁来做</h3>
-            <p class="muted">每个部门、每个步骤默认用哪个 agent，改完下一次执行就生效。研发部的项目如果有可续接的会话，就在原会话里接着做，用的是那个会话自己的工具；这里只决定新开会话时用谁。</p>
+            <p class="muted">新开会话时用谁；续接的会话沿用它自己的工具。</p>
             <div id="agent-roles"></div>
             <h3 class="agent-heading">每天调用上限</h3>
-            <p class="muted">秘书和各部门每天最多调用几次 agent，按你的时区零点重置。留空就是不限。失败的调用也算一次。</p>
+            <p class="muted">零点重置，留空不限，失败也算一次。</p>
             <div id="call-limits"></div>
           </section>
           <section class="card" data-tab="skills">
-            <div class="card-head"><h2>Skills</h2><button type="button" id="skills-rescan" class="secondary small">重新扫描</button></div>
-            <p class="muted">扫描自 <code id="skills-dir">~/.agents/skills</code></p>
-            <div id="skill-list"></div>
+            <div class="card-head"><h2>Skills</h2><button type="button" id="skills-rescan" class="secondary small">刷新</button></div>
+            <p class="muted" id="skills-summary"></p>
+            <div id="skill-list" class="skill-grid"></div>
           </section>
           <section class="card" data-tab="hosts">
             <div class="card-head"><h2>基础设施</h2><button type="button" id="host-open" class="secondary small">添加主机</button></div>
@@ -291,7 +375,7 @@
     <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button><button type="button" id="copy-command">复制命令</button></form>
   </dialog>
   <dialog id="workspace-inspector" class="workspace-inspector" aria-labelledby="workspace-inspector-title">
-    <div class="card-head"><h2 id="workspace-inspector-title">材料与会话</h2><button id="workspace-inspector-reload" type="button" class="secondary small">刷新记录</button></div>
+    <div class="card-head"><h2 id="workspace-inspector-title">后台记录</h2><button id="workspace-inspector-reload" type="button" class="secondary small">刷新记录</button></div>
     <p class="muted">这里查看已保存的记录和材料。继续工作请通过秘书或原工单办理。</p>
     <div id="workspace-inspector-content" aria-live="polite"></div>
     <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button></form>

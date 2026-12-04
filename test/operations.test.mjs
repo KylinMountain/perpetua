@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -99,7 +99,7 @@ test('reading signals are pushed idempotently and grouped by the Owner local day
 });
 
 test('a topic round turns the latest unplanned day into an operations decision and blocks on unusable output', async t => {
-  const { operations, kernel, prompts } = await setup(t);
+  const { operations, kernel, prompts, choose } = await setup(t);
   assert.deepEqual(await operations.topicRound('wechat'), { status: 'empty' });
   operations.pushSignals({ signals: [signal('1', '2026-11-24T01:00:00Z'), signal('2', '2026-11-25T01:00:00Z'),
     signal('3', '2026-11-25T02:00:00Z'), signal('4', '2026-11-26T00:10:00Z')] });
@@ -117,6 +117,10 @@ test('a topic round turns the latest unplanned day into an operations decision a
   assert.equal(kernel.secretaryFeed('owner', 0).pendingCount, 1);
   assert.equal((await operations.topicRound('wechat')).day, '2026-11-24');
   assert.equal((await operations.topicRound('wechat')).status, 'empty');
+  assert.equal(choose(report.reportId, report.decision.options[1].id).verdict, 'allow');
+  // Every round stays reachable from the 选题 page, newest first, with the option the Owner chose.
+  assert.deepEqual(kernel.topicRounds('owner').map(item => [item.factKey, item.state, item.chosenOptionId]),
+    [['wechat-topics-2026-11-24', 'open', null], ['wechat-topics-2026-11-25', 'answered', report.decision.options[1].id]]);
 
   const broken = await setup(t, { runAgent: async () => 'not json' });
   broken.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
@@ -1217,4 +1221,28 @@ test('the Owner can read a draft at any stage, and only the article file inside 
     { headers: { Authorization: 'Bearer read-draft' } }); return { status: response.status, body: await response.json() }; };
   assert.deepEqual(await read('written-draft'), { status: 200, body: { name: 'final.md', text: '# 定稿' } });
   assert.deepEqual(await read('empty-draft'), { status: 404, body: { error: 'draft_text_not_found' } });
+});
+
+test('the article page gets its pictures and a layout written after the text, never files outside the draft', async t => {
+  const run = await setup(t);
+  const folder = join(run.root, 'article');await mkdir(join(folder, 'shots'), { recursive: true });
+  await writeFile(join(run.root, 'secret.png'), 'outside');
+  await writeFile(join(folder, 'shots', 'a.png'), 'png-bytes');
+  await writeFile(join(folder, 'final.md'), '# 定稿\n\n![图一](shots/a.png)\n![外面](../secret.png)\n![没有](shots/none.png)\n![远程](https://x.test/a.png)');
+  run.storage.db.prepare(`INSERT INTO operations_drafts VALUES ('owner','wechat','article-draft','r','topic-1','written',?,?,?,'标题')`)
+    .run(folder, run.clock.value, run.clock.value);
+  const first = await run.operations.draftArticle('article-draft');
+  assert.deepEqual([first.name, first.layout, Object.keys(first.images)], ['final.md', null, ['shots/a.png']]);
+  assert.equal(first.images['shots/a.png'], 'data:image/png;base64,' + Buffer.from('png-bytes').toString('base64'));
+  const later = new Date(Date.now() + 5_000);
+  await writeFile(join(folder, 'final.wx.html'), '<p>排版</p>');await utimes(join(folder, 'final.wx.html'), later, later);
+  assert.equal((await run.operations.draftArticle('article-draft')).layout, '<p>排版</p>');
+  await writeFile(join(folder, 'shots', 'only-layout.jpg'), 'jpg-bytes');
+  await writeFile(join(folder, 'final.wx.html'), '<p>排版</p><img src="shots/only-layout.jpg"><img src="../secret.png">');await utimes(join(folder, 'final.wx.html'), later, later);
+  assert.deepEqual(Object.keys((await run.operations.draftArticle('article-draft')).images), ['shots/a.png', 'shots/only-layout.jpg'],
+    'pictures only the layout names are read too, still never from outside the draft');
+  const earlier = new Date(Date.now() - 60_000);
+  await utimes(join(folder, 'final.wx.html'), earlier, earlier);
+  assert.equal((await run.operations.draftArticle('article-draft')).layout, null, 'a layout older than the text lays out an earlier version');
+  assert.equal(await run.operations.draftArticle('missing'), undefined);
 });

@@ -1,5 +1,5 @@
 const byId = id => document.getElementById(id);
-const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置' };
+const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目' };
 const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
@@ -14,6 +14,7 @@ const reportKinds = { accepted: '员工已接单', review: '待你评审', decis
 const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const actions = { PauseProject: '暂停项目', ResumeProject: '恢复项目', SetBudget: '设置项目预算', UpdatePriority: '调整项目优先级' };
 const reasons = {
+  active_secretary_required_for_charter: '秘书不在岗，先在团队设置里恢复秘书，再选一次文件夹。',
   employee_inactive: '该成员已停用，请选择在岗成员。', employee_version_conflict: '成员档案已变化，请重新打开后再操作。',
   employee_suspended: '该成员已停用，请选择在岗成员。', employee_retired: '该成员已经离职。',
   employee_profile_conflict: '成员档案版本或岗位配置已变化。请重新打开档案；调整岗位前先处理对应的默认收单设置。',
@@ -81,10 +82,10 @@ const endpoints = [
   ['notifications', '通知投递', '/v1/secretary/notifications'],
   ['engineering', '工程执行', '/v1/engineering'],
   ['lab', '实验室', '/v1/lab'],
-  ['workspaces','材料与会话','/v1/workspaces'],
+  ['workspaces','后台记录','/v1/workspaces'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -113,28 +114,41 @@ function node(tag, text, className) {
 }
 
 // The secretary writes light Markdown. It is rendered as DOM nodes, never as HTML, so report text cannot inject markup.
-function inline(parent, text) {
+function inline(parent, text, authored = false) {
   for (const part of text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/)) {
     if (!part) continue;
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) parent.append(node('strong', part.slice(2, -2)));
     else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) parent.append(node('code', part.slice(1, -1)));
-    else parent.append(document.createTextNode(part));
+    else parent.append(document.createTextNode(authored ? part : reasonWords(part)));
   }
   return parent;
 }
 
-function markdown(text, className) {
+// An article is the writer's text and is shown as written; only operational messages get their tool errors
+// and reason codes turned into plain words.
+function markdown(text, className, images, authored = false) {
   const root = node('div', undefined, 'markdown' + (className ? ' ' + className : ''));
   let list = null;
   let item = null;
   let paragraph = null;
   const close = () => { list = null; item = null; paragraph = null; };
-  for (const raw of String(text ?? '').split('\n')) {
+  const words = (parent, value) => inline(parent, value, authored);
+  for (const raw of (authored ? String(text ?? '') : commandFailure(String(text ?? ''))).split('\n')) {
     const line = raw.trimEnd();
     if (!line.trim()) { close(); continue; }
-    const heading = /^#{1,6}\s+(.*)$/.exec(line);
+    const picture = /^!\[([^\]]*)\]\(([^)\s]+)\)$/.exec(line.trim());
+    if (picture) {
+      // Pictures come only as data the daemon read from the draft folder; nothing is loaded from the address itself.
+      close();
+      const figure = node('figure', undefined, 'markdown-figure');
+      if (images?.[picture[2]]) { const image = node('img'); image.src = images[picture[2]]; image.alt = picture[1]; image.loading = 'lazy'; figure.append(image); }
+      if (picture[1]) figure.append(node('figcaption', picture[1]));
+      root.append(figure);
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     const bullet = /^\s*(?:[-*•–—]|\d+[.)、])\s+(.*)$/.exec(line);
-    if (heading) { close(); root.append(inline(node('p', undefined, 'markdown-heading'), heading[1])); continue; }
+    if (heading) { close(); const title = words(node('p', undefined, 'markdown-heading'), heading[2]); title.dataset.level = String(heading[1].length); root.append(title); continue; }
     if (bullet) {
       const ordered = /^\s*\d/.test(line);
       if (!list || list.tagName !== (ordered ? 'OL' : 'UL')) {
@@ -142,15 +156,15 @@ function markdown(text, className) {
         // Items separated by blank lines start a new list; keep the number the text gave instead of restarting at 1.
         if (ordered) list.start = Number(/\d+/.exec(line)[0]);
       }
-      item = inline(node('li'), bullet[1]);
+      item = words(node('li'), bullet[1]);
       list.append(item);
       paragraph = null;
       continue;
     }
-    if (item && /^\s+/.test(raw)) { item.append(node('br')); inline(item, line.trim()); continue; }
+    if (item && /^\s+/.test(raw)) { item.append(node('br')); words(item, line.trim()); continue; }
     list = null; item = null;
-    if (paragraph) { paragraph.append(node('br')); inline(paragraph, line); }
-    else { paragraph = inline(node('p'), line); root.append(paragraph); }
+    if (paragraph) { paragraph.append(node('br')); words(paragraph, line); }
+    else { paragraph = words(node('p'), line); root.append(paragraph); }
   }
   return root;
 }
@@ -164,8 +178,36 @@ function button(text, click, className = 'secondary') {
 
 function entry(title, detail, className = 'entry') {
   const item = node('div', undefined, className);
-  item.append(node('h3', title), node('p', detail, 'muted'));
+  item.append(node('h3', title), node('p', humanize(detail), 'muted'));
   return item;
+}
+
+// Internal reason codes and tool output reach the Owner only as plain words; the raw text stays in 后台记录.
+const rawReasons = {
+  session_result_unknown: '会话结果待核对', draft_material_depth_limit: '稿件目录里的工具缓存太深，没能整体收进材料',
+  review_interrupted: '审稿被中断（服务重启），需要重新审稿', invalid_review_evidence: '审稿结果的证据不合格，需要重新审稿',
+  requested_version_changed: '稿件版本已变化', cancelled_or_source_changed: '已取消或来源已变化', no_reply: 'agent 没有回话',
+  interrupted: '执行被中断', admission_failed: '没能启动执行',
+};
+function commandFailure(text) {
+  if (!/Command failed:/.test(text)) return text;
+  const why = /getcwd|Operation not permitted/.test(text) ? '工作目录没有访问权限（getcwd）'
+    : /ENOENT|not found/i.test(text) ? '找不到执行工具' : /timed? ?out/i.test(text) ? '超时' : '启动失败';
+  return text.replace(/Command failed:[\s\S]*$/, '执行工具没能运行：' + why + '。原始输出在「后台记录」里。');
+}
+// Only plain prose is rewritten: code spans keep their identifiers (markdown applies this outside `code`).
+function reasonWords(text) {
+  return text.replace(/DSH Desktop turn did not finish; its outcome needs checking/g, 'DSH 这一轮没有正常结束，结果待核对')
+    .replace(/\b[a-z]+(?:_[a-z]+)+\b/g, code => rawReasons[code] ?? reasons[code] ?? code);
+}
+function humanize(text) {
+  return typeof text === 'string' ? reasonWords(commandFailure(text)) : text;
+}
+// A work order's first clause names it; the full instructions stay one click away.
+function headline(text, limit = 48) {
+  const value = String(text ?? '').trim();
+  const head = value.split(/[：:。；;\n]/)[0].trim();
+  return head && head.length <= limit ? head : value.length > limit ? value.slice(0, limit) + '…' : value;
 }
 
 function fill(id, items, empty) {
@@ -287,11 +329,11 @@ function refresh() {
         if (result.status === 'fulfilled') snapshot[key] = result.value;
         else errors.push(label + '：' + result.reason.message);
       });
-      employeeMemories.clear(); employeeMemoryRequests.clear();
+      employeeMemories.clear(); employeeMemoryRequests.clear(); projectDeliveries.clear();
       byId('connect').hidden = true;
       byId('workspace').hidden = false;
       render();
-      if (['dev', 'settings'].includes(selectRoute().page)) void refreshDiscovery();
+      if (['dev', 'settings', 'project'].includes(selectRoute().page)) void refreshDiscovery();
       const hadFailure = failed;
       failed = errors.length > 0;
       if (failed || hadFailure) notice(errors.join('；'), failed);
@@ -318,7 +360,7 @@ function workspaceReason(value) {
     artifact_missing:'材料文件已不可用',workspace_missing:'目录暂时不可用',workspace_migrated:'项目目录已迁移，历史会话保留原目录引用',
     process_stop_reconciled:'已人工核对执行停止；业务结果仍由原工单处理',unassigned:'历史归属尚未确认'}[value]) || value;
 }
-function workspaceLink(filters,title='材料与会话') {
+function workspaceLink(filters,title='后台记录') {
   const control=actionButton(title,()=>openWorkspaceInspector(filters,title),'secondary small');
   control.disabled=!snapshot.workspaces;
   if (!snapshot.workspaces) control.title='工作区服务尚未接入';
@@ -414,7 +456,7 @@ function workspaceReadStart(title) {
   return {generation,sequence:++workspaceReadSequence};
 }
 function currentWorkspaceRead(read) { return read.generation===generation && read.sequence===workspaceReadSequence && byId('workspace-inspector').open; }
-async function openWorkspaceInspector(filters,title='材料与会话') {
+async function openWorkspaceInspector(filters,title='后台记录') {
   workspaceInspector={filters,title};
   const read=workspaceReadStart(title);
   try {
@@ -440,7 +482,7 @@ async function openWorkspaceSession(sessionRef) {
     const [session,related]=await Promise.all([request('/v1/workspaces/sessions/'+encodeURIComponent(sessionRef)),
       request('/v1/workspaces?sessionRef='+encodeURIComponent(sessionRef))]);
     if(!currentWorkspaceRead(read)) return;
-    const back=actionButton('返回材料与会话',()=>openWorkspaceInspector(previous?.filters ?? {},previous?.title),'secondary small');
+    const back=actionButton('返回后台记录',()=>openWorkspaceInspector(previous?.filters ?? {},previous?.title),'secondary small');
     byId('workspace-inspector-content').replaceChildren(back,sessionRecordCard(session,true),
       workspaceSection('本会话保存的材料',related.artifacts ?? [],artifactRecordCard,'没有关联的材料文件。'));
   } catch(error) { if(currentWorkspaceRead(read)) byId('workspace-inspector-content').replaceChildren(node('p',error.message,'muted')); }
@@ -459,7 +501,7 @@ async function openWorkspaceArtifact(artifactId) {
       const link=node('a');link.href=url;link.download=result.artifact.relativePath.split(/[\\/]/).at(-1) || 'artifact';link.click();
       setTimeout(()=>URL.revokeObjectURL(url),1000);
     },'secondary small');
-    byId('workspace-inspector-content').replaceChildren(actionButton('返回材料与会话',()=>openWorkspaceInspector(previous?.filters ?? {},previous?.title),'secondary small'),card,content,download);
+    byId('workspace-inspector-content').replaceChildren(actionButton('返回后台记录',()=>openWorkspaceInspector(previous?.filters ?? {},previous?.title),'secondary small'),card,content,download);
   } catch(error) { if(currentWorkspaceRead(read)) byId('workspace-inspector-content').replaceChildren(node('p',error.message,'muted')); }
 }
 byId('workspace-inspector-reload').onclick=()=>workspaceInspector && openWorkspaceInspector(workspaceInspector.filters,workspaceInspector.title);
@@ -479,8 +521,9 @@ function selectRoute() {
   const child = root === 'settings' && ['sources', 'workspaces'].includes(rawChild) ? 'projects'
     : root === 'settings' && rawChild === 'departments' ? 'content' : rawChild;
   const page = prefix === '#' && Object.hasOwn(names, root) && !rest.length
-    && (!child || (['employees','lab'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) ? root : 'secretary';
+    && (!child || (['employees','lab','article','topics','project'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (!['article','project'].includes(root) || child) ? root : 'secretary';
   return { page, employeeId: page === 'employees' ? child : undefined, ideaId: page === 'lab' ? child : undefined,
+    draftId: page === 'article' ? child : undefined, topicReportId: page === 'topics' ? child : undefined, projectId: page === 'project' ? child : undefined,
     channel: page === 'ops' && child ? child : 'wechat', tab: page === 'settings' && child ? child : settingsTabs[0] };
 }
 
@@ -499,11 +542,11 @@ function render() {
   byId('page-title').dataset.page = page;
   byId('page-subtitle').textContent = {
     employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
-    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台',
+    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '',
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
   for (const link of document.querySelectorAll('.sidebar a')) {
-    if (link.hash === '#/' + page) link.setAttribute('aria-current', 'page');
+    if (link.hash === '#/' + ({ article: 'ops', project: 'dev' }[page] ?? page)) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
   count('secretary', (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
@@ -515,14 +558,17 @@ function render() {
   count('ops', Object.values(channels).filter(channel => channel.available).length);
   count('lab', ideas?.filter(idea => idea.convertedProjectId === null).length);
   if (page === 'secretary') renderSecretary(active);
-  if (page === 'employees') renderTeam(activeDevelopment);
+  if (page === 'employees') renderTeam();
   if (page === 'dev') {
     renderDepartmentTeam('dev-team', 'engineering');
     renderDevelopment(engineering, activeDevelopment);
-    fill('dev-team-jobs', (snapshot.team?.jobs ?? []).filter(job => !['done','closed'].includes(job.state)).map(teamJob), '暂无具名员工的研发单。');
   }
   if (page === 'ops') { renderDepartmentTeam('ops-team', 'operations'); renderOperations(channel); }
   if (page === 'lab') renderLab(ideas ?? []);
+  count('topics', (snapshot.topicRounds?.rounds ?? []).filter(round => round.state === 'open').length || null);
+  if (page === 'article') renderArticle(selectRoute().draftId);
+  if (page === 'topics') renderTopics(selectRoute().topicReportId);
+  if (page === 'project') renderProject(selectRoute().projectId);
   if (page === 'settings') {
     for (const section of document.querySelectorAll('#settings [data-tab]')) section.hidden = section.dataset.tab !== tab;
     for (const link of document.querySelectorAll('.settings-tabs a')) {
@@ -546,11 +592,13 @@ function employeeLink(id) {
 
 function hasRole(person, role) { return person?.role === role || person?.roles?.includes(role); }
 function availablePeople(role) { return (snapshot.team?.employees ?? []).filter(person => person.status === 'active' && hasRole(person, role)); }
+// "研发工程师 · 研发工程师" says nothing twice: the role is shown only when the name is not already the role.
+function roleBesideName(person) { const roles = rolesText(person); return roles === person.name ? '' : roles; }
 function rolesText(person) { return (person.roles?.length ? person.roles : person.role ? [person.role] : []).map(role => memberRoles[role]?.[0] || role).join('、') || '待明确岗位'; }
 function renderDepartmentTeam(target, department) {
   fill(target, (snapshot.team?.employees ?? []).filter(person => person.department === department).map(person => {
     const row = node('div', undefined, 'member-row');
-    row.append(employeeLink(person.id), node('span', rolesText(person) + ' · ' + (memberStatuses[person.status] || '待补档案'), 'muted'));
+    row.append(employeeLink(person.id), node('span', [roleBesideName(person), memberStatuses[person.status] || '待补档案'].filter(Boolean).join(' · '), 'muted'));
     return row;
   }), '暂无已关联成员。');
 }
@@ -598,20 +646,28 @@ async function textDigest(text) {
 
 function teamJob(job) {
   const status = job.state === 'queued' && job.attempt > 1 ? '等待续办 · ' + agents[job.requestedRuntime] : job.state === 'running' && !job.runtime ? '已接单，等待启动' : jobStates[job.state] || job.state;
-  const card = entry(job.goal, projectName(job.projectId) + ' · ' + status + (job.runtime ? ' · 执行工具 ' + agents[job.runtime] : ''));
+  const card = entry(headline(job.goal), projectName(job.projectId) + ' · ' + status + (job.runtime ? ' · 执行工具 ' + agents[job.runtime] : ''));
+  if (headline(job.goal) !== job.goal) { const full = node('details', undefined, 'order-text'); full.append(node('summary', '工单原文'), node('p', job.goal)); card.append(full); }
   card.append(employeeLink(job.employeeId));
-  card.append(workspaceLink({taskRef:'engineering:'+job.id},'工单材料与会话'));
+  card.append(workspaceLink({taskRef:'engineering:'+job.id},'后台记录'));
   if (job.worktree) card.append(node('p', '工作区 · ' + job.worktree));
-  if (job.state === 'unknown_start') card.append(button('核对退出状态', () => approve(
-    '我已在执行主机确认该工单的 worker 已停止。核对原工作区并运行原验收测试？',
-    () => post('/v1/engineering/confirm-stopped', { reportId:job.id, attempt:job.attempt }), job.worktree)));
-  if (job.detail) card.append(node('p', job.detail));
+  if (job.detail) card.append(node('p', humanize(job.detail), 'muted'));
   if (job.history?.length) {
     const history = node('details');
     history.append(node('summary', '历次交付（' + job.history.length + '）'));
     for (const prior of job.history) history.append(entry('第 ' + prior.attempt + ' 次 · ' + (agents[prior.runtime] || '工具未记录'), prior.detail));
     card.append(history);
   }
+  card.append(...jobActions(job));
+  return card;
+}
+
+// What the Owner can do about a job right where it is shown: confirm a stopped worker, resume, hand over, or say the verdict.
+function jobActions(job) {
+  const card = document.createDocumentFragment();
+  if (job.state === 'unknown_start') card.append(button('核对退出状态', () => approve(
+    '我已在执行主机确认该工单的 worker 已停止。核对原工作区并运行原验收测试？',
+    () => post('/v1/engineering/confirm-stopped', { reportId:job.id, attempt:job.attempt }), job.worktree)));
   if (job.state === 'returned' && job.exitConfirmed) {
     const label = node('label', '续办工具 ');
     const select = node('select');
@@ -651,26 +707,21 @@ function teamJob(job) {
     }
   }
   if (job.state === 'review') card.append(node('p', '等你评审。跟秘书说「验收通过」或「退回，因为……」就行。', 'muted'));
-  return card;
+  return [card];
 }
 
-function renderTeam(active) {
+function renderTeam() {
   const people = snapshot.team?.employees ?? [];
   const jobs = snapshot.team?.jobs ?? [];
   const selected = people.find(item => item.id === selectRoute().employeeId);
   fill('team-list', people.map(person => {
     const row = node('div', undefined, 'entry');
     const open = jobs.filter(job => job.employeeId === person.id && !['done','closed'].includes(job.state));
-    row.append(employeeLink(person.id), node('p', (departments[person.department] || '待补档案') + ' · ' + rolesText(person) + ' · '
-      + (memberStatuses[person.status] || '待补档案') + ' · ' + open.length + ' 项研发在办'));
+    row.append(employeeLink(person.id), node('p', [departments[person.department] || '待补档案', roleBesideName(person),
+      memberStatuses[person.status] || '待补档案', open.length ? open.length + ' 张工单在办' : ''].filter(Boolean).join(' · ')));
     return row;
   }), '暂无员工。');
   byId('employee-detail').hidden = !selected;
-  const key = selected?.id || 'none';
-  if (byId('employee-assignment').dataset.employee !== key) {
-    byId('employee-assignment').dataset.employee = key;
-    byId('employee-assignment').reset();
-  }
   byId('employee-memory-panel').hidden = !selected;
   if (!selected) return;
   byId('employee-title').textContent = selected.name || '待补档案';
@@ -678,10 +729,10 @@ function renderTeam(active) {
     + (selected.instructions || '尚未填写工作指令') + ' · 默认工具：' + (agents[selected.runtime] || '沿用部门设置');
   const personal=snapshot.workspaces?.personalSpaces?.find(item=>item.employeeId===selected.id);
   byId('employee-workspace-summary').replaceChildren(node('p',personal ? '个人空间 · '+personal.canonicalPath : '个人空间尚未登记。','muted'),
-    workspaceLink({employeeId:selected.id},'查看成员的材料与会话'));
+    workspaceLink({employeeId:selected.id},'成员的后台记录'));
   const assignments = jobs.filter(job => job.employeeId === selected.id || job.qaEmployeeId === selected.id).map(teamJob);
   for (const draft of snapshot.team?.drafts ?? []) if (draft.employeeId === selected.id) {
-    assignments.push(entry('工程复盘 · ' + draft.goal, (draft.stage === 'write' ? '写稿' : '独立审稿')
+    assignments.push(entry('工程复盘 · ' + headline(draft.goal), (draft.stage === 'write' ? '写稿' : '独立审稿')
       + ' · ' + ({ pending:'待处理',running:'执行中',waiting:'等待资源',blocked:'需处理',complete:'已完成' }[draft.state] || draft.state)
       + (draft.runtime ? ' · ' + agents[draft.runtime] : '') + ' · ' + (draft.reason || draft.directory)));
   }
@@ -690,10 +741,10 @@ function renderTeam(active) {
     const row=entry(job.title || projectName(job.projectId), (job.reviewerEmployeeId === selected.id ? '内容审稿' : '内容写作')
       + ' · ' + ({ pending:'待处理',running:'执行中',waiting:'等待资源',blocked:'需处理',complete:'已完成' }[job.state] || job.state)
       + (review?.agent ? ' · 实际工具 ' + agents[review.agent] : ''));
-    row.append(workspaceLink({taskRef:'draft:'+job.draftId},'工单材料与会话'));assignments.push(row);
+    row.append(workspaceLink({taskRef:'draft:'+job.draftId},'后台记录'));assignments.push(row);
   }
   for (const delivery of snapshot.engineering?.deliveries ?? []) for (const request of delivery.qaRequests ?? []) if (request.employeeId === selected.id) {
-    assignments.push(entry('QA · ' + delivery.goal,'第 ' + request.attempt + ' 轮 · '
+    assignments.push(entry('QA · ' + headline(delivery.goal),'第 ' + request.attempt + ' 轮 · '
       + ({queued:'等待验收',running:'验收中',passed:'验收通过',failed:'验收未通过',stale:'受检版本变化',blocked:'验收阻塞',cancelled:'已取消',unknown:'执行待核对'}[request.state] || request.state)
       + (request.evidence?.output ? ' · ' + request.evidence.output : '')));
   }
@@ -702,12 +753,6 @@ function renderTeam(active) {
     const link = node('a', '查看探索工单'); link.href = '#/lab/' + idea.id; row.append(link); assignments.push(row);
   }
   fill('employee-jobs',assignments,'暂无工单。');
-  byId('employee-assignment').hidden = !hasRole(selected, 'engineer') || selected.status !== 'active';
-  projectOptions('assignment-project', active.filter(project => project.responsibility && project.departmentStatus?.stoppedAt == null), '选择已授权项目');
-  projectOptions('assignment-editor',availablePeople('editor').map(p => ({ id:p.id,title:p.name })), '仅交付研发成果');
-  projectOptions('assignment-content-project', projects().filter(p => p.state === 'active' && p.departmentStatus?.department === 'operations'
-    && p.departmentStatus.stoppedAt == null), '选择运营项目');
-  byId('assignment-editor').onchange();
   renderIndependentReviews(selected);
   renderMemberWorkRequests(selected);
   renderEmployeeMemories(selected.id, 'employee-memory-list');
@@ -738,32 +783,6 @@ byId('employee-profile').onsubmit = async event => {
   finally { if (session === generation) submit.disabled = false; }
 };
 
-byId('assignment-editor').onchange = () => {
-  const chosen = Boolean(byId('assignment-editor').value);
-  byId('assignment-content-target').hidden = !chosen;
-  byId('assignment-content-project').required = chosen;
-};
-
-byId('employee-assignment').onsubmit = async event => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const check = form.elements.check.value.trim();
-  const payload = { projectId: byId('assignment-project').value, employeeId: selectRoute().employeeId,
-    goal: form.elements.goal.value.trim(), session: { mode:'new', ...(form.elements.runtime.value ? { tool:form.elements.runtime.value } : {}) },
-    workspace:'auto', ...(check ? { check } : {}),
-    ...(byId('assignment-editor').value ? { editorial:{ employeeId:byId('assignment-editor').value,projectId:byId('assignment-content-project').value } } : {}) };
-  const operationId = stableRequestId(form, payload);
-  const session = generation;
-  const submit = form.querySelector('button'); submit.disabled = true;
-  try {
-    await mutation('/v1/engineering/dispatch', { ...payload, operationId }, '工单已提交，具名成员按授权范围执行。');
-    if (session !== generation) return;
-    form.reset();
-    delete form.dataset.requestPayload;
-  } catch (error) { if (session === generation) notice(error.message,true); }
-  finally { if (session === generation) submit.disabled = false; }
-};
-
 function profileRoles(department, selectedRole) {
   const select = byId('employee-profile').elements.role;
   select.replaceChildren(new Option('选择明确岗位', ''), ...Object.entries(memberRoles).filter(([,value]) => value[1] === department)
@@ -773,6 +792,7 @@ function profileRoles(department, selectedRole) {
 
 function openEmployeeProfile(id) {
   teamProfileId = id;
+  byId('team-profile-panel').open = true;
   delete byId('employee-profile').dataset.employee;
   employeeMemoryKey = undefined;
   if (selectRoute().page !== 'settings' || selectRoute().tab !== 'team') location.hash = '#/settings/team';
@@ -788,16 +808,9 @@ function renderTeamSettings() {
     const group = node('section', undefined, 'team-group'); group.append(node('h3', title));
     for (const person of people.filter(person => person.department === department)) {
       const row = node('div', undefined, 'member-row');
-      const details = node('div'); details.append(employeeLink(person.id), node('p', rolesText(person) + ' · ' + (memberStatuses[person.status] || '待补档案')
-        + ' · 默认工具 ' + (agents[person.runtime] || '部门设置'), 'muted'));
+      const details = node('div'); details.append(employeeLink(person.id), node('p', [rolesText(person) === person.name ? '' : rolesText(person), memberStatuses[person.status] || '待补档案',
+        person.runtime ? '默认工具 ' + agents[person.runtime] : ''].filter(Boolean).join(' · '), 'muted'));
       const controls = node('div', undefined, 'actions'); controls.append(button('编辑档案', () => openEmployeeProfile(person.id)));
-      if (person.status !== 'retired') {
-        const next = person.status === 'active' ? 'suspended' : 'active';
-        controls.append(actionButton(next === 'suspended' ? '停用新收单' : '恢复收单', () => mutation('/v1/employees/status',
-          { employeeId:person.id,status:next,expectedVersion:person.version }, next === 'suspended' ? '成员已停用，新任务将拒绝派给该成员；在办工作保留。' : '成员已恢复收单。')));
-        if (person.status === 'suspended') controls.append(actionButton('完成离职', () => mutation('/v1/employees/status',
-          { employeeId:person.id,status:'retired',expectedVersion:person.version }, '成员已离职，档案与历史工作保留。')));
-      }
       row.append(details,controls); group.append(row);
     }
     return group;
@@ -832,14 +845,25 @@ function renderTeamSettings() {
     byId('employee-memory-form').elements.validUntil.value = localDateInput(Date.now() + 90 * dayMs).slice(0,16);
   }
   byId('profile-heading').textContent = selected ? '编辑 ' + selected.name : '创建员工';
-  byId('employee-profile-version').textContent = selected ? '已打开档案版本 ' + form.dataset.version
-    + (String(selected.version) !== form.dataset.version ? '；档案已更新，请重新点击「编辑档案」后保存。' : '') : '明确指定部门和岗位；成员身份不会授予项目权限。';
+  byId('employee-profile-version').textContent = selected && String(selected.version) !== form.dataset.version
+    ? '档案已更新，请重新点击「编辑档案」后保存。' : '';
   form.querySelector('button:not([type])').disabled = selected?.status === 'retired';
+  fill('employee-status-actions', selected && selected.status !== 'retired' ? memberStatusActions(selected) : [], '');
   byId('team-memory').hidden = !selected;
   if (selected) {
     projectOptions('memory-project',projects(),'通用工作习惯');
     renderEmployeeMemories(selected.id, 'team-memory-list');
   }
+}
+
+// Stopping or retiring a member is rare, so it sits in the member's profile, not on every row.
+function memberStatusActions(person) {
+  const next = person.status === 'active' ? 'suspended' : 'active';
+  const actions = [actionButton(next === 'suspended' ? '停用新收单' : '恢复收单', () => mutation('/v1/employees/status',
+    { employeeId:person.id,status:next,expectedVersion:person.version }, next === 'suspended' ? '成员已停用，新任务将拒绝派给该成员；在办工作保留。' : '成员已恢复收单。'))];
+  if (person.status === 'suspended') actions.push(actionButton('完成离职', () => mutation('/v1/employees/status',
+    { employeeId:person.id,status:'retired',expectedVersion:person.version }, '成员已离职，档案与历史工作保留。')));
+  return actions;
 }
 
 function defaultRecipientRow(title, candidates, selectedId, enabled, path, frozen) {
@@ -929,7 +953,7 @@ function renderIndependentReviews(person) {
     const jobs = (snapshot.engineering?.deliveries ?? []).filter(job => job.leadEmployeeId !== person.id
       && ['done','review','blocked','unverified','returned'].includes(job.state) && job.artifactDigest && Number.isInteger(job.attempt));
     for (const job of jobs) {
-      const row = entry(projectName(job.projectId) + ' · ' + job.goal, '第 ' + job.attempt + ' 轮 · 受检产物 ' + job.artifactDigest.slice(0,12));
+      const row = entry(projectName(job.projectId) + ' · ' + headline(job.goal), '第 ' + job.attempt + ' 轮 · 受检产物 ' + job.artifactDigest.slice(0,12));
       const check = node('input'); check.placeholder = '验收测试路径（沿用原测试可留空）'; check.maxLength = 240; check.setAttribute('aria-label','独立 QA 验收测试路径');
       const submit = actionButton('委托 ' + person.name + ' 验收', () => {
         const payload = {reportId:job.reportId,attempt:job.attempt,employeeId:person.id,expectedArtifactDigest:job.artifactDigest,
@@ -985,7 +1009,7 @@ function renderMemberWorkRequests(person) {
     const row=entry(work.deliverable,project.title+' · '+({proposed:'等待接受',accepted:'已接受',blocked:'需处理',completed:'已交付',cancelled:'已取消',expired:'已到期',rejected:'未接受'}[work.state]||work.state)
       +' · 责任版本 '+work.assignmentVersion);
     row.append(node('p','验收要求 · '+work.expected),node('p','原预算 '+work.maxUnits+' 单位 · 截止 '+date(work.deadline),'muted'));
-    row.append(workspaceLink({workRequestId:work.id},'工单材料与会话'));
+    row.append(workspaceLink({workRequestId:work.id},'后台记录'));
     if(work.leadEmployeeId){const lead=node('p','当前牵头 · ');lead.append(employeeLink(work.leadEmployeeId));row.append(lead);}
     for(const change of work.assignmentHistory ?? [])row.append(node('p',date(change.createdAt)+' · '+(change.fromSnapshot?.name||change.fromEmployeeId)
       +' → '+(change.toSnapshot?.name||change.toEmployeeId)+' · '+change.reason,'muted'));
@@ -1050,16 +1074,32 @@ function approve(text, apply, preview) {
   dialog.showModal();
 }
 
-function reportCard(report, compact = false) {
+// A topic round is one line wherever it appears; its candidates, reasons and article live on the 选题 page.
+function topicReportCard(report) {
+  const card = node('a', undefined, 'topic-report' + (report.state === 'open' ? ' open' : ''));
+  card.href = '#/topics/' + encodeURIComponent(report.reportId);
+  const options = report.decision?.options ?? [];
+  const recommended = options.filter(option => option.id === report.decision?.recommendedOptionId || option.cost?.startsWith('推荐')).length;
+  const round = (snapshot.topicRounds?.rounds ?? []).find(item => item.reportId === report.reportId);
+  const chosen = options.find(option => option.id === (round?.chosenOptionId ?? (snapshot.operations?.drafts ?? []).find(item => item.reportId === report.reportId)?.optionId));
+  const [status, tone] = topicStatus({ ...report, chosenOptionId: chosen?.id ?? round?.chosenOptionId ?? null });
+  const head = node('span', undefined, 'topic-report-head');
+  head.append(node('strong', dayLabel(topicDay(report)) + ' 的选题'), node('span', status, 'topic-report-state ' + tone));
+  card.append(head, node('small', options.length + ' 个候选 · 推荐 ' + recommended + ' 个'
+    + (report.state === 'open' ? ' · ' + date(report.decision.expiresAt) + ' 前选' : '')));
+  if (chosen) card.append(node('span', '已选「' + chosen.label + '」', 'topic-report-chosen'));
+  card.append(node('span', '看选题 →', 'topic-report-go'));
+  return card;
+}
+const isTopicReport = report => report.department === 'operations' && report.factKey?.startsWith('wechat-topics-');
+
+function reportCard(report) {
+  if (isTopicReport(report)) return topicReportCard(report);
   const subject = departments[report.department] + ' · ' + projectName(report.projectId);
-  const card = compact ? entry(report.factKey.replace('wechat-topics-', '') + ' 的选题', '来自 ' + report.evidenceRefs.length + ' 条收录',
-    'card' + (report.state === 'open' ? ' decision' : ''))
-    : entry(subject + ' · ' + reportKinds[report.kind], report.summary, 'card' + (report.state === 'open' ? ' decision' : ''));
-  if (!compact) card.append(node('p', '上报于 ' + date(report.createdAt), 'muted'));
+  const card = entry(subject + ' · ' + reportKinds[report.kind], report.summary, 'card' + (report.state === 'open' ? ' decision' : ''));
+  card.append(node('p', '上报于 ' + date(report.createdAt), 'muted'));
   const work = snapshot.team?.jobs.find(job => job.id === report.causationId || job.id === report.reportId);
-  if (!compact && work) card.append(employeeLink(work.employeeId));
-  const refs = report.evidenceRefs;
-  if (!compact) card.append(node('p', refs.length ? '证据 · ' + refs.slice(0, 3).join('、') + (refs.length > 3 ? ' 等 ' + refs.length + ' 项' : '') : '证据未知', 'muted'));
+  if (work) card.append(employeeLink(work.employeeId));
   if (report.state === 'open') {
     // The Owner answers in conversation; the secretary records his choice. Nothing here waits for a click.
     const options = node('ol', undefined, 'report-options');
@@ -1067,7 +1107,7 @@ function reportCard(report, compact = false) {
       // A topic round may recommend several candidates; each says so in its cost.
       const recommended = option.id === report.decision.recommendedOptionId || option.cost.startsWith('推荐');
       const item = node('li', option.label + (recommended ? ' · 部门推荐' : ''), recommended ? 'recommended' : undefined);
-      if (!compact) item.append(node('small', ' 代价 ' + option.cost + ' · ' + option.consequence, 'muted'));
+      item.append(node('small', ' 代价 ' + option.cost + ' · ' + option.consequence, 'muted'));
       options.append(item);
     }
     card.append(options, node('p', '跟秘书说你选哪个，' + date(report.decision.expiresAt) + ' 前有效。', 'muted'));
@@ -1097,7 +1137,7 @@ function secretaryTimeline() {
     group.append(node('p', type + ' · ' + date(item.createdAt), 'muted'));
     // A brief the secretary spoke is already in the conversation as her reply; show its words once.
     if (item.note && !spokenBriefs.has(item.note.trim())) group.append(markdown(item.note, 'brief-note'));
-    group.append(...reports.map(reportCard));
+    group.append(...reports.map(report => reportCard(report)));
     return [[item.createdAt, group]];
   });
   for (const report of snapshot.secretary?.olderPending ?? []) {
@@ -1110,25 +1150,12 @@ function secretaryTimeline() {
 }
 
 const openDrafts = new Map();
-// The article as written so far, readable at any stage. Refreshes redraw the card, so an open reader stays open.
-const openArticles = new Map();
+// The article as written so far, readable at any stage, in a reader wide enough for long-form text.
+// Every finished or half-written article opens on its own page; title is kept for the call sites' wording.
 function articleReader(draftId) {
-  const reader = node('details', undefined, 'publication-draft');
-  const content = node('div', '正在读取稿子…');
-  reader.append(node('summary', '看稿'), content);
-  const show = text => content.replaceChildren(markdown(text));
-  if (openArticles.has(draftId)) { reader.open = true; if (openArticles.get(draftId)) show(openArticles.get(draftId)); }
-  reader.ontoggle = async () => {
-    if (!reader.open) { openArticles.delete(draftId); return; }
-    if (openArticles.get(draftId)) return;
-    openArticles.set(draftId, '');
-    try {
-      const article = await request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/text');
-      if (openArticles.has(draftId)) openArticles.set(draftId, article.text);
-      show(article.text);
-    } catch (error) { content.textContent = error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message; }
-  };
-  return reader;
+  const link = node('a', '看稿', 'button-link secondary small');
+  link.href = '#/article/' + encodeURIComponent(draftId);
+  return link;
 }
 function publicationCard(item, className) {
   const card = entry('模拟发布待审批 · ' + projectName(item.projectId),
@@ -1181,8 +1208,10 @@ function secretaryChat() {
       : message.origin === 'department' ? departmentNote(message.text)
       : node('p', noteText(message.text), 'event-note muted')]];
     if (message.state === 'thinking') {
-      items.push([message.createdAt + 1, node('p', snapshot.secretaryChat?.waiting
-        ?? (message.origin === 'department' ? '秘书在看部门交上来的事…' : '秘书正在想…'), 'reply muted')]);
+      const typing = node('p', undefined, 'reply typing');
+      typing.append(node('i'), node('i'), node('i'), node('span', snapshot.secretaryChat?.waiting
+        ?? (message.origin === 'department' ? '秘书在看部门交上来的事…' : '秘书正在想…')));
+      items.push([message.createdAt + 1, typing]);
       return items;
     }
     items.push([message.answeredAt ?? message.createdAt + 1, replyOf(message)]);
@@ -1190,17 +1219,588 @@ function secretaryChat() {
   });
 }
 
+// Mirrors the daemon's guard for replies saved before it existed: the agent's own planning notes are not a reply.
+const workingNotes = text => {
+  const letters = text.match(/[A-Za-z\u4e00-\u9fff]/g)?.length ?? 0;
+  const chinese = text.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+  return letters > 40 && chinese / letters < 0.3
+    && /\b(?:let me|let's|i(?:'ll| will| need to| should)|now the time is|the event (?:says|asks)|context refreshed)\b/i.test(text);
+};
 function replyOf(message) {
   const reply = node('section', undefined, 'reply secretary-reply');
-  reply.append(markdown(message.reply, message.state === 'failed' ? 'muted' : undefined));
-  // What she did during the turn, as plain notes. Nothing here waits for a click.
-  for (const action of message.actions) {
+  const notes = workingNotes(message.reply ?? '');
+  reply.append(markdown(notes ? '秘书没有另外总结，汇报在上面。' : message.reply,
+    message.state === 'failed' || notes ? 'muted' : undefined));
+  // What she handed on is drawn as a relay to the person doing it; anything else stays a plain note. Nothing here waits for a click.
+  reply.append(...relays(message));
+  for (const action of message.actions.filter(item => !relayOf(item))) {
     const row = node('div', undefined, 'secretary-action');
     row.append(node('span', action.label), node('small', (actionStates[action.status] ?? action.status) + (action.reason ? '：' + action.reason : ''), 'muted'));
     reply.append(row);
   }
   return reply;
 }
+
+// ---------- Relay: what the secretary handed to whom, drawn as a hand-off from you to the person doing it ----------
+const relayIcons = {
+  engineering:'<svg viewBox="0 0 24 24"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>',
+  operations:'<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>',
+  lab:'<svg viewBox="0 0 24 24"><path d="M9 3h6M10 3v6l-5.5 9.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3"/><path d="M7.5 15h9"/></svg>',
+};
+const relayTones = { engineering:'var(--accent)', operations:'var(--attn)', lab:'var(--purple)' };
+const liveJobStates = new Set(['queued','running','awaiting_resource','awaiting_worker','unknown_start']);
+const relayPlayed = new Set(), relayNodes = new Map(), relayOpen = new Map();
+let relayLatest = null;
+// The newest answeredAt in the first snapshot; only replies answered after it play their hand-off.
+let relaySeenUpTo = null;
+
+function teamMember(id) { return id ? (snapshot.team?.employees ?? []).find(person => person.id === id) : undefined; }
+function secretaryName() { return (snapshot.team?.employees ?? []).find(person => person.department === 'secretary')?.name || '秘书'; }
+// A choice names the report it answers; the report says which project it belongs to.
+function actionProject(action) {
+  if (action.projectId) return action.projectId;
+  const reports = [...(snapshot.secretary?.entries ?? []).flatMap(item => item.reports ?? []), ...(snapshot.secretary?.olderPending ?? [])];
+  return reports.find(report => report.reportId === action.reportId)?.projectId ?? null;
+}
+function projectDepartment(id) { return projects().find(project => project.id === id)?.departmentStatus?.department ?? null; }
+function teamLead(department) {
+  const team = (snapshot.team?.teams ?? []).find(item => item.department === department && item.enabled);
+  return teamMember(team?.defaultEmployeeId);
+}
+const initial = name => [...String(name || '?').trim()][0];
+
+// Reads only recorded facts: the action she took, the project's department and, for engineering work, the job and its worker.
+function relayOf(action) {
+  if (action.type === 'notify' || action.type === 'quiet') return null;
+  const directive = { choose:'记下你的选择', continue:'继续推进', pause:'暂停', resume:'恢复推进', stop:'不再推进' }[action.type];
+  const department = action.type === 'idea' ? 'lab' : action.type === 'publish' || action.type === 'topics' ? 'operations'
+    : projectDepartment(actionProject(action)) ?? (action.type === 'work' || action.type === 'review' ? 'engineering' : null);
+  // Jobs come newest first. Older actions carry no job id, so a work order falls back to its project and goal; a review never guesses.
+  const jobs = snapshot.team?.jobs ?? [];
+  const job = action.jobId ? jobs.find(item => item.id === action.jobId)
+    : action.type === 'work' ? jobs.find(item => item.projectId === action.projectId && item.goal?.trim() === action.goal?.trim()) : undefined;
+  const worker = directive ? undefined : teamMember(job?.employeeId) ?? (department ? teamLead(department) : undefined);
+  const tool = agents[job?.runtime ?? job?.requestedRuntime];
+  const doing = action.type === 'work' ? (job ? (jobStates[job.state] ?? job.state) : '待接单')
+    : action.type === 'review' ? '收到你的评审' : action.type === 'publish' ? '上传草稿' : action.type === 'topics' ? '出选题'
+    : action.type === 'idea' ? '只记原话，不调研' : '';
+  const project = actionProject(action);
+  const title = action.type === 'idea' ? '想法' : project ? projectName(project) : '';
+  const outcome = action.status === 'denied' ? 'denied' : action.status === 'proposed' ? 'proposed'
+    : action.status === 'done' && job && liveJobStates.has(job.state) ? 'live'
+    : action.status === 'done' && job?.state === 'interrupted' ? 'stalled' : action.status === 'done' ? 'done' : 'off';
+  const handed = { work:'派工', review:'转达评审', publish:'交运营', topics:'交运营', idea:'交实验室' }[action.type] ?? directive ?? '';
+  return { department, worker, tool, doing, title, outcome, handed, directive,
+    label:headline(action.label, 60), reason:action.reason ? humanize(action.reason) : '' };
+}
+
+function relayStop(tone, face, name, role, extra) {
+  const stop = node('div', undefined, 'relay-stop');
+  stop.style.setProperty('--tone', tone);
+  const avatar = node('div', undefined, 'relay-face');
+  if (face.startsWith('<svg')) avatar.innerHTML = face; else avatar.textContent = face;
+  stop.append(avatar, node('strong', name), node('small', role));
+  if (extra) stop.append(node('span', extra, 'relay-tool'));
+  stop.append(node('span', '', 'relay-state'));
+  return stop;
+}
+function relayLink(label) {
+  const link = node('div', undefined, 'relay-link');
+  link.append(node('i', '', 'relay-line'), node('i', '', 'relay-fill'), node('i', '', 'relay-dot'), node('i', '', 'relay-back'), node('span', label, 'relay-label'));
+  return link;
+}
+
+function relayCard(flow) {
+  const card = node('section', undefined, 'relay');
+  const tone = relayTones[flow.department] ?? 'var(--accent)';
+  card.style.setProperty('--tone', tone);
+  const head = node('button', undefined, 'relay-head');
+  head.type = 'button';
+  const chain = node('span', undefined, 'relay-chain');
+  const people = [['你', 'var(--blue)'], [initial(secretaryName()), 'var(--accent)']];
+  if (flow.department && flow.outcome !== 'denied') people.push([relayIcons[flow.department] ?? '', tone]);
+  if (flow.worker && flow.outcome !== 'denied') people.push([initial(flow.worker.name), tone]);
+  people.forEach(([face, color], index) => {
+    if (index) chain.append(node('em'));
+    const chip = node('i'); chip.style.setProperty('--tone', color);
+    if (face.startsWith('<svg')) chip.innerHTML = face; else chip.textContent = face;
+    chain.append(chip);
+  });
+  // The status is filled in by relayStates, so a reused card follows the job as it finishes or stops.
+  head.append(node('span', '▾', 'relay-toggle'), chain, node('strong', flow.title || flow.handed, 'relay-title'), node('span', flow.label, 'relay-summary'),
+    node('span', '', 'relay-status'));
+  const track = node('div', undefined, 'relay-track');
+  const stops = [relayStop('var(--blue)', '你', '你', 'Owner'), relayStop('var(--accent)', initial(secretaryName()), secretaryName(), '秘书')];
+  const links = [relayLink('你的话')];
+  if (flow.department && flow.outcome !== 'denied') {
+    links.push(relayLink(flow.handed));
+    stops.push(relayStop(tone, relayIcons[flow.department] ?? '', departments[flow.department], flow.directive ? '记入项目' : '找承办人'));
+  }
+  if (flow.worker && flow.outcome !== 'denied') {
+    links.push(relayLink(flow.directive ? '' : '承办'));
+    stops.push(relayStop(tone, initial(flow.worker.name), flow.worker.name, rolesText(flow.worker), flow.tool));
+  }
+  stops.forEach((stop, index) => { if (index) track.append(links[index - 1]); track.append(stop); });
+  card.append(head, track);
+  head.onclick = () => { card.classList.toggle('compact'); relayOpen.set(card.dataset.key, !card.classList.contains('compact')); };
+  return card;
+}
+
+// States are written straight onto the stops, so a refresh updates a running hand-off without replaying it.
+const relayStatusWords = { done:'✓ 已交出', live:'进行中', stalled:'中断了', denied:'没办成', proposed:'等你说一声', off:'' };
+function relayStates(card, flow) {
+  const status = card.querySelector('.relay-status');
+  status.textContent = relayStatusWords[flow.outcome];
+  status.className = 'relay-status ' + flow.outcome;
+  status.hidden = !status.textContent;
+  const stops = card.querySelectorAll('.relay-stop'), last = stops.length - 1;
+  const words = ['', flow.outcome === 'denied' ? flow.reason || '没办成' : flow.outcome === 'proposed' ? '等你说一声再办' : flow.handed];
+  if (stops.length > 2) words.push(flow.worker ? '牵头：' + flow.worker.name : flow.directive ?? '');
+  if (stops.length > 3) words.push(flow.outcome === 'stalled' ? '执行被中断' : flow.doing);
+  stops.forEach((stop, index) => {
+    stop.querySelector('.relay-state').textContent = words[index] ?? '';
+    stop.classList.toggle('busy', index === last && flow.outcome === 'live');
+    // Until the Owner says yes, nothing has left the secretary: only "you" is done, she waits, the rest stays idle.
+    const reached = flow.outcome === 'proposed' ? index < 1 : index < last || flow.outcome === 'done';
+    stop.classList.toggle('done', reached);
+    stop.classList.toggle('waiting', flow.outcome === 'proposed' && index === 1);
+    stop.classList.toggle('idle', flow.outcome === 'proposed' && index > 1);
+    stop.classList.toggle('stalled', flow.outcome === 'stalled' && index === last);
+    stop.classList.toggle('stopped', index === 1 && flow.outcome === 'denied');
+  });
+  card.classList.toggle('denied', flow.outcome === 'denied');
+}
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function relayPlay(card, flow) {
+  card.classList.add('playing');
+  const stops = [...card.querySelectorAll('.relay-stop')], links = [...card.querySelectorAll('.relay-link')];
+  stops.forEach(stop => stop.classList.add('dim'));
+  stops[0].classList.remove('dim');
+  for (let index = 0; index < links.length; index++) {
+    links[index].classList.add('go');
+    pulseTeam(index === 1 ? flow.department : index === 2 ? flow.worker?.id : null);
+    await pause(560);
+    stops[index + 1].classList.remove('dim');
+    stops[index + 1].classList.add('arrive');
+    await pause(420);
+  }
+  if (flow.outcome === 'done') for (const link of links.slice().reverse()) { link.classList.add('back'); await pause(300); }
+  card.classList.remove('playing');
+}
+
+// One card per thing she handed on. The newest reply's cards stay open; earlier ones fold into a one-line receipt.
+function relays(message) {
+  const flows = (message.actions ?? []).map(relayOf).filter(Boolean);
+  if (!flows.length) return [];
+  // Both sides of the comparison are the daemon's clock, so a skewed client clock neither hides nor replays a hand-off.
+  const fresh = relaySeenUpTo !== null && (message.answeredAt ?? 0) > relaySeenUpTo;
+  const motion = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  return flows.map((flow, index) => {
+    const key = message.id + ':' + index;
+    let card = relayNodes.get(key);
+    if (!card || card.dataset.shape !== JSON.stringify([flow.department, flow.worker?.id, flow.outcome === 'denied'])) {
+      card = relayCard(flow);
+      card.dataset.key = key;
+      card.dataset.shape = JSON.stringify([flow.department, flow.worker?.id, flow.outcome === 'denied']);
+      relayNodes.set(key, card);
+    }
+    relayStates(card, flow);
+    card.classList.toggle('compact', !(relayOpen.get(key) ?? message.id === relayLatest));
+    if (fresh && motion && !relayPlayed.has(key)) { relayPlayed.add(key); void relayPlay(card, flow); }
+    relayPlayed.add(key);
+    return card;
+  });
+}
+
+// Who is at work right now, by department, from the jobs and drafts the daemon recorded.
+// A hand-off names its writer: she is at work only while the draft is pending or running in the write stage, not when blocked or under review.
+const draftActive = new Set(['pending','running']);
+function renderTeamNow() {
+  const people = snapshot.team?.employees ?? [];
+  const jobs = snapshot.team?.jobs ?? [], drafts = snapshot.team?.drafts ?? [];
+  // Ordinary articles are content jobs: the author is at work while it is written, the reviewer while it is reviewed.
+  const articles = snapshot.operations?.jobs ?? [];
+  const articleFor = person => articles.find(item => draftActive.has(item.state)
+    && (item.stage === 'write' ? item.leadEmployeeId : item.reviewerEmployeeId) === person.id);
+  const sections = ['engineering', 'operations', 'lab'].map(department => {
+    const members = people.filter(person => person.department === department && person.status === 'active');
+    if (!members.length) return null;
+    const row = node('div', undefined, 'team-now-row');
+    row.dataset.department = department;
+    row.style.setProperty('--tone', relayTones[department]);
+    const head = node('div', undefined, 'team-now-head');
+    const icon = node('span'); icon.innerHTML = relayIcons[department];
+    const grid = node('div', undefined, 'team-now-grid');
+    let busy = 0;
+    for (const person of members) {
+      const job = jobs.find(item => item.employeeId === person.id && liveJobStates.has(item.state));
+      const draft = drafts.find(item => item.employeeId === person.id && item.stage === 'write' && draftActive.has(item.state));
+      const article = draft ? undefined : articleFor(person);
+      const doing = job ? headline(job.goal, 14) + (job.runtime ? ' · ' + agents[job.runtime] : '') : draft ? '写稿' + (draft.runtime ? ' · ' + agents[draft.runtime] : '')
+        : article ? (article.stage === 'write' ? '写稿' : '审稿') + (article.actualRuntime ? ' · ' + agents[article.actualRuntime] : '') : '空闲';
+      const working = Boolean(job || draft || article);
+      if (working) busy++;
+      const mate = node('a', undefined, 'team-now-mate' + (working ? ' working' : ''));
+      mate.href = '#/employees/' + person.id;
+      mate.dataset.employee = person.id;
+      const text = node('span');
+      text.append(node('strong', person.name), node('small', doing));
+      mate.append(node('i', initial(person.name)), text);
+      grid.append(mate);
+    }
+    head.append(icon, node('span', departments[department]), node('small', busy ? busy + ' 人在做' : '都空闲'));
+    row.append(head, grid);
+    return row;
+  }).filter(Boolean);
+  fill('team-now', sections, '还没有部门成员。');
+}
+function pulseTeam(key) {
+  if (!key) return;
+  const value = CSS.escape(key);
+  const target = byId('team-now')?.querySelector(`[data-department="${value}"], [data-employee="${value}"]`);
+  if (!target) return;
+  target.classList.remove('pulse'); void target.offsetWidth; target.classList.add('pulse');
+  target.closest('.team-now-row')?.classList.add('pulse');
+  setTimeout(() => { target.classList.remove('pulse'); target.closest('.team-now-row')?.classList.remove('pulse'); }, 1400);
+}
+
+// ---- 选题：one round's full candidate list, what was recommended and why, what was left out, and what became an article.
+// Rounds arrive in the order they were made, which is not the order of their days when a backlog is caught up,
+// so every user of this list gets them newest day first.
+function topicReports() {
+  return [...(snapshot.topicRounds?.rounds ?? [])].sort((left, right) => topicDay(right).localeCompare(topicDay(left)));
+}
+function topicDay(report) { return report.factKey.replace('wechat-topics-', ''); }
+const dayLabel = day => { const [y, m, d] = day.split('-').map(Number); return m + '/' + d + ' ' + new Intl.DateTimeFormat('zh-CN', { weekday: 'short' }).format(new Date(y, m - 1, d)); };
+// One line per round: still to choose, what the chosen article is doing now, or left to expire.
+function topicStatus(report) {
+  if (report.state === 'open') return ['待你选', 'open'];
+  if (report.state === 'expired') return ['过期', 'expired'];
+  const draft = (snapshot.operations?.drafts ?? []).find(item => item.reportId === report.reportId && (!report.chosenOptionId || item.optionId === report.chosenOptionId));
+  if (!draft) return [report.state === 'answered' ? '已选' : '只是汇报', 'answered'];
+  const progress = articleProgress(articleFacts(draft.directiveId), draft.state === 'written');
+  return progress.stuck ? ['卡在' + articleSteps[progress.at], 'stuck'] : progress.at >= 7 ? ['已发表', 'answered'] : [articleSteps[progress.at] + '中', 'answered'];
+}
+// The round's summary is the only record of the readings left out; each is "name（reason）" separated by "；".
+function topicLeftOut(summary) {
+  const match = /没写成候选的\s*\d+\s*条：([\s\S]*)$/.exec(summary ?? '');
+  if (!match) return [];
+  return match[1].replace(/。\s*$/, '').split(/；/).map(item => /^(.*?)（([^（）]*)）$/.exec(item.trim()) ?? [null, item.trim(), '']).filter(item => item[1])
+    .map(([, name, why]) => ({ name, why }));
+}
+function renderTopics(reportId) {
+  const all = topicReports();
+  // Without a day in the address the page opens on the newest round, which is today's when today has one.
+  const report = reportId ? all.find(item => item.reportId === reportId) : all[0];
+  // Each WeChat project has its own rounds for the same days, so the strip and the picker follow one project at a time.
+  const channel = report?.projectId ?? all[0]?.projectId;
+  const rounds = all.filter(item => item.projectId === channel);
+  const channels = [...new Set(all.map(item => item.projectId))];
+  const page = byId('topics-body');
+  const switcher = channels.length > 1 ? [node('span', undefined, 'topic-channels')] : [];
+  for (const projectId of channels.length > 1 ? channels : []) {
+    const link = node('a', projectName(projectId), 'topic-channel');
+    link.href = '#/topics/' + encodeURIComponent(all.find(item => item.projectId === projectId).reportId);
+    if (projectId === channel) link.setAttribute('aria-current', 'page');
+    switcher[0].append(link);
+  }
+  byId('topic-days').replaceChildren(...switcher, ...rounds.slice(0, 14).map(item => {
+    const [label, tone] = topicStatus(item);
+    const chip = node('a', undefined, 'topic-day ' + tone);
+    chip.href = '#/topics/' + encodeURIComponent(item.reportId);
+    if (item === report) chip.setAttribute('aria-current', 'page');
+    chip.append(node('strong', dayLabel(topicDay(item))), node('small', label));
+    return chip;
+  }));
+  const pick = byId('topic-day-pick');
+  pick.dataset.project = channel ?? '';
+  if (rounds.length) { pick.min = topicDay(rounds.at(-1)); pick.max = topicDay(rounds[0]); }
+  if (report && document.activeElement !== pick) pick.value = topicDay(report);
+  if (!report) {
+    byId('topics-title').textContent = '选题'; byId('topics-meta').replaceChildren();
+    page.replaceChildren(node('p', rounds.length ? '找不到这轮选题。' : '还没有选题。', 'muted'));
+    byId('topics-talk').hidden = true; byId('topics-records').hidden = true;
+    return;
+  }
+  const day = topicDay(report);
+  byId('topics-title').textContent = day + ' 的选题';
+  const round = snapshot.operations?.topicRounds?.find(item => item.reportId === report.reportId);
+  const drafts = (snapshot.operations?.drafts ?? []).filter(item => item.reportId === report.reportId);
+  const options = report.decision?.options ?? [];
+  const recommended = option => option.id === report.decision?.recommendedOptionId || option.cost?.startsWith('推荐');
+  const read = /读了[^，。]*?(\d+)\s*条/.exec(report.summary ?? '')?.[1], unread = /(\d+)\s*条没读到正文/.exec(report.summary ?? '')?.[1];
+  const meta = byId('topics-meta');
+  meta.replaceChildren();
+  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), typeof value === 'string' ? document.createTextNode(value) : value); meta.append(item); };
+  fact('收录', read ? read + ' 条' : report.evidenceRefs.length + ' 条');
+  fact('没读到正文', unread ? unread + ' 条' : '');
+  fact('候选', options.length + ' 个');
+  fact('推荐', options.filter(recommended).length + ' 个');
+  fact('工具', round?.actualRuntime ? agents[round.actualRuntime] ?? round.actualRuntime : '');
+  fact('状态', report.state === 'open' ? '等你选 · ' + date(report.decision.expiresAt) + ' 前' : report.state === 'answered' ? '已决定' : report.state === 'expired' ? '已过期，搁置' : '');
+
+  const grid = node('div', undefined, 'topic-grid');
+  options.forEach((option, index) => {
+    const draft = drafts.find(item => item.optionId === option.id);
+    const picked = report.chosenOptionId === option.id || Boolean(draft);
+    const card = node('article', undefined, 'topic-card' + (recommended(option) ? ' recommended' : '') + (picked ? ' chosen' : ''));
+    const head = node('div', undefined, 'topic-card-head');
+    head.append(node('span', String(index + 1).padStart(2, '0'), 'topic-no'));
+    if (picked) head.append(node('span', '已选', 'topic-badge chosen'));
+    else if (recommended(option)) head.append(node('span', '推荐', 'topic-badge'));
+    card.append(head, node('h3', option.label), node('p', option.consequence));
+    const basis = option.cost?.replace(/^推荐\s*·\s*/, '');
+    if (basis) card.append(node('small', basis, 'muted'));
+    if (draft) {
+      // The chosen topic carries its article's progress, and the whole strip opens the article.
+      const facts = articleFacts(draft.directiveId), progress = articleProgress(facts, draft.state === 'written');
+      const strip = node('a', undefined, 'topic-draft' + (progress.stuck ? ' stuck' : ''));
+      strip.href = '#/article/' + encodeURIComponent(draft.directiveId);
+      const bar = node('span', undefined, 'draft-steps');
+      articleSteps.forEach((step, at) => bar.append(node('i', '', at < progress.at ? 'done' : at === progress.at ? 'current' : '')));
+      const where = progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : progress.at >= 7 ? '已发表' : articleSteps[progress.at] + '中';
+      const top = node('span', undefined, 'topic-draft-top');
+      top.append(node('strong', facts.title), node('span', '看稿 →'));
+      strip.append(top, bar, node('small', where));
+      card.append(strip);
+    } else if (picked) {
+      card.append(node('small', '已选，还没开始写。', 'muted'));
+    } else if (report.state === 'open') {
+      card.append(button('就写这个', () => { const say = byId('topics-say'); say.value = '选题就写「' + option.label + '」'; say.focus(); }, 'secondary small'));
+    }
+    grid.append(card);
+  });
+  const parts = [grid];
+  const leftOut = topicLeftOut(report.summary);
+  if (leftOut.length) {
+    const list = node('ul', undefined, 'topic-left');
+    for (const item of leftOut) { const row = node('li'); row.append(node('strong', item.name), node('span', item.why)); list.append(row); }
+    const section = node('section', undefined, 'topic-left-section');
+    section.append(node('h3', '没写成候选的 ' + leftOut.length + ' 条'), list);
+    parts.push(section);
+  }
+  page.replaceChildren(...parts);
+  byId('topics-talk').hidden = report.state !== 'open';
+  byId('topics-records').hidden = !round?.taskRef;
+  byId('topics-records').onclick = () => openWorkspaceInspector({ taskRef: round.taskRef }, '这轮选题的会话与收录');
+}
+byId('topic-day-pick').onchange = event => {
+  const day = event.target.value, channel = event.target.dataset.project;
+  const round = topicReports().find(item => topicDay(item) === day && (!channel || item.projectId === channel));
+  if (round) location.hash = '#/topics/' + encodeURIComponent(round.reportId);
+  else if (day) notice('这天没有选题。');
+}
+
+// ---- 看稿：one article on its own page, read as text or as the WeChat layout, with the review and a line to the secretary.
+const articleSteps = ['选题', '写稿', '排版', '审稿', '你确认', '草稿箱', '发表'];
+const reviewCriteria = { factual_support: '事实有据', scope: '不越出选题', uncertainty: '不确定处写明', readability: '好读', editorial_style: '空话与重复' };
+const reviewVerdicts = { pass: ['通过', 'pass'], revise: ['要改', 'revise'], unknown: ['没有结论', 'unknown'] };
+const articleCache = new Map();
+let articleMode = 'read', articleShown = null, articleQuote = '';
+
+function articleFacts(draftId) {
+  const operations = snapshot.operations ?? {};
+  const draft = operations.drafts?.find(item => item.directiveId === draftId);
+  const job = operations.jobs?.find(item => item.draftId === draftId);
+  const review = operations.contentReviews?.find(item => item.draftId === draftId);
+  const publication = operations.publications?.find(item => item.draftId === draftId);
+  return { draft, job, review, publication, title: draft?.detail || job?.title || '稿件' };
+}
+
+// Where the article is in 选题 → 发表, from the recorded job, review and upload only; a stuck step says why.
+function articleProgress({ job, review, publication }, laidOut) {
+  if (publication) {
+    const at = { waiting_review: 3, awaiting_upload_approval: 4, uploading_draft: 5, draft_uploaded: 6, public_published: 7 }[publication.phase] ?? 5;
+    return { at, stuck: ['failed', 'held'].includes(publication.phase) ? (publication.phase === 'held' ? '暂缓上传' : '上传失败') : '' };
+  }
+  if (job?.stage === 'write') return { at: laidOut ? 2 : 1, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
+  if (job?.stage === 'review' && job.state !== 'complete') return { at: 3, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
+  if (review?.result?.verdict === 'pass' || review?.state === 'passed') return { at: 4, stuck: '' };
+  return { at: laidOut ? 3 : 1, stuck: '' };
+}
+
+// The WeChat layout is shown as the reader's phone would, without running anything in it: only text, layout tags,
+// inline styles (copied through CSSOM) and embedded pictures survive; scripts, links and remote resources are dropped.
+const layoutTags = new Set(['SECTION','DIV','P','SPAN','STRONG','EM','B','I','U','S','BR','HR','IMG','H1','H2','H3','H4','H5','H6','BLOCKQUOTE',
+  'UL','OL','LI','FIGURE','FIGCAPTION','TABLE','THEAD','TBODY','TFOOT','TR','TD','TH','COLGROUP','COL','PRE','CODE','SUP','SUB','A','BODY']);
+const droppedTags = new Set(['SCRIPT','STYLE','IFRAME','OBJECT','EMBED','TITLE','META','LINK','HEAD','TEMPLATE','NOSCRIPT','SVG','MATH','FORM','INPUT','BUTTON','TEXTAREA','SELECT','VIDEO','AUDIO']);
+function layoutPreview(html, images = {}) {
+  const copy = source => {
+    if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.data);
+    if (source.nodeType !== Node.ELEMENT_NODE || droppedTags.has(source.tagName.toUpperCase())) return null;
+    const children = [...source.childNodes].map(copy).filter(Boolean);
+    if (!layoutTags.has(source.tagName)) { const group = document.createDocumentFragment(); group.append(...children); return group; }
+    const element = document.createElement(source.tagName === 'A' ? 'span' : source.tagName === 'BODY' ? 'div' : source.tagName.toLowerCase());
+    const style = source.getAttribute('style');
+    if (style) element.style.cssText = style;
+    if (source.tagName === 'IMG') {
+      // Inline pictures as they are; draft-relative ones only as the data the daemon read from the draft folder.
+      const src = source.getAttribute('src') ?? '', local = Object.hasOwn(images, src) ? images[src] : '';
+      if (/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(src)) element.src = src;
+      else if (/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(local)) element.src = local;
+      element.alt = source.getAttribute('alt') ?? '';
+      if (!element.style.maxWidth) element.style.maxWidth = '100%';
+    }
+    for (const name of ['colspan', 'rowspan']) if (/^\d{1,2}$/.test(source.getAttribute(name) ?? '')) element.setAttribute(name, source.getAttribute(name));
+    element.append(...children);
+    return element;
+  };
+  return copy(new DOMParser().parseFromString(html, 'text/html').body) ?? document.createTextNode('');
+}
+
+// A failed read is retried on the next refresh after a short pause, on reopening the article, or from its retry button.
+const articleRetryMs = 10_000;
+function loadArticle(draftId, version, retry = false) {
+  const cached = articleCache.get(draftId);
+  if (cached?.loading) return cached;
+  if (cached && cached.version === version && (!cached.error || (!retry && Date.now() - cached.failedAt < articleRetryMs))) return cached;
+  const entry = { version, loading: true, data: cached?.data ?? null, error: null };
+  articleCache.set(draftId, entry);
+  const session = generation;
+  request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/article')
+    .then(data => { entry.data = data; entry.error = null; })
+    .catch(error => { entry.error = error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message; entry.failedAt = Date.now(); })
+    .finally(() => { entry.loading = false; if (session === generation && selectRoute().draftId === draftId) render(); });
+  return entry;
+}
+
+const articlePrefix = title => '关于稿件《' + title + '》：';
+function renderArticle(draftId) {
+  const facts = articleFacts(draftId), { draft, job, review, title } = facts;
+  const version = [draft?.state, draft?.finishedAt, job?.stage, job?.state, job?.revision, review?.reviewId].join('|');
+  const loaded = loadArticle(draftId, version, articleShown?.draftId !== draftId), data = loaded.data;
+  byId('article-title').textContent = title;
+  byId('article-back').href = '#/ops';
+
+  const text = data?.text ?? '';
+  const words = text.replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/[#>*`_\-\[\]()|]/g, '').replace(/\s+/g, '').length;
+  const pictures = (text.match(/^!\[/gm) ?? []).length;
+  const meta = byId('article-meta');
+  meta.replaceChildren();
+  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), typeof value === 'string' ? document.createTextNode(value) : value); meta.append(item); };
+  if (data) { fact('字数', words.toLocaleString('zh-CN')); fact('配图', pictures + ' 张'); }
+  if (job?.leadEmployeeId) fact('执笔', employeeLink(job.leadEmployeeId));
+  if (review?.reviewerEmployeeId) fact('审稿', employeeLink(review.reviewerEmployeeId));
+  if (job?.actualRuntime) fact('工具', agents[job.actualRuntime] ?? job.actualRuntime);
+  fact('更新', draft?.finishedAt ? date(draft.finishedAt) : '');
+
+  const progress = articleProgress(facts, Boolean(data?.layout));
+  byId('article-pipeline').replaceChildren(...articleSteps.map((step, index) => {
+    const item = node('li', undefined, index < progress.at ? 'done' : index === progress.at ? (progress.stuck ? 'current stuck' : 'current') : '');
+    item.append(node('i'), node('span', step));
+    if (index === progress.at && progress.stuck) item.append(node('small', progress.stuck));
+    return item;
+  }));
+
+  // The text is redrawn only when a new version arrives, so a refresh keeps the selection and the reading position.
+  const textBox = byId('article-text'), phone = byId('article-phone');
+  if (articleShown?.draftId !== draftId || articleShown.data !== data || articleShown.error !== loaded.error) {
+    if (articleShown?.draftId !== draftId) { articleMode = 'read'; articleQuote = ''; byId('article-say').value = ''; }
+    articleShown = { draftId, data, error: loaded.error };
+    const failed = node('p', loaded.error ?? '正在读取稿子…', 'muted');
+    if (loaded.error) failed.append(' ', button('重试', () => { loadArticle(draftId, version, true); render(); }, 'secondary small'));
+    textBox.replaceChildren(data ? markdown(text, 'article-text', data.images, true) : failed);
+    const screen = byId('article-screen');
+    (screen.shadowRoot ?? screen.attachShadow({ mode: 'open' })).replaceChildren(data?.layout ? layoutPreview(data.layout, data.images) : document.createTextNode(''));
+  }
+  const layoutTab = document.querySelector('.article-modes [data-mode="layout"]');
+  layoutTab.disabled = !data?.layout;
+  layoutTab.title = data?.layout ? '' : '还没排版';
+  if (!data?.layout) articleMode = 'read';
+  for (const tab of document.querySelectorAll('.article-modes [data-mode]')) tab.setAttribute('aria-selected', String(tab.dataset.mode === articleMode));
+  textBox.hidden = articleMode !== 'read';
+  phone.hidden = articleMode !== 'layout';
+
+  renderArticleReview(facts);
+  renderArticleTalk(facts, progress);
+}
+
+function renderArticleReview({ job, review }) {
+  const box = byId('article-review');
+  if (!review) { box.replaceChildren(node('p', job?.stage === 'write' ? '写完后交给独立审稿人。' : '还没审稿。', 'muted')); return; }
+  const result = review.result;
+  const [label, tone] = reviewVerdicts[result?.verdict ?? 'unknown'];
+  const head = node('div', undefined, 'article-verdict');
+  head.append(node('span', label, 'verdict ' + tone));
+  const who = node('small', [teamMember(review.reviewerEmployeeId)?.name, agents[review.agent] ?? review.agent, review.finishedAt ? date(review.finishedAt) : ''].filter(Boolean).join(' · '));
+  head.append(who);
+  const parts = [head];
+  if (!result) {
+    parts.push(node('p', job?.stage === 'review' && job.reason ? humanize(job.reason) : '这次审稿没有留下结论，需要重新审。', 'muted'));
+  } else {
+    parts.push(node('p', result.summary));
+    const checks = node('ul', undefined, 'article-checks');
+    for (const check of result.checks ?? []) {
+      const item = node('li', undefined, check.status);
+      item.append(node('i', check.status === 'pass' ? '✓' : check.status === 'fail' ? '!' : '?'));
+      const words = node('span');
+      words.append(node('strong', reviewCriteria[check.criterion] ?? check.criterion), node('small', check.detail));
+      item.append(words);
+      checks.append(item);
+    }
+    parts.push(checks);
+    if (result.styleFindings?.length) {
+      parts.push(node('h3', '逐句删改建议'));
+      const edits = node('ol', undefined, 'article-issues');
+      for (const finding of result.styleFindings) {
+        const item = node('li');
+        item.append(node('blockquote', finding.quote), node('p', finding.reason), node('p', finding.edit));
+        edits.append(item);
+      }
+      parts.push(edits);
+    }
+    if (result.issues?.length) {
+      parts.push(node('h3', '要改的地方'));
+      const issues = node('ol', undefined, 'article-issues');
+      for (const issue of result.issues) issues.append(node('li', issue));
+      parts.push(issues);
+    }
+  }
+  box.replaceChildren(...parts);
+}
+
+function renderArticleTalk({ title, review, job }, progress) {
+  const prefix = articlePrefix(title);
+  const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.includes('《' + title + '》')).slice(-3);
+  byId('article-thread').replaceChildren(...said.map(message => {
+    const turn = node('div', undefined, 'article-turn');
+    turn.append(node('p', message.text.startsWith(prefix) ? message.text.slice(prefix.length) : message.text, 'mine'));
+    if (message.state === 'thinking') turn.append(node('p', '秘书在处理…', 'muted'));
+    else if (message.reply) turn.append(markdown(message.reply, 'theirs'));
+    return turn;
+  }));
+  const chips = [];
+  if (progress.at === 4) chips.push('可以，传到草稿箱');
+  if (review?.result?.issues?.length || review?.result?.styleFindings?.length) chips.push('按审稿意见改一版');
+  if (job?.state === 'blocked' && job.stage === 'review') chips.push('重新审一遍');
+  chips.push('这篇先放着');
+  byId('article-chips').replaceChildren(...chips.map(words => button(words, () => {
+    const say = byId('article-say');
+    say.value = say.value.trim() ? say.value.trim() + '；' + words : words;
+    say.focus();
+  }, 'secondary small')));
+  const quoted = byId('article-quoted');
+  quoted.hidden = !articleQuote;
+  quoted.querySelector('span').textContent = articleQuote ? '「' + (articleQuote.length > 60 ? articleQuote.slice(0, 60) + '…' : articleQuote) + '」' : '';
+  pollSecretary();
+}
+
+for (const tab of document.querySelectorAll('.article-modes [data-mode]')) tab.onclick = () => { articleMode = tab.dataset.mode; render(); };
+byId('article-quoted').querySelector('button').onclick = () => { articleQuote = ''; render(); };
+// Selecting a passage offers to talk about exactly that passage.
+byId('article-text').addEventListener('mouseup', () => {
+  const selection = getSelection(), words = selection?.toString().trim() ?? '';
+  const quote = byId('article-quote');
+  if (words.length < 2 || words.length > 800 || !byId('article-text').contains(selection.anchorNode)) { quote.hidden = true; return; }
+  const box = selection.getRangeAt(0).getBoundingClientRect();
+  quote.style.left = Math.max(12, box.left + box.width / 2 - 44) + 'px';
+  quote.style.top = Math.max(12, box.top - 42) + 'px';
+  quote.hidden = false;
+  quote.onclick = () => { articleQuote = words; quote.hidden = true; selection.removeAllRanges(); render(); byId('article-say').focus(); };
+});
+document.addEventListener('mousedown', event => { if (event.target !== byId('article-quote')) byId('article-quote').hidden = true; });
+window.addEventListener('scroll', () => { byId('article-quote').hidden = true; }, { passive: true });
 
 let chatPoll;
 function pollSecretary() {
@@ -1221,6 +1821,12 @@ function pollSecretary() {
 
 function renderSecretary(active) {
   const inbox = snapshot.inbox;
+  if (relaySeenUpTo === null && snapshot.secretaryChat) relaySeenUpTo = Math.max(0, ...(snapshot.secretaryChat?.messages ?? []).map(message => message.answeredAt ?? 0));
+  // Cards of messages no longer in the conversation are dropped, so the caches stay as long as the chat.
+  const shownIds = new Set((snapshot.secretaryChat?.messages ?? []).map(message => message.id + ':'));
+  for (const cache of [relayNodes, relayOpen]) for (const key of cache.keys()) if (!shownIds.has(key.slice(0, key.lastIndexOf(':') + 1))) cache.delete(key);
+  for (const key of relayPlayed) if (!shownIds.has(key.slice(0, key.lastIndexOf(':') + 1))) relayPlayed.delete(key);
+  relayLatest = (snapshot.secretaryChat?.messages ?? []).filter(message => message.actions?.some(relayOf)).at(-1)?.id ?? null;
   const timeline = [...secretaryTimeline(), ...secretaryChat()];
   pollSecretary();
   const receipts = latestBy([...(snapshot.messages?.messages ?? []), ...(inbox?.pendingOwnerMessages ?? [])], item => item.messageId);
@@ -1264,6 +1870,45 @@ function renderSecretary(active) {
   }));
   fill('running', running, '暂无进行中的任务。');
   renderNotifications();
+  renderTeamNow();
+  renderOverview(active, running.length, schedule);
+  // The conversation reads oldest to newest; land on the latest turn once, not on every 30-second refresh.
+  if (!secretaryLanded && timeline.length) {
+    secretaryLanded = true;
+    requestAnimationFrame(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  }
+}
+
+let secretaryLanded = false;
+let secretaryLeft = null;
+function renderOverview(active, runningCount, schedule) {
+  const inbox = snapshot.inbox;
+  const waiting = (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
+    + inbox.pendingOwnerMessages.filter(message => message.proposal).length : 0);
+  const hour = new Date().getHours();
+  byId('overview-greeting').textContent = hour < 5 ? '夜深了' : hour < 11 ? '早上好' : hour < 13 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
+  byId('overview-line').textContent = (waiting ? waiting + ' 件事等你决定' : '今天没有要你决定的事')
+    + (active.length ? '，' + active.length + ' 个项目在授权范围内继续推进。' : '。');
+  let next = null;
+  if (schedule) {
+    const parts = new Intl.DateTimeFormat('en-GB', { timeZone: schedule.timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+      .formatToParts(new Date());
+    const now = Number(parts.find(part => part.type === 'hour').value) * 60 + Number(parts.find(part => part.type === 'minute').value);
+    const slots = [['早报', schedule.morningMinute], ['日报', schedule.eveningMinute]].filter(([, minute]) => minute != null).sort((a, b) => a[1] - b[1]);
+    next = slots.find(([, minute]) => minute > now) ?? (slots[0] ? [slots[0][0], slots[0][1], '明天'] : null);
+  }
+  const stat = (label, value, tone, note) => {
+    const item = node('div', undefined, 'stat ' + tone);
+    item.append(node('span', label, 'stat-label'), node('strong', String(value), 'stat-value'));
+    if (note) item.append(node('span', note, 'stat-note'));
+    return item;
+  };
+  byId('overview-stats').replaceChildren(
+    stat('等你决定', waiting, waiting ? 'attn' : 'calm', waiting ? '在下方对话里' : '没有积压'),
+    stat('进行中', runningCount, 'green', runningCount ? '员工正在执行' : '暂时空闲'),
+    stat('推进中项目', active.length, 'blue', '授权范围内'),
+    stat('下次汇报', next ? time(next[1]) : '—', 'purple', next ? (next[2] ? next[2] + ' ' : '') + next[0] : '未设置'),
+  );
 }
 
 function renderNotifications() {
@@ -1280,7 +1925,6 @@ function renderNotifications() {
       states[item.state] + ' · 已尝试 ' + item.attempts + ' 次'
       + (item.nextAttemptAt != null && item.state === 'pending' ? ' · 下次 ' + date(item.nextAttemptAt) : '')
       + (reason ? ' · ' + reason : ''));
-    if (item.state === 'accepted') row.append(node('p', '通道接受回执不代表你已读到。', 'muted'));
     if (['failed', 'unknown'].includes(item.state)) row.append(node('p', '要重发就跟秘书说一声。', 'muted'));
     return row;
   });
@@ -1330,7 +1974,7 @@ function continuationButton(project, session = project?.continuation?.mode === '
   const { tool, sessionId, lastActiveAt } = session;
   const command = { claude: 'claude --resume', codex: 'codex resume', dsh: openDsh }[tool];
   if (!command) return null;
-  return button('打开', () => {
+  return button('续接会话', () => {
     byId('session-note').textContent = agents[tool] + ' · ' + date(lastActiveAt);
     if (tool === 'dsh') byId('session-note').textContent += ' · 这个会话在 DeepSeek Harness 应用里。命令会打开应用，请在 '
       + project.workspace + ' 下找会话 ' + sessionId.replace(/^session-/, '').slice(0, 8) + '。';
@@ -1399,7 +2043,7 @@ function sessionLine(found) {
 // One paragraph instead of separate progress / next-step columns: only facts the project actually has.
 function projectSummary(delivery, brief, found) {
   const parts = [];
-  if (delivery) parts.push(delivery.goal + ' · ' + (deliveryStates[delivery.state] || delivery.state) + '。');
+  if (delivery) parts.push(headline(delivery.goal) + ' · ' + (deliveryStates[delivery.state] || delivery.state) + '。');
   if (brief) {
     parts.push(briefText(brief));
     const next = brief.snapshot.pendingCommitments[0];
@@ -1437,11 +2081,15 @@ function renderDevelopment(engineering, active) {
   byId('projects').replaceChildren(...moving.map(({ project, found, delivery, brief, tier }) => {
     const row = node('div', undefined, 'project-row');
     row.dataset.project = project.id;
-    const main = node('div'), title = node('h3', project.title);
-    title.append(node('span', tierLabels[tier], 'tier ' + tier));
+    const main = node('div'), title = node('h3');
+    title.append(projectPageLink(project), node('span', tierLabels[tier], 'tier ' + tier));
     main.append(title);
     const summary = projectSummary(delivery, brief, found);
     if (summary) main.append(node('p', summary, 'project-summary'));
+    // What stops it, in words, right where the Owner sees that it stopped.
+    const stuck = delivery && ['blocked', 'interrupted'].includes(delivery.state)
+      ? (snapshot.team?.jobs ?? []).find(job => job.id === delivery.reportId)?.detail : null;
+    if (stuck) main.append(node('p', '卡在：' + stuckReason(stuck), 'project-stuck'));
     if (tier === 'needs') {
       // Decisions are gathered by the secretary; the department page only points there.
       const link = node('a', '去秘书处处理');
@@ -1449,7 +2097,6 @@ function renderDevelopment(engineering, active) {
       main.append(link);
     }
     main.append(node('p', found?.workspace ?? project.workspace, 'muted'));
-    main.append(workspaceLink({projectId:project.id},'项目材料与会话'));
     row.append(main, sessionCell(found, project, expanded));
     return row;
   }));
@@ -1460,9 +2107,9 @@ function renderDevelopment(engineering, active) {
     const row = node('div', undefined, 'project-row compact');
     row.dataset.project = project.id;
     const main = node('div');
-    main.append(node('h3', project.title), node('p', (project.departmentStatus?.stoppedAt != null ? '已停止 · ' : '')
+    const title = node('h3'); title.append(projectPageLink(project));
+    main.append(title, node('p', (project.departmentStatus?.stoppedAt != null ? '已停止 · ' : '')
       + (sessionAt != null ? '上次会话 ' + date(sessionAt) : '还没有会话') + ' · ' + (found?.workspace ?? project.workspace), 'muted'));
-    main.append(workspaceLink({projectId:project.id},'项目材料与会话'));
     row.append(main, sessionCell(found, project, expanded));
     return row;
   }));
@@ -1482,36 +2129,246 @@ function renderDevelopment(engineering, active) {
   const eligible = active.filter(project => project.departmentStatus?.stoppedAt == null);
   byId('engineering-setup-panel').hidden = !snapshot.engineering || !eligible.length;
   projectOptions('engineering-project', eligible, '选择项目');
-  const states = deliveryStates;
-  fill('engineering-deliveries', (snapshot.engineering?.deliveries ?? []).map(item => {
-    const row = entry(projectName(item.projectId) + ' · ' + item.goal,
-      (states[item.state] || item.state) + (item.reviewRound > 1 ? ' · 第 ' + item.reviewRound + ' 轮交付，累计调用 ' + item.attempts + ' 次' : ' · 已调用 ' + item.attempts + '/' + item.maxAttempts + ' 次')
-      + (item.retryAt != null ? ' · 下次检查资源 ' + date(item.retryAt) : '')
-      + (item.expiresAt != null ? ' · 授权到期 ' + date(item.expiresAt) : ''));
-    const last = item.lastAttempt;
-    if (item.leadEmployeeId) { const lead = node('p','牵头 · '); lead.append(employeeLink(item.leadEmployeeId)); row.append(lead); }
-    if (item.qaEmployeeId) { const qa = node('p','独立 QA · '); qa.append(employeeLink(item.qaEmployeeId)); row.append(qa); }
-    row.append(workspaceLink({taskRef:'engineering:'+item.reportId},'工单材料与会话'));
-    if (last) row.append(node('p', '开发步骤 · 实际工具 ' + (agents[last.agent] || last.agent)
-      + (last.sessionId ? ' · 续接会话 ' + last.sessionId : ' · 使用项目状态恢复上下文'), 'muted'));
-    if (item.evidence || last?.evidence) {
-      const evidence = item.evidence || last.evidence;
-      const detail = node('details');
-      detail.append(node('summary', '查看验收依据'),node('p',evidence.passed === true ? '独立验收通过' : evidence.passed === false ? '独立验收未通过' : '交付依据已保留'));
-      if (evidence.output || evidence.reason || evidence.detail) detail.append(node('p',String(evidence.output || evidence.reason || evidence.detail)));
-      if (item.artifactDigest) detail.append(node('p','受检产物版本 ' + item.artifactDigest.slice(0,12),'muted'));
-      row.append(detail);
+}
+
+function projectPageLink(project) {
+  const link = node('a', project.title, 'project-link');
+  link.href = '#/project/' + encodeURIComponent(project.id);
+  return link;
+}
+
+// The first line of a job's failure in the Owner's words, without the member name and the pointer to raw output.
+function stuckReason(detail) {
+  return humanize(String(detail)).split('\n')[0].replace(/^[^·：]{1,20} · /, '').replace(/原始输出在「后台记录」里。?$/, '').trim();
+}
+
+const jobSteps = ['交代', '执行', '验收测试', '等你验收', '完成'];
+// A shelved job ('closed') never reached 完成, so it gets no step at all rather than a finished bar.
+function jobProgress(state) {
+  if (state === 'closed') return { at: -1, stuck: false, shelved: true };
+  const at = { offered: 0, unverified: 2, review: 3, done: 5 }[state] ?? 1;
+  return { at, stuck: ['blocked', 'interrupted', 'unknown_start'].includes(state), shelved: false };
+}
+
+function pipelineSteps(target, steps, at, stuck) {
+  target.replaceChildren(...steps.map((step, index) => {
+    const item = node('li', undefined, index < at ? 'done' : index === at ? (stuck ? 'current stuck' : 'current') : '');
+    item.append(node('i'), node('span', step));
+    if (index === at && stuck) item.append(node('small', stuck));
+    return item;
+  }));
+  return target;
+}
+
+// The overview carries only the newest deliveries across all projects, so a project page also reads its own.
+// Anything in the overview is newer than anything it left out, so its rows (the freshest) come first.
+const projectDeliveries = new Map();
+const projectDeliveriesMs = 30_000;
+function loadProjectDeliveries(projectId) {
+  const cached = projectDeliveries.get(projectId);
+  if (cached && (cached.loading || Date.now() - cached.at < projectDeliveriesMs)) return;
+  const entry = { at: Date.now(), list: cached?.list ?? [], loading: true };
+  projectDeliveries.set(projectId, entry);
+  const session = generation;
+  request('/v1/engineering?projectId=' + encodeURIComponent(projectId))
+    .then(result => { entry.list = result.deliveries ?? []; })
+    .catch(() => { /* the overview still shows what it has; the next visit retries */ })
+    .finally(() => { entry.loading = false; entry.at = Date.now(); if (session === generation && selectRoute().projectId === projectId) render(); });
+}
+function projectFacts(projectId) {
+  const project = projects().find(item => item.id === projectId);
+  const found = (snapshot.discovery?.projects ?? []).find(item => item.registeredProjectId === projectId);
+  const recent = (snapshot.engineering?.deliveries ?? []).filter(item => item.projectId === projectId);
+  const seen = new Set(recent.map(item => item.reportId));
+  const deliveries = [...recent, ...(projectDeliveries.get(projectId)?.list ?? []).filter(item => !seen.has(item.reportId))];
+  const jobs = (snapshot.team?.jobs ?? []).filter(item => item.projectId === projectId);
+  const brief = (snapshot.briefs?.briefs ?? []).find(item => item.projectId === projectId);
+  const delivery = deliveries[0], job = delivery ? jobs.find(item => item.id === delivery.reportId) : jobs[0];
+  return { project, found, deliveries, delivery, job, brief, title: project?.title ?? projectId };
+}
+
+function deliveryEvidence(item) {
+  const evidence = item.evidence || item.lastAttempt?.evidence;
+  if (!evidence) return null;
+  const detail = node('details');
+  detail.append(node('summary', '验收依据'), node('p', evidence.passed === true ? '独立验收通过' : evidence.passed === false ? '独立验收未通过' : '交付依据已保留'));
+  if (evidence.output || evidence.reason || evidence.detail) detail.append(node('pre', String(evidence.output || evidence.reason || evidence.detail), 'evidence-text'));
+  if (item.artifactDigest) detail.append(node('p', '受检产物版本 ' + item.artifactDigest.slice(0, 12), 'muted'));
+  return detail;
+}
+
+function renderProjectJob({ delivery, job }) {
+  const box = byId('project-job');
+  if (!delivery && !job) { box.replaceChildren(node('p', '还没有工单。跟秘书说要做什么就行。', 'muted')); return; }
+  const goal = delivery?.goal ?? job.goal, state = job?.state ?? delivery.state;
+  const progress = jobProgress(state);
+  // The team job carries the failure in the Owner's words; without one, the delivery's own record says why.
+  const failure = job?.detail || delivery?.waitReason || delivery?.lastAttempt?.evidence?.reason || delivery?.evidence?.reason
+    || delivery?.lastAttempt?.evidence?.output || '';
+  const reason = failure && progress.stuck ? stuckReason(failure) : '';
+  const items = [node('h3', headline(goal, 80))];
+  if (headline(goal, 80) !== goal) { const full = node('details', undefined, 'order-text'); full.append(node('summary', '工单原文'), node('p', goal)); items.push(full); }
+  if (progress.shelved) items.push(node('p', '已搁置，没有验收。', 'muted'));
+  else items.push(pipelineSteps(node('ol', undefined, 'article-pipeline'), jobSteps, progress.at, progress.stuck ? '卡住了' : ''));
+  if (reason) {
+    const stuck = node('div', undefined, 'project-stuck-box');
+    stuck.append(node('p', '卡在：' + reason, 'project-stuck'));
+    const full = humanize(String(failure));
+    if (full.trim() !== reason) { const more = node('details'); more.append(node('summary', '完整原因'), node('pre', full, 'evidence-text')); stuck.append(more); }
+    items.push(stuck);
+  }
+  const facts = node('p', undefined, 'article-meta');
+  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), typeof value === 'string' ? document.createTextNode(value) : value); facts.append(item); };
+  fact('状态', jobStates[state] || deliveryStates[state] || state);
+  fact('牵头', delivery?.leadEmployeeId || job?.employeeId ? employeeLink(delivery?.leadEmployeeId || job.employeeId) : '');
+  fact('QA', delivery?.qaEmployeeId ? employeeLink(delivery.qaEmployeeId) : '');
+  const tool = delivery?.lastAttempt?.agent || job?.runtime;
+  fact('工具', tool ? agents[tool] || tool : '');
+  if (delivery) fact('次数', delivery.attempts + ' / ' + delivery.maxAttempts);
+  if (delivery?.expiresAt != null) fact('授权到', date(delivery.expiresAt));
+  if (delivery?.retryAt != null) fact('下次检查', date(delivery.retryAt));
+  items.push(facts);
+  // Every attempt in order, newest last: what ran, with which tool, and how it ended.
+  const attempts = [...(job?.history ?? []).map(prior => ({ attempt: prior.attempt, tool: prior.runtime, detail: prior.detail }))];
+  const last = delivery?.lastAttempt;
+  if (last) attempts.push({ attempt: last.attempt, tool: last.agent, detail: [last.startedAt ? date(last.startedAt) : '', last.finishedAt ? '— ' + date(last.finishedAt) : '',
+    last.sessionId ? '接着上次的会话' : '从项目状态重新开始'].filter(Boolean).join(' ') });
+  if (attempts.length) {
+    const timeline = node('ol', undefined, 'work-timeline');
+    for (const attempt of attempts) {
+      const step = node('li');
+      step.append(node('span', '第 ' + attempt.attempt + ' 次 · ' + (agents[attempt.tool] || '工具未记录')));
+      if (attempt.detail) step.append(node('p', humanize(String(attempt.detail)).split('\n')[0], 'muted'));
+      timeline.append(step);
     }
-    if (item.overallState === 'waiting_handoff') row.append(node('p','研发已完成，等待移交内容任务。','muted'));
-    if (item.overallState === 'waiting_dependency') row.append(node('p','研发已完成，关联内容任务仍在推进。','muted'));
-    for (const dependency of item.dependencies ?? []) {
-      const step = node('p','内容' + (dependency.stage === 'review' ? '审稿' : '写作') + ' · ' + (dependency.cancellationState === 'cancelled' ? '已安全取消' : dependency.state === 'complete' ? '已完成' : '仍待完成') + ' · ');
-      if (dependency.leadEmployeeId) step.append(employeeLink(dependency.leadEmployeeId));
-      if (dependency.reviewerEmployeeId) { step.append(document.createTextNode(' · 审稿 ')); step.append(employeeLink(dependency.reviewerEmployeeId)); }
-      row.append(step);
-    }
+    const section = node('section', undefined, 'research-section');
+    section.append(node('h3', '执行记录'), timeline);
+    items.push(section);
+  }
+  const evidence = delivery && deliveryEvidence(delivery);
+  if (evidence) items.push(evidence);
+  if (delivery?.overallState === 'waiting_handoff') items.push(node('p', '研发已完成，等交给内容运营。', 'muted'));
+  if (delivery?.overallState === 'waiting_dependency') items.push(node('p', '研发已完成，内容那边还在做。', 'muted'));
+  for (const dependency of delivery?.dependencies ?? []) {
+    const step = node('p', '内容' + (dependency.stage === 'review' ? '审稿' : '写作') + ' · ' + (dependency.cancellationState === 'cancelled' ? '已取消' : dependency.state === 'complete' ? '已完成' : '在做') + ' · ');
+    if (dependency.leadEmployeeId) step.append(employeeLink(dependency.leadEmployeeId));
+    if (dependency.reviewerEmployeeId) step.append(' · 审稿 ', employeeLink(dependency.reviewerEmployeeId));
+    items.push(step);
+  }
+  if (job) { const actions = node('div', undefined, 'job-actions'); actions.append(...jobActions(job)); if (actions.childNodes.length) items.push(actions); }
+  if (delivery || job) items.push(workspaceLink({ taskRef: 'engineering:' + (delivery?.reportId ?? job.id) }, '这张工单的后台记录'));
+  // A refresh redraws the job; folds the Owner opened stay open.
+  const key = delivery?.reportId ?? job.id;
+  const opened = box.dataset.report === key ? new Set([...box.querySelectorAll('details[open] > summary')].map(summary => summary.textContent)) : new Set();
+  box.dataset.report = key;
+  box.replaceChildren(...items);
+  for (const summary of box.querySelectorAll('details > summary')) if (opened.has(summary.textContent)) summary.parentElement.open = true;
+}
+
+// The id keeps two projects with the same title apart, for the thread and for the secretary.
+const projectPrefix = (title, projectId) => '关于项目「' + title + '」（' + projectId + '）：';
+// An unsent instruction belongs to the page it was typed on: moving to another project or idea clears it,
+// so it can never be sent under the wrong name.
+function scopeComposer(formId, sayId, target) {
+  const form = byId(formId);
+  if (form.dataset.target === target) return;
+  form.dataset.target = target;
+  byId(sayId).value = '';
+  delete form.dataset.messagePayload;
+}
+
+function renderProject(projectId) {
+  scopeComposer('project-talk', 'project-say', projectId ?? '');
+  if (projectId) loadProjectDeliveries(projectId);
+  const facts = projectFacts(projectId), { project, found, deliveries, delivery, job, brief, title } = facts;
+  byId('project-title').textContent = title;
+  const meta = byId('project-meta');
+  meta.replaceChildren();
+  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), value); meta.append(item); };
+  if (!project) {
+    fact('', '找不到这个项目。');
+    for (const id of ['project-job', 'project-earlier', 'project-brief', 'project-sessions', 'project-thread']) byId(id).replaceChildren();
+    byId('project-earlier-panel').hidden = byId('project-brief-panel').hidden = byId('project-talk').hidden = true;
+    return;
+  }
+  byId('project-talk').hidden = false;
+  const sessionAt = lastSessionAt(found), tier = projectTier(project, delivery, sessionAt, Date.now());
+  fact('状态', project.departmentStatus?.stoppedAt != null ? '已停止' : tier ? tierLabels[tier] : '安静');
+  fact('目录', found?.workspace ?? project.workspace ?? '');
+  fact('上次会话', sessionAt != null ? date(sessionAt) : '');
+  renderProjectJob(facts);
+
+  const earlier = deliveries.slice(1);
+  byId('project-earlier-panel').hidden = !earlier.length;
+  const opened = new Set([...byId('project-earlier').querySelectorAll('details[open][data-report]')].map(item => item.dataset.report));
+  byId('project-earlier').replaceChildren(...earlier.map(item => {
+    const row = node('details', undefined, 'earlier-job');
+    row.dataset.report = item.reportId;
+    row.open = opened.has(item.reportId);
+    row.append(node('summary', headline(item.goal, 60) + ' · ' + (deliveryStates[item.state] || item.state)
+      + (item.lastAttempt?.finishedAt ? ' · ' + date(item.lastAttempt.finishedAt) : '')));
+    if (headline(item.goal, 60) !== item.goal) row.append(node('p', item.goal));
+    const evidence = deliveryEvidence(item);
+    if (evidence) row.append(evidence);
+    row.append(workspaceLink({ taskRef: 'engineering:' + item.reportId }, '后台记录'));
     return row;
-  }), '暂无工程执行记录。');
+  }));
+
+  byId('project-brief-panel').hidden = !brief;
+  if (brief) {
+    const items = [node('p', briefText(brief))];
+    const due = brief.snapshot.pendingCommitments ?? [];
+    if (due.length) { const list = node('ul'); list.append(...due.map(item => node('li', item.commitmentId + ' · ' + date(item.dueAt) + ' 前'))); items.push(list); }
+    byId('project-brief').replaceChildren(...items);
+  }
+
+  const sessions = byId('project-sessions');
+  const wasOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('details[open]'));
+  sessions.dataset.project = projectId;
+  const next = continuationButton(found);
+  const items = [node('p', found ? continuationText(found.continuation) : '还没有会话', 'muted')];
+  if (next) items.push(next);
+  // The session to continue is above; the others fold away, newest first.
+  const current = found?.continuation?.mode === 'resume' ? found.continuation.sessionId : null;
+  const others = (found?.sessions ?? []).filter(session => session.sessionId !== current);
+  if (others.length) {
+    const more = node('details', undefined, 'project-other-sessions');
+    more.open = wasOpen;
+    more.append(node('summary', '其他会话（' + others.length + '）'));
+    for (const session of others.slice(0, 20)) {
+      const row = node('div', undefined, 'session-row');
+      row.append(node('span', (session.title || '未命名') + ' · ' + agents[session.tool] + ' · ' + date(session.lastActiveAt)));
+      const open = continuationButton(found, session);
+      if (open) { open.classList.add('small'); open.textContent = '续接'; row.append(open); }
+      more.append(row);
+    }
+    items.push(more);
+  }
+  sessions.replaceChildren(...items);
+
+  byId('project-records').onclick = () => openWorkspaceInspector({ projectId }, title + ' · 后台记录');
+  const prefix = projectPrefix(title, projectId);
+  // Messages sent before the id was added name the title only; they still belong here when no other project has it.
+  const legacy = '关于项目「' + title + '」：';
+  const unique = projects().filter(item => item.title === title).length === 1;
+  const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith(prefix) || unique && message.text.startsWith(legacy)).slice(-3);
+  byId('project-thread').replaceChildren(...said.map(message => {
+    const turn = node('div', undefined, 'article-turn');
+    turn.append(node('p', message.text.slice(message.text.startsWith(prefix) ? prefix.length : legacy.length), 'mine'));
+    if (message.state === 'thinking') turn.append(node('p', '秘书在处理…', 'muted'));
+    else if (message.reply) turn.append(markdown(message.reply, 'theirs'));
+    return turn;
+  }));
+  const state = job?.state ?? delivery?.state;
+  const chips = state === 'review' ? ['验收通过', '退回，因为']
+    : jobProgress(state).stuck ? ['查清卡住的原因，修好后继续'] : ['running', 'queued', 'awaiting_resource'].includes(state) ? ['现在做到哪了？'] : ['接着推进：'];
+  chips.push('先停一停');
+  byId('project-chips').replaceChildren(...chips.map(words => button(words, () => {
+    const say = byId('project-say');
+    say.value = say.value.trim() ? say.value.trim() + '；' + words : words;
+    say.focus();
+  }, 'secondary small')));
+  pollSecretary();
 }
 
 function channelOperatorLine(item) {
@@ -1545,7 +2402,7 @@ function renderOperations(channel) {
   byId('channels').append(addChannel);
   byId('channel-title').textContent = channels[channel].title + '流水线';
   byId('ops-workspace-links').replaceChildren(...projects().filter(project=>project.departmentStatus?.department==='operations')
-    .map(project=>workspaceLink({projectId:project.id},project.title+' · 材料与会话')));
+    .map(project=>workspaceLink({projectId:project.id},project.title+' · 后台记录')));
   const windows = channel === 'wechat' ? snapshot.operations?.reviews ?? [] : [];
   fill('article-windows', windows.map(item => {
     const row = entry(item.articleId + ' · ' + (item.windowLabel || item.hours + ' 小时'),
@@ -1558,11 +2415,7 @@ function renderOperations(channel) {
   const topics = channel === 'wechat' ? latestBy(delivered.filter(report => report.department === 'operations'
     && report.factKey.startsWith('wechat-topics-')), report => report.reportId).sort((a, b) => b.createdAt - a.createdAt) : [];
   fill('topic-pool', topics.slice(0, 3).map(report => {
-    const row = reportCard(report, true);
-    const round=snapshot.operations?.topicRounds?.find(item => item.reportId === report.reportId);
-    row.append(channelOperatorLine(round));
-    if(round?.taskRef)row.append(workspaceLink({taskRef:round.taskRef},'选题材料与会话'));
-    return row;
+    return topicReportCard(report);
   }), '暂无选题。');
   const operations = channel === 'wechat' ? snapshot.operations : null;
   const jobStates = { pending: '等待处理', running: '进行中', waiting: '等待额度恢复', blocked: '需要处理', complete: '已完成审稿' };
@@ -1570,27 +2423,40 @@ function renderOperations(channel) {
     const finalizing = item.reason === 'review_finalization';
     const reason = finalizing ? '审稿结论已保留'
       : item.reason === 'project_suspended' ? '等待项目恢复推进' : item.reason;
-    const row = entry(item.title || projectName(item.projectId), (item.stage === 'review' ? '独立审稿' : '写稿')
-      + ' · ' + (finalizing ? '等待完成审稿后续处理' : jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
-      + (item.retryAt ? ' · 下次 ' + date(item.retryAt) : '') + (reason ? ' · ' + reason : ''));
-    const review = operations.contentReviews?.find(review => review.draftId === item.draftId);
+    // The title opens the article page, which holds the text, the review and the records; the row says only where it is.
+    const row = node('div', undefined, 'entry ops-work-row' + (item.state === 'blocked' ? ' stuck' : ''));
+    const title = node('a', item.title || projectName(item.projectId), 'ops-work-title');
+    title.href = '#/article/' + encodeURIComponent(item.draftId);
+    row.append(title, node('p', (item.stage === 'review' ? '审稿' : '写稿') + ' · '
+      + (finalizing ? '等待完成审稿后续处理' : jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
+      + (item.retryAt ? ' · 下次 ' + date(item.retryAt) : ''), 'muted'));
+    if (reason) row.append(node('p', humanize(reason), 'ops-work-reason'));
     const assigned = item.stage === 'review' ? item.reviewerEmployeeId : item.leadEmployeeId;
-    if (assigned) { const member = node('p',item.stage === 'review' ? '审稿成员 · ' : '牵头作者 · '); member.append(employeeLink(assigned)); row.append(member); }
-    if (item.actualRuntime) row.append(node('p','实际工具 · ' + (agents[item.actualRuntime] || item.actualRuntime),'muted'));
-    if (item.stage === 'review' || item.state === 'blocked') row.append(articleReader(item.draftId));
-    row.append(workspaceLink({taskRef:'draft:'+item.draftId},'工单材料与会话'));
-    if (review?.result?.summary) row.append(node('p', review.result.summary, 'muted'));
+    if (assigned) { const member = node('p',item.stage === 'review' ? '审稿 · ' : '执笔 · ','muted'); member.append(employeeLink(assigned)); row.append(member); }
     if (item.state === 'blocked') row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
       + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId, checked: true }))));
     return row;
   }), '暂无进行中的内容。');
+  // Every article the team wrote, newest first; each opens on its own reading page.
+  const draftStates = { written: '已写完', queued: '排队写稿', running: '写稿中', failed: '没写成' };
+  fill('ops-drafts', (operations?.drafts ?? []).map(item => {
+    const facts = articleFacts(item.directiveId), progress = articleProgress(facts, item.state === 'written');
+    const card = node('a', undefined, 'draft-tile' + (progress.stuck ? ' stuck' : ''));
+    card.href = '#/article/' + encodeURIComponent(item.directiveId);
+    const bar = node('span', undefined, 'draft-steps');
+    articleSteps.forEach((step, index) => bar.append(node('i', '', index < progress.at ? 'done' : index === progress.at ? 'current' : '')));
+    card.append(node('strong', facts.title), bar,
+      node('small', (progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : articleSteps[Math.min(progress.at, 6)] + (progress.at >= 7 ? ' · 已完成' : ''))
+        + ' · ' + (draftStates[item.state] ?? item.state) + ' · ' + date(item.finishedAt ?? item.startedAt)));
+    return card;
+  }), '还没有稿件。');
   const phases = { waiting_review: '等待独立审稿', awaiting_upload_approval: '审稿通过，等待上传确认', uploading_draft: '正在上传草稿',
     draft_uploaded: '已进入公众号草稿箱', public_published: '已关联公开文章', held: '暂缓上传', failed: '上传失败' };
   fill('ops-publications', (operations?.publications ?? []).map(item => {
     const draft = operations.drafts?.find(draft => draft.directiveId === item.draftId);
     const row = entry(projectName(item.projectId) + ' · ' + (draft?.detail || item.draftId), phases[item.phase] || item.state);
     row.append(channelOperatorLine(item));
-    row.append(articleReader(item.draftId), workspaceLink({taskRef:'draft:'+item.draftId},'稿件材料与会话'));
+    row.append(articleReader(item.draftId, draft?.detail), workspaceLink({taskRef:'draft:'+item.draftId},'后台记录'));
     const review = operations.contentReviews?.find(review => review.draftId === item.draftId && review.state === 'passed');
     if (review) row.append(node('p', '审稿通过 · ' + (agents[review.agent] || review.agent) + ' · ' + date(review.finishedAt), 'muted'));
     if (item.publicArticle?.evidenceAssurance) row.append(node('p', item.publicArticle.articleId + ' · ' + date(item.publicArticle.publishedAt)
@@ -1682,7 +2548,6 @@ function labForm(title, label, submit) {
 async function loadLabDetail(ideaId, force = false) {
   if (!force && labDetailTask?.id === ideaId) return labDetailTask.promise;
   const session = generation; labRequestedId = ideaId;
-  byId('lab-detail').hidden = false;
   if (!labDetail || labDetail.id !== ideaId) byId('lab-detail').replaceChildren(node('p','正在读取探索记录…','muted'));
   const task = request('/v1/lab/ideas/' + encodeURIComponent(ideaId)).then(detail => {
     if (session !== generation || selectRoute().ideaId !== ideaId) return;
@@ -1705,25 +2570,59 @@ function updateLabStaleness() {
     + (stale ? ' · 记录已有更新，请先打开最新版本。' : ' · 操作绑定此版本');
   for (const fieldset of byId('lab-detail').querySelectorAll('fieldset[data-version-sensitive]')) fieldset.disabled = stale || fieldset.dataset.pending === 'true';
 }
+// 想法 → 调研 → 验证 → 等你决定 → 结果: where an idea is, from its recorded phase only.
+const labSteps = ['想法', '调研', '验证', '等你决定', '结果'];
+const labOutcomes = { parked: '暂存', discarded: '放弃', converted: '已立项' };
+function labStage(idea) {
+  const phase = idea.phase || idea.state || (idea.convertedProjectId ? 'converted' : 'captured');
+  const at = Object.hasOwn(labOutcomes, phase) ? 4 : ['conclusion','stopped','proposed'].includes(phase) ? 3
+    : ['review','prototype','validation'].includes(phase) || phase === 'research' && idea.mode === 'validation' ? 2 : phase === 'research' ? 1 : 0;
+  return { phase, at, wait: idea.waitReason ? labWaits[idea.waitReason] || '等待条件满足' : '' };
+}
+function labRow(idea) {
+  const { phase, at, wait } = labStage(idea);
+  const row = node('div', undefined, 'lab-row'); row.dataset.ideaId = idea.id;
+  const main = node('div'), title = node('h3'), link = node('a', idea.text, 'project-link');
+  link.href = '#/lab/' + idea.id; title.append(link);
+  const line = node('p', Object.hasOwn(labOutcomes, phase) ? labOutcomes[phase] : labPhaseText(idea), 'muted');
+  if (idea.employeeId) line.append(' · ', employeeLink(idea.employeeId));
+  if (idea.reviewAt) line.append(' · 复查 ' + date(idea.reviewAt));
+  line.append(' · ' + date(idea.updatedAt ?? idea.createdAt));
+  main.append(title, line);
+  if (wait) main.append(node('p', wait, 'project-stuck'));
+  const bar = node('span', undefined, 'draft-steps lab-progress');
+  labSteps.forEach((step, index) => bar.append(node('i', '', index < at ? 'done' : index === at ? (wait ? 'current stuck' : 'current') : '')));
+  row.append(main, bar);
+  return row;
+}
 function renderLab(ideas) {
-  const buckets = {ideas:[], 'lab-research':[], 'lab-validation':[], 'lab-decisions':[], 'lab-parked':[]};
-  for (const idea of ideas) {
-    const phase = idea.phase || idea.state || (idea.convertedProjectId ? 'converted' : 'captured');
-    const target = ['parked','discarded','converted'].includes(phase) ? 'lab-parked' : ['conclusion','stopped','proposed'].includes(phase)
-      ? 'lab-decisions' : ['review','prototype','validation'].includes(phase) || phase==='research' && idea.mode==='validation' ? 'lab-validation' : phase === 'research' ? 'lab-research' : 'ideas';
-    const card = entry(idea.text,labPhaseText(idea),'card'); card.dataset.ideaId = idea.id;
-    if (idea.employeeId) card.append(employeeLink(idea.employeeId));
-    if (idea.waitReason) card.append(node('p',labWaits[idea.waitReason] || '等待条件满足；查看记录了解原因。','muted'));
-    if (idea.reviewAt) card.append(node('p','复查 ' + date(idea.reviewAt),'muted'));
-    const link = node('a','打开记录与操作'); link.href = '#/lab/' + idea.id; card.append(link); buckets[target].push(card);
+  const ideaId = selectRoute().ideaId;
+  byId('lab-home').hidden = Boolean(ideaId);
+  byId('lab-page').hidden = !ideaId;
+  if (ideaId) byId('page-subtitle').textContent = '';
+  const groups = { decide: [], moving: [], fresh: [], done: [] };
+  const byNewest = (a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
+  for (const idea of [...ideas].sort(byNewest)) {
+    const { at } = labStage(idea);
+    groups[at === 4 ? 'done' : at === 3 ? 'decide' : at === 0 ? 'fresh' : 'moving'].push(labRow(idea));
   }
-  for (const [id,items] of Object.entries(buckets)) fill(id,items,({ideas:'暂无想法。','lab-research':'暂无调研。',
-    'lab-validation':'暂无验证。','lab-decisions':'暂无待决定的想法。','lab-parked':'暂无暂存或归档想法。'})[id]);
+  const list = [];
+  for (const [key, label] of [['decide', '等你决定'], ['moving', '在做'], ['fresh', '想法']]) {
+    if (!groups[key].length) continue;
+    list.push(node('h2', label + ' · ' + groups[key].length, 'lab-group'), ...groups[key]);
+  }
+  if (groups.done.length) {
+    const opened = byId('ideas').querySelector('details.lab-done')?.open ?? false;
+    const done = node('details', undefined, 'lab-done'); done.open = opened;
+    done.append(node('summary', '暂存与归档 · ' + groups.done.length), ...groups.done);
+    list.push(done);
+  }
+  fill('ideas', list, '暂无想法。');
   renderDepartmentTeam('lab-team','lab');
   const eligible = authorizedLabProjects();
-  byId('lab-access').textContent = !snapshot.lab ? '实验室执行接口尚未接入。可以保留已记录的想法。'
-    : !eligible.length ? '还没有已授权的实验室项目。可以先记下想法；跟秘书明确项目目标并完成授权后，再配置预算和发起探索。'
-    : '探索仅使用已授权实验室项目的额度。原型另需研发项目授权；既有项目承诺继续按原优先级推进。';
+  byId('lab-access').textContent = !snapshot.lab ? '实验室执行未接入' : !eligible.length ? '还没有授权的实验室项目' : '';
+  if (snapshot.lab && !eligible.length) { const link = node('a', '去设置'); link.href = '#/settings/lab'; byId('lab-access').append(' · ', link); }
+  byId('lab-access').hidden = Boolean(snapshot.lab && eligible.length);
   byId('idea-form').querySelector('button').disabled = !snapshot.lab;
   byId('lab-summary').textContent = '共 ' + ideas.length + ' 个想法 · 已转入项目 ' + ideas.filter(idea => idea.state === 'converted' || idea.convertedProjectId).length + ' 个';
   byId('lab-policy-form').hidden = !snapshot.lab || !eligible.length;
@@ -1734,10 +2633,34 @@ function renderLab(ideas) {
   fill('lab-policies',(snapshot.lab?.policies ?? []).map(policy => entry(projectName(policy.projectId),
     '本周已使用或预留 ' + policy.usedThisWeek + ' / ' + policy.weeklyUnits + ' 单位 · 同时执行 ' + policy.active + ' / ' + policy.maxConcurrent
     + (policy.authorized ? '' : ' · 项目授权当前不可用'))),'尚未配置实验室预算。');
-  const ideaId = selectRoute().ideaId;
-  byId('lab-detail').hidden = !ideaId;
   if (ideaId && labDetail?.id !== ideaId && labRequestedId !== ideaId) void loadLabDetail(ideaId);
   if (ideaId && labDetail?.id === ideaId) updateLabStaleness();
+  if (ideaId) renderLabTalk(ideas.find(idea => idea.id === ideaId) ?? (labDetail?.id === ideaId ? labDetail : null));
+}
+
+const labPrefix = idea => '关于想法「' + headline(idea.text, 40) + '」（' + idea.id + '）：';
+function renderLabTalk(idea) {
+  scopeComposer('lab-talk', 'lab-say', idea?.id ?? '');
+  byId('lab-talk').hidden = !idea;
+  if (!idea) { byId('lab-thread').replaceChildren(); return; }
+  const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith('关于想法「') && message.text.includes('（' + idea.id + '）：')).slice(-3);
+  byId('lab-thread').replaceChildren(...said.map(message => {
+    const turn = node('div', undefined, 'article-turn');
+    const marker = '（' + idea.id + '）：';
+    turn.append(node('p', message.text.slice(message.text.indexOf(marker) + marker.length), 'mine'));
+    if (message.state === 'thinking') turn.append(node('p', '秘书在处理…', 'muted'));
+    else if (message.reply) turn.append(markdown(message.reply, 'theirs'));
+    return turn;
+  }));
+  const { phase, at } = labStage(idea);
+  const chips = at === 0 ? ['调研一下：'] : at === 3 ? ['转成项目', '再验证一下'] : at === 4 ? (phase === 'converted' ? [] : ['恢复这个想法']) : ['现在进展如何？'];
+  if (at < 4) chips.push('先放着', '放弃');
+  byId('lab-chips').replaceChildren(...chips.map(words => button(words, () => {
+    const say = byId('lab-say');
+    say.value = say.value.trim() ? say.value.trim() + '；' + words : words;
+    say.focus();
+  }, 'secondary small')));
+  pollSecretary();
 }
 
 async function applyLab(path, payload, message, ideaId) {
@@ -1753,13 +2676,25 @@ function reportList(title, values, render = value => node('li',value)) {
   return section;
 }
 function renderLabDetail(detail) {
-  const panel = byId('lab-detail'); panel.replaceChildren(); panel.hidden = false;
-  const header = node('div',undefined,'card-head'); header.append(node('h2',detail.text),actionButton('打开最新版本', () => loadLabDetail(detail.id,true)));
-  const version = node('p',undefined,'muted'); version.id = 'lab-view-version'; panel.append(header,version);
+  const target = byId('lab-detail'), wasOpen = target.dataset.idea === detail.id && Boolean(target.querySelector('details.lab-manual[open]'));
+  target.dataset.idea = detail.id; target.hidden = false;
+  const panel = document.createDocumentFragment();
+  const { phase, at, wait } = labStage(detail);
+  const header = node('header', undefined, 'article-top');
+  header.append(node('h2', detail.text));
+  const meta = node('p', undefined, 'article-meta');
+  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), value); meta.append(item); };
+  fact('阶段', Object.hasOwn(labOutcomes, phase) ? labOutcomes[phase] : labPhaseText(detail));
+  if (detail.employeeId) fact('牵头', employeeLink(detail.employeeId));
+  fact('记录于', date(detail.createdAt));
+  if (detail.reviewAt) fact('复查', date(detail.reviewAt));
+  if (detail.convertedProjectId) { const link = node('a', projectName(detail.convertedProjectId)); link.href = '#/project/' + encodeURIComponent(detail.convertedProjectId); fact('项目', link); }
+  header.append(meta, pipelineSteps(node('ol', undefined, 'article-pipeline'), at === 4 ? [...labSteps.slice(0, 4), labOutcomes[phase]] : labSteps, at === 4 ? 5 : at, wait));
+  panel.append(header);
+  if (detail.condition) panel.append(entry('恢复条件', detail.condition));
   const runs = detail.explorations ?? [], latest = (detail.reports ?? []).find(report => report.id === detail.latestReportId);
-  panel.append(node('p',labPhaseText(detail) + ' · 记录于 ' + date(detail.createdAt),'muted'));
-  panel.append(workspaceLink({ideaId:detail.id},'想法材料与会话'));
-  if (detail.condition || detail.reviewAt) panel.append(entry('复查约定', [detail.condition,detail.reviewAt ? date(detail.reviewAt) : ''].filter(Boolean).join(' · ')));
+  if (!runs.length && !(detail.reports ?? []).length) panel.append(node('p', '还没开始调研。跟秘书说要查什么就行。', 'muted lab-empty'));
+  const reconciles = [];
   for (const run of runs) {
     const section = node('section',undefined,'exploration-record');
     section.append(node('h3',run.question),node('p','验收 · ' + run.criteria),node('p','停止条件 · ' + run.spec.stopCondition,'muted'));
@@ -1786,7 +2721,7 @@ function renderLabDetail(detail) {
         reconcile.field('实际消耗单位','usedUnits','number','0',{required:true,min:0,max:run.max_units});
         reconcile.field('退出核对依据（进程、日志或主机核对结果）','evidence','textarea','',{required:true,maxLength:4000});
         reconcile.field('我已确认这个执行进程停止','stopped','checkbox',false,{required:true});
-        section.append(reconcile.form);
+        reconciles.push(reconcile.form);
       }
     }
     section.append(timeline); panel.append(section);
@@ -1809,15 +2744,24 @@ function renderLabDetail(detail) {
   if (detail.observations?.length) panel.append(reportList('新增证据',detail.observations,observation => {
     const item = node('li',observation.summary); item.append(node('p',date(observation.createdAt) + (observation.satisfiedCondition ? ' · 已核对条件：' + observation.satisfiedCondition : ''),'muted')); return item;
   }));
-  renderLabStart(panel,detail);
-  renderLabDecisions(panel,detail,latest);
+  // Decisions go through the secretary; the forms stay for the Owner who wants to fill them in himself.
+  const manual = node('details', undefined, 'lab-manual'); manual.open = wasOpen;
+  const version = node('p',undefined,'muted'); version.id = 'lab-view-version';
+  manual.append(node('summary', '自己填表'), version, actionButton('打开最新版本', () => loadLabDetail(detail.id,true), 'secondary small'), ...reconciles);
+  renderLabStart(manual,detail);
+  renderLabDecisions(manual,detail,latest);
+  panel.append(manual);
+  const records = node('p', undefined, 'topics-records-line'); records.append(workspaceLink({ideaId:detail.id},'后台记录'));
+  panel.append(records);
+  target.replaceChildren(panel);
   updateLabStaleness();
+  renderLabTalk(detail);
 }
 
 function renderLabStart(panel, detail) {
   if (!['captured','triaged','proposed'].includes(detail.state) || detail.explorations.some(run => run.stopped_at == null && run.finished_at == null)) return;
   const policies = (snapshot.lab?.policies ?? []).filter(policy => policy.authorized);
-  if (!policies.length) { panel.append(node('p','开始探索前，请在下方为已授权的实验室项目配置预算。','muted')); return; }
+  if (!policies.length) { panel.append(node('p','还没有实验室预算，先在实验室页底部配置。','muted')); return; }
   const start = labForm('授权有限探索','按此范围开始探索', async form => {
     const fields = form.elements, mode = fields.mode.value;
     const payload = {ideaId:detail.id,expectedVersion:detail.version,projectId:fields.projectId.value,
@@ -1957,7 +2901,7 @@ function renderSettings() {
     row.append(button('移除', () => saveRoots(settings.roots.filter(item => item !== root), '已移除 ' + root + '。')));
     return row;
   }), '还没有添加文件夹。点「添加文件夹」选一个放代码的文件夹。');
-  fill('attention', policy ? [entry('下次汇报', date(policy.nextAt))] : [], '尚未设置汇报节奏。');
+  fill('attention', policy ? [entry('下次汇报', date(policy.nextAt))] : [], '');
   attentionForm.hidden = !projects().some(project => project.state !== 'draft');
   const schedule = snapshot.secretary?.schedule;
   const policyKey = JSON.stringify({ policy: policy ? { ...policy, nextAt: undefined } : null, schedule });
@@ -2064,7 +3008,8 @@ function renderProjectWorkspaces() {
     const path=record ? record.canonicalPath : (defaults?.configuredPath || project.workspace || '');
     const item=entry(project.title,(record && !record.available ? '文件夹现在打不开 · ' : '')
       +(path || (kind==='code' ? '还没有目录' : '第一次干活时 Perpetua 自动准备')));
-    const actions=node('div',undefined,'actions');actions.append(workspaceLink({projectId:project.id},'材料与会话'));
+    if(kind==='code') item.querySelector('h3').replaceChildren(projectPageLink(project));
+    const actions=node('div',undefined,'actions');
     if(kind!=='code') {
       const change=node('button','换文件夹','secondary small');change.type='button';
       change.onclick=()=>{workspaceEditing=project.id;workspaceFormSnapshot=undefined;renderProjectWorkspaces();
@@ -2083,8 +3028,8 @@ function renderProjectWorkspaces() {
     }));
     return found;
   });
-  fill('project-workspace-list',[...of(['code']).map(row),...quiet],'还没有代码项目。添加一个放代码的文件夹，或者跟秘书说一声就能建。');
-  fill('content-workspace-list',of(['content']).map(row),'还没有内容运营项目。跟秘书说一声就能建。');
+  fill('project-workspace-list',[...of(['code']).map(row),...quiet],'还没有代码项目。添加一个放代码的文件夹。');
+  fill('content-workspace-list',of(['content']).map(row),'还没有内容运营项目。');
   const labs=of(['lab','research']).map(row);
   if(!labs.length) {
     const empty=entry('研究资料文件夹','未设置');empty.classList.add('root-row');
@@ -2294,7 +3239,7 @@ function renderRoles(roster) {
   }), '暂无可配置的步骤。');
 }
 
-const callDepartmentNames = { secretary: '秘书', engineering: '研发部', operations: '运营部' };
+const callDepartmentNames = { secretary: '秘书', engineering: '研发部', operations: '运营部', lab: '实验室' };
 
 function renderCallLimits(roster) {
   if (!roster?.callLimits) return fill('call-limits', [], '调用上限尚未接入。');
@@ -2328,15 +3273,18 @@ function renderCallLimits(roster) {
 function renderSkills() {
   const catalog = snapshot.skills;
   byId('skills-rescan').hidden = !catalog;
-  if (!catalog) return fill('skill-list', [], 'Skills 扫描尚未接入。');
-  byId('skills-dir').textContent = catalog.directory;
+  if (!catalog) return fill('skill-list', [], 'Skills 尚未接入。');
+  const usable = catalog.skills.filter(skill => !skill.problem).length;
+  byId('skills-summary').textContent = catalog.skills.length ? usable + ' 个可用 · 员工执行时按需调用' : '';
   fill('skill-list', catalog.skills.map(skill => {
-    const entry = node('div', undefined, 'entry');
-    entry.append(node('h3', skill.name));
-    if (skill.description) entry.append(node('p', skill.description.length > 160 ? skill.description.slice(0, 160) + '…' : skill.description, 'skill-desc'));
-    if (skill.problem) entry.append(node('p', skill.problem, 'agent-warn'));
-    return entry;
-  }), '这个目录里还没有 skill。');
+    const card = node('article', undefined, 'skill-card' + (skill.problem ? ' broken' : ''));
+    const head = node('div', undefined, 'skill-head');
+    head.append(node('span', (skill.name.match(/[A-Za-z0-9\u4e00-\u9fff]/)?.[0] ?? '·').toUpperCase(), 'skill-mark'), node('h3', skill.name));
+    card.append(head);
+    if (skill.description) { const desc = node('p', skill.description, 'skill-desc'); desc.title = skill.description; card.append(desc); }
+    if (skill.problem) card.append(node('p', skill.problem, 'agent-warn'));
+    return card;
+  }), '还没有 skill。');
 }
 
 byId('skills-rescan').onclick = async () => {
@@ -2368,7 +3316,7 @@ byId('quota-refresh').onclick = async () => {
 function bindForm(id, submit) {
   byId(id).addEventListener('submit', async event => {
     event.preventDefault();
-    const form = event.currentTarget, submitButton = form.querySelector('button');
+    const form = event.currentTarget, submitButton = form.querySelector('button:not([type="button"])');
     const session = generation;
     submitButton.disabled = true;
     try { await submit(form, session); }
@@ -2469,6 +3417,68 @@ bindForm('secretary-form', async (form, session) => {
   const result = await post('/v1/secretary/messages', { text,messageId });
   if (session !== generation) return;
   form.reset();
+  delete form.dataset.messagePayload;
+  snapshot.secretaryChat = { messages: result.messages };
+  render();
+});
+
+// What the Owner says about an article goes to the secretary as an ordinary message naming the article; she decides what to do.
+bindForm('article-form', async (form, session) => {
+  const say = byId('article-say').value.trim();
+  if (!say && !articleQuote) return;
+  const { title } = articleFacts(selectRoute().draftId);
+  const text = articlePrefix(title) + (articleQuote ? '「' + articleQuote + '」' : '') + say;
+  const messageId = stableRequestId(form, { text }, 'message');
+  const result = await post('/v1/secretary/messages', { text, messageId });
+  if (session !== generation) return;
+  byId('article-say').value = '';
+  articleQuote = '';
+  delete form.dataset.messagePayload;
+  snapshot.secretaryChat = { messages: result.messages };
+  render();
+});
+
+// Picking a topic is said to the secretary in plain words, like every other decision.
+bindForm('topics-talk', async (form, session) => {
+  const text = byId('topics-say').value.trim();
+  if (!text) return;
+  const messageId = stableRequestId(form, { text }, 'message');
+  const result = await post('/v1/secretary/messages', { text, messageId });
+  if (session !== generation) return;
+  byId('topics-say').value = '';
+  delete form.dataset.messagePayload;
+  snapshot.secretaryChat = { messages: result.messages };
+  notice('已交给秘书。');
+  render();
+  pollSecretary();
+});
+
+// What the Owner says about a project goes to the secretary naming the project; she decides what to do.
+bindForm('project-talk', async (form, session) => {
+  const say = byId('project-say').value.trim();
+  if (!say) return;
+  const projectId = selectRoute().projectId;
+  const text = projectPrefix(projectFacts(projectId).title, projectId) + say;
+  const messageId = stableRequestId(form, { text }, 'message');
+  const result = await post('/v1/secretary/messages', { text, messageId });
+  if (session !== generation) return;
+  byId('project-say').value = '';
+  delete form.dataset.messagePayload;
+  snapshot.secretaryChat = { messages: result.messages };
+  render();
+});
+
+// What the Owner says about an idea goes to the secretary naming the idea; she starts, stops or converts it.
+bindForm('lab-talk', async (form, session) => {
+  const say = byId('lab-say').value.trim();
+  const ideaId = selectRoute().ideaId;
+  const idea = (snapshot.lab?.ideas ?? []).find(item => item.id === ideaId) ?? (labDetail?.id === ideaId ? labDetail : null);
+  if (!say || !idea) return;
+  const text = labPrefix(idea) + say;
+  const messageId = stableRequestId(form, { text }, 'message');
+  const result = await post('/v1/secretary/messages', { text, messageId });
+  if (session !== generation) return;
+  byId('lab-say').value = '';
   delete form.dataset.messagePayload;
   snapshot.secretaryChat = { messages: result.messages };
   render();
@@ -2610,7 +3620,7 @@ byId('disconnect').onclick = () => {
   token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; articleDraft = undefined; failed = false;
   workspaceFormSnapshot=undefined;workspaceInspector=undefined;workspaceReadSequence++;
   teamProfileId = undefined; teamRenderKey = undefined; labDetail = undefined; labDetailTask = undefined;
-  labDetailKey = undefined; labRequestedId = undefined; labCapture = undefined; employeeMemoryKey = undefined; employeeMemories.clear(); employeeMemoryRequests.clear();
+  labDetailKey = undefined; labRequestedId = undefined; labCapture = undefined; employeeMemoryKey = undefined; employeeMemories.clear(); employeeMemoryRequests.clear(); projectDeliveries.clear();
   clearTimeout(chatPoll);
   chatPoll = undefined;
   ownText.clear();
@@ -2620,12 +3630,12 @@ byId('disconnect').onclick = () => {
   byId('connect').hidden = false;
   for (const form of document.querySelectorAll('#workspace form')) { form.reset(); for (const key of Object.keys(form.dataset)) delete form.dataset[key]; for(const button of form.querySelectorAll('button')) button.disabled=false; }
   delete byId('team-defaults').dataset.dirty; delete byId('role-defaults').dataset.dirty;
-  for (const id of ['settings-team-list','team-defaults','role-defaults','team-memory-list','employee-memory-list','employee-review-work','employee-transfer-work',
+  for (const id of ['settings-team-list','employee-status-actions','team-defaults','role-defaults','team-memory-list','employee-memory-list','employee-review-work','employee-transfer-work',
     'employee-workspace-summary','ops-workspace-links','project-workspace-current','project-workspace-list','project-workspace-project','workspace-inspector-content',
-    'dev-team','ops-team','lab-team','lab-detail','lab-policies','lab-access','lab-policy-project','lab-research','lab-validation','lab-decisions','lab-parked']) byId(id).replaceChildren();
+    'dev-team','ops-team','lab-team','lab-detail','lab-policies','lab-access','lab-policy-project','lab-thread','lab-chips']) byId(id).replaceChildren();
   delete byId('employee-review-work').dataset.employee;
   delete byId('employee-transfer-work').dataset.employee;
-  for (const id of ['team-list', 'employee-title', 'employee-description', 'employee-jobs', 'assignment-project', 'dev-team-jobs', 'secretary-feed', 'secretary-memory', 'notification-deliveries', 'topic-pool', 'today', 'running', 'projects', 'idle-list', 'quiet-list', 'dev-summary', 'dev-rules', 'engineering-deliveries', 'engineering-project', 'ops-work', 'ops-publications', 'article-link-draft', 'channels',
+  for (const id of ['team-list', 'employee-title', 'employee-description', 'employee-jobs', 'secretary-feed', 'secretary-memory', 'notification-deliveries', 'topic-pool', 'today', 'running', 'projects', 'idle-list', 'quiet-list', 'dev-summary', 'dev-rules', 'engineering-project', 'ops-work', 'ops-publications', 'article-link-draft', 'channels',
     'ops-pending', 'fixture-pending', 'published', 'reach', 'article-windows', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'call-limits', 'machine-status', 'publish-hosts',
     'wechat-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'idle-summary', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
@@ -2678,11 +3688,18 @@ renderSecretaryPanel();
 window.addEventListener('hashchange', () => {
   if (!token || byId('workspace').hidden) return;
   const shown = byId('page-title').dataset.page;
+  if (shown === 'secretary') secretaryLeft = { y: window.scrollY, latest: (snapshot.secretaryChat?.messages ?? []).at(-1)?.id ?? null };
   render();
   const { page } = selectRoute();
   // Moving to another page puts focus on its title for screen readers; switching settings tabs keeps it on the tab.
-  if (page !== shown) byId('page-title').focus();
-  if (['dev', 'settings'].includes(page)) void refreshDiscovery();
+  if (page !== shown || ['article', 'topics'].includes(page)) {
+    byId('page-title').focus();
+    // Pages share one scroll; a new page starts at its top. The conversation keeps the reading position,
+    // unless a newer message arrived meanwhile, then it opens on the latest turn.
+    const latest = (snapshot.secretaryChat?.messages ?? []).at(-1)?.id ?? null;
+    window.scrollTo(0, page !== 'secretary' ? 0 : secretaryLeft && secretaryLeft.latest === latest ? secretaryLeft.y : document.documentElement.scrollHeight);
+  }
+  if (['dev', 'settings', 'project'].includes(page)) void refreshDiscovery();
 });
 window.addEventListener('focus', () => { if (!byId('workspace').hidden) void refresh(); });
 setInterval(() => { if (!byId('workspace').hidden) void refresh(); }, 30_000);

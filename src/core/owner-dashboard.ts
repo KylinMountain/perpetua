@@ -8,7 +8,7 @@ export function serveOwnerDashboard(path: string, response: ServerResponse): boo
   const content = readFileSync(new URL('../../web/owner/' + resource[1], import.meta.url));
   response.writeHead(200, { 'Content-Type': `${resource[0]}; charset=utf-8`, 'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" });
+    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" });
   response.end(content);
   return true;
 }

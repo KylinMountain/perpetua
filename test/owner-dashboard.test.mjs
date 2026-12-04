@@ -20,7 +20,7 @@ test('workbench controls have unique DOM targets and preserve legacy employee li
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match=>match[1]);
   assert.equal(new Set(ids).size,ids.length,'duplicate IDs would route Owner actions to the wrong control');
   const dynamicIds = new Set(['lab-view-version']);
-  for (const [,id] of source.matchAll(/\bbyId\('([^']+)'\)/g)) assert.ok(ids.includes(id) || dynamicIds.has(id),'missing control: ' + id);
+  for (const [,id] of source.matchAll(/\b(?:byId|bindForm)\('([^']+)'/g)) assert.ok(ids.includes(id) || dynamicIds.has(id),'missing control: ' + id);
   const sidebar = html.match(/<nav class="sidebar"[\s\S]*?<\/nav>/)[0];
   assert.equal(sidebar.includes('href="#/employees"'),false);
   assert.ok(html.includes('href="#/settings/team"'));
@@ -298,7 +298,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   assert.deepEqual(errors, []);
 });
 
-test('Owner manages the default team in Settings, directly assigns a named employee and preserves delivery review', { skip: !playwrightModule }, async t => {
+test('Owner manages the default team in Settings, sees a named employee work and preserves delivery review', { skip: !playwrightModule }, async t => {
   const { chromium } = await import(playwrightModule);
   const { EngineeringDelivery } = await import('../dist/core/engineering-delivery.js');
   const { EngineeringPatrol } = await import('../dist/core/engineering.js');
@@ -344,19 +344,14 @@ test('Owner manages the default team in Settings, directly assigns a named emplo
   await page.getByRole('button',{name:'保存成员档案'}).click();
   await page.locator('#settings-team-list').getByRole('link',{name:'小林',exact:true}).click();
   await page.locator('#employee-title').getByText('小林',{exact:true}).waitFor();
-  await page.locator('#assignment-project').selectOption('demo');
-  await page.getByLabel('验收后写稿').selectOption(editor);
-  await page.getByLabel('写稿项目').selectOption('content');
-  await page.getByLabel('交付目标').fill('修复导出');
-  const sent = page.waitForRequest(request => request.url().endsWith('/v1/engineering/dispatch'));
-  await page.getByRole('button',{name:'授权并派单'}).click();
-  const submitted = (await sent).postDataJSON();
-  assert.equal(submitted.employeeId,engineer);
-  assert.deepEqual(submitted.session,{mode:'new'});
-  assert.ok(submitted.operationId);
+  // Work is given through the secretary; the employee page has no dispatch form.
+  assert.equal(await page.getByRole('button',{name:'授权并派单'}).count(),0);
+  const dispatched = await delivery.dispatch({ projectId:'demo', employeeId:engineer, goal:'修复导出', session:{mode:'new'}, workspace:'auto',
+    operationId:'dispatch-export', editorial:{ employeeId:editor, projectId:'content' } });
+  assert.equal(dispatched.status,'queued');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await page.locator('#employee-jobs').getByText(/待接单/).waitFor();
-  assert.equal(await page.locator('#approval[open]').count(),0,'explicit Owner submit directly dispatches the frozen scope');
-  const job = delivery.team.overview().jobs[0];
+    const job = delivery.team.overview().jobs[0];
   await delivery.next();
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   const card = page.locator('#employee-jobs');
@@ -399,7 +394,7 @@ test('lab capture retries keep their message identity and research commands use 
   await page.goto('http://127.0.0.1:' + server.address().port + '/');
   await page.locator('#token').fill(token); await page.locator('#connect button').click();
   await page.locator('.sidebar a[href="#/lab"]').click();
-  await page.locator('#lab-access').getByText(/还没有已授权的实验室项目/).waitFor();
+  await page.locator('#lab-access').getByText(/还没有授权的实验室项目/).waitFor();
   const captures = []; let loseReply = true;
   await page.route('**/v1/lab/capture',async route => {
     captures.push(route.request().postDataJSON());
@@ -428,6 +423,7 @@ test('lab capture retries keep their message identity and research commands use 
   assert.equal(exploration.configure(owner,{projectId:'lab',weeklyUnits:10,maxConcurrent:1}).status,'configured');
   await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
   await page.locator('#ideas a[href="#/lab/' + ideaId + '"]').click();
+  await page.locator('#lab-detail summary',{hasText:'自己填表'}).click();
   const start = page.locator('#lab-detail form').filter({has:page.getByRole('heading',{name:'授权有限探索',exact:true})});
   await start.getByLabel('使用哪个已授权实验室项目').selectOption('lab');
   await start.getByLabel('怎样算完成').fill('读到一手来源，列明事实、反例和未知。');
@@ -496,17 +492,17 @@ test('workspace views keep inspection inert, bind stop confirmation to the shown
   assert.equal(await page.locator('#project-workspace-form').isHidden(),true,'a project needs no directory setup until the Owner asks to change it');
   await page.locator('#lab-workspace-list').getByRole('button',{name:'换文件夹'}).first().click();
   await page.locator('#project-workspace-current').getByText('现在用的：'+repo,{exact:true}).waitFor();
-  await page.locator('#lab-workspace-list').getByRole('button',{name:'材料与会话'}).first().click();
+  await page.locator('#lab-workspace-list').getByRole('button',{name:'后台记录'}).first().click();
   const dialog=page.locator('#workspace-inspector');
   await dialog.getByRole('button',{name:'查看会话记录'}).click();
   await dialog.getByText('actual-codex-session',{exact:true}).waitFor();
   await dialog.getByText('visible:call-one',{exact:true}).waitFor();
-  await dialog.getByRole('button',{name:'返回材料与会话'}).click();
+  await dialog.getByRole('button',{name:'返回后台记录'}).click();
   await dialog.getByRole('button',{name:'查看材料'}).click();
   await dialog.getByText('Only the saved material is opened.',{exact:false}).waitFor();
   assert.deepEqual(writes,[],'opening directory, session and artifact records uses GET only');
   assert.equal(registry.session(ref).state,'busy');
-  await dialog.getByRole('button',{name:'返回材料与会话'}).click();
+  await dialog.getByRole('button',{name:'返回后台记录'}).click();
   await dialog.getByRole('button',{name:'查看会话记录'}).click();
   await dialog.getByText('核对执行',{exact:true}).click();
   await dialog.getByLabel('核对依据',{exact:true}).fill('Checked the actual process and logs; the process is stopped.');

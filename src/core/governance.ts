@@ -7,7 +7,7 @@ import type {
 } from './domain.js';
 import type { Storage } from './storage.js';
 import { departmentReports, produceSecretaryBriefs, projectDepartment, projectDirectives, recordDepartmentReport,
-  recordDirective, secretaryFeed, validateDirective } from './secretary.js';
+  recordDirective, secretaryFeed, topicRounds, validateDirective } from './secretary.js';
 import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
 import { assessExperiment, authorizeExperiment, experimentAdmittedCount, experimentAssessments, experimentTriggeredByReading, expiredGuardrailReadings, fixtureExperiment,
   projectExperiments } from './fixture-experiments.js';
@@ -190,6 +190,10 @@ export class Governance {
 
   departmentReports(ownerId: string, after: number, limit = 100) {
     return departmentReports(this.storage.db, ownerId, after, limit, this.clock.now());
+  }
+
+  topicRounds(ownerId: string) {
+    return topicRounds(this.storage.db, ownerId, this.clock.now());
   }
 
   secretaryFeed(ownerId: string, after: number, limit = 100, recent = false) {

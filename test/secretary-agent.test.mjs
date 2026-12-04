@@ -215,6 +215,16 @@ test('the secretary hands work to 研发部 in the session it picks and relays t
   assert.equal(secretary.messages().at(-1).reply, 'alpha 的登录修好了，测试也过了。');
 });
 
+test('a turn that did work but only left working notes still reports the work', async t => {
+  const { secretary, replies } = await setup(t);
+  secretary.say('alpha 停了吧');
+  replies.push(async tool => { await tool('stop', 'alpha'); return 'Let me check context/decisions.md and ./perpetua for status.'; });
+  await secretary.answerNext();
+  const message = secretary.messages()[0];
+  assert.deepEqual([message.state, message.actions[0].status], ['answered', 'done']);
+  assert.doesNotMatch(message.reply, /没有回应/);
+});
+
 test('a reply in the former JSON format keeps only its words', async t => {
   const { secretary, replies } = await setup(t);
   const first = secretary.say('alpha 可以暂停');

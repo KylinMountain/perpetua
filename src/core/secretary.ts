@@ -107,6 +107,19 @@ function reportView(row: ReportRow, now: number) {
   return { ...report, sequence: row.sequence, state, projectVersion: row.version };
 }
 
+// Every round of WeChat topics still current, newest first, with the option the Owner chose if any; the 选题 page
+// shows any day, not only what the recent feed still carries.
+export function topicRounds(db: DatabaseSync, ownerId: string, now: number, limit = 120) {
+  return (db.prepare(`SELECT r.*, p.version, EXISTS(SELECT 1 FROM project_directives d
+      WHERE d.owner_id=r.owner_id AND d.source_report_id=r.report_id) AS replied,
+    (SELECT json_extract(c.payload,'$.optionId') FROM project_directives c
+      WHERE c.owner_id=r.owner_id AND c.source_report_id=r.report_id AND c.kind='choose' ORDER BY c.rowid DESC LIMIT 1) AS chosen_option
+    FROM department_reports r JOIN projects p ON p.owner_id=r.owner_id AND p.id=r.project_id
+    WHERE r.owner_id=? AND r.department='operations' AND r.fact_key LIKE 'wechat-topics-%' AND r.superseded_at IS NULL
+    ORDER BY r.sequence DESC LIMIT ?`).all(ownerId, limit) as unknown as (ReportRow & { chosen_option: string | null })[])
+    .map(row => ({ ...reportView(row, now), chosenOptionId: row.chosen_option ?? null }));
+}
+
 export function departmentReports(db: DatabaseSync, ownerId: string, after: number, limit: number, now: number) {
   return (db.prepare(`${withContext} WHERE r.owner_id=? AND r.sequence>? ORDER BY r.sequence LIMIT ?`)
     .all(ownerId, after, limit) as unknown as ReportRow[]).map(row => reportView(row, now));
