@@ -1,5 +1,5 @@
 const byId = id => document.getElementById(id);
-const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿' };
+const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题' };
 const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
@@ -81,7 +81,7 @@ const endpoints = [
   ['notifications', '通知投递', '/v1/secretary/notifications'],
   ['engineering', '工程执行', '/v1/engineering'],
   ['lab', '实验室', '/v1/lab'],
-  ['workspaces','材料与会话','/v1/workspaces'],
+  ['workspaces','后台记录','/v1/workspaces'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
   ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'],
@@ -178,7 +178,7 @@ function entry(title, detail, className = 'entry') {
   return item;
 }
 
-// Internal reason codes and tool output reach the Owner only as plain words; the raw text stays in 材料与会话.
+// Internal reason codes and tool output reach the Owner only as plain words; the raw text stays in 后台记录.
 const rawReasons = {
   session_result_unknown: '会话结果待核对', draft_material_depth_limit: '稿件目录里的工具缓存太深，没能整体收进材料',
   review_interrupted: '审稿被中断（服务重启），需要重新审稿', invalid_review_evidence: '审稿结果的证据不合格，需要重新审稿',
@@ -189,7 +189,7 @@ function commandFailure(text) {
   if (!/Command failed:/.test(text)) return text;
   const why = /getcwd|Operation not permitted/.test(text) ? '工作目录没有访问权限（getcwd）'
     : /ENOENT|not found/i.test(text) ? '找不到执行工具' : /timed? ?out/i.test(text) ? '超时' : '启动失败';
-  return text.replace(/Command failed:[\s\S]*$/, '执行工具没能运行：' + why + '。原始输出在「材料与会话」里。');
+  return text.replace(/Command failed:[\s\S]*$/, '执行工具没能运行：' + why + '。原始输出在「后台记录」里。');
 }
 // Only plain prose is rewritten: code spans keep their identifiers (markdown applies this outside `code`).
 function reasonWords(text) {
@@ -356,7 +356,7 @@ function workspaceReason(value) {
     artifact_missing:'材料文件已不可用',workspace_missing:'目录暂时不可用',workspace_migrated:'项目目录已迁移，历史会话保留原目录引用',
     process_stop_reconciled:'已人工核对执行停止；业务结果仍由原工单处理',unassigned:'历史归属尚未确认'}[value]) || value;
 }
-function workspaceLink(filters,title='材料与会话') {
+function workspaceLink(filters,title='后台记录') {
   const control=actionButton(title,()=>openWorkspaceInspector(filters,title),'secondary small');
   control.disabled=!snapshot.workspaces;
   if (!snapshot.workspaces) control.title='工作区服务尚未接入';
@@ -452,7 +452,7 @@ function workspaceReadStart(title) {
   return {generation,sequence:++workspaceReadSequence};
 }
 function currentWorkspaceRead(read) { return read.generation===generation && read.sequence===workspaceReadSequence && byId('workspace-inspector').open; }
-async function openWorkspaceInspector(filters,title='材料与会话') {
+async function openWorkspaceInspector(filters,title='后台记录') {
   workspaceInspector={filters,title};
   const read=workspaceReadStart(title);
   try {
@@ -478,7 +478,7 @@ async function openWorkspaceSession(sessionRef) {
     const [session,related]=await Promise.all([request('/v1/workspaces/sessions/'+encodeURIComponent(sessionRef)),
       request('/v1/workspaces?sessionRef='+encodeURIComponent(sessionRef))]);
     if(!currentWorkspaceRead(read)) return;
-    const back=actionButton('返回材料与会话',()=>openWorkspaceInspector(previous?.filters ?? {},previous?.title),'secondary small');
+    const back=actionButton('返回后台记录',()=>openWorkspaceInspector(previous?.filters ?? {},previous?.title),'secondary small');
     byId('workspace-inspector-content').replaceChildren(back,sessionRecordCard(session,true),
       workspaceSection('本会话保存的材料',related.artifacts ?? [],artifactRecordCard,'没有关联的材料文件。'));
   } catch(error) { if(currentWorkspaceRead(read)) byId('workspace-inspector-content').replaceChildren(node('p',error.message,'muted')); }
@@ -497,7 +497,7 @@ async function openWorkspaceArtifact(artifactId) {
       const link=node('a');link.href=url;link.download=result.artifact.relativePath.split(/[\\/]/).at(-1) || 'artifact';link.click();
       setTimeout(()=>URL.revokeObjectURL(url),1000);
     },'secondary small');
-    byId('workspace-inspector-content').replaceChildren(actionButton('返回材料与会话',()=>openWorkspaceInspector(previous?.filters ?? {},previous?.title),'secondary small'),card,content,download);
+    byId('workspace-inspector-content').replaceChildren(actionButton('返回后台记录',()=>openWorkspaceInspector(previous?.filters ?? {},previous?.title),'secondary small'),card,content,download);
   } catch(error) { if(currentWorkspaceRead(read)) byId('workspace-inspector-content').replaceChildren(node('p',error.message,'muted')); }
 }
 byId('workspace-inspector-reload').onclick=()=>workspaceInspector && openWorkspaceInspector(workspaceInspector.filters,workspaceInspector.title);
@@ -517,9 +517,9 @@ function selectRoute() {
   const child = root === 'settings' && ['sources', 'workspaces'].includes(rawChild) ? 'projects'
     : root === 'settings' && rawChild === 'departments' ? 'content' : rawChild;
   const page = prefix === '#' && Object.hasOwn(names, root) && !rest.length
-    && (!child || (['employees','lab','article'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (root !== 'article' || child) ? root : 'secretary';
+    && (!child || (['employees','lab','article','topics'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (!['article','topics'].includes(root) || child) ? root : 'secretary';
   return { page, employeeId: page === 'employees' ? child : undefined, ideaId: page === 'lab' ? child : undefined,
-    draftId: page === 'article' ? child : undefined,
+    draftId: page === 'article' ? child : undefined, topicReportId: page === 'topics' ? child : undefined,
     channel: page === 'ops' && child ? child : 'wechat', tab: page === 'settings' && child ? child : settingsTabs[0] };
 }
 
@@ -538,11 +538,11 @@ function render() {
   byId('page-title').dataset.page = page;
   byId('page-subtitle').textContent = {
     employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
-    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '',
+    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '',
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
   for (const link of document.querySelectorAll('.sidebar a')) {
-    if (link.hash === '#/' + (page === 'article' ? 'ops' : page)) link.setAttribute('aria-current', 'page');
+    if (link.hash === '#/' + (['article','topics'].includes(page) ? 'ops' : page)) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
   count('secretary', (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
@@ -563,6 +563,7 @@ function render() {
   if (page === 'ops') { renderDepartmentTeam('ops-team', 'operations'); renderOperations(channel); }
   if (page === 'lab') renderLab(ideas ?? []);
   if (page === 'article') renderArticle(selectRoute().draftId);
+  if (page === 'topics') renderTopics(selectRoute().topicReportId);
   if (page === 'settings') {
     for (const section of document.querySelectorAll('#settings [data-tab]')) section.hidden = section.dataset.tab !== tab;
     for (const link of document.querySelectorAll('.settings-tabs a')) {
@@ -641,7 +642,7 @@ function teamJob(job) {
   const card = entry(headline(job.goal), projectName(job.projectId) + ' · ' + status + (job.runtime ? ' · 执行工具 ' + agents[job.runtime] : ''));
   if (headline(job.goal) !== job.goal) { const full = node('details', undefined, 'order-text'); full.append(node('summary', '工单原文'), node('p', job.goal)); card.append(full); }
   card.append(employeeLink(job.employeeId));
-  card.append(workspaceLink({taskRef:'engineering:'+job.id},'工单材料与会话'));
+  card.append(workspaceLink({taskRef:'engineering:'+job.id},'后台记录'));
   if (job.worktree) card.append(node('p', '工作区 · ' + job.worktree));
   if (job.state === 'unknown_start') card.append(button('核对退出状态', () => approve(
     '我已在执行主机确认该工单的 worker 已停止。核对原工作区并运行原验收测试？',
@@ -719,7 +720,7 @@ function renderTeam(active) {
     + (selected.instructions || '尚未填写工作指令') + ' · 默认工具：' + (agents[selected.runtime] || '沿用部门设置');
   const personal=snapshot.workspaces?.personalSpaces?.find(item=>item.employeeId===selected.id);
   byId('employee-workspace-summary').replaceChildren(node('p',personal ? '个人空间 · '+personal.canonicalPath : '个人空间尚未登记。','muted'),
-    workspaceLink({employeeId:selected.id},'查看成员的材料与会话'));
+    workspaceLink({employeeId:selected.id},'成员的后台记录'));
   const assignments = jobs.filter(job => job.employeeId === selected.id || job.qaEmployeeId === selected.id).map(teamJob);
   for (const draft of snapshot.team?.drafts ?? []) if (draft.employeeId === selected.id) {
     assignments.push(entry('工程复盘 · ' + headline(draft.goal), (draft.stage === 'write' ? '写稿' : '独立审稿')
@@ -731,7 +732,7 @@ function renderTeam(active) {
     const row=entry(job.title || projectName(job.projectId), (job.reviewerEmployeeId === selected.id ? '内容审稿' : '内容写作')
       + ' · ' + ({ pending:'待处理',running:'执行中',waiting:'等待资源',blocked:'需处理',complete:'已完成' }[job.state] || job.state)
       + (review?.agent ? ' · 实际工具 ' + agents[review.agent] : ''));
-    row.append(workspaceLink({taskRef:'draft:'+job.draftId},'工单材料与会话'));assignments.push(row);
+    row.append(workspaceLink({taskRef:'draft:'+job.draftId},'后台记录'));assignments.push(row);
   }
   for (const delivery of snapshot.engineering?.deliveries ?? []) for (const request of delivery.qaRequests ?? []) if (request.employeeId === selected.id) {
     assignments.push(entry('QA · ' + headline(delivery.goal),'第 ' + request.attempt + ' 轮 · '
@@ -1027,7 +1028,7 @@ function renderMemberWorkRequests(person) {
     const row=entry(work.deliverable,project.title+' · '+({proposed:'等待接受',accepted:'已接受',blocked:'需处理',completed:'已交付',cancelled:'已取消',expired:'已到期',rejected:'未接受'}[work.state]||work.state)
       +' · 责任版本 '+work.assignmentVersion);
     row.append(node('p','验收要求 · '+work.expected),node('p','原预算 '+work.maxUnits+' 单位 · 截止 '+date(work.deadline),'muted'));
-    row.append(workspaceLink({workRequestId:work.id},'工单材料与会话'));
+    row.append(workspaceLink({workRequestId:work.id},'后台记录'));
     if(work.leadEmployeeId){const lead=node('p','当前牵头 · ');lead.append(employeeLink(work.leadEmployeeId));row.append(lead);}
     for(const change of work.assignmentHistory ?? [])row.append(node('p',date(change.createdAt)+' · '+(change.fromSnapshot?.name||change.fromEmployeeId)
       +' → '+(change.toSnapshot?.name||change.toEmployeeId)+' · '+change.reason,'muted'));
@@ -1101,7 +1102,7 @@ function reportCard(report, compact = false) {
   const work = snapshot.team?.jobs.find(job => job.id === report.causationId || job.id === report.reportId);
   if (!compact && work) card.append(employeeLink(work.employeeId));
   const refs = report.evidenceRefs;
-  if (!compact) card.append(node('p', refs.length ? '依据 ' + refs.length + ' 项 · 详见材料与会话' : '依据未记录', 'muted'));
+  if (!compact) card.append(node('p', refs.length ? '依据 ' + refs.length + ' 项 · 详见后台记录' : '依据未记录', 'muted'));
   if (report.state === 'open') {
     // The Owner answers in conversation; the secretary records his choice. Nothing here waits for a click.
     const options = node('ol', undefined, 'report-options');
@@ -1460,9 +1461,77 @@ function pulseTeam(key) {
   setTimeout(() => { target.classList.remove('pulse'); target.closest('.team-now-row')?.classList.remove('pulse'); }, 1400);
 }
 
+// ---- 选题：one round's full candidate list, what was recommended and why, what was left out, and what became an article.
+function topicReports() {
+  return [...(snapshot.secretary?.entries ?? []).flatMap(item => item.reports ?? []), ...(snapshot.secretary?.olderPending ?? [])]
+    .filter(report => report.department === 'operations' && report.factKey?.startsWith('wechat-topics-'));
+}
+// The round's summary is the only record of the readings left out; each is "name（reason）" separated by "；".
+function topicLeftOut(summary) {
+  const match = /没写成候选的\s*\d+\s*条：([\s\S]*)$/.exec(summary ?? '');
+  if (!match) return [];
+  return match[1].replace(/。\s*$/, '').split(/；/).map(item => /^(.*?)（([^（）]*)）$/.exec(item.trim()) ?? [null, item.trim(), '']).filter(item => item[1])
+    .map(([, name, why]) => ({ name, why }));
+}
+function renderTopics(reportId) {
+  const report = topicReports().find(item => item.reportId === reportId);
+  const page = byId('topics-body');
+  if (!report) { byId('topics-title').textContent = '选题'; byId('topics-meta').replaceChildren(); page.replaceChildren(node('p', '这轮选题不在最近的汇报里了。', 'muted')); return; }
+  const day = report.factKey.replace('wechat-topics-', '');
+  byId('topics-title').textContent = day + ' 的选题';
+  const round = snapshot.operations?.topicRounds?.find(item => item.reportId === reportId);
+  const drafts = (snapshot.operations?.drafts ?? []).filter(item => item.reportId === reportId);
+  const options = report.decision?.options ?? [];
+  const recommended = option => option.id === report.decision?.recommendedOptionId || option.cost?.startsWith('推荐');
+  const read = /读了[^，。]*?(\d+)\s*条/.exec(report.summary ?? '')?.[1], unread = /(\d+)\s*条没读到正文/.exec(report.summary ?? '')?.[1];
+  const meta = byId('topics-meta');
+  meta.replaceChildren();
+  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), typeof value === 'string' ? document.createTextNode(value) : value); meta.append(item); };
+  fact('收录', read ? read + ' 条' : report.evidenceRefs.length + ' 条');
+  fact('没读到正文', unread ? unread + ' 条' : '');
+  fact('候选', options.length + ' 个');
+  fact('推荐', options.filter(recommended).length + ' 个');
+  fact('工具', round?.actualRuntime ? agents[round.actualRuntime] ?? round.actualRuntime : '');
+  fact('状态', report.state === 'open' ? '等你选 · ' + date(report.decision.expiresAt) + ' 前' : report.state === 'answered' ? '已决定' : report.state === 'expired' ? '已过期，搁置' : '');
+
+  const grid = node('div', undefined, 'topic-grid');
+  options.forEach((option, index) => {
+    const draft = drafts.find(item => item.optionId === option.id);
+    const card = node('article', undefined, 'topic-card' + (recommended(option) ? ' recommended' : '') + (draft ? ' chosen' : ''));
+    const head = node('div', undefined, 'topic-card-head');
+    head.append(node('span', String(index + 1).padStart(2, '0'), 'topic-no'));
+    if (draft) head.append(node('span', '已选', 'topic-badge chosen'));
+    else if (recommended(option)) head.append(node('span', '推荐', 'topic-badge'));
+    card.append(head, node('h3', option.label), node('p', option.consequence));
+    const basis = option.cost?.replace(/^推荐\s*·\s*/, '');
+    if (basis) card.append(node('small', basis, 'muted'));
+    if (draft) {
+      const link = node('a', '看稿 →', 'button-link secondary small');
+      link.href = '#/article/' + encodeURIComponent(draft.directiveId);
+      card.append(link);
+    } else if (report.state === 'open') {
+      card.append(button('就写这个', () => { const say = byId('topics-say'); say.value = '选题就写「' + option.label + '」'; say.focus(); }, 'secondary small'));
+    }
+    grid.append(card);
+  });
+  const parts = [grid];
+  const leftOut = topicLeftOut(report.summary);
+  if (leftOut.length) {
+    const list = node('ul', undefined, 'topic-left');
+    for (const item of leftOut) { const row = node('li'); row.append(node('strong', item.name), node('span', item.why)); list.append(row); }
+    const section = node('section', undefined, 'topic-left-section');
+    section.append(node('h3', '没写成候选的 ' + leftOut.length + ' 条'), list);
+    parts.push(section);
+  }
+  page.replaceChildren(...parts);
+  byId('topics-talk').hidden = report.state !== 'open';
+  byId('topics-records').hidden = !round?.taskRef;
+  byId('topics-records').onclick = () => openWorkspaceInspector({ taskRef: round.taskRef }, '这轮选题的会话与收录');
+}
+
 // ---- 看稿：one article on its own page, read as text or as the WeChat layout, with the review and a line to the secretary.
 const articleSteps = ['选题', '写稿', '排版', '审稿', '你确认', '草稿箱', '发表'];
-const reviewCriteria = { factual_support: '事实有据', scope: '不越出选题', uncertainty: '不确定处写明', readability: '好读' };
+const reviewCriteria = { factual_support: '事实有据', scope: '不越出选题', uncertainty: '不确定处写明', readability: '好读', editorial_style: '空话与重复' };
 const reviewVerdicts = { pass: ['通过', 'pass'], revise: ['要改', 'revise'], unknown: ['没有结论', 'unknown'] };
 const articleCache = new Map();
 let articleMode = 'read', articleShown = null, articleQuote = '';
@@ -1608,6 +1677,16 @@ function renderArticleReview({ job, review }) {
       checks.append(item);
     }
     parts.push(checks);
+    if (result.styleFindings?.length) {
+      parts.push(node('h3', '逐句删改建议'));
+      const edits = node('ol', undefined, 'article-issues');
+      for (const finding of result.styleFindings) {
+        const item = node('li');
+        item.append(node('blockquote', finding.quote), node('p', finding.reason), node('p', finding.edit));
+        edits.append(item);
+      }
+      parts.push(edits);
+    }
     if (result.issues?.length) {
       parts.push(node('h3', '要改的地方'));
       const issues = node('ol', undefined, 'article-issues');
@@ -1630,7 +1709,7 @@ function renderArticleTalk({ title, review, job }, progress) {
   }));
   const chips = [];
   if (progress.at === 4) chips.push('可以，传到草稿箱');
-  if (review?.result?.issues?.length) chips.push('按审稿意见改一版');
+  if (review?.result?.issues?.length || review?.result?.styleFindings?.length) chips.push('按审稿意见改一版');
   if (job?.state === 'blocked' && job.stage === 'review') chips.push('重新审一遍');
   chips.push('这篇先放着');
   byId('article-chips').replaceChildren(...chips.map(words => button(words, () => {
@@ -1951,7 +2030,7 @@ function renderDevelopment(engineering, active) {
       main.append(link);
     }
     main.append(node('p', found?.workspace ?? project.workspace, 'muted'));
-    main.append(workspaceLink({projectId:project.id},'项目材料与会话'));
+    main.append(workspaceLink({projectId:project.id},'后台记录'));
     row.append(main, sessionCell(found, project, expanded));
     return row;
   }));
@@ -1964,7 +2043,7 @@ function renderDevelopment(engineering, active) {
     const main = node('div');
     main.append(node('h3', project.title), node('p', (project.departmentStatus?.stoppedAt != null ? '已停止 · ' : '')
       + (sessionAt != null ? '上次会话 ' + date(sessionAt) : '还没有会话') + ' · ' + (found?.workspace ?? project.workspace), 'muted'));
-    main.append(workspaceLink({projectId:project.id},'项目材料与会话'));
+    main.append(workspaceLink({projectId:project.id},'后台记录'));
     row.append(main, sessionCell(found, project, expanded));
     return row;
   }));
@@ -1993,7 +2072,7 @@ function renderDevelopment(engineering, active) {
     const last = item.lastAttempt;
     if (item.leadEmployeeId) { const lead = node('p','牵头 · '); lead.append(employeeLink(item.leadEmployeeId)); row.append(lead); }
     if (item.qaEmployeeId) { const qa = node('p','独立 QA · '); qa.append(employeeLink(item.qaEmployeeId)); row.append(qa); }
-    row.append(workspaceLink({taskRef:'engineering:'+item.reportId},'工单材料与会话'));
+    row.append(workspaceLink({taskRef:'engineering:'+item.reportId},'后台记录'));
     if (last) row.append(node('p', '开发步骤 · 实际工具 ' + (agents[last.agent] || last.agent)
       + (last.sessionId ? ' · 续接会话 ' + last.sessionId : ' · 使用项目状态恢复上下文'), 'muted'));
     if (item.evidence || last?.evidence) {
@@ -2047,7 +2126,7 @@ function renderOperations(channel) {
   byId('channels').append(addChannel);
   byId('channel-title').textContent = channels[channel].title + '流水线';
   byId('ops-workspace-links').replaceChildren(...projects().filter(project=>project.departmentStatus?.department==='operations')
-    .map(project=>workspaceLink({projectId:project.id},project.title+' · 材料与会话')));
+    .map(project=>workspaceLink({projectId:project.id},project.title+' · 后台记录')));
   const windows = channel === 'wechat' ? snapshot.operations?.reviews ?? [] : [];
   fill('article-windows', windows.map(item => {
     const row = entry(item.articleId + ' · ' + (item.windowLabel || item.hours + ' 小时'),
@@ -2063,7 +2142,9 @@ function renderOperations(channel) {
     const row = reportCard(report, true);
     const round=snapshot.operations?.topicRounds?.find(item => item.reportId === report.reportId);
     row.append(channelOperatorLine(round));
-    if(round?.taskRef)row.append(workspaceLink({taskRef:round.taskRef},'选题材料与会话'));
+    const open = node('a', '看选题', 'button-link secondary small');
+    open.href = '#/topics/' + encodeURIComponent(report.reportId);
+    row.append(open);
     return row;
   }), '暂无选题。');
   const operations = channel === 'wechat' ? snapshot.operations : null;
@@ -2080,7 +2161,7 @@ function renderOperations(channel) {
     if (assigned) { const member = node('p',item.stage === 'review' ? '审稿成员 · ' : '牵头作者 · '); member.append(employeeLink(assigned)); row.append(member); }
     if (item.actualRuntime) row.append(node('p','实际工具 · ' + (agents[item.actualRuntime] || item.actualRuntime),'muted'));
     if (item.stage === 'review' || item.state === 'blocked') row.append(articleReader(item.draftId, item.title));
-    row.append(workspaceLink({taskRef:'draft:'+item.draftId},'工单材料与会话'));
+    row.append(workspaceLink({taskRef:'draft:'+item.draftId},'后台记录'));
     if (review?.result?.summary) row.append(node('p', review.result.summary, 'muted'));
     if (item.state === 'blocked') row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
       + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId, checked: true }))));
@@ -2105,7 +2186,7 @@ function renderOperations(channel) {
     const draft = operations.drafts?.find(draft => draft.directiveId === item.draftId);
     const row = entry(projectName(item.projectId) + ' · ' + (draft?.detail || item.draftId), phases[item.phase] || item.state);
     row.append(channelOperatorLine(item));
-    row.append(articleReader(item.draftId, draft?.detail), workspaceLink({taskRef:'draft:'+item.draftId},'稿件材料与会话'));
+    row.append(articleReader(item.draftId, draft?.detail), workspaceLink({taskRef:'draft:'+item.draftId},'后台记录'));
     const review = operations.contentReviews?.find(review => review.draftId === item.draftId && review.state === 'passed');
     if (review) row.append(node('p', '审稿通过 · ' + (agents[review.agent] || review.agent) + ' · ' + date(review.finishedAt), 'muted'));
     if (item.publicArticle?.evidenceAssurance) row.append(node('p', item.publicArticle.articleId + ' · ' + date(item.publicArticle.publishedAt)
@@ -2273,7 +2354,7 @@ function renderLabDetail(detail) {
   const version = node('p',undefined,'muted'); version.id = 'lab-view-version'; panel.append(header,version);
   const runs = detail.explorations ?? [], latest = (detail.reports ?? []).find(report => report.id === detail.latestReportId);
   panel.append(node('p',labPhaseText(detail) + ' · 记录于 ' + date(detail.createdAt),'muted'));
-  panel.append(workspaceLink({ideaId:detail.id},'想法材料与会话'));
+  panel.append(workspaceLink({ideaId:detail.id},'后台记录'));
   if (detail.condition || detail.reviewAt) panel.append(entry('复查约定', [detail.condition,detail.reviewAt ? date(detail.reviewAt) : ''].filter(Boolean).join(' · ')));
   for (const run of runs) {
     const section = node('section',undefined,'exploration-record');
@@ -2579,7 +2660,7 @@ function renderProjectWorkspaces() {
     const path=record ? record.canonicalPath : (defaults?.configuredPath || project.workspace || '');
     const item=entry(project.title,(record && !record.available ? '文件夹现在打不开 · ' : '')
       +(path || (kind==='code' ? '还没有目录' : '第一次干活时 Perpetua 自动准备')));
-    const actions=node('div',undefined,'actions');actions.append(workspaceLink({projectId:project.id},'材料与会话'));
+    const actions=node('div',undefined,'actions');actions.append(workspaceLink({projectId:project.id},'后台记录'));
     if(kind!=='code') {
       const change=node('button','换文件夹','secondary small');change.type='button';
       change.onclick=()=>{workspaceEditing=project.id;workspaceFormSnapshot=undefined;renderProjectWorkspaces();
@@ -3008,6 +3089,21 @@ bindForm('article-form', async (form, session) => {
   render();
 });
 
+// Picking a topic is said to the secretary in plain words, like every other decision.
+bindForm('topics-form', async (form, session) => {
+  const text = byId('topics-say').value.trim();
+  if (!text) return;
+  const messageId = stableRequestId(form, { text }, 'message');
+  const result = await post('/v1/secretary/messages', { text, messageId });
+  if (session !== generation) return;
+  byId('topics-say').value = '';
+  delete form.dataset.messagePayload;
+  snapshot.secretaryChat = { messages: result.messages };
+  notice('已交给秘书。');
+  render();
+  pollSecretary();
+});
+
 bindForm('idea-form', async (form, session) => {
   const text = byId('idea').value.trim();
   if (!text) throw new Error('请输入想法。');
@@ -3216,7 +3312,7 @@ window.addEventListener('hashchange', () => {
   render();
   const { page } = selectRoute();
   // Moving to another page puts focus on its title for screen readers; switching settings tabs keeps it on the tab.
-  if (page !== shown || page === 'article') {
+  if (page !== shown || ['article', 'topics'].includes(page)) {
     byId('page-title').focus();
     // Pages share one scroll; a new page starts at its top. The conversation keeps the reading position,
     // unless a newer message arrived meanwhile, then it opens on the latest turn.

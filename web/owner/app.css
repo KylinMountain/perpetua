@@ -539,3 +539,30 @@ a.button-link:hover { border-color:var(--accent); color:var(--accent) }
 .draft-steps i.done { background:var(--accent) }
 .draft-steps i.current { background:color-mix(in srgb, var(--accent) 45%, transparent) }
 .draft-tile.stuck .draft-steps i.current { background:var(--attn) }
+
+/* 选题 */
+.topics-page { grid-template-columns:minmax(0,1fr) }
+.topics-page .article-main { max-width:1180px }
+.topic-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:12px }
+.topic-card { display:grid; gap:8px; align-content:start; padding:16px 18px; border:1px solid var(--line); border-radius:14px; background:var(--surface) }
+.topic-card.recommended { border-color:color-mix(in srgb, var(--accent) 45%, var(--line)); background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 7%, var(--surface)), var(--surface)) }
+.topic-card.chosen { border-color:var(--blue); box-shadow:0 0 0 1px var(--blue) inset }
+.topic-card-head { display:flex; align-items:center; gap:8px }
+.topic-no { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:var(--faint) }
+.topic-badge { font-size:11px; padding:1px 8px; border-radius:999px; color:var(--accent); background:color-mix(in srgb, var(--accent) 14%, transparent) }
+.topic-badge.chosen { color:var(--blue); background:color-mix(in srgb, var(--blue) 16%, transparent) }
+.topic-card h3 { margin:0; font-size:15.5px; line-height:1.5; color:#fff }
+.topic-card p { margin:0; font-size:13px; line-height:1.7; color:var(--muted) }
+.topic-card small { font-size:12px }
+.topic-card > a, .topic-card > button { justify-self:start }
+.topic-left-section { margin-top:24px }
+.topic-left-section h3 { font-size:14px; margin:0 0 10px }
+.topic-left { list-style:none; padding:0; margin:0; display:grid; gap:6px }
+.topic-left li { display:grid; grid-template-columns:minmax(160px, 280px) 1fr; gap:14px; padding:10px 14px; border:1px solid var(--line); border-radius:10px; font-size:13px }
+.topic-left li strong { font-weight:500; overflow-wrap:anywhere }
+.topic-left li span { color:var(--muted) }
+.topics-talk { margin-top:20px; display:grid; gap:8px }
+.topics-talk[hidden] { display:none }
+.topics-talk label { font-size:13px; color:var(--muted) }
+.topics-talk-row { display:grid; grid-template-columns:1fr auto; gap:10px; align-items:end }
+.topics-records-line { margin-top:28px }

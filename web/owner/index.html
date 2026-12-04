@@ -118,6 +118,21 @@
         </div>
         <aside><section><h2>运营部内容团队</h2><div id="ops-team"></div></section><section><h2>发布复盘</h2><div id="reach"></div><div id="article-windows"></div></section></aside>
       </div>
+      <div class="route topics-page" id="topics" hidden>
+        <div class="article-main">
+          <header class="article-top">
+            <a class="article-back" href="#/ops">← 运营部</a>
+            <h2 id="topics-title"></h2>
+            <p id="topics-meta" class="article-meta"></p>
+          </header>
+          <div id="topics-body"></div>
+          <form id="topics-talk" class="topics-talk card">
+            <label for="topics-say">跟秘书说选哪个</label>
+            <div class="topics-talk-row"><textarea id="topics-say" rows="2" placeholder="比如：写第 2 个，角度偏实操"></textarea><button>发给秘书</button></div>
+          </form>
+          <p class="topics-records-line"><button type="button" id="topics-records" class="secondary small" hidden>后台记录</button></p>
+        </div>
+      </div>
       <div class="route article-page" id="article" hidden>
         <div class="article-main">
           <header class="article-top">
@@ -330,7 +345,7 @@
     <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button><button type="button" id="copy-command">复制命令</button></form>
   </dialog>
   <dialog id="workspace-inspector" class="workspace-inspector" aria-labelledby="workspace-inspector-title">
-    <div class="card-head"><h2 id="workspace-inspector-title">材料与会话</h2><button id="workspace-inspector-reload" type="button" class="secondary small">刷新记录</button></div>
+    <div class="card-head"><h2 id="workspace-inspector-title">后台记录</h2><button id="workspace-inspector-reload" type="button" class="secondary small">刷新记录</button></div>
     <p class="muted">这里查看已保存的记录和材料。继续工作请通过秘书或原工单办理。</p>
     <div id="workspace-inspector-content" aria-live="polite"></div>
     <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button></form>
