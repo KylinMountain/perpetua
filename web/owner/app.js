@@ -1264,6 +1264,43 @@ function renderSecretary(active) {
   }));
   fill('running', running, '暂无进行中的任务。');
   renderNotifications();
+  renderOverview(active, running.length, schedule);
+  // The conversation reads oldest to newest; land on the latest turn once, not on every 30-second refresh.
+  if (!secretaryLanded && timeline.length) {
+    secretaryLanded = true;
+    requestAnimationFrame(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  }
+}
+
+let secretaryLanded = false;
+function renderOverview(active, runningCount, schedule) {
+  const inbox = snapshot.inbox;
+  const waiting = (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
+    + inbox.pendingOwnerMessages.filter(message => message.proposal).length : 0);
+  const hour = new Date().getHours();
+  byId('overview-greeting').textContent = hour < 5 ? '夜深了' : hour < 11 ? '早上好' : hour < 13 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
+  byId('overview-line').textContent = (waiting ? waiting + ' 件事等你决定' : '今天没有要你决定的事')
+    + (active.length ? '，' + active.length + ' 个项目在授权范围内继续推进。' : '。');
+  let next = null;
+  if (schedule) {
+    const parts = new Intl.DateTimeFormat('en-GB', { timeZone: schedule.timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+      .formatToParts(new Date());
+    const now = Number(parts.find(part => part.type === 'hour').value) * 60 + Number(parts.find(part => part.type === 'minute').value);
+    const slots = [['早报', schedule.morningMinute], ['日报', schedule.eveningMinute]].filter(([, minute]) => minute != null).sort((a, b) => a[1] - b[1]);
+    next = slots.find(([, minute]) => minute > now) ?? (slots[0] ? [slots[0][0], slots[0][1], '明天'] : null);
+  }
+  const stat = (label, value, tone, note) => {
+    const item = node('div', undefined, 'stat ' + tone);
+    item.append(node('span', label, 'stat-label'), node('strong', String(value), 'stat-value'));
+    if (note) item.append(node('span', note, 'stat-note'));
+    return item;
+  };
+  byId('overview-stats').replaceChildren(
+    stat('等你决定', waiting, waiting ? 'attn' : 'calm', waiting ? '在下方对话里' : '没有积压'),
+    stat('进行中', runningCount, 'green', runningCount ? '员工正在执行' : '暂时空闲'),
+    stat('推进中项目', active.length, 'blue', '授权范围内'),
+    stat('下次汇报', next ? time(next[1]) : '—', 'purple', next ? (next[2] ? next[2] + ' ' : '') + next[0] : '未设置'),
+  );
 }
 
 function renderNotifications() {
@@ -1280,7 +1317,6 @@ function renderNotifications() {
       states[item.state] + ' · 已尝试 ' + item.attempts + ' 次'
       + (item.nextAttemptAt != null && item.state === 'pending' ? ' · 下次 ' + date(item.nextAttemptAt) : '')
       + (reason ? ' · ' + reason : ''));
-    if (item.state === 'accepted') row.append(node('p', '通道接受回执不代表你已读到。', 'muted'));
     if (['failed', 'unknown'].includes(item.state)) row.append(node('p', '要重发就跟秘书说一声。', 'muted'));
     return row;
   });
@@ -2681,7 +2717,11 @@ window.addEventListener('hashchange', () => {
   render();
   const { page } = selectRoute();
   // Moving to another page puts focus on its title for screen readers; switching settings tabs keeps it on the tab.
-  if (page !== shown) byId('page-title').focus();
+  if (page !== shown) {
+    byId('page-title').focus();
+    // Pages share one scroll; a new page starts at its top, and the conversation at its latest turn.
+    window.scrollTo(0, page === 'secretary' ? document.documentElement.scrollHeight : 0);
+  }
   if (['dev', 'settings'].includes(page)) void refreshDiscovery();
 });
 window.addEventListener('focus', () => { if (!byId('workspace').hidden) void refresh(); });
