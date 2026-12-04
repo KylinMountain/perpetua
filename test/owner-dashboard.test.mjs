@@ -399,7 +399,7 @@ test('lab capture retries keep their message identity and research commands use 
   await page.goto('http://127.0.0.1:' + server.address().port + '/');
   await page.locator('#token').fill(token); await page.locator('#connect button').click();
   await page.locator('.sidebar a[href="#/lab"]').click();
-  await page.locator('#lab-access').getByText(/还没有已授权的实验室项目/).waitFor();
+  await page.locator('#lab-access').getByText(/还没有授权的实验室项目/).waitFor();
   const captures = []; let loseReply = true;
   await page.route('**/v1/lab/capture',async route => {
     captures.push(route.request().postDataJSON());
@@ -428,6 +428,7 @@ test('lab capture retries keep their message identity and research commands use 
   assert.equal(exploration.configure(owner,{projectId:'lab',weeklyUnits:10,maxConcurrent:1}).status,'configured');
   await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
   await page.locator('#ideas a[href="#/lab/' + ideaId + '"]').click();
+  await page.locator('#lab-detail summary',{hasText:'自己填表'}).click();
   const start = page.locator('#lab-detail form').filter({has:page.getByRole('heading',{name:'授权有限探索',exact:true})});
   await start.getByLabel('使用哪个已授权实验室项目').selectOption('lab');
   await start.getByLabel('怎样算完成').fill('读到一手来源，列明事实、反例和未知。');

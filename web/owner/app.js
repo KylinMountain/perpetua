@@ -1,5 +1,5 @@
 const byId = id => document.getElementById(id);
-const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题' };
+const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目' };
 const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
@@ -329,7 +329,7 @@ function refresh() {
       byId('connect').hidden = true;
       byId('workspace').hidden = false;
       render();
-      if (['dev', 'settings'].includes(selectRoute().page)) void refreshDiscovery();
+      if (['dev', 'settings', 'project'].includes(selectRoute().page)) void refreshDiscovery();
       const hadFailure = failed;
       failed = errors.length > 0;
       if (failed || hadFailure) notice(errors.join('；'), failed);
@@ -517,9 +517,9 @@ function selectRoute() {
   const child = root === 'settings' && ['sources', 'workspaces'].includes(rawChild) ? 'projects'
     : root === 'settings' && rawChild === 'departments' ? 'content' : rawChild;
   const page = prefix === '#' && Object.hasOwn(names, root) && !rest.length
-    && (!child || (['employees','lab','article','topics'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (root !== 'article' || child) ? root : 'secretary';
+    && (!child || (['employees','lab','article','topics','project'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (!['article','project'].includes(root) || child) ? root : 'secretary';
   return { page, employeeId: page === 'employees' ? child : undefined, ideaId: page === 'lab' ? child : undefined,
-    draftId: page === 'article' ? child : undefined, topicReportId: page === 'topics' ? child : undefined,
+    draftId: page === 'article' ? child : undefined, topicReportId: page === 'topics' ? child : undefined, projectId: page === 'project' ? child : undefined,
     channel: page === 'ops' && child ? child : 'wechat', tab: page === 'settings' && child ? child : settingsTabs[0] };
 }
 
@@ -538,11 +538,11 @@ function render() {
   byId('page-title').dataset.page = page;
   byId('page-subtitle').textContent = {
     employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
-    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '',
+    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '',
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
   for (const link of document.querySelectorAll('.sidebar a')) {
-    if (link.hash === '#/' + (page === 'article' ? 'ops' : page)) link.setAttribute('aria-current', 'page');
+    if (link.hash === '#/' + ({ article: 'ops', project: 'dev' }[page] ?? page)) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
   count('secretary', (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
@@ -558,13 +558,13 @@ function render() {
   if (page === 'dev') {
     renderDepartmentTeam('dev-team', 'engineering');
     renderDevelopment(engineering, activeDevelopment);
-    fill('dev-team-jobs', (snapshot.team?.jobs ?? []).filter(job => !['done','closed'].includes(job.state)).map(teamJob), '暂无具名员工的研发单。');
   }
   if (page === 'ops') { renderDepartmentTeam('ops-team', 'operations'); renderOperations(channel); }
   if (page === 'lab') renderLab(ideas ?? []);
   count('topics', (snapshot.topicRounds?.rounds ?? []).filter(round => round.state === 'open').length || null);
   if (page === 'article') renderArticle(selectRoute().draftId);
   if (page === 'topics') renderTopics(selectRoute().topicReportId);
+  if (page === 'project') renderProject(selectRoute().projectId);
   if (page === 'settings') {
     for (const section of document.querySelectorAll('#settings [data-tab]')) section.hidden = section.dataset.tab !== tab;
     for (const link of document.querySelectorAll('.settings-tabs a')) {
@@ -647,9 +647,6 @@ function teamJob(job) {
   card.append(employeeLink(job.employeeId));
   card.append(workspaceLink({taskRef:'engineering:'+job.id},'后台记录'));
   if (job.worktree) card.append(node('p', '工作区 · ' + job.worktree));
-  if (job.state === 'unknown_start') card.append(button('核对退出状态', () => approve(
-    '我已在执行主机确认该工单的 worker 已停止。核对原工作区并运行原验收测试？',
-    () => post('/v1/engineering/confirm-stopped', { reportId:job.id, attempt:job.attempt }), job.worktree)));
   if (job.detail) card.append(node('p', humanize(job.detail), 'muted'));
   if (job.history?.length) {
     const history = node('details');
@@ -657,6 +654,16 @@ function teamJob(job) {
     for (const prior of job.history) history.append(entry('第 ' + prior.attempt + ' 次 · ' + (agents[prior.runtime] || '工具未记录'), prior.detail));
     card.append(history);
   }
+  card.append(...jobActions(job));
+  return card;
+}
+
+// What the Owner can do about a job right where it is shown: confirm a stopped worker, resume, hand over, or say the verdict.
+function jobActions(job) {
+  const card = document.createDocumentFragment();
+  if (job.state === 'unknown_start') card.append(button('核对退出状态', () => approve(
+    '我已在执行主机确认该工单的 worker 已停止。核对原工作区并运行原验收测试？',
+    () => post('/v1/engineering/confirm-stopped', { reportId:job.id, attempt:job.attempt }), job.worktree)));
   if (job.state === 'returned' && job.exitConfirmed) {
     const label = node('label', '续办工具 ');
     const select = node('select');
@@ -696,7 +703,7 @@ function teamJob(job) {
     }
   }
   if (job.state === 'review') card.append(node('p', '等你评审。跟秘书说「验收通过」或「退回，因为……」就行。', 'muted'));
-  return card;
+  return [card];
 }
 
 function renderTeam(active) {
@@ -2079,15 +2086,15 @@ function renderDevelopment(engineering, active) {
   byId('projects').replaceChildren(...moving.map(({ project, found, delivery, brief, tier }) => {
     const row = node('div', undefined, 'project-row');
     row.dataset.project = project.id;
-    const main = node('div'), title = node('h3', project.title);
-    title.append(node('span', tierLabels[tier], 'tier ' + tier));
+    const main = node('div'), title = node('h3');
+    title.append(projectPageLink(project), node('span', tierLabels[tier], 'tier ' + tier));
     main.append(title);
     const summary = projectSummary(delivery, brief, found);
     if (summary) main.append(node('p', summary, 'project-summary'));
     // What stops it, in words, right where the Owner sees that it stopped.
     const stuck = delivery && ['blocked', 'interrupted'].includes(delivery.state)
       ? (snapshot.team?.jobs ?? []).find(job => job.id === delivery.reportId)?.detail : null;
-    if (stuck) main.append(node('p', '卡在：' + humanize(String(stuck)).split('\n')[0].replace(/^[^·：]{1,20} · /, '').replace(/原始输出在「后台记录」里。?$/, '').trim(), 'project-stuck'));
+    if (stuck) main.append(node('p', '卡在：' + stuckReason(stuck), 'project-stuck'));
     if (tier === 'needs') {
       // Decisions are gathered by the secretary; the department page only points there.
       const link = node('a', '去秘书处处理');
@@ -2095,7 +2102,6 @@ function renderDevelopment(engineering, active) {
       main.append(link);
     }
     main.append(node('p', found?.workspace ?? project.workspace, 'muted'));
-    main.append(workspaceLink({projectId:project.id},'后台记录'));
     row.append(main, sessionCell(found, project, expanded));
     return row;
   }));
@@ -2106,9 +2112,9 @@ function renderDevelopment(engineering, active) {
     const row = node('div', undefined, 'project-row compact');
     row.dataset.project = project.id;
     const main = node('div');
-    main.append(node('h3', project.title), node('p', (project.departmentStatus?.stoppedAt != null ? '已停止 · ' : '')
+    const title = node('h3'); title.append(projectPageLink(project));
+    main.append(title, node('p', (project.departmentStatus?.stoppedAt != null ? '已停止 · ' : '')
       + (sessionAt != null ? '上次会话 ' + date(sessionAt) : '还没有会话') + ' · ' + (found?.workspace ?? project.workspace), 'muted'));
-    main.append(workspaceLink({projectId:project.id},'后台记录'));
     row.append(main, sessionCell(found, project, expanded));
     return row;
   }));
@@ -2128,36 +2134,207 @@ function renderDevelopment(engineering, active) {
   const eligible = active.filter(project => project.departmentStatus?.stoppedAt == null);
   byId('engineering-setup-panel').hidden = !snapshot.engineering || !eligible.length;
   projectOptions('engineering-project', eligible, '选择项目');
-  const states = deliveryStates;
-  fill('engineering-deliveries', (snapshot.engineering?.deliveries ?? []).map(item => {
-    const row = entry(projectName(item.projectId) + ' · ' + headline(item.goal),
-      (states[item.state] || item.state) + (item.reviewRound > 1 ? ' · 第 ' + item.reviewRound + ' 轮交付，累计调用 ' + item.attempts + ' 次' : ' · 已调用 ' + item.attempts + '/' + item.maxAttempts + ' 次')
-      + (item.retryAt != null ? ' · 下次检查资源 ' + date(item.retryAt) : '')
-      + (item.expiresAt != null ? ' · 授权到期 ' + date(item.expiresAt) : ''));
-    const last = item.lastAttempt;
-    if (item.leadEmployeeId) { const lead = node('p','牵头 · '); lead.append(employeeLink(item.leadEmployeeId)); row.append(lead); }
-    if (item.qaEmployeeId) { const qa = node('p','独立 QA · '); qa.append(employeeLink(item.qaEmployeeId)); row.append(qa); }
-    row.append(workspaceLink({taskRef:'engineering:'+item.reportId},'后台记录'));
-    if (last) row.append(node('p', '开发步骤 · 实际工具 ' + (agents[last.agent] || last.agent)
-      + (last.sessionId ? ' · 接着上次的会话' : ' · 从项目状态重新开始'), 'muted'));
-    if (item.evidence || last?.evidence) {
-      const evidence = item.evidence || last.evidence;
-      const detail = node('details');
-      detail.append(node('summary', '查看验收依据'),node('p',evidence.passed === true ? '独立验收通过' : evidence.passed === false ? '独立验收未通过' : '交付依据已保留'));
-      if (evidence.output || evidence.reason || evidence.detail) detail.append(node('p',String(evidence.output || evidence.reason || evidence.detail)));
-      if (item.artifactDigest) detail.append(node('p','受检产物版本 ' + item.artifactDigest.slice(0,12),'muted'));
-      row.append(detail);
+}
+
+function projectPageLink(project) {
+  const link = node('a', project.title, 'project-link');
+  link.href = '#/project/' + encodeURIComponent(project.id);
+  return link;
+}
+
+// The first line of a job's failure in the Owner's words, without the member name and the pointer to raw output.
+function stuckReason(detail) {
+  return humanize(String(detail)).split('\n')[0].replace(/^[^·：]{1,20} · /, '').replace(/原始输出在「后台记录」里。?$/, '').trim();
+}
+
+const jobSteps = ['交代', '执行', '验收测试', '等你验收', '完成'];
+function jobProgress(state) {
+  const at = { offered: 0, unverified: 2, review: 3, done: 5, closed: 5 }[state] ?? 1;
+  return { at, stuck: ['blocked', 'interrupted', 'unknown_start'].includes(state) };
+}
+
+function pipelineSteps(target, steps, at, stuck) {
+  target.replaceChildren(...steps.map((step, index) => {
+    const item = node('li', undefined, index < at ? 'done' : index === at ? (stuck ? 'current stuck' : 'current') : '');
+    item.append(node('i'), node('span', step));
+    if (index === at && stuck) item.append(node('small', stuck));
+    return item;
+  }));
+  return target;
+}
+
+function projectFacts(projectId) {
+  const project = projects().find(item => item.id === projectId);
+  const found = (snapshot.discovery?.projects ?? []).find(item => item.registeredProjectId === projectId);
+  const deliveries = (snapshot.engineering?.deliveries ?? []).filter(item => item.projectId === projectId);
+  const jobs = (snapshot.team?.jobs ?? []).filter(item => item.projectId === projectId);
+  const brief = (snapshot.briefs?.briefs ?? []).find(item => item.projectId === projectId);
+  const delivery = deliveries[0], job = delivery ? jobs.find(item => item.id === delivery.reportId) : jobs[0];
+  return { project, found, deliveries, delivery, job, brief, title: project?.title ?? projectId };
+}
+
+function deliveryEvidence(item) {
+  const evidence = item.evidence || item.lastAttempt?.evidence;
+  if (!evidence) return null;
+  const detail = node('details');
+  detail.append(node('summary', '验收依据'), node('p', evidence.passed === true ? '独立验收通过' : evidence.passed === false ? '独立验收未通过' : '交付依据已保留'));
+  if (evidence.output || evidence.reason || evidence.detail) detail.append(node('pre', String(evidence.output || evidence.reason || evidence.detail), 'evidence-text'));
+  if (item.artifactDigest) detail.append(node('p', '受检产物版本 ' + item.artifactDigest.slice(0, 12), 'muted'));
+  return detail;
+}
+
+function renderProjectJob({ delivery, job }) {
+  const box = byId('project-job');
+  if (!delivery && !job) { box.replaceChildren(node('p', '还没有工单。跟秘书说要做什么就行。', 'muted')); return; }
+  const goal = delivery?.goal ?? job.goal, state = job?.state ?? delivery.state;
+  const progress = jobProgress(state);
+  const reason = job?.detail && progress.stuck ? stuckReason(job.detail) : '';
+  const items = [node('h3', headline(goal, 80))];
+  if (headline(goal, 80) !== goal) { const full = node('details', undefined, 'order-text'); full.append(node('summary', '工单原文'), node('p', goal)); items.push(full); }
+  items.push(pipelineSteps(node('ol', undefined, 'article-pipeline'), jobSteps, progress.at, progress.stuck ? '卡住了' : ''));
+  if (reason) {
+    const stuck = node('div', undefined, 'project-stuck-box');
+    stuck.append(node('p', '卡在：' + reason, 'project-stuck'));
+    const full = humanize(String(job.detail));
+    if (full.trim() !== reason) { const more = node('details'); more.append(node('summary', '完整原因'), node('pre', full, 'evidence-text')); stuck.append(more); }
+    items.push(stuck);
+  }
+  const facts = node('p', undefined, 'article-meta');
+  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), typeof value === 'string' ? document.createTextNode(value) : value); facts.append(item); };
+  fact('状态', jobStates[state] || deliveryStates[state] || state);
+  fact('牵头', delivery?.leadEmployeeId || job?.employeeId ? employeeLink(delivery?.leadEmployeeId || job.employeeId) : '');
+  fact('QA', delivery?.qaEmployeeId ? employeeLink(delivery.qaEmployeeId) : '');
+  const tool = delivery?.lastAttempt?.agent || job?.runtime;
+  fact('工具', tool ? agents[tool] || tool : '');
+  if (delivery) fact('次数', delivery.attempts + ' / ' + delivery.maxAttempts);
+  if (delivery?.expiresAt != null) fact('授权到', date(delivery.expiresAt));
+  if (delivery?.retryAt != null) fact('下次检查', date(delivery.retryAt));
+  items.push(facts);
+  // Every attempt in order, newest last: what ran, with which tool, and how it ended.
+  const attempts = [...(job?.history ?? []).map(prior => ({ attempt: prior.attempt, tool: prior.runtime, detail: prior.detail }))];
+  const last = delivery?.lastAttempt;
+  if (last) attempts.push({ attempt: last.attempt, tool: last.agent, detail: [last.startedAt ? date(last.startedAt) : '', last.finishedAt ? '— ' + date(last.finishedAt) : '',
+    last.sessionId ? '接着上次的会话' : '从项目状态重新开始'].filter(Boolean).join(' ') });
+  if (attempts.length) {
+    const timeline = node('ol', undefined, 'work-timeline');
+    for (const attempt of attempts) {
+      const step = node('li');
+      step.append(node('span', '第 ' + attempt.attempt + ' 次 · ' + (agents[attempt.tool] || '工具未记录')));
+      if (attempt.detail) step.append(node('p', humanize(String(attempt.detail)).split('\n')[0], 'muted'));
+      timeline.append(step);
     }
-    if (item.overallState === 'waiting_handoff') row.append(node('p','研发已完成，等待移交内容任务。','muted'));
-    if (item.overallState === 'waiting_dependency') row.append(node('p','研发已完成，关联内容任务仍在推进。','muted'));
-    for (const dependency of item.dependencies ?? []) {
-      const step = node('p','内容' + (dependency.stage === 'review' ? '审稿' : '写作') + ' · ' + (dependency.cancellationState === 'cancelled' ? '已安全取消' : dependency.state === 'complete' ? '已完成' : '仍待完成') + ' · ');
-      if (dependency.leadEmployeeId) step.append(employeeLink(dependency.leadEmployeeId));
-      if (dependency.reviewerEmployeeId) { step.append(document.createTextNode(' · 审稿 ')); step.append(employeeLink(dependency.reviewerEmployeeId)); }
-      row.append(step);
-    }
+    const section = node('section', undefined, 'research-section');
+    section.append(node('h3', '执行记录'), timeline);
+    items.push(section);
+  }
+  const evidence = delivery && deliveryEvidence(delivery);
+  if (evidence) items.push(evidence);
+  if (delivery?.overallState === 'waiting_handoff') items.push(node('p', '研发已完成，等交给内容运营。', 'muted'));
+  if (delivery?.overallState === 'waiting_dependency') items.push(node('p', '研发已完成，内容那边还在做。', 'muted'));
+  for (const dependency of delivery?.dependencies ?? []) {
+    const step = node('p', '内容' + (dependency.stage === 'review' ? '审稿' : '写作') + ' · ' + (dependency.cancellationState === 'cancelled' ? '已取消' : dependency.state === 'complete' ? '已完成' : '在做') + ' · ');
+    if (dependency.leadEmployeeId) step.append(employeeLink(dependency.leadEmployeeId));
+    if (dependency.reviewerEmployeeId) step.append(' · 审稿 ', employeeLink(dependency.reviewerEmployeeId));
+    items.push(step);
+  }
+  if (job) { const actions = node('div', undefined, 'job-actions'); actions.append(...jobActions(job)); if (actions.childNodes.length) items.push(actions); }
+  if (delivery || job) items.push(workspaceLink({ taskRef: 'engineering:' + (delivery?.reportId ?? job.id) }, '这张工单的后台记录'));
+  // A refresh redraws the job; folds the Owner opened stay open.
+  const key = delivery?.reportId ?? job.id;
+  const opened = box.dataset.report === key ? new Set([...box.querySelectorAll('details[open] > summary')].map(summary => summary.textContent)) : new Set();
+  box.dataset.report = key;
+  box.replaceChildren(...items);
+  for (const summary of box.querySelectorAll('details > summary')) if (opened.has(summary.textContent)) summary.parentElement.open = true;
+}
+
+const projectPrefix = title => '关于项目「' + title + '」：';
+function renderProject(projectId) {
+  const facts = projectFacts(projectId), { project, found, deliveries, delivery, job, brief, title } = facts;
+  byId('project-title').textContent = title;
+  const meta = byId('project-meta');
+  meta.replaceChildren();
+  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), value); meta.append(item); };
+  if (!project) {
+    fact('', '找不到这个项目。');
+    for (const id of ['project-job', 'project-earlier', 'project-brief', 'project-sessions', 'project-thread']) byId(id).replaceChildren();
+    byId('project-earlier-panel').hidden = byId('project-brief-panel').hidden = byId('project-talk').hidden = true;
+    return;
+  }
+  byId('project-talk').hidden = false;
+  const sessionAt = lastSessionAt(found), tier = projectTier(project, delivery, sessionAt, Date.now());
+  fact('状态', project.departmentStatus?.stoppedAt != null ? '已停止' : tier ? tierLabels[tier] : '安静');
+  fact('目录', found?.workspace ?? project.workspace ?? '');
+  fact('上次会话', sessionAt != null ? date(sessionAt) : '');
+  renderProjectJob(facts);
+
+  const earlier = deliveries.slice(1);
+  byId('project-earlier-panel').hidden = !earlier.length;
+  const opened = new Set([...byId('project-earlier').querySelectorAll('details[open][data-report]')].map(item => item.dataset.report));
+  byId('project-earlier').replaceChildren(...earlier.map(item => {
+    const row = node('details', undefined, 'earlier-job');
+    row.dataset.report = item.reportId;
+    row.open = opened.has(item.reportId);
+    row.append(node('summary', headline(item.goal, 60) + ' · ' + (deliveryStates[item.state] || item.state)
+      + (item.lastAttempt?.finishedAt ? ' · ' + date(item.lastAttempt.finishedAt) : '')));
+    if (headline(item.goal, 60) !== item.goal) row.append(node('p', item.goal));
+    const evidence = deliveryEvidence(item);
+    if (evidence) row.append(evidence);
+    row.append(workspaceLink({ taskRef: 'engineering:' + item.reportId }, '后台记录'));
     return row;
-  }), '暂无工程执行记录。');
+  }));
+
+  byId('project-brief-panel').hidden = !brief;
+  if (brief) {
+    const items = [node('p', briefText(brief))];
+    const due = brief.snapshot.pendingCommitments ?? [];
+    if (due.length) { const list = node('ul'); list.append(...due.map(item => node('li', item.commitmentId + ' · ' + date(item.dueAt) + ' 前'))); items.push(list); }
+    byId('project-brief').replaceChildren(...items);
+  }
+
+  const sessions = byId('project-sessions');
+  const wasOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('details[open]'));
+  sessions.dataset.project = projectId;
+  const next = continuationButton(found);
+  const items = [node('p', found ? continuationText(found.continuation) : '还没有会话', 'muted')];
+  if (next) items.push(next);
+  // The session to continue is above; the others fold away, newest first.
+  const current = found?.continuation?.mode === 'resume' ? found.continuation.sessionId : null;
+  const others = (found?.sessions ?? []).filter(session => session.sessionId !== current);
+  if (others.length) {
+    const more = node('details', undefined, 'project-other-sessions');
+    more.open = wasOpen;
+    more.append(node('summary', '其他会话（' + others.length + '）'));
+    for (const session of others.slice(0, 20)) {
+      const row = node('div', undefined, 'session-row');
+      row.append(node('span', (session.title || '未命名') + ' · ' + agents[session.tool] + ' · ' + date(session.lastActiveAt)));
+      const open = continuationButton(found, session);
+      if (open) { open.classList.add('small'); open.textContent = '续接'; row.append(open); }
+      more.append(row);
+    }
+    items.push(more);
+  }
+  sessions.replaceChildren(...items);
+
+  byId('project-records').onclick = () => openWorkspaceInspector({ projectId }, title + ' · 后台记录');
+  const prefix = projectPrefix(title);
+  const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith(prefix)).slice(-3);
+  byId('project-thread').replaceChildren(...said.map(message => {
+    const turn = node('div', undefined, 'article-turn');
+    turn.append(node('p', message.text.slice(prefix.length), 'mine'));
+    if (message.state === 'thinking') turn.append(node('p', '秘书在处理…', 'muted'));
+    else if (message.reply) turn.append(markdown(message.reply, 'theirs'));
+    return turn;
+  }));
+  const state = job?.state ?? delivery?.state;
+  const chips = state === 'review' ? ['验收通过', '退回，因为']
+    : jobProgress(state).stuck ? ['查清卡住的原因，修好后继续'] : ['running', 'queued', 'awaiting_resource'].includes(state) ? ['现在做到哪了？'] : ['接着推进：'];
+  chips.push('先停一停');
+  byId('project-chips').replaceChildren(...chips.map(words => button(words, () => {
+    const say = byId('project-say');
+    say.value = say.value.trim() ? say.value.trim() + '；' + words : words;
+    say.focus();
+  }, 'secondary small')));
+  pollSecretary();
 }
 
 function channelOperatorLine(item) {
@@ -2337,7 +2514,6 @@ function labForm(title, label, submit) {
 async function loadLabDetail(ideaId, force = false) {
   if (!force && labDetailTask?.id === ideaId) return labDetailTask.promise;
   const session = generation; labRequestedId = ideaId;
-  byId('lab-detail').hidden = false;
   if (!labDetail || labDetail.id !== ideaId) byId('lab-detail').replaceChildren(node('p','正在读取探索记录…','muted'));
   const task = request('/v1/lab/ideas/' + encodeURIComponent(ideaId)).then(detail => {
     if (session !== generation || selectRoute().ideaId !== ideaId) return;
@@ -2360,23 +2536,58 @@ function updateLabStaleness() {
     + (stale ? ' · 记录已有更新，请先打开最新版本。' : ' · 操作绑定此版本');
   for (const fieldset of byId('lab-detail').querySelectorAll('fieldset[data-version-sensitive]')) fieldset.disabled = stale || fieldset.dataset.pending === 'true';
 }
+// 想法 → 调研 → 验证 → 等你决定 → 结果: where an idea is, from its recorded phase only.
+const labSteps = ['想法', '调研', '验证', '等你决定', '结果'];
+const labOutcomes = { parked: '暂存', discarded: '放弃', converted: '已立项' };
+function labStage(idea) {
+  const phase = idea.phase || idea.state || (idea.convertedProjectId ? 'converted' : 'captured');
+  const at = Object.hasOwn(labOutcomes, phase) ? 4 : ['conclusion','stopped','proposed'].includes(phase) ? 3
+    : ['review','prototype','validation'].includes(phase) || phase === 'research' && idea.mode === 'validation' ? 2 : phase === 'research' ? 1 : 0;
+  return { phase, at, wait: idea.waitReason ? labWaits[idea.waitReason] || '等待条件满足' : '' };
+}
+function labRow(idea) {
+  const { phase, at, wait } = labStage(idea);
+  const row = node('div', undefined, 'lab-row'); row.dataset.ideaId = idea.id;
+  const main = node('div'), title = node('h3'), link = node('a', idea.text, 'project-link');
+  link.href = '#/lab/' + idea.id; title.append(link);
+  const line = node('p', Object.hasOwn(labOutcomes, phase) ? labOutcomes[phase] : labPhaseText(idea), 'muted');
+  if (idea.employeeId) line.append(' · ', employeeLink(idea.employeeId));
+  if (idea.reviewAt) line.append(' · 复查 ' + date(idea.reviewAt));
+  line.append(' · ' + date(idea.updatedAt ?? idea.createdAt));
+  main.append(title, line);
+  if (wait) main.append(node('p', wait, 'project-stuck'));
+  const bar = node('span', undefined, 'draft-steps lab-progress');
+  labSteps.forEach((step, index) => bar.append(node('i', '', index < at ? 'done' : index === at ? (wait ? 'current stuck' : 'current') : '')));
+  row.append(main, bar);
+  return row;
+}
 function renderLab(ideas) {
-  const buckets = {ideas:[], 'lab-research':[], 'lab-validation':[], 'lab-decisions':[], 'lab-parked':[]};
-  for (const idea of ideas) {
-    const phase = idea.phase || idea.state || (idea.convertedProjectId ? 'converted' : 'captured');
-    const target = ['parked','discarded','converted'].includes(phase) ? 'lab-parked' : ['conclusion','stopped','proposed'].includes(phase)
-      ? 'lab-decisions' : ['review','prototype','validation'].includes(phase) || phase==='research' && idea.mode==='validation' ? 'lab-validation' : phase === 'research' ? 'lab-research' : 'ideas';
-    const card = entry(idea.text,labPhaseText(idea),'card'); card.dataset.ideaId = idea.id;
-    if (idea.employeeId) card.append(employeeLink(idea.employeeId));
-    if (idea.waitReason) card.append(node('p',labWaits[idea.waitReason] || '等待条件满足；查看记录了解原因。','muted'));
-    if (idea.reviewAt) card.append(node('p','复查 ' + date(idea.reviewAt),'muted'));
-    const link = node('a','打开'); link.href = '#/lab/' + idea.id; card.append(link); buckets[target].push(card);
+  const ideaId = selectRoute().ideaId;
+  byId('lab-home').hidden = Boolean(ideaId);
+  byId('lab-page').hidden = !ideaId;
+  if (ideaId) byId('page-subtitle').textContent = '';
+  const groups = { decide: [], moving: [], fresh: [], done: [] };
+  const byNewest = (a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
+  for (const idea of [...ideas].sort(byNewest)) {
+    const { at } = labStage(idea);
+    groups[at === 4 ? 'done' : at === 3 ? 'decide' : at === 0 ? 'fresh' : 'moving'].push(labRow(idea));
   }
-  for (const [id,items] of Object.entries(buckets)) fill(id,items,({ideas:'暂无想法。','lab-research':'暂无调研。',
-    'lab-validation':'暂无验证。','lab-decisions':'暂无待决定的想法。','lab-parked':'暂无暂存或归档想法。'})[id]);
+  const list = [];
+  for (const [key, label] of [['decide', '等你决定'], ['moving', '在做'], ['fresh', '想法']]) {
+    if (!groups[key].length) continue;
+    list.push(node('h2', label + ' · ' + groups[key].length, 'lab-group'), ...groups[key]);
+  }
+  if (groups.done.length) {
+    const opened = byId('ideas').querySelector('details.lab-done')?.open ?? false;
+    const done = node('details', undefined, 'lab-done'); done.open = opened;
+    done.append(node('summary', '暂存与归档 · ' + groups.done.length), ...groups.done);
+    list.push(done);
+  }
+  fill('ideas', list, '暂无想法。');
   renderDepartmentTeam('lab-team','lab');
   const eligible = authorizedLabProjects();
   byId('lab-access').textContent = !snapshot.lab ? '实验室执行未接入' : !eligible.length ? '还没有授权的实验室项目' : '';
+  if (snapshot.lab && !eligible.length) { const link = node('a', '去设置'); link.href = '#/settings/lab'; byId('lab-access').append(' · ', link); }
   byId('lab-access').hidden = Boolean(snapshot.lab && eligible.length);
   byId('idea-form').querySelector('button').disabled = !snapshot.lab;
   byId('lab-summary').textContent = '共 ' + ideas.length + ' 个想法 · 已转入项目 ' + ideas.filter(idea => idea.state === 'converted' || idea.convertedProjectId).length + ' 个';
@@ -2388,10 +2599,32 @@ function renderLab(ideas) {
   fill('lab-policies',(snapshot.lab?.policies ?? []).map(policy => entry(projectName(policy.projectId),
     '本周已使用或预留 ' + policy.usedThisWeek + ' / ' + policy.weeklyUnits + ' 单位 · 同时执行 ' + policy.active + ' / ' + policy.maxConcurrent
     + (policy.authorized ? '' : ' · 项目授权当前不可用'))),'尚未配置实验室预算。');
-  const ideaId = selectRoute().ideaId;
-  byId('lab-detail').hidden = !ideaId;
   if (ideaId && labDetail?.id !== ideaId && labRequestedId !== ideaId) void loadLabDetail(ideaId);
   if (ideaId && labDetail?.id === ideaId) updateLabStaleness();
+  if (ideaId) renderLabTalk(ideas.find(idea => idea.id === ideaId) ?? (labDetail?.id === ideaId ? labDetail : null));
+}
+
+const labPrefix = idea => '关于想法「' + headline(idea.text, 40) + '」（' + idea.id + '）：';
+function renderLabTalk(idea) {
+  byId('lab-talk').hidden = !idea;
+  if (!idea) { byId('lab-thread').replaceChildren(); return; }
+  const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith('关于想法「') && message.text.includes('（' + idea.id + '）：')).slice(-3);
+  byId('lab-thread').replaceChildren(...said.map(message => {
+    const turn = node('div', undefined, 'article-turn');
+    turn.append(node('p', message.text.slice(message.text.indexOf('）：') + 2), 'mine'));
+    if (message.state === 'thinking') turn.append(node('p', '秘书在处理…', 'muted'));
+    else if (message.reply) turn.append(markdown(message.reply, 'theirs'));
+    return turn;
+  }));
+  const { phase, at } = labStage(idea);
+  const chips = at === 0 ? ['调研一下：'] : at === 3 ? ['转成项目', '再验证一下'] : at === 4 ? (phase === 'converted' ? [] : ['恢复这个想法']) : ['现在进展如何？'];
+  if (at < 4) chips.push('先放着', '放弃');
+  byId('lab-chips').replaceChildren(...chips.map(words => button(words, () => {
+    const say = byId('lab-say');
+    say.value = say.value.trim() ? say.value.trim() + '；' + words : words;
+    say.focus();
+  }, 'secondary small')));
+  pollSecretary();
 }
 
 async function applyLab(path, payload, message, ideaId) {
@@ -2407,13 +2640,25 @@ function reportList(title, values, render = value => node('li',value)) {
   return section;
 }
 function renderLabDetail(detail) {
-  const panel = byId('lab-detail'); panel.replaceChildren(); panel.hidden = false;
-  const header = node('div',undefined,'card-head'); header.append(node('h2',detail.text),actionButton('打开最新版本', () => loadLabDetail(detail.id,true)));
-  const version = node('p',undefined,'muted'); version.id = 'lab-view-version'; panel.append(header,version);
+  const target = byId('lab-detail'), wasOpen = target.dataset.idea === detail.id && Boolean(target.querySelector('details.lab-manual[open]'));
+  target.dataset.idea = detail.id; target.hidden = false;
+  const panel = document.createDocumentFragment();
+  const { phase, at, wait } = labStage(detail);
+  const header = node('header', undefined, 'article-top');
+  header.append(node('h2', detail.text));
+  const meta = node('p', undefined, 'article-meta');
+  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), value); meta.append(item); };
+  fact('阶段', Object.hasOwn(labOutcomes, phase) ? labOutcomes[phase] : labPhaseText(detail));
+  if (detail.employeeId) fact('牵头', employeeLink(detail.employeeId));
+  fact('记录于', date(detail.createdAt));
+  if (detail.reviewAt) fact('复查', date(detail.reviewAt));
+  if (detail.convertedProjectId) { const link = node('a', projectName(detail.convertedProjectId)); link.href = '#/project/' + encodeURIComponent(detail.convertedProjectId); fact('项目', link); }
+  header.append(meta, pipelineSteps(node('ol', undefined, 'article-pipeline'), at === 4 ? [...labSteps.slice(0, 4), labOutcomes[phase]] : labSteps, at === 4 ? 5 : at, wait));
+  panel.append(header);
+  if (detail.condition) panel.append(entry('恢复条件', detail.condition));
   const runs = detail.explorations ?? [], latest = (detail.reports ?? []).find(report => report.id === detail.latestReportId);
-  panel.append(node('p',labPhaseText(detail) + ' · 记录于 ' + date(detail.createdAt),'muted'));
-  panel.append(workspaceLink({ideaId:detail.id},'后台记录'));
-  if (detail.condition || detail.reviewAt) panel.append(entry('复查约定', [detail.condition,detail.reviewAt ? date(detail.reviewAt) : ''].filter(Boolean).join(' · ')));
+  if (!runs.length && !(detail.reports ?? []).length) panel.append(node('p', '还没开始调研。跟秘书说要查什么就行。', 'muted lab-empty'));
+  const reconciles = [];
   for (const run of runs) {
     const section = node('section',undefined,'exploration-record');
     section.append(node('h3',run.question),node('p','验收 · ' + run.criteria),node('p','停止条件 · ' + run.spec.stopCondition,'muted'));
@@ -2440,7 +2685,7 @@ function renderLabDetail(detail) {
         reconcile.field('实际消耗单位','usedUnits','number','0',{required:true,min:0,max:run.max_units});
         reconcile.field('退出核对依据（进程、日志或主机核对结果）','evidence','textarea','',{required:true,maxLength:4000});
         reconcile.field('我已确认这个执行进程停止','stopped','checkbox',false,{required:true});
-        section.append(reconcile.form);
+        reconciles.push(reconcile.form);
       }
     }
     section.append(timeline); panel.append(section);
@@ -2463,15 +2708,24 @@ function renderLabDetail(detail) {
   if (detail.observations?.length) panel.append(reportList('新增证据',detail.observations,observation => {
     const item = node('li',observation.summary); item.append(node('p',date(observation.createdAt) + (observation.satisfiedCondition ? ' · 已核对条件：' + observation.satisfiedCondition : ''),'muted')); return item;
   }));
-  renderLabStart(panel,detail);
-  renderLabDecisions(panel,detail,latest);
+  // Decisions go through the secretary; the forms stay for the Owner who wants to fill them in himself.
+  const manual = node('details', undefined, 'lab-manual'); manual.open = wasOpen;
+  const version = node('p',undefined,'muted'); version.id = 'lab-view-version';
+  manual.append(node('summary', '自己填表'), version, actionButton('打开最新版本', () => loadLabDetail(detail.id,true), 'secondary small'), ...reconciles);
+  renderLabStart(manual,detail);
+  renderLabDecisions(manual,detail,latest);
+  panel.append(manual);
+  const records = node('p', undefined, 'topics-records-line'); records.append(workspaceLink({ideaId:detail.id},'后台记录'));
+  panel.append(records);
+  target.replaceChildren(panel);
   updateLabStaleness();
+  renderLabTalk(detail);
 }
 
 function renderLabStart(panel, detail) {
   if (!['captured','triaged','proposed'].includes(detail.state) || detail.explorations.some(run => run.stopped_at == null && run.finished_at == null)) return;
   const policies = (snapshot.lab?.policies ?? []).filter(policy => policy.authorized);
-  if (!policies.length) { panel.append(node('p','开始探索前，请在下方为已授权的实验室项目配置预算。','muted')); return; }
+  if (!policies.length) { panel.append(node('p','还没有实验室预算，先在实验室页底部配置。','muted')); return; }
   const start = labForm('授权有限探索','按此范围开始探索', async form => {
     const fields = form.elements, mode = fields.mode.value;
     const payload = {ideaId:detail.id,expectedVersion:detail.version,projectId:fields.projectId.value,
@@ -3162,6 +3416,36 @@ bindForm('topics-talk', async (form, session) => {
   pollSecretary();
 });
 
+// What the Owner says about a project goes to the secretary naming the project; she decides what to do.
+bindForm('project-talk', async (form, session) => {
+  const say = byId('project-say').value.trim();
+  if (!say) return;
+  const text = projectPrefix(projectFacts(selectRoute().projectId).title) + say;
+  const messageId = stableRequestId(form, { text }, 'message');
+  const result = await post('/v1/secretary/messages', { text, messageId });
+  if (session !== generation) return;
+  byId('project-say').value = '';
+  delete form.dataset.messagePayload;
+  snapshot.secretaryChat = { messages: result.messages };
+  render();
+});
+
+// What the Owner says about an idea goes to the secretary naming the idea; she starts, stops or converts it.
+bindForm('lab-talk', async (form, session) => {
+  const say = byId('lab-say').value.trim();
+  const ideaId = selectRoute().ideaId;
+  const idea = (snapshot.lab?.ideas ?? []).find(item => item.id === ideaId) ?? (labDetail?.id === ideaId ? labDetail : null);
+  if (!say || !idea) return;
+  const text = labPrefix(idea) + say;
+  const messageId = stableRequestId(form, { text }, 'message');
+  const result = await post('/v1/secretary/messages', { text, messageId });
+  if (session !== generation) return;
+  byId('lab-say').value = '';
+  delete form.dataset.messagePayload;
+  snapshot.secretaryChat = { messages: result.messages };
+  render();
+});
+
 bindForm('idea-form', async (form, session) => {
   const text = byId('idea').value.trim();
   if (!text) throw new Error('请输入想法。');
@@ -3310,10 +3594,10 @@ byId('disconnect').onclick = () => {
   delete byId('team-defaults').dataset.dirty; delete byId('role-defaults').dataset.dirty;
   for (const id of ['settings-team-list','team-defaults','role-defaults','team-memory-list','employee-memory-list','employee-review-work','employee-transfer-work',
     'employee-workspace-summary','ops-workspace-links','project-workspace-current','project-workspace-list','project-workspace-project','workspace-inspector-content',
-    'dev-team','ops-team','lab-team','lab-detail','lab-policies','lab-access','lab-policy-project','lab-research','lab-validation','lab-decisions','lab-parked']) byId(id).replaceChildren();
+    'dev-team','ops-team','lab-team','lab-detail','lab-policies','lab-access','lab-policy-project','lab-thread','lab-chips']) byId(id).replaceChildren();
   delete byId('employee-review-work').dataset.employee;
   delete byId('employee-transfer-work').dataset.employee;
-  for (const id of ['team-list', 'employee-title', 'employee-description', 'employee-jobs', 'assignment-project', 'dev-team-jobs', 'secretary-feed', 'secretary-memory', 'notification-deliveries', 'topic-pool', 'today', 'running', 'projects', 'idle-list', 'quiet-list', 'dev-summary', 'dev-rules', 'engineering-deliveries', 'engineering-project', 'ops-work', 'ops-publications', 'article-link-draft', 'channels',
+  for (const id of ['team-list', 'employee-title', 'employee-description', 'employee-jobs', 'assignment-project', 'secretary-feed', 'secretary-memory', 'notification-deliveries', 'topic-pool', 'today', 'running', 'projects', 'idle-list', 'quiet-list', 'dev-summary', 'dev-rules', 'engineering-project', 'ops-work', 'ops-publications', 'article-link-draft', 'channels',
     'ops-pending', 'fixture-pending', 'published', 'reach', 'article-windows', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'call-limits', 'machine-status', 'publish-hosts',
     'wechat-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'idle-summary', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
@@ -3377,7 +3661,7 @@ window.addEventListener('hashchange', () => {
     const latest = (snapshot.secretaryChat?.messages ?? []).at(-1)?.id ?? null;
     window.scrollTo(0, page !== 'secretary' ? 0 : secretaryLeft && secretaryLeft.latest === latest ? secretaryLeft.y : document.documentElement.scrollHeight);
   }
-  if (['dev', 'settings'].includes(page)) void refreshDiscovery();
+  if (['dev', 'settings', 'project'].includes(page)) void refreshDiscovery();
 });
 window.addEventListener('focus', () => { if (!byId('workspace').hidden) void refresh(); });
 setInterval(() => { if (!byId('workspace').hidden) void refresh(); }, 30_000);

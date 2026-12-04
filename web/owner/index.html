@@ -95,10 +95,35 @@
               <button>生成执行确认</button>
             </form>
           </details>
-          <section class="work-panel"><h2>执行与验收</h2><div id="engineering-deliveries"></div></section>
         </div>
-        <aside><section><h2>研发团队</h2><div id="dev-team"></div></section><section><h2>员工工单</h2><div id="dev-team-jobs"></div></section><section><h2>本周</h2><div id="dev-summary"></div></section>
+        <aside><section><h2>研发团队</h2><div id="dev-team"></div></section><section><h2>本周</h2><div id="dev-summary"></div></section>
           <section><h2>研发部规则</h2><div id="dev-rules"></div><a href="#/settings/agents">查看设置</a></section></aside>
+      </div>
+      <div class="route article-page project-page" id="project" hidden>
+        <div class="article-main">
+          <header class="article-top">
+            <a class="article-back" href="#/dev">← 研发部</a>
+            <h2 id="project-title"></h2>
+            <p id="project-meta" class="article-meta"></p>
+          </header>
+          <section class="card project-job"><h2>当前工单</h2><div id="project-job"></div></section>
+          <section class="card" id="project-earlier-panel" hidden><h2>之前的工单</h2><div id="project-earlier"></div></section>
+          <section class="card" id="project-brief-panel" hidden><h2>简报</h2><div id="project-brief"></div></section>
+          <p class="topics-records-line"><button type="button" id="project-records" class="secondary small">后台记录</button></p>
+        </div>
+        <aside class="article-side">
+          <section class="card article-talk">
+            <h2>跟秘书说</h2>
+            <div id="project-thread" class="article-thread"></div>
+            <form id="project-talk">
+              <label class="sr-only" for="project-say">关于这个项目要跟秘书说的话</label>
+              <textarea id="project-say" rows="3" placeholder="比如：先把权限问题修好再继续"></textarea>
+              <div id="project-chips" class="article-chips"></div>
+              <button>发给秘书</button>
+            </form>
+          </section>
+          <section class="card"><h2>会话</h2><div id="project-sessions"></div></section>
+        </aside>
       </div>
       <div class="route" id="ops" hidden>
         <div class="primary">
@@ -169,26 +194,39 @@
       </div>
       <div class="route" id="lab" hidden>
         <div class="primary full">
-          <form id="idea-form" class="card composer" method="post">
-            <label class="sr-only" for="idea">记个想法</label>
-            <input id="idea" placeholder="记个想法…" maxlength="8000" required><button>记下</button>
-          </form>
-          <div id="lab-access" class="card" role="status"></div>
-          <div class="board lab-board">
-            <section><h3>想法</h3><div id="ideas"></div></section>
-            <section><h3>调研</h3><div id="lab-research"></div></section>
-            <section><h3>验证</h3><div id="lab-validation"></div></section>
-            <section><h3>等你决定</h3><div id="lab-decisions"></div></section>
-            <section><h3>暂存与归档</h3><div id="lab-parked"></div></section>
+          <div id="lab-home">
+            <form id="idea-form" class="card composer" method="post">
+              <label class="sr-only" for="idea">记个想法</label>
+              <input id="idea" placeholder="记个想法…" maxlength="8000" required><button>记下</button>
+            </form>
+            <div id="lab-access" class="card" role="status"></div>
+            <section class="card lab-list" aria-label="想法"><div id="ideas"></div></section>
+            <p id="lab-summary" class="muted"></p>
+            <details class="card work-panel"><summary>实验室预算与团队</summary><div id="lab-team"></div><div id="lab-policies"></div><form id="lab-policy-form" class="dialog-form" method="post">
+              <label>已授权实验室项目 <select id="lab-policy-project" required></select></label>
+              <label>每周最多调用单位 <input name="weeklyUnits" type="number" min="1" max="10000" value="10" required></label>
+              <label>同时执行上限 <input name="maxConcurrent" type="number" min="1" max="16" value="1" required></label>
+              <p id="lab-policy-version" class="muted"></p><div class="actions"><button>保存实验室预算</button><button id="reload-lab-policy" type="button" class="secondary">读取当前设置</button></div>
+            </form></details>
           </div>
-          <p id="lab-summary" class="muted"></p>
-          <section id="lab-detail" class="card work-panel" hidden aria-live="polite"></section>
-          <details class="card work-panel"><summary>实验室预算与团队</summary><div id="lab-team"></div><div id="lab-policies"></div><form id="lab-policy-form" class="dialog-form" method="post">
-            <label>已授权实验室项目 <select id="lab-policy-project" required></select></label>
-            <label>每周最多调用单位 <input name="weeklyUnits" type="number" min="1" max="10000" value="10" required></label>
-            <label>同时执行上限 <input name="maxConcurrent" type="number" min="1" max="16" value="1" required></label>
-            <p id="lab-policy-version" class="muted"></p><div class="actions"><button>保存实验室预算</button><button id="reload-lab-policy" type="button" class="secondary">读取当前设置</button></div>
-          </form></details>
+          <div id="lab-page" class="lab-page" hidden>
+            <div class="lab-page-main">
+              <a class="article-back" href="#/lab">← 实验室</a>
+              <section id="lab-detail" aria-live="polite"></section>
+            </div>
+            <aside class="article-side lab-page-side">
+              <section class="card article-talk">
+                <h2>跟秘书说</h2>
+                <div id="lab-thread" class="article-thread"></div>
+                <form id="lab-talk">
+                  <label class="sr-only" for="lab-say">关于这个想法要跟秘书说的话</label>
+                  <textarea id="lab-say" rows="3" placeholder="比如：先调研一下有没有人做过"></textarea>
+                  <div id="lab-chips" class="article-chips"></div>
+                  <button>发给秘书</button>
+                </form>
+              </section>
+            </aside>
+          </div>
         </div>
       </div>
       <div class="route" id="settings" hidden>

@@ -24,7 +24,7 @@ The Owner comes here to see which projects move, which wait on them, and why.
 | D2 | "打开" does not say what opens. It shows a command to resume the coding session. | Rename to "续接会话". |
 | D3 | "续接会话 session-827234aa-3a13-…" shows a raw session id. | Show the tool and time only. |
 | D4 | Team rows read "研发工程师 · 研发工程师 · 在岗" when the name is the role. | Show the role only when it differs from the name. |
-| D5 | The same blocked job appears three times: project card, 执行与验收, 员工工单. | Later: a project detail page that holds the job, its attempts and QA; the list keeps one line per project. |
+| D5 | The same blocked job appears three times: project card, 执行与验收, 员工工单. | Each project title opens its own page (`#/project/<id>`): the current job with its steps (交代 → 执行 → 验收测试 → 等你验收 → 完成), why it is stuck, every attempt, QA evidence and the job's actions; earlier jobs, brief, sessions to continue, and a box to tell the secretary. The list keeps one line per project; 执行与验收 and 员工工单 are gone. |
 
 ## 运营部
 
@@ -42,6 +42,9 @@ The Owner comes here to see what the content team is doing and what waits on the
 |---|---------|-----|
 | L1 | "打开记录与操作" is vague. | "打开". |
 | L2 | Two explanatory sentences above the board. | Remove; the placeholder says what the box does. |
+| L3 | Five board columns, mostly empty ("暂无调研。", "暂无验证。"…), so one idea sits in a wide field of empty boxes. | One list grouped by what the Owner does next: 等你决定, 在做, 想法; 暂存与归档 folds away. Each row shows the full idea, its stage, who leads, a five-step bar, and why it waits. |
+| L4 | Opening an idea put its record under the board, with eight forms (授权有限探索, 补充新证据, 暂存或放弃…) as the main way to act. | Each idea has its own page: stage bar, explorations, reports and evidence, and a box to tell the secretary, with suggestions that fit the stage (调研一下 / 转成项目 / 先放着). The forms fold under 自己填表. |
+| L5 | "还没有授权的实验室项目" with no way forward. | Add a 去设置 link. |
 
 ## 员工
 
@@ -62,9 +65,8 @@ Already reworked on 2026-12-04/05 (own pages, pictures, layout preview, day stri
 
 ## Done in this pass
 
-S1–S4, D1–D4, O1–O3, L1–L2, E1, P1.
+S1–S4, D1–D5, O1–O3, L1–L5, E1, P1.
 
 ## Left for later
 
-- D5: project detail page for 研发部.
 - E2: the direct dispatch form on employee pages.

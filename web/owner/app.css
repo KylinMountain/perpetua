@@ -195,11 +195,6 @@ button.small { padding:4px 10px; font-size:13px }
 #employee-review-work { display:grid; gap:10px; margin-top:20px }
 #employee-review-work input { max-width:100%; display:block; margin-top:8px }
 #lab-access { margin:16px 0; color:var(--muted); font-size:13px }
-.lab-board { grid-template-columns:repeat(5,minmax(0,1fr)); align-items:start }
-.lab-board .card { margin-bottom:10px; padding:12px }
-.lab-board .card > a { display:block; margin-top:6px }
-.lab-board h3 { overflow-wrap:anywhere }
-#lab-detail { margin-top:20px; max-width:1080px }
 .lab-form { border-top:1px solid var(--line); margin-top:20px; padding-top:16px }
 .lab-form fieldset { border:0; padding:0; margin:0; display:grid; gap:12px; min-width:0 }
 .lab-form fieldset.prototype-scope { border:1px solid var(--line); border-radius:10px; padding:14px }
@@ -219,13 +214,10 @@ button.small { padding:4px 10px; font-size:13px }
 #employee-transfer-work label { display:grid; gap:4px }
 #employee-transfer-work button { justify-self:start }
 #lab-view-version { padding:8px 0; color:var(--attn) }
-@media (max-width:1400px) { .lab-board { grid-template-columns:repeat(3,minmax(0,1fr)) } }
 @media (max-width:740px) {
-  .lab-board { grid-template-columns:repeat(2,minmax(0,1fr)) }
   .default-recipient label { grid-template-columns:1fr }
   .member-row .actions { width:100% }
 }
-@media (max-width:460px) { .lab-board { grid-template-columns:1fr } }
 .status::before { content:""; width:7px; height:7px; border-radius:50%; background:var(--faint) }
 .status.ok { color:var(--green) } .status.ok::before { background:var(--green); box-shadow:0 0 8px var(--green) }
 .status.down { color:var(--red) } .status.down::before { background:var(--red) }
@@ -606,3 +598,43 @@ a.button-link:hover { border-color:var(--accent); color:var(--accent) }
 .topic-report small { color:var(--muted); font-size:12px }
 .topic-report-chosen { font-size:12.5px; line-height:1.5 }
 .topic-report-go { font-size:12px; color:var(--accent) }
+
+/* 研发部 project page */
+.project-link { color:inherit; text-decoration:none }
+.project-link:hover { color:var(--accent); text-decoration:underline }
+.project-page .card { margin-bottom:14px }
+.project-job h3 { font-size:16px; margin:0 0 14px; line-height:1.5 }
+.project-job .article-pipeline { margin:6px 0 16px }
+.project-stuck-box { border:1px solid var(--attn-line); background:var(--attn-bg); border-radius:8px; padding:10px 12px; margin:0 0 12px }
+.project-stuck-box .project-stuck { margin:0; font-size:14px }
+.project-stuck-box details { margin-top:6px; font-size:12px }
+.evidence-text { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; max-height:320px; overflow:auto; background:var(--surface-2, var(--bg)); padding:10px; border-radius:6px }
+.job-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:12px 0 }
+.earlier-job { border-bottom:1px solid var(--line); padding:8px 0 }
+.earlier-job:last-child { border-bottom:0 }
+.earlier-job summary { cursor:pointer }
+.project-other-sessions { margin-top:10px }
+.project-other-sessions summary { cursor:pointer; font-size:13px }
+.session-row { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:6px 0; border-bottom:1px solid var(--line); font-size:12px }
+.session-row span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+
+/* 实验室: one list grouped by stage, and a page per idea */
+.lab-list { padding:6px 18px }
+.lab-group { font-size:12px; font-weight:600; color:var(--muted); margin:14px 0 2px; letter-spacing:.02em }
+.lab-row { display:grid; grid-template-columns:minmax(0,1fr) 160px; gap:16px; align-items:center; padding:12px 0; border-bottom:1px solid var(--line) }
+.lab-row:last-child { border-bottom:0 }
+.lab-row h3 { font-size:14px; margin:0 0 4px; overflow-wrap:anywhere }
+.lab-row p { margin:0 }
+.lab-progress { grid-template-columns:repeat(5, 1fr) }
+.lab-progress i.stuck { background:var(--attn) }
+.lab-done { margin:10px 0 }
+.lab-done summary { cursor:pointer; font-size:13px; color:var(--muted); padding:6px 0 }
+.lab-page { display:grid; grid-template-columns:minmax(0,1fr) 340px; gap:24px; align-items:start }
+.lab-page-main { min-width:0; max-width:900px }
+.lab-page-side { padding:0 }
+.lab-page .article-top h2 { font-size:20px; line-height:1.5 }
+.lab-manual { margin:18px 0; border-top:1px solid var(--line); padding-top:12px }
+.lab-manual > summary { cursor:pointer; font-size:13px; color:var(--muted) }
+.lab-empty { margin:16px 0 }
+@media (max-width:1100px) { .lab-page { grid-template-columns:1fr } }
+@media (max-width:760px) { .lab-row { grid-template-columns:1fr; gap:6px } }
