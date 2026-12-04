@@ -1106,6 +1106,26 @@ function secretaryTimeline() {
 }
 
 const openDrafts = new Map();
+// The article as written so far, readable at any stage. Refreshes redraw the card, so an open reader stays open.
+const openArticles = new Map();
+function articleReader(draftId) {
+  const reader = node('details', undefined, 'publication-draft');
+  const content = node('div', '正在读取稿子…');
+  reader.append(node('summary', '看稿'), content);
+  const show = text => content.replaceChildren(markdown(text));
+  if (openArticles.has(draftId)) { reader.open = true; if (openArticles.get(draftId)) show(openArticles.get(draftId)); }
+  reader.ontoggle = async () => {
+    if (!reader.open) { openArticles.delete(draftId); return; }
+    if (openArticles.get(draftId)) return;
+    openArticles.set(draftId, '');
+    try {
+      const article = await request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/text');
+      if (openArticles.has(draftId)) openArticles.set(draftId, article.text);
+      show(article.text);
+    } catch (error) { content.textContent = error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message; }
+  };
+  return reader;
+}
 function publicationCard(item, className) {
   const card = entry('模拟发布待审批 · ' + projectName(item.projectId),
     item.channelId + ' · ' + item.publicationId + ' · 有效至 ' + date(item.expiresAt), className);
@@ -1553,6 +1573,7 @@ function renderOperations(channel) {
     const assigned = item.stage === 'review' ? item.reviewerEmployeeId : item.leadEmployeeId;
     if (assigned) { const member = node('p',item.stage === 'review' ? '审稿成员 · ' : '牵头作者 · '); member.append(employeeLink(assigned)); row.append(member); }
     if (item.actualRuntime) row.append(node('p','实际工具 · ' + (agents[item.actualRuntime] || item.actualRuntime),'muted'));
+    if (item.stage === 'review' || item.state === 'blocked') row.append(articleReader(item.draftId));
     row.append(workspaceLink({taskRef:'draft:'+item.draftId},'工单材料与会话'));
     if (review?.result?.summary) row.append(node('p', review.result.summary, 'muted'));
     if (item.state === 'blocked') row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
@@ -1565,7 +1586,7 @@ function renderOperations(channel) {
     const draft = operations.drafts?.find(draft => draft.directiveId === item.draftId);
     const row = entry(projectName(item.projectId) + ' · ' + (draft?.detail || item.draftId), phases[item.phase] || item.state);
     row.append(channelOperatorLine(item));
-    row.append(workspaceLink({taskRef:'draft:'+item.draftId},'稿件材料与会话'));
+    row.append(articleReader(item.draftId), workspaceLink({taskRef:'draft:'+item.draftId},'稿件材料与会话'));
     const review = operations.contentReviews?.find(review => review.draftId === item.draftId && review.state === 'passed');
     if (review) row.append(node('p', '审稿通过 · ' + (agents[review.agent] || review.agent) + ' · ' + date(review.finishedAt), 'muted'));
     if (item.publicArticle?.evidenceAssurance) row.append(node('p', item.publicArticle.articleId + ' · ' + date(item.publicArticle.publishedAt)

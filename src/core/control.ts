@@ -500,6 +500,11 @@ export function controlServer(governance: Governance, config: {
           return json(response, 200, { day, timeZone, signals: operations().signals(day) });
         }
         if (url.pathname === '/v1/operations') return json(response, 200, operations().overview());
+        const draftText = /^\/v1\/operations\/drafts\/([^/]+)\/text$/.exec(url.pathname);
+        if (draftText) {
+          const text = await operations().draftText(id.parse(decodeURIComponent(draftText[1])));
+          return text ? json(response, 200, text) : json(response, 404, { error: 'draft_text_not_found' });
+        }
         if (url.pathname === '/v1/engineering') {
           const projectId = url.searchParams.get('projectId');
           return json(response, 200, { deliveries: delivery().overview(projectId === null ? undefined : id.parse(projectId)) });

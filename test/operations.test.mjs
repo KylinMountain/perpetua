@@ -1171,3 +1171,24 @@ test('an unknown writer keeps its materials and native reference and cannot be r
   assert.equal(session.nativeSessionId, 'uncertain-writer'); assert.equal(session.state, 'unknown');
   assert.ok(config.workspaces.artifacts({ taskRef }).some(item => item.relativePath.endsWith('/files/final.md')));
 });
+
+test('the Owner can read a draft at any stage, and only the article file inside its own folder', async t => {
+  const run = await setup(t);
+  const insertDraft = (id, directory) => run.storage.db.prepare(`INSERT INTO operations_drafts VALUES
+    ('owner','wechat',?,'r','topic-1','failed',?,?,?,'blocked')`).run(id, directory, run.clock.value, run.clock.value);
+  const written = join(run.root, 'written');await mkdir(written);
+  await writeFile(join(written, 'draft.md'), '# 初稿');
+  insertDraft('written-draft', written);
+  assert.deepEqual(await run.operations.draftText('written-draft'), { name: 'draft.md', text: '# 初稿' });
+  await writeFile(join(written, 'final.md'), '# 定稿');
+  assert.deepEqual(await run.operations.draftText('written-draft'), { name: 'final.md', text: '# 定稿' }, 'the final version wins');
+  const empty = join(run.root, 'empty');await mkdir(empty);insertDraft('empty-draft', empty);
+  assert.equal(await run.operations.draftText('empty-draft'), undefined);
+  assert.equal(await run.operations.draftText('missing'), undefined);
+  const server = controlServer(run.kernel, { ownerId: 'owner', token: 'read-draft', operations: run.operations });
+  server.listen(0, '127.0.0.1');await once(server, 'listening');t.after(() => new Promise(resolve => server.close(resolve)));
+  const read = async draftId => { const response = await fetch('http://127.0.0.1:' + server.address().port + '/v1/operations/drafts/' + draftId + '/text',
+    { headers: { Authorization: 'Bearer read-draft' } }); return { status: response.status, body: await response.json() }; };
+  assert.deepEqual(await read('written-draft'), { status: 200, body: { name: 'final.md', text: '# 定稿' } });
+  assert.deepEqual(await read('empty-draft'), { status: 404, body: { error: 'draft_text_not_found' } });
+});

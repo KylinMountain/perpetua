@@ -5,9 +5,9 @@ import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQu
 import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
@@ -507,6 +507,22 @@ export class Operations {
   }
 
   private now() { return (this.config.now ?? Date.now)(); }
+  /** The article as the writer left it, for the Owner to read whatever stage the draft is in. */
+  async draftText(draftId: string): Promise<{ name: string; text: string } | undefined> {
+    const draft = this.db.prepare('SELECT project_id,directory FROM operations_drafts WHERE owner_id=? AND directive_id=?')
+      .get(this.ownerId, draftId) as { project_id: string; directory: string | null } | undefined;
+    if (!draft?.directory) return;
+    let root: string;
+    try { root = await realpath(this.projectPath(draft.project_id, draft.directory)); } catch { return; }
+    for (const name of ['final.md', 'draft.md']) {
+      try {
+        const path = join(root, name), metadata = await lstat(path);
+        if (!metadata.isFile() || metadata.size > 1024 * 1024 || !(await realpath(path)).startsWith(root + sep)) continue;
+        return { name, text: await readFile(path, 'utf8') };
+      } catch { /* not written yet */ }
+    }
+  }
+
   private projectPath(projectId: string, path: string) { return this.config.workspaces?.resolveProjectPath(projectId, path) ?? path; }
 
   private agent(step: Step, preferred?: WriterAgent['kind']): TopicAgent | undefined {
