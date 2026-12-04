@@ -75,7 +75,9 @@ Perpetua 业务数据库默认在 `~/.perpetua/employee.sqlite`，可用 `PERPET
 
 本轮新增 [工作区登记与迁移](../test/workspace-registry.test.mjs)、[HTTP 目录／材料／核对入口](../test/workspace-control.test.mjs)、[原生会话运行器](../test/agent-session-runner.test.mjs)、[工程接线](../test/engineering-workspaces.test.mjs) 和 [秘书接线](../test/secretary-workspaces.test.mjs)；内容与实验室测试也增加了实际材料目录、会话隔离、未知恢复和已完成回执重放。登记模块的旧库升级、秘书兼容、跨作用域拒绝、摘要与路径核验、撤回记忆后重建、未启动取消和普通 Git 复制已通过受控专项。整个集成版本的结果以统一编译后的运行记录为准，不将有测试文件等同于全部验收通过。
 
-2026-12-04 统一验证：`tsc -p tsconfig.json` 通过；`node --test test/*.test.mjs` 共 **438 项，418 通过、20 项因环境条件跳过、0 失败**。新增回归包括原生 ID 在进程中断前保存、DSH Desktop 提交未知不回退重发、记忆撤回后更换上下文、已完成输出恢复不重复调用、长秘书答复完整留存、作者退出不能解除独立 QA 未知占用，以及验证后的目录迁移可续办而无关项目版本变化仍被拒绝。工作台脚本语法和 `git diff --check` 也已通过。
+2026-12-04 审查修复后验证：GitHub Actions Core P1（运行编号 47261913772）通过，`pnpm test` 共 **446 项，426 通过、20 项因环境条件跳过、0 失败**；同提交 `0490b334` 的 Adapters P3、DSH P2 和 Desktop P5 也全部通过。后续仅调整冻结审稿包的私有存储位置及本文档，仍以对应最新提交的 CI 回执作为最终合并门槛。新增回归包括原生 ID 在进程中断前保存、DSH Desktop 提交未知不回退重发、记忆撤回后更换上下文、已完成输出恢复不重复调用、长秘书答复完整留存、作者退出不能解除独立 QA 未知占用，以及验证后的目录迁移可续办而无关项目版本变化仍被拒绝。工作台脚本语法和 `git diff --check` 也已通过。
+
+本轮 Code Review 收敛了八项风险：首次非空目录切换改为显式迁移；私有 Prompt、员工记忆快照、原生输出和冻结审稿包留在项目外 evidence；工作台材料索引限制条数并按 SQL 条件检索、显式读取才核验摘要；巡检 Goal／Commitment 关联不再冒充 WorkRequest；研究停止核对同步释放匹配原生会话；新项目责任仅由启用且在职的秘书角色承接；非零退出工程调用保存可观察 stdout；Git NUL 分隔文件列表保留合法文件名开头空格。新增专项回归验证 Git 原始文件、未知重试和退休默认成员等情况。
 
 本次环境未验收真实 Codex／Claude Code／DSH 调用、公众号实际上传或长期业务效果。原生 ID、cwd、续接和故障时序目前使用受控 CLI／Desktop 替身验证，仍须对实际安装的后端版本验证。浏览器运行时二进制缺失，工作台只有脚本语法、DOM 目标和 HTTP 入口检查，浏览器用例不能算作已通过。
 
