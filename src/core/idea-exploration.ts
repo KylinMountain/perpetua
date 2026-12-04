@@ -1007,6 +1007,23 @@ export class IdeaExploration {
       if (!['unknown', 'running'].includes(attempt.state)) return denied('idea_attempt_not_unknown');
       const reserved = Number(this.db.prepare('SELECT amount FROM reservations WHERE dispatch_id=?').get(attempt.dispatch_id)?.amount ?? 0);
       if (data.usedUnits > reserved) return denied('idea_usage_exceeds_reservation');
+      // The Owner has verified this specific attempt's old process has stopped.
+      // Settle the matching native session before the domain retry can enqueue
+      // its replacement; leave unrelated sessions and attempts untouched.
+      if (attempt.stage === 'research' || attempt.stage === 'review') {
+        const registry = this.config.workspaces;
+        const session = registry?.ownerId === ownerId ? registry.sessionForOperation(attempt.operation_id) : undefined;
+        const use = session?.uses.find(item => item.operationId === attempt.operation_id);
+        if (session && use && ['launching','unknown'].includes(use.state)) {
+          const result = registry!.reconcileSession(session.sessionRef, { operationId:attempt.operation_id,
+            processStopped:true,evidence:'Lab attempt '+attempt.id+' stopped; Owner evidence digest '+data.evidenceDigest });
+          if (result.status==='denied') return denied(result.reason);
+        } else if (session && use?.state === 'prepared') {
+          const result = registry!.cancelPrepared(session.sessionRef, { operationId:attempt.operation_id,
+            reason:'Owner reconciled an exploration attempt that never launched' });
+          if (result.status==='denied') return denied(result.reason);
+        }
+      }
       this.db.prepare('INSERT INTO idea_execution_reconciliations VALUES(?,?,1,?,?)').run(attempt.dispatch_id, data.evidenceDigest, data.usedUnits, this.now());
       this.db.prepare("UPDATE dispatches SET state='cancelled',lease_owner=NULL,lease_expires_at=NULL WHERE id=?").run(attempt.dispatch_id);
       this.db.prepare("UPDATE tasks SET state='cancelled',updated_at=? WHERE id=? AND state IN('running','unknown')").run(this.now(), attempt.task_id);
