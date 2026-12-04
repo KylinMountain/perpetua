@@ -3,6 +3,8 @@ import { EmployeeTeam } from './employee-team.js';
 import { WorkspaceRegistry } from './workspace-registry.js';
 import { IdeaExploration, PrototypeNotStarted, type PrototypeBridge } from './idea-exploration.js';
 import { RootProjects } from './project-roots.js';
+import { continuationWindowMs } from './engineering-limits.js';
+import { ZodError } from 'zod';
 import { randomBytes } from 'node:crypto';
 
 import { once } from 'node:events';
@@ -216,11 +218,20 @@ async function start(path: string, port: number, ownerId: string, token: string,
           WHERE owner_id=? AND id=? AND stopped_at IS NULL AND finished_at IS NULL AND deadline>?`)
           .get(ownerId,request.explorationId,Date.now());
         if (!parentCurrent()) throw new PrototypeNotStarted('prototype_parent_stopped');
-        const result = await delivery.dispatch({ projectId: request.scope.projectId, goal: request.scope.goal,
-          ...(request.scope.employeeId ? { employeeId: request.scope.employeeId } : {}), check: request.scope.check,
-          operationId: request.operationId, correlationId: request.explorationId,parentExplorationId:request.explorationId, requireOwnerReview: false,
-          ...(request.scope.maxUnits > 1 ? { continuation: { maxAttempts: Math.min(10,request.scope.maxUnits), expiresAt: request.deadline } } : {}),
-          session: { mode: 'new' }, workspace: 'worktree' });
+        // Engineering continuations are capped at a week; a longer exploration keeps its own deadline.
+        const expiresAt = Math.min(request.deadline, Date.now() + continuationWindowMs - 60_000);
+        let result: Awaited<ReturnType<typeof delivery.dispatch>>;
+        try {
+          result = await delivery.dispatch({ projectId: request.scope.projectId, goal: request.scope.goal,
+            ...(request.scope.employeeId ? { employeeId: request.scope.employeeId } : {}), check: request.scope.check,
+            operationId: request.operationId, correlationId: request.explorationId,parentExplorationId:request.explorationId, requireOwnerReview: false,
+            ...(request.scope.maxUnits > 1 ? { continuation: { maxAttempts: Math.min(10,request.scope.maxUnits), expiresAt } } : {}),
+            session: { mode: 'new' }, workspace: 'worktree' });
+        } catch (error) {
+          // Input validation rejects the request before any engineering work exists.
+          if (error instanceof ZodError) throw new PrototypeNotStarted('prototype_scope_invalid');
+          throw error;
+        }
         if (result.status === 'denied') throw new PrototypeNotStarted(result.reason);
         if (!result.reportId) throw new Error('prototype_dispatch_receipt_missing');
         if (!parentCurrent()) {

@@ -153,7 +153,8 @@ test('a secretary answer larger than the receipt limit is retained as an Owner-s
 
 test('an unknown secretary invocation keeps its actual native ID and blocks another message even after switching backends',async t=>{
   const context=await setup(t),{secretary,employeeId}=context;
-  context.setResponder(async()=>undefined);
+  // A failure whose end is not known (for example a lost desktop connection) leaves the invocation unknown.
+  context.setResponder(async()=>{throw new Error('desktop connection lost');});
   secretary.say('The execution result will be lost.','unknown-first');assert.equal(await secretary.answerNext(),true);
   const unknown=context.registry.sessions({employeeId})[0];assert.equal(unknown.state,'unknown');
   assert.equal(unknown.nativeSessionId,context.calls[0].nativeSessionId);assert.equal(unknown.activeOperationId,'secretary-message:unknown-first');
@@ -165,6 +166,32 @@ test('an unknown secretary invocation keeps its actual native ID and blocks anot
   assert.match(restarted.messages(30,'unknown-next')[0].reply,/核对/);
   assert.equal(context.registry.sessions({employeeId}).length,1);
   assert.equal(context.registry.session(unknown.sessionRef).activeOperationId,'secretary-message:unknown-first');
+});
+
+test('a finished turn without a reply fails that message only and the next message starts a fresh native session',async t=>{
+  const context=await setup(t),{secretary,employeeId}=context;
+  context.setResponder(async()=>undefined);
+  secretary.say('This turn returns no reply.','no-reply');assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(30,'no-reply')[0].state,'failed');
+  const [failed]=context.registry.sessions({employeeId});
+  assert.equal(failed.uses[0].state,'finished');assert.equal(failed.uses[0].receipt.outcome,'failed');
+  assert.equal(failed.state,'unavailable');
+  context.setResponder(async(_input,call)=>({text:'Back to work.',sessionId:call.nativeSessionId}));
+  secretary.say('Are you there?','after-no-reply');assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(30,'after-no-reply')[0].state,'answered');
+  assert.equal(context.calls.length,2);assert.equal(context.calls[1].sessionId,null,'the failed native session is not resumed');
+  const fresh=context.registry.sessions({employeeId}).find(item=>item.sessionRef!==failed.sessionRef);
+  assert.ok(fresh);assert.equal(fresh.predecessorSessionRef,failed.sessionRef);
+});
+
+test('a CLI that exited with an error fails the turn instead of blocking later messages',async t=>{
+  const context=await setup(t),{secretary,employeeId}=context;
+  context.setResponder(async()=>{const error=new Error('Command failed: exit 1');Object.defineProperty(error,'processExited',{value:true});throw error;});
+  secretary.say('The CLI exits with an error.','cli-exit');assert.equal(await secretary.answerNext(),true);
+  assert.equal(context.registry.sessions({employeeId})[0].uses[0].receipt.outcome,'failed');
+  context.setResponder(async(_input,call)=>({text:'Recovered.',sessionId:call.nativeSessionId}));
+  secretary.say('Try again.','cli-exit-next');assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(30,'cli-exit-next')[0].state,'answered');assert.equal(context.calls[1].sessionId,null);
 });
 
 test('a replacement secretary receives a separate home and native context while the predecessor remains inspectable',async t=>{

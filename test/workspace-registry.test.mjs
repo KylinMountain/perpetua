@@ -401,3 +401,17 @@ test('retiring the old default secretary cannot assign fresh project responsibil
   assert.equal(responsibility.employee_id,replacement);
   assert.notEqual(responsibility.employee_id,original);
 });
+
+test('a finished department call that ended unknown does not block migration, while a held call still does',async t=>{
+  const f=await fixture(t);await f.project('project');const workspace=f.registry.projectDirectory('project');
+  const call=state=>f.storage.db.prepare("INSERT INTO department_calls VALUES (?,?,?,?,?,?,?,NULL,NULL,'2026-01-01')")
+    .run('call-'+state,'owner','project','operations.topics','codex',state,f.at);
+  call('unknown');
+  assert.equal(f.registry.pendingProject('project').some(item=>item.kind==='department_call'),false);
+  call('held');
+  assert.deepEqual(f.registry.pendingProject('project').filter(item=>item.kind==='department_call').map(item=>item.id),['call-held']);
+  const move={projectId:'project',expectedVersion:workspace.version,operationId:'move-after-failed-call',destination:join(f.directory,'moved'),mode:'copy'};
+  denied(f.registry.migrateProject(move),'workspace_has_pending_execution');
+  f.storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE id='call-held'").run();
+  ready(f.registry.migrateProject(move));
+});

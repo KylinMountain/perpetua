@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
+import { engineeringCheckPath } from './engineering-limits.js';
 import type { Governance } from './governance.js';
 import { EmployeeTeam } from './employee-team.js';
 import { jsonObject } from './operations.js';
@@ -35,7 +36,7 @@ export const ideaCaptureRequest = z.strictObject({
 export const labPolicyRequest = z.strictObject({ projectId: id, weeklyUnits: positive, maxConcurrent: positive.max(16).default(1),
   expectedVersion: natural.optional() });
 export const ideaPrototypeScope = z.strictObject({
-  projectId: id, employeeId: id.optional(), goal: text.max(500), check: z.string().min(1).max(240), maxUnits: positive,
+  projectId: id, employeeId: id.optional(), goal: text.max(500), check: engineeringCheckPath, maxUnits: positive,
 });
 export const explorationStartRequest = z.strictObject({
   requestId: id, ideaId: id, expectedVersion: positive, projectId: id, employeeId: id.optional(),
@@ -431,6 +432,13 @@ export class IdeaExploration {
         AND (parked_until IS NOT NULL OR parked_condition IS NOT NULL)`).all() as unknown as IdeaRow[];
       for (const idea of parked) {
         if (idea.parked_until !== null && idea.parked_until > now) continue;
+        if (idea.parked_condition === null) {
+          // A review date without a condition is itself the Owner's revisit trigger.
+          const resumed = this.decide(idea.owner_id, { decisionId: key('idea-review-due', idea.id, String(idea.version)),
+            ideaId: idea.id, expectedVersion: idea.version, action: 'resume', reason: 'Owner 设定的暂存复查时间已到；在原授权内续办。' });
+          if (resumed.status === 'decided') changed = true;
+          continue;
+        }
         if (idea.evidence_generation <= idea.parked_evidence_generation) continue;
         const evidence = this.db.prepare(`SELECT digest FROM (SELECT digest,satisfied_condition,
           row_number() OVER (ORDER BY rowid) AS sequence FROM idea_evidence_events WHERE owner_id=? AND idea_id=?)
@@ -951,7 +959,7 @@ export class IdeaExploration {
       if (data.reportDigest && report?.digest !== data.reportDigest) return denied('idea_report_version_conflict');
       if (data.action === 'park' || data.action === 'discard') {
         if (idea.state === 'converted') return denied('converted_idea_owned_by_downstream');
-        const runs = this.db.prepare('SELECT * FROM idea_explorations WHERE owner_id=? AND idea_id=? AND (stopped_at IS NULL OR finished_at IS NULL)').all(ownerId, idea.id) as unknown as Run[];
+        const runs = this.db.prepare('SELECT * FROM idea_explorations WHERE owner_id=? AND idea_id=? AND stopped_at IS NULL AND finished_at IS NULL').all(ownerId, idea.id) as unknown as Run[];
         for (const item of runs) this.stopRun(item, data.action === 'park' ? 'parked' : 'discarded', data.action === 'discard');
         this.db.prepare('UPDATE ideas SET state=?,version=version+1,decision_id=?,parked_until=?,parked_condition=?,parked_evidence_generation=evidence_generation,updated_at=? WHERE owner_id=? AND id=?')
           .run(data.action === 'park' ? 'parked' : 'discarded', data.decisionId, data.reviewAt ?? null, data.condition ?? null, now, ownerId, idea.id);
@@ -960,7 +968,8 @@ export class IdeaExploration {
         if (!['parked', 'discarded'].includes(idea.state)) return denied('idea_not_resumable');
         if (run && this.attempts(run).some(item => ['claimed', 'running', 'unknown'].includes(item.state))) return denied('idea_execution_requires_reconciliation');
         if (idea.parked_until !== null && idea.parked_until > now) return denied('idea_review_not_due');
-        if (idea.state === 'parked' && run && idea.evidence_generation <= idea.parked_evidence_generation) return { status: 'waiting' as const, reason: 'no_new_evidence', version: idea.version };
+        const reviewDue = idea.parked_until !== null && idea.parked_until <= now && idea.parked_condition === null;
+        if (idea.state === 'parked' && run && !reviewDue && idea.evidence_generation <= idea.parked_evidence_generation) return { status: 'waiting' as const, reason: 'no_new_evidence', version: idea.version };
         if (data.evidenceDigest && !this.db.prepare('SELECT 1 FROM idea_evidence_events WHERE owner_id=? AND idea_id=? AND digest=?').get(ownerId, idea.id, data.evidenceDigest)) return denied('idea_evidence_unavailable');
         const auth = run && this.authority(ownerId, run.project_id);
         const canContinue = !!run && idea.state === 'parked' && run.deadline > now && !!auth

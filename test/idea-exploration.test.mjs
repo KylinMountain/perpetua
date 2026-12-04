@@ -572,3 +572,39 @@ test('reconciled unknown native research releases exactly its own session writer
   assert.equal(count, 3, 'research retries once and independent review remains a separate call');
   assert.equal(restarted.lab.detail('owner', 'native-recovery').reports[0].verdict, 'accepted');
 });
+
+test('parking a concluded idea leaves its finished exploration and conclusion report untouched', async t => {
+  const { lab, state, start } = await fixture(t);
+  start('concluded'); await lab.tick(); await lab.tick();
+  const done = lab.detail('owner', 'concluded'), run = done.explorations[0];
+  assert.ok(run.finished_at); assert.equal(run.stopped_at, null);
+  const reports = () => state.storage.db.prepare(`SELECT report_id,superseded_at FROM department_reports
+    WHERE owner_id='owner' AND json_extract(body,'$.causationId')=?`).all(run.id);
+  const before = reports();
+  lab.decide('owner', { decisionId: 'park-concluded', ideaId: 'concluded', expectedVersion: done.version, action: 'park', reason: 'Decide later.' });
+  const after = lab.detail('owner', 'concluded').explorations[0];
+  assert.equal(after.stopped_at, null); assert.equal(after.version, run.version);
+  assert.deepEqual(reports(), before, 'no extra stop report and the conclusion stays current');
+});
+
+test('a review date without a condition resumes the parked idea when it is due', async t => {
+  const { lab, state, start } = await fixture(t);
+  start('review-date', { verifier: 'owner' });
+  const before = lab.detail('owner', 'review-date');
+  lab.decide('owner', { decisionId: 'park-until', ideaId: 'review-date', expectedVersion: before.version, action: 'park',
+    reason: 'Look again later.', reviewAt: state.at + 10_000 });
+  const parked = lab.detail('owner', 'review-date');
+  assert.equal(lab.decide('owner', { decisionId: 'early', ideaId: 'review-date', expectedVersion: parked.version, action: 'resume',
+    reason: 'Too early.' }).reason, 'idea_review_not_due');
+  assert.equal(await lab.tick(), false); assert.equal(state.calls.length, 0);
+  state.at += 20_000;
+  assert.equal(await lab.tick(), true);
+  assert.equal(state.calls.length, 1, 'the remaining scope runs without a new evidence event');
+  assert.equal(lab.detail('owner', 'review-date').state, 'proposed');
+});
+
+test('a prototype check must already be a path engineering dispatch accepts', async t => {
+  const { start } = await fixture(t);
+  assert.throws(() => start('bad-check', { mode: 'prototype', maxUnits: 6, maxAttempts: 6,
+    prototype: { projectId: 'engineering', goal: 'Build the smallest export', check: '/abs/test.sh', maxUnits: 2 } }));
+});

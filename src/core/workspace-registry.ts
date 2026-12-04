@@ -468,7 +468,9 @@ export class WorkspaceRegistry {
       WHERE u.owner_id=? AND s.project_id=? AND u.state IN ('prepared','launching','unknown')`);
     collect('dispatch',`SELECT id FROM dispatches WHERE owner_id=? AND project_id=? AND state IN ('queued','claimed','running','unknown')`);
     collect('task',`SELECT id FROM tasks WHERE owner_id=? AND project_id=? AND state IN ('queued','running','verifying','unknown')`);
-    collect('department_call',`SELECT id FROM department_calls WHERE owner_id=? AND project_id=? AND state IN ('held','unknown')`);
+    // 'unknown' is the final state of every call that failed or returned nothing; nothing ever clears it,
+    // so only a call still held by a live invocation is pending here. Owning workflows track their own unknowns.
+    collect('department_call',`SELECT id FROM department_calls WHERE owner_id=? AND project_id=? AND state='held'`);
     collect('engineering',`SELECT report_id AS id FROM engineering_delivery WHERE owner_id=? AND project_id=?
       AND (state IN ('queued','running','interrupted','awaiting_worker','awaiting_resource','draining') OR (attempt_count>0 AND exit_confirmed=0))`);
     collect('qa',`SELECT q.request_id AS id FROM engineering_qa_requests q JOIN engineering_delivery d ON d.owner_id=q.owner_id AND d.report_id=q.report_id
@@ -912,6 +914,21 @@ export class WorkspaceRegistry {
         .run(state,JSON.stringify(receipt),state==='prepared'?null:this.now(),this.ownerId,receipt.operationId);
       this.db.prepare('UPDATE workspace_sessions SET updated_at=? WHERE owner_id=? AND id=?').run(this.now(),this.ownerId,sessionRef);
       return {status:'recorded' as const,session:this.session(sessionRef)!,receipt};
+    }));
+  }
+
+  /** Stops offering a native session for resumption after a finished, failed
+   * turn in it. Its history and receipts stay; the next task turn starts fresh
+   * with this session as predecessor. */
+  retireSession(sessionRef:string,reason:string):{status:'recorded';session:SessionRecord}|RegistryDenial {
+    return this.guard(()=>this.transaction(()=>{
+      if (typeof reason!=='string' || !reason.trim() || reason.length>200) fail('retirement_reason_required');
+      const session=this.sessionRow(sessionRef) ?? fail('session_not_found');
+      if (this.db.prepare("SELECT 1 FROM workspace_session_uses WHERE owner_id=? AND session_ref=? AND state IN ('launching','unknown')")
+        .get(this.ownerId,sessionRef)) fail('session_reconciliation_required');
+      if (session.availability==='available') this.db.prepare("UPDATE workspace_sessions SET availability='unavailable',reason=?,updated_at=? WHERE owner_id=? AND id=?")
+        .run(reason,this.now(),this.ownerId,sessionRef);
+      return {status:'recorded' as const,session:this.session(sessionRef)!};
     }));
   }
 

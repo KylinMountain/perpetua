@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { continuationWindowMs, engineeringCheckPath } from './engineering-limits.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -22,7 +23,7 @@ import { engineeringContext, engineeringArtifactDigest, engineeringArtifactDiges
 // from the Owner. A completed call without a check is unverified, never a verified delivery.
 
 const exec = promisify(execFile);
-const relative = z.string().min(1).max(240).refine(s => s.split('/').every(part => /^[\w][\w.-]*$/.test(part)));
+const relative = engineeringCheckPath;
 const editorialInput = z.strictObject({ projectId:id, employeeId:id.optional(), teamId:id.optional(), reviewerEmployeeId:id.optional() });
 const continuationInput = z.strictObject({ maxAttempts: z.number().int().min(2).max(10), expiresAt: z.number().int().positive() });
 export const engineeringScope = z.strictObject({ projectId: id, goal: z.string().trim().min(1).max(500), check: relative.optional(), employeeId: id.optional(), teamId:id.optional(), qaEmployeeId:id.optional(), requireOwnerReview:z.boolean().optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional(), baseCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
@@ -87,7 +88,6 @@ export type EngineeringConfig = {
 
 const agentTimeoutMs = 60 * 60_000;
 const checkTimeoutMs = 10 * 60_000;
-const continuationWindowMs = 7 * 86_400_000;
 const digest = async (path: string) => createHash('sha256').update(await readFile(path)).digest('hex');
 const maxAttempts = (scope: Scope) => scope.continuation?.maxAttempts ?? 1;
 const validSessionId = (value: unknown): value is string => typeof value === 'string' && /^[\w][\w.:-]{0,255}$/.test(value);
