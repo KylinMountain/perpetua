@@ -69,7 +69,7 @@ The Owner comes here to see what the content team is doing and what waits on the
 | T4 | 项目 / 内容运营: empty states say "跟秘书说一声就能建", but the secretary cannot create projects. | Drop the claim. |
 | T5 | 汇报: "尚未设置汇报节奏。" above a form that already holds the current values; "每次决定上限" is unclear. | Drop the line; rename to "每次最多几件待决定". |
 | T6 | 团队, 项目, 内容运营, Agents: paragraphs of explanation above the controls. | Cut to a few words or remove. |
-| T7 | 实验室: choosing the research folder creates a draft 实验室 project with no department or responsibility, so the lab page keeps saying "还没有授权的实验室项目", and the secretary has no command to authorize one. | Open: needs the Owner's call on how a lab project gets authorized. |
+| T7 | 实验室: choosing the research folder creates a draft 实验室 project with no department or responsibility, so the lab page keeps saying "还没有授权的实验室项目", and the secretary has no command to authorize one. | Owner's call: choosing the folder is the authorization. The project is activated and handed to the 实验室; each idea's research still starts only on the Owner's word. |
 
 ## 看稿 / 选题
 
@@ -77,8 +77,4 @@ Already reworked on 2026-12-04/05 (own pages, pictures, layout preview, day stri
 
 ## Done in this pass
 
-S1–S4, D1–D5, O1–O3, L1–L5, E1–E2, P1, T1–T6.
-
-## Left for later
-
-- T7: how a 实验室 project gets authorized.
+S1–S4, D1–D5, O1–O3, L1–L5, E1–E2, P1, T1–T7.

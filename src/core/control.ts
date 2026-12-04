@@ -256,7 +256,25 @@ export function controlServer(governance: Governance, config: {
           if (decision.verdict !== 'allow') return json(response, 409, { status: 'denied', reason: decision.reason, projectId });
         }
         const result = registry.configureProject({ projectId, kind: 'lab', path, expectedVersion: registry.projectFolder(projectId)?.version ?? 0 });
-        return json(response, result.status === 'denied' ? 409 : 200, { ...result, projectId });
+        if (result.status === 'denied') return json(response, 409, { ...result, projectId });
+        // Choosing the research folder is the Owner's word that the lab may work there: the project is
+        // activated and handed to the 实验室. Each idea's research still starts only when the Owner asks.
+        const current = () => governance.status(config.ownerId).find(project => project.id === projectId);
+        let project = current();
+        if (project?.state === 'draft') {
+          const activated = governance.command(config.ownerId, { version: 1, type: 'ActivateCharter', projectId,
+            commandId: 'lab-activate-' + randomUUID(), expectedVersion: project.version,
+            payload: { purpose: '实验室：调查和验证想法', reportIntervalMs: dayMs } });
+          if (activated.verdict !== 'allow') return json(response, 409, { status: 'denied', reason: activated.reason, projectId });
+          project = current();
+        }
+        if (project && project.departmentStatus?.department !== 'lab') {
+          const handed = governance.command(config.ownerId, { version: 1, type: 'RecordProjectDirective', projectId,
+            commandId: 'lab-handover-' + randomUUID(), expectedVersion: project.version,
+            payload: { kind: 'handover', payload: { department: 'lab' } } });
+          if (handed.verdict !== 'allow') return json(response, 409, { status: 'denied', reason: handed.reason, projectId });
+        }
+        return json(response, 200, { ...result, projectId });
       }
       if (request.method === 'POST' && url.pathname === '/v1/workspace-settings') {
         const { expectedVersion, ...settings } = settingsRequest.parse(await body(request));

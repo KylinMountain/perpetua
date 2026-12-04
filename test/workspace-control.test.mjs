@@ -175,7 +175,13 @@ test('the research folder creates the 实验室 project only when the folder is 
   const saved = await request('/lab/folder', { path: folder });
   assert.equal(saved.status, 200, JSON.stringify(saved.body)); assert.equal(saved.body.projectId, 'lab');
   assert.equal(registry.projectFolder('lab').purpose, 'lab');
+  const lab = () => governance.status('owner').find(project => project.id === 'lab');
+  assert.equal(lab().state, 'active', 'choosing the folder authorizes the lab project');
+  assert.equal(lab().departmentStatus?.department, 'lab');
+  assert.ok(lab().responsibility);
+  const version = lab().version;
   assert.equal((await request('/lab/folder', { path: folder })).status, 200, 'choosing the same folder again is harmless');
+  assert.equal(lab().version, version, 'choosing it again changes nothing');
   const moved = await request('/lab/folder', { path: join(root, 'elsewhere') });
   assert.equal(moved.status, 409); assert.equal(moved.body.reason, 'workspace_migration_required');
 });
