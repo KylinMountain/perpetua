@@ -12,7 +12,7 @@ import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
 import { worktreeBase, prepareWorktree, engineeringArtifact, uncommittedFiles, defaultBranch, currentBranch, linkedCheckout } from './engineering-worktree.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
-import { runAgentSession, nativeSessionCapabilities, type AgentSessionTurn } from './agent-session-runner.js';
+import { runAgentSession, nativeSessionCapabilities, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace-registry.js';
 import { continuation, type Continuation, type DiscoveredWorkspace } from './project-discovery.js';
 import { engineeringContext, engineeringArtifactDigest, engineeringArtifactDigestSync, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
@@ -880,8 +880,13 @@ export class EngineeringDelivery {
     if (!registry) return;
     if (!job.employee_id) throw new Error('旧工程单尚未关联实际员工，需先明确接手人');
     const operationId=`engineering:${job.report_id}:${attempt}`,taskRef=`engineering:${job.report_id}`;
+    // Patrol also uses parent_request_id to reference a Goal or Commitment.
+    // Only actual WorkRequest IDs are subject to WorkRequest acceptance checks.
+    const workRequest=job.parent_request_id && this.db.prepare(
+      'SELECT 1 FROM work_requests WHERE owner_id=? AND project_id=? AND id=?'
+    ).get(this.owner,job.project_id,job.parent_request_id);
     const input:SessionInput={operationId,employeeId:job.employee_id,scopeKind:'project',projectId:job.project_id,taskRef,
-      ...(job.parent_request_id?{workRequestId:job.parent_request_id}:{}),executionRef:operationId,attempt,backend:agent.kind,cwd:workspace,
+      ...(workRequest?{workRequestId:job.parent_request_id!}:{}),executionRef:operationId,attempt,backend:agent.kind,cwd:workspace,
       mode:'auto',contextDigest:createHash('sha256').update(JSON.stringify({goal:scope.goal,check:scope.check,
         checkDigest:job.check_digest,projectVersion:job.project_version,employee:context.employee,memories:context.memories})).digest('hex'),
       contextSnapshot:context};
@@ -908,7 +913,13 @@ export class EngineeringDelivery {
     const scope={projectId:job.project_id,employeeId:job.employee_id!,sessionRef:session.sessionRef,
       taskRef:`engineering:${job.report_id}`,storage:'registry' as const};
     const prefix=`engineering/${job.report_id}/attempt-${job.attempt_count}`;
-    let launched=false,inputRef:string|undefined;
+    let launched=false,inputRef:string|undefined,raw='',native:NativeSessionReceipt|undefined;
+    const retainNative=()=>{
+      if (raw) registry.saveArtifact({...scope,operationId:operationId+':native-output',
+        relativePath:prefix+'/native-output.txt',content:raw,mediaType:'text/plain'});
+      if (native) registry.saveArtifact({...scope,operationId:operationId+':native-receipt',
+        relativePath:prefix+'/native-receipt.json',content:JSON.stringify(native,null,2)+'\n',mediaType:'application/json'});
+    };
     try {
       const input=JSON.stringify({prompt,context:turn.context},null,2)+'\n';
       const inputDigest=createHash('sha256').update(input).digest('hex');
@@ -920,11 +931,14 @@ export class EngineeringDelivery {
       const onNative:AgentSessionTurn['onNative']=receipt=>{
         const result=registry.recordNative(session.sessionRef,{...receipt,operationId});
         if (result.status==='denied') throw new Error(result.reason);
+        native=receipt;
       };
-      const result=await this.run(agent,workspace,prompt,signal,record,{...turn,sessionId:session.nativeSessionId,cwd:session.cwd,onNative});
+      const observed=Object.assign((stdout:string)=>{raw=stdout;record(stdout);},{callId:record.callId});
+      const result=await this.run(agent,workspace,prompt,signal,observed,{...turn,sessionId:session.nativeSessionId,cwd:session.cwd,onNative});
       if (typeof result==='object' && result.sessionId) onNative({backend:agent.kind,cwd:session.cwd,nativeSessionId:result.sessionId,
         capabilities:nativeSessionCapabilities(result.sessionId)});
       const text=typeof result==='string'?result:result?.text;
+      retainNative();
       const output=text===undefined?undefined:registry.saveArtifact({...scope,operationId:operationId+':output',
         relativePath:prefix+'/output.txt',content:text,mediaType:'text/plain'});
       const finished=registry.finishSession(session.sessionRef,{operationId,outcome:text===undefined?'unknown':'completed',outputRef:output?.id,
@@ -932,6 +946,7 @@ export class EngineeringDelivery {
       if (finished.status==='denied') throw new Error(finished.reason);
       return result;
     } catch(error) {
+      try { retainNative(); } catch { /* Preserve the original uncertainty even if evidence cannot be written. */ }
       registry.finishSession(session.sessionRef,{operationId,outcome:launched?'unknown':'failed',checkpoint:{inputRef},
         reason:String((error as Error).message ?? error).slice(0,2000)});
       throw error;
