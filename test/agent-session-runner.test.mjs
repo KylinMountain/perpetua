@@ -132,7 +132,7 @@ async function desktopFixture(t) {
 }
 
 test('Desktop creation commits native identity before prompt submission and retains that identity when submission is uncertain',async t=>{
-  for(const outcome of ['completed','no_receipt','rpc_lost']) await t.test(outcome,async t=>{
+  for(const outcome of ['completed','no_receipt','no_reply','rpc_lost']) await t.test(outcome,async t=>{
     const {cwd,registry,bin,operationId,sessionRef}=await desktopFixture(t),order=[];
     const desktop={
       workspaceFor:async path=>{order.push('workspace');assert.equal(path,cwd);return 'desktop-workspace';},
@@ -145,6 +145,7 @@ test('Desktop creation commits native identity before prompt submission and reta
         assert.equal(persisted.capabilities.desktopGrouped,true);
         if(outcome==='rpc_lost')throw new Error('fixture_prompt_reply_lost');
         if(outcome==='no_receipt')return undefined;
+        if(outcome==='no_reply')return {noReply:true,sessionId};
         return {sessionId,text:'Desktop result.'};
       },
     };
@@ -156,6 +157,7 @@ test('Desktop creation commits native identity before prompt submission and reta
     // A Desktop prompt with no result may still be running: it surfaces as an error without a known process end.
     else if(outcome==='no_receipt')await assert.rejects(running,error=>/did not finish/.test(error.message) && error.processExited!==true);
     else result=await running;
+    if(outcome==='no_reply')assert.equal(result,undefined,'a finished turn without a reply is a missing reply, not an error');
     assert.deepEqual(order,['workspace','create','native','started','prompt']);
     if(outcome==='completed')assert.equal(result.text,'Desktop result.');
     assert.equal(registry.session(sessionRef).nativeSessionId,'desktop-native');
@@ -172,4 +174,27 @@ test('Desktop does not submit a prompt or fall back if saving its native receipt
     connectDesktop:async()=>({workspaceFor:async()=> 'workspace-before-save',create:async()=> 'created-before-save',
       prompt:async()=>{prompts++;return undefined;}}),turn:{onNative:()=>{throw new Error('fixture_receipt_write_failed');}}}),/fixture_receipt_write_failed/);
   assert.equal(prompts,0);await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
+});
+
+test('a department DSH turn resumes its session in the running Desktop app instead of a headless CLI',async t=>{
+  const {cwd}=await fixture(t,'desktop-engineering');
+  const bin=await fakeCli(cwd,"process.stdout.write('unexpected headless fallback');");
+  const prompts=[];
+  const desktop={workspaceFor:async()=>{throw new Error('a resumed session needs no new workspace');},
+    create:async()=>{throw new Error('a resumed session is not created again');},
+    prompt:async(sessionId,text)=>{prompts.push({sessionId,text});return {sessionId,text:'Continued the research.'};}};
+  const result=await runAgentSession({agent:{kind:'dsh',bin},mode:'engineering',cwd,prompt:'Continue.',connectDesktop:async()=>desktop,
+    turn:{sessionId:'session-earlier-research'}});
+  assert.equal(result.text,'Continued the research.');assert.equal(result.sessionId,'session-earlier-research');
+  assert.deepEqual(prompts,[{sessionId:'session-earlier-research',text:'Continue.'}]);
+  await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'},'the headless CLI is not started beside the Desktop app');
+});
+
+test('independent review of a DSH reviewer stays on the CLI, whose read-only flags the Desktop cannot enforce',async t=>{
+  const {cwd}=await fixture(t,'desktop-review');
+  const bin=await fakeCli(cwd,"process.stdout.write(JSON.stringify({type:'final',sessionId:'session-review',reason:{kind:'completed'},text:'ok'})+'\\n');");
+  let connections=0;
+  await runAgentSession({agent:{kind:'dsh',bin},mode:'review',cwd,prompt:'Review.',connectDesktop:async()=>{connections++;return undefined;}});
+  assert.equal(connections,0);
+  await stat(join(cwd,'invocation.json'));
 });

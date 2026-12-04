@@ -102,10 +102,17 @@ export const bundledAgents: Record<string, string[]> = {
   codex: ['/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex', '/Applications/Codex.app/Contents/Resources/codex'],
 };
 
-// An explicit path must work; otherwise look the command up on PATH, then inside known app bundles,
-// and accept its absence.
+// A desktop app launched from Finder gets only the system PATH, so also look where the usual installers put a CLI:
+// Claude Code's native installer (~/.local/bin, older ~/.claude/local), Homebrew and /usr/local.
+export function userInstalledAgents(command: string, home = homedir()): string[] {
+  return [join(home, '.local/bin', command), ...(command === 'claude' ? [join(home, '.claude/local/claude')] : []),
+    join('/opt/homebrew/bin', command), join('/usr/local/bin', command)];
+}
+
+// An explicit path must work; otherwise look the command up on PATH, then in usual install locations and
+// inside known app bundles, and accept its absence.
 export function locateAgent(explicit: string | undefined, command: string, path = process.env.PATH ?? '',
-  bundled = bundledAgents[command] ?? []): string | undefined {
+  bundled = [...userInstalledAgents(command), ...(bundledAgents[command] ?? [])]): string | undefined {
   if (explicit !== undefined) {
     if (!isAbsolute(explicit)) throw new Error(`The ${command} CLI path must be absolute`);
     return executable(explicit);

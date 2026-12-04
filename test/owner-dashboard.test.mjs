@@ -134,7 +134,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
     await page.route('**/v1/workspace-settings', async route => {
       if (route.request().method() === 'POST') {
         const body = route.request().postDataJSON();
-        assert.deepEqual(body, { expectedVersion: 1, roots: ['/new'], sessionReuseMaxAgeMs: 604800000 });
+        assert.deepEqual(body, { expectedVersion: 1, roots: ['/fixture', '/new'], sessionReuseMaxAgeMs: 604800000 });
         current = { ...current, roots: body.roots, version: 2 };
       }
       await route.fulfill({ json: current });
@@ -196,10 +196,10 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   if (out) await page.screenshot({ path: out + '/secretary-p6.2-receipt.png', fullPage: true });
   await page.locator('.sidebar a[href="#/settings"]').click();
   await page.locator('#source-list').getByRole('heading', { name: '/fixture', exact: true }).waitFor();
-  assert.equal(await page.locator('#roots').inputValue(), '/fixture');
-  await page.locator('#roots').fill('/new');
-  await page.getByRole('button', { name: '保存项目来源' }).click();
-  await page.getByRole('button', { name: '确认执行' }).click();
+  // Without a folder chooser on this server the page asks for the path instead; the choice applies at once.
+  await page.getByRole('button', { name: '添加文件夹' }).click();
+  await page.locator('#root-path').fill('/new');
+  await page.locator('#root-manual').getByRole('button', { name: '添加', exact: true }).click();
   await page.locator('#source-list').getByRole('heading', { name: '/new', exact: true }).waitFor();
   await page.locator('.settings-tabs a[href="#/settings/attention"]').click();
   await page.locator('#morning-time').fill('08:10');
@@ -291,7 +291,7 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
   await page.locator('.settings-tabs a[href="#/settings/connection"]').click();
   await page.getByRole('button', { name: '断开' }).click();
   await page.locator('#connect').waitFor();
-  assert.equal(await page.locator('#roots').inputValue(), '');
+  assert.equal(await page.locator('#root-path').inputValue(), '');
   assert.equal(await page.locator('#secretary-feed').textContent(), '');
   assert.equal(await page.locator('#secretary-memory').textContent(), '');
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
@@ -485,10 +485,16 @@ test('workspace views keep inspection inert, bind stop confirmation to the shown
   const page=await browser.newPage({viewport:{width:1440,height:940}});page.setDefaultTimeout(8000);
   const errors=[],writes=[];page.on('pageerror',error=>errors.push(error));
   page.on('request',request=>{if(request.method()==='POST')writes.push({url:new URL(request.url()).pathname,body:request.postDataJSON()});});
+  // Code projects keep their repository; only research and content projects offer a directory change.
+  const codeRecord=registry.overview({projectId:'workspace-ui'}).workspaces.find(item=>item.kind==='project');
+  if(codeRecord) assert.equal(registry.configureProject({projectId:'workspace-ui',kind:'research',path:repo,expectedVersion:codeRecord.version}).status,'ready');
+  else assert.equal(registry.configureProject({projectId:'workspace-ui',kind:'research',path:repo,expectedVersion:0}).status,'ready');
   await page.goto('http://127.0.0.1:'+server.address().port+'/');
   await page.locator('#token').fill(token);await page.locator('#connect button').click();
   await page.locator('.sidebar a[href="#/settings"]').click();
-  await page.locator('.settings-tabs a[href="#/settings/workspaces"]').click();
+  await page.locator('.settings-tabs a[href="#/settings/projects"]').click();
+  assert.equal(await page.locator('#project-workspace-form').isHidden(),true,'a project needs no directory setup until the Owner asks to change it');
+  await page.locator('#project-workspace-list').getByRole('button',{name:'更改目录'}).first().click();
   await page.locator('#project-workspace-current').getByText(repo,{exact:true}).first().waitFor();
   await page.locator('#project-workspace-current').getByRole('button',{name:'查看项目材料与会话'}).click();
   const dialog=page.locator('#workspace-inspector');
@@ -515,7 +521,7 @@ test('workspace views keep inspection inert, bind stop confirmation to the shown
   assert.equal(registry.session(ref).activeOperationId,null);
   await dialog.getByRole('button',{name:'关闭',exact:true}).click();
   const original=registry.overview({projectId:'workspace-ui'}).workspaces.find(item=>item.kind==='project');
-  assert.equal(registry.configureProject({projectId:'workspace-ui',kind:'research',path:repo,expectedVersion:original.version}).status,'ready');
+  assert.equal(registry.configureProject({projectId:'workspace-ui',kind:'content',path:repo,expectedVersion:original.version}).status,'ready');
   await page.locator('#project-workspace-path').fill(join(root,'moved-code'));
   const staleResponse=page.waitForResponse(item=>item.url().endsWith('/workspace/migrate'));
   await page.locator('#project-workspace-submit').click();assert.equal((await staleResponse).status(),409);
@@ -523,7 +529,7 @@ test('workspace views keep inspection inert, bind stop confirmation to the shown
   await page.locator('#notice').getByText('项目目录设置已变化，请读取当前设置后再操作。',{exact:true}).waitFor();
   const reload=page.waitForResponse(item=>item.url().endsWith('/v1/workspaces'));
   await page.locator('#project-workspace-reload').click();await reload;
-  await page.waitForFunction(()=>document.getElementById('project-workspace-purpose').value==='research');
+  await page.waitForFunction(()=>document.getElementById('project-workspace-purpose').value==='content');
   await page.locator('#project-workspace-path').fill(join(root,'moved-code'));
   const moved=page.waitForResponse(item=>item.url().endsWith('/workspace/migrate') && item.status()===200);
   await page.locator('#project-workspace-submit').click();await moved;

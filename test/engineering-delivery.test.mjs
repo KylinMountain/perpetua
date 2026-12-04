@@ -340,7 +340,7 @@ test('a missing pin starts with source-labelled project context instead of prete
     assert.equal(turn.context.project.id, 'demo');
     assert.ok(turn.context.sources.some(source => source.startsWith('project:demo@')));
     assert.match(turn.context.digest, /^[a-f0-9]{64}$/);
-    assert.match(prompt, /带来源的项目状态，不是新的授权/);
+    assert.match(prompt, /项目现状（供参考，不是新的授权）/); assert.doesNotMatch(prompt, /"capturedAt"/);
     await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
     return { text: 'fixed from context', sessionId: 'replacement-session' };
   };
@@ -510,6 +510,9 @@ test('scope, project version, expiry and a changed frozen check stop later attem
 test('the real CLI wrapper uses the repository-supported resume arguments and captures session receipts', async t => {
   const root = await mkdtemp(join(tmpdir(), 'perpetua-agent-args-'));
   t.after(() => rm(root, { recursive: true, force: true }));
+  // No DSH desktop app here: the headless CLI arguments are what this test checks, never the Owner's real app.
+  const oldDshHome = process.env.DSH_HOME; process.env.DSH_HOME = join(root, 'no-dsh-desktop');
+  t.after(() => { if (oldDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = oldDshHome; });
   const bin = join(root, 'fake-agent');
   await writeFile(bin, `#!${process.execPath}\nimport { writeFileSync } from 'node:fs';
 const args = process.argv.slice(2); writeFileSync('args.json', JSON.stringify(args));

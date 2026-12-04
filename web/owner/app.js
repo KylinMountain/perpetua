@@ -1,6 +1,6 @@
 const byId = id => document.getElementById(id);
 const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置' };
-const settingsTabs = ['sources', 'workspaces', 'team', 'attention', 'departments', 'agents', 'skills', 'hosts', 'channels', 'connection'];
+const settingsTabs = ['projects', 'team', 'attention', 'departments', 'agents', 'skills', 'hosts', 'channels', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
   minigame: { title: '微信小游戏' }, douyin: { title: '抖音' },
@@ -99,7 +99,7 @@ const ownText = new Map();
 let discoveryTask, discoveryCheckedAt = null, discoveryError = '';
 let token = '', generation = 0, snapshot = {}, refreshTask, proposal, reachKey, articleDraft, failed = false;
 let teamProfileId, teamRenderKey, labDetail, labDetailTask, labDetailKey, labRequestedId, labCapture, employeeMemoryKey;
-let workspaceFormSnapshot, workspaceInspector, workspaceReadSequence=0;
+let workspaceFormSnapshot, workspaceEditing=null, workspaceInspector, workspaceReadSequence=0;
 const employeeMemories = new Map();
 const employeeMemoryRequests = new Map();
 
@@ -462,7 +462,9 @@ function projectOptions(id, items, placeholder) {
 }
 
 function selectRoute() {
-  const [prefix, root, child, ...rest] = location.hash.split('/');
+  const [prefix, root, rawChild, ...rest] = location.hash.split('/');
+  // The project sources and project directories pages were merged; old links still land on the merged page.
+  const child = root === 'settings' && ['sources', 'workspaces'].includes(rawChild) ? 'projects' : rawChild;
   const page = prefix === '#' && Object.hasOwn(names, root) && !rest.length
     && (!child || (['employees','lab'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) ? root : 'secretary';
   return { page, employeeId: page === 'employees' ? child : undefined, ideaId: page === 'lab' ? child : undefined,
@@ -1063,6 +1065,8 @@ function reportCard(report, compact = false) {
 
 function secretaryTimeline() {
   const feed = snapshot.secretary?.entries ?? [];
+  const spokenBriefs = new Set((snapshot.secretaryChat?.messages ?? []).filter(message => message.origin === 'event' && message.reply)
+    .map(message => message.reply.trim()));
   const lastDelivery = new Map(feed.flatMap(item => (item.reports ?? []).map(report => [report.reportId, item.sequence])));
   const timeline = feed.flatMap(item => {
     if (item.kind === 'directive') {
@@ -1077,7 +1081,8 @@ function secretaryTimeline() {
     const type = { morning: '早报', evening: '日报', immediate: '部门汇报' }[item.kind];
     const group = node('section', undefined, 'reply report-group');
     group.append(node('p', type + ' · ' + date(item.createdAt), 'muted'));
-    if (item.note) group.append(markdown(item.note, 'brief-note'));
+    // A brief the secretary spoke is already in the conversation as her reply; show its words once.
+    if (item.note && !spokenBriefs.has(item.note.trim())) group.append(markdown(item.note, 'brief-note'));
     group.append(...reports.map(reportCard));
     return [[item.createdAt, group]];
   });
@@ -1122,11 +1127,21 @@ const actionStates = { done: '已执行', denied: '没执行', dismissed: '不�
 // What the secretary was handed carries project and option ids for her tools; the Owner reads only the words.
 const noteText = text => text.split('\n').map(line => line.replace(/（等他定，汇报 [^）]*）$/, '').replace(/（[\w.-]+）：/, '：')).join('\n');
 
+// What a department handed back is written for the secretary. The Owner sees one line; the full text stays one click away.
+function departmentNote(text) {
+  const plain = noteText(text), match = /^(.{1,40}?：[^「\n]{1,80}?)「[\s\S]*?」([^。\n]{1,20})。/.exec(plain);
+  const note = node('details', undefined, 'department-report muted');
+  note.append(node('summary', match ? match[1].replace(/（[\w.-]+）$/, '') + ' · ' + match[2] : plain.split('\n')[0].slice(0, 80)),
+    node('p', plain));
+  return note;
+}
+
 function secretaryChat() {
   return (snapshot.secretaryChat?.messages ?? []).flatMap(message => {
     // Department reports and briefs are not the Owner's words; they show as small notes above what she says about them.
     const items = [[message.createdAt, message.origin === 'owner' ? node('p', message.text, 'owner-message')
-      : node('p', noteText(message.text), (message.origin === 'event' ? 'event-note' : 'department-report') + ' muted')]];
+      : message.origin === 'department' ? departmentNote(message.text)
+      : node('p', noteText(message.text), 'event-note muted')]];
     if (message.state === 'thinking') {
       items.push([message.createdAt + 1, node('p', snapshot.secretaryChat?.waiting
         ?? (message.origin === 'department' ? '秘书在看部门交上来的事…' : '秘书正在想…'), 'reply muted')]);
@@ -1890,13 +1905,15 @@ function renderSettings() {
   byId('sources-empty').hidden = Boolean(settings);
   if (settings && workspaceForm.dataset.version !== String(settings.version)) {
     workspaceForm.dataset.version = settings.version;
-    byId('roots').value = settings.roots.join('\n');
     byId('reuse-days').value = settings.sessionReuseMaxAgeMs / dayMs;
   }
   if (settings) fill('source-list', settings.roots.map(root => {
     const count = snapshot.discovery?.projects.filter(item => item.workspace.startsWith(root.replace(/\/$/, '') + '/')).length;
-    return entry(root, snapshot.discovery?.missingRoots.includes(root) ? '目录不可用' : count == null ? '等待同步' : '已同步 · ' + count + ' 个项目');
-  }), '尚未设置项目目录。');
+    const row = entry(root, snapshot.discovery?.missingRoots.includes(root) ? '这个文件夹现在打不开' : count == null ? '正在找项目…' : '找到 ' + count + ' 个项目');
+    row.classList.add('root-row');
+    row.append(button('移除', () => saveRoots(settings.roots.filter(item => item !== root), '已移除 ' + root + '。')));
+    return row;
+  }), '还没有添加文件夹。点「添加文件夹」选一个放代码的文件夹。');
   fill('attention', policy ? [entry('下次汇报', date(policy.nextAt))] : [], '尚未设置汇报节奏。');
   attentionForm.hidden = !projects().some(project => project.state !== 'draft');
   const schedule = snapshot.secretary?.schedule;
@@ -1938,11 +1955,15 @@ function registeredProjectWorkspace(projectId) {
 function workspaceProjectDefaults(projectId) {
   return snapshot.workspaces?.projects?.find(item=>item.projectId===projectId);
 }
+/** Code projects live in their own repository; content and research work keeps its material wherever the Owner wants. */
+function projectWorkKind(project) {
+  return registeredProjectWorkspace(project.id)?.purpose || ({operations:'content',lab:'lab',research:'research'}[project.departmentStatus?.department]) || 'code';
+}
 function loadWorkspaceForm() {
   const projectId=byId('project-workspace-project').value,project=projects().find(item=>item.id===projectId);
   if(!project) {workspaceFormSnapshot=undefined;return;}
   const current=registeredProjectWorkspace(projectId),defaults=workspaceProjectDefaults(projectId);
-  const kind=current?.purpose || ({operations:'content',lab:'lab'}[project.departmentStatus?.department]) || 'code';
+  const kind=projectWorkKind(project);
   workspaceFormSnapshot={projectId,version:current?.version ?? 0,path:current?.canonicalPath ?? current?.path ?? null,kind};
   const form=byId('project-workspace-form');form.dataset.project=projectId;
   delete form.dataset.requestId;delete form.dataset.requestPayload;
@@ -1967,36 +1988,68 @@ function updateWorkspaceForm() {
   const moving=Boolean(frozen.version && target && target!==frozen.path);
   byId('project-workspace-migration').hidden=!moving;
   const stale=(current?.version ?? 0)!==frozen.version || (current?.canonicalPath ?? current?.path ?? null)!==frozen.path;
+  byId('project-workspace-reload').hidden=!stale;
   byId('project-workspace-version').textContent=stale ? '目录设置已有更新。请先读取当前设置，再继续保存。'
-    : moving ? '将从 '+frozen.path+' 切换到 '+target+'。' : frozen.version ? '正在编辑已读取的目录设置。' : '当前项目尚未登记稳定工作区。';
+    : moving ? '将从 '+frozen.path+' 切换到 '+target+'。' : '';
   const submit=byId('project-workspace-submit');submit.disabled=stale || !target || byId('project-workspace-form').dataset.pending==='true';
   submit.textContent=moving ? '迁移并切换目录' : '保存项目目录';
   const project=projects().find(item=>item.id===frozen.projectId);
+  byId('project-workspace-heading').textContent='更改「'+(project?.title ?? frozen.projectId)+'」的目录';
   byId('project-workspace-current').replaceChildren(current ? workspaceRecordCard(current)
-    : entry('现有项目路径 · 尚未登记',defaults?.configuredPath || project?.workspace || '尚无目录记录'),
+    : entry('当前目录',defaults?.configuredPath || project?.workspace || '尚无目录记录'),
     workspaceLink({projectId:frozen.projectId},'查看项目材料与会话'));
 }
 function renderProjectWorkspaces() {
   const available=Boolean(snapshot.workspaces),list=projects();
   byId('project-workspace-unavailable').hidden=available;
-  byId('project-workspace-form').hidden=!available || !list.length;
+  if(!list.some(project=>project.id===workspaceEditing)) workspaceEditing=null;
+  byId('project-workspace-form').hidden=!available || !workspaceEditing;
   if(!available) {byId('project-workspace-list').replaceChildren();return;}
   const selected=byId('project-workspace-project').value;
   projectOptions('project-workspace-project',list);
+  if(workspaceEditing) byId('project-workspace-project').value=workspaceEditing;
   if(!workspaceFormSnapshot || selected!==byId('project-workspace-project').value
     || workspaceFormSnapshot.projectId!==byId('project-workspace-project').value) loadWorkspaceForm();
   else updateWorkspaceForm();
-  fill('project-workspace-list',list.map(project=>{
-    const record=registeredProjectWorkspace(project.id),defaults=workspaceProjectDefaults(project.id);
-    const row=entry(project.title,record ? (record.available ? '已登记 · ' : '暂不可用 · ')+record.canonicalPath
-      : '现有路径，尚未登记 · '+(defaults?.configuredPath || project.workspace));
-    row.append(workspaceLink({projectId:project.id},'材料与会话'));return row;
-  }),'先通过秘书建立项目，再为它选择稳定目录。');
+  const rows=list.map(project=>{
+    const record=registeredProjectWorkspace(project.id),defaults=workspaceProjectDefaults(project.id),kind=projectWorkKind(project);
+    const path=record ? record.canonicalPath : (defaults?.configuredPath || project.workspace || '');
+    const row=entry(project.title,workspaceKinds[kind]+' · '+(record && !record.available ? '目录暂时打不开 · ' : '')
+      +(path || (kind==='code' ? '还没有目录' : '第一次干活时 Perpetua 自动准备')));
+    const actions=node('div',undefined,'actions');actions.append(workspaceLink({projectId:project.id},'材料与会话'));
+    if(kind!=='code') {
+      const change=node('button','更改目录','secondary small');change.type='button';
+      change.onclick=()=>{workspaceEditing=project.id;workspaceFormSnapshot=undefined;renderProjectWorkspaces();
+        byId('project-workspace-form').scrollIntoView({block:'nearest'});};
+      actions.append(change);
+    }
+    row.append(actions);return row;
+  });
+  // Repositories found in the folders above that are not projects yet.
+  const found=(snapshot.discovery?.projects ?? []).filter(item=>!item.registeredProjectId);
+  const quiet=found.map(item=>{
+    const row=entry(item.title,'代码项目 · '+item.workspace+' · 还没加入');
+    row.append(button('加入项目',async()=>{
+      try { await updateWorkspace('/v1/project-discovery/import',{workspaces:[item.workspace]}); await refresh(); notice('已加入「'+item.title+'」。'); }
+      catch(error){ notice(error.message,true); }
+    }));
+    return row;
+  });
+  fill('project-workspace-list',[...rows,...quiet],'还没有项目。添加一个放代码的文件夹，或者跟秘书说一声就能建。');
 }
 byId('project-workspace-project').onchange=loadWorkspaceForm;
+byId('project-workspace-cancel').onclick=()=>{workspaceEditing=null;workspaceFormSnapshot=undefined;renderProjectWorkspaces();};
 byId('project-workspace-purpose').onchange=updateWorkspaceForm;
 byId('project-workspace-mode').onchange=updateWorkspaceForm;
 byId('project-workspace-path').oninput=updateWorkspaceForm;
+byId('project-workspace-browse').onclick=async()=>{
+  const control=byId('project-workspace-browse');if(control.disabled)return;control.disabled=true;
+  try {
+    const path=await chooseFolder('选择这个项目的文件夹');
+    if(path===undefined) {notice('这台机器没法弹出选择框，请直接粘贴文件夹的完整路径。');byId('project-workspace-path').focus();}
+    else if(path) {byId('project-workspace-path').value=path;updateWorkspaceForm();}
+  } finally {control.disabled=false;}
+};
 byId('project-workspace-reload').onclick=async()=>{
   const session=generation;
   try {const data=await request('/v1/workspaces');if(session!==generation)return;snapshot.workspaces=data;loadWorkspaceForm();}
@@ -2015,7 +2068,7 @@ byId('project-workspace-form').onsubmit=async event=>{
   try {
     await mutation('/v1/projects/'+encodeURIComponent(frozen.projectId)+'/workspace'+(moving ? '/migrate' : ''),
       {...payload,operationId:stableRequestId(form,{projectId:frozen.projectId,...payload})},moving ? '目录已切换，原材料与历史引用保留。' : '项目目录已保存。');
-    if(session===generation)loadWorkspaceForm();
+    if(session===generation){workspaceEditing=null;workspaceFormSnapshot=undefined;renderProjectWorkspaces();}
   } catch(error){if(session===generation)notice(error.message,true);}
   finally{if(session===generation){delete form.dataset.pending;updateWorkspaceForm();}}
 };
@@ -2375,14 +2428,62 @@ bindForm('idea-form', async (form, session) => {
   if (session === generation) await refresh();
 });
 
-bindForm('workspace-settings', async () => {
-  const roots = byId('roots').value.split('\n').map(path => path.trim()).filter(Boolean);
-  const days = byId('reuse-days').valueAsNumber;
-  const expectedVersion = Number(byId('workspace-settings').dataset.version);
-  if (roots.length > 16 || roots.some(path => !path.startsWith('/'))) throw new Error('最多填写 16 个绝对路径。');
-  approve('保存项目目录和会话续接窗口？', () => updateWorkspace('/v1/workspace-settings', {
-    expectedVersion, roots, sessionReuseMaxAgeMs: Math.round(days * dayMs),
-  }));
+// Folder choices are applied as soon as the Owner makes them: there is nothing to review in a folder list.
+async function saveRoots(roots, message) {
+  const settings = snapshot.settings;
+  if (!settings) return;
+  if (roots.length > 16) return notice('最多添加 16 个文件夹。', true);
+  const session = generation;
+  try {
+    const decision = await updateWorkspace('/v1/workspace-settings', { expectedVersion: settings.version, roots,
+      sessionReuseMaxAgeMs: settings.sessionReuseMaxAgeMs });
+    if (session !== generation) return;
+    if (decision.verdict && decision.verdict !== 'allow') return notice(reasons[decision.reason] || decision.reason || '没有保存。', true);
+    await refresh();
+    if (session === generation) notice(message);
+  } catch (error) { if (session === generation) notice(error.message, true); }
+}
+
+/** Opens the system folder chooser on the Owner's machine. Returns a path, null when the Owner cancelled, or
+ * undefined when this machine has no chooser and the path has to be typed instead. */
+async function chooseFolder(prompt) {
+  try {
+    const result = await post('/v1/folder-picker', { prompt });
+    return result.cancelled ? null : result.path ?? null;
+  } catch { return undefined; }
+}
+
+function addRoot(path) {
+  const settings = snapshot.settings, clean = path.trim().replace(/(.)\/+$/, '$1');
+  if (!settings || !clean) return;
+  if (!clean.startsWith('/')) return notice('请填写完整路径，以 / 开头。', true);
+  if (settings.roots.includes(clean)) return notice('这个文件夹已经在列表里了。');
+  return saveRoots([...settings.roots, clean], '已添加 ' + clean + '，正在找里面的项目。');
+}
+
+byId('root-add').onclick = async () => {
+  const control = byId('root-add');
+  if (control.disabled) return;
+  control.disabled = true;
+  try {
+    const path = await chooseFolder('选择放项目的文件夹');
+    if (path === undefined) { byId('root-manual').hidden = false; byId('root-path').focus(); }
+    else if (path) await addRoot(path);
+  } finally { control.disabled = false; }
+};
+byId('root-manual-cancel').onclick = () => { byId('root-manual').hidden = true; byId('root-path').value = ''; };
+bindForm('root-manual', async () => {
+  await addRoot(byId('root-path').value);
+  byId('root-path').value = ''; byId('root-manual').hidden = true;
+});
+bindForm('reuse-form', async () => {
+  const settings = snapshot.settings;
+  if (!settings) return;
+  const decision = await updateWorkspace('/v1/workspace-settings', { expectedVersion: settings.version, roots: settings.roots,
+    sessionReuseMaxAgeMs: Math.round(byId('reuse-days').valueAsNumber * dayMs) });
+  if (decision.verdict && decision.verdict !== 'allow') throw new Error(reasons[decision.reason] || decision.reason || '没有保存。');
+  await refresh();
+  notice('已保存。');
 });
 
 bindForm('attention-form', async () => {
@@ -2461,7 +2562,7 @@ byId('disconnect').onclick = () => {
     'ops-pending', 'fixture-pending', 'published', 'reach', 'article-windows', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'call-limits', 'machine-status', 'publish-hosts',
     'wechat-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'idle-summary', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
-  for (const id of ['roots', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';
+  for (const id of ['root-path', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';
   byId('engineering-mode').onchange();
   byId('engineering-setup-panel').open = false;
   byId('article-link-form').reset();
@@ -2481,6 +2582,32 @@ byId('copy-command').onclick = async () => {
 };
 
 byId('retry').onclick = () => refresh();
+// Secretary side panel: shown by default in wide windows, folded in narrow ones; either can be toggled.
+const secretaryWide = matchMedia('(min-width:1200px)');
+let secretaryPanelOpen = null;
+function secretaryPanelPreference() {
+  try { const saved = localStorage.getItem('perpetua.secretaryPanel'); return saved === 'open' ? true : saved === 'closed' ? false : null; } catch { return null; }
+}
+function renderSecretaryPanel() {
+  const open = secretaryWide.matches ? (secretaryPanelOpen ?? secretaryPanelPreference() ?? true) : secretaryPanelOpen === true;
+  byId('secretary').dataset.panel = open ? 'open' : 'closed';
+  const toggle = byId('secretary-panel-toggle');
+  toggle.textContent = open ? '收起 ›' : '‹ 今天 · 进行中';
+  toggle.setAttribute('aria-expanded', String(open));
+  toggle.setAttribute('aria-label', open ? '收起今天、进行中和通知' : '展开今天、进行中和通知');
+}
+byId('secretary-panel-toggle').onclick = () => {
+  const open = byId('secretary').dataset.panel !== 'open';
+  secretaryPanelOpen = open;
+  if (secretaryWide.matches) try { localStorage.setItem('perpetua.secretaryPanel', open ? 'open' : 'closed'); } catch { /* preference stays for this window */ }
+  renderSecretaryPanel();
+};
+secretaryWide.addEventListener('change', () => { secretaryPanelOpen = null; renderSecretaryPanel(); });
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !secretaryWide.matches && byId('secretary').dataset.panel === 'open') { secretaryPanelOpen = false; renderSecretaryPanel(); }
+});
+renderSecretaryPanel();
+
 window.addEventListener('hashchange', () => {
   if (!token || byId('workspace').hidden) return;
   const shown = byId('page-title').dataset.page;

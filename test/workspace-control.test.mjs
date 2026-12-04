@@ -140,3 +140,26 @@ test('migration stays blocked until the Owner reconciles the exact execution and
   const stale=await request('/projects/code/workspace/migrate',{...migration,operationId:'move:stale',destination:join(root,'third-code')});
   assert.equal(stale.status,409);assert.equal(stale.body.reason,'workspace_version_conflict');
 });
+
+test('the folder chooser returns the Owner choice, a cancel, or says it is unavailable',async t=>{
+  const governance=new Governance(await Storage.open(':memory:'));
+  const answers=['/Users/owner/content',null];const prompts=[];
+  const serve=async config=>{
+    const server=controlServer(governance,{ownerId:'owner',token:'picker-fixture',...config});
+    server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
+    return async(body,authorized=true)=>{
+      const response=await fetch('http://127.0.0.1:'+server.address().port+'/v1/folder-picker',{method:'POST',
+        headers:{'Content-Type':'application/json',...(authorized?{Authorization:'Bearer picker-fixture'}:{})},body:JSON.stringify(body)});
+      return {status:response.status,body:await response.json()};
+    };
+  };
+  const pick=await serve({pickFolder:async prompt=>{prompts.push(prompt);return answers.shift();}});
+  assert.equal((await pick({prompt:'选择文件夹'},false)).status,401);
+  assert.deepEqual(await pick({prompt:'选择文件夹'}),{status:200,body:{path:'/Users/owner/content'}});
+  assert.deepEqual(await pick({prompt:'选择文件夹'}),{status:200,body:{cancelled:true}});
+  assert.deepEqual(prompts,['选择文件夹','选择文件夹'],'an unauthenticated request never opens a dialog');
+  const failing=await serve({pickFolder:async()=>{throw new Error('osascript');}});
+  assert.equal((await failing({prompt:'x'})).status,503);
+  const none=await serve({});
+  assert.deepEqual(await none({prompt:'x'}),{status:404,body:{error:'folder_picker_unavailable'}});
+});

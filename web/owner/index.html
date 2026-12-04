@@ -37,7 +37,8 @@
             </form>
           </div>
         </div>
-        <aside><section><h2>今天</h2><div id="today"></div></section>
+        <aside id="secretary-panel"><button type="button" id="secretary-panel-toggle" class="secondary small panel-toggle" aria-controls="secretary-panel"></button>
+          <section><h2>今天</h2><div id="today"></div></section>
           <section><h2>进行中</h2><div id="running"></div></section>
           <section><h2>通知投递</h2><div id="notification-deliveries"></div></section>
           <section><h2>秘书记得</h2><div id="secretary-memory" class="memory muted">还没有记下什么。</div></section></aside>
@@ -140,7 +141,7 @@
       <div class="route" id="settings" hidden>
         <div class="primary settings-page full">
           <nav class="settings-tabs" aria-label="设置分类">
-            <a href="#/settings/sources">项目来源</a><a href="#/settings/workspaces">项目目录</a><a href="#/settings/team">团队</a><a href="#/settings/attention">汇报</a><a href="#/settings/departments">部门</a>
+            <a href="#/settings/projects">项目</a><a href="#/settings/team">团队</a><a href="#/settings/attention">汇报</a><a href="#/settings/departments">部门</a>
             <a href="#/settings/agents">Agents</a><a href="#/settings/skills">Skills</a><a href="#/settings/hosts">基础设施</a>
             <a href="#/settings/channels">渠道账号</a><a href="#/settings/connection">连接与授权</a>
           </nav>
@@ -166,32 +167,42 @@
               <button>保存经验</button>
             </form></section>
           </section>
-          <section class="card" data-tab="sources"><h2>项目来源</h2>
+          <section class="card" data-tab="projects"><h2>项目</h2>
             <div id="settings-discovery-status" role="status" hidden></div>
             <p class="empty" id="sources-empty">项目来源接口尚未接入。</p>
-            <form id="workspace-settings" method="post" hidden>
+            <div id="workspace-settings" hidden>
+              <h3>从哪些文件夹找项目</h3>
+              <p class="muted">Perpetua 会在这些文件夹里找代码仓库，找到的项目都列在下面。</p>
               <div id="source-list"></div>
-              <label>项目目录，每行一个绝对路径 <textarea id="roots" rows="3" spellcheck="false"></textarea></label>
-              <label>会话续接窗口（天） <input id="reuse-days" type="number" min="0.041666666666666664" max="365" step="any" required></label>
-              <button>保存项目来源</button>
-            </form>
-          </section>
-          <section class="card" data-tab="workspaces" hidden><h2>项目目录</h2>
-            <p class="muted">已有代码仓库沿用原目录。内容、实验室和纯研究项目可选择自己的目录，或由 Perpetua 准备稳定的材料目录。</p>
+              <div class="actions"><button type="button" id="root-add">添加文件夹</button></div>
+              <form id="root-manual" class="path-pick" method="post" hidden>
+                <label>文件夹路径 <input id="root-path" maxlength="4096" placeholder="/Users/me/projects" spellcheck="false" required></label>
+                <button>添加</button><button type="button" id="root-manual-cancel" class="secondary">取消</button>
+              </form>
+              <details class="more-settings"><summary>更多设置</summary>
+                <form id="reuse-form" class="path-pick" method="post">
+                  <label>多少天内接着用原来的会话 <input id="reuse-days" type="number" min="0.041666666666666664" max="365" step="any" required></label>
+                  <button>保存</button>
+                </form>
+              </details>
+            </div>
+            <h3>所有项目</h3>
+            <p class="muted">代码项目就用它自己的仓库，不用设置。内容运营和研究项目可以换成你自己的文件夹，或交给 Perpetua 管理。</p>
             <p id="project-workspace-unavailable" class="empty">工作区服务尚未接入。</p>
             <form id="project-workspace-form" class="dialog-form" method="post" hidden>
-              <label>项目 <select id="project-workspace-project" required></select></label>
+              <h3 id="project-workspace-heading"></h3>
+              <label hidden>项目 <select id="project-workspace-project" required></select></label>
               <div id="project-workspace-current" class="workspace-summary"></div>
-              <label>工作类型 <select id="project-workspace-purpose"><option value="code">代码项目</option><option value="content">内容运营</option><option value="lab">实验室想法</option><option value="research">纯研究</option></select></label>
-              <label>目录来源 <select id="project-workspace-mode"><option value="existing">使用已有目录</option><option value="managed">使用 Perpetua 材料目录</option></select></label>
-              <label id="project-workspace-path-label">目录的完整路径 <input id="project-workspace-path" maxlength="4096" placeholder="例如 /Users/me/projects/my-project" spellcheck="false"></label>
+              <label hidden>工作类型 <select id="project-workspace-purpose"><option value="code">代码项目</option><option value="content">内容运营</option><option value="lab">实验室想法</option><option value="research">纯研究</option></select></label>
+              <label>目录来源 <select id="project-workspace-mode"><option value="existing">用我自己的文件夹</option><option value="managed">交给 Perpetua 管理</option></select></label>
+              <div id="project-workspace-path-label" class="path-pick"><label>文件夹 <input id="project-workspace-path" maxlength="4096" placeholder="点右边按钮选择，或粘贴完整路径" spellcheck="false"></label><button type="button" id="project-workspace-browse" class="secondary">选择文件夹…</button></div>
               <p id="project-workspace-destination" class="muted"></p>
               <div id="project-workspace-migration" hidden>
                 <label>变更方式 <select id="project-workspace-migration-mode"><option value="copy">复制材料后切换目录</option><option value="relink">登记已迁移的目录</option></select></label>
                 <p class="muted">原路径与材料记录会保留。仍在写入或尚未核对的执行须先处理，才能切换目录。</p>
               </div>
               <p id="project-workspace-version" class="muted" role="status"></p>
-              <div class="actions"><button id="project-workspace-submit">保存项目目录</button><button type="button" id="project-workspace-reload" class="secondary">读取当前设置</button></div>
+              <div class="actions"><button id="project-workspace-submit">保存项目目录</button><button type="button" id="project-workspace-reload" class="secondary" hidden>读取当前设置</button><button type="button" id="project-workspace-cancel" class="secondary">取消</button></div>
             </form>
             <div id="project-workspace-list"></div>
           </section>

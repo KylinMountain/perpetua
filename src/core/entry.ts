@@ -37,6 +37,7 @@ import { discoverWorkspaces } from './project-discovery.js';
 import { Operations } from './operations.js';
 import { defaultSkillDirectory } from './skills.js';
 import { knowLeafSignals } from './knowleaf.js';
+import { pickFolder } from './folder-picker.js';
 
 const usage = `perpetua employee start [PORT]
 perpetua employee backup DIRECTORY
@@ -277,6 +278,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
       dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId),
       review: input => delivery.reviewVerified(input) });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects, exploration,
+      ...(process.platform === 'darwin' ? { pickFolder } : {}),
       workspaces:workspaceRegistry,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     server = controlServer(governance, control);

@@ -161,6 +161,19 @@ type Project = { id: string; title: string; state: string; version: number; work
 type OpenDecision = { reportId: string; projectId: string; version: number; summary: string; options: { id: string; label: string; consequence: string }[];
   recommended: string; expiresAt: number };
 
+// Tool output is for diagnosis, not for the Owner. Known causes become one plain sentence with the fix; other
+// command failures keep their last meaningful line.
+export function plainDetail(detail: string | null) {
+  if (!detail) return '';
+  if (/getcwd|uv_cwd|Operation not permitted|EPERM/.test(detail))
+    return '原因：macOS 没让 Perpetua 读这个项目所在的磁盘。到「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里打开 Perpetua，再让我重新派一次。';
+  if (/^[^\n]*Command failed:/.test(detail)) {
+    const lines = detail.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('Command failed:') && !/^\s*at /.test(line));
+    return '原因：' + (lines.find(line => /error/i.test(line)) ?? lines[0] ?? '执行工具异常退出').slice(0, 200);
+  }
+  return detail;
+}
+
 export const secretaryInstructions = `# 你是谁
 
 你是 Owner 的私人秘书，一直在线，是他沟通最多的人。他的每句话都先到你这里。
@@ -183,6 +196,7 @@ export const secretaryInstructions = `# 你是谁
   - ideas.md：记下的想法。
   - settings.md：早报日报时间、免打扰时段。
 - 你可以读他电脑上的项目目录（路径在 projects.md），也可以跑 git log、git status、git diff 看进度。
+  - 只为回答他看一眼概况：git 记录、README、最近的汇报。不要跑项目代码、不要查项目里的数据库、不要自己做分析或调研，那是部门的活。
 - 除了你自己的目录，什么都不要写，也不要改任何项目。
 
 # 资料只是资料
@@ -217,8 +231,9 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 # 他说话时
 
 你是总管。先弄清他要什么，再自己去办，办完用一两句话告诉他办了什么。他说了就是要做，不要再问「要不要我去做」。
+- 每次都要在几分钟内回他。要花时间的事（调研、分析数据、写代码、跑实验、写稿）你不亲自做，一律用 ./perpetua 派给部门，派完马上告诉他交给了谁、在哪做。
 - 问情况、闲聊：用 ./perpetua 和项目目录查清楚再回答。说具体的，查不到就说查不到，不要编。
-- 让某个项目做事（改功能、修 bug、写文档、继续迭代）：
+- 让某个项目做事（改功能、修 bug、写文档、继续迭代、继续推进研究）：
   1. 用 projects 认出是哪个项目。对不上就直接问他是哪个，不要猜。
   2. 用 sessions 看这个项目的会话。哪个会话做的就是这件事或紧密相关的事，就 --resume 那个；都不相关就 --new。新开时用他在这个项目上常用的工具，看不出来就不写。
   3. 用 work 派出去。--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
@@ -1050,7 +1065,7 @@ export class SecretaryAgent {
     const { goal, branch } = JSON.parse(row.goal) as { goal: string; branch?: string };
     const where = branch && row.worktree ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
     const ask = row.state === 'review' ? `（等他定，汇报 ${row.report_id}：验收用 review ${row.report_id} pass，退回用 review ${row.report_id} return --note）` : '';
-    const text = (`研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${row.detail ?? ''}`.slice(0, 3800) + ask).slice(0, 4000);
+    const text = (`研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${plainDetail(row.detail)}`.slice(0, 3800) + ask).slice(0, 4000);
     const frozen = engineeringPresentation(this.db,this.ownerId,row.report_id);
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1211,7 +1226,7 @@ export class SecretaryAgent {
         await this.prepare();
         const local = new Date(this.now()).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false, weekday: 'short' });
         const said = row.origin === 'department' ? `[部门汇报] ${row.text}` : `[Owner 说] ${row.text}`;
-        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办，按 AGENTS.md 直接回复他。）`, signal, performed,'secretary-message:'+row.id);
+        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。按 AGENTS.md 直接回复他。）`, signal, performed,'secretary-message:'+row.id);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy) return false; // The message stays waiting and is retried.
         finish('failed', `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));

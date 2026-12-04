@@ -20,6 +20,9 @@ const base64url = (data: Buffer | string) => Buffer.from(data).toString('base64u
 const waitPollMs = 25_000;
 
 type PromptText = { readonly text: string; readonly sessionId: string };
+// The turn finished (the session went idle) without a reply that can be shown. Unlike a poll deadline or an
+// input request, its end is known.
+type PromptNoReply = { readonly noReply: true; readonly sessionId: string };
 
 // A DSH session event frame as session/wait returns it (newest first); only assistant text is read.
 type WaitValue = {
@@ -34,7 +37,7 @@ export type DshDesktop = {
   // Create a session owned by a DSH workspace (so it shows under that group) or a plain directory.
   create(target: { workspaceId?: string; cwd?: string }): Promise<string>;
   // Queue one prompt on an existing session and return the assistant's final text, as the CLI's `final.text`.
-  prompt(sessionId: string, text: string, signal?: AbortSignal): Promise<PromptText | undefined>;
+  prompt(sessionId: string, text: string, signal?: AbortSignal): Promise<PromptText | PromptNoReply | undefined>;
 };
 
 // Every LISTEN socket whose owning process command mentions DeepSeek; the desktop app's API port is among them.
@@ -86,13 +89,21 @@ async function unary(port: number, secret: Buffer, endpoint: string, request?: u
   return envelope.result.value;
 }
 
-function finalText(records: WaitValue['output']['records']): string | undefined {
+function finalReply(records: WaitValue['output']['records']): { text: string } | 'none' | 'reasoning_echo' {
   // Records arrive newest first; the last assistant message of the turn is the first assistant record here.
   const message = records.find(record => record.event?.data?.message?.role === 'assistant')?.event?.data?.message;
-  const text = (message?.content ?? []).filter(part => part.type === 'text' && typeof part.text === 'string')
+  const joined = (type: string) => (message?.content ?? []).filter(part => part.type === type && typeof part.text === 'string')
     .map(part => part.text as string).join('');
-  return text.length > 0 ? text : undefined;
+  const text = joined('text'), reasoning = joined('reasoning');
+  if (!text.trim()) return 'none';
+  // Some models copy their whole reasoning into the visible reply and stop. That is the model talking to itself,
+  // not an answer for the Owner.
+  const plain = (value: string) => value.replace(/\s+/g, ' ').trim();
+  if (reasoning && plain(reasoning) === plain(text)) return 'reasoning_echo';
+  return { text };
 }
+
+const replyAgain = '你上一条只写了自己的思考过程，他看不到也看不懂。不要再写思考，需要查的先查完，然后直接写要对他说的话。';
 
 // Connect to a running DSH desktop app, or return null when none is reachable (no app, no secret, no auth).
 // `totalMs` bounds the whole prompt-and-wait round trip.
@@ -121,20 +132,37 @@ export async function connectDshDesktop(
       return value.sessionId;
     },
     async prompt(sessionId, text, signal) {
-      const before = await call('session/state', { sessionId }, signal) as { cursor: number };
-      await call('session/prompt', { requestId: randomUUID(), sessionId, mode: 'queue',
-        content: [{ type: 'text', text }] }, signal);
+      const submit = async (content: string) => {
+        const before = await call('session/state', { sessionId }, signal) as { cursor: number };
+        await call('session/prompt', { requestId: randomUUID(), sessionId, mode: 'queue',
+          content: [{ type: 'text', text: content }] }, signal);
+        return before.cursor;
+      };
+      let cursor = await submit(text), askedAgain = false;
       const deadline = Date.now() + totalMs;
       while (Date.now() < deadline) {
         const wait = await call('session/wait',
-          { sessionId, timeoutMs: Math.min(waitPollMs, Math.max(1000, deadline - Date.now())), afterSeq: before.cursor },
+          { sessionId, timeoutMs: Math.min(waitPollMs, Math.max(1000, deadline - Date.now())), afterSeq: cursor },
           signal) as WaitValue;
-        if (wait.reason !== 'timeout' && wait.output.records.length > 0) {
-          const text2 = finalText(wait.output.records);
-          return text2 === undefined ? undefined : { text: text2, sessionId };
+        if (wait.reason === 'idle' && wait.output.records.length > 0) {
+          const reply = finalReply(wait.output.records);
+          if (typeof reply === 'object') return { text: reply.text, sessionId };
+          // Ask once for the actual answer in the same conversation; a second miss ends the turn without a reply.
+          if (reply === 'reasoning_echo' && !askedAgain) { askedAgain = true; cursor = await submit(replyAgain); continue; }
+          return { noReply: true, sessionId };
         }
         if (wait.reason === 'input-required') return undefined;
       }
+      // Out of time. Stop the turn so its end is known and the caller can move on; only a stop DSH cannot
+      // confirm leaves the outcome unknown.
+      try {
+        await call('session/cancel', { sessionId });
+        for (let check = 0; check < 20; check++) {
+          const state = await call('session/state', { sessionId }) as { running?: boolean };
+          if (state.running === false) return { noReply: true, sessionId };
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+      } catch { /* the stop is not confirmed */ }
       return undefined;
     },
   };

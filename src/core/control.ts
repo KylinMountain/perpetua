@@ -99,6 +99,8 @@ export function controlServer(governance: Governance, config: {
   delivery?: EngineeringDelivery;
   exploration?: IdeaExploration;
   rootProjects?: RootProjects;
+  /** The system folder dialog; absent where the daemon cannot show one. */
+  pickFolder?: (prompt: string) => Promise<string | null>;
   workspaces?: WorkspaceRegistry;
   agents?: AgentRoster;
   hosts?: HostRegistry;
@@ -229,6 +231,13 @@ export function controlServer(governance: Governance, config: {
         }
         config.wechat = reader;
         return json(response, 200, { accountId: data.accountId, projectId: data.projectId });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/folder-picker') {
+        const { prompt } = z.strictObject({ prompt: z.string().min(1).max(200) }).parse(await body(request));
+        if (!config.pickFolder) return json(response, 404, { error: 'folder_picker_unavailable' });
+        const path = await config.pickFolder(prompt).catch(() => undefined);
+        if (path === undefined) return json(response, 503, { error: 'folder_picker_failed' });
+        return json(response, 200, path === null ? { cancelled: true } : { path });
       }
       if (request.method === 'POST' && url.pathname === '/v1/workspace-settings') {
         const { expectedVersion, ...settings } = settingsRequest.parse(await body(request));

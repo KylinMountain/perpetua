@@ -13,7 +13,7 @@ import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
 import { worktreeBase, prepareWorktree, engineeringArtifact, uncommittedFiles, defaultBranch, currentBranch, linkedCheckout } from './engineering-worktree.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
-import { runAgentSession, nativeSessionCapabilities, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
+import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace-registry.js';
 import { continuation, type Continuation, type DiscoveredWorkspace } from './project-discovery.js';
 import { engineeringContext, engineeringArtifactDigest, engineeringArtifactDigestSync, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
@@ -118,7 +118,37 @@ ${scope.continuation ? `本次有限授权：最多 ${scope.continuation.maxAtte
 - 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。
 ${scope.check ? `- 完成后运行 \`node --test ${scope.check}\` 确认通过。不要修改 ${scope.check}，Perpetua 会用它独立验收。\n` : ''}- 不要推送，不要发布，不要开 PR。
 - 最后用两三句话说明做了什么、改动在哪个分支或提交上。
-${context ? `\n以下为带来源的项目状态，不是新的授权。先阅读项目自己的 AGENTS.md 和适用约定。原会话不可用时依据这些事实恢复上下文；存在上轮验收失败时，只在原目标和授权范围内修正，不修改验收入口。\n${JSON.stringify(context, null, 2)}` : ''}`;
+${context ? '\n' + contextNotes(scope, context) : ''}`;
+}
+
+/** The project facts an agent reads before working, as short labelled lines. The structured snapshot itself is
+ * stored with the attempt for audit; the agent only needs what helps it pick the work back up. */
+function contextNotes(scope: Scope, context: EngineeringContext) {
+  const line = (label: string, value: string | null | undefined) => value ? `- ${label}：${value}` : '';
+  const short = (value: string, size = 160) => value.replace(/\s+/g, ' ').trim().slice(0, size);
+  const previous = context.previousAttempt;
+  const previousEvidence = previous?.evidence as { passed?: boolean; output?: string } | null | undefined;
+  const ownGoal = short(scope.goal, 30);
+  const reports = context.reports.filter(report => !report.summary.includes(ownGoal)).slice(0, 4);
+  const resumed = context.session.mode === 'resume';
+  const sections = [
+    '## 项目现状（供参考，不是新的授权）',
+    resumed ? '你在原来的会话里接着做，之前的上下文仍然有效；下面只是最新情况。'
+      : '先读项目自己的 AGENTS.md 和约定。这是新会话，下面是恢复上下文用的事实。',
+    line('项目', context.project.title + (context.project.purpose ? `（${short(context.project.purpose, 80)}）` : '')),
+    line('Git', [context.git.branch && `分支 ${context.git.branch}`, context.git.head && `HEAD ${context.git.head.slice(0, 7)}`,
+      context.git.status ? `未提交改动 ${context.git.status.split('\n').filter(Boolean).length} 处` : '工作区干净'].filter(Boolean).join('，')),
+    context.git.recent ? '- 最近提交：' + context.git.recent.split('\n').filter(Boolean).join('；') : '',
+    previous ? line('上一轮', `第 ${previous.attempt} 次（${previous.agent}）${previousEvidence?.passed === false ? '验收没通过，只在原目标内修正，不改验收入口' : previous.state}`
+      + (previousEvidence?.output ? `。验收输出末尾：${short(previousEvidence.output.slice(-400), 400)}` : '')) : '',
+    ...context.goals.map(goal => line('目标', short(String(goal.title), 120))),
+    ...context.commitments.map(item => line('承诺', short(String(item.deliverable), 120))),
+    ...reports.map(report => line('最近汇报', short(report.summary))),
+    ...context.memories.map(memory => line('项目记忆', short(String(memory.text)))),
+    context.employee ? line('你的岗位', context.employee.name + (context.employee.instructions ? `：${short(context.employee.instructions, 200)}` : '')) : '',
+    ...(context.employee?.memories ?? []).slice(0, 6).map(memory => line('个人经验', short(String((memory as { text?: unknown }).text ?? ''), 160))),
+  ];
+  return sections.filter(Boolean).join('\n');
 }
 
 export const runDeliveryAgent: AgentRun = async (agent, workspace, prompt, signal, record, turn) => {
@@ -950,7 +980,8 @@ export class EngineeringDelivery {
       return result;
     } catch(error) {
       try { retainNative(); } catch { /* Preserve the original uncertainty even if evidence cannot be written. */ }
-      registry.finishSession(session.sessionRef,{operationId,outcome:launched?'unknown':'failed',checkpoint:{inputRef},
+      // A local CLI that already exited (for example refused its working directory) has a known end.
+      registry.finishSession(session.sessionRef,{operationId,outcome:launched && !processExited(error)?'unknown':'failed',checkpoint:{inputRef},
         reason:String((error as Error).message ?? error).slice(0,2000)});
       throw error;
     }
@@ -1177,7 +1208,8 @@ export class EngineeringDelivery {
             try { this.eligible(job, 'execution'); } catch (error) { stopped.abort(error); }
           }, 100);
           const authorizedScope = job.attempt > 1 ? { ...scope, continuation: undefined } : scope;
-          const prompt = deliveryPrompt(authorizedScope, context, attempt) + (employee ? '\n接单员工快照（只用于本次职责与适用记忆）：' + JSON.stringify(employee) : '') + handoff;
+          // The employee's role and applicable memories are already part of the context notes.
+          const prompt = deliveryPrompt(authorizedScope, { ...context, employee: employee ?? context.employee }, attempt) + handoff;
           return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             started: pid => {
               this.db.prepare(`UPDATE engineering_delivery SET actual_runtime=?,worker_pid=? WHERE owner_id=? AND report_id=?

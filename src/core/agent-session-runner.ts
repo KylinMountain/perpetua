@@ -110,9 +110,10 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     reportedReceipt=key;
   };
 
-  // Desktop execution retains the secretary's established integration. Other modes keep the CLI's
-  // enforced workspace/approval flags; a desktop grouping must not silently widen those permissions.
-  if (agent.kind==='dsh' && mode==='secretary' && turn?.allowDesktop!==false) {
+  // A running DSH desktop app executes the turn itself: it already has the Owner's disk access and owns the
+  // session locks, so a headless CLI beside it can neither enter external volumes nor resume a session the app
+  // holds. Independent review stays on the CLI, whose read-only and fresh-session flags the desktop cannot enforce.
+  if (agent.kind==='dsh' && mode!=='review' && turn?.allowDesktop!==false) {
     const desktop=await (request.connectDesktop ?? (()=>connectDshDesktop({totalMs:timeout})))().catch(()=>undefined);
     if (desktop) {
       const workspaceId=requested ? undefined : await desktop.workspaceFor(cwd).catch(()=>undefined);
@@ -129,6 +130,8 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       // working, so the caller must keep the outcome unknown rather than treat the turn as failed.
       if (!result) throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
       if (result.sessionId!==sid) throw new Error('DSH returned a different session');
+      // The session went idle without a usable reply: the turn is over, so it is a missing reply, not an unknown outcome.
+      if ('noReply' in result) return;
       return {text:result.text,sessionId:sid,receipt};
     }
   }

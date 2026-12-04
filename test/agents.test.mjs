@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { AgentRoster, claudeResetLabel, desktopModelEntries, dshCredentialsPatch, dshPatch, dshHeadlessArgs, dshText, locateAgent, parseClaudeUsage, parseCodexUsage } from '../dist/core/agents.js';
+import { AgentRoster, claudeResetLabel, desktopModelEntries, dshCredentialsPatch, dshPatch, dshHeadlessArgs, dshText, locateAgent, userInstalledAgents, parseClaudeUsage, parseCodexUsage } from '../dist/core/agents.js';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { Operations } from '../dist/core/operations.js';
@@ -63,6 +63,11 @@ test('agent CLIs are found on PATH, and an explicit path must exist', async t =>
   assert.equal(locateAgent(undefined, 'claude', directory, []), undefined);
   assert.equal(locateAgent(undefined, 'dsh', '/nowhere', ['/missing/dsh', bin]), locateAgent(bin, 'dsh'),
     'a CLI inside an installed app bundle is found when PATH has none');
+  const home = join(directory, 'home'), native = join(home, '.local/bin/claude');
+  await mkdir(join(home, '.local/bin'), { recursive: true }); await writeFile(native, '#!/bin/sh\n'); await chmod(native, 0o755);
+  assert.equal(locateAgent(undefined, 'claude', '/usr/bin:/bin', userInstalledAgents('claude', home)), locateAgent(native, 'claude'),
+    'an app launched with the system PATH still finds the native Claude Code install');
+  assert.ok(userInstalledAgents('codex', home).includes('/opt/homebrew/bin/codex'));
   assert.throws(() => locateAgent('relative/codex', 'codex'), /absolute/);
   assert.throws(() => locateAgent(join(directory, 'missing'), 'codex'));
 });
