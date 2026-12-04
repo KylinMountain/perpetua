@@ -2398,15 +2398,18 @@ function renderCallLimits(roster) {
 function renderSkills() {
   const catalog = snapshot.skills;
   byId('skills-rescan').hidden = !catalog;
-  if (!catalog) return fill('skill-list', [], 'Skills 扫描尚未接入。');
-  byId('skills-dir').textContent = catalog.directory;
+  if (!catalog) return fill('skill-list', [], 'Skills 尚未接入。');
+  const usable = catalog.skills.filter(skill => !skill.problem).length;
+  byId('skills-summary').textContent = catalog.skills.length ? usable + ' 个可用 · 员工执行时按需调用' : '';
   fill('skill-list', catalog.skills.map(skill => {
-    const entry = node('div', undefined, 'entry');
-    entry.append(node('h3', skill.name));
-    if (skill.description) entry.append(node('p', skill.description.length > 160 ? skill.description.slice(0, 160) + '…' : skill.description, 'skill-desc'));
-    if (skill.problem) entry.append(node('p', skill.problem, 'agent-warn'));
-    return entry;
-  }), '这个目录里还没有 skill。');
+    const card = node('article', undefined, 'skill-card' + (skill.problem ? ' broken' : ''));
+    const head = node('div', undefined, 'skill-head');
+    head.append(node('span', (skill.name.match(/[A-Za-z0-9\u4e00-\u9fff]/)?.[0] ?? '·').toUpperCase(), 'skill-mark'), node('h3', skill.name));
+    card.append(head);
+    if (skill.description) { const desc = node('p', skill.description, 'skill-desc'); desc.title = skill.description; card.append(desc); }
+    if (skill.problem) card.append(node('p', skill.problem, 'agent-warn'));
+    return card;
+  }), '还没有 skill。');
 }
 
 byId('skills-rescan').onclick = async () => {

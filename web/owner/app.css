@@ -363,3 +363,12 @@ select option { background:var(--surface-2); color:var(--ink) }
 .settings-fold > summary { padding:11px 0; font-weight:600; color:var(--ink); list-style-position:inside }
 .settings-fold[open] { padding-bottom:14px }
 .settings-fold[open] > summary { border-bottom:1px solid var(--line); margin-bottom:10px }
+.skill-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(240px, 1fr)); gap:10px; margin-top:12px }
+.skill-card { display:grid; align-content:start; gap:8px; padding:14px; border-radius:12px; background:var(--surface-2); border:1px solid var(--line); transition:border-color .16s }
+.skill-card:hover { border-color:var(--accent-line) }
+.skill-card.broken { border-color:var(--attn-line) }
+.skill-head { display:flex; align-items:center; gap:10px; min-width:0 }
+.skill-head h3 { font-family:var(--mono); font-size:13px; overflow-wrap:anywhere }
+.skill-mark { width:28px; height:28px; flex-shrink:0; display:grid; place-items:center; border-radius:8px; font-weight:700; font-size:13px;
+  color:var(--accent); background:var(--accent-soft); border:1px solid var(--accent-line) }
+.skill-card .skill-desc { margin:0; color:var(--muted); font-size:12.5px; line-height:1.6; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden }
