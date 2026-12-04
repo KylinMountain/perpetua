@@ -188,7 +188,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
     }, verifier, slots, undefined, localPlanner,
     codex ? signal => readCodexQuota(codex, signal) : undefined);
     const discover = (roots: string[], projects: string[]) => discoverWorkspaces({
-      home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots, projects });
+      home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots, projects, dataDirectory: directory });
     const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins });
     new EmployeeTeam(storage.db,ownerId).initializeDefaults();
     const workspaceRegistry = new WorkspaceRegistry(storage.db,ownerId,{dataDirectory:directory});

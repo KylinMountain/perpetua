@@ -49,6 +49,9 @@ export type DiscoveryOptions = {
   projects?: string[];
   /** Directories whose contents are never projects. Defaults to the system temporary directories. */
   temporaryRoots?: string[];
+  /** Perpetua's own data directory. Sessions run there (secretary, employee homes) never suggest a new project;
+   * registered projects inside it are still listed through `projects`. */
+  dataDirectory?: string;
   git?: (path: string) => Promise<GitInfo | undefined>;
 };
 
@@ -279,8 +282,9 @@ export async function gitInfo(path: string): Promise<GitInfo | undefined> {
 const systemTemporaryRoots = ['/tmp', '/private/tmp', '/private/var/folders', '/var/folders'];
 const inside = (path: string, parent: string) => path === parent || path.startsWith(parent.endsWith(sep) ? parent : parent + sep);
 
-function excluded(path: string, home: string, temporaryRoots: string[]) {
+function excluded(path: string, home: string, temporaryRoots: string[], dataDirectory?: string) {
   return path === home || path === sep || temporaryRoots.some(parent => inside(path, parent))
+    || (dataDirectory !== undefined && inside(path, dataDirectory))
     || [join(home, '.codex'), join(home, '.claude'), join(home, '.dsh'), join(home, 'Documents', 'Codex'),
       join(home, 'Downloads'), join(home, 'Desktop')].some(parent => inside(path, parent));
 }
@@ -379,7 +383,7 @@ export async function discoverWorkspaces(options: DiscoveryOptions): Promise<Dis
       continue;
     }
     if (!project) {
-      if (excluded(located, home, temporary)) continue;
+      if (excluded(located, home, temporary, options.dataDirectory && resolve(options.dataDirectory))) continue;
       project = located;
     }
     const group = groups.get(project) ?? { git: info, sightings: [] };
