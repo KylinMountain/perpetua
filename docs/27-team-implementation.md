@@ -20,7 +20,7 @@
 
 ## 3 具名验收、整体委托与秘书办理
 
-研发工单保存工程师与 QA 身份、人员快照、有效轮次和产物摘要；QA 请求与冻结检查入口及受检产物绑定。原作者不能作为自己的独立 QA。约定检查运行在独立验证上下文；没有足够检查或仍需 Owner 评审的交付不会仅因 Agent 返回“完成”而获得验收通过。[工程交付](../src/core/engineering-delivery.ts)
+研发工单保存工程师与 QA 身份、人员快照、有效轮次和产物摘要；QA 请求绑定检查入口与受检工作区摘要。原作者不能作为自己的独立 QA。约定检查使用单独的验收上下文并保存测试回执；完整受检文件快照的长期保留和操作系统级只读隔离尚未验收。没有足够检查或仍需 Owner 评审的交付不会仅因 Agent 返回“完成”而获得验收通过。[工程交付](../src/core/engineering-delivery.ts)
 
 内容写作与审稿也保存不同成员、独立上下文与冻结材料包。工程转写稿以原交付及摘要建立稳定关联；重复交接复用原记录。工程重新打开、材料变化或文章取消后，旧审稿与迟到回执不得放行新版。整体进度根据必要依赖汇总，研发完成而稿件未完成时保留部分交付；取消项不计为已交付。[内容执行](../src/core/operations.ts)、[稿件核验](../src/core/content-review.ts)
 
@@ -40,7 +40,28 @@
 
 研发巡检把 Git 提交、未提交文件和会话活动作为活动线索；是否有进展依据当前目标、未兑现承诺与已验收交付判断。已有 `done` 不会永久掩盖下一复查窗口；到窗口仍有目标差距时，保存缺口和下一步有限交付建议，需授权的工作由 Owner 决定。巡检不把活跃会话当作完成，不因等待额度或已有在办工单重复开新目标。[巡检实现](../src/core/engineering.ts)、[巡检测试](../test/engineering.test.mjs)
 
-## 6 验证入口与剩余边界
+## 6 当前工作目录、会话与存储
+
+本节核对实现提交 `f5124f2`。员工身份和记忆已经持久化，但默认七名成员不等于七个固定 DSH workspace 或七条长期模型会话。[28](28-workspaces-and-sessions.md) 记录后续目标，不代表以下能力已被补齐。
+
+| 岗位或步骤 | 实际工作目录 | 当前会话行为 |
+| --- | --- | --- |
+| 秘书 | 数据库父目录下的 `secretary/`，默认 `~/.perpetua/secretary/` | `secretary_sessions` 保存工具、session ID 与轮数；通常续接，换工具、达到轮数上限或部分续接失败时开启新会话。DSH Desktop 可用时显式注册工作区并在其中创建会话。 |
+| 工程师 | 已登记项目仓库、关联 worktree 或受管新 worktree；可使用原会话的项目子目录 | 可以新建或续接 Claude／Codex／DSH 会话；`engineering_delivery_attempts` 保存调用前后 session ID、上下文与证据。没有固定工程师个人目录。 |
+| 工程 QA | 被核验版本所在的项目目录或 worktree | 默认执行 `node --test`，保存独立 QA 身份、受检版本摘要和检查回执；当前不另开长期 QA 模型会话，完整产物快照保留和强制只读隔离仍待验收。 |
+| 编辑／写稿 | `<运营项目.workspace>/drafts/<日期-选题标识>/`，必要时附加唯一后缀 | 文件保留；每次新调用，不传 resume，也不记录写稿 session ID。Claude 关闭会话持久化；Codex／DSH 可能保留原生历史，但 Perpetua 未统一索引。 |
+| 选题、内容审稿 | `perpetua-topics-*`、`perpetua-review-*` 临时目录，结束清理 | Claude 使用 `--no-session-persistence`，Codex 使用 `--ephemeral`；DSH headless 新调用。保存业务结果或冻结审稿包，不记录用于续接的 session ID。 |
+| 研究／探索 | `perpetua-research-*` 临时目录，结束清理 | 与上述临时调用相似；数据库保存探索尝试、报告版本和证据记录，尚无稳定 Idea 材料目录。原型通过工程桥接在授权项目的新会话和 worktree 中执行。 |
+
+入口与运行参数见 [启动装配](../src/core/entry.ts)、[秘书](../src/core/secretary-agent.ts)、[工程与 QA](../src/core/engineering-delivery.ts)、[内容运营](../src/core/operations.ts)、[研究](../src/core/idea-exploration.ts)。选题、审稿和研究清理 scratch 不等于删除 DSH 原生会话：代码未显式关闭 DSH 持久化，也未删除其原生历史；准确边界是 Perpetua 不追踪、续接这些会话。
+
+Perpetua 业务数据库默认在 `~/.perpetua/employee.sqlite`，可用 `PERPETUA_EMPLOYEE_DB` 改位置；这里保存成员与记忆、工单、秘书问答、部分会话引用和结构化证据，不是所有后端的完整 transcript 归档。秘书目录随数据库父目录配置，并保留 `memory.md`。项目发现读取 Claude 的 `~/.claude/projects/`、Codex 的线程索引，以及 DSH 的 `sessions/` 与 `storages/`；DSH 默认根为 `~/.dsh/`，支持 `DSH_HOME`。这些读取用于发现，不替代后端的历史管理。[会话发现](../src/core/project-discovery.ts)
+
+只有秘书显式调用 DSH Desktop 的工作区注册与会话接口；其他岗位走 headless CLI，现有工程会话可被发现和续接，但没有全员统一的 Desktop 分组保证。[DSH Desktop 接入](../src/core/dsh-desktop.ts)
+
+待补项包括：稳定员工个人空间的幂等配置、非代码项目的默认目录配置、持久 Idea 材料目录、跨岗位的员工／项目／工单／会话索引、后端历史能力展示，以及统一的续接、换工具和目录迁移。已有内容稿件目录与工程会话记录可被迁移复用；不能把文档中的默认路径当作已经部署的目录。
+
+## 7 验证入口与剩余边界
 
 受控验证入口包括：[成员与记忆](../test/employee-team.test.mjs)、[通用工单移交](../test/work-request-assignment.test.mjs)、[团队 API](../test/team-control.test.mjs)、[工程交付](../test/engineering-delivery.test.mjs)、[内容](../test/operations.test.mjs)、[实验室](../test/idea-exploration.test.mjs)、[秘书与版本](../test/secretary-agent.test.mjs)、[工作台](../test/owner-dashboard.test.mjs)。这些文件覆盖重启、重复输入、版本变化、额度与取消等场景；通过数量以该次实际运行结果为准。
 

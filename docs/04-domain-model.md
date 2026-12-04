@@ -14,7 +14,7 @@
 | Plan | goalId, snapshotVersion, steps, alternatives | proposed/admitted/rejected/superseded |
 | Task | planId, goalId, dependencies, criteria, risk | proposed/authorized/queued/running/verifying/accepted/blocked/failed/cancelled |
 | Dispatch | taskId, attempt, adapter, leaseOwner, leaseEpoch, incarnation, sessionRef | queued/claimed/running/succeeded/failed/cancelled/unknown |
-| Session | dispatchId or cycleId, cursor, contextVersion | starting/active/interrupted/waiting/closed/unknown |
+| Session | employeeId, scope, workspaceRef, integrationRef, nativeSessionRef, executionRefs, cursor, contextVersion | starting/active/interrupted/waiting/closed/unknown |
 | Mandate | scope, action, expiry, constraints, policyVersion | active/revoked/expired |
 | Decision | commandDigest, verdict, reasons, policyVersion | immutable |
 | Approval | digest, owner, expiry, consumption | pending/approved/rejected/expired/withdrawn/consumed |
@@ -49,6 +49,8 @@
 | FinanceEntry | sourceReceipt, project/allocation, currency, amount, kind | append-only posted/correction; unknown exposure separate |
 ## 状态与权威约束
 员工 Agent 对应 Employee，执行后端与 Session 独立记录。Team 为部门内的派单对象，成员和默认收单人关系不授予权限。WorkRequest 接受时具有唯一 leadEmployeeId；直接派人由本人牵头，团队收单后记录具名牵头人，请人协助保留原牵头人。牵头转交须有接受回执并校验版本，不隐式转移项目 Responsibility。整体委托按 correlationId 关联现有目标、承诺和工单，各记录保留项目作用域；汇总进度为读模型，跨项目交接分别验证授权。执行和验收记录实际员工、轮次与产物版本，作者不能签署自己产物的独立验收。以上为 [26](26-secretary-led-team.md) 的目标契约，具体迁移与场景仍待实现。
+
+Session 的员工归属与作用域创建后固定；秘书的 Owner 协调作用域和项目任务作用域分开，Idea 研究仍关联已授权实验室项目。executionRefs 关联使用该上下文的既有 Dispatch 或 OperatingCycle，不复制它们的执行状态；新尝试保留自己的 attempt、授权与预算记录。工作区引用按 owner/node/canonical path 识别，原生会话引用包含 integration/node/backend/session ID；仅有相同路径或可见的 DSH 分组不足以认定员工归属或访问权限。个人目录与项目目录是存储映射，不产生新责任或调度器。字段、迁移及验收目标见 [28](28-workspaces-and-sessions.md)，尚未实现统一登记的范围见 [27](27-team-implementation.md)。
 
 Idea 可在 Owner 作用域先 captured，未立项不妨碍记录；归类后为 triaged，有版本的方案提交决定时为 proposed，暂存为 parked，明确放弃为 discarded，保留来源与裁决。研究和原型执行关联已授权实验室项目下的 Research／Exploratory Goal、承诺与工单；研究进度由关联任务展示，不扩展 Idea 执行状态。linkedProject 和探索引用不授予访问权限。converted 需有对应的 Owner 决定和已建立的下游目标、工单或项目引用，报告交付不等于转化。继续有限研究、复查暂存想法、跨部门协助均沿用既有授权、预算、唤醒与去重边界，详见 [26](26-secretary-led-team.md)。
 

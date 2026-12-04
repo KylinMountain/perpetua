@@ -6,3 +6,11 @@ Scheduler: wakeup responsibilityId/reason/dueAt/generation/conditionVersion，�
 规划请求默认截止时间为 20 秒，领取租约为 30 秒。Runtime 将截止和关停信号传给规划器，超时后释放当前轮次，进入原有退避流程，并在审计中记录 `cause: deadline`。忽略取消的规划器返回的迟到提议会被丢弃。关停保留中断的领取供启动时恢复，关停本身不计入失败次数。
 Dispatch claim 由控制面产生 lease 与 fencing token，外部调用不在事务内，失败分类、限次退避及 dead letter。节点离线、超时、未知外部结果按 23 核对，不能盲目重派或全释放。Session 中断保存 cursor/contextRef、未决 intent 和剩余预算，恢复重建事实与授权，不保证内部思维可恢复。上下文先注入当前责任/授权/承诺，再按需检索；压缩保留来源与未决状态；跨项目隔离。Dreaming 为低优先级、受预算约束的普通工作。
 启动恢复：验证 schema、唯一控制端与 incarnation，扫描 pending inbox/outbox/wakeup、claims、预算敞口与审批；reconcile 未决外部动作后按风险解封新调度。SQLite 一致备份及 artifact manifest，非复制活跃 DB 主文件。控制端灾难恢复按 23 新 incarnation；无 HA 自动接管承诺。日志 correlationId，秘密脱敏；队列、last successful cycle、source freshness、node health 可观察。
+
+## 员工工作区与任务会话的目标契约
+
+按 [28](28-workspaces-and-sessions.md) 关联员工个人空间、项目工作区、任务和后端会话；当前落地程度见 [27](27-team-implementation.md)。每次启动或续接先读取原工单、实际工作目录和会话归属，再校验成员状态、项目授权、有效上下文、版本与剩余预算。发现原生会话丢失、目录迁移或工具更换时，先核对旧执行，再决定续接或以持久事实创建后继会话。旧执行结果未知时不因找不到会话而重新派发。
+
+会话创建与关联纳入既有持久执行意图和回执；崩溃后按原意图核对，不因重启另开重复执行。同一原生会话同时至多一个写入者。更换员工、项目、审查职责或缩小上下文授权范围时创建独立上下文；会话保留的旧文本无法靠追加提示撤回，受影响的后续执行须重建上下文。到期预算、停止决定和未兑现承诺不因换会话重置。
+
+持久研究材料、稿件及验收证据完成保存并登记摘要后，才允许清理相应 scratch；临时目录清理、原生会话保留和业务记录保留分别处理。会话关闭不等于工单验收，历史可读不等于允许恢复执行；恢复仍经原有调度与治理入口。
