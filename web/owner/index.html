@@ -150,8 +150,12 @@
           </nav>
           <div class="settings">
           <section class="card" data-tab="team" hidden><h2>团队管理</h2><p class="muted">秘书协调；研发、运营内容和实验室团队由具名成员负责。岗位、工作指令和经验随成员保留，执行工具可切换。</p>
-            <div id="settings-team-list"></div><div class="card-head section-title"><h3>默认收单</h3><button id="reload-team-defaults" type="button" class="secondary small">读取当前设置</button></div><div id="team-defaults"></div><div id="role-defaults"></div>
-            <div class="card-head section-title"><h3 id="profile-heading">创建员工</h3><button type="button" id="new-employee" class="secondary small">新建成员</button></div>
+            <div id="settings-team-list"></div>
+            <details id="team-defaults-panel" class="settings-fold"><summary>默认收单 · 新工作默认交给谁</summary>
+              <div class="card-head"><p class="muted">每个团队、每个岗位默认由谁接新工作。</p><button id="reload-team-defaults" type="button" class="secondary small">读取当前设置</button></div>
+              <div id="team-defaults"></div><div id="role-defaults"></div></details>
+            <details id="team-profile-panel" class="settings-fold"><summary id="profile-heading">创建员工</summary>
+            <div class="card-head"><p class="muted">新成员或编辑档案。</p><button type="button" id="new-employee" class="secondary small">新建成员</button></div>
             <form id="employee-profile" class="dialog-form" method="post">
               <p id="employee-profile-version" class="muted"></p>
               <label>姓名 <input name="name" maxlength="64" required></label>
@@ -168,7 +172,7 @@
               <label>已核对的来源内容 <textarea name="sourceText" maxlength="8000" required></textarea></label>
               <label>有效至 <input name="validUntil" type="datetime-local" required></label>
               <button>保存经验</button>
-            </form></section>
+            </form></section></details>
           </section>
           <section class="card" data-tab="projects"><h2>项目</h2>
             <div id="settings-discovery-status" role="status" hidden></div>
@@ -233,7 +237,6 @@
               <button>保存汇报设置</button>
             </form>
           </section>
-          <section class="card" data-tab="connection"><h2>授权</h2><p class="empty">暂无统一授权设置。项目动作在秘书页确认。</p></section>
           <section class="card" data-tab="agents"><h2>Agents</h2>
             <div id="agent-status"></div>
             <button type="button" id="quota-refresh" class="secondary">刷新额度</button>
@@ -298,6 +301,10 @@
     <p class="muted">这里查看已保存的记录和材料。继续工作请通过秘书或原工单办理。</p>
     <div id="workspace-inspector-content" aria-live="polite"></div>
     <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button></form>
+  </dialog>
+  <dialog id="article-reader" class="article-reader" aria-labelledby="article-reader-title">
+    <div class="card-head"><h2 id="article-reader-title">看稿</h2><button type="button" class="secondary small" id="article-reader-close">关闭</button></div>
+    <article id="article-reader-body" class="article-body"></article>
   </dialog>
   <dialog id="article-link-dialog" aria-labelledby="article-link-title">
     <h2 id="article-link-title">关联已公开发布的文章</h2>

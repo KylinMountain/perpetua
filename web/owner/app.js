@@ -129,7 +129,7 @@ function markdown(text, className) {
   let item = null;
   let paragraph = null;
   const close = () => { list = null; item = null; paragraph = null; };
-  for (const raw of String(text ?? '').split('\n')) {
+  for (const raw of humanize(String(text ?? '')).split('\n')) {
     const line = raw.trimEnd();
     if (!line.trim()) { close(); continue; }
     const heading = /^#{1,6}\s+(.*)$/.exec(line);
@@ -164,8 +164,34 @@ function button(text, click, className = 'secondary') {
 
 function entry(title, detail, className = 'entry') {
   const item = node('div', undefined, className);
-  item.append(node('h3', title), node('p', detail, 'muted'));
+  item.append(node('h3', title), node('p', humanize(detail), 'muted'));
   return item;
+}
+
+// Internal reason codes and tool output reach the Owner only as plain words; the raw text stays in 材料与会话.
+const rawReasons = {
+  session_result_unknown: '会话结果待核对', draft_material_depth_limit: '稿件目录里的工具缓存太深，没能整体收进材料',
+  review_interrupted: '审稿被中断（服务重启），需要重新审稿', invalid_review_evidence: '审稿结果的证据不合格，需要重新审稿',
+  requested_version_changed: '稿件版本已变化', cancelled_or_source_changed: '已取消或来源已变化', no_reply: 'agent 没有回话',
+  interrupted: '执行被中断', admission_failed: '没能启动执行',
+};
+function humanize(text) {
+  if (typeof text !== 'string') return text;
+  let out = text;
+  if (/Command failed:/.test(out)) {
+    const why = /getcwd|Operation not permitted/.test(out) ? '工作目录没有访问权限（getcwd）'
+      : /ENOENT|not found/i.test(out) ? '找不到执行工具' : /timed? ?out/i.test(out) ? '超时' : '启动失败';
+    out = out.replace(/Command failed:[\s\S]*$/, '执行工具没能运行：' + why + '。原始输出在「材料与会话」里。');
+  }
+  out = out.replace(/DSH Desktop turn did not finish; its outcome needs checking/g, 'DSH 这一轮没有正常结束，结果待核对')
+    .replace(/\b[a-z]+(?:_[a-z]+)+\b/g, code => rawReasons[code] ?? reasons[code] ?? code);
+  return out;
+}
+// A work order's first clause names it; the full instructions stay one click away.
+function headline(text, limit = 48) {
+  const value = String(text ?? '').trim();
+  const head = value.split(/[：:。；;\n]/)[0].trim();
+  return head && head.length <= limit ? head : value.length > limit ? value.slice(0, limit) + '…' : value;
 }
 
 function fill(id, items, empty) {
@@ -598,14 +624,15 @@ async function textDigest(text) {
 
 function teamJob(job) {
   const status = job.state === 'queued' && job.attempt > 1 ? '等待续办 · ' + agents[job.requestedRuntime] : job.state === 'running' && !job.runtime ? '已接单，等待启动' : jobStates[job.state] || job.state;
-  const card = entry(job.goal, projectName(job.projectId) + ' · ' + status + (job.runtime ? ' · 执行工具 ' + agents[job.runtime] : ''));
+  const card = entry(headline(job.goal), projectName(job.projectId) + ' · ' + status + (job.runtime ? ' · 执行工具 ' + agents[job.runtime] : ''));
+  if (headline(job.goal) !== job.goal) { const full = node('details', undefined, 'order-text'); full.append(node('summary', '工单原文'), node('p', job.goal)); card.append(full); }
   card.append(employeeLink(job.employeeId));
   card.append(workspaceLink({taskRef:'engineering:'+job.id},'工单材料与会话'));
   if (job.worktree) card.append(node('p', '工作区 · ' + job.worktree));
   if (job.state === 'unknown_start') card.append(button('核对退出状态', () => approve(
     '我已在执行主机确认该工单的 worker 已停止。核对原工作区并运行原验收测试？',
     () => post('/v1/engineering/confirm-stopped', { reportId:job.id, attempt:job.attempt }), job.worktree)));
-  if (job.detail) card.append(node('p', job.detail));
+  if (job.detail) card.append(node('p', humanize(job.detail), 'muted'));
   if (job.history?.length) {
     const history = node('details');
     history.append(node('summary', '历次交付（' + job.history.length + '）'));
@@ -681,7 +708,7 @@ function renderTeam(active) {
     workspaceLink({employeeId:selected.id},'查看成员的材料与会话'));
   const assignments = jobs.filter(job => job.employeeId === selected.id || job.qaEmployeeId === selected.id).map(teamJob);
   for (const draft of snapshot.team?.drafts ?? []) if (draft.employeeId === selected.id) {
-    assignments.push(entry('工程复盘 · ' + draft.goal, (draft.stage === 'write' ? '写稿' : '独立审稿')
+    assignments.push(entry('工程复盘 · ' + headline(draft.goal), (draft.stage === 'write' ? '写稿' : '独立审稿')
       + ' · ' + ({ pending:'待处理',running:'执行中',waiting:'等待资源',blocked:'需处理',complete:'已完成' }[draft.state] || draft.state)
       + (draft.runtime ? ' · ' + agents[draft.runtime] : '') + ' · ' + (draft.reason || draft.directory)));
   }
@@ -693,7 +720,7 @@ function renderTeam(active) {
     row.append(workspaceLink({taskRef:'draft:'+job.draftId},'工单材料与会话'));assignments.push(row);
   }
   for (const delivery of snapshot.engineering?.deliveries ?? []) for (const request of delivery.qaRequests ?? []) if (request.employeeId === selected.id) {
-    assignments.push(entry('QA · ' + delivery.goal,'第 ' + request.attempt + ' 轮 · '
+    assignments.push(entry('QA · ' + headline(delivery.goal),'第 ' + request.attempt + ' 轮 · '
       + ({queued:'等待验收',running:'验收中',passed:'验收通过',failed:'验收未通过',stale:'受检版本变化',blocked:'验收阻塞',cancelled:'已取消',unknown:'执行待核对'}[request.state] || request.state)
       + (request.evidence?.output ? ' · ' + request.evidence.output : '')));
   }
@@ -773,6 +800,7 @@ function profileRoles(department, selectedRole) {
 
 function openEmployeeProfile(id) {
   teamProfileId = id;
+  byId('team-profile-panel').open = true;
   delete byId('employee-profile').dataset.employee;
   employeeMemoryKey = undefined;
   if (selectRoute().page !== 'settings' || selectRoute().tab !== 'team') location.hash = '#/settings/team';
@@ -788,8 +816,8 @@ function renderTeamSettings() {
     const group = node('section', undefined, 'team-group'); group.append(node('h3', title));
     for (const person of people.filter(person => person.department === department)) {
       const row = node('div', undefined, 'member-row');
-      const details = node('div'); details.append(employeeLink(person.id), node('p', rolesText(person) + ' · ' + (memberStatuses[person.status] || '待补档案')
-        + ' · 默认工具 ' + (agents[person.runtime] || '部门设置'), 'muted'));
+      const details = node('div'); details.append(employeeLink(person.id), node('p', [rolesText(person) === person.name ? '' : rolesText(person), memberStatuses[person.status] || '待补档案',
+        person.runtime ? '默认工具 ' + agents[person.runtime] : ''].filter(Boolean).join(' · '), 'muted'));
       const controls = node('div', undefined, 'actions'); controls.append(button('编辑档案', () => openEmployeeProfile(person.id)));
       if (person.status !== 'retired') {
         const next = person.status === 'active' ? 'suspended' : 'active';
@@ -929,7 +957,7 @@ function renderIndependentReviews(person) {
     const jobs = (snapshot.engineering?.deliveries ?? []).filter(job => job.leadEmployeeId !== person.id
       && ['done','review','blocked','unverified','returned'].includes(job.state) && job.artifactDigest && Number.isInteger(job.attempt));
     for (const job of jobs) {
-      const row = entry(projectName(job.projectId) + ' · ' + job.goal, '第 ' + job.attempt + ' 轮 · 受检产物 ' + job.artifactDigest.slice(0,12));
+      const row = entry(projectName(job.projectId) + ' · ' + headline(job.goal), '第 ' + job.attempt + ' 轮 · 受检产物 ' + job.artifactDigest.slice(0,12));
       const check = node('input'); check.placeholder = '验收测试路径（沿用原测试可留空）'; check.maxLength = 240; check.setAttribute('aria-label','独立 QA 验收测试路径');
       const submit = actionButton('委托 ' + person.name + ' 验收', () => {
         const payload = {reportId:job.reportId,attempt:job.attempt,employeeId:person.id,expectedArtifactDigest:job.artifactDigest,
@@ -1059,7 +1087,7 @@ function reportCard(report, compact = false) {
   const work = snapshot.team?.jobs.find(job => job.id === report.causationId || job.id === report.reportId);
   if (!compact && work) card.append(employeeLink(work.employeeId));
   const refs = report.evidenceRefs;
-  if (!compact) card.append(node('p', refs.length ? '证据 · ' + refs.slice(0, 3).join('、') + (refs.length > 3 ? ' 等 ' + refs.length + ' 项' : '') : '证据未知', 'muted'));
+  if (!compact) card.append(node('p', refs.length ? '依据 ' + refs.length + ' 项 · 详见材料与会话' : '依据未记录', 'muted'));
   if (report.state === 'open') {
     // The Owner answers in conversation; the secretary records his choice. Nothing here waits for a click.
     const options = node('ol', undefined, 'report-options');
@@ -1110,26 +1138,23 @@ function secretaryTimeline() {
 }
 
 const openDrafts = new Map();
-// The article as written so far, readable at any stage. Refreshes redraw the card, so an open reader stays open.
-const openArticles = new Map();
-function articleReader(draftId) {
-  const reader = node('details', undefined, 'publication-draft');
-  const content = node('div', '正在读取稿子…');
-  reader.append(node('summary', '看稿'), content);
-  const show = text => content.replaceChildren(markdown(text));
-  if (openArticles.has(draftId)) { reader.open = true; if (openArticles.get(draftId)) show(openArticles.get(draftId)); }
-  reader.ontoggle = async () => {
-    if (!reader.open) { openArticles.delete(draftId); return; }
-    if (openArticles.get(draftId)) return;
-    openArticles.set(draftId, '');
+// The article as written so far, readable at any stage, in a reader wide enough for long-form text.
+function articleReader(draftId, title) {
+  return button('看稿', async () => {
+    const dialog = byId('article-reader');
+    byId('article-reader-title').textContent = title || '看稿';
+    const body = byId('article-reader-body');
+    body.replaceChildren(node('p', '正在读取稿子…', 'muted'));
+    if (!dialog.open) dialog.showModal();
     try {
       const article = await request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/text');
-      if (openArticles.has(draftId)) openArticles.set(draftId, article.text);
-      show(article.text);
-    } catch (error) { content.textContent = error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message; }
-  };
-  return reader;
+      body.replaceChildren(markdown(article.text));
+    } catch (error) {
+      body.replaceChildren(node('p', error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message, 'muted'));
+    }
+  }, 'secondary small');
 }
+byId('article-reader-close').onclick = () => byId('article-reader').close();
 function publicationCard(item, className) {
   const card = entry('模拟发布待审批 · ' + projectName(item.projectId),
     item.channelId + ' · ' + item.publicationId + ' · 有效至 ' + date(item.expiresAt), className);
@@ -1190,9 +1215,18 @@ function secretaryChat() {
   });
 }
 
+// Mirrors the daemon's guard for replies saved before it existed: the agent's own planning notes are not a reply.
+const workingNotes = text => {
+  const letters = text.match(/[A-Za-z\u4e00-\u9fff]/g)?.length ?? 0;
+  const chinese = text.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+  return letters > 40 && chinese / letters < 0.3
+    && /\b(?:let me|let's|i(?:'ll| will| need to| should)|now the time is|the event (?:says|asks)|context refreshed)\b/i.test(text);
+};
 function replyOf(message) {
   const reply = node('section', undefined, 'reply secretary-reply');
-  reply.append(markdown(message.reply, message.state === 'failed' ? 'muted' : undefined));
+  const notes = workingNotes(message.reply ?? '');
+  reply.append(markdown(notes ? '这次秘书没有整理成话，原始汇报见上方。' : message.reply,
+    message.state === 'failed' || notes ? 'muted' : undefined));
   // What she did during the turn, as plain notes. Nothing here waits for a click.
   for (const action of message.actions) {
     const row = node('div', undefined, 'secretary-action');
@@ -1435,7 +1469,7 @@ function sessionLine(found) {
 // One paragraph instead of separate progress / next-step columns: only facts the project actually has.
 function projectSummary(delivery, brief, found) {
   const parts = [];
-  if (delivery) parts.push(delivery.goal + ' · ' + (deliveryStates[delivery.state] || delivery.state) + '。');
+  if (delivery) parts.push(headline(delivery.goal) + ' · ' + (deliveryStates[delivery.state] || delivery.state) + '。');
   if (brief) {
     parts.push(briefText(brief));
     const next = brief.snapshot.pendingCommitments[0];
@@ -1520,7 +1554,7 @@ function renderDevelopment(engineering, active) {
   projectOptions('engineering-project', eligible, '选择项目');
   const states = deliveryStates;
   fill('engineering-deliveries', (snapshot.engineering?.deliveries ?? []).map(item => {
-    const row = entry(projectName(item.projectId) + ' · ' + item.goal,
+    const row = entry(projectName(item.projectId) + ' · ' + headline(item.goal),
       (states[item.state] || item.state) + (item.reviewRound > 1 ? ' · 第 ' + item.reviewRound + ' 轮交付，累计调用 ' + item.attempts + ' 次' : ' · 已调用 ' + item.attempts + '/' + item.maxAttempts + ' 次')
       + (item.retryAt != null ? ' · 下次检查资源 ' + date(item.retryAt) : '')
       + (item.expiresAt != null ? ' · 授权到期 ' + date(item.expiresAt) : ''));
@@ -1613,7 +1647,7 @@ function renderOperations(channel) {
     const assigned = item.stage === 'review' ? item.reviewerEmployeeId : item.leadEmployeeId;
     if (assigned) { const member = node('p',item.stage === 'review' ? '审稿成员 · ' : '牵头作者 · '); member.append(employeeLink(assigned)); row.append(member); }
     if (item.actualRuntime) row.append(node('p','实际工具 · ' + (agents[item.actualRuntime] || item.actualRuntime),'muted'));
-    if (item.stage === 'review' || item.state === 'blocked') row.append(articleReader(item.draftId));
+    if (item.stage === 'review' || item.state === 'blocked') row.append(articleReader(item.draftId, item.title));
     row.append(workspaceLink({taskRef:'draft:'+item.draftId},'工单材料与会话'));
     if (review?.result?.summary) row.append(node('p', review.result.summary, 'muted'));
     if (item.state === 'blocked') row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
@@ -1626,7 +1660,7 @@ function renderOperations(channel) {
     const draft = operations.drafts?.find(draft => draft.directiveId === item.draftId);
     const row = entry(projectName(item.projectId) + ' · ' + (draft?.detail || item.draftId), phases[item.phase] || item.state);
     row.append(channelOperatorLine(item));
-    row.append(articleReader(item.draftId), workspaceLink({taskRef:'draft:'+item.draftId},'稿件材料与会话'));
+    row.append(articleReader(item.draftId, draft?.detail), workspaceLink({taskRef:'draft:'+item.draftId},'稿件材料与会话'));
     const review = operations.contentReviews?.find(review => review.draftId === item.draftId && review.state === 'passed');
     if (review) row.append(node('p', '审稿通过 · ' + (agents[review.agent] || review.agent) + ' · ' + date(review.finishedAt), 'muted'));
     if (item.publicArticle?.evidenceAssurance) row.append(node('p', item.publicArticle.articleId + ' · ' + date(item.publicArticle.publishedAt)
@@ -2330,7 +2364,7 @@ function renderRoles(roster) {
   }), '暂无可配置的步骤。');
 }
 
-const callDepartmentNames = { secretary: '秘书', engineering: '研发部', operations: '运营部' };
+const callDepartmentNames = { secretary: '秘书', engineering: '研发部', operations: '运营部', lab: '实验室' };
 
 function renderCallLimits(roster) {
   if (!roster?.callLimits) return fill('call-limits', [], '调用上限尚未接入。');

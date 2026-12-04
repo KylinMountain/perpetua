@@ -283,6 +283,16 @@ function reportChoices(reportId: string, decision?: { options: Array<{ id: strin
     + (option.cost ? `，代价 ${option.cost}` : '') + (option.id === decision.recommendedOptionId ? '，部门推荐' : '')).join('；') + '）';
 }
 
+// A turn that ends mid-work can hand back the agent's own planning notes ("Let me check context/…") instead of a
+// reply. The secretary always speaks Chinese to the Owner, so mostly-English text that narrates its next steps is
+// working notes, never something to show him.
+export function workingNotes(text: string) {
+  const letters = text.match(/[A-Za-z\u4e00-\u9fff]/g)?.length ?? 0;
+  const chinese = text.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+  return letters > 40 && chinese / letters < 0.3
+    && /\b(?:let me|let's|i(?:'ll| will| need to| should)|now the time is|the event (?:says|asks)|context refreshed)\b/i.test(text);
+}
+
 // The reply object is looked for from its own opening brace first, so braces in prose before it do not break it.
 function jsonObject(text: string) {
   const end = text.lastIndexOf('}');
@@ -1276,7 +1286,7 @@ export class SecretaryAgent {
         return true;
       }
       if (signal?.aborted) return false;
-      if (text === undefined) {
+      if (text === undefined || workingNotes(text)) {
         finish('failed', '秘书这次没有回应，可能是 agent 出错或超时。再说一次试试。', performed);
         return true;
       }
@@ -1390,7 +1400,8 @@ export class SecretaryAgent {
       if (signal?.aborted) { this.pendingPresentations = []; return false; }
       this.db.exec('BEGIN IMMEDIATE');
       try {
-        let displayed = text?.trim().slice(0,4000) || null;
+        // Working notes are not a brief; the plain list of reports stands in for it.
+        let displayed = text && !workingNotes(text) ? text.trim().slice(0,4000) || null : null;
         // Record the questions in the same transaction as the actual message,
         // so a brief's one-word answer still names the version Owner saw.
         if (displayed) {
