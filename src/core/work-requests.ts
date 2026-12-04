@@ -231,6 +231,17 @@ export function projectWorkRequests(db: DatabaseSync, scope: ProjectScope, now: 
     LEFT JOIN dsh_work_request_mandates m ON m.owner_id=w.owner_id AND m.project_id=w.project_id AND m.request_id=w.id
     WHERE w.owner_id=? AND w.project_id=? ORDER BY w.sequence`)
     .all(scope.ownerId, scope.projectId);
+  // One history query for the project; the detailed transfer check runs only for requests that pass the cheap
+  // per-row rules, so a long list does not cost several extra statements per request.
+  const histories = new Map<string, unknown[]>();
+  for (const { requestId, fromSnapshot, toSnapshot, ...history } of db.prepare(`SELECT request_id AS requestId,transfer_id AS transferId,
+      from_version AS fromVersion,to_version AS toVersion,from_employee_id AS fromEmployeeId,to_employee_id AS toEmployeeId,
+      old_task_id AS oldTaskId,reason,created_at AS createdAt,from_snapshot AS fromSnapshot,to_snapshot AS toSnapshot
+      FROM work_request_assignment_transfers WHERE owner_id=? AND project_id=? ORDER BY request_id,to_version`).all(scope.ownerId, scope.projectId)) {
+    const list = histories.get(String(requestId)) ?? [];
+    list.push({ ...history, fromSnapshot: JSON.parse(String(fromSnapshot)), toSnapshot: JSON.parse(String(toSnapshot)) });
+    histories.set(String(requestId), list);
+  }
   return rows.map(({ stale, ...row }) => {
     const requires = dependencies.all(scope.ownerId, scope.projectId, row.id).map(item => ({ id: item.id, completed: item.completed === 1 }));
     let state = 'accepted';
@@ -241,12 +252,12 @@ export function projectWorkRequests(db: DatabaseSync, scope: ProjectScope, now: 
     else if (stale || ['failed','unknown','cancelled'].includes(String(row.taskState)) || (row.leadEmployeeId && row.leadStatus!=='active')) state = 'blocked';
     else if (row.response === null) state = 'proposed';
     else if (requires.some(item => !item.completed)) state = 'blocked';
-    const blocker=transferBlocker(db,scope.ownerId,scope.projectId,String(row.id),assignmentRow(db,scope.ownerId,scope.projectId,String(row.id)),now);
-    const assignmentHistory=db.prepare(`SELECT transfer_id AS transferId,from_version AS fromVersion,to_version AS toVersion,
-      from_employee_id AS fromEmployeeId,to_employee_id AS toEmployeeId,old_task_id AS oldTaskId,reason,created_at AS createdAt,
-      from_snapshot AS fromSnapshot,to_snapshot AS toSnapshot FROM work_request_assignment_transfers
-      WHERE owner_id=? AND project_id=? AND request_id=? ORDER BY to_version`).all(scope.ownerId,scope.projectId,row.id)
-      .map(({fromSnapshot,toSnapshot,...history})=>({...history,fromSnapshot:JSON.parse(String(fromSnapshot)),toSnapshot:JSON.parse(String(toSnapshot))}));
+    // Same order and reasons as transferBlocker's first checks.
+    const blocker = !row.leadEmployeeId ? 'work_request_named_lead_required'
+      : row.response !== 'accepted' ? 'work_request_transfer_requires_acceptance'
+      : row.cancelledAt !== null || row.evaluationId !== null || Number(row.deadline) <= now ? 'work_request_not_transferable'
+      : transferBlocker(db,scope.ownerId,scope.projectId,String(row.id),assignmentRow(db,scope.ownerId,scope.projectId,String(row.id)),now);
+    const assignmentHistory = histories.get(String(row.id)) ?? [];
     return { ...row, state, dependencies: requires,transferable:!blocker,transferBlockedReason:blocker ?? null,assignmentHistory };
   });
 }

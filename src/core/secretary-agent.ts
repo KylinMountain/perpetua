@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { runAgentSession, nativeSessionCapabilities, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
+import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionReceipt } from './workspace-registry.js';
 import type { Governance } from './governance.js';
 import type { TopicAgent } from './operations.js';
@@ -131,7 +131,8 @@ const jobStates: Record<string, string> = { queued: '排队中', running: '在�
 const reasons: Record<string, string> = {
   project_not_activated: '项目还在安静状态，没有在推进', project_not_active: '项目没有在推进', project_not_paused: '项目没有暂停',
   project_stopped: '项目已经停止', version_conflict: '项目刚有变化，请重新说一次', source_report_not_current: '这件事已经决定过或者已失效',
-  report_decision_expired: '这个决定已经过期', unknown_report_option: '没有这个选项', idea_already_exists: '这个想法已经记过了',
+  report_decision_expired: '这个决定已经过期', unknown_report_option: '没有这个选项', idea_identity_in_use: '这个想法已经记过了', idea_source_payload_conflict: '同一条消息已记过一个内容不同的想法',
+  related_idea_unavailable: '关联的想法不存在',
   project_not_found: '找不到这个项目',
 };
 
@@ -626,9 +627,13 @@ export class SecretaryAgent {
           capabilities:nativeSessionCapabilities(output.sessionId)});
         const outputRef=output===undefined?undefined:registry.saveArtifact({...materialScope,operationId:operationId+':output',
           relativePath:materialPrefix+'/output.txt',content:output.text,mediaType:'text/plain'}).id;
-        const finished=registry.finishSession(session.sessionRef,{operationId,outcome:output===undefined?'unknown':'completed',outputRef,
+        // The turn returned, so it is over: no reply is a failed turn, not an unknown one that would block the
+        // secretary's later turns until someone reconciles it.
+        const finished=registry.finishSession(session.sessionRef,{operationId,outcome:output===undefined?'failed':'completed',outputRef,
+          ...(output===undefined?{reason:'no_reply'}:{}),
           evidence:{preview:output?.text.slice(0,1000) ?? null,departmentCallId:record.callId ?? null},checkpoint:{inputRef}});
         if (finished.status==='denied') throw new Error(finished.reason);
+        if (output===undefined) registry.retireSession(session.sessionRef,'turn_failed');
         return output;
       },()=>this.now());
       this.busySince=null;
@@ -641,8 +646,12 @@ export class SecretaryAgent {
       return result?.text;
     } catch(error) {
       const locked=!!session.nativeSessionId && busyError.test(String((error as Error).message));
-      registry.finishSession(session.sessionRef,{operationId,outcome:locked || !launched?'not_started':'unknown',
+      // A local CLI that already exited ended this turn. Only an invocation whose end is not known stays unknown.
+      const ended=!locked && launched && processExited(error);
+      registry.finishSession(session.sessionRef,{operationId,outcome:locked || !launched?'not_started':ended?'failed':'unknown',
         reason:locked?'native_session_busy':String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
+      // Like the earlier fallback, a session whose turn failed is not resumed again; the next turn starts fresh.
+      if (ended) registry.retireSession(session.sessionRef,'turn_failed');
       if (locked) {this.busyCheckedAt=this.now();this.busySince ??=this.now();throw new SessionBusy();}
       throw error;
     }

@@ -18,6 +18,16 @@ export type AgentSessionRequest = { agent:Agent; mode:AgentSessionMode; cwd:stri
   /** Test seam. Runtime callers use the existing authenticated desktop adapter. */
   connectDesktop?:()=>Promise<DshDesktop|undefined> };
 
+/** Marks an error raised after the local CLI process closed. Such a failure has a known end; a desktop
+ * prompt or an error before close does not, and stays an unknown outcome for its caller. */
+export const processExited = (error:unknown):boolean => typeof error==='object' && error!==null && (error as {processExited?:unknown}).processExited===true;
+function markProcessExited(error:unknown) {
+  if (typeof error==='object' && error!==null) {
+    try { Object.defineProperty(error,'processExited',{value:true,enumerable:false}); } catch { /* frozen errors keep their outcome unknown */ }
+  }
+  return error;
+}
+
 const validId = (value:unknown):value is string => typeof value==='string' && /^[\w][\w.:-]{0,255}$/.test(value);
 
 export function nativeSessionCapabilities(nativeSessionId:string|null, desktopGrouped=false):SessionCapabilities {
@@ -142,8 +152,9 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       };
       const child=execFile(agent.bin,args,{cwd,encoding:'utf8',signal,timeout,maxBuffer:16*1024*1024},(error,output)=>{
         try { record?.(output);notify(output); } catch (e) { callbackError ??=e; }
-        if (callbackError) reject(callbackError);
-        else if (error) reject(error);
+        // execFile calls back only after the child closed, so the invocation is over even when it failed.
+        if (callbackError) reject(markProcessExited(callbackError));
+        else if (error) reject(markProcessExited(error));
         else resolve(output);
       });
       child.once('spawn',()=>{try{turn?.onStarted?.(child.pid);}catch(error){callbackError=error;child.kill();}});
