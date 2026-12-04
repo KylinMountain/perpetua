@@ -103,9 +103,10 @@ export function ownerMessageJsonSchema(confirmation = false) {
 }
 export const ownerCommandSchema = z.discriminatedUnion('type', [
   request.extend({ type: z.literal('CreateProject'), payload: projectInput }),
-  request.extend({ type: z.literal('CaptureIdea'), payload: z.strictObject({ ideaId: id, text: description }) }),
+  request.extend({ type: z.literal('CaptureIdea'), payload: z.strictObject({ ideaId: id, text: expectedValue.regex(/\S/),
+    originalText: expectedValue.optional(), messageId: id.optional(), source: z.string().trim().min(1).max(200).optional(), relatedIdeaIds: z.array(id).max(32).optional() }) }),
   request.extend({ type: z.literal('ConfirmCharter'), payload: z.strictObject({
-    ideaId: id, ideaVersion: positive, project: projectInput, charter: charterInput, goal: goalInput,
+    ideaId: id, ideaVersion: positive, reportDigest: sha256.optional(), project: projectInput, charter: charterInput, goal: goalInput,
     commitment: z.strictObject({ id, deliverable: description, dueAt: positive }),
     units: nat,
   }) }),
@@ -126,6 +127,8 @@ export const ownerCommandSchema = z.discriminatedUnion('type', [
     requestId: id, goalId: id, fromRole: workRole, toRole: workRole, deliverable: description,
     expected: expectedValue, evidenceDigest: sha256, acceptanceDigest: sha256, deadline: positive,
     maxUnits: positive, dependencies: z.array(id).max(8),
+    recipientType: z.enum(['employee','team']).optional(), recipientId: id.optional(), leadEmployeeId: id.optional(),
+    commitmentId: id.optional(), correlationId: id.optional(), parentRequestId: id.optional(),
   }) }),
   existing.extend({ type: z.literal('CancelWorkRequest'), payload: z.strictObject({ requestId: id, reason: description }) }),
   existing.extend({ type: z.literal('GrantDshWorkRequestMandate'), payload: z.strictObject({ requestId: id, expiresAt: positive }) }),

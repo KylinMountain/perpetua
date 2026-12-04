@@ -1,0 +1,171 @@
+import { createHash } from 'node:crypto';
+import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
+import { dirname, join, sep } from 'node:path';
+import type { AgentSessionTurn, NativeSessionReceipt } from './agent-session-runner.js';
+import type { RecordUsage } from './resource-budget.js';
+import type { ArtifactRecord, SessionInput, SessionRecord, WorkspaceRegistry } from './workspace-registry.js';
+
+export const contentDigest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+export const contentSegment = (value: string) => {
+  if (!value || value === '.' || value === '..') throw new Error('invalid_content_identity');
+  return encodeURIComponent(value);
+};
+export class ContentSessionBlocked extends Error {
+  constructor(readonly reason: string) { super(reason); this.name = 'ContentSessionBlocked'; }
+}
+
+export function needsNativeCall(registry: WorkspaceRegistry | undefined, taskRef: string, operationId: string) {
+  const use = registry?.sessionForOperation(operationId)?.uses.find(item => item.operationId === operationId);
+  return !use || use.state === 'prepared';
+}
+
+type MaterialScope = { operationId: string; projectId: string; ideaId?: string; employeeId: string; taskRef: string; sessionRef?: string };
+export function preserveContentMaterial(registry: WorkspaceRegistry | undefined, scope: MaterialScope,
+  relativePath: string, value: unknown, name: string, options: { text?: boolean; sourceRef?: string; sourceDigest?: string; storage?: 'project' | 'registry' } = {}) {
+  if (!registry) return undefined;
+  return registry.saveArtifact({ ...scope, operationId: scope.operationId + ':' + name,
+    relativePath, content: options.text ? String(value) : JSON.stringify(value, null, 2) + '\n',
+    mediaType: options.text ? 'text/plain' : 'application/json', sourceRef: options.sourceRef, sourceDigest: options.sourceDigest,
+    storage: options.storage });
+}
+
+export function contentExecutionDirectory(registry: WorkspaceRegistry | undefined, scope: MaterialScope,
+  relativePath: string, _input: unknown, purpose: 'execution' | 'review' = 'execution') {
+  if (!registry) return undefined;
+  const material = preserveContentMaterial(registry, scope, relativePath + '/execution/directory.json',
+    { projectId: scope.projectId, ideaId: scope.ideaId ?? null, taskRef: scope.taskRef, operationId: scope.operationId,
+      purpose }, 'directory')!;
+  const cwd = dirname(material.path);
+  registry.registerExecutionDirectory({ projectId: scope.projectId, path: cwd, purpose, operationId: scope.operationId });
+  return cwd;
+}
+
+/** Preserve the actual files, including local media, rather than claiming that
+ * a link or the reviewer's shortened HTML is a backup of the source material. */
+export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined, scope: MaterialScope,
+  directory: string, relativePath: string) {
+  if (!registry) return [];
+  const root = await realpath(directory), manifest: Array<{ name: string; artifactRef: string; digest: string; bytes: number }> = [];
+  const saved = new Map(registry.artifacts({ taskRef: scope.taskRef }).map(item => [item.operationId, item]));
+  let bytes = 0;
+  const walk = async (local: string, depth: number) => {
+    if (depth > 8) throw new ContentSessionBlocked('draft_material_depth_limit');
+    for (const entry of (await readdir(join(root, local), { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+      // Hidden directories hold tool state (a browser profile for screenshots, caches, virtualenvs), not material.
+      if (entry.name === 'node_modules' || (entry.name.startsWith('.') && entry.isDirectory())) continue;
+      const name = local ? local + '/' + entry.name : entry.name, path = join(root, name);
+      if (entry.isSymbolicLink()) throw new ContentSessionBlocked('draft_material_symlink');
+      if (entry.isDirectory()) { await walk(name, depth + 1); continue; }
+      if (!entry.isFile()) throw new ContentSessionBlocked('draft_material_not_regular');
+      const metadata = await lstat(path), canonical = await realpath(path);
+      if (metadata.isSymbolicLink() || !canonical.startsWith(root + sep)) throw new ContentSessionBlocked('draft_material_outside_workspace');
+      bytes += metadata.size;
+      if (manifest.length >= 512 || bytes > 64 * 1024 * 1024) throw new ContentSessionBlocked('draft_material_size_limit');
+      const content = await readFile(path), sourceDigest = createHash('sha256').update(content).digest('hex');
+      const operationId = scope.operationId + ':file:' + contentDigest(name).slice(0, 24), previous = saved.get(operationId);
+      if (previous && (!previous.available || previous.digest !== sourceDigest)) throw new ContentSessionBlocked('saved_draft_material_changed');
+      const artifact = previous ?? registry.saveArtifact({ ...scope, operationId, storage:'registry',
+        relativePath: relativePath + '/files/' + name.split('/').map(contentSegment).join('/'), content,
+        mediaType: /\.(md|txt|html?|json|ya?ml|csv)$/i.test(name) ? 'text/plain' : 'application/octet-stream',
+        sourceRef: canonical, sourceDigest });
+      manifest.push({ name, artifactRef: artifact.id, digest: artifact.digest, bytes: artifact.size });
+    }
+  };
+  await walk('', 0);
+  preserveContentMaterial(registry, scope, relativePath + '/file-manifest.json', { kind: 'saved_files', files: manifest }, 'file-manifest', { storage:'registry' });
+  return manifest;
+}
+
+/** Content/research glue only. Admission, usage and task completion remain in
+ * their existing ledgers; the registry records identity and native receipts.
+ * A replay reads the saved output before entering departmentCall again. */
+export async function preservedAgentCall(options: {
+  registry?: WorkspaceRegistry; session: SessionInput; relativePath: string; prompt: string; input: unknown; sources?: unknown;
+  beforeStart?: () => void; onSession?: (session: SessionRecord) => void;
+  admit: (invoke: (record: RecordUsage) => Promise<string | undefined>) => Promise<string | undefined>;
+  invoke: (turn: AgentSessionTurn, record: RecordUsage) => Promise<string | undefined>;
+}): Promise<string | undefined> {
+  const registry = options.registry, input = options.session;
+  if (!registry) return options.admit(record => {
+    options.beforeStart?.();
+    return options.invoke({ cwd: input.cwd, sessionId: null }, record);
+  });
+  // Returning an old output is not resuming its context. Changed current memory
+  // does not erase a completed receipt, and must not cause the same task call twice.
+  const prior = registry.sessionForOperation(input.operationId);
+  const priorUse = prior?.uses.find(use => use.operationId === input.operationId);
+  if (prior && priorUse?.state === 'finished') {
+    if (prior.employeeId !== input.employeeId || prior.projectId !== (input.projectId ?? null) || prior.ideaId !== (input.ideaId ?? null)
+      || prior.backend !== input.backend || registry.resolveProjectPath(input.projectId!, prior.cwd) !== input.cwd || priorUse.executionRef !== (input.executionRef ?? null)
+      || priorUse.attempt !== (input.attempt ?? null)) throw new ContentSessionBlocked('operation_scope_conflict');
+    const receipt = priorUse.receipt;
+    if (receipt?.outcome !== 'completed' || !receipt.outputRef) throw new ContentSessionBlocked('prior_execution_requires_reconciliation');
+    const saved = registry.readArtifact(receipt.outputRef);
+    if (saved.status !== 'read' || saved.encoding !== 'utf8') throw new ContentSessionBlocked('saved_execution_output_unavailable');
+    options.onSession?.(prior);
+    return saved.content;
+  }
+  const prepared = registry.beginSession(input);
+  if (prepared.status === 'denied' || prepared.status === 'waiting') throw new ContentSessionBlocked(prepared.reason);
+  if (prepared.status === 'replayed') {
+    if (prepared.receipt.outcome !== 'completed' || !prepared.receipt.outputRef) throw new ContentSessionBlocked('prior_execution_requires_reconciliation');
+    const saved = registry.readArtifact(prepared.receipt.outputRef);
+    if (saved.status !== 'read' || saved.encoding !== 'utf8') throw new ContentSessionBlocked('saved_execution_output_unavailable');
+    options.onSession?.(prepared.session);
+    return saved.content;
+  }
+  const session = prepared.session;
+  const scope = { operationId: input.operationId + ':' + session.sessionRef, projectId: input.projectId!, ideaId: input.ideaId,
+    employeeId: input.employeeId, taskRef: input.taskRef, sessionRef: session.sessionRef };
+  const materialPath = options.relativePath + '/sessions/' + contentSegment(session.sessionRef);
+  // Keep private prompts, context, raw outputs and review receipts outside checkout roots.
+  const save = (name: string, value: unknown, text = false) => preserveContentMaterial(registry, scope,
+    materialPath + '/' + name + (text ? '.txt' : '.json'), value, name, { text, storage:'registry' })!;
+  let invoked = false, finished = false, raw = '', callId: string | undefined, native: NativeSessionReceipt | undefined;
+  try {
+    save('input', options.input);
+    save('prompt', options.prompt, true);
+    if (options.sources !== undefined) save('sources', options.sources);
+    options.onSession?.(session);
+    const output = await options.admit(async record => {
+      callId = (record as RecordUsage & { callId?: string }).callId;
+      const launch = registry.markLaunching(session.sessionRef, { operationId: input.operationId });
+      if (launch.status !== 'ready') throw new ContentSessionBlocked(launch.status === 'replayed' ? 'execution_already_recorded' : launch.reason);
+      options.beforeStart?.();
+      const turn: AgentSessionTurn = { cwd: input.cwd,
+        sessionId: input.independentReview ? null : session.nativeSessionId,
+        onNative: receipt => {
+          const recorded = registry.recordNative(session.sessionRef, { ...receipt, operationId: input.operationId });
+          if (recorded.status === 'denied') throw new ContentSessionBlocked(recorded.reason);
+          native = receipt;
+        } };
+      invoked = true;
+      return options.invoke(turn, stdout => { raw = stdout; record(stdout); });
+    });
+    if (raw) save('native-output', raw, true);
+    if (native) save('native-receipt', native);
+    const outputArtifact = output === undefined ? undefined : save('output', output, true);
+    const outcome = output === undefined ? 'unknown' as const : 'completed' as const;
+    const result = registry.finishSession(session.sessionRef, { operationId: input.operationId, outcome,
+      outputRef: outputArtifact?.id, evidence: { materialDirectory: materialPath, departmentCallId: callId ?? null,
+        nativeSessionId: native?.nativeSessionId ?? null } });
+    if (result.status === 'denied') throw new ContentSessionBlocked(result.reason);
+    finished = true;
+    return output;
+  } catch (error) {
+    if (!finished) {
+      let evidence: ArtifactRecord | undefined;
+      try {
+        if (raw) save('native-output', raw, true);
+        if (native) save('native-receipt', native);
+        evidence = preserveContentMaterial(registry, scope,
+          materialPath + '/failures/' + contentDigest([invoked, String(error)]) + '.json',
+          { invoked, reason: error instanceof Error ? error.message : String(error), nativeSessionId: native?.nativeSessionId ?? null },
+          'failure-' + contentDigest([invoked, String(error)]), { storage:'registry' });
+      } catch { /* The live directory and registry intent are retained if saving also failed. */ }
+      registry.finishSession(session.sessionRef, { operationId: input.operationId, outcome: invoked ? 'unknown' : 'not_started',
+        reason: error instanceof Error ? error.message : String(error), evidence: { materialRef: evidence?.id ?? null, departmentCallId: callId ?? null } });
+    }
+    throw error;
+  }
+}

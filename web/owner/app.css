@@ -100,9 +100,9 @@ dialog p, dialog textarea { margin-bottom:12px }
   .route { grid-template-columns:minmax(0,1fr) }
   .conversation { min-height:auto }
   aside { border-left:0; border-top:1px solid var(--line); min-height:auto }
-  /* Narrow: the side facts go above the conversation so the composer stays its last thing. */
-  #secretary > aside { order:-1; position:static; max-height:none; border-top:0; border-bottom:1px solid var(--line);
-    grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:16px 24px; padding:16px 28px }
+  /* Narrow: the side facts start folded into a rail; opened, they slide over the conversation from the right. */
+  #secretary[data-panel="open"] > aside { position:fixed; top:0; right:0; z-index:5; width:min(340px,90vw);
+    background:var(--bg); box-shadow:-8px 0 24px #1e1e1420 }
   #secretary .memory { max-height:160px }
 }
 @media (max-width:740px) {
@@ -117,8 +117,16 @@ dialog p, dialog textarea { margin-bottom:12px }
 }
 
 .compose-area { max-width:820px; position:sticky; bottom:0; z-index:1; padding:14px 0 16px; background:linear-gradient(to bottom, transparent, var(--bg) 35%) }
-/* Today's schedule and memory stay in view beside a long conversation instead of scrolling away. */
-#secretary > aside { position:sticky; top:0; max-height:100vh; overflow:auto }
+/* Today's schedule and memory stay in a right-hand panel beside the conversation instead of scrolling away.
+   Wide windows show it unless folded; narrow windows fold it to a rail that opens on demand. */
+#secretary { grid-template-columns:minmax(0,1fr) auto }
+#secretary > aside { position:sticky; top:0; width:320px; height:100vh; min-height:0; overflow:auto;
+  border-left:1px solid var(--line); border-top:0; align-content:start }
+#secretary > aside > section { min-width:0 }
+.panel-toggle { justify-self:end }
+#secretary[data-panel="closed"] > aside { width:48px; padding:14px 6px; overflow:hidden }
+#secretary[data-panel="closed"] > aside > section { display:none }
+#secretary[data-panel="closed"] .panel-toggle { justify-self:center; writing-mode:vertical-rl; padding:10px 4px; letter-spacing:2px }
 .report-group { display:grid; gap:8px }
 .brief-note { margin:0; line-height:1.7 }
 .memory { white-space:pre-wrap; font-size:13px; line-height:1.6; max-height:320px; overflow:auto }
@@ -158,6 +166,53 @@ button.small { padding:4px 10px; font-size:13px }
 .host-kind { color:var(--muted); font-size:12px }
 .host-line { font-size:13px; overflow-wrap:anywhere }
 .status { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--muted); white-space:nowrap }
+
+.member-row { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); flex-wrap:wrap }
+.member-row:last-child { border-bottom:0 }
+.member-row > a { font-weight:600 }
+.member-row .actions { gap:6px }
+.member-row button { padding:4px 9px; font-size:12px }
+.team-group { margin-top:18px }
+.team-group > h3 { color:var(--muted); padding-bottom:4px }
+.default-recipient { display:flex; gap:10px; align-items:end; margin-top:12px }
+.default-recipient label { display:grid; grid-template-columns:9em minmax(160px,1fr); align-items:center; gap:10px; flex:1 }
+.default-recipient select { width:100% }
+#employee-detail, #employee-profile, #team-memory { margin-top:18px }
+#employee-assignment { margin-top:20px; border-top:1px solid var(--line); padding-top:16px }
+#employee-review-work { display:grid; gap:10px; margin-top:20px }
+#employee-review-work input { max-width:100%; display:block; margin-top:8px }
+#lab-access { margin:16px 0; color:var(--muted); font-size:13px }
+.lab-board { grid-template-columns:repeat(5,minmax(0,1fr)); align-items:start }
+.lab-board .card { margin-bottom:10px; padding:12px }
+.lab-board .card > a { display:block; margin-top:6px }
+.lab-board h3 { overflow-wrap:anywhere }
+#lab-detail { margin-top:20px; max-width:1080px }
+.lab-form { border-top:1px solid var(--line); margin-top:20px; padding-top:16px }
+.lab-form fieldset { border:0; padding:0; margin:0; display:grid; gap:12px; min-width:0 }
+.lab-form fieldset.prototype-scope { border:1px solid var(--line); border-radius:10px; padding:14px }
+.lab-form label { display:grid; gap:4px }
+.lab-form label:has(input[type="checkbox"]) { grid-template-columns:auto 1fr; align-items:center }
+.lab-form input[type="checkbox"] { grid-column:1; grid-row:1 }
+.lab-form button { justify-self:start }
+.lab-form fieldset:disabled { opacity:.7 }
+.research-report, .exploration-record { margin-top:18px; padding:16px; border:1px solid var(--line); border-radius:12px }
+.research-report > p, .exploration-record > p { margin-top:6px }
+.research-section { margin-top:14px }
+.research-section ul { margin:6px 0; padding-left:20px }
+.research-section li + li { margin-top:8px }
+.work-timeline { margin:12px 0 0; padding-left:20px }
+.work-timeline li { padding:6px 0 }
+#employee-transfer-work fieldset { border:0; padding:12px 0; display:grid; gap:10px; min-width:0 }
+#employee-transfer-work label { display:grid; gap:4px }
+#employee-transfer-work button { justify-self:start }
+#lab-view-version { padding:8px 0; color:var(--attn) }
+@media (max-width:1400px) { .lab-board { grid-template-columns:repeat(3,minmax(0,1fr)) } }
+@media (max-width:740px) {
+  .lab-board { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .default-recipient label { grid-template-columns:1fr }
+  .member-row .actions { width:100% }
+}
+@media (max-width:460px) { .lab-board { grid-template-columns:1fr } }
 .status::before { content:""; width:7px; height:7px; border-radius:50%; background:#b9b8b1 }
 .status.ok { color:var(--accent) } .status.ok::before { background:#3c8a5a }
 .status.down { color:#a33a2c } .status.down::before { background:#c8503f }
@@ -167,9 +222,33 @@ button.small { padding:4px 10px; font-size:13px }
 .dialog-form { display:grid; gap:10px }
 .dialog-form label { display:grid; gap:4px; font-size:13px }
 .dialog-form .actions { justify-content:flex-end }
+.workspace-summary { margin:12px 0; padding:12px; background:var(--side); border-radius:8px; overflow-wrap:anywhere }
+.workspace-summary p:last-child { margin-bottom:0 }
+.workspace-links { margin-bottom:14px; flex-wrap:wrap }
+.workspace-inspector { width:min(900px,calc(100% - 32px)); max-height:85vh }
+.workspace-inspector section { margin:18px 0 }
+.workspace-inspector dl, .workspace-summary dl { display:grid; grid-template-columns:minmax(90px,auto) minmax(0,1fr); gap:6px 14px; font-size:13px }
+.workspace-inspector dt, .workspace-summary dt { color:var(--muted) }
+.workspace-inspector dd, .workspace-summary dd { margin:0; white-space:pre-wrap; overflow-wrap:anywhere }
+.workspace-inspector pre { padding:12px; background:var(--side); border-radius:8px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:45vh; overflow:auto }
+.workspace-inspector .entry { padding:12px 0 }
+.workspace-inspector fieldset { border:0; margin:0; padding:12px 0; display:grid; gap:12px; min-width:0 }
+.workspace-inspector label:has(input[type="checkbox"]) { display:flex; align-items:flex-start; gap:8px }
+#project-workspace-migration label { display:grid; gap:4px }
+#project-workspace-list { margin-top:18px }
 .work-panel { margin-top:18px }
 .work-panel form { margin-top:12px; max-width:720px }
 .work-panel > summary { font-weight:600 }
 .work-panel pre, .publication-draft pre { max-height:240px; overflow:auto; white-space:pre-wrap; font-size:12px }
 #notification-deliveries .entry { font-size:12px }
 .role-note { display:block; color:var(--muted); font-size:12px; font-weight:400 }
+.path-pick { display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap; margin:8px 0 }
+.path-pick label { flex:1 1 280px }
+.root-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; column-gap:12px }
+.root-row > h3, .root-row > p { grid-column:1 }
+.root-row > button { grid-column:2; grid-row:1 / span 2 }
+.more-settings { margin-top:12px }
+.more-settings summary { cursor:pointer; color:var(--muted, #666) }
+[data-tab="projects"] > h3 { margin-top:24px }
+#notice { cursor:pointer; margin:0 }
+#project-workspace-list h4 { margin:20px 0 4px; font-size:13px; color:var(--muted, #666); font-weight:600 }

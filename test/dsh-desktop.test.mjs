@@ -106,3 +106,93 @@ test('desktop API: a port that rejects the cookie is skipped', async () => {
   assert.equal(desktop, undefined);
   server.close();
 });
+
+test('desktop API: a reply that only echoes the reasoning is asked for again once in the same session', async () => {
+  const home = await fakeHome();
+  const prompts = [], thinking = 'Now the time is 13:42. Let me re-read decisions to see current state.';
+  const echo = { event: { data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: thinking }, { type: 'text', text: thinking + '\n' }] } } } };
+  const answer = { event: { data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'answer now' }, { type: 'text', text: '今天有 1 件要你定。' }] } } } };
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: prompts.length * 10 }),
+    'session/prompt': ({ request }) => { prompts.push(request.content[0].text); return { accepted: true }; },
+    'session/wait': ({ request }) => ({ reason: 'idle', output: { records: [request.afterSeq === 0 ? echo : answer] } }),
+  });
+  const desktop = await connectDshDesktop({ home, totalMs: 5000, discover: async () => [server.address().port] });
+  assert.deepEqual(await desktop.prompt('session-x', '早报', undefined), { text: '今天有 1 件要你定。', sessionId: 'session-x' });
+  assert.equal(prompts.length, 2); assert.match(prompts[1], /思考过程/);
+  server.close();
+});
+
+test('desktop API: a turn cut off by a busy model is resumed in the same session after a wait', async () => {
+  const home = await fakeHome();
+  const prompts = [];
+  const cut = { event: { data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: 'look up sessions' },
+    { type: 'tool-call', id: 'call-1', name: 'run_code', arguments: '{}' }] } } } };
+  const answer = { event: { data: { message: { role: 'assistant', content: [{ type: 'text', text: '是那个会话，我接着派。' }] } } } };
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: prompts.length * 10 }),
+    'session/prompt': ({ request }) => { prompts.push(request.content[0].text); return { accepted: true }; },
+    'session/wait': () => ({ reason: 'idle', output: { records: [prompts.length < 3 ? cut : answer] } }),
+  });
+  const desktop = await connectDshDesktop({ home, totalMs: 5000, backoffMs: [10, 10, 10], discover: async () => [server.address().port] });
+  assert.deepEqual(await desktop.prompt('session-x', '不是这个会话吗？', undefined), { text: '是那个会话，我接着派。', sessionId: 'session-x' });
+  assert.equal(prompts.length, 3, 'two interrupted turns are each continued once');
+  assert.match(prompts[1], /模型那边忙/);
+  const stuck = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 0 }),
+    'session/prompt': () => ({ accepted: true }),
+    'session/wait': () => ({ reason: 'idle', output: { records: [cut] } }),
+  });
+  const busy = await connectDshDesktop({ home, totalMs: 5000, backoffMs: [10], discover: async () => [stuck.address().port] });
+  assert.deepEqual(await busy.prompt('session-y', '在吗', undefined), { noReply: true, sessionId: 'session-y' }, 'retries are bounded');
+  server.close(); stuck.close();
+});
+
+test('desktop API: a turn that ends without a usable reply is reported as finished, not unknown', async () => {
+  const home = await fakeHome();
+  let prompts = 0;
+  const thinking = 'I should check the reports first.';
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: prompts * 10 }),
+    'session/prompt': () => { prompts++; return { accepted: true }; },
+    'session/wait': () => ({ reason: 'idle', output: { records: [
+      { event: { data: { message: { role: 'assistant', content: [{ type: 'reasoning', text: thinking }, { type: 'text', text: thinking }] } } } }] } }),
+  });
+  const desktop = await connectDshDesktop({ home, totalMs: 5000, discover: async () => [server.address().port] });
+  assert.deepEqual(await desktop.prompt('session-x', '早报', undefined), { noReply: true, sessionId: 'session-x' });
+  assert.equal(prompts, 2, 'the reply is asked for again only once');
+  server.close();
+});
+
+test('desktop API: a turn still running at the deadline is cancelled and reported finished once it stops', async () => {
+  const home = await fakeHome();
+  let cancelled = 0, running = true;
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 3, running }),
+    'session/prompt': () => ({ accepted: true }),
+    'session/wait': () => ({ reason: 'timeout', output: { records: [] } }),
+    'session/cancel': () => { cancelled++; running = false; return {}; },
+  });
+  const desktop = await connectDshDesktop({ home, totalMs: 1, discover: async () => [server.address().port] });
+  assert.deepEqual(await desktop.prompt('session-x', '查一下', undefined), { noReply: true, sessionId: 'session-x' });
+  assert.equal(cancelled, 1);
+  server.close();
+});
+
+test('desktop API: a deadline whose cancel is not confirmed keeps the outcome unknown', async () => {
+  const home = await fakeHome();
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 3, running: true }),
+    'session/prompt': () => ({ accepted: true }),
+    'session/wait': () => ({ reason: 'timeout', output: { records: [] } }),
+  });
+  const desktop = await connectDshDesktop({ home, totalMs: 1, discover: async () => [server.address().port] });
+  assert.equal(await desktop.prompt('session-x', '查一下', undefined), undefined);
+  server.close();
+});

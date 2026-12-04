@@ -7,18 +7,18 @@ import type { DatabaseSync } from 'node:sqlite';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { codexEnvironment, codexQuotaCeiling } from './codex-quota.js';
-import { callDepartments, callLimits, DepartmentUnavailable, setCallLimit } from './resource-budget.js';
+import { callDepartments, agentKinds, type AgentKind } from './agent-definitions.js';
+import { callLimits, DepartmentUnavailable, setCallLimit } from './resource-budget.js';
+export { agentKinds, type AgentKind } from './agent-definitions.js';
 
 // Which local agent CLI each department step uses, and how much of each agent's subscription quota is left.
 // Owners choose per step in the workbench settings; environment variables only name the CLI binaries.
 
-export type AgentKind = 'claude' | 'codex' | 'dsh';
 export type Agent = { kind: AgentKind; bin: string };
 export type QuotaWindow = { label: string; usedPercent: number; resetsAt: string | null };
 export type AgentQuota = { observedAt: number; windows: QuotaWindow[]; blocked?: string };
 type QuotaReader = (agent: Agent, signal?: AbortSignal) => Promise<AgentQuota | undefined>;
 
-export const agentKinds = ['claude', 'codex', 'dsh'] as const;
 export const agentLabels: Record<AgentKind, string> = { claude: 'Claude Code', codex: 'Codex', dsh: 'DSH' };
 
 // `wired` says whether anything runs the chosen agent yet. Unwired roles keep the Owner's choice for later.
@@ -30,7 +30,7 @@ export const agentRoles = {
   // A project with a recent or pinned session continues in that session's own tool; this only names the tool for
   // a new session.
   engineering: { label: '新会话', department: 'engineering', step: null, supported: ['codex', 'claude', 'dsh'], fallback: 'codex', wired: true },
-  lab: { label: '想法验证', department: 'lab', step: null, supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: false },
+  lab: { label: '研究与验证', department: 'lab', step: null, supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
 } as const satisfies Record<string, { supported: readonly AgentKind[]; fallback: AgentKind; wired: boolean } & Record<string, unknown>>;
 export type AgentRole = keyof typeof agentRoles;
 
@@ -102,10 +102,17 @@ export const bundledAgents: Record<string, string[]> = {
   codex: ['/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex', '/Applications/Codex.app/Contents/Resources/codex'],
 };
 
-// An explicit path must work; otherwise look the command up on PATH, then inside known app bundles,
-// and accept its absence.
+// A desktop app launched from Finder gets only the system PATH, so also look where the usual installers put a CLI:
+// Claude Code's native installer (~/.local/bin, older ~/.claude/local), Homebrew and /usr/local.
+export function userInstalledAgents(command: string, home = homedir()): string[] {
+  return [join(home, '.local/bin', command), ...(command === 'claude' ? [join(home, '.claude/local/claude')] : []),
+    join('/opt/homebrew/bin', command), join('/usr/local/bin', command)];
+}
+
+// An explicit path must work; otherwise look the command up on PATH, then in usual install locations and
+// inside known app bundles, and accept its absence.
 export function locateAgent(explicit: string | undefined, command: string, path = process.env.PATH ?? '',
-  bundled = bundledAgents[command] ?? []): string | undefined {
+  bundled = [...userInstalledAgents(command), ...(bundledAgents[command] ?? [])]): string | undefined {
   if (explicit !== undefined) {
     if (!isAbsolute(explicit)) throw new Error(`The ${command} CLI path must be absolute`);
     return executable(explicit);

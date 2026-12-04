@@ -85,6 +85,13 @@ test('discovers workspaces from Codex, Claude Code and DSH session records', asy
   assert.ok(!JSON.stringify(workspaces).includes('private text'));
 });
 
+test("sessions in Perpetua's own data directory never suggest a project, while registered projects there stay listed", async t => {
+  const { solo, notes, projects, options } = fixture(t);
+  const listed = await discoverWorkspaces({ ...options, dataDirectory: projects, projects: [notes] });
+  assert.ok(!listed.workspaces.some(item => item.workspace === solo), 'a secretary or employee home is not a project');
+  assert.ok(listed.workspaces.some(item => item.workspace === notes), 'a registered managed project is still listed');
+});
+
 test('reports missing tools instead of failing', async t => {
   const root = mkdtempSync(join(tmpdir(), 'perpetua-discovery-empty-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

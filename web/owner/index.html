@@ -18,7 +18,6 @@
     <nav class="sidebar" aria-label="工作台">
       <strong class="brand">Perpetua</strong>
       <a href="#/secretary">秘书 <span class="badge" id="secretary-count" hidden></span></a>
-      <a href="#/employees">员工</a>
       <p>部门</p>
       <a href="#/dev">研发部 <span id="dev-count" hidden></span></a>
       <a href="#/ops">运营部 <span id="ops-count" hidden></span></a>
@@ -38,34 +37,33 @@
             </form>
           </div>
         </div>
-        <aside><section><h2>今天</h2><div id="today"></div></section>
+        <aside id="secretary-panel"><button type="button" id="secretary-panel-toggle" class="secondary small panel-toggle" aria-controls="secretary-panel"></button>
+          <section><h2>今天</h2><div id="today"></div></section>
           <section><h2>进行中</h2><div id="running"></div></section>
           <section><h2>通知投递</h2><div id="notification-deliveries"></div></section>
           <section><h2>秘书记得</h2><div id="secretary-memory" class="memory muted">还没有记下什么。</div></section></aside>
       </div>
       <div class="route" id="employees" hidden>
         <div class="primary">
-          <section class="card"><h2>员工名册</h2><div id="team-list"></div></section>
+          <section class="card"><h2>成员工单</h2><p class="muted">查看具名牵头人的工作与验收记录。<a href="#/settings/team">管理团队与成员</a></p><div id="team-list"></div></section>
           <section class="card" id="employee-detail" hidden>
             <h2 id="employee-title"></h2><p id="employee-description"></p>
+            <div id="employee-workspace-summary" class="workspace-summary"></div>
             <div id="employee-jobs"></div>
             <form id="employee-assignment" class="dialog-form" method="post">
               <label>研发项目 <select id="assignment-project" required></select></label>
               <label>交付目标 <input name="goal" maxlength="500" required></label>
               <label>验收测试（可选） <input name="check" maxlength="240" placeholder="test/export.test.mjs"></label>
+              <label>本次执行工具 <select name="runtime"><option value="">按成员设置</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="dsh">DSH</option></select></label>
               <label>验收后写稿 <select id="assignment-editor"></select></label>
               <label id="assignment-content-target" hidden>写稿项目 <select id="assignment-content-project"></select></label>
-              <button>提交派单申请</button>
+              <p class="muted">提交即授权这位成员执行上述目标；使用新会话，保留具名牵头责任。</p><button>授权并派单</button>
             </form>
+            <section id="employee-review-work"></section>
+            <section id="employee-transfer-work" class="work-panel"></section>
           </section>
         </div>
-        <aside><section><h2 id="profile-heading">创建员工</h2><form id="employee-profile" class="dialog-form" method="post">
-          <label>姓名 <input name="name" maxlength="64" required></label>
-          <label>部门 <select name="department"><option value="engineering">研发部</option><option value="operations">运营部</option></select></label>
-          <label>默认工具 <select name="runtime"><option value="">沿用部门设置</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="dsh">DSH</option></select></label>
-          <label>工作指令 <textarea name="instructions" maxlength="2000"></textarea></label>
-          <button>保存员工</button> <a href="#/employees">新建员工</a>
-        </form></section></aside>
+        <aside><section><h2>协作与续办</h2><p class="muted">可跟秘书说清楚原工单、续办工具或交接对象；执行仍沿用该工单的权限与验收范围。</p><a href="#/secretary">与秘书对话</a></section><section id="employee-memory-panel" hidden><h2>成员经验</h2><p class="muted">经验按项目范围使用，不代表项目授权。</p><div id="employee-memory-list"></div></section></aside>
       </div>
       <div class="route" id="dev" hidden>
         <div class="primary">
@@ -94,13 +92,14 @@
           </details>
           <section class="work-panel"><h2>执行与验收</h2><div id="engineering-deliveries"></div></section>
         </div>
-        <aside><section><h2>员工工单</h2><div id="dev-team-jobs"></div></section><section><h2>本周</h2><div id="dev-summary"></div></section>
+        <aside><section><h2>研发团队</h2><div id="dev-team"></div></section><section><h2>员工工单</h2><div id="dev-team-jobs"></div></section><section><h2>本周</h2><div id="dev-summary"></div></section>
           <section><h2>研发部规则</h2><div id="dev-rules"></div><a href="#/settings/agents">查看设置</a></section></aside>
       </div>
       <div class="route" id="ops" hidden>
         <div class="primary">
           <nav id="channels" class="channels" aria-label="运营渠道"></nav>
           <h2 id="channel-title" class="section-title">公众号流水线</h2>
+          <div id="ops-workspace-links" class="actions workspace-links"></div>
           <div class="board">
             <section><h3>选题库</h3><div id="topic-pool"></div></section>
             <section><h3>在做与待验证</h3><div id="ops-work"></div></section>
@@ -112,7 +111,7 @@
           </section>
           <section class="work-panel"><h2>草稿箱与公开文章</h2><div id="ops-publications"></div></section>
         </div>
-        <aside><section><h2>发布复盘</h2><div id="reach"></div><div id="article-windows"></div></section></aside>
+        <aside><section><h2>运营部内容团队</h2><div id="ops-team"></div></section><section><h2>发布复盘</h2><div id="reach"></div><div id="article-windows"></div></section></aside>
       </div>
       <div class="route" id="lab" hidden>
         <div class="primary full">
@@ -120,37 +119,102 @@
             <label class="sr-only" for="idea">记个想法</label>
             <input id="idea" placeholder="记个想法…" maxlength="8000" required><button>记下</button>
           </form>
-          <div class="board">
+          <p class="muted">「记下」只保存原话。调研、验证与原型需要你另外给出范围和预算。</p>
+          <div id="lab-access" class="card" role="status"></div>
+          <div class="board lab-board">
             <section><h3>想法</h3><div id="ideas"></div></section>
-            <section><h3>调研</h3><p class="empty">暂无调研。</p></section>
-            <section><h3>验证</h3><p class="empty">暂无验证。</p></section>
-            <section><h3>等你拍板</h3><p class="empty">暂无待决定的想法。</p></section>
+            <section><h3>调研</h3><div id="lab-research"></div></section>
+            <section><h3>验证</h3><div id="lab-validation"></div></section>
+            <section><h3>等你决定</h3><div id="lab-decisions"></div></section>
+            <section><h3>暂存与归档</h3><div id="lab-parked"></div></section>
           </div>
           <p id="lab-summary" class="muted"></p>
+          <section id="lab-detail" class="card work-panel" hidden aria-live="polite"></section>
+          <details class="card work-panel"><summary>实验室预算与团队</summary><div id="lab-team"></div><div id="lab-policies"></div><form id="lab-policy-form" class="dialog-form" method="post">
+            <label>已授权实验室项目 <select id="lab-policy-project" required></select></label>
+            <label>每周最多调用单位 <input name="weeklyUnits" type="number" min="1" max="10000" value="10" required></label>
+            <label>同时执行上限 <input name="maxConcurrent" type="number" min="1" max="16" value="1" required></label>
+            <p id="lab-policy-version" class="muted"></p><div class="actions"><button>保存实验室预算</button><button id="reload-lab-policy" type="button" class="secondary">读取当前设置</button></div>
+          </form></details>
         </div>
       </div>
       <div class="route" id="settings" hidden>
         <div class="primary settings-page full">
           <nav class="settings-tabs" aria-label="设置分类">
-            <a href="#/settings/sources">项目来源</a><a href="#/settings/attention">汇报</a><a href="#/settings/departments">部门</a>
+            <a href="#/settings/projects">项目</a><a href="#/settings/content">内容运营</a><a href="#/settings/lab">实验室</a><a href="#/settings/team">团队</a><a href="#/settings/attention">汇报</a>
             <a href="#/settings/agents">Agents</a><a href="#/settings/skills">Skills</a><a href="#/settings/hosts">基础设施</a>
             <a href="#/settings/channels">渠道账号</a><a href="#/settings/connection">连接与授权</a>
           </nav>
           <div class="settings">
-          <section class="card" data-tab="sources"><h2>项目来源</h2>
+          <section class="card" data-tab="team" hidden><h2>团队管理</h2><p class="muted">秘书协调；研发、运营内容和实验室团队由具名成员负责。岗位、工作指令和经验随成员保留，执行工具可切换。</p>
+            <div id="settings-team-list"></div><div class="card-head section-title"><h3>默认收单</h3><button id="reload-team-defaults" type="button" class="secondary small">读取当前设置</button></div><div id="team-defaults"></div><div id="role-defaults"></div>
+            <div class="card-head section-title"><h3 id="profile-heading">创建员工</h3><button type="button" id="new-employee" class="secondary small">新建成员</button></div>
+            <form id="employee-profile" class="dialog-form" method="post">
+              <p id="employee-profile-version" class="muted"></p>
+              <label>姓名 <input name="name" maxlength="64" required></label>
+              <label>部门 <select name="department"><option value="engineering">研发部</option><option value="operations">运营部</option><option value="lab">实验室</option><option value="secretary">秘书</option></select></label>
+              <label>岗位 <select name="role" required></select></label>
+              <label>默认执行工具 <select name="runtime"><option value="">沿用部门设置</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="dsh">DSH</option></select></label>
+              <label>工作指令 <textarea name="instructions" maxlength="2000" rows="4"></textarea></label>
+              <button>保存成员档案</button>
+            </form>
+            <section id="team-memory" class="work-panel" hidden><h3>有来源的成员经验</h3><div id="team-memory-list"></div><form id="employee-memory-form" class="dialog-form" method="post">
+              <label>适用范围 <select id="memory-project"><option value="">通用工作习惯</option></select></label>
+              <label>经验内容 <textarea name="text" maxlength="4000" required></textarea></label>
+              <label>来源说明或链接 <input name="sourceRef" maxlength="500" required></label>
+              <label>已核对的来源内容 <textarea name="sourceText" maxlength="8000" required></textarea></label>
+              <label>有效至 <input name="validUntil" type="datetime-local" required></label>
+              <button>保存经验</button>
+            </form></section>
+          </section>
+          <section class="card" data-tab="projects"><h2>项目</h2>
             <div id="settings-discovery-status" role="status" hidden></div>
             <p class="empty" id="sources-empty">项目来源接口尚未接入。</p>
-            <form id="workspace-settings" method="post" hidden>
+            <div id="workspace-settings" hidden>
+              <h3>从哪些文件夹找项目</h3>
+              <p class="muted">Perpetua 会在这些文件夹里找代码仓库，找到的项目都列在下面。</p>
               <div id="source-list"></div>
-              <label>项目目录，每行一个绝对路径 <textarea id="roots" rows="3" spellcheck="false"></textarea></label>
-              <label>会话续接窗口（天） <input id="reuse-days" type="number" min="0.041666666666666664" max="365" step="any" required></label>
-              <button>保存项目来源</button>
+              <div class="actions"><button type="button" id="root-add">添加文件夹</button></div>
+              <form id="root-manual" class="path-pick" method="post" hidden>
+                <label>文件夹路径 <input id="root-path" maxlength="4096" placeholder="/Users/me/projects" spellcheck="false" required></label>
+                <button>添加</button><button type="button" id="root-manual-cancel" class="secondary">取消</button>
+              </form>
+              <details class="more-settings"><summary>更多设置</summary>
+                <form id="reuse-form" class="path-pick" method="post">
+                  <label>多少天内接着用原来的会话 <input id="reuse-days" type="number" min="0.041666666666666664" max="365" step="any" required></label>
+                  <button>保存</button>
+                </form>
+              </details>
+            </div>
+            <h3>代码项目</h3>
+            <p class="muted">每个代码项目就用它自己的仓库目录，不用设置。</p>
+            <p id="project-workspace-unavailable" class="empty">工作区服务尚未接入。</p>
+            <form id="project-workspace-form" class="dialog-form" method="post" hidden>
+              <h3 id="project-workspace-heading"></h3>
+              <label hidden>项目 <select id="project-workspace-project" required></select></label>
+              <div id="project-workspace-current" class="workspace-summary"></div>
+              <label hidden>工作类型 <select id="project-workspace-purpose"><option value="code">代码项目</option><option value="content">内容运营</option><option value="lab">实验室想法</option><option value="research">纯研究</option></select></label>
+              <label>放在哪 <select id="project-workspace-mode"><option value="existing">用我自己的文件夹</option><option value="managed">交给 Perpetua 管理</option></select></label>
+              <div id="project-workspace-path-label" class="path-pick"><label>文件夹 <input id="project-workspace-path" maxlength="4096" placeholder="点右边按钮选择，或粘贴完整路径" spellcheck="false"></label><button type="button" id="project-workspace-browse" class="secondary">选择文件夹…</button></div>
+              <p id="project-workspace-destination" class="muted"></p>
+              <div id="project-workspace-migration" hidden>
+                <label>现有资料 <select id="project-workspace-migration-mode"><option value="copy">把现有资料复制过去</option><option value="relink">我已经自己搬好了</option></select></label>
+                <p class="muted">原来的文件夹会留着不动。有活正在写这个文件夹时，要等它做完才能换。</p>
+              </div>
+              <p id="project-workspace-version" class="muted" role="status"></p>
+              <div class="actions"><button id="project-workspace-submit">保存项目目录</button><button type="button" id="project-workspace-reload" class="secondary" hidden>读取当前设置</button><button type="button" id="project-workspace-cancel" class="secondary">取消</button></div>
             </form>
+            <div id="project-workspace-list"></div>
           </section>
-          <section class="card" data-tab="departments"><h2>部门</h2>
-            <h3>运营部 · 公众号发布主机</h3>
-            <p class="muted">稿件写好后秘书会问你要不要推到公众号草稿箱。同意后，稿件经这里选的主机上传：那台机器的固定 IP 要在公众号的接口白名单里，凭据放在它的 <code>~/.perpetua/wechat.env</code>，不经过 Perpetua。只进草稿箱，不群发。</p>
+          <section class="card" data-tab="content"><h2>内容运营</h2>
+            <h3>稿件文件夹</h3>
+            <div id="content-workspace-list"></div>
+            <h3>公众号草稿用哪台机器上传</h3>
+            <p class="muted">你同意推送后，稿子从这台机器传到公众号草稿箱，只进草稿箱，不群发。这台机器的 IP 要加进公众号后台的接口白名单，公众号的密钥放在它的 <code>~/.perpetua/wechat.env</code> 里，Perpetua 不经手。</p>
             <div id="publish-hosts"></div>
+          </section>
+          <section class="card" data-tab="lab"><h2>实验室</h2>
+            <div id="lab-workspace-list"></div>
           </section>
           <section class="card" data-tab="attention"><h2>汇报</h2>
             <div id="attention"></div>
@@ -225,6 +289,12 @@
     <h2 id="session-title">续接会话</h2><p id="session-note"></p>
     <textarea id="command" rows="3" readonly aria-label="续接命令"></textarea>
     <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button><button type="button" id="copy-command">复制命令</button></form>
+  </dialog>
+  <dialog id="workspace-inspector" class="workspace-inspector" aria-labelledby="workspace-inspector-title">
+    <div class="card-head"><h2 id="workspace-inspector-title">材料与会话</h2><button id="workspace-inspector-reload" type="button" class="secondary small">刷新记录</button></div>
+    <p class="muted">这里查看已保存的记录和材料。继续工作请通过秘书或原工单办理。</p>
+    <div id="workspace-inspector-content" aria-live="polite"></div>
+    <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button></form>
   </dialog>
   <dialog id="article-link-dialog" aria-labelledby="article-link-title">
     <h2 id="article-link-title">关联已公开发布的文章</h2>

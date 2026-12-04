@@ -1,5 +1,7 @@
 import type { EngineeringDelivery } from './engineering-delivery.js';
+import type { IdeaExploration } from './idea-exploration.js';
 import type { RootProjects } from './project-roots.js';
+import { WorkspaceRegistryError, type WorkspaceRegistry } from './workspace-registry.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -80,13 +82,26 @@ const settingsRequest = z.strictObject({
 const pinRequest = z.strictObject({
   pin: z.strictObject({ tool: z.enum(discoveryTools), sessionId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/) }).nullable(),
 });
+const projectWorkspaceRequest = z.strictObject({ kind:z.enum(['code','content','research','lab']),
+  path:workspacePath.optional(),nodeId:id.optional(),expectedVersion:z.number().int().nonnegative(),operationId:z.string().min(1).max(512).optional() });
+const workspaceMigrationRequest = z.strictObject({ expectedVersion:z.number().int().positive(),operationId:z.string().min(1).max(512),
+  destination:workspacePath,mode:z.enum(['copy','relink']),nodeId:id.optional() });
+const workspaceFilters = z.strictObject({ employeeId:id.optional(),projectId:id.optional(),ideaId:id.optional(),
+  taskRef:z.string().min(1).max(512).optional(),workRequestId:id.optional(),taskId:id.optional(),sessionRef:z.string().min(1).max(512).optional() });
+const sessionReconciliationRequest = z.strictObject({ operationId:z.string().min(1).max(512),processStopped:z.literal(true),
+  evidence:z.string().trim().min(1).max(8000),outcome:z.enum(['completed','failed','not_started']).optional(),
+  outputRef:z.string().min(1).max(4096).optional(),checkpoint:z.unknown().optional() });
 
 export function controlServer(governance: Governance, config: {
   ownerId: string; token: string; dsh?: BridgeConfig; wechat?: WechatReader;
   discover?: (roots: string[], projects: string[]) => Promise<Discovery>;
   operations?: Operations;
   delivery?: EngineeringDelivery;
+  exploration?: IdeaExploration;
   rootProjects?: RootProjects;
+  /** The system folder dialog; absent where the daemon cannot show one. */
+  pickFolder?: (prompt: string) => Promise<string | null>;
+  workspaces?: WorkspaceRegistry;
   agents?: AgentRoster;
   hosts?: HostRegistry;
   secretary?: SecretaryAgent;
@@ -109,6 +124,10 @@ export function controlServer(governance: Governance, config: {
     if (!config.delivery) throw new RequestError(404, 'engineering_unavailable');
     return config.delivery;
   };
+  const exploration = () => {
+    if (!config.exploration) throw new RequestError(404, 'lab_unavailable');
+    return config.exploration;
+  };
   const hosts = () => {
     if (!config.hosts) throw new RequestError(404, 'hosts_unavailable');
     return config.hosts;
@@ -116,6 +135,10 @@ export function controlServer(governance: Governance, config: {
   const operations = () => {
     if (!config.operations) throw new RequestError(404, 'operations_unavailable');
     return config.operations;
+  };
+  const workspaces = () => {
+    if (!config.workspaces) throw new RequestError(404,'workspaces_unavailable');
+    return config.workspaces;
   };
   const discover = async () => {
     if (!config.discover) throw new RequestError(404, 'discovery_unavailable');
@@ -209,6 +232,32 @@ export function controlServer(governance: Governance, config: {
         config.wechat = reader;
         return json(response, 200, { accountId: data.accountId, projectId: data.projectId });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/folder-picker') {
+        const { prompt } = z.strictObject({ prompt: z.string().min(1).max(200) }).parse(await body(request));
+        if (!config.pickFolder) return json(response, 404, { error: 'folder_picker_unavailable' });
+        const path = await config.pickFolder(prompt).catch(() => undefined);
+        if (path === undefined) return json(response, 503, { error: 'folder_picker_failed' });
+        return json(response, 200, path === null ? { cancelled: true } : { path });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/lab/folder') {
+        // The research folder: the 实验室 project is created only once the folder is known to be usable, so a
+        // refused folder leaves nothing behind. Research there still starts only on the Owner's word.
+        const { path } = z.strictObject({ path: workspacePath }).parse(await body(request));
+        const registry = workspaces(), existing = new Set(governance.status(config.ownerId).map(project => project.id));
+        const research = (projectId: string) => ['lab', 'research'].includes(registry.projectFolder(projectId)?.purpose ?? 'lab');
+        // A project already called lab that holds code keeps its folder; the research folder gets a project of its own.
+        const projectId = !existing.has('lab') || research('lab') ? 'lab' : 'lab-' + randomUUID().slice(0, 8);
+        const problem = registry.folderProblem(projectId, path);
+        if (problem) return json(response, 409, { status: 'denied', reason: problem, projectId });
+        if (!existing.has(projectId)) {
+          const decision = governance.command(config.ownerId, { version: 1, type: 'CreateProject', projectId,
+            commandId: 'lab-folder-' + createHash('sha256').update(projectId + '\n' + path).digest('hex').slice(0, 32),
+            payload: { title: '实验室', workspace: path } });
+          if (decision.verdict !== 'allow') return json(response, 409, { status: 'denied', reason: decision.reason, projectId });
+        }
+        const result = registry.configureProject({ projectId, kind: 'lab', path, expectedVersion: registry.projectFolder(projectId)?.version ?? 0 });
+        return json(response, result.status === 'denied' ? 409 : 200, { ...result, projectId });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/workspace-settings') {
         const { expectedVersion, ...settings } = settingsRequest.parse(await body(request));
         const saved = governance.setWorkspaceSettings(config.ownerId, { ...settings, expectedVersion,
@@ -218,6 +267,35 @@ export function controlServer(governance: Governance, config: {
         // The settings are saved either way; a failed scan is retried by the hourly one.
         const imported = await config.rootProjects?.sync().catch(() => []) ?? [];
         return json(response, 200, { ...saved, imported });
+      }
+      const projectWorkspace = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/workspace(\/migrate)?$/.exec(url.pathname);
+      if (projectWorkspace && request.method === 'POST') {
+        const result=projectWorkspace[2]
+          ? await workspaces().migrateProject({...workspaceMigrationRequest.parse(await body(request)),projectId:projectWorkspace[1]})
+          : await workspaces().configureProject({...projectWorkspaceRequest.parse(await body(request)),projectId:projectWorkspace[1]});
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'GET' && url.pathname === '/v1/workspaces') {
+        const filters=workspaceFilters.parse(Object.fromEntries(url.searchParams));
+        return json(response,200,workspaces().overview(filters));
+      }
+      const sessionRecord = /^\/v1\/workspaces\/sessions\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(\/reconcile)?$/.exec(url.pathname);
+      if (sessionRecord?.[2] && request.method === 'POST') {
+        const result=workspaces().reconcileSession(sessionRecord[1],sessionReconciliationRequest.parse(await body(request)));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (sessionRecord && !sessionRecord[2] && request.method === 'GET') {
+        const result=workspaces().session(sessionRecord[1]);
+        return result ? json(response,200,result) : json(response,404,{error:'session_not_found'});
+      }
+      const workspaceArtifact = /^\/v1\/workspaces\/artifacts\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(\/content)?$/.exec(url.pathname);
+      if (workspaceArtifact && request.method === 'GET') {
+        if (workspaceArtifact[2]) {
+          const result=await workspaces().readArtifact(workspaceArtifact[1]);
+          return json(response,result.status === 'denied' ? 409 : 200,result);
+        }
+        const result=workspaces().artifact(workspaceArtifact[1]);
+        return result ? json(response,200,result) : json(response,404,{error:'artifact_not_found'});
       }
       const pin = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/session-pin$/.exec(url.pathname);
       if (pin && request.method === 'POST') {
@@ -261,9 +339,10 @@ export function controlServer(governance: Governance, config: {
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/secretary/messages') {
-        const data = await body(request) as { text?: unknown } | null;
-        const id = secretary().say(data?.text);
-        return id ? json(response, 200, { id, messages: secretary().messages() }) : json(response, 400, { error: 'empty_message' });
+        const data = z.strictObject({ text: z.string().min(1).max(4000), messageId: id.optional() }).parse(await body(request));
+        const messageId = secretary().say(data.text,data.messageId);
+        return messageId ? json(response, 200, { id: messageId, messages: secretary().messages() })
+          : data.text.trim() ? json(response,409,{ error: 'message_id_conflict' }) : json(response,400,{ error: 'empty_message' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/secretary/actions') {
         const message = secretary().decide(await body(request));
@@ -309,8 +388,8 @@ export function controlServer(governance: Governance, config: {
         return json(response, ok ? 200 : 409, { ok });
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/retry-draft') {
-        const { draftId } = z.strictObject({ draftId: id }).parse(await body(request));
-        const ok = operations().retryDraft(draftId);
+        const { draftId, checked } = z.strictObject({ draftId: id, checked: z.literal(true).optional() }).parse(await body(request));
+        const ok = operations().retryDraft(draftId, checked === true);
         return json(response, ok ? 200 : 409, { ok });
       }
       if (url.pathname === '/v1/employees' && (request.method === 'GET' || request.method === 'POST')) {
@@ -321,6 +400,69 @@ export function controlServer(governance: Governance, config: {
             : json(response, 409, { error: 'employee_profile_conflict' });
         }
         return json(response, 200, config.delivery.team.overview());
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/employees/status') {
+        const result = delivery().team.setStatus(await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/work-requests/transfer') {
+        const result = governance.transferWorkRequest(config.ownerId,await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && ['/v1/teams/default','/v1/employees/default'].includes(url.pathname)) {
+        const ok = url.pathname === '/v1/teams/default' ? delivery().team.setTeamDefault(await body(request))
+          : delivery().team.setRoleDefault(await body(request));
+        return json(response,ok ? 200 : 409,ok ? delivery().team.overview() : { error: 'team_default_conflict' });
+      }
+      const employeeMemory = /^\/v1\/employees\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/memory$/.exec(url.pathname);
+      if (request.method === 'GET' && employeeMemory) return json(response,200,{ records: delivery().team.memories.history(employeeMemory[1]!) });
+      if (request.method === 'POST' && url.pathname === '/v1/employees/memory') {
+        const result = delivery().team.memories.record(await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/employees/memory/withdraw') {
+        const ok = delivery().team.memories.withdraw(await body(request));
+        return json(response,ok ? 200 : 409,{ ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/dispatch') {
+        const result = await delivery().dispatch(await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/qa') {
+        const result = await delivery().requestQA(await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/cancel') {
+        const ok = delivery().cancel(await body(request));
+        return json(response,ok ? 200 : 409,{ ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/review') {
+        const result = await operations().requestReview(await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && ['/v1/operations/cancel','/v1/operations/confirm-stopped'].includes(url.pathname)) {
+        const ok = url.pathname === '/v1/operations/cancel' ? operations().cancelDraft(await body(request))
+          : operations().confirmDraftStopped(await body(request));
+        return json(response,ok ? 200 : 409,{ ok });
+      }
+      if (request.method === 'GET' && url.pathname === '/v1/lab') return json(response,200,{
+        ideas: exploration().list(config.ownerId), policies: exploration().policies(config.ownerId) });
+      const ideaDetail = /^\/v1\/lab\/ideas\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.exec(url.pathname);
+      if (request.method === 'GET' && ideaDetail) {
+        const result = exploration().detail(config.ownerId,ideaDetail[1]!);
+        return json(response,result ? 200 : 404,result ?? { error: 'idea_not_found' });
+      }
+      if (request.method === 'POST' && url.pathname.startsWith('/v1/lab/')) {
+        const input = await body(request), owner = config.ownerId, lab = exploration();
+        const result = url.pathname === '/v1/lab/capture' ? lab.capture(owner,input)
+          : url.pathname === '/v1/lab/configure' ? lab.configure(owner,input)
+          : url.pathname === '/v1/lab/start' ? lab.start(owner,input)
+          : url.pathname === '/v1/lab/decide' ? await lab.decide(owner,input)
+          : url.pathname === '/v1/lab/review' ? lab.review(owner,input)
+          : url.pathname === '/v1/lab/observe' ? lab.observe(owner,input)
+          : url.pathname === '/v1/lab/reconcile' ? lab.reconcile(owner,input) : undefined;
+        return result ? json(response,result.status === 'denied' ? 409 : 200,result)
+          : json(response,404,{ error: 'not_found' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/confirm-stopped') {
         const ok = delivery().confirmStopped(await body(request));
@@ -335,7 +477,7 @@ export function controlServer(governance: Governance, config: {
         return json(response, ok ? 200 : 409, ok ? { ok } : { error: 'delivery_resume_conflict' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/review') {
-        const ok = config.delivery?.review(await body(request));
+        const ok = await config.delivery?.reviewVerified(await body(request));
         return json(response, ok ? 200 : 409, { ok: Boolean(ok) });
       }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/scope') {
@@ -377,6 +519,11 @@ export function controlServer(governance: Governance, config: {
           return json(response, 200, { day, timeZone, signals: operations().signals(day) });
         }
         if (url.pathname === '/v1/operations') return json(response, 200, operations().overview());
+        const draftText = /^\/v1\/operations\/drafts\/([^/]+)\/text$/.exec(url.pathname);
+        if (draftText) {
+          const text = await operations().draftText(id.parse(decodeURIComponent(draftText[1])));
+          return text ? json(response, 200, text) : json(response, 404, { error: 'draft_text_not_found' });
+        }
         if (url.pathname === '/v1/engineering') {
           const projectId = url.searchParams.get('projectId');
           return json(response, 200, { deliveries: delivery().overview(projectId === null ? undefined : id.parse(projectId)) });
@@ -466,6 +613,7 @@ export function controlServer(governance: Governance, config: {
       json(response, 404, { error: 'not_found' });
     } catch (error) {
       if (error instanceof RequestError) return json(response, error.status, { error: error.code });
+      if (error instanceof WorkspaceRegistryError) return json(response,409,{error:error.reason});
       if (error instanceof CommandConflict) return json(response, 409, { error: error.message });
       if (error instanceof ZodError) {
         return json(response, 400, {

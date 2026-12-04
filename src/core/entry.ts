@@ -1,5 +1,10 @@
 import { EngineeringDelivery } from './engineering-delivery.js';
+import { EmployeeTeam } from './employee-team.js';
+import { WorkspaceRegistry } from './workspace-registry.js';
+import { IdeaExploration, PrototypeNotStarted, type PrototypeBridge } from './idea-exploration.js';
 import { RootProjects } from './project-roots.js';
+import { continuationWindowMs } from './engineering-limits.js';
+import { ZodError } from 'zod';
 import { randomBytes } from 'node:crypto';
 
 import { once } from 'node:events';
@@ -32,6 +37,7 @@ import { discoverWorkspaces } from './project-discovery.js';
 import { Operations } from './operations.js';
 import { defaultSkillDirectory } from './skills.js';
 import { knowLeafSignals } from './knowleaf.js';
+import { pickFolder } from './folder-picker.js';
 
 const usage = `perpetua employee start [PORT]
 perpetua employee backup DIRECTORY
@@ -182,11 +188,17 @@ async function start(path: string, port: number, ownerId: string, token: string,
     }, verifier, slots, undefined, localPlanner,
     codex ? signal => readCodexQuota(codex, signal) : undefined);
     const discover = (roots: string[], projects: string[]) => discoverWorkspaces({
-      home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots, projects });
+      home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots, projects, dataDirectory: directory });
     const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins });
+    new EmployeeTeam(storage.db,ownerId).initializeDefaults();
+    const workspaceRegistry = new WorkspaceRegistry(storage.db,ownerId,{dataDirectory:directory});
+    workspaceRegistry.recoverLaunching();
+    for (const employee of new EmployeeTeam(storage.db,ownerId).overview().employees) {
+      if (employee.status !== 'retired') workspaceRegistry.employeeHome(employee.id);
+    }
     storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
     const checkQuota = (kind: string) => agents.checkQuota(kind);
-    const operations = new Operations(storage.db, governance, ownerId, { checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred),
+    const operations = new Operations(storage.db, governance, ownerId, { workspaces:workspaceRegistry, checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred),
       defaultWriterRuntime: () => agents.chosen('operations.writer') });
     const ownWorkspaces = async () => {
       const settings = governance.workspaceSettings(ownerId);
@@ -194,19 +206,80 @@ async function start(path: string, port: number, ownerId: string, token: string,
     };
     const rootProjects = new RootProjects(governance, ownerId, discover);
     const delivery = new EngineeringDelivery(storage.db, governance, ownerId, kind => agents.agentFor('engineering', kind), checkQuota,
-      undefined, undefined, undefined, { discover: ownWorkspaces, defaultRuntime: () => agents.chosen('engineering'),
+      undefined, undefined, undefined, { workspaces:workspaceRegistry, discover: ownWorkspaces, defaultRuntime: () => agents.chosen('engineering'),
         defaultWriterRuntime: () => agents.chosen('operations.writer'), agentFor: kind => {
         const bin = agentBins[kind];
         return bin ? { kind, bin } : undefined;
       } });
     const patrol = new EngineeringPatrol(storage.db, governance, ownerId, { discover: ownWorkspaces, delivery });
+    const prototype: PrototypeBridge = {
+      submit: async request => {
+        if (request.ownerId !== ownerId) throw new PrototypeNotStarted('prototype_owner_mismatch');
+        const parentCurrent=() => !request.signal?.aborted && !!storage!.db.prepare(`SELECT 1 FROM idea_explorations
+          WHERE owner_id=? AND id=? AND stopped_at IS NULL AND finished_at IS NULL AND deadline>?`)
+          .get(ownerId,request.explorationId,Date.now());
+        if (!parentCurrent()) throw new PrototypeNotStarted('prototype_parent_stopped');
+        // Engineering continuations are capped at a week; a longer exploration keeps its own deadline.
+        const expiresAt = Math.min(request.deadline, Date.now() + continuationWindowMs - 60_000);
+        let result: Awaited<ReturnType<typeof delivery.dispatch>>;
+        try {
+          result = await delivery.dispatch({ projectId: request.scope.projectId, goal: request.scope.goal,
+            ...(request.scope.employeeId ? { employeeId: request.scope.employeeId } : {}), check: request.scope.check,
+            operationId: request.operationId, correlationId: request.explorationId,parentExplorationId:request.explorationId, requireOwnerReview: false,
+            ...(request.scope.maxUnits > 1 ? { continuation: { maxAttempts: Math.min(10,request.scope.maxUnits), expiresAt } } : {}),
+            session: { mode: 'new' }, workspace: 'worktree' });
+        } catch (error) {
+          // Input validation rejects the request before any engineering work exists.
+          if (error instanceof ZodError) throw new PrototypeNotStarted('prototype_scope_invalid');
+          throw error;
+        }
+        if (result.status === 'denied') throw new PrototypeNotStarted(result.reason);
+        if (!result.reportId) throw new Error('prototype_dispatch_receipt_missing');
+        if (!parentCurrent()) {
+          const job=storage!.db.prepare('SELECT attempt FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(ownerId,result.reportId);
+          if (job) delivery.cancel({reportId:result.reportId,attempt:Number(job.attempt),note:'父探索已暂停或取消'});
+        }
+        return { reportId: result.reportId };
+      },
+      find: (owner,operationId) => {
+        if (owner !== ownerId) return undefined;
+        const job=storage!.db.prepare(`SELECT report_id FROM engineering_delivery WHERE owner_id=? AND operation_id=?
+          AND json_extract(goal,'$.parentExplorationId') IS NOT NULL`).get(ownerId,operationId);
+        return job ? {reportId:String(job.report_id)} : undefined;
+      },
+      inspect: (owner,reportId) => {
+        if (owner !== ownerId) return { state: 'unknown', reason: 'prototype_owner_mismatch' };
+        const job = storage!.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(ownerId,reportId);
+        if (!job) return { state: 'unknown', reason: 'prototype_receipt_missing' };
+        const state = String(job.state);
+        const completed = state === 'done', cancelled = state === 'cancelled';
+        return { state: completed ? 'completed' : cancelled ? 'cancelled' : ['unknown_start','interrupted','draining'].includes(state) ? 'unknown'
+          : ['running','awaiting_worker','review'].includes(state) ? 'running' : ['queued','awaiting_resource'].includes(state) ? 'queued' : 'failed',
+          usedUnits: Number(job.attempt_count), reason: job.detail == null ? undefined : String(job.detail),
+          processStopped: Boolean(job.exit_confirmed),
+          evidence: { reportId, attempt: Number(job.attempt), state, artifactDigest: job.artifact_digest ?? null,
+            check: job.evidence ? JSON.parse(String(job.evidence)) : null, detail: job.detail ?? null } };
+      },
+      stop: (owner,reportId,reason) => {
+        if (owner !== ownerId) throw new Error('prototype_owner_mismatch');
+        const job = storage!.db.prepare('SELECT attempt FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(ownerId,reportId);
+        if (job) delivery.cancel({ reportId, attempt: Number(job.attempt), note: reason });
+      },
+    };
+    const exploration = new IdeaExploration(storage.db,governance,{ workspaces:workspaceRegistry, checkQuota, agentFor: preferred => agents.agentFor('lab',preferred), prototype });
     const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
-    const secretary = new SecretaryAgent(storage.db, governance, ownerId, { checkQuota, agent: () => agents.agentFor('secretary'),
+    const secretary = new SecretaryAgent(storage.db, governance, ownerId, { workspaces:workspaceRegistry, checkQuota, agent: () => {
+      const assigned=new EmployeeTeam(storage!.db,ownerId).resolveRecipient({role:'secretary'});
+      return assigned.status === 'resolved' ? agents.agentFor('secretary',assigned.employee.runtime ?? undefined) : undefined;
+    },
       workspace: join(directory, 'secretary'), discover: ownWorkspaces,
+      delivery, operations, exploration,
       notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0',
       dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId),
-      review: input => delivery.review(input) });
-    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects,
+      review: input => delivery.reviewVerified(input) });
+    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects, exploration,
+      ...(process.platform === 'darwin' ? { pickFolder } : {}),
+      workspaces:workspaceRegistry,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     server = controlServer(governance, control);
     server.listen(port, '127.0.0.1');
@@ -217,7 +290,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
     const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal),
       () => rootProjects.due()];
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
-    observers.push(signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
+    observers.push(signal => exploration.tick(signal), signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
       signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
       signal => secretary.answerNext(signal), () => secretary.relayNext(), () => secretary.speakNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext());
     const run = runtime.run(controller.signal, observers);

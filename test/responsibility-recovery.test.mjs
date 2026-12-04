@@ -1,38 +1,19 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { runInNewContext } from 'node:vm';
 import { controlServer } from '../dist/core/control.js';
 import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { Governance } from '../dist/core/governance.js';
 import { NotificationDeliveryError } from '../dist/core/notification-delivery.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Storage } from '../dist/core/storage.js';
+import {historicalDatabase,currentSchemaVersion} from './helpers/historical-storage.mjs';
 
 const now = () => Date.parse('2026-12-03T01:00:00Z');
-
-async function historicalDatabase(path, version, employeePreview = false) {
-  // Rebuild the historical schema itself; changing only its version would retain newer columns.
-  const source = await readFile(new URL('../src/core/storage.ts', import.meta.url), 'utf8');
-  const expression = /const migrations = (\[[\s\S]*?\n\]);/.exec(source)?.[1];
-  assert.ok(expression, 'the migration array is available');
-  const migrations = runInNewContext(expression, Object.create(null), { timeout: 1000 });
-  assert.ok(Array.isArray(migrations) && migrations.length >= version);
-  const db = new DatabaseSync(path);
-  try {
-    db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE');
-    for (const [index, migration] of (employeePreview ? [...migrations.slice(0,51), ...migrations.slice(53, version + 2)] : migrations.slice(0, version)).entries()) {
-      db.exec(migration);
-      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES (?,?)').run(index + 1, 1000 + index);
-    }
-    db.exec('COMMIT; PRAGMA foreign_keys=ON');
-    return db;
-  } catch (error) { db.close(); throw error; }
-}
 
 test('migration 52 upgrades a real v51 disk database while preserving responsibilities and a pre-migration backup', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'perpetua-responsibility-migration-'));
@@ -142,7 +123,7 @@ for (const version of [51, 52]) test(`migration 53 corrects unverified legacy co
     const original = previous.find(item => item.report_id === row.report_id);
     assert.deepEqual(Object.fromEntries(Object.keys(original).map(key => [key,row[key]])), { ...original, state: expectedStates.get(row.report_id) }, 'only the completion classification changes');
   }
-  assert.equal(upgraded.db.prepare('SELECT max(version) AS version FROM schema_migrations').get().version, 58);
+  assert.equal(upgraded.db.prepare('SELECT max(version) AS version FROM schema_migrations').get().version, await currentSchemaVersion());
   assert.deepEqual(upgraded.db.prepare('SELECT * FROM schema_migrations WHERE version<=? ORDER BY version').all(version), versions);
   for (const table of ['engineering_delivery_attempts', 'department_calls', 'department_reports']) {
     assert.equal(upgraded.db.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0);
@@ -246,7 +227,7 @@ for (const version of [52,53]) test('merging main preserves employee preview dat
   const directory = await mkdtemp(join(tmpdir(), 'perpetua-employee-preview-'));
   t.after(() => rm(directory,{ recursive:true, force:true }));
   const path = join(directory,'employee.sqlite');
-  const preview = await historicalDatabase(path, version, true);
+  const preview = await historicalDatabase(path, version, {migrationVersions:[...Array.from({length:51},(_,i)=>i+1),...Array.from({length:version-51},(_,i)=>i+54)]});
   preview.exec("INSERT INTO employees(owner_id,id,created_at,is_default,name) VALUES ('owner','person',1,1,'小林')");
   preview.exec(`INSERT INTO projects(owner_id,id,title,workspace,steward_id,state,version,priority,created_at,updated_at)
     VALUES ('owner','demo','Demo','/tmp/demo','steward','active',1,0,1,1);

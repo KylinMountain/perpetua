@@ -11,6 +11,7 @@ import { knowLeafSignals } from '../dist/core/knowleaf.js';
 import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
 import { callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
+import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 
 const at = (iso) => Date.parse(iso);
 const signal = (externalId, occurredAt, extra = {}) => ({ source: 'x', externalId, action: 'repost',
@@ -31,6 +32,11 @@ const reviewResult = (frozen, verdict = 'pass') => ({ version: 1, packageDigest:
 const manualEvidence = (subject, publishedAt, mediaId, extra = {}) => ({ kind: 'manual', reference: 'owner-confirmation:test',
   receipt: { accountId: subject.accountId, articleId: subject.articleId, publishedAt, mediaId,
     note: 'Owner 在受控测试中核对了发表回执与草稿的关联。', ...extra } });
+const nativeReceipt = (agent, turn, nativeSessionId) => {
+  assert.ok(turn?.cwd, 'the invocation receives its registered cwd');
+  turn.onNative?.({ backend: agent.kind, cwd: turn.cwd, nativeSessionId,
+    capabilities: { persistent: true, historyReadable: false, resumable: true, openable: false, reason: 'fixture_native_history' } });
+};
 
 async function setup(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'perpetua-operations-'));
@@ -47,7 +53,9 @@ async function setup(t, options = {}) {
     return kernel.command('owner', { version: 1, commandId: 'ops-' + ++serial, type, projectId,
       ...(current ? { expectedVersion: current.version } : {}), payload });
   };
-  assert.equal(command('CreateProject', { title: '公众号', workspace: root }).verdict, 'allow');
+  const workspace = options.workspaceRegistry ? join(root, 'content') : root;
+  await mkdir(workspace, { recursive: true });
+  assert.equal(command('CreateProject', { title: '公众号', workspace }).verdict, 'allow');
   assert.equal(command('ConfigureOwnerAttention', { intervalMs: 60_000, timeZone: 'Asia/Shanghai', dailyLimit: 3,
     maxDecisionsPerDigest: 5 }).verdict, 'allow');
   const prompts = [];
@@ -57,15 +65,16 @@ async function setup(t, options = {}) {
     topicAgent: { kind: 'claude', bin: '/fixture/claude' }, writer: options.writer === null ? undefined : { kind: 'claude', bin: '/fixture/claude' }, now,
     reviewer: options.reviewer === null ? undefined : { kind: 'codex', bin: '/fixture/codex' }, maxRevisions: options.maxRevisions,
     checkQuota: options.checkQuota,
+    workspaces: options.workspaceRegistry ? new WorkspaceRegistry(storage.db, 'owner', { dataDirectory: join(root, 'data'), now }) : undefined,
     runAgent: options.runAgent ?? (async (_agent, prompt) => { prompts.push(prompt); return topics(promptRefs(prompt)); }),
     runPublish: options.runPublish,
     runReviewer: options.runReviewer ?? (async (_agent, prompt) => { reviews.push(reviewPackage(prompt)); return JSON.stringify(reviewResult(reviewPackage(prompt))); }),
-    runWriter: async (writer, directory, prompt, signal, record) => {
+    runWriter: async (writer, directory, prompt, signal, record, turn) => {
       if (options.sources !== false) {
         await mkdir(join(directory, 'sources'), { recursive: true });
         await writeFile(join(directory, 'sources', 'source.md'), '受控测试来源：文章素材在测试中固定，不是实号内容验真。');
       }
-      if (options.runWriter) return options.runWriter(writer, directory, prompt, signal, record);
+      if (options.runWriter) return options.runWriter(writer, directory, prompt, signal, record, turn);
       writes.push({ directory, prompt });
       await writeFile(join(directory, 'final.md'), '# 稿件');
       return '{"title":"成稿标题"}';
@@ -114,6 +123,79 @@ test('a topic round turns the latest unplanned day into an operations decision a
   const failed = await broken.operations.topicRound('wechat');
   assert.equal(failed.status, 'unparsed');
   assert.deepEqual(broken.kernel.departmentReports('owner', 0).map(item => item.kind), ['blocked']);
+});
+
+test('topic rounds use the named channel operator runtime, instructions and current project memory',async t=>{
+  const {operations,config,clock,prompts,command}=await setup(t);
+  const team=operations.team, operator=team.resolveRecipient({role:'channel_operator'}).employee;
+  assert.ok(team.save({id:operator.id,name:'选题同事',department:'operations',role:'channel_operator',runtime:'codex',instructions:'先查来源，再确认读者'}));
+  assert.equal(command('CreateProject',{title:'私有项目',workspace:'/private-channel'},'private-channel').verdict,'allow');
+  const memory={employeeId:operator.id,sourceRef:'channel:test',sourceDigest:'a'.repeat(64),validUntil:clock.value+86_400_000};
+  assert.equal(team.memories.record({...memory,memoryId:'relevant',projectId:'wechat',text:'本项目读者需要清晰的操作步骤'}).status,'recorded');
+  assert.equal(team.memories.record({...memory,memoryId:'private',projectId:'private-channel',text:'其它项目的秘密选题'}).status,'recorded');
+  const actual=[];
+  config.agentFor=(_step,preferred)=>({kind:preferred ?? 'claude',bin:'fixture'});
+  config.runAgent=async(agent,prompt)=>{actual.push(agent.kind);prompts.push(prompt);return topics(promptRefs(prompt));};
+  operations.pushSignals({signals:[signal('named-1','2026-11-25T01:00:00Z'),signal('named-2','2026-11-24T01:00:00Z')]});
+  await operations.topicRound('wechat','2026-11-25');
+  assert.equal(actual[0],'codex'); assert.match(prompts[0],/选题同事/); assert.match(prompts[0],/先查来源，再确认读者/);
+  assert.match(prompts[0],/本项目读者需要清晰的操作步骤/); assert.doesNotMatch(prompts[0],/其它项目的秘密选题/);
+  const first=operations.overview().topicRounds[0];
+  assert.deepEqual([first.operatorEmployeeId,first.operatorName,first.operatorRuntime],[operator.id,'选题同事','codex']);
+  assert.ok(team.memories.withdraw({employeeId:operator.id,memoryId:'relevant'}));
+  await operations.topicRound('wechat','2026-11-24');
+  assert.doesNotMatch(prompts[1],/本项目读者需要清晰的操作步骤/);
+  assert.equal(operations.overview().channelActions[0].snapshot.memories.length,0);
+});
+
+test('a disabled channel default cannot start topics or be bypassed after asynchronous quota admission',async t=>{
+  let operations,checks=0;
+  const context=await setup(t,{checkQuota:async()=>{
+    checks++;
+    const employee=operations.team.resolveRecipient({role:'channel_operator'}).employee;
+    assert.equal(operations.team.setStatus({employeeId:employee.id,status:'suspended',expectedVersion:employee.version}).status,'updated');
+  }});
+  operations=context.operations;
+  operations.pushSignals({signals:[signal('disabled-channel','2026-11-25T01:00:00Z')]});
+  assert.equal((await operations.topicRound('wechat')).status,'unparsed');
+  assert.equal(checks,1); assert.equal(context.prompts.length,0); assert.equal(operations.overview().channelActions.length,0);
+  operations.team.save({name:'其它渠道同事',department:'operations',role:'channel_operator',runtime:'claude',instructions:''});
+  assert.equal((await operations.topicRound('wechat')).status,'unavailable','an inactive configured default is not silently replaced');
+  operations.setSchedule('wechat','08:00');
+  assert.equal(await operations.runDueRounds(),false);
+  assert.equal(operations.overview().schedules[0].lastRunDay,null); assert.equal(checks,1);
+});
+
+test('draft upload and existing followup retain named channel ownership while legacy rows stay unrecorded',async t=>{
+  const uploads=[];
+  const {operations,storage,kernel,clock,choose}=await setup(t,{
+    runWriter:async(_writer,directory)=>{await writeFile(join(directory,'final.md'),'# 渠道稿件');await writeFile(join(directory,'final.wx.html'),'<p>渠道稿件</p>');return '{"title":"渠道稿件"}';},
+    runPublish:async(...args)=>{uploads.push(args);return {mediaId:'named-channel-media',images:0};},
+  });
+  storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','channel-host','渠道主机','',1)").run();
+  assert.equal(operations.setPublishHost('wechat','channel-host'),'ok');
+  operations.pushSignals({signals:[signal('channel-upload','2026-11-25T01:00:00Z')]});
+  const round=await operations.topicRound('wechat'); assert.equal(choose(round.report.reportId,'topic-1').verdict,'allow');
+  await operations.writeChosenDrafts();
+  assert.equal(choose(kernel.departmentReports('owner',0).at(-1).reportId,'publish').verdict,'allow');
+  const employeeId=operations.team.resolveRecipient({role:'channel_operator'}).employeeId;
+  const status=value=>operations.team.setStatus({employeeId,status:value,expectedVersion:operations.team.employee(employeeId).version});
+  status('suspended'); assert.equal(await operations.publishApproved(),false); assert.equal(uploads.length,0);
+  status('active'); assert.equal(await operations.publishApproved(),true); assert.equal(uploads.length,1);
+  const publication=operations.overview().publications[0];
+  assert.deepEqual([publication.operatorEmployeeId,publication.operatorRuntime],[employeeId,'wechat-publish']);
+  const subject={projectId:'wechat',draftId:publication.draftId,accountId:'named-account',articleId:'321_1'};
+  assert.ok(operations.followup.link({...subject,publishedAt:clock.value,cohort:'news',windowPolicy:'elapsed',
+    evidence:manualEvidence(subject,clock.value,'named-channel-media')}));
+  clock.value+=6*3_600_000;
+  status('suspended'); assert.equal(await operations.followup.due(),false);
+  assert.equal(operations.overview().reviews.find(row=>row.hours===6).state,'pending');
+  status('active'); assert.equal(await operations.followup.due(),true);
+  const reviewed=operations.overview().reviews.find(row=>row.hours===6);
+  assert.deepEqual([reviewed.operatorEmployeeId,reviewed.operatorRuntime,reviewed.state],[employeeId,'article-followup','missing']);
+  storage.db.prepare('INSERT INTO article_links VALUES (?,?,?,?,?,?,?,?)').run('owner','wechat','legacy-channel','legacy-digest','legacy-account','322_1',clock.value-86_400_000,'news');
+  storage.db.prepare("INSERT INTO article_windows VALUES (?,?,6,?,'observed',?,'legacy-source',?,NULL)").run('owner','legacy-channel',clock.value-1000,15,clock.value);
+  assert.equal(operations.overview().reviews.find(row=>row.draftId==='legacy-channel').operatorEmployeeId,null);
 });
 
 test('a topic round shows every candidate, which ones are recommended, and why the rest of the day was left out', async t => {
@@ -1016,4 +1098,123 @@ test('formatted HTML with large inline images can still be frozen for review', a
   assert.match(frozen.html.text, /\[内联图片 2，300KB/);
   await writeFile(join(dir, 'final.md'), 'x'.repeat(300 * 1024));
   await assert.rejects(freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] }), /超过冻结大小上限：final\.md/);
+});
+
+test('content sessions preserve project materials and separate writer and reviewer native context on the same backend', async t => {
+  const calls = [];
+  const fixture = await setup(t, { workspaceRegistry: true,
+    runAgent: async (agent, prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'topics-native'); calls.push({ step: 'topics', cwd: turn.cwd, sessionId: turn.sessionId });
+      return topics(promptRefs(prompt));
+    },
+    runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'writer-native'); calls.push({ step: 'writer', cwd: turn.cwd, sessionId: turn.sessionId });
+      await writeFile(join(directory, 'final.md'), '# A bounded article');
+      await mkdir(join(directory, 'shots')); await writeFile(join(directory, 'shots', 'source.png'), new Uint8Array([1, 2, 3]));
+      return '{"title":"A bounded article"}';
+    },
+    runReviewer: async (agent, prompt, _signal, _record, turn) => {
+      assert.equal(turn.sessionId, null, 'independent review never receives the writer native ID');
+      nativeReceipt(agent, turn, 'review-native'); calls.push({ step: 'review', cwd: turn.cwd, sessionId: turn.sessionId });
+      return JSON.stringify(reviewResult(reviewPackage(prompt)));
+    },
+  });
+  const { operations, config, command, choose, storage } = fixture;
+  config.reviewer = config.writer;
+  assert.equal(command('ActivateCharter', { purpose: 'Publish only explicitly selected and independently reviewed articles', reportIntervalMs: 60000 }).verdict, 'allow');
+  assert.equal(command('RecordProjectDirective', { kind: 'handover', payload: { department: 'operations' } }).verdict, 'allow');
+  operations.pushSignals({ signals: [signal('workspace-1', '2026-11-25T01:00:00Z', { text: 'A supplied excerpt, not a fetched original.' }),
+    signal('workspace-2', '2026-11-25T02:00:00Z')] });
+  const round = await operations.topicRound('wechat'); assert.equal(round.status, 'recorded');
+  assert.equal(round.taskRef, 'topics:wechat:2026-11-25');
+  assert.equal(choose(round.report.reportId, 'topic-1').verdict, 'allow');
+  assert.equal(await operations.writeChosenDrafts(), true);
+  const draft = operations.overview().drafts[0], taskRef = 'draft:' + draft.directiveId;
+  const sessions = config.workspaces.sessions({ taskRef });
+  assert.equal(sessions.length, 2);
+  assert.deepEqual(sessions.map(item => item.nativeSessionId).sort(), ['review-native', 'writer-native']);
+  assert.equal(new Set(sessions.map(item => item.employeeId)).size, 2);
+  assert.equal(new Set(sessions.map(item => item.backend)).size, 1);
+  assert.notEqual(calls.find(item => item.step === 'writer').cwd, calls.find(item => item.step === 'review').cwd);
+  const artifacts = config.workspaces.artifacts({ taskRef });
+  assert.ok(artifacts.some(item => item.relativePath.endsWith('/frozen-package.json')));
+  assert.ok(artifacts.some(item => item.relativePath.endsWith('/files/shots/source.png')));
+  const source = artifacts.find(item => item.relativePath.endsWith('/files/sources/source.md'));
+  assert.match(config.workspaces.readArtifact(source.id).content, /受控测试来源/);
+  const before = Number(storage.db.prepare('SELECT count(*) AS n FROM department_calls').get().n);
+  await operations.topicRound('wechat', '2026-11-25');
+  assert.equal(calls.filter(item => item.step === 'topics').length, 1, 'a replay reads the saved topic output');
+  assert.equal(Number(storage.db.prepare('SELECT count(*) AS n FROM department_calls').get().n), before, 'a replay is not a new billable call');
+  assert.equal(await operations.writeChosenDrafts(), false);
+});
+
+test('an unknown writer keeps its materials and native reference and cannot be retried as another draft or review', async t => {
+  let writes = 0, reviews = 0;
+  const { operations, config, command, choose } = await setup(t, { workspaceRegistry: true,
+    runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
+      writes++; nativeReceipt(agent, turn, 'uncertain-writer');
+      await writeFile(join(directory, 'final.md'), '# The partial file is not an exit receipt');
+      return undefined;
+    },
+    runReviewer: async () => { reviews++; throw new Error('must not review a possibly live writer'); },
+  });
+  assert.equal(command('ActivateCharter', { purpose: 'Bounded writing with retained unknown results', reportIntervalMs: 60000 }).verdict, 'allow');
+  operations.pushSignals({ signals: [signal('unknown-1', '2026-11-25T01:00:00Z'), signal('unknown-2', '2026-11-25T02:00:00Z')] });
+  const round = await operations.topicRound('wechat'); assert.equal(round.status, 'recorded');
+  choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
+  const draft = operations.overview().drafts[0], taskRef = 'draft:' + draft.directiveId;
+  assert.equal(operations.retryDraft(draft.directiveId), false);
+  assert.equal((await operations.requestReview({ draftId: draft.directiveId })).reason, 'draft_execution_requires_reconciliation');
+  assert.equal(await operations.writeChosenDrafts(), false); assert.equal(writes, 1); assert.equal(reviews, 0);
+  assert.match(await readFile(join(draft.directory, 'final.md'), 'utf8'), /partial file/);
+  const session = config.workspaces.sessions({ taskRef })[0];
+  assert.equal(session.nativeSessionId, 'uncertain-writer'); assert.equal(session.state, 'unknown');
+  assert.ok(config.workspaces.artifacts({ taskRef }).some(item => item.relativePath.endsWith('/files/final.md')));
+  assert.equal(operations.overview().drafts[0].state, 'failed');
+  await writeFile(join(draft.directory, 'final.wx.html'), '<p>laid out after final.md</p>');
+  assert.equal(operations.retryDraft(draft.directiveId, true), true, 'the Owner checked the folder and says the writer is done');
+  assert.notEqual(config.workspaces.sessions({ taskRef })[0].state, 'unknown');
+  const checked = operations.overview().drafts[0];
+  assert.equal(checked.state, 'written'); assert.equal(checked.detail, 'The partial file is not an exit receipt');
+  assert.equal(writes, 1, 'the article already in the folder goes to review instead of being written again');
+});
+
+test('a checked retry does not send a final.md the writer never laid out to review', async t => {
+  const { operations, config, command, choose } = await setup(t, { workspaceRegistry: true,
+    runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'cut-off-writer');
+      await writeFile(join(directory, 'final.md'), '# Half an article');
+      return undefined;
+    },
+  });
+  assert.equal(command('ActivateCharter', { purpose: 'Bounded writing with retained unknown results', reportIntervalMs: 60000 }).verdict, 'allow');
+  operations.pushSignals({ signals: [signal('cut-1', '2026-11-25T01:00:00Z'), signal('cut-2', '2026-11-25T02:00:00Z')] });
+  const round = await operations.topicRound('wechat');
+  choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
+  const draft = operations.overview().drafts[0];
+  operations.retryDraft(draft.directiveId, true);
+  assert.notEqual(config.workspaces.sessions({ taskRef: 'draft:' + draft.directiveId })[0].state, 'unknown');
+  assert.notEqual(operations.overview().drafts.find(item => item.directiveId === draft.directiveId)?.state, 'written',
+    'without a layout written after it, final.md may be cut off');
+});
+
+test('the Owner can read a draft at any stage, and only the article file inside its own folder', async t => {
+  const run = await setup(t);
+  const insertDraft = (id, directory) => run.storage.db.prepare(`INSERT INTO operations_drafts VALUES
+    ('owner','wechat',?,'r','topic-1','failed',?,?,?,'blocked')`).run(id, directory, run.clock.value, run.clock.value);
+  const written = join(run.root, 'written');await mkdir(written);
+  await writeFile(join(written, 'draft.md'), '# 初稿');
+  insertDraft('written-draft', written);
+  assert.deepEqual(await run.operations.draftText('written-draft'), { name: 'draft.md', text: '# 初稿' });
+  await writeFile(join(written, 'final.md'), '# 定稿');
+  assert.deepEqual(await run.operations.draftText('written-draft'), { name: 'final.md', text: '# 定稿' }, 'the final version wins');
+  const empty = join(run.root, 'empty');await mkdir(empty);insertDraft('empty-draft', empty);
+  assert.equal(await run.operations.draftText('empty-draft'), undefined);
+  assert.equal(await run.operations.draftText('missing'), undefined);
+  const server = controlServer(run.kernel, { ownerId: 'owner', token: 'read-draft', operations: run.operations });
+  server.listen(0, '127.0.0.1');await once(server, 'listening');t.after(() => new Promise(resolve => server.close(resolve)));
+  const read = async draftId => { const response = await fetch('http://127.0.0.1:' + server.address().port + '/v1/operations/drafts/' + draftId + '/text',
+    { headers: { Authorization: 'Bearer read-draft' } }); return { status: response.status, body: await response.json() }; };
+  assert.deepEqual(await read('written-draft'), { status: 200, body: { name: 'final.md', text: '# 定稿' } });
+  assert.deepEqual(await read('empty-draft'), { status: 404, body: { error: 'draft_text_not_found' } });
 });

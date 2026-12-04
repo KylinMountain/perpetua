@@ -23,7 +23,7 @@ import { localPlannerGrant, localPlannerWindow, localPlanningAllowance, recordLo
 import { deploymentRequest, deploymentUnits, localDeployment, manifestDigest, matchesDeployment, projectDeployments } from './local-deployments.js';
 import type { Deployment, LocalDeploymentProbe } from './local-deployments.js';
 import { dshRequestMandate, eligibleWorkRequests, projectWorkRequests, proposeWorkRequest, respondToWorkRequest,
-  taskWorkRequest } from './work-requests.js';
+  taskWorkRequest, transferWorkRequest } from './work-requests.js';
 import { feedbackReceipts, pendingSupportReviews, recordCustomerFeedback, reviewCustomerFeedback } from './customer-feedback.js';
 import { ownerMessageReceipt, ownerMessages, recordOwnerMessage } from './owner-messages.js';
 import { diagnosePublicationReach, publicationReachReports, recordPublicationEngagement } from './publication-reach.js';
@@ -45,6 +45,7 @@ import { snapshotRepository } from './workspace-snapshot.js';
 import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
 import { assessCodexQuota, codexQuotaCeiling } from './codex-quota.js';
 import type { CodexQuotaReading } from './codex-quota.js';
+import { IdeaExploration } from './idea-exploration.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -364,10 +365,16 @@ export class Governance {
     return { nodeId: localFixtureNodeId, ready, slots: ready ? offer.slots : 0, ...capacity };
   }
 
+  laboratoryCapacity(ownerId: string, projectId: string) {
+    const now = this.clock.now(), scope = { ownerId, projectId }, offer = this.localNode(now);
+    const access = localProjectGrant(this.storage.db, scope, offer, now);
+    return { ...this.localCapacity(), projectSlots: isFreshLocalOffer(offer, now) && allowsLocalProject(offer, scope) ? access.slots : 0,
+      projectUsed: placedCapacity(this.storage.db, offer.nodeId, scope).used, grantVersion: access.grant?.version ?? null,
+      capabilityVersion: offer.capabilityVersion };
+  }
+
   ideas(ownerId: string) {
-    return this.storage.db.prepare(`SELECT id, text, proposed_project_id AS proposedProjectId, version,
-      converted_project_id AS convertedProjectId, created_at AS createdAt
-      FROM ideas WHERE owner_id=? ORDER BY created_at, id`).all(ownerId);
+    return new IdeaExploration(this.storage.db, this, { now: () => this.clock.now() }).list(ownerId);
   }
 
   sources(ownerId: string) {
@@ -983,7 +990,7 @@ export class Governance {
         FROM dispatches d JOIN tasks t ON t.id=d.task_id
         JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
         JOIN reservations rsv ON rsv.dispatch_id=d.id AND rsv.state='held' AND rsv.amount=t.reserve_units
-        WHERE d.state='queued' AND p.state='active' AND NOT EXISTS (
+        WHERE d.state='queued' AND json_extract(t.criteria,'$.kind')<>'ideaExploration' AND p.state='active' AND NOT EXISTS (
           SELECT 1 FROM responsibility_transfers tr WHERE tr.owner_id=p.owner_id AND tr.project_id=p.id AND tr.state='pending'
         ) AND NOT EXISTS (
           SELECT 1 FROM dispatches r JOIN tasks busy ON busy.id=r.task_id
@@ -1169,6 +1176,10 @@ export class Governance {
       this.wake(scope, now, 'work_request_responded');
       return true;
     });
+  }
+
+  transferWorkRequest(ownerId: string, raw: unknown) {
+    return transferWorkRequest(this.storage.db,ownerId,raw,this.clock.now());
   }
 
   private releaseClaim(scope: Scope, dispatchId: string, now: number) {
@@ -1434,7 +1445,7 @@ export class Governance {
     const row = this.storage.db.prepare(`SELECT t.id AS taskId, t.owner_id AS ownerId, t.project_id AS projectId,
       t.criteria, d.id AS dispatchId, d.artifact_ref AS artifactRef
       FROM tasks t JOIN dispatches d ON d.task_id=t.id
-      WHERE t.state='verifying' AND d.state='succeeded' ORDER BY t.updated_at, t.id LIMIT 1`)
+      WHERE t.state='verifying' AND d.state='succeeded' AND json_extract(t.criteria,'$.kind')<>'ideaExploration' ORDER BY t.updated_at, t.id LIMIT 1`)
       .get() as (Omit<VerificationInput, 'criteria'> & { criteria: string }) | undefined;
     return row ? { ...row, criteria: JSON.parse(row.criteria) } : undefined;
   }
@@ -1908,7 +1919,7 @@ export class Governance {
       LEFT JOIN commitment_windows w ON w.owner_id=g.owner_id AND w.project_id=g.project_id
         AND w.goal_id=g.id AND w.goal_version=g.version AND w.window_start<=? AND w.window_end>?
       WHERE g.owner_id=? AND g.project_id=?
-      ${availableAt !== undefined ? `AND a.outcome_id IS NULL AND (
+      ${availableAt !== undefined ? `AND g.state='active' AND json_extract(g.criteria,'$.kind')<>'ideaExploration' AND a.outcome_id IS NULL AND (
         (cadence.goal_id IS NULL AND NOT EXISTS (SELECT 1 FROM tasks t
         WHERE t.owner_id=g.owner_id AND t.project_id=g.project_id AND t.goal_id=g.id AND t.goal_version=g.version
           AND t.state!='cancelled' AND json_extract(t.criteria,'$.kind') IN ('fixtureValue','dshText')
@@ -1934,11 +1945,10 @@ export class Governance {
     const project = this.project(scope);
     const deny = (reason: string): Outcome => ({ verdict: 'deny', reason, entityVersion: project?.version ?? null });
     if (command.type === 'CaptureIdea') {
-      const { ideaId, text } = command.payload;
-      const changed = db.prepare(`INSERT INTO ideas (owner_id, id, proposed_project_id, text, version, created_at)
-        VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(owner_id, id) DO NOTHING`)
-        .run(ownerId, ideaId, projectId, text, now).changes;
-      return changed ? { verdict: 'allow', reason: 'idea_captured', entityVersion: 1 } : deny('idea_already_exists');
+      const captured = new IdeaExploration(db, this, { now: () => now }).capture(ownerId,
+        { ...command.payload, proposedProjectId: projectId });
+      return captured.status === 'captured' ? { verdict: 'allow', reason: 'idea_captured', entityVersion: captured.version,
+        ...(captured.replayed ? { unchanged: true as const } : {}) } : deny(captured.reason);
     }
     if (command.type === 'CreateProject') {
       if (project) return deny('project_already_exists');
@@ -1948,10 +1958,13 @@ export class Governance {
     if (command.type === 'ConfirmCharter') {
       const data = command.payload;
       if (project) return deny('project_already_exists');
-      const idea = db.prepare(`SELECT version, converted_project_id FROM ideas WHERE owner_id=? AND id=? AND proposed_project_id=?`)
+      const idea = db.prepare(`SELECT version, converted_project_id,state FROM ideas WHERE owner_id=? AND id=? AND proposed_project_id=?`)
         .get(ownerId, data.ideaId, projectId);
-      if (!idea || idea.converted_project_id !== null) return deny('idea_not_convertible');
+      if (!idea || idea.converted_project_id !== null || !['captured','triaged','proposed'].includes(String(idea.state))) return deny('idea_not_convertible');
       if (idea.version !== data.ideaVersion) return deny('idea_version_conflict');
+      const laboratory = new IdeaExploration(db, this, { now: () => now });
+      const convertible = laboratory.checkConversion(ownerId, data.ideaId, data.ideaVersion, data.reportDigest);
+      if (convertible.status === 'denied') return deny(convertible.reason);
       if (data.commitment.dueAt <= now) return deny('commitment_due_in_past');
       if (data.goal.recurrence && !supportsRecurrence(data.goal.kind ?? 'achievement')) return deny('goal_kind_has_no_cadence');
       this.createProject(scope, data.project, now);
@@ -1967,8 +1980,10 @@ export class Governance {
           { periodMs: data.goal.recurrence.periodMs, deliverable: data.commitment.deliverable }, now,
           { commitmentId: data.commitment.id, dueAt: data.commitment.dueAt });
       }
-      db.prepare('UPDATE ideas SET converted_project_id=?, version=version+1 WHERE owner_id=? AND id=?')
-        .run(projectId, ownerId, data.ideaId);
+      laboratory.acceptOwnerConversionReport(ownerId, data.ideaId, 'Owner confirmed this report and the formal project charter',
+        createHash('sha256').update(JSON.stringify(command)).digest('hex'));
+      db.prepare("UPDATE ideas SET converted_project_id=?,state='converted',decision_id=?,updated_at=?,version=version+1 WHERE owner_id=? AND id=?")
+        .run(projectId, command.commandId, now, ownerId, data.ideaId);
       return { verdict: 'allow', reason: 'charter_confirmed', entityVersion: 1 };
     }
     if (!project) return deny('project_not_found');
@@ -2693,13 +2708,33 @@ export class Governance {
   private activateCharter(scope: Scope, data: Extract<OwnerCommand, { type: 'ActivateCharter' }>['payload'], now: number) {
     const { ownerId, projectId } = scope;
     const db = this.storage.db;
-    db.prepare(`INSERT INTO employees(owner_id,id,created_at,is_default) VALUES (?, ?, ?, 1) ON CONFLICT DO NOTHING`).run(ownerId, randomUUID(), now);
+    // A newly activated project gets its responsibility from the currently
+    // enabled, active Secretary. Historical is_default flags are not authority
+    // to reassign work after that employee retires or changes roles.
+    const roleDefault=db.prepare("SELECT employee_id,enabled FROM employee_role_defaults WHERE owner_id=? AND role='secretary'")
+      .get(ownerId);
+    let employeeId:string;
+    if (roleDefault) {
+      const active=db.prepare(`SELECT e.id FROM employees e
+        JOIN employee_roles r ON r.owner_id=e.owner_id AND r.employee_id=e.id AND r.role='secretary'
+        WHERE e.owner_id=? AND e.id=? AND e.status='active'`).get(ownerId,roleDefault.employee_id);
+      if (!roleDefault.enabled || !active) throw new Error('active_secretary_required_for_charter');
+      employeeId=String(active.id);
+    } else {
+      // Standalone Governance callers can bootstrap their first Owner employee.
+      // Once role defaults exist, they are always authoritative.
+      const active=db.prepare("SELECT id FROM employees WHERE owner_id=? AND is_default=1 AND status='active' ORDER BY created_at,id LIMIT 1")
+        .get(ownerId);
+      employeeId=active ? String(active.id) : randomUUID();
+      if (!active) db.prepare("INSERT INTO employees(owner_id,id,created_at,is_default) VALUES (?,?,?,1)")
+        .run(ownerId,employeeId,now);
+    }
     db.prepare(`INSERT INTO responsibilities
       (owner_id, project_id, id, employee_id, charter_revision, generation, created_at, updated_at)
-      SELECT p.owner_id, p.id, p.steward_id, e.id, 1, 1, ?, ? FROM projects p
-        JOIN employees e ON e.owner_id=p.owner_id AND e.is_default=1 WHERE p.owner_id=? AND p.id=?
+      SELECT p.owner_id, p.id, p.steward_id, ?, 1, 1, ?, ? FROM projects p
+        WHERE p.owner_id=? AND p.id=?
       ON CONFLICT(owner_id, project_id) DO UPDATE SET charter_revision=responsibilities.charter_revision+1,
-        generation=responsibilities.generation+1, updated_at=excluded.updated_at`).run(now, now, ownerId, projectId);
+        generation=responsibilities.generation+1, updated_at=excluded.updated_at`).run(employeeId,now, now, ownerId, projectId);
     db.prepare(`UPDATE projects SET state='active', purpose=?, report_interval_ms=? WHERE owner_id=? AND id=?`)
       .run(data.purpose, data.reportIntervalMs, ownerId, projectId);
     scheduleProjectBrief(db, scope, data.reportIntervalMs, now);

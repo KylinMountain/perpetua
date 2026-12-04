@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { formatter, localTime } from './owner-attention.js';
 import { secretarySchedule } from './secretary.js';
+import { callDepartments, type CallDepartment } from './agent-definitions.js';
+export { callDepartments, type CallDepartment } from './agent-definitions.js';
 
 export function budgetExposure(db: DatabaseSync, ownerId: string, projectId?: string) {
   const row = db.prepare(`SELECT
@@ -20,10 +22,8 @@ export function budgetExposure(db: DatabaseSync, ownerId: string, projectId?: st
 // Each department may have a daily call limit in the Owner's time zone; with no limit set, calls are not capped.
 // Every started call counts for its day, including failed ones, and the count starts over the next day.
 // Provider token counters are kept as receipts only.
-export type RecordUsage = (stdout: string) => void;
+export type RecordUsage = ((stdout: string) => void) & { readonly callId?:string };
 export type CheckQuota = (kind: string) => Promise<void>;
-export const callDepartments = ['secretary', 'engineering', 'operations'] as const;
-export type CallDepartment = typeof callDepartments[number];
 
 // Only admission failures raised before a model invocation are safe to retry automatically.
 // Once run() starts, its errors must not acquire this classification: its external result may be unknown.
@@ -116,7 +116,8 @@ export async function departmentCall<T>(db: DatabaseSync, ownerId: string, proje
   let usage: string | null = null;
   let state = 'unknown';
   try {
-    const result = await run(stdout => { usage = usageReceipt(agent, stdout); });
+    const record:RecordUsage = Object.assign((stdout:string) => { usage = usageReceipt(agent, stdout); }, {callId:id});
+    const result = await run(record);
     if (result !== undefined) state = 'settled';
     return result;
   } catch (error) {

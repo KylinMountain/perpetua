@@ -32,6 +32,8 @@ flowchart TD
 
 部门内的员工 Agent 具有持久身份、岗位、指令和按范围取用的个人记忆；团队组织成员与收单关系。每次执行另记后端、会话和实际步骤。员工及团队共用上述内核，不各建调度器或授权账本；具体编制、协作与待验收行为见 [26](26-secretary-led-team.md)。
 
+员工个人空间保存身份与记忆的受限视图，项目工作区保存代码、稿件或研究材料，任务会话关联实际员工、工单、工作目录与后端会话。一个员工可参与多个项目，一个项目可有多个员工及任务会话；DSH 的 workspace 分组不替代这些业务归属。已有仓库登记原路径，内容项目与实验室配置稳定材料目录，未立项想法在实验室内按 Idea 保存材料。统一登记、材料留存和未知执行核对已接入秘书、工程、内容与研究流程；目标契约见 [28](28-workspaces-and-sessions.md)，已实现能力、后端历史与真实运行的验收边界见 [27](27-team-implementation.md)。
+
 Control Plane 管理 Employee、责任、目标、授权、预算、调度、节点及审计；Execution Plane 提供隔离工作空间和执行能力。LocalNode 与 RemoteNode 同契约；远端不得写权威 DB。独立 verifier 只读已完成完整性校验的产物，依据冻结标准决定质量验收。Action Broker 在可信边界管理外部副作用，节点 Reference Monitor 负责本地强制隔离。
 ## 技术与依赖
 TypeScript/Node、pnpm workspace、SQLite WAL 单写者、独立 daemon；React UI 后续共享 Web/Desktop，Tauri/Rust 按证据需要。DSH native 入口与通用 Adapter 共存；核心不绑定 Cordis 或单一模型。packages/{domain,stewardship,governance,runtime,storage,memory,verification,protocol,adapters}、apps/{daemon,cli,web,desktop}、tests/{contract,scenario,fault}。domain 无 I/O；治理与经营依赖 ports；runtime 协调；storage/adapters 实现 ports；daemon 装配。专业领域可作为同模块扩展，不强制拆包。
