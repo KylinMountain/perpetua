@@ -125,7 +125,9 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       turn?.onStarted?.();
       const result=await desktop.prompt(sid,prompt,signal);
       record?.('');
-      if (!result) return;
+      // The desktop reports no result on a polling deadline or an input request; the session may still be
+      // working, so the caller must keep the outcome unknown rather than treat the turn as failed.
+      if (!result) throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
       if (result.sessionId!==sid) throw new Error('DSH returned a different session');
       return {text:result.text,sessionId:sid,receipt};
     }

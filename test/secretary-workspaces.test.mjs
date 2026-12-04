@@ -194,6 +194,19 @@ test('a CLI that exited with an error fails the turn instead of blocking later m
   assert.equal(secretary.messages(30,'cli-exit-next')[0].state,'answered');assert.equal(context.calls[1].sessionId,null);
 });
 
+test('a quota refusal withdraws the unlaunched intent so the next message can still start',async t=>{
+  const context=await setup(t),{secretary,employeeId}=context;
+  context.setQuotaHook(async()=>{throw new Error('provider quota exhausted');});
+  secretary.say('Rejected by quota.','quota-refused');assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(30,'quota-refused')[0].state,'failed');
+  const [refused]=context.registry.sessions({employeeId});
+  assert.equal(refused.uses[0].state,'finished');assert.equal(refused.uses[0].receipt.outcome,'not_started');
+  assert.equal(context.calls.length,0);
+  context.setQuotaHook(async()=>{});
+  secretary.say('Quota is back.','quota-restored');assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(30,'quota-restored')[0].state,'answered');assert.equal(context.calls.length,1);
+});
+
 test('a replacement secretary receives a separate home and native context while the predecessor remains inspectable',async t=>{
   const context=await setup(t,{legacySession:true}),{secretary,team,employeeId,legacyHome,legacyMemory,clock}=context;
   secretary.say('Let the original secretary respond.','before-secretary-change');assert.equal(await secretary.answerNext(),true);

@@ -488,7 +488,9 @@ export class IdeaExploration {
     const pause = this.db.prepare('SELECT pause_until FROM project_department WHERE owner_id=? AND project_id=?').get(run.owner_id, run.project_id);
     if (pause?.pause_until !== null && Number(pause?.pause_until) > this.now()) { this.wait(current, 'project_paused', Number(pause!.pause_until)); return false; }
     const task = this.db.prepare('SELECT reserve_units FROM tasks WHERE id=?').get(attempt.task_id)!;
-    const units = Number(task.reserve_units), total = this.exposure(current).committedUnits;
+    // A recovered claim keeps its held reservation, which every exposure below already counts; admit only the difference.
+    const held = Number(this.db.prepare("SELECT amount FROM reservations WHERE dispatch_id=? AND state='held'").get(attempt.dispatch_id)?.amount ?? 0);
+    const reserve = Number(task.reserve_units), units = Math.max(0, reserve - held), total = this.exposure(current).committedUnits;
     if (total + units > run.max_units) { this.stopRun(current, 'budget_limit', false); return false; }
     if (this.weeklyExposure(run) + units > Number(policy.weekly_units)) { this.wait(current, 'lab_weekly_budget'); return false; }
     const projectBudget = this.db.prepare('SELECT limit_units FROM budget_accounts WHERE owner_id=? AND project_id=?').get(run.owner_id, run.project_id);
@@ -515,7 +517,7 @@ export class IdeaExploration {
     if (!claimed) return false;
     this.db.prepare(`INSERT INTO reservations(dispatch_id,owner_id,project_id,amount,state) VALUES(?,?,?,?,'held')
       ON CONFLICT(dispatch_id) DO UPDATE SET state='held',used=NULL,amount=excluded.amount WHERE reservations.state='released'`)
-      .run(attempt.dispatch_id, run.owner_id, run.project_id, units);
+      .run(attempt.dispatch_id, run.owner_id, run.project_id, reserve);
     this.db.prepare(`INSERT INTO local_placements(dispatch_id,owner_id,project_id,node_id,capability_version,state,updated_at,grant_version)
       VALUES(?,?,?,'local-fixture',?,'held',?,?) ON CONFLICT(dispatch_id)
       DO UPDATE SET state='held',updated_at=excluded.updated_at,grant_version=excluded.grant_version WHERE local_placements.state='released'`)
