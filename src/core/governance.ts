@@ -2708,13 +2708,33 @@ export class Governance {
   private activateCharter(scope: Scope, data: Extract<OwnerCommand, { type: 'ActivateCharter' }>['payload'], now: number) {
     const { ownerId, projectId } = scope;
     const db = this.storage.db;
-    db.prepare(`INSERT INTO employees(owner_id,id,created_at,is_default) VALUES (?, ?, ?, 1) ON CONFLICT DO NOTHING`).run(ownerId, randomUUID(), now);
+    // A newly activated project gets its responsibility from the currently
+    // enabled, active Secretary. Historical is_default flags are not authority
+    // to reassign work after that employee retires or changes roles.
+    const roleDefault=db.prepare("SELECT employee_id,enabled FROM employee_role_defaults WHERE owner_id=? AND role='secretary'")
+      .get(ownerId);
+    let employeeId:string;
+    if (roleDefault) {
+      const active=db.prepare(`SELECT e.id FROM employees e
+        JOIN employee_roles r ON r.owner_id=e.owner_id AND r.employee_id=e.id AND r.role='secretary'
+        WHERE e.owner_id=? AND e.id=? AND e.status='active'`).get(ownerId,roleDefault.employee_id);
+      if (!roleDefault.enabled || !active) throw new Error('active_secretary_required_for_charter');
+      employeeId=String(active.id);
+    } else {
+      // Standalone Governance callers can bootstrap their first Owner employee.
+      // Once role defaults exist, they are always authoritative.
+      const active=db.prepare("SELECT id FROM employees WHERE owner_id=? AND is_default=1 AND status='active' ORDER BY created_at,id LIMIT 1")
+        .get(ownerId);
+      employeeId=active ? String(active.id) : randomUUID();
+      if (!active) db.prepare("INSERT INTO employees(owner_id,id,created_at,is_default) VALUES (?,?,?,1)")
+        .run(ownerId,employeeId,now);
+    }
     db.prepare(`INSERT INTO responsibilities
       (owner_id, project_id, id, employee_id, charter_revision, generation, created_at, updated_at)
-      SELECT p.owner_id, p.id, p.steward_id, e.id, 1, 1, ?, ? FROM projects p
-        JOIN employees e ON e.owner_id=p.owner_id AND e.is_default=1 WHERE p.owner_id=? AND p.id=?
+      SELECT p.owner_id, p.id, p.steward_id, ?, 1, 1, ?, ? FROM projects p
+        WHERE p.owner_id=? AND p.id=?
       ON CONFLICT(owner_id, project_id) DO UPDATE SET charter_revision=responsibilities.charter_revision+1,
-        generation=responsibilities.generation+1, updated_at=excluded.updated_at`).run(now, now, ownerId, projectId);
+        generation=responsibilities.generation+1, updated_at=excluded.updated_at`).run(employeeId,now, now, ownerId, projectId);
     db.prepare(`UPDATE projects SET state='active', purpose=?, report_interval_ms=? WHERE owner_id=? AND id=?`)
       .run(data.purpose, data.reportIntervalMs, ownerId, projectId);
     scheduleProjectBrief(db, scope, data.reportIntervalMs, now);
