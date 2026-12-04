@@ -2,6 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { recoveryState } from './recovery-state.js';
+import { employeeTeamMigration } from './employee-team-schema.js';
+import { deliveryReviewMigration } from './delivery-review-schema.js';
+import { ideaExplorationMigration } from './idea-exploration-schema.js';
+import { secretaryTeamMigration } from './secretary-team-schema.js';
+import { workRequestAssignmentMigration } from './work-request-assignment-schema.js';
 
 const migrations = [
   `
@@ -1647,6 +1652,11 @@ const migrations = [
     PRIMARY KEY(owner_id,report_id)
   ) STRICT;
   `,
+  employeeTeamMigration,
+  deliveryReviewMigration,
+  ideaExplorationMigration,
+  secretaryTeamMigration,
+  workRequestAssignmentMigration,
 ];
 
 export class Storage {

@@ -30,9 +30,12 @@ const from = ` FROM article_links l JOIN article_windows w ON w.owner_id=l.owner
   LEFT JOIN article_window_specs s ON s.owner_id=w.owner_id AND s.draft_id=w.draft_id AND s.hours=w.hours `;
 const fields = `l.project_id,l.draft_id,l.account_id,l.article_id,l.published_at,l.digest,l.cohort,w.hours,w.due_at,w.state,w.read_users,w.source,
   coalesce(s.kind,'elapsed') AS window_kind,s.period_days,s.stat_date,s.label AS window_label`;
+export type FollowupOperator = (projectId:string,draftId:string,hours:number,runtime:'wechat-reader'|'article-followup') =>
+  { current():boolean; record(reportId?:string):void } | undefined;
 
 export class ArticleFollowup {
-  constructor(private db: DatabaseSync, private owner: string, private governance: Governance, private now: () => number) {}
+  constructor(private db: DatabaseSync, private owner: string, private governance: Governance, private now: () => number,
+    private operator?:FollowupOperator) {}
 
   link(raw: unknown) {
     const data = link.parse(raw);
@@ -116,10 +119,14 @@ export class ArticleFollowup {
     if (!row || row.project_id !== data.projectId || row.article_id !== data.articleId || row.account_id !== data.accountId
       || data.windowEnd !== row.due_at || this.now() < row.due_at) return false;
     if (row.state === 'observed') return row.read_users === data.readUsers && row.source === data.evidence;
+    const operator=this.operator?.(row.project_id,row.draft_id,row.hours,'article-followup');
+    if (this.operator && !operator) return false;
     return this.governance.departmentTransaction(() => {
+      if (operator && !operator.current()) return false;
       this.db.prepare("UPDATE article_windows SET state='observed',read_users=?,source=?,recorded_at=? WHERE owner_id=? AND draft_id=? AND hours=?")
         .run(data.readUsers,data.evidence,this.now(),this.owner,data.draftId,data.hours);
-      this.report({ ...row, state:'observed', read_users:data.readUsers, source:data.evidence });
+      const reportId=this.report({ ...row, state:'observed', read_users:data.readUsers, source:data.evidence });
+      operator?.record(reportId);
       return true;
     });
   }
@@ -151,6 +158,7 @@ export class ArticleFollowup {
     this.governance.reportFromDepartment(this.owner,{ projectId:row.project_id, department:'operations', reportId:key + '-' + row.state,
       factKey:key, causationId:row.draft_id, kind:'result', urgency:'digest', createdAt:this.now(), evidenceRefs:[row.draft_id],
       summary:`文章 ${row.article_id}，${a.windowLabel}，累计阅读人数 ${a.reads ?? '未知'}，同类基线 ${a.baseline ?? '不足'}。${a.conclusion}。${a.suggestion ?? ''}` });
+    return key+'-'+row.state;
   }
 
   async due(reader?: WechatReader) {
@@ -160,8 +168,13 @@ export class ArticleFollowup {
     const scope = { ownerId:this.owner, projectId:row.project_id };
     const date = localDate(row.published_at);
     const aligned = (row.due_at + 8 * hour) % day === 0;
+    const canRead=Boolean(aligned && reader && reader.accountId === row.account_id && wechatGrant(this.db,scope,row.account_id) && validWechatReadDate(date,this.now()));
+    const operator=this.operator?.(row.project_id,row.draft_id,row.hours,canRead ? 'wechat-reader' : 'article-followup');
+    if ((this.operator && !operator) || (operator && !operator.current())) return false;
     if (aligned && reader && reader.accountId === row.account_id && wechatGrant(this.db,scope,row.account_id) && validWechatReadDate(date,this.now())) {
+      operator?.record();
       const result = await this.governance.readWechatArticles(this.owner,{ projectId:row.project_id,accountId:row.account_id,publishedOn:date },reader);
+      if (operator && !operator.current()) return false;
       if ((result.status === 'recorded' || result.status === 'duplicate') && wechatGrant(this.db,scope,row.account_id)) {
         const statDate = row.stat_date ?? localDate(row.due_at - 1);
         const source = this.db.prepare(`SELECT source_digest,snapshot FROM wechat_article_reads WHERE owner_id=? AND project_id=?
@@ -179,8 +192,12 @@ export class ArticleFollowup {
       }
     }
     return this.governance.departmentTransaction(() => {
+      if (operator && !operator.current()) return false;
       if (this.db.prepare("UPDATE article_windows SET state='missing',requested_at=? WHERE owner_id=? AND draft_id=? AND hours=? AND state='pending'")
-        .run(this.now(),this.owner,row.draft_id,row.hours).changes) this.report({ ...row, state:'missing' });
+        .run(this.now(),this.owner,row.draft_id,row.hours).changes) {
+        const reportId=this.report({ ...row, state:'missing' });
+        operator?.record(reportId);
+      }
       return true;
     });
   }

@@ -122,7 +122,7 @@ test('quota is read in the background, cached, and never for DSH', async t => {
   assert.deepEqual(second.roles.map(role => [role.role, role.agent, role.wired]), [
     ['secretary', 'dsh', true], ['operations.topics', 'claude', true], ['operations.writer', 'claude', true],
     ['operations.reviewer', 'codex', true],
-    ['engineering', 'codex', true], ['lab', 'claude', false]]);
+    ['engineering', 'codex', true], ['lab', 'claude', true]]);
 });
 
 test('the operations department runs whichever agent the Owner picked for each step', async t => {
@@ -174,7 +174,7 @@ test('the operations department runs whichever agent the Owner picked for each s
     } });
   const dshRound = await viaDsh.topicRound('wechat', '2026-11-24');
   assert.equal(dshRound.status, 'recorded');
-  assert.match(kernel.departmentReports('owner', 0).at(-1).summary, /DSH 读了/);
+  assert.match(kernel.departmentReports('owner', 0).at(-1).summary, /渠道运营（DSH） 读了/);
   assert.deepEqual(used.at(-1), ['topics', 'dsh']);
   withDsh.assign({ role: 'operations.topics', agent: 'codex' });
 
@@ -200,9 +200,12 @@ test('agent settings are read and changed over the control API', async t => {
   assert.equal(changed.roles.find(role => role.role === 'engineering').agent, 'claude');
   assert.equal((await post('/agents/assignments', { role: 'secretary', agent: 'gpt' })).status, 400);
   assert.deepEqual(overview.callLimits.map(item => [item.department, item.dailyLimit, item.usedToday]),
-    [['secretary', null, 0], ['engineering', null, 0], ['operations', null, 0]], 'no call is capped until the Owner sets a limit');
+    [['secretary', null, 0], ['engineering', null, 0], ['operations', null, 0], ['lab', null, 0]], 'no call is capped until the Owner sets a limit');
   const limited = await (await post('/agents/call-limits', { department: 'secretary', dailyLimit: 20 })).json();
   assert.equal(limited.callLimits.find(item => item.department === 'secretary').dailyLimit, 20);
+  const labLimited = await (await post('/agents/call-limits', { department: 'lab', dailyLimit: 0 })).json();
+  assert.equal(labLimited.callLimits.find(item => item.department === 'lab').dailyLimit, 0);
+  assert.equal(labLimited.callLimits.find(item => item.department === 'secretary').dailyLimit, 20, 'the laboratory has its own independent daily limit');
   const cleared = await (await post('/agents/call-limits', { department: 'secretary', dailyLimit: null })).json();
   assert.equal(cleared.callLimits.find(item => item.department === 'secretary').dailyLimit, null);
   assert.equal((await post('/agents/call-limits', { department: 'finance', dailyLimit: 1 })).status, 400);

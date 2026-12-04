@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { join, relative as relativePath, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -15,7 +15,7 @@ import { worktreeBase, prepareWorktree, engineeringArtifact, uncommittedFiles, d
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { agentText } from './operations.js';
 import { continuation, type Continuation, type DiscoveredWorkspace } from './project-discovery.js';
-import { engineeringContext, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
+import { engineeringContext, engineeringArtifactDigest, engineeringArtifactDigestSync, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
 
 // 研发部 hands an approved goal to the Owner's chosen agent, which works in the project itself and manages its own
 // branches and commits. A separately approved finite continuation may repair failed checks without another prompt
@@ -23,24 +23,35 @@ import { engineeringContext, type EngineeringContext, type PreviousEngineeringAt
 
 const exec = promisify(execFile);
 const relative = z.string().min(1).max(240).refine(s => s.split('/').every(part => /^[\w][\w.-]*$/.test(part)));
-export const engineeringScope = z.strictObject({ projectId: id, goal: z.string().trim().min(1).max(500), check: relative.optional(), employeeId: id.optional(), baseCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
+const editorialInput = z.strictObject({ projectId:id, employeeId:id.optional(), teamId:id.optional(), reviewerEmployeeId:id.optional() });
+const continuationInput = z.strictObject({ maxAttempts: z.number().int().min(2).max(10), expiresAt: z.number().int().positive() });
+export const engineeringScope = z.strictObject({ projectId: id, goal: z.string().trim().min(1).max(500), check: relative.optional(), employeeId: id.optional(), teamId:id.optional(), qaEmployeeId:id.optional(), requireOwnerReview:z.boolean().optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional(), baseCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
   branch: z.string().regex(/^perpetua\/[a-z0-9-]{1,80}$/).optional(),
   checkout: z.string().startsWith('/').max(4096).optional(),
-  editorial: z.strictObject({ projectId:id, employeeId:id }).optional(),
-  continuation: z.strictObject({ maxAttempts: z.number().int().min(2).max(10), expiresAt: z.number().int().positive() }).optional(),
+  editorial: editorialInput.optional(),
+  continuation: continuationInput.optional(),
 }).refine(s => s.goal.length + (s.check?.length ?? 0) <= 860, '授权范围太长，无法在确认卡上完整显示')
   .refine(s => !s.continuation || !!s.check, '持续推进必须配置独立验收测试');
 type Scope = z.infer<typeof engineeringScope>;
 type Job = { owner_id: string; project_id: string; report_id: string; project_version: number; goal: string; state: string;
   exit_confirmed: number; worktree: string | null; worker_pid: number | null; attempt: number; requested_runtime: AgentKind | null; employee_id: string | null; accepted_at: number | null; requested_session: string | null;
-  employee_snapshot: string | null; editor_snapshot: string | null; check_digest: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null; evidence: string | null };
+  employee_snapshot: string | null; editor_snapshot: string | null; check_digest: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null; evidence: string | null;
+  team_id:string|null; qa_employee_id:string|null; qa_snapshot:string|null; artifact_digest:string|null; artifact_exclusions:string|null;
+  cancel_requested_at:number|null; owner_review_required:number; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 const sessionRequest = z.discriminatedUnion('mode', [
   z.strictObject({ mode: z.literal('resume'), tool: z.enum(agentKinds), sessionId: z.string().trim().min(1).max(200) }),
   z.strictObject({ mode: z.literal('new'), tool: z.enum(agentKinds).optional() }),
 ]);
 export const dispatchInput = z.strictObject({ projectId: id, goal: z.string().trim().min(1).max(500), session: sessionRequest,
-  workspace: z.enum(['auto','main','worktree']).default('auto') });
+  workspace: z.enum(['auto','main','worktree']).default('auto'), employeeId:id.optional(), teamId:id.optional(),
+  qaEmployeeId:id.optional(), check:relative.optional(), editorial:editorialInput.optional(), continuation:continuationInput.optional(),
+  requireOwnerReview:z.boolean().optional(), operationId:id.optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional() })
+  .refine(input => !input.continuation || !!input.check, '持续推进必须配置独立验收测试');
+export type EngineeringDispatchInput = z.input<typeof dispatchInput>;
+export const engineeringReviewInput = z.strictObject({ reportId:id,attempt:z.number().int().positive().default(1),accepted:z.boolean(),note:z.string().trim().max(500),expectedArtifactDigest:z.string().regex(/^[a-f0-9]{64}$/).optional() });
+export const qaRequestInput = z.strictObject({ reportId:id, attempt:z.number().int().positive(), employeeId:id.optional(),
+  teamId:id.optional(), check:relative.optional(), expectedArtifactDigest:z.string().regex(/^[a-f0-9]{64}$/).optional(), operationId:id.optional() });
 /** A session active this recently in the project directory may still be open in the Owner's own window. */
 const busyWindowMs = 10 * 60_000;
 const agentNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
@@ -60,7 +71,9 @@ export type EngineeringTurn = { sessionId: string | null; cwd?: string; context:
 export type EngineeringReply = string | { text: string; sessionId: string | null };
 export type AgentRun = (agent: Agent, workspace: string, prompt: string, signal: AbortSignal | undefined, record: RecordUsage,
   turn?: EngineeringTurn) => Promise<EngineeringReply | undefined>;
-export type CheckRun = (workspace: string, check: string, signal?: AbortSignal) => Promise<{ passed: boolean; output: string }>;
+export type EngineeringQAContext = { employeeId:string; authorEmployeeId:string; snapshot:EmployeeSnapshot;
+  requestId:string; reportId:string; attempt:number; artifactDigest:string; sessionId:null; permissions:'verify_only' };
+export type CheckRun = (workspace: string, check: string, signal?: AbortSignal, context?:EngineeringQAContext) => Promise<{ passed: boolean; output: string }>;
 export type EngineeringConfig = {
   discover?: () => Promise<DiscoveredWorkspace[]>;
   defaultRuntime?: () => AgentKind;
@@ -172,14 +185,17 @@ export const runCheck: CheckRun = async (workspace, check, signal) => {
 export class EngineeringDelivery {
   readonly team: EmployeeTeam;
   private active = new Map<string, Job>();
+  private controllers = new Map<string, AbortController>();
 
   constructor(private db: DatabaseSync, private governance: Governance, private owner: string,
     private agent: (kind?: AgentKind) => Agent | undefined, private checkQuota?: CheckQuota,
     private run: AgentRun = runDeliveryAgent, private check: CheckRun = runCheck, private now: () => number = Date.now,
     private config: EngineeringConfig = {}) {
-    this.team = new EmployeeTeam(db, owner);
+    this.team = new EmployeeTeam(db, owner, this.now);
+    this.team.initializeDefaults();
     db.prepare("UPDATE engineering_delivery SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
     db.prepare("UPDATE engineering_delivery_attempts SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
+    db.prepare("UPDATE engineering_qa_requests SET state='unknown',finished_at=? WHERE owner_id=? AND state IN ('running','draining')").run(this.now(),owner);
   }
 
   // The secretary hands over work it understood from the Owner's words. It starts at once, in the session the secretary
@@ -189,53 +205,130 @@ export class EngineeringDelivery {
   // report that the secretary relays in conversation.
   async dispatch(raw: unknown) {
     const input = dispatchInput.parse(raw);
-    const project = this.db.prepare("SELECT workspace FROM projects WHERE owner_id=? AND id=? AND state='active'")
-      .get(this.owner, input.projectId);
-    if (!project) return { status: 'denied' as const, reason: 'project_not_active' };
-    const root = String(project.workspace);
-    const place = await this.placement(input, root);
+    const requestDigest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+    const duplicate = () => {
+      if (!input.operationId) return;
+      const row = this.db.prepare('SELECT report_id,state,employee_id,qa_employee_id,team_id,request_digest FROM engineering_delivery WHERE owner_id=? AND operation_id=?')
+        .get(this.owner,input.operationId);
+      if (!row) return;
+      return row.request_digest === requestDigest
+        ? { status:'duplicate' as const, reportId:String(row.report_id), state:String(row.state), duplicate:true,
+          leadEmployeeId:String(row.employee_id), qaEmployeeId:row.qa_employee_id as string|null, teamId:row.team_id as string|null }
+        : { status:'denied' as const, reason:'operation_payload_conflict' };
+    };
+    const replay = duplicate();
+    if (replay) return replay;
+    if (!this.prototypeParent(input,input.operationId)) return {status:'denied' as const,reason:'parent_exploration_not_current'};
+    const project = this.db.prepare("SELECT workspace FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner,input.projectId);
+    if (!project) return { status:'denied' as const, reason:'project_not_active' };
+    if (input.continuation && (input.continuation.expiresAt <= this.now() || input.continuation.expiresAt > this.now()+continuationWindowMs))
+      return { status:'denied' as const, reason:'continuation_expired_or_too_long' };
+    const assignee = this.team.resolveRecipient({ employeeId:input.employeeId, teamId:input.teamId, role:'engineer' });
+    if (assignee.status !== 'resolved') return assignee;
+    const qa = this.team.resolveRecipient({ employeeId:input.qaEmployeeId, role:'qa', excludeEmployeeIds:[assignee.employeeId] });
+    if (qa.status !== 'resolved') return qa;
+    let editorial = input.editorial;
+    if (editorial) {
+      if (!this.editorialProject(editorial.projectId)) return { status:'denied' as const, reason:'editorial_project_not_active' };
+      const editor = this.team.resolveRecipient({ employeeId:editorial.employeeId,teamId:editorial.teamId,role:'editor' });
+      if (editor.status !== 'resolved') return editor;
+      const reviewer = this.team.resolveRecipient({ employeeId:editorial.reviewerEmployeeId,role:'reviewer',excludeEmployeeIds:[editor.employeeId] });
+      if (reviewer.status !== 'resolved') return reviewer;
+      editorial = { ...editorial,employeeId:editor.employeeId,teamId:editor.teamId,reviewerEmployeeId:reviewer.employeeId };
+    }
+    const place = await this.placement(input,String(project.workspace));
     return this.governance.departmentTransaction(() => {
+      const repeated = duplicate();
+      if (repeated) return repeated;
+      if (!this.prototypeParent(input,input.operationId)) return {status:'denied' as const,reason:'parent_exploration_not_current'};
       const current = this.db.prepare(`SELECT p.version FROM projects p LEFT JOIN project_department d
         ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
-        AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, input.projectId);
-      if (!current) return { status: 'denied' as const, reason: 'project_not_active' };
-      const same = this.db.prepare(`SELECT report_id FROM engineering_delivery WHERE owner_id=? AND project_id=?
-        AND json_extract(goal,'$.goal')=? AND requested_session IS NOT NULL
-        AND state IN ('queued','running','interrupted','awaiting_worker','awaiting_resource')`)
-        .get(this.owner, input.projectId, input.goal);
-      if (same) return { status: 'duplicate' as const, reportId: String(same.report_id) };
+        AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner,input.projectId);
+      if (!current) return { status:'denied' as const, reason:'project_not_active' };
+      const currentEngineer = this.team.resolveRecipient({employeeId:assignee.employeeId,teamId:assignee.teamId,role:'engineer'});
+      if (currentEngineer.status !== 'resolved') return currentEngineer;
+      const currentQA = this.team.resolveRecipient({employeeId:qa.employeeId,role:'qa',excludeEmployeeIds:[assignee.employeeId]});
+      if (currentQA.status !== 'resolved') return currentQA;
+      if (editorial && !this.editorialProject(editorial.projectId)) return {status:'denied' as const,reason:'editorial_project_not_active'};
+      if (!input.operationId) {
+        const existing = this.db.prepare(`SELECT report_id,employee_id,qa_employee_id,team_id FROM engineering_delivery WHERE owner_id=? AND project_id=?
+          AND json_extract(goal,'$.goal')=? AND employee_id=? AND requested_session IS NOT NULL
+          AND state IN ('queued','running','interrupted','awaiting_worker','awaiting_resource') ORDER BY rowid DESC LIMIT 1`)
+          .get(this.owner,input.projectId,input.goal,assignee.employeeId);
+        if (existing) return { status:'duplicate' as const,reportId:String(existing.report_id),duplicate:true,
+          leadEmployeeId:String(existing.employee_id),qaEmployeeId:existing.qa_employee_id as string|null,teamId:existing.team_id as string|null };
+      }
       const reportId = 'work-' + randomUUID();
-      const branch = place.base ? 'perpetua/' + reportId.slice(5, 13) + slug(input.goal) : undefined;
-      const goal = JSON.stringify({ projectId: input.projectId, goal: input.goal, ...(place.base ? { baseCommit: place.base, branch } : {}),
-        ...(place.checkout ? { checkout: place.checkout } : {}) });
-      // A session started in the project directory cannot be resumed from another checkout; the new one gets its context.
-      const session = place.base && input.session.mode === 'resume' ? { mode: 'new' as const, tool: input.session.tool } : input.session;
-      const tool = (kind?: string) => kind ? agentNames[kind] ?? kind : '默认 Agent';
+      const branch = place.base ? 'perpetua/' + reportId.slice(5,13) + slug(input.goal) : undefined;
+      const scope:Scope = { projectId:input.projectId,goal:input.goal,employeeId:assignee.employeeId,teamId:assignee.teamId,
+        qaEmployeeId:qa.employeeId,check:input.check,continuation:input.continuation,editorial,
+        requireOwnerReview:input.requireOwnerReview ?? !input.check,correlationId:input.correlationId,parentRequestId:input.parentRequestId,
+        parentExplorationId:input.parentExplorationId,
+        ...(place.base ? { baseCommit:place.base,branch } : {}),...(place.checkout ? { checkout:place.checkout } : {}) };
+      const requested = place.base && input.session.mode === 'resume' ? { mode:'new' as const,tool:input.session.tool } : input.session;
+      const tool = (kind?:string) => kind ? agentNames[kind] ?? kind : '默认 Agent';
       const where = place.checkout
-        ? place.why + '，续接 ' + tool(session.tool) + ' 会话 ' + (session.mode === 'resume' ? session.sessionId : '')
+        ? place.why + '，续接 ' + tool(requested.tool) + ' 会话 ' + (requested.mode === 'resume' ? requested.sessionId : '')
         : place.base
         ? place.why + '，从 ' + place.from + ' 开独立工作区，分支 ' + branch + '，' + (input.session.mode === 'resume'
           ? '新开 ' + tool(input.session.tool) + ' 会话接着会话 ' + input.session.sessionId + ' 的背景做'
-          : '新开 ' + tool(session.tool) + ' 会话')
-        : place.why + '，在项目目录里' + (session.mode === 'resume'
-          ? '续接 ' + tool(session.tool) + ' 会话 ' + session.sessionId : '新开 ' + tool(session.tool) + ' 会话');
-      const recorded = this.governance.reportFromDepartment(this.owner, { reportId, projectId: input.projectId, department: 'engineering',
-        kind: 'accepted', factKey: reportId, causationId: reportId, evidenceRefs: [reportId], createdAt: this.now(), urgency: 'digest',
-        summary: ('研发部接了「' + input.goal + '」：' + where + '。').slice(0, 1000) });
-      if (recorded.status === 'denied') return { status: 'denied' as const, reason: recorded.reason };
-      this.db.prepare(`INSERT INTO engineering_delivery (owner_id,report_id,project_id,project_version,goal,state,requested_session,requested_runtime)
-        VALUES (?,?,?,?,?,'queued',?,?)`).run(this.owner, reportId, input.projectId, Number(current.version), goal,
-        JSON.stringify(session), session.tool ?? null);
-      return { status: 'queued' as const, reportId, where, ...(branch ? { branch } : {}) };
+          : '新开 ' + tool(requested.tool) + ' 会话')
+        : place.why + '，在项目目录里' + (requested.mode === 'resume'
+          ? '续接 ' + tool(requested.tool) + ' 会话 ' + requested.sessionId : '新开 ' + tool(requested.tool) + ' 会话');
+      const recorded = this.governance.reportFromDepartment(this.owner,{ reportId,projectId:input.projectId,department:'engineering',kind:'accepted',
+        factKey:reportId,causationId:input.correlationId ?? reportId,evidenceRefs:[reportId],createdAt:this.now(),urgency:'digest',
+        summary:(assignee.employee.name + '接单「' + input.goal + '」。' + where + '。').slice(0,1000) });
+      if (recorded.status === 'denied') return recorded;
+      this.db.prepare(`INSERT INTO engineering_delivery
+        (owner_id,report_id,project_id,project_version,goal,state,requested_session,requested_runtime,employee_id,employee_snapshot,
+        editor_snapshot,qa_employee_id,qa_snapshot,team_id,operation_id,request_digest,owner_review_required,correlation_id,parent_request_id)
+        VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(this.owner,reportId,input.projectId,current.version,JSON.stringify(scope),
+          JSON.stringify(requested),requested.tool ?? null,assignee.employeeId,JSON.stringify(this.employeeSnapshot(assignee.employeeId,input.projectId)),
+          JSON.stringify(this.editorSnapshot(scope)),qa.employeeId,JSON.stringify(this.team.snapshot(qa.employeeId,undefined,input.projectId)),
+          assignee.teamId ?? null,input.operationId ?? null,requestDigest,scope.requireOwnerReview ? 1 : 0,input.correlationId ?? reportId,input.parentRequestId ?? null);
+      return { status:'queued' as const,reportId,where,branch:branch ?? null,leadEmployeeId:assignee.employeeId,
+        qaEmployeeId:qa.employeeId,teamId:assignee.teamId ?? null };
     });
   }
 
-  // Where secretary work runs, decided before the agent starts because its working directory cannot change later.
-  // The secretary has already judged whether the work belongs to an existing session. Work that does carries on where
-  // that session lives, uncommitted changes included, since they are that session's. New work shares the project
-  // directory only when it is clean, on the default branch and nobody else is in it; otherwise it gets its own worktree
-  // cut from the default branch, so it neither sees nor disturbs what is going on there. `base` set: a new worktree
-  // from that commit. `checkout` set: an existing linked worktree of the project.
+  private editorialProject(projectId:string) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM projects p JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
+      WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.department='operations' AND d.stopped_at IS NULL`).get(this.owner,projectId));
+  }
+
+  /** A prototype is a child of one reserved exploration attempt, even while its receipt is being recovered. */
+  private prototypeParent(scope:Pick<Scope,'parentExplorationId'|'projectId'|'goal'|'check'|'employeeId'|'editorial'|'continuation'>,operationId?:string|null) {
+    if (!scope.parentExplorationId) return true;
+    if (!operationId) return false;
+    const run=this.db.prepare(`SELECT x.spec,x.deadline,r.amount FROM idea_explorations x
+      JOIN ideas i ON i.owner_id=x.owner_id AND i.id=x.idea_id
+      JOIN projects p ON p.owner_id=x.owner_id AND p.id=x.project_id
+      JOIN project_department pd ON pd.owner_id=p.owner_id AND pd.project_id=p.id
+      JOIN responsibilities auth ON auth.owner_id=p.owner_id AND auth.project_id=p.id
+      JOIN idea_exploration_attempts a ON a.exploration_id=x.id AND a.owner_id=x.owner_id
+      JOIN dispatches d ON d.id=a.dispatch_id
+      JOIN reservations r ON r.dispatch_id=d.id
+      WHERE x.owner_id=? AND x.id=? AND x.stopped_at IS NULL AND x.finished_at IS NULL AND x.deadline>?
+        AND i.version=x.idea_version AND i.state IN ('triaged','proposed')
+        AND p.state='active' AND pd.department='lab' AND pd.stopped_at IS NULL
+        AND auth.charter_revision=x.charter_revision AND auth.generation=x.responsibility_generation
+        AND NOT EXISTS(SELECT 1 FROM responsibility_transfers t WHERE t.owner_id=p.owner_id AND t.project_id=p.id AND t.state='pending')
+        AND a.stage='prototype' AND a.generation=x.version AND d.operation_id=?
+        AND d.state IN ('running','unknown') AND d.stop_requested_at IS NULL AND r.state IN ('held','pending_reconciliation')
+        AND EXISTS(SELECT 1 FROM goals g WHERE g.owner_id=x.owner_id AND g.project_id=x.project_id AND g.id=x.goal_id
+          AND g.version=1 AND g.state='active' AND json_extract(g.criteria,'$.explorationId')=x.id)
+        AND EXISTS(SELECT 1 FROM open_commitments c WHERE c.owner_id=x.owner_id AND c.project_id=x.project_id AND c.id=x.commitment_id)
+        AND EXISTS(SELECT 1 FROM work_requests w WHERE w.owner_id=x.owner_id AND w.project_id=x.project_id AND w.id=x.work_request_id
+          AND w.response='accepted' AND w.cancelled_at IS NULL AND w.expired_at IS NULL)`)
+      .get(this.owner,scope.parentExplorationId,this.now(),operationId);
+    if (!run) return false;
+    const prototype=(JSON.parse(String(run.spec)) as {prototype?:{projectId:string;goal:string;check:string;employeeId?:string;maxUnits:number}}).prototype;
+    return Boolean(prototype && scope.projectId === prototype.projectId && scope.goal === prototype.goal && scope.check === prototype.check
+      && (!prototype.employeeId || scope.employeeId === prototype.employeeId) && !scope.editorial
+      && (scope.continuation?.maxAttempts ?? 1)<=prototype.maxUnits && Number(run.amount)>=prototype.maxUnits
+      && (!scope.continuation || scope.continuation.expiresAt<=Number(run.deadline)));
+  }
+
   private async placement(input: z.infer<typeof dispatchInput>, root: string):
     Promise<{ base?: string; from?: string; checkout?: string; why: string }> {
     const top = await worktreeBase(root);
@@ -280,11 +373,18 @@ export class EngineeringDelivery {
       || scope.continuation.expiresAt > this.now() + continuationWindowMs)) throw new Error('持续授权应在未来七天内到期');
     return this.governance.departmentTransaction(() => {
       if (!this.db.prepare("SELECT 1 FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner, scope.projectId)) return false;
-      if (scope.employeeId && this.team.employee(scope.employeeId)?.department !== 'engineering') return false;
-      if (scope.editorial && (!scope.employeeId || this.team.employee(scope.editorial.employeeId)?.department !== 'operations'
-        || !this.db.prepare(`SELECT 1 FROM projects p JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
-          WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.department='operations' AND d.stopped_at IS NULL`)
-          .get(this.owner,scope.editorial.projectId))) return false;
+      const engineer = this.team.resolveRecipient({ employeeId:scope.employeeId,teamId:scope.teamId,role:'engineer' });
+      if (engineer.status !== 'resolved') return false;
+      const qa = this.team.resolveRecipient({ employeeId:scope.qaEmployeeId,role:'qa',excludeEmployeeIds:[engineer.employeeId] });
+      if (qa.status !== 'resolved') return false;
+      if (scope.editorial) {
+        if (!this.editorialProject(scope.editorial.projectId)) return false;
+        const editor = this.team.resolveRecipient({ employeeId:scope.editorial.employeeId,teamId:scope.editorial.teamId,role:'editor' });
+        if (editor.status !== 'resolved') return false;
+        const reviewer = this.team.resolveRecipient({ employeeId:scope.editorial.reviewerEmployeeId,role:'reviewer',excludeEmployeeIds:[editor.employeeId] });
+        if (reviewer.status !== 'resolved') return false;
+        scope.editorial = { ...scope.editorial,employeeId:editor.employeeId,reviewerEmployeeId:reviewer.employeeId };
+      }
       return this.configure(scope);
     });
   }
@@ -303,7 +403,7 @@ export class EngineeringDelivery {
     // engineering_delivery until the matching Owner choice is applied by authorize().
     const reportId = 'scope-' + randomUUID();
     const assignee = scope.employeeId && this.team.employee(scope.employeeId)?.name;
-    const editorial = scope.editorial ? '人工验收后交给' + this.team.employee(scope.editorial.employeeId)?.name
+    const editorial = scope.editorial?.employeeId ? (scope.requireOwnerReview === false ? '独立QA验收后交给' : '人工验收后交给') + this.team.employee(scope.editorial.employeeId)?.name
       + '为运营项目 ' + scope.editorial.projectId + ' 写初稿并独立审稿。' : '';
     const recorded = this.governance.reportFromDepartment(this.owner, { reportId, projectId: scope.projectId, department: 'engineering',
       kind: 'decision', factKey: scope.baseCommit ? reportId : 'engineering-scope', causationId: reportId, evidenceRefs: [reportId], createdAt: this.now(), urgency: 'now',
@@ -326,19 +426,26 @@ export class EngineeringDelivery {
     return parsed.success ? parsed.data : null;
   }
 
-  private employeeSnapshot(employeeId: string | null) {
-    return employeeId ? this.team.snapshot(employeeId,this.config.defaultRuntime?.() ?? this.agent()?.kind) : null;
+  private employeeSnapshot(employeeId: string | null, projectId?:string) {
+    return employeeId ? this.team.snapshot(employeeId,this.config.defaultRuntime?.() ?? this.agent()?.kind,projectId) : null;
   }
 
   private editorSnapshot(scope: Scope) {
-    return scope.editorial ? this.team.snapshot(scope.editorial.employeeId,this.config.defaultWriterRuntime?.()) : null;
+    return scope.editorial?.employeeId ? this.team.snapshot(scope.editorial.employeeId,this.config.defaultWriterRuntime?.(),scope.editorial.projectId) : null;
   }
 
   offer(project: string, report: string, spec: Scope) {
+    const engineer = this.team.resolveRecipient({ employeeId:spec.employeeId,teamId:spec.teamId,role:'engineer' });
+    if (engineer.status !== 'resolved') throw new Error('工程负责员工不可接单');
+    const qa = this.team.resolveRecipient({ employeeId:spec.qaEmployeeId,role:'qa',excludeEmployeeIds:[engineer.employeeId] });
+    if (qa.status !== 'resolved') throw new Error('找不到独立QA员工');
     this.db.prepare(`INSERT INTO engineering_delivery
-      (owner_id,report_id,project_id,project_version,goal,state,employee_id,employee_snapshot,editor_snapshot)
-      VALUES (?,?,?,0,?,'offered',?,?,?)`).run(this.owner, report, project, JSON.stringify(spec), spec.employeeId ?? null,
-        JSON.stringify(this.employeeSnapshot(spec.employeeId ?? null)), JSON.stringify(this.editorSnapshot(spec)));
+      (owner_id,report_id,project_id,project_version,goal,state,employee_id,employee_snapshot,editor_snapshot,qa_employee_id,qa_snapshot,
+      team_id,owner_review_required,correlation_id,parent_request_id)
+      VALUES (?,?,?,0,?,'offered',?,?,?,?,?,?,?,?,?)`).run(this.owner,report,project,JSON.stringify(spec),engineer.employeeId,
+        JSON.stringify(this.employeeSnapshot(engineer.employeeId,project)),JSON.stringify(this.editorSnapshot(spec)),qa.employeeId,
+        JSON.stringify(this.team.snapshot(qa.employeeId,undefined,project)),engineer.teamId ?? null,
+        (spec.requireOwnerReview ?? Boolean(spec.employeeId)) ? 1 : 0,spec.correlationId ?? report,spec.parentRequestId ?? null);
   }
 
   private compatibleVersion(job: Job, version: number, current: number) {
@@ -368,7 +475,7 @@ export class EngineeringDelivery {
       }
       if (!scope.baseCommit) this.db.prepare('INSERT INTO engineering_scopes VALUES (?,?,?) ON CONFLICT(owner_id,project_id) DO UPDATE SET spec=excluded.spec')
         .run(this.owner, job.project_id, job.goal);
-      const employee = job.employee_snapshot ?? JSON.stringify(this.employeeSnapshot(job.employee_id));
+      const employee = job.employee_snapshot ?? JSON.stringify(this.employeeSnapshot(job.employee_id,job.project_id));
       const editor = job.editor_snapshot ?? JSON.stringify(this.editorSnapshot(scope));
       this.db.prepare(`UPDATE engineering_delivery SET state='queued',project_version=?,employee_snapshot=?,editor_snapshot=?
         WHERE owner_id=? AND report_id=? AND state='offered'`).run(version,employee,editor,this.owner,report);
@@ -387,12 +494,14 @@ export class EngineeringDelivery {
   // started, and while checking what an interrupted call left, only pausing or stopping the project, moving it to
   // another department or replacing the goal ends the work: unrelated project edits and expiry do not discard it.
   private eligible(job: Job, phase: 'dispatch' | 'execution' = 'dispatch') {
+    if (this.db.prepare('SELECT cancel_requested_at FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(this.owner,job.report_id)?.cancel_requested_at != null) throw new Error('本委托已取消，停止后续执行');
     const project = this.db.prepare(`SELECT p.workspace,p.version FROM projects p LEFT JOIN project_department d
       ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
       AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
     if (!project || (!JSON.parse(job.goal).baseCommit && !job.requested_session && JSON.stringify(this.spec(job.project_id)) !== job.goal)
       || (phase === 'dispatch' && !this.compatibleVersion(job,job.project_version,Number(project.version)))) throw new Error('项目版本、研发目标或部门已变化');
     const scope = engineeringScope.parse(JSON.parse(job.goal));
+    if (!this.prototypeParent(scope,job.operation_id)) throw new Error('父探索已暂停、结束、版本变化或预算不再保留，停止原型执行');
     if (phase === 'dispatch' && scope.continuation && scope.continuation.expiresAt <= this.now())
       throw new Error('本次持续授权已到期，需要重新确认范围');
     return String(project.workspace);
@@ -400,7 +509,7 @@ export class EngineeringDelivery {
 
   private finish(job: Job, state: 'done' | 'blocked' | 'unverified' | 'unknown_start', detail: string) {
     const employee = job.employee_id && this.team.employee(job.employee_id);
-    const waiting = employee && (job.attempt_count > 0 || JSON.parse(job.goal).editorial) && (state === 'done' || state === 'unverified');
+    const waiting = employee && job.owner_review_required && (job.attempt_count > 0 || JSON.parse(job.goal).editorial) && (state === 'done' || state === 'unverified');
     const summary = employee ? employee.name + ' · ' + (waiting ? '提交 Owner 评审。' : '') + detail : detail;
     this.governance.departmentTransaction(() => {
       if (!this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?
@@ -410,17 +519,58 @@ export class EngineeringDelivery {
         causationId: job.report_id, urgency: 'digest', evidenceRefs: [job.report_id], summary: summary.slice(0, 1000), createdAt: this.now() });
       this.db.prepare('UPDATE engineering_delivery SET retry_at=NULL,wait_reason=NULL,state=?,finished_at=?,detail=? WHERE owner_id=? AND report_id=?')
         .run(waiting ? 'review' : state, this.now(), summary.slice(0,1000), this.owner, job.report_id);
+      if (!job.attempt_count && state !== 'unknown_start') this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1 WHERE owner_id=? AND report_id=?').run(this.owner,job.report_id);
     });
   }
 
-  review(raw: unknown) {
-    const { reportId, attempt, accepted, note } = z.strictObject({ reportId: id, attempt: z.number().int().positive().default(1), accepted: z.boolean(),
-      note: z.string().trim().max(500) }).parse(raw);
+  private reviewTarget(input:z.infer<typeof engineeringReviewInput>) {
+    const job = this.db.prepare("SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=? AND state='review' AND cancel_requested_at IS NULL")
+      .get(this.owner,input.reportId,input.attempt) as Job|undefined;
+    if (!job || !job.artifact_digest || (input.expectedArtifactDigest && job.artifact_digest !== input.expectedArtifactDigest)) return null;
+    const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?').get(this.owner,job.project_id);
+    if (!project) return null;
+    const scope = engineeringScope.parse(JSON.parse(job.goal));
+    return { job,workspace:job.worktree ?? scope.checkout ?? String(project.workspace) };
+  }
+
+  private staleReview(job:Job) {
+    this.governance.departmentTransaction(() => {
+      const changed = this.db.prepare("UPDATE engineering_delivery SET state='returned',detail='受检工作树已变化，旧验收结论失效；由原作者核对后续办。' WHERE owner_id=? AND report_id=? AND attempt=? AND state='review'")
+        .run(this.owner,job.report_id,job.attempt).changes;
+      if (!changed) return;
+      this.db.prepare("UPDATE engineering_editorial_handoffs SET material_state='stale' WHERE owner_id=? AND report_id=?").run(this.owner,job.report_id);
+      this.governance.reportFromDepartment(this.owner,{reportId:receiptId('stale-review',job),projectId:job.project_id,department:'engineering',kind:'blocked',
+        factKey:'delivery-'+job.report_id,causationId:job.report_id,evidenceRefs:[job.report_id],urgency:'now',createdAt:this.now(),
+        summary:'工程受检工作树已变化，旧版本的验收操作未生效，原作者需核对后续办。'});
+    });
+    return false;
+  }
+
+  async reviewVerified(raw:unknown) {
+    const input=engineeringReviewInput.parse(raw), target=this.reviewTarget(input);
+    if (!target) return false;
+    const actual=await engineeringArtifactDigest(target.workspace,undefined,JSON.parse(target.job.artifact_exclusions ?? '[]')).catch(()=>null);
+    if (!actual || actual !== target.job.artifact_digest) return this.staleReview(target.job);
+    return this.applyReview(input,actual);
+  }
+
+  // Retained for existing synchronous integrations; it has the same content-version gate.
+  review(raw:unknown) {
+    const input=engineeringReviewInput.parse(raw), target=this.reviewTarget(input);
+    if (!target) return false;
+    let actual:string|null;
+    try { actual=engineeringArtifactDigestSync(target.workspace,JSON.parse(target.job.artifact_exclusions ?? '[]')); } catch { actual=null; }
+    if (!actual || actual !== target.job.artifact_digest) return this.staleReview(target.job);
+    return this.applyReview(input,actual);
+  }
+
+  private applyReview(input:z.infer<typeof engineeringReviewInput>,verifiedDigest:string) {
+    const {reportId,attempt,accepted,note,expectedArtifactDigest}=input;
     if (!accepted && !note) return false;
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare("SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state='review' AND attempt=?")
         .get(this.owner,reportId,attempt) as Job | undefined;
-      if (!job) return false;
+      if (!job || job.artifact_digest !== verifiedDigest || (expectedArtifactDigest && job.artifact_digest !== expectedArtifactDigest)) return false;
       const scope = engineeringScope.parse(JSON.parse(job.goal));
       const name = this.team.employee(job.employee_id!)?.name;
       const summary = name + ' · 「' + scope.goal + '」' + (accepted ? '已由 Owner 验收。' : '退回修改。') + note;
@@ -435,9 +585,16 @@ export class EngineeringDelivery {
   }
 
   confirmStopped(raw: unknown) {
-    const { reportId, attempt } = z.strictObject({ reportId: id, attempt: z.number().int().positive() }).parse(raw);
-    return Boolean(this.db.prepare(`UPDATE engineering_delivery SET exit_confirmed=1,state='interrupted'
-      WHERE owner_id=? AND report_id=? AND attempt=? AND state='unknown_start'`).run(this.owner,reportId,attempt).changes);
+    const { reportId,attempt } = z.strictObject({ reportId:id,attempt:z.number().int().positive() }).parse(raw);
+    if (this.controllers.has(reportId)) return false;
+    return this.governance.departmentTransaction(() => {
+      const qa = this.db.prepare(`UPDATE engineering_qa_requests SET state='blocked',finished_at=?
+        WHERE owner_id=? AND report_id=? AND attempt=? AND state IN ('unknown','draining')`).run(this.now(),this.owner,reportId,attempt).changes;
+      const changed = this.db.prepare(`UPDATE engineering_delivery SET exit_confirmed=1,
+        state=CASE WHEN cancel_requested_at IS NULL THEN 'interrupted' ELSE 'cancelled' END
+        WHERE owner_id=? AND report_id=? AND attempt=? AND state IN ('unknown_start','draining')`).run(this.owner,reportId,attempt).changes;
+      return Boolean(qa || changed);
+    });
   }
 
   resume(raw: unknown) {
@@ -446,11 +603,14 @@ export class EngineeringDelivery {
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?
         AND state='returned' AND exit_confirmed=1 AND employee_id IS NOT NULL`).get(this.owner, reportId, attempt) as Job | undefined;
-      if (!job) return false;
+      if (!job || this.db.prepare("SELECT 1 FROM engineering_qa_requests WHERE owner_id=? AND report_id=? AND state IN ('queued','running','draining','unknown')").get(this.owner,reportId)) return false;
       try { this.eligible(job); } catch { return false; }
+      const scope=engineeringScope.parse(JSON.parse(job.goal));
+      if (scope.parentExplorationId && job.attempt_count>=maxAttempts(scope)) return false;
       this.db.prepare(`INSERT INTO engineering_attempt_history
         SELECT owner_id,report_id,attempt,actual_runtime,detail,evidence,checkout,finished_at FROM engineering_delivery
         WHERE owner_id=? AND report_id=?`).run(this.owner, reportId);
+      this.db.prepare("UPDATE engineering_editorial_handoffs SET material_state='stale' WHERE owner_id=? AND report_id=?").run(this.owner,reportId);
       this.db.prepare(`UPDATE engineering_delivery SET state='queued',attempt=attempt+1,requested_runtime=?,
         exit_confirmed=0,actual_runtime=NULL,checkout=NULL,evidence=NULL,finished_at=NULL
         WHERE owner_id=? AND report_id=?`).run(runtime, this.owner, reportId);
@@ -476,34 +636,184 @@ export class EngineeringDelivery {
   private recordEvidence(job: Job, result: { passed: boolean; output: string }, phase: 'before_execution' | 'after_execution' | 'recovery') {
     const evidence = { ...result, output: result.output.slice(-2500), phase, observedAt: this.now(),
       attempt: job.attempt_count, checkDigest: job.check_digest };
-    this.db.prepare('UPDATE engineering_delivery SET evidence=? WHERE owner_id=? AND report_id=?')
-      .run(JSON.stringify(evidence), this.owner, job.report_id);
+    this.db.prepare('UPDATE engineering_delivery SET evidence=? WHERE owner_id=? AND report_id=? AND attempt=? AND cancel_requested_at IS NULL')
+      .run(JSON.stringify(evidence),this.owner,job.report_id,job.attempt);
     if (phase !== 'before_execution' && job.attempt_count > 0) this.db.prepare(`UPDATE engineering_delivery_attempts
       SET state=?,evidence=?,finished_at=? WHERE owner_id=? AND report_id=? AND attempt=?`)
       .run(result.passed ? 'verified' : 'failed_check', JSON.stringify(evidence), this.now(), this.owner, job.report_id, job.attempt_count);
     return evidence;
   }
 
+  private artifactExclusions(job:Job,workspace:string) {
+    if (job.artifact_exclusions != null) return JSON.parse(job.artifact_exclusions) as string[];
+    const editorial=engineeringScope.parse(JSON.parse(job.goal)).editorial;
+    const target=editorial && this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?').get(this.owner,editorial.projectId);
+    const path=target ? relativePath(resolve(workspace),resolve(String(target.workspace),'drafts')) : null;
+    const exclusions=path && !path.startsWith('..'+sep) && path !== '..' && !path.startsWith(sep) ? [path.split(sep).join('/')] : [];
+    job.artifact_exclusions=JSON.stringify(exclusions);
+    this.db.prepare('UPDATE engineering_delivery SET artifact_exclusions=? WHERE owner_id=? AND report_id=? AND artifact_exclusions IS NULL')
+      .run(job.artifact_exclusions,this.owner,job.report_id);
+    return exclusions;
+  }
+
   private async verifiedCheck(job: Job, scope: Scope, workspace: string, signal?: AbortSignal,
     phase: 'dispatch' | 'execution' = 'execution') {
-    this.eligible(job, phase);
-    const file = join(workspace, scope.check!);
-    if (!job.check_digest || await digest(file).catch(() => null) !== job.check_digest)
+    this.eligible(job,phase);
+    if (!job.check_digest || await digest(join(workspace,scope.check!)).catch(() => null) !== job.check_digest)
       throw new Error(`验收文件 ${scope.check} 被改动或删除了，结果不能作数。`);
-    const result = await this.check(workspace, scope.check!, signal);
-    signal?.throwIfAborted();
-    this.eligible(job, phase);
-    if (await digest(file).catch(() => null) !== job.check_digest)
-      throw new Error(`验收文件 ${scope.check} 被改动或删除了，结果不能作数。`);
-    this.eligible(job, phase);
-    return result;
+    const savedQA = job.qa_snapshot ? JSON.parse(job.qa_snapshot) as EmployeeSnapshot : null;
+    const qa = savedQA ? { ...savedQA,memories:this.team.memories.recall(savedQA.id,job.project_id) } : null;
+    if (!qa || !job.employee_id || qa.id === job.employee_id) throw new Error('缺少与作者独立的具名QA');
+    const artifactDigest = await engineeringArtifactDigest(workspace,signal,this.artifactExclusions(job,workspace));
+    const requestId = 'qa-' + randomUUID();
+    const context:EngineeringQAContext = { employeeId:qa.id,authorEmployeeId:job.employee_id,snapshot:qa,requestId,
+      reportId:job.report_id,attempt:job.attempt,artifactDigest,sessionId:null,permissions:'verify_only' };
+    this.db.prepare(`INSERT INTO engineering_qa_requests
+      (owner_id,request_id,report_id,attempt,employee_id,snapshot,workspace,check_path,check_digest,artifact_digest,state,context,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,'running',?,?)`).run(this.owner,requestId,job.report_id,job.attempt,qa.id,JSON.stringify(qa),workspace,
+        scope.check!,job.check_digest,artifactDigest,JSON.stringify(context),this.now());
+    return this.runQA(requestId,job,scope.check!,workspace,job.check_digest,context,signal,phase);
+  }
+
+  private async runQA(requestId:string,job:Job,check:string,workspace:string,checkDigest:string,context:EngineeringQAContext,
+    signal?:AbortSignal,phase:'dispatch'|'execution'='execution') {
+    try {
+      this.eligible(job,phase);
+      if (await digest(join(workspace,check)).catch(() => null) !== checkDigest
+        || await engineeringArtifactDigest(workspace,signal,this.artifactExclusions(job,workspace)) !== context.artifactDigest) throw new Error('QA受检版本已变化');
+      const result = await this.check(workspace,check,signal,context);
+      signal?.throwIfAborted();
+      this.eligible(job,phase);
+      if (await digest(join(workspace,check)).catch(() => null) !== checkDigest
+        || await engineeringArtifactDigest(workspace,signal,this.artifactExclusions(job,workspace)) !== context.artifactDigest) throw new Error('QA期间受检版本已变化，旧结论失效');
+      const evidence = { ...result,output:result.output.slice(-2500),qaEmployeeId:context.employeeId,authorEmployeeId:context.authorEmployeeId,
+        qaRequestId:requestId,artifactDigest:context.artifactDigest,reviewRound:job.attempt,checkDigest,context };
+      this.db.prepare('UPDATE engineering_qa_requests SET state=?,evidence=?,finished_at=? WHERE owner_id=? AND request_id=?')
+        .run(result.passed ? 'passed' : 'failed',JSON.stringify(evidence),this.now(),this.owner,requestId);
+      return evidence;
+    } catch (error) {
+      const cancelled = this.db.prepare('SELECT cancel_requested_at FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(this.owner,job.report_id)?.cancel_requested_at != null;
+      this.db.prepare('UPDATE engineering_qa_requests SET state=?,evidence=?,finished_at=? WHERE owner_id=? AND request_id=?')
+        .run(cancelled ? 'cancelled' : signal?.aborted ? 'unknown' : 'stale',JSON.stringify({ reason:String((error as Error).message ?? error) }),this.now(),this.owner,requestId);
+      throw error;
+    }
+  }
+
+  async requestQA(raw:unknown) {
+    const input = qaRequestInput.parse(raw);
+    const requestDigest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+    if (input.operationId) {
+      const old = this.db.prepare('SELECT request_id,request_digest,employee_id,state FROM engineering_qa_requests WHERE owner_id=? AND operation_id=?').get(this.owner,input.operationId);
+      if (old) return old.request_digest === requestDigest ? { status:'queued' as const,requestId:String(old.request_id),qaEmployeeId:String(old.employee_id),state:String(old.state),duplicate:true }
+        : { status:'denied' as const,reason:'operation_payload_conflict' };
+    }
+    const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?
+      AND state IN ('done','review','blocked','unverified','returned') AND cancel_requested_at IS NULL`).get(this.owner,input.reportId,input.attempt) as Job|undefined;
+    if (!job || !job.employee_id) return { status:'denied' as const,reason:'delivery_not_reviewable' };
+    const assigned = this.team.resolveRecipient({ employeeId:input.employeeId,teamId:input.teamId,role:'qa',excludeEmployeeIds:[job.employee_id] });
+    if (assigned.status !== 'resolved') return assigned;
+    const scope = engineeringScope.parse(JSON.parse(job.goal));
+    const check = input.check ?? scope.check;
+    if (!check) return { status:'denied' as const,reason:'check_required' };
+    let workspace:string;
+    try { const root = this.eligible(job,'execution'); workspace = job.worktree ?? scope.checkout ?? root;
+      if (workspace !== root) await prepareWorktree(root,workspace,'',false);
+    } catch { return { status:'denied' as const,reason:'delivery_workspace_not_available' }; }
+    const artifactDigest = await engineeringArtifactDigest(workspace,undefined,this.artifactExclusions(job,workspace));
+    if (input.expectedArtifactDigest && input.expectedArtifactDigest !== artifactDigest) return { status:'denied' as const,reason:'artifact_version_changed' };
+    const checkDigest = await digest(join(workspace,check)).catch(() => null);
+    if (!checkDigest) return { status:'denied' as const,reason:'check_not_found' };
+    if (check === scope.check && job.check_digest && job.check_digest !== checkDigest) return { status:'denied' as const,reason:'approved_check_changed' };
+    const requestId = 'qa-' + randomUUID();
+    const snapshot = this.team.snapshot(assigned.employeeId,undefined,job.project_id)!;
+    const context:EngineeringQAContext = { employeeId:assigned.employeeId,authorEmployeeId:job.employee_id,snapshot,requestId,
+      reportId:job.report_id,attempt:job.attempt,artifactDigest,sessionId:null,permissions:'verify_only' };
+    return this.governance.departmentTransaction(() => {
+      if (input.operationId) {
+        const old=this.db.prepare('SELECT request_id,request_digest,employee_id FROM engineering_qa_requests WHERE owner_id=? AND operation_id=?').get(this.owner,input.operationId);
+        if (old) return old.request_digest === requestDigest ? {status:'queued' as const,requestId:String(old.request_id),qaEmployeeId:String(old.employee_id),duplicate:true}
+          : {status:'denied' as const,reason:'operation_payload_conflict'};
+      }
+      if (!this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=? AND cancel_requested_at IS NULL
+        AND state IN ('done','review','blocked','unverified','returned')`).get(this.owner,job.report_id,job.attempt)) return {status:'denied' as const,reason:'delivery_not_reviewable'};
+      const current=this.team.resolveRecipient({employeeId:assigned.employeeId,teamId:assigned.teamId,role:'qa',excludeEmployeeIds:[job.employee_id!]});
+      if (current.status !== 'resolved') return current;
+    this.db.prepare(`INSERT INTO engineering_qa_requests
+      (owner_id,request_id,report_id,attempt,employee_id,team_id,snapshot,workspace,check_path,check_digest,artifact_digest,state,context,created_at,operation_id,request_digest)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)`).run(this.owner,requestId,job.report_id,job.attempt,assigned.employeeId,assigned.teamId ?? null,
+        JSON.stringify(snapshot),workspace,check,checkDigest,artifactDigest,JSON.stringify(context),this.now(),input.operationId ?? null,requestDigest);
+      return {status:'queued' as const,requestId,qaEmployeeId:assigned.employeeId,leadEmployeeId:job.employee_id,artifactDigest};
+    });
+  }
+
+  private async nextQA(signal?:AbortSignal) {
+    const request = this.db.prepare("SELECT * FROM engineering_qa_requests WHERE owner_id=? AND state='queued' ORDER BY created_at,rowid LIMIT 1").get(this.owner);
+    if (!request || this.controllers.has(String(request.report_id))) return false;
+    const job = this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=? AND cancel_requested_at IS NULL')
+      .get(this.owner,request.report_id,request.attempt) as Job|undefined;
+    if (!job || ['queued','running','interrupted','awaiting_worker'].includes(job.state)) {
+      this.db.prepare("UPDATE engineering_qa_requests SET state='stale',finished_at=? WHERE owner_id=? AND request_id=?").run(this.now(),this.owner,request.request_id);
+      return true;
+    }
+    if (!this.db.prepare("UPDATE engineering_qa_requests SET state='running' WHERE owner_id=? AND request_id=? AND state='queued'")
+      .run(this.owner,request.request_id).changes) return false;
+    const stopped = new AbortController();
+    this.controllers.set(job.report_id,stopped);
+    try {
+      const context = JSON.parse(String(request.context)) as EngineeringQAContext;
+      context.snapshot = { ...context.snapshot,memories:this.team.memories.recall(context.employeeId,job.project_id) };
+      this.db.prepare('UPDATE engineering_qa_requests SET context=? WHERE owner_id=? AND request_id=?').run(JSON.stringify(context),this.owner,request.request_id);
+      const result = await this.runQA(String(request.request_id),job,String(request.check_path),String(request.workspace),String(request.check_digest),
+        context,signal ? AbortSignal.any([signal,stopped.signal]) : stopped.signal);
+      this.recordEvidence(job,result,'recovery');
+      const state = result.passed ? (job.owner_review_required ? 'review' : 'done') : 'returned';
+      this.governance.departmentTransaction(() => {
+        const current = this.db.prepare('SELECT attempt,cancel_requested_at FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(this.owner,job.report_id);
+        if (!current || current.attempt !== job.attempt || current.cancel_requested_at != null) return;
+        this.db.prepare('UPDATE engineering_delivery SET state=?,artifact_digest=?,detail=?,finished_at=? WHERE owner_id=? AND report_id=?')
+          .run(state,result.artifactDigest,result.passed ? '独立QA通过' : '独立QA未通过，退回原作者继续',this.now(),this.owner,job.report_id);
+        this.db.prepare("UPDATE engineering_editorial_handoffs SET material_state='stale' WHERE owner_id=? AND report_id=? AND source_digest IS NOT ?").run(this.owner,job.report_id,result.artifactDigest);
+        this.governance.reportFromDepartment(this.owner,{ reportId:String(request.request_id),projectId:job.project_id,department:'engineering',
+          kind:state === 'done' ? 'result' : state === 'review' ? 'review' : 'blocked',factKey:'delivery-'+job.report_id,causationId:job.report_id,
+          evidenceRefs:[job.report_id,String(request.request_id)],urgency:'digest',createdAt:this.now(),
+          summary:result.passed ? '具名QA已复核当前交付版本。' : '具名QA复核未通过，原工程师继续负责修复。' });
+      });
+    } catch { /* The immutable QA request records stale/unknown evidence; do not replay the author. */ }
+    finally {
+      this.controllers.delete(job.report_id);
+      this.confirmLocalCancellation(job);
+    }
+    return true;
+  }
+
+  cancel(raw:unknown) {
+    const input = z.strictObject({ reportId:id,attempt:z.number().int().positive(),note:z.string().trim().max(500).optional() }).parse(raw);
+    const job = this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?').get(this.owner,input.reportId,input.attempt) as Job|undefined;
+    if (!job) return false;
+    if (job.cancel_requested_at != null) return true;
+    const inFlight = this.controllers.has(job.report_id) || ['running','interrupted','unknown_start','awaiting_worker','draining'].includes(job.state);
+    this.governance.departmentTransaction(() => {
+      this.db.prepare('UPDATE engineering_delivery SET cancel_requested_at=?,state=?,exit_confirmed=?,retry_at=NULL,wait_reason=?,detail=? WHERE owner_id=? AND report_id=?')
+        .run(this.now(),inFlight ? 'draining' : 'cancelled',inFlight ? 0 : 1,'cancelled',input.note ?? 'Owner取消本委托',this.owner,job.report_id);
+      this.db.prepare("UPDATE engineering_qa_requests SET state=CASE WHEN state='running' THEN 'draining' ELSE 'cancelled' END,finished_at=? WHERE owner_id=? AND report_id=? AND state IN ('queued','running')")
+        .run(this.now(),this.owner,job.report_id);
+    });
+    this.controllers.get(job.report_id)?.abort(new Error('Owner取消本委托'));
+    return true;
+  }
+
+  private confirmLocalCancellation(job:Job) {
+    this.db.prepare("UPDATE engineering_delivery SET state='cancelled',exit_confirmed=1,finished_at=? WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NOT NULL AND state='draining'")
+      .run(this.now(),this.owner,job.report_id);
   }
 
   private async recordArtifact(job: Job, scope: Scope, workspace: string) {
-    if (!scope.baseCommit) return;
-    const artifact = await engineeringArtifact(workspace,scope.baseCommit);
-    this.db.prepare('UPDATE engineering_delivery SET artifact_summary=? WHERE owner_id=? AND report_id=? AND attempt=?')
-      .run(artifact,this.owner,job.report_id,job.attempt);
+    const artifactDigest = await engineeringArtifactDigest(workspace,undefined,this.artifactExclusions(job,workspace));
+    const artifact = scope.baseCommit ? await engineeringArtifact(workspace,scope.baseCommit) : null;
+    this.db.prepare('UPDATE engineering_delivery SET artifact_summary=?,artifact_digest=? WHERE owner_id=? AND report_id=? AND attempt=?')
+      .run(artifact,artifactDigest,this.owner,job.report_id,job.attempt);
+    this.db.prepare("UPDATE engineering_editorial_handoffs SET material_state='stale' WHERE owner_id=? AND report_id=? AND (source_attempt!=? OR source_digest IS NOT ?)")
+      .run(this.owner,job.report_id,job.attempt,artifactDigest);
   }
 
   // An interrupted invocation is never replayed, even if its finite repair authorization has calls left.
@@ -531,10 +841,12 @@ export class EngineeringDelivery {
       : !completed ? 'Agent 未提供可识别的完成回执，不自动重复调用。'
       : scope.continuation ? `已用完本次授权的 ${maxAttempts(scope)} 次调用。` : '本次仅授权一次调用。';
     this.finish(job, 'blocked', `「${scope.goal}」验收没通过：${scope.check} 仍然失败。${reason}${note}\n${result.output.slice(-400)}`);
+    if ((scope.employeeId || job.requested_session) && completed && !recover) this.db.prepare("UPDATE engineering_delivery SET state='returned' WHERE owner_id=? AND report_id=? AND state='blocked'").run(this.owner,job.report_id);
   }
 
   async next(signal?: AbortSignal) {
-    if (this.active.size >= 2 || signal?.aborted) return false;
+    if (this.controllers.size >= 2 || signal?.aborted) return false;
+    if (await this.nextQA(signal)) return true;
     const inFlight = [...this.active.values()];
     const query = `SELECT * FROM engineering_delivery WHERE owner_id=? AND (state IN ('queued','interrupted')
       OR (state IN ('awaiting_worker','awaiting_resource') AND retry_at<=?)
@@ -557,6 +869,9 @@ export class EngineeringDelivery {
 
   private async executeJob(job: Job, signal?: AbortSignal) {
     this.active.set(job.report_id,job);
+    const cancelled = new AbortController();
+    this.controllers.set(job.report_id,cancelled);
+    signal = signal ? AbortSignal.any([signal,cancelled.signal]) : cancelled.signal;
     let invoked = false;
     try {
       const recovering = ['interrupted','awaiting_worker'].includes(job.state);
@@ -596,8 +911,9 @@ export class EngineeringDelivery {
         await this.accept(job, scope, workspace, '上次调用被中断，以下是项目当前状态的验收结果。', signal, true);
         return true;
       }
-      if (job.attempt === 1 && job.attempt_count >= maxAttempts(scope)) throw new Error('已达到本次授权的 Agent 调用次数上限');
-      const employee: EmployeeSnapshot | null = job.employee_snapshot ? JSON.parse(job.employee_snapshot) : this.employeeSnapshot(job.employee_id);
+      if ((job.attempt === 1 || scope.parentExplorationId) && job.attempt_count >= maxAttempts(scope)) throw new Error('已达到本次授权的 Agent 调用次数上限');
+      const savedEmployee:EmployeeSnapshot|null = job.employee_snapshot ? JSON.parse(job.employee_snapshot) : this.employeeSnapshot(job.employee_id,job.project_id);
+      const employee = savedEmployee ? { ...savedEmployee,memories:this.team.memories.recall(savedEmployee.id,job.project_id) } : null;
       if (employee && !job.employee_snapshot) {
         this.db.prepare('UPDATE engineering_delivery SET employee_snapshot=? WHERE owner_id=? AND report_id=?')
           .run(JSON.stringify(employee),this.owner,job.report_id);
@@ -656,7 +972,7 @@ export class EngineeringDelivery {
       const sessionId = selection.mode === 'resume' ? selection.sessionId : null;
       if (sessionId !== null && !validSessionId(sessionId)) throw new Error('工程会话 ID 无效');
       const context = await engineeringContext(this.db, this.owner, job.project_id, workspace, selection, agent.kind,
-        this.previous(job), this.now(), signal);
+        this.previous(job), this.now(), signal, employee);
       const stopped = new AbortController();
       const executionSignal = signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal;
       let watcher: ReturnType<typeof setInterval> | undefined;
@@ -693,7 +1009,7 @@ export class EngineeringDelivery {
             try { this.eligible(job, 'execution'); } catch (error) { stopped.abort(error); }
           }, 100);
           const authorizedScope = job.attempt > 1 ? { ...scope, continuation: undefined } : scope;
-          const prompt = deliveryPrompt(authorizedScope, context, attempt) + (employee ? '\n接单员工：' + employee.name + '\n工作指令：' + employee.instructions : '') + handoff;
+          const prompt = deliveryPrompt(authorizedScope, context, attempt) + (employee ? '\n接单员工快照（只用于本次职责与适用记忆）：' + JSON.stringify(employee) : '') + handoff;
           return this.run(agent, workspace, prompt, executionSignal, record, { sessionId, cwd: sessionCwd, context,
             started: pid => {
               this.db.prepare(`UPDATE engineering_delivery SET actual_runtime=?,worker_pid=? WHERE owner_id=? AND report_id=?
@@ -733,6 +1049,8 @@ export class EngineeringDelivery {
       }
     } finally {
       this.active.delete(job.report_id);
+      this.controllers.delete(job.report_id);
+      this.confirmLocalCancellation(job);
     }
     return true;
   }
@@ -744,7 +1062,23 @@ export class EngineeringDelivery {
       const last = this.db.prepare(`SELECT * FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=?
         ORDER BY attempt DESC LIMIT 1`).get(this.owner, job.report_id);
       const scope = engineeringScope.parse(JSON.parse(job.goal));
+      const dependencies = this.db.prepare(`SELECT h.draft_id AS draftId,h.project_id AS projectId,h.employee_id AS leadEmployeeId,
+        h.material_state AS materialState,j.state,j.stage,j.reason,a.reviewer_employee_id AS reviewerEmployeeId,
+        a.cancellation_state AS cancellationState,a.exit_confirmed AS exitConfirmed FROM engineering_editorial_handoffs h
+        JOIN operations_draft_jobs j ON j.owner_id=h.owner_id AND j.draft_id=h.draft_id
+        LEFT JOIN operations_draft_assignments a ON a.owner_id=h.owner_id AND a.draft_id=h.draft_id
+        WHERE h.owner_id=? AND h.report_id=?`).all(this.owner,job.report_id);
+      const pendingDependency = dependencies.find(item => item.cancellationState === 'draining' || item.cancellationState === 'unknown'
+        || (item.cancellationState !== 'cancelled' && item.state !== 'complete'));
+      const overallState = job.state !== 'done' ? job.state : pendingDependency ? 'waiting_dependency'
+        : scope.editorial && !dependencies.length ? 'waiting_handoff' : 'done';
       return { reportId: job.report_id, projectId: job.project_id, goal: scope.goal, state: job.state, attempts: job.attempt_count,
+        attempt:job.attempt,leadEmployeeId:job.employee_id,teamId:job.team_id,qaEmployeeId:job.qa_employee_id,
+        artifactDigest:job.artifact_digest,requireOwnerReview:Boolean(job.owner_review_required),cancelRequestedAt:job.cancel_requested_at,
+        correlationId:job.correlation_id,parentRequestId:job.parent_request_id,overallState,dependencies,
+        qaRequests:this.db.prepare(`SELECT request_id AS requestId,employee_id AS employeeId,attempt,state,artifact_digest AS artifactDigest,
+          evidence,created_at AS createdAt,finished_at AS finishedAt FROM engineering_qa_requests WHERE owner_id=? AND report_id=? ORDER BY created_at DESC,rowid DESC LIMIT 10`)
+          .all(this.owner,job.report_id).map(({evidence,...row}) => ({...row,evidence:evidence ? JSON.parse(String(evidence)) : null})),
         reviewRound: job.attempt, maxAttempts: maxAttempts(scope), expiresAt: scope.continuation?.expiresAt ?? null, retryAt: job.retry_at,
         waitReason: job.wait_reason, evidence: job.evidence ? JSON.parse(job.evidence) : null,
         lastAttempt: last ? { attempt: Number(last.attempt), agent: String(last.agent), sessionId: last.session_id,

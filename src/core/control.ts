@@ -1,4 +1,5 @@
 import type { EngineeringDelivery } from './engineering-delivery.js';
+import type { IdeaExploration } from './idea-exploration.js';
 import type { RootProjects } from './project-roots.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -86,6 +87,7 @@ export function controlServer(governance: Governance, config: {
   discover?: (roots: string[], projects: string[]) => Promise<Discovery>;
   operations?: Operations;
   delivery?: EngineeringDelivery;
+  exploration?: IdeaExploration;
   rootProjects?: RootProjects;
   agents?: AgentRoster;
   hosts?: HostRegistry;
@@ -108,6 +110,10 @@ export function controlServer(governance: Governance, config: {
   const delivery = () => {
     if (!config.delivery) throw new RequestError(404, 'engineering_unavailable');
     return config.delivery;
+  };
+  const exploration = () => {
+    if (!config.exploration) throw new RequestError(404, 'lab_unavailable');
+    return config.exploration;
   };
   const hosts = () => {
     if (!config.hosts) throw new RequestError(404, 'hosts_unavailable');
@@ -261,9 +267,10 @@ export function controlServer(governance: Governance, config: {
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/secretary/messages') {
-        const data = await body(request) as { text?: unknown } | null;
-        const id = secretary().say(data?.text);
-        return id ? json(response, 200, { id, messages: secretary().messages() }) : json(response, 400, { error: 'empty_message' });
+        const data = z.strictObject({ text: z.string().min(1).max(4000), messageId: id.optional() }).parse(await body(request));
+        const messageId = secretary().say(data.text,data.messageId);
+        return messageId ? json(response, 200, { id: messageId, messages: secretary().messages() })
+          : data.text.trim() ? json(response,409,{ error: 'message_id_conflict' }) : json(response,400,{ error: 'empty_message' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/secretary/actions') {
         const message = secretary().decide(await body(request));
@@ -322,6 +329,69 @@ export function controlServer(governance: Governance, config: {
         }
         return json(response, 200, config.delivery.team.overview());
       }
+      if (request.method === 'POST' && url.pathname === '/v1/employees/status') {
+        const result = delivery().team.setStatus(await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/work-requests/transfer') {
+        const result = governance.transferWorkRequest(config.ownerId,await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && ['/v1/teams/default','/v1/employees/default'].includes(url.pathname)) {
+        const ok = url.pathname === '/v1/teams/default' ? delivery().team.setTeamDefault(await body(request))
+          : delivery().team.setRoleDefault(await body(request));
+        return json(response,ok ? 200 : 409,ok ? delivery().team.overview() : { error: 'team_default_conflict' });
+      }
+      const employeeMemory = /^\/v1\/employees\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/memory$/.exec(url.pathname);
+      if (request.method === 'GET' && employeeMemory) return json(response,200,{ records: delivery().team.memories.history(employeeMemory[1]!) });
+      if (request.method === 'POST' && url.pathname === '/v1/employees/memory') {
+        const result = delivery().team.memories.record(await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/employees/memory/withdraw') {
+        const ok = delivery().team.memories.withdraw(await body(request));
+        return json(response,ok ? 200 : 409,{ ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/dispatch') {
+        const result = await delivery().dispatch(await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/qa') {
+        const result = await delivery().requestQA(await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/cancel') {
+        const ok = delivery().cancel(await body(request));
+        return json(response,ok ? 200 : 409,{ ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/review') {
+        const result = await operations().requestReview(await body(request));
+        return json(response,result.status === 'denied' ? 409 : 200,result);
+      }
+      if (request.method === 'POST' && ['/v1/operations/cancel','/v1/operations/confirm-stopped'].includes(url.pathname)) {
+        const ok = url.pathname === '/v1/operations/cancel' ? operations().cancelDraft(await body(request))
+          : operations().confirmDraftStopped(await body(request));
+        return json(response,ok ? 200 : 409,{ ok });
+      }
+      if (request.method === 'GET' && url.pathname === '/v1/lab') return json(response,200,{
+        ideas: exploration().list(config.ownerId), policies: exploration().policies(config.ownerId) });
+      const ideaDetail = /^\/v1\/lab\/ideas\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.exec(url.pathname);
+      if (request.method === 'GET' && ideaDetail) {
+        const result = exploration().detail(config.ownerId,ideaDetail[1]!);
+        return json(response,result ? 200 : 404,result ?? { error: 'idea_not_found' });
+      }
+      if (request.method === 'POST' && url.pathname.startsWith('/v1/lab/')) {
+        const input = await body(request), owner = config.ownerId, lab = exploration();
+        const result = url.pathname === '/v1/lab/capture' ? lab.capture(owner,input)
+          : url.pathname === '/v1/lab/configure' ? lab.configure(owner,input)
+          : url.pathname === '/v1/lab/start' ? lab.start(owner,input)
+          : url.pathname === '/v1/lab/decide' ? await lab.decide(owner,input)
+          : url.pathname === '/v1/lab/review' ? lab.review(owner,input)
+          : url.pathname === '/v1/lab/observe' ? lab.observe(owner,input)
+          : url.pathname === '/v1/lab/reconcile' ? lab.reconcile(owner,input) : undefined;
+        return result ? json(response,result.status === 'denied' ? 409 : 200,result)
+          : json(response,404,{ error: 'not_found' });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/confirm-stopped') {
         const ok = delivery().confirmStopped(await body(request));
         return json(response, ok ? 200 : 409, { ok });
@@ -335,7 +405,7 @@ export function controlServer(governance: Governance, config: {
         return json(response, ok ? 200 : 409, ok ? { ok } : { error: 'delivery_resume_conflict' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/review') {
-        const ok = config.delivery?.review(await body(request));
+        const ok = await config.delivery?.reviewVerified(await body(request));
         return json(response, ok ? 200 : 409, { ok: Boolean(ok) });
       }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/scope') {

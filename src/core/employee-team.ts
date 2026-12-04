@@ -1,50 +1,313 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { agentKinds, type AgentKind } from './agents.js';
+import { agentKinds, type AgentKind } from './agent-definitions.js';
 import { id } from './domain.js';
+import { EmployeeMemory, type EmployeeMemoryRecord } from './employee-memory.js';
+
+export const employeeRoles = ['secretary','engineer','qa','editor','reviewer','channel_operator','researcher'] as const;
+export type EmployeeRole = typeof employeeRoles[number];
+export const employeeDepartments = ['secretary','engineering','operations','lab'] as const;
+export type EmployeeDepartment = typeof employeeDepartments[number];
+export const employeeStatuses = ['active','suspended','retired'] as const;
+export type EmployeeStatus = typeof employeeStatuses[number];
+
+export const defaultEmployeeProfiles: ReadonlyArray<{ role:EmployeeRole; department:EmployeeDepartment; name:string; instructions:string }> = [
+  { role:'secretary',department:'secretary',name:'秘书',instructions:'按 Owner 已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交 Owner 决定。' },
+  { role:'engineer',department:'engineering',name:'研发工程师',instructions:'复现问题、实现修复并自测，保存版本、测试证据和已知限制；将冻结产物交独立 QA 验收。' },
+  { role:'qa',department:'engineering',name:'QA',instructions:'在独立上下文核查冻结版本和验收标准，记录通过、失败与未覆盖项；不得修改受检产物或代替作者自验收。' },
+  { role:'editor',department:'operations',name:'内容编辑',instructions:'基于获准引用的一手材料撰写有版本的稿件，记录来源、存疑说法和修订；交独立内容审稿人核查。' },
+  { role:'reviewer',department:'operations',name:'内容审稿人',instructions:'独立核查指定稿件版本的事实、表达和引用，区分证实与未知，给出有证据的修改意见；不替作者改稿或批准发布。' },
+  { role:'channel_operator',department:'operations',name:'渠道运营',instructions:'围绕渠道目标提出候选和排期，按授权办理渠道操作，核对数据口径并复盘；不自动选题、公开发表或推断因果。' },
+  { role:'researcher',department:'lab',name:'研究／探索员',instructions:'把已授权的想法拆成可验证问题，查一手证据并在预算、期限和停止条件内研究；交付结论、未知和继续或搁置建议。' },
+];
+const roleDepartment = (role: EmployeeRole) => defaultEmployeeProfiles.find(item => item.role === role)!.department;
+const departmentRole: Record<EmployeeDepartment,EmployeeRole> = { secretary:'secretary',engineering:'engineer',operations:'editor',lab:'researcher' };
+const defaultTeams = [
+  { id:'engineering',department:'engineering',name:'研发团队',role:'engineer' },
+  { id:'operations',department:'operations',name:'运营部内容团队',role:'channel_operator' },
+  { id:'lab',department:'lab',name:'实验室探索团队',role:'researcher' },
+] as const;
 
 const profile = z.strictObject({
-  id: id.optional(), name: z.string().trim().min(1).max(64), department: z.enum(['engineering', 'operations']),
+  id: id.optional(), name: z.string().trim().min(1).max(64), department: z.enum(employeeDepartments),
   instructions: z.string().trim().max(2000), runtime: z.enum(agentKinds).nullable(),
+  role: z.enum(employeeRoles).nullable().optional(), roles: z.array(z.enum(employeeRoles)).max(7).optional(),
+  expectedVersion: z.number().int().positive().optional(),
 });
 type TeamJob = { id: string; projectId: string; employeeId: string; goal: string; state: string;
   runtime: AgentKind | null; acceptedAt: number | null; detail: string | null;
   attempt: number; requestedRuntime: AgentKind | null; exitConfirmed: number };
-type Employee = { id: string; name: string | null; department: string | null; instructions: string; runtime: AgentKind | null };
-export type EmployeeSnapshot = Pick<Employee, 'id' | 'name' | 'instructions' | 'runtime'> & { defaultRuntime: AgentKind | null };
-const fields = 'id,name,department,instructions,preferred_runtime AS runtime';
+export type Employee = { id:string; name:string | null; department:EmployeeDepartment | null; instructions:string;
+  runtime:AgentKind | null; role:EmployeeRole | null; roles:EmployeeRole[]; status:EmployeeStatus; version:number; updatedAt:number };
+export type EmployeeSnapshot = Pick<Employee,'id'|'name'|'instructions'|'runtime'|'role'|'roles'|'department'|'status'|'version'>
+  & { defaultRuntime:AgentKind | null; memories?:EmployeeMemoryRecord[] };
+export type DepartmentTeam = { id:string; name:string; department:EmployeeDepartment; defaultEmployeeId:string | null;
+  enabled:number; version:number; updatedAt:number };
+export type RecipientResolution = { status:'resolved'; employeeId:string; teamId?:string; role:EmployeeRole | null; employee:Employee }
+  | { status:'denied'; reason:string; candidateIds?:string[] };
+export type PendingEmployeeWork = { kind:string; id:string; projectId:string | null };
+const fields = 'id,name,department,instructions,preferred_runtime AS runtime,role,status,version,updated_at AS updatedAt';
 
 export class EmployeeTeam {
-  constructor(private db: DatabaseSync, private owner: string) {}
-
-  employee(id: string) {
-    return this.db.prepare('SELECT ' + fields + ' FROM employees WHERE owner_id=? AND id=?').get(this.owner,id) as Employee | undefined;
+  readonly memories: EmployeeMemory;
+  constructor(private db: DatabaseSync, private owner: string, private now: () => number = Date.now) {
+    this.memories = new EmployeeMemory(db,owner,now);
   }
 
-  snapshot(id: string, defaultRuntime: AgentKind | undefined): EmployeeSnapshot | null {
+  private transaction<T>(fn: () => T): T {
+    this.db.exec('SAVEPOINT employee_team_change');
+    try { const result = fn(); this.db.exec('RELEASE employee_team_change'); return result; }
+    catch (error) { this.db.exec('ROLLBACK TO employee_team_change; RELEASE employee_team_change'); throw error; }
+  }
+
+  private event(employeeId:string,version:number,kind:string,detail:unknown) {
+    this.db.prepare('INSERT INTO employee_profile_events(owner_id,employee_id,version,kind,detail,created_at) VALUES (?,?,?,?,?,?)')
+      .run(this.owner,employeeId,version,kind,JSON.stringify(detail),this.now());
+  }
+
+  /** Explicit startup/migration step. Existing defaults, including disabled or
+   * retired ones, are never repaired by creating a replacement employee. */
+  initializeDefaults() {
+    this.transaction(() => {
+      const now = this.now();
+      for (const item of defaultEmployeeProfiles) {
+        if (this.db.prepare('SELECT 1 FROM employee_role_defaults WHERE owner_id=? AND role=?').get(this.owner,item.role)) continue;
+        // Only an explicit role qualifies. A name or a department alone cannot
+        // tell us who performed a historical action or should inherit a job.
+        const existing = this.db.prepare(`SELECT DISTINCT e.id FROM employees e LEFT JOIN employee_roles r
+          ON r.owner_id=e.owner_id AND r.employee_id=e.id WHERE e.owner_id=? AND e.department=? AND (e.role=? OR r.role=?)
+          ORDER BY e.created_at,e.id`).all(this.owner,item.department,item.role,item.role);
+        let employeeId:string | null = existing.length === 1 ? String(existing[0].id) : null;
+        if (!existing.length) {
+          employeeId = randomUUID();
+          this.db.prepare(`INSERT INTO employees(owner_id,id,created_at,is_default,name,department,instructions,preferred_runtime,role,updated_at)
+            VALUES (?,?,?,0,?,?,?,NULL,?,?)`).run(this.owner,employeeId,now,item.name,item.department,item.instructions,item.role,now);
+          this.event(employeeId,1,'default_created',{ role:item.role });
+        }
+        if (employeeId) this.db.prepare('INSERT INTO employee_roles(owner_id,employee_id,role,assigned_at) VALUES (?,?,?,?) ON CONFLICT DO NOTHING')
+          .run(this.owner,employeeId,item.role,now);
+        this.db.prepare('INSERT INTO employee_role_defaults(owner_id,role,employee_id,enabled,updated_at) VALUES (?,?,?,?,?)')
+          .run(this.owner,item.role,employeeId,employeeId ? 1 : 0,now);
+      }
+      for (const item of defaultTeams) {
+        const employee = this.db.prepare('SELECT employee_id FROM employee_role_defaults WHERE owner_id=? AND role=?')
+          .get(this.owner,item.role);
+        this.db.prepare(`INSERT INTO employee_teams(owner_id,id,name,department,default_employee_id,updated_at)
+          VALUES (?,?,?,?,?,?) ON CONFLICT(owner_id,id) DO NOTHING`)
+          .run(this.owner,item.id,item.name,item.department,employee?.employee_id ?? null,now);
+      }
+      // New installations use the secretary for the pre-existing default
+      // responsibility identity. Legacy identities and responsibilities stay.
+      if (!this.db.prepare('SELECT 1 FROM employees WHERE owner_id=? AND is_default=1').get(this.owner)) {
+        const secretary = this.db.prepare('SELECT employee_id FROM employee_role_defaults WHERE owner_id=? AND role=?')
+          .get(this.owner,'secretary');
+        if (secretary?.employee_id) this.db.prepare('UPDATE employees SET is_default=1 WHERE owner_id=? AND id=?')
+          .run(this.owner,secretary.employee_id);
+      }
+    });
+    return this.overview();
+  }
+
+  employee(id: string) {
+    const employee = this.db.prepare('SELECT ' + fields + ' FROM employees WHERE owner_id=? AND id=?').get(this.owner,id) as Omit<Employee,'roles'> | undefined;
+    if (!employee) return undefined;
+    const roles = this.db.prepare('SELECT role FROM employee_roles WHERE owner_id=? AND employee_id=? ORDER BY role').all(this.owner,id);
+    return { ...employee,roles:[...new Set([...(employee.role ? [employee.role] : []),...roles.map(row => row.role as EmployeeRole)])] };
+  }
+
+  snapshot(id: string, defaultRuntime: AgentKind | undefined, projectId?: string): EmployeeSnapshot | null {
     const employee = this.employee(id);
     if (!employee) return null;
-    const { name, instructions, runtime } = employee;
-    return { id, name, instructions, runtime, defaultRuntime: defaultRuntime ?? null };
+    const { name,instructions,runtime,department,role,roles,status,version } = employee;
+    return { id,name,instructions,runtime,department,role,roles,status,version,defaultRuntime:defaultRuntime ?? null,
+      ...(projectId === undefined ? {} : { memories:this.memories.recall(id,projectId) }) };
   }
 
   save(raw: unknown) {
     const data = profile.parse(raw);
-    if (data.id) {
-      const updated = this.db.prepare(`UPDATE employees SET name=?,department=?,instructions=?,preferred_runtime=?
-        WHERE owner_id=? AND id=? AND (department IS NULL OR department=?)`)
-        .run(data.name,data.department,data.instructions,data.runtime,this.owner,data.id,data.department).changes;
-      return updated ? data.id : null;
+    return this.transaction(() => {
+      const old = data.id ? this.employee(data.id) : undefined;
+      if (data.id && (!old || (old.department !== null && old.department !== data.department)
+        || (data.expectedVersion !== undefined && data.expectedVersion !== old.version))) return null;
+      // The legacy create form represented an engineer or editor. Apply that
+      // meaning only to a new command, never to an unclaimed historical row.
+      const role = data.role !== undefined ? data.role : old ? old.role : data.roles?.[0] ?? departmentRole[data.department];
+      const roles = [...new Set(data.roles ?? (data.role !== undefined ? (role ? [role] : []) : old?.roles ?? (role ? [role] : [])))];
+      if (role && !roles.includes(role)) roles.push(role);
+      if (roles.some(value => roleDepartment(value) !== data.department)) return null;
+      if (old && old.roles.some(value => !roles.includes(value) && this.db.prepare(`SELECT 1 FROM employee_role_defaults
+        WHERE owner_id=? AND role=? AND employee_id=? AND enabled=1`).get(this.owner,value,old.id))) return null;
+      const employeeId = old?.id ?? randomUUID();
+      const now = this.now();
+      if (old) this.db.prepare(`UPDATE employees SET name=?,department=?,instructions=?,preferred_runtime=?,role=?,version=version+1,updated_at=?
+        WHERE owner_id=? AND id=? AND version=?`).run(data.name,data.department,data.instructions,data.runtime,role,now,this.owner,employeeId,old.version);
+      else this.db.prepare(`INSERT INTO employees(owner_id,id,created_at,is_default,name,department,instructions,preferred_runtime,role,updated_at)
+        VALUES (?,?,?,0,?,?,?,?,?,?)`).run(this.owner,employeeId,now,data.name,data.department,data.instructions,data.runtime,role,now);
+      this.db.prepare('DELETE FROM employee_roles WHERE owner_id=? AND employee_id=?').run(this.owner,employeeId);
+      for (const value of roles) this.db.prepare('INSERT INTO employee_roles(owner_id,employee_id,role,assigned_at) VALUES (?,?,?,?)')
+        .run(this.owner,employeeId,value,now);
+      this.event(employeeId,old ? old.version + 1 : 1,old ? 'profile_updated' : 'created',{ department:data.department,roles });
+      return employeeId;
+    });
+  }
+
+  teams(): DepartmentTeam[] {
+    return this.db.prepare(`SELECT id,name,department,default_employee_id AS defaultEmployeeId,enabled,version,updated_at AS updatedAt
+      FROM employee_teams WHERE owner_id=? ORDER BY id`).all(this.owner) as DepartmentTeam[];
+  }
+
+  setRoleDefault(raw:unknown): boolean {
+    const data = z.strictObject({ role:z.enum(employeeRoles),employeeId:id.nullable(),enabled:z.boolean().default(true),
+      expectedVersion:z.number().int().positive().optional() }).parse(raw);
+    return this.transaction(() => {
+      const employee = data.employeeId ? this.employee(data.employeeId) : undefined;
+      if (data.enabled && (!employee || employee.status !== 'active' || !employee.roles.includes(data.role))) return false;
+      if (data.employeeId && (!employee || !employee.roles.includes(data.role))) return false;
+      const old = this.db.prepare('SELECT version FROM employee_role_defaults WHERE owner_id=? AND role=?').get(this.owner,data.role);
+      if (data.expectedVersion !== undefined && Number(old?.version) !== data.expectedVersion) return false;
+      this.db.prepare(`INSERT INTO employee_role_defaults(owner_id,role,employee_id,enabled,updated_at) VALUES (?,?,?,?,?)
+        ON CONFLICT(owner_id,role) DO UPDATE SET employee_id=excluded.employee_id,enabled=excluded.enabled,
+        version=employee_role_defaults.version+1,updated_at=excluded.updated_at`)
+        .run(this.owner,data.role,data.employeeId,data.enabled ? 1 : 0,this.now());
+      return true;
+    });
+  }
+
+  setTeamDefault(raw:unknown): boolean {
+    const data = z.strictObject({ teamId:id,employeeId:id.nullable(),enabled:z.boolean().default(true),
+      expectedVersion:z.number().int().positive().optional() }).parse(raw);
+    return this.transaction(() => {
+      const team = this.teams().find(item => item.id === data.teamId);
+      const employee = data.employeeId ? this.employee(data.employeeId) : undefined;
+      if (!team || (data.expectedVersion !== undefined && team.version !== data.expectedVersion)) return false;
+      if (data.enabled && (!employee || employee.status !== 'active')) return false;
+      if (data.employeeId && (!employee || employee.department !== team.department)) return false;
+      return this.db.prepare(`UPDATE employee_teams SET default_employee_id=?,enabled=?,version=version+1,updated_at=?
+        WHERE owner_id=? AND id=? AND version=?`).run(data.employeeId,data.enabled ? 1 : 0,this.now(),this.owner,team.id,team.version).changes > 0;
+    });
+  }
+
+  /** Recipient resolution is routing, not project authorization. Callers must
+   * keep their existing project/mandate checks before starting any execution. */
+  resolveRecipient(raw:unknown): RecipientResolution {
+    const data = z.strictObject({ employeeId:id.optional(),teamId:id.optional(),role:z.enum(employeeRoles).optional(),
+      excludeEmployeeIds:z.array(id).max(100).default([]) }).parse(raw);
+    const denied = (reason:string,candidateIds?:string[]):RecipientResolution => ({ status:'denied',reason,...(candidateIds ? { candidateIds } : {}) });
+    const team = data.teamId ? this.teams().find(item => item.id === data.teamId) : undefined;
+    if (data.teamId && (!team || !team.enabled)) return denied('team_unavailable');
+    if (team && data.role && roleDepartment(data.role) !== team.department) return denied('role_department_mismatch');
+    const choose = (employeeId:string):RecipientResolution => {
+      const employee = this.employee(employeeId);
+      if (!employee) return denied('employee_not_found');
+      if (employee.status !== 'active') return denied('employee_' + employee.status);
+      if (!employee.name?.trim()) return denied('employee_not_named');
+      if (data.excludeEmployeeIds.includes(employee.id)) return denied('independent_employee_required');
+      if (team && employee.department !== team.department) return denied('employee_not_in_team');
+      if (data.role && !employee.roles.includes(data.role)) return denied('employee_role_mismatch');
+      return { status:'resolved',employeeId:employee.id,...(team ? { teamId:team.id } : {}),role:data.role ?? employee.role,employee };
+    };
+    if (data.employeeId) return choose(data.employeeId);
+    if (team && !data.role) return team.defaultEmployeeId ? choose(team.defaultEmployeeId) : denied('team_intake_unassigned');
+    if (!data.role) return denied('recipient_required');
+    // A team-addressed work order keeps its explicitly chosen intake when that
+    // member holds the requested role. Supporting roles (QA/reviewer) still use
+    // their own configured recipient, with author exclusion applied below.
+    if (team?.defaultEmployeeId && this.employee(team.defaultEmployeeId)?.roles.includes(data.role)
+      && !data.excludeEmployeeIds.includes(team.defaultEmployeeId)) return choose(team.defaultEmployeeId);
+    const configured = this.db.prepare('SELECT employee_id,enabled FROM employee_role_defaults WHERE owner_id=? AND role=?')
+      .get(this.owner,data.role);
+    if (configured && !configured.enabled) return denied('role_disabled');
+    if (configured?.employee_id) {
+      // An author cannot independently verify their own artifact. If the
+      // configured default is excluded, a sole independent colleague can help.
+      if (!data.excludeEmployeeIds.includes(String(configured.employee_id))) return choose(String(configured.employee_id));
     }
-    const employeeId = randomUUID();
-    this.db.prepare(`INSERT INTO employees(owner_id,id,created_at,is_default,name,department,instructions,preferred_runtime)
-      VALUES (?,?,?,0,?,?,?,?)`).run(this.owner,employeeId,Date.now(),data.name,data.department,data.instructions,data.runtime);
-    return employeeId;
+    const candidates = (this.db.prepare('SELECT id FROM employees WHERE owner_id=? AND status=? ORDER BY id').all(this.owner,'active'))
+      .map(row => this.employee(String(row.id))!).filter(employee => employee.name?.trim() && employee.roles.includes(data.role!)
+        && !data.excludeEmployeeIds.includes(employee.id) && (!team || employee.department === team.department));
+    if (candidates.length === 1) return choose(candidates[0].id);
+    return denied(candidates.length ? 'recipient_ambiguous' : 'no_eligible_employee',candidates.map(employee => employee.id));
+  }
+
+  private hasTable(name:string) { return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=?").get(name); }
+  private hasColumn(table:string,column:string) { return this.db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name=?').get(table,column); }
+
+  /** Reads each execution path's own durable facts. It never transfers jobs or
+   * drops an unknown worker merely because somebody is leaving the team. */
+  pendingWork(employeeId:string): PendingEmployeeWork[] {
+    const work:PendingEmployeeWork[] = [];
+    const collect = (kind:string,sql:string,values:Array<string>) => {
+      for (const row of this.db.prepare(sql).all(...values)) work.push({ kind,id:String(row.id),projectId:row.project_id === null ? null : String(row.project_id) });
+    };
+    collect('responsibility','SELECT project_id AS id,project_id FROM responsibilities WHERE owner_id=? AND employee_id=?',[this.owner,employeeId]);
+    if (this.hasColumn('work_requests','lead_employee_id')) {
+      for (const row of this.db.prepare(`SELECT w.id,w.project_id FROM work_requests w WHERE w.owner_id=? AND w.lead_employee_id=?
+        AND ((w.cancelled_at IS NULL AND w.evaluation_id IS NULL AND w.response IS NOT 'rejected' AND w.deadline>?)
+          OR EXISTS (SELECT 1 FROM open_commitments c WHERE c.owner_id=w.owner_id AND c.project_id=w.project_id AND c.id=w.commitment_id)
+          OR EXISTS (SELECT 1 FROM dispatches d LEFT JOIN reservations r ON r.dispatch_id=d.id
+            WHERE d.task_id=w.task_id AND (d.state IN ('queued','claimed','running','unknown') OR r.state='pending_reconciliation'))
+          OR EXISTS (SELECT 1 FROM tasks t WHERE t.id=w.task_id AND t.state='verifying'))`)
+        .all(this.owner,employeeId,this.now())) work.push({kind:'work_request',id:String(row.id),projectId:String(row.project_id)});
+    }
+    const qa = this.hasColumn('engineering_delivery','qa_employee_id');
+    collect('engineering',`SELECT report_id AS id,project_id FROM engineering_delivery WHERE owner_id=?
+      AND (employee_id=?${qa ? ' OR qa_employee_id=?' : ''}) AND state NOT IN ('done','closed','cancelled')`,
+      qa ? [this.owner,employeeId,employeeId] : [this.owner,employeeId]);
+    if (this.hasTable('engineering_qa_requests')) collect('qa',`SELECT q.request_id AS id,d.project_id FROM engineering_qa_requests q
+      JOIN engineering_delivery d ON d.owner_id=q.owner_id AND d.report_id=q.report_id
+      WHERE q.owner_id=? AND q.employee_id=? AND q.state IN ('queued','running','draining','unknown')`,[this.owner,employeeId]);
+    if (this.hasTable('operations_draft_assignments')) {
+      const cancellation = this.hasColumn('operations_draft_assignments','cancellation_state');
+      collect('content',`SELECT a.draft_id AS id,d.project_id FROM operations_draft_assignments a
+        JOIN operations_draft_jobs j ON j.owner_id=a.owner_id AND j.draft_id=a.draft_id
+        JOIN operations_drafts d ON d.owner_id=a.owner_id AND d.directive_id=a.draft_id
+        WHERE a.owner_id=? AND (a.author_employee_id=? OR a.reviewer_employee_id=?) AND j.state!='complete'
+        ${cancellation ? "AND NOT (a.cancellation_state='cancelled' AND a.exit_confirmed=1)" : ''}`,[this.owner,employeeId,employeeId]);
+    }
+    collect('editorial',`SELECT h.draft_id AS id,h.project_id FROM engineering_editorial_handoffs h
+      JOIN operations_draft_jobs j ON j.owner_id=h.owner_id AND j.draft_id=h.draft_id
+      WHERE h.owner_id=? AND h.employee_id=? AND j.state!='complete'
+      ${this.hasTable('operations_draft_assignments') && this.hasColumn('operations_draft_assignments','cancellation_state')
+        ? "AND NOT EXISTS (SELECT 1 FROM operations_draft_assignments a WHERE a.owner_id=h.owner_id AND a.draft_id=h.draft_id AND a.cancellation_state='cancelled' AND a.exit_confirmed=1)" : ''}`,[this.owner,employeeId]);
+    if (this.hasTable('idea_explorations')) {
+      const reviewer = this.hasColumn('idea_explorations','reviewer_id');
+      collect('exploration',`SELECT e.id,e.project_id FROM idea_explorations e
+        WHERE e.owner_id=? AND (e.employee_id=?${reviewer ? ' OR e.reviewer_id=?' : ''})
+        AND EXISTS (SELECT 1 FROM open_commitments c WHERE c.owner_id=e.owner_id AND c.project_id=e.project_id AND c.id=e.commitment_id)`,
+        reviewer ? [this.owner,employeeId,employeeId] : [this.owner,employeeId]);
+    }
+    if (this.hasTable('idea_exploration_attempts')) collect('exploration_execution',`SELECT a.task_id AS id,d.project_id
+      FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id JOIN tasks t ON t.id=a.task_id
+      WHERE a.owner_id=? AND a.employee_id=? AND (d.state IN ('queued','claimed','running','unknown') OR t.state='verifying')`,[this.owner,employeeId]);
+    return work;
+  }
+
+  setStatus(raw:unknown): { status:'updated'|'unchanged'|'pending'; employee:Employee; pending:PendingEmployeeWork[]; reason?:string }
+    | { status:'denied'; reason:string } {
+    const data = z.strictObject({ employeeId:id,status:z.enum(employeeStatuses),expectedVersion:z.number().int().positive() }).parse(raw);
+    return this.transaction(() => {
+      const employee = this.employee(data.employeeId);
+      if (!employee) return { status:'denied' as const,reason:'employee_not_found' };
+      if (employee.version !== data.expectedVersion) return { status:'denied' as const,reason:'employee_version_conflict' };
+      if (employee.status === 'retired' && data.status !== 'retired') return { status:'denied' as const,reason:'employee_retired' };
+      const pending = data.status === 'active' ? [] : this.pendingWork(employee.id);
+      const needsHandoff = data.status === 'retired' && pending.length > 0;
+      const status = needsHandoff ? 'suspended' : data.status;
+      if (status !== employee.status) {
+        this.db.prepare('UPDATE employees SET status=?,version=version+1,updated_at=? WHERE owner_id=? AND id=? AND version=?')
+          .run(status,this.now(),this.owner,employee.id,employee.version);
+        this.event(employee.id,employee.version + 1,needsHandoff ? 'retirement_pending' : 'status_changed',
+          { from:employee.status,to:status,requested:data.status,pending });
+      }
+      return { status:needsHandoff ? 'pending' as const : status === employee.status ? 'unchanged' as const : 'updated' as const,
+        employee:this.employee(employee.id)!,pending,...(needsHandoff ? { reason:'employee_has_pending_work' } : {}) };
+    });
   }
 
   overview() {
-    const employees = this.db.prepare('SELECT ' + fields + ' FROM employees WHERE owner_id=? ORDER BY created_at,id').all(this.owner);
+    const employees = this.db.prepare('SELECT id FROM employees WHERE owner_id=? ORDER BY created_at,id').all(this.owner)
+      .map(row => this.employee(String(row.id))!);
     const jobs = this.db.prepare(`SELECT j.report_id AS id,j.project_id AS projectId,j.employee_id AS employeeId,
       json_extract(j.goal,'$.goal') AS goal,j.actual_runtime AS runtime,j.worktree,j.attempt,j.requested_runtime AS requestedRuntime,j.exit_confirmed AS exitConfirmed,j.accepted_at AS acceptedAt,j.detail,
       CASE WHEN j.state='offered' AND (r.superseded_at IS NOT NULL OR json_extract(r.body,'$.decision.expiresAt')<=?
@@ -64,6 +327,8 @@ export class EmployeeTeam {
       h.writer_runtime AS runtime,h.project_id AS projectId,json_extract(h.material,'$.goal') AS goal,j.stage,j.state,j.reason,d.directory
       FROM engineering_editorial_handoffs h JOIN operations_draft_jobs j ON j.owner_id=h.owner_id AND j.draft_id=h.draft_id
       JOIN operations_drafts d ON d.owner_id=h.owner_id AND d.directive_id=h.draft_id WHERE h.owner_id=? ORDER BY h.rowid DESC`).all(this.owner);
-    return { employees, drafts, jobs: jobs.map(job => ({ ...job, history: attempts.get(String(job.id)) ?? [] })) };
+    const defaults = this.db.prepare('SELECT role,employee_id AS employeeId,enabled,version FROM employee_role_defaults WHERE owner_id=? ORDER BY role').all(this.owner);
+    return { employees,teams:this.teams().map(team => ({ ...team,memberIds:employees.filter(employee => employee.department === team.department).map(employee => employee.id) })),
+      defaults,drafts,jobs: jobs.map(job => ({ ...job, history: attempts.get(String(job.id)) ?? [] })) };
   }
 }
