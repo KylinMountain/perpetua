@@ -1579,7 +1579,7 @@ function renderOperations(channel) {
     row.append(workspaceLink({taskRef:'draft:'+item.draftId},'工单材料与会话'));
     if (review?.result?.summary) row.append(node('p', review.result.summary, 'muted'));
     if (item.state === 'blocked') row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
-      + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId }))));
+      + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId, checked: true }))));
     return row;
   }), '暂无进行中的内容。');
   const phases = { waiting_review: '等待独立审稿', awaiting_upload_approval: '审稿通过，等待上传确认', uploading_draft: '正在上传草稿',
@@ -2083,7 +2083,13 @@ function renderProjectWorkspaces() {
   });
   fill('project-workspace-list',[...of(['code']).map(row),...quiet],'还没有代码项目。添加一个放代码的文件夹，或者跟秘书说一声就能建。');
   fill('content-workspace-list',of(['content']).map(row),'还没有内容运营项目。跟秘书说一声就能建。');
-  fill('lab-workspace-list',of(['lab','research']).map(row),'还没有研究项目。第一次开始研究时会建一个，到时就在这里换它的文件夹。');
+  const labs=of(['lab','research']).map(row);
+  if(!labs.length) {
+    const empty=entry('实验室','还没定研究资料放在哪');
+    empty.append(button('选择文件夹…',()=>chooseLabFolder()));
+    labs.push(empty);
+  }
+  fill('lab-workspace-list',labs,'');
   // The folder form opens next to the project being changed, on whichever page lists it.
   const editing=list.find(project=>project.id===workspaceEditing);
   if(editing) byId(projectWorkKind(editing)==='content' ? 'content-workspace-list' : 'lab-workspace-list').before(byId('project-workspace-form'));
@@ -2497,6 +2503,20 @@ async function saveRoots(roots, message) {
 
 /** Opens the system folder chooser on the Owner's machine. Returns a path, null when the Owner cancelled, or
  * undefined when this machine has no chooser and the path has to be typed instead. */
+// The first research folder: a quiet 实验室 project that owns it. Research there still starts only on the Owner's word.
+async function chooseLabFolder() {
+  const path = await chooseFolder('研究资料放在哪个文件夹？');
+  if (!path) { if (path === undefined) notice('打不开选择文件夹的窗口。', true); return; }
+  try {
+    const created = await post('/v1/commands', { type: 'CreateProject', version: 1, commandId: crypto.randomUUID(), projectId: 'lab',
+      payload: { title: '实验室', workspace: path } });
+    if (created.verdict && created.verdict !== 'allow') throw new Error(created.reason || '没建成实验室项目。');
+    const configured = await post('/v1/projects/lab/workspace', { kind: 'lab', path, expectedVersion: 0 });
+    if (configured.status === 'denied') throw new Error(configured.reason || '这个文件夹用不了。');
+    await refresh(); notice('研究资料放在 ' + path + '。');
+  } catch (error) { notice(error.message, true); }
+}
+
 async function chooseFolder(prompt) {
   try {
     const result = await post('/v1/folder-picker', { prompt });

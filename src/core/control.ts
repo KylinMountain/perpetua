@@ -369,8 +369,8 @@ export function controlServer(governance: Governance, config: {
         return json(response, ok ? 200 : 409, { ok });
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/retry-draft') {
-        const { draftId } = z.strictObject({ draftId: id }).parse(await body(request));
-        const ok = operations().retryDraft(draftId);
+        const { draftId, checked } = z.strictObject({ draftId: id, checked: z.literal(true).optional() }).parse(await body(request));
+        const ok = operations().retryDraft(draftId, checked === true);
         return json(response, ok ? 200 : 409, { ok });
       }
       if (url.pathname === '/v1/employees' && (request.method === 'GET' || request.method === 'POST')) {

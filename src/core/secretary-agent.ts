@@ -848,7 +848,7 @@ export class SecretaryAgent {
       if (!draftId) return fail('需要稿件 id，在运营部汇报的证据里。');
       // Picks a stuck draft back up from what was already written: a blocked review is run again, a write whose
       // output was kept goes on to review. Only a draft with nothing usable is written again, in a new directory.
-      return this.config.operations.retryDraft(draftId) ? { ok: true, output: '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
+      return this.config.operations.retryDraft(draftId, true) ? { ok: true, output: '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
         : fail('这篇稿子现在不能接着走：可能还在写、已取消、已发出去，或者找不到。');
     }
     if (['qa','resume-work','confirm-stopped','cancel-work','handoff','review-draft','cancel-draft','confirm-draft-stopped'].includes(name!)) {

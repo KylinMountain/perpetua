@@ -4,7 +4,7 @@ import { ArticleFollowup } from './article-followup.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
@@ -451,12 +451,26 @@ export class Operations {
         { material: string; employeeId: string; snapshot: string | null } | undefined;
   }
 
-  retryDraft(directiveId: string) {
+  /** `checked`: the Owner looked at the draft folder and says the writer is done. A writer turn whose end Perpetua
+   * could not confirm is then closed as stopped, and a finished article already in the folder goes on to review. */
+  retryDraft(directiveId: string, checked = false) {
     if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || !this.currentMaterial(directiveId)) return false;
-    const sessions = this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? [];
-    if (sessions.some(session => session.state === 'busy' || session.state === 'unknown')) return false;
+    const registry = this.config.workspaces;
+    let sessions = registry?.sessions({ taskRef: 'draft:' + directiveId }) ?? [];
+    if (sessions.some(session => session.state === 'busy')) return false;
+    if (sessions.some(session => session.state === 'unknown')) {
+      if (!checked || !registry) return false;
+      for (const session of sessions) for (const use of session.uses.filter(use => use.state === 'unknown' || use.state === 'launching')) {
+        const result = registry.reconcileSession(session.sessionRef, { operationId: use.operationId, processStopped: true,
+          evidence: 'Owner 核对了稿件目录，确认写稿已经结束。' }) as { status?: string };
+        if (result.status !== 'recorded') return false;
+      }
+      sessions = registry.sessions({ taskRef: 'draft:' + directiveId });
+      if (sessions.some(session => session.state === 'busy' || session.state === 'unknown')) return false;
+    }
+    if (checked && this.finishedArticle(directiveId)) return true;
     return this.governance.departmentTransaction(() => {
-      const job = this.db.prepare('SELECT stage,state FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId);
+      const job = this.db.prepare('SELECT stage,state,title FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null } | undefined;
       if (job?.stage === 'review' && job.state === 'blocked') {
         this.db.prepare("UPDATE operations_draft_jobs SET state='pending',retry_at=NULL,reason='explicit_review_retry',updated_at=? WHERE owner_id=? AND draft_id=?")
           .run(this.now(), this.ownerId, directiveId);
@@ -507,6 +521,25 @@ export class Operations {
   }
 
   private now() { return (this.config.now ?? Date.now)(); }
+  // A write whose result was unknown but whose folder holds a finished article: review that article, do not write again.
+  private finishedArticle(directiveId: string) {
+    return this.governance.departmentTransaction(() => {
+      const draft = this.db.prepare('SELECT project_id,directory,state FROM operations_drafts WHERE owner_id=? AND directive_id=?')
+        .get(this.ownerId, directiveId) as { project_id: string; directory: string | null; state: string } | undefined;
+      const job = this.db.prepare('SELECT stage,state,title FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null } | undefined;
+      if (!draft?.directory || draft.state !== 'failed' || job?.stage !== 'write' || job.state !== 'blocked') return false;
+      const final = join(this.projectPath(draft.project_id, draft.directory), 'final.md');
+      if (!existsSync(final) || !statSync(final).isFile() || !statSync(final).size) return false;
+      const heading = /^#\s+(.+)$/m.exec(readFileSync(final, 'utf8'))?.[1]?.trim().slice(0, 160);
+      const title = heading || job.title || directiveId;
+      this.db.prepare("UPDATE operations_drafts SET state='written',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
+        .run(title, this.now(), this.ownerId, directiveId);
+      this.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',retry_at=NULL,reason='owner_checked_written_article',title=?,updated_at=? WHERE owner_id=? AND draft_id=?")
+        .run(title, this.now(), this.ownerId, directiveId);
+      return true;
+    });
+  }
+
   /** The article as the writer left it, for the Owner to read whatever stage the draft is in. */
   async draftText(draftId: string): Promise<{ name: string; text: string } | undefined> {
     const draft = this.db.prepare('SELECT project_id,directory FROM operations_drafts WHERE owner_id=? AND directive_id=?')

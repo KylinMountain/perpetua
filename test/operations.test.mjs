@@ -1170,6 +1170,11 @@ test('an unknown writer keeps its materials and native reference and cannot be r
   const session = config.workspaces.sessions({ taskRef })[0];
   assert.equal(session.nativeSessionId, 'uncertain-writer'); assert.equal(session.state, 'unknown');
   assert.ok(config.workspaces.artifacts({ taskRef }).some(item => item.relativePath.endsWith('/files/final.md')));
+  assert.equal(operations.retryDraft(draft.directiveId, true), true, 'the Owner checked the folder and says the writer is done');
+  assert.notEqual(config.workspaces.sessions({ taskRef })[0].state, 'unknown');
+  const checked = operations.overview().drafts[0];
+  assert.equal(checked.state, 'written'); assert.equal(checked.detail, 'The partial file is not an exit receipt');
+  assert.equal(writes, 1, 'the article already in the folder goes to review instead of being written again');
 });
 
 test('the Owner can read a draft at any stage, and only the article file inside its own folder', async t => {
