@@ -179,6 +179,63 @@ test('cancelling while the scan result is being saved leaves nothing bound', asy
   } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
 });
 
+test('an app he created himself is bound to whoever sends the pairing code', async () => {
+  const t = await setup();
+  try {
+    t.message('old', 'department', 'answered', 500);
+    const channels = t.make();
+    await channels.start();
+    const shown = await channels.pairFeishu({ appId: ' cli_own ', appSecret: 'own-secret' });
+    assert.equal(shown.feishu.state, 'pairing');
+    const code = shown.feishu.pairing.code;
+    assert.match(code, /^\d{6}$/);
+    assert.equal(t.connections[0].credentials.appId, 'cli_own');
+    await assert.rejects(stat(t.path), { code: 'ENOENT' }, 'nothing is stored before pairing');
+
+    // Nothing reaches the secretary while pairing, a wrong code binds no one, and nothing is sent.
+    await t.receive({ id: 'om_1', userId: 'ou_stranger', text: '000000' === code ? '111111' : '000000', images: async () => [] });
+    await t.receive({ id: 'om_2', userId: 'ou_owner', text: '帮我写篇文章', images: async () => [] });
+    assert.equal(channels.status().feishu.state, 'pairing');
+    assert.equal(await channels.deliverNext(), false);
+    assert.deepEqual([t.said.length, t.sent.length], [0, 0]);
+
+    await t.receive({ id: 'om_3', userId: 'ou_owner', text: ` ${code} `, images: async () => [] });
+    await until(() => channels.status().feishu.state === 'online');
+    assert.equal(t.connections[0].stopped, true, 'the pairing connection is replaced');
+    assert.equal(t.connections[1].credentials.ownerOpenId, 'ou_owner');
+    assert.deepEqual(t.sent, ['已绑定，之后在这里直接跟秘书说话。']);
+    const saved = JSON.parse(await readFile(t.path, 'utf8'));
+    assert.deepEqual([saved.feishu.appId, saved.feishu.appSecret, saved.feishu.ownerOpenId], ['cli_own', 'own-secret', 'ou_owner']);
+    assert.equal((await stat(t.path)).mode & 0o777, 0o600);
+    assert.equal(JSON.stringify(channels.status()).includes('own-secret'), false);
+
+    await t.receive({ id: 'om_4', userId: 'ou_owner', text: '你好', images: async () => [] });
+    assert.deepEqual(t.said.map(item => item.text), ['你好']);
+    await channels.stop();
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('a pairing code past ten minutes binds no one, and cancelling stops the connection', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make();
+    const { feishu } = await channels.pairFeishu({ appId: 'cli_own', appSecret: 'own-secret' });
+    t.advance(10 * 60_000 + 1);
+    await t.receive({ id: 'om_1', userId: 'ou_owner', text: feishu.pairing.code, images: async () => [] });
+    assert.equal(channels.status().feishu.state, 'pairing');
+    await channels.unbindFeishu();
+    assert.equal(channels.status().feishu.state, 'off');
+    assert.equal(t.connections[0].stopped, true);
+    await assert.rejects(stat(t.path), { code: 'ENOENT' });
+
+    t.failConnects(1);
+    const failed = await channels.pairFeishu({ appId: 'cli_bad', appSecret: 'wrong' });
+    assert.equal(failed.feishu.state, 'error');
+    assert.match(failed.feishu.error, /连不上这个应用/);
+    await assert.rejects(channels.pairFeishu({ appId: '', appSecret: 'x' }), { name: 'ZodError' });
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
 test('only known picture types within the size limit are passed on', () => {
   assert.equal(secretaryImage(png).mime, 'image/png');
   assert.equal(secretaryImage(Buffer.from([0xff, 0xd8, 0xff, 0xe0])).mime, 'image/jpeg');
