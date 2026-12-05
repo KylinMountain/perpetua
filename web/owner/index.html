@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Perpetua · Owner 工作台</title>
+  <title>Perpetua</title>
   <link rel="stylesheet" href="/owner.css">
   <script type="module" src="/owner.js"></script>
 </head>
@@ -229,6 +229,10 @@
           </nav>
           <div class="settings">
           <section class="card" data-tab="team" hidden><h2>团队管理</h2>
+            <form id="owner-title-form" class="path-pick" method="post">
+              <label>秘书称呼你 <input id="owner-title" maxlength="12" placeholder="老板" spellcheck="false"></label>
+              <button>保存</button>
+            </form>
             <div id="settings-team-list"></div>
             <details id="team-defaults-panel" class="settings-fold"><summary>默认收单 · 新工作默认交给谁</summary>
               <div class="card-head"><span></span><button id="reload-team-defaults" type="button" class="secondary small">读取当前设置</button></div>

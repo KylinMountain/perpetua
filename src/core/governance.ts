@@ -7,7 +7,7 @@ import type {
 } from './domain.js';
 import type { Storage } from './storage.js';
 import { departmentReports, produceSecretaryBriefs, projectDepartment, projectDirectives, recordDepartmentReport,
-  recordDirective, secretaryFeed, topicRounds, validateDirective } from './secretary.js';
+  ownerTitle, recordDirective, secretaryFeed, setOwnerTitle, topicRounds, validateDirective } from './secretary.js';
 import { fixtureMeasurementReports, recordMeasuredFixture, reviseMeasuredFixture } from './fixture-metrics.js';
 import { assessExperiment, authorizeExperiment, experimentAdmittedCount, experimentAssessments, experimentTriggeredByReading, expiredGuardrailReadings, fixtureExperiment,
   projectExperiments } from './fixture-experiments.js';
@@ -223,6 +223,10 @@ export class Governance {
       return produceSecretaryBriefs(db, now) || expired.length > 0;
     });
   }
+
+  ownerTitle(ownerId: string) { return ownerTitle(this.storage.db, ownerId); }
+
+  setOwnerTitle(ownerId: string, title: string | null) { return setOwnerTitle(this.storage.db, ownerId, title, this.clock.now()); }
 
   workspaceSettings(ownerId: string) {
     const row = this.storage.db.prepare('SELECT roots, session_reuse_max_age_ms, version FROM workspace_settings WHERE owner_id=?').get(ownerId);

@@ -1659,6 +1659,31 @@ const migrations = [
   secretaryTeamMigration,
   workRequestAssignmentMigration,
   workspaceRegistryMigration,
+  // What the Owner said when he asked the writer to revise a draft after reading its review.
+  'ALTER TABLE operations_draft_jobs ADD COLUMN owner_note TEXT;',
+  // The skill the Owner pinned for a step (写稿 / 审稿). No row means the agent picks one from its own list.
+  `
+  CREATE TABLE agent_skills (
+    owner_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    skill TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,role)
+  ) STRICT;
+  `,
+  // What the secretary calls the Owner. No row means the default, 老板.
+  `
+  CREATE TABLE owner_title (
+    owner_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  `,
+  // The secretary's untouched default instructions stop saying "Owner", which the Owner reads in 编辑档案.
+  `
+  UPDATE employees SET instructions='按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。'
+    WHERE instructions='按 Owner 已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交 Owner 决定。';
+  `,
 ];
 
 export class Storage {

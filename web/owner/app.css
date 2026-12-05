@@ -150,6 +150,11 @@ dialog p, dialog textarea { margin-bottom:12px }
 .markdown ul, .markdown ol { padding-left:1.4em; display:grid; gap:4px }
 .markdown .markdown-heading { font-weight:600 }
 .markdown code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.92em; background:var(--side); padding:1px 5px; border-radius:5px }
+.markdown hr { width:100%; border:0; border-top:1px solid var(--line); margin:4px 0 }
+.markdown-table { overflow-x:auto; max-width:100% }
+.markdown-table table { border-collapse:collapse; font-size:13px; line-height:1.55; min-width:100% }
+.markdown-table th, .markdown-table td { border:1px solid var(--line); padding:6px 9px; text-align:left; vertical-align:top; min-width:7em }
+.markdown-table th { background:var(--surface-2); font-weight:600 }
 .secretary-action { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:8px 12px; border:1px solid var(--line); border-radius:10px; background:var(--surface) }
 .secretary-action > span { flex:1; min-width:12em }
 .report-options { display:grid; gap:4px; margin:10px 0 4px; padding-left:20px }
@@ -168,6 +173,7 @@ dialog p, dialog textarea { margin-bottom:12px }
 .role-group:last-child { border-bottom:0 }
 .role { display:grid; grid-template-columns:8.5em minmax(0,1fr); gap:8px; align-items:center; margin-top:6px }
 .role select { width:100%; max-width:420px }
+.role .role-sub { color:var(--muted); font-size:13px }
 .tag { white-space:nowrap; font-size:12px; color:var(--muted); border:1px solid var(--line); border-radius:6px; padding:0 6px; margin-left:6px }
 .card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px }
 .card-head h2 { margin:0 }

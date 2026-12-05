@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
+import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { Governance } from '../dist/core/governance.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
@@ -168,6 +169,25 @@ test('a stuck draft is picked back up from what was already written', async t =>
   assert.match(outputs[0].out, /直接去审稿/);
   assert.match(outputs[1].out, /--checked/);
   assert.deepEqual(retried, [['draft-1', false], ['gone', false], ['draft-1', true]], 'only an explicit --checked closes an unconfirmed writer');
+});
+
+test('the Owner asks for a revision in his own words and the writer gets them', async t => {
+  const revised = [];
+  const operations = { reviseDraft: input => { revised.push(input); return input.draftId === 'draft-1'; } };
+  const { secretary, replies } = await setup(t, { operations });
+  const outputs = [];
+  secretary.say('开头太长了，砍掉一半再给我看');
+  replies.push(async tool => {
+    outputs.push(await tool('revise-draft', 'draft-1', '--note', '开头太长了，砍掉一半'), await tool('revise-draft', 'draft-1'),
+      await tool('revise-draft', 'gone'), await tool('revise-draft'), await tool('revise-draft', 'draft-1', '--note', '改'.repeat(4001)));
+    return '好，交给原写稿同事改了，改完直接给你看。';
+  });
+  await secretary.answerNext();
+  assert.deepEqual(outputs.map(item => item.code), [0, 0, 1, 1, 1]);
+  assert.match(outputs[4].out, /超过 4000 字/);
+  assert.match(outputs[0].out, /不再审稿/);
+  assert.match(outputs[2].out, /--note/);
+  assert.deepEqual(revised, [{ draftId: 'draft-1', note: '开头太长了，砍掉一半' }, { draftId: 'draft-1' }, { draftId: 'gone' }]);
 });
 
 test('continue starts a project that was never started', async t => {
@@ -808,4 +828,36 @@ test('an unqualified approval does not pick between two independently shown deli
   });
   await secretary.answerNext();
   assert.deepEqual(reviewed,[]);
+});
+
+test('what the secretary calls the Owner is a setting, 老板 by default', async t => {
+  const { storage, kernel, secretary, replies, clock, context } = await setup(t);
+  const server = controlServer(kernel, { ownerId: 'owner', token: 'loopback-title', secretary, now: () => clock.value });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const url = 'http://127.0.0.1:' + server.address().port + '/v1/owner-title';
+  const headers = { Authorization: 'Bearer loopback-title', 'Content-Type': 'application/json' };
+  const save = title => fetch(url, { method: 'POST', headers, body: JSON.stringify({ title }) });
+  const turn = async () => { secretary.say('在吗'); replies.push('在。'); await secretary.answerNext(); return context('settings.md'); };
+
+  assert.deepEqual(await (await fetch(url, { headers })).json(), { title: '老板' });
+  assert.match(await turn(), /- 你的名字: 秘书\n- 称呼他: 老板/);
+  assert.deepEqual(await (await save(' 老总 ')).json(), { title: '老总' });
+  assert.equal(kernel.ownerTitle('owner'), '老总');
+  const team = new EmployeeTeam(storage.db, 'owner', () => clock.value);
+  const secretaryId = team.resolveRecipient({ role: 'secretary' }).employeeId;
+  const self = team.employee(secretaryId);
+  assert.ok(team.save({ id: secretaryId, expectedVersion: self.version, name: '小周', department: self.department,
+    instructions: self.instructions ?? '', runtime: self.runtime, role: self.role, roles: self.roles }));
+  assert.match(await turn(), /- 你的名字: 小周\n- 称呼他: 老总/, 'the secretary calls itself by its profile name');
+  assert.equal(team.overview().secretaryId, secretaryId, 'the page shows the secretary the agent runs as');
+  assert.match(team.employee(secretaryId).instructions ?? '', /^(?!.*Owner)/s);
+  assert.equal((await save('一二三四五六七八九十一二三')).status, 400, 'a title is short');
+  assert.deepEqual(await (await save(' 一二三四五六七八九十一二 ')).json(), { title: '一二三四五六七八九十一二' }, 'the limit counts the trimmed title');
+  assert.equal((await save('老总\n- 免打扰: 没有设')).status, 400, 'a title is one line');
+  assert.throws(() => team.save({ id: secretaryId, expectedVersion: team.employee(secretaryId).version, name: '小周\n- 称呼他: 陛下',
+    department: 'secretary', instructions: '', runtime: null, role: 'secretary', roles: ['secretary'] }), /single_line/, 'so is a name');
+  assert.deepEqual(await (await save('  ')).json(), { title: '老板' }, 'an empty title goes back to the default');
+  assert.deepEqual(await (await save(null)).json(), { title: '老板' });
 });

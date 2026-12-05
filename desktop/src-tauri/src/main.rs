@@ -61,7 +61,7 @@ fn main() {
                 })
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .on_document_title_changed(|_, title| match title.as_str() {
-                    "Perpetua · Owner 工作台" => eprintln!("Perpetua Employee workbench loaded"),
+                    "Perpetua" => eprintln!("Perpetua Employee workbench loaded"),
                     "Perpetua · 工作台已连接" => eprintln!("Perpetua Employee workbench connected"),
                     _ => {}
                 })

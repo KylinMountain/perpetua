@@ -65,7 +65,7 @@ const reasons = {
   project_stopped: '项目已停止，需通过「继续推进」重新开启。',
   invalid_secretary_schedule: '早报时间须早于日报时间。',
   department_unchanged: '项目已归属该部门。',
-  host_not_found: '这台主机不在基础设施里，请刷新后再选。', invalid_host: 'SSH 别名只能用字母、数字和 ._-，且不能以 - 开头。',
+  skill_not_installed: '本机没有这个 skill，或它的 SKILL.md 不完整。', host_not_found: '这台主机不在基础设施里，请刷新后再选。', invalid_host: 'SSH 别名只能用字母、数字和 ._-，且不能以 - 开头。',
   owner_message_not_confirmable: '这条决定已失效，请刷新后查看。',
   secretary_action_unavailable: '这条提案已失效，请查看最新状态。',
   notification_not_retryable: '这条通知已在投递或不能重试，请刷新后查看。',
@@ -85,7 +85,7 @@ const endpoints = [
   ['workspaces','后台记录','/v1/workspaces'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['ownerTitle', '称呼', '/v1/owner-title'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -133,9 +133,48 @@ function markdown(text, className, images, authored = false) {
   let paragraph = null;
   const close = () => { list = null; item = null; paragraph = null; };
   const words = (parent, value) => inline(parent, value, authored);
-  for (const raw of (authored ? String(text ?? '') : commandFailure(String(text ?? ''))).split('\n')) {
+  const lines = (authored ? String(text ?? '') : commandFailure(String(text ?? ''))).split('\n');
+  // Splits a table row on pipes that are neither escaped (\\|) nor inside `code`; outer pipes are optional.
+  const cells = row => {
+    const out = [''];
+    let code = false;
+    for (let at = 0; at < row.length; at++) {
+      const char = row[at];
+      if (char === '\\' && row[at + 1] === '|') { out[out.length - 1] += '|'; at++; continue; }
+      if (char === '`') code = !code;
+      if (char === '|' && !code) { out.push(''); continue; }
+      out[out.length - 1] += char;
+    }
+    if (/^\s*\|/.test(row)) out.shift();
+    if (/\|\s*$/.test(row) && out.length > 1 && !out.at(-1).trim()) out.pop();
+    return out.map(cell => cell.trim());
+  };
+  const tableRow = line => /\|/.test(line) && cells(line).length > 1;
+  const separator = line => /\|/.test(line ?? '') && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(line ?? '');
+  for (let index = 0; index < lines.length; index++) {
+    const raw = lines[index];
     const line = raw.trimEnd();
     if (!line.trim()) { close(); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { close(); root.append(node('hr')); continue; }
+    if (tableRow(line) && separator(lines[index + 1])) {
+      // A Markdown table, such as a reviewer's per-section table; it scrolls sideways instead of squeezing the page.
+      close();
+      const table = node('table');
+      const head = node('tr');
+      for (const cell of cells(line)) head.append(words(node('th'), cell));
+      table.append(node('thead'), node('tbody'));
+      table.tHead.append(head);
+      for (index += 2; index < lines.length && lines[index].trim() && tableRow(lines[index]); index++) {
+        const row = node('tr');
+        for (const cell of cells(lines[index])) row.append(words(node('td'), cell));
+        table.tBodies[0].append(row);
+      }
+      index--;
+      const wrap = node('div', undefined, 'markdown-table');
+      wrap.append(table);
+      root.append(wrap);
+      continue;
+    }
     const picture = /^!\[([^\]]*)\]\(([^)\s]+)\)$/.exec(line.trim());
     if (picture) {
       // Pictures come only as data the daemon read from the draft folder; nothing is loaded from the address itself.
@@ -185,7 +224,7 @@ function entry(title, detail, className = 'entry') {
 // Internal reason codes and tool output reach the Owner only as plain words; the raw text stays in 后台记录.
 const rawReasons = {
   session_result_unknown: '会话结果待核对', draft_material_depth_limit: '稿件目录里的工具缓存太深，没能整体收进材料',
-  review_interrupted: '审稿被中断（服务重启），需要重新审稿', invalid_review_evidence: '审稿结果的证据不合格，需要重新审稿',
+  review_interrupted: '审稿被中断（服务重启），需要重新审稿', owner_revision: '按你的意思在改', revised: '改好了，等你看', revision_finalization: '改好了，正在交给你', invalid_review_evidence: '审稿结果的证据不合格，需要重新审稿',
   requested_version_changed: '稿件版本已变化', cancelled_or_source_changed: '已取消或来源已变化', no_reply: 'agent 没有回话',
   interrupted: '执行被中断', admission_failed: '没能启动执行',
 };
@@ -381,7 +420,7 @@ function workspaceRecordCard(item) {
 }
 function sessionRecordCard(item,expanded=false) {
   const employee=snapshot.team?.employees?.find(person=>person.id===item.employeeId);
-  const scope=item.scopeKind==='owner' ? 'Owner 协调' : item.projectId ? projectName(item.projectId) : item.ideaId ? '想法 '+item.ideaId : '历史归属未确认';
+  const scope=item.scopeKind==='owner' ? '老板协调' : item.projectId ? projectName(item.projectId) : item.ideaId ? '想法 '+item.ideaId : '历史归属未确认';
   const card=entry((employee?.name || (item.employeeId ? '成员 '+item.employeeId : '执行人未记录'))+' · '+scope,
     (agents[item.backend] || (item.backend==='tool' ? '确定性工具' : item.backend))+' · '+(workspaceSessionStates[item.state] || item.state));
   const capability=item.capabilities || {};
@@ -580,8 +619,8 @@ function render() {
   }
 }
 
-const jobStates = { unknown_start: '启动待核实', awaiting_worker: '等待原 worker 退出', awaiting_resource: '等待额度恢复', unverified: '产物待验证', offered: '等 Owner 批准', queued: '待接单', running: '执行中', interrupted: '执行中断，待核实',
-  blocked: '阻塞', review: '待 Owner 评审', done: '已验收', returned: '退回修改', closed: '已搁置' };
+const jobStates = { unknown_start: '启动待核实', awaiting_worker: '等待原 worker 退出', awaiting_resource: '等待额度恢复', unverified: '产物待验证', offered: '等老板批准', queued: '待接单', running: '执行中', interrupted: '执行中断，待核实',
+  blocked: '阻塞', review: '待老板评审', done: '已验收', returned: '退回修改', closed: '已搁置' };
 
 function employeeLink(id) {
   const person = snapshot.team?.employees?.find(item => item.id === id);
@@ -1255,7 +1294,12 @@ let relayLatest = null;
 let relaySeenUpTo = null;
 
 function teamMember(id) { return id ? (snapshot.team?.employees ?? []).find(person => person.id === id) : undefined; }
-function secretaryName() { return (snapshot.team?.employees ?? []).find(person => person.department === 'secretary')?.name || '秘书'; }
+// What the secretary calls the Owner. Page labels name his role, 老板, whatever he is called.
+function ownerTitle() { return snapshot.ownerTitle?.title || '老板'; }
+function secretaryName() {
+  const people = snapshot.team?.employees ?? [];
+  return (people.find(person => person.id === snapshot.team?.secretaryId) ?? people.find(person => person.department === 'secretary'))?.name || '秘书';
+}
 // A choice names the report it answers; the report says which project it belongs to.
 function actionProject(action) {
   if (action.projectId) return action.projectId;
@@ -1330,7 +1374,7 @@ function relayCard(flow) {
   head.append(node('span', '▾', 'relay-toggle'), chain, node('strong', flow.title || flow.handed, 'relay-title'), node('span', flow.label, 'relay-summary'),
     node('span', '', 'relay-status'));
   const track = node('div', undefined, 'relay-track');
-  const stops = [relayStop('var(--blue)', '你', '你', 'Owner'), relayStop('var(--accent)', initial(secretaryName()), secretaryName(), '秘书')];
+  const stops = [relayStop('var(--blue)', '你', '你', '老板'), relayStop('var(--accent)', initial(secretaryName()), secretaryName(), '秘书')];
   const links = [relayLink('你的话')];
   if (flow.department && flow.outcome !== 'denied') {
     links.push(relayLink(flow.handed));
@@ -1610,11 +1654,12 @@ function articleFacts(draftId) {
 
 // Where the article is in 选题 → 发表, from the recorded job, review and upload only; a stuck step says why.
 function articleProgress({ job, review, publication }, laidOut) {
-  if (publication) {
+  if (publication && !(job?.stage === 'write' && job.state !== 'complete')) {
     const at = { waiting_review: 3, awaiting_upload_approval: 4, uploading_draft: 5, draft_uploaded: 6, public_published: 7 }[publication.phase] ?? 5;
     return { at, stuck: ['failed', 'held'].includes(publication.phase) ? (publication.phase === 'held' ? '暂缓上传' : '上传失败') : '' };
   }
   if (job?.stage === 'write') return { at: laidOut ? 2 : 1, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
+  if (job?.stage === 'review' && job.reason === 'revision_finalization') return { at: 4, stuck: '' };
   if (job?.stage === 'review' && job.state !== 'complete') return { at: 3, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
   if (review?.result?.verdict === 'pass' || review?.state === 'passed') return { at: 4, stuck: '' };
   return { at: laidOut ? 3 : 1, stuck: '' };
@@ -1720,14 +1765,18 @@ function renderArticleReview({ job, review }) {
   const box = byId('article-review');
   if (!review) { box.replaceChildren(node('p', job?.stage === 'write' ? '写完后交给独立审稿人。' : '还没审稿。', 'muted')); return; }
   const result = review.result;
-  const [label, tone] = reviewVerdicts[result?.verdict ?? 'unknown'];
+  // Since 2026-12 a review is one report for the Owner (version 2); older reviews kept their verdict and checks.
+  const report = result?.version === 2 ? result.report : null;
+  const [label, tone] = report ? ['审稿报告', 'pass'] : reviewVerdicts[result?.verdict ?? 'unknown'];
   const head = node('div', undefined, 'article-verdict');
   head.append(node('span', label, 'verdict ' + tone));
   const who = node('small', [teamMember(review.reviewerEmployeeId)?.name, agents[review.agent] ?? review.agent, review.finishedAt ? date(review.finishedAt) : ''].filter(Boolean).join(' · '));
   head.append(who);
   const parts = [head];
   if (!result) {
-    parts.push(node('p', job?.stage === 'review' && job.reason ? humanize(job.reason) : '这次审稿没有留下结论，需要重新审。', 'muted'));
+    parts.push(node('p', job?.stage === 'review' && job.reason ? humanize(job.reason) : '这次审稿没有留下报告，需要重新审。', 'muted'));
+  } else if (report) {
+    parts.push(markdown(report, 'article-report', {}, true));
   } else {
     parts.push(node('p', result.summary));
     const checks = node('ul', undefined, 'article-checks');
@@ -1772,7 +1821,7 @@ function renderArticleTalk({ title, review, job }, progress) {
   }));
   const chips = [];
   if (progress.at === 4) chips.push('可以，传到草稿箱');
-  if (review?.result?.issues?.length || review?.result?.styleFindings?.length) chips.push('按审稿意见改一版');
+  if (review?.result?.report || review?.result?.issues?.length || review?.result?.styleFindings?.length) chips.push('按审稿意见改一版');
   if (job?.state === 'blocked' && job.stage === 'review') chips.push('重新审一遍');
   chips.push('这篇先放着');
   byId('article-chips').replaceChildren(...chips.map(words => button(words, () => {
@@ -2010,7 +2059,7 @@ function sessionChoices(project, expanded) {
   return details;
 }
 
-const deliveryStates = { review: '等待 Owner 评审', returned: '退回修改', offered: '等待确认', queued: '等待执行', running: '执行中', interrupted: '等待核对中断结果',
+const deliveryStates = { review: '等待老板评审', returned: '退回修改', offered: '等待确认', queued: '等待执行', running: '执行中', interrupted: '等待核对中断结果',
   awaiting_resource: '等待额度恢复', unverified: '产物待验证', done: '验收通过', blocked: '已停止，需处理阻塞' };
 // Orca-style ordering: what waits on the Owner first, then fresh results, then work in motion. Everything else folds away.
 const deliveryTiers = { review: 'needs', offered: 'needs', interrupted: 'needs', blocked: 'needs', done: 'done', unverified: 'done',
@@ -2450,7 +2499,7 @@ function renderOperations(channel) {
         + ' · ' + (draftStates[item.state] ?? item.state) + ' · ' + date(item.finishedAt ?? item.startedAt)));
     return card;
   }), '还没有稿件。');
-  const phases = { waiting_review: '等待独立审稿', awaiting_upload_approval: '审稿通过，等待上传确认', uploading_draft: '正在上传草稿',
+  const phases = { waiting_review: '等待独立审稿', awaiting_upload_approval: '等你决定：改一版还是推到草稿箱', revising: '按你的意思在改', uploading_draft: '正在上传草稿',
     draft_uploaded: '已进入公众号草稿箱', public_published: '已关联公开文章', held: '暂缓上传', failed: '上传失败' };
   fill('ops-publications', (operations?.publications ?? []).map(item => {
     const draft = operations.drafts?.find(draft => draft.directiveId === item.draftId);
@@ -2458,9 +2507,9 @@ function renderOperations(channel) {
     row.append(channelOperatorLine(item));
     row.append(articleReader(item.draftId, draft?.detail), workspaceLink({taskRef:'draft:'+item.draftId},'后台记录'));
     const review = operations.contentReviews?.find(review => review.draftId === item.draftId && review.state === 'passed');
-    if (review) row.append(node('p', '审稿通过 · ' + (agents[review.agent] || review.agent) + ' · ' + date(review.finishedAt), 'muted'));
+    if (review) row.append(node('p', '审完 · ' + (agents[review.agent] || review.agent) + ' · ' + date(review.finishedAt), 'muted'));
     if (item.publicArticle?.evidenceAssurance) row.append(node('p', item.publicArticle.articleId + ' · ' + date(item.publicArticle.publishedAt)
-      + ' · ' + (item.publicArticle.evidenceAssurance === 'owner_attested' ? 'Owner 人工确认' : '已核对统计来源中的文章身份'), 'muted'));
+      + ' · ' + (item.publicArticle.evidenceAssurance === 'owner_attested' ? '老板手动确认' : '已核对统计来源中的文章身份'), 'muted'));
     else if (item.phase === 'draft_uploaded' && item.mediaId) {
       row.append(node('p', '公开发布后再关联文章，才能跟踪后续阅读数据。', 'muted'));
       row.append(button('关联已发布文章', () => {
@@ -2510,11 +2559,11 @@ function renderOperations(channel) {
   ]);
 }
 
-const labPhases = {captured:'已记录',research:'研究中',review:'独立验证',prototype:'原型验证',conclusion:'等待 Owner 决定',
+const labPhases = {captured:'已记录',research:'研究中',review:'独立验证',prototype:'原型验证',conclusion:'等待老板决定',
   stopped:'已停止，待核对',parked:'暂存',discarded:'已放弃',converted:'已转入项目',triaged:'范围已明确',proposed:'等待决定'};
 const labWaits = {lab_weekly_budget:'本周实验室预算已用完',lab_concurrency:'等待实验室执行名额',
   exploration_budget:'本次探索预算已用完',exploration_attempts:'本次执行次数已用完',research_review_failed:'研究结论未通过验收',
-  owner_review:'等待 Owner 验收',reconciled_requires_new_evidence:'已核对退出，等待新证据',agent_unavailable:'执行工具暂不可用',
+  owner_review:'等待老板验收',reconciled_requires_new_evidence:'已核对退出，等待新证据',agent_unavailable:'执行工具暂不可用',
   no_new_evidence:'尚无新证据',exploration_deadline_expired:'探索授权已到期'};
 function labPhaseText(idea) { return labPhases[idea.phase || idea.state] || '待核对进度'; }
 function authorizedLabProjects() {
@@ -2701,7 +2750,7 @@ function renderLabDetail(detail) {
     const person = node('p','牵头 · '); person.append(employeeLink(run.employee_id)); section.append(person);
     section.append(node('p','预算已使用或预留 ' + run.budget.committedUnits + ' / ' + run.budget.limitUnits + ' 单位 · 最多 ' + run.max_attempts
       + ' 次执行 · 截止 ' + date(run.deadline),'muted'));
-    if (run.wait_reason || run.stop_reason) section.append(node('p',labWaits[run.wait_reason] || ({parked:'Owner 已暂存',discarded:'Owner 已放弃'}[run.stop_reason]) || '执行已停止或等待条件满足。','muted'));
+    if (run.wait_reason || run.stop_reason) section.append(node('p',labWaits[run.wait_reason] || ({parked:'老板已暂存',discarded:'老板已放弃'}[run.stop_reason]) || '执行已停止或等待条件满足。','muted'));
     const timeline = node('ol',undefined,'work-timeline');
     for (const attempt of run.attempts) {
       const actual = agents[attempt.agent] ? attempt.agent : attempt.stage==='prototype'
@@ -2932,6 +2981,7 @@ function renderSettings() {
   renderRoles(roster);
   renderCallLimits(roster);
   renderSkills();
+  if (document.activeElement !== byId('owner-title')) byId('owner-title').value = ownerTitle();
   renderHosts(local);
   renderPublishHosts();
 }
@@ -3234,9 +3284,35 @@ function renderRoles(roster) {
       if (!role.wired) label.append(node('span', '想法验证上线后生效', 'role-note'));
       row.append(label, select);
       group.append(row);
+      if (role.skillPick) group.append(skillRow(name, role));
     }
     return group;
   }), '暂无可配置的步骤。');
+}
+
+// 写稿 and 审稿 may pin one installed skill; left on 自己挑, the agent picks from its own list.
+function skillRow(name, role) {
+  const row = node('label', undefined, 'role');
+  const select = document.createElement('select');
+  select.append(new Option('自己挑', ''));
+  const usable = (snapshot.skills?.skills ?? []).filter(skill => !skill.problem).map(skill => skill.name);
+  for (const skill of new Set([...usable, ...(role.skill ? [role.skill] : [])]))
+    select.append(new Option(skill + (usable.includes(skill) ? '' : '（本机未找到）'), skill));
+  select.value = role.skill ?? '';
+  select.onchange = async () => {
+    const session = generation;
+    select.disabled = true;
+    try {
+      snapshot.agents = await post('/v1/agents/skills', { role: role.role, skill: select.value || null });
+      if (session !== generation) return;
+      notice(name + '的「' + role.label + '」' + (select.value ? '用 ' + select.value + '。' : '由 agent 自己挑 skill。'));
+      renderSettings();
+    } catch (error) {
+      if (session === generation) { select.value = role.skill ?? ''; notice(error.message, true); }
+    } finally { select.disabled = false; }
+  };
+  row.append(node('span', role.label + ' skill', 'role-sub'), select);
+  return row;
 }
 
 const callDepartmentNames = { secretary: '秘书', engineering: '研发部', operations: '运营部', lab: '实验室' };
@@ -3563,6 +3639,12 @@ bindForm('reuse-form', async () => {
   notice('已保存。');
 });
 
+bindForm('owner-title-form', async () => {
+  snapshot.ownerTitle = await post('/v1/owner-title', { title: byId('owner-title').value.trim() || null });
+  await refresh();
+  notice('已保存。');
+});
+
 bindForm('attention-form', async () => {
   const project = projects().find(project => project.state !== 'draft');
   if (!project) return;
@@ -3639,7 +3721,7 @@ byId('disconnect').onclick = () => {
     'ops-pending', 'fixture-pending', 'published', 'reach', 'article-windows', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'call-limits', 'machine-status', 'publish-hosts',
     'wechat-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'idle-summary', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
-  for (const id of ['root-path', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';
+  for (const id of ['owner-title', 'root-path', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';
   byId('engineering-mode').onchange();
   byId('engineering-setup-panel').open = false;
   byId('article-link-form').reset();

@@ -13,7 +13,7 @@ export const employeeStatuses = ['active','suspended','retired'] as const;
 export type EmployeeStatus = typeof employeeStatuses[number];
 
 export const defaultEmployeeProfiles: ReadonlyArray<{ role:EmployeeRole; department:EmployeeDepartment; name:string; instructions:string }> = [
-  { role:'secretary',department:'secretary',name:'秘书',instructions:'按 Owner 已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交 Owner 决定。' },
+  { role:'secretary',department:'secretary',name:'秘书',instructions:'按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。' },
   { role:'engineer',department:'engineering',name:'研发工程师',instructions:'复现问题、实现修复并自测，保存版本、测试证据和已知限制；将冻结产物交独立 QA 验收。' },
   { role:'qa',department:'engineering',name:'QA',instructions:'在独立上下文核查冻结版本和验收标准，记录通过、失败与未覆盖项；不得修改受检产物或代替作者自验收。' },
   { role:'editor',department:'operations',name:'内容编辑',instructions:'基于获准引用的一手材料撰写有版本的稿件，记录来源、存疑说法和修订；交独立内容审稿人核查。' },
@@ -30,7 +30,7 @@ const defaultTeams = [
 ] as const;
 
 const profile = z.strictObject({
-  id: id.optional(), name: z.string().trim().min(1).max(64), department: z.enum(employeeDepartments),
+  id: id.optional(), name: z.string().trim().min(1).max(64).regex(/^[^\p{Cc}]*$/u, 'single_line'), department: z.enum(employeeDepartments),
   instructions: z.string().trim().max(2000), runtime: z.enum(agentKinds).nullable(),
   role: z.enum(employeeRoles).nullable().optional(), roles: z.array(z.enum(employeeRoles)).max(7).optional(),
   expectedVersion: z.number().int().positive().optional(),
@@ -328,7 +328,9 @@ export class EmployeeTeam {
       FROM engineering_editorial_handoffs h JOIN operations_draft_jobs j ON j.owner_id=h.owner_id AND j.draft_id=h.draft_id
       JOIN operations_drafts d ON d.owner_id=h.owner_id AND d.directive_id=h.draft_id WHERE h.owner_id=? ORDER BY h.rowid DESC`).all(this.owner);
     const defaults = this.db.prepare('SELECT role,employee_id AS employeeId,enabled,version FROM employee_role_defaults WHERE owner_id=? ORDER BY role').all(this.owner);
+    // The secretary the agent actually runs as; the page shows this one's name.
+    const secretary = this.resolveRecipient({ role:'secretary' });
     return { employees,teams:this.teams().map(team => ({ ...team,memberIds:employees.filter(employee => employee.department === team.department).map(employee => employee.id) })),
-      defaults,drafts,jobs: jobs.map(job => ({ ...job, history: attempts.get(String(job.id)) ?? [] })) };
+      secretaryId:secretary.status === 'resolved' ? secretary.employeeId : null,defaults,drafts,jobs: jobs.map(job => ({ ...job, history: attempts.get(String(job.id)) ?? [] })) };
   }
 }

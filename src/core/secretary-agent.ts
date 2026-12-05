@@ -1,6 +1,6 @@
 import { EmployeeTeam } from './employee-team.js';
 import type { EngineeringDelivery } from './engineering-delivery.js';
-import type { Operations } from './operations.js';
+import { ownerNoteLimit, type Operations } from './operations.js';
 import type { IdeaExploration } from './idea-exploration.js';
 import { SecretaryPresentations, engineeringPresentation, presentationDigest, type Presentation } from './secretary-presentations.js';
 import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
@@ -20,7 +20,7 @@ import { formatter, isQuiet, localTime } from './owner-attention.js';
 import { NotificationDeliveries, NotificationDeliveryError, type NotificationTransport } from './notification-delivery.js';
 import type { DiscoveredWorkspace } from './project-discovery.js';
 import { pendingOwnerDecisions } from './owner-reports.js';
-import { secretarySchedule } from './secretary.js';
+import { ownerTitle, secretarySchedule } from './secretary.js';
 
 // The secretary is the Owner's always-on counterpart. It is one long-lived agent session (DSH by default) with a
 // working directory of its own: instructions Perpetua keeps current, a memory file only the secretary writes, and a
@@ -177,6 +177,7 @@ export function plainDetail(detail: string | null) {
 export const secretaryInstructions = `# 你是谁
 
 你是 Owner 的私人秘书，一直在线，是他沟通最多的人。他的每句话都先到你这里。
+跟他说话时按 context/settings.md 里「称呼他」那一项称呼他，不要叫他 Owner；自称用「你的名字」那一项。名字只是叫法，你的职责不变。
 他有三个部门：
 - 研发部：他自己的开发项目。
 - 运营部：公众号选题、写稿、推送到草稿箱。
@@ -194,7 +195,7 @@ export const secretaryInstructions = `# 你是谁
   - self.md：你当前的员工身份、Owner 配置的工作指令与仍有效的通用个人记忆；每轮重新读取，撤回或过期条目不再沿用。
   - employees.md：七名默认员工、部门团队、岗位、实际工单与执行工具。部门与岗位本身不授予项目权限。
   - ideas.md：记下的想法。
-  - settings.md：早报日报时间、免打扰时段。
+  - settings.md：你的名字、怎么称呼他、早报日报时间、免打扰时段。
 - 你可以读他电脑上的项目目录（路径在 projects.md），也可以跑 git log、git status、git diff 看进度。
   - 只为回答他看一眼概况：git 记录、README、最近的汇报。不要跑项目代码、不要查项目里的数据库、不要自己做分析或调研，那是部门的活。
 - 除了你自己的目录，什么都不要写，也不要改任何项目。
@@ -216,7 +217,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 工程完成后写稿：work 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 验收：./perpetua review 工单id pass --shown 展示id，或 review 工单id return --shown 展示id --note "他说的理由"。展示id从context/decisions.md中已向Owner展示的版本取，不能临时查询新版代替旧问答。
 - 单独核查：qa 工单id --attempt 轮次 [--employee QAid]；review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
-- 续办与取消：resume-work 工单id --attempt 轮次 --runtime 工具；confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
+- 续办与取消：resume-work 工单id --attempt 轮次 --runtime 工具；confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；Owner 明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
 - 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria、maxUnits、maxAttempts、deadline、reviewAt，必要时mode与prototype。先读idea-detail和实验室授权，不猜新的权限或追加预算。
 - 实验室预算：lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只办理Owner明确给出的配置。
@@ -239,6 +240,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   3. 用 work 派出去。--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
   4. 告诉他交给了研发部、在哪个会话里做、在主目录还是独立工作区（work 的输出里有）。做完研发部会汇报，你再转告他。
 - 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
+- 运营部汇报公众号稿件「审完了」或「改好了」：用一两句话说审稿报告最要紧的几条（全文在文章页），问他「按意见改一版，还是推到草稿箱？」。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
 - 运营部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
 - 运营部汇报写稿「执行结果无法确认」：不要自己重试。告诉他哪篇卡住了、稿件目录在哪，请他看一眼写稿是不是已经停了；他说停了，再用 retry-draft 稿件id --checked。
 - 给他看选题：一轮的候选全部列出来，每个一句角度，推荐的标上「推荐」并说为什么；没写成候选的收录也说一句一共几条、为什么没选。不要只给推荐的那几个。
@@ -545,7 +547,7 @@ export class SecretaryAgent {
         '# 员工工单（最近 60 项）',
         'acceptedAt 为实际接单时间；actualRuntime 有值表示执行程序已启动过，当前进度以 state 为准。', ...assignments, ...team.drafts.slice(0,60).map(item =>
           JSON.stringify({ 工程来源:item.reportId, 写稿员工:names.get(String(item.employeeId)), 选题:item.goal, 阶段:item.stage, 状态:item.state }))].join('\n')),
-      replaceFile(join(context, 'settings.md'), this.settings()),
+      replaceFile(join(context, 'settings.md'), this.settings(self.name)),
       replaceFile(join(context, 'ideas.md'), `# 记下的想法\n\n${ideas.length ? ideas.map(idea => JSON.stringify(idea)).join('\n') : '还没有。'}\n`
         + '\n记录想法不会启动研究。用 idea-detail 查阅具体版本、预算、停止条件与证据，再根据 Owner 的授权办理。\n'),
     ]);
@@ -553,10 +555,11 @@ export class SecretaryAgent {
     return { projects, decisions };
   }
 
-  private settings() {
+  private settings(name?: string | null) {
     const { policy, morningMinute, eveningMinute, timeZone } = secretarySchedule(this.db, this.ownerId);
     const clock = (minute: number) => `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
-    return ['# 设置', '', `- 时区: ${timeZone}`, `- 早报: ${clock(morningMinute)}`, `- 日报: ${clock(eveningMinute)}`,
+    const line = (text: string) => text.replace(/\p{Cc}+/gu, ' ');
+    return ['# 设置', '', `- 你的名字: ${line(name || '秘书')}`, `- 称呼他: ${line(ownerTitle(this.db, this.ownerId))}`, `- 时区: ${timeZone}`, `- 早报: ${clock(morningMinute)}`, `- 日报: ${clock(eveningMinute)}`,
       `- 免打扰: ${policy.quiet_start === null || policy.quiet_end === null ? '没有设' : `${clock(policy.quiet_start)}–${clock(policy.quiet_end)}`}`,
       `- 每天最多即时打扰: ${policy.daily_limit} 次`,
       `- 没发出去或不确定发没发出去的系统通知: ${this.notifications.list(50).filter(row => row.state === 'failed' || row.state === 'unknown').length} 条（用 ./perpetua notifications 看）`,
@@ -853,6 +856,15 @@ export class SecretaryAgent {
       performed.push({ type: 'idea',text: words,label: '记下想法：' + words,status: 'done' });
       return { ok: true, output: `已经记下，未启动研究。ideaId=${result.ideaId}，version=${result.version}` };
     }
+    if (name === 'revise-draft') {
+      if (!this.config.operations) return fail('内容运营办理入口还没有接上。');
+      const draftId = positional[0];
+      if (!draftId) return fail('需要稿件 id，在运营部汇报的证据里。');
+      if ((text('note')?.length ?? 0) > ownerNoteLimit) return fail(`他的改法超过 ${ownerNoteLimit} 字，挑最要紧的几条放进 --note，其余留给审稿报告。`);
+      return this.config.operations.reviseDraft({ draftId, ...(text('note') ? { note: text('note') } : {}) })
+        ? { ok: true, output: '已交给原写稿员工按审稿意见改一版，改完直接拿给他看，不再审稿。' }
+        : fail('这篇现在不能改：可能还在写或在审、已推到草稿箱、已取消，或者还没有审稿报告（没有报告时要带上他说的改法 --note）。');
+    }
     if (name === 'retry-draft') {
       if (!this.config.operations) return fail('内容运营办理入口还没有接上。');
       const draftId = positional[0];
@@ -874,7 +886,7 @@ export class SecretaryAgent {
           ...(text('check') ? { check:text('check') } : {}), ...(text('digest') ? { expectedArtifactDigest:text('digest') } : {}) })
           : name === 'resume-work' ? this.config.delivery.resume({ reportId,attempt,...(text('runtime') ? { runtime:text('runtime') } : {}) })
           : name === 'confirm-stopped' ? this.config.delivery.confirmStopped({ reportId,attempt })
-          : this.config.delivery.cancel({ reportId,attempt,note:text('note') ?? 'Owner 取消本次交付' });
+          : this.config.delivery.cancel({ reportId,attempt,note:text('note') ?? '老板取消本次交付' });
       } else {
         if (!this.config.operations) return fail('内容运营办理入口还没有接上。');
         result = name === 'handoff' ? this.config.operations.handoff({ reportId,projectId:text('project'),
@@ -883,7 +895,7 @@ export class SecretaryAgent {
             ...(text('employee') ? { employeeId:text('employee') } : {}), ...(text('team') ? { teamId:text('team') } : {}),
             ...(text('digest') ? { expectedPackageDigest:text('digest') } : {}) })
           : name === 'confirm-draft-stopped' ? this.config.operations.confirmDraftStopped({ draftId:reportId })
-          : this.config.operations.cancelDraft({ draftId:reportId,note:text('note') ?? 'Owner 取消内容交付' });
+          : this.config.operations.cancelDraft({ draftId:reportId,note:text('note') ?? '老板取消内容交付' });
       }
       const denied = result === false || result == null || typeof result === 'object' && 'status' in result && result.status === 'denied';
       return denied ? fail('当前工单状态、成员或版本不允许这项操作：' + JSON.stringify(result))

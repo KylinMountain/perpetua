@@ -6,3 +6,6 @@ coverage/
 
 # Local design drafts and notes, never published
 /private/
+
+# macOS Finder metadata
+.DS_Store

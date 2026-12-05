@@ -18,6 +18,7 @@ import type { AgentRoster } from './agents.js';
 import type { HostRegistry } from './hosts.js';
 import type { SecretaryAgent } from './secretary-agent.js';
 import { scanSkills } from './skills.js';
+import { ownerTitleLimit } from './secretary.js';
 import { localDay, publishHostRequest, scheduleRequest, topicRequest } from './operations.js';
 import type { Operations } from './operations.js';
 
@@ -79,6 +80,7 @@ const settingsRequest = z.strictObject({
   roots: z.array(z.string().min(1).max(4096).refine(path => path.startsWith('/'), 'absolute_path')).max(16),
   sessionReuseMaxAgeMs: z.number().int().min(60 * 60 * 1000).max(365 * dayMs),
 });
+const ownerTitleRequest = z.strictObject({ title: z.string().trim().max(ownerTitleLimit).regex(/^[^\p{Cc}]*$/u, 'single_line').nullable() });
 const pinRequest = z.strictObject({
   pin: z.strictObject({ tool: z.enum(discoveryTools), sessionId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/) }).nullable(),
 });
@@ -358,6 +360,10 @@ export function controlServer(governance: Governance, config: {
         agents().setCallLimit(await body(request));
         return json(response, 200, agents().overview());
       }
+      if (request.method === 'POST' && url.pathname === '/v1/agents/skills') {
+        return await agents().setSkill(await body(request))
+          ? json(response, 200, agents().overview()) : json(response, 409, { error: 'skill_not_installed' });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/agents/assignments') {
         return agents().assign(await body(request))
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
@@ -508,6 +514,10 @@ export function controlServer(governance: Governance, config: {
         const ok = await delivery().setup(await body(request));
         return json(response, ok ? 200 : 404, { ok: Boolean(ok) });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/owner-title') {
+        const { title } = ownerTitleRequest.parse(await body(request));
+        return json(response, 200, { title: governance.setOwnerTitle(config.ownerId, title) });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/operations/schedule') {
         const data = scheduleRequest.parse(await body(request));
         return operations().setSchedule(data.projectId, data.time)
@@ -580,6 +590,8 @@ export function controlServer(governance: Governance, config: {
             });
           case '/v1/workspace-settings':
             return json(response, 200, governance.workspaceSettings(config.ownerId));
+          case '/v1/owner-title':
+            return json(response, 200, { title: governance.ownerTitle(config.ownerId) });
           case '/v1/project-discovery':
             return json(response, 200, await discover());
           case '/v1/ideas':
