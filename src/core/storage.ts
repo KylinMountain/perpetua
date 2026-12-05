@@ -1671,6 +1671,14 @@ const migrations = [
     PRIMARY KEY(owner_id,role)
   ) STRICT;
   `,
+  // What the secretary and the page call the Owner. No row means the default, 老板.
+  `
+  CREATE TABLE owner_title (
+    owner_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

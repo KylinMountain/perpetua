@@ -828,3 +828,24 @@ test('an unqualified approval does not pick between two independently shown deli
   await secretary.answerNext();
   assert.deepEqual(reviewed,[]);
 });
+
+test('what the secretary calls the Owner is a setting, 老板 by default', async t => {
+  const { kernel, secretary, replies, clock, context } = await setup(t);
+  const server = controlServer(kernel, { ownerId: 'owner', token: 'loopback-title', secretary, now: () => clock.value });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const url = 'http://127.0.0.1:' + server.address().port + '/v1/owner-title';
+  const headers = { Authorization: 'Bearer loopback-title', 'Content-Type': 'application/json' };
+  const save = title => fetch(url, { method: 'POST', headers, body: JSON.stringify({ title }) });
+  const turn = async () => { secretary.say('在吗'); replies.push('在。'); await secretary.answerNext(); return context('settings.md'); };
+
+  assert.deepEqual(await (await fetch(url, { headers })).json(), { title: '老板' });
+  assert.match(await turn(), /- 称呼他: 老板/);
+  assert.deepEqual(await (await save(' 老总 ')).json(), { title: '老总' });
+  assert.equal(kernel.ownerTitle('owner'), '老总');
+  assert.match(await turn(), /- 称呼他: 老总/);
+  assert.equal((await save('一二三四五六七八九十一二三')).status, 400, 'a title is short');
+  assert.deepEqual(await (await save('  ')).json(), { title: '老板' }, 'an empty title goes back to the default');
+  assert.deepEqual(await (await save(null)).json(), { title: '老板' });
+});

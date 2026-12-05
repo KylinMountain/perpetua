@@ -85,7 +85,7 @@ const endpoints = [
   ['workspaces','后台记录','/v1/workspaces'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['ownerTitle', '称呼', '/v1/owner-title'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -420,7 +420,7 @@ function workspaceRecordCard(item) {
 }
 function sessionRecordCard(item,expanded=false) {
   const employee=snapshot.team?.employees?.find(person=>person.id===item.employeeId);
-  const scope=item.scopeKind==='owner' ? 'Owner 协调' : item.projectId ? projectName(item.projectId) : item.ideaId ? '想法 '+item.ideaId : '历史归属未确认';
+  const scope=item.scopeKind==='owner' ? ownerTitle() + '协调' : item.projectId ? projectName(item.projectId) : item.ideaId ? '想法 '+item.ideaId : '历史归属未确认';
   const card=entry((employee?.name || (item.employeeId ? '成员 '+item.employeeId : '执行人未记录'))+' · '+scope,
     (agents[item.backend] || (item.backend==='tool' ? '确定性工具' : item.backend))+' · '+(workspaceSessionStates[item.state] || item.state));
   const capability=item.capabilities || {};
@@ -619,8 +619,8 @@ function render() {
   }
 }
 
-const jobStates = { unknown_start: '启动待核实', awaiting_worker: '等待原 worker 退出', awaiting_resource: '等待额度恢复', unverified: '产物待验证', offered: '等 Owner 批准', queued: '待接单', running: '执行中', interrupted: '执行中断，待核实',
-  blocked: '阻塞', review: '待 Owner 评审', done: '已验收', returned: '退回修改', closed: '已搁置' };
+const jobStates = { unknown_start: '启动待核实', awaiting_worker: '等待原 worker 退出', awaiting_resource: '等待额度恢复', unverified: '产物待验证', offered: '等{owner}批准', queued: '待接单', running: '执行中', interrupted: '执行中断，待核实',
+  blocked: '阻塞', review: '待{owner}评审', done: '已验收', returned: '退回修改', closed: '已搁置' };
 
 function employeeLink(id) {
   const person = snapshot.team?.employees?.find(item => item.id === id);
@@ -684,7 +684,7 @@ async function textDigest(text) {
 }
 
 function teamJob(job) {
-  const status = job.state === 'queued' && job.attempt > 1 ? '等待续办 · ' + agents[job.requestedRuntime] : job.state === 'running' && !job.runtime ? '已接单，等待启动' : jobStates[job.state] || job.state;
+  const status = job.state === 'queued' && job.attempt > 1 ? '等待续办 · ' + agents[job.requestedRuntime] : job.state === 'running' && !job.runtime ? '已接单，等待启动' : owned(jobStates[job.state]) || job.state;
   const card = entry(headline(job.goal), projectName(job.projectId) + ' · ' + status + (job.runtime ? ' · 执行工具 ' + agents[job.runtime] : ''));
   if (headline(job.goal) !== job.goal) { const full = node('details', undefined, 'order-text'); full.append(node('summary', '工单原文'), node('p', job.goal)); card.append(full); }
   card.append(employeeLink(job.employeeId));
@@ -1294,6 +1294,9 @@ let relayLatest = null;
 let relaySeenUpTo = null;
 
 function teamMember(id) { return id ? (snapshot.team?.employees ?? []).find(person => person.id === id) : undefined; }
+// What the secretary calls the Owner; the page uses the same word for him in state labels.
+function ownerTitle() { return snapshot.ownerTitle?.title || '老板'; }
+const owned = text => text?.replaceAll('{owner}', ownerTitle());
 function secretaryName() { return (snapshot.team?.employees ?? []).find(person => person.department === 'secretary')?.name || '秘书'; }
 // A choice names the report it answers; the report says which project it belongs to.
 function actionProject(action) {
@@ -1320,7 +1323,7 @@ function relayOf(action) {
     : action.type === 'work' ? jobs.find(item => item.projectId === action.projectId && item.goal?.trim() === action.goal?.trim()) : undefined;
   const worker = directive ? undefined : teamMember(job?.employeeId) ?? (department ? teamLead(department) : undefined);
   const tool = agents[job?.runtime ?? job?.requestedRuntime];
-  const doing = action.type === 'work' ? (job ? (jobStates[job.state] ?? job.state) : '待接单')
+  const doing = action.type === 'work' ? (job ? (owned(jobStates[job.state]) ?? job.state) : '待接单')
     : action.type === 'review' ? '收到你的评审' : action.type === 'publish' ? '上传草稿' : action.type === 'topics' ? '出选题'
     : action.type === 'idea' ? '只记原话，不调研' : '';
   const project = actionProject(action);
@@ -1369,7 +1372,7 @@ function relayCard(flow) {
   head.append(node('span', '▾', 'relay-toggle'), chain, node('strong', flow.title || flow.handed, 'relay-title'), node('span', flow.label, 'relay-summary'),
     node('span', '', 'relay-status'));
   const track = node('div', undefined, 'relay-track');
-  const stops = [relayStop('var(--blue)', '你', '你', 'Owner'), relayStop('var(--accent)', initial(secretaryName()), secretaryName(), '秘书')];
+  const stops = [relayStop('var(--blue)', '你', '你', ownerTitle()), relayStop('var(--accent)', initial(secretaryName()), secretaryName(), '秘书')];
   const links = [relayLink('你的话')];
   if (flow.department && flow.outcome !== 'denied') {
     links.push(relayLink(flow.handed));
@@ -2054,7 +2057,7 @@ function sessionChoices(project, expanded) {
   return details;
 }
 
-const deliveryStates = { review: '等待 Owner 评审', returned: '退回修改', offered: '等待确认', queued: '等待执行', running: '执行中', interrupted: '等待核对中断结果',
+const deliveryStates = { review: '等待{owner}评审', returned: '退回修改', offered: '等待确认', queued: '等待执行', running: '执行中', interrupted: '等待核对中断结果',
   awaiting_resource: '等待额度恢复', unverified: '产物待验证', done: '验收通过', blocked: '已停止，需处理阻塞' };
 // Orca-style ordering: what waits on the Owner first, then fresh results, then work in motion. Everything else folds away.
 const deliveryTiers = { review: 'needs', offered: 'needs', interrupted: 'needs', blocked: 'needs', done: 'done', unverified: 'done',
@@ -2087,7 +2090,7 @@ function sessionLine(found) {
 // One paragraph instead of separate progress / next-step columns: only facts the project actually has.
 function projectSummary(delivery, brief, found) {
   const parts = [];
-  if (delivery) parts.push(headline(delivery.goal) + ' · ' + (deliveryStates[delivery.state] || delivery.state) + '。');
+  if (delivery) parts.push(headline(delivery.goal) + ' · ' + (owned(deliveryStates[delivery.state]) || delivery.state) + '。');
   if (brief) {
     parts.push(briefText(brief));
     const next = brief.snapshot.pendingCommitments[0];
@@ -2263,7 +2266,7 @@ function renderProjectJob({ delivery, job }) {
   }
   const facts = node('p', undefined, 'article-meta');
   const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), typeof value === 'string' ? document.createTextNode(value) : value); facts.append(item); };
-  fact('状态', jobStates[state] || deliveryStates[state] || state);
+  fact('状态', owned(jobStates[state] || deliveryStates[state]) || state);
   fact('牵头', delivery?.leadEmployeeId || job?.employeeId ? employeeLink(delivery?.leadEmployeeId || job.employeeId) : '');
   fact('QA', delivery?.qaEmployeeId ? employeeLink(delivery.qaEmployeeId) : '');
   const tool = delivery?.lastAttempt?.agent || job?.runtime;
@@ -2349,7 +2352,7 @@ function renderProject(projectId) {
     const row = node('details', undefined, 'earlier-job');
     row.dataset.report = item.reportId;
     row.open = opened.has(item.reportId);
-    row.append(node('summary', headline(item.goal, 60) + ' · ' + (deliveryStates[item.state] || item.state)
+    row.append(node('summary', headline(item.goal, 60) + ' · ' + (owned(deliveryStates[item.state]) || item.state)
       + (item.lastAttempt?.finishedAt ? ' · ' + date(item.lastAttempt.finishedAt) : '')));
     if (headline(item.goal, 60) !== item.goal) row.append(node('p', item.goal));
     const evidence = deliveryEvidence(item);
@@ -2472,7 +2475,7 @@ function renderOperations(channel) {
     const title = node('a', item.title || projectName(item.projectId), 'ops-work-title');
     title.href = '#/article/' + encodeURIComponent(item.draftId);
     row.append(title, node('p', (item.stage === 'review' ? '审稿' : '写稿') + ' · '
-      + (finalizing ? '等待完成审稿后续处理' : jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
+      + (finalizing ? '等待完成审稿后续处理' : owned(jobStates[item.state]) || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
       + (item.retryAt ? ' · 下次 ' + date(item.retryAt) : ''), 'muted'));
     if (reason) row.append(node('p', humanize(reason), 'ops-work-reason'));
     const assigned = item.stage === 'review' ? item.reviewerEmployeeId : item.leadEmployeeId;
@@ -2504,7 +2507,7 @@ function renderOperations(channel) {
     const review = operations.contentReviews?.find(review => review.draftId === item.draftId && review.state === 'passed');
     if (review) row.append(node('p', '审完 · ' + (agents[review.agent] || review.agent) + ' · ' + date(review.finishedAt), 'muted'));
     if (item.publicArticle?.evidenceAssurance) row.append(node('p', item.publicArticle.articleId + ' · ' + date(item.publicArticle.publishedAt)
-      + ' · ' + (item.publicArticle.evidenceAssurance === 'owner_attested' ? 'Owner 人工确认' : '已核对统计来源中的文章身份'), 'muted'));
+      + ' · ' + (item.publicArticle.evidenceAssurance === 'owner_attested' ? ownerTitle() + '手动确认' : '已核对统计来源中的文章身份'), 'muted'));
     else if (item.phase === 'draft_uploaded' && item.mediaId) {
       row.append(node('p', '公开发布后再关联文章，才能跟踪后续阅读数据。', 'muted'));
       row.append(button('关联已发布文章', () => {
@@ -2554,13 +2557,13 @@ function renderOperations(channel) {
   ]);
 }
 
-const labPhases = {captured:'已记录',research:'研究中',review:'独立验证',prototype:'原型验证',conclusion:'等待 Owner 决定',
+const labPhases = {captured:'已记录',research:'研究中',review:'独立验证',prototype:'原型验证',conclusion:'等待{owner}决定',
   stopped:'已停止，待核对',parked:'暂存',discarded:'已放弃',converted:'已转入项目',triaged:'范围已明确',proposed:'等待决定'};
 const labWaits = {lab_weekly_budget:'本周实验室预算已用完',lab_concurrency:'等待实验室执行名额',
   exploration_budget:'本次探索预算已用完',exploration_attempts:'本次执行次数已用完',research_review_failed:'研究结论未通过验收',
-  owner_review:'等待 Owner 验收',reconciled_requires_new_evidence:'已核对退出，等待新证据',agent_unavailable:'执行工具暂不可用',
+  owner_review:'等待{owner}验收',reconciled_requires_new_evidence:'已核对退出，等待新证据',agent_unavailable:'执行工具暂不可用',
   no_new_evidence:'尚无新证据',exploration_deadline_expired:'探索授权已到期'};
-function labPhaseText(idea) { return labPhases[idea.phase || idea.state] || '待核对进度'; }
+function labPhaseText(idea) { return owned(labPhases[idea.phase || idea.state]) || '待核对进度'; }
 function authorizedLabProjects() {
   return projects().filter(project => project.state === 'active' && project.responsibility
     && project.departmentStatus?.department === 'lab' && project.departmentStatus.stoppedAt == null);
@@ -2745,7 +2748,7 @@ function renderLabDetail(detail) {
     const person = node('p','牵头 · '); person.append(employeeLink(run.employee_id)); section.append(person);
     section.append(node('p','预算已使用或预留 ' + run.budget.committedUnits + ' / ' + run.budget.limitUnits + ' 单位 · 最多 ' + run.max_attempts
       + ' 次执行 · 截止 ' + date(run.deadline),'muted'));
-    if (run.wait_reason || run.stop_reason) section.append(node('p',labWaits[run.wait_reason] || ({parked:'Owner 已暂存',discarded:'Owner 已放弃'}[run.stop_reason]) || '执行已停止或等待条件满足。','muted'));
+    if (run.wait_reason || run.stop_reason) section.append(node('p',labWaits[run.wait_reason] || (owned({parked:'{owner}已暂存',discarded:'{owner}已放弃'}[run.stop_reason])) || '执行已停止或等待条件满足。','muted'));
     const timeline = node('ol',undefined,'work-timeline');
     for (const attempt of run.attempts) {
       const actual = agents[attempt.agent] ? attempt.agent : attempt.stage==='prototype'
@@ -2976,6 +2979,7 @@ function renderSettings() {
   renderRoles(roster);
   renderCallLimits(roster);
   renderSkills();
+  if (document.activeElement !== byId('owner-title')) byId('owner-title').value = ownerTitle();
   renderHosts(local);
   renderPublishHosts();
 }
@@ -3633,6 +3637,12 @@ bindForm('reuse-form', async () => {
   notice('已保存。');
 });
 
+bindForm('owner-title-form', async () => {
+  snapshot.ownerTitle = await post('/v1/owner-title', { title: byId('owner-title').value.trim() || null });
+  await refresh();
+  notice('已保存。');
+});
+
 bindForm('attention-form', async () => {
   const project = projects().find(project => project.state !== 'draft');
   if (!project) return;
@@ -3709,7 +3719,7 @@ byId('disconnect').onclick = () => {
     'ops-pending', 'fixture-pending', 'published', 'reach', 'article-windows', 'ideas', 'source-list', 'attention', 'agent-status', 'agent-roles', 'call-limits', 'machine-status', 'publish-hosts',
     'wechat-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'idle-summary', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
-  for (const id of ['root-path', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';
+  for (const id of ['owner-title', 'root-path', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';
   byId('engineering-mode').onchange();
   byId('engineering-setup-panel').open = false;
   byId('article-link-form').reset();

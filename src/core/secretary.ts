@@ -30,6 +30,24 @@ export function projectDepartment(db: DatabaseSync, { ownerId, projectId }: Proj
   return row as { department: DepartmentReport['department'] | null; stoppedAt: number | null; pauseUntil: number | null } | undefined;
 }
 
+export const defaultOwnerTitle = '老板';
+export const ownerTitleLimit = 12;
+
+/** What the secretary calls the Owner and what the page shows in his place. */
+export function ownerTitle(db: DatabaseSync, ownerId: string) {
+  const row = db.prepare('SELECT title FROM owner_title WHERE owner_id=?').get(ownerId);
+  return row ? String(row.title) : defaultOwnerTitle;
+}
+
+/** Saves the Owner's chosen title; an empty one goes back to the default. */
+export function setOwnerTitle(db: DatabaseSync, ownerId: string, title: string | null, now: number) {
+  const value = title?.trim() ?? '';
+  if (!value || value === defaultOwnerTitle) db.prepare('DELETE FROM owner_title WHERE owner_id=?').run(ownerId);
+  else db.prepare(`INSERT INTO owner_title VALUES (?, ?, ?)
+    ON CONFLICT(owner_id) DO UPDATE SET title=excluded.title, updated_at=excluded.updated_at`).run(ownerId, value, now);
+  return ownerTitle(db, ownerId);
+}
+
 export function secretarySchedule(db: DatabaseSync, ownerId: string) {
   const policy = db.prepare('SELECT * FROM owner_attention_policies WHERE owner_id=?').get(ownerId) as AttentionPolicy | undefined;
   const times = db.prepare('SELECT morning_minute,evening_minute FROM secretary_preferences WHERE owner_id=?').get(ownerId);
