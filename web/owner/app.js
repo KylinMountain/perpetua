@@ -3765,7 +3765,7 @@ const readAloud = (() => {
     }
     const rate = Number(/rate=(\d+)/.exec(response.headers.get('content-type') || '')?.[1] || 24000);
     const reader = response.body.getReader();
-    let at = context.currentTime + 0.05, carry = new Uint8Array(0), last;
+    let at = context.currentTime + 0.05, carry = new Uint8Array(0), lastEnded;
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -3782,10 +3782,11 @@ const readAloud = (() => {
       source.buffer = buffer; source.connect(context.destination);
       at = Math.max(at, context.currentTime);
       source.start(at); at += buffer.duration;
-      sources.push(source); last = source;
-      source.onended = () => { sources = sources.filter(item => item !== source); };
+      sources.push(source);
+      // Listened for as each piece is scheduled: the last piece may finish before the stream reports its end.
+      lastEnded = new Promise(resolve => { source.onended = () => { sources = sources.filter(item => item !== source); resolve(); }; });
     }
-    if (last) await new Promise(resolve => { last.addEventListener('ended', resolve, { once: true }); controller.signal.addEventListener('abort', resolve, { once: true }); });
+    if (lastEnded) await Promise.race([lastEnded, new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }))]);
   }
   async function drain() {
     if (playing) return;
@@ -3809,6 +3810,8 @@ const readAloud = (() => {
   }
   return {
     get on() { return on; },
+    /** Speech was switched off at its source: stop now and leave the speaker off. */
+    disable() { if (on) { on = false; stop(); } show(); },
     toggle() {
       if (!on && !snapshot.voice?.configured) { location.hash = '#/settings/voice'; notice('先填 MiMo API Key，再打开朗读。', true); return; }
       on = !on;
@@ -3851,7 +3854,11 @@ bindForm('voice-form', async () => {
   renderVoice();
   notice('已保存。', false);
 });
-byId('voice-clear').onclick = () => approve('清除 MiMo API Key？朗读会停用。', async () => { snapshot.voice = await post('/v1/voice/clear', {}); renderVoice(); });
+byId('voice-clear').onclick = () => approve('清除 MiMo API Key？朗读会停用。', async () => {
+  readAloud.disable();
+  snapshot.voice = await post('/v1/voice/clear', {});
+  renderVoice();
+});
 
 byId('wechat-project').onchange = () => {
   byId('wechat-account').value = '';
