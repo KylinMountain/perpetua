@@ -737,9 +737,8 @@ export class WorkspaceRegistry {
         if (!input.ideaId) fail('session_idea_required');
         const idea=this.db.prepare('SELECT state FROM ideas WHERE owner_id=? AND id=?').get(this.ownerId,input.ideaId)!;
         if (['parked','discarded','converted'].includes(String(idea.state))) fail('idea_not_executable');
-        const ideaRoot=this.ideaDirectory(input.projectId,input.ideaId);
-        if (!inside(canonical(input.cwd),ideaRoot.path)) fail('session_cwd_outside_idea');
-        workspace=ideaRoot;
+        // An idea's research runs in the lab's own folder (already checked above) or its idea folder inside it.
+        workspace=this.ideaDirectory(input.projectId,input.ideaId);
       }
       if (input.workRequestId) {
         const request=this.db.prepare('SELECT response,cancelled_at,expired_at,deadline,evaluation_id FROM work_requests WHERE owner_id=? AND project_id=? AND id=?')
