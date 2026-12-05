@@ -16,7 +16,7 @@ import type { Governance } from './governance.js';
 import { dshText } from './agents.js';
 import { draftDigest, localImages, runPublication, type PublishRun } from './wechat-publish.js';
 import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.js';
-import type { WorkspaceRegistry } from './workspace-registry.js';
+import type { SessionUse, WorkspaceRegistry } from './workspace-registry.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from './content-session.js';
 import { draftIssueStatus, ownerHoldDetail, type IssueStatusView } from './issue-status.js';
 
@@ -525,9 +525,14 @@ export class Operations {
       if (!choice && !this.editorial(directiveId)) return false;
       // The native result was saved but local task finalization may have been interrupted.
       // Reuse that output and its original directory before considering another invocation.
+      // Writers now start in the project folder, so a turn is matched to this article by the directory its
+      // operation id names; older turns that ran inside the article folder still match by their cwd.
       const currentDirectory = this.projectPath(String(draft.project_id), String(draft.directory));
-      if (draft.detail !== 'missing_final' && sessions.some(session => this.projectPath(String(draft.project_id), session.cwd) === currentDirectory
-        && session.uses.some(use => use.state === 'prepared' || (use.receipt?.outcome === 'completed' && use.receipt.outputRef)))) {
+      const forThisDirectory = ':' + contentDigest(String(draft.directory)).slice(0, 16);
+      const retained = (use: SessionUse) => use.state === 'prepared' || (use.receipt?.outcome === 'completed' && use.receipt.outputRef);
+      if (draft.detail !== 'missing_final' && sessions.some(session => session.uses.some(use => retained(use)
+        && (this.projectPath(String(draft.project_id), session.cwd) === currentDirectory
+          || (use.operationId.startsWith('operations-writer:' + directiveId + ':') && use.operationId.endsWith(forThisDirectory)))))) {
         this.db.prepare("UPDATE operations_draft_jobs SET state='pending',reason='retained_writer_receipt',retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?")
           .run(this.now(), this.ownerId, directiveId);
         return true;

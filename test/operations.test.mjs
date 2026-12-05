@@ -1291,6 +1291,32 @@ test('an unknown writer keeps its materials and native reference and cannot be r
   assert.equal(writes, 1, 'the article already in the folder goes to review instead of being written again');
 });
 
+test('a retry after an interrupted finalization reuses the saved writer result from the project-folder session', async t => {
+  let writes = 0;
+  const { operations, config, command, choose, storage } = await setup(t, { workspaceRegistry: true,
+    runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
+      writes++; nativeReceipt(agent, turn, 'finished-writer');
+      await writeFile(join(directory, 'final.md'), '# 稿件'); await writeFile(join(directory, 'final.wx.html'), '<p>稿件</p>');
+      return '{"title":"稿件"}';
+    },
+  });
+  assert.equal(command('ActivateCharter', { purpose: 'Bounded writing with retained results', reportIntervalMs: 60000 }).verdict, 'allow');
+  operations.pushSignals({ signals: [signal('kept-1', '2026-11-25T01:00:00Z'), signal('kept-2', '2026-11-25T02:00:00Z')] });
+  const round = await operations.topicRound('wechat');
+  choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
+  const draft = operations.overview().drafts[0];
+  const session = config.workspaces.sessions({ taskRef: 'draft:' + draft.directiveId })[0];
+  assert.notEqual(session.cwd, draft.directory, 'the writer ran from the project folder');
+  // The writer's receipt was saved but local finalization was cut off.
+  storage.db.prepare("UPDATE operations_drafts SET state='failed',detail='interrupted' WHERE directive_id=?").run(draft.directiveId);
+  storage.db.prepare("UPDATE operations_draft_jobs SET stage='write',state='blocked' WHERE draft_id=?").run(draft.directiveId);
+  assert.equal(operations.retryDraft(draft.directiveId), true);
+  const job = storage.db.prepare('SELECT reason FROM operations_draft_jobs WHERE draft_id=?').get(draft.directiveId);
+  assert.equal(job.reason, 'retained_writer_receipt');
+  assert.equal(operations.overview().drafts[0].directory, draft.directory, 'the original directory is kept');
+  assert.equal(writes, 1);
+});
+
 test('a checked retry does not send a final.md the writer never laid out to review', async t => {
   const { operations, config, command, choose } = await setup(t, { workspaceRegistry: true,
     runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
