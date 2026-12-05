@@ -25,6 +25,7 @@ const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(va
 const key = (prefix: string, ...values: string[]) => prefix + '-' + digest(values).slice(0, 32);
 const denied = (reason: string) => ({ status: 'denied' as const, reason });
 // 'review' only names attempts recorded before the laboratory stopped reviewing its own conclusions.
+const defaultResearchWindowMs = 14 * 86_400_000;
 const stageSchema = z.enum(['research', 'review', 'prototype']);
 type Stage = z.infer<typeof stageSchema>;
 
@@ -43,7 +44,8 @@ export const ideaPrototypeScope = z.strictObject({
 export const explorationStartRequest = z.strictObject({
   requestId: id, ideaId: id, expectedVersion: positive, projectId: id, employeeId: id.optional(),
   question: text.max(2000), criteria: text.max(2000), mode: z.enum(['research', 'validation', 'prototype']).default('research'),
-  maxUnits: positive, maxAttempts: positive.max(20).default(3), deadline: positive, reviewAt: positive,
+  // Left out, a research round gets 20 calls and two weeks, reporting back at the deadline.
+  maxUnits: positive.default(20), maxAttempts: positive.max(20).default(3), deadline: positive.optional(), reviewAt: positive.optional(),
   evidenceRefs: z.array(z.strictObject({ ref: text.max(500), text: text.max(4000) })).max(32).default([]),
   stopCondition: text.max(1000).default('Answer the frozen question, or stop at the deadline or budget limit.'),
   prototype: ideaPrototypeScope.optional(),
@@ -244,20 +246,22 @@ export class IdeaExploration {
     const data = explorationStartRequest.parse(raw); id.parse(ownerId);
     return this.transaction(() => this.startWithin(ownerId, data));
   }
-  private startWithin(ownerId: string, data: ExplorationStart) {
-    const runId = key('exploration', ownerId, data.requestId), inputDigest = digest(data), old = this.run(ownerId, runId);
+  private startWithin(ownerId: string, requested: ExplorationStart) {
+    const runId = key('exploration', ownerId, requested.requestId), inputDigest = digest(requested), old = this.run(ownerId, runId);
     if (old) return old.spec_digest === inputDigest ? { status: 'accepted' as const, explorationId: old.id, ideaId: old.idea_id, version: old.idea_version, replayed: true }
       : denied('exploration_request_conflict');
-    const idea = this.idea(ownerId, data.ideaId);
-    if (!idea || idea.version !== data.expectedVersion) return denied('idea_version_conflict');
+    const idea = this.idea(ownerId, requested.ideaId);
+    if (!idea || idea.version !== requested.expectedVersion) return denied('idea_version_conflict');
     if (!['captured', 'triaged', 'proposed'].includes(idea.state)) return denied('idea_not_active');
     if (this.db.prepare(`SELECT 1 FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
       WHERE a.owner_id=? AND a.idea_id=? AND d.state IN('claimed','running','unknown')`).get(ownerId, idea.id)) return denied('idea_execution_requires_reconciliation');
     if (this.db.prepare('SELECT 1 FROM idea_explorations WHERE owner_id=? AND idea_id=? AND stopped_at IS NULL AND finished_at IS NULL').get(ownerId, idea.id)) return denied('exploration_already_active');
-    const authority = this.authority(ownerId, data.projectId), now = this.now();
+    const now = this.now(), deadline = requested.deadline ?? now + defaultResearchWindowMs;
+    const data = { ...requested, deadline, reviewAt: requested.reviewAt ?? deadline } as ExplorationStart & { deadline: number; reviewAt: number };
+    const authority = this.authority(ownerId, data.projectId);
     if (!authority) return denied('authorized_lab_project_required');
-    const policy = this.db.prepare('SELECT * FROM idea_lab_policies WHERE owner_id=? AND project_id=?').get(ownerId, data.projectId);
-    if (!policy) return denied('lab_budget_required');
+    // A lab without a weekly budget is not limited, like engineering and operations; the machine's capacity still is.
+    const policy = this.db.prepare('SELECT version FROM idea_lab_policies WHERE owner_id=? AND project_id=?').get(ownerId, data.projectId);
     if (data.deadline <= now || data.reviewAt <= now || data.reviewAt > data.deadline) return denied('invalid_exploration_window');
     const team = new EmployeeTeam(this.db, ownerId, this.now);
     const researcher = team.resolveRecipient({ role: 'researcher', ...(data.employeeId ? { employeeId: data.employeeId } : {}) });
@@ -290,7 +294,7 @@ export class IdeaExploration {
       VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(runId, ownerId, idea.id, data.projectId, researcher.employeeId,
         null, goalId, commitmentId, workId, version, data.question, data.criteria,
         JSON.stringify(data), inputDigest, JSON.stringify(team.snapshot(researcher.employeeId, undefined, data.projectId)), authority.charter_revision,
-        authority.generation, policy.version, data.maxUnits, data.maxAttempts, data.deadline, data.reviewAt, now, idea.evidence_generation);
+        authority.generation, Number(policy?.version ?? 0), data.maxUnits, data.maxAttempts, data.deadline, data.reviewAt, now, idea.evidence_generation);
     const run = this.run(ownerId, runId)!;
     this.enqueue(run, data.prototype ? 'prototype' : 'research', researcher.employeeId);
     this.emit(run, 'accepted', `研究员已接单：${data.question}；回报时间 ${new Date(data.reviewAt).toISOString()}`, 'accepted');
@@ -476,7 +480,6 @@ export class IdeaExploration {
     const current = this.run(run.owner_id, run.id)!;
     if (!this.isCurrent(current) || attempt.generation !== current.version) return false;
     const policy = this.db.prepare('SELECT * FROM idea_lab_policies WHERE owner_id=? AND project_id=?').get(run.owner_id, run.project_id);
-    if (!policy) return false;
     const pause = this.db.prepare('SELECT pause_until FROM project_department WHERE owner_id=? AND project_id=?').get(run.owner_id, run.project_id);
     if (pause?.pause_until !== null && Number(pause?.pause_until) > this.now()) { this.wait(current, 'project_paused', Number(pause!.pause_until)); return false; }
     const task = this.db.prepare('SELECT reserve_units FROM tasks WHERE id=?').get(attempt.task_id)!;
@@ -484,10 +487,11 @@ export class IdeaExploration {
     const held = Number(this.db.prepare("SELECT amount FROM reservations WHERE dispatch_id=? AND state='held'").get(attempt.dispatch_id)?.amount ?? 0);
     const reserve = Number(task.reserve_units), units = Math.max(0, reserve - held), total = this.exposure(current).committedUnits;
     if (total + units > run.max_units) { this.stopRun(current, 'budget_limit', false); return false; }
-    if (this.weeklyExposure(run) + units > Number(policy.weekly_units)) { this.wait(current, 'lab_weekly_budget'); return false; }
+    if (policy && this.weeklyExposure(run) + units > Number(policy.weekly_units)) { this.wait(current, 'lab_weekly_budget'); return false; }
     const projectBudget = this.db.prepare('SELECT limit_units FROM budget_accounts WHERE owner_id=? AND project_id=?').get(run.owner_id, run.project_id);
     const portfolio = this.governance.portfolioBudget(run.owner_id);
-    if (!projectBudget || budgetExposure(this.db, run.owner_id, run.project_id).committedUnits + units > Number(projectBudget.limit_units)
+    // Only a budget he set holds research back.
+    if ((projectBudget && budgetExposure(this.db, run.owner_id, run.project_id).committedUnits + units > Number(projectBudget.limit_units))
       || (portfolio.limitUnits !== null && portfolio.committedUnits + units > portfolio.limitUnits)) {
       this.wait(current, 'project_or_portfolio_budget'); return false;
     }
@@ -497,7 +501,7 @@ export class IdeaExploration {
       .get(run.owner_id, run.project_id)?.n ?? 0);
     if (!capacity.projectSlots) { this.wait(current, 'local_node_grant_unavailable'); return false; }
     if (!capacity.ready || capacity.used >= capacity.slots || capacity.projectUsed >= capacity.projectSlots
-      || active >= Number(policy.max_concurrent)) { this.wait(current, 'lab_capacity'); return false; }
+      || (policy && active >= Number(policy.max_concurrent))) { this.wait(current, 'lab_capacity'); return false; }
     // Preserve admitted work from higher-priority responsibilities before taking a laboratory slot.
     if (this.db.prepare(`SELECT 1 FROM dispatches d JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
       JOIN reservations r ON r.dispatch_id=d.id AND r.state='held' WHERE d.owner_id=? AND d.state='queued' AND p.state='active'
