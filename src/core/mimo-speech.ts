@@ -78,7 +78,13 @@ class MimoSpeechModel implements StreamingSpeechModel {
     const lines = response.body.pipeThrough(new TextDecoderStream()).getReader();
     // Server-sent events may split anywhere; text read past one audio piece waits here for the next pull.
     let buffer = '';
-    const finish = (controller: ReadableStreamDefaultController<StreamPart>) => { controller.enqueue({ type: 'finish' }); controller.close(); };
+    let spoke = false;
+    const status = response.status;
+    // A stream that ends without a single audio piece is a failure, not silence: MiMo may answer 200 with a plain error.
+    const finish = (controller: ReadableStreamDefaultController<StreamPart>) => {
+      if (!spoke) return controller.error(new MimoSpeechError(status, 'MiMo speech returned no audio'));
+      controller.enqueue({ type: 'finish' }); controller.close();
+    };
     return { stream: new ReadableStream<StreamPart>({
       start(controller) { controller.enqueue({ type: 'stream-start', warnings }); controller.enqueue({ type: 'response-metadata', timestamp: new Date(), modelId }); },
       async pull(controller) {
@@ -99,7 +105,7 @@ class MimoSpeechModel implements StreamingSpeechModel {
           try { chunk = JSON.parse(data) as typeof chunk; } catch { continue; }
           if (chunk.error) return controller.error(new MimoSpeechError(undefined, chunk.error.message ?? 'MiMo speech stream error'));
           const audio = chunk.choices?.[0]?.delta?.audio?.data;
-          if (audio) return controller.enqueue({ type: 'audio', audio, audioFormat: { type: 'audio/pcm', rate: mimoPcmRate } });
+          if (audio) { spoke = true; return controller.enqueue({ type: 'audio', audio, audioFormat: { type: 'audio/pcm', rate: mimoPcmRate } }); }
         }
       },
       cancel() { return lines.cancel(); },

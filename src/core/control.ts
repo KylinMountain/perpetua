@@ -618,15 +618,22 @@ export function controlServer(governance: Governance, config: {
             first = await audio.next();
           } catch (error) {
             if (listening.signal.aborted) return;
-            return json(response, 502, { error: 'speech_failed', detail: (error as Error).message.slice(0, 300) });
+            const status = (error as { status?: unknown }).status;
+            return json(response, 502, { error: 'speech_failed', detail: (error as Error).message.slice(0, 300),
+              ...(typeof status === 'number' ? { upstreamStatus: status } : {}) });
           }
+          // Nothing worth saying (the reply was only markup): not an error, and not a missing key.
+          if (first.done) { response.writeHead(204); return response.end(); }
           response.writeHead(200, { 'content-type': 'audio/pcm;rate=24000;channels=1', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
           try {
-            for (let part = first; !part.done; part = await audio.next()) {
-              if (!response.write(part.value)) await once(response, 'drain');
+            for (let part: IteratorResult<Uint8Array> = first; !part.done; part = await audio.next()) {
+              // A listener that leaves while the socket is full never drains; its leaving ends the wait.
+              if (!response.write(part.value)) await once(response, 'drain', { signal: listening.signal });
             }
           } catch (error) {
             if (!listening.signal.aborted) process.stderr.write(`[voice error] ${(error as Error).message}\n`);
+          } finally {
+            await audio.return?.().catch(() => undefined);
           }
           return response.end();
         }

@@ -57,6 +57,8 @@ test('replies are read as speech, not as markdown', () => {
   assert.equal(spokenText('## 进展\n- **研发部**交回了 [PR](https://x.y/1)\n```js\ncode()\n```\n看 https://a.b/c 和 `npm test`'),
     '进展\n研发部交回了 PR\n（代码略）\n看 （链接） 和 npm test');
   assert.equal(spokenText('x'.repeat(5000)).length, 3000);
+  assert.equal(spokenText('看 project_memory.md 和 WAIT_FOR_SLOT，a*b*c 不变，*强调* 和 _斜体_ 去掉'),
+    '看 project_memory.md 和 WAIT_FOR_SLOT，a*b*c 不变，强调 和 斜体 去掉');
 });
 
 test('the MiMo key is kept privately; a new voice alone keeps it, and clearing turns speech off', async () => {
@@ -82,9 +84,11 @@ test('the desktop gets a reply as streamed PCM, and plain errors when speech can
   const folder = await mkdtemp(join(tmpdir(), 'perpetua-voice-'));
   const storage = await Storage.open(':memory:');
   let mode = 'ok';
-  const mimo = fakeMimo(() => mode === 'ok' ? { status: 200, body: sse(pcm) } : { status: 401, body: 'bad key' });
+  const mimo = fakeMimo(() => mode === 'ok' ? { status: 200, body: sse(pcm) } : mode === 'plain-error'
+    ? { status: 200, body: '{"error":{"message":"quota"}}' } : { status: 401, body: 'bad key' });
   const voice = new Voice({ path: join(folder, 'voice.json'), fetch: mimo.fetch });
-  const messages = { done: { id: 'done', state: 'answered', reply: '**好的**，已经安排。' }, waiting: { id: 'waiting', state: 'thinking', reply: null } };
+  const messages = { done: { id: 'done', state: 'answered', reply: '**好的**，已经安排。' }, waiting: { id: 'waiting', state: 'thinking', reply: null },
+    rule: { id: 'rule', state: 'answered', reply: '---' } };
   const secretary = { messages: (_limit, id) => messages[id] ? [messages[id]] : [] };
   const server = controlServer(new Governance(storage), { ownerId: 'owner', token: 'voice-token', secretary, voice });
   server.listen(0, '127.0.0.1');
@@ -102,9 +106,69 @@ test('the desktop gets a reply as streamed PCM, and plain errors when speech can
     mode = 'refused';
     const refused = await get('/v1/secretary/messages/done/speech');
     assert.equal(refused.status, 502);
-    assert.match((await refused.json()).detail, /401/);
+    const reason = await refused.json();
+    assert.match(reason.detail, /401/);
+    assert.equal(reason.upstreamStatus, 401);
+    // MiMo saying 200 with a plain error is a failure, not a silent success.
+    mode = 'plain-error';
+    const empty = await get('/v1/secretary/messages/done/speech');
+    assert.equal(empty.status, 502);
+    assert.match((await empty.json()).detail, /no audio/);
+    // A reply that is only markup has nothing to say; that is neither an error nor a missing key.
+    mode = 'ok';
+    assert.equal((await get('/v1/secretary/messages/rule/speech')).status, 204);
     assert.equal((await (await get('/v1/voice')).json()).configured, true);
   } finally {
+    server.close();
+    storage.close();
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test('a MiMo that stops answering is given up on instead of holding the reading queue', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'perpetua-voice-'));
+  try {
+    let aborted = false;
+    const fetch = async (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => { aborted = true; reject(init.signal.reason); });
+    });
+    const voice = new Voice({ path: join(folder, 'voice.json'), fetch, firstAudioMs: 50 });
+    await voice.configure({ apiKey: 'key-1' });
+    const audio = await voice.speak('你好', new AbortController().signal);
+    const started = Date.now();
+    await assert.rejects(async () => { for await (const _ of audio) { /* drain */ } }, /MiMo 没有回应/);
+    assert.ok(Date.now() - started < 2_000);
+    assert.equal(aborted, true);
+  } finally { await rm(folder, { recursive: true, force: true }); }
+});
+
+test('when the desktop stops listening mid-reply, the MiMo request is dropped too', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'perpetua-voice-'));
+  const storage = await Storage.open(':memory:');
+  let upstreamAborted = false;
+  const piece = new TextEncoder().encode(sse([Buffer.alloc(64 * 1024, 1)]).replace('data: [DONE]\n\n', ''));
+  const fetch = async (_url, init) => {
+    init.signal.addEventListener('abort', () => { upstreamAborted = true; });
+    // Endless audio: only the listener leaving can end it.
+    return new Response(new ReadableStream({ pull(controller) { if (init.signal.aborted) controller.error(init.signal.reason); else controller.enqueue(piece); } }), { status: 200 });
+  };
+  const voice = new Voice({ path: join(folder, 'voice.json'), fetch });
+  await voice.configure({ apiKey: 'key-1' });
+  const secretary = { messages: () => [{ id: 'long', state: 'answered', reply: '很长的一段' }] };
+  const server = controlServer(new Governance(storage), { ownerId: 'owner', token: 'voice-token', secretary, voice });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const listening = new AbortController();
+    const response = await globalThis.fetch('http://127.0.0.1:' + server.address().port + '/v1/secretary/messages/long/speech',
+      { headers: { Authorization: 'Bearer voice-token' }, signal: listening.signal });
+    assert.equal(response.status, 200);
+    await response.body.getReader().read();
+    listening.abort();
+    for (let i = 0; i < 200 && !upstreamAborted; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(upstreamAborted, true);
+  } finally {
+    server.closeAllConnections?.();
     server.close();
     storage.close();
     await rm(folder, { recursive: true, force: true });

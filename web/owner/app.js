@@ -597,6 +597,9 @@ function render() {
   count('ops', Object.values(channels).filter(channel => channel.available).length);
   count('lab', ideas?.filter(idea => idea.convertedProjectId === null).length);
   if (page === 'secretary') renderSecretary(active);
+  // Replies are read wherever he is in the app, and their arrival is watched for while reading is on.
+  else if (readAloud.on) pollSecretary();
+  readAloud.queueNew();
   if (page === 'employees') renderTeam();
   if (page === 'dev') {
     renderDepartmentTeam('dev-team', 'engineering');
@@ -1889,7 +1892,6 @@ function renderSecretary(active) {
   relayLatest = (snapshot.secretaryChat?.messages ?? []).filter(message => message.actions?.some(relayOf)).at(-1)?.id ?? null;
   const timeline = [...secretaryTimeline(), ...secretaryChat()];
   pollSecretary();
-  readAloud.queueNew();
   const receipts = latestBy([...(snapshot.messages?.messages ?? []), ...(inbox?.pendingOwnerMessages ?? [])], item => item.messageId);
   for (const message of receipts) {
     const text = ownText.get(message.messageId);
@@ -3729,7 +3731,8 @@ bindForm('attention-form', async () => {
 // While on, every reply that arrives afterwards is read in order; switching off stops at once. It starts off on each
 // launch: browsers only play sound after a click.
 const readAloud = (() => {
-  let on = false, from = null, queue = [], playing = false;
+  // `run` changes on every stop, so a reading loop from before a stop can never carry on after it.
+  let on = false, from = null, queue = [], playing = false, run = 0;
   let context, stream, sources = [], spoken = new Set();
   const answered = () => (snapshot.secretaryChat?.messages ?? []).filter(message => message.state === 'answered' && message.reply);
   const button = () => byId('secretary-speak');
@@ -3739,20 +3742,26 @@ const readAloud = (() => {
     button().title = on ? '朗读中，点一下停止' : '朗读回复';
   }
   function stop() {
+    run++;
     queue = [];
     stream?.abort(); stream = undefined;
     for (const source of sources) { try { source.stop(); } catch { /* already ended */ } }
     sources = [];
-    playing = false;
   }
+  class SpeechError extends Error { constructor(message, setup) { super(message); this.setup = setup; } }
   async function play(id) {
     context ??= new AudioContext();
     if (context.state === 'suspended') await context.resume();
-    stream = new AbortController();
-    const response = await fetch('/v1/secretary/messages/' + encodeURIComponent(id) + '/speech', { signal: stream.signal, headers: { Authorization: 'Bearer ' + token } });
+    const controller = new AbortController();
+    stream = controller;
+    const response = await fetch('/v1/secretary/messages/' + encodeURIComponent(id) + '/speech', { signal: controller.signal, headers: { Authorization: 'Bearer ' + token } });
+    if (response.status === 204) return;
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
-      throw new Error(result.error === 'voice_not_configured' ? '先在设置 · 语音里填 MiMo API Key。' : '朗读失败：' + (result.detail || result.error || response.status));
+      // A missing or refused key needs him; anything else is this one reply.
+      if (result.error === 'voice_not_configured') throw new SpeechError('先在设置 · 语音里填 MiMo API Key。', true);
+      if ([401, 403].includes(result.upstreamStatus)) throw new SpeechError('MiMo 拒绝了这个 API Key，去设置 · 语音里换一个。', true);
+      throw new SpeechError('这条没念出来：' + (result.detail || result.error || response.status), false);
     }
     const rate = Number(/rate=(\d+)/.exec(response.headers.get('content-type') || '')?.[1] || 24000);
     const reader = response.body.getReader();
@@ -3776,20 +3785,30 @@ const readAloud = (() => {
       sources.push(source); last = source;
       source.onended = () => { sources = sources.filter(item => item !== source); };
     }
-    if (last) await new Promise(resolve => { last.addEventListener('ended', resolve, { once: true }); stream.signal.addEventListener('abort', resolve, { once: true }); });
+    if (last) await new Promise(resolve => { last.addEventListener('ended', resolve, { once: true }); controller.signal.addEventListener('abort', resolve, { once: true }); });
   }
   async function drain() {
     if (playing) return;
     playing = true;
+    const mine = run;
     try {
-      while (on && queue.length) {
+      while (on && run === mine && queue.length) {
         const id = queue.shift();
         try { await play(id); }
-        catch (error) { if (error.name !== 'AbortError') { notice(error.message, true); on = false; show(); queue = []; } }
+        catch (error) {
+          if (error.name === 'AbortError' || run !== mine) continue;
+          notice(error.message, true);
+          if (error.setup) { on = false; stop(); show(); }
+        }
       }
-    } finally { playing = false; }
+    } finally {
+      playing = false;
+      // Switched back on while the old loop was winding down: the new queue gets its own loop.
+      if (on && queue.length) void drain();
+    }
   }
   return {
+    get on() { return on; },
     toggle() {
       if (!on && !snapshot.voice?.configured) { location.hash = '#/settings/voice'; notice('先填 MiMo API Key，再打开朗读。', true); return; }
       on = !on;
@@ -3800,7 +3819,7 @@ const readAloud = (() => {
     queueNew() {
       show();
       if (!on) return;
-      // Only replies that arrive after switching on (or after this page opened) are read.
+      // Only replies that arrive after switching on are read.
       if (from === null) { from = Math.max(0, ...answered().map(message => message.answeredAt ?? 0)); return; }
       for (const message of answered()) {
         if ((message.answeredAt ?? 0) <= from || spoken.has(message.id)) continue;

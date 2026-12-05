@@ -1,7 +1,7 @@
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { z } from 'zod';
-import { createMimoSpeech, mimoPcmRate, mimoVoices } from './mimo-speech.js';
+import { createMimoSpeech, MimoSpeechError, mimoPcmRate, mimoVoices } from './mimo-speech.js';
 
 const settingsFile = z.strictObject({ apiKey: z.string().min(1).max(500), voice: z.enum(mimoVoices) });
 type Settings = z.infer<typeof settingsFile>;
@@ -20,7 +20,10 @@ export function spokenText(reply: string): string {
     .replace(/https?:\/\/\S+/g, '（链接）')
     .replace(/`([^`]*)`/g, '$1')
     .replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+\.)\s+/gm, '')
-    .replace(/(\*\*|__|~~|\*|_)(?=\S)([^\n]*?\S)\1/g, '$2')
+    .replace(/(\*\*|__|~~)(?=\S)([^\n]*?\S)\1/g, '$2')
+    // A single * or _ only marks emphasis at word edges; inside snake_case names and a*b it is part of the text.
+    .replace(/(?<![\w*])\*(?=\S)([^*\n]*?\S)\*(?![\w*])/g, '$1')
+    .replace(/(?<![\w_])_(?=\S)([^_\n]*?\S)_(?![\w_])/g, '$1')
     .replace(/^\s*\|?\s*:?-{3,}.*$/gm, '')
     .replace(/\|/g, '，')
     .replace(/\n{2,}/g, '\n')
@@ -36,7 +39,7 @@ export class Voice {
   private settings: Settings | undefined;
   private loaded = false;
 
-  constructor(private readonly config: { path: string; fetch?: typeof fetch; baseURL?: string }) {}
+  constructor(private readonly config: { path: string; fetch?: typeof fetch; baseURL?: string; firstAudioMs?: number; nextAudioMs?: number }) {}
 
   private async load() {
     if (this.loaded) return this.settings;
@@ -77,19 +80,34 @@ export class Voice {
     return this.status();
   }
 
-  /** 24 kHz mono PCM16LE, as it is produced. Returns undefined when speech is not set up or there is nothing to say. */
+  /**
+   * 24 kHz mono PCM16LE, as it is produced. Undefined when speech is not set up; nothing at all when the reply has
+   * nothing worth saying. A MiMo that stops answering is given up on instead of holding the reading queue.
+   */
   async speak(reply: string, signal: AbortSignal): Promise<AsyncIterable<Uint8Array> | undefined> {
     const settings = await this.load();
+    if (!settings) return;
     const text = spokenText(reply);
-    if (!settings || !text) return;
+    if (!text) return (async function* () { /* nothing to say */ })();
     const { experimental_streamSpeech: streamSpeech } = await import('ai');
     const model = createMimoSpeech({ apiKey: settings.apiKey, baseURL: this.config.baseURL, fetch: this.config.fetch })();
+    const stalled = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const wait = (ms: number) => { clearTimeout(timer); timer = setTimeout(() => stalled.abort(), ms); };
     let failure: unknown;
-    const result = streamSpeech({ model, text, voice: settings.voice, instructions: delivery, abortSignal: signal,
+    const result = streamSpeech({ model, text, voice: settings.voice, instructions: delivery, abortSignal: AbortSignal.any([signal, stalled.signal]),
       onError: ({ error }) => { failure ??= error; } });
     const audio = result.audioStream;
+    const { firstAudioMs = 30_000, nextAudioMs = 20_000 } = this.config;
     return (async function* () {
-      for await (const chunk of audio) yield chunk;
+      wait(firstAudioMs);
+      try {
+        for await (const chunk of audio) { wait(nextAudioMs); yield chunk; }
+      } catch (error) {
+        if (stalled.signal.aborted && !signal.aborted) throw new MimoSpeechError(undefined, 'MiMo 没有回应，这条先不念了');
+        throw error;
+      } finally { clearTimeout(timer); }
+      if (stalled.signal.aborted && !signal.aborted) throw new MimoSpeechError(undefined, 'MiMo 没有回应，这条先不念了');
       if (failure) throw failure;
     })();
   }
