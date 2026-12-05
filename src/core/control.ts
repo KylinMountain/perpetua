@@ -401,6 +401,7 @@ export function controlServer(governance: Governance, config: {
       }
       if (request.method === 'POST' && url.pathname === '/v1/voice/clear') return json(response, 200, await voice().clear());
       if (request.method === 'POST' && url.pathname === '/v1/channels/feishu/bind') return json(response, 200, await channels().bindFeishu());
+      if (request.method === 'POST' && url.pathname === '/v1/channels/feishu/app') return json(response, 200, await channels().pairFeishu(await body(request)));
       if (request.method === 'POST' && url.pathname === '/v1/channels/feishu/unbind') return json(response, 200, await channels().unbindFeishu());
       if (request.method === 'POST' && url.pathname === '/v1/secretary/actions') {
         const message = secretary().decide(await body(request));
