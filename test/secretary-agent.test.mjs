@@ -249,7 +249,7 @@ test('the secretary hands work to 研发部 in the session it picks and relays t
   assert.deepEqual([relayed.origin, relayed.state], ['department', 'thinking']);
   replies.push('alpha 的登录修好了，测试也过了。');
   await secretary.answerNext();
-  assert.match(prompts.at(-1), /^\[部门汇报\] 研发部交回：ALPHA（alpha）「把登录修完」做完了，验收通过。登录修好了，测试通过。/);
+  assert.match(prompts.at(-1), /^\[部门汇报\] 研发部交回：ALPHA（alpha）「把登录修完」做完了，测试也跑过了。登录修好了，测试通过。/);
   assert.equal(secretary.messages().at(-1).reply, 'alpha 的登录修好了，测试也过了。');
 });
 

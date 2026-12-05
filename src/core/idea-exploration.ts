@@ -126,7 +126,7 @@ const runResearchReview: ResearchAgentRun = async (agent, prompt, signal, record
 export function researchPrompt(idea: string, spec: ExplorationStart, employee: unknown, observations: unknown[], prototype?: unknown) {
   return `你是实验室研究／探索员。只完成已授权的有限研究，不自行立项、发布、购买或扩大权限。
 员工资料及适用经验：${JSON.stringify(employee)}
-Owner 的原话：${idea}
+老板的原话：${idea}
 冻结问题：${spec.question}
 验收要求：${spec.criteria}
 停止条件：${spec.stopCondition}
@@ -435,7 +435,7 @@ export class IdeaExploration {
         if (idea.parked_condition === null) {
           // A review date without a condition is itself the Owner's revisit trigger.
           const resumed = this.decide(idea.owner_id, { decisionId: key('idea-review-due', idea.id, String(idea.version)),
-            ideaId: idea.id, expectedVersion: idea.version, action: 'resume', reason: 'Owner 设定的暂存复查时间已到；在原授权内续办。' });
+            ideaId: idea.id, expectedVersion: idea.version, action: 'resume', reason: '老板设定的暂存复查时间已到；在原授权内续办。' });
           if (resumed.status === 'decided') changed = true;
           continue;
         }
@@ -446,7 +446,7 @@ export class IdeaExploration {
           .get(idea.owner_id, idea.id, idea.parked_evidence_generation, idea.parked_condition, idea.parked_condition);
         if (!evidence) continue;
         const resumed = this.decide(idea.owner_id, { decisionId: key('idea-condition', idea.id, String(idea.version), String(idea.evidence_generation)),
-          ideaId: idea.id, expectedVersion: idea.version, action: 'resume', reason: 'Owner 的暂存复查条件已满足；在原授权内续办。', evidenceDigest: evidence.digest });
+          ideaId: idea.id, expectedVersion: idea.version, action: 'resume', reason: '老板的暂存复查条件已满足；在原授权内续办。', evidenceDigest: evidence.digest });
         if (resumed.status === 'decided') changed = true;
       }
       const runs = this.db.prepare('SELECT * FROM idea_explorations WHERE stopped_at IS NULL AND finished_at IS NULL').all() as unknown as Run[];

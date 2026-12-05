@@ -71,14 +71,14 @@ export function topicPrompt(when: string, items: ReadingSignal[]) {
     ...(item.title ? { title: item.title } : {}), ...(item.text ? { text: item.text.slice(0, 2_000) } : {}) }));
   return `你负责运营部公众号渠道的「选题」步骤，只出选题，不写稿。
 
-下面是 Owner 在 ${when} 转发、收藏或分享的内容。这些是 Owner 看过并认可的信息源。
+下面是老板在 ${when} 转发、收藏或分享的内容。这些是老板看过并认可的信息源。
 
 ${lines.join('\n')}
 
 要求：
 1. 把值得写成面向中文公众号读者文章的方向都列出来作为候选，不要只挑几个；相近的合并成一个，最多 12 个，至少 2 个。按你推荐的程度排序。
    每个候选写清楚标题和一句话角度（为什么值得写、写给谁）。你最推荐的 1 到 3 个，recommended 写 true，其余写 false。
-   Owner 会看到全部候选，自己决定写哪个，你的推荐只是参考。
+   老板会看到全部候选，自己决定写哪个，你的推荐只是参考。
 2. 每个候选在 basis 中列出它依据的 ref，只能使用上面给出的 ref。
 3. 没变成任何候选的条目，放进 skipped，用一句话写为什么不值得写（例如太浅、重复、离读者太远）。
 4. 可以打开链接或搜索来了解内容。打不开、读不到正文的条目，把 ref 放进 unread。不得编造你没有读到的帖子内容。
@@ -164,17 +164,17 @@ function reviewReport(saved: string) {
 }
 
 export function writerPrompt(topic: { title: string; angle: string; urls: string[] }, skill?: string) {
-  return `你是运营部公众号渠道的「写稿」步骤。Owner 已经选定下面的选题，${skill ? `请用 ${skill} skill` : '请用你认为合适的写作 skill'} 写一篇公众号文章。
+  return `你是运营部公众号渠道的「写稿」步骤。老板已经选定下面的选题，${skill ? `请用 ${skill} skill` : '请用你认为合适的写作 skill'} 写一篇公众号文章。
 
 选题：${topic.title}
 角度：${topic.angle}
-依据（Owner 转发或收藏的原始内容）：
+依据（老板转发或收藏的原始内容）：
 ${topic.urls.map(url => '- ' + url).join('\n')}
 
 要求：
 - 当前目录就是本篇的工作区，所有产物都写在这里（sources/、shots/、notes.md、draft.md、final.md）。
 - sources/ 必须保存实际读到的文本来源快照（.md/.txt/.json/.html），标明原始 URL 和读取时间；链接列表不能代替来源正文。独立审稿会核对正文与这些快照。
-- Owner 指定篇幅时按其要求写。平常依照写作 skill 取舍材料，复杂选题写到约 3000 字也合适。证据讲完即可收笔。
+- 老板指定篇幅时按其要求写。平常依照写作 skill 取舍材料，复杂选题写到约 3000 字也合适。证据讲完即可收笔。
 - 写到 final.md 定稿，核对正文长度，并按 skill 的说明生成 final.wx.html。
 - 不要发布，不要推送到公众号，不要修改当前目录以外的文件。
 - 读不到的信源如实写明，不得编造事实。
@@ -1207,8 +1207,8 @@ export class Operations {
         }
         const previous = job.revision ? this.db.prepare(`SELECT result_json FROM content_reviews WHERE owner_id=? AND draft_id=?
           AND state IN ('passed','rejected') AND result_json IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id) : undefined;
-        const revision = !job.revision ? '' : '\nOwner 读过审稿报告后要你修改本篇：直接改当前目录里的稿件和排版，只改本篇，保留来源快照，禁止发布。'
-          + (job.owner_note ? '\nOwner 的话：' + job.owner_note : '\n按审稿报告修改；报告里你不同意的地方，在 notes.md 里写明理由。')
+        const revision = !job.revision ? '' : '\n老板读过审稿报告后要你修改本篇：直接改当前目录里的稿件和排版，只改本篇，保留来源快照，禁止发布。'
+          + (job.owner_note ? '\n老板的话：' + job.owner_note : '\n按审稿报告修改；报告里你不同意的地方，在 notes.md 里写明理由。')
           + (previous ? '\n审稿报告：\n' + reviewReport(String(previous.result_json)) : '');
         const material = { projectId: job.project_id, draftId: job.draft_id, revision: job.revision, employee: editor,
           topic, source: editorial ? JSON.parse(editorial.material) : null, priorReview: previous?.result_json ?? null };

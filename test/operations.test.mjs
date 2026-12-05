@@ -208,7 +208,7 @@ test('a topic round shows every candidate, which ones are recommended, and why t
   const round = await operations.topicRound('wechat');
   assert.equal(round.status, 'recorded');
   assert.match(prompts[0], /都列出来作为候选，不要只挑几个/);
-  assert.match(prompts[0], /Owner 会看到全部候选，自己决定写哪个/);
+  assert.match(prompts[0], /老板会看到全部候选，自己决定写哪个/);
   const [report] = kernel.departmentReports('owner', 0);
   assert.deepEqual(report.decision.options.map(option => option.label), ['选题一', '选题二', '选题三', '选题四', '选题五', '选题六']);
   assert.deepEqual(report.decision.options.filter(option => option.cost.startsWith('推荐')).map(option => option.id), ['topic-2', 'topic-5']);
@@ -704,7 +704,7 @@ test('a skill pinned in settings is named to the writer and the reviewer; otherw
   run.choose((await run.operations.topicRound('wechat', '2026-11-25')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
   assert.match(run.writes[0].prompt, /请用 tech-essay-writer skill 写一篇公众号文章/);
-  assert.match(reviewPrompts[0], /用 wechat-editorial-review skill，写一份给 Owner 看的完整审稿报告/);
+  assert.match(reviewPrompts[0], /用 wechat-editorial-review skill，写一份给老板看的完整审稿报告/);
   run.config.skillFor = () => undefined;
   run.choose((await run.operations.topicRound('wechat', '2026-11-24')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
@@ -779,7 +779,7 @@ test('the Owner decides after one review, and a revision he asks for comes back 
 
   assert.equal(await run.operations.writeChosenDrafts(),true);
   assert.deepEqual([writeCalls,reviewCalls],[2,1],'the revision is not reviewed again');
-  assert.match(writerPrompts[1],/Owner 读过审稿报告后要你修改本篇/);
+  assert.match(writerPrompts[1],/老板读过审稿报告后要你修改本篇/);
   assert.match(writerPrompts[1],/审稿报告：\n## 审稿报告/);
   assert.match(writerPrompts[1],/第二段可以收紧/);
   assert.doesNotMatch(writerPrompts[1],/Owner 的话/);
@@ -816,7 +816,7 @@ test('the Owner can ask for a revision in his own words through the secretary', 
   assert.equal(run.operations.reviseDraft({draftId,note:'再改一次'}),false,'a revision already on the way is not queued twice');
   assert.equal(run.kernel.secretaryFeed('owner',0).pendingCount,pending-1,'the open question is answered by the request');
   assert.equal(await run.operations.writeChosenDrafts(),true);
-  assert.match(writerPrompts[1],/Owner 的话：开头太长，砍掉一半/);
+  assert.match(writerPrompts[1],/老板的话：开头太长，砍掉一半/);
   assert.match(writerPrompts[1],/审稿报告：/);
   assert.equal(reviewCalls,1);
   assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/改好了，没有再审稿.*还没有排版版/);

@@ -12,7 +12,7 @@ const usage = `./perpetua 命令
   projects                         所有项目：id、状态、部门、目录、分支、最近汇报
   sessions 项目id                   这个项目最近的 Claude Code / Codex / DSH 会话：工具、会话 id、标题、时间
   team                             员工、岗位、部门团队与在办工单
-  decisions                        待决事项及已向 Owner 展示的固定版本
+  decisions                        待决事项及已向老板展示的固定版本
   work 项目id --goal "要做的事" (--resume 工具:会话id | --new [工具]) [--worktree | --main]
                                    交给研发部，立刻开干。工具是 claude、codex 或 dsh。
                                    --resume 在那个会话所在的目录接着做；--new 时主目录干净、在主分支、
@@ -24,7 +24,7 @@ const usage = `./perpetua 命令
   jobs [项目id]                     研发部的工单和进度，每行开头是工单 id
   work-requests [项目id]            通用工单、牵头人、分配版本及可移交状态
   transfer-work-request 工单id --project 项目id --version N (--employee 员工id | --team 团队id) --note "原因"
-                                   Owner 明确指定接手人后移交；在途或未知执行先核对，不扩大原授权
+                                   老板明确指定接手人后移交；在途或未知执行先核对，不扩大原授权
   review 工单id pass               他说验收通过
   review 工单id return --note "理由"  他说退回修改，带上他的理由
                                    --shown 展示id 绑定他实际看到的版本
@@ -53,7 +53,7 @@ const usage = `./perpetua 命令
   lab-config --spec JSON            设置已授权实验室项目的周预算和并发
   research 想法id --spec JSON        范围、验收、调用上限、期限明确的研究或原型验证
   idea-decide 想法id --spec JSON [--shown 展示id]  暂存、放弃、条件恢复或转入已建立的下游
-  idea-review 想法id --spec JSON --shown 展示id  Owner 验收指定研究版本
+  idea-review 想法id --spec JSON --shown 展示id  老板验收指定研究版本
   idea-observe 想法id --spec JSON    记录新证据及满足的重访条件
   idea-reconcile 想法id --spec JSON  核对未知执行已停止、证据与实际用量
   quiet 22:00 08:00 | quiet off     设或取消免打扰时段`;

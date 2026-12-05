@@ -82,7 +82,7 @@ test('one approval lets the agent work in the project and the unchanged check ac
   assert.equal(row.state, 'done', JSON.stringify(g.departmentReports('owner', 0)));
   assert.equal(JSON.parse(row.evidence).passed, true);
   assert.equal(await readFile(join(repo, 'value.mjs'), 'utf8'), 'export default 1;');
-  assert.match(g.departmentReports('owner', 0).at(-1).summary, /独立验收通过[\s\S]*fix-value/);
+  assert.match(g.departmentReports('owner', 0).at(-1).summary, /跑过了[\s\S]*fix-value/);
   assert.equal(JSON.parse(state.storage.db.prepare('SELECT usage FROM department_calls').get().usage)[0].input_tokens, 17);
   assert.equal(await delivery.next(), false);
 });
@@ -149,7 +149,7 @@ test('a changed acceptance test or a failing one blocks the delivery', async t =
   assert.ok(await delivery.next());
   assert.equal(job(state.storage, failing).state, 'blocked');
   assert.equal(JSON.parse(job(state.storage, failing).evidence).passed, false);
-  assert.match(g.departmentReports('owner', 0).at(-1).summary, /验收没通过/);
+  assert.match(g.departmentReports('owner', 0).at(-1).summary, /没跑过/);
   assert.equal(state.calls, 2);
 });
 
@@ -167,15 +167,18 @@ test('after a restart an interrupted delivery is only checked, never sent to the
   assert.equal(state.calls, 1);
 });
 
-test('a normal agent return without a check remains explicitly unverified', async t => {
+test('without a check the agent just does the work and its whole account is the report', async t => {
   const { state, g, delivery, patrol } = await fixture(t);
-  state.agent = async () => '我完成了';
+  const account = '我完成了。' + '改了登录页和接口，'.repeat(120) + '最后一句没被截掉。';
+  state.agent = async () => account;
   const id = await approve(g, patrol, { projectId: 'demo', goal: 'prepare a design' }, delivery);
   await delivery.next();
   assert.equal(job(state.storage, id).state, 'unverified');
+  assert.ok(job(state.storage, id).detail.endsWith('最后一句没被截掉。'), 'the full account is kept for the secretary');
   const report = g.departmentReports('owner', 0).at(-1);
-  assert.equal(report.kind, 'blocked');
-  assert.match(report.summary, /未配置独立验收，目标尚未确认达成/);
+  assert.equal(report.kind, 'result', 'finishing without a check is a result, not a blocker');
+  assert.match(report.summary, /做完了，下面是 agent 的说明/);
+  assert.ok(report.summary.length <= 1000);
   assert.equal(delivery.overview()[0].lastAttempt.state, 'unverified');
   assert.equal(await delivery.next(), false);
 });
@@ -190,7 +193,7 @@ test('an unrecognized agent return without a check stays unknown and is never re
   assert.equal(state.storage.db.prepare('SELECT state FROM department_calls').get().state, 'unknown');
   const report = g.departmentReports('owner', 0).at(-1);
   assert.equal(report.kind, 'blocked');
-  assert.match(report.summary, /未提供可识别的完成回执.*执行结果未知/);
+  assert.match(report.summary, /没有回话就结束了.*不知道做到哪一步/);
   assert.doesNotMatch(report.summary, /收到执行输出/);
   assert.equal(await delivery.next(), false);
   const reopened = await state.reopen();

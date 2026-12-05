@@ -126,7 +126,7 @@ const departments: Record<string, string> = { engineering: '研发部', operatio
 const reportKinds: Record<string, string> = { accepted: '接单', review: '待评审', result: '进展', decision: '待定', blocked: '卡住', stalled: '停滞', risk: '风险' };
 const toolNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const jobStates: Record<string, string> = { queued: '排队中', running: '在做', interrupted: '被中断', awaiting_worker: '等执行进程',
-  awaiting_resource: '等额度', done: '做完了，验收通过', unverified: '做完了，没有验收测试', blocked: '卡住了', unknown_start: '启动情况不明',
+  awaiting_resource: '等额度', done: '做完了，测试也跑过了', unverified: '做完了', blocked: '卡住了', unknown_start: '启动情况不明',
   review: '做完了，等他评审', offered: '等确认', returned: '退回修改' };
 const reasons: Record<string, string> = {
   project_not_activated: '项目还在安静状态，没有在推进', project_not_active: '项目没有在推进', project_not_paused: '项目没有暂停',
@@ -215,7 +215,8 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 查：./perpetua projects、./perpetua sessions 项目id、./perpetua jobs
 - 找人：./perpetua team。秘书协调；研发工程师写代码，QA 独立验收；运营编辑写稿、审稿人独立核查、渠道运营选题与复盘；实验室研究员调查未知。
 - 派活：./perpetua work 项目id --goal "要做的事" --resume 工具:会话id，或者 --new [工具]。--resume 就在那个会话所在的目录接着做（主目录或它的独立工作区）；--new 时研发部看主目录：干净、在主分支上、没人在用就在主目录做，否则从主分支开独立工作区（worktree）。他明确要求时才加 --worktree 或 --main
-- 派给人用 --employee 员工id，整队接单用 --team 团队id；--check 测试路径、--qa QA员工id、--max-attempts N --hours H 保留验收与有限续办要求。
+- 派给人用 --employee 员工id，整队接单用 --team 团队id。
+- --check 测试路径、--qa QA员工id、--max-attempts N --hours H 只在他明确要求测试、复核或自动重试时才加。他只是想让人去试一下、先跑起来，就照他的原话派，不要替他编验收标准；做完看汇报再定下一步。
 - 工程完成后写稿：work 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 验收：./perpetua review 工单id pass --shown 展示id，或 review 工单id return --shown 展示id --note "他说的理由"。展示id从context/decisions.md中已向老板展示的版本取，不能临时查询新版代替旧问答。
 - 单独核查：qa 工单id --attempt 轮次 [--employee QAid]；review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
@@ -269,7 +270,7 @@ id 只用 ./perpetua 或 context/ 里出现的，不要编造。
 # 汇报和事件
 
 - 以 [部门汇报] 开头的消息是部门交上来的，没有他的话。
-  - 研发部交回的活：用一两句话转告他做成了什么、验收过没有、改动在哪、要不要他看一眼。拿不准就先用 ./perpetua jobs 或去项目目录看一眼。
+  - 研发部交回的活：汇报里有 agent 的完整说明。用你自己的话告诉他做了什么、改了哪里（分支或目录）、怎么看效果、还有什么没做完或拿不准，再问他下一步。不要只说“验收过没有”。拿不准就先用 ./perpetua jobs 或去项目目录看 git。
   - 等他评审的工单：说清做了什么、改动在哪，问他「验收通过，还是退回改？」。他回了就用 review 去办。
   - 模拟发布待审批：先用 publication 看稿，用一两句话说是什么内容、发到哪、什么时候过期，问他「批准还是打回？」。他回了就用 publish 去办。
   - 要他定的、停滞、卡住、风险：说清是哪个项目、怎么了、有哪些选择和各自代价，然后用一句话问他。
@@ -786,7 +787,7 @@ export class SecretaryAgent {
   private async invokeTool(args: string[], performed: SecretaryAction[]) {
     const readOnly = ['projects','sessions','jobs','team','ideas','idea-detail','publication','notifications','decisions','work-requests'].includes(args[0]!);
     if (readOnly) return this.tool(args, performed);
-    if (!this.toolMessage || this.toolMessage.origin !== 'owner') return { ok: false, output: '部门汇报与定时简报没有 Owner 的新指令，只能查询；不会据此批准或派出新工作。' };
+    if (!this.toolMessage || this.toolMessage.origin !== 'owner') return { ok: false, output: '部门汇报与定时简报没有老板的新指令，只能查询；不会据此批准或派出新工作。' };
     const digest = presentationDigest(toolIntent(args));
     const operationId = 'secretary-' + presentationDigest([this.toolMessage.id, digest]);
     const prior = this.db.prepare('SELECT state,response,created_at FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?')
@@ -999,7 +1000,7 @@ export class SecretaryAgent {
     }
     if (name === 'review') {
       const [reportId, verdict] = positional;
-      const note = (text('note') ?? '').trim().slice(0, 500);
+      const note = (text('note') ?? '').trim().slice(0, 4000);
       if (verdict !== 'pass' && verdict !== 'return') return fail('要写成 review 工单id pass，或 review 工单id return --note "他说的理由"。');
       if (verdict === 'return' && !note) return fail('退回要写 --note "他说的理由"。');
       if (this.decisionAmbiguous()) return fail('目前有多项待决定，请指明要通过或退回哪一项。');
@@ -1150,7 +1151,8 @@ export class SecretaryAgent {
     const { goal, branch } = JSON.parse(row.goal) as { goal: string; branch?: string };
     const where = branch && row.worktree ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
     const ask = row.state === 'review' ? `（等他定，汇报 ${row.report_id}：验收用 review ${row.report_id} pass，退回用 review ${row.report_id} return --note）` : '';
-    const text = (`研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${plainDetail(row.detail)}`.slice(0, 3800) + ask).slice(0, 4000);
+    // The whole report goes to the secretary; it decides what the Owner needs to hear.
+    const text = `研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${plainDetail(row.detail)}${ask}`;
     const frozen = engineeringPresentation(this.db,this.ownerId,row.report_id);
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1191,7 +1193,7 @@ export class SecretaryAgent {
       const presentation = this.ideaPresentation(idea.id);
       if (!presentation || spoken.get(this.ownerId, `idea-${idea.id}-${presentation.digest}`)) return [];
       return [{ key: `idea-${idea.id}-${presentation.digest}`, presentation,
-        text: `实验室：${presentation.label}（想法 ${idea.id}，版本 ${idea.version}）。先用 idea-detail 查看事实、推断与未知，再请 Owner 决定继续验证、暂存或转入实际下游。` }];
+        text: `实验室：${presentation.label}（想法 ${idea.id}，版本 ${idea.version}）。先用 idea-detail 查看事实、推断与未知，再请老板决定继续验证、暂存或转入实际下游。` }];
     });
     const items = [...rows.map(row => {
       const body = JSON.parse(row.body) as { summary: string; decision?: { options: Array<{ id: string; label: string; cost: string; consequence: string }>; recommendedOptionId?: string } };

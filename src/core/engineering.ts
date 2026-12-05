@@ -236,7 +236,7 @@ export class EngineeringPatrol {
         const stalled=now-anchor>=stallDays*dayMs;
         const idle=lastActivity === null ? '还没有任何会话或提交记录' : now-lastActivity>=dayMs
           ? `已经 ${Math.floor((now-lastActivity)/dayMs)} 天没有会话也没有提交` : '近期仍有会话或提交，但尚无新的验收交付';
-        const proposal=spec ? `建议下一步交付「${spec.goal}」；沿用目标与承诺标准，只提出本次有限范围，待 Owner 决定后执行。`
+        const proposal=spec ? `建议下一步交付「${spec.goal}」；沿用目标与承诺标准，只提出本次有限范围，待老板决定后执行。`
           : next ? '下一交付描述尚不能收敛为单次有限工单；需核对范围、验收标准和调用预算。'
             : exhausted ? '原调用授权已经使用，不能续额或重复执行；等待补齐明确的下一交付与验收标准。'
               : '等待明确的下一交付、验收标准和调用预算；当前没有可安全派发的新工单。';
@@ -252,7 +252,7 @@ export class EngineeringPatrol {
             summary:(`${day} 巡检：「${project.title}」${stalled ? '验收交付已停滞 '+Math.floor((now-anchor)/dayMs)+' 天；' : '已到目标复核窗口；'}${idle}${activity?.uncommitted ? '，还有 '+activity.uncommitted+' 个文件没提交' : ''}。`+gap+obligations+proposal).slice(0,1000),
             decision:{options:[
               {id:'continue',label:spec ? '推进这项交付' : '等待补齐范围',cost:spec ? spec.continuation ? `最多 ${spec.continuation.maxAttempts} 次调用` : '一次 Agent 调用' : '无',
-                consequence:spec ? (`交付「${spec.goal}」。`+(spec.check ? '按原测试 '+spec.check+' 验收。' : '提交可核对产物供 Owner 验收。')+(spec.continuation ? '最多 '+spec.continuation.maxAttempts+' 次调用，'+new Date(spec.continuation.expiresAt).toISOString()+' 到期。' : '仅本次调用，不自动续额。')).slice(0,1000)
+                consequence:spec ? (`交付「${spec.goal}」。`+(spec.check ? '按原测试 '+spec.check+' 验收。' : '提交可核对产物供老板验收。')+(spec.continuation ? '最多 '+spec.continuation.maxAttempts+' 次调用，'+new Date(spec.continuation.expiresAt).toISOString()+' 到期。' : '仅本次调用，不自动续额。')).slice(0,1000)
                   : '保留现有证据与承诺，等待具体范围；不会因选继续而调用 Agent。下一提醒窗再核对。'},
               {id:'pause',label:`暂停 ${pauseDays} 天`,cost:'无',consequence:`项目暂停，${pauseDays} 天后自动恢复再看。`},
               {id:'stop',label:'不再推进',cost:'无',consequence:'项目停止，以后不再巡检、不再提起。'}],recommendedOptionId:'continue',
