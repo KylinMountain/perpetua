@@ -168,6 +168,24 @@ test('an unknown secretary invocation keeps its actual native ID and blocks anot
   assert.equal(context.registry.session(unknown.sessionRef).activeOperationId,'secretary-message:unknown-first');
 });
 
+test('messages he sends in a row are read together and answered once, without mixing Feishu and the desktop',async t=>{
+  const context=await setup(t),{secretary,calls}=context;
+  secretary.say('先看下公众号那篇','desk-1');secretary.say('再看看 alphaagents 卡在哪','desk-2');
+  secretary.say('手机上问一句','feishu-om_1');secretary.say('还有一句','desk-3');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls.length,1);
+  assert.match(calls[0].prompt,/老板连发了 3 条/);
+  assert.match(calls[0].prompt,/1\. 先看下公众号那篇\n2\. 再看看 alphaagents 卡在哪\n3\. 还有一句/);
+  assert.doesNotMatch(calls[0].prompt,/手机上问一句/,'a Feishu message is answered on Feishu, not under a desktop message');
+  const state=id=>secretary.messages(30,id)[0];
+  assert.deepEqual(['desk-1','desk-2'].map(id=>[state(id).state,state(id).reply]),[['answered',null],['answered',null]]);
+  assert.equal(state('desk-3').reply,'Saved secretary answer 1.');
+  assert.equal(state('feishu-om_1').state,'thinking');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls.length,2);assert.match(calls[1].prompt,/\[老板说\] 手机上问一句/);
+  assert.equal(state('feishu-om_1').state,'answered');
+});
+
 test('a finished turn without a reply fails that message only and the next message starts a fresh native session',async t=>{
   const context=await setup(t),{secretary,employeeId}=context;
   context.setResponder(async()=>undefined);
