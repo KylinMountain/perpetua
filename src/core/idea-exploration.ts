@@ -117,6 +117,13 @@ export const runResearchAgent: ResearchAgentRun = async (agent, prompt, signal, 
   return (await runAgentSession({ agent, mode: 'research', cwd, prompt, signal, record, turn, timeoutMs: 10 * 60_000 }))?.text;
 };
 
+/** The DSH app shows all of the lab's research under one workspace, each idea as its own titled session. */
+export const labWorkspaceTitle = '实验室';
+export function researchTitle(question: string) {
+  const text = question.replace(/\s+/g, ' ').trim();
+  return '研究：' + (text.length > 30 ? text.slice(0, 30) + '…' : text);
+}
+
 export function researchPrompt(idea: string, spec: ExplorationStart, employee: unknown, observations: unknown[], prototype?: unknown) {
   return `你是实验室研究／探索员。只完成已授权的有限研究，不自行立项、发布、购买或扩大权限。
 员工资料及适用经验：${JSON.stringify(employee)}
@@ -570,7 +577,8 @@ export class IdeaExploration {
           this.transaction(() => this.launch(run, attempt, agent.kind)); launched = true;
         },
         admit: invoke => departmentCall(this.db, run.owner_id, run.project_id, 'lab.' + attempt.stage, agent.kind, undefined, invoke, this.now),
-        invoke: (turn, record) => (this.config.runAgent ?? runResearchAgent)(agent, prompt, signal, record, turn),
+        invoke: (turn, record) => (this.config.runAgent ?? runResearchAgent)(agent, prompt, signal, record,
+          { ...turn, workspaceTitle: labWorkspaceTitle, title: researchTitle(spec.question || String(original.text)) }),
       });
       if (output !== undefined) this.preserveReport(run, attempt, output);
       this.transaction(() => {
