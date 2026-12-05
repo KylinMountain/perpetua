@@ -21,9 +21,14 @@ export type ImChannelsConfig = {
   qrSvg?: (url: string) => Promise<string>;
   log?: ImLog;
   now?: () => number;
+  /** How long to wait before reconnecting after each failed attempt; the last delay repeats. */
+  connectRetryMs?: readonly number[];
 };
 
-const cursor = z.strictObject({ messageAt: z.number().int().min(0), messageRowid: z.number().int().min(0), notice: z.number().int().min(0) });
+// `notice` is the last brief that existed at binding; `sentNotices` the briefs sent since. A brief can be accepted out
+// of order (an older one retried after a newer one went out), so sent briefs are tracked one by one, not as a watermark.
+const cursor = z.strictObject({ messageAt: z.number().int().min(0), messageRowid: z.number().int().min(0), notice: z.number().int().min(0),
+  sentNotices: z.array(z.number().int().positive()).max(50).default([]) });
 const feishuSettings = z.strictObject({
   appId: z.string().min(1).max(200), appSecret: z.string().min(1).max(500), domain: z.enum(['feishu', 'lark']),
   ownerOpenId: z.string().min(1).max(200), boundAt: z.number().int().positive(), cursor,
@@ -38,6 +43,7 @@ export type FeishuStatus = {
 };
 
 const retryDelays = [5_000, 30_000, 2 * 60_000, 10 * 60_000];
+const connectRetryDelays = [10_000, 60_000, 5 * 60_000, 15 * 60_000];
 const imageMime = (data: Buffer): SecretaryImage['mime'] | undefined =>
   data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) ? 'image/png'
     : data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff ? 'image/jpeg'
@@ -67,6 +73,8 @@ export class ImChannels {
   private failures = 0;
   private retryAt = 0;
   private generation = 0;
+  private reconnect: ReturnType<typeof setTimeout> | undefined;
+  private connectFailures = 0;
 
   constructor(private readonly db: DatabaseSync, private readonly ownerId: string, private readonly config: ImChannelsConfig) {}
 
@@ -84,12 +92,21 @@ export class ImChannels {
     this.loaded = true;
   }
 
-  private async save() {
-    await mkdir(dirname(this.config.path), { recursive: true, mode: 0o700 });
-    const temporary = `${this.config.path}.${process.pid}.tmp`;
-    await writeFile(temporary, JSON.stringify(this.settings), { mode: 0o600 });
-    await chmod(temporary, 0o600);
-    await rename(temporary, this.config.path);
+  private saving: Promise<void> = Promise.resolve();
+
+  /** Writes the settings as they are when the write runs. Writes take turns, so the last change always wins on disk. */
+  private save() {
+    const write = async () => {
+      if (!Object.keys(this.settings).length) return rm(this.config.path, { force: true });
+      await mkdir(dirname(this.config.path), { recursive: true, mode: 0o700 });
+      const temporary = `${this.config.path}.${process.pid}.tmp`;
+      await writeFile(temporary, JSON.stringify(this.settings), { mode: 0o600 });
+      await chmod(temporary, 0o600);
+      await rename(temporary, this.config.path);
+    };
+    const turn = this.saving.then(write, write);
+    this.saving = turn.catch(() => undefined);
+    return turn;
   }
 
   status(): { feishu: FeishuStatus } {
@@ -104,6 +121,8 @@ export class ImChannels {
 
   async stop() {
     this.generation++;
+    clearTimeout(this.reconnect);
+    this.reconnect = undefined;
     this.binding?.abort();
     this.binding = undefined;
     const connection = this.connection;
@@ -119,11 +138,20 @@ export class ImChannels {
       const connection = await connect(settings, message => this.receive(message), (level, message) => this.log(level, message));
       if (generation !== this.generation) { await connection.stop().catch(() => undefined); return; }
       this.connection = connection;
+      this.connectFailures = 0;
       this.feishu = { state: 'online' };
     } catch (error) {
       if (generation !== this.generation) return;
       this.feishu = { state: 'error', error: (error as Error).message.slice(0, 300) };
       this.log('error', `connect failed: ${(error as Error).message}`);
+      // Offline at start-up, or Feishu briefly unreachable: keep trying, more slowly each time.
+      const delays = this.config.connectRetryMs ?? connectRetryDelays;
+      const delay = delays[Math.min(this.connectFailures++, delays.length - 1)];
+      this.reconnect = setTimeout(() => {
+        this.reconnect = undefined;
+        if (generation === this.generation && this.settings.feishu === settings) void this.connect(settings);
+      }, delay);
+      this.reconnect.unref?.();
     }
   }
 
@@ -152,6 +180,8 @@ export class ImChannels {
         ownerOpenId: result.ownerOpenId, boundAt: this.now(), cursor: this.startingCursor() };
       this.settings = { ...this.settings, feishu: settings };
       await this.save();
+      // Cancelled or shut down while the credentials were being written: the later change has already been saved after it.
+      if (generation !== this.generation || this.settings.feishu !== settings) return;
       await this.connect(settings);
     }).catch(error => {
       if (this.binding === controller) this.binding = undefined;
@@ -171,7 +201,7 @@ export class ImChannels {
     if (this.settings.feishu) {
       const { feishu: _removed, ...rest } = this.settings;
       this.settings = rest;
-      if (Object.keys(rest).length) await this.save(); else await rm(this.config.path, { force: true });
+      await this.save();
     }
     return this.status();
   }
@@ -183,7 +213,7 @@ export class ImChannels {
       .get(this.ownerId, message.at) as { rowid: number };
     const notice = this.db.prepare('SELECT coalesce(max(feed_sequence),0) AS sequence FROM secretary_notification_deliveries WHERE owner_id=?')
       .get(this.ownerId) as { sequence: number };
-    return { messageAt: Number(message.at), messageRowid: Number(rowid.rowid), notice: Number(notice.sequence) };
+    return { messageAt: Number(message.at), messageRowid: Number(rowid.rowid), notice: Number(notice.sequence), sentNotices: [] };
   }
 
   private async receive(message: ImInbound) {
@@ -214,7 +244,8 @@ export class ImChannels {
       }
       this.failures = 0;
       if (this.settings.feishu !== settings) return true;
-      settings.cursor = { ...settings.cursor, ...next.cursor };
+      settings.cursor = { ...settings.cursor, ...next.cursor,
+        ...(next.notice ? { sentNotices: [...settings.cursor.sentNotices, next.notice].slice(-20) } : {}) };
       await this.save();
       return true;
     } catch (error) {
@@ -224,8 +255,8 @@ export class ImChannels {
     }
   }
 
-  private nextOutbound(settings: FeishuSettings): { text: string; cursor: Partial<FeishuSettings['cursor']> } | undefined {
-    const { messageAt, messageRowid, notice } = settings.cursor;
+  private nextOutbound(settings: FeishuSettings): { text: string; cursor?: Partial<FeishuSettings['cursor']>; notice?: number } | undefined {
+    const { messageAt, messageRowid, notice, sentNotices } = settings.cursor;
     // His own words from Feishu are answered there, failures included, so he is never left waiting. What the secretary
     // raises herself reaches him too. Desktop conversation stays on the desktop.
     const reply = this.db.prepare(`SELECT rowid,reply,answered_at AS answeredAt FROM secretary_messages WHERE owner_id=?
@@ -234,10 +265,13 @@ export class ImChannels {
       ORDER BY answered_at,rowid LIMIT 1`).get(this.ownerId, messageAt, messageAt, messageRowid) as
       { rowid: number; reply: string | null; answeredAt: number } | undefined;
     if (reply) return { text: (reply.reply ?? '').trim(), cursor: { messageAt: Number(reply.answeredAt), messageRowid: Number(reply.rowid) } };
-    const brief = this.db.prepare(`SELECT feed_sequence AS sequence,title,body FROM secretary_notification_deliveries WHERE owner_id=?
-      AND kind IN ('morning','evening') AND state='accepted' AND feed_sequence>? ORDER BY feed_sequence LIMIT 1`)
-      .get(this.ownerId, notice) as { sequence: number; title: string | null; body: string | null } | undefined;
-    if (brief) return { text: [brief.title, brief.body].filter(Boolean).join('\n'), cursor: { notice: Number(brief.sequence) } };
+    // Only recent briefs: one that took more than a day and a half to go out is no longer worth sending to the phone.
+    const sent = new Set(sentNotices);
+    const brief = (this.db.prepare(`SELECT feed_sequence AS sequence,title,body FROM secretary_notification_deliveries WHERE owner_id=?
+      AND kind IN ('morning','evening') AND state='accepted' AND feed_sequence>? AND feed_created_at>? ORDER BY feed_sequence`)
+      .all(this.ownerId, notice, this.now() - 36 * 3_600_000) as Array<{ sequence: number; title: string | null; body: string | null }>)
+      .find(row => !sent.has(Number(row.sequence)));
+    if (brief) return { text: [brief.title, brief.body].filter(Boolean).join('\n'), notice: Number(brief.sequence) };
   }
 }
 

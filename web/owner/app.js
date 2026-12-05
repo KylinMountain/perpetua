@@ -3728,7 +3728,7 @@ const feishuStates = { off: '未绑定', binding: '扫码中', connecting: '连�
 let feishuPoll;
 function renderFeishu() {
   const feishu = snapshot.imChannels?.feishu;
-  byId('feishu-card').hidden = !feishu;
+  byId('feishu-card').hidden = !feishu || selectRoute().tab !== 'channels';
   if (!feishu) return;
   const bound = feishu.boundAt != null;
   byId('feishu-state').textContent = feishuStates[feishu.state] + (bound && feishu.state !== 'binding' ? ' · 绑定于 ' + date(feishu.boundAt) : '')

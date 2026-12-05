@@ -16,14 +16,14 @@ async function setup() {
   const path = join(folder, 'channels.json');
   let time = 1_000;
   const said = [], sent = [], connections = [];
-  let failSend = false, receive, finishRegistration;
+  let failSend = false, failConnect = 0, attempts = 0, receive, finishRegistration;
   const message = (id, origin, state, answeredAt, reply = `回复 ${id}`) => storage.db.prepare(`INSERT INTO secretary_messages
     (owner_id,id,created_at,text,state,reply,answered_at,origin) VALUES ('owner',?,?,?,?,?,?,?)`).run(id, answeredAt - 1, '问', state, reply, answeredAt, origin);
   const brief = (sequence, kind, state) => storage.db.prepare(`INSERT INTO secretary_notification_deliveries
     (owner_id,feed_sequence,kind,feed_created_at,state,title,body,created_at,updated_at) VALUES ('owner',?,?,0,?,?,?,0,0)`)
     .run(sequence, kind, state, kind === 'morning' ? '秘书早报' : '急事', `第 ${sequence} 条`);
   const make = () => new ImChannels(storage.db, 'owner', {
-    path, now: () => time, log: () => undefined,
+    path, now: () => time, log: () => undefined, connectRetryMs: [10],
     say: (text, id, images) => { said.push({ text, id, images }); return id; },
     qrSvg: async url => `<svg>${url}</svg>`,
     registerFeishu: ({ onQRCode }) => new Promise((resolve, reject) => {
@@ -31,6 +31,8 @@ async function setup() {
       finishRegistration = result => result instanceof Error ? reject(result) : resolve(result);
     }),
     connectFeishu: async (credentials, onMessage) => {
+      attempts++;
+      if (failConnect > 0) { failConnect--; throw new Error('network down'); }
       receive = onMessage;
       const connection = { credentials, stopped: false,
         send: async text => { if (failSend) throw new Error('offline'); sent.push(text); },
@@ -41,7 +43,7 @@ async function setup() {
   });
   return { storage, folder, path, said, sent, connections, make, message, brief,
     receive: input => receive(input), finish: result => finishRegistration(result),
-    setFail: value => { failSend = value; }, advance: ms => { time += ms; } };
+    setFail: value => { failSend = value; }, failConnects: count => { failConnect = count; }, attempts: () => attempts, advance: ms => { time += ms; } };
 }
 
 test('scanning the code binds the 老板, stores the secret privately and connects', async () => {
@@ -105,6 +107,7 @@ test('only the 老板 is heard, with his pictures, and he gets what he should se
     t.brief(2, 'immediate', 'accepted');
     t.brief(3, 'morning', 'accepted');
     t.brief(4, 'evening', 'suppressed');
+    t.brief(6, 'evening', 'pending');
 
     t.setFail(true);
     assert.equal(await channels.deliverNext(), false);
@@ -122,6 +125,57 @@ test('only the 老板 is heard, with his pictures, and he gets what he should se
     await until(() => again.status().feishu.state === 'online');
     while (await again.deliverNext()) { /* drain */ }
     assert.deepEqual(t.sent.slice(4), ['回复 dept-2']);
+
+    // A brief accepted late, after a newer one went out, is still sent — once.
+    t.brief(7, 'morning', 'accepted');
+    while (await again.deliverNext()) { /* drain */ }
+    t.storage.db.prepare(`UPDATE secretary_notification_deliveries SET state='accepted' WHERE feed_sequence=6`).run();
+    while (await again.deliverNext()) { /* drain */ }
+    while (await again.deliverNext()) { /* drain */ }
+    assert.deepEqual(t.sent.slice(5), ['秘书早报\n第 7 条', '急事\n第 6 条']);
+    await again.stop();
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('a connection that fails at start-up is retried until it comes up', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make();
+    await channels.bindFeishu();
+    t.failConnects(2);
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    assert.equal(t.connections.length, 1);
+
+    // Unbinding while a retry waits stops the retries.
+    await channels.stop();
+    t.failConnects(1_000);
+    const again = t.make();
+    await again.start();
+    await until(() => again.status().feishu.state === 'error');
+    await again.unbindFeishu();
+    const tried = t.attempts();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(again.status().feishu.state, 'off');
+    assert.equal(t.attempts(), tried);
+    assert.equal(t.connections.length, 1);
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('cancelling while the scan result is being saved leaves nothing bound', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make();
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    // Catch the moment the credentials are being written, before the connection starts.
+    while (!channels.settings.feishu) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(t.connections.length, 0);
+    await channels.unbindFeishu();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(channels.status().feishu.state, 'off');
+    assert.equal(t.connections.length, 0);
+    await assert.rejects(stat(t.path), { code: 'ENOENT' });
   } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
 });
 
