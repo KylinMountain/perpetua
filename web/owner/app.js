@@ -1479,6 +1479,7 @@ function renderTeamNow() {
   const jobs = snapshot.team?.jobs ?? [], drafts = snapshot.team?.drafts ?? [];
   // Ordinary articles are content jobs: the author is at work while it is written, the reviewer while it is reviewed.
   const articles = snapshot.operations?.jobs ?? [];
+  const ideas = snapshot.lab?.ideas ?? [];
   const articleFor = person => articles.find(item => draftActive.has(item.state)
     && (item.stage === 'write' ? item.leadEmployeeId : item.reviewerEmployeeId) === person.id);
   const sections = ['engineering', 'operations', 'lab'].map(department => {
@@ -1495,9 +1496,12 @@ function renderTeamNow() {
       const job = jobs.find(item => item.employeeId === person.id && liveJobStates.has(item.state));
       const draft = drafts.find(item => item.employeeId === person.id && item.stage === 'write' && draftActive.has(item.state));
       const article = draft ? undefined : articleFor(person);
+      // Lab research runs as an exploration attempt, not a team job: its researcher is busy while an attempt is live.
+      const research = job || draft || article ? undefined : ideas.find(idea => idea.employeeId === person.id && idea.attemptState);
       const doing = job ? headline(job.goal, 14) + (job.runtime ? ' · ' + agents[job.runtime] : '') : draft ? '写稿' + (draft.runtime ? ' · ' + agents[draft.runtime] : '')
-        : article ? (article.stage === 'write' ? '写稿' : '审稿') + (article.actualRuntime ? ' · ' + agents[article.actualRuntime] : '') : '空闲';
-      const working = Boolean(job || draft || article);
+        : article ? (article.stage === 'write' ? '写稿' : '审稿') + (article.actualRuntime ? ' · ' + agents[article.actualRuntime] : '')
+        : research ? (research.attemptState === 'queued' ? '排队研究 · ' : '研究 · ') + headline(research.text, 12) : '空闲';
+      const working = Boolean(job || draft || article || research);
       if (working) busy++;
       const mate = node('a', undefined, 'team-now-mate' + (working ? ' working' : ''));
       mate.href = '#/employees/' + person.id;

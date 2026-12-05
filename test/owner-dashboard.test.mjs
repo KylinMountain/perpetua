@@ -534,3 +534,34 @@ test('workspace views keep inspection inert, bind stop confirmation to the shown
   assert.equal(writes.some(item=>/dispatch|continue|resume|review/.test(item.url)),false,'inspection and reconciliation never issue business execution commands');
   assert.deepEqual(errors,[]);
 });
+
+test('the secretary page shows a lab researcher busy while the research attempt is live', { skip: !playwrightModule }, async t => {
+  const { chromium } = await import(playwrightModule);
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const token = 'fixture-team-now-research';
+  const server = controlServer(new Governance(storage), { ownerId: 'owner', token });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  const employees = [{ id: 'lab-1', name: '小研', department: 'lab', status: 'active' },
+    { id: 'lab-2', name: '小探', department: 'lab', status: 'active' }];
+  await page.route('**/v1/employees', route => route.fulfill({ json: { employees, jobs: [], drafts: [] } }));
+  let attemptState = 'running';
+  await page.route('**/v1/lab', route => route.fulfill({ json: { policies: [], ideas: [
+    { id: 'idea-1', text: '研究如何在本机部署 Qwen4 35B', state: 'proposed', employeeId: 'lab-1', attemptState, phase: 'research' }] } }));
+  await page.goto('http://127.0.0.1:' + server.address().port + '/');
+  await page.locator('#token').fill(token);
+  await page.locator('#connect button').click();
+  const row = page.locator('#team-now .team-now-row[data-department="lab"]');
+  await row.locator('.team-now-mate.working[data-employee="lab-1"]').getByText(/^研究 · 研究如何在本机部署/).waitFor();
+  assert.equal(await row.locator('.team-now-mate[data-employee="lab-2"]').getByText('空闲').count(), 1);
+  await row.getByText('1 人在做').waitFor();
+  attemptState = null;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await row.getByText('都空闲').waitFor();
+});
