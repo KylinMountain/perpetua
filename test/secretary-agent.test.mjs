@@ -424,8 +424,9 @@ test('one turn runs at a time in the secretary session', async t => {
   replies.push(JSON.stringify({ reply: '一', actions: [] }), JSON.stringify({ reply: '二', actions: [] }));
   const [first, second] = await Promise.all([secretary.answerNext(), secretary.answerNext()]);
   assert.deepEqual([first, second], [true, false]);
-  await secretary.answerNext();
-  assert.deepEqual(secretary.messages().map(message => message.reply), ['一', '二']);
+  // Both waited when the turn began, so they were answered together under the latest one.
+  assert.equal(await secretary.answerNext(), false);
+  assert.deepEqual(secretary.messages().map(message => [message.state, message.reply]), [['answered', null], ['answered', '一']]);
 });
 
 test('the secretary does not follow workspace links when refreshing files or serving memory', async t => {
