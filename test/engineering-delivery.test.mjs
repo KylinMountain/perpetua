@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
-import { EngineeringDelivery, engineeringScope, runDeliveryAgent } from '../dist/core/engineering-delivery.js';
+import { EngineeringDelivery, engineeringScope, runDeliveryAgent, agentStatus, issueStatus } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
 import { departmentCall, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 
@@ -131,7 +131,7 @@ test('a stale approved proposal cannot replace the installed scope after the pro
   ]) assert.equal(g.command('owner', { version: 1, projectId: 'demo', expectedVersion: g.status('owner')[0].version,
     commandId, type: 'RecordProjectDirective', payload }).verdict, 'allow');
   assert.ok(patrol.applyAnswers());
-  assert.equal(job(state.storage, offered).state, 'in_review');
+  assert.equal(job(state.storage, offered).state, 'blocked');
   assert.deepEqual(delivery.spec('demo'), scope);
   assert.equal(state.calls, 0);
 });
@@ -146,7 +146,7 @@ test('after a restart an interrupted delivery is reported, never sent to the age
   const reopened = await state.reopen();
   assert.equal(job(state.storage, id).state, 'interrupted');
   assert.ok(await reopened.delivery.next());
-  assert.equal(job(state.storage, id).state, 'in_review');
+  assert.equal(job(state.storage, id).state, 'blocked');
   assert.match(job(state.storage, id).detail, /被中断.*没有自动重试/);
   assert.equal(await reopened.delivery.next(), false);
   assert.equal(state.calls, 1);
@@ -173,11 +173,11 @@ test('an agent that returns nothing stays unknown and is never replayed', async 
   state.agent = async () => undefined;
   const id = await approve(g, patrol, { projectId: 'demo', goal: 'prepare a design' }, delivery);
   await delivery.next();
-  assert.equal(job(state.storage, id).state, 'in_review');
+  assert.equal(job(state.storage, id).state, 'blocked');
   assert.equal(delivery.overview()[0].lastAttempt.state, 'unknown');
   assert.equal(state.storage.db.prepare('SELECT state FROM department_calls').get().state, 'unknown');
   const report = g.departmentReports('owner', 0).at(-1);
-  assert.equal(report.kind, 'review');
+  assert.equal(report.kind, 'blocked');
   assert.match(report.summary, /没有回话就结束了.*不知道做到哪一步/);
   assert.doesNotMatch(report.summary, /收到执行输出/);
   assert.equal(await delivery.next(), false);
@@ -219,7 +219,7 @@ test('provider admission is retryable only before invocation; unknown execution 
   state.quota = async () => {};
   state.agent = async () => { throw new DepartmentUnavailable('a callback cannot safely request replay', state.at + 60_000); };
   await delivery.next();
-  assert.equal(job(state.storage, id).state, 'in_review');
+  assert.equal(job(state.storage, id).state, 'blocked');
   assert.equal(state.calls, 1);
   state.at += 60_000;
   assert.equal(await delivery.next(), false);
@@ -276,7 +276,7 @@ test('an unavailable pinned tool is not silently replaced with the default agent
   const id = await approve(g, patrol, scope, delivery);
   await delivery.next();
   assert.equal(state.calls, 0);
-  assert.equal(job(state.storage, id).state, 'in_review');
+  assert.equal(job(state.storage, id).state, 'blocked');
   assert.match(g.departmentReports('owner', 0).at(-1).summary, /未改用其他工具/);
 });
 
@@ -306,7 +306,7 @@ test('pausing the project cancels the running call', async t => {
   const id = await approve(g, patrol, scope, delivery);
   await delivery.next();
   assert.equal(state.calls, 1);
-  assert.equal(job(state.storage, id).state, 'in_review');
+  assert.equal(job(state.storage, id).state, 'blocked');
   assert.equal(delivery.overview()[0].lastAttempt.state, 'unknown');
   assert.equal(await delivery.next(), false);
 });
@@ -349,7 +349,7 @@ test('a newly approved scope stops the queued job it replaced', async t => {
   const id = await approve(g, patrol, { ...scope, goal: 'original scope' }, delivery);
   await approve(g, patrol, { ...scope, goal: 'a newly approved replacement scope' }, delivery);
   await delivery.next();
-  assert.equal(job(state.storage, id).state, 'in_review');
+  assert.equal(job(state.storage, id).state, 'blocked');
   assert.equal(state.calls, 0);
 });
 
@@ -462,7 +462,7 @@ test('two accepted employees edit the same path in separate worktrees; recovery 
   assert.equal(job(state.storage,first).state,'awaiting_worker');
   state.storage.db.prepare('UPDATE engineering_delivery SET worker_pid=2147483647,retry_at=0 WHERE report_id=?').run(first);
   await reopened.delivery.next();
-  assert.equal(job(state.storage,first).state,'in_review');
+  assert.equal(job(state.storage,first).state,'blocked');
   assert.match(job(state.storage,first).detail,/被中断/);
   state.storage.db.prepare("UPDATE engineering_delivery SET state='running',exit_confirmed=0,worker_pid=NULL WHERE report_id=?").run(second);
   const unknown = await state.reopen();
@@ -471,7 +471,7 @@ test('two accepted employees edit the same path in separate worktrees; recovery 
   assert.equal(await unknown.delivery.next(),false);
   assert.ok(unknown.delivery.confirmStopped({ reportId:second,attempt:1 }));
   await unknown.delivery.next();
-  assert.equal(job(state.storage,second).state,'in_review');
+  assert.equal(job(state.storage,second).state,'blocked');
   assert.equal(state.calls,2);
 });
 
@@ -610,7 +610,7 @@ test('finished work waits for the 老板 to look; a revision continues in its ow
   state.agent = async (_workspace, { prompt, turn }) => {
     assert.equal(turn.sessionId, 'sess-login');
     assert.match(prompt, /原来的目标：把登录修完/);
-    assert.match(prompt, /老板的修改意见：记住我也加上/);
+    assert.match(prompt, /老板的话：记住我也加上/);
     assert.doesNotMatch(prompt, /你上一轮交回的说明|验收|测试命令/);
     return { text: '记住我加好了。', sessionId: 'sess-login' };
   };
@@ -643,9 +643,89 @@ test('a revision whose old session is gone starts a new one with the last accoun
   state.agent = async (_workspace, { prompt, turn }) => {
     assert.equal(turn.sessionId, null);
     assert.match(prompt, /## 你上一轮交回的说明\n.*「写说明」做完了/);
-    assert.match(prompt, /老板的修改意见：加上安装步骤/);
+    assert.match(prompt, /老板的话：加上安装步骤/);
     return '加好了。';
   };
   assert.equal(await delivery.next(), true);
   assert.equal(job(state.storage, first.reportId).state, 'in_review');
+});
+
+test('the agent decides In Review or Blocked with its last status line, which is not kept in the account', () => {
+  assert.deepEqual(agentStatus('改好了。\n状态：in_review'), { status: 'in_review', account: '改好了。' });
+  assert.deepEqual(agentStatus('缺数据库密码，没法连。\n\n状态: blocked\n'), { status: 'blocked', account: '缺数据库密码，没法连。' });
+  assert.equal(agentStatus('状态：blocked\n后来补上了\n状态：in_review').status, 'in_review', 'the last status line wins');
+  assert.equal(agentStatus('做完了，没写状态').status, 'in_review');
+  assert.equal(agentStatus('状态：卡住了').status, 'in_review', 'a garbled status line counts as delivered');
+  assert.equal(agentStatus('状态：卡住了').account, '');
+  const shown = state => issueStatus(state).label;
+  assert.deepEqual(['backlog', 'offered', 'queued', 'awaiting_resource', 'running', 'interrupted', 'draining', 'unknown_start',
+    'in_review', 'done', 'blocked', 'cancelled'].map(shown),
+  ['Backlog', 'Backlog', 'Todo', 'Todo', 'In Progress', 'In Progress', 'In Progress', 'In Progress', 'In Review', 'Done', 'Blocked', 'Cancelled']);
+  assert.match(issueStatus('unknown_start').note, /confirm-stopped/);
+});
+
+test('a blocked agent says what is missing; the 老板 supplies it with revise or closes it', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
+  const first = await delivery.dispatch({ projectId: 'demo', goal: '接上支付', session: { mode: 'new', tool: 'codex' } });
+  state.agent = async (_workspace, { prompt }) => {
+    assert.match(prompt, /状态：in_review」；缺东西做不下去写「状态：blocked」/);
+    return { text: '缺支付平台的测试密钥，没法联调。\n状态：blocked', sessionId: 'pay' };
+  };
+  assert.equal(await delivery.next(), true);
+  let row = job(state.storage, first.reportId);
+  assert.equal(row.state, 'blocked');
+  assert.match(row.detail, /「接上支付」卡住了，缺的东西在 agent 的说明里，下面是 agent 的说明。\n\n缺支付平台的测试密钥，没法联调。\n\n改动在/);
+  assert.doesNotMatch(row.detail, /状态：/);
+  assert.equal(await delivery.next(), false, 'blocked work is not retried');
+  assert.equal(delivery.pending('demo'), false, 'blocked work does not occupy the project');
+
+  assert.ok(delivery.revise({ reportId: first.reportId, note: '密钥在 .env.example 里' }));
+  state.agent = async (_workspace, { prompt, turn }) => {
+    assert.equal(turn.sessionId, 'pay');
+    assert.match(prompt, /你上一轮卡住了，老板补上了缺的东西/);
+    assert.match(prompt, /老板的话：密钥在 \.env\.example 里/);
+    return { text: '还是连不上，平台在维护。\n状态：blocked', sessionId: 'pay' };
+  };
+  assert.equal(await delivery.next(), true);
+  row = job(state.storage, first.reportId);
+  assert.deepEqual([row.state, row.attempt], ['blocked', 2]);
+  assert.ok(delivery.close({ reportId: first.reportId }), 'he may call blocked work done');
+  assert.equal(job(state.storage, first.reportId).state, 'done');
+});
+
+test('Backlog never starts an agent or occupies the project; start moves it to Todo and parking finished work resumes its session', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
+  const parked = await delivery.dispatch({ projectId: 'demo', goal: '以后加深色模式', session: { mode: 'new', tool: 'codex' }, backlog: true });
+  assert.deepEqual([parked.status, parked.state], ['queued', 'backlog']);
+  assert.equal(job(state.storage, parked.reportId).state, 'backlog');
+  assert.equal(delivery.overview()[0].statusLabel, 'Backlog');
+  assert.equal(await delivery.next(), false, 'Backlog never starts an agent');
+  assert.equal(delivery.pending('demo'), false);
+  const other = await delivery.dispatch({ projectId: 'demo', goal: '修个错字', session: { mode: 'new' } });
+  assert.equal(other.branch, null, 'Backlog does not push new work out of the main checkout');
+  assert.ok(delivery.park({ reportId: other.reportId }), 'work not started yet can be parked');
+  assert.equal(delivery.park({ reportId: other.reportId }), false);
+  assert.equal(delivery.start({ reportId: 'missing' }), false);
+
+  assert.deepEqual(delivery.start({ reportId: parked.reportId }), { status: 'queued', reportId: parked.reportId, attempt: 1 });
+  state.agent = async () => ({ text: '加好了。', sessionId: 'dark' });
+  assert.equal(await delivery.next(), true);
+  assert.equal(job(state.storage, parked.reportId).state, 'in_review');
+
+  // Finished work parked and started again continues as its next attempt in the same session.
+  assert.ok(delivery.park({ reportId: parked.reportId }));
+  assert.equal(job(state.storage, parked.reportId).state, 'backlog');
+  assert.deepEqual(delivery.start({ reportId: parked.reportId }), { status: 'queued', reportId: parked.reportId, attempt: 2 });
+  state.agent = async (_workspace, { prompt, turn }) => {
+    assert.equal(turn.sessionId, 'dark');
+    assert.match(prompt, /这件事之前放下了，现在接着做/);
+    return { text: '接着调好了。', sessionId: 'dark' };
+  };
+  assert.equal(await delivery.next(), true);
+  assert.equal(job(state.storage, parked.reportId).state, 'in_review');
+  assert.equal(state.calls, 2, 'the parked typo fix never ran');
 });

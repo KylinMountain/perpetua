@@ -282,7 +282,7 @@ test('finished work waits for the 老板 to look; only his own words close it or
   assert.equal(await secretary.relayNext(), true);
   const relayed = secretary.messages().at(-1).text;
   assert.ok(relayed.includes(account), 'the whole account reaches the secretary');
-  assert.match(relayed, /^研发部交回：ALPHA（alpha）「把登录修完」等他看。/);
+  assert.match(relayed, /^研发部交回：ALPHA（alpha）「把登录修完」做完了，等他看。/);
   assert.match(relayed, /没问题就算完成，还是接着改？/);
   assert.ok(relayed.includes('close-work ' + id) && relayed.includes('revise-work ' + id));
   assert.doesNotMatch(relayed, /验收|测试通过|退回/);
@@ -290,12 +290,13 @@ test('finished work waits for the 老板 to look; only his own words close it or
   // A department report is not the 老板 speaking: it cannot close or send back the work.
   const refused = [];
   replies.push(async tool => {
-    refused.push(await tool('close-work', id), await tool('revise-work', id, '--note', '再改改'));
+    refused.push(await tool('close-work', id), await tool('revise-work', id, '--note', '再改改'), await tool('park-work', id),
+      await tool('start-work', id));
     return 'alpha 的登录修好了。没问题就算完成，还是接着改？';
   });
   await secretary.answerNext();
   assert.match(prompts.at(-1), /^\[部门汇报\] 研发部交回/);
-  assert.deepEqual(refused.map(item => item.code), [1, 1]);
+  assert.deepEqual(refused.map(item => item.code), [1, 1, 1, 1]);
   assert.match(refused[0].out, /部门汇报与定时简报没有老板的新指令/);
   assert.equal(job().state, 'in_review');
 
@@ -314,7 +315,7 @@ test('finished work waits for the 老板 to look; only his own words close it or
   reply = '记住我加好了。';
   assert.equal(await delivery.next(), true);
   assert.deepEqual([calls[1].sessionId, job().state, job().attempt], ['sess-login', 'in_review', 2]);
-  assert.match(calls[1].prompt, /老板的修改意见：记住我也加上/);
+  assert.match(calls[1].prompt, /老板的话：记住我也加上/);
   assert.equal(await secretary.relayNext(), true, 'the revised result is relayed again');
   replies.push('改好了，没问题就算完成，还是接着改？');
   await secretary.answerNext();

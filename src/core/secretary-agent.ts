@@ -120,8 +120,8 @@ const departments: Record<string, string> = { engineering: '研发部', operatio
 const reportKinds: Record<string, string> = { accepted: '接单', review: '待评审', result: '进展', decision: '待定', blocked: '卡住', stalled: '停滞', risk: '风险' };
 const toolNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const jobStates: Record<string, string> = { queued: '排队中', running: '在做', interrupted: '被中断', awaiting_worker: '等执行进程',
-  awaiting_resource: '等额度', in_review: '等他看', done: '完成', blocked: '等他看', unknown_start: '启动情况不明', offered: '等确认',
-  draining: '正在停', cancelled: '已取消' };
+  awaiting_resource: '等额度', in_review: '做完了，等他看', done: '完成', blocked: '卡住了，缺东西', unknown_start: '启动情况不明', offered: '等确认',
+  draining: '正在停', cancelled: '已取消', backlog: '先放着' };
 const reasons: Record<string, string> = {
   project_not_activated: '项目还在安静状态，没有在推进', project_not_active: '项目没有在推进', project_not_paused: '项目没有暂停',
   project_stopped: '项目已经停止', version_conflict: '项目刚有变化，请重新说一次', source_report_not_current: '这件事已经决定过或者已失效',
@@ -211,8 +211,10 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 找人：./perpetua team。秘书协调；研发工程师写代码；运营编辑写稿、审稿人独立核查、渠道运营选题与复盘；实验室研究员调查未知。
 - 派活：./perpetua work 项目id --goal "要做的事" --resume 工具:会话id，或者 --new [工具]。--resume 就在那个会话所在的目录接着做（主目录或它的独立工作区）；--new 时研发部看主目录：干净、在主分支上、没人在用就在主目录做，否则从主分支开独立工作区（worktree）。他明确要求时才加 --worktree 或 --main
 - 派给人用 --employee 员工id，整队接单用 --team 团队id。
-- 研发部工单：排队中 → 在做 → 做完了，等他看 → 完成。agent 交回说明后转给他，问一句：没问题就算完成，还是接着改？
-- 他说没问题：close-work 工单id。他说要改：revise-work 工单id --note "他的原话"，同一个工单在原会话、原工作区接着改，改完再给他看。卡住的工单也一样。
+- 研发部工单状态：Backlog（先放着，不开工）→ Todo（排队，进来就开工）→ In Progress（在做）→ In Review（做完了，等他看）→ Done；另有 Blocked（缺东西做不下去）、Cancelled。Done 只由他定。
+- In Review：转达说明，问一句「没问题就算完成，还是接着改？」他说没问题用 close-work 工单id；要改用 revise-work 工单id --note "他的原话"，同一工单在原会话、原工作区接着做，做完再给他看。
+- Blocked：说清缺什么，向他要。他给了用 revise-work 工单id --note "他给的"；他说算了用 close-work 或 cancel-work。
+- 他说先记下、不急：work 另加 --backlog，只记不开工。他说先放一放：park-work 工单id。他说开始做：start-work 工单id。
 - 工程完成后写稿：work 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
 - 停止与取消：confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
@@ -891,18 +893,25 @@ export class SecretaryAgent {
       return this.config.operations.retryDraft(draftId, flags.get('checked') === true) ? { ok: true, output: '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
         : fail('这篇稿子现在不能接着走：可能还在写、已取消、已发出去，或者找不到。上一轮写稿结束没有被确认时，要他看过稿件目录、说写稿已经停了，再加 --checked。');
     }
-    if (name === 'close-work' || name === 'revise-work') {
+    if (['close-work','revise-work','park-work','start-work'].includes(name!)) {
       if (!this.config.delivery) return fail('工程办理入口还没有接上。');
       const reportId = positional[0];
       if (!reportId) return fail('需要工单 id，用 jobs 看。');
+      if (name === 'park-work') return this.config.delivery.park({ reportId }) ? { ok: true, output: `工单 ${reportId} 先放着了（Backlog），不会开工。` }
+        : fail('这张工单现在不能放下：只有还没开工的、等他看的或卡住的才行，用 jobs 看状态。');
+      if (name === 'start-work') {
+        const started = this.config.delivery.start({ reportId });
+        return started ? { ok: true, output: `工单 ${reportId} 开工了（Todo），第 ${started.attempt} 轮。` }
+          : fail('这张工单现在不能开工：只有先放着（Backlog）的才行，用 jobs 看状态。');
+      }
       if (name === 'close-work') return this.config.delivery.close({ reportId }) ? { ok: true, output: '工单 ' + reportId + ' 完成了。' }
-        : fail('这张工单现在不能算完成：只有等他看的才行，用 jobs 看状态。');
+        : fail('这张工单现在不能算完成：只有等他看或卡住的才行，用 jobs 看状态。');
       const note = text('note');
-      if (!note) return fail('要接着改，--note 写上他的原话。');
+      if (!note) return fail('要接着做，--note 写上他的原话（卡住的就写他补上的东西）。');
       if (note.length > 4000) return fail('--note 超过 4000 字。');
       const result = this.config.delivery.revise({ reportId, note });
       return result ? { ok: true, output: `交回研发部接着改了：工单 ${reportId} 第 ${result.attempt} 轮，在原会话、原工作区接着做，改完再给他看。` }
-        : fail('这张工单现在不能接着改：只有等他看的才行，用 jobs 看状态。');
+        : fail('这张工单现在不能接着做：只有等他看或卡住的才行，用 jobs 看状态。');
     }
     if (['confirm-stopped','cancel-work','handoff','review-draft','cancel-draft','confirm-draft-stopped'].includes(name!)) {
       const reportId = positional[0], attempt = Number(text('attempt'));
@@ -972,7 +981,8 @@ export class SecretaryAgent {
       } else if (fresh) session = typeof fresh === 'string' ? { mode: 'new', tool: fresh } : { mode: 'new' };
       else return fail('要写 --resume 工具:会话id 或 --new [工具]。先用 sessions 看看有哪些会话。');
       if (!this.config.dispatch) return fail('研发部还没接上。');
-      const label = `交给研发部：${project.title}「${goal}」`;
+      const backlog = flags.get('backlog') === true;
+      const label = backlog ? `记给研发部（先不做）：${project.title}「${goal}」` : `交给研发部：${project.title}「${goal}」`;
       const ready = this.ready(project);
       if (ready) {
         performed.push({ type: 'work', projectId: project.id, goal, label, status: 'denied', reason: ready });
@@ -984,7 +994,7 @@ export class SecretaryAgent {
       if (employeeId && teamId) return fail('--employee 和 --team 只能选一个。');
       const contentProject = text('content-project');
       if ((text('editor') || text('reviewer')) && !contentProject) return fail('写稿交接需要 --content-project 指明有授权的运营项目。');
-      const result = await this.config.dispatch({ projectId: project.id, goal, session, workspace, operationId,
+      const result = await this.config.dispatch({ projectId: project.id, goal, session, workspace, operationId, ...(backlog ? { backlog } : {}),
         ...(employeeId ? { employeeId } : {}), ...(teamId ? { teamId } : {}),
         ...(contentProject ? { editorial: { projectId: contentProject,
           ...(text('editor') ? { employeeId: text('editor') } : {}), ...(text('reviewer') ? { reviewerEmployeeId: text('reviewer') } : {}) } } : {}) });
@@ -995,6 +1005,7 @@ export class SecretaryAgent {
       }
       if (result.status === 'queued') performed.push({ type: 'work', projectId: project.id, goal, label, status: 'done', ...('reportId' in result && result.reportId ? { jobId: String(result.reportId) } : {}) });
       return { ok: true, output: result.status === 'duplicate' ? '同样的活已经在做了。'
+        : backlog ? `记下了，先放着（Backlog），不开工。他说开始时用 start-work ${'reportId' in result ? result.reportId : ''}。`
         : `研发部接了：${result.where ?? '在 ' + project.workspace + ' 里做'}。做完会有 [研发部汇报]。` };
     }
     if (name === 'publication' || name === 'publish') {
@@ -1126,8 +1137,10 @@ export class SecretaryAgent {
     // Work that ended without the agent's account does not say where it was; say it here.
     const where = branch && row.worktree && !(row.detail ?? '').includes(row.worktree) ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
     // The whole report goes to the secretary; it tells the Owner and asks him in one sentence what next.
-    const ask = row.state === 'in_review' || row.state === 'blocked'
-      ? `\n（等他看，工单 ${row.report_id}：转达后问他一句「没问题就算完成，还是接着改？」他说完成用 close-work ${row.report_id}，说要改用 revise-work ${row.report_id} --note "他的原话"）`
+    const ask = row.state === 'in_review'
+      ? `\n（In Review，工单 ${row.report_id}：转达后问他一句「没问题就算完成，还是接着改？」他说完成用 close-work ${row.report_id}，说要改用 revise-work ${row.report_id} --note "他的原话"）`
+      : row.state === 'blocked'
+      ? `\n（Blocked，工单 ${row.report_id}：照说明告诉他缺什么，向他要。他给了用 revise-work ${row.report_id} --note "他给的"，他说算了用 close-work 或 cancel-work）`
       : '';
     const text = `研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${plainDetail(row.detail)}${ask}`;
     this.db.exec('BEGIN IMMEDIATE');

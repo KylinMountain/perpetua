@@ -619,8 +619,14 @@ function render() {
   }
 }
 
-const jobStates = { unknown_start: '启动待核实', awaiting_worker: '等待原 worker 退出', awaiting_resource: '等待额度恢复', offered: '等老板批准', queued: '待接单', running: '执行中', interrupted: '执行中断，待核实',
-  blocked: 'Review', in_review: 'Review', done: '完成', cancelled: '已取消', closed: '已搁置' };
+// 研发部 work uses Multica's seven issue statuses; each internal state shows as one of them, with a note when it needs care.
+const issueStatusOf = { backlog: 'Backlog', offered: 'Backlog', queued: 'Todo', awaiting_resource: 'Todo', awaiting_worker: 'In Progress',
+  running: 'In Progress', interrupted: 'In Progress', draining: 'In Progress', unknown_start: 'In Progress', in_review: 'In Review',
+  done: 'Done', blocked: 'Blocked', cancelled: 'Cancelled' };
+const issueNotes = { offered: '等你批准', awaiting_resource: '等额度', awaiting_worker: '等原进程退出', interrupted: '中断，待核对',
+  draining: '正在停', unknown_start: '启动不明，需确认已停' };
+const jobStates = Object.fromEntries([...Object.entries(issueStatusOf).map(([state, status]) =>
+  [state, status + (issueNotes[state] ? ' · ' + issueNotes[state] : '')]), ['closed', '已搁置']]);
 
 function employeeLink(id) {
   const person = snapshot.team?.employees?.find(item => item.id === id);
@@ -742,7 +748,7 @@ function renderTeam() {
   const selected = people.find(item => item.id === selectRoute().employeeId);
   fill('team-list', people.map(person => {
     const row = node('div', undefined, 'entry');
-    const open = jobs.filter(job => job.employeeId === person.id && !['in_review','done','closed'].includes(job.state));
+    const open = jobs.filter(job => job.employeeId === person.id && !['backlog','in_review','done','closed','cancelled'].includes(job.state));
     row.append(employeeLink(person.id), node('p', [departments[person.department] || '待补档案', roleBesideName(person),
       memberStatuses[person.status] || '待补档案', open.length ? open.length + ' 张工单在办' : ''].filter(Boolean).join(' · ')));
     return row;
@@ -2057,13 +2063,13 @@ function sessionChoices(project, expanded) {
   return details;
 }
 
-const deliveryStates = { offered: '等待确认', queued: '等待执行', running: '执行中', interrupted: '等待核对中断结果',
-  awaiting_resource: '等待额度恢复', in_review: 'Review', done: '完成', blocked: 'Review', cancelled: '已取消' };
-// Orca-style ordering: what waits on the Owner first, then fresh results, then work in motion. Everything else folds away.
-const deliveryTiers = { offered: 'needs', interrupted: 'needs', blocked: 'needs', in_review: 'needs', done: 'done',
-  queued: 'working', running: 'working', awaiting_resource: 'working' };
-const tierLabels = { needs: '需要你', done: '刚完成', working: '进行中' };
-const tierOrder = ['needs', 'done', 'working'];
+const deliveryStates = jobStates;
+// What waits on the 老板 first (In Review, Blocked, anything to confirm), then fresh results, then work in motion, then
+// parked Backlog. Everything else folds away.
+const deliveryTiers = { offered: 'needs', interrupted: 'needs', unknown_start: 'needs', blocked: 'needs', in_review: 'needs', done: 'done',
+  queued: 'working', running: 'working', awaiting_resource: 'working', awaiting_worker: 'working', draining: 'working', backlog: 'parked' };
+const tierLabels = { needs: '需要你', done: '刚完成', working: '进行中', parked: 'Backlog' };
+const tierOrder = ['needs', 'done', 'working', 'parked'];
 const recentSessionMs = dayMs, recentResultMs = 3 * dayMs;
 
 function lastSessionAt(found) {
@@ -2074,7 +2080,7 @@ function lastSessionAt(found) {
 function projectTier(project, delivery, sessionAt, now) {
   if (project.departmentStatus?.stoppedAt != null) return null;
   const tier = delivery && deliveryTiers[delivery.state];
-  if (tier === 'needs' || tier === 'working') return tier;
+  if (tier === 'needs' || tier === 'working' || tier === 'parked') return tier;
   const finishedAt = delivery?.lastAttempt?.finishedAt;
   if (tier === 'done' && finishedAt != null && now - finishedAt < recentResultMs) return 'done';
   if (project.state === 'active' || (sessionAt != null && now - sessionAt < recentSessionMs)) return 'working';
@@ -2189,12 +2195,14 @@ function stuckReason(detail) {
   return humanize(String(detail)).split('\n')[0].replace(/^[^·：]{1,20} · /, '').replace(/原始输出在「后台记录」里。?$/, '').trim();
 }
 
-const jobSteps = ['交代', '执行', 'Review', '完成'];
-// A shelved job ('closed') never reached 完成, so it gets no step at all rather than a finished bar.
+const jobSteps = ['Todo', 'In Progress', 'In Review', 'Done'];
+// Backlog, an unapproved offer and a shelved job ('closed') have not entered the flow, so they get no bar. Blocked is a
+// red marker where In Review would be; an interrupted or unconfirmed run is a red marker at In Progress.
 function jobProgress(state) {
-  if (state === 'closed') return { at: -1, stuck: false, shelved: true };
-  const at = { offered: 0, in_review: 2, blocked: 2, done: 4 }[state] ?? 1;
-  return { at, stuck: ['interrupted', 'unknown_start'].includes(state), shelved: false };
+  if (['closed', 'backlog', 'offered', 'cancelled'].includes(state)) return { at: -1, stuck: '', shelved: true };
+  const at = { queued: 0, awaiting_resource: 0, in_review: 2, blocked: 2, done: 4 }[state] ?? 1;
+  const stuck = state === 'blocked' ? 'Blocked' : ['interrupted', 'unknown_start'].includes(state) ? '中断了' : '';
+  return { at, stuck, shelved: false };
 }
 
 function pipelineSteps(target, steps, at, stuck) {
@@ -2254,8 +2262,8 @@ function renderProjectJob({ delivery, job }) {
   const reason = failure && progress.stuck ? stuckReason(failure) : '';
   const items = [node('h3', headline(goal, 80))];
   if (headline(goal, 80) !== goal) { const full = node('details', undefined, 'order-text'); full.append(node('summary', '工单原文'), node('p', goal)); items.push(full); }
-  if (progress.shelved) items.push(node('p', '已搁置。', 'muted'));
-  else items.push(pipelineSteps(node('ol', undefined, 'article-pipeline'), jobSteps, progress.at, progress.stuck ? '中断了' : ''));
+  if (progress.shelved) items.push(node('p', jobStates[state] || state, 'muted'));
+  else items.push(pipelineSteps(node('ol', undefined, 'article-pipeline'), jobSteps, progress.at, progress.stuck));
   if (reason) {
     const stuck = node('div', undefined, 'project-stuck-box');
     stuck.append(node('p', '卡在：' + reason, 'project-stuck'));

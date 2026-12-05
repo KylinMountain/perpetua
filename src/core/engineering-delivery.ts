@@ -45,7 +45,9 @@ const sessionRequest = z.discriminatedUnion('mode', [
 ]);
 export const dispatchInput = z.strictObject({ projectId: id, goal: z.string().trim().min(1).max(4000), session: sessionRequest,
   workspace: z.enum(['auto','main','worktree']).default('auto'), employeeId:id.optional(), teamId:id.optional(),
-  editorial:editorialInput.optional(), operationId:id.optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional() });
+  editorial:editorialInput.optional(), operationId:id.optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional(),
+  /** Backlog: record the work without starting an agent; start() moves it to Todo later. */
+  backlog:z.boolean().optional() });
 export type EngineeringDispatchInput = z.input<typeof dispatchInput>;
 /** A session active this recently in the project directory may still be open in the Owner's own window. */
 const busyWindowMs = 10 * 60_000;
@@ -100,19 +102,22 @@ function receiptId(kind: string, job: Job) {
   return kind + '-' + job.report_id + (job.attempt === 1 ? '' : '-' + job.attempt);
 }
 
-/** A revision carries the Owner's own words; `previous` is the last account, given only when the old session is gone. */
-export type DeliveryRevision = { note: string; previous?: string };
+/** A revision carries the Owner's own words; `previous` is the last account, given only when the old session is gone.
+ * `from` is where the job stood when he sent it on: blocked means his words supply what was missing. */
+export type DeliveryRevision = { note: string; from?: string; previous?: string };
 
 export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revision?: DeliveryRevision) {
-  if (revision) return `你是研发部。老板看了你上一轮交回的结果，要接着改。
+  if (revision) return `你是研发部。${revision.from === 'blocked' ? '你上一轮卡住了，老板补上了缺的东西，接着做。'
+    : revision.from === 'backlog' ? '这件事之前放下了，现在接着做。' : '老板看了你上一轮交回的结果，要接着改。'}
 
 原来的目标：${scope.goal}
 
-老板的修改意见：${revision.note}
+老板的话：${revision.note}
 
 - 在原来的工作区和分支上接着改，不要从头再来。
 - 不要推送，不要发布，不要开 PR。
 - 最后说清楚：这次改了什么、改了哪些地方、改动在哪个分支或提交上、怎么看效果，以及没做完或拿不准的地方。
+${statusRule}
 ${revision.previous ? '\n## 你上一轮交回的说明\n' + revision.previous + '\n' : ''}${context ? '\n' + contextNotes(scope, context) : ''}`;
   return `你是研发部，老板交代了下面这件事，请在当前项目里完成它。
 
@@ -121,7 +126,39 @@ ${revision.previous ? '\n## 你上一轮交回的说明\n' + revision.previous +
 - 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。
 - 不要推送，不要发布，不要开 PR。
 - 最后说清楚：做了什么、改了哪些地方、改动在哪个分支或提交上、怎么跑起来看效果，以及没做完或拿不准的地方。
+${statusRule}
 ${context ? '\n' + contextNotes(scope, context) : ''}`;
+}
+
+/** Multica's issue statuses, as the 老板 sees them. Each internal state maps onto one. */
+export const issueStatusLabels = { backlog: 'Backlog', todo: 'Todo', in_progress: 'In Progress', in_review: 'In Review',
+  done: 'Done', blocked: 'Blocked', cancelled: 'Cancelled' } as const;
+export type IssueStatus = keyof typeof issueStatusLabels;
+// An offered scope waits for his approval and starts nothing until then, so it is parked like Backlog.
+const internalStatus: Record<string, IssueStatus> = { backlog: 'backlog', offered: 'backlog', queued: 'todo', awaiting_resource: 'todo',
+  awaiting_worker: 'in_progress', running: 'in_progress', interrupted: 'in_progress', draining: 'in_progress', unknown_start: 'in_progress',
+  in_review: 'in_review', done: 'done', blocked: 'blocked', cancelled: 'cancelled' };
+export function issueStatus(state: string): { status: IssueStatus; label: string; note?: string } {
+  const status = internalStatus[state] ?? 'in_progress';
+  return { status, label: issueStatusLabels[status],
+    ...(state === 'unknown_start' ? { note: '启动情况不明，确认原进程已停后用 confirm-stopped' } : {}) };
+}
+
+// The agent decides, as in Multica, whether it delivered (in_review) or cannot go on without something (blocked).
+const statusRule = `- 说明的最后单独一行写状态，二选一：做完了要做的写「状态：in_review」；缺东西做不下去写「状态：blocked」，并在说明里写清缺的是什么。`;
+const statusLine = /^\s*(?:状态|status)\s*[:：]\s*`?([^\s`]{1,40})`?\s*$/i;
+
+/** The last status line wins; a missing or unknown one counts as delivered. The status lines are not kept in the account. */
+export function agentStatus(said: string): { status: 'in_review' | 'blocked'; account: string } {
+  let status: 'in_review' | 'blocked' = 'in_review';
+  const kept: string[] = [];
+  for (const line of said.split('\n')) {
+    const match = statusLine.exec(line);
+    if (!match) { kept.push(line); continue; }
+    const value = match[1]!.toLowerCase();
+    status = value === 'blocked' ? 'blocked' : 'in_review';
+  }
+  return { status, account: kept.join('\n').trim() };
 }
 
 const attemptStates: Record<string, string> = { done: '做完了', unknown: '结果不明', running: '没有结束记录', interrupted: '被中断' };
@@ -259,15 +296,15 @@ export class EngineeringDelivery {
           ? '续接 ' + tool(requested.tool) + ' 会话 ' + requested.sessionId : '新开 ' + tool(requested.tool) + ' 会话');
       const recorded = this.governance.reportFromDepartment(this.owner,{ reportId,projectId:input.projectId,department:'engineering',kind:'accepted',
         factKey:reportId,causationId:input.correlationId ?? reportId,evidenceRefs:[reportId],createdAt:this.now(),urgency:'digest',
-        summary:(assignee.employee.name + '接单「' + input.goal + '」。' + where + '。').slice(0,1000) });
+        summary:(input.backlog ? '记下「' + input.goal + '」，先放着，不开工。' : assignee.employee.name + '接单「' + input.goal + '」。' + where + '。').slice(0,1000) });
       if (recorded.status === 'denied') return recorded;
       this.db.prepare(`INSERT INTO engineering_delivery
         (owner_id,report_id,project_id,project_version,goal,state,requested_session,requested_runtime,employee_id,employee_snapshot,
         editor_snapshot,team_id,operation_id,request_digest,correlation_id,parent_request_id)
-        VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?)`).run(this.owner,reportId,input.projectId,current.version,JSON.stringify(scope),
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(this.owner,reportId,input.projectId,current.version,JSON.stringify(scope),input.backlog ? 'backlog' : 'queued',
           JSON.stringify(requested),requested.tool ?? null,assignee.employeeId,JSON.stringify(this.employeeSnapshot(assignee.employeeId,input.projectId)),
           JSON.stringify(this.editorSnapshot(scope)),assignee.teamId ?? null,input.operationId ?? null,requestDigest,input.correlationId ?? reportId,input.parentRequestId ?? null);
-      return { status:'queued' as const,reportId,where,branch:branch ?? null,leadEmployeeId:assignee.employeeId,
+      return { status:'queued' as const,state:input.backlog ? 'backlog' as const : 'queued' as const,reportId,where,branch:branch ?? null,leadEmployeeId:assignee.employeeId,
         teamId:assignee.teamId ?? null };
     });
   }
@@ -449,7 +486,7 @@ export class EngineeringDelivery {
         ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
         AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
       if (!current || !this.compatibleVersion(job,version,Number(current.version))) {
-        this.finish(job, 'in_review', '研发批准尚未开始执行，但项目版本或部门已变化；请重新确认。');
+        this.finish(job, 'blocked', '研发批准尚未开始执行，但项目版本或部门已变化；请重新确认。');
         return false;
       }
       if (!scope.baseCommit) this.db.prepare('INSERT INTO engineering_scopes VALUES (?,?,?) ON CONFLICT(owner_id,project_id) DO UPDATE SET spec=excluded.spec')
@@ -484,11 +521,9 @@ export class EngineeringDelivery {
     return String(project.workspace);
   }
 
-  private finish(job: Job, outcome: 'in_review' | 'done' | 'unknown_start', detail: string) {
-    // A lab prototype reports straight back to the laboratory: success is done (above), anything else stays a failure
-    // the laboratory can see, never "waiting for the 老板".
-    const state: 'in_review' | 'done' | 'unknown_start' | 'blocked' =
-      outcome === 'in_review' && JSON.parse(job.goal).parentExplorationId ? 'blocked' : outcome;
+  // A lab prototype reports straight back to the laboratory: its success is done, and anything else is a failure the
+  // laboratory can see (blocked), never "waiting for the 老板".
+  private finish(job: Job, state: 'in_review' | 'done' | 'blocked' | 'unknown_start', detail: string) {
     const employee = job.employee_id && this.team.employee(job.employee_id);
     const summary = employee ? employee.name + ' · ' + detail : detail;
     this.governance.departmentTransaction(() => {
@@ -545,25 +580,56 @@ export class EngineeringDelivery {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
         AND state IN ('in_review','blocked') AND cancel_requested_at IS NULL AND employee_id IS NOT NULL`).get(this.owner, reportId) as Job | undefined;
       if (!job) return false;
-      const current = this.db.prepare(`SELECT p.version FROM projects p LEFT JOIN project_department d
-        ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
-        AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
-      if (!current) return false;
-      this.db.prepare(`INSERT INTO engineering_attempt_history
-        SELECT owner_id,report_id,attempt,actual_runtime,coalesce(detail,''),?,checkout,finished_at FROM engineering_delivery
-        WHERE owner_id=? AND report_id=?`).run(JSON.stringify({ revisionNote: note }), this.owner, reportId);
-      // He asked for this himself, so the project version he is looking at now is the one the next attempt runs under.
-      this.db.prepare(`UPDATE engineering_delivery SET state='queued',attempt=attempt+1,project_version=?,exit_confirmed=0,
-        actual_runtime=NULL,worker_pid=NULL,checkout=NULL,finished_at=NULL,relayed_at=NULL,retry_at=NULL,wait_reason=NULL,detail=NULL
-        WHERE owner_id=? AND report_id=?`).run(Number(current.version), this.owner, reportId);
       const name = this.team.employee(job.employee_id!)?.name ?? '研发部';
-      const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'revise-' + reportId + '-' + (job.attempt + 1),
-        projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'delivery-' + reportId,
-        causationId: reportId, evidenceRefs: [reportId], createdAt: this.now(), urgency: 'digest',
-        summary: headline(`${name}按老板的意见接着改「${parseScope(job.goal).goal}」。`) });
-      if (receipt.status === 'denied') throw new Error(receipt.reason);
-      return { status: 'queued' as const, reportId, attempt: job.attempt + 1 };
+      return this.requeue(job, note, `${name}按老板的话接着做「${parseScope(job.goal).goal}」。`);
     });
+  }
+
+  // Backlog: parked work that never starts an agent. Work not started yet, waiting for a look or blocked can be parked.
+  park(raw: unknown) {
+    const { reportId } = z.strictObject({ reportId: id }).parse(raw);
+    if (this.controllers.has(reportId)) return false;
+    return this.governance.departmentTransaction(() => Boolean(this.db.prepare(`UPDATE engineering_delivery SET state='backlog',
+      retry_at=NULL,wait_reason=NULL,relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NULL
+      AND (state IN ('in_review','blocked') OR (state IN ('queued','awaiting_resource') AND attempt_count<attempt))`)
+      .run(this.now(), this.owner, reportId).changes));
+  }
+
+  // Moving parked work to Todo starts the agent. If this attempt already ran, it continues as the next attempt in the
+  // same session, like a revision without new words.
+  start(raw: unknown) {
+    const { reportId } = z.strictObject({ reportId: id }).parse(raw);
+    return this.governance.departmentTransaction(() => {
+      const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state='backlog'
+        AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
+      if (!job) return false;
+      if (job.attempt_count < job.attempt) {
+        this.db.prepare("UPDATE engineering_delivery SET state='queued' WHERE owner_id=? AND report_id=?").run(this.owner, reportId);
+        return { status: 'queued' as const, reportId, attempt: job.attempt };
+      }
+      if (!job.employee_id) return false;
+      return this.requeue(job, null, `${this.team.employee(job.employee_id)?.name ?? '研发部'}接着做放下的「${parseScope(job.goal).goal}」。`);
+    });
+  }
+
+  /** The same job as its next attempt. Callers hold the department transaction. */
+  private requeue(job: Job, note: string | null, summary: string) {
+    const current = this.db.prepare(`SELECT p.version FROM projects p LEFT JOIN project_department d
+      ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
+      AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
+    if (!current) return false;
+    this.db.prepare(`INSERT INTO engineering_attempt_history
+      SELECT owner_id,report_id,attempt,actual_runtime,coalesce(detail,''),?,checkout,finished_at FROM engineering_delivery
+      WHERE owner_id=? AND report_id=?`).run(JSON.stringify({ ...(note ? { revisionNote: note } : {}), from: job.state }), this.owner, job.report_id);
+    // He asked for this himself, so the project version he is looking at now is the one the next attempt runs under.
+    this.db.prepare(`UPDATE engineering_delivery SET state='queued',attempt=attempt+1,project_version=?,exit_confirmed=0,
+      actual_runtime=NULL,worker_pid=NULL,checkout=NULL,finished_at=NULL,relayed_at=NULL,retry_at=NULL,wait_reason=NULL,detail=NULL
+      WHERE owner_id=? AND report_id=?`).run(Number(current.version), this.owner, job.report_id);
+    const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'revise-' + job.report_id + '-' + (job.attempt + 1),
+      projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'delivery-' + job.report_id,
+      causationId: job.report_id, evidenceRefs: [job.report_id], createdAt: this.now(), urgency: 'digest', summary: headline(summary) });
+    if (receipt.status === 'denied') throw new Error(receipt.reason);
+    return { status: 'queued' as const, reportId: job.report_id, attempt: job.attempt + 1 };
   }
 
   /** The session the last attempt ended in and the Owner's note that asked for this attempt. */
@@ -571,13 +637,16 @@ export class EngineeringDelivery {
     if (job.attempt <= 1) return null;
     const prior = this.db.prepare(`SELECT detail,evidence FROM engineering_attempt_history WHERE owner_id=? AND report_id=? AND attempt=?`)
       .get(this.owner, job.report_id, job.attempt - 1);
-    let note = '';
-    try { note = String((JSON.parse(String(prior?.evidence ?? '{}')) as { revisionNote?: unknown }).revisionNote ?? ''); } catch { /* older history row */ }
+    let note = '', from = '';
+    try {
+      const saved = JSON.parse(String(prior?.evidence ?? '{}')) as { revisionNote?: unknown; from?: unknown };
+      note = String(saved.revisionNote ?? ''); from = String(saved.from ?? '');
+    } catch { /* older history row */ }
     const last = this.db.prepare(`SELECT agent,coalesce(resulting_session_id,session_id) AS session FROM engineering_delivery_attempts
       WHERE owner_id=? AND report_id=? ORDER BY attempt DESC LIMIT 1`).get(this.owner, job.report_id);
     const sessionId = last && validSessionId(last.session) ? String(last.session) : null;
     const tool = last && (agentKinds as readonly string[]).includes(String(last.agent)) ? String(last.agent) as AgentKind : null;
-    return { note: note || '按原目标接着做。', previous: prior ? String(prior.detail) : '', tool, sessionId };
+    return { note: note || '按原目标接着做。', from, previous: prior ? String(prior.detail) : '', tool, sessionId };
   }
 
   private previous(job: Job): PreviousEngineeringAttempt | null {
@@ -638,11 +707,14 @@ export class EngineeringDelivery {
   private async accept(job: Job, scope: Scope, workspace: string, said: string | undefined) {
     this.eligible(job, 'execution');
     const artifact = await this.recordArtifact(job,scope,workspace);
-    if (said === undefined) return this.finish(job, 'in_review', `「${scope.goal}」agent 没有回话就结束了，不知道做到哪一步，没有自动重试。先看一眼项目现状。`);
+    if (said === undefined) return this.finish(job, 'blocked', `「${scope.goal}」agent 没有回话就结束了，不知道做到哪一步，没有自动重试。先看一眼项目现状。`);
+    const { status, account } = agentStatus(said);
     const files = changedFiles(artifact);
     const where = `改动在 ${workspace}${scope.branch ? ' 的分支 ' + scope.branch : ''}${scope.baseCommit ? '，还没合进主目录' : ''}。`
       + (files.length ? `改了 ${files.length} 个文件：${files.slice(0, 12).join('、')}${files.length > 12 ? ' 等' : ''}。` : '');
-    return this.finish(job, scope.parentExplorationId ? 'done' : 'in_review', `「${scope.goal}」做完了，下面是 agent 的说明。${said.trim() ? '\n\n' + said.trim() : ''}\n\n${where}`);
+    const outcome = status === 'blocked' ? 'blocked' : scope.parentExplorationId ? 'done' : 'in_review';
+    return this.finish(job, outcome, `「${scope.goal}」${outcome === 'blocked' ? '卡住了，缺的东西在 agent 的说明里' : '做完了'}，下面是 agent 的说明。`
+      + `${account ? '\n\n' + account : ''}\n\n${where}`);
   }
 
   private prepareTaskSession(job:Job,scope:Scope,agent:Agent,workspace:string,context:EngineeringContext,
@@ -929,7 +1001,7 @@ export class EngineeringDelivery {
           // The employee's role and applicable memories are already part of the context notes.
           const resumedOwnSession = revisionSession !== null && actualSessionId === revisionSession.sessionId;
           const prompt = deliveryPrompt(scope, { ...context, employee: employee ?? context.employee },
-            revision ? { note: revision.note, ...(resumedOwnSession || !revision.previous ? {} : { previous: revision.previous }) } : undefined);
+            revision ? { note: revision.note, from: revision.from, ...(resumedOwnSession || !revision.previous ? {} : { previous: revision.previous }) } : undefined);
           return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             started: pid => {
               this.db.prepare(`UPDATE engineering_delivery SET actual_runtime=?,worker_pid=? WHERE owner_id=? AND report_id=?
@@ -960,12 +1032,12 @@ export class EngineeringDelivery {
           this.eligible(job);
           this.db.prepare("UPDATE engineering_delivery SET state='awaiting_resource',retry_at=?,wait_reason=? WHERE owner_id=? AND report_id=?")
             .run(Math.max(this.now() + 1000, error.retryAt), error.reason, this.owner, job.report_id);
-        } catch (changed) { this.finish(job, 'in_review', String((changed as Error).message ?? changed).slice(0, 650)); }
+        } catch (changed) { this.finish(job, 'blocked', String((changed as Error).message ?? changed).slice(0, 650)); }
       } else {
         if (invoked) this.db.prepare(`UPDATE engineering_delivery_attempts SET state='unknown',finished_at=?
           WHERE owner_id=? AND report_id=? AND attempt=? AND state='running'`)
           .run(this.now(), this.owner, job.report_id, job.attempt_count);
-        this.finish(job, 'in_review', String((error as Error).message ?? error).slice(0, 650));
+        this.finish(job, 'blocked', String((error as Error).message ?? error).slice(0, 650));
       }
     } finally {
       this.active.delete(job.report_id);
@@ -992,7 +1064,9 @@ export class EngineeringDelivery {
         || (item.cancellationState !== 'cancelled' && item.state !== 'complete'));
       const overallState = job.state !== 'done' ? job.state : pendingDependency ? 'waiting_dependency'
         : scope.editorial && !dependencies.length ? 'waiting_handoff' : 'done';
-      return { reportId: job.report_id, projectId: job.project_id, goal: scope.goal, state: job.state, attempts: job.attempt_count,
+      const shown = issueStatus(job.state);
+      return { reportId: job.report_id, projectId: job.project_id, goal: scope.goal, state: job.state, status: shown.status,
+        statusLabel: shown.label, ...(shown.note ? { statusNote: shown.note } : {}), attempts: job.attempt_count,
         attempt:job.attempt,leadEmployeeId:job.employee_id,teamId:job.team_id,
         artifactDigest:job.artifact_digest,changedFiles:changedFiles(job.artifact_summary),cancelRequestedAt:job.cancel_requested_at,
         correlationId:job.correlation_id,parentRequestId:job.parent_request_id,overallState,dependencies,

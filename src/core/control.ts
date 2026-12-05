@@ -474,6 +474,14 @@ export function controlServer(governance: Governance, config: {
         const ok = delivery().close(await body(request));
         return json(response,ok ? 200 : 409,{ ok });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/park') {
+        const ok = delivery().park(await body(request));
+        return json(response,ok ? 200 : 409,{ ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/start') {
+        const result = delivery().start(await body(request));
+        return json(response,result ? 200 : 409,result || { ok: false });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/revise') {
         const result = delivery().revise(await body(request));
         return json(response,result ? 200 : 409,result || { ok: false });
