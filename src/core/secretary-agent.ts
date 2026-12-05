@@ -222,8 +222,8 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
 - 停止与取消：confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；老板明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
-- 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria、maxUnits、maxAttempts、deadline、reviewAt，必要时mode与prototype。先读idea-detail和实验室授权，不猜新的权限或追加预算。
-- 实验室预算：lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只办理老板明确给出的配置。
+- 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。
+- 实验室额度：可选，lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只在老板主动要求限额时办理。
 - 想法去向：idea-decide 想法id --spec JSON（expectedVersion、action=park/discard/resume/convert、reason，按需reviewAt/condition/evidenceDigest/target）；转化加 --shown 展示id，target必须是已建立并有授权的实际下游项目/目标/工单。暂存与放弃会停止该想法的派发，不影响其他想法。
 - 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明时，他确认原进程已停才用 idea-reconcile 填真实核对证据。
 - 实验室想法和运营部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
