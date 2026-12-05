@@ -21,6 +21,7 @@ import { NotificationDeliveries, NotificationDeliveryError, type NotificationTra
 import type { DiscoveredWorkspace } from './project-discovery.js';
 import { pendingOwnerDecisions } from './owner-reports.js';
 import { ownerTitle, secretarySchedule } from './secretary.js';
+import { engineeringIssueStatus, type IssueStatusView } from './issue-status.js';
 
 // The secretary is the Owner's always-on counterpart. It is one long-lived agent session (DSH by default) with a
 // working directory of its own: instructions Perpetua keeps current, a memory file only the secretary writes, and a
@@ -88,12 +89,12 @@ function toolIntent(args: string[]) {
       if (positional[0]) delete spec.ideaId;
       if (name === 'research') {
         delete spec.requestId;
-        spec.mode ??= 'research'; spec.maxAttempts ??= 3; spec.verifier ??= 'employee'; spec.evidenceRefs ??= [];
+        spec.mode ??= 'research'; spec.maxAttempts ??= 3; spec.evidenceRefs ??= [];
         spec.stopCondition ??= 'Answer the frozen question, or stop at the deadline or budget limit.';
       }
       if (name === 'idea-decide') delete spec.decisionId;
       if (name === 'idea-observe') delete spec.eventId;
-      if (name === 'idea-review' || name === 'idea-decide' && spec.action === 'convert') {
+      if (name === 'idea-decide' && spec.action === 'convert') {
         delete spec.reportDigest; delete spec.expectedVersion;
       }
       normalized.spec=spec;
@@ -117,7 +118,9 @@ const busyError = /already owned by an active write handle|session.*(is )?(locke
 class SessionBusy extends Error { constructor() { super('秘书的会话正在另一个窗口里打开着'); } }
 const projectStates: Record<string, string> = { active: '推进中', draft: '安静', paused: '暂停', stopped: '不再推进' };
 const departments: Record<string, string> = { engineering: '研发部', operations: '运营部', lab: '实验室' };
-const reportKinds: Record<string, string> = { accepted: '接单', review: '待评审', result: '进展', decision: '待定', blocked: '卡住', stalled: '停滞', risk: '风险' };
+// One status as the 老板 sees it on his pages: the Multica label, then the department's own step.
+const issueLine = (view: IssueStatusView) => view.statusLabel + (view.statusNote ? ' · ' + view.statusNote : '');
+const reportKinds: Record<string, string> = { accepted: '接单', review: '等他定', result: '进展', decision: '待定', blocked: '卡住', stalled: '停滞', risk: '风险' };
 const toolNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const jobStates: Record<string, string> = { queued: '排队中', running: '在做', interrupted: '被中断', awaiting_worker: '等执行进程',
   awaiting_resource: '等额度', in_review: '做完了，等他看', done: '完成', blocked: '卡住了，缺东西', unknown_start: '启动情况不明', offered: '等确认',
@@ -222,7 +225,11 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria、maxUnits、maxAttempts、deadline、reviewAt，必要时mode与prototype。先读idea-detail和实验室授权，不猜新的权限或追加预算。
 - 实验室预算：lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只办理老板明确给出的配置。
 - 想法去向：idea-decide 想法id --spec JSON（expectedVersion、action=park/discard/resume/convert、reason，按需reviewAt/condition/evidenceDigest/target）；转化加 --shown 展示id，target必须是已建立并有授权的实际下游项目/目标/工单。暂存与放弃会停止该想法的派发，不影响其他想法。
-- 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）；人工验收或核对：idea-review、idea-reconcile，分别按公开schema填写冻结版本和真实核对证据。
+- 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明时，他确认原进程已停才用 idea-reconcile 填真实核对证据。
+- 实验室想法和运营部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
+- 研究交回结论就是 In Review，没有人再复核。转达结论，问一句「接着研究、先放着、不做，还是转成项目？」接着研究用 research 开新一轮；放着、不做、转项目用 idea-decide 的 park、discard、convert。
+- 稿子 In Review：问一句「改一版、推到草稿箱，还是先放着？」改用 revise-draft；推和放着用 choose 回那条决定。
+- 实验室或运营部 Blocked：说清缺什么（额度、预算、核对、上传），向他要，他给了再办。
 - 模拟发布：./perpetua publication 项目id 发布id 看稿；./perpetua publish 项目id 发布id approve 或 cancel
 - 系统通知：./perpetua notifications 看没发出去的；./perpetua notify-retry 序号 重发（不确定发没发出去的要加 --again）
 - 其他：pause、resume、stop、continue、choose、idea、quiet
@@ -521,13 +528,14 @@ export class SecretaryAgent {
     const names = new Map(team.employees.map(employee => [employee.id, employee.name ?? employee.id]));
     const assignments = team.jobs.filter(job => job.state !== 'closed').slice(0, 60).map(job =>
       JSON.stringify({ id: job.id, project: titles.get(String(job.projectId)) ?? job.projectId, goal: job.goal,
-        assignee: names.get(job.employeeId), state: job.state, acceptedAt: job.acceptedAt,
+        assignee: names.get(job.employeeId), state: job.state, status: issueLine(engineeringIssueStatus(job.state)), acceptedAt: job.acceptedAt,
         actualRuntime: job.runtime, lastReport: job.detail }));
     const decisions = this.decisions();
     const publications = this.publications();
     const reports = this.db.prepare(`SELECT r.received_at,r.project_id,r.department,r.body FROM department_reports r WHERE r.owner_id=?
       AND r.superseded_at IS NULL ORDER BY r.sequence DESC LIMIT 40`).all(this.ownerId) as Array<{ received_at: number; project_id: string; department: string; body: string }>;
     const ideas = (this.config.exploration?.list(this.ownerId) ?? this.governance.ideas(this.ownerId)).slice(-50);
+    const drafts = this.config.operations?.drafts?.() ?? [];
     const time = (at: number) => new Date(at).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false });
     const refreshed = await Promise.allSettled([
       replaceFile(join(context,'self.md'),'# 当前员工档案\n\n'+JSON.stringify(self,null,2)+'\n\n个人记忆只作为有来源的参考，不构成项目授权。\n'),
@@ -548,7 +556,9 @@ export class SecretaryAgent {
         ...team.employees.map(employee => JSON.stringify(employee)), ...team.teams.map(item => JSON.stringify(item)),
         '# 员工工单（最近 60 项）',
         'acceptedAt 为实际接单时间；actualRuntime 有值表示执行程序已启动过，当前进度以 state 为准。', ...assignments, ...team.drafts.slice(0,60).map(item =>
-          JSON.stringify({ 工程来源:item.reportId, 写稿员工:names.get(String(item.employeeId)), 选题:item.goal, 阶段:item.stage, 状态:item.state }))].join('\n')),
+          JSON.stringify({ 工程来源:item.reportId, 写稿员工:names.get(String(item.employeeId)), 选题:item.goal, 阶段:item.stage, 状态:item.state })),
+        '# 运营部稿子（最近 20 篇）', ...(drafts.length ? drafts.map(item => JSON.stringify({ draftId: item.directiveId,
+          project: titles.get(String(item.projectId)) ?? item.projectId, title: item.detail, status: issueLine(item) })) : ['还没有。'])].join('\n')),
       replaceFile(join(context, 'settings.md'), this.settings(self.name)),
       replaceFile(join(context, 'ideas.md'), `# 记下的想法\n\n${ideas.length ? ideas.map(idea => JSON.stringify(idea)).join('\n') : '还没有。'}\n`
         + '\n记录想法不会启动研究。用 idea-detail 查阅具体版本、预算、停止条件与证据，再根据老板的授权办理。\n'),
@@ -834,7 +844,7 @@ export class SecretaryAgent {
         recipientId:employeeId ?? teamId,reason:text('note')});
       return result.status === 'denied' ? fail(result.reason) : {ok:true,output:JSON.stringify(result)};
     }
-    if (['ideas','idea-detail','lab-config','research','idea-decide','idea-review','idea-observe','idea-reconcile'].includes(name!)) {
+    if (['ideas','idea-detail','lab-config','research','idea-decide','idea-observe','idea-reconcile'].includes(name!)) {
       const lab = this.config.exploration;
       if (!lab) return fail('实验室执行服务还没有接上，想法仍可用 idea 保存。');
       if (name === 'ideas') return { ok: true, output: JSON.stringify({ ideas: lab.list(this.ownerId), policies: lab.policies(this.ownerId) },null,2) };
@@ -846,7 +856,7 @@ export class SecretaryAgent {
       }
       const input = z.record(z.string(),z.unknown()).parse(JSON.parse(text('spec') ?? '{}'));
       const ideaId = positional[0] ?? input.ideaId;
-      if (name === 'idea-decide' && input.action === 'convert' || name === 'idea-review') {
+      if (name === 'idea-decide' && input.action === 'convert') {
         if (this.decisionAmbiguous()) return fail('有多个待决定事项，请指明对应的研究结论。');
         const shown = this.presentations.resolve('idea',String(ideaId ?? ''),text('shown'));
         const current = this.ideaPresentation(String(ideaId ?? ''));
@@ -860,7 +870,6 @@ export class SecretaryAgent {
       const result = name === 'lab-config' ? lab.configure(this.ownerId,input)
         : name === 'research' ? lab.start(this.ownerId,{ ...input,ideaId,requestId: operationId })
         : name === 'idea-decide' ? lab.decide(this.ownerId,{ ...input,ideaId,decisionId: operationId })
-        : name === 'idea-review' ? lab.review(this.ownerId,{ ...input,ideaId })
         : name === 'idea-observe' ? lab.observe(this.ownerId,{ ...input,ideaId,eventId: operationId })
         : lab.reconcile(this.ownerId,{ ...input,ideaId });
       if (result.status === 'denied') return fail(String('reason' in result ? result.reason : 'idea_action_denied'));
@@ -1170,12 +1179,11 @@ export class SecretaryAgent {
     const spoken = this.db.prepare('SELECT 1 FROM secretary_spoken WHERE owner_id=? AND report_id=?');
     const titles = new Map(this.projects().map(project => [project.id, project.title]));
     const publications = this.publications().filter(item => !spoken.get(this.ownerId, `publication-${item.projectId}-${item.publicationId}`)).slice(0, 10);
-    const ideaQuestions = (this.config.exploration?.list(this.ownerId) ?? []).filter(idea => idea.state === 'proposed'
-      && (idea.phase === 'conclusion' || idea.waitReason === 'owner_review_required')).flatMap(idea => {
+    const ideaQuestions = (this.config.exploration?.list(this.ownerId) ?? []).filter(idea => idea.status === 'in_review').flatMap(idea => {
       const presentation = this.ideaPresentation(idea.id);
       if (!presentation || spoken.get(this.ownerId, `idea-${idea.id}-${presentation.digest}`)) return [];
       return [{ key: `idea-${idea.id}-${presentation.digest}`, presentation,
-        text: `实验室：${presentation.label}（想法 ${idea.id}，版本 ${idea.version}）。先用 idea-detail 查看事实、推断与未知，再请老板决定继续验证、暂存或转入实际下游。` }];
+        text: `实验室·In Review：${presentation.label}（想法 ${idea.id}，版本 ${idea.version}）。先用 idea-detail 看事实、推断与未知，再用一句话问他：接着研究、先放着、不做，还是转成项目？` }];
     });
     const items = [...rows.map(row => {
       const body = JSON.parse(row.body) as { summary: string; decision?: { options: Array<{ id: string; label: string; cost: string; consequence: string }>; recommendedOptionId?: string } };

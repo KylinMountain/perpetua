@@ -51,9 +51,8 @@ const usage = `./perpetua 命令
   ideas                            想法、研究进度与实验室额度
   idea-detail 想法id                有版本的研究报告、来源、未知与在途执行
   lab-config --spec JSON            设置已授权实验室项目的周预算和并发
-  research 想法id --spec JSON        范围、验收、调用上限、期限明确的研究或原型验证
+  research 想法id --spec JSON        问题、标准、调用上限、期限明确的研究或原型验证；结论直接交给老板
   idea-decide 想法id --spec JSON [--shown 展示id]  暂存、放弃、条件恢复或转入已建立的下游
-  idea-review 想法id --spec JSON --shown 展示id  老板验收指定研究版本
   idea-observe 想法id --spec JSON    记录新证据及满足的重访条件
   idea-reconcile 想法id --spec JSON  核对未知执行已停止、证据与实际用量
   quiet 22:00 08:00 | quiet off     设或取消免打扰时段`;

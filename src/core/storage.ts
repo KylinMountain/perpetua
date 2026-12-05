@@ -1712,6 +1712,23 @@ const migrations = [
   `
   UPDATE engineering_delivery SET state='in_review' WHERE state='blocked';
   `,
+  // The laboratory no longer has a colleague review its conclusions: a research report goes straight to the 老板.
+  // Review attempts that never started are cancelled; one that started waits for the usual stopped-process check.
+  // The run then concludes from its delivered report on the next tick.
+  `
+  UPDATE reservations SET state='released',used=0 WHERE state='held' AND dispatch_id IN (SELECT a.dispatch_id
+    FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id WHERE a.stage='review' AND d.state IN ('queued','claimed'));
+  UPDATE local_placements SET state='released',updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE state<>'released'
+    AND dispatch_id IN (SELECT a.dispatch_id FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
+      WHERE a.stage='review' AND d.state IN ('queued','claimed'));
+  UPDATE tasks SET state='cancelled',updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE state='queued' AND id IN (SELECT a.task_id
+    FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id WHERE a.stage='review' AND d.state IN ('queued','claimed'));
+  UPDATE idea_exploration_attempts SET finished_at=coalesce(finished_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
+    WHERE stage='review' AND dispatch_id IN (SELECT id FROM dispatches WHERE state IN ('queued','claimed'));
+  UPDATE dispatches SET state='cancelled',lease_owner=NULL,lease_expires_at=NULL
+    WHERE state IN ('queued','claimed') AND id IN (SELECT dispatch_id FROM idea_exploration_attempts WHERE stage='review');
+  UPDATE idea_explorations SET wait_reason=NULL,retry_at=NULL WHERE wait_reason='owner_review_required';
+  `,
 ];
 
 export class Storage {

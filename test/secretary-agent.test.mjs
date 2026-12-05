@@ -63,6 +63,7 @@ async function setup(t, options = {}) {
       return { text: reply, sessionId: input.sessionId ?? 'sess-' + ++sessions };
     },
     ...(options.operations ? { operations: options.operations } : {}),
+    ...(options.exploration ? { exploration: options.exploration } : {}),
     notify: options.notify ?? (async (title, body) => { notices.push([title, body]); }) };
   const restartSecretary = () => new SecretaryAgent(storage.db, kernel, 'owner', secretaryConfig);
   const secretary = restartSecretary();
@@ -170,6 +171,35 @@ test('asking for topics starts a quiet 运营 project and hands the round to 运
   assert.equal(storage.db.prepare("SELECT state FROM projects WHERE id='gamma'").get().state, 'active', 'a quiet project is started first');
   assert.deepEqual(secretary.messages().at(-1).actions.map(action => [action.label, action.status]), [['交给运营部出选题：GAMMA', 'done']]);
   finish({ status: 'recorded' });
+});
+
+test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven statuses and asks about a conclusion in one sentence', async t => {
+  const drafts = [
+    { projectId: 'gamma', directiveId: 'draft-review', detail: '《读书笔记》', status: 'in_review', statusLabel: 'In Review', statusNote: '审完了，等你定' },
+    { projectId: 'gamma', directiveId: 'draft-upload', detail: '《周报》', status: 'blocked', statusLabel: 'Blocked', statusNote: '上传失败' },
+    { projectId: 'gamma', directiveId: 'draft-write', detail: '《新题》', status: 'in_progress', statusLabel: 'In Progress', statusNote: '写稿' },
+  ];
+  const idea = { id: 'idea-1', text: '做个读书笔记工具', state: 'proposed', version: 3, phase: 'conclusion',
+    status: 'in_review', statusLabel: 'In Review', statusNote: '研究有结论，等你定' };
+  const exploration = { list: () => [idea, { id: 'idea-2', text: '以后再说', state: 'parked', version: 2, phase: 'parked',
+      status: 'backlog', statusLabel: 'Backlog', statusNote: '暂存' }],
+    detail: (_owner, id) => id === 'idea-1' ? { ...idea, reports: [{ id: 'report-1', digest: 'a'.repeat(64), body: { summary: '有人要，先做最小版。' } }],
+      explorations: [{ project_id: 'alpha' }] } : null, policies: () => [] };
+  const { secretary, replies, context, workspace } = await setup(t, { operations: { drafts: () => drafts }, exploration });
+  secretary.say('现在都怎么样了');
+  replies.push('都在推进。');
+  await secretary.answerNext();
+  const employees = await context('employees.md');
+  for (const line of ['In Review · 审完了，等你定', 'Blocked · 上传失败', 'In Progress · 写稿']) assert.ok(employees.includes(line), line);
+  const ideas = await context('ideas.md');
+  assert.match(ideas, /"statusLabel":"In Review"/); assert.match(ideas, /"statusLabel":"Backlog"/);
+  const instructions = await readFile(join(workspace, 'AGENTS.md'), 'utf8');
+  assert.match(instructions, /实验室想法和运营部稿子用同样的状态/);
+  assert.doesNotMatch(instructions, /idea-review/);
+  assert.equal(await secretary.speakNext(), true);
+  const spoken = secretary.messages().at(-1).text;
+  assert.match(spoken, /实验室·In Review/);
+  assert.match(spoken, /接着研究、先放着、不做，还是转成项目？/);
 });
 
 test('a stuck draft is picked back up from what was already written', async t => {

@@ -15,6 +15,7 @@ import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSe
 import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace-registry.js';
 import { continuation, type Continuation, type DiscoveredWorkspace } from './project-discovery.js';
 import { engineeringContext, engineeringArtifactDigest, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
+import { engineeringIssueStatus } from './issue-status.js';
 
 // 研发部 hands a goal to the Owner's chosen agent, which works in the project itself and manages its own branches and
 // commits. Work moves through a status, not a check: queued → running → in_review (the agent's own account is back
@@ -130,19 +131,8 @@ ${statusRule}
 ${context ? '\n' + contextNotes(scope, context) : ''}`;
 }
 
-/** Multica's issue statuses, as the 老板 sees them. Each internal state maps onto one. */
-export const issueStatusLabels = { backlog: 'Backlog', todo: 'Todo', in_progress: 'In Progress', in_review: 'In Review',
-  done: 'Done', blocked: 'Blocked', cancelled: 'Cancelled' } as const;
-export type IssueStatus = keyof typeof issueStatusLabels;
-// An offered scope waits for his approval and starts nothing until then, so it is parked like Backlog.
-const internalStatus: Record<string, IssueStatus> = { backlog: 'backlog', offered: 'backlog', queued: 'todo', awaiting_resource: 'todo',
-  awaiting_worker: 'in_progress', running: 'in_progress', interrupted: 'in_progress', draining: 'in_progress', unknown_start: 'in_progress',
-  in_review: 'in_review', done: 'done', blocked: 'blocked', cancelled: 'cancelled' };
-export function issueStatus(state: string): { status: IssueStatus; label: string; note?: string } {
-  const status = internalStatus[state] ?? 'in_progress';
-  return { status, label: issueStatusLabels[status],
-    ...(state === 'unknown_start' ? { note: '启动情况不明，确认原进程已停后用 confirm-stopped' } : {}) };
-}
+/** Multica's issue statuses: the mapping lives in issue-status.ts, shared with 运营部 and 实验室. */
+export { engineeringIssueStatus as issueStatus, issueStatusLabels, type IssueStatus } from './issue-status.js';
 
 // The agent decides, as in Multica, whether it delivered (in_review) or cannot go on without something (blocked).
 const statusRule = `- 说明的最后单独一行写状态，二选一：做完了要做的写「状态：in_review」；缺东西做不下去写「状态：blocked」，并在说明里写清缺的是什么。`;
@@ -1064,9 +1054,8 @@ export class EngineeringDelivery {
         || (item.cancellationState !== 'cancelled' && item.state !== 'complete'));
       const overallState = job.state !== 'done' ? job.state : pendingDependency ? 'waiting_dependency'
         : scope.editorial && !dependencies.length ? 'waiting_handoff' : 'done';
-      const shown = issueStatus(job.state);
-      return { reportId: job.report_id, projectId: job.project_id, goal: scope.goal, state: job.state, status: shown.status,
-        statusLabel: shown.label, ...(shown.note ? { statusNote: shown.note } : {}), attempts: job.attempt_count,
+      return { reportId: job.report_id, projectId: job.project_id, goal: scope.goal, state: job.state,
+        ...engineeringIssueStatus(job.state), attempts: job.attempt_count,
         attempt:job.attempt,leadEmployeeId:job.employee_id,teamId:job.team_id,
         artifactDigest:job.artifact_digest,changedFiles:changedFiles(job.artifact_summary),cancelRequestedAt:job.cancel_requested_at,
         correlationId:job.correlation_id,parentRequestId:job.parent_request_id,overallState,dependencies,

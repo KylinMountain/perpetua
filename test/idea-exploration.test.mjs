@@ -21,14 +21,12 @@ const report = {
   recommendation: { action: 'validate', reason: 'A technical capability is supported but demand is not.',
     nextStep: 'Run one bounded validation.', estimatedUnits: 2, stopCondition: 'Stop after the one use case.' },
 };
-const accepted = { accepted: true, reason: 'Source, inference, unknowns, and counterevidence are distinguished.',
-  evidenceRefs: ['https://example.test/release'] };
 
 async function fixture(t, extra = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'perpetua-ideas-'));
   const path = join(directory, 'employee.sqlite');
   const state = { at: Date.UTC(2026, 10, 2, 10), storage: await Storage.open(path), calls: [], quota: async () => {},
-    agent: async (_agent, prompt) => JSON.stringify(prompt.includes('独立内容审稿人') ? accepted : report), ...extra };
+    agent: async () => JSON.stringify(report), ...extra };
   t.after(() => { state.storage.close(); return rm(directory, { recursive: true, force: true }); });
   const now = () => state.at;
   const open = () => {
@@ -83,13 +81,13 @@ test('capture preserves the original utterance and source, deduplicates delivery
   assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM idea_explorations').get().n, 0);
 });
 
-test('research uses named employees, core reservations, independent evidence, and an idempotent downstream conversion', async t => {
+test('research uses named employees and core reservations; its conclusion goes straight to In Review and converts once', async t => {
   const { lab, g, state, start, team, reopen } = await fixture(t);
   const receipt = start('export'); assert.equal(receipt.status, 'accepted');
   const initial = lab.detail('owner', 'export');
   const run = initial.explorations[0];
   assert.equal(team.employee(run.employee_id).role, 'researcher');
-  assert.equal(team.employee(run.reviewer_id).role, 'reviewer'); assert.notEqual(run.reviewer_id, run.employee_id);
+  assert.equal(run.reviewer_id, null, 'nobody else is assigned to review the conclusion');
   const work = state.storage.db.prepare('SELECT * FROM work_requests WHERE id=?').get(run.work_request_id);
   assert.equal(work.lead_employee_id, run.employee_id); assert.equal(work.commitment_id, run.commitment_id);
   assert.equal(g.claimExecution(), undefined, 'the fixture adapter never claims research work');
@@ -97,32 +95,34 @@ test('research uses named employees, core reservations, independent evidence, an
   assert.equal(lab.detail('owner', 'export').reports.length, 1);
   assert.equal(g.nextVerification(), undefined, 'the generic verifier never self-accepts a research report');
   const recovered = await reopen();
-  assert.equal(await recovered.lab.tick(), true, 'a queued independent review survives restart');
+  assert.equal(await recovered.lab.tick(), false, 'nothing is left to run after restart');
   const ready = recovered.lab.detail('owner', 'export');
-  assert.equal(ready.reports[0].verdict, 'accepted'); assert.equal(state.calls.length, 2);
-  assert.equal(recovered.lab.review('owner', { ideaId: ready.id, expectedVersion: ready.version, reportDigest: ready.latestReportDigest,
-    accepted: false, reason: 'A conflicting later verdict is not an idempotent replay.', evidenceDigest: digest('conflicting-review') }).reason, 'idea_report_already_reviewed');
-  assert.equal(ready.explorations[0].budget.committedUnits, 2);
-  assert.equal(recovered.lab.policies('owner')[0].usedThisWeek, 2);
+  assert.deepEqual([ready.phase, ready.status, ready.statusLabel, ready.statusNote], ['conclusion', 'in_review', 'In Review', '研究有结论，等你定']);
+  assert.equal(state.calls.length, 1, 'no independent review is run');
+  assert.equal(typeof recovered.lab.review, 'undefined');
+  assert.equal(ready.explorations[0].budget.committedUnits, 1);
+  assert.equal(recovered.lab.policies('owner')[0].usedThisWeek, 1);
   assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM open_commitments WHERE id=?').get(run.commitment_id).n, 0);
   const decide = { decisionId: 'convert-export', ideaId: 'export', expectedVersion: ready.version, action: 'convert', reason: 'Proceed with the existing engineering project.',
     reportDigest: ready.latestReportDigest, target: { projectId: 'engineering' } };
   assert.equal(recovered.lab.decide('owner', { ...decide, reportDigest: 'b'.repeat(64) }).reason, 'idea_report_version_conflict');
   const converted = recovered.lab.decide('owner', decide); assert.equal(converted.state, 'converted');
   assert.deepEqual(recovered.lab.decide('owner', decide), converted); assert.equal(await recovered.lab.tick(), false);
-  assert.equal(state.calls.length, 2);
+  assert.equal(state.calls.length, 1);
 });
 
-test('Owner conversion accepts an explicitly Owner-reviewed report once, only after the target exists', async t => {
+test('conversion needs the shown report and an existing target; nothing is reviewed on the way', async t => {
   const { lab, state, start } = await fixture(t);
-  start('owner-review', { verifier: 'owner' }); await lab.tick();
+  start('owner-review'); await lab.tick();
   const ready = lab.detail('owner', 'owner-review');
   const decision = { decisionId: 'owner-yes', ideaId: ready.id, expectedVersion: ready.version,
     action: 'convert', reason: 'I accept this report and assign the work.', reportDigest: ready.latestReportDigest, target: { projectId: 'missing' } };
   assert.equal(lab.decide('owner', decision).reason, 'idea_conversion_target_unavailable');
-  assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM idea_report_reviews').get().n, 0, 'invalid target cannot partly accept the report');
-  assert.equal(lab.decide('owner', { ...decision, target: { projectId: 'engineering' } }).state, 'converted');
-  assert.equal(state.storage.db.prepare('SELECT employee_id FROM idea_report_reviews').get().employee_id, null);
+  assert.equal(lab.detail('owner', 'owner-review').status, 'in_review', 'an invalid target leaves the conclusion waiting for him');
+  const converted = lab.decide('owner', { ...decision, target: { projectId: 'engineering' } });
+  assert.equal(converted.state, 'converted');
+  assert.deepEqual([lab.detail('owner', 'owner-review').status, lab.detail('owner', 'owner-review').statusNote], ['done', '转成项目']);
+  assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM idea_report_reviews').get().n, 0);
   assert.equal(state.calls.length, 1, 'no redundant model or Owner confirmation is introduced');
 });
 
@@ -131,11 +131,16 @@ test('research cannot escape project authority, named role, capacity, or weekly 
   assert.equal(start('foreign', { projectId: 'engineering' }).reason, 'authorized_lab_project_required');
   const engineer = team.resolveRecipient({ role: 'engineer' }).employeeId;
   assert.equal(start('wrong-role', { employeeId: engineer }).status, 'denied');
-  assert.equal(start('too-small', { maxUnits: 1 }).reason, 'exploration_budget_cannot_cover_delivery');
+  assert.equal(start('too-small', { mode: 'prototype', maxUnits: 2, prototype: { projectId: 'engineering', goal: 'Build it.', maxUnits: 2 } }).reason,
+    'exploration_budget_cannot_cover_delivery');
   lab.configure('owner', { projectId: 'lab', weeklyUnits: 1, maxConcurrent: 1, expectedVersion: 1 });
+  assert.equal(start('first').status, 'accepted'); await lab.tick();
+  assert.equal(lab.detail('owner', 'first').status, 'in_review');
   assert.equal(start('bounded').status, 'accepted'); await lab.tick();
   assert.equal(await lab.tick(), false); assert.equal(state.calls.length, 1);
-  assert.equal(lab.detail('owner', 'bounded').waitReason, 'lab_weekly_budget');
+  const waiting = lab.detail('owner', 'bounded');
+  assert.equal(waiting.waitReason, 'lab_weekly_budget');
+  assert.deepEqual([waiting.statusLabel, waiting.statusNote], ['Blocked', '等本周实验室额度']);
   state.at += 7 * 86_400_000;
   assert.equal(await lab.tick(), true); assert.equal(state.calls.length, 1, 'an expired scope never gains new weekly authority');
   assert.equal(lab.detail('owner', 'bounded').explorations[0].stop_reason, 'deadline');
@@ -166,16 +171,17 @@ test('parking cancels only the matching idea; condition evidence resumes the rem
   assert.ok(new EmployeeTeam(state.storage.db, 'owner').pendingWork(before.explorations[0].employee_id).some(work => work.kind === 'exploration'),
     'a parked unfulfilled commitment still requires handoff before retirement');
   assert.equal(lab.detail('owner', 'parked').explorations[0].attempts[0].state, 'cancelled');
-  await lab.tick(); await lab.tick(); assert.equal(state.calls.length, 2, 'the unrelated idea continues');
+  await lab.tick(); await lab.tick(); assert.equal(state.calls.length, 1, 'the unrelated idea continues');
+  assert.equal(lab.detail('owner', 'unrelated').status, 'in_review');
   assert.equal(await lab.tick(), false);
   lab.observe('owner', { ideaId: 'parked', eventId: 'unrelated-news', evidenceDigest: digest('news'), summary: 'Different release news.' });
   assert.equal(await lab.tick(), false, 'a different condition does not authorize research');
   const observation = { ideaId: 'parked', eventId: 'release', evidenceDigest: digest('released'), summary: 'Source confirms export released.', satisfiedCondition: 'export released' };
   assert.equal(lab.observe('owner', observation).changed, true);
   assert.equal(lab.observe('owner', observation).changed, false);
-  await lab.tick(); await lab.tick(); assert.equal(state.calls.length, 4);
-  assert.equal(lab.detail('owner', 'parked').reports[0].verdict, 'accepted');
-  assert.equal(await lab.tick(), false); assert.equal(state.calls.length, 4);
+  await lab.tick(); await lab.tick(); assert.equal(state.calls.length, 2);
+  assert.equal(lab.detail('owner', 'parked').status, 'in_review');
+  assert.equal(await lab.tick(), false); assert.equal(state.calls.length, 2);
   assert.equal(lab.decide('owner', { decisionId: 'stale-park', ideaId: 'parked', expectedVersion: before.version, action: 'discard', reason: 'Old answer' }).reason, 'idea_version_conflict');
 });
 
@@ -193,9 +199,9 @@ test('parked active work retains unknown occupancy and a late result never advan
   assert.equal(stopped.state, 'parked'); assert.equal(stopped.reports.length, 0);
   assert.equal(stopped.explorations[0].attempts[0].state, 'cancelled');
   assert.equal(stopped.explorations[0].budget.committedUnits, 1, 'late known usage remains counted');
-  state.agent = async (_agent, prompt) => JSON.stringify(prompt.includes('独立内容审稿人') ? accepted : report);
-  start('after-stop'); await lab.tick(); await lab.tick();
-  assert.equal(lab.detail('owner', 'after-stop').reports[0].verdict, 'accepted');
+  state.agent = async () => JSON.stringify(report);
+  start('after-stop'); await lab.tick();
+  assert.equal(lab.detail('owner', 'after-stop').status, 'in_review');
 });
 
 test('an unknown execution survives restart without replay and resumes only after stopped-process evidence', async t => {
@@ -209,15 +215,15 @@ test('an unknown execution survives restart without replay and resumes only afte
   const reconciliation = { ideaId: 'unknown', attemptId: attempt.id, evidenceDigest: digest('process stopped'), processStopped: true, usedUnits: 1 };
   assert.equal(recovered.lab.reconcile('owner', reconciliation).status, 'reconciled');
   assert.equal(recovered.lab.reconcile('owner', reconciliation).replayed, true);
-  state.agent = async (_agent, prompt) => JSON.stringify(prompt.includes('独立内容审稿人') ? accepted : report);
+  state.agent = async () => JSON.stringify(report);
   await recovered.lab.tick(); await recovered.lab.tick();
-  assert.equal(state.calls.length, 3); assert.equal(recovered.lab.detail('owner', 'unknown').reports[0].verdict, 'accepted');
-  assert.equal(recovered.lab.detail('owner', 'unknown').explorations[0].budget.committedUnits, 3);
+  assert.equal(state.calls.length, 2); assert.equal(recovered.lab.detail('owner', 'unknown').status, 'in_review');
+  assert.equal(recovered.lab.detail('owner', 'unknown').explorations[0].budget.committedUnits, 2);
 });
 
 test('discard terminates only its commitments; a later explicit restart cannot revive old receipts', async t => {
   const { lab, state, start } = await fixture(t);
-  start('discard'); await lab.tick(); const ready = lab.detail('owner', 'discard');
+  start('discard'); const ready = lab.detail('owner', 'discard');
   const old = ready.explorations[0];
   lab.decide('owner', { decisionId: 'discard-now', ideaId: ready.id, expectedVersion: ready.version, action: 'discard', reason: 'Stop this direction.' });
   assert.equal(state.storage.db.prepare('SELECT disposition FROM commitment_dispositions WHERE commitment_id=?').get(old.commitment_id).disposition, 'cancelled');
@@ -226,9 +232,10 @@ test('discard terminates only its commitments; a later explicit restart cannot r
   lab.decide('owner', { decisionId: 'restart-direction', ideaId: ready.id, expectedVersion: discarded.version, action: 'resume', reason: 'Use a newly bounded question.' });
   assert.equal(start('discard', { requestId: 'replacement', expectedVersion: lab.detail('owner', 'discard').version }).status, 'accepted');
   await lab.tick(); await lab.tick();
-  assert.equal(lab.detail('owner', 'discard').reports.length, 2);
-  assert.equal(lab.review('owner', { ideaId: ready.id, expectedVersion: ready.version, reportDigest: ready.latestReportDigest,
-    accepted: true, reason: 'Late answer', evidenceDigest: digest('late') }).reason, 'idea_report_version_conflict');
+  assert.equal(lab.detail('owner', 'discard').reports.length, 1);
+  assert.equal(state.calls.length, 1, 'the discarded scope never ran');
+  assert.equal(lab.decide('owner', { decisionId: 'late', ideaId: ready.id, expectedVersion: ready.version, action: 'park',
+    reason: 'Late answer' }).reason, 'idea_version_conflict');
 });
 
 test('expired parked ideas can be reauthorized without reviving expired budgets or commitments', async t => {
@@ -246,17 +253,16 @@ test('expired parked ideas can be reauthorized without reviving expired budgets 
   assert.ok(runs[0].stopped_at);
 });
 
-test('independent rejection triggers bounded revision with versioned reports, never unlimited research', async t => {
+test('an unreadable research result is retried within its bounds; the delivered conclusion is immutable', async t => {
   const { lab, state, start } = await fixture(t);
-  let reviews = 0;
-  state.agent = async (_agent, prompt) => JSON.stringify(prompt.includes('独立内容审稿人')
-    ? (++reviews === 1 ? { ...accepted, accepted: false, reason: 'Please distinguish a claim from the observed fact.' } : accepted) : report);
+  let calls = 0;
+  state.agent = async () => ++calls === 1 ? 'not a report' : JSON.stringify(report);
   start('revise', { maxUnits: 4, maxAttempts: 4 });
-  for (let i = 0; i < 4; i++) await lab.tick();
+  for (let i = 0; i < 3; i++) await lab.tick();
   const ready = lab.detail('owner', 'revise');
-  assert.equal(ready.reports.length, 2); assert.equal(ready.reports[0].verdict, 'failed'); assert.equal(ready.reports[1].verdict, 'accepted');
-  assert.equal(ready.explorations[0].budget.committedUnits, 4);
-  assert.match(state.calls[2].prompt, /Please distinguish/); assert.equal(await lab.tick(), false);
+  assert.equal(ready.reports.length, 1); assert.equal(ready.status, 'in_review');
+  assert.equal(ready.explorations[0].budget.committedUnits, 2); assert.equal(state.calls.length, 2);
+  assert.equal(await lab.tick(), false);
   assert.throws(() => state.storage.db.prepare('UPDATE idea_reports SET body=? WHERE id=?').run('{}', ready.reports[0].id), /immutable/);
 });
 
@@ -272,9 +278,9 @@ test('a minimal prototype uses one durable engineering operation and shares the 
   assert.equal(lab.detail('owner', 'prototype').explorations[0].budget.committedUnits, 2);
   status = { state: 'completed', evidence: { detail: 'tested prototype', frozenDigest: digest('tested prototype') }, usedUnits: 2 };
   await lab.tick(); await lab.tick(); await lab.tick();
-  assert.equal(submitted.length, 1); assert.equal(state.calls.length, 2); assert.equal(stopped.length, 0);
+  assert.equal(submitted.length, 1); assert.equal(state.calls.length, 1); assert.equal(stopped.length, 0);
   const ready = lab.detail('owner', 'prototype');
-  assert.equal(ready.explorations[0].budget.committedUnits, 4); assert.equal(ready.reports[0].verdict, 'accepted');
+  assert.equal(ready.explorations[0].budget.committedUnits, 3); assert.equal(ready.status, 'in_review');
   assert.match(state.calls[0].prompt, /tested prototype|frozenDigest/);
   const privatePrototype = ready.materials.find(item => item.relativePath.endsWith('/prototype-input.json'));
   assert.ok(privatePrototype);
@@ -366,7 +372,7 @@ test('a definite engineering rejection releases unused exploration credit instea
 
 test('the atomic charter path verifies the frozen report and consumes the same explicit Owner approval', async t => {
   const { lab, state, start, g } = await fixture(t);
-  start('formal', { verifier: 'owner' }); await lab.tick(); const ready = lab.detail('owner', 'formal');
+  start('formal'); await lab.tick(); const ready = lab.detail('owner', 'formal');
   const command = { version: 1, projectId: ready.proposedProjectId, type: 'ConfirmCharter', commandId: 'formal-charter', payload: {
     ideaId: ready.id, ideaVersion: ready.version, reportDigest: ready.latestReportDigest,
     project: { title: 'Formal export project', workspace: '/approved/workspace' },
@@ -378,12 +384,15 @@ test('the atomic charter path verifies the frozen report and consumes the same e
   assert.equal(stale.reason, 'idea_report_version_conflict'); assert.equal(g.status('owner').length, 2);
   assert.equal(g.command('owner', command).verdict, 'allow');
   assert.equal(lab.detail('owner', ready.id).state, 'converted');
-  assert.equal(state.storage.db.prepare('SELECT verdict FROM idea_report_reviews').get().verdict, 'accepted');
+  assert.equal(lab.detail('owner', ready.id).statusLabel, 'Done');
+  assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM idea_report_reviews').get().n, 0);
   assert.equal(state.calls.length, 1);
 });
 
 test('external commitment cancellation and required project grants cannot be bypassed by the lab policy', async t => {
   const { lab, state, start, send } = await fixture(t, { node: localFixtureNode(4, undefined, 'owner', false, true) });
+  // An unreadable first answer leaves the commitment open with a retry queued.
+  state.agent = async () => 'not a report';
   start('node-scope'); assert.equal(await lab.tick(), false); assert.equal(state.calls.length, 0);
   assert.equal(lab.detail('owner', 'node-scope').waitReason, 'local_node_grant_unavailable');
   send('lab', 'GrantLocalNode', { maxSlots: 1, expiresAt: state.at + 60_000 }); await lab.tick();
@@ -402,15 +411,14 @@ test('a retry and a post-quota launch load current project memories instead of t
   ]) assert.equal(team.memories.record({ employeeId: researcher, memoryId, projectId, text, sourceRef: memoryId,
     sourceDigest: digest(memoryId), validUntil }).status, 'recorded');
   state.quota = async () => { team.memories.withdraw({ employeeId: researcher, memoryId: 'withdraw-before-launch' }); };
-  let reviews = 0;
-  state.agent = async (_agent, prompt) => JSON.stringify(prompt.includes('独立内容审稿人')
-    ? (++reviews === 1 ? { ...accepted, accepted: false, reason: 'Recheck the stated inference.' } : accepted) : report);
+  let answers = 0;
+  state.agent = async () => ++answers === 1 ? 'not a report' : JSON.stringify(report);
   start('memory', { maxUnits: 4, maxAttempts: 4 }); await lab.tick();
   assert.match(state.calls[0].prompt, /EXPIRING_RESEARCH_NOTE/);
   assert.doesNotMatch(state.calls[0].prompt, /WITHDRAWN_PRIVATE_NOTE|ENGINEERING_ONLY_NOTE/);
-  state.at += 2000; await lab.tick(); await lab.tick();
-  assert.doesNotMatch(state.calls[2].prompt, /EXPIRING_RESEARCH_NOTE|WITHDRAWN_PRIVATE_NOTE|ENGINEERING_ONLY_NOTE/);
-  await lab.tick(); assert.equal(lab.detail('owner', 'memory').reports.at(-1).verdict, 'accepted');
+  state.at += 2000; await lab.tick();
+  assert.doesNotMatch(state.calls[1].prompt, /EXPIRING_RESEARCH_NOTE|WITHDRAWN_PRIVATE_NOTE|ENGINEERING_ONLY_NOTE/);
+  assert.equal(lab.detail('owner', 'memory').status, 'in_review');
 });
 
 test('the selected research runner retains a native session while preserving read-only fresh-context flags', async t => {
@@ -433,24 +441,23 @@ const researchNativeReceipt = (agent, turn, nativeSessionId) => {
     capabilities: { persistent: true, historyReadable: false, resumable: true, openable: false, reason: 'fixture_native_history' } });
 };
 
-test('Idea materials are created only for authorized work and retain versioned sources, reports and independent native sessions after restart and parking', async t => {
+test('Idea materials are created only for authorized work and retain versioned sources, reports and the native session after restart and parking', async t => {
   const native = [];
   const { lab, state, directory, start, reopen } = await fixture(t, { workspaceRegistry: true,
     agent: async (agent, prompt, _signal, _record, turn) => {
-      const review = prompt.includes('独立内容审稿人'), nativeSessionId = review ? 'research-review-native' : 'research-author-native';
       assert.equal(turn.sessionId, null);
-      researchNativeReceipt(agent, turn, nativeSessionId); native.push({ review, cwd: turn.cwd });
-      return JSON.stringify(review ? accepted : report);
+      researchNativeReceipt(agent, turn, 'research-author-native'); native.push({ cwd: turn.cwd });
+      return JSON.stringify(report);
     },
   });
   lab.capture('owner', { ideaId: 'durable', messageId: 'durable-message', text: 'Explore a small export capability', originalText: 'Keep the original question unchanged.' });
   await assert.rejects(stat(join(directory, 'lab', 'ideas', 'durable')), { code: 'ENOENT' });
   assert.equal(start('durable', { evidenceRefs: [{ ref: 'https://example.test/release', text: 'A supplied excerpt from the release.' }] }).status, 'accepted');
-  await lab.tick(); await lab.tick();
-  const ready = lab.detail('owner', 'durable'); assert.equal(ready.reports[0].verdict, 'accepted');
-  assert.equal(ready.sessions.length, 2); assert.equal(new Set(ready.sessions.map(item => item.employeeId)).size, 2);
-  assert.deepEqual(ready.sessions.map(item => item.nativeSessionId).sort(), ['research-author-native', 'research-review-native']);
-  assert.equal(native[0].cwd, native[1].cwd, 'research and its independent review both start in the idea folder');
+  await lab.tick(); assert.equal(await lab.tick(), false);
+  const ready = lab.detail('owner', 'durable'); assert.equal(ready.status, 'in_review');
+  assert.equal(ready.sessions.length, 1, 'only the researcher runs');
+  assert.deepEqual(ready.sessions.map(item => item.nativeSessionId), ['research-author-native']);
+  assert.equal(native.length, 1);
   // Only intentionally published research material stays inside the lab's
   // project root. Prompts, snapshots, excerpts and native receipts live in
   // separate Owner-scoped evidence outside potentially Git-backed projects.
@@ -474,7 +481,7 @@ test('Idea materials are created only for authorized work and retain versioned s
   const recovered = await reopen(), retained = recovered.lab.detail('owner', 'durable');
   assert.equal(retained.state, 'parked'); assert.equal(retained.materials.length, ready.materials.length);
   assert.equal(await readFile(reportArtifact.path, 'utf8'), before);
-  assert.equal(await recovered.lab.tick(), false); assert.equal(state.calls.length, 2);
+  assert.equal(await recovered.lab.tick(), false); assert.equal(state.calls.length, 1);
 });
 
 test('a saved research session receipt recovers local bookkeeping without a new invocation or budget charge', async t => {
@@ -483,7 +490,7 @@ test('a saved research session receipt recovers local bookkeeping without a new 
       researchNativeReceipt(agent, turn, 'saved-before-local-finalization'); return JSON.stringify(report);
     },
   });
-  start('receipt-gap', { verifier: 'owner' });
+  start('receipt-gap');
   state.storage.db.exec("CREATE TRIGGER fail_local_research_report BEFORE INSERT ON idea_reports BEGIN SELECT RAISE(ABORT,'local receipt write interrupted'); END");
   await lab.tick();
   const failed = lab.detail('owner', 'receipt-gap');
@@ -530,7 +537,7 @@ test('a prelaunch material failure retains its input and a retry after memory wi
     if (fail && input.relativePath.endsWith('/prompt.txt')) { fail = false; throw new Error('fixture material write failure'); }
     return save(input);
   };
-  start('material-fault', { verifier: 'owner' }); await lab.tick();
+  start('material-fault'); await lab.tick();
   const interrupted = lab.detail('owner', 'material-fault');
   assert.equal(state.calls.length, 0); assert.equal(interrupted.explorations[0].budget.committedUnits, 0);
   assert.ok(interrupted.materials.some(item => item.relativePath.endsWith('/input.json')));
@@ -550,9 +557,8 @@ test('reconciled unknown native research releases exactly its own session writer
   const { lab, state, start, reopen } = await fixture(t, { workspaceRegistry: true,
     agent: async (agent, prompt, _signal, _record, turn) => {
       count++;
-      const reviewing = prompt.includes('独立内容审稿人');
       researchNativeReceipt(agent, turn, 'reconcile-native-' + count);
-      return count === 1 ? undefined : JSON.stringify(reviewing ? accepted : report);
+      return count === 1 ? undefined : JSON.stringify(report);
     },
   });
   start('native-recovery', { maxAttempts: 4 });
@@ -570,8 +576,8 @@ test('reconciled unknown native research releases exactly its own session writer
   assert.equal(settled.uses[0].state, 'finished', 'the same native writer must be reconciled before a new attempt starts');
   assert.equal(settled.uses[0].receipt.reason, 'process_stop_reconciled');
   await restarted.lab.tick(); await restarted.lab.tick();
-  assert.equal(count, 3, 'research retries once and independent review remains a separate call');
-  assert.equal(restarted.lab.detail('owner', 'native-recovery').reports[0].verdict, 'accepted');
+  assert.equal(count, 2, 'research retries once and nothing reviews it');
+  assert.equal(restarted.lab.detail('owner', 'native-recovery').status, 'in_review');
 });
 
 test('parking a concluded idea leaves its finished exploration and conclusion report untouched', async t => {
@@ -590,7 +596,7 @@ test('parking a concluded idea leaves its finished exploration and conclusion re
 
 test('a review date without a condition resumes the parked idea when it is due', async t => {
   const { lab, state, start } = await fixture(t);
-  start('review-date', { verifier: 'owner' });
+  start('review-date');
   const before = lab.detail('owner', 'review-date');
   lab.decide('owner', { decisionId: 'park-until', ideaId: 'review-date', expectedVersion: before.version, action: 'park',
     reason: 'Look again later.', reviewAt: state.at + 10_000 });
@@ -602,6 +608,7 @@ test('a review date without a condition resumes the parked idea when it is due',
   assert.equal(await lab.tick(), true);
   assert.equal(state.calls.length, 1, 'the remaining scope runs without a new evidence event');
   assert.equal(lab.detail('owner', 'review-date').state, 'proposed');
+  assert.equal(lab.detail('owner', 'review-date').status, 'in_review');
 });
 
 test('a prototype scope carries no acceptance check', async t => {
@@ -623,4 +630,45 @@ test('a claim released by recovery keeps its held reservation and is not admitte
   assert.equal(await lab.tick(), true);
   assert.equal(state.calls.length, 1, 'the recovered attempt runs instead of stopping at its own reservation');
   assert.notEqual(lab.detail('owner', 'recovered-claim').explorations[0].stop_reason, 'budget_limit');
+});
+
+test('reports waiting for a review before reviews were removed go straight to the 老板 after the upgrade', async t => {
+  const { lab, state, start, team, reopen } = await fixture(t);
+  // The old flow: the report was delivered but the run waited for a verdict instead of concluding.
+  lab.conclude = () => false;
+  start('legacy-owner'); start('legacy-review');
+  await lab.tick(); await lab.tick();
+  assert.equal(state.calls.length, 2);
+  const db = state.storage.db;
+  const owner = lab.detail('owner', 'legacy-owner').explorations[0];
+  db.prepare("UPDATE idea_explorations SET wait_reason='owner_review_required' WHERE id=?").run(owner.id);
+  const pending = lab.detail('owner', 'legacy-review'), run = pending.explorations[0];
+  const reviewer = team.resolveRecipient({ role: 'reviewer' }).employeeId;
+  db.prepare('UPDATE idea_explorations SET reviewer_id=? WHERE id=?').run(reviewer, run.id);
+  db.prepare('INSERT INTO plans(id,owner_id,project_id,goal_id,goal_version,wake_generation,justification,created_at) VALUES(?,?,?,?,?,?,?,?)')
+    .run('legacy-review-attempt', 'owner', run.project_id, run.goal_id, 1, run.version, 'Legacy independent review', state.at);
+  db.prepare(`INSERT INTO tasks(id,owner_id,project_id,plan_id,goal_id,goal_version,state,criteria,instruction,mandate_version,reserve_units,created_at,updated_at)
+    VALUES(?,?,?,?,?,1,'queued',?,?,1,1,?,?)`).run('legacy-review-task', 'owner', run.project_id, 'legacy-review-attempt', run.goal_id,
+    JSON.stringify({ kind: 'ideaExploration', stage: 'review', explorationId: run.id, commitmentId: run.commitment_id, employeeId: reviewer }),
+    run.question, state.at, state.at);
+  db.prepare("INSERT INTO dispatches(id,owner_id,project_id,task_id,attempt,operation_id,state) VALUES(?,?,?,?,1,?,'queued')")
+    .run('legacy-review-dispatch', 'owner', run.project_id, 'legacy-review-task', 'legacy-review-operation');
+  db.prepare(`INSERT INTO idea_exploration_attempts(id,owner_id,idea_id,exploration_id,task_id,dispatch_id,employee_id,stage,generation,attempt,report_id)
+    VALUES(?,?,?,?,?,?,?,'review',?,2,?)`).run('legacy-review-attempt', 'owner', 'legacy-review', run.id, 'legacy-review-task',
+    'legacy-review-dispatch', reviewer, run.version, pending.latestReportId);
+  // Replay only the new migration on the reopened database.
+  db.prepare('DELETE FROM schema_migrations WHERE version=(SELECT max(version) FROM schema_migrations)').run();
+  const recovered = await reopen(), upgraded = state.storage.db;
+  assert.equal(upgraded.prepare("SELECT state FROM dispatches WHERE id='legacy-review-dispatch'").get().state, 'cancelled');
+  assert.equal(upgraded.prepare("SELECT state FROM tasks WHERE id='legacy-review-task'").get().state, 'cancelled');
+  assert.equal(upgraded.prepare('SELECT wait_reason FROM idea_explorations WHERE id=?').get(owner.id).wait_reason, null);
+  for (const ideaId of ['legacy-owner', 'legacy-review']) assert.equal(recovered.lab.detail('owner', ideaId).statusLabel, 'In Review');
+  assert.equal(await recovered.lab.tick(), true);
+  for (const ideaId of ['legacy-owner', 'legacy-review']) {
+    const ready = recovered.lab.detail('owner', ideaId);
+    assert.deepEqual([ready.phase, ready.status], ['conclusion', 'in_review'], ideaId);
+    assert.equal(upgraded.prepare('SELECT count(*) AS n FROM open_commitments WHERE id=?').get(ready.explorations[0].commitment_id).n, 0);
+  }
+  assert.equal(await recovered.lab.tick(), false);
+  assert.equal(state.calls.length, 2, 'the cancelled review never runs');
 });

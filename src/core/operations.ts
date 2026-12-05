@@ -18,6 +18,7 @@ import { draftDigest, localImages, runPublication, type PublishRun } from './wec
 import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.js';
 import type { WorkspaceRegistry } from './workspace-registry.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from './content-session.js';
+import { draftIssueStatus, ownerHoldDetail, type IssueStatusView } from './issue-status.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
 // a daily schedule turns one day of signals into topic options for the Owner, and an Owner's choice starts a
@@ -181,6 +182,8 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 - 最后只输出一个 JSON 对象：{"title":"文章标题"}`;
 }
 
+export type DraftSummary = { projectId: string; directiveId: string; reportId: string; optionId: string; state: string; directory: string | null;
+  startedAt: number; finishedAt: number | null; detail: string | null } & IssueStatusView;
 type DraftRow = { directive_id: string; project_id: string; payload: string; report_id: string; day: string; topics: string; workspace: string };
 type DraftAssignment = { author_employee_id:string; reviewer_employee_id:string; author_snapshot:string; reviewer_snapshot:string;
   team_id:string|null; cancellation_state:string; cancel_requested_at:number|null; exit_confirmed:number };
@@ -753,13 +756,7 @@ export class Operations {
         .map(({ result_json, ...row }) => ({ ...row, result: result_json ? JSON.parse(String(result_json)) : null })),
       schedules: this.db.prepare(`SELECT project_id AS projectId,job,minute,last_run_day AS lastRunDay FROM operations_schedules
         WHERE owner_id=? ORDER BY project_id`).all(this.ownerId),
-      // A draft row is stored as failed/pending until its writer starts; its job is what says whether it has failed.
-      drafts: this.db.prepare(`SELECT d.project_id AS projectId,d.directive_id AS directiveId,d.report_id AS reportId,d.option_id AS optionId,
-        CASE WHEN d.state='failed' AND j.stage='write' AND j.state IN ('pending','waiting','running') THEN 'queued' ELSE d.state END AS state,
-        d.directory,d.started_at AS startedAt,d.finished_at AS finishedAt,
-        CASE WHEN d.state='failed' AND d.detail='pending' THEN NULL ELSE d.detail END AS detail
-        FROM operations_drafts d LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
-        WHERE d.owner_id=? ORDER BY d.started_at DESC LIMIT 20`).all(this.ownerId),
+      drafts: this.drafts(),
       publishHosts: this.db.prepare(`SELECT project_id AS projectId,host FROM operations_publish_hosts WHERE owner_id=?
         ORDER BY project_id`).all(this.ownerId),
       publications: this.db.prepare(`SELECT draft_id AS draftId,project_id AS projectId,report_id AS reportId,state,host,media_id AS mediaId,
@@ -772,6 +769,25 @@ export class Operations {
           return { ...row, phase, publicArticle,...this.channelActor('upload',String(row.draftId)) };
         }),
     };
+  }
+
+  /** Recent drafts, each with the Multica status the 老板 sees and the step it is on. */
+  drafts(limit = 20): DraftSummary[] {
+    // A draft row is stored as failed/pending until its writer starts; its job is what says whether it has failed.
+    return this.db.prepare(`SELECT d.project_id AS projectId,d.directive_id AS directiveId,d.report_id AS reportId,d.option_id AS optionId,
+      CASE WHEN d.state='failed' AND j.stage='write' AND j.state IN ('pending','waiting','running') THEN 'queued' ELSE d.state END AS state,
+      d.directory,d.started_at AS startedAt,d.finished_at AS finishedAt,
+      CASE WHEN d.state='failed' AND d.detail='pending' THEN NULL ELSE d.detail END AS detail,
+      d.state AS draftState,d.detail AS draftDetail,j.stage,j.state AS jobState,j.reason AS jobReason,j.revision,
+      a.cancellation_state AS cancellation,p.state AS publication,p.detail AS publicationDetail
+      FROM operations_drafts d LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
+      LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
+      LEFT JOIN operations_publications p ON p.owner_id=d.owner_id AND p.draft_id=d.directive_id
+      WHERE d.owner_id=? ORDER BY d.started_at DESC LIMIT ?`).all(this.ownerId, limit)
+      .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, cancellation, publication, publicationDetail, ...row }) => ({ ...row,
+        ...draftIssueStatus({ draftState: draftState as string | null, draftDetail: draftDetail as string | null, stage: stage as string | null,
+          jobState: jobState as string | null, jobReason: jobReason as string | null, revision: revision as number | null,
+          cancellation: cancellation as string | null, publication: publication as string | null, publicationDetail: publicationDetail as string | null }) })) as DraftSummary[];
   }
 
   setPublishHost(projectId: string, host: string | null): 'ok' | 'project_not_found' | 'host_not_found' {
@@ -817,7 +833,7 @@ export class Operations {
       return true;
     }
     if (option !== 'publish') {
-      finish('held', '你选了先不发。', null);
+      finish('held', ownerHoldDetail, null);
       return true;
     }
     const operator=this.channelOperator(row.project_id);

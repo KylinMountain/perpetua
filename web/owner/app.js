@@ -627,6 +627,13 @@ const issueNotes = { offered: '等你批准', awaiting_resource: '等额度', aw
   draining: '正在停', unknown_start: '启动不明，需确认已停' };
 const jobStates = Object.fromEntries([...Object.entries(issueStatusOf).map(([state, status]) =>
   [state, status + (issueNotes[state] ? ' · ' + issueNotes[state] : '')]), ['closed', '已搁置']]);
+// 运营部 drafts and 实验室 ideas carry the same statuses from the daemon: the English label, then the department's step.
+const statusTiers = { in_review: 'needs', blocked: 'needs', todo: 'working', in_progress: 'working', backlog: 'parked', done: 'done', cancelled: 'done' };
+function statusTier(item) { return statusTiers[item?.status] ?? 'working'; }
+function statusChip(item) {
+  if (!item?.statusLabel) return null;
+  return node('span', item.statusLabel + (item.statusNote ? ' · ' + item.statusNote : ''), 'tier ' + statusTier(item));
+}
 
 function employeeLink(id) {
   const person = snapshot.team?.employees?.find(item => item.id === id);
@@ -2490,18 +2497,21 @@ function renderOperations(channel) {
   }), '暂无进行中的内容。');
   // Every article the team wrote, newest first; each opens on its own reading page.
   const draftStates = { written: '已写完', queued: '排队写稿', running: '写稿中', failed: '没写成' };
-  fill('ops-drafts', (operations?.drafts ?? []).map(item => {
+  const draftOrder = ['needs', 'working', 'parked', 'done'];
+  fill('ops-drafts', [...(operations?.drafts ?? [])].sort((a, b) => draftOrder.indexOf(statusTier(a)) - draftOrder.indexOf(statusTier(b))).map(item => {
     const facts = articleFacts(item.directiveId), progress = articleProgress(facts, item.state === 'written');
     const card = node('a', undefined, 'draft-tile' + (progress.stuck ? ' stuck' : ''));
     card.href = '#/article/' + encodeURIComponent(item.directiveId);
     const bar = node('span', undefined, 'draft-steps');
     articleSteps.forEach((step, index) => bar.append(node('i', '', index < progress.at ? 'done' : index === progress.at ? 'current' : '')));
+    const chip = statusChip(item);
+    if (chip) card.append(chip);
     card.append(node('strong', facts.title), bar,
       node('small', (progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : articleSteps[Math.min(progress.at, 6)] + (progress.at >= 7 ? ' · 已完成' : ''))
         + ' · ' + (draftStates[item.state] ?? item.state) + ' · ' + date(item.finishedAt ?? item.startedAt)));
     return card;
   }), '还没有稿件。');
-  const phases = { waiting_review: '等待独立审稿', awaiting_upload_approval: '等你决定：改一版还是推到草稿箱', revising: '按你的意思在改', uploading_draft: '正在上传草稿',
+  const phases = { waiting_review: '等待审稿', awaiting_upload_approval: '等你决定：改一版还是推到草稿箱', revising: '按你的意思在改', uploading_draft: '正在上传草稿',
     draft_uploaded: '已进入公众号草稿箱', public_published: '已关联公开文章', held: '暂缓上传', failed: '上传失败' };
   fill('ops-publications', (operations?.publications ?? []).map(item => {
     const draft = operations.drafts?.find(draft => draft.directiveId === item.draftId);
@@ -2561,11 +2571,10 @@ function renderOperations(channel) {
   ]);
 }
 
-const labPhases = {captured:'已记录',research:'研究中',review:'独立验证',prototype:'原型验证',conclusion:'等待老板决定',
+const labPhases = {captured:'已记录',research:'研究中',review:'等你决定',prototype:'原型验证',conclusion:'等你决定',
   stopped:'已停止，待核对',parked:'暂存',discarded:'已放弃',converted:'已转入项目',triaged:'范围已明确',proposed:'等待决定'};
 const labWaits = {lab_weekly_budget:'本周实验室预算已用完',lab_concurrency:'等待实验室执行名额',
-  exploration_budget:'本次探索预算已用完',exploration_attempts:'本次执行次数已用完',research_review_failed:'研究结论未通过验收',
-  owner_review:'等待老板验收',reconciled_requires_new_evidence:'已核对退出，等待新证据',agent_unavailable:'执行工具暂不可用',
+  exploration_budget:'本次探索预算已用完',exploration_attempts:'本次执行次数已用完',reconciled_requires_new_evidence:'已核对退出，等待新证据',agent_unavailable:'执行工具暂不可用',
   no_new_evidence:'尚无新证据',exploration_deadline_expired:'探索授权已到期'};
 function labPhaseText(idea) { return labPhases[idea.phase || idea.state] || '待核对进度'; }
 function authorizedLabProjects() {
@@ -2635,6 +2644,8 @@ function labRow(idea) {
   const row = node('div', undefined, 'lab-row'); row.dataset.ideaId = idea.id;
   const main = node('div'), title = node('h3'), link = node('a', idea.text, 'project-link');
   link.href = '#/lab/' + idea.id; title.append(link);
+  const chip = statusChip(idea);
+  if (chip) title.append(' ', chip);
   const line = node('p', Object.hasOwn(labOutcomes, phase) ? labOutcomes[phase] : labPhaseText(idea), 'muted');
   if (idea.employeeId) line.append(' · ', employeeLink(idea.employeeId));
   if (idea.reviewAt) line.append(' · 复查 ' + date(idea.reviewAt));
@@ -2651,21 +2662,19 @@ function renderLab(ideas) {
   byId('lab-home').hidden = Boolean(ideaId);
   byId('lab-page').hidden = !ideaId;
   if (ideaId) byId('page-subtitle').textContent = '';
-  const groups = { decide: [], moving: [], fresh: [], done: [] };
+  // Grouped like the 研发 page: In Review and Blocked need him first, then work in progress, then Backlog.
+  const groups = { needs: [], working: [], parked: [], done: [] };
   const byNewest = (a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
-  for (const idea of [...ideas].sort(byNewest)) {
-    const { at } = labStage(idea);
-    groups[at === 4 ? 'done' : at === 3 ? 'decide' : at === 0 ? 'fresh' : 'moving'].push(labRow(idea));
-  }
+  for (const idea of [...ideas].sort(byNewest)) groups[statusTier(idea)].push(labRow(idea));
   const list = [];
-  for (const [key, label] of [['decide', '等你决定'], ['moving', '在做'], ['fresh', '想法']]) {
+  for (const [key, label] of [['needs', '需要你'], ['working', '进行中'], ['parked', 'Backlog']]) {
     if (!groups[key].length) continue;
     list.push(node('h2', label + ' · ' + groups[key].length, 'lab-group'), ...groups[key]);
   }
   if (groups.done.length) {
     const opened = byId('ideas').querySelector('details.lab-done')?.open ?? false;
     const done = node('details', undefined, 'lab-done'); done.open = opened;
-    done.append(node('summary', '暂存与归档 · ' + groups.done.length), ...groups.done);
+    done.append(node('summary', 'Done 与 Cancelled · ' + groups.done.length), ...groups.done);
     list.push(done);
   }
   fill('ideas', list, '暂无想法。');
@@ -2735,6 +2744,8 @@ function renderLabDetail(detail) {
   header.append(node('h2', detail.text));
   const meta = node('p', undefined, 'article-meta');
   const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), value); meta.append(item); };
+  const listed = snapshot.lab?.ideas?.find(idea => idea.id === detail.id);
+  fact('状态', statusChip(detail.statusLabel ? detail : listed));
   fact('阶段', Object.hasOwn(labOutcomes, phase) ? labOutcomes[phase] : labPhaseText(detail));
   if (detail.employeeId) fact('牵头', employeeLink(detail.employeeId));
   fact('记录于', date(detail.createdAt));
@@ -2748,7 +2759,7 @@ function renderLabDetail(detail) {
   const reconciles = [];
   for (const run of runs) {
     const section = node('section',undefined,'exploration-record');
-    section.append(node('h3',run.question),node('p','验收 · ' + run.criteria),node('p','停止条件 · ' + run.spec.stopCondition,'muted'));
+    section.append(node('h3',run.question),node('p','标准 · ' + run.criteria),node('p','停止条件 · ' + run.spec.stopCondition,'muted'));
     const person = node('p','牵头 · '); person.append(employeeLink(run.employee_id)); section.append(person);
     section.append(node('p','预算已使用或预留 ' + run.budget.committedUnits + ' / ' + run.budget.limitUnits + ' 单位 · 最多 ' + run.max_attempts
       + ' 次执行 · 截止 ' + date(run.deadline),'muted'));
@@ -2757,7 +2768,7 @@ function renderLabDetail(detail) {
     for (const attempt of run.attempts) {
       const actual = agents[attempt.agent] ? attempt.agent : attempt.stage==='prototype'
         ? snapshot.engineering?.deliveries?.find(delivery=>delivery.reportId===attempt.external_ref)?.lastAttempt?.agent : undefined;
-      const step = node('li'); step.append(employeeLink(attempt.employee_id),node('span',' · ' + ({research:'研究',review:'独立验证',prototype:'代码原型'}[attempt.stage] || attempt.stage)
+      const step = node('li'); step.append(employeeLink(attempt.employee_id),node('span',' · ' + ({research:'研究',review:'复核（已停用）',prototype:'代码原型'}[attempt.stage] || attempt.stage)
         + ' · ' + ({queued:'等待启动',claimed:'已接单',running:'执行中',unknown:'退出状态待核对',completed:'执行完成',cancelled:'已取消',failed:'执行失败',succeeded:'执行完成'}[attempt.state] || attempt.state)
         + ' · ' + (agents[actual] ? '实际工具 ' + agents[actual] : attempt.stage === 'prototype' ? '研发工单执行' : '工具尚未记录')));
       if (attempt.started_at) step.append(node('p',date(attempt.started_at) + (attempt.finished_at ? ' — ' + date(attempt.finished_at) : ''),'muted'));
@@ -2779,17 +2790,14 @@ function renderLabDetail(detail) {
   }
   for (const report of detail.reports ?? []) {
     const body = report.body, section = node('section',undefined,'research-report');
-    section.append(node('h3','研究报告 · 修订 ' + report.revision),node('p',body.summary),node('p','报告版本 ' + report.digest.slice(0,12)
-      + ' · ' + ({accepted:'已通过验收',failed:'验收未通过'}[report.verdict] || '待独立验收'),'muted'));
+    section.append(node('h3','研究报告 · 修订 ' + report.revision),node('p',body.summary),node('p','报告版本 ' + report.digest.slice(0,12),'muted'));
     const author = node('p','报告作者 · '); author.append(employeeLink(report.employee_id)); section.append(author);
-    if (report.reviewerId) { const verifier = node('p','独立验收 · '); verifier.append(employeeLink(report.reviewerId)); section.append(verifier); }
     section.append(reportList('事实与来源',body.facts,fact => {
       const item = node('li',fact.claim); item.append(node('p','来源 · ' + fact.source,'muted')); return item;
     }),reportList('推断',body.inferences),reportList('仍未知',body.unknowns),reportList('反面证据',body.counterEvidence));
     const recommendation = body.recommendation;
     section.append(entry('建议 · ' + ({proceed:'继续推进',validate:'继续验证',park:'暂存',discard:'放弃'}[recommendation.action] || recommendation.action),recommendation.reason),
       node('p','最小下一步 · ' + recommendation.nextStep),node('p','预计 ' + recommendation.estimatedUnits + ' 单位 · 停止条件 · ' + recommendation.stopCondition,'muted'));
-    if (report.reviewReason) section.append(node('p','验收依据 · ' + report.reviewReason,'muted'));
     panel.append(section);
   }
   if (detail.observations?.length) panel.append(reportList('新增证据',detail.observations,observation => {
@@ -2818,8 +2826,7 @@ function renderLabStart(panel, detail) {
     const payload = {ideaId:detail.id,expectedVersion:detail.version,projectId:fields.projectId.value,
       ...(fields.employeeId.value ? {employeeId:fields.employeeId.value} : {}),question:fields.question.value.trim(),criteria:fields.criteria.value.trim(),
       mode,maxUnits:Number(fields.maxUnits.value),maxAttempts:Number(fields.maxAttempts.value),deadline:new Date(fields.deadline.value).getTime(),
-      reviewAt:new Date(fields.reviewAt.value).getTime(),verifier:fields.verifier.value,
-      ...(fields.verifier.value === 'employee' && fields.reviewerId.value ? {reviewerId:fields.reviewerId.value} : {}),
+      reviewAt:new Date(fields.reviewAt.value).getTime(),
       stopCondition:fields.stopCondition.value.trim(),evidenceRefs:fields.evidenceRef.value.trim() && fields.evidenceText.value.trim()
         ? [{ref:fields.evidenceRef.value.trim(),text:fields.evidenceText.value.trim()}] : [],
       ...(mode === 'prototype' ? {prototype:{projectId:fields.prototypeProject.value,goal:fields.prototypeGoal.value.trim(),
@@ -2831,14 +2838,11 @@ function renderLabStart(panel, detail) {
   const mode = start.field('本次意图','mode','select','research',{choices:[['research','研究问题与不确定性'],['validation','有限验证'],['prototype','明确授权代码原型']]});
   start.field('要回答的问题','question','textarea',detail.text.slice(0,2000),{required:true,maxLength:2000});
   start.field('怎样算完成','criteria','textarea','',{required:true,maxLength:2000});
-  start.field('最多调用单位（含研究、验收与原型）','maxUnits','number','3',{required:true,min:1,max:10000});
-  start.field('最多执行次数（含验收）','maxAttempts','number','3',{required:true,min:1,max:20});
+  start.field('最多调用单位（含研究与原型）','maxUnits','number','3',{required:true,min:1,max:10000});
+  start.field('最多执行次数','maxAttempts','number','3',{required:true,min:1,max:20});
   start.field('完成期限','deadline','datetime-local',localDateInput(Date.now()+dayMs).slice(0,16),{required:true});
   start.field('约定复查时间','reviewAt','datetime-local',localDateInput(Date.now()+12*60*60_000).slice(0,16),{required:true});
   start.field('停止条件','stopCondition','textarea','问题得到回答，或预算、次数、期限任一到达时停止。',{required:true,maxLength:1000});
-  const verifier = start.field('谁验收研究结论','verifier','select','employee',{choices:[['employee','独立成员验证'],['owner','由我验收']]});
-  const reviewer = start.field('独立验证成员','reviewerId','select','',{choices:[['','使用审稿岗位默认成员'],...availablePeople('reviewer').map(person => [person.id,person.name])]});
-  verifier.onchange = () => { reviewer.disabled = verifier.value !== 'employee'; reviewer.parentElement.hidden = reviewer.disabled; };
   start.field('授权材料来源（可选）','evidenceRef','text','',{maxLength:500});
   start.field('授权材料内容（填写来源时请一起填写）','evidenceText','textarea','',{maxLength:4000});
   const prototypeFields = node('fieldset',undefined,'prototype-scope'); prototypeFields.hidden = true; prototypeFields.disabled = true;
@@ -2854,16 +2858,7 @@ function renderLabStart(panel, detail) {
 }
 
 function renderLabDecisions(panel,detail,report) {
-  const lastRun = detail.explorations.at(-1), active = detail.explorations.some(run => run.attempts.some(attempt => ['queued','claimed','running','unknown'].includes(attempt.state)));
-  if (report && !report.verdict && lastRun?.reviewer_id == null && report.idea_version === detail.version && !['parked','discarded','converted'].includes(detail.state)) {
-    const review = labForm('验收当前研究报告','记录我的验收结论',async form => {
-      const evidence = form.elements.reason.value.trim();
-      await applyLab('review',{ideaId:detail.id,expectedVersion:detail.version,reportDigest:report.digest,
-        accepted:form.elements.accepted.value === 'yes',reason:evidence,evidenceDigest:await textDigest(evidence)},'研究报告验收结论已记录。',detail.id);
-    });
-    review.field('验收结论','accepted','select','yes',{choices:[['yes','通过'],['no','未通过，需要新证据或修订范围']]});
-    review.field('验收依据与未覆盖范围','reason','textarea','',{required:true,maxLength:4000}); panel.append(review.form);
-  }
+  const active = detail.explorations.some(run => run.attempts.some(attempt => ['queued','claimed','running','unknown'].includes(attempt.state)));
   if (detail.state === 'converted') { panel.append(entry('已转入项目',projectName(detail.convertedProjectId))); return; }
   const evidence = labForm('补充新证据','保存这条证据',async form => {
     const summary = form.elements.summary.value.trim();
@@ -2883,7 +2878,7 @@ function renderLabDecisions(panel,detail,report) {
     resume.field('恢复依据','reason','textarea','',{required:true,maxLength:2000});
     resume.form.append(node('p','原执行需先确认退出；约定复查时间未到或没有新证据时会继续暂存。已到期的预算不会被重新使用。','muted'));
     panel.append(resume.form);
-  } else if (!active && (!report || report.verdict === 'accepted')) {
+  } else if (!active) {
     const convert = labForm('接入已授权项目','确认转入这个项目',async form => {
       const payload = {ideaId:detail.id,expectedVersion:detail.version,action:'convert',reason:form.elements.reason.value.trim(),
         ...(report ? {reportDigest:report.digest} : {}),target:{projectId:form.elements.projectId.value}};

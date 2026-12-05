@@ -657,11 +657,11 @@ test('the agent decides In Review or Blocked with its last status line, which is
   assert.equal(agentStatus('做完了，没写状态').status, 'in_review');
   assert.equal(agentStatus('状态：卡住了').status, 'in_review', 'a garbled status line counts as delivered');
   assert.equal(agentStatus('状态：卡住了').account, '');
-  const shown = state => issueStatus(state).label;
+  const shown = state => issueStatus(state).statusLabel;
   assert.deepEqual(['backlog', 'offered', 'queued', 'awaiting_resource', 'running', 'interrupted', 'draining', 'unknown_start',
     'in_review', 'done', 'blocked', 'cancelled'].map(shown),
   ['Backlog', 'Backlog', 'Todo', 'Todo', 'In Progress', 'In Progress', 'In Progress', 'In Progress', 'In Review', 'Done', 'Blocked', 'Cancelled']);
-  assert.match(issueStatus('unknown_start').note, /confirm-stopped/);
+  assert.match(issueStatus('unknown_start').statusNote, /confirm-stopped/);
 });
 
 test('a blocked agent says what is missing; the 老板 supplies it with revise or closes it', async t => {

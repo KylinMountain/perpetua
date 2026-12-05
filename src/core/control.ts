@@ -508,7 +508,6 @@ export function controlServer(governance: Governance, config: {
           : url.pathname === '/v1/lab/configure' ? lab.configure(owner,input)
           : url.pathname === '/v1/lab/start' ? lab.start(owner,input)
           : url.pathname === '/v1/lab/decide' ? await lab.decide(owner,input)
-          : url.pathname === '/v1/lab/review' ? lab.review(owner,input)
           : url.pathname === '/v1/lab/observe' ? lab.observe(owner,input)
           : url.pathname === '/v1/lab/reconcile' ? lab.reconcile(owner,input) : undefined;
         return result ? json(response,result.status === 'denied' ? 409 : 200,result)
