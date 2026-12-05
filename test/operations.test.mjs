@@ -1305,15 +1305,19 @@ test('a retry after an interrupted finalization reuses the saved writer result f
   const round = await operations.topicRound('wechat');
   choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
   const draft = operations.overview().drafts[0];
-  const session = config.workspaces.sessions({ taskRef: 'draft:' + draft.directiveId })[0];
+  const session = config.workspaces.sessions({ taskRef: 'draft:' + draft.directiveId })
+    .find(item => item.uses.some(use => use.operationId.startsWith('operations-writer:')));
   assert.notEqual(session.cwd, draft.directory, 'the writer ran from the project folder');
-  // The writer's receipt was saved but local finalization was cut off.
+  // Before the upgrade the writer ran inside the article folder; its receipt was saved but local finalization was cut off.
+  storage.db.prepare('UPDATE workspace_sessions SET cwd=? WHERE id=?').run(draft.directory, session.sessionRef);
   storage.db.prepare("UPDATE operations_drafts SET state='failed',detail='interrupted' WHERE directive_id=?").run(draft.directiveId);
   storage.db.prepare("UPDATE operations_draft_jobs SET stage='write',state='blocked' WHERE draft_id=?").run(draft.directiveId);
   assert.equal(operations.retryDraft(draft.directiveId), true);
   const job = storage.db.prepare('SELECT reason FROM operations_draft_jobs WHERE draft_id=?').get(draft.directiveId);
   assert.equal(job.reason, 'retained_writer_receipt');
   assert.equal(operations.overview().drafts[0].directory, draft.directory, 'the original directory is kept');
+  assert.equal(await operations.writeChosenDrafts(), true);
+  assert.equal(operations.overview().drafts[0].state, 'written', 'the saved result is replayed from the folder it ran in');
   assert.equal(writes, 1);
 });
 

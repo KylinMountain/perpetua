@@ -1230,7 +1230,10 @@ export class Operations {
           topic, source: editorial ? JSON.parse(editorial.material) : null, priorReview: previous?.result_json ?? null };
         // The writer starts in the project folder, like every call of the project; its article lives in its own subfolder.
         const root = this.config.workspaces?.projectFolder(job.project_id)?.path;
-        const cwd = root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
+        // A writer turn already started keeps its own folder, so its saved receipt can be replayed.
+        const earlier = this.config.workspaces?.sessionForOperation(operationId);
+        const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
+          : root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
         const place = cwd === job.directory ? '' : '本篇的工作目录是 ' + relative(cwd, job.directory) + '/（绝对路径 ' + job.directory
           + '）。下文说的“当前目录”都指这个目录，所有产物只写在里面。\n\n';
         const text = await preservedAgentCall({ registry: this.config.workspaces,

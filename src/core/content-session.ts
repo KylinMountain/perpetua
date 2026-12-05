@@ -32,6 +32,9 @@ export function preserveContentMaterial(registry: WorkspaceRegistry | undefined,
 export function contentExecutionDirectory(registry: WorkspaceRegistry | undefined, scope: MaterialScope,
   relativePath: string, _input: unknown, purpose: 'execution' | 'review' = 'execution') {
   if (!registry) return undefined;
+  // An operation that already has a turn keeps the folder it started in, so a saved receipt can be replayed.
+  const existing = registry.sessionForOperation(scope.operationId);
+  if (existing?.uses.some(use => use.operationId === scope.operationId)) return registry.resolveProjectPath(scope.projectId, existing.cwd);
   // Every call of a project starts in the project's own folder (an idea in its fixed folder inside the research
   // folder), so the agent app groups them as one workspace. The call itself is recorded with its material.
   const cwd = scope.ideaId ? registry.ideaDirectory(scope.projectId, scope.ideaId).path : registry.projectDirectory(scope.projectId).path;
