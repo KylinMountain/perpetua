@@ -32,6 +32,7 @@ import { AgentRoster, locateAgent } from './agents.js';
 import { HostRegistry } from './hosts.js';
 import { EngineeringPatrol } from './engineering.js';
 import { SecretaryAgent } from './secretary-agent.js';
+import { Voice } from './voice.js';
 import { discoverWorkspaces } from './project-discovery.js';
 import { Operations } from './operations.js';
 import { defaultSkillDirectory } from './skills.js';
@@ -272,7 +273,9 @@ async function start(path: string, port: number, ownerId: string, token: string,
       delivery, operations, exploration,
       notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0',
       dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId) });
-    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects, exploration,
+    // The speech key lives beside the database, not in it, so backups do not carry it.
+    const voice = new Voice({ path: join(dirname(path), 'voice.json') });
+    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, voice, delivery, rootProjects, exploration,
       ...(process.platform === 'darwin' ? { pickFolder } : {}),
       workspaces:workspaceRegistry,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };

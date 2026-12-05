@@ -688,3 +688,4 @@ a.button-link:hover { border-color:var(--accent); color:var(--accent) }
 
 /* Wide windows: full-width pages sit centred at a readable width instead of hugging the left edge. */
 :where(.route > .primary.full) { width:100%; max-width:1440px; margin-inline:auto }
+.icon-button.active { color:var(--accent); background:var(--surface-3) }
