@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
+import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { Governance } from '../dist/core/governance.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
@@ -830,7 +831,7 @@ test('an unqualified approval does not pick between two independently shown deli
 });
 
 test('what the secretary calls the Owner is a setting, 老板 by default', async t => {
-  const { kernel, secretary, replies, clock, context } = await setup(t);
+  const { storage, kernel, secretary, replies, clock, context } = await setup(t);
   const server = controlServer(kernel, { ownerId: 'owner', token: 'loopback-title', secretary, now: () => clock.value });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -841,10 +842,15 @@ test('what the secretary calls the Owner is a setting, 老板 by default', async
   const turn = async () => { secretary.say('在吗'); replies.push('在。'); await secretary.answerNext(); return context('settings.md'); };
 
   assert.deepEqual(await (await fetch(url, { headers })).json(), { title: '老板' });
-  assert.match(await turn(), /- 称呼他: 老板/);
+  assert.match(await turn(), /- 你的名字: 秘书\n- 称呼他: 老板/);
   assert.deepEqual(await (await save(' 老总 ')).json(), { title: '老总' });
   assert.equal(kernel.ownerTitle('owner'), '老总');
-  assert.match(await turn(), /- 称呼他: 老总/);
+  const team = new EmployeeTeam(storage.db, 'owner', () => clock.value);
+  const secretaryId = team.resolveRecipient({ role: 'secretary' }).employeeId;
+  const self = team.employee(secretaryId);
+  assert.ok(team.save({ id: secretaryId, expectedVersion: self.version, name: '小周', department: self.department,
+    instructions: self.instructions ?? '', runtime: self.runtime, role: self.role, roles: self.roles }));
+  assert.match(await turn(), /- 你的名字: 小周\n- 称呼他: 老总/, 'the secretary calls itself by its profile name');
   assert.equal((await save('一二三四五六七八九十一二三')).status, 400, 'a title is short');
   assert.deepEqual(await (await save('  ')).json(), { title: '老板' }, 'an empty title goes back to the default');
   assert.deepEqual(await (await save(null)).json(), { title: '老板' });

@@ -177,7 +177,7 @@ export function plainDetail(detail: string | null) {
 export const secretaryInstructions = `# 你是谁
 
 你是 Owner 的私人秘书，一直在线，是他沟通最多的人。他的每句话都先到你这里。
-跟他说话时按 context/settings.md 里「称呼他」那一项称呼他，不要叫他 Owner。
+跟他说话时按 context/settings.md 里「称呼他」那一项称呼他，不要叫他 Owner；自称用「你的名字」那一项。名字只是叫法，你的职责不变。
 他有三个部门：
 - 研发部：他自己的开发项目。
 - 运营部：公众号选题、写稿、推送到草稿箱。
@@ -195,7 +195,7 @@ export const secretaryInstructions = `# 你是谁
   - self.md：你当前的员工身份、Owner 配置的工作指令与仍有效的通用个人记忆；每轮重新读取，撤回或过期条目不再沿用。
   - employees.md：七名默认员工、部门团队、岗位、实际工单与执行工具。部门与岗位本身不授予项目权限。
   - ideas.md：记下的想法。
-  - settings.md：怎么称呼他、早报日报时间、免打扰时段。
+  - settings.md：你的名字、怎么称呼他、早报日报时间、免打扰时段。
 - 你可以读他电脑上的项目目录（路径在 projects.md），也可以跑 git log、git status、git diff 看进度。
   - 只为回答他看一眼概况：git 记录、README、最近的汇报。不要跑项目代码、不要查项目里的数据库、不要自己做分析或调研，那是部门的活。
 - 除了你自己的目录，什么都不要写，也不要改任何项目。
@@ -547,7 +547,7 @@ export class SecretaryAgent {
         '# 员工工单（最近 60 项）',
         'acceptedAt 为实际接单时间；actualRuntime 有值表示执行程序已启动过，当前进度以 state 为准。', ...assignments, ...team.drafts.slice(0,60).map(item =>
           JSON.stringify({ 工程来源:item.reportId, 写稿员工:names.get(String(item.employeeId)), 选题:item.goal, 阶段:item.stage, 状态:item.state }))].join('\n')),
-      replaceFile(join(context, 'settings.md'), this.settings()),
+      replaceFile(join(context, 'settings.md'), this.settings(self.name)),
       replaceFile(join(context, 'ideas.md'), `# 记下的想法\n\n${ideas.length ? ideas.map(idea => JSON.stringify(idea)).join('\n') : '还没有。'}\n`
         + '\n记录想法不会启动研究。用 idea-detail 查阅具体版本、预算、停止条件与证据，再根据 Owner 的授权办理。\n'),
     ]);
@@ -555,10 +555,10 @@ export class SecretaryAgent {
     return { projects, decisions };
   }
 
-  private settings() {
+  private settings(name?: string | null) {
     const { policy, morningMinute, eveningMinute, timeZone } = secretarySchedule(this.db, this.ownerId);
     const clock = (minute: number) => `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
-    return ['# 设置', '', `- 称呼他: ${ownerTitle(this.db, this.ownerId)}`, `- 时区: ${timeZone}`, `- 早报: ${clock(morningMinute)}`, `- 日报: ${clock(eveningMinute)}`,
+    return ['# 设置', '', `- 你的名字: ${name || '秘书'}`, `- 称呼他: ${ownerTitle(this.db, this.ownerId)}`, `- 时区: ${timeZone}`, `- 早报: ${clock(morningMinute)}`, `- 日报: ${clock(eveningMinute)}`,
       `- 免打扰: ${policy.quiet_start === null || policy.quiet_end === null ? '没有设' : `${clock(policy.quiet_start)}–${clock(policy.quiet_end)}`}`,
       `- 每天最多即时打扰: ${policy.daily_limit} 次`,
       `- 没发出去或不确定发没发出去的系统通知: ${this.notifications.list(50).filter(row => row.state === 'failed' || row.state === 'unknown').length} 条（用 ./perpetua notifications 看）`,
