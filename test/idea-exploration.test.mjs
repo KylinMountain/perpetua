@@ -428,7 +428,8 @@ test('the selected research runner retains a native session while preserving rea
 
 const researchNativeReceipt = (agent, turn, nativeSessionId) => {
   assert.ok(turn?.cwd, 'research receives a registered directory');
-  turn.onNative?.({ backend: agent.kind, cwd: turn.cwd, nativeSessionId,
+  // A resumed turn keeps the session it was given, as a real agent does.
+  turn.onNative?.({ backend: agent.kind, cwd: turn.cwd, nativeSessionId: turn.sessionId ?? nativeSessionId,
     capabilities: { persistent: true, historyReadable: false, resumable: true, openable: false, reason: 'fixture_native_history' } });
 };
 
@@ -449,7 +450,7 @@ test('Idea materials are created only for authorized work and retain versioned s
   const ready = lab.detail('owner', 'durable'); assert.equal(ready.reports[0].verdict, 'accepted');
   assert.equal(ready.sessions.length, 2); assert.equal(new Set(ready.sessions.map(item => item.employeeId)).size, 2);
   assert.deepEqual(ready.sessions.map(item => item.nativeSessionId).sort(), ['research-author-native', 'research-review-native']);
-  assert.notEqual(native[0].cwd, native[1].cwd);
+  assert.equal(native[0].cwd, native[1].cwd, 'research and its independent review both start in the idea folder');
   // Only intentionally published research material stays inside the lab's
   // project root. Prompts, snapshots, excerpts and native receipts live in
   // separate Owner-scoped evidence outside potentially Git-backed projects.

@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
@@ -145,9 +145,10 @@ export const runReviewAgent: AgentRun = async (agent, prompt, signal, record, tu
 };
 
 // The writer runs the Owner's own Claude Code, Codex or DSH, all of which read the Owner's skills from
-// ~/.agents/skills. The draft directory is its working directory; the prompt forbids publishing.
+// ~/.agents/skills. It starts in the project folder (turn.cwd) and writes into the article's directory; the prompt
+// names that directory and forbids publishing.
 const runWriter: WriterRun = async (writer, directory, prompt, signal, record, turn) => {
-  return (await runAgentSession({ agent: writer, mode: 'writer', cwd: directory, prompt, signal, record, turn,
+  return (await runAgentSession({ agent: writer, mode: 'writer', cwd: turn?.cwd ?? directory, prompt, signal, record, turn,
     timeoutMs: writerTimeoutMs }))?.text;
 };
 
@@ -1211,11 +1212,16 @@ export class Operations {
           + (previous ? '\n审稿报告：\n' + reviewReport(String(previous.result_json)) : '');
         const material = { projectId: job.project_id, draftId: job.draft_id, revision: job.revision, employee: editor,
           topic, source: editorial ? JSON.parse(editorial.material) : null, priorReview: previous?.result_json ?? null };
+        // The writer starts in the project folder, like every call of the project; its article lives in its own subfolder.
+        const root = this.config.workspaces?.projectFolder(job.project_id)?.path;
+        const cwd = root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
+        const place = cwd === job.directory ? '' : '本篇的工作目录是 ' + relative(cwd, job.directory) + '/（绝对路径 ' + job.directory
+          + '）。下文说的“当前目录”都指这个目录，所有产物只写在里面。\n\n';
         const text = await preservedAgentCall({ registry: this.config.workspaces,
           session: { operationId, employeeId: editor.id, scopeKind: 'project', projectId: job.project_id, taskRef,
-            executionRef: operationId, attempt: job.revision + 1, backend: writer.kind, cwd: job.directory,
+            executionRef: operationId, attempt: job.revision + 1, backend: writer.kind, cwd,
             contextDigest: contentDigest(material), contextSnapshot: material, mode: 'auto' },
-          relativePath, prompt: prompt + revision, input: material,
+          relativePath, prompt: place + prompt + revision, input: material,
           sources: editorial ? [{ kind: 'managed_artifact', value: JSON.parse(editorial.material) }]
             : topic.urls.map(ref => ({ kind: 'external_reference', ref })),
           beforeStart: () => {
@@ -1233,7 +1239,7 @@ export class Operations {
               .run(this.ownerId, job!.draft_id);
           },
           admit: invoke => departmentCall(this.db, this.ownerId, job!.project_id, 'operations.writer', writer.kind, undefined, invoke, () => this.now()),
-          invoke: (turn, record) => (this.config.runWriter ?? runWriter)(writer, job!.directory, prompt + revision, signal, record, turn),
+          invoke: (turn, record) => (this.config.runWriter ?? runWriter)(writer, job!.directory, place + prompt + revision, signal, record, turn),
         });
         await preserveDraftFiles(this.config.workspaces, { operationId, projectId: job.project_id, employeeId: editor.id, taskRef }, job.directory, relativePath);
         if (text === undefined) throw new ContentSessionBlocked('writer_result_unknown');

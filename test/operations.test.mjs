@@ -1214,8 +1214,8 @@ test('content sessions preserve project materials and separate writer and review
       nativeReceipt(agent, turn, 'topics-native'); calls.push({ step: 'topics', cwd: turn.cwd, sessionId: turn.sessionId });
       return topics(promptRefs(prompt));
     },
-    runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
-      nativeReceipt(agent, turn, 'writer-native'); calls.push({ step: 'writer', cwd: turn.cwd, sessionId: turn.sessionId });
+    runWriter: async (agent, directory, prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'writer-native'); calls.push({ step: 'writer', cwd: turn.cwd, sessionId: turn.sessionId, prompt, directory });
       await writeFile(join(directory, 'final.md'), '# A bounded article');
       await mkdir(join(directory, 'shots')); await writeFile(join(directory, 'shots', 'source.png'), new Uint8Array([1, 2, 3]));
       return '{"title":"A bounded article"}';
@@ -1242,7 +1242,11 @@ test('content sessions preserve project materials and separate writer and review
   assert.deepEqual(sessions.map(item => item.nativeSessionId).sort(), ['review-native', 'writer-native']);
   assert.equal(new Set(sessions.map(item => item.employeeId)).size, 2);
   assert.equal(new Set(sessions.map(item => item.backend)).size, 1);
-  assert.notEqual(calls.find(item => item.step === 'writer').cwd, calls.find(item => item.step === 'review').cwd);
+  assert.equal(calls.find(item => item.step === 'writer').cwd, calls.find(item => item.step === 'review').cwd, 'every call of the project starts in its folder');
+  assert.equal(calls.find(item => item.step === 'topics').cwd, calls.find(item => item.step === 'writer').cwd);
+  const writing = calls.find(item => item.step === 'writer');
+  assert.notEqual(writing.cwd, writing.directory); assert.ok(writing.directory.startsWith(writing.cwd + '/'));
+  assert.ok(writing.prompt.includes('本篇的工作目录是 ') && writing.prompt.includes(writing.directory), 'the writer is told where its article lives');
   const artifacts = config.workspaces.artifacts({ taskRef });
   assert.ok(artifacts.some(item => item.relativePath.endsWith('/frozen-package.json')));
   assert.ok(artifacts.some(item => item.relativePath.endsWith('/files/shots/source.png')));

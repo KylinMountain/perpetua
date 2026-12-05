@@ -35,7 +35,7 @@ const usage = `./perpetua 命令
   handoff 工单id --project 运营项目id [--employee 编辑id]  交接工程材料
   review-draft 稿件id [--employee 审稿id] [--digest 材料摘要]  独立审稿
   cancel-draft 稿件id --note "原因"   取消文章及其在途工作
-  retry-draft 稿件id [--checked]     卡住的稿子接着走：用已经写好的去审稿，不重写；--checked 只在 Owner 说写稿已停时用
+  retry-draft 稿件id [--checked]     卡住的稿子接着走：用已经写好的去审稿，不重写；--checked 只在老板说写稿已停时用
   confirm-draft-stopped 稿件id       核实取消的写稿进程已退出
   publication 项目id 发布id          看一条等他审批的模拟发布的稿子
   publish 项目id 发布id approve|cancel  他说批准或打回这条模拟发布

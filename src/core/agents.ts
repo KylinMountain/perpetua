@@ -75,8 +75,8 @@ export function dshPatch(home = process.env.DSH_HOME || join(homedir(), '.dsh'))
 
 // Nobody answers approval prompts in an unattended run, so requests outside the working directory sandbox
 // are refused instead of waiting.
-export function dshHeadlessArgs(patchPath: string, sessionId?: string) {
-  return ['--profile', 'headless', '--patch', patchPath, '--json', '--permission-mode', 'workspace-write',
+export function dshHeadlessArgs(patchPath: string, sessionId?: string, permission: 'workspace-write' | 'read-only' = 'workspace-write') {
+  return ['--profile', 'headless', '--patch', patchPath, '--json', '--permission-mode', permission,
     '--approval-policy', 'never', ...(sessionId ? ['--session-id', sessionId] : []), '-'];
 }
 

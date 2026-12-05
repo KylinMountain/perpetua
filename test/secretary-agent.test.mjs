@@ -38,6 +38,7 @@ async function setup(t, options = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'perpetua-secretary-'));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   const prompts = [];
+  const images = [];
   const turns = [];
   const replies = [];
   const notices = [];
@@ -54,6 +55,7 @@ async function setup(t, options = {}) {
       sessions: [{ tool: 'codex', sessionId: 's1', title: '修登录', lastActiveAt: clock.value - 2 * 3_600_000 }] }],
     turn: async input => {
       prompts.push(input.prompt);
+      images.push(input.images ?? []);
       turns.push({ sessionId: input.sessionId, agent: input.agent.kind, workspace: input.workspace });
       const scripted = replies.shift();
       const reply = typeof scripted === 'function' ? await scripted(tool) : scripted;
@@ -65,9 +67,25 @@ async function setup(t, options = {}) {
   const restartSecretary = () => new SecretaryAgent(storage.db, kernel, 'owner', secretaryConfig);
   const secretary = restartSecretary();
   const context = name => readFile(join(workspace, 'context', name), 'utf8');
-  return { storage, kernel, secretary, clock, report, prompts, turns, replies, notices, workspace, context, delivery,
+  return { storage, kernel, secretary, clock, report, prompts, images, turns, replies, notices, workspace, context, delivery,
     setAgent: value => { agent = value; }, restartSecretary };
 }
+
+test('pictures the Owner attaches reach the secretary turn and are saved for path-only agents', async t => {
+  const { secretary, prompts, images, replies, workspace } = await setup(t);
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+  const id = secretary.say('看下这张截图', undefined, [{ mime: 'image/png', data: png }]);
+  replies.push('看到了。');
+  assert.equal(await secretary.answerNext(), true);
+  const said = prompts.at(-1);
+  assert.match(said, /\[老板说\] 看下这张截图/);
+  assert.doesNotMatch(said, /读图工具/);
+  assert.match(said, /他附了 1 张图，先看图再回话。图片文件：/);
+  const path = join(workspace, 'attachments', `${id}-1.png`);
+  assert.ok(said.includes(path));
+  assert.deepEqual(await readFile(path), png);
+  assert.deepEqual(images.at(-1).map(image => [image.mime, Buffer.from(image.data)]), [['image/png', png]], 'the bytes ride with the prompt');
+});
 
 const decision = (expiresAt) => ({ options: [
   { id: 'publish', label: '推送', cost: '无', consequence: '进草稿箱' },
@@ -97,10 +115,10 @@ test('the secretary acts on plain words with its own tools and says what it did'
   assert.deepEqual(outputs.slice(1).map(item => item.code), [0, 0, 0, 0, 1, 1, 1], 'made-up ids and unknown commands fail');
   assert.match(outputs.at(-1).out, /没有这个命令：launch/);
   assert.match(prompts[0], /^先读 AGENTS\.md 和 memory\.md/, 'a new session starts by reading its instructions');
-  assert.match(prompts[1], /\[Owner 说\] alpha 先停一周/);
+  assert.match(prompts[1], /\[老板说\] alpha 先停一周/);
   assert.deepEqual(turns[0], { sessionId: null, agent: 'dsh', workspace });
   const instructions = await readFile(join(workspace, 'AGENTS.md'), 'utf8');
-  assert.match(instructions, /你是 Owner 的私人秘书，一直在线/);
+  assert.match(instructions, /你是老板的私人秘书，一直在线/);
   assert.match(instructions, /运行 \.\/perpetua/);
   assert.doesNotMatch(instructions, /只输出一个 JSON/);
   assert.match(await readFile(join(workspace, 'memory.md'), 'utf8'), /还没有记下什么/);

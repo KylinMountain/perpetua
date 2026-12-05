@@ -23,6 +23,13 @@ import { localDay, publishHostRequest, scheduleRequest, topicRequest } from './o
 import type { Operations } from './operations.js';
 
 const maxBodyBytes = 128 * 1024;
+// A message to the secretary may carry up to four pictures (screenshots), each at most 5 MiB.
+const maxImageBytes = 5 * 1024 * 1024;
+const maxSecretaryMessageBytes = 4 * Math.ceil(maxImageBytes * 4 / 3) + maxBodyBytes;
+const secretaryImage = z.strictObject({ mime: z.enum(['image/png', 'image/jpeg', 'image/gif', 'image/webp']),
+  data: z.string().min(1).max(Math.ceil(maxImageBytes * 4 / 3)).regex(/^[A-Za-z0-9+/]+={0,2}$/) })
+  .transform(image => ({ mime: image.mime, data: Buffer.from(image.data, 'base64') }))
+  .refine(image => image.data.length > 0 && image.data.length <= maxImageBytes, 'image_too_large');
 const hash = (text: string) => createHash('sha256').update(text).digest();
 
 class RequestError extends Error {
@@ -34,7 +41,7 @@ function json(response: ServerResponse, status: number, body: unknown): void {
   response.end(JSON.stringify(body));
 }
 
-async function body(request: IncomingMessage): Promise<unknown> {
+async function body(request: IncomingMessage, limit = maxBodyBytes): Promise<unknown> {
   if (request.headers['content-type']?.split(';', 1)[0].trim() !== 'application/json') {
     throw new RequestError(415, 'expected_json');
   }
@@ -43,7 +50,7 @@ async function body(request: IncomingMessage): Promise<unknown> {
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     const buffer = Buffer.from(chunk);
     size += buffer.length;
-    if (size > maxBodyBytes) {
+    if (size > limit) {
       request.resume();
       throw new RequestError(413, 'request_too_large');
     }
@@ -369,10 +376,11 @@ export function controlServer(governance: Governance, config: {
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/secretary/messages') {
-        const data = z.strictObject({ text: z.string().min(1).max(4000), messageId: id.optional() }).parse(await body(request));
-        const messageId = secretary().say(data.text,data.messageId);
+        const data = z.strictObject({ text: z.string().max(4000), messageId: id.optional(),
+          images: z.array(secretaryImage).max(4).default([]) }).parse(await body(request, maxSecretaryMessageBytes));
+        const messageId = secretary().say(data.text,data.messageId,data.images);
         return messageId ? json(response, 200, { id: messageId, messages: secretary().messages() })
-          : data.text.trim() ? json(response,409,{ error: 'message_id_conflict' }) : json(response,400,{ error: 'empty_message' });
+          : data.text.trim() || data.images.length ? json(response,409,{ error: 'message_id_conflict' }) : json(response,400,{ error: 'empty_message' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/secretary/actions') {
         const message = secretary().decide(await body(request));
@@ -572,6 +580,13 @@ export function controlServer(governance: Governance, config: {
         if (url.pathname === '/v1/skills') return json(response, 200, await scanSkills(skills()));
         if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
         if (url.pathname === '/v1/secretary/messages') return json(response, 200, { messages: secretary().messages(), waiting: secretary().waiting() });
+        const messageImage = /^\/v1\/secretary\/messages\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/images\/([1-4])$/.exec(url.pathname);
+        if (messageImage) {
+          const image = secretary().image(messageImage[1], Number(messageImage[2]));
+          if (!image) return json(response, 404, { error: 'not_found' });
+          response.writeHead(200, { 'content-type': image.mime, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' });
+          return response.end(image.data);
+        }
         if (url.pathname === '/v1/secretary/memory') return json(response, 200, { session: secretary().session(), memory: await secretary().memory() });
         if (url.pathname === '/v1/secretary/notifications') {
           return json(response, 200, { deliveries: secretary().notificationDeliveries() });

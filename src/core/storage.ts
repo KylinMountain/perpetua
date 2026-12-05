@@ -1684,6 +1684,17 @@ const migrations = [
   UPDATE employees SET instructions='按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。'
     WHERE instructions='按 Owner 已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交 Owner 决定。';
   `,
+  // Pictures the Owner attached to a message for the secretary.
+  `
+  CREATE TABLE secretary_message_images (
+    owner_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK(position BETWEEN 1 AND 4),
+    mime TEXT NOT NULL CHECK(mime IN ('image/png','image/jpeg','image/gif','image/webp')),
+    data BLOB NOT NULL,
+    PRIMARY KEY(owner_id,message_id,position)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

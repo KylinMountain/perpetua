@@ -1164,6 +1164,8 @@ function secretaryTimeline() {
   const timeline = feed.flatMap(item => {
     if (item.kind === 'directive') {
       const receipt = item.directive;
+      // Choosing the research folder in settings hands the 实验室 project to the lab; that is setup, not a word he gave.
+      if (receipt.directiveId?.startsWith('lab-handover-')) return [];
       const detail = receipt.kind === 'handover' ? departments[receipt.payload.department]
         : receipt.kind === 'choose' ? receipt.optionLabel : receipt.payload.constraint ?? receipt.payload.condition ?? '';
       return [[item.createdAt, entry('指令回执 · ' + projectName(receipt.projectId),
@@ -1236,6 +1238,36 @@ function departmentNote(text) {
   return note;
 }
 
+// Pictures are fetched with the control token, so they load as blobs; each one is fetched once per page.
+const ownerImageUrls = new Map();
+function ownerImage(messageId, position) {
+  const img = document.createElement('img');
+  img.alt = '你发的图片 ' + position;
+  const key = messageId + '/' + position;
+  const show = url => { img.src = url; img.onclick = () => window.open(url, '_blank'); };
+  if (ownerImageUrls.has(key)) ownerImageUrls.get(key).then(show, () => {});
+  else {
+    const loading = fetch('/v1/secretary/messages/' + encodeURIComponent(messageId) + '/images/' + position,
+      { headers: { Authorization: 'Bearer ' + token } })
+      .then(response => { if (!response.ok) throw new Error('HTTP ' + response.status); return response.blob(); })
+      .then(blob => URL.createObjectURL(blob));
+    loading.catch(() => ownerImageUrls.delete(key));
+    ownerImageUrls.set(key, loading);
+    loading.then(show, () => {});
+  }
+  return img;
+}
+
+function ownerTurn(message) {
+  if (!message.images?.length) return node('p', message.text, 'owner-message');
+  const turn = node('div', undefined, 'owner-turn');
+  const pictures = node('div', undefined, 'owner-images');
+  pictures.append(...message.images.map(image => ownerImage(message.id, image.position)));
+  turn.append(pictures);
+  if (message.text) turn.append(node('p', message.text, 'owner-message'));
+  return turn;
+}
+
 function secretaryChat() {
   // A report that already shows as a card in the timeline needs no second line for the same words.
   const carded = (snapshot.secretary?.entries ?? []).flatMap(item => item.reports ?? []).map(report => report.summary?.slice(0, 40)).filter(Boolean);
@@ -1243,7 +1275,7 @@ function secretaryChat() {
     if (message.origin === 'department' && message.state !== 'thinking' && carded.some(summary => noteText(message.text).includes(summary)))
       return message.reply ? [[message.answeredAt ?? message.createdAt + 1, replyOf(message)]] : [];
     // Department reports and briefs are not the Owner's words; they show as small notes above what she says about them.
-    const items = [[message.createdAt, message.origin === 'owner' ? node('p', message.text, 'owner-message')
+    const items = [[message.createdAt, message.origin === 'owner' ? ownerTurn(message)
       : message.origin === 'department' ? departmentNote(message.text)
       : node('p', noteText(message.text), 'event-note muted')]];
     if (message.state === 'thinking') {
@@ -3014,7 +3046,6 @@ function loadWorkspaceForm() {
   byId('project-workspace-purpose').disabled=Boolean(current);
   byId('project-workspace-mode').value=current?.managed && current.canonicalPath===defaults?.suggestedManagedPath ? 'managed' : 'existing';
   byId('project-workspace-path').value=current?.path || defaults?.configuredPath || project.workspace || '';
-  byId('project-workspace-migration-mode').value='copy';
   updateWorkspaceForm();
 }
 function updateWorkspaceForm() {
@@ -3027,15 +3058,15 @@ function updateWorkspaceForm() {
   const target=managed ? defaults?.suggestedManagedPath : byId('project-workspace-path').value.trim();
   byId('project-workspace-path-label').hidden=managed;
   byId('project-workspace-path').required=!managed;
-  byId('project-workspace-destination').textContent=managed ? '准备使用：'+target : target ? '准备使用：'+target : '填写已有目录的完整路径。';
+  byId('project-workspace-destination').textContent=managed ? '放在：'+target : target ? '' : '选一个文件夹，或粘贴完整路径。';
   const moving=Boolean(frozen.version && target && target!==frozen.path);
   byId('project-workspace-migration').hidden=!moving;
   const stale=(current?.version ?? 0)!==frozen.version || (current?.canonicalPath ?? current?.path ?? null)!==frozen.path;
   byId('project-workspace-reload').hidden=!stale;
   byId('project-workspace-version').textContent=stale ? '目录设置已有更新。请先读取当前设置，再继续保存。'
-    : moving ? '将从 '+frozen.path+' 切换到 '+target+'。' : '';
+    : '';
   const submit=byId('project-workspace-submit');submit.disabled=stale || !target || byId('project-workspace-form').dataset.pending==='true';
-  submit.textContent=moving ? '搬过去并换用' : '保存';
+  submit.textContent='保存';
   const project=projects().find(item=>item.id===frozen.projectId);
   byId('project-workspace-heading').textContent='给「'+(project?.title ?? frozen.projectId)+'」换文件夹';
   byId('project-workspace-current').replaceChildren(node('p','现在用的：'+(current?.canonicalPath || defaults?.configuredPath || project?.workspace || '还没有'),'muted'));
@@ -3061,6 +3092,11 @@ function renderProjectWorkspaces() {
     if(kind==='code') item.querySelector('h3').replaceChildren(projectPageLink(project));
     const actions=node('div',undefined,'actions');
     if(kind!=='code') {
+      // One line per folder: name · path · button. The 实验室 page's own folder is named for what it holds.
+      item.classList.add('folder-row');
+      if(project.id==='lab') item.querySelector('h3').textContent='研究资料文件夹';
+      // While its folder form is open, the form says the same things; the row steps aside.
+      item.hidden=project.id===workspaceEditing;
       const change=node('button','换文件夹','secondary small');change.type='button';
       change.onclick=()=>{workspaceEditing=project.id;workspaceFormSnapshot=undefined;renderProjectWorkspaces();
         byId('project-workspace-form').scrollIntoView({block:'nearest'});};
@@ -3082,7 +3118,7 @@ function renderProjectWorkspaces() {
   fill('content-workspace-list',of(['content']).map(row),'还没有内容运营项目。');
   const labs=of(['lab','research']).map(row);
   if(!labs.length) {
-    const empty=entry('研究资料文件夹','未设置');empty.classList.add('root-row');
+    const empty=entry('研究资料文件夹','未设置');empty.classList.add('folder-row');
     empty.append(button('选择…',()=>chooseLabFolder()));
     labs.push(empty);
   }
@@ -3116,7 +3152,7 @@ byId('project-workspace-form').onsubmit=async event=>{
   const destination=managed ? workspaceProjectDefaults(frozen.projectId)?.suggestedManagedPath : byId('project-workspace-path').value.trim();
   if(!destination || !destination.startsWith('/')){notice('请填写可用的绝对目录路径。',true);return;}
   const moving=Boolean(frozen.version && destination!==frozen.path);
-  const payload=moving ? {expectedVersion:frozen.version,destination,mode:byId('project-workspace-migration-mode').value}
+  const payload=moving ? {expectedVersion:frozen.version,destination,mode:'copy'}
     : {expectedVersion:frozen.version,kind:byId('project-workspace-purpose').value,...(!managed ? {path:destination} : {})};
   const session=generation;form.dataset.pending='true';byId('project-workspace-submit').disabled=true;
   try {
@@ -3129,13 +3165,13 @@ byId('project-workspace-form').onsubmit=async event=>{
 
 function renderPublishHosts() {
   const operations = snapshot.operations, hosts = snapshot.hosts?.hosts.filter(host => host.kind === 'ssh') ?? [];
-  if (!operations || !snapshot.hosts) return fill('publish-hosts', [], '发布接口尚未接入。');
+  if (!operations || !snapshot.hosts) return fill('publish-hosts', [], '未接入');
   const owned = projects().filter(project => project.departmentStatus?.department === 'operations');
-  if (!hosts.length) return fill('publish-hosts', [], '先在设置的「基础设施」里加一台能 SSH 登录的机器。');
+  if (!hosts.length) return fill('publish-hosts', [], '无 SSH 主机 · 在「基础设施」添加');
   fill('publish-hosts', owned.map(project => {
     const row = node('label', undefined, 'role');
     const select = document.createElement('select');
-    select.append(new Option('不发布', ''), ...hosts.map(host => new Option(host.label + (host.check?.reachable === false ? '（连不上）' : ''), host.id)));
+    select.append(new Option('不上传', ''), ...hosts.map(host => new Option(host.label + (host.check?.reachable === false ? '（连不上）' : ''), host.id)));
     select.value = operations.publishHosts.find(item => item.projectId === project.id)?.host ?? '';
     const previous = select.value;
     select.onchange = async () => {
@@ -3143,14 +3179,14 @@ function renderPublishHosts() {
       select.disabled = true;
       try {
         snapshot.operations = await post('/v1/operations/publish-host', { projectId: project.id, host: select.value || null });
-        if (session === generation) { notice(project.title + (select.value ? ' 的稿件改经 ' + select.selectedOptions[0].text + ' 发布。' : ' 不再发布。')); renderSettings(); }
+        if (session === generation) { notice(project.title + (select.value ? ' 草稿经 ' + select.selectedOptions[0].text + ' 上传。' : ' 不再上传草稿。')); renderSettings(); }
       } catch (error) {
         if (session === generation) { select.value = previous; notice(error.message, true); }
       } finally { select.disabled = false; }
     };
     row.append(node('span', project.title), select);
     return row;
-  }), '运营部还没有项目。');
+  }), '无运营项目');
 }
 
 function hostStatus(host) {
@@ -3486,13 +3522,88 @@ bindForm('connect', async () => {
   await connect(credential);
 });
 
+// Pictures the Owner pasted, dropped or picked for the next message: { mime, data (base64), url (preview) }.
+let composerImages = [];
+const imageTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'], maxImages = 4, maxImageBytes = 5 * 1024 * 1024;
+
+function renderComposerImages() {
+  const box = byId('secretary-images');
+  box.replaceChildren(...composerImages.map((image, index) => {
+    const item = node('div', undefined, 'composer-image');
+    const img = document.createElement('img');
+    img.src = image.url; img.alt = '待发送的图片 ' + (index + 1);
+    const remove = node('button', '×');
+    remove.type = 'button'; remove.title = '移除'; remove.setAttribute('aria-label', '移除这张图片');
+    remove.onclick = () => { composerImages.splice(index, 1); renderComposerImages(); byId('secretary-text').focus(); };
+    item.append(img, remove);
+    return item;
+  }));
+  box.hidden = !composerImages.length;
+}
+
+async function addComposerImages(files) {
+  for (const file of files) {
+    if (!imageTypes.includes(file.type)) { notice('只能放 PNG、JPG、GIF 或 WebP 图片。', true); continue; }
+    if (file.size > maxImageBytes) { notice('单张图片不能超过 5 MB。', true); continue; }
+    if (composerImages.length >= maxImages) { notice('一次最多 4 张图片。', true); break; }
+    const url = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+    composerImages.push({ mime: file.type, data: String(url).slice(String(url).indexOf(',') + 1), url });
+  }
+  renderComposerImages();
+}
+
+function fitComposer() {
+  const input = byId('secretary-text');
+  input.style.height = 'auto';
+  input.style.height = input.scrollHeight + 'px';
+}
+
+{
+  const form = byId('secretary-form'), input = byId('secretary-text'), file = byId('secretary-file');
+  input.addEventListener('input', fitComposer);
+  input.addEventListener('keydown', event => {
+    // Enter sends; Shift+Enter is a new line; Enter that confirms an input-method candidate does neither.
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    form.requestSubmit();
+  });
+  input.addEventListener('paste', event => {
+    const files = [...(event.clipboardData?.files ?? [])].filter(item => item.type.startsWith('image/'));
+    if (!files.length) return;
+    event.preventDefault();
+    addComposerImages(files);
+  });
+  byId('secretary-attach').onclick = () => file.click();
+  file.onchange = () => { addComposerImages([...file.files]); file.value = ''; };
+  form.addEventListener('dragover', event => {
+    if (![...(event.dataTransfer?.items ?? [])].some(item => item.kind === 'file')) return;
+    event.preventDefault(); form.classList.add('dragging');
+  });
+  form.addEventListener('dragleave', event => { if (!form.contains(event.relatedTarget)) form.classList.remove('dragging'); });
+  form.addEventListener('drop', event => {
+    form.classList.remove('dragging');
+    const files = [...(event.dataTransfer?.files ?? [])].filter(item => item.type.startsWith('image/'));
+    if (!files.length) return;
+    event.preventDefault();
+    addComposerImages(files);
+  });
+}
+
 bindForm('secretary-form', async (form, session) => {
   const text = byId('secretary-text').value.trim();
-  if (!text) return;
-  const messageId = stableRequestId(form,{text},'message');
-  const result = await post('/v1/secretary/messages', { text,messageId });
+  if (!text && !composerImages.length) return;
+  const images = composerImages.map(({ mime, data }) => ({ mime, data }));
+  const messageId = stableRequestId(form,{text,images:images.map(image => image.data.length + ':' + image.data.slice(-32))},'message');
+  const result = await post('/v1/secretary/messages', { text,messageId,images });
   if (session !== generation) return;
   form.reset();
+  composerImages = [];
+  renderComposerImages();
+  fitComposer();
   delete form.dataset.messagePayload;
   snapshot.secretaryChat = { messages: result.messages };
   render();
@@ -3790,6 +3901,8 @@ setInterval(() => { if (!byId('workspace').hidden) void refresh(); }, 30_000);
 const desktopCredential = globalThis.__PERPETUA_DESKTOP_TOKEN__;
 delete globalThis.__PERPETUA_DESKTOP_TOKEN__;
 if (typeof desktopCredential === 'string' && /^[a-f0-9]{64}$/.test(desktopCredential)) {
+  // The desktop app connects itself; there is nothing to connect or disconnect by hand.
+  document.body.classList.add('desktop-app');
   void connect(desktopCredential).then(connected => {
     if (connected) document.title = 'Perpetua · 工作台已连接';
   });
