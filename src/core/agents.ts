@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -242,7 +242,9 @@ const readQuota: QuotaReader = (agent, signal) => agent.kind === 'claude' ? clau
   : agent.kind === 'codex' ? codexQuota(agent, signal) : Promise.resolve(undefined);
 
 export type AgentRosterConfig = { bins: Partial<Record<AgentKind, string>>; defaults?: Partial<Record<AgentRole, AgentKind>>;
-  readQuota?: QuotaReader; now?: () => number; skills?: string };
+  readQuota?: QuotaReader; now?: () => number; skills?: string;
+  /** Where Claude Code loads skills from; the shared ~/.agents/skills reaches it only through links placed here. */
+  claudeSkills?: string };
 
 const callLimitRequest = z.strictObject({ department: z.enum(callDepartments), dailyLimit: z.number().int().min(0).max(10_000).nullable() });
 
@@ -291,6 +293,14 @@ export class AgentRoster {
     this.db.prepare(`INSERT INTO agent_skills VALUES (?,?,?,?)
       ON CONFLICT(owner_id,role) DO UPDATE SET skill=excluded.skill,updated_at=excluded.updated_at`).run(this.ownerId, role, skill, this.now());
     return true;
+  }
+
+  // Codex and DSH read ~/.agents/skills directly. Claude Code reads ~/.claude/skills, so a pinned skill that is not
+  // linked there is named in the prompt but cannot be loaded; settings says so next to the choice.
+  private skillNote(role: AgentRole, skill: string | undefined) {
+    if (!skill || this.chosen(role) !== 'claude') return null;
+    const directory = this.config.claudeSkills ?? join(homedir(), '.claude', 'skills');
+    return existsSync(join(directory, skill, 'SKILL.md')) ? null : `Claude Code 读不到：~/.claude/skills 里没有 ${skill}`;
   }
 
   setCallLimit(raw: unknown) {
@@ -356,6 +366,7 @@ export class AgentRoster {
         role, label: agentRoles[role].label, department: agentRoles[role].department, supported: agentRoles[role].supported,
         agent: this.chosen(role), defaultAgent: this.defaultFor(role), wired: agentRoles[role].wired,
         skillPick: (skillRoles as readonly string[]).includes(role), skill: this.skill(role) ?? null,
+        skillNote: this.skillNote(role, this.skill(role)),
       })),
       callLimits: callLimits(this.db, this.ownerId, this.now()),
     };

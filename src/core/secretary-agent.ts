@@ -1,6 +1,6 @@
 import { EmployeeTeam } from './employee-team.js';
 import type { EngineeringDelivery } from './engineering-delivery.js';
-import type { Operations } from './operations.js';
+import { ownerNoteLimit, type Operations } from './operations.js';
 import type { IdeaExploration } from './idea-exploration.js';
 import { SecretaryPresentations, engineeringPresentation, presentationDigest, type Presentation } from './secretary-presentations.js';
 import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
@@ -858,6 +858,7 @@ export class SecretaryAgent {
       if (!this.config.operations) return fail('内容运营办理入口还没有接上。');
       const draftId = positional[0];
       if (!draftId) return fail('需要稿件 id，在运营部汇报的证据里。');
+      if ((text('note')?.length ?? 0) > ownerNoteLimit) return fail(`他的改法超过 ${ownerNoteLimit} 字，挑最要紧的几条放进 --note，其余留给审稿报告。`);
       return this.config.operations.reviseDraft({ draftId, ...(text('note') ? { note: text('note') } : {}) })
         ? { ok: true, output: '已交给原写稿员工按审稿意见改一版，改完直接拿给他看，不再审稿。' }
         : fail('这篇现在不能改：可能还在写或在审、已推到草稿箱、已取消，或者还没有审稿报告（没有报告时要带上他说的改法 --note）。');

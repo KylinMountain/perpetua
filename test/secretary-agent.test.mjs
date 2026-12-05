@@ -178,11 +178,12 @@ test('the Owner asks for a revision in his own words and the writer gets them', 
   secretary.say('开头太长了，砍掉一半再给我看');
   replies.push(async tool => {
     outputs.push(await tool('revise-draft', 'draft-1', '--note', '开头太长了，砍掉一半'), await tool('revise-draft', 'draft-1'),
-      await tool('revise-draft', 'gone'), await tool('revise-draft'));
+      await tool('revise-draft', 'gone'), await tool('revise-draft'), await tool('revise-draft', 'draft-1', '--note', '改'.repeat(4001)));
     return '好，交给原写稿同事改了，改完直接给你看。';
   });
   await secretary.answerNext();
-  assert.deepEqual(outputs.map(item => item.code), [0, 0, 1, 1]);
+  assert.deepEqual(outputs.map(item => item.code), [0, 0, 1, 1, 1]);
+  assert.match(outputs[4].out, /超过 4000 字/);
   assert.match(outputs[0].out, /不再审稿/);
   assert.match(outputs[2].out, /--note/);
   assert.deepEqual(revised, [{ draftId: 'draft-1', note: '开头太长了，砍掉一半' }, { draftId: 'draft-1' }, { draftId: 'gone' }]);

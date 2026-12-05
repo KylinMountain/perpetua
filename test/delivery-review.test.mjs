@@ -11,7 +11,8 @@ import { Operations } from '../dist/core/operations.js';
 import { freezeContent } from '../dist/core/content-review.js';
 import { IdeaExploration, PrototypeNotStarted } from '../dist/core/idea-exploration.js';
 
-const result = frozen => '## 审稿报告\n\n核对了来源 ' + frozen.sources[0].id + ' 与冻结稿件 ' + frozen.packageDigest.slice(0,12) + '。';
+const result = frozen => '## 审稿报告\n\n核对了来源 ' + frozen.sources[0].id + ' 与冻结稿件 ' + frozen.packageDigest.slice(0,12) + '。'
+  + '\n\n- 工程复盘的结论与交付记录一致，测试与评审过程交代清楚，可以给 Owner 决定。';
 
 async function fixture(t,options={}) {
   const root = await mkdtemp(join(tmpdir(),'perpetua-named-review-'));

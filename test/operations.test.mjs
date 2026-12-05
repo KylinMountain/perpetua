@@ -24,7 +24,8 @@ const topics = refs => JSON.stringify({ topics: [
 const promptRefs = prompt => [...new Set(prompt.match(/"ref":"(s\d+)"/g).map(match => match.slice(7, -1)))];
 const reviewPackage = prompt => JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
 // A review is one report for the Owner; the fixture names the frozen version it read.
-const reviewResult = frozen => '## 审稿报告\n\n受控审稿读了版本 ' + frozen.packageDigest.slice(0, 12) + '：第二段可以收紧。';
+const reviewResult = frozen => '## 审稿报告\n\n受控审稿读了版本 ' + frozen.packageDigest.slice(0, 12) + '：第二段可以收紧。'
+  + '\n\n- 开头先给场景再给数字，读者更容易进入。\n- 结尾的判断需要回扣来源里的原话，避免读者以为是作者推测。';
 const manualEvidence = (subject, publishedAt, mediaId, extra = {}) => ({ kind: 'manual', reference: 'owner-confirmation:test',
   receipt: { accountId: subject.accountId, articleId: subject.articleId, publishedAt, mediaId,
     note: 'Owner 在受控测试中核对了发表回执与草稿的关联。', ...extra } });
@@ -716,6 +717,8 @@ test('a review reply that names another version or says nothing never offers an 
     async (_agent,prompt) => JSON.stringify({version:2,packageDigest:'0'.repeat(64),report:reviewResult(reviewPackage(prompt))}),
     async () => '',
     async () => '```markdown\n\n```',
+    async () => 'Request failed: rate limit exceeded, please retry later.',
+    async () => '审稿超时，没有读完。',
   ]) {
     const run = await setup(t, {runReviewer,runWriter:async (_agent,directory) => {
       await writeFile(join(directory,'final.md'),'受控正文'); await writeFile(join(directory,'final.wx.html'),'<p>受控正文</p>');
@@ -818,6 +821,40 @@ test('the Owner can ask for a revision in his own words through the secretary', 
   assert.equal(reviewCalls,1);
   assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/改好了，没有再审稿.*还没有排版版/);
   assert.equal(run.operations.reviseDraft({draftId}),true,'he can ask for another round after reading it');
+});
+
+test('a revised draft whose hand-off to the Owner fails waits and retries without rewriting or reviewing it', async t => {
+  let reviewCalls = 0;
+  const run = await setup(t, { runReviewer: async (_agent, prompt) => { reviewCalls++; return reviewResult(reviewPackage(prompt)); } });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  await run.operations.writeChosenDrafts();
+  const draftId = run.operations.overview().drafts[0].directiveId;
+  assert.equal(run.operations.reviseDraft({ draftId, note: '收紧开头' }), true);
+  run.storage.db.exec(`CREATE TRIGGER fail_revision_report BEFORE INSERT ON department_reports
+    WHEN NEW.fact_key LIKE 'wechat-draft-%-1' BEGIN SELECT RAISE(ABORT,'revision report unavailable'); END`);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const waiting = run.operations.overview().jobs[0];
+  assert.deepEqual([waiting.stage, waiting.state, waiting.reason, waiting.revision], ['review', 'waiting', 'revision_finalization', 1]);
+  assert.equal(run.operations.overview().drafts[0].state, 'written', 'the finished revision is kept, not marked as a failed writer');
+  assert.deepEqual([run.writes.length, reviewCalls], [2, 1]);
+  run.storage.db.exec('DROP TRIGGER fail_revision_report');
+  assert.equal(await run.operations.writeChosenDrafts(), false, 'it waits before retrying');
+  run.clock.value = waiting.retryAt;
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.deepEqual([run.writes.length, reviewCalls], [2, 1], 'the retry only hands the draft over');
+  assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary, /按你的意思改好了，没有再审稿/);
+  assert.deepEqual([run.operations.overview().jobs[0].state, run.operations.overview().jobs[0].reason], ['complete', 'revised']);
+
+  // A blocked hand-off retried explicitly still goes back to the Owner instead of a second review.
+  assert.equal(run.operations.reviseDraft({ draftId }), true);
+  await run.operations.writeChosenDrafts();
+  run.storage.db.exec("UPDATE operations_draft_jobs SET stage='review',state='blocked',reason='改好的稿件无法冻结给你确认：test'");
+  assert.equal(run.operations.retryDraft(draftId), true);
+  assert.equal(run.operations.overview().jobs[0].reason, 'revision_finalization');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.deepEqual([run.writes.length, reviewCalls], [3, 1]);
+  assert.equal(run.operations.overview().jobs[0].state, 'complete');
 });
 
 test('a long review report is kept whole while the Owner summary stays short', async t => {

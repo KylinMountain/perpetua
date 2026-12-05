@@ -134,13 +134,29 @@ function markdown(text, className, images, authored = false) {
   const close = () => { list = null; item = null; paragraph = null; };
   const words = (parent, value) => inline(parent, value, authored);
   const lines = (authored ? String(text ?? '') : commandFailure(String(text ?? ''))).split('\n');
-  const cells = row => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim());
+  // Splits a table row on pipes that are neither escaped (\\|) nor inside `code`; outer pipes are optional.
+  const cells = row => {
+    const out = [''];
+    let code = false;
+    for (let at = 0; at < row.length; at++) {
+      const char = row[at];
+      if (char === '\\' && row[at + 1] === '|') { out[out.length - 1] += '|'; at++; continue; }
+      if (char === '`') code = !code;
+      if (char === '|' && !code) { out.push(''); continue; }
+      out[out.length - 1] += char;
+    }
+    if (/^\s*\|/.test(row)) out.shift();
+    if (/\|\s*$/.test(row) && out.length > 1 && !out.at(-1).trim()) out.pop();
+    return out.map(cell => cell.trim());
+  };
+  const tableRow = line => /\|/.test(line) && cells(line).length > 1;
+  const separator = line => /\|/.test(line ?? '') && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(line ?? '');
   for (let index = 0; index < lines.length; index++) {
     const raw = lines[index];
     const line = raw.trimEnd();
     if (!line.trim()) { close(); continue; }
     if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { close(); root.append(node('hr')); continue; }
-    if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*(:?-{3,}:?\s*)?$/.test(lines[index + 1] ?? '')) {
+    if (tableRow(line) && separator(lines[index + 1])) {
       // A Markdown table, such as a reviewer's per-section table; it scrolls sideways instead of squeezing the page.
       close();
       const table = node('table');
@@ -148,7 +164,7 @@ function markdown(text, className, images, authored = false) {
       for (const cell of cells(line)) head.append(words(node('th'), cell));
       table.append(node('thead'), node('tbody'));
       table.tHead.append(head);
-      for (index += 2; index < lines.length && /^\s*\|.*\|\s*$/.test(lines[index]); index++) {
+      for (index += 2; index < lines.length && lines[index].trim() && tableRow(lines[index]); index++) {
         const row = node('tr');
         for (const cell of cells(lines[index])) row.append(words(node('td'), cell));
         table.tBodies[0].append(row);
@@ -208,7 +224,7 @@ function entry(title, detail, className = 'entry') {
 // Internal reason codes and tool output reach the Owner only as plain words; the raw text stays in 后台记录.
 const rawReasons = {
   session_result_unknown: '会话结果待核对', draft_material_depth_limit: '稿件目录里的工具缓存太深，没能整体收进材料',
-  review_interrupted: '审稿被中断（服务重启），需要重新审稿', owner_revision: '按你的意思在改', revised: '改好了，等你看', invalid_review_evidence: '审稿结果的证据不合格，需要重新审稿',
+  review_interrupted: '审稿被中断（服务重启），需要重新审稿', owner_revision: '按你的意思在改', revised: '改好了，等你看', revision_finalization: '改好了，正在交给你', invalid_review_evidence: '审稿结果的证据不合格，需要重新审稿',
   requested_version_changed: '稿件版本已变化', cancelled_or_source_changed: '已取消或来源已变化', no_reply: 'agent 没有回话',
   interrupted: '执行被中断', admission_failed: '没能启动执行',
 };
@@ -1638,6 +1654,7 @@ function articleProgress({ job, review, publication }, laidOut) {
     return { at, stuck: ['failed', 'held'].includes(publication.phase) ? (publication.phase === 'held' ? '暂缓上传' : '上传失败') : '' };
   }
   if (job?.stage === 'write') return { at: laidOut ? 2 : 1, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
+  if (job?.stage === 'review' && job.reason === 'revision_finalization') return { at: 4, stuck: '' };
   if (job?.stage === 'review' && job.state !== 'complete') return { at: 3, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
   if (review?.result?.verdict === 'pass' || review?.state === 'passed') return { at: 4, stuck: '' };
   return { at: laidOut ? 3 : 1, stuck: '' };
@@ -3288,7 +3305,9 @@ function skillRow(name, role) {
       if (session === generation) { select.value = role.skill ?? ''; notice(error.message, true); }
     } finally { select.disabled = false; }
   };
-  row.append(node('span', role.label + ' skill', 'role-sub'), select);
+  const label = node('span', role.label + ' skill', 'role-sub');
+  if (role.skillNote) label.append(node('span', role.skillNote, 'role-note'));
+  row.append(label, select);
   return row;
 }
 

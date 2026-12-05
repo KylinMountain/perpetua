@@ -86,6 +86,11 @@ export async function freezeContent(directory: string, title: string, topic: Fro
 }
 
 const reportLimit = 200_000;
+// A one-line error, refusal or timeout notice is not a review. A real report names problems and fixes, so it runs
+// to at least a few sentences; anything shorter is treated as no report and the Owner is asked to review again.
+const reportMinimum = 60;
+const reportish = (report: string) => report.replace(/\s/g, '').length >= reportMinimum
+  && !/^(error|request failed|rate limit|timed? ?out|failed|exception|traceback|i (can(no|')t|am unable))/i.test(report);
 const stored = z.strictObject({ version: z.literal(2), packageDigest: digestSchema, report: z.string().trim().min(1).max(reportLimit) });
 export type ContentReview = z.infer<typeof stored>;
 
@@ -100,7 +105,7 @@ export function parseContentReview(raw: string | undefined, frozen: FrozenConten
     } catch { /* a report that happens to start with a brace */ }
   }
   const report = text.replace(/^```(?:markdown|md)?\s*\n([\s\S]*?)\n```$/, '$1').trim();
-  if (!report || report.length > reportLimit) return;
+  if (!report || report.length > reportLimit || !reportish(report)) return;
   return { version: 2, packageDigest: frozen.packageDigest, report };
 }
 

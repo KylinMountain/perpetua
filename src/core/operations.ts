@@ -40,6 +40,8 @@ export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgen
   skillFor?: (step: Step) => string | undefined };
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+/** How much of the Owner's own wording a revision request carries to the writer. */
+export const ownerNoteLimit = 4000;
 const topicTimeoutMs = 10 * 60_000;
 // A careful review reads the draft, its sources and notes, then checks every paragraph; a slow model run can take well over ten minutes.
 const reviewTimeoutMs = 30 * 60_000;
@@ -502,8 +504,10 @@ export class Operations {
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare('SELECT stage,state,title FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null } | undefined;
       if (job?.stage === 'review' && job.state === 'blocked') {
-        this.db.prepare("UPDATE operations_draft_jobs SET state='pending',retry_at=NULL,reason='explicit_review_retry',updated_at=? WHERE owner_id=? AND draft_id=?")
-          .run(this.now(), this.ownerId, directiveId);
+        // A revision whose hand-off was blocked goes back to the Owner; it is not reviewed a second time.
+        const handOff = Number(this.job(directiveId)?.revision ?? 0) > 0 && this.hasReview(directiveId);
+        this.db.prepare("UPDATE operations_draft_jobs SET state='pending',retry_at=NULL,reason=?,updated_at=? WHERE owner_id=? AND draft_id=?")
+          .run(handOff ? 'revision_finalization' : 'explicit_review_retry', this.now(), this.ownerId, directiveId);
         return true;
       }
       const draft = this.db.prepare('SELECT * FROM operations_drafts WHERE owner_id=? AND directive_id=?').get(this.ownerId, directiveId);
@@ -1245,17 +1249,11 @@ export class Operations {
         this.governance.departmentTransaction(() => {
           this.db.prepare("UPDATE operations_drafts SET state='written',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
             .run(title, this.now(), this.ownerId, job!.draft_id);
-          if (!job!.revision) this.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',retry_at=NULL,reason=NULL,title=?,updated_at=? WHERE owner_id=? AND draft_id=?")
-            .run(title, this.now(), this.ownerId, job!.draft_id);
-          else this.db.prepare('UPDATE operations_draft_jobs SET title=?,updated_at=? WHERE owner_id=? AND draft_id=?').run(title, this.now(), this.ownerId, job!.draft_id);
+          // A revision the Owner asked for goes back to him and is never reviewed again. It leaves the writer stage in
+          // the same transaction, so a failed or interrupted hand-off is retried without touching the written draft.
+          this.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',retry_at=NULL,reason=?,title=?,updated_at=? WHERE owner_id=? AND draft_id=?")
+            .run(job!.revision ? 'revision_finalization' : null, title, this.now(), this.ownerId, job!.draft_id);
         });
-        // A revision the Owner asked for goes back to him; it is never reviewed again.
-        if (job.revision) {
-          let frozen: FrozenContent;
-          try { frozen = await freezeContent(job.directory, title, topic); }
-          catch (error) { return this.block(job, '改好的稿件无法冻结给你确认：' + String((error as Error).message ?? error).slice(0, 300)); }
-          return this.offerDraft({ ...this.job(job.draft_id)!, title }, frozen, null);
-        }
       } catch (error) {
         try { if (started) await preserveDraftFiles(this.config.workspaces, { operationId, projectId: job.project_id, employeeId: editor.id, taskRef }, job.directory, relativePath); }
         catch { /* Keep the live directory when its material snapshot cannot be saved. */ }
@@ -1284,6 +1282,7 @@ export class Operations {
 
   private async reviewDraft(job: DraftJob, topic: FrozenContent['topic'], signal?: AbortSignal): Promise<boolean> {
     if (!this.draftEligible(job) || !await this.currentSource(job.draft_id)) return this.suspend(job);
+    if (job.reason === 'revision_finalization') return this.offerRevision(job, topic);
     const assignment = this.ensureAssignment(job);
     if (!assignment || assignment.author_employee_id === assignment.reviewer_employee_id) return this.block(job,'内容作者不能审验自己的稿件。');
     const savedReviewer = JSON.parse(assignment.reviewer_snapshot) as EmployeeSnapshot;
@@ -1423,6 +1422,20 @@ export class Operations {
     }
   }
 
+  // Hands a revision the Owner asked for back to him. Local reporting failures wait and retry; the writer is not run again.
+  private async offerRevision(job: DraftJob, topic: FrozenContent['topic']): Promise<boolean> {
+    let frozen: FrozenContent;
+    try { frozen = await freezeContent(job.directory, job.title ?? topic.title, topic); }
+    catch (error) { return this.block(job, '改好的稿件无法冻结给你确认：' + String((error as Error).message ?? error).slice(0, 300)); }
+    try {
+      return this.offerDraft(job, frozen, null);
+    } catch (error) {
+      this.updateJob(job, 'waiting', 'revision_finalization', this.now() + 60_000);
+      console.error('Could not hand the revised WeChat draft to the Owner:', (error as Error).message);
+      return true;
+    }
+  }
+
   // The review is one report for the Owner, not a gate. After it, and after a revision he asked for, he is asked
   // whether to revise, push this exact version to the draft box, or hold it. A revision is never reviewed again.
   private offerDraft(job: DraftJob, frozen: FrozenContent, reviewId: string | null): boolean {
@@ -1458,7 +1471,7 @@ export class Operations {
 
   /** The Owner read the review (or the article) and asked for a revision, in his own words or none. */
   reviseDraft(raw: unknown) {
-    const { draftId, note } = z.strictObject({ draftId: id, note: z.string().trim().min(1).max(1000).optional() }).parse(raw);
+    const { draftId, note } = z.strictObject({ draftId: id, note: z.string().trim().min(1).max(ownerNoteLimit).optional() }).parse(raw);
     const job = this.job(draftId);
     if (!job || !this.draftEligible(job) || this.activeDrafts.has(draftId) || !['complete', 'blocked'].includes(job.state)) return false;
     if (this.config.workspaces?.sessions({ taskRef: 'draft:' + draftId }).some(session => session.state === 'busy' || session.state === 'unknown')) return false;
