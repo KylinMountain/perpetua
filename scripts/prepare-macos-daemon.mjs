@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -12,8 +12,14 @@ const bundle = join(scratch, 'bundle');
 const run = (program, args, cwd) => execFileSync(program, args, { cwd, stdio: 'inherit' });
 const version = 'v' + process.versions.node;
 const url = 'https://nodejs.org/dist/' + version;
-const download = (name, path) => run('curl', ['--fail', '--silent', '--show-error', '--location', '--retry', '3',
-  '--proto', '=https', '--output', path, url + '/' + name]);
+// Downloads are kept per Node version, so packaging again does not fetch the same archives.
+const cache = process.env.PERPETUA_NODE_CACHE || join(homedir(), 'Library', 'Caches', 'perpetua', 'node', version);
+const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+const download = (name, path) => {
+  const partial = path + '.partial';
+  run('curl', ['--fail', '--silent', '--show-error', '--location', '--retry', '3', '--proto', '=https', '--output', partial, url + '/' + name]);
+  renameSync(partial, path);
+};
 
 if (process.platform !== 'darwin' || Number(process.versions.node.split('.')[0]) !== 24) {
   rmSync(scratch, { recursive: true, force: true });
@@ -21,8 +27,9 @@ if (process.platform !== 'darwin' || Number(process.versions.node.split('.')[0])
 }
 
 try {
-  const sums = join(scratch, 'SHASUMS256.txt');
-  download('SHASUMS256.txt', sums);
+  mkdirSync(cache, { recursive: true });
+  const sums = join(cache, 'SHASUMS256.txt');
+  if (!existsSync(sums)) download('SHASUMS256.txt', sums);
   const checksums = new Map(readFileSync(sums,'utf8').trim().split('\n').map(line => {
     const [hash,file] = line.trim().split(/\s+/);
     return [file,hash];
@@ -31,9 +38,10 @@ try {
   for (const arch of ['arm64','x64']) {
     const name = 'node-' + version + '-darwin-' + arch;
     const archive = name + '.tar.gz';
-    const path = join(scratch,archive);
-    download(archive,path);
-    if (createHash('sha256').update(readFileSync(path)).digest('hex') !== checksums.get(archive)) {
+    const path = join(cache,archive);
+    if (!existsSync(path) || sha256(path) !== checksums.get(archive)) download(archive,path);
+    if (sha256(path) !== checksums.get(archive)) {
+      rmSync(path, { force: true });
       throw new Error('Node distribution checksum mismatch for ' + archive);
     }
     run('tar',['-xzf',path,'-C',scratch,name + '/bin/node',name + '/LICENSE']);
