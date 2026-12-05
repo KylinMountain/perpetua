@@ -1296,7 +1296,10 @@ let relaySeenUpTo = null;
 function teamMember(id) { return id ? (snapshot.team?.employees ?? []).find(person => person.id === id) : undefined; }
 // What the secretary calls the Owner. Page labels name his role, 老板, whatever he is called.
 function ownerTitle() { return snapshot.ownerTitle?.title || '老板'; }
-function secretaryName() { return (snapshot.team?.employees ?? []).find(person => person.department === 'secretary')?.name || '秘书'; }
+function secretaryName() {
+  const people = snapshot.team?.employees ?? [];
+  return (people.find(person => person.id === snapshot.team?.secretaryId) ?? people.find(person => person.department === 'secretary'))?.name || '秘书';
+}
 // A choice names the report it answers; the report says which project it belongs to.
 function actionProject(action) {
   if (action.projectId) return action.projectId;

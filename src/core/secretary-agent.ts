@@ -558,7 +558,8 @@ export class SecretaryAgent {
   private settings(name?: string | null) {
     const { policy, morningMinute, eveningMinute, timeZone } = secretarySchedule(this.db, this.ownerId);
     const clock = (minute: number) => `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
-    return ['# 设置', '', `- 你的名字: ${name || '秘书'}`, `- 称呼他: ${ownerTitle(this.db, this.ownerId)}`, `- 时区: ${timeZone}`, `- 早报: ${clock(morningMinute)}`, `- 日报: ${clock(eveningMinute)}`,
+    const line = (text: string) => text.replace(/\p{Cc}+/gu, ' ');
+    return ['# 设置', '', `- 你的名字: ${line(name || '秘书')}`, `- 称呼他: ${line(ownerTitle(this.db, this.ownerId))}`, `- 时区: ${timeZone}`, `- 早报: ${clock(morningMinute)}`, `- 日报: ${clock(eveningMinute)}`,
       `- 免打扰: ${policy.quiet_start === null || policy.quiet_end === null ? '没有设' : `${clock(policy.quiet_start)}–${clock(policy.quiet_end)}`}`,
       `- 每天最多即时打扰: ${policy.daily_limit} 次`,
       `- 没发出去或不确定发没发出去的系统通知: ${this.notifications.list(50).filter(row => row.state === 'failed' || row.state === 'unknown').length} 条（用 ./perpetua notifications 看）`,
@@ -885,7 +886,7 @@ export class SecretaryAgent {
           ...(text('check') ? { check:text('check') } : {}), ...(text('digest') ? { expectedArtifactDigest:text('digest') } : {}) })
           : name === 'resume-work' ? this.config.delivery.resume({ reportId,attempt,...(text('runtime') ? { runtime:text('runtime') } : {}) })
           : name === 'confirm-stopped' ? this.config.delivery.confirmStopped({ reportId,attempt })
-          : this.config.delivery.cancel({ reportId,attempt,note:text('note') ?? 'Owner 取消本次交付' });
+          : this.config.delivery.cancel({ reportId,attempt,note:text('note') ?? '老板取消本次交付' });
       } else {
         if (!this.config.operations) return fail('内容运营办理入口还没有接上。');
         result = name === 'handoff' ? this.config.operations.handoff({ reportId,projectId:text('project'),
@@ -894,7 +895,7 @@ export class SecretaryAgent {
             ...(text('employee') ? { employeeId:text('employee') } : {}), ...(text('team') ? { teamId:text('team') } : {}),
             ...(text('digest') ? { expectedPackageDigest:text('digest') } : {}) })
           : name === 'confirm-draft-stopped' ? this.config.operations.confirmDraftStopped({ draftId:reportId })
-          : this.config.operations.cancelDraft({ draftId:reportId,note:text('note') ?? 'Owner 取消内容交付' });
+          : this.config.operations.cancelDraft({ draftId:reportId,note:text('note') ?? '老板取消内容交付' });
       }
       const denied = result === false || result == null || typeof result === 'object' && 'status' in result && result.status === 'denied';
       return denied ? fail('当前工单状态、成员或版本不允许这项操作：' + JSON.stringify(result))

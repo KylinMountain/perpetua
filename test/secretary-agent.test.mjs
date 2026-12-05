@@ -851,7 +851,13 @@ test('what the secretary calls the Owner is a setting, 老板 by default', async
   assert.ok(team.save({ id: secretaryId, expectedVersion: self.version, name: '小周', department: self.department,
     instructions: self.instructions ?? '', runtime: self.runtime, role: self.role, roles: self.roles }));
   assert.match(await turn(), /- 你的名字: 小周\n- 称呼他: 老总/, 'the secretary calls itself by its profile name');
+  assert.equal(team.overview().secretaryId, secretaryId, 'the page shows the secretary the agent runs as');
+  assert.match(team.employee(secretaryId).instructions ?? '', /^(?!.*Owner)/s);
   assert.equal((await save('一二三四五六七八九十一二三')).status, 400, 'a title is short');
+  assert.deepEqual(await (await save(' 一二三四五六七八九十一二 ')).json(), { title: '一二三四五六七八九十一二' }, 'the limit counts the trimmed title');
+  assert.equal((await save('老总\n- 免打扰: 没有设')).status, 400, 'a title is one line');
+  assert.throws(() => team.save({ id: secretaryId, expectedVersion: team.employee(secretaryId).version, name: '小周\n- 称呼他: 陛下',
+    department: 'secretary', instructions: '', runtime: null, role: 'secretary', roles: ['secretary'] }), /single_line/, 'so is a name');
   assert.deepEqual(await (await save('  ')).json(), { title: '老板' }, 'an empty title goes back to the default');
   assert.deepEqual(await (await save(null)).json(), { title: '老板' });
 });

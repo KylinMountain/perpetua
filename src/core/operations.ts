@@ -385,10 +385,10 @@ export class Operations {
         .run(inFlight ? 'draining' : 'cancelled',this.now(),inFlight ? 0 : 1,this.ownerId,draftId);
       this.updateJob(job,'blocked',inFlight ? 'cancellation_pending' : 'cancelled');
       this.db.prepare("UPDATE operations_publications SET state='held',detail=? WHERE owner_id=? AND draft_id=? AND state IN ('waiting','failed')")
-        .run(note ?? 'Owner取消本篇文章',this.ownerId,draftId);
+        .run(note ?? '老板取消本篇文章',this.ownerId,draftId);
       this.cancelPreparedDraftSessions(draftId, note ?? 'Owner cancelled this draft before launch');
     });
-    this.activeDrafts.get(draftId)?.abort(new Error('Owner取消本篇文章'));
+    this.activeDrafts.get(draftId)?.abort(new Error('老板取消本篇文章'));
     return true;
   }
 
@@ -484,7 +484,7 @@ export class Operations {
           (() => {
             for (const session of sessions) for (const use of session.uses.filter(use => use.state === 'unknown' || use.state === 'launching')) {
               const result = registry.reconcileSession(session.sessionRef, { operationId: use.operationId, processStopped: true,
-                evidence: 'Owner 核对了稿件目录，确认写稿已经结束。' }) as { status?: string };
+                evidence: '老板核对了稿件目录，确认写稿已经结束。' }) as { status?: string };
               if (result.status !== 'recorded') throw new DraftNotClosed();
             }
             if (registry.sessions({ taskRef: 'draft:' + directiveId }).some(session => session.state === 'busy' || session.state === 'unknown'))
@@ -538,7 +538,7 @@ export class Operations {
       const directory = join(dirname(currentDirectory), `${choice?.day ?? directiveId}-${draft.option_id}-${randomUUID()}`);
       const recorded = this.report(String(draft.project_id), { factKey: 'wechat-draft-retry-' + randomUUID(),
         causationId: directiveId, evidenceRefs: [directiveId], kind: 'result', urgency: 'digest',
-        summary: `已按 Owner 显式要求另起目录重写。上次状态：${draft.detail}；上次目录完整保留：${draft.directory}` });
+        summary: `已按老板要求另起目录重写。上次状态：${draft.detail}；上次目录完整保留：${draft.directory}` });
       if (recorded.status !== 'recorded' && recorded.status !== 'duplicate') return false;
       this.db.prepare("UPDATE operations_drafts SET state='failed',directory=?,started_at=?,finished_at=NULL,detail='pending' WHERE owner_id=? AND directive_id=?")
         .run(directory,this.now(),this.ownerId,directiveId);

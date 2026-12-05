@@ -1671,13 +1671,18 @@ const migrations = [
     PRIMARY KEY(owner_id,role)
   ) STRICT;
   `,
-  // What the secretary and the page call the Owner. No row means the default, 老板.
+  // What the secretary calls the Owner. No row means the default, 老板.
   `
   CREATE TABLE owner_title (
     owner_id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   ) STRICT;
+  `,
+  // The secretary's untouched default instructions stop saying "Owner", which the Owner reads in 编辑档案.
+  `
+  UPDATE employees SET instructions='按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。'
+    WHERE instructions='按 Owner 已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交 Owner 决定。';
   `,
 ];
 

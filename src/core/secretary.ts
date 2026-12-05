@@ -33,7 +33,7 @@ export function projectDepartment(db: DatabaseSync, { ownerId, projectId }: Proj
 export const defaultOwnerTitle = '老板';
 export const ownerTitleLimit = 12;
 
-/** What the secretary calls the Owner and what the page shows in his place. */
+/** What the secretary calls the Owner. Page labels always name his role, 老板, whatever this is. */
 export function ownerTitle(db: DatabaseSync, ownerId: string) {
   const row = db.prepare('SELECT title FROM owner_title WHERE owner_id=?').get(ownerId);
   return row ? String(row.title) : defaultOwnerTitle;

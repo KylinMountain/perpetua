@@ -80,7 +80,7 @@ const settingsRequest = z.strictObject({
   roots: z.array(z.string().min(1).max(4096).refine(path => path.startsWith('/'), 'absolute_path')).max(16),
   sessionReuseMaxAgeMs: z.number().int().min(60 * 60 * 1000).max(365 * dayMs),
 });
-const ownerTitleRequest = z.strictObject({ title: z.string().max(ownerTitleLimit).nullable() });
+const ownerTitleRequest = z.strictObject({ title: z.string().trim().max(ownerTitleLimit).regex(/^[^\p{Cc}]*$/u, 'single_line').nullable() });
 const pinRequest = z.strictObject({
   pin: z.strictObject({ tool: z.enum(discoveryTools), sessionId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/) }).nullable(),
 });

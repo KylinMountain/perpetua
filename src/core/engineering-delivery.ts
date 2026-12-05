@@ -853,7 +853,7 @@ export class EngineeringDelivery {
     const inFlight = this.controllers.has(job.report_id) || ['running','interrupted','unknown_start','awaiting_worker','draining'].includes(job.state);
     this.governance.departmentTransaction(() => {
       this.db.prepare('UPDATE engineering_delivery SET cancel_requested_at=?,state=?,exit_confirmed=?,retry_at=NULL,wait_reason=?,detail=? WHERE owner_id=? AND report_id=?')
-        .run(this.now(),inFlight ? 'draining' : 'cancelled',inFlight ? 0 : 1,'cancelled',input.note ?? 'Owner取消本委托',this.owner,job.report_id);
+        .run(this.now(),inFlight ? 'draining' : 'cancelled',inFlight ? 0 : 1,'cancelled',input.note ?? '老板取消本委托',this.owner,job.report_id);
       this.db.prepare("UPDATE engineering_qa_requests SET state=CASE WHEN state='running' THEN 'draining' ELSE 'cancelled' END,finished_at=? WHERE owner_id=? AND report_id=? AND state IN ('queued','running')")
         .run(this.now(),this.owner,job.report_id);
     });
@@ -861,7 +861,7 @@ export class EngineeringDelivery {
       for (const use of session.uses.filter(item=>item.state==='prepared'))
         this.config.workspaces!.cancelPrepared(session.sessionRef,{operationId:use.operationId,reason:'engineering_work_cancelled'});
     }
-    this.controllers.get(job.report_id)?.abort(new Error('Owner取消本委托'));
+    this.controllers.get(job.report_id)?.abort(new Error('老板取消本委托'));
     return true;
   }
 
