@@ -32,6 +32,7 @@ import { AgentRoster, locateAgent } from './agents.js';
 import { HostRegistry } from './hosts.js';
 import { EngineeringPatrol } from './engineering.js';
 import { SecretaryAgent } from './secretary-agent.js';
+import { ImChannels } from './im-channels.js';
 import { discoverWorkspaces } from './project-discovery.js';
 import { Operations } from './operations.js';
 import { defaultSkillDirectory } from './skills.js';
@@ -149,6 +150,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
   const lock = acquireDirectoryLock(directory);
   let storage: Storage | undefined;
   let server: ReturnType<typeof controlServer> | undefined;
+  let channels: ImChannels | undefined;
   let stopping = false;
   const controller = new AbortController();
   const stop = () => {
@@ -272,7 +274,10 @@ async function start(path: string, port: number, ownerId: string, token: string,
       delivery, operations, exploration,
       notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0',
       dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId) });
-    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects, exploration,
+    // The app secret lives beside the database, not in it, so backups do not carry it.
+    channels = new ImChannels(storage.db, ownerId, { path: join(dirname(path), 'channels.json'),
+      say: (text, messageId, images) => secretary.say(text, messageId, images) });
+    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, channels, delivery, rootProjects, exploration,
       ...(process.platform === 'darwin' ? { pickFolder } : {}),
       workspaces:workspaceRegistry,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
@@ -282,12 +287,14 @@ async function start(path: string, port: number, ownerId: string, token: string,
     const closed = once(server, 'close');
     print({ kind: 'employee.listening', address: server.address(), ...(desktop ? { desktopToken: token } : {}) });
     if (stopping) server.close();
+    // Connected only after the startup receipt: the desktop reads that first line of stdout.
+    void channels.start().catch(error => process.stderr.write(`[feishu error] ${(error as Error).message}\n`));
     const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal),
       () => rootProjects.due()];
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
     observers.push(signal => exploration.tick(signal), signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
       signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
-      signal => secretary.answerNext(signal), () => secretary.relayNext(), () => secretary.speakNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext());
+      signal => secretary.answerNext(signal), () => secretary.relayNext(), () => secretary.speakNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext(), () => channels!.deliverNext());
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
       stop();
@@ -301,6 +308,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
     }
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
+    await channels?.stop();
     storage?.close();
     lock.close();
   }

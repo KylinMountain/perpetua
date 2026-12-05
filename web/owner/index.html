@@ -336,6 +336,11 @@
             <p class="muted">Perpetua 能用的机器。本机自动识别；其他机器按 <code>~/.ssh/config</code> 里的别名添加，Perpetua 只记别名，地址和密钥仍由 ssh 解析。</p>
             <div id="machine-status" class="hosts"></div>
           </section>
+          <section class="card" data-tab="channels" id="feishu-card" hidden><h2>飞书</h2>
+            <p id="feishu-state" class="muted"></p>
+            <div id="feishu-qr" class="feishu-qr" hidden><img id="feishu-qr-image" alt="用飞书扫码"><a id="feishu-qr-link" target="_blank" rel="noopener">在飞书中打开</a></div>
+            <div class="actions"><button type="button" id="feishu-bind">扫码绑定</button><button type="button" id="feishu-unbind" class="secondary" hidden>解绑</button></div>
+          </section>
           <section class="card" data-tab="channels"><h2>渠道账号</h2>
             <p class="empty" id="wechat-empty">暂无可授权的项目。</p>
             <form id="wechat-setup" method="post" hidden>

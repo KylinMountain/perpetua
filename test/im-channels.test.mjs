@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { ImChannels, secretaryImage } from '../dist/core/im-channels.js';
+import { Storage } from '../dist/core/storage.js';
+
+const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+const until = async (check) => { for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5)); assert.ok(check()); };
+
+async function setup() {
+  const storage = await Storage.open(':memory:');
+  storage.db.exec('PRAGMA foreign_keys=OFF');
+  const folder = await mkdtemp(join(tmpdir(), 'perpetua-im-'));
+  const path = join(folder, 'channels.json');
+  let time = 1_000;
+  const said = [], sent = [], connections = [];
+  let failSend = false, receive, finishRegistration;
+  const message = (id, origin, state, answeredAt, reply = `回复 ${id}`) => storage.db.prepare(`INSERT INTO secretary_messages
+    (owner_id,id,created_at,text,state,reply,answered_at,origin) VALUES ('owner',?,?,?,?,?,?,?)`).run(id, answeredAt - 1, '问', state, reply, answeredAt, origin);
+  const brief = (sequence, kind, state) => storage.db.prepare(`INSERT INTO secretary_notification_deliveries
+    (owner_id,feed_sequence,kind,feed_created_at,state,title,body,created_at,updated_at) VALUES ('owner',?,?,0,?,?,?,0,0)`)
+    .run(sequence, kind, state, kind === 'morning' ? '秘书早报' : '急事', `第 ${sequence} 条`);
+  const make = () => new ImChannels(storage.db, 'owner', {
+    path, now: () => time, log: () => undefined,
+    say: (text, id, images) => { said.push({ text, id, images }); return id; },
+    qrSvg: async url => `<svg>${url}</svg>`,
+    registerFeishu: ({ onQRCode }) => new Promise((resolve, reject) => {
+      onQRCode('https://open.feishu.cn/scan/abc', 600);
+      finishRegistration = result => result instanceof Error ? reject(result) : resolve(result);
+    }),
+    connectFeishu: async (credentials, onMessage) => {
+      receive = onMessage;
+      const connection = { credentials, stopped: false,
+        send: async text => { if (failSend) throw new Error('offline'); sent.push(text); },
+        stop: async () => { connection.stopped = true; } };
+      connections.push(connection);
+      return connection;
+    },
+  });
+  return { storage, folder, path, said, sent, connections, make, message, brief,
+    receive: input => receive(input), finish: result => finishRegistration(result),
+    setFail: value => { failSend = value; }, advance: ms => { time += ms; } };
+}
+
+test('scanning the code binds the 老板, stores the secret privately and connects', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make();
+    await channels.start();
+    assert.equal(channels.status().feishu.state, 'off');
+    const shown = await channels.bindFeishu();
+    assert.equal(shown.feishu.state, 'binding');
+    assert.equal(shown.feishu.qr.url, 'https://open.feishu.cn/scan/abc');
+    assert.equal(shown.feishu.qr.svg, '<svg>https://open.feishu.cn/scan/abc</svg>');
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    assert.equal(t.connections[0].credentials.appSecret, 'secret-1');
+    const saved = JSON.parse(await readFile(t.path, 'utf8'));
+    assert.equal(saved.feishu.ownerOpenId, 'ou_owner');
+    assert.equal((await stat(t.path)).mode & 0o777, 0o600);
+    assert.equal(JSON.stringify(channels.status()).includes('secret-1'), false);
+
+    await channels.unbindFeishu();
+    assert.equal(channels.status().feishu.state, 'off');
+    assert.equal(t.connections[0].stopped, true);
+    await assert.rejects(stat(t.path), { code: 'ENOENT' });
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('a scan without the scanner identity is not bound', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make();
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: undefined });
+    await until(() => channels.status().feishu.state === 'error');
+    assert.equal(t.connections.length, 0);
+    await assert.rejects(stat(t.path), { code: 'ENOENT' });
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('only the 老板 is heard, with his pictures, and he gets what he should see on his phone', async () => {
+  const t = await setup();
+  try {
+    t.message('before', 'department', 'answered', 500);
+    t.brief(1, 'morning', 'accepted');
+    const channels = t.make();
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+
+    await t.receive({ id: 'om_1', userId: 'ou_stranger', text: '帮我删库', images: async () => [] });
+    await t.receive({ id: 'om_2', userId: 'ou_owner', text: '  写篇公众号  ', images: async () => [secretaryImage(png)] });
+    await t.receive({ id: 'om_3', userId: 'ou_owner', text: '', images: async () => [] });
+    assert.deepEqual(t.said.map(item => [item.id, item.text, item.images.length]), [['feishu-om_2', '写篇公众号', 1]]);
+    assert.equal(t.said[0].images[0].mime, 'image/png');
+
+    t.message('desk', 'owner', 'answered', 2_000);
+    t.message('feishu-om_2', 'owner', 'answered', 2_000);
+    t.message('dept', 'department', 'answered', 2_500);
+    t.message('feishu-om_9', 'owner', 'failed', 2_600, '秘书这次没有回应');
+    t.message('dept-failed', 'department', 'failed', 2_700);
+    t.brief(2, 'immediate', 'accepted');
+    t.brief(3, 'morning', 'accepted');
+    t.brief(4, 'evening', 'suppressed');
+
+    t.setFail(true);
+    assert.equal(await channels.deliverNext(), false);
+    t.setFail(false);
+    assert.equal(await channels.deliverNext(), false, 'waits before retrying');
+    t.advance(5_000);
+    while (await channels.deliverNext()) { /* drain */ }
+    assert.deepEqual(t.sent, ['回复 feishu-om_2', '回复 dept', '秘书这次没有回应', '秘书早报\n第 3 条']);
+
+    // After a restart delivery resumes where it stopped.
+    await channels.stop();
+    t.message('dept-2', 'department', 'answered', 3_000);
+    const again = t.make();
+    await again.start();
+    await until(() => again.status().feishu.state === 'online');
+    while (await again.deliverNext()) { /* drain */ }
+    assert.deepEqual(t.sent.slice(4), ['回复 dept-2']);
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('only known picture types within the size limit are passed on', () => {
+  assert.equal(secretaryImage(png).mime, 'image/png');
+  assert.equal(secretaryImage(Buffer.from([0xff, 0xd8, 0xff, 0xe0])).mime, 'image/jpeg');
+  assert.equal(secretaryImage(Buffer.from('<svg/>')), undefined);
+  assert.equal(secretaryImage(Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024)])), undefined);
+});
