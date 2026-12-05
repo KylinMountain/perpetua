@@ -111,17 +111,6 @@ test('写稿 and 审稿 can pin an installed skill over the control API, and the
   assert.match(contentReviewPrompt(frozen, undefined, roster.skill('operations.reviewer')), /用 archify skill，写一份给 Owner 看的完整审稿报告/);
   assert.match(contentReviewPrompt(frozen), /用你认为合适的审稿 skill/);
 
-  const claudeSkills = join(directory, '..', 'claude-skills');
-  const claude = new AgentRoster(storage.db, 'owner', { bins: {}, skills: directory, claudeSkills });
-  claude.assign({ role: 'operations.writer', agent: 'claude' });
-  claude.assign({ role: 'operations.reviewer', agent: 'codex' });
-  const note = role => claude.overview().roles.find(item => item.role === role).skillNote;
-  assert.match(note('operations.writer'), /Claude Code 读不到.*tech-essay-writer/, 'Claude Code reads ~/.claude/skills, not the shared folder');
-  assert.equal(note('operations.reviewer'), null, 'Codex reads the shared folder itself');
-  await mkdir(join(claudeSkills, 'tech-essay-writer'), { recursive: true });
-  await writeFile(join(claudeSkills, 'tech-essay-writer', 'SKILL.md'), '---\nname: tech-essay-writer\ndescription: x\n---\n');
-  assert.equal(note('operations.writer'), null);
-
   assert.equal((await post('operations.writer', null)).status, 200);
   assert.equal(roster.skill('operations.writer'), undefined, 'clearing lets the agent pick again');
 });

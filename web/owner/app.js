@@ -3305,9 +3305,7 @@ function skillRow(name, role) {
       if (session === generation) { select.value = role.skill ?? ''; notice(error.message, true); }
     } finally { select.disabled = false; }
   };
-  const label = node('span', role.label + ' skill', 'role-sub');
-  if (role.skillNote) label.append(node('span', role.skillNote, 'role-note'));
-  row.append(label, select);
+  row.append(node('span', role.label + ' skill', 'role-sub'), select);
   return row;
 }
 
