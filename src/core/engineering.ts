@@ -130,6 +130,7 @@ export class EngineeringPatrol {
         const employee=job.employee_snapshot && JSON.parse(job.employee_snapshot) as {name:string|null};
         return {reason:`等待现有工单 ${job.report_id}（${employee && employee.name || '原负责员工'}，状态 ${job.state}）做完或核对回执，不重复派工。`,refs:[job.report_id]};
       }
+      if (job.state === 'in_review') return {reason:`工单 ${job.report_id} 已做完，等老板看过再定完成还是接着改，不重复派工。`,refs:[job.report_id]};
       if (job.state === 'offered' && job.body && job.superseded_at === null) {
         const report=JSON.parse(job.body) as DepartmentReport;
         if (report.decision && report.decision.expiresAt>now && !this.db.prepare(`SELECT 1 FROM project_directives

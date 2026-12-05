@@ -1167,6 +1167,9 @@ test('finished engineering work becomes one named editorial draft with frozen so
   delivery.team.save({ id:employeeId,name,department:'operations',instructions:'只给未来的选题使用',runtime:'dsh' });
   await delivery.next();
   const transfer = { reportId,projectId:'wechat',employeeId };
+  // The writer gets the material once the 老板 has looked at the work and closed it.
+  assert.equal(operations.handoff(transfer),false,'work waiting for a look is not handed over');
+  assert.ok(delivery.close({ reportId }));
   assert.equal(operations.handoff({ ...transfer,employeeId:engineer }),false);
   // Only the durable approved scope connects the departments; the Owner never re-enters the topic.
   assert.ok(await operations.writeChosenDrafts());

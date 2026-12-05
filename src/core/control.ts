@@ -470,6 +470,14 @@ export function controlServer(governance: Governance, config: {
         const ok = delivery().cancel(await body(request));
         return json(response,ok ? 200 : 409,{ ok });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/close') {
+        const ok = delivery().close(await body(request));
+        return json(response,ok ? 200 : 409,{ ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/revise') {
+        const result = delivery().revise(await body(request));
+        return json(response,result ? 200 : 409,result || { ok: false });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/operations/review') {
         const result = await operations().requestReview(await body(request));
         return json(response,result.status === 'denied' ? 409 : 200,result);

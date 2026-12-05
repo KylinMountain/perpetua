@@ -20,11 +20,13 @@ const usage = `./perpetua 命令
                                    --worktree / --main 强制其中一种
                                    可加 --employee 员工id 或 --team 团队id
                                    --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]
-                                   agent 只做一次，交回的说明就是结果；要接着做就再派一次 --resume
+                                   做完是「等他看」：他说没问题用 close-work，要改用 revise-work
   jobs [项目id]                     研发部的工单和进度，每行开头是工单 id
   work-requests [项目id]            通用工单、牵头人、分配版本及可移交状态
   transfer-work-request 工单id --project 项目id --version N (--employee 员工id | --team 团队id) --note "原因"
                                    老板明确指定接手人后移交；在途或未知执行先核对，不扩大原授权
+  close-work 工单id                 他看过说没问题：工单完成
+  revise-work 工单id --note "他的原话"  他要改：同一工单在原会话、原工作区接着改，改完再给他看
   confirm-stopped 工单id --attempt N  已经确认原 worker 退出后核对恢复
   cancel-work 工单id --attempt N --note "原因"  取消这一份交付
   handoff 工单id --project 运营项目id [--employee 编辑id]  交接工程材料

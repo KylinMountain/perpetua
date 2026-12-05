@@ -50,7 +50,7 @@ async function setup(t, options = {}) {
   const delivery = new EngineeringDelivery(storage.db, kernel, 'owner', options.deliveryAgent ?? (() => undefined), undefined,
     options.run, now);
   const secretaryConfig = { now, agent: () => agent, workspace,
-    dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId),
+    dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId), delivery,
     discover: async () => [{ workspace: '/work/alpha', title: 'alpha', lastActiveAt: null, sources: [], git: { remote: null, branch: 'main' },
       sessions: [{ tool: 'codex', sessionId: 's1', title: '修登录', lastActiveAt: clock.value - 2 * 3_600_000 }] }],
     turn: async input => {
@@ -249,42 +249,84 @@ test('the secretary hands work to 研发部 in the session it picks and relays t
   assert.deepEqual([relayed.origin, relayed.state], ['department', 'thinking']);
   replies.push('alpha 的登录修好了，测试也过了。');
   await secretary.answerNext();
-  assert.match(prompts.at(-1), /^\[部门汇报\] 研发部交回：ALPHA（alpha）「把登录修完」做完了。登录修好了，测试通过。/);
+  assert.match(prompts.at(-1), /^\[部门汇报\] 研发部交回：ALPHA（alpha）「把登录修完」完成。登录修好了，测试通过。/);
   assert.doesNotMatch(prompts.at(-1), /验收|review|等他定/);
   assert.equal(secretary.messages().at(-1).reply, 'alpha 的登录修好了，测试也过了。');
 });
 
-test('a dispatched job runs the agent once, finishes done with its whole account, and is relayed without a review ask', async t => {
+test('finished work waits for the 老板 to look; only his own words close it or send it back to the same session', async t => {
   const repo = await mkdtemp(join(tmpdir(), 'perpetua-secretary-repo-'));
   t.after(() => rm(repo, { recursive: true, force: true }));
   await new Promise((resolve, reject) => execFile('git', ['-C', repo, 'init', '-q'], error => error ? reject(error) : resolve()));
   const account = '登录修好了。\n\n改了 login.ts 的会话过期判断，本地跑了一遍登录流程。没写新的测试。';
   const calls = [];
+  let reply = account;
   const { storage, secretary, replies, prompts, delivery } = await setup(t, {
     deliveryAgent: (kind = 'codex') => ({ kind, bin: 'fixture-' + kind }),
-    run: async (agent, workspace, prompt, signal, record, turn) => { turn.started?.(); calls.push(prompt); return account; },
+    run: async (agent, workspace, prompt, signal, record, turn) => { turn.started?.(); calls.push({ prompt, sessionId: turn.sessionId }); return { text: reply, sessionId: 'sess-login' }; },
   });
   storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(repo);
+  const job = () => storage.db.prepare("SELECT report_id,state,detail,attempt,attempt_count FROM engineering_delivery WHERE project_id='alpha'").get();
   secretary.say('alpha 把登录修完');
   replies.push(async tool => (await tool('work', 'alpha', '--goal', '把登录修完', '--new', 'codex')).out);
   await secretary.answerNext();
   assert.equal(secretary.messages()[0].actions[0].status, 'done');
   assert.equal(await delivery.next(), true);
   assert.equal(calls.length, 1, 'the agent is called once');
-  assert.doesNotMatch(calls[0], /验收|测试命令|check/);
-  const row = storage.db.prepare("SELECT state,detail,attempt_count FROM engineering_delivery WHERE project_id='alpha'").get();
-  assert.equal(row.state, 'done');
-  assert.equal(row.attempt_count, 1);
-  assert.ok(row.detail.includes(account), 'the agent account is kept in full');
+  assert.doesNotMatch(calls[0].prompt, /验收|测试命令|check/);
+  const id = job().report_id;
+  assert.deepEqual([job().state, job().attempt_count], ['in_review', 1]);
+  assert.ok(job().detail.includes(account), 'the agent account is kept in full');
   assert.equal(await delivery.next(), false, 'nothing is retried or checked afterwards');
+
   assert.equal(await secretary.relayNext(), true);
   const relayed = secretary.messages().at(-1).text;
   assert.ok(relayed.includes(account), 'the whole account reaches the secretary');
-  assert.match(relayed, /^研发部交回：ALPHA（alpha）「把登录修完」做完了。/);
-  assert.doesNotMatch(relayed, /验收|review|等他定|通过|退回/);
-  replies.push('alpha 的登录修好了。要接着补测试吗？');
+  assert.match(relayed, /^研发部交回：ALPHA（alpha）「把登录修完」做完了，等他看。/);
+  assert.match(relayed, /没问题就算完成，还是接着改？/);
+  assert.ok(relayed.includes('close-work ' + id) && relayed.includes('revise-work ' + id));
+  assert.doesNotMatch(relayed, /验收|测试通过|退回/);
+
+  // A department report is not the 老板 speaking: it cannot close or send back the work.
+  const refused = [];
+  replies.push(async tool => {
+    refused.push(await tool('close-work', id), await tool('revise-work', id, '--note', '再改改'));
+    return 'alpha 的登录修好了。没问题就算完成，还是接着改？';
+  });
   await secretary.answerNext();
   assert.match(prompts.at(-1), /^\[部门汇报\] 研发部交回/);
+  assert.deepEqual(refused.map(item => item.code), [1, 1]);
+  assert.match(refused[0].out, /部门汇报与定时简报没有老板的新指令/);
+  assert.equal(job().state, 'in_review');
+
+  // He wants a change: the same job continues in its own session with his words.
+  secretary.say('记住我也加上');
+  const outputs = [];
+  replies.push(async tool => {
+    outputs.push(await tool('revise-work', id), await tool('revise-work', id, '--note', '记住我也加上'));
+    return '交回去接着改了。';
+  });
+  await secretary.answerNext();
+  assert.deepEqual(outputs.map(item => item.code), [1, 0]);
+  assert.match(outputs[0].out, /--note/);
+  assert.match(outputs[1].out, /第 2 轮/);
+  assert.equal(job().state, 'queued');
+  reply = '记住我加好了。';
+  assert.equal(await delivery.next(), true);
+  assert.deepEqual([calls[1].sessionId, job().state, job().attempt], ['sess-login', 'in_review', 2]);
+  assert.match(calls[1].prompt, /老板的修改意见：记住我也加上/);
+  assert.equal(await secretary.relayNext(), true, 'the revised result is relayed again');
+  replies.push('改好了，没问题就算完成，还是接着改？');
+  await secretary.answerNext();
+
+  // He says it is fine.
+  secretary.say('可以了');
+  let closed;
+  replies.push(async tool => { closed = await tool('close-work', id); return closed.out; });
+  await secretary.answerNext();
+  assert.equal(closed.code, 0, closed.out);
+  assert.equal(job().state, 'done');
+  assert.equal(await secretary.relayNext(), false, 'closing is not relayed back to him');
 });
 
 test('a turn that did work but only left working notes still reports the work', async t => {
@@ -761,7 +803,7 @@ test('simulated publications and notification retries are asked and answered in 
   assert.match(prompts[0], /^先读 AGENTS\.md/);
   assert.match(await context('decisions.md'), /# 模拟发布待审批[\s\S]*- publicationId: send-1[\s\S]*看稿: \.\/perpetua publication gamma send-1/);
   assert.match(await context('settings.md'), /不确定发没发出去的系统通知: 1 条/);
-  assert.match(outputs[0].out, /^job-1 {2}ALPHA · 「修复导出」 · 做完了/);
+  assert.match(outputs[0].out, /^job-1 {2}ALPHA · 「修复导出」 · 完成/);
   assert.deepEqual(outputs.slice(1).map(item => item.code), [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   assert.match(outputs[1].out, /没有这个命令：review/, 'there is no engineering review to answer');
   assert.equal(outputs[9].out, outputs[7].out, 'a repeated retry intent replays its receipt and does not enqueue another send');

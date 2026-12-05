@@ -81,7 +81,7 @@ test('directory discovery exposes ambient history without claiming it as the emp
   const offered = delivery.overview('eng')[0].reportId;
   command('RecordProjectDirective', { kind: 'choose', sourceReportId: offered, payload: { optionId: 'continue' } });
   assert.ok(patrol.applyAnswers()); assert.ok(await delivery.next());
-  assert.equal(row(offered).state, 'done'); assert.equal(state.turns.length, 1);
+  assert.equal(row(offered).state, 'in_review'); assert.equal(state.turns.length, 1);
   const owned = registry.sessions({ taskRef: 'engineering:' + offered }).filter(item => item.backend === 'codex');
   assert.equal(owned.length, 1); assert.equal(owned[0].nativeSessionId, 'named-engineer-session');
   assert.equal(owned[0].employeeId, row(offered).employee_id);
@@ -124,7 +124,7 @@ test('work after a verified directory-only migration runs in the new directory w
   };
   const assigned = await delivery.dispatch(input);
   assert.equal(assigned.status, 'queued'); await delivery.next();
-  assert.equal(row(assigned.reportId).state, 'done'); assert.equal(row(assigned.reportId).exit_confirmed, 1);
+  assert.equal(row(assigned.reportId).state, 'in_review'); assert.equal(row(assigned.reportId).exit_confirmed, 1);
   const oldCheckout = row(assigned.reportId).checkout;
   assert.equal(JSON.parse(oldCheckout).workspace, repo);
   const taskRef = 'engineering:' + assigned.reportId;
@@ -139,7 +139,7 @@ test('work after a verified directory-only migration runs in the new directory w
   const next = await delivery.dispatch({ ...input, goal: 'Correct the value after the move', operationId: 'after-move' });
   assert.equal(next.status, 'queued'); await delivery.next();
   assert.equal(state.turns.length, 2); assert.equal(state.turns[1].workspace, destination);
-  assert.equal(row(next.reportId).state, 'done');
+  assert.equal(row(next.reportId).state, 'in_review');
   assert.equal(await readFile(join(repo, 'value.mjs'), 'utf8'), 'export default 0;', 'copy migration retains the original artifacts');
   assert.equal(await readFile(join(destination, 'value.mjs'), 'utf8'), 'export default 1;');
 });
@@ -165,7 +165,7 @@ test('memory withdrawn while quota admission is awaiting does not enter the new 
   const executing = delivery.next(); await waiting;
   try { delivery.team.memories.withdraw({ employeeId, memoryId: 'withdrawn' }); } finally { release(); }
   await executing;
-  assert.equal(row(assigned.reportId).state, 'done'); assert.equal(state.turns.length, 1);
+  assert.equal(row(assigned.reportId).state, 'in_review'); assert.equal(state.turns.length, 1);
   assert.doesNotMatch(state.turns[0].prompt, /WITHDRAWN_DURING_ENGINEERING_QUOTA/);
   assert.match(state.turns[0].prompt, /CURRENT_ENGINEERING_NOTE/);
   const taskRef = 'engineering:' + assigned.reportId;
@@ -187,7 +187,7 @@ test('patrol correlation IDs are not misinterpreted as accepted WorkRequest IDs'
   const assigned = await delivery.dispatch({ ...input, parentRequestId: 'goal-or-commitment' });
   assert.equal(assigned.status, 'queued');
   assert.equal(await delivery.next(), true);
-  assert.equal(row(assigned.reportId).state, 'done');
+  assert.equal(row(assigned.reportId).state, 'in_review');
   const nativeSession = registry.sessions({taskRef:'engineering:'+assigned.reportId}).find(item=>item.backend==='codex');
   assert.ok(nativeSession);
   assert.equal(nativeSession.workRequestId,null,'ambient goal correlation does not invent a WorkRequest acceptance');
@@ -224,4 +224,47 @@ test('Git filenames beginning with spaces cannot bypass asynchronous or synchron
   const afterAsync=await engineeringArtifactDigest(repo),afterSync=engineeringArtifactDigestSync(repo);
   assert.equal(afterAsync,afterSync);
   assert.notEqual(afterAsync,beforeAsync);
+});
+
+test('a revision resumes the task session the registry recorded; a changed guard starts a successor with the last account', async t => {
+  const { state, registry, delivery, input, row } = await fixture(t);
+  state.run = async (workspace, { turn }) => {
+    native(turn, 'task-session');
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return { text: 'Set the value to 1.', sessionId: 'task-session' };
+  };
+  const assigned = await delivery.dispatch(input); await delivery.next();
+  assert.equal(row(assigned.reportId).state, 'in_review');
+  const taskRef = 'engineering:' + assigned.reportId;
+  const first = registry.sessions({ taskRef }).find(item => item.backend === 'codex');
+  assert.ok(delivery.revise({ reportId: assigned.reportId, note: 'Also export a name.' }));
+  state.run = async (_workspace, { turn, prompt }) => {
+    assert.equal(turn.sessionId, 'task-session');
+    assert.match(prompt, /老板的修改意见：Also export a name\./);
+    assert.doesNotMatch(prompt, /你上一轮交回的说明/);
+    return { text: 'Added the name.', sessionId: 'task-session' };
+  };
+  await delivery.next();
+  assert.deepEqual([row(assigned.reportId).state, row(assigned.reportId).attempt], ['in_review', 2], row(assigned.reportId).detail);
+  let sessions = registry.sessions({ taskRef }).filter(item => item.backend === 'codex');
+  assert.equal(sessions.length, 1, 'no second session for the same task');
+  assert.equal(sessions[0].sessionRef, first.sessionRef);
+  assert.deepEqual(sessions[0].uses.map(use => [use.attempt, use.receipt?.outcome]), [[1, 'completed'], [2, 'completed']]);
+
+  // New advisory memory changes the session guard: the registry opens a successor, and the agent gets the last account.
+  const recorded = delivery.team.memories.record({ employeeId: row(assigned.reportId).employee_id, projectId: 'eng',
+    text: 'Prefer small commits.', sourceRef: 'fixture', sourceDigest: 'a'.repeat(64), validUntil: state.at + 86_400_000 });
+  assert.equal(recorded.status, 'recorded', JSON.stringify(recorded));
+  assert.ok(delivery.revise({ reportId: assigned.reportId, note: 'Rename it.' }));
+  state.run = async (_workspace, { turn, prompt }) => {
+    assert.equal(turn.sessionId, null);
+    assert.match(prompt, /## 你上一轮交回的说明\n.*Added the name\./s);
+    native(turn, 'successor-session');
+    return { text: 'Renamed.', sessionId: 'successor-session' };
+  };
+  await delivery.next();
+  assert.deepEqual([row(assigned.reportId).state, row(assigned.reportId).attempt], ['in_review', 3], row(assigned.reportId).detail);
+  sessions = registry.sessions({ taskRef }).filter(item => item.backend === 'codex');
+  assert.equal(sessions.length, 2);
+  assert.equal(sessions.find(item => item.nativeSessionId === 'successor-session').predecessorSessionRef, first.sessionRef);
 });

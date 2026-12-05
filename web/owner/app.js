@@ -620,7 +620,7 @@ function render() {
 }
 
 const jobStates = { unknown_start: '启动待核实', awaiting_worker: '等待原 worker 退出', awaiting_resource: '等待额度恢复', offered: '等老板批准', queued: '待接单', running: '执行中', interrupted: '执行中断，待核实',
-  blocked: '阻塞', done: '做完了', cancelled: '已取消', closed: '已搁置' };
+  blocked: '卡住了', in_review: '待你看', done: '完成', cancelled: '已取消', closed: '已搁置' };
 
 function employeeLink(id) {
   const person = snapshot.team?.employees?.find(item => item.id === id);
@@ -742,7 +742,7 @@ function renderTeam() {
   const selected = people.find(item => item.id === selectRoute().employeeId);
   fill('team-list', people.map(person => {
     const row = node('div', undefined, 'entry');
-    const open = jobs.filter(job => job.employeeId === person.id && !['done','closed'].includes(job.state));
+    const open = jobs.filter(job => job.employeeId === person.id && !['in_review','done','closed'].includes(job.state));
     row.append(employeeLink(person.id), node('p', [departments[person.department] || '待补档案', roleBesideName(person),
       memberStatuses[person.status] || '待补档案', open.length ? open.length + ' 张工单在办' : ''].filter(Boolean).join(' · ')));
     return row;
@@ -2058,9 +2058,9 @@ function sessionChoices(project, expanded) {
 }
 
 const deliveryStates = { offered: '等待确认', queued: '等待执行', running: '执行中', interrupted: '等待核对中断结果',
-  awaiting_resource: '等待额度恢复', done: '做完了', blocked: '已停止，需处理阻塞', cancelled: '已取消' };
+  awaiting_resource: '等待额度恢复', in_review: '待你看', done: '完成', blocked: '卡住了', cancelled: '已取消' };
 // Orca-style ordering: what waits on the Owner first, then fresh results, then work in motion. Everything else folds away.
-const deliveryTiers = { offered: 'needs', interrupted: 'needs', blocked: 'needs', done: 'done',
+const deliveryTiers = { offered: 'needs', interrupted: 'needs', blocked: 'needs', in_review: 'needs', done: 'done',
   queued: 'working', running: 'working', awaiting_resource: 'working' };
 const tierLabels = { needs: '需要你', done: '刚完成', working: '进行中' };
 const tierOrder = ['needs', 'done', 'working'];
@@ -2189,11 +2189,11 @@ function stuckReason(detail) {
   return humanize(String(detail)).split('\n')[0].replace(/^[^·：]{1,20} · /, '').replace(/原始输出在「后台记录」里。?$/, '').trim();
 }
 
-const jobSteps = ['交代', '执行', '做完'];
+const jobSteps = ['交代', '执行', '待你看', '完成'];
 // A shelved job ('closed') never reached 完成, so it gets no step at all rather than a finished bar.
 function jobProgress(state) {
   if (state === 'closed') return { at: -1, stuck: false, shelved: true };
-  const at = { offered: 0, done: 3 }[state] ?? 1;
+  const at = { offered: 0, in_review: 2, done: 4 }[state] ?? 1;
   return { at, stuck: ['blocked', 'interrupted', 'unknown_start'].includes(state), shelved: false };
 }
 
@@ -2236,7 +2236,7 @@ function projectFacts(projectId) {
 
 // The agent's own account is the result; the changed files come from the recorded workspace state.
 function deliveryReport(item) {
-  if (item.state !== 'done' || (!item.detail && !item.changedFiles?.length)) return null;
+  if (!['in_review', 'done'].includes(item.state) || (!item.detail && !item.changedFiles?.length)) return null;
   const detail = node('details');
   detail.append(node('summary', '交付说明'));
   if (item.detail) detail.append(node('pre', humanize(String(item.detail)), 'evidence-text'));

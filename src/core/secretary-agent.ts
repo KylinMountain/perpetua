@@ -119,9 +119,8 @@ const projectStates: Record<string, string> = { active: '推进中', draft: '安
 const departments: Record<string, string> = { engineering: '研发部', operations: '运营部', lab: '实验室' };
 const reportKinds: Record<string, string> = { accepted: '接单', review: '待评审', result: '进展', decision: '待定', blocked: '卡住', stalled: '停滞', risk: '风险' };
 const toolNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
-// Rows from before acceptance was removed were moved to done by a migration; the old names still read as done.
 const jobStates: Record<string, string> = { queued: '排队中', running: '在做', interrupted: '被中断', awaiting_worker: '等执行进程',
-  awaiting_resource: '等额度', done: '做完了', blocked: '卡住了', unknown_start: '启动情况不明', offered: '等确认',
+  awaiting_resource: '等额度', in_review: '做完了，等他看', done: '完成', blocked: '卡住了', unknown_start: '启动情况不明', offered: '等确认',
   draining: '正在停', cancelled: '已取消' };
 const reasons: Record<string, string> = {
   project_not_activated: '项目还在安静状态，没有在推进', project_not_active: '项目没有在推进', project_not_paused: '项目没有暂停',
@@ -212,7 +211,8 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 找人：./perpetua team。秘书协调；研发工程师写代码；运营编辑写稿、审稿人独立核查、渠道运营选题与复盘；实验室研究员调查未知。
 - 派活：./perpetua work 项目id --goal "要做的事" --resume 工具:会话id，或者 --new [工具]。--resume 就在那个会话所在的目录接着做（主目录或它的独立工作区）；--new 时研发部看主目录：干净、在主分支上、没人在用就在主目录做，否则从主分支开独立工作区（worktree）。他明确要求时才加 --worktree 或 --main
 - 派给人用 --employee 员工id，整队接单用 --team 团队id。
-- 研发部只做一次：agent 做完交回它的说明就算完。照他的原话派，做完看汇报再问他下一步；要接着改，就再派一次 work --resume 那个会话。
+- 研发部工单：排队中 → 在做 → 做完了，等他看 → 完成。agent 交回说明后转给他，问一句：没问题就算完成，还是接着改？
+- 他说没问题：close-work 工单id。他说要改：revise-work 工单id --note "他的原话"，同一个工单在原会话、原工作区接着改，改完再给他看。卡住的工单也一样。
 - 工程完成后写稿：work 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
 - 停止与取消：confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
@@ -891,6 +891,19 @@ export class SecretaryAgent {
       return this.config.operations.retryDraft(draftId, flags.get('checked') === true) ? { ok: true, output: '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
         : fail('这篇稿子现在不能接着走：可能还在写、已取消、已发出去，或者找不到。上一轮写稿结束没有被确认时，要他看过稿件目录、说写稿已经停了，再加 --checked。');
     }
+    if (name === 'close-work' || name === 'revise-work') {
+      if (!this.config.delivery) return fail('工程办理入口还没有接上。');
+      const reportId = positional[0];
+      if (!reportId) return fail('需要工单 id，用 jobs 看。');
+      if (name === 'close-work') return this.config.delivery.close({ reportId }) ? { ok: true, output: '工单 ' + reportId + ' 完成了。' }
+        : fail('这张工单现在不能算完成：要是做完了等他看或卡住了的才行，用 jobs 看状态。');
+      const note = text('note');
+      if (!note) return fail('要接着改，--note 写上他的原话。');
+      if (note.length > 4000) return fail('--note 超过 4000 字。');
+      const result = this.config.delivery.revise({ reportId, note });
+      return result ? { ok: true, output: `交回研发部接着改了：工单 ${reportId} 第 ${result.attempt} 轮，在原会话、原工作区接着做，改完再给他看。` }
+        : fail('这张工单现在不能接着改：要是做完了等他看或卡住了的才行，用 jobs 看状态。');
+    }
     if (['confirm-stopped','cancel-work','handoff','review-draft','cancel-draft','confirm-draft-stopped'].includes(name!)) {
       const reportId = positional[0], attempt = Number(text('attempt'));
       let result: unknown;
@@ -1106,14 +1119,17 @@ export class SecretaryAgent {
   relayNext(): Promise<boolean> {
     const row = this.db.prepare(`SELECT j.report_id,j.project_id,j.goal,j.state,j.detail,j.worktree,p.title FROM engineering_delivery j
       JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE j.owner_id=? AND j.requested_session IS NOT NULL
-      AND j.relayed_at IS NULL AND j.state IN ('done','blocked','unknown_start') ORDER BY j.finished_at,j.rowid LIMIT 1`)
+      AND j.relayed_at IS NULL AND j.state IN ('in_review','done','blocked','unknown_start') ORDER BY j.finished_at,j.rowid LIMIT 1`)
       .get(this.ownerId) as { report_id: string; project_id: string; goal: string; state: string; detail: string | null; worktree: string | null; title: string } | undefined;
     if (!row) return Promise.resolve(false);
     const { goal, branch } = JSON.parse(row.goal) as { goal: string; branch?: string };
     // A finished report already says where the change is; a blocked one in a worktree says it here.
-    const where = row.state !== 'done' && branch && row.worktree ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
-    // The whole report goes to the secretary; it tells the Owner and asks him what next.
-    const text = `研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${plainDetail(row.detail)}`;
+    const where = !['in_review','done'].includes(row.state) && branch && row.worktree ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
+    // The whole report goes to the secretary; it tells the Owner and, for finished work, asks him in one sentence.
+    const ask = row.state === 'in_review'
+      ? `\n（等他看，工单 ${row.report_id}：转达后问他一句「没问题就算完成，还是接着改？」他说完成用 close-work ${row.report_id}，说要改用 revise-work ${row.report_id} --note "他的原话"）`
+      : row.state === 'blocked' ? `\n（工单 ${row.report_id} 卡住了：他说接着改用 revise-work ${row.report_id} --note "他的原话"，说算了用 close-work ${row.report_id}）` : '';
+    const text = `研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${plainDetail(row.detail)}${ask}`;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare('UPDATE engineering_delivery SET relayed_at=? WHERE owner_id=? AND report_id=?').run(this.now(), this.ownerId, row.report_id);

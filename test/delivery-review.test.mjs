@@ -91,6 +91,9 @@ test('finished work hands off to one named article right away; retries create no
   assert.equal(assigned.status,'queued'); assert.ok(assigned.leadEmployeeId); assert.equal(assigned.qaEmployeeId,undefined);
   assert.equal((await delivery.dispatch(input)).reportId,assigned.reportId);
   await delivery.next();
+  assert.equal(jobs()[0].state,'in_review');
+  assert.equal(await operations.writeChosenDrafts(),false,'work waiting for the 老板 to look is not handed over');
+  assert.ok(delivery.close({reportId:assigned.reportId}));
   assert.equal(jobs()[0].state,'done');
   assert.equal(calls.engineer,1);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_qa_requests').get().n,0);
@@ -116,7 +119,7 @@ test('article cancellation drains its active writer and fences late success with
   const entered=new Promise(resolve=>{started=resolve;});
   const barrier=new Promise(resolve=>{release=resolve;});
   const {delivery,operations,input,jobs,drafts,calls,storage}=await fixture(t,{writeBarrier:async()=>{started();await barrier;}});
-  await delivery.dispatch(input); await delivery.next();
+  const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   const writing=operations.writeChosenDrafts(); await entered;
   const draftId=drafts()[0].draftId;
   assert.ok(operations.cancelDraft({draftId,note:'仅取消文章'}));
@@ -130,7 +133,8 @@ test('article cancellation drains its active writer and fences late success with
 
 test('direct content review keeps original editor and binds the requested version',async t=>{
   const {delivery,operations,input,drafts,calls,storage}=await fixture(t);
-  await delivery.dispatch(input); await delivery.next(); await operations.writeChosenDrafts();
+  const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
+  await operations.writeChosenDrafts();
   const draft=drafts()[0];
   assert.equal((await operations.requestReview({draftId:draft.draftId,employeeId:draft.leadEmployeeId})).status,'denied');
   const fresh=operations.team.save({name:'第二审稿人',department:'operations',role:'reviewer',instructions:'核对引用',runtime:'codex'});
@@ -148,7 +152,7 @@ test('direct content review keeps original editor and binds the requested versio
 
 test('source edits after the work is done cannot enter a new handoff or pass another article review',async t=>{
   const {delivery,operations,input,jobs,repo,drafts}=await fixture(t);
-  const assigned=await delivery.dispatch(input); await delivery.next();
+  const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   const original=jobs()[0].artifactDigest;
   await writeFile(join(repo,'value.mjs'),'export default 2;');
   assert.equal(operations.handoff({reportId:assigned.reportId,projectId:'ops',expectedArtifactDigest:original}),false);

@@ -17,8 +17,9 @@ import { continuation, type Continuation, type DiscoveredWorkspace } from './pro
 import { engineeringContext, engineeringArtifactDigest, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
 
 // 研发部 hands a goal to the Owner's chosen agent, which works in the project itself and manages its own branches and
-// commits. The agent runs once; its own account of what it did is the result. The secretary relays it and the Owner
-// decides what comes next.
+// commits. Work moves through a status, not a check: queued → running → in_review (the agent's own account is back
+// and waits for the Owner to look) → done when he says it is fine. If he wants changes, the same job goes back to
+// queued and the agent continues in its own session with his words. Nothing is retried or verified automatically.
 
 const exec = promisify(execFile);
 const editorialInput = z.strictObject({ projectId:id, employeeId:id.optional(), teamId:id.optional(), reviewerEmployeeId:id.optional() });
@@ -99,7 +100,20 @@ function receiptId(kind: string, job: Job) {
   return kind + '-' + job.report_id + (job.attempt === 1 ? '' : '-' + job.attempt);
 }
 
-export function deliveryPrompt(scope: Scope, context?: EngineeringContext) {
+/** A revision carries the Owner's own words; `previous` is the last account, given only when the old session is gone. */
+export type DeliveryRevision = { note: string; previous?: string };
+
+export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revision?: DeliveryRevision) {
+  if (revision) return `你是研发部。老板看了你上一轮交回的结果，要接着改。
+
+原来的目标：${scope.goal}
+
+老板的修改意见：${revision.note}
+
+- 在原来的工作区和分支上接着改，不要从头再来。
+- 不要推送，不要发布，不要开 PR。
+- 最后说清楚：这次改了什么、改了哪些地方、改动在哪个分支或提交上、怎么看效果，以及没做完或拿不准的地方。
+${revision.previous ? '\n## 你上一轮交回的说明\n' + revision.previous + '\n' : ''}${context ? '\n' + contextNotes(scope, context) : ''}`;
   return `你是研发部，老板交代了下面这件事，请在当前项目里完成它。
 
 目标：${scope.goal}
@@ -470,14 +484,14 @@ export class EngineeringDelivery {
     return String(project.workspace);
   }
 
-  private finish(job: Job, state: 'done' | 'blocked' | 'unknown_start', detail: string) {
+  private finish(job: Job, state: 'in_review' | 'done' | 'blocked' | 'unknown_start', detail: string) {
     const employee = job.employee_id && this.team.employee(job.employee_id);
     const summary = employee ? employee.name + ' · ' + detail : detail;
     this.governance.departmentTransaction(() => {
       if (!this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?
         AND state IN ('offered','queued','running','interrupted','awaiting_worker','awaiting_resource')`).get(this.owner, job.report_id, job.attempt)) return;
       this.governance.reportFromDepartment(this.owner, { reportId: receiptId(state === 'unknown_start' ? 'unknown-start' : 'delivery', job), projectId: job.project_id,
-        department: 'engineering', kind: state === 'done' ? 'result' : 'blocked', factKey: 'delivery-' + job.report_id,
+        department: 'engineering', kind: state === 'in_review' ? 'review' : state === 'done' ? 'result' : 'blocked', factKey: 'delivery-' + job.report_id,
         causationId: job.report_id, urgency: 'digest', evidenceRefs: [job.report_id], summary: headline(summary), createdAt: this.now() });
       this.db.prepare('UPDATE engineering_delivery SET retry_at=NULL,wait_reason=NULL,state=?,finished_at=?,detail=? WHERE owner_id=? AND report_id=?')
         .run(state, this.now(), summary, this.owner, job.report_id);
@@ -497,6 +511,69 @@ export class EngineeringDelivery {
       if (job) this.reconcileStoppedSessions(job,true);
     }
     return confirmed;
+  }
+
+  // The Owner looked at the work and says it is fine. Only his own words reach this (the secretary's close-work).
+  close(raw: unknown) {
+    const { reportId } = z.strictObject({ reportId: id }).parse(raw);
+    if (this.controllers.has(reportId)) return false;
+    return this.governance.departmentTransaction(() => {
+      const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
+        AND state IN ('in_review','blocked') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
+      if (!job) return false;
+      const receipt = this.governance.reportFromDepartment(this.owner, { reportId: receiptId('closed', job), projectId: job.project_id,
+        department: 'engineering', kind: 'result', factKey: 'delivery-' + job.report_id, causationId: job.report_id, urgency: 'digest',
+        evidenceRefs: [job.report_id], summary: headline(`「${parseScope(job.goal).goal}」老板看过，完成。`), createdAt: this.now() });
+      if (receipt.status === 'denied') throw new Error(receipt.reason);
+      // The account he looked at stays as the detail; the closing itself is not relayed back to him.
+      this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,
+        relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=?`).run(this.now(), this.now(), this.owner, reportId);
+      return true;
+    });
+  }
+
+  // The Owner wants changes. The same job runs again as its next attempt, in the same workspace, branch and agent
+  // session, with his words in the prompt. There is no limit and nothing happens without his asking.
+  revise(raw: unknown) {
+    const { reportId, note } = z.strictObject({ reportId: id, note: z.string().trim().min(1).max(4000) }).parse(raw);
+    if (this.controllers.has(reportId)) return false;
+    return this.governance.departmentTransaction(() => {
+      const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
+        AND state IN ('in_review','blocked') AND cancel_requested_at IS NULL AND employee_id IS NOT NULL`).get(this.owner, reportId) as Job | undefined;
+      if (!job) return false;
+      const current = this.db.prepare(`SELECT p.version FROM projects p LEFT JOIN project_department d
+        ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
+        AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
+      if (!current) return false;
+      this.db.prepare(`INSERT INTO engineering_attempt_history
+        SELECT owner_id,report_id,attempt,actual_runtime,coalesce(detail,''),?,checkout,finished_at FROM engineering_delivery
+        WHERE owner_id=? AND report_id=?`).run(JSON.stringify({ revisionNote: note }), this.owner, reportId);
+      // He asked for this himself, so the project version he is looking at now is the one the next attempt runs under.
+      this.db.prepare(`UPDATE engineering_delivery SET state='queued',attempt=attempt+1,project_version=?,exit_confirmed=0,
+        actual_runtime=NULL,worker_pid=NULL,checkout=NULL,finished_at=NULL,relayed_at=NULL,retry_at=NULL,wait_reason=NULL,detail=NULL
+        WHERE owner_id=? AND report_id=?`).run(Number(current.version), this.owner, reportId);
+      const name = this.team.employee(job.employee_id!)?.name ?? '研发部';
+      const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'revise-' + reportId + '-' + (job.attempt + 1),
+        projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'delivery-' + reportId,
+        causationId: reportId, evidenceRefs: [reportId], createdAt: this.now(), urgency: 'digest',
+        summary: headline(`${name}按老板的意见接着改「${parseScope(job.goal).goal}」。`) });
+      if (receipt.status === 'denied') throw new Error(receipt.reason);
+      return { status: 'queued' as const, reportId, attempt: job.attempt + 1 };
+    });
+  }
+
+  /** The session the last attempt ended in and the Owner's note that asked for this attempt. */
+  private revision(job: Job) {
+    if (job.attempt <= 1) return null;
+    const prior = this.db.prepare(`SELECT detail,evidence FROM engineering_attempt_history WHERE owner_id=? AND report_id=? AND attempt=?`)
+      .get(this.owner, job.report_id, job.attempt - 1);
+    let note = '';
+    try { note = String((JSON.parse(String(prior?.evidence ?? '{}')) as { revisionNote?: unknown }).revisionNote ?? ''); } catch { /* older history row */ }
+    const last = this.db.prepare(`SELECT agent,coalesce(resulting_session_id,session_id) AS session FROM engineering_delivery_attempts
+      WHERE owner_id=? AND report_id=? ORDER BY attempt DESC LIMIT 1`).get(this.owner, job.report_id);
+    const sessionId = last && validSessionId(last.session) ? String(last.session) : null;
+    const tool = last && (agentKinds as readonly string[]).includes(String(last.agent)) ? String(last.agent) as AgentKind : null;
+    return { note: note || '按原目标接着做。', previous: prior ? String(prior.detail) : '', tool, sessionId };
   }
 
   private previous(job: Job): PreviousEngineeringAttempt | null {
@@ -552,7 +629,8 @@ export class EngineeringDelivery {
     return artifact;
   }
 
-  // The agent runs once. Its whole account is the result: the secretary reads it and tells the Owner in its own words.
+  // The agent's whole account is the result: the secretary reads it and asks the Owner whether it is done or needs
+  // more. A lab prototype has its own review in the laboratory, so it is done as soon as the account is back.
   private async accept(job: Job, scope: Scope, workspace: string, said: string | undefined) {
     this.eligible(job, 'execution');
     const artifact = await this.recordArtifact(job,scope,workspace);
@@ -560,11 +638,11 @@ export class EngineeringDelivery {
     const files = changedFiles(artifact);
     const where = `改动在 ${workspace}${scope.branch ? ' 的分支 ' + scope.branch : ''}${scope.baseCommit ? '，还没合进主目录' : ''}。`
       + (files.length ? `改了 ${files.length} 个文件：${files.slice(0, 12).join('、')}${files.length > 12 ? ' 等' : ''}。` : '');
-    return this.finish(job, 'done', `「${scope.goal}」做完了，下面是 agent 的说明。${said.trim() ? '\n\n' + said.trim() : ''}\n\n${where}`);
+    return this.finish(job, scope.parentExplorationId ? 'done' : 'in_review', `「${scope.goal}」做完了，下面是 agent 的说明。${said.trim() ? '\n\n' + said.trim() : ''}\n\n${where}`);
   }
 
   private prepareTaskSession(job:Job,scope:Scope,agent:Agent,workspace:string,context:EngineeringContext,
-    selectedSessionId:string|null,attempt:number):TrackedEngineeringTurn|undefined {
+    selectedSessionId:string|null,attempt:number,revision=false):TrackedEngineeringTurn|undefined {
     const registry=this.config.workspaces;
     if (!registry) return;
     if (!job.employee_id) throw new Error('旧工程单尚未关联实际员工，需先明确接手人');
@@ -580,6 +658,9 @@ export class EngineeringDelivery {
         projectVersion:job.project_version,employee:context.employee,memories:context.memories})).digest('hex'),
       contextSnapshot:context};
     const known=registry.sessions({taskRef}).find(item=>item.nativeSessionId===selectedSessionId && item.backend===agent.kind);
+    // A revision names the task's own session. The registry resumes it while its guard still holds; if the employee,
+    // their memories, the project version, backend or directory changed, it starts a successor session instead.
+    if (revision && known) input.sessionRef=known.sessionRef;
     const requested=job.requested_session ? sessionRequest.parse(JSON.parse(job.requested_session)) : null;
     const prepared=selectedSessionId && requested?.mode==='resume' && !known
       ? registry.adoptProjectSession(input,{nativeSessionId:selectedSessionId,sourceRef:job.report_id,
@@ -757,25 +838,33 @@ export class EngineeringDelivery {
       this.eligible(job);
       const sessions = workspaces.find(item => resolve(item.workspace) === resolve(scope.checkout ? root : workspace))?.sessions ?? [];
       const requested = job.requested_session ? sessionRequest.parse(JSON.parse(job.requested_session)) : null;
-      let selection = requested
+      // A revision continues in the session the last attempt ended in, so the agent keeps its own context.
+      const revision = this.revision(job);
+      const revisionSession = revision?.sessionId && revision.tool ? { tool: revision.tool, sessionId: revision.sessionId } : null;
+      let selection: Continuation = revisionSession
+        ? { mode: 'resume', tool: revisionSession.tool, sessionId: revisionSession.sessionId, lastActiveAt: null, reason: 'employee_task_session' }
+        : requested
         ? requestedSelection(requested, sessions)
         : continuation(sessions, this.governance.sessionPins(this.owner).find(pin => pin.projectId === job.project_id),
           this.governance.workspaceSettings(this.owner).sessionReuseMaxAgeMs, this.now());
-      if (this.config.workspaces && requested?.mode!=='resume') {
+      if (this.config.workspaces && requested?.mode!=='resume' && !revisionSession) {
         // Directory discovery is not an employee/task ownership claim. The registry may resume this task below.
         selection={mode:'new',reason:'employee_task_context',lastActiveAt:null};
       }
       let sessionCwd: string | undefined;
       const preferred = job.requested_runtime ?? employee?.runtime ?? undefined;
-      if (!requested && selection.mode === 'resume' && (job.requested_runtime || (preferred && preferred !== selection.tool))) {
+      if (!requested && !revisionSession && selection.mode === 'resume' && (job.requested_runtime || (preferred && preferred !== selection.tool))) {
         selection = { mode: 'new', reason: 'employee_runtime_selected', lastActiveAt: selection.lastActiveAt };
       }
       if (selection.mode === 'resume') {
         const chosen = selection;
         sessionCwd = sessionDirectory(sessions.find(item => item.tool === chosen.tool && item.sessionId === chosen.sessionId)?.path, workspace);
+        // The job's own session keeps the directory it ran in; without a record of one it ran in the workspace.
+        if (!sessionCwd && revisionSession) sessionCwd = sessionDirectory(this.config.workspaces?.sessions({ taskRef: `engineering:${job.report_id}` })
+          .find(item => item.nativeSessionId === chosen.sessionId && item.backend === chosen.tool)?.cwd, workspace);
         // A session from a linked worktree or another checkout would edit files outside this workspace; a new
         // session in the workspace receives the project context instead.
-        if (!sessionCwd) selection = { mode: 'new', reason: 'session_outside_workspace', lastActiveAt: chosen.lastActiveAt,
+        if (!sessionCwd && !revisionSession) selection = { mode: 'new', reason: 'session_outside_workspace', lastActiveAt: chosen.lastActiveAt,
           ...(chosen.missingPin ? { missingPin: chosen.missingPin } : {}) };
       }
       const fallback = this.agent(preferred ?? employee?.defaultRuntime ?? undefined);
@@ -801,7 +890,7 @@ export class EngineeringDelivery {
           this.eligible(job);
           if (employee) employee.memories=this.team.memories.recall(employee.id,job.project_id);
           context.employee=employee;
-          const tracked=this.prepareTaskSession(job,scope,agent,sessionCwd ?? workspace,context,sessionId,attempt);
+          const tracked=this.prepareTaskSession(job,scope,agent,sessionCwd ?? workspace,context,sessionId,attempt,Boolean(revisionSession));
           if (tracked?.replayed!==undefined) return {text:tracked.replayed,sessionId:tracked.session.nativeSessionId};
           const actualSessionId=tracked?tracked.session.nativeSessionId:sessionId;
           if (tracked) {
@@ -834,7 +923,9 @@ export class EngineeringDelivery {
             try { this.eligible(job, 'execution'); } catch (error) { stopped.abort(error); }
           }, 100);
           // The employee's role and applicable memories are already part of the context notes.
-          const prompt = deliveryPrompt(scope, { ...context, employee: employee ?? context.employee });
+          const resumedOwnSession = revisionSession !== null && actualSessionId === revisionSession.sessionId;
+          const prompt = deliveryPrompt(scope, { ...context, employee: employee ?? context.employee },
+            revision ? { note: revision.note, ...(resumedOwnSession || !revision.previous ? {} : { previous: revision.previous }) } : undefined);
           return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             started: pid => {
               this.db.prepare(`UPDATE engineering_delivery SET actual_runtime=?,worker_pid=? WHERE owner_id=? AND report_id=?
