@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import type { EngineeringDelivery } from './engineering-delivery.js';
 import type { IdeaExploration } from './idea-exploration.js';
 import type { RootProjects } from './project-roots.js';
@@ -17,6 +18,7 @@ import { wechatReader } from './wechat-article-reader.js';
 import type { AgentRoster } from './agents.js';
 import type { HostRegistry } from './hosts.js';
 import type { SecretaryAgent } from './secretary-agent.js';
+import type { Voice } from './voice.js';
 import type { ImChannels } from './im-channels.js';
 import { scanSkills } from './skills.js';
 import { ownerTitleLimit } from './secretary.js';
@@ -115,6 +117,7 @@ export function controlServer(governance: Governance, config: {
   agents?: AgentRoster;
   hosts?: HostRegistry;
   secretary?: SecretaryAgent;
+  voice?: Voice;
   channels?: ImChannels;
   skills?: string;
   now?: () => number;
@@ -138,6 +141,10 @@ export function controlServer(governance: Governance, config: {
   const exploration = () => {
     if (!config.exploration) throw new RequestError(404, 'lab_unavailable');
     return config.exploration;
+  };
+  const voice = () => {
+    if (!config.voice) throw new RequestError(404, 'voice_unavailable');
+    return config.voice;
   };
   const channels = () => {
     if (!config.channels) throw new RequestError(404, 'channels_unavailable');
@@ -388,6 +395,11 @@ export function controlServer(governance: Governance, config: {
         return messageId ? json(response, 200, { id: messageId, messages: secretary().messages() })
           : data.text.trim() || data.images.length ? json(response,409,{ error: 'message_id_conflict' }) : json(response,400,{ error: 'empty_message' });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/voice') {
+        const status = await voice().configure(await body(request));
+        return status ? json(response, 200, status) : json(response, 400, { error: 'voice_key_required' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/voice/clear') return json(response, 200, await voice().clear());
       if (request.method === 'POST' && url.pathname === '/v1/channels/feishu/bind') return json(response, 200, await channels().bindFeishu());
       if (request.method === 'POST' && url.pathname === '/v1/channels/feishu/unbind') return json(response, 200, await channels().unbindFeishu());
       if (request.method === 'POST' && url.pathname === '/v1/secretary/actions') {
@@ -598,6 +610,41 @@ export function controlServer(governance: Governance, config: {
           if (!image) return json(response, 404, { error: 'not_found' });
           response.writeHead(200, { 'content-type': image.mime, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' });
           return response.end(image.data);
+        }
+        if (url.pathname === '/v1/voice') return json(response, 200, await voice().status());
+        const speech = /^\/v1\/secretary\/messages\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/speech$/.exec(url.pathname);
+        if (speech) {
+          const message = secretary().messages(1, speech[1])[0];
+          if (!message?.reply || message.state !== 'answered') return json(response, 404, { error: 'not_found' });
+          // Reading stops when the desktop stops listening.
+          const listening = new AbortController();
+          response.on('close', () => listening.abort());
+          let audio: AsyncIterator<Uint8Array> | undefined;
+          let first: IteratorResult<Uint8Array> | undefined;
+          try {
+            audio = (await voice().speak(message.reply, listening.signal))?.[Symbol.asyncIterator]();
+            if (!audio) return json(response, 409, { error: 'voice_not_configured' });
+            first = await audio.next();
+          } catch (error) {
+            if (listening.signal.aborted) return;
+            const status = (error as { status?: unknown }).status;
+            return json(response, 502, { error: 'speech_failed', detail: (error as Error).message.slice(0, 300),
+              ...(typeof status === 'number' ? { upstreamStatus: status } : {}) });
+          }
+          // Nothing worth saying (the reply was only markup): not an error, and not a missing key.
+          if (first.done) { response.writeHead(204); return response.end(); }
+          response.writeHead(200, { 'content-type': 'audio/pcm;rate=24000;channels=1', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+          try {
+            for (let part: IteratorResult<Uint8Array> = first; !part.done; part = await audio.next()) {
+              // A listener that leaves while the socket is full never drains; its leaving ends the wait.
+              if (!response.write(part.value)) await once(response, 'drain', { signal: listening.signal });
+            }
+          } catch (error) {
+            if (!listening.signal.aborted) process.stderr.write(`[voice error] ${(error as Error).message}\n`);
+          } finally {
+            await audio.return?.().catch(() => undefined);
+          }
+          return response.end();
         }
         if (url.pathname === '/v1/secretary/memory') return json(response, 200, { session: secretary().session(), memory: await secretary().memory() });
         if (url.pathname === '/v1/secretary/notifications') {

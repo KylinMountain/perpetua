@@ -1,6 +1,6 @@
 const byId = id => document.getElementById(id);
 const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目' };
-const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'connection'];
+const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'voice', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
   minigame: { title: '微信小游戏' }, douyin: { title: '抖音' },
@@ -85,7 +85,7 @@ const endpoints = [
   ['workspaces','后台记录','/v1/workspaces'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'], ['ownerTitle', '称呼', '/v1/owner-title'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['imChannels', '飞书', '/v1/channels'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['ownerTitle', '称呼', '/v1/owner-title'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['imChannels', '飞书', '/v1/channels'], ['voice', '语音', '/v1/voice'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -270,7 +270,7 @@ async function request(path, options = {}, optional = false) {
   const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
     ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
   const result = await response.json();
-  if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'skills_unavailable', 'hosts_unavailable', 'operations_unavailable', 'engineering_unavailable', 'lab_unavailable','workspaces_unavailable', 'channels_unavailable'].includes(result.error)) return null;
+  if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'skills_unavailable', 'hosts_unavailable', 'operations_unavailable', 'engineering_unavailable', 'lab_unavailable','workspaces_unavailable', 'voice_unavailable', 'channels_unavailable'].includes(result.error)) return null;
   if (!response.ok) throw new Error(response.status === 401 ? '控制令牌无效。'
     : reasons[result.error || result.reason] || (result.error || result.reason || 'HTTP ' + response.status));
   return result;
@@ -280,7 +280,7 @@ const post = (path, body) => request(path, { method: 'POST', body: JSON.stringif
 
 async function loadEndpoint(key, path, collection, inboxTask, session) {
   const history = snapshot[key]?.[collection];
-  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['team', 'settings', 'agents', 'skills', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory', 'notifications', 'engineering', 'lab','workspaces', 'imChannels'].includes(key));
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['team', 'settings', 'agents', 'skills', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory', 'notifications', 'engineering', 'lab','workspaces', 'voice', 'imChannels'].includes(key));
   if (!collection || session !== generation) return value;
   let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
   if (key === 'messages' && history?.length) {
@@ -597,6 +597,9 @@ function render() {
   count('ops', Object.values(channels).filter(channel => channel.available).length);
   count('lab', ideas?.filter(idea => idea.convertedProjectId === null).length);
   if (page === 'secretary') renderSecretary(active);
+  // Replies are read wherever he is in the app, and their arrival is watched for while reading is on.
+  else if (readAloud.on) pollSecretary();
+  readAloud.queueNew();
   if (page === 'employees') renderTeam();
   if (page === 'dev') {
     renderDepartmentTeam('dev-team', 'engineering');
@@ -2961,6 +2964,7 @@ function renderSettings() {
     byId('quiet-start').value = time(policy?.quietStartMinute);
     byId('quiet-end').value = time(policy?.quietEndMinute);
   }
+  renderVoice();
   renderFeishu();
   const available = projects().filter(project => project.state !== 'draft');
   byId('wechat-setup').hidden = !available.length;
@@ -3722,6 +3726,139 @@ bindForm('attention-form', async () => {
   approve('保存汇报节奏和免打扰设置？', () => post('/v1/commands', {
     type: 'ConfigureOwnerAttention', version: 1, commandId: crypto.randomUUID(), projectId: project.id, expectedVersion: project.version, payload,
   }));
+});
+
+// Reading replies aloud is switched on and off in the conversation, not as a standing setting.
+// While on, every reply that arrives afterwards is read in order; switching off stops at once. It starts off on each
+// launch: browsers only play sound after a click.
+const readAloud = (() => {
+  // `run` changes on every stop, so a reading loop from before a stop can never carry on after it.
+  let on = false, from = null, queue = [], playing = false, run = 0;
+  let context, stream, sources = [], spoken = new Set();
+  const answered = () => (snapshot.secretaryChat?.messages ?? []).filter(message => message.state === 'answered' && message.reply);
+  const button = () => byId('secretary-speak');
+  function show() {
+    button().setAttribute('aria-pressed', String(on));
+    button().classList.toggle('active', on);
+    button().title = on ? '朗读中，点一下停止' : '朗读回复';
+  }
+  function stop() {
+    run++;
+    queue = [];
+    stream?.abort(); stream = undefined;
+    for (const source of sources) { try { source.stop(); } catch { /* already ended */ } }
+    sources = [];
+  }
+  class SpeechError extends Error { constructor(message, setup) { super(message); this.setup = setup; } }
+  async function play(id) {
+    context ??= new AudioContext();
+    if (context.state === 'suspended') await context.resume();
+    const controller = new AbortController();
+    stream = controller;
+    const response = await fetch('/v1/secretary/messages/' + encodeURIComponent(id) + '/speech', { signal: controller.signal, headers: { Authorization: 'Bearer ' + token } });
+    if (response.status === 204) return;
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      // A missing or refused key needs him; anything else is this one reply.
+      if (result.error === 'voice_not_configured') throw new SpeechError('先在设置 · 语音里填 MiMo API Key。', true);
+      if ([401, 403].includes(result.upstreamStatus)) throw new SpeechError('MiMo 拒绝了这个 API Key，去设置 · 语音里换一个。', true);
+      throw new SpeechError('这条没念出来：' + (result.detail || result.error || response.status), false);
+    }
+    const rate = Number(/rate=(\d+)/.exec(response.headers.get('content-type') || '')?.[1] || 24000);
+    const reader = response.body.getReader();
+    let at = context.currentTime + 0.05, carry = new Uint8Array(0), lastEnded;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const bytes = new Uint8Array(carry.length + value.length);
+      bytes.set(carry); bytes.set(value, carry.length);
+      const usable = bytes.length - bytes.length % 2;
+      carry = bytes.slice(usable);
+      if (!usable) continue;
+      const samples = new Int16Array(bytes.buffer, 0, usable / 2);
+      const buffer = context.createBuffer(1, samples.length, rate);
+      const channel = buffer.getChannelData(0);
+      for (let i = 0; i < samples.length; i++) channel[i] = samples[i] / 32768;
+      const source = context.createBufferSource();
+      source.buffer = buffer; source.connect(context.destination);
+      at = Math.max(at, context.currentTime);
+      source.start(at); at += buffer.duration;
+      sources.push(source);
+      // Listened for as each piece is scheduled: the last piece may finish before the stream reports its end.
+      lastEnded = new Promise(resolve => { source.onended = () => { sources = sources.filter(item => item !== source); resolve(); }; });
+    }
+    if (lastEnded) await Promise.race([lastEnded, new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }))]);
+  }
+  async function drain() {
+    if (playing) return;
+    playing = true;
+    const mine = run;
+    try {
+      while (on && run === mine && queue.length) {
+        const id = queue.shift();
+        try { await play(id); }
+        catch (error) {
+          if (error.name === 'AbortError' || run !== mine) continue;
+          notice(error.message, true);
+          if (error.setup) { on = false; stop(); show(); }
+        }
+      }
+    } finally {
+      playing = false;
+      // Switched back on while the old loop was winding down: the new queue gets its own loop.
+      if (on && queue.length) void drain();
+    }
+  }
+  return {
+    get on() { return on; },
+    /** Speech was switched off at its source: stop now and leave the speaker off. */
+    disable() { if (on) { on = false; stop(); } show(); },
+    toggle() {
+      if (!on && !snapshot.voice?.configured) { location.hash = '#/settings/voice'; notice('先填 MiMo API Key，再打开朗读。', true); return; }
+      on = !on;
+      if (on) { context ??= new AudioContext(); void context.resume(); from = Math.max(0, ...answered().map(message => message.answeredAt ?? 0)); }
+      else stop();
+      show();
+    },
+    queueNew() {
+      show();
+      if (!on) return;
+      // Only replies that arrive after switching on are read.
+      if (from === null) { from = Math.max(0, ...answered().map(message => message.answeredAt ?? 0)); return; }
+      for (const message of answered()) {
+        if ((message.answeredAt ?? 0) <= from || spoken.has(message.id)) continue;
+        spoken.add(message.id); queue.push(message.id);
+      }
+      void drain();
+    },
+  };
+})();
+byId('secretary-speak').onclick = () => readAloud.toggle();
+
+function renderVoice() {
+  const voice = snapshot.voice;
+  if (!voice) { byId('voice-state').textContent = '语音接口尚未接入。'; byId('voice-form').hidden = true; return; }
+  byId('voice-form').hidden = false;
+  byId('voice-state').textContent = voice.configured ? 'MiMo · ' + voice.voice : '未配置';
+  byId('voice-key').placeholder = voice.configured ? '已保存，留空则不变' : '';
+  byId('voice-key').required = !voice.configured;
+  byId('voice-clear').hidden = !voice.configured;
+  const select = byId('voice-voice');
+  if (select.options.length !== voice.voices.length) select.replaceChildren(...voice.voices.map(name => { const option = node('option', name); option.value = name; return option; }));
+  if (document.activeElement !== select) select.value = voice.voice;
+}
+
+bindForm('voice-form', async () => {
+  const apiKey = byId('voice-key').value.trim();
+  byId('voice-key').value = '';
+  snapshot.voice = await post('/v1/voice', { ...(apiKey ? { apiKey } : {}), voice: byId('voice-voice').value });
+  renderVoice();
+  notice('已保存。', false);
+});
+byId('voice-clear').onclick = () => approve('清除 MiMo API Key？朗读会停用。', async () => {
+  readAloud.disable();
+  snapshot.voice = await post('/v1/voice/clear', {});
+  renderVoice();
 });
 
 const feishuStates = { off: '未绑定', binding: '扫码中', connecting: '连接中', online: '在线', error: '出错' };

@@ -38,6 +38,7 @@
               <textarea id="secretary-text" rows="1" placeholder="跟秘书说，比如：某某项目先停一周，那篇稿子推了吧" maxlength="4000" autocomplete="off"></textarea>
               <div class="composer-bar">
                 <button type="button" id="secretary-attach" class="icon-button" title="添加图片" aria-label="添加图片"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-9 9"/></svg></button>
+                <button type="button" id="secretary-speak" class="icon-button" title="朗读回复" aria-label="朗读回复" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg></button>
                 <input type="file" id="secretary-file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
                 <span class="composer-hint muted">Enter 发送 · Shift+Enter 换行 · 可粘贴截图</span>
                 <button id="secretary-send" class="send-button" aria-label="发送" title="发送"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
@@ -224,7 +225,7 @@
           <nav class="settings-tabs" aria-label="设置分类">
             <a href="#/settings/projects">项目</a><a href="#/settings/content">内容运营</a><a href="#/settings/lab">实验室</a><a href="#/settings/team">团队</a><a href="#/settings/attention">汇报</a>
             <a href="#/settings/agents">Agents</a><a href="#/settings/skills">Skills</a><a href="#/settings/hosts">基础设施</a>
-            <a href="#/settings/channels">渠道账号</a><a href="#/settings/connection" class="connection-tab">本机连接</a>
+            <a href="#/settings/channels">渠道账号</a><a href="#/settings/voice">语音</a><a href="#/settings/connection" class="connection-tab">本机连接</a>
           </nav>
           <div class="settings">
           <section class="card" data-tab="team" hidden><h2>团队管理</h2>
@@ -350,6 +351,14 @@
               <label>公众号账号标识 <input id="wechat-account" required autocomplete="off" spellcheck="false"></label>
               <label>Access Token <input id="wechat-secret" type="password" required autocomplete="off" spellcheck="false"></label>
               <button>保存并授权读取</button>
+            </form>
+          </section>
+          <section class="card" data-tab="voice" hidden><h2>语音</h2>
+            <p id="voice-state" class="muted"></p>
+            <form id="voice-form" class="dialog-form" method="post">
+              <label>MiMo API Key <input id="voice-key" type="password" autocomplete="off" spellcheck="false" maxlength="500"></label>
+              <label>音色 <select id="voice-voice"></select></label>
+              <div class="actions"><button type="button" id="voice-clear" class="secondary" hidden>清除</button><button>保存</button></div>
             </form>
           </section>
           <section class="card" data-tab="connection"><h2>本机连接</h2><button id="disconnect" class="secondary">断开</button></section>
