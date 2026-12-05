@@ -377,6 +377,8 @@ export class SecretaryAgent {
   private toolMessage: { id: string; text: string; origin: string } | undefined;
   /** Pictures of the message the current turn answers. */
   private turnImages: SecretaryImage[] = [];
+  /** Copies of this turn's pictures in the secretary's folder; removed when the turn ends, the database keeps them. */
+  private turnImageFiles: string[] = [];
   private pendingPresentations: Presentation[] = [];
   private operationId: string | undefined;
   private operationStartedAt: number | undefined;
@@ -591,11 +593,9 @@ export class SecretaryAgent {
     if (!rows.length) return [];
     const folder = join(this.workspace(), 'attachments');
     await mkdir(folder, { recursive: true, mode: 0o700 });
-    return Promise.all(rows.map(async row => {
-      const path = join(folder, `${messageId}-${row.position}.${imageExtensions[row.mime]}`);
-      await writeFile(path, row.data, { mode: 0o600 });
-      return path;
-    }));
+    this.turnImageFiles = rows.map(row => join(folder, `${messageId}-${row.position}.${imageExtensions[row.mime]}`));
+    await Promise.all(rows.map((row, index) => writeFile(this.turnImageFiles[index]!, row.data, { mode: 0o600 })));
+    return this.turnImageFiles;
   }
 
   private async turn(prompt: string, signal?: AbortSignal, performed: SecretaryAction[] = [],
@@ -1138,7 +1138,7 @@ export class SecretaryAgent {
 
   relayNext(): Promise<boolean> {
     const row = this.db.prepare(`SELECT j.report_id,j.project_id,j.goal,j.state,j.detail,j.worktree,p.title FROM engineering_delivery j
-      JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE j.owner_id=? AND j.requested_session IS NOT NULL
+      JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE j.owner_id=?
       AND j.relayed_at IS NULL AND j.state IN ('in_review','done','blocked','unknown_start') ORDER BY j.finished_at,j.rowid LIMIT 1`)
       .get(this.ownerId) as { report_id: string; project_id: string; goal: string; state: string; detail: string | null; worktree: string | null; title: string } | undefined;
     if (!row) return Promise.resolve(false);
@@ -1151,7 +1151,9 @@ export class SecretaryAgent {
       : row.state === 'blocked'
       ? `\n（Blocked，工单 ${row.report_id}：照说明告诉他缺什么，向他要。他给了用 revise-work ${row.report_id} --note "他给的"，他说算了用 close-work 或 cancel-work）`
       : '';
-    const text = `研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${plainDetail(row.detail)}${ask}`;
+    // The agent's own account is passed on as written; only a system failure gets a plain explanation.
+    const detail = (row.detail ?? '').includes('下面是 agent 的说明') ? row.detail : plainDetail(row.detail);
+    const text = `研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${detail}${ask}`;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare('UPDATE engineering_delivery SET relayed_at=? WHERE owner_id=? AND report_id=?').run(this.now(), this.ownerId, row.report_id);
@@ -1346,6 +1348,8 @@ export class SecretaryAgent {
       } finally {
         this.toolMessage = undefined;
         this.turnImages = [];
+        await Promise.all(this.turnImageFiles.map(path => rm(path, { force: true }))).catch(() => undefined);
+        this.turnImageFiles = [];
         this.pendingPresentations = [];
       }
     }, false);

@@ -711,7 +711,11 @@ test('Backlog never starts an agent or occupies the project; start moves it to T
   assert.equal(delivery.park({ reportId: other.reportId }), false);
   assert.equal(delivery.start({ reportId: 'missing' }), false);
 
+  // The project changed while the work sat in Backlog; starting it runs under the version he sees now.
+  state.storage.db.prepare("UPDATE projects SET version=version+1 WHERE id='demo'").run();
   assert.deepEqual(delivery.start({ reportId: parked.reportId }), { status: 'queued', reportId: parked.reportId, attempt: 1 });
+  assert.equal(job(state.storage, parked.reportId).project_version,
+    state.storage.db.prepare("SELECT version FROM projects WHERE id='demo'").get().version);
   state.agent = async () => ({ text: '加好了。', sessionId: 'dark' });
   assert.equal(await delivery.next(), true);
   assert.equal(job(state.storage, parked.reportId).state, 'in_review');

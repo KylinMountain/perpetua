@@ -594,7 +594,11 @@ export class EngineeringDelivery {
         AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
       if (!job) return false;
       if (job.attempt_count < job.attempt) {
-        this.db.prepare("UPDATE engineering_delivery SET state='queued' WHERE owner_id=? AND report_id=?").run(this.owner, reportId);
+        const current = this.currentVersion(job.project_id);
+        if (current === undefined) return false;
+        // Parked before it ran: it runs under the project version he is looking at now, not the one it was parked under.
+        this.db.prepare("UPDATE engineering_delivery SET state='queued',project_version=? WHERE owner_id=? AND report_id=?")
+          .run(current, this.owner, reportId);
         return { status: 'queued' as const, reportId, attempt: job.attempt };
       }
       if (!job.employee_id) return false;
@@ -603,18 +607,23 @@ export class EngineeringDelivery {
   }
 
   /** The same job as its next attempt. Callers hold the department transaction. */
-  private requeue(job: Job, note: string | null, summary: string) {
-    const current = this.db.prepare(`SELECT p.version FROM projects p LEFT JOIN project_department d
+  private currentVersion(projectId: string) {
+    const row = this.db.prepare(`SELECT p.version FROM projects p LEFT JOIN project_department d
       ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
-      AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
-    if (!current) return false;
+      AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, projectId);
+    return row ? Number(row.version) : undefined;
+  }
+
+  private requeue(job: Job, note: string | null, summary: string) {
+    const current = this.currentVersion(job.project_id);
+    if (current === undefined) return false;
     this.db.prepare(`INSERT INTO engineering_attempt_history
       SELECT owner_id,report_id,attempt,actual_runtime,coalesce(detail,''),?,checkout,finished_at FROM engineering_delivery
       WHERE owner_id=? AND report_id=?`).run(JSON.stringify({ ...(note ? { revisionNote: note } : {}), from: job.state }), this.owner, job.report_id);
     // He asked for this himself, so the project version he is looking at now is the one the next attempt runs under.
     this.db.prepare(`UPDATE engineering_delivery SET state='queued',attempt=attempt+1,project_version=?,exit_confirmed=0,
       actual_runtime=NULL,worker_pid=NULL,checkout=NULL,finished_at=NULL,relayed_at=NULL,retry_at=NULL,wait_reason=NULL,detail=NULL
-      WHERE owner_id=? AND report_id=?`).run(Number(current.version), this.owner, job.report_id);
+      WHERE owner_id=? AND report_id=?`).run(current, this.owner, job.report_id);
     const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'revise-' + job.report_id + '-' + (job.attempt + 1),
       projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'delivery-' + job.report_id,
       causationId: job.report_id, evidenceRefs: [job.report_id], createdAt: this.now(), urgency: 'digest', summary: headline(summary) });

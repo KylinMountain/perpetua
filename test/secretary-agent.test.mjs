@@ -84,7 +84,7 @@ test('pictures the Owner attaches reach the secretary turn and are saved for pat
   assert.match(said, /他附了 1 张图，先看图再回话。图片文件：/);
   const path = join(workspace, 'attachments', `${id}-1.png`);
   assert.ok(said.includes(path));
-  assert.deepEqual(await readFile(path), png);
+  await assert.rejects(readFile(path), { code: 'ENOENT' }, 'the copy is removed after the turn; the database keeps the picture');
   assert.deepEqual(images.at(-1).map(image => [image.mime, Buffer.from(image.data)]), [['image/png', png]], 'the bytes ride with the prompt');
 });
 
@@ -282,6 +282,14 @@ test('the secretary hands work to 研发部 in the session it picks and relays t
   assert.match(prompts.at(-1), /^\[部门汇报\] 研发部交回：ALPHA（alpha）「把登录修完」完成。登录修好了，测试通过。/);
   assert.doesNotMatch(prompts.at(-1), /验收|review|等他定/);
   assert.equal(secretary.messages().at(-1).reply, 'alpha 的登录修好了，测试也过了。');
+
+  // Patrol work has no requested session and is relayed too; an account that mentions EPERM is passed on as written.
+  const patrolAccount = '「做个首页」做完了，下面是 agent 的说明。\n\n第一次 git status 报 EPERM，换了个目录做完了。';
+  storage.db.prepare("UPDATE engineering_delivery SET requested_session=NULL,state='in_review',detail=?,finished_at=? WHERE project_id='gamma'")
+    .run(patrolAccount, clock.value);
+  assert.equal(await secretary.relayNext(), true);
+  assert.ok(secretary.messages().at(-1).text.includes(patrolAccount));
+  assert.doesNotMatch(secretary.messages().at(-1).text, /macOS 没让 Perpetua/);
 });
 
 test('finished work waits for the 老板 to look; only his own words close it or send it back to the same session', async t => {
