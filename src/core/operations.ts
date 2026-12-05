@@ -39,6 +39,8 @@ export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgen
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const topicTimeoutMs = 10 * 60_000;
+// A careful review reads the draft, its sources and notes, then checks every paragraph; a slow model run can take well over ten minutes.
+const reviewTimeoutMs = 30 * 60_000;
 const writerTimeoutMs = 60 * 60_000;
 const checkIntervalMs = 5_000;
 const signalInput = z.strictObject({
@@ -135,7 +137,7 @@ const runTopicAgent: AgentRun = async (agent, prompt, signal, record, turn) => {
 export const runReviewAgent: AgentRun = async (agent, prompt, signal, record, turn) => {
   const cwd = turn?.cwd ?? await mkdtemp(join(tmpdir(), 'perpetua-review-'));
   return (await runAgentSession({ agent, mode: 'review', cwd, prompt, signal, record,
-    turn: { ...turn, sessionId: turn?.sessionId ?? null }, timeoutMs: topicTimeoutMs }))?.text;
+    turn: { ...turn, sessionId: turn?.sessionId ?? null }, timeoutMs: reviewTimeoutMs }))?.text;
 };
 
 // The writer runs the Owner's own Claude Code, Codex or DSH, all of which read the Owner's skills from
