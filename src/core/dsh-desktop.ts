@@ -40,6 +40,8 @@ export type DshDesktop = {
   // Queue one prompt on an existing session and return the assistant's final text, as the CLI's `final.text`.
   // Images ride in the first prompt as DSH image parts, so an image-capable model sees them directly.
   prompt(sessionId: string, text: string, signal?: AbortSignal, images?: readonly PromptImage[]): Promise<PromptText | PromptNoReply | undefined>;
+  // Whether the session is still working on a turn or has turns queued.
+  running(sessionId: string): Promise<boolean>;
 };
 
 // Every LISTEN socket whose owning process command mentions DeepSeek; the desktop app's API port is among them.
@@ -150,6 +152,10 @@ export async function connectDshDesktop(
     async create(target) {
       const value = await call('session/create', target) as { sessionId: string };
       return value.sessionId;
+    },
+    async running(sessionId) {
+      const state = await call('session/state', { sessionId }) as { running?: boolean; active?: boolean; queue?: unknown[] };
+      return state.running === true || state.active === true || (state.queue?.length ?? 0) > 0;
     },
     async prompt(sessionId, text, signal, images = []) {
       const submit = async (content: string, attached: readonly PromptImage[] = []) => {
