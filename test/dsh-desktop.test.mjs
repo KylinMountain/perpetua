@@ -97,13 +97,16 @@ test('desktop API: a prompt DSH refuses ends the turn instead of leaving it unkn
 
 test('desktop API: running reports a session with a turn in progress or queued', async () => {
   const home = await fakeHome();
-  const states = { idle: { running: false, active: false, queue: [] }, busy: { running: true }, queued: { running: false, queue: [{}] } };
+  // A loaded but idle session is `active` with nothing running or queued, as the app reports a session it has open.
+  const states = { idle: { running: false, active: true, queue: [] }, busy: { running: true }, queued: { running: false, queue: [{}] },
+    unloaded: { running: false, active: false, queue: null } };
   const server = await fakeDsh({
     'session/modelCatalog': () => ({ models: [] }),
     'session/state': ({ request }) => states[request.sessionId],
   });
   const desktop = await connectDshDesktop({ home, discover: async () => [server.address().port] });
-  assert.deepEqual([await desktop.running('idle'), await desktop.running('busy'), await desktop.running('queued')], [false, true, true]);
+  assert.deepEqual([await desktop.running('idle'), await desktop.running('busy'), await desktop.running('queued'), await desktop.running('unloaded')],
+    [false, true, true, false]);
   server.close();
 });
 

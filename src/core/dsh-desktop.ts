@@ -154,8 +154,9 @@ export async function connectDshDesktop(
       return value.sessionId;
     },
     async running(sessionId) {
-      const state = await call('session/state', { sessionId }) as { running?: boolean; active?: boolean; queue?: unknown[] };
-      return state.running === true || state.active === true || (state.queue?.length ?? 0) > 0;
+      // `active` only means the app has the session loaded (any session opened since it started); it is not a turn.
+      const state = await call('session/state', { sessionId }) as { running?: boolean; queue?: unknown[] | null };
+      return state.running === true || (state.queue?.length ?? 0) > 0;
     },
     async prompt(sessionId, text, signal, images = []) {
       const submit = async (content: string, attached: readonly PromptImage[] = []) => {
