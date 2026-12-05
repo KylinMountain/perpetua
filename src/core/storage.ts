@@ -1659,6 +1659,18 @@ const migrations = [
   secretaryTeamMigration,
   workRequestAssignmentMigration,
   workspaceRegistryMigration,
+  // What the Owner said when he asked the writer to revise a draft after reading its review.
+  'ALTER TABLE operations_draft_jobs ADD COLUMN owner_note TEXT;',
+  // The skill the Owner pinned for a step (写稿 / 审稿). No row means the agent picks one from its own list.
+  `
+  CREATE TABLE agent_skills (
+    owner_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    skill TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,role)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

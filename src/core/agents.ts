@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { codexEnvironment, codexQuotaCeiling } from './codex-quota.js';
 import { callDepartments, agentKinds, type AgentKind } from './agent-definitions.js';
 import { callLimits, DepartmentUnavailable, setCallLimit } from './resource-budget.js';
+import { scanSkills } from './skills.js';
 export { agentKinds, type AgentKind } from './agent-definitions.js';
 
 // Which local agent CLI each department step uses, and how much of each agent's subscription quota is left.
@@ -33,6 +34,10 @@ export const agentRoles = {
   lab: { label: '研究与验证', department: 'lab', step: null, supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
 } as const satisfies Record<string, { supported: readonly AgentKind[]; fallback: AgentKind; wired: boolean } & Record<string, unknown>>;
 export type AgentRole = keyof typeof agentRoles;
+
+// Steps where the Owner may pin a skill from ~/.agents/skills. Without one, the agent picks from its own list.
+export const skillRoles = ['operations.writer', 'operations.reviewer'] as const satisfies readonly AgentRole[];
+const skillRequest = z.strictObject({ role: z.enum(skillRoles), skill: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,99}$/i).nullable() });
 
 export const assignmentRequest = z.strictObject({
   role: z.enum(Object.keys(agentRoles) as [AgentRole, ...AgentRole[]]), agent: z.enum(agentKinds).nullable(),
@@ -237,7 +242,7 @@ const readQuota: QuotaReader = (agent, signal) => agent.kind === 'claude' ? clau
   : agent.kind === 'codex' ? codexQuota(agent, signal) : Promise.resolve(undefined);
 
 export type AgentRosterConfig = { bins: Partial<Record<AgentKind, string>>; defaults?: Partial<Record<AgentRole, AgentKind>>;
-  readQuota?: QuotaReader; now?: () => number };
+  readQuota?: QuotaReader; now?: () => number; skills?: string };
 
 const callLimitRequest = z.strictObject({ department: z.enum(callDepartments), dailyLimit: z.number().int().min(0).max(10_000).nullable() });
 
@@ -265,6 +270,27 @@ export class AgentRoster {
   agentFor(role: AgentRole, kind: AgentKind = this.chosen(role)): Agent | undefined {
     const bin = this.config.bins[kind];
     return bin ? { kind, bin } : undefined;
+  }
+
+  /** The skill the Owner pinned for this step, or undefined when the agent picks its own. */
+  skill(role: AgentRole): string | undefined {
+    if (!(skillRoles as readonly string[]).includes(role)) return;
+    const row = this.db.prepare('SELECT skill FROM agent_skills WHERE owner_id=? AND role=?').get(this.ownerId, role);
+    return row ? String(row.skill) : undefined;
+  }
+
+  /** Pins an installed, usable skill for a step, or clears it. Returns false when the skill is not installed. */
+  async setSkill(raw: unknown) {
+    const { role, skill } = skillRequest.parse(raw);
+    if (skill === null) {
+      this.db.prepare('DELETE FROM agent_skills WHERE owner_id=? AND role=?').run(this.ownerId, role);
+      return true;
+    }
+    const installed = (await scanSkills(this.config.skills)).skills.find(item => item.name === skill);
+    if (!installed || installed.problem) return false;
+    this.db.prepare(`INSERT INTO agent_skills VALUES (?,?,?,?)
+      ON CONFLICT(owner_id,role) DO UPDATE SET skill=excluded.skill,updated_at=excluded.updated_at`).run(this.ownerId, role, skill, this.now());
+    return true;
   }
 
   setCallLimit(raw: unknown) {
@@ -329,6 +355,7 @@ export class AgentRoster {
       roles: (Object.keys(agentRoles) as AgentRole[]).map(role => ({
         role, label: agentRoles[role].label, department: agentRoles[role].department, supported: agentRoles[role].supported,
         agent: this.chosen(role), defaultAgent: this.defaultFor(role), wired: agentRoles[role].wired,
+        skillPick: (skillRoles as readonly string[]).includes(role), skill: this.skill(role) ?? null,
       })),
       callLimits: callLimits(this.db, this.ownerId, this.now()),
     };

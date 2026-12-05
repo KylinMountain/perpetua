@@ -358,6 +358,10 @@ export function controlServer(governance: Governance, config: {
         agents().setCallLimit(await body(request));
         return json(response, 200, agents().overview());
       }
+      if (request.method === 'POST' && url.pathname === '/v1/agents/skills') {
+        return await agents().setSkill(await body(request))
+          ? json(response, 200, agents().overview()) : json(response, 409, { error: 'skill_not_installed' });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/agents/assignments') {
         return agents().assign(await body(request))
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });

@@ -211,7 +211,7 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
   - 选题用哪个 agent 在设置里选（见下面的「Agent 设置」）。选题结果记为运营部的 `decision` 汇报，`urgency` 为 `now`。agent 没给出可用结果时，记一份 `blocked` 汇报。
   - 也可以手动触发：`POST /v1/operations/wechat-topics {projectId, day?}`。
 - 写稿：Owner 在秘书页选定选题后（`choose` 指令），运营部用设置里给「写稿」选的 Claude Code、Codex 或 DSH 写稿。
-  - 用的是 Owner 本机的 skill（放在 `~/.agents/skills`：Codex 和 DSH 原生读这个目录，Claude Code 通过 `~/.claude/skills` 里的软链接读到）和浏览器工具，按 `wechat-news-writer` skill 在项目目录的 `drafts/<日期>-<选题>/` 下写稿，产出 `final.md` 和 `final.wx.html`。
+  - 用的是 Owner 本机的 skill（放在 `~/.agents/skills`：Codex 和 DSH 原生读这个目录，Claude Code 通过 `~/.claude/skills` 里的软链接读到）和浏览器工具写稿：Agents 设置里给「写稿」指定了 skill 就用它，没指定就由 agent 自己从 skill 列表里挑。稿件写在项目目录的 `drafts/<日期>-<选题>/` 下写稿，产出 `final.md` 和 `final.wx.html`。
   - 写完报 `result`，失败或没生成 `final.md` 报 `blocked`。都不会发布。
 - Agent 设置：`GET /v1/agents`、`POST /v1/agents/assignments {role, agent|null}`、`POST /v1/agents/quota-refresh`。
   - 可配的步骤：秘书、运营部「选题」「写稿」、研发部「新会话」、实验室「想法验证」。目前每一步都可以选这三个 agent。DSH 没有真浏览器工具，写稿时只能用网页搜索和 HTTP 抓取采集信源，拿不到需要登录或脚本渲染的页面截图。
@@ -227,7 +227,7 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
   - Perpetua 只保存别名、名称和用途说明。地址、用户和密钥仍由 ssh 按 Owner 的配置解析；接口返回的地址只有 `用户@HostName`，不含密钥路径。`PERPETUA_SSH_CONFIG` 可改读取的配置文件。
   - 别名只接受字母、数字和 `._-`，且不能以 `-` 开头，避免被 ssh 当成选项。检查连接跑 `ssh -o BatchMode=yes -o ConnectTimeout=8 -- <别名> 'uname -sm; hostname'`：不弹密码、不改远端，结果（可连接/连不上、主机名和系统，或 ssh 的报错）记在主机上。
   - 目前只登记和检查。之后 agent 可以选在哪台主机上运行，写完的稿子也可以推到某台主机（例如阿里云发布机）上执行发布。
-- 发布到草稿箱：写好的稿件有排版版（`final.wx.html`）时，写稿完成的汇报是一个 `decision`：「推到公众号草稿箱」或「先不发」。只有 Owner 选了推送才会上传。
+- 发布到草稿箱：稿件写完先审一次稿，审完的汇报是一个 `decision`：「按审稿意见改一版」「推到公众号草稿箱」（有排版版 `final.wx.html` 时）或「先不发」。改完不再审稿，再问 Owner 一次。只有 Owner 选了推送才会上传。
   - 每个项目在设置的「部门」卡片里选一台发布主机（`POST /v1/operations/publish-host {projectId, host|null}`），主机必须已登记在「基础设施」里。发布主机的固定 IP 要在公众号接口白名单里，凭据放在那台机器的 `~/.perpetua/wechat.env`（`WECHAT_APP_ID`、`WECHAT_APP_SECRET`，权限 600），不经过 Perpetua。
   - 本机先整理稿件：把 `final.wx.html` 里引用的本地图片和内嵌的 base64 图片拆成文件。公众号正文图片只收 1MB 以内的 PNG/JPEG，超出或其他格式在 macOS 上用 `sips` 转成 JPEG。整理结果连同 `integrations/wechat-publish/wechat_publish.py` 打成 tar，经 `ssh -o BatchMode=yes` 送到发布主机的 `~/.perpetua/publish/<稿件>/` 并运行。
   - 脚本只用 Python 标准库：`stable_token` 取 token（不会让同一账号其他工具的 token 失效），`media/uploadimg` 上传正文图片并替换地址，`material/add_material` 上传封面（默认第一张图），最后 `draft/add` 新建草稿。只进草稿箱，不群发；群发仍由 Owner 在公众号后台操作。

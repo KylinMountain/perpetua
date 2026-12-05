@@ -4,8 +4,11 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { AgentRoster } from '../dist/core/agents.js';
+import { contentReviewPrompt } from '../dist/core/content-review.js';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
+import { writerPrompt } from '../dist/core/operations.js';
 import { scanSkills, skillFrontmatter } from '../dist/core/skills.js';
 import { Storage } from '../dist/core/storage.js';
 
@@ -72,4 +75,42 @@ test('skills are scanned over the control API', async t => {
   t.after(() => bare.close());
   const response = await fetch('http://127.0.0.1:' + bare.address().port + '/v1/skills', { headers });
   assert.deepEqual([response.status, (await response.json()).error], [404, 'skills_unavailable']);
+});
+
+test('写稿 and 审稿 can pin an installed skill over the control API, and the prompts name it', async t => {
+  const directory = await home(t);
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const kernel = new Governance(storage);
+  const roster = new AgentRoster(storage.db, 'owner', { bins: {}, skills: directory });
+  const server = controlServer(kernel, { ownerId: 'owner', token: 'loopback-skills', agents: roster });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const post = (role, skill) => fetch('http://127.0.0.1:' + server.address().port + '/v1/agents/skills', { method: 'POST',
+    headers: { Authorization: 'Bearer loopback-skills', 'Content-Type': 'application/json' }, body: JSON.stringify({ role, skill }) });
+  const pinned = role => roster.overview().roles.find(item => item.role === role);
+  assert.deepEqual([pinned('operations.writer').skillPick, pinned('operations.writer').skill], [true, null], 'by default the agent picks');
+  assert.equal(pinned('operations.topics').skillPick, false);
+
+  const saved = await post('operations.writer', 'tech-essay-writer');
+  assert.equal(saved.status, 200);
+  assert.equal((await saved.json()).roles.find(item => item.role === 'operations.writer').skill, 'tech-essay-writer');
+  assert.equal(roster.skill('operations.writer'), 'tech-essay-writer');
+  assert.equal((await post('operations.reviewer', 'archify')).status, 200);
+  for (const [role, skill] of [['operations.writer', 'missing'], ['operations.writer', 'no-manifest'], ['operations.writer', 'bare']]) {
+    const refused = await post(role, skill);
+    assert.deepEqual([refused.status, (await refused.json()).error], [409, 'skill_not_installed'], skill);
+  }
+  assert.equal((await post('operations.topics', 'archify')).status, 400, 'only 写稿 and 审稿 take a skill');
+  assert.equal(roster.skill('operations.writer'), 'tech-essay-writer', 'a refused choice keeps the old one');
+
+  assert.match(writerPrompt({ title: '题', angle: '角度', urls: [] }, roster.skill('operations.writer')), /请用 tech-essay-writer skill 写一篇公众号文章/);
+  assert.match(writerPrompt({ title: '题', angle: '角度', urls: [] }), /请用你认为合适的写作 skill/);
+  const frozen = { packageDigest: 'a'.repeat(64) };
+  assert.match(contentReviewPrompt(frozen, undefined, roster.skill('operations.reviewer')), /用 archify skill，写一份给 Owner 看的完整审稿报告/);
+  assert.match(contentReviewPrompt(frozen), /用你认为合适的审稿 skill/);
+
+  assert.equal((await post('operations.writer', null)).status, 200);
+  assert.equal(roster.skill('operations.writer'), undefined, 'clearing lets the agent pick again');
 });

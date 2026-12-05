@@ -216,7 +216,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 工程完成后写稿：work 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 验收：./perpetua review 工单id pass --shown 展示id，或 review 工单id return --shown 展示id --note "他说的理由"。展示id从context/decisions.md中已向Owner展示的版本取，不能临时查询新版代替旧问答。
 - 单独核查：qa 工单id --attempt 轮次 [--employee QAid]；review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
-- 续办与取消：resume-work 工单id --attempt 轮次 --runtime 工具；confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
+- 续办与取消：resume-work 工单id --attempt 轮次 --runtime 工具；confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；Owner 明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
 - 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria、maxUnits、maxAttempts、deadline、reviewAt，必要时mode与prototype。先读idea-detail和实验室授权，不猜新的权限或追加预算。
 - 实验室预算：lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只办理Owner明确给出的配置。
@@ -239,6 +239,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   3. 用 work 派出去。--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
   4. 告诉他交给了研发部、在哪个会话里做、在主目录还是独立工作区（work 的输出里有）。做完研发部会汇报，你再转告他。
 - 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
+- 运营部汇报公众号稿件「审完了」或「改好了」：用一两句话说审稿报告最要紧的几条（全文在文章页），问他「按意见改一版，还是推到草稿箱？」。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
 - 运营部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
 - 运营部汇报写稿「执行结果无法确认」：不要自己重试。告诉他哪篇卡住了、稿件目录在哪，请他看一眼写稿是不是已经停了；他说停了，再用 retry-draft 稿件id --checked。
 - 给他看选题：一轮的候选全部列出来，每个一句角度，推荐的标上「推荐」并说为什么；没写成候选的收录也说一句一共几条、为什么没选。不要只给推荐的那几个。
@@ -852,6 +853,14 @@ export class SecretaryAgent {
       if (result.status === 'denied') return fail(result.reason);
       performed.push({ type: 'idea',text: words,label: '记下想法：' + words,status: 'done' });
       return { ok: true, output: `已经记下，未启动研究。ideaId=${result.ideaId}，version=${result.version}` };
+    }
+    if (name === 'revise-draft') {
+      if (!this.config.operations) return fail('内容运营办理入口还没有接上。');
+      const draftId = positional[0];
+      if (!draftId) return fail('需要稿件 id，在运营部汇报的证据里。');
+      return this.config.operations.reviseDraft({ draftId, ...(text('note') ? { note: text('note') } : {}) })
+        ? { ok: true, output: '已交给原写稿员工按审稿意见改一版，改完直接拿给他看，不再审稿。' }
+        : fail('这篇现在不能改：可能还在写或在审、已推到草稿箱、已取消，或者还没有审稿报告（没有报告时要带上他说的改法 --note）。');
     }
     if (name === 'retry-draft') {
       if (!this.config.operations) return fail('内容运营办理入口还没有接上。');

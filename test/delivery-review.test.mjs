@@ -11,9 +11,7 @@ import { Operations } from '../dist/core/operations.js';
 import { freezeContent } from '../dist/core/content-review.js';
 import { IdeaExploration, PrototypeNotStarted } from '../dist/core/idea-exploration.js';
 
-const result = frozen => JSON.stringify({ version:1,packageDigest:frozen.packageDigest,standardsDigest:frozen.standardsDigest,
-  verdict:'pass',summary:'核对来源与冻结稿件',checks:Object.keys(frozen.standards.criteria).map(criterion => ({criterion,status:'pass',detail:'已核对'})),
-  claims:[{claim:'已完成研发验收',sourceId:frozen.sources[0].id,quote:frozen.sources[0].text.slice(0,40)}],issues:[] });
+const result = frozen => '## 审稿报告\n\n核对了来源 ' + frozen.sources[0].id + ' 与冻结稿件 ' + frozen.packageDigest.slice(0,12) + '。';
 
 async function fixture(t,options={}) {
   const root = await mkdtemp(join(tmpdir(),'perpetua-named-review-'));
