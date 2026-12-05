@@ -22,7 +22,7 @@
       <p>部门</p>
       <a href="#/dev"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>研发部 <span id="dev-count" hidden></span></a>
       <a href="#/ops"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>运营部 <span id="ops-count" hidden></span></a>
-      <a class="sub-link" href="#/topics">选题 <span class="badge" id="topics-count" hidden></span></a>
+      <a class="sub-link" href="#/topics"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 0-3.6 10.8c.7.5 1.1 1.3 1.1 2.2h5c0-.9.4-1.7 1.1-2.2A6 6 0 0 0 12 3Z"/></svg>选题 <span class="badge" id="topics-count" hidden></span></a>
       <a href="#/lab"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6M10 3v6l-5.5 9.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3"/><path d="M7.5 15h9"/></svg>实验室 <span id="lab-count" hidden></span></a>
       <a class="settings-link" href="#/settings"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>设置</a>
     </nav>
@@ -32,10 +32,16 @@
         <div class="primary conversation">
           <div id="secretary-feed" class="feed"></div>
           <div class="compose-area">
-            <form id="secretary-form" class="card composer" method="post">
+            <form id="secretary-form" class="card composer chat-composer" method="post">
+              <div id="secretary-images" class="composer-images" hidden></div>
               <label class="sr-only" for="secretary-text">跟秘书说</label>
-              <input id="secretary-text" placeholder="跟秘书说，比如：某某项目先停一周，那篇稿子推了吧" maxlength="4000" autocomplete="off">
-              <button>发送</button>
+              <textarea id="secretary-text" rows="1" placeholder="跟秘书说，比如：某某项目先停一周，那篇稿子推了吧" maxlength="4000" autocomplete="off"></textarea>
+              <div class="composer-bar">
+                <button type="button" id="secretary-attach" class="icon-button" title="添加图片" aria-label="添加图片"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-9 9"/></svg></button>
+                <input type="file" id="secretary-file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+                <span class="composer-hint muted">Enter 发送 · Shift+Enter 换行 · 可粘贴截图</span>
+                <button id="secretary-send" class="send-button" aria-label="发送" title="发送"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+              </div>
             </form>
           </div>
         </div>
@@ -50,7 +56,7 @@
       </div>
       <div class="route" id="employees" hidden>
         <div class="primary">
-          <section class="card"><h2>成员工单</h2><p class="muted">查看具名牵头人的工作与验收记录。<a href="#/settings/team">管理团队与成员</a></p><div id="team-list"></div></section>
+          <section class="card"><h2>成员工单</h2><p class="muted">查看具名牵头人的工作记录。<a href="#/settings/team">管理团队与成员</a></p><div id="team-list"></div></section>
           <section class="card" id="employee-detail" hidden>
             <h2 id="employee-title"></h2><p id="employee-description"></p>
             <div id="employee-workspace-summary" class="workspace-summary"></div>
@@ -59,7 +65,7 @@
             <section id="employee-transfer-work" class="work-panel"></section>
           </section>
         </div>
-        <aside><section><h2>协作与续办</h2><p class="muted">可跟秘书说清楚原工单、续办工具或交接对象；执行仍沿用该工单的权限与验收范围。</p><a href="#/secretary">与秘书对话</a></section><section id="employee-memory-panel" hidden><h2>成员经验</h2><p class="muted">经验按项目范围使用，不代表项目授权。</p><div id="employee-memory-list"></div></section></aside>
+        <aside><section><h2>协作与续办</h2><p class="muted">可跟秘书说清楚原工单、续办工具或交接对象；执行仍沿用该工单的权限。</p><a href="#/secretary">与秘书对话</a></section><section id="employee-memory-panel" hidden><h2>成员经验</h2><p class="muted">经验按项目范围使用，不代表项目授权。</p><div id="employee-memory-list"></div></section></aside>
       </div>
       <div class="route" id="dev" hidden>
         <div class="primary">
@@ -71,18 +77,11 @@
             <details id="quiet-projects" hidden><summary id="quiet-summary"></summary><div id="quiet-list"></div></details>
           </section>
           <details id="engineering-setup-panel" class="card work-panel" hidden>
-            <summary>设置工程目标与验收</summary>
+            <summary>设置工程目标</summary>
             <form id="engineering-setup" class="dialog-form" method="post">
               <label>项目 <select id="engineering-project" required></select></label>
               <label>本次目标 <textarea id="engineering-goal" rows="3" maxlength="500" required></textarea></label>
-              <label>验收测试路径 <input id="engineering-check" maxlength="240" placeholder="如 test/acceptance.test.mjs" spellcheck="false"></label>
-              <p class="muted">测试必须已存在于项目内，使用 Node 测试运行器。未设置测试时，产物会标记为待验证。</p>
-              <label>推进方式 <select id="engineering-mode"><option value="once">执行一次</option><option value="bounded">失败后在原目标内修复</option></select></label>
-              <div id="engineering-bounds" class="actions" hidden>
-                <label>最多调用（含首轮） <input id="engineering-attempts" type="number" min="2" max="10" value="3" required></label>
-                <label>授权有效期（小时） <input id="engineering-hours" type="number" min="1" max="168" value="24" required></label>
-              </div>
-              <p class="muted">提交后生成秘书确认卡。确认后按此范围推进；测试通过、授权过期或次数用尽时停止。</p>
+              <p class="muted">确认后 agent 做一次，交回说明。</p>
               <button>生成执行确认</button>
             </form>
           </details>
@@ -225,7 +224,7 @@
           <nav class="settings-tabs" aria-label="设置分类">
             <a href="#/settings/projects">项目</a><a href="#/settings/content">内容运营</a><a href="#/settings/lab">实验室</a><a href="#/settings/team">团队</a><a href="#/settings/attention">汇报</a>
             <a href="#/settings/agents">Agents</a><a href="#/settings/skills">Skills</a><a href="#/settings/hosts">基础设施</a>
-            <a href="#/settings/channels">渠道账号</a><a href="#/settings/connection">连接与授权</a>
+            <a href="#/settings/channels">渠道账号</a><a href="#/settings/connection" class="connection-tab">本机连接</a>
           </nav>
           <div class="settings">
           <section class="card" data-tab="team" hidden><h2>团队管理</h2>
@@ -270,9 +269,10 @@
                 <button>添加</button><button type="button" id="root-manual-cancel" class="secondary">取消</button>
               </form>
               <details class="more-settings"><summary>更多设置</summary>
-                <form id="reuse-form" class="path-pick" method="post">
-                  <label>多少天内接着用原来的会话 <input id="reuse-days" type="number" min="0.041666666666666664" max="365" step="any" required></label>
-                  <button>保存</button>
+                <form id="reuse-form" class="inline-setting" method="post">
+                  <label for="reuse-days">会话复用</label>
+                  <span class="inline-value"><input id="reuse-days" type="number" min="0.041666666666666664" max="365" step="any" required> 天</span>
+                  <button class="small">保存</button>
                 </form>
               </details>
             </div>
@@ -286,10 +286,7 @@
               <label>放在哪 <select id="project-workspace-mode"><option value="existing">用我自己的文件夹</option><option value="managed">交给 Perpetua 管理</option></select></label>
               <div id="project-workspace-path-label" class="path-pick"><label>文件夹 <input id="project-workspace-path" maxlength="4096" placeholder="点右边按钮选择，或粘贴完整路径" spellcheck="false"></label><button type="button" id="project-workspace-browse" class="secondary">选择文件夹…</button></div>
               <p id="project-workspace-destination" class="muted"></p>
-              <div id="project-workspace-migration" hidden>
-                <label>现有资料 <select id="project-workspace-migration-mode"><option value="copy">把现有资料复制过去</option><option value="relink">我已经自己搬好了</option></select></label>
-                <p class="muted">原来的文件夹会留着不动。有活正在写这个文件夹时，要等它做完才能换。</p>
-              </div>
+              <p id="project-workspace-migration" class="muted" hidden>保存后把现有资料复制过去，原文件夹留着不动。</p>
               <p id="project-workspace-version" class="muted" role="status"></p>
               <div class="actions"><button id="project-workspace-submit">保存项目目录</button><button type="button" id="project-workspace-reload" class="secondary" hidden>读取当前设置</button><button type="button" id="project-workspace-cancel" class="secondary">取消</button></div>
             </form>
@@ -298,8 +295,8 @@
           <section class="card" data-tab="content"><h2>内容运营</h2>
             <h3>稿件文件夹</h3>
             <div id="content-workspace-list"></div>
-            <h3>公众号草稿用哪台机器上传</h3>
-            <p class="muted">只进草稿箱，不群发。机器 IP 需在公众号接口白名单里，密钥放在它的 <code>~/.perpetua/wechat.env</code>。</p>
+            <h3>草稿上传主机</h3>
+            <p class="muted">仅存草稿 · 主机 IP 需在公众号白名单 · 密钥 <code>~/.perpetua/wechat.env</code></p>
             <div id="publish-hosts"></div>
           </section>
           <section class="card" data-tab="lab"><h2>实验室</h2>

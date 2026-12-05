@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { DepartmentReport, ProjectDirective, ProjectScope } from './domain.js';
 import { attentionCount, formatter, isQuiet, localTime } from './owner-attention.js';
 import type { AttentionPolicy } from './owner-attention.js';
+import { issueView } from './issue-status.js';
 
 const defaultMorning = 8 * 60 + 30;
 const defaultEvening = 21 * 60;
@@ -135,7 +136,12 @@ export function topicRounds(db: DatabaseSync, ownerId: string, now: number, limi
     FROM department_reports r JOIN projects p ON p.owner_id=r.owner_id AND p.id=r.project_id
     WHERE r.owner_id=? AND r.department='operations' AND r.fact_key LIKE 'wechat-topics-%' AND r.superseded_at IS NULL
     ORDER BY r.sequence DESC LIMIT ?`).all(ownerId, limit) as unknown as (ReportRow & { chosen_option: string | null })[])
-    .map(row => ({ ...reportView(row, now), chosenOptionId: row.chosen_option ?? null }));
+    .map(row => {
+      const view = reportView(row, now);
+      // Candidates not chosen yet are 运营部 Backlog; a chosen topic's status is its draft's.
+      return { ...view, chosenOptionId: row.chosen_option ?? null,
+        ...(view.state === 'open' ? issueView('backlog', '选题候选，待你选') : view.state === 'expired' ? issueView('cancelled', '过期没选') : {}) };
+    });
 }
 
 export function departmentReports(db: DatabaseSync, ownerId: string, after: number, limit: number, now: number) {

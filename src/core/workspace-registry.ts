@@ -495,8 +495,6 @@ export class WorkspaceRegistry {
     collect('department_call',`SELECT id FROM department_calls WHERE owner_id=? AND project_id=? AND state='held'`);
     collect('engineering',`SELECT report_id AS id FROM engineering_delivery WHERE owner_id=? AND project_id=?
       AND (state IN ('queued','running','interrupted','awaiting_worker','awaiting_resource','draining') OR (attempt_count>0 AND exit_confirmed=0))`);
-    collect('qa',`SELECT q.request_id AS id FROM engineering_qa_requests q JOIN engineering_delivery d ON d.owner_id=q.owner_id AND d.report_id=q.report_id
-      WHERE q.owner_id=? AND d.project_id=? AND q.state IN ('queued','running','draining','unknown')`);
     collect('content',`SELECT d.directive_id AS id FROM operations_drafts d LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
       LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
       WHERE d.owner_id=? AND d.project_id=? AND (d.state='writing' OR j.state IN ('pending','running','waiting') OR a.exit_confirmed=0)`);

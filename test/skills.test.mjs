@@ -108,7 +108,7 @@ test('写稿 and 审稿 can pin an installed skill over the control API, and the
   assert.match(writerPrompt({ title: '题', angle: '角度', urls: [] }, roster.skill('operations.writer')), /请用 tech-essay-writer skill 写一篇公众号文章/);
   assert.match(writerPrompt({ title: '题', angle: '角度', urls: [] }), /请用你认为合适的写作 skill/);
   const frozen = { packageDigest: 'a'.repeat(64) };
-  assert.match(contentReviewPrompt(frozen, undefined, roster.skill('operations.reviewer')), /用 archify skill，写一份给 Owner 看的完整审稿报告/);
+  assert.match(contentReviewPrompt(frozen, undefined, roster.skill('operations.reviewer')), /用 archify skill，写一份给老板看的完整审稿报告/);
   assert.match(contentReviewPrompt(frozen), /用你认为合适的审稿 skill/);
 
   assert.equal((await post('operations.writer', null)).status, 200);

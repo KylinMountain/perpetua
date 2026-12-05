@@ -370,6 +370,21 @@ test('a Git-backed content project stores private prompts and inputs outside its
   assert.equal(f.registry.readArtifact(output.id).content,'finished');
 });
 
+test('a content call whose agent process exited ends failed; one that may still run stays unknown and blocks the folder',async t=>{
+  const f=await fixture(t),root=await f.project('exit-content','content'),editor=f.person('editor');
+  const call=(id,invoke)=>preservedAgentCall({registry:f.registry,
+    session:{operationId:id,employeeId:editor,scopeKind:'project',projectId:'exit-content',taskRef:'review:'+id,executionRef:id,
+      attempt:1,backend:'codex',cwd:root,contextDigest:hash(id)},
+    relativePath:'review-history/'+id,prompt:'Review.',input:{},admit:run=>run(()=>{}),invoke});
+  const exited=Object.defineProperty(new Error('Command failed: agent exited 1'),'processExited',{value:true});
+  await assert.rejects(call('exited',async()=>{throw exited;}),/Command failed/);
+  assert.equal(f.registry.sessions({taskRef:'review:exited'})[0].state,'available');
+  assert.equal(f.registry.pendingProject('exit-content').length,0,'an exited agent does not hold the folder');
+  await assert.rejects(call('lost',async()=>{throw new Error('connection to the agent was lost');}),/lost/);
+  assert.equal(f.registry.sessions({taskRef:'review:lost'})[0].state,'unknown');
+  assert.deepEqual(f.registry.pendingProject('exit-content').map(item=>item.kind),['session']);
+});
+
 test('filtered material listings do not eagerly hash content, but explicit reads verify the stored digest',async t=>{
   const f=await fixture(t);await f.project('first');await f.project('second');
   const first=f.registry.saveArtifact({operationId:'first-artifact',projectId:'first',storage:'registry',

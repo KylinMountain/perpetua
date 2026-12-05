@@ -12,30 +12,30 @@ const usage = `./perpetua 命令
   projects                         所有项目：id、状态、部门、目录、分支、最近汇报
   sessions 项目id                   这个项目最近的 Claude Code / Codex / DSH 会话：工具、会话 id、标题、时间
   team                             员工、岗位、部门团队与在办工单
-  decisions                        待决事项及已向 Owner 展示的固定版本
+  decisions                        待决事项及已向老板展示的固定版本
   work 项目id --goal "要做的事" (--resume 工具:会话id | --new [工具]) [--worktree | --main]
                                    交给研发部，立刻开干。工具是 claude、codex 或 dsh。
                                    --resume 在那个会话所在的目录接着做；--new 时主目录干净、在主分支、
                                    没人在用就在主目录做，否则从主分支开独立工作区和分支。
                                    --worktree / --main 强制其中一种
-                                   可加 --employee 员工id 或 --team 团队id，--check 验收测试路径、--qa QAid
+                                   可加 --employee 员工id 或 --team 团队id
                                    --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]
-                                   --max-attempts N --hours H 在相同目标与验收范围内有限续办
+                                   加 --backlog 只记下不开工（Backlog）
+                                   做完是 In Review：他说没问题用 close-work，要改用 revise-work；缺东西是 Blocked
   jobs [项目id]                     研发部的工单和进度，每行开头是工单 id
   work-requests [项目id]            通用工单、牵头人、分配版本及可移交状态
   transfer-work-request 工单id --project 项目id --version N (--employee 员工id | --team 团队id) --note "原因"
-                                   Owner 明确指定接手人后移交；在途或未知执行先核对，不扩大原授权
-  review 工单id pass               他说验收通过
-  review 工单id return --note "理由"  他说退回修改，带上他的理由
-                                   --shown 展示id 绑定他实际看到的版本
-  qa 工单id --attempt N [--employee QAid] [--digest 产物摘要]  独立复验
-  resume-work 工单id --attempt N --runtime 工具  由原员工续办退回的工单
+                                   老板明确指定接手人后移交；在途或未知执行先核对，不扩大原授权
+  close-work 工单id                 In Review 或 Blocked 的工单，他说没问题：Done
+  revise-work 工单id --note "他的原话"  他要改或补上了缺的：同一工单在原会话、原工作区接着做（Todo）
+  park-work 工单id                  先放着（Backlog）：还没开工的、In Review 或 Blocked 的
+  start-work 工单id                 Backlog 的工单开工（Todo）
   confirm-stopped 工单id --attempt N  已经确认原 worker 退出后核对恢复
   cancel-work 工单id --attempt N --note "原因"  取消这一份交付
   handoff 工单id --project 运营项目id [--employee 编辑id]  交接工程材料
   review-draft 稿件id [--employee 审稿id] [--digest 材料摘要]  独立审稿
   cancel-draft 稿件id --note "原因"   取消文章及其在途工作
-  retry-draft 稿件id [--checked]     卡住的稿子接着走：用已经写好的去审稿，不重写；--checked 只在 Owner 说写稿已停时用
+  retry-draft 稿件id [--checked]     卡住的稿子接着走：用已经写好的去审稿，不重写；--checked 只在老板说写稿已停时用
   confirm-draft-stopped 稿件id       核实取消的写稿进程已退出
   publication 项目id 发布id          看一条等他审批的模拟发布的稿子
   publish 项目id 发布id approve|cancel  他说批准或打回这条模拟发布
@@ -51,9 +51,8 @@ const usage = `./perpetua 命令
   ideas                            想法、研究进度与实验室额度
   idea-detail 想法id                有版本的研究报告、来源、未知与在途执行
   lab-config --spec JSON            设置已授权实验室项目的周预算和并发
-  research 想法id --spec JSON        范围、验收、调用上限、期限明确的研究或原型验证
+  research 想法id --spec JSON        问题、标准、调用上限、期限明确的研究或原型验证；结论直接交给老板
   idea-decide 想法id --spec JSON [--shown 展示id]  暂存、放弃、条件恢复或转入已建立的下游
-  idea-review 想法id --spec JSON --shown 展示id  Owner 验收指定研究版本
   idea-observe 想法id --spec JSON    记录新证据及满足的重访条件
   idea-reconcile 想法id --spec JSON  核对未知执行已停止、证据与实际用量
   quiet 22:00 08:00 | quiet off     设或取消免打扰时段`;

@@ -15,7 +15,7 @@ const exec = promisify(execFile);
 export type PreviousEngineeringAttempt = {
   sourceRef: string;
   attempt: number; agent: string; sessionId: string | null; resultingSessionId: string | null;
-  state: string; evidence: unknown;
+  state: string;
 };
 
 async function git(workspace: string, args: string[], signal?: AbortSignal) {
@@ -89,13 +89,13 @@ export async function engineeringArtifactDigest(workspace: string, signal?: Abor
         if (['.git', 'node_modules'].includes(entry.name) || /\.(sqlite|db)(-wal|-shm)?$/.test(entry.name)) continue;
         const name = join(directory, entry.name);
         if (entry.isDirectory()) await walk(name); else names.push(name);
-        if (names.length > 20_000) throw new Error('交付文件过多，无法冻结验收版本');
+        if (names.length > 20_000) throw new Error('交付文件过多，无法记录交付版本');
       }
     };
     await walk('');
     names.sort();
   }
-  if (names.length > 20_000) throw new Error('交付文件过多，无法冻结验收版本');
+  if (names.length > 20_000) throw new Error('交付文件过多，无法记录交付版本');
   hash.update((await git(workspace, ['rev-parse', '--verify', 'HEAD'], signal)) ?? 'no-commit');
   let bytes = 0;
   for (const name of names) {
@@ -108,7 +108,7 @@ export async function engineeringArtifactDigest(workspace: string, signal?: Abor
     if (info.isSymbolicLink()) hash.update(await readlink(path));
     else if (info.isFile()) {
       bytes += info.size;
-      if (bytes > 512 * 1024 * 1024 || info.size > 64 * 1024 * 1024) throw new Error('交付文件超过验收快照大小限制');
+      if (bytes > 512 * 1024 * 1024 || info.size > 64 * 1024 * 1024) throw new Error('交付文件超过交付快照大小限制');
       hash.update(createHash('sha256').update(await readFile(path)).digest());
     } else if (info.isDirectory()) hash.update((await git(path, ['rev-parse', '--verify', 'HEAD'], signal)) ?? 'directory');
     else throw new Error('交付包含无法冻结的特殊文件');
@@ -134,12 +134,12 @@ export function engineeringArtifactDigestSync(workspace:string, excludedPaths:st
         if(['.git','node_modules'].includes(entry.name) || /\.(sqlite|db)(-wal|-shm)?$/.test(entry.name)) continue;
         const name=join(directory,entry.name);
         if(entry.isDirectory()) walk(name); else names.push(name);
-        if(names.length>20_000) throw new Error('交付文件过多，无法冻结验收版本');
+        if(names.length>20_000) throw new Error('交付文件过多，无法记录交付版本');
       }
     };
     walk(''); names.sort();
   }
-  if(names.length>20_000) throw new Error('交付文件过多，无法冻结验收版本');
+  if(names.length>20_000) throw new Error('交付文件过多，无法记录交付版本');
   hash.update(git(['rev-parse','--verify','HEAD']) ?? 'no-commit');
   let bytes=0;
   for(const name of names) {
@@ -152,7 +152,7 @@ export function engineeringArtifactDigestSync(workspace:string, excludedPaths:st
     if(info.isSymbolicLink()) hash.update(readlinkSync(path));
     else if(info.isFile()) {
       bytes+=info.size;
-      if(bytes>512*1024*1024 || info.size>64*1024*1024) throw new Error('交付文件超过验收快照大小限制');
+      if(bytes>512*1024*1024 || info.size>64*1024*1024) throw new Error('交付文件超过交付快照大小限制');
       hash.update(createHash('sha256').update(readFileSync(path)).digest());
     } else if(info.isDirectory()) {
       try { hash.update(execFileSync('git',['--no-optional-locks','-C',path,'rev-parse','--verify','HEAD'],{encoding:'utf8',timeout:10_000,stdio:['ignore','pipe','pipe']}).trim()); }

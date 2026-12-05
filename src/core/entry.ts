@@ -3,7 +3,6 @@ import { EmployeeTeam } from './employee-team.js';
 import { WorkspaceRegistry } from './workspace-registry.js';
 import { IdeaExploration, PrototypeNotStarted, type PrototypeBridge } from './idea-exploration.js';
 import { RootProjects } from './project-roots.js';
-import { continuationWindowMs } from './engineering-limits.js';
 import { ZodError } from 'zod';
 import { randomBytes } from 'node:crypto';
 
@@ -206,7 +205,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
     };
     const rootProjects = new RootProjects(governance, ownerId, discover);
     const delivery = new EngineeringDelivery(storage.db, governance, ownerId, kind => agents.agentFor('engineering', kind), checkQuota,
-      undefined, undefined, undefined, { workspaces:workspaceRegistry, discover: ownWorkspaces, defaultRuntime: () => agents.chosen('engineering'),
+      undefined, undefined, { workspaces:workspaceRegistry, discover: ownWorkspaces, defaultRuntime: () => agents.chosen('engineering'),
         defaultWriterRuntime: () => agents.chosen('operations.writer'), agentFor: kind => {
         const bin = agentBins[kind];
         return bin ? { kind, bin } : undefined;
@@ -219,14 +218,11 @@ async function start(path: string, port: number, ownerId: string, token: string,
           WHERE owner_id=? AND id=? AND stopped_at IS NULL AND finished_at IS NULL AND deadline>?`)
           .get(ownerId,request.explorationId,Date.now());
         if (!parentCurrent()) throw new PrototypeNotStarted('prototype_parent_stopped');
-        // Engineering continuations are capped at a week; a longer exploration keeps its own deadline.
-        const expiresAt = Math.min(request.deadline, Date.now() + continuationWindowMs - 60_000);
         let result: Awaited<ReturnType<typeof delivery.dispatch>>;
         try {
           result = await delivery.dispatch({ projectId: request.scope.projectId, goal: request.scope.goal,
-            ...(request.scope.employeeId ? { employeeId: request.scope.employeeId } : {}), check: request.scope.check,
-            operationId: request.operationId, correlationId: request.explorationId,parentExplorationId:request.explorationId, requireOwnerReview: false,
-            ...(request.scope.maxUnits > 1 ? { continuation: { maxAttempts: Math.min(10,request.scope.maxUnits), expiresAt } } : {}),
+            ...(request.scope.employeeId ? { employeeId: request.scope.employeeId } : {}),
+            operationId: request.operationId, correlationId: request.explorationId,parentExplorationId:request.explorationId,
             session: { mode: 'new' }, workspace: 'worktree' });
         } catch (error) {
           // Input validation rejects the request before any engineering work exists.
@@ -254,11 +250,11 @@ async function start(path: string, port: number, ownerId: string, token: string,
         const state = String(job.state);
         const completed = state === 'done', cancelled = state === 'cancelled';
         return { state: completed ? 'completed' : cancelled ? 'cancelled' : ['unknown_start','interrupted','draining'].includes(state) ? 'unknown'
-          : ['running','awaiting_worker','review'].includes(state) ? 'running' : ['queued','awaiting_resource'].includes(state) ? 'queued' : 'failed',
+          : ['running','awaiting_worker'].includes(state) ? 'running' : ['queued','awaiting_resource'].includes(state) ? 'queued' : 'failed',
           usedUnits: Number(job.attempt_count), reason: job.detail == null ? undefined : String(job.detail),
           processStopped: Boolean(job.exit_confirmed),
           evidence: { reportId, attempt: Number(job.attempt), state, artifactDigest: job.artifact_digest ?? null,
-            check: job.evidence ? JSON.parse(String(job.evidence)) : null, detail: job.detail ?? null } };
+            detail: job.detail ?? null } };
       },
       stop: (owner,reportId,reason) => {
         if (owner !== ownerId) throw new Error('prototype_owner_mismatch');
@@ -275,8 +271,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
       workspace: join(directory, 'secretary'), discover: ownWorkspaces,
       delivery, operations, exploration,
       notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0',
-      dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId),
-      review: input => delivery.reviewVerified(input) });
+      dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId) });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, delivery, rootProjects, exploration,
       ...(process.platform === 'darwin' ? { pickFolder } : {}),
       workspaces:workspaceRegistry,

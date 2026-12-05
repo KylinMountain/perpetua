@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
@@ -16,8 +16,9 @@ import type { Governance } from './governance.js';
 import { dshText } from './agents.js';
 import { draftDigest, localImages, runPublication, type PublishRun } from './wechat-publish.js';
 import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.js';
-import type { WorkspaceRegistry } from './workspace-registry.js';
+import type { SessionUse, WorkspaceRegistry } from './workspace-registry.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from './content-session.js';
+import { draftIssueStatus, ownerHoldDetail, type IssueStatusView } from './issue-status.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
 // a daily schedule turns one day of signals into topic options for the Owner, and an Owner's choice starts a
@@ -71,14 +72,14 @@ export function topicPrompt(when: string, items: ReadingSignal[]) {
     ...(item.title ? { title: item.title } : {}), ...(item.text ? { text: item.text.slice(0, 2_000) } : {}) }));
   return `你负责运营部公众号渠道的「选题」步骤，只出选题，不写稿。
 
-下面是 Owner 在 ${when} 转发、收藏或分享的内容。这些是 Owner 看过并认可的信息源。
+下面是老板在 ${when} 转发、收藏或分享的内容。这些是老板看过并认可的信息源。
 
 ${lines.join('\n')}
 
 要求：
 1. 把值得写成面向中文公众号读者文章的方向都列出来作为候选，不要只挑几个；相近的合并成一个，最多 12 个，至少 2 个。按你推荐的程度排序。
    每个候选写清楚标题和一句话角度（为什么值得写、写给谁）。你最推荐的 1 到 3 个，recommended 写 true，其余写 false。
-   Owner 会看到全部候选，自己决定写哪个，你的推荐只是参考。
+   老板会看到全部候选，自己决定写哪个，你的推荐只是参考。
 2. 每个候选在 basis 中列出它依据的 ref，只能使用上面给出的 ref。
 3. 没变成任何候选的条目，放进 skipped，用一句话写为什么不值得写（例如太浅、重复、离读者太远）。
 4. 可以打开链接或搜索来了解内容。打不开、读不到正文的条目，把 ref 放进 unread。不得编造你没有读到的帖子内容。
@@ -145,9 +146,10 @@ export const runReviewAgent: AgentRun = async (agent, prompt, signal, record, tu
 };
 
 // The writer runs the Owner's own Claude Code, Codex or DSH, all of which read the Owner's skills from
-// ~/.agents/skills. The draft directory is its working directory; the prompt forbids publishing.
+// ~/.agents/skills. It starts in the project folder (turn.cwd) and writes into the article's directory; the prompt
+// names that directory and forbids publishing.
 const runWriter: WriterRun = async (writer, directory, prompt, signal, record, turn) => {
-  return (await runAgentSession({ agent: writer, mode: 'writer', cwd: directory, prompt, signal, record, turn,
+  return (await runAgentSession({ agent: writer, mode: 'writer', cwd: turn?.cwd ?? directory, prompt, signal, record, turn,
     timeoutMs: writerTimeoutMs }))?.text;
 };
 
@@ -163,23 +165,25 @@ function reviewReport(saved: string) {
 }
 
 export function writerPrompt(topic: { title: string; angle: string; urls: string[] }, skill?: string) {
-  return `你是运营部公众号渠道的「写稿」步骤。Owner 已经选定下面的选题，${skill ? `请用 ${skill} skill` : '请用你认为合适的写作 skill'} 写一篇公众号文章。
+  return `你是运营部公众号渠道的「写稿」步骤。老板已经选定下面的选题，${skill ? `请用 ${skill} skill` : '请用你认为合适的写作 skill'} 写一篇公众号文章。
 
 选题：${topic.title}
 角度：${topic.angle}
-依据（Owner 转发或收藏的原始内容）：
+依据（老板转发或收藏的原始内容）：
 ${topic.urls.map(url => '- ' + url).join('\n')}
 
 要求：
 - 当前目录就是本篇的工作区，所有产物都写在这里（sources/、shots/、notes.md、draft.md、final.md）。
 - sources/ 必须保存实际读到的文本来源快照（.md/.txt/.json/.html），标明原始 URL 和读取时间；链接列表不能代替来源正文。独立审稿会核对正文与这些快照。
-- Owner 指定篇幅时按其要求写。平常依照写作 skill 取舍材料，复杂选题写到约 3000 字也合适。证据讲完即可收笔。
+- 老板指定篇幅时按其要求写。平常依照写作 skill 取舍材料，复杂选题写到约 3000 字也合适。证据讲完即可收笔。
 - 写到 final.md 定稿，核对正文长度，并按 skill 的说明生成 final.wx.html。
 - 不要发布，不要推送到公众号，不要修改当前目录以外的文件。
 - 读不到的信源如实写明，不得编造事实。
 - 最后只输出一个 JSON 对象：{"title":"文章标题"}`;
 }
 
+export type DraftSummary = { projectId: string; directiveId: string; reportId: string; optionId: string; state: string; directory: string | null;
+  startedAt: number; finishedAt: number | null; detail: string | null } & IssueStatusView;
 type DraftRow = { directive_id: string; project_id: string; payload: string; report_id: string; day: string; topics: string; workspace: string };
 type DraftAssignment = { author_employee_id:string; reviewer_employee_id:string; author_snapshot:string; reviewer_snapshot:string;
   team_id:string|null; cancellation_state:string; cancel_requested_at:number|null; exit_confirmed:number };
@@ -290,11 +294,6 @@ export class Operations {
       const sourceScope=JSON.parse(String(source.goal));
       try { if (engineeringArtifactDigestSync(this.projectPath(String(source.project_id), String(source.worktree ?? sourceScope.checkout ?? sourceProject.workspace)),JSON.parse(String(source.artifact_exclusions ?? '[]'))) !== source.artifact_digest) return false; }
       catch { return false; }
-      const ownerAccepted = Boolean(this.db.prepare(`SELECT 1 FROM department_reports WHERE owner_id=? AND project_id=? AND report_id=?
-        AND json_extract(body,'$.kind')='result'`).get(this.ownerId,source.project_id,'review-'+reportId+(source.attempt === 1 ? '' : '-'+source.attempt)));
-      const qaAccepted = Boolean(source.artifact_digest && this.db.prepare(`SELECT 1 FROM engineering_qa_requests WHERE owner_id=? AND report_id=? AND attempt=?
-        AND artifact_digest=? AND state='passed' AND employee_id!=?`).get(this.ownerId,reportId,source.attempt,source.artifact_digest,source.employee_id));
-      if (source.owner_review_required ? !ownerAccepted : !qaAccepted && !ownerAccepted) return false;
       const scope = JSON.parse(String(source.goal));
       const planned = scope.editorial?.projectId === projectId && scope.editorial.employeeId === editor.employeeId;
       const approved:EmployeeSnapshot|null = planned && source.editor_snapshot ? JSON.parse(String(source.editor_snapshot)) : null;
@@ -303,7 +302,7 @@ export class Operations {
       if (!editorSnapshot || !reviewerSnapshot) return false;
       const draftId = 'draft-' + randomUUID();
       const material = { reportId,projectId:source.project_id,attempt:source.attempt,artifactDigest:source.artifact_digest,
-        engineerEmployeeId:source.employee_id,engineer:source.name,goal:scope.goal,review:source.detail,check:source.evidence && JSON.parse(String(source.evidence)),
+        engineerEmployeeId:source.employee_id,engineer:source.name,goal:scope.goal,report:source.detail,
         artifact:source.artifact_summary ? JSON.parse(String(source.artifact_summary)) : source.checkout && JSON.parse(String(source.checkout)) };
       const report = this.report(projectId,{ kind:'accepted',factKey:draftId,causationId:reportId,evidenceRefs:[reportId,draftId],
         urgency:'digest',summary:editorSnapshot.name + '接手研发交付「' + material.goal + '」的复盘初稿。' });
@@ -526,9 +525,14 @@ export class Operations {
       if (!choice && !this.editorial(directiveId)) return false;
       // The native result was saved but local task finalization may have been interrupted.
       // Reuse that output and its original directory before considering another invocation.
+      // Writers now start in the project folder, so a turn is matched to this article by the directory its
+      // operation id names; older turns that ran inside the article folder still match by their cwd.
       const currentDirectory = this.projectPath(String(draft.project_id), String(draft.directory));
-      if (draft.detail !== 'missing_final' && sessions.some(session => this.projectPath(String(draft.project_id), session.cwd) === currentDirectory
-        && session.uses.some(use => use.state === 'prepared' || (use.receipt?.outcome === 'completed' && use.receipt.outputRef)))) {
+      const forThisDirectory = ':' + contentDigest(String(draft.directory)).slice(0, 16);
+      const retained = (use: SessionUse) => use.state === 'prepared' || (use.receipt?.outcome === 'completed' && use.receipt.outputRef);
+      if (draft.detail !== 'missing_final' && sessions.some(session => session.uses.some(use => retained(use)
+        && (this.projectPath(String(draft.project_id), session.cwd) === currentDirectory
+          || (use.operationId.startsWith('operations-writer:' + directiveId + ':') && use.operationId.endsWith(forThisDirectory)))))) {
         this.db.prepare("UPDATE operations_draft_jobs SET state='pending',reason='retained_writer_receipt',retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?")
           .run(this.now(), this.ownerId, directiveId);
         return true;
@@ -757,13 +761,7 @@ export class Operations {
         .map(({ result_json, ...row }) => ({ ...row, result: result_json ? JSON.parse(String(result_json)) : null })),
       schedules: this.db.prepare(`SELECT project_id AS projectId,job,minute,last_run_day AS lastRunDay FROM operations_schedules
         WHERE owner_id=? ORDER BY project_id`).all(this.ownerId),
-      // A draft row is stored as failed/pending until its writer starts; its job is what says whether it has failed.
-      drafts: this.db.prepare(`SELECT d.project_id AS projectId,d.directive_id AS directiveId,d.report_id AS reportId,d.option_id AS optionId,
-        CASE WHEN d.state='failed' AND j.stage='write' AND j.state IN ('pending','waiting','running') THEN 'queued' ELSE d.state END AS state,
-        d.directory,d.started_at AS startedAt,d.finished_at AS finishedAt,
-        CASE WHEN d.state='failed' AND d.detail='pending' THEN NULL ELSE d.detail END AS detail
-        FROM operations_drafts d LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
-        WHERE d.owner_id=? ORDER BY d.started_at DESC LIMIT 20`).all(this.ownerId),
+      drafts: this.drafts(),
       publishHosts: this.db.prepare(`SELECT project_id AS projectId,host FROM operations_publish_hosts WHERE owner_id=?
         ORDER BY project_id`).all(this.ownerId),
       publications: this.db.prepare(`SELECT draft_id AS draftId,project_id AS projectId,report_id AS reportId,state,host,media_id AS mediaId,
@@ -776,6 +774,25 @@ export class Operations {
           return { ...row, phase, publicArticle,...this.channelActor('upload',String(row.draftId)) };
         }),
     };
+  }
+
+  /** Recent drafts, each with the Multica status the 老板 sees and the step it is on. */
+  drafts(limit = 20): DraftSummary[] {
+    // A draft row is stored as failed/pending until its writer starts; its job is what says whether it has failed.
+    return this.db.prepare(`SELECT d.project_id AS projectId,d.directive_id AS directiveId,d.report_id AS reportId,d.option_id AS optionId,
+      CASE WHEN d.state='failed' AND j.stage='write' AND j.state IN ('pending','waiting','running') THEN 'queued' ELSE d.state END AS state,
+      d.directory,d.started_at AS startedAt,d.finished_at AS finishedAt,
+      CASE WHEN d.state='failed' AND d.detail='pending' THEN NULL ELSE d.detail END AS detail,
+      d.state AS draftState,d.detail AS draftDetail,j.stage,j.state AS jobState,j.reason AS jobReason,j.revision,
+      a.cancellation_state AS cancellation,p.state AS publication,p.detail AS publicationDetail
+      FROM operations_drafts d LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
+      LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
+      LEFT JOIN operations_publications p ON p.owner_id=d.owner_id AND p.draft_id=d.directive_id
+      WHERE d.owner_id=? ORDER BY d.started_at DESC LIMIT ?`).all(this.ownerId, limit)
+      .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, cancellation, publication, publicationDetail, ...row }) => ({ ...row,
+        ...draftIssueStatus({ draftState: draftState as string | null, draftDetail: draftDetail as string | null, stage: stage as string | null,
+          jobState: jobState as string | null, jobReason: jobReason as string | null, revision: revision as number | null,
+          cancellation: cancellation as string | null, publication: publication as string | null, publicationDetail: publicationDetail as string | null }) })) as DraftSummary[];
   }
 
   setPublishHost(projectId: string, host: string | null): 'ok' | 'project_not_found' | 'host_not_found' {
@@ -821,7 +838,7 @@ export class Operations {
       return true;
     }
     if (option !== 'publish') {
-      finish('held', '你选了先不发。', null);
+      finish('held', ownerHoldDetail, null);
       return true;
     }
     const operator=this.channelOperator(row.project_id);
@@ -1206,16 +1223,24 @@ export class Operations {
         }
         const previous = job.revision ? this.db.prepare(`SELECT result_json FROM content_reviews WHERE owner_id=? AND draft_id=?
           AND state IN ('passed','rejected') AND result_json IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id) : undefined;
-        const revision = !job.revision ? '' : '\nOwner 读过审稿报告后要你修改本篇：直接改当前目录里的稿件和排版，只改本篇，保留来源快照，禁止发布。'
-          + (job.owner_note ? '\nOwner 的话：' + job.owner_note : '\n按审稿报告修改；报告里你不同意的地方，在 notes.md 里写明理由。')
+        const revision = !job.revision ? '' : '\n老板读过审稿报告后要你修改本篇：直接改当前目录里的稿件和排版，只改本篇，保留来源快照，禁止发布。'
+          + (job.owner_note ? '\n老板的话：' + job.owner_note : '\n按审稿报告修改；报告里你不同意的地方，在 notes.md 里写明理由。')
           + (previous ? '\n审稿报告：\n' + reviewReport(String(previous.result_json)) : '');
         const material = { projectId: job.project_id, draftId: job.draft_id, revision: job.revision, employee: editor,
           topic, source: editorial ? JSON.parse(editorial.material) : null, priorReview: previous?.result_json ?? null };
+        // The writer starts in the project folder, like every call of the project; its article lives in its own subfolder.
+        const root = this.config.workspaces?.projectFolder(job.project_id)?.path;
+        // A writer turn already started keeps its own folder, so its saved receipt can be replayed.
+        const earlier = this.config.workspaces?.sessionForOperation(operationId);
+        const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
+          : root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
+        const place = cwd === job.directory ? '' : '本篇的工作目录是 ' + relative(cwd, job.directory) + '/（绝对路径 ' + job.directory
+          + '）。下文说的“当前目录”都指这个目录，所有产物只写在里面。\n\n';
         const text = await preservedAgentCall({ registry: this.config.workspaces,
           session: { operationId, employeeId: editor.id, scopeKind: 'project', projectId: job.project_id, taskRef,
-            executionRef: operationId, attempt: job.revision + 1, backend: writer.kind, cwd: job.directory,
+            executionRef: operationId, attempt: job.revision + 1, backend: writer.kind, cwd,
             contextDigest: contentDigest(material), contextSnapshot: material, mode: 'auto' },
-          relativePath, prompt: prompt + revision, input: material,
+          relativePath, prompt: place + prompt + revision, input: material,
           sources: editorial ? [{ kind: 'managed_artifact', value: JSON.parse(editorial.material) }]
             : topic.urls.map(ref => ({ kind: 'external_reference', ref })),
           beforeStart: () => {
@@ -1233,7 +1258,7 @@ export class Operations {
               .run(this.ownerId, job!.draft_id);
           },
           admit: invoke => departmentCall(this.db, this.ownerId, job!.project_id, 'operations.writer', writer.kind, undefined, invoke, () => this.now()),
-          invoke: (turn, record) => (this.config.runWriter ?? runWriter)(writer, job!.directory, prompt + revision, signal, record, turn),
+          invoke: (turn, record) => (this.config.runWriter ?? runWriter)(writer, job!.directory, place + prompt + revision, signal, record, turn),
         });
         await preserveDraftFiles(this.config.workspaces, { operationId, projectId: job.project_id, employeeId: editor.id, taskRef }, job.directory, relativePath);
         if (text === undefined) throw new ContentSessionBlocked('writer_result_unknown');
@@ -1297,7 +1322,7 @@ export class Operations {
     catch (error) { return this.block(job, '无法冻结稿件及来源供独立审稿：' + String((error as Error).message ?? error).slice(0, 300)); }
     const editorial = this.editorial(job.draft_id);
     if (editorial && !frozen.sources.some(source => source.path === 'sources/engineering.json' && source.text === editorial.material))
-      return this.block(job, '稿件中的研发来源与已验收的交接记录不符。');
+      return this.block(job, '稿件中的研发来源与交接记录不符。');
     const old = this.db.prepare(`SELECT review_id,state,package_digest,result_json,reviewer_employee_id,operation_id FROM content_reviews WHERE owner_id=? AND draft_id=?
       ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id);
     if (old && old.package_digest === frozen.packageDigest && old.reviewer_employee_id === assignment.reviewer_employee_id && (old.state === 'passed' || job.reason === 'review_finalization')) {

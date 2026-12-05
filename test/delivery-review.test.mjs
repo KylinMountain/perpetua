@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
-import { EngineeringDelivery, runCheck } from '../dist/core/engineering-delivery.js';
+import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { Operations } from '../dist/core/operations.js';
 import { freezeContent } from '../dist/core/content-review.js';
 import { IdeaExploration, PrototypeNotStarted } from '../dist/core/idea-exploration.js';
@@ -21,7 +21,6 @@ async function fixture(t,options={}) {
   await mkdir(repo); await mkdir(articles);
   execFileSync('git',['-C',repo,'init','-q']);
   await writeFile(join(repo,'value.mjs'),'export default 0;');
-  await writeFile(join(repo,'value.test.mjs'),"import test from 'node:test'; import assert from 'node:assert/strict'; import value from './value.mjs'; test('goal',()=>assert.equal(value,1));");
   execFileSync('git',['-C',repo,'add','.']);
   execFileSync('git',['-C',repo,'-c','user.name=test','-c','user.email=test@example.invalid','commit','-qm','base']);
   const storage=await Storage.open(join(root,'state.sqlite')); t.after(()=>storage.close());
@@ -29,17 +28,17 @@ async function fixture(t,options={}) {
   for (const [projectId,workspace] of [['eng',repo],['ops',articles]]) assert.equal(governance.command('owner',{
     version:1,commandId:'create-'+projectId,type:'CreateProject',projectId,payload:{title:projectId,workspace}}).verdict,'allow');
   storage.db.exec("UPDATE projects SET state='active'; INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','ops','operations')");
-  const calls={engineer:0,checks:[],reviews:[],writes:[]};
+  const calls={engineer:0,reviews:[],writes:[]};
   const delivery=new EngineeringDelivery(storage.db,governance,'owner',()=>({kind:'codex',bin:'fixture'}),undefined,
     async (_agent,workspace,_prompt,_signal,_record,turn)=>{ calls.engineer++; turn.started(); await writeFile(join(workspace,'value.mjs'),'export default 1;'); return '已修复'; },
-    async (...args)=>{calls.checks.push(args[3]); return runCheck(...args);},undefined,{discover:options.discover});
+    undefined,{discover:options.discover});
   const config={writer:{kind:'codex',bin:'fixture'},reviewer:{kind:'codex',bin:'fixture'},
     runWriter:async (_agent,directory,prompt,signal)=>{calls.writes.push({directory,prompt,signal});
       if(options.writeBarrier) await options.writeBarrier(signal);
-      await writeFile(join(directory,'final.md'),'# 复盘\n\n已完成研发验收'); return '{"title":"工程复盘"}';},
+      await writeFile(join(directory,'final.md'),'# 复盘\n\n研发已做完'); return '{"title":"工程复盘"}';},
     runReviewer:async (_agent,prompt)=>{calls.reviews.push(prompt);return result(JSON.parse(prompt.split('\n冻结材料：\n').at(-1)));}};
   const operations=new Operations(storage.db,governance,'owner',config);
-  const input={projectId:'eng',goal:'修复value',session:{mode:'new',tool:'codex'},workspace:'main',check:'value.test.mjs',
+  const input={projectId:'eng',goal:'修复value',session:{mode:'new',tool:'codex'},workspace:'main',
     editorial:{projectId:'ops'},operationId:'owner-request-1',correlationId:'commission-1'};
   const jobs=()=>delivery.overview('eng');
   const drafts=()=>operations.overview().jobs;
@@ -65,7 +64,7 @@ async function prototypeFixture(t,options={}) {
   const lab=new IdeaExploration(storage.db,governance,{prototype:{
     submit:async request=>{
       submitted={...input,editorial:undefined,workspace:options.discover ? 'auto' : 'main',operationId:request.operationId,
-        correlationId:request.explorationId,parentExplorationId:request.explorationId,requireOwnerReview:false};
+        correlationId:request.explorationId,parentExplorationId:request.explorationId};
       const reply=await delivery.dispatch(submitted);
       if(reply.status==='denied') throw new PrototypeNotStarted(reply.reason);
       return {reportId:reply.reportId};
@@ -75,9 +74,9 @@ async function prototypeFixture(t,options={}) {
   assert.equal(lab.configure('owner',{projectId:'lab',weeklyUnits:10,maxConcurrent:2}).status,'configured');
   assert.equal(lab.capture('owner',{ideaId:'prototype',text:'尝试最小原型',messageId:'prototype-message'}).status,'captured');
   assert.equal(lab.start('owner',{ideaId:'prototype',requestId:'prototype-start',expectedVersion:lab.detail('owner','prototype').version,
-    projectId:'lab',mode:'prototype',question:'最小原型能否通过独立测试？',criteria:'只完成给定目标并保留测试证据',
+    projectId:'lab',mode:'prototype',question:'最小原型能否跑起来？',criteria:'只完成给定目标并保留 agent 的说明',
     maxUnits:3,maxAttempts:3,deadline:Date.now()+60_000,reviewAt:Date.now()+30_000,
-    prototype:{projectId:'eng',goal:input.goal,check:input.check,maxUnits:1}}).status,'accepted');
+    prototype:{projectId:'eng',goal:input.goal,maxUnits:1}}).status,'accepted');
   const park=()=>{
     const idea=lab.detail('owner','prototype');
     assert.equal(lab.decide('owner',{ideaId:idea.id,decisionId:'park-prototype',expectedVersion:idea.version,
@@ -86,20 +85,18 @@ async function prototypeFixture(t,options={}) {
   return {...context,lab,park,submitted:()=>submitted};
 }
 
-test('named QA binds exact artifact and author; authorized handoff and retries create one article',async t=>{
+test('finished work hands off to one named article right away; retries create no second article',async t=>{
   const {delivery,operations,input,calls,jobs,drafts,storage}=await fixture(t);
   const assigned=await delivery.dispatch(input);
-  assert.equal(assigned.status,'queued'); assert.ok(assigned.leadEmployeeId); assert.notEqual(assigned.leadEmployeeId,assigned.qaEmployeeId);
+  assert.equal(assigned.status,'queued'); assert.ok(assigned.leadEmployeeId); assert.equal(assigned.qaEmployeeId,undefined);
   assert.equal((await delivery.dispatch(input)).reportId,assigned.reportId);
   await delivery.next();
+  assert.equal(jobs()[0].state,'in_review');
+  assert.equal(await operations.writeChosenDrafts(),false,'work waiting for the 老板 to look is not handed over');
+  assert.ok(delivery.close({reportId:assigned.reportId}));
   assert.equal(jobs()[0].state,'done');
-  assert.equal(calls.engineer,1); assert.equal(calls.checks.length,2);
-  for(const context of calls.checks){assert.equal(context.employeeId,assigned.qaEmployeeId);assert.equal(context.authorEmployeeId,assigned.leadEmployeeId);assert.equal(context.sessionId,null);assert.equal(context.permissions,'verify_only');}
-  assert.equal(jobs()[0].evidence.artifactDigest,jobs()[0].artifactDigest);
-  assert.equal(jobs()[0].evidence.qaEmployeeId,assigned.qaEmployeeId);
-  assert.equal(jobs()[0].evidence.context,undefined,'the QA profile and memories stay out of shared delivery evidence');
-  const privateQA=storage.db.prepare("SELECT evidence FROM engineering_qa_requests WHERE state='passed' LIMIT 1").get();
-  assert.ok(JSON.parse(privateQA.evidence).context,'the QA request keeps its own context');
+  assert.equal(calls.engineer,1);
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_qa_requests').get().n,0);
   assert.equal((await delivery.dispatch(input)).reportId,assigned.reportId,'completed message replay does not redispatch');
   assert.equal((await delivery.dispatch({...input,goal:'another goal'})).reason,'operation_payload_conflict');
   assert.ok(await operations.writeChosenDrafts());
@@ -112,33 +109,9 @@ test('named QA binds exact artifact and author; authorized handoff and retries c
   assert.equal(operations.handoff({reportId:assigned.reportId,projectId:'ops'}),true);
   assert.equal(await operations.writeChosenDrafts(),false);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_editorial_handoffs').get().n,1);
-  assert.equal(JSON.parse(storage.db.prepare('SELECT material FROM engineering_editorial_handoffs').get().material).check.context,undefined,
-    'editorial source material never carries the QA reviewer profile');
+  const material=JSON.parse(storage.db.prepare('SELECT material FROM engineering_editorial_handoffs').get().material);
+  assert.match(material.report,/已修复/); assert.equal(material.check,undefined);
   assert.equal(jobs()[0].overallState,'done'); assert.equal(jobs()[0].dependencies[0].draftId,draft.draftId);
-});
-
-test('required Owner review blocks handoff and old shown artifact cannot approve it',async t=>{
-  const {delivery,operations,input,jobs}=await fixture(t);
-  const assigned=await delivery.dispatch({...input,requireOwnerReview:true}); await delivery.next();
-  assert.equal(jobs()[0].state,'review'); assert.equal(await operations.writeChosenDrafts(),false);
-  assert.equal(delivery.review({reportId:assigned.reportId,attempt:1,accepted:true,note:'',expectedArtifactDigest:'0'.repeat(64)}),false);
-  assert.ok(delivery.review({reportId:assigned.reportId,attempt:1,accepted:true,note:'已核对',expectedArtifactDigest:jobs()[0].artifactDigest}));
-  assert.ok(await operations.writeChosenDrafts());
-});
-
-test('standalone QA preserves author, denies self-review, and rejects a changed queued version',async t=>{
-  const {delivery,input,jobs,repo,calls,storage}=await fixture(t);
-  const assigned=await delivery.dispatch(input); await delivery.next();
-  assert.equal((await delivery.requestQA({reportId:assigned.reportId,attempt:1,employeeId:assigned.leadEmployeeId})).status,'denied');
-  const request={reportId:assigned.reportId,attempt:1,expectedArtifactDigest:jobs()[0].artifactDigest,operationId:'qa-direct'};
-  const [qa,again]=await Promise.all([delivery.requestQA(request),delivery.requestQA(request)]); assert.equal(qa.status,'queued'); assert.equal(again.requestId,qa.requestId);
-  assert.equal((await delivery.requestQA(request)).requestId,qa.requestId);
-  const count=calls.checks.length;
-  await writeFile(join(repo,'value.mjs'),'export default 2;');
-  assert.ok(await delivery.next());
-  assert.equal(calls.checks.length,count,'stale request never executes its test against an unseen version');
-  assert.equal(storage.db.prepare('SELECT state FROM engineering_qa_requests WHERE request_id=?').get(qa.requestId).state,'stale');
-  assert.equal(jobs()[0].leadEmployeeId,assigned.leadEmployeeId); assert.equal(calls.engineer,1);
 });
 
 test('article cancellation drains its active writer and fences late success without cancelling engineering',async t=>{
@@ -146,7 +119,7 @@ test('article cancellation drains its active writer and fences late success with
   const entered=new Promise(resolve=>{started=resolve;});
   const barrier=new Promise(resolve=>{release=resolve;});
   const {delivery,operations,input,jobs,drafts,calls,storage}=await fixture(t,{writeBarrier:async()=>{started();await barrier;}});
-  await delivery.dispatch(input); await delivery.next();
+  const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   const writing=operations.writeChosenDrafts(); await entered;
   const draftId=drafts()[0].draftId;
   assert.ok(operations.cancelDraft({draftId,note:'仅取消文章'}));
@@ -160,7 +133,8 @@ test('article cancellation drains its active writer and fences late success with
 
 test('direct content review keeps original editor and binds the requested version',async t=>{
   const {delivery,operations,input,drafts,calls,storage}=await fixture(t);
-  await delivery.dispatch(input); await delivery.next(); await operations.writeChosenDrafts();
+  const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
+  await operations.writeChosenDrafts();
   const draft=drafts()[0];
   assert.equal((await operations.requestReview({draftId:draft.draftId,employeeId:draft.leadEmployeeId})).status,'denied');
   const fresh=operations.team.save({name:'第二审稿人',department:'operations',role:'reviewer',instructions:'核对引用',runtime:'codex'});
@@ -176,41 +150,9 @@ test('direct content review keeps original editor and binds the requested versio
   assert.match(calls.reviews.at(-1),/第二审稿人/);
 });
 
-test('new engineering evidence invalidates dependent material and never silently creates another article',async t=>{
-  const {delivery,operations,input,jobs,drafts,repo,storage,calls}=await fixture(t);
-  const assigned=await delivery.dispatch(input); await delivery.next(); await operations.writeChosenDrafts();
-  const original=drafts()[0].draftId;
-  await writeFile(join(repo,'value.mjs'),'export default 0;');
-  const qa=await delivery.requestQA({reportId:assigned.reportId,attempt:1,operationId:'verify-new-source'});
-  assert.equal(qa.status,'queued'); await delivery.next();
-  assert.equal(jobs()[0].state,'returned');
-  assert.ok(delivery.resume({reportId:assigned.reportId,attempt:1,runtime:'codex'}));
-  await delivery.next();
-  assert.equal(jobs()[0].attempt,2); assert.equal(jobs()[0].leadEmployeeId,assigned.leadEmployeeId);
-  await operations.writeChosenDrafts();
-  assert.equal(drafts()[0].draftId,original); assert.equal(drafts()[0].materialState,'stale'); assert.equal(drafts()[0].state,'blocked');
-  assert.equal(calls.writes.length,1); assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_editorial_handoffs').get().n,1);
-});
-
-test('same review round cannot approve changed working files through async or legacy entrypoints',async t=>{
-  const {delivery,operations,input,jobs,repo,calls}=await fixture(t);
-  for (const mode of ['async','sync']) {
-    const assigned=await delivery.dispatch({...input,requireOwnerReview:true,operationId:'approval-'+mode});
-    await delivery.next();
-    const shown=jobs().find(job=>job.reportId===assigned.reportId);
-    assert.equal(shown.state,'review');
-    await writeFile(join(repo,'value.mjs'),'export default 2;');
-    const approval={reportId:assigned.reportId,attempt:1,accepted:true,note:'',expectedArtifactDigest:shown.artifactDigest};
-    assert.equal(mode==='async' ? await delivery.reviewVerified(approval) : delivery.review(approval),false);
-    assert.equal(operations.handoff({reportId:assigned.reportId,projectId:'ops'}),false);
-    assert.equal(jobs().find(job=>job.reportId===assigned.reportId).state,'returned');
-  }
-  assert.equal(calls.writes.length,0);
-});
-
-test('source edits after acceptance cannot enter a new handoff or pass another article review',async t=>{
+test('source edits after the work is done cannot enter a new handoff or pass another article review',async t=>{
   const {delivery,operations,input,jobs,repo,drafts}=await fixture(t);
-  const assigned=await delivery.dispatch(input); await delivery.next();
+  const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   const original=jobs()[0].artifactDigest;
   await writeFile(join(repo,'value.mjs'),'export default 2;');
   assert.equal(operations.handoff({reportId:assigned.reportId,projectId:'ops',expectedArtifactDigest:original}),false);

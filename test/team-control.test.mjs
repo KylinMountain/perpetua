@@ -33,7 +33,7 @@ async function setup(t) {
   const storage = await Storage.open(':memory:');
   const now = () => Date.now();
   const governance = new Governance(storage,{ now },localFixtureNode(4));
-  const delivery = new EngineeringDelivery(storage.db,governance,'owner',() => undefined,undefined,undefined,undefined,now);
+  const delivery = new EngineeringDelivery(storage.db,governance,'owner',() => undefined,undefined,undefined,now);
   delivery.team.initializeDefaults();
   let calls = 0;
   const exploration = new IdeaExploration(storage.db,governance,{ now,
@@ -88,7 +88,7 @@ test('team controls preserve seven identities, apply version checks, and withdra
   assert.equal(history.body.records[0].state,'withdrawn'); assert.equal(history.body.records[0].text,null);
 });
 
-test('laboratory HTTP flows keep capture inert and bind review and conversion to the displayed report',async t => {
+test('laboratory HTTP flows keep capture inert, send the conclusion straight to In Review and bind conversion to the shown report',async t => {
   const { request,exploration,calls } = await setup(t);
   assert.equal((await request('/lab',undefined,false)).status,401);
   const capture = {ideaId:'export-idea',messageId:'idea-message',text:'Study export demand.'};
@@ -99,16 +99,15 @@ test('laboratory HTTP flows keep capture inert and bind review and conversion to
   assert.equal((await request('/lab/configure',{projectId:'lab',weeklyUnits:5,maxConcurrent:1})).status,200);
   const start = {requestId:'start-export',ideaId:capture.ideaId,expectedVersion:1,projectId:'lab',
     question:'Which uncertainty should be tested?',criteria:'Cite evidence, unknowns and a counterexample.',
-    maxUnits:3,maxAttempts:3,deadline:Date.now()+60_000,reviewAt:Date.now()+30_000,verifier:'owner'};
+    maxUnits:3,maxAttempts:3,deadline:Date.now()+60_000,reviewAt:Date.now()+30_000};
   assert.equal((await request('/lab/start',start)).status,200);
   assert.equal((await request('/lab/start',start)).status,200,'replayed request keeps the original exploration');
   await exploration.tick(); assert.equal(calls(),1);
-  const report = (await request('/lab/ideas/'+capture.ideaId)).body;
-  const review = {ideaId:capture.ideaId,expectedVersion:report.version,reportDigest:report.latestReportDigest,
-    accepted:true,reason:'I checked the evidence and the uncertainty.',evidenceDigest:'b'.repeat(64)};
-  assert.equal((await request('/lab/review',{...review,reportDigest:'c'.repeat(64)})).status,409);
-  assert.equal((await request('/lab/review',review)).status,200);
   const reviewed = (await request('/lab/ideas/'+capture.ideaId)).body;
+  assert.deepEqual([reviewed.status,reviewed.statusLabel],['in_review','In Review']);
+  assert.equal((await request('/lab/review',{ideaId:capture.ideaId})).status,404,'there is no separate review step');
+  assert.equal((await request('/lab/decide',{decisionId:'stale-convert',ideaId:capture.ideaId,expectedVersion:reviewed.version,
+    reportDigest:'c'.repeat(64),action:'convert',reason:'Stale.',target:{projectId:'engineering'}})).status,409);
   const decide = {decisionId:'convert-export',ideaId:capture.ideaId,expectedVersion:reviewed.version,
     reportDigest:reviewed.latestReportDigest,action:'convert',reason:'Proceed in the existing engineering project.',target:{projectId:'engineering'}};
   assert.equal((await request('/lab/decide',decide)).body.state,'converted');

@@ -208,7 +208,7 @@ test('a topic round shows every candidate, which ones are recommended, and why t
   const round = await operations.topicRound('wechat');
   assert.equal(round.status, 'recorded');
   assert.match(prompts[0], /都列出来作为候选，不要只挑几个/);
-  assert.match(prompts[0], /Owner 会看到全部候选，自己决定写哪个/);
+  assert.match(prompts[0], /老板会看到全部候选，自己决定写哪个/);
   const [report] = kernel.departmentReports('owner', 0);
   assert.deepEqual(report.decision.options.map(option => option.label), ['选题一', '选题二', '选题三', '选题四', '选题五', '选题六']);
   assert.deepEqual(report.decision.options.filter(option => option.cost.startsWith('推荐')).map(option => option.id), ['topic-2', 'topic-5']);
@@ -704,7 +704,7 @@ test('a skill pinned in settings is named to the writer and the reviewer; otherw
   run.choose((await run.operations.topicRound('wechat', '2026-11-25')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
   assert.match(run.writes[0].prompt, /请用 tech-essay-writer skill 写一篇公众号文章/);
-  assert.match(reviewPrompts[0], /用 wechat-editorial-review skill，写一份给 Owner 看的完整审稿报告/);
+  assert.match(reviewPrompts[0], /用 wechat-editorial-review skill，写一份给老板看的完整审稿报告/);
   run.config.skillFor = () => undefined;
   run.choose((await run.operations.topicRound('wechat', '2026-11-24')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
@@ -779,7 +779,7 @@ test('the Owner decides after one review, and a revision he asks for comes back 
 
   assert.equal(await run.operations.writeChosenDrafts(),true);
   assert.deepEqual([writeCalls,reviewCalls],[2,1],'the revision is not reviewed again');
-  assert.match(writerPrompts[1],/Owner 读过审稿报告后要你修改本篇/);
+  assert.match(writerPrompts[1],/老板读过审稿报告后要你修改本篇/);
   assert.match(writerPrompts[1],/审稿报告：\n## 审稿报告/);
   assert.match(writerPrompts[1],/第二段可以收紧/);
   assert.doesNotMatch(writerPrompts[1],/Owner 的话/);
@@ -816,7 +816,7 @@ test('the Owner can ask for a revision in his own words through the secretary', 
   assert.equal(run.operations.reviseDraft({draftId,note:'再改一次'}),false,'a revision already on the way is not queued twice');
   assert.equal(run.kernel.secretaryFeed('owner',0).pendingCount,pending-1,'the open question is answered by the request');
   assert.equal(await run.operations.writeChosenDrafts(),true);
-  assert.match(writerPrompts[1],/Owner 的话：开头太长，砍掉一半/);
+  assert.match(writerPrompts[1],/老板的话：开头太长，砍掉一半/);
   assert.match(writerPrompts[1],/审稿报告：/);
   assert.equal(reviewCalls,1);
   assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/改好了，没有再审稿.*还没有排版版/);
@@ -1145,7 +1145,7 @@ test('legacy article attestation exposes its immutable identity and preserves el
   assert.equal(publication.publicArticle.legacyAssociation,false);
 });
 
-test('accepted engineering work becomes one named editorial draft with frozen source evidence and independent review', async t => {
+test('finished engineering work becomes one named editorial draft with frozen source evidence and independent review', async t => {
   const { EngineeringDelivery } = await import('../dist/core/engineering-delivery.js');
   const { EngineeringPatrol } = await import('../dist/core/engineering.js');
   const { storage, kernel, root, clock, operations, config, command, writes, reviews } = await setup(t,{ disk:true });
@@ -1154,7 +1154,7 @@ test('accepted engineering work becomes one named editorial draft with frozen so
   config.agentFor = (step,preferred) => ({ kind:preferred || 'codex', bin:'fixture' });
   const delivery = new EngineeringDelivery(storage.db,kernel,'owner',() => ({ kind:'codex', bin:'fixture' }),
     undefined,async (_agent,_workspace,_prompt,_signal,_record,turn) => { turn.started(); return '实现导出并保留了旧格式。'; },
-    undefined,now);
+    now);
   const patrol = new EngineeringPatrol(storage.db,kernel,'owner',{ discover:async () => [], delivery, now });
   assert.equal(command('CreateProject',{ title:'导出项目',workspace:root },'product').verdict,'allow');
   storage.db.exec("UPDATE projects SET state='active'; INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','wechat','operations')");
@@ -1167,8 +1167,9 @@ test('accepted engineering work becomes one named editorial draft with frozen so
   delivery.team.save({ id:employeeId,name,department:'operations',instructions:'只给未来的选题使用',runtime:'dsh' });
   await delivery.next();
   const transfer = { reportId,projectId:'wechat',employeeId };
-  assert.equal(operations.handoff(transfer),false);
-  assert.ok(delivery.review({ reportId,accepted:true,note:'已核对旧格式' }));
+  // The writer gets the material once the 老板 has looked at the work and closed it.
+  assert.equal(operations.handoff(transfer),false,'work waiting for a look is not handed over');
+  assert.ok(delivery.close({ reportId }));
   assert.equal(operations.handoff({ ...transfer,employeeId:engineer }),false);
   // Only the durable approved scope connects the departments; the Owner never re-enters the topic.
   assert.ok(await operations.writeChosenDrafts());
@@ -1180,7 +1181,7 @@ test('accepted engineering work becomes one named editorial draft with frozen so
   assert.equal(JSON.parse(savedProfile).instructions,'写清楚证据');
   const evidence = JSON.parse(await readFile(join(writes[0].directory,'sources','engineering.json'),'utf8'));
   assert.equal(evidence.reportId,reportId);
-  assert.match(evidence.review,/已核对旧格式/);
+  assert.match(evidence.report,/实现导出并保留了旧格式/);
   assert.equal(reviews[0].sources.some(source => source.path === 'sources/engineering.json'),true);
   const [draft] = delivery.team.overview().drafts;
   assert.equal(draft.employeeId,employeeId);
@@ -1214,8 +1215,8 @@ test('content sessions preserve project materials and separate writer and review
       nativeReceipt(agent, turn, 'topics-native'); calls.push({ step: 'topics', cwd: turn.cwd, sessionId: turn.sessionId });
       return topics(promptRefs(prompt));
     },
-    runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
-      nativeReceipt(agent, turn, 'writer-native'); calls.push({ step: 'writer', cwd: turn.cwd, sessionId: turn.sessionId });
+    runWriter: async (agent, directory, prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'writer-native'); calls.push({ step: 'writer', cwd: turn.cwd, sessionId: turn.sessionId, prompt, directory });
       await writeFile(join(directory, 'final.md'), '# A bounded article');
       await mkdir(join(directory, 'shots')); await writeFile(join(directory, 'shots', 'source.png'), new Uint8Array([1, 2, 3]));
       return '{"title":"A bounded article"}';
@@ -1242,7 +1243,11 @@ test('content sessions preserve project materials and separate writer and review
   assert.deepEqual(sessions.map(item => item.nativeSessionId).sort(), ['review-native', 'writer-native']);
   assert.equal(new Set(sessions.map(item => item.employeeId)).size, 2);
   assert.equal(new Set(sessions.map(item => item.backend)).size, 1);
-  assert.notEqual(calls.find(item => item.step === 'writer').cwd, calls.find(item => item.step === 'review').cwd);
+  assert.equal(calls.find(item => item.step === 'writer').cwd, calls.find(item => item.step === 'review').cwd, 'every call of the project starts in its folder');
+  assert.equal(calls.find(item => item.step === 'topics').cwd, calls.find(item => item.step === 'writer').cwd);
+  const writing = calls.find(item => item.step === 'writer');
+  assert.notEqual(writing.cwd, writing.directory); assert.ok(writing.directory.startsWith(writing.cwd + '/'));
+  assert.ok(writing.prompt.includes('本篇的工作目录是 ') && writing.prompt.includes(writing.directory), 'the writer is told where its article lives');
   const artifacts = config.workspaces.artifacts({ taskRef });
   assert.ok(artifacts.some(item => item.relativePath.endsWith('/frozen-package.json')));
   assert.ok(artifacts.some(item => item.relativePath.endsWith('/files/shots/source.png')));
@@ -1284,6 +1289,36 @@ test('an unknown writer keeps its materials and native reference and cannot be r
   const checked = operations.overview().drafts[0];
   assert.equal(checked.state, 'written'); assert.equal(checked.detail, 'The partial file is not an exit receipt');
   assert.equal(writes, 1, 'the article already in the folder goes to review instead of being written again');
+});
+
+test('a retry after an interrupted finalization reuses the saved writer result from the project-folder session', async t => {
+  let writes = 0;
+  const { operations, config, command, choose, storage } = await setup(t, { workspaceRegistry: true,
+    runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
+      writes++; nativeReceipt(agent, turn, 'finished-writer');
+      await writeFile(join(directory, 'final.md'), '# 稿件'); await writeFile(join(directory, 'final.wx.html'), '<p>稿件</p>');
+      return '{"title":"稿件"}';
+    },
+  });
+  assert.equal(command('ActivateCharter', { purpose: 'Bounded writing with retained results', reportIntervalMs: 60000 }).verdict, 'allow');
+  operations.pushSignals({ signals: [signal('kept-1', '2026-11-25T01:00:00Z'), signal('kept-2', '2026-11-25T02:00:00Z')] });
+  const round = await operations.topicRound('wechat');
+  choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
+  const draft = operations.overview().drafts[0];
+  const session = config.workspaces.sessions({ taskRef: 'draft:' + draft.directiveId })
+    .find(item => item.uses.some(use => use.operationId.startsWith('operations-writer:')));
+  assert.notEqual(session.cwd, draft.directory, 'the writer ran from the project folder');
+  // Before the upgrade the writer ran inside the article folder; its receipt was saved but local finalization was cut off.
+  storage.db.prepare('UPDATE workspace_sessions SET cwd=? WHERE id=?').run(draft.directory, session.sessionRef);
+  storage.db.prepare("UPDATE operations_drafts SET state='failed',detail='interrupted' WHERE directive_id=?").run(draft.directiveId);
+  storage.db.prepare("UPDATE operations_draft_jobs SET stage='write',state='blocked' WHERE draft_id=?").run(draft.directiveId);
+  assert.equal(operations.retryDraft(draft.directiveId), true);
+  const job = storage.db.prepare('SELECT reason FROM operations_draft_jobs WHERE draft_id=?').get(draft.directiveId);
+  assert.equal(job.reason, 'retained_writer_receipt');
+  assert.equal(operations.overview().drafts[0].directory, draft.directory, 'the original directory is kept');
+  assert.equal(await operations.writeChosenDrafts(), true);
+  assert.equal(operations.overview().drafts[0].state, 'written', 'the saved result is replayed from the folder it ran in');
+  assert.equal(writes, 1);
 });
 
 test('a checked retry does not send a final.md the writer never laid out to review', async t => {

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { locateAgent } from '../dist/core/agents.js';
 import { contentReviewPrompt, freezeContent, parseContentReview } from '../dist/core/content-review.js';
-import { deliveryPrompt, runCheck, runDeliveryAgent } from '../dist/core/engineering-delivery.js';
+import { deliveryPrompt, runDeliveryAgent } from '../dist/core/engineering-delivery.js';
 import { runReviewAgent } from '../dist/core/operations.js';
 
 // These tests start the installed Claude Code, Codex and DSH CLIs with the exact arguments the daemon uses. They
@@ -19,10 +19,9 @@ const bins = Object.fromEntries(['claude', 'codex', 'dsh'].map(kind => {
 }));
 const skip = kind => !enabled ? 'set PERPETUA_REAL_AGENTS=1 to call the installed agent CLIs'
   : !bins[kind] ? `${kind} CLI is not installed` : false;
-const checkSource = "import test from 'node:test'; import assert from 'node:assert/strict'; import value from './value.mjs'; test('value',()=>assert.equal(value,1));";
 
 for (const kind of ['codex', 'claude', 'dsh']) {
-  test(`${kind}: delivers in a subdirectory session, passes the frozen check, and resumes that session there`,
+  test(`${kind}: delivers in a subdirectory session, makes the change, and resumes that session there`,
     { skip: skip(kind), timeout: 20 * 60_000 }, async t => {
       const root = await mkdtemp(join(tmpdir(), `perpetua-real-${kind}-`));
       t.after(() => rm(root, { recursive: true, force: true }));
@@ -31,9 +30,8 @@ for (const kind of ['codex', 'claude', 'dsh']) {
       await mkdir(sub, { recursive: true });
       execFileSync('git', ['-C', repo, 'init', '-q']);
       await writeFile(join(repo, 'value.mjs'), 'export default 0;\n');
-      await writeFile(join(repo, 'value.test.mjs'), checkSource);
       const agent = { kind, bin: bins[kind] };
-      const scope = { projectId: 'demo', goal: 'Change value.mjs in the repository root so that it exports 1.', check: 'value.test.mjs' };
+      const scope = { projectId: 'demo', goal: 'Change value.mjs in the repository root so that it exports 1.' };
       const context = { note: 'real CLI test; the repository root is two directories above the session directory' };
       let usage = '';
       const sessions = [];
@@ -43,9 +41,7 @@ for (const kind of ['codex', 'claude', 'dsh']) {
       assert.ok(first?.text, 'the agent returned a recognizable completion receipt');
       assert.ok(first.sessionId, 'the agent reported its session');
       assert.ok(usage.length > 0);
-      assert.equal((await readFile(join(repo, 'value.test.mjs'), 'utf8')), checkSource, 'the frozen check is unchanged');
-      const checked = await runCheck(repo, 'value.test.mjs');
-      assert.equal(checked.passed, true, checked.output);
+      assert.match(await readFile(join(repo, 'value.mjs'), 'utf8'), /export default 1/);
 
       // Resuming must find the session from its own directory.
       const resumed = await runDeliveryAgent(agent, repo, 'Reply with the single word ok. Do not change any files.', undefined, () => {},

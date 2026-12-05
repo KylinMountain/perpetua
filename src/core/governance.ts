@@ -1988,8 +1988,6 @@ export class Governance {
           { periodMs: data.goal.recurrence.periodMs, deliverable: data.commitment.deliverable }, now,
           { commitmentId: data.commitment.id, dueAt: data.commitment.dueAt });
       }
-      laboratory.acceptOwnerConversionReport(ownerId, data.ideaId, 'Owner confirmed this report and the formal project charter',
-        createHash('sha256').update(JSON.stringify(command)).digest('hex'));
       db.prepare("UPDATE ideas SET converted_project_id=?,state='converted',decision_id=?,updated_at=?,version=version+1 WHERE owner_id=? AND id=?")
         .run(projectId, command.commandId, now, ownerId, data.ideaId);
       return { verdict: 'allow', reason: 'charter_confirmed', entityVersion: 1 };

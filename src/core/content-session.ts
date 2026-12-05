@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
-import type { AgentSessionTurn, NativeSessionReceipt } from './agent-session-runner.js';
+import { processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { RecordUsage } from './resource-budget.js';
 import type { ArtifactRecord, SessionInput, SessionRecord, WorkspaceRegistry } from './workspace-registry.js';
 
@@ -32,11 +32,15 @@ export function preserveContentMaterial(registry: WorkspaceRegistry | undefined,
 export function contentExecutionDirectory(registry: WorkspaceRegistry | undefined, scope: MaterialScope,
   relativePath: string, _input: unknown, purpose: 'execution' | 'review' = 'execution') {
   if (!registry) return undefined;
-  const material = preserveContentMaterial(registry, scope, relativePath + '/execution/directory.json',
+  // An operation that already has a turn keeps the folder it started in, so a saved receipt can be replayed.
+  const existing = registry.sessionForOperation(scope.operationId);
+  if (existing?.uses.some(use => use.operationId === scope.operationId)) return registry.resolveProjectPath(scope.projectId, existing.cwd);
+  // Every call of a project starts in the project's own folder (an idea in its fixed folder inside the research
+  // folder), so the agent app groups them as one workspace. The call itself is recorded with its material.
+  const cwd = scope.ideaId ? registry.ideaDirectory(scope.projectId, scope.ideaId).path : registry.projectDirectory(scope.projectId).path;
+  preserveContentMaterial(registry, scope, relativePath + '/call.json',
     { projectId: scope.projectId, ideaId: scope.ideaId ?? null, taskRef: scope.taskRef, operationId: scope.operationId,
-      purpose }, 'directory')!;
-  const cwd = dirname(material.path);
-  registry.registerExecutionDirectory({ projectId: scope.projectId, path: cwd, purpose, operationId: scope.operationId });
+      purpose, cwd }, 'call');
   return cwd;
 }
 
@@ -121,7 +125,7 @@ export async function preservedAgentCall(options: {
   // Keep private prompts, context, raw outputs and review receipts outside checkout roots.
   const save = (name: string, value: unknown, text = false) => preserveContentMaterial(registry, scope,
     materialPath + '/' + name + (text ? '.txt' : '.json'), value, name, { text, storage:'registry' })!;
-  let invoked = false, finished = false, raw = '', callId: string | undefined, native: NativeSessionReceipt | undefined;
+  let invoked = false, returned = false, finished = false, raw = '', callId: string | undefined, native: NativeSessionReceipt | undefined;
   try {
     save('input', options.input);
     save('prompt', options.prompt, true);
@@ -140,7 +144,9 @@ export async function preservedAgentCall(options: {
           native = receipt;
         } };
       invoked = true;
-      return options.invoke(turn, stdout => { raw = stdout; record(stdout); });
+      // Once the agent's process has returned or is known to have exited, whatever fails afterwards has a known end.
+      return Promise.resolve(options.invoke(turn, stdout => { raw = stdout; record(stdout); }))
+        .then(value => { returned = true; return value; }, error => { if (processExited(error)) returned = true; throw error; });
     });
     if (raw) save('native-output', raw, true);
     if (native) save('native-receipt', native);
@@ -163,7 +169,7 @@ export async function preservedAgentCall(options: {
           { invoked, reason: error instanceof Error ? error.message : String(error), nativeSessionId: native?.nativeSessionId ?? null },
           'failure-' + contentDigest([invoked, String(error)]), { storage:'registry' });
       } catch { /* The live directory and registry intent are retained if saving also failed. */ }
-      registry.finishSession(session.sessionRef, { operationId: input.operationId, outcome: invoked ? 'unknown' : 'not_started',
+      registry.finishSession(session.sessionRef, { operationId: input.operationId, outcome: !invoked ? 'not_started' : returned ? 'failed' : 'unknown',
         reason: error instanceof Error ? error.message : String(error), evidence: { materialRef: evidence?.id ?? null, departmentCallId: callId ?? null } });
     }
     throw error;

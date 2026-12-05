@@ -1,0 +1,84 @@
+/** Multica's issue statuses, as the 老板 sees them. Every department keeps its own state machine and maps each
+ * internal state onto one of these, with the department's own step as a short Chinese note. */
+export const issueStatusLabels = { backlog: 'Backlog', todo: 'Todo', in_progress: 'In Progress', in_review: 'In Review',
+  done: 'Done', blocked: 'Blocked', cancelled: 'Cancelled' } as const;
+export type IssueStatus = keyof typeof issueStatusLabels;
+export type IssueStatusView = { status: IssueStatus; statusLabel: string; statusNote?: string };
+
+export function issueView(status: IssueStatus, note?: string | null): IssueStatusView {
+  return { status, statusLabel: issueStatusLabels[status], ...(note ? { statusNote: note } : {}) };
+}
+
+// 研发部. An offered scope waits for his approval and starts nothing until then, so it is parked like Backlog.
+const engineeringStatus: Record<string, IssueStatus> = { backlog: 'backlog', offered: 'backlog', queued: 'todo', awaiting_resource: 'todo',
+  awaiting_worker: 'in_progress', running: 'in_progress', interrupted: 'in_progress', draining: 'in_progress', unknown_start: 'in_progress',
+  in_review: 'in_review', done: 'done', blocked: 'blocked', cancelled: 'cancelled' };
+const engineeringNotes: Record<string, string> = { offered: '等你批准', awaiting_resource: '等额度', awaiting_worker: '等原进程退出',
+  interrupted: '中断，待核对', draining: '正在停', unknown_start: '启动情况不明，确认原进程已停后用 confirm-stopped' };
+export function engineeringIssueStatus(state: string): IssueStatusView {
+  return issueView(engineeringStatus[state] ?? 'in_progress', engineeringNotes[state]);
+}
+
+// 运营部: one 公众号 draft, from its job, its upload decision and any cancellation.
+export type DraftFacts = { draftState: string | null; draftDetail?: string | null; stage?: string | null; jobState?: string | null;
+  jobReason?: string | null; revision?: number | null; cancellation?: string | null; publication?: string | null; publicationDetail?: string | null };
+/** The detail an upload decision records when the 老板 answered "先不发". */
+export const ownerHoldDetail = '你选了先不发。';
+export function draftIssueStatus(facts: DraftFacts): IssueStatusView {
+  const { draftState, stage, jobState, jobReason, cancellation, publication, publicationDetail } = facts;
+  if (cancellation === 'cancelled') return issueView('cancelled');
+  if (cancellation === 'draining') return issueView('in_progress', '正在停');
+  if (cancellation === 'unknown') return issueView('blocked', '取消后不确定是否已停');
+  if (publication === 'published') return issueView('done', '已进草稿箱');
+  if (publication === 'publishing') return issueView('in_progress', '上传草稿箱');
+  const revising = (facts.revision ?? 0) > 0 || jobReason === 'owner_revision' || jobReason === 'revision_finalization';
+  if (jobState && jobState !== 'complete') {
+    if (jobState === 'blocked') return issueView('blocked', stage === 'review' ? '审稿卡住'
+      : draftState === 'written' ? '写完了，审稿没开始' : '写稿结果不明');
+    if (stage === 'review' && !revising) return issueView('in_progress', '审稿');
+    if (stage === 'review') return issueView('in_progress', '改稿');
+    // A write that has not started yet is a chosen topic waiting for its writer.
+    const started = jobState === 'running' || draftState === 'writing' || draftState === 'written' || revising
+      || (draftState === 'failed' && facts.draftDetail !== 'pending');
+    if (!started) return issueView('todo', jobState === 'waiting' ? '等额度' : '等写稿');
+    return issueView('in_progress', revising ? '改稿' : '写稿');
+  }
+  if (publication === 'failed') return issueView('blocked', '上传失败');
+  if (publication === 'waiting') return issueView('in_review', revising ? '改完了，等你定' : '审完了，等你定');
+  if (publication === 'held') return publicationDetail === ownerHoldDetail ? issueView('backlog', '先放着')
+    : issueView('blocked', publicationDetail === 'upstream_material_changed' || publicationDetail === 'cancelled_or_source_changed'
+      ? '工程材料变了' : '暂缓上传');
+  if (jobState === 'complete') return issueView('in_review', '等你定');
+  if (draftState === 'written') return issueView('in_review', '写完了');
+  if (draftState === 'writing') return issueView('in_progress', '写稿');
+  return issueView('blocked', '没写成');
+}
+
+// 实验室: one idea, from the idea's own state and its latest exploration.
+export type IdeaFacts = { state: string; phase: string; waitReason?: string | null; attemptState?: string | null; stopReason?: string | null };
+const labBlocked: Record<string, string> = { lab_weekly_budget: '等本周实验室额度', project_or_portfolio_budget: '等项目预算',
+  budget_limit: '这次研究的额度用完了', attempt_limit: '次数用完了', deadline: '到期停了', prototype_failed: '原型没做成',
+  authorization_changed: '授权变了', execution_unknown: '执行情况不明，需核对', prototype_reconciliation_required: '原型执行需核对',
+  invalid_research_report: '研究结果读不出来', research_backend_unavailable: '没有可用的研究工具', prototype_bridge_unavailable: '研发部没接上',
+  saved_execution_output_unavailable: '保存的结果读不出来', research_material_save_failed: '研究材料没保存下来' };
+// Waits that clear by themselves: the work is arranged and starts when a slot or quota frees up.
+const labWaiting = new Set(['lab_capacity', 'local_node_grant_unavailable', 'project_paused', 'existing_commitment_priority',
+  'idea_exploration_accepted', 'research_admission_failed']);
+export function ideaIssueStatus(facts: IdeaFacts): IssueStatusView {
+  const { state, phase, waitReason, attemptState } = facts;
+  if (state === 'discarded') return issueView('cancelled');
+  if (state === 'converted') return issueView('done', '转成项目');
+  if (state === 'parked') return issueView('backlog', '暂存');
+  if (phase === 'conclusion') return issueView('in_review', '研究有结论，等你定');
+  if (phase === 'stopped') return issueView('blocked', labBlocked[facts.stopReason ?? waitReason ?? ''] ?? '研究停了');
+  if (phase === 'captured' && state === 'captured') return issueView('backlog', '记下了');
+  if (attemptState === 'unknown') return issueView('blocked', labBlocked.execution_unknown);
+  if (waitReason && labBlocked[waitReason]) return issueView('blocked', labBlocked[waitReason]);
+  if (phase === 'research' || phase === 'prototype') {
+    if (attemptState === 'running') return issueView('in_progress', phase === 'prototype' ? '做原型' : '研究');
+    return issueView('todo', waitReason && !labWaiting.has(waitReason) ? '等开始：' + waitReason : '等开始');
+  }
+  // A report from before review was removed waits for the 老板 like a conclusion.
+  if (phase === 'review') return issueView('in_review', '研究有结论，等你定');
+  return issueView('todo', '等开始');
+}

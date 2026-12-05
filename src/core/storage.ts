@@ -1684,6 +1684,53 @@ const migrations = [
   UPDATE employees SET instructions='按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。'
     WHERE instructions='按 Owner 已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交 Owner 决定。';
   `,
+  // Pictures the Owner attached to a message for the secretary.
+  `
+  CREATE TABLE secretary_message_images (
+    owner_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK(position BETWEEN 1 AND 4),
+    mime TEXT NOT NULL CHECK(mime IN ('image/png','image/jpeg','image/gif','image/webp')),
+    data BLOB NOT NULL,
+    PRIMARY KEY(owner_id,message_id,position)
+  ) STRICT;
+  `,
+  // 研发部 no longer verifies work: the agent's own account is the result. Work waiting for review or returned for
+  // changes now waits in In Review for the 老板; work marked unverified had already been reported as finished, so it is done. A returned job was never relayed as finished, so it is marked relayed rather
+  // than announced again. Checks that were still queued, running or unresolved can no longer run or be confirmed.
+  // A default engineer whose instructions were never edited stops promising a QA handoff.
+  `
+  UPDATE engineering_delivery SET relayed_at=coalesce(relayed_at,finished_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
+    WHERE state='returned';
+  UPDATE engineering_delivery SET state='in_review' WHERE state IN ('review','returned');
+  UPDATE engineering_delivery SET state='done' WHERE state='unverified';
+  UPDATE engineering_qa_requests SET state='cancelled',finished_at=coalesce(finished_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
+    WHERE state IN ('queued','running','draining','unknown');
+  UPDATE employees SET instructions='复现问题、实现修复并自测；做完说清改了什么、怎么看效果、还有什么没做完。'
+    WHERE role='engineer' AND instructions='复现问题、实现修复并自测，保存版本、测试证据和已知限制；将冻结产物交独立 QA 验收。';
+  `,
+  // The laboratory no longer has a colleague review its conclusions: a research report goes straight to the 老板.
+  // Review attempts that never started are cancelled; one that started waits for the usual stopped-process check.
+  // The run then concludes from its delivered report on the next tick.
+  `
+  UPDATE reservations SET state='released',used=0 WHERE state='held' AND dispatch_id IN (SELECT a.dispatch_id
+    FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id WHERE a.stage='review' AND d.state IN ('queued','claimed'));
+  UPDATE local_placements SET state='released',updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE state<>'released'
+    AND dispatch_id IN (SELECT a.dispatch_id FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
+      WHERE a.stage='review' AND d.state IN ('queued','claimed'));
+  UPDATE tasks SET state='cancelled',updated_at=CAST(unixepoch('subsec')*1000 AS INTEGER) WHERE state='queued' AND id IN (SELECT a.task_id
+    FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id WHERE a.stage='review' AND d.state IN ('queued','claimed'));
+  UPDATE idea_exploration_attempts SET finished_at=coalesce(finished_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
+    WHERE stage='review' AND dispatch_id IN (SELECT id FROM dispatches WHERE state IN ('queued','claimed'));
+  UPDATE dispatches SET state='cancelled',lease_owner=NULL,lease_expires_at=NULL
+    WHERE state IN ('queued','claimed') AND id IN (SELECT dispatch_id FROM idea_exploration_attempts WHERE stage='review');
+  UPDATE idea_explorations SET wait_reason=NULL,retry_at=NULL WHERE wait_reason='owner_review_required';
+  `,
+  // The secretary now relays patrol work too. Work that ended before this is not announced all at once.
+  `
+  UPDATE engineering_delivery SET relayed_at=coalesce(finished_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
+    WHERE requested_session IS NULL AND relayed_at IS NULL AND state IN ('in_review','done','blocked','unknown_start');
+  `,
 ];
 
 export class Storage {

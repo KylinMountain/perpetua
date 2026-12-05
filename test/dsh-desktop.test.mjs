@@ -59,6 +59,25 @@ test('desktop API: prompt queues and returns the assistant final text', async ()
   server.close();
 });
 
+test('desktop API: pictures go into the prompt as DSH image parts', async () => {
+  const home = await fakeHome();
+  const prompts = [];
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({ models: [] }),
+    'session/state': () => ({ cursor: 1 }),
+    'session/prompt': ({ request }) => { prompts.push(request); return { accepted: true }; },
+    'session/wait': () => ({ reason: 'idle', output: { records: [
+      { event: { data: { message: { role: 'assistant', content: [{ type: 'text', text: '看到截图了。' }] } } } },
+    ] } }),
+  });
+  const desktop = await connectDshDesktop({ home, totalMs: 5000, discover: async () => [server.address().port] });
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  await desktop.prompt('session-x', '看这张', undefined, [{ mime: 'image/png', data: png }]);
+  assert.deepEqual(prompts[0].content, [{ type: 'text', text: '看这张' },
+    { type: 'image', mediaType: 'image/png', data: png.toString('base64') }]);
+  server.close();
+});
+
 test('desktop API: create joins a workspace and returns the new session id', async () => {
   const home = await fakeHome();
   let created;

@@ -115,7 +115,9 @@ for (const version of [51, 52]) test(`migration 53 corrects unverified legacy co
 
   upgraded = await Storage.open(path);
   const rows = upgraded.db.prepare('SELECT * FROM engineering_delivery ORDER BY report_id').all().map(row => ({ ...row }));
-  const expectedStates = new Map(cases.map(([id, , , , state]) => [id, state]));
+  // Migration 53 split these into done/unverified; the later migration that removed engineering acceptance folds every
+  // unverified completion back into done, so after a full upgrade each historical completion reads as done.
+  const expectedStates = new Map(cases.map(([id]) => [id, 'done']));
   for (const row of rows) {
     assert.equal(row.state, expectedStates.get(row.report_id), row.report_id);
     assert.equal(row.attempt_count, 0, 'migration does not invent an Agent invocation');
@@ -176,11 +178,11 @@ test('notification recovery and engineering overview APIs authenticate and isola
     const delivery = new EngineeringDelivery(storage.db, governance, ownerId, () => undefined);
     storage.db.prepare(`INSERT INTO engineering_delivery
       (owner_id,report_id,project_id,project_version,goal,state,attempt_count,evidence)
-      VALUES (?,?,'shared',1,?,'unverified',1,?)`)
+      VALUES (?,?,'shared',1,?,'done',1,?)`)
       .run(ownerId, reportId, JSON.stringify({ projectId: 'shared', goal: 'Private goal of ' + ownerId }), JSON.stringify({ owner: ownerId }));
     storage.db.prepare(`INSERT INTO engineering_delivery_attempts
       (owner_id,report_id,attempt,agent,context,state,started_at,finished_at)
-      VALUES (?,?,1,'codex',?,'returned',?,?)`).run(ownerId, reportId, JSON.stringify({ owner: ownerId }), now(), now());
+      VALUES (?,?,1,'codex',?,'done',?,?)`).run(ownerId, reportId, JSON.stringify({ owner: ownerId }), now(), now());
     const token = 'token-' + ownerId;
     const server = controlServer(governance, { ownerId, token, secretary, delivery, now });
     servers.push(server);
@@ -217,8 +219,8 @@ test('notification recovery and engineering overview APIs authenticate and isola
   assert.deepEqual(second, first);
   assert.equal(a.secretary.notificationAttempts(a.sequence).length, 1, 'queueing a retry has not sent another notification');
   const engineering = await (await a.request('/engineering?projectId=shared&ownerId=owner-b')).json();
-  assert.deepEqual(engineering.deliveries.map(row => [row.goal, row.evidence.owner, row.lastAttempt.context.owner]),
-    [['Private goal of owner-a', 'owner-a', 'owner-a']]);
+  assert.deepEqual(engineering.deliveries.map(row => [row.goal, row.lastAttempt.context.owner]),
+    [['Private goal of owner-a', 'owner-a']]);
   assert.deepEqual(await (await a.request('/engineering?projectId=missing')).json(), { deliveries: [] });
   assert.equal((await a.request('/engineering?projectId=../invalid')).status, 400);
 });

@@ -45,6 +45,7 @@ test('DSH headless runs with the desktop credentials re-enabled and returns its 
   assert.deepEqual(dshHeadlessArgs('/tmp/p.yml'), ['--profile', 'headless', '--patch', '/tmp/p.yml', '--json',
     '--permission-mode', 'workspace-write', '--approval-policy', 'never', '-']);
   assert.deepEqual(dshHeadlessArgs('/tmp/p.yml', 'session-1').slice(-3), ['--session-id', 'session-1', '-']);
+  assert.equal(dshHeadlessArgs('/tmp/p.yml', undefined, 'read-only')[6], 'read-only');
   assert.match(dshCredentialsPatch, /id: credentials\n.*dsh-credentials-local.*\n\s+disabled: false/);
   const events = ['{"type":"session","sessionId":"session-1"}', '{"type":"text","text":"部分"}',
     '{"type":"final","sessionId":"session-1","reason":{"kind":"completed"},"text":"收到"}'].join('\n');

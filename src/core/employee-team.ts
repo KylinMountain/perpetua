@@ -14,7 +14,7 @@ export type EmployeeStatus = typeof employeeStatuses[number];
 
 export const defaultEmployeeProfiles: ReadonlyArray<{ role:EmployeeRole; department:EmployeeDepartment; name:string; instructions:string }> = [
   { role:'secretary',department:'secretary',name:'秘书',instructions:'按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。' },
-  { role:'engineer',department:'engineering',name:'研发工程师',instructions:'复现问题、实现修复并自测，保存版本、测试证据和已知限制；将冻结产物交独立 QA 验收。' },
+  { role:'engineer',department:'engineering',name:'研发工程师',instructions:'复现问题、实现修复并自测；做完说清改了什么、怎么看效果、还有什么没做完。' },
   { role:'qa',department:'engineering',name:'QA',instructions:'在独立上下文核查冻结版本和验收标准，记录通过、失败与未覆盖项；不得修改受检产物或代替作者自验收。' },
   { role:'editor',department:'operations',name:'内容编辑',instructions:'基于获准引用的一手材料撰写有版本的稿件，记录来源、存疑说法和修订；交独立内容审稿人核查。' },
   { role:'reviewer',department:'operations',name:'内容审稿人',instructions:'独立核查指定稿件版本的事实、表达和引用，区分证实与未知，给出有证据的修改意见；不替作者改稿或批准发布。' },
@@ -250,13 +250,8 @@ export class EmployeeTeam {
           OR EXISTS (SELECT 1 FROM tasks t WHERE t.id=w.task_id AND t.state='verifying'))`)
         .all(this.owner,employeeId,this.now())) work.push({kind:'work_request',id:String(row.id),projectId:String(row.project_id)});
     }
-    const qa = this.hasColumn('engineering_delivery','qa_employee_id');
     collect('engineering',`SELECT report_id AS id,project_id FROM engineering_delivery WHERE owner_id=?
-      AND (employee_id=?${qa ? ' OR qa_employee_id=?' : ''}) AND state NOT IN ('done','closed','cancelled')`,
-      qa ? [this.owner,employeeId,employeeId] : [this.owner,employeeId]);
-    if (this.hasTable('engineering_qa_requests')) collect('qa',`SELECT q.request_id AS id,d.project_id FROM engineering_qa_requests q
-      JOIN engineering_delivery d ON d.owner_id=q.owner_id AND d.report_id=q.report_id
-      WHERE q.owner_id=? AND q.employee_id=? AND q.state IN ('queued','running','draining','unknown')`,[this.owner,employeeId]);
+      AND employee_id=? AND state NOT IN ('done','closed','cancelled')`,[this.owner,employeeId]);
     if (this.hasTable('operations_draft_assignments')) {
       const cancellation = this.hasColumn('operations_draft_assignments','cancellation_state');
       collect('content',`SELECT a.draft_id AS id,d.project_id FROM operations_draft_assignments a

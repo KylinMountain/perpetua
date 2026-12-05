@@ -19,6 +19,7 @@ const base64url = (data: Buffer | string) => Buffer.from(data).toString('base64u
 // One pending RPC must not outlive the whole turn; `wait` is polled with a shorter server-side timeout.
 const waitPollMs = 25_000;
 
+export type PromptImage = { readonly mime: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; readonly data: Uint8Array };
 type PromptText = { readonly text: string; readonly sessionId: string };
 // The turn finished (the session went idle) without a reply that can be shown. Unlike a poll deadline or an
 // input request, its end is known.
@@ -37,7 +38,8 @@ export type DshDesktop = {
   // Create a session owned by a DSH workspace (so it shows under that group) or a plain directory.
   create(target: { workspaceId?: string; cwd?: string }): Promise<string>;
   // Queue one prompt on an existing session and return the assistant's final text, as the CLI's `final.text`.
-  prompt(sessionId: string, text: string, signal?: AbortSignal): Promise<PromptText | PromptNoReply | undefined>;
+  // Images ride in the first prompt as DSH image parts, so an image-capable model sees them directly.
+  prompt(sessionId: string, text: string, signal?: AbortSignal, images?: readonly PromptImage[]): Promise<PromptText | PromptNoReply | undefined>;
 };
 
 // Every LISTEN socket whose owning process command mentions DeepSeek; the desktop app's API port is among them.
@@ -137,14 +139,15 @@ export async function connectDshDesktop(
       const value = await call('session/create', target) as { sessionId: string };
       return value.sessionId;
     },
-    async prompt(sessionId, text, signal) {
-      const submit = async (content: string) => {
+    async prompt(sessionId, text, signal, images = []) {
+      const submit = async (content: string, attached: readonly PromptImage[] = []) => {
         const before = await call('session/state', { sessionId }, signal) as { cursor: number };
         await call('session/prompt', { requestId: randomUUID(), sessionId, mode: 'queue',
-          content: [{ type: 'text', text: content }] }, signal);
+          content: [{ type: 'text', text: content },
+            ...attached.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal);
         return before.cursor;
       };
-      let cursor = await submit(text), askedAgain = false, interruptions = 0;
+      let cursor = await submit(text, images), askedAgain = false, interruptions = 0;
       const deadline = Date.now() + totalMs;
       while (Date.now() < deadline) {
         const wait = await call('session/wait',
