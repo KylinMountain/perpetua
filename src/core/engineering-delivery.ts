@@ -449,7 +449,7 @@ export class EngineeringDelivery {
         ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
         AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
       if (!current || !this.compatibleVersion(job,version,Number(current.version))) {
-        this.finish(job, 'blocked', '研发批准尚未开始执行，但项目版本或部门已变化；请重新确认。');
+        this.finish(job, 'in_review', '研发批准尚未开始执行，但项目版本或部门已变化；请重新确认。');
         return false;
       }
       if (!scope.baseCommit) this.db.prepare('INSERT INTO engineering_scopes VALUES (?,?,?) ON CONFLICT(owner_id,project_id) DO UPDATE SET spec=excluded.spec')
@@ -484,7 +484,11 @@ export class EngineeringDelivery {
     return String(project.workspace);
   }
 
-  private finish(job: Job, state: 'in_review' | 'done' | 'blocked' | 'unknown_start', detail: string) {
+  private finish(job: Job, outcome: 'in_review' | 'done' | 'unknown_start', detail: string) {
+    // A lab prototype reports straight back to the laboratory: success is done (above), anything else stays a failure
+    // the laboratory can see, never "waiting for the 老板".
+    const state: 'in_review' | 'done' | 'unknown_start' | 'blocked' =
+      outcome === 'in_review' && JSON.parse(job.goal).parentExplorationId ? 'blocked' : outcome;
     const employee = job.employee_id && this.team.employee(job.employee_id);
     const summary = employee ? employee.name + ' · ' + detail : detail;
     this.governance.departmentTransaction(() => {
@@ -634,7 +638,7 @@ export class EngineeringDelivery {
   private async accept(job: Job, scope: Scope, workspace: string, said: string | undefined) {
     this.eligible(job, 'execution');
     const artifact = await this.recordArtifact(job,scope,workspace);
-    if (said === undefined) return this.finish(job, 'blocked', `「${scope.goal}」agent 没有回话就结束了，不知道做到哪一步，没有自动重试。先看一眼项目现状。`);
+    if (said === undefined) return this.finish(job, 'in_review', `「${scope.goal}」agent 没有回话就结束了，不知道做到哪一步，没有自动重试。先看一眼项目现状。`);
     const files = changedFiles(artifact);
     const where = `改动在 ${workspace}${scope.branch ? ' 的分支 ' + scope.branch : ''}${scope.baseCommit ? '，还没合进主目录' : ''}。`
       + (files.length ? `改了 ${files.length} 个文件：${files.slice(0, 12).join('、')}${files.length > 12 ? ' 等' : ''}。` : '');
@@ -956,12 +960,12 @@ export class EngineeringDelivery {
           this.eligible(job);
           this.db.prepare("UPDATE engineering_delivery SET state='awaiting_resource',retry_at=?,wait_reason=? WHERE owner_id=? AND report_id=?")
             .run(Math.max(this.now() + 1000, error.retryAt), error.reason, this.owner, job.report_id);
-        } catch (changed) { this.finish(job, 'blocked', String((changed as Error).message ?? changed).slice(0, 650)); }
+        } catch (changed) { this.finish(job, 'in_review', String((changed as Error).message ?? changed).slice(0, 650)); }
       } else {
         if (invoked) this.db.prepare(`UPDATE engineering_delivery_attempts SET state='unknown',finished_at=?
           WHERE owner_id=? AND report_id=? AND attempt=? AND state='running'`)
           .run(this.now(), this.owner, job.report_id, job.attempt_count);
-        this.finish(job, 'blocked', String((error as Error).message ?? error).slice(0, 650));
+        this.finish(job, 'in_review', String((error as Error).message ?? error).slice(0, 650));
       }
     } finally {
       this.active.delete(job.report_id);

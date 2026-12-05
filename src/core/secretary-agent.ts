@@ -120,7 +120,7 @@ const departments: Record<string, string> = { engineering: '研发部', operatio
 const reportKinds: Record<string, string> = { accepted: '接单', review: '待评审', result: '进展', decision: '待定', blocked: '卡住', stalled: '停滞', risk: '风险' };
 const toolNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const jobStates: Record<string, string> = { queued: '排队中', running: '在做', interrupted: '被中断', awaiting_worker: '等执行进程',
-  awaiting_resource: '等额度', in_review: '做完了，等他看', done: '完成', blocked: '卡住了', unknown_start: '启动情况不明', offered: '等确认',
+  awaiting_resource: '等额度', in_review: '等他看', done: '完成', blocked: '等他看', unknown_start: '启动情况不明', offered: '等确认',
   draining: '正在停', cancelled: '已取消' };
 const reasons: Record<string, string> = {
   project_not_activated: '项目还在安静状态，没有在推进', project_not_active: '项目没有在推进', project_not_paused: '项目没有暂停',
@@ -896,13 +896,13 @@ export class SecretaryAgent {
       const reportId = positional[0];
       if (!reportId) return fail('需要工单 id，用 jobs 看。');
       if (name === 'close-work') return this.config.delivery.close({ reportId }) ? { ok: true, output: '工单 ' + reportId + ' 完成了。' }
-        : fail('这张工单现在不能算完成：要是做完了等他看或卡住了的才行，用 jobs 看状态。');
+        : fail('这张工单现在不能算完成：只有等他看的才行，用 jobs 看状态。');
       const note = text('note');
       if (!note) return fail('要接着改，--note 写上他的原话。');
       if (note.length > 4000) return fail('--note 超过 4000 字。');
       const result = this.config.delivery.revise({ reportId, note });
       return result ? { ok: true, output: `交回研发部接着改了：工单 ${reportId} 第 ${result.attempt} 轮，在原会话、原工作区接着做，改完再给他看。` }
-        : fail('这张工单现在不能接着改：要是做完了等他看或卡住了的才行，用 jobs 看状态。');
+        : fail('这张工单现在不能接着改：只有等他看的才行，用 jobs 看状态。');
     }
     if (['confirm-stopped','cancel-work','handoff','review-draft','cancel-draft','confirm-draft-stopped'].includes(name!)) {
       const reportId = positional[0], attempt = Number(text('attempt'));
@@ -1123,12 +1123,12 @@ export class SecretaryAgent {
       .get(this.ownerId) as { report_id: string; project_id: string; goal: string; state: string; detail: string | null; worktree: string | null; title: string } | undefined;
     if (!row) return Promise.resolve(false);
     const { goal, branch } = JSON.parse(row.goal) as { goal: string; branch?: string };
-    // A finished report already says where the change is; a blocked one in a worktree says it here.
-    const where = !['in_review','done'].includes(row.state) && branch && row.worktree ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
-    // The whole report goes to the secretary; it tells the Owner and, for finished work, asks him in one sentence.
-    const ask = row.state === 'in_review'
+    // Work that ended without the agent's account does not say where it was; say it here.
+    const where = branch && row.worktree && !(row.detail ?? '').includes(row.worktree) ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
+    // The whole report goes to the secretary; it tells the Owner and asks him in one sentence what next.
+    const ask = row.state === 'in_review' || row.state === 'blocked'
       ? `\n（等他看，工单 ${row.report_id}：转达后问他一句「没问题就算完成，还是接着改？」他说完成用 close-work ${row.report_id}，说要改用 revise-work ${row.report_id} --note "他的原话"）`
-      : row.state === 'blocked' ? `\n（工单 ${row.report_id} 卡住了：他说接着改用 revise-work ${row.report_id} --note "他的原话"，说算了用 close-work ${row.report_id}）` : '';
+      : '';
     const text = `研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${plainDetail(row.detail)}${ask}`;
     this.db.exec('BEGIN IMMEDIATE');
     try {

@@ -248,7 +248,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
         const job = storage!.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(ownerId,reportId);
         if (!job) return { state: 'unknown', reason: 'prototype_receipt_missing' };
         const state = String(job.state);
-        const completed = state === 'done' || state === 'in_review', cancelled = state === 'cancelled';
+        const completed = state === 'done', cancelled = state === 'cancelled';
         return { state: completed ? 'completed' : cancelled ? 'cancelled' : ['unknown_start','interrupted','draining'].includes(state) ? 'unknown'
           : ['running','awaiting_worker'].includes(state) ? 'running' : ['queued','awaiting_resource'].includes(state) ? 'queued' : 'failed',
           usedUnits: Number(job.attempt_count), reason: job.detail == null ? undefined : String(job.detail),

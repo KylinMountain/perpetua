@@ -131,7 +131,7 @@ test('a stale approved proposal cannot replace the installed scope after the pro
   ]) assert.equal(g.command('owner', { version: 1, projectId: 'demo', expectedVersion: g.status('owner')[0].version,
     commandId, type: 'RecordProjectDirective', payload }).verdict, 'allow');
   assert.ok(patrol.applyAnswers());
-  assert.equal(job(state.storage, offered).state, 'blocked');
+  assert.equal(job(state.storage, offered).state, 'in_review');
   assert.deepEqual(delivery.spec('demo'), scope);
   assert.equal(state.calls, 0);
 });
@@ -146,7 +146,7 @@ test('after a restart an interrupted delivery is reported, never sent to the age
   const reopened = await state.reopen();
   assert.equal(job(state.storage, id).state, 'interrupted');
   assert.ok(await reopened.delivery.next());
-  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(job(state.storage, id).state, 'in_review');
   assert.match(job(state.storage, id).detail, /被中断.*没有自动重试/);
   assert.equal(await reopened.delivery.next(), false);
   assert.equal(state.calls, 1);
@@ -173,11 +173,11 @@ test('an agent that returns nothing stays unknown and is never replayed', async 
   state.agent = async () => undefined;
   const id = await approve(g, patrol, { projectId: 'demo', goal: 'prepare a design' }, delivery);
   await delivery.next();
-  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(job(state.storage, id).state, 'in_review');
   assert.equal(delivery.overview()[0].lastAttempt.state, 'unknown');
   assert.equal(state.storage.db.prepare('SELECT state FROM department_calls').get().state, 'unknown');
   const report = g.departmentReports('owner', 0).at(-1);
-  assert.equal(report.kind, 'blocked');
+  assert.equal(report.kind, 'review');
   assert.match(report.summary, /没有回话就结束了.*不知道做到哪一步/);
   assert.doesNotMatch(report.summary, /收到执行输出/);
   assert.equal(await delivery.next(), false);
@@ -219,7 +219,7 @@ test('provider admission is retryable only before invocation; unknown execution 
   state.quota = async () => {};
   state.agent = async () => { throw new DepartmentUnavailable('a callback cannot safely request replay', state.at + 60_000); };
   await delivery.next();
-  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(job(state.storage, id).state, 'in_review');
   assert.equal(state.calls, 1);
   state.at += 60_000;
   assert.equal(await delivery.next(), false);
@@ -276,7 +276,7 @@ test('an unavailable pinned tool is not silently replaced with the default agent
   const id = await approve(g, patrol, scope, delivery);
   await delivery.next();
   assert.equal(state.calls, 0);
-  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(job(state.storage, id).state, 'in_review');
   assert.match(g.departmentReports('owner', 0).at(-1).summary, /未改用其他工具/);
 });
 
@@ -306,7 +306,7 @@ test('pausing the project cancels the running call', async t => {
   const id = await approve(g, patrol, scope, delivery);
   await delivery.next();
   assert.equal(state.calls, 1);
-  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(job(state.storage, id).state, 'in_review');
   assert.equal(delivery.overview()[0].lastAttempt.state, 'unknown');
   assert.equal(await delivery.next(), false);
 });
@@ -349,7 +349,7 @@ test('a newly approved scope stops the queued job it replaced', async t => {
   const id = await approve(g, patrol, { ...scope, goal: 'original scope' }, delivery);
   await approve(g, patrol, { ...scope, goal: 'a newly approved replacement scope' }, delivery);
   await delivery.next();
-  assert.equal(job(state.storage, id).state, 'blocked');
+  assert.equal(job(state.storage, id).state, 'in_review');
   assert.equal(state.calls, 0);
 });
 
@@ -462,7 +462,7 @@ test('two accepted employees edit the same path in separate worktrees; recovery 
   assert.equal(job(state.storage,first).state,'awaiting_worker');
   state.storage.db.prepare('UPDATE engineering_delivery SET worker_pid=2147483647,retry_at=0 WHERE report_id=?').run(first);
   await reopened.delivery.next();
-  assert.equal(job(state.storage,first).state,'blocked');
+  assert.equal(job(state.storage,first).state,'in_review');
   assert.match(job(state.storage,first).detail,/被中断/);
   state.storage.db.prepare("UPDATE engineering_delivery SET state='running',exit_confirmed=0,worker_pid=NULL WHERE report_id=?").run(second);
   const unknown = await state.reopen();
@@ -471,7 +471,7 @@ test('two accepted employees edit the same path in separate worktrees; recovery 
   assert.equal(await unknown.delivery.next(),false);
   assert.ok(unknown.delivery.confirmStopped({ reportId:second,attempt:1 }));
   await unknown.delivery.next();
-  assert.equal(job(state.storage,second).state,'blocked');
+  assert.equal(job(state.storage,second).state,'in_review');
   assert.equal(state.calls,2);
 });
 

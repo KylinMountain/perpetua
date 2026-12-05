@@ -100,7 +100,7 @@ test('an unknown native engineering result retains its input and cannot be redis
   assert.equal(session.state, 'unknown'); assert.equal(session.nativeSessionId, 'unknown-engineer-session');
   assert.equal(session.uses[0].receipt.outcome, 'unknown');
   assert.ok(registry.artifacts({ taskRef }).some(item => item.relativePath.includes('/input-')));
-  assert.equal(row(assigned.reportId).state, 'blocked'); assert.equal(state.turns.length, 1);
+  assert.equal(row(assigned.reportId).state, 'in_review'); assert.equal(state.turns.length, 1);
   assert.equal(await delivery.next(), false);
   const recovered = await reopen();
   assert.equal(await recovered.delivery.next(), false);
@@ -204,7 +204,7 @@ test('failed engineering native execution retains bounded raw stdout outside the
   const assigned=await delivery.dispatch({...input,goal:'Save a failed attempt without replay'});
   assert.equal(assigned.status,'queued');
   await delivery.next();
-  assert.equal(row(assigned.reportId).state,'blocked');
+  assert.equal(row(assigned.reportId).state,'in_review');
   const artifacts=registry.artifacts({taskRef:'engineering:'+assigned.reportId});
   const raw=artifacts.find(item=>item.relativePath.endsWith('/native-output.txt'));
   assert.ok(raw,'the invocation callback provides native stdout even if the provider fails');

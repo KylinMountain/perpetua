@@ -282,7 +282,7 @@ test('finished work waits for the 老板 to look; only his own words close it or
   assert.equal(await secretary.relayNext(), true);
   const relayed = secretary.messages().at(-1).text;
   assert.ok(relayed.includes(account), 'the whole account reaches the secretary');
-  assert.match(relayed, /^研发部交回：ALPHA（alpha）「把登录修完」做完了，等他看。/);
+  assert.match(relayed, /^研发部交回：ALPHA（alpha）「把登录修完」等他看。/);
   assert.match(relayed, /没问题就算完成，还是接着改？/);
   assert.ok(relayed.includes('close-work ' + id) && relayed.includes('revise-work ' + id));
   assert.doesNotMatch(relayed, /验收|测试通过|退回/);

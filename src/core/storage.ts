@@ -1708,6 +1708,10 @@ const migrations = [
   UPDATE employees SET instructions='复现问题、实现修复并自测；做完说清改了什么、怎么看效果、还有什么没做完。'
     WHERE role='engineer' AND instructions='复现问题、实现修复并自测，保存版本、测试证据和已知限制；将冻结产物交独立 QA 验收。';
   `,
+  // Work that ended without finishing is not a separate "blocked" state: like finished work it waits for the 老板 to look.
+  `
+  UPDATE engineering_delivery SET state='in_review' WHERE state='blocked';
+  `,
 ];
 
 export class Storage {
