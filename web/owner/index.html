@@ -56,7 +56,7 @@
       </div>
       <div class="route" id="employees" hidden>
         <div class="primary">
-          <section class="card"><h2>成员工单</h2><p class="muted">查看具名牵头人的工作与验收记录。<a href="#/settings/team">管理团队与成员</a></p><div id="team-list"></div></section>
+          <section class="card"><h2>成员工单</h2><p class="muted">查看具名牵头人的工作记录。<a href="#/settings/team">管理团队与成员</a></p><div id="team-list"></div></section>
           <section class="card" id="employee-detail" hidden>
             <h2 id="employee-title"></h2><p id="employee-description"></p>
             <div id="employee-workspace-summary" class="workspace-summary"></div>
@@ -65,7 +65,7 @@
             <section id="employee-transfer-work" class="work-panel"></section>
           </section>
         </div>
-        <aside><section><h2>协作与续办</h2><p class="muted">可跟秘书说清楚原工单、续办工具或交接对象；执行仍沿用该工单的权限与验收范围。</p><a href="#/secretary">与秘书对话</a></section><section id="employee-memory-panel" hidden><h2>成员经验</h2><p class="muted">经验按项目范围使用，不代表项目授权。</p><div id="employee-memory-list"></div></section></aside>
+        <aside><section><h2>协作与续办</h2><p class="muted">可跟秘书说清楚原工单、续办工具或交接对象；执行仍沿用该工单的权限。</p><a href="#/secretary">与秘书对话</a></section><section id="employee-memory-panel" hidden><h2>成员经验</h2><p class="muted">经验按项目范围使用，不代表项目授权。</p><div id="employee-memory-list"></div></section></aside>
       </div>
       <div class="route" id="dev" hidden>
         <div class="primary">
@@ -77,18 +77,11 @@
             <details id="quiet-projects" hidden><summary id="quiet-summary"></summary><div id="quiet-list"></div></details>
           </section>
           <details id="engineering-setup-panel" class="card work-panel" hidden>
-            <summary>设置工程目标与验收</summary>
+            <summary>设置工程目标</summary>
             <form id="engineering-setup" class="dialog-form" method="post">
               <label>项目 <select id="engineering-project" required></select></label>
               <label>本次目标 <textarea id="engineering-goal" rows="3" maxlength="500" required></textarea></label>
-              <label>验收测试路径 <input id="engineering-check" maxlength="240" placeholder="如 test/acceptance.test.mjs" spellcheck="false"></label>
-              <p class="muted">测试必须已存在于项目内，使用 Node 测试运行器。未设置测试时，产物会标记为待验证。</p>
-              <label>推进方式 <select id="engineering-mode"><option value="once">执行一次</option><option value="bounded">失败后在原目标内修复</option></select></label>
-              <div id="engineering-bounds" class="actions" hidden>
-                <label>最多调用（含首轮） <input id="engineering-attempts" type="number" min="2" max="10" value="3" required></label>
-                <label>授权有效期（小时） <input id="engineering-hours" type="number" min="1" max="168" value="24" required></label>
-              </div>
-              <p class="muted">提交后生成秘书确认卡。确认后按此范围推进；测试通过、授权过期或次数用尽时停止。</p>
+              <p class="muted">确认后 agent 做一次，交回说明。</p>
               <button>生成执行确认</button>
             </form>
           </details>

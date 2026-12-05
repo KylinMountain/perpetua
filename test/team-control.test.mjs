@@ -33,7 +33,7 @@ async function setup(t) {
   const storage = await Storage.open(':memory:');
   const now = () => Date.now();
   const governance = new Governance(storage,{ now },localFixtureNode(4));
-  const delivery = new EngineeringDelivery(storage.db,governance,'owner',() => undefined,undefined,undefined,undefined,now);
+  const delivery = new EngineeringDelivery(storage.db,governance,'owner',() => undefined,undefined,undefined,now);
   delivery.team.initializeDefaults();
   let calls = 0;
   const exploration = new IdeaExploration(storage.db,governance,{ now,

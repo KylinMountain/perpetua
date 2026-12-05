@@ -266,11 +266,11 @@ test('a minimal prototype uses one durable engineering operation and shares the 
     inspect: () => status, stop: (...args) => { stopped.push(args); } };
   const { lab, state, start, g } = await fixture(t, { prototype, workspaceRegistry: true });
   start('prototype', { mode: 'prototype', maxUnits: 4, maxAttempts: 3,
-    prototype: { projectId: 'engineering', goal: 'Export one document.', check: 'export.test.mjs', maxUnits: 2 } });
+    prototype: { projectId: 'engineering', goal: 'Export one document.', maxUnits: 2 } });
   assert.equal(g.claimExecution(), undefined);
   await lab.tick(); assert.equal(submitted.length, 1); assert.equal(await lab.tick(), false);
   assert.equal(lab.detail('owner', 'prototype').explorations[0].budget.committedUnits, 2);
-  status = { state: 'completed', evidence: { passed: true, reviewerId: 'independent-qa', frozenDigest: digest('tested prototype') }, usedUnits: 2 };
+  status = { state: 'completed', evidence: { detail: 'tested prototype', frozenDigest: digest('tested prototype') }, usedUnits: 2 };
   await lab.tick(); await lab.tick(); await lab.tick();
   assert.equal(submitted.length, 1); assert.equal(state.calls.length, 2); assert.equal(stopped.length, 0);
   const ready = lab.detail('owner', 'prototype');
@@ -292,7 +292,7 @@ test('parked prototypes are stopped, keep uncertain usage reserved, and retain l
     stop: (...args) => { stopped.push(args); } };
   const { lab, state, start } = await fixture(t, { prototype });
   start('stop-prototype', { mode: 'prototype', maxUnits: 4, maxAttempts: 3,
-    prototype: { projectId: 'engineering', goal: 'One bounded prototype.', check: 'one.test.mjs', maxUnits: 2 } });
+    prototype: { projectId: 'engineering', goal: 'One bounded prototype.', maxUnits: 2 } });
   await lab.tick(); const running = lab.detail('owner', 'stop-prototype');
   lab.decide('owner', { ideaId: running.id, decisionId: 'park-prototype', expectedVersion: running.version, action: 'park', reason: 'Hold this idea.' });
   status = { state: 'unknown', reason: 'The engineering process has not acknowledged stop.' };
@@ -313,7 +313,7 @@ test('parking while prototype submission is pending aborts the submit and stops 
     find: () => undefined, inspect: () => status, stop: (...args) => { stops.push(args); } };
   const { lab, state, start } = await fixture(t, { prototype });
   start('submit-race', { mode: 'prototype', maxUnits: 4, maxAttempts: 3,
-    prototype: { projectId: 'engineering', goal: 'One bounded prototype.', check: 'one.test.mjs', maxUnits: 2 } });
+    prototype: { projectId: 'engineering', goal: 'One bounded prototype.', maxUnits: 2 } });
   const pending = lab.tick(); await submitting;
   const running = lab.detail('owner', 'submit-race');
   lab.decide('owner', { ideaId: running.id, decisionId: 'park-before-link', expectedVersion: running.version, action: 'park', reason: 'Stop this idea now.' });
@@ -336,7 +336,7 @@ test('a durable child receipt lost before local linkage is recovered by operatio
     find: (_owner, operationId) => receipts.get(operationId), inspect: () => status, stop: (...args) => { stops.push(args); } };
   const { lab, state, start, reopen } = await fixture(t, { prototype });
   start('lost-receipt', { mode: 'prototype', maxUnits: 4, maxAttempts: 3,
-    prototype: { projectId: 'engineering', goal: 'One bounded prototype.', check: 'one.test.mjs', maxUnits: 2 } });
+    prototype: { projectId: 'engineering', goal: 'One bounded prototype.', maxUnits: 2 } });
   await lab.tick(); const lost = lab.detail('owner', 'lost-receipt');
   assert.equal(lost.explorations[0].attempts[0].external_ref, null); assert.equal(lost.explorations[0].attempts[0].state, 'unknown');
   lab.decide('owner', { ideaId: lost.id, decisionId: 'discard-lost', expectedVersion: lost.version, action: 'discard', reason: 'Stop this direction.' });
@@ -354,13 +354,13 @@ test('a durable child receipt lost before local linkage is recovered by operatio
 });
 
 test('a definite engineering rejection releases unused exploration credit instead of inventing an unknown process', async t => {
-  const prototype = { submit: async () => { throw new PrototypeNotStarted('prototype_check_not_found'); },
+  const prototype = { submit: async () => { throw new PrototypeNotStarted('project_not_active'); },
     inspect: () => { throw new Error('No child operation exists.'); }, stop: () => {} };
   const { lab, state, start } = await fixture(t, { prototype });
   start('not-started', { mode: 'prototype', maxUnits: 4, maxAttempts: 3,
-    prototype: { projectId: 'engineering', goal: 'One bounded prototype.', check: 'missing.test.mjs', maxUnits: 2 } });
+    prototype: { projectId: 'engineering', goal: 'One bounded prototype.', maxUnits: 2 } });
   await lab.tick(); const closed = lab.detail('owner', 'not-started');
-  assert.equal(closed.explorations[0].budget.committedUnits, 0); assert.equal(closed.waitReason, 'prototype_check_not_found');
+  assert.equal(closed.explorations[0].budget.committedUnits, 0); assert.equal(closed.waitReason, 'project_not_active');
   assert.equal(closed.explorations[0].attempts[0].state, 'failed'); assert.equal(state.calls.length, 0);
 });
 
@@ -604,10 +604,10 @@ test('a review date without a condition resumes the parked idea when it is due',
   assert.equal(lab.detail('owner', 'review-date').state, 'proposed');
 });
 
-test('a prototype check must already be a path engineering dispatch accepts', async t => {
+test('a prototype scope carries no acceptance check', async t => {
   const { start } = await fixture(t);
   assert.throws(() => start('bad-check', { mode: 'prototype', maxUnits: 6, maxAttempts: 6,
-    prototype: { projectId: 'engineering', goal: 'Build the smallest export', check: '/abs/test.sh', maxUnits: 2 } }));
+    prototype: { projectId: 'engineering', goal: 'Build the smallest export', check: 'export.test.mjs', maxUnits: 2 } }));
 });
 
 test('a claim released by recovery keeps its held reservation and is not admitted against the budget twice', async t => {

@@ -18,18 +18,13 @@ const usage = `./perpetua 命令
                                    --resume 在那个会话所在的目录接着做；--new 时主目录干净、在主分支、
                                    没人在用就在主目录做，否则从主分支开独立工作区和分支。
                                    --worktree / --main 强制其中一种
-                                   可加 --employee 员工id 或 --team 团队id，--check 验收测试路径、--qa QAid
+                                   可加 --employee 员工id 或 --team 团队id
                                    --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]
-                                   --max-attempts N --hours H 在相同目标与验收范围内有限续办
+                                   agent 只做一次，交回的说明就是结果；要接着做就再派一次 --resume
   jobs [项目id]                     研发部的工单和进度，每行开头是工单 id
   work-requests [项目id]            通用工单、牵头人、分配版本及可移交状态
   transfer-work-request 工单id --project 项目id --version N (--employee 员工id | --team 团队id) --note "原因"
                                    老板明确指定接手人后移交；在途或未知执行先核对，不扩大原授权
-  review 工单id pass               他说验收通过
-  review 工单id return --note "理由"  他说退回修改，带上他的理由
-                                   --shown 展示id 绑定他实际看到的版本
-  qa 工单id --attempt N [--employee QAid] [--digest 产物摘要]  独立复验
-  resume-work 工单id --attempt N --runtime 工具  由原员工续办退回的工单
   confirm-stopped 工单id --attempt N  已经确认原 worker 退出后核对恢复
   cancel-work 工单id --attempt N --note "原因"  取消这一份交付
   handoff 工单id --project 运营项目id [--employee 编辑id]  交接工程材料

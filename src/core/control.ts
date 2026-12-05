@@ -466,10 +466,6 @@ export function controlServer(governance: Governance, config: {
         const result = await delivery().dispatch(await body(request));
         return json(response,result.status === 'denied' ? 409 : 200,result);
       }
-      if (request.method === 'POST' && url.pathname === '/v1/engineering/qa') {
-        const result = await delivery().requestQA(await body(request));
-        return json(response,result.status === 'denied' ? 409 : 200,result);
-      }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/cancel') {
         const ok = delivery().cancel(await body(request));
         return json(response,ok ? 200 : 409,{ ok });
@@ -509,14 +505,6 @@ export function controlServer(governance: Governance, config: {
       if (request.method === 'POST' && url.pathname === '/v1/engineering/handoff') {
         const ok = operations().handoff(await body(request));
         return json(response, ok ? 200 : 409, { ok });
-      }
-      if (request.method === 'POST' && url.pathname === '/v1/engineering/resume') {
-        const ok = config.delivery?.resume(await body(request));
-        return json(response, ok ? 200 : 409, ok ? { ok } : { error: 'delivery_resume_conflict' });
-      }
-      if (request.method === 'POST' && url.pathname === '/v1/engineering/review') {
-        const ok = await config.delivery?.reviewVerified(await body(request));
-        return json(response, ok ? 200 : 409, { ok: Boolean(ok) });
       }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/scope') {
         const ok = await delivery().setup(await body(request));

@@ -31,7 +31,7 @@ async function fixture(t) {
       assert.equal(result.verdict, 'allow', result.reason);
     }
   }
-  const delivery = new EngineeringDelivery(storage.db, g, 'owner', () => undefined, undefined, undefined, undefined, () => at);
+  const delivery = new EngineeringDelivery(storage.db, g, 'owner', () => undefined, undefined, undefined, () => at);
   const lab = new IdeaExploration(storage.db, g, { now: () => at, agentFor: () => ({ kind: 'codex', bin: 'fixture' }),
     runAgent: async (_agent, prompt) => JSON.stringify(prompt.includes('独立内容审稿人')
       ? { accepted: true, reason: 'The report correctly states its uncertainty.', evidenceRefs: [] } : conclusion) });
@@ -102,11 +102,11 @@ test('a refreshed department proposal cannot receive the approval of the older d
   assert.equal(storage.db.prepare("SELECT count(*) AS n FROM project_directives WHERE source_report_id='version-two'").get().n, 0);
 });
 
-test('a crash after bounded dispatch commits preserves the first absolute deadline when the secretary recovers', async t => {
+test('a crash after dispatch commits returns the accepted work when the secretary recovers', async t => {
   const { secretary, storage, restartSecretary, advance } = await fixture(t);
-  const id = secretary.say('研发部用有限次数修复导出。', 'bounded-owner-message');
-  const message = { id, text: '研发部用有限次数修复导出。', origin: 'owner' }; secretary.toolMessage = message;
-  const args = ['work', 'engineering', '--goal', '修复导出', '--new', '--check', 'export.test.mjs', '--max-attempts', '2', '--hours', '1'];
+  const id = secretary.say('研发部修复导出。', 'dispatch-owner-message');
+  const message = { id, text: '研发部修复导出。', origin: 'owner' }; secretary.toolMessage = message;
+  const args = ['work', 'engineering', '--goal', '修复导出', '--new'];
   const first = await secretary.invokeTool(args, []); assert.equal(first.ok, true, first.output);
   const original = storage.db.prepare('SELECT request_digest,goal FROM engineering_delivery').get();
   // The downstream transaction has committed, but the process died before persisting the tool's final receipt.
@@ -117,8 +117,7 @@ test('a crash after bounded dispatch commits preserves the first absolute deadli
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_delivery').get().n, 1);
   const recovered = storage.db.prepare('SELECT request_digest,goal FROM engineering_delivery').get();
   assert.equal(recovered.request_digest, original.request_digest);
-  assert.equal(JSON.parse(recovered.goal).continuation.expiresAt, JSON.parse(original.goal).continuation.expiresAt,
-    'a restart never extends the original finite authorization');
+  assert.equal(recovered.goal, original.goal);
 });
 
 test('agent working notes are never shown as the secretary speaking', () => {

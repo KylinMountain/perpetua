@@ -1695,6 +1695,19 @@ const migrations = [
     PRIMARY KEY(owner_id,message_id,position)
   ) STRICT;
   `,
+  // 研发部 no longer verifies work: the agent's own account is the result. Work waiting for review, marked unverified
+  // or returned for changes is done. A returned job was never relayed as finished, so it is marked relayed rather
+  // than announced again. Checks that were still queued, running or unresolved can no longer run or be confirmed.
+  // A default engineer whose instructions were never edited stops promising a QA handoff.
+  `
+  UPDATE engineering_delivery SET relayed_at=coalesce(relayed_at,finished_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
+    WHERE state='returned';
+  UPDATE engineering_delivery SET state='done' WHERE state IN ('review','unverified','returned');
+  UPDATE engineering_qa_requests SET state='cancelled',finished_at=coalesce(finished_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
+    WHERE state IN ('queued','running','draining','unknown');
+  UPDATE employees SET instructions='复现问题、实现修复并自测；做完说清改了什么、怎么看效果、还有什么没做完。'
+    WHERE role='engineer' AND instructions='复现问题、实现修复并自测，保存版本、测试证据和已知限制；将冻结产物交独立 QA 验收。';
+  `,
 ];
 
 export class Storage {

@@ -47,10 +47,10 @@ async function setup(t, options = {}) {
   // A scripted reply may be a function that uses the secretary's real ./perpetua tool, as the agent would.
   const tool = (...args) => new Promise(resolve => execFile(join(workspace, 'perpetua'), args, { cwd: workspace, encoding: 'utf8' },
     (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: (stdout + stderr).trim() })));
-  const delivery = new EngineeringDelivery(storage.db, kernel, 'owner', () => undefined, undefined, undefined, undefined, now);
+  const delivery = new EngineeringDelivery(storage.db, kernel, 'owner', options.deliveryAgent ?? (() => undefined), undefined,
+    options.run, now);
   const secretaryConfig = { now, agent: () => agent, workspace,
     dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId),
-    review: options.review ?? (input => delivery.review(input)),
     discover: async () => [{ workspace: '/work/alpha', title: 'alpha', lastActiveAt: null, sources: [], git: { remote: null, branch: 'main' },
       sessions: [{ tool: 'codex', sessionId: 's1', title: '修登录', lastActiveAt: clock.value - 2 * 3_600_000 }] }],
     turn: async input => {
@@ -249,8 +249,42 @@ test('the secretary hands work to 研发部 in the session it picks and relays t
   assert.deepEqual([relayed.origin, relayed.state], ['department', 'thinking']);
   replies.push('alpha 的登录修好了，测试也过了。');
   await secretary.answerNext();
-  assert.match(prompts.at(-1), /^\[部门汇报\] 研发部交回：ALPHA（alpha）「把登录修完」做完了，测试也跑过了。登录修好了，测试通过。/);
+  assert.match(prompts.at(-1), /^\[部门汇报\] 研发部交回：ALPHA（alpha）「把登录修完」做完了。登录修好了，测试通过。/);
+  assert.doesNotMatch(prompts.at(-1), /验收|review|等他定/);
   assert.equal(secretary.messages().at(-1).reply, 'alpha 的登录修好了，测试也过了。');
+});
+
+test('a dispatched job runs the agent once, finishes done with its whole account, and is relayed without a review ask', async t => {
+  const repo = await mkdtemp(join(tmpdir(), 'perpetua-secretary-repo-'));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  await new Promise((resolve, reject) => execFile('git', ['-C', repo, 'init', '-q'], error => error ? reject(error) : resolve()));
+  const account = '登录修好了。\n\n改了 login.ts 的会话过期判断，本地跑了一遍登录流程。没写新的测试。';
+  const calls = [];
+  const { storage, secretary, replies, prompts, delivery } = await setup(t, {
+    deliveryAgent: (kind = 'codex') => ({ kind, bin: 'fixture-' + kind }),
+    run: async (agent, workspace, prompt, signal, record, turn) => { turn.started?.(); calls.push(prompt); return account; },
+  });
+  storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(repo);
+  secretary.say('alpha 把登录修完');
+  replies.push(async tool => (await tool('work', 'alpha', '--goal', '把登录修完', '--new', 'codex')).out);
+  await secretary.answerNext();
+  assert.equal(secretary.messages()[0].actions[0].status, 'done');
+  assert.equal(await delivery.next(), true);
+  assert.equal(calls.length, 1, 'the agent is called once');
+  assert.doesNotMatch(calls[0], /验收|测试命令|check/);
+  const row = storage.db.prepare("SELECT state,detail,attempt_count FROM engineering_delivery WHERE project_id='alpha'").get();
+  assert.equal(row.state, 'done');
+  assert.equal(row.attempt_count, 1);
+  assert.ok(row.detail.includes(account), 'the agent account is kept in full');
+  assert.equal(await delivery.next(), false, 'nothing is retried or checked afterwards');
+  assert.equal(await secretary.relayNext(), true);
+  const relayed = secretary.messages().at(-1).text;
+  assert.ok(relayed.includes(account), 'the whole account reaches the secretary');
+  assert.match(relayed, /^研发部交回：ALPHA（alpha）「把登录修完」做完了。/);
+  assert.doesNotMatch(relayed, /验收|review|等他定|通过|退回/);
+  replies.push('alpha 的登录修好了。要接着补测试吗？');
+  await secretary.answerNext();
+  assert.match(prompts.at(-1), /^\[部门汇报\] 研发部交回/);
 });
 
 test('a turn that did work but only left working notes still reports the work', async t => {
@@ -671,17 +705,14 @@ test('while the Owner has the secretary session open elsewhere, her turns wait i
   assert.equal(secretary.messages().at(-1).reply, '今天两件事。');
 });
 
-test('reviews, simulated publications and notification retries are asked and answered in conversation', async t => {
-  const reviewed = [];
+test('simulated publications and notification retries are asked and answered in conversation', async t => {
   const { storage, kernel, secretary, clock, report, prompts, replies, context } = await setup(t, {
-    review: input => { reviewed.push(input); return true; },
     notify: async () => { throw new Error('desktop unavailable'); },
   });
-  // A named employee's job is waiting for the Owner's review.
-  storage.db.prepare("INSERT INTO employees(owner_id,id,created_at,is_default,name,department) VALUES ('owner','e1',0,0,'阿禾','engineering')").run();
-  storage.db.prepare(`INSERT INTO engineering_delivery (owner_id,report_id,project_id,project_version,goal,state,employee_id,finished_at,detail)
-    VALUES ('owner','job-1','alpha',1,?,'review','e1',?,'导出修好了，测试通过。')`).run(JSON.stringify({ projectId: 'alpha', goal: '修复导出', employeeId: 'e1' }), clock.value);
-  // And a simulated publication is waiting for approval.
+  // A finished engineering job is relayed as a report, never raised as a question.
+  storage.db.prepare(`INSERT INTO engineering_delivery (owner_id,report_id,project_id,project_version,goal,state,finished_at,detail)
+    VALUES ('owner','job-1','alpha',1,?,'done',?,'导出修好了，测试通过。')`).run(JSON.stringify({ projectId: 'alpha', goal: '修复导出' }), clock.value);
+  // A simulated publication is waiting for approval.
   let serial = 0;
   const command = (type, payload) => {
     const expectedVersion = kernel.status('owner').find(project => project.id === 'gamma').version;
@@ -701,12 +732,12 @@ test('reviews, simulated publications and notification retries are asked and ans
   assert.equal(await secretary.speakNext(), true);
   assert.equal(await secretary.speakNext(), false, 'each is raised once');
   const raised = secretary.messages().at(-1).text;
-  assert.match(raised, /研发部·ALPHA（alpha）：「修复导出」做完了，等他评审。导出修好了，测试通过。（等他定，汇报 job-1：验收用 review job-1 pass/);
+  assert.doesNotMatch(raised, /job-1|修复导出/);
   assert.match(raised, /运营部·GAMMA（gamma）：模拟发布到 fixture-web 等他审批.*publication gamma send-1/);
   assert.match(raised, /publish gamma drop-1 approve 或 cancel）\n.*publish gamma send-1 approve 或 cancel）$/);
-  replies.push('导出修复等你验收，两份模拟发布也等你决定。');
+  replies.push('两份模拟发布等你决定。');
   assert.equal(await secretary.answerNext(), true, 'first show the frozen questions without acting on a department event');
-  secretary.say('通过导出修复，批准 send-1，取消 drop-1，重发失败的通知。');
+  secretary.say('批准 send-1，取消 drop-1，重发失败的通知。');
 
   // A notification that could not be sent.
   await secretary.notifyNext();
@@ -717,7 +748,7 @@ test('reviews, simulated publications and notification retries are asked and ans
 
   const outputs = [];
   replies.push(async tool => {
-    for (const args of [['jobs'], ['review', 'job-1', 'return'], ['review', 'job-1', 'pass'], ['review', 'nope', 'pass'],
+    for (const args of [['jobs'], ['review', 'job-1', 'pass'],
       ['publication', 'gamma', 'send-1'], ['publish', 'gamma', 'send-1', 'approve'], ['publish', 'gamma', 'drop-1', 'cancel'],
       ['publish', 'gamma', 'send-1', 'approve'], ['notifications'], ['notify-retry', String(failed.feedSequence)],
       ['notify-retry', String(failed.feedSequence)]]) outputs.push(await tool(...args));
@@ -730,71 +761,18 @@ test('reviews, simulated publications and notification retries are asked and ans
   assert.match(prompts[0], /^先读 AGENTS\.md/);
   assert.match(await context('decisions.md'), /# 模拟发布待审批[\s\S]*- publicationId: send-1[\s\S]*看稿: \.\/perpetua publication gamma send-1/);
   assert.match(await context('settings.md'), /不确定发没发出去的系统通知: 1 条/);
-  assert.match(outputs[0].out, /^job-1 {2}ALPHA · 「修复导出」 · 做完了，等他评审/);
-  assert.deepEqual(outputs.slice(1).map(item => item.code), [1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-  assert.equal(outputs[11].out, outputs[9].out, 'a repeated retry intent replays its receipt and does not enqueue another send');
-  assert.match(outputs[1].out, /退回要写 --note/);
-  assert.deepEqual(reviewed, [{ reportId: 'job-1', attempt: 1, accepted: true, note: '' }]);
-  assert.match(outputs[4].out, /^GAMMA · fixture-web · 修订 send-1 · 有效至 .*\n\n稿子 send-1$/);
+  assert.match(outputs[0].out, /^job-1 {2}ALPHA · 「修复导出」 · 做完了/);
+  assert.deepEqual(outputs.slice(1).map(item => item.code), [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  assert.match(outputs[1].out, /没有这个命令：review/, 'there is no engineering review to answer');
+  assert.equal(outputs[9].out, outputs[7].out, 'a repeated retry intent replays its receipt and does not enqueue another send');
+  assert.match(outputs[2].out, /^GAMMA · fixture-web · 修订 send-1 · 有效至 .*\n\n稿子 send-1$/);
   const states = Object.fromEntries(kernel.status('owner').find(project => project.id === 'gamma').publications.map(item => [item.id, item.state]));
   assert.deepEqual(states, { 'send-1': 'authorized', 'drop-1': 'cancelled' });
-  assert.equal(outputs[7].out, outputs[5].out, 'a repeated approval returns its original receipt without approving twice');
-  assert.match(outputs[8].out, new RegExp('^' + failed.feedSequence + ' {2}.* {2}没发出去，试了 1 次：desktop unavailable$'));
+  assert.equal(outputs[5].out, outputs[3].out, 'a repeated approval returns its original receipt without approving twice');
+  assert.match(outputs[6].out, new RegExp('^' + failed.feedSequence + ' {2}.* {2}没发出去，试了 1 次：desktop unavailable$'));
   assert.equal(secretary.notificationDeliveries().find(row => row.feedSequence === failed.feedSequence).state, 'pending');
   assert.deepEqual(secretary.messages().at(-1).actions.map(action => [action.type, action.status]),
-    [['review', 'done'], ['publish', 'done'], ['publish', 'done'], ['notify', 'done'], ['notify', 'done']]);
-});
-
-test('waiting reviews past the first ten are still raised, and a long batch is split without losing any ids', async t => {
-  const { storage, secretary, clock } = await setup(t);
-  storage.db.prepare("INSERT INTO employees(owner_id,id,created_at,is_default,name,department) VALUES ('owner','e1',0,0,'阿禾','engineering')").run();
-  const insert = storage.db.prepare(`INSERT INTO engineering_delivery (owner_id,report_id,project_id,project_version,goal,state,employee_id,finished_at,detail)
-    VALUES ('owner',?,'alpha',1,?,'review','e1',?,?)`);
-  for (let i = 1; i <= 14; i++) insert.run('job-' + i, JSON.stringify({ projectId: 'alpha', goal: '任务 ' + i, employeeId: 'e1' }), clock.value + i, '细节'.repeat(300));
-  const raised = [];
-  while (await secretary.speakNext()) raised.push(secretary.messages().at(-1).text);
-  assert.ok(raised.length > 1, 'a batch longer than one message is split');
-  for (const text of raised) {
-    assert.ok(text.length <= 4000);
-    for (const line of text.split('\n')) assert.match(line, /return --note）$/, 'no line loses its ids');
-  }
-  const asked = raised.join('\n').match(/汇报 job-\d+/g);
-  assert.deepEqual(asked, Array.from({ length: 14 }, (_, i) => '汇报 job-' + (i + 1)), 'every waiting review is raised once, in order');
-});
-
-test('a restarted secretary binds approval to the shown attempt and refuses a newer delivery until it is shown', async t => {
-  const reviewed = [];
-  const { storage, secretary, replies, restartSecretary } = await setup(t, {
-    review: input => { reviewed.push(input); return true; },
-  });
-  const engineer = storage.db.prepare("SELECT id FROM employees WHERE owner_id='owner' AND role='engineer'").get().id;
-  storage.db.prepare(`INSERT INTO engineering_delivery(owner_id,report_id,project_id,project_version,goal,state,employee_id,attempt,detail)
-    VALUES ('owner','versioned-job','alpha',1,?,'review',?,1,'第一版')`)
-    .run(JSON.stringify({ projectId:'alpha',goal:'修复导出',employeeId:engineer }),engineer);
-  assert.equal(await secretary.speakNext(),true);
-  replies.push('导出第一版已经提交，请验收。');
-  await secretary.answerNext();
-  const first = secretary.messages().at(-1).presented.find(item => item.kind === 'engineering');
-  assert.equal(first.payload.attempt,1);
-
-  storage.db.prepare("UPDATE engineering_delivery SET attempt=2,detail='第二版' WHERE report_id='versioned-job'").run();
-  const restarted = restartSecretary();
-  restarted.say('通过');
-  let stale;
-  replies.push(async tool => { stale = await tool('review','versioned-job','pass','--shown',first.id); return stale.out; });
-  await restarted.answerNext();
-  assert.equal(stale.code,1);
-  assert.match(stale.out,/换版|版本/);
-  assert.deepEqual(reviewed,[],'the original answer never reaches the newer attempt');
-  const second = restarted.messages().at(-1).presented.find(item => item.kind === 'engineering');
-  assert.equal(second.payload.attempt,2);
-  restarted.say('通过刚展示的第二版导出修复');
-  replies.push(async tool => {
-    assert.equal((await tool('review','versioned-job','pass','--shown',second.id)).code,0);
-    return '第二版已验收。';
-  });
-  await restarted.answerNext();
-  assert.deepEqual(reviewed,[{ reportId:'versioned-job',attempt:2,accepted:true,note:'' }]);
+    [['publish', 'done'], ['publish', 'done'], ['notify', 'done'], ['notify', 'done']]);
 });
 
 test('department material cannot grant a new action and duplicate Owner messages retain one dispatch intent', async t => {
@@ -825,27 +803,6 @@ test('department material cannot grant a new action and duplicate Owner messages
   assert.deepEqual(outputs[1],outputs[0]);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_delivery').get().n,1,'a completed job is not dispatched again by replay');
   assert.equal(storage.db.prepare("SELECT count(*) AS n FROM secretary_tool_receipts WHERE message_id='owner-delivery-once' AND state='completed'").get().n,1);
-});
-
-test('an unqualified approval does not pick between two independently shown deliveries', async t => {
-  const reviewed = [];
-  const { storage, secretary, replies } = await setup(t,{ review: input => { reviewed.push(input); return true; } });
-  const engineer = storage.db.prepare("SELECT id FROM employees WHERE owner_id='owner' AND role='engineer'").get().id;
-  for (const reportId of ['review-a','review-b']) storage.db.prepare(`INSERT INTO engineering_delivery
-    (owner_id,report_id,project_id,project_version,goal,state,employee_id,detail) VALUES ('owner',?,'alpha',1,?,'review',?,'待验收')`)
-    .run(reportId,JSON.stringify({ projectId:'alpha',goal:reportId,employeeId:engineer }),engineer);
-  await secretary.speakNext();
-  replies.push('有两项交付待验收。');
-  await secretary.answerNext();
-  secretary.say('通过');
-  replies.push(async tool => {
-    const result = await tool('review','review-a','pass');
-    assert.equal(result.code,1);
-    assert.match(result.out,/多项待决定/);
-    return result.out;
-  });
-  await secretary.answerNext();
-  assert.deepEqual(reviewed,[]);
 });
 
 test('what the secretary calls the Owner is a setting, 老板 by default', async t => {

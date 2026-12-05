@@ -291,11 +291,6 @@ export class Operations {
       const sourceScope=JSON.parse(String(source.goal));
       try { if (engineeringArtifactDigestSync(this.projectPath(String(source.project_id), String(source.worktree ?? sourceScope.checkout ?? sourceProject.workspace)),JSON.parse(String(source.artifact_exclusions ?? '[]'))) !== source.artifact_digest) return false; }
       catch { return false; }
-      const ownerAccepted = Boolean(this.db.prepare(`SELECT 1 FROM department_reports WHERE owner_id=? AND project_id=? AND report_id=?
-        AND json_extract(body,'$.kind')='result'`).get(this.ownerId,source.project_id,'review-'+reportId+(source.attempt === 1 ? '' : '-'+source.attempt)));
-      const qaAccepted = Boolean(source.artifact_digest && this.db.prepare(`SELECT 1 FROM engineering_qa_requests WHERE owner_id=? AND report_id=? AND attempt=?
-        AND artifact_digest=? AND state='passed' AND employee_id!=?`).get(this.ownerId,reportId,source.attempt,source.artifact_digest,source.employee_id));
-      if (source.owner_review_required ? !ownerAccepted : !qaAccepted && !ownerAccepted) return false;
       const scope = JSON.parse(String(source.goal));
       const planned = scope.editorial?.projectId === projectId && scope.editorial.employeeId === editor.employeeId;
       const approved:EmployeeSnapshot|null = planned && source.editor_snapshot ? JSON.parse(String(source.editor_snapshot)) : null;
@@ -304,7 +299,7 @@ export class Operations {
       if (!editorSnapshot || !reviewerSnapshot) return false;
       const draftId = 'draft-' + randomUUID();
       const material = { reportId,projectId:source.project_id,attempt:source.attempt,artifactDigest:source.artifact_digest,
-        engineerEmployeeId:source.employee_id,engineer:source.name,goal:scope.goal,review:source.detail,check:source.evidence && JSON.parse(String(source.evidence)),
+        engineerEmployeeId:source.employee_id,engineer:source.name,goal:scope.goal,report:source.detail,
         artifact:source.artifact_summary ? JSON.parse(String(source.artifact_summary)) : source.checkout && JSON.parse(String(source.checkout)) };
       const report = this.report(projectId,{ kind:'accepted',factKey:draftId,causationId:reportId,evidenceRefs:[reportId,draftId],
         urgency:'digest',summary:editorSnapshot.name + '接手研发交付「' + material.goal + '」的复盘初稿。' });
@@ -1303,7 +1298,7 @@ export class Operations {
     catch (error) { return this.block(job, '无法冻结稿件及来源供独立审稿：' + String((error as Error).message ?? error).slice(0, 300)); }
     const editorial = this.editorial(job.draft_id);
     if (editorial && !frozen.sources.some(source => source.path === 'sources/engineering.json' && source.text === editorial.material))
-      return this.block(job, '稿件中的研发来源与已验收的交接记录不符。');
+      return this.block(job, '稿件中的研发来源与交接记录不符。');
     const old = this.db.prepare(`SELECT review_id,state,package_digest,result_json,reviewer_employee_id,operation_id FROM content_reviews WHERE owner_id=? AND draft_id=?
       ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id);
     if (old && old.package_digest === frozen.packageDigest && old.reviewer_employee_id === assignment.reviewer_employee_id && (old.state === 'passed' || job.reason === 'review_finalization')) {

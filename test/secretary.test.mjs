@@ -177,7 +177,7 @@ for (const policy of ['dailyLimitZero', 'quietHours']) test(`Owner-requested con
   let models = 0;
   let notifications = 0;
   const delivery = new EngineeringDelivery(storage.db, kernel, 'owner', () => ({ kind: 'codex', bin: '/never-called' }),
-    undefined, async () => { models++; return 'done'; }, undefined, now);
+    undefined, async () => { models++; return 'done'; }, now);
   const secretary = new SecretaryAgent(storage.db, kernel, 'owner', { now, workspace: '/never-written', agent: () => undefined,
     notify: async () => { notifications++; } });
   await secretary.notifyNext();

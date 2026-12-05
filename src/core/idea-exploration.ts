@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
-import { engineeringCheckPath } from './engineering-limits.js';
 import type { Governance } from './governance.js';
 import { EmployeeTeam } from './employee-team.js';
 import { jsonObject } from './operations.js';
@@ -35,8 +34,9 @@ export const ideaCaptureRequest = z.strictObject({
 });
 export const labPolicyRequest = z.strictObject({ projectId: id, weeklyUnits: positive, maxConcurrent: positive.max(16).default(1),
   expectedVersion: natural.optional() });
+// A prototype is one engineering delivery: the agent runs once and its account comes back as the evidence.
 export const ideaPrototypeScope = z.strictObject({
-  projectId: id, employeeId: id.optional(), goal: text.max(500), check: engineeringCheckPath, maxUnits: positive,
+  projectId: id, employeeId: id.optional(), goal: text.max(500), maxUnits: positive,
 });
 export const explorationStartRequest = z.strictObject({
   requestId: id, ideaId: id, expectedVersion: positive, projectId: id, employeeId: id.optional(),

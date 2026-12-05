@@ -2,25 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 
 export type Presentation = {
-  kind: 'engineering' | 'publication' | 'report' | 'idea';
+  kind: 'publication' | 'report' | 'idea';
   subjectId: string; projectId: string; digest: string; label: string;
   payload: Record<string, unknown>;
 };
 export type ShownPresentation = Presentation & { id: string; messageId: string; shownAt: number };
 export const presentationDigest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-
-/** Capture a particular review attempt before the secretary describes it. Reading a newer attempt cannot approve it. */
-export function engineeringPresentation(db: DatabaseSync, owner: string, reportId: string): Presentation | undefined {
-  const row = db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state='review'`)
-    .get(owner, reportId);
-  if (!row) return;
-  const goal = JSON.parse(String(row.goal)) as { goal: string };
-  const attempt = Number(row.attempt);
-  return { kind: 'engineering', subjectId: reportId, projectId: String(row.project_id),
-    digest: presentationDigest([reportId, attempt, row.goal, row.check_digest, row.evidence, row.artifact_summary,row.artifact_digest]),
-    label: `工程验收：「${goal.goal}」，第 ${attempt} 次交付`,
-    payload: { reportId, attempt, goal: goal.goal, artifactDigest: row.artifact_digest ?? null } };
-}
 
 export class SecretaryPresentations {
   constructor(private db: DatabaseSync, private owner: string, private now: () => number = Date.now) {}

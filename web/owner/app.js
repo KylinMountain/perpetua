@@ -20,14 +20,14 @@ const reasons = {
   employee_profile_conflict: '成员档案版本或岗位配置已变化。请重新打开档案；调整岗位前先处理对应的默认收单设置。',
   team_default_conflict: '默认收单设置已变化，或所选成员不能接收该岗位任务。请读取当前设置后重试。',
   work_request_assignment_version_conflict: '工单牵头责任已变化，请读取当前工单后再移交。',
-  work_request_execution_requires_reconciliation: '仍有已接单、运行中、未知或待验收的执行；确认安全退出后才能移交。',
+  work_request_execution_requires_reconciliation: '仍有已接单、运行中或未知的执行；确认安全退出后才能移交。',
   work_request_transfer_requires_acceptance: '申请尚未接受，先由秘书完成接受或撤销；此处不替新成员接受旧申请。',
   work_request_specialized_handoff_required: '这个工单由研发、内容或探索流程承接，请通过秘书处理对应流程的交接。',
   work_request_authorization_changed: '原项目权限或目标已变化，请先由秘书核对有效授权。',
   work_request_recipient_unchanged: '所选目标仍会交给原牵头人，请明确选择另一位适岗成员。',
   employee_has_pending_work: '成员已停用；仍有在办工作或项目责任，安全交接完成后才能离职。',
   role_disabled: '该岗位已停止默认收单，请在团队设置中调整。', recipient_ambiguous: '有多位符合岗位的成员，请明确选择一位。',
-  artifact_version_changed: '交付产物已变化，请重新打开当前交付后委托 QA。', draft_version_changed: '稿件已变化，请重新打开受检版本后委托审稿。',
+  artifact_version_changed: '交付产物已变化，请刷新后再交接。', draft_version_changed: '稿件已变化，请重新打开受检版本后委托审稿。',
   authorized_lab_project_required: '请先通过秘书建立已授权的实验室项目，再设置研究预算。',
   idea_version_conflict: '想法已变化，请打开最新版本再操作。', idea_report_version_conflict: '研究结论已变化，请打开最新报告再决定。',
   idea_execution_requires_reconciliation: '原执行尚未核对退出，请先完成执行核对。', idea_review_not_due: '尚未到约定复查时间。',
@@ -457,7 +457,7 @@ function sessionRecordCard(item,expanded=false) {
 }
 function sessionReconciliationForm(item) {
   const section=node('details');section.append(node('summary','核对执行'));
-  section.append(node('p','请先到上述后端与目录核对这次执行已停止。保存核对依据只解除这次会话的占用，不代表原工单通过验收；后续仍由原工单处理。','muted'));
+  section.append(node('p','请先到上述后端与目录核对这次执行已停止。保存核对依据只解除这次会话的占用；后续仍由原工单处理。','muted'));
   const form=node('form',undefined,'dialog-form'),fields=node('fieldset');form.append(fields);
   const confirmation=node('label'),stopped=node('input');stopped.type='checkbox';stopped.required=true;
   confirmation.append(stopped,document.createTextNode('我已在执行端核对这次执行已经停止'));
@@ -469,7 +469,7 @@ function sessionReconciliationForm(item) {
     const currentGeneration=generation,readSequence=workspaceReadSequence;fields.disabled=true;
     try {
       await mutation('/v1/workspaces/sessions/'+encodeURIComponent(item.sessionRef || item.id)+'/reconcile',
-        {operationId:item.activeOperationId,processStopped:true,evidence:evidence.value.trim()},'已保存停止核对。原工单的验收或继续工作仍需单独处理。');
+        {operationId:item.activeOperationId,processStopped:true,evidence:evidence.value.trim()},'已保存停止核对。原工单仍需单独处理。');
       if(currentGeneration===generation && readSequence===workspaceReadSequence && byId('workspace-inspector').open)
         await openWorkspaceSession(item.sessionRef || item.id);
     } catch(error){if(currentGeneration===generation)notice(error.message,true);}
@@ -619,8 +619,8 @@ function render() {
   }
 }
 
-const jobStates = { unknown_start: '启动待核实', awaiting_worker: '等待原 worker 退出', awaiting_resource: '等待额度恢复', unverified: '产物待验证', offered: '等老板批准', queued: '待接单', running: '执行中', interrupted: '执行中断，待核实',
-  blocked: '阻塞', review: '待老板评审', done: '已验收', returned: '退回修改', closed: '已搁置' };
+const jobStates = { unknown_start: '启动待核实', awaiting_worker: '等待原 worker 退出', awaiting_resource: '等待额度恢复', offered: '等老板批准', queued: '待接单', running: '执行中', interrupted: '执行中断，待核实',
+  blocked: '阻塞', done: '做完了', cancelled: '已取消', closed: '已搁置' };
 
 function employeeLink(id) {
   const person = snapshot.team?.employees?.find(item => item.id === id);
@@ -701,24 +701,12 @@ function teamJob(job) {
   return card;
 }
 
-// What the Owner can do about a job right where it is shown: confirm a stopped worker, resume, hand over, or say the verdict.
+// What the Owner can do about a job right where it is shown: confirm a stopped worker or hand the result over.
 function jobActions(job) {
   const card = document.createDocumentFragment();
   if (job.state === 'unknown_start') card.append(button('核对退出状态', () => approve(
-    '我已在执行主机确认该工单的 worker 已停止。核对原工作区并运行原验收测试？',
+    '我已在执行主机确认该工单的 worker 已停止。核对原工作区？',
     () => post('/v1/engineering/confirm-stopped', { reportId:job.id, attempt:job.attempt }), job.worktree)));
-  if (job.state === 'returned' && job.exitConfirmed) {
-    const label = node('label', '续办工具 ');
-    const select = node('select');
-    for (const [kind, title] of Object.entries(agents)) select.add(new Option(title, kind));
-    select.value = job.runtime || 'codex';
-    label.append(select);
-    card.append(label, button('继续此工单', () => {
-      const runtime = select.value;
-      approve('由原员工用 ' + agents[runtime] + ' 继续「' + job.goal + '」，使用一次 agent 调用。',
-        () => post('/v1/engineering/resume', { reportId: job.id, attempt: job.attempt, runtime }), job.detail);
-    }));
-  } else if (job.state === 'returned') card.append(node('p', '缺少上次执行退出的记录，请核对工作区。', 'muted'));
   if (job.state === 'done' && job.acceptedAt) {
     const draft = snapshot.team?.drafts?.find(item => item.reportId === job.id);
     if (draft) {
@@ -736,7 +724,7 @@ function jobActions(job) {
         editorLabel.append(editor); targetLabel.append(target);
         const handoff = button('交给运营写稿', () => {
           const payload = { reportId:job.id, projectId:target.value, employeeId:editor.value, expectedArtifactDigest:artifactDigest };
-          approve('将「' + job.goal + '」的验收材料交给' + editor.selectedOptions[0].text + '写初稿？',
+          approve('将「' + job.goal + '」的交付说明交给' + editor.selectedOptions[0].text + '写初稿？',
             () => post('/v1/engineering/handoff',payload),target.selectedOptions[0].text);
         });
         handoff.disabled = !artifactDigest;
@@ -745,7 +733,6 @@ function jobActions(job) {
       } else card.append(node('p','交给运营写稿需要一名运营员工和一个推进中的运营项目。','muted'));
     }
   }
-  if (job.state === 'review') card.append(node('p', '等你评审。跟秘书说「验收通过」或「退回，因为……」就行。', 'muted'));
   return [card];
 }
 
@@ -769,7 +756,7 @@ function renderTeam() {
   const personal=snapshot.workspaces?.personalSpaces?.find(item=>item.employeeId===selected.id);
   byId('employee-workspace-summary').replaceChildren(node('p',personal ? '个人空间 · '+personal.canonicalPath : '个人空间尚未登记。','muted'),
     workspaceLink({employeeId:selected.id},'成员的后台记录'));
-  const assignments = jobs.filter(job => job.employeeId === selected.id || job.qaEmployeeId === selected.id).map(teamJob);
+  const assignments = jobs.filter(job => job.employeeId === selected.id).map(teamJob);
   for (const draft of snapshot.team?.drafts ?? []) if (draft.employeeId === selected.id) {
     assignments.push(entry('工程复盘 · ' + headline(draft.goal), (draft.stage === 'write' ? '写稿' : '独立审稿')
       + ' · ' + ({ pending:'待处理',running:'执行中',waiting:'等待资源',blocked:'需处理',complete:'已完成' }[draft.state] || draft.state)
@@ -781,11 +768,6 @@ function renderTeam() {
       + ' · ' + ({ pending:'待处理',running:'执行中',waiting:'等待资源',blocked:'需处理',complete:'已完成' }[job.state] || job.state)
       + (review?.agent ? ' · 实际工具 ' + agents[review.agent] : ''));
     row.append(workspaceLink({taskRef:'draft:'+job.draftId},'后台记录'));assignments.push(row);
-  }
-  for (const delivery of snapshot.engineering?.deliveries ?? []) for (const request of delivery.qaRequests ?? []) if (request.employeeId === selected.id) {
-    assignments.push(entry('QA · ' + headline(delivery.goal),'第 ' + request.attempt + ' 轮 · '
-      + ({queued:'等待验收',running:'验收中',passed:'验收通过',failed:'验收未通过',stale:'受检版本变化',blocked:'验收阻塞',cancelled:'已取消',unknown:'执行待核对'}[request.state] || request.state)
-      + (request.evidence?.output ? ' · ' + request.evidence.output : '')));
   }
   for (const idea of snapshot.lab?.ideas ?? []) if (idea.employeeId === selected.id) {
     const row = entry(idea.text, labPhaseText(idea));
@@ -970,7 +952,7 @@ byId('employee-memory-form').onsubmit = async event => {
 
 function renderIndependentReviews(person) {
   const panel = byId('employee-review-work');
-  const signature = JSON.stringify([person.status,(snapshot.engineering?.deliveries ?? []).map(job=>[job.reportId,job.attempt,job.artifactDigest,job.state]),
+  const signature = JSON.stringify([person.status,
     (snapshot.operations?.jobs ?? []).map(job=>[job.draftId,job.packageDigest,job.state,job.cancellationState]),
     (snapshot.operations?.contentReviews ?? []).map(review=>[review.draftId,review.packageDigest,review.state])]);
   if (panel.dataset.employee === person.id) {
@@ -982,26 +964,10 @@ function renderIndependentReviews(person) {
   }
   panel.dataset.employee = person.id; panel.dataset.signature = signature; panel.dataset.stale = 'false'; panel.replaceChildren();
   if (person.status !== 'active') return;
-  if (hasRole(person,'qa') || hasRole(person,'reviewer')) {
-    const warning = node('p','可验收工单已有更新，请读取当前版本后再委托。','review-version-note muted'); warning.hidden = true;
-    panel.append(warning,button('读取当前可验收版本', () => { delete panel.dataset.employee;
+  if (hasRole(person,'reviewer')) {
+    const warning = node('p','稿件已有更新，请读取当前版本后再委托。','review-version-note muted'); warning.hidden = true;
+    panel.append(warning,button('读取当前版本', () => { delete panel.dataset.employee;
       renderIndependentReviews(snapshot.team?.employees.find(member=>member.id===person.id) || person); }));
-  }
-  if (hasRole(person,'qa')) {
-    panel.append(node('h3','独立 QA 委托'));
-    const jobs = (snapshot.engineering?.deliveries ?? []).filter(job => job.leadEmployeeId !== person.id
-      && ['done','review','blocked','unverified','returned'].includes(job.state) && job.artifactDigest && Number.isInteger(job.attempt));
-    for (const job of jobs) {
-      const row = entry(projectName(job.projectId) + ' · ' + headline(job.goal), '第 ' + job.attempt + ' 轮 · 受检产物 ' + job.artifactDigest.slice(0,12));
-      const check = node('input'); check.placeholder = '验收测试路径（沿用原测试可留空）'; check.maxLength = 240; check.setAttribute('aria-label','独立 QA 验收测试路径');
-      const submit = actionButton('委托 ' + person.name + ' 验收', () => {
-        const payload = {reportId:job.reportId,attempt:job.attempt,employeeId:person.id,expectedArtifactDigest:job.artifactDigest,
-          ...(check.value.trim() ? {check:check.value.trim()} : {})};
-        return mutation('/v1/engineering/qa',{...payload,operationId:stableRequestId(row,payload)},'独立 QA 已委托；原牵头人继续负责交付。');
-      }); submit.dataset.reviewAction = 'true'; row.append(check,submit);
-      panel.append(row);
-    }
-    if (!jobs.length) panel.append(node('p','暂无具备冻结产物的可验收工单。','empty'));
   }
   if (hasRole(person,'reviewer')) {
     panel.append(node('h3','独立内容审稿委托'));
@@ -2091,11 +2057,11 @@ function sessionChoices(project, expanded) {
   return details;
 }
 
-const deliveryStates = { review: '等待老板评审', returned: '退回修改', offered: '等待确认', queued: '等待执行', running: '执行中', interrupted: '等待核对中断结果',
-  awaiting_resource: '等待额度恢复', unverified: '产物待验证', done: '验收通过', blocked: '已停止，需处理阻塞' };
+const deliveryStates = { offered: '等待确认', queued: '等待执行', running: '执行中', interrupted: '等待核对中断结果',
+  awaiting_resource: '等待额度恢复', done: '做完了', blocked: '已停止，需处理阻塞', cancelled: '已取消' };
 // Orca-style ordering: what waits on the Owner first, then fresh results, then work in motion. Everything else folds away.
-const deliveryTiers = { review: 'needs', offered: 'needs', interrupted: 'needs', blocked: 'needs', done: 'done', unverified: 'done',
-  returned: 'working', queued: 'working', running: 'working', awaiting_resource: 'working' };
+const deliveryTiers = { offered: 'needs', interrupted: 'needs', blocked: 'needs', done: 'done',
+  queued: 'working', running: 'working', awaiting_resource: 'working' };
 const tierLabels = { needs: '需要你', done: '刚完成', working: '进行中' };
 const tierOrder = ['needs', 'done', 'working'];
 const recentSessionMs = dayMs, recentResultMs = 3 * dayMs;
@@ -2223,11 +2189,11 @@ function stuckReason(detail) {
   return humanize(String(detail)).split('\n')[0].replace(/^[^·：]{1,20} · /, '').replace(/原始输出在「后台记录」里。?$/, '').trim();
 }
 
-const jobSteps = ['交代', '执行', '验收测试', '等你验收', '完成'];
+const jobSteps = ['交代', '执行', '做完'];
 // A shelved job ('closed') never reached 完成, so it gets no step at all rather than a finished bar.
 function jobProgress(state) {
   if (state === 'closed') return { at: -1, stuck: false, shelved: true };
-  const at = { offered: 0, unverified: 2, review: 3, done: 5 }[state] ?? 1;
+  const at = { offered: 0, done: 3 }[state] ?? 1;
   return { at, stuck: ['blocked', 'interrupted', 'unknown_start'].includes(state), shelved: false };
 }
 
@@ -2268,13 +2234,13 @@ function projectFacts(projectId) {
   return { project, found, deliveries, delivery, job, brief, title: project?.title ?? projectId };
 }
 
-function deliveryEvidence(item) {
-  const evidence = item.evidence || item.lastAttempt?.evidence;
-  if (!evidence) return null;
+// The agent's own account is the result; the changed files come from the recorded workspace state.
+function deliveryReport(item) {
+  if (item.state !== 'done' || (!item.detail && !item.changedFiles?.length)) return null;
   const detail = node('details');
-  detail.append(node('summary', '验收依据'), node('p', evidence.passed === true ? '独立验收通过' : evidence.passed === false ? '独立验收未通过' : '交付依据已保留'));
-  if (evidence.output || evidence.reason || evidence.detail) detail.append(node('pre', String(evidence.output || evidence.reason || evidence.detail), 'evidence-text'));
-  if (item.artifactDigest) detail.append(node('p', '受检产物版本 ' + item.artifactDigest.slice(0, 12), 'muted'));
+  detail.append(node('summary', '交付说明'));
+  if (item.detail) detail.append(node('pre', humanize(String(item.detail)), 'evidence-text'));
+  if (item.changedFiles?.length) detail.append(node('p', '改动文件 · ' + item.changedFiles.join('、'), 'muted'));
   return detail;
 }
 
@@ -2284,12 +2250,11 @@ function renderProjectJob({ delivery, job }) {
   const goal = delivery?.goal ?? job.goal, state = job?.state ?? delivery.state;
   const progress = jobProgress(state);
   // The team job carries the failure in the Owner's words; without one, the delivery's own record says why.
-  const failure = job?.detail || delivery?.waitReason || delivery?.lastAttempt?.evidence?.reason || delivery?.evidence?.reason
-    || delivery?.lastAttempt?.evidence?.output || '';
+  const failure = job?.detail || delivery?.waitReason || delivery?.detail || '';
   const reason = failure && progress.stuck ? stuckReason(failure) : '';
   const items = [node('h3', headline(goal, 80))];
   if (headline(goal, 80) !== goal) { const full = node('details', undefined, 'order-text'); full.append(node('summary', '工单原文'), node('p', goal)); items.push(full); }
-  if (progress.shelved) items.push(node('p', '已搁置，没有验收。', 'muted'));
+  if (progress.shelved) items.push(node('p', '已搁置。', 'muted'));
   else items.push(pipelineSteps(node('ol', undefined, 'article-pipeline'), jobSteps, progress.at, progress.stuck ? '卡住了' : ''));
   if (reason) {
     const stuck = node('div', undefined, 'project-stuck-box');
@@ -2302,11 +2267,8 @@ function renderProjectJob({ delivery, job }) {
   const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), typeof value === 'string' ? document.createTextNode(value) : value); facts.append(item); };
   fact('状态', jobStates[state] || deliveryStates[state] || state);
   fact('牵头', delivery?.leadEmployeeId || job?.employeeId ? employeeLink(delivery?.leadEmployeeId || job.employeeId) : '');
-  fact('QA', delivery?.qaEmployeeId ? employeeLink(delivery.qaEmployeeId) : '');
   const tool = delivery?.lastAttempt?.agent || job?.runtime;
   fact('工具', tool ? agents[tool] || tool : '');
-  if (delivery) fact('次数', delivery.attempts + ' / ' + delivery.maxAttempts);
-  if (delivery?.expiresAt != null) fact('授权到', date(delivery.expiresAt));
   if (delivery?.retryAt != null) fact('下次检查', date(delivery.retryAt));
   items.push(facts);
   // Every attempt in order, newest last: what ran, with which tool, and how it ended.
@@ -2326,8 +2288,8 @@ function renderProjectJob({ delivery, job }) {
     section.append(node('h3', '执行记录'), timeline);
     items.push(section);
   }
-  const evidence = delivery && deliveryEvidence(delivery);
-  if (evidence) items.push(evidence);
+  const report = delivery && deliveryReport(delivery);
+  if (report) items.push(report);
   if (delivery?.overallState === 'waiting_handoff') items.push(node('p', '研发已完成，等交给内容运营。', 'muted'));
   if (delivery?.overallState === 'waiting_dependency') items.push(node('p', '研发已完成，内容那边还在做。', 'muted'));
   for (const dependency of delivery?.dependencies ?? []) {
@@ -2389,8 +2351,8 @@ function renderProject(projectId) {
     row.append(node('summary', headline(item.goal, 60) + ' · ' + (deliveryStates[item.state] || item.state)
       + (item.lastAttempt?.finishedAt ? ' · ' + date(item.lastAttempt.finishedAt) : '')));
     if (headline(item.goal, 60) !== item.goal) row.append(node('p', item.goal));
-    const evidence = deliveryEvidence(item);
-    if (evidence) row.append(evidence);
+    const report = deliveryReport(item);
+    if (report) row.append(report);
     row.append(workspaceLink({ taskRef: 'engineering:' + item.reportId }, '后台记录'));
     return row;
   }));
@@ -2441,7 +2403,7 @@ function renderProject(projectId) {
     return turn;
   }));
   const state = job?.state ?? delivery?.state;
-  const chips = state === 'review' ? ['验收通过', '退回，因为']
+  const chips = state === 'done' ? ['接着改：']
     : jobProgress(state).stuck ? ['查清卡住的原因，修好后继续'] : ['running', 'queued', 'awaiting_resource'].includes(state) ? ['现在做到哪了？'] : ['接着推进：'];
   chips.push('先停一停');
   byId('project-chips').replaceChildren(...chips.map(words => button(words, () => {
@@ -2853,7 +2815,7 @@ function renderLabStart(panel, detail) {
       stopCondition:fields.stopCondition.value.trim(),evidenceRefs:fields.evidenceRef.value.trim() && fields.evidenceText.value.trim()
         ? [{ref:fields.evidenceRef.value.trim(),text:fields.evidenceText.value.trim()}] : [],
       ...(mode === 'prototype' ? {prototype:{projectId:fields.prototypeProject.value,goal:fields.prototypeGoal.value.trim(),
-        check:fields.prototypeCheck.value.trim(),maxUnits:Number(fields.prototypeUnits.value)}} : {})};
+        maxUnits:Number(fields.prototypeUnits.value)}} : {})};
     await applyLab('start',{...payload,requestId:stableRequestId(form,payload)},'探索已交给具名研究成员，按范围、预算和期限推进。',detail.id);
   });
   start.field('使用哪个已授权实验室项目','projectId','select','',{required:true,choices:[['','明确选择项目'],...policies.map(policy => [policy.projectId,projectName(policy.projectId)])]});
@@ -2877,7 +2839,6 @@ function renderLabStart(panel, detail) {
     && project.departmentStatus?.department === 'engineering' && project.departmentStatus.stoppedAt == null);
   labField(prototypeFields,'研发项目','prototypeProject','select','',{required:true,choices:[['','选择已授权研发项目'],...targets.map(project=>[project.id,project.title])]});
   labField(prototypeFields,'原型交付目标','prototypeGoal','textarea','',{required:true,maxLength:500});
-  labField(prototypeFields,'原型验收测试路径','prototypeCheck','text','',{required:true,maxLength:240});
   labField(prototypeFields,'原型最多调用单位','prototypeUnits','number','1',{required:true,min:1,max:10000});
   start.fields.insertBefore(prototypeFields,start.control);
   mode.onchange = () => { prototypeFields.hidden = mode.value !== 'prototype'; prototypeFields.disabled = mode.value !== 'prototype'; };
@@ -3437,23 +3398,8 @@ function bindForm(id, submit) {
   });
 }
 
-byId('engineering-mode').onchange = () => {
-  const bounded = byId('engineering-mode').value === 'bounded';
-  byId('engineering-bounds').hidden = !bounded;
-  byId('engineering-check').required = bounded;
-  byId('engineering-attempts').disabled = !bounded;
-  byId('engineering-hours').disabled = !bounded;
-};
-byId('engineering-mode').onchange();
-
 bindForm('engineering-setup', async (_form, session) => {
-  const check = byId('engineering-check').value.trim();
-  const bounded = byId('engineering-mode').value === 'bounded';
-  const scope = { projectId: byId('engineering-project').value, goal: byId('engineering-goal').value.trim(),
-    ...(check ? { check } : {}), ...(bounded ? { continuation: {
-      maxAttempts: byId('engineering-attempts').valueAsNumber,
-      expiresAt: Date.now() + byId('engineering-hours').valueAsNumber * 3_600_000,
-    } } : {}) };
+  const scope = { projectId: byId('engineering-project').value, goal: byId('engineering-goal').value.trim() };
   await post('/v1/engineering/scope', scope);
   if (session !== generation) return;
   await refreshTask;
@@ -3461,7 +3407,7 @@ bindForm('engineering-setup', async (_form, session) => {
   await refresh();
   if (session !== generation) return;
   location.hash = '#/secretary';
-  notice('已生成工程执行确认卡，请核对目标、验收和授权范围。');
+  notice('已生成工程执行确认卡。');
 });
 
 byId('article-link-cancel').onclick = () => byId('article-link-dialog').close();
@@ -3833,7 +3779,6 @@ byId('disconnect').onclick = () => {
     'wechat-project', 'lab-summary', 'page-subtitle', 'page-title', 'session-note', 'idle-summary', 'quiet-summary', 'approval-summary']) byId(id).replaceChildren();
   byId('command').value = '';
   for (const id of ['owner-title', 'root-path', 'reuse-days', 'attention-interval', 'attention-limit', 'attention-decisions', 'attention-zone', 'quiet-start', 'quiet-end', 'morning-time', 'evening-time']) byId(id).value = '';
-  byId('engineering-mode').onchange();
   byId('engineering-setup-panel').open = false;
   byId('article-link-form').reset();
   for (const page of ['secretary', 'dev', 'ops', 'lab']) count(page, null);
