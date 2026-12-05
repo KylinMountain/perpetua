@@ -78,6 +78,18 @@ function cookie(authority: string, secret: Buffer): string {
 }
 
 // One unary `/api/<endpoint>` call. Methods with a single `request` argument pass it; no-arg methods pass `{}`.
+/** DSH answered and refused the request, as opposed to a request whose fate is not known. */
+class DshRejection extends Error {}
+
+/**
+ * A refused prompt never started a turn, so the turn's end is known. Marked the way a finished CLI turn is, so the
+ * caller records a failed turn instead of an unknown one that would block every later turn of the session.
+ */
+const refusedTurnEnded = (error: unknown) => {
+  if (error instanceof DshRejection) Object.defineProperty(error, 'processExited', { value: true, enumerable: false });
+  return error;
+};
+
 async function unary(port: number, secret: Buffer, endpoint: string, request?: unknown, signal?: AbortSignal): Promise<unknown> {
   const authority = `127.0.0.1:${port}`;
   const response = await fetch(`http://${authority}/api/${endpoint}`, {
@@ -87,7 +99,7 @@ async function unary(port: number, secret: Buffer, endpoint: string, request?: u
       payload: { args: request === undefined ? {} : { request } } }),
   });
   const envelope = await response.json() as { result?: { ok?: boolean; value?: unknown; error?: { message?: string } } };
-  if (envelope.result?.ok !== true) throw new Error(`dsh ${endpoint}: ${envelope.result?.error?.message ?? response.status}`);
+  if (envelope.result?.ok !== true) throw new DshRejection(`dsh ${endpoint}: ${envelope.result?.error?.message ?? response.status}`);
   return envelope.result.value;
 }
 
@@ -141,10 +153,11 @@ export async function connectDshDesktop(
     },
     async prompt(sessionId, text, signal, images = []) {
       const submit = async (content: string, attached: readonly PromptImage[] = []) => {
-        const before = await call('session/state', { sessionId }, signal) as { cursor: number };
+        const before = await call('session/state', { sessionId }, signal).catch(error => { throw refusedTurnEnded(error); }) as { cursor: number };
         await call('session/prompt', { requestId: randomUUID(), sessionId, mode: 'queue',
           content: [{ type: 'text', text: content },
-            ...attached.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal);
+            ...attached.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal)
+          .catch(error => { throw refusedTurnEnded(error); });
         return before.cursor;
       };
       let cursor = await submit(text, images), askedAgain = false, interruptions = 0;
