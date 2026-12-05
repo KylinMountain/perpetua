@@ -19,6 +19,7 @@ import type { AgentRoster } from './agents.js';
 import type { HostRegistry } from './hosts.js';
 import type { SecretaryAgent } from './secretary-agent.js';
 import type { Voice } from './voice.js';
+import type { ImChannels } from './im-channels.js';
 import { scanSkills } from './skills.js';
 import { ownerTitleLimit } from './secretary.js';
 import { localDay, publishHostRequest, scheduleRequest, topicRequest } from './operations.js';
@@ -117,6 +118,7 @@ export function controlServer(governance: Governance, config: {
   hosts?: HostRegistry;
   secretary?: SecretaryAgent;
   voice?: Voice;
+  channels?: ImChannels;
   skills?: string;
   now?: () => number;
 }) {
@@ -143,6 +145,10 @@ export function controlServer(governance: Governance, config: {
   const voice = () => {
     if (!config.voice) throw new RequestError(404, 'voice_unavailable');
     return config.voice;
+  };
+  const channels = () => {
+    if (!config.channels) throw new RequestError(404, 'channels_unavailable');
+    return config.channels;
   };
   const hosts = () => {
     if (!config.hosts) throw new RequestError(404, 'hosts_unavailable');
@@ -394,6 +400,8 @@ export function controlServer(governance: Governance, config: {
         return status ? json(response, 200, status) : json(response, 400, { error: 'voice_key_required' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/voice/clear') return json(response, 200, await voice().clear());
+      if (request.method === 'POST' && url.pathname === '/v1/channels/feishu/bind') return json(response, 200, await channels().bindFeishu());
+      if (request.method === 'POST' && url.pathname === '/v1/channels/feishu/unbind') return json(response, 200, await channels().unbindFeishu());
       if (request.method === 'POST' && url.pathname === '/v1/secretary/actions') {
         const message = secretary().decide(await body(request));
         return message ? json(response, 200, { message, messages: secretary().messages() })
@@ -594,6 +602,7 @@ export function controlServer(governance: Governance, config: {
         if (url.pathname === '/v1/agents') return json(response, 200, agents().overview());
         if (url.pathname === '/v1/skills') return json(response, 200, await scanSkills(skills()));
         if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
+        if (url.pathname === '/v1/channels') return json(response, 200, channels().status());
         if (url.pathname === '/v1/secretary/messages') return json(response, 200, { messages: secretary().messages(), waiting: secretary().waiting() });
         const messageImage = /^\/v1\/secretary\/messages\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/images\/([1-4])$/.exec(url.pathname);
         if (messageImage) {

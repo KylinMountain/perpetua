@@ -689,3 +689,5 @@ a.button-link:hover { border-color:var(--accent); color:var(--accent) }
 /* Wide windows: full-width pages sit centred at a readable width instead of hugging the left edge. */
 :where(.route > .primary.full) { width:100%; max-width:1440px; margin-inline:auto }
 .icon-button.active { color:var(--accent); background:var(--surface-3) }
+.feishu-qr { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin: 8px 0 12px; }
+.feishu-qr img { width: 200px; height: 200px; padding: 8px; background: #fff; border-radius: 8px; }

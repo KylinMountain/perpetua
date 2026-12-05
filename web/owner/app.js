@@ -85,7 +85,7 @@ const endpoints = [
   ['workspaces','后台记录','/v1/workspaces'],
   ['messages', '消息', '/v1/owner-messages', 'messages'], ['ideas', '想法', '/v1/ideas'],
   ['reach', '发布数据', '/v1/publication-reach', 'reports'], ['wechatReach', '公众号复盘', '/v1/wechat/reach', 'reports'],
-  ['settings', '项目来源', '/v1/workspace-settings'], ['ownerTitle', '称呼', '/v1/owner-title'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['voice', '语音', '/v1/voice'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
+  ['settings', '项目来源', '/v1/workspace-settings'], ['ownerTitle', '称呼', '/v1/owner-title'], ['agents', 'Agent', '/v1/agents'], ['skills', 'Skills', '/v1/skills'], ['hosts', '基础设施', '/v1/hosts'], ['imChannels', '飞书', '/v1/channels'], ['voice', '语音', '/v1/voice'], ['operations', '运营部', '/v1/operations'], ['topicRounds', '选题', '/v1/topic-rounds'],
 ];
 const historyLimit = 100;
 const discoveryIntervalMs = 5 * 60_000;
@@ -270,7 +270,7 @@ async function request(path, options = {}, optional = false) {
   const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
     ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
   const result = await response.json();
-  if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'skills_unavailable', 'hosts_unavailable', 'operations_unavailable', 'engineering_unavailable', 'lab_unavailable','workspaces_unavailable', 'voice_unavailable'].includes(result.error)) return null;
+  if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'skills_unavailable', 'hosts_unavailable', 'operations_unavailable', 'engineering_unavailable', 'lab_unavailable','workspaces_unavailable', 'voice_unavailable', 'channels_unavailable'].includes(result.error)) return null;
   if (!response.ok) throw new Error(response.status === 401 ? '控制令牌无效。'
     : reasons[result.error || result.reason] || (result.error || result.reason || 'HTTP ' + response.status));
   return result;
@@ -280,7 +280,7 @@ const post = (path, body) => request(path, { method: 'POST', body: JSON.stringif
 
 async function loadEndpoint(key, path, collection, inboxTask, session) {
   const history = snapshot[key]?.[collection];
-  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['team', 'settings', 'agents', 'skills', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory', 'notifications', 'engineering', 'lab','workspaces', 'voice'].includes(key));
+  const value = await request(path + (!collection ? '' : history ? '?after=' + (history.at(-1)?.sequence ?? 0) : '?recent=1'), {}, ['team', 'settings', 'agents', 'skills', 'hosts', 'operations', 'secretaryChat', 'secretaryMemory', 'notifications', 'engineering', 'lab','workspaces', 'voice', 'imChannels'].includes(key));
   if (!collection || session !== generation) return value;
   let rows = [...(history ?? []), ...value[collection]].slice(-historyLimit);
   if (key === 'messages' && history?.length) {
@@ -2965,6 +2965,7 @@ function renderSettings() {
     byId('quiet-end').value = time(policy?.quietEndMinute);
   }
   renderVoice();
+  renderFeishu();
   const available = projects().filter(project => project.state !== 'draft');
   byId('wechat-setup').hidden = !available.length;
   byId('wechat-empty').hidden = available.length > 0;
@@ -3859,6 +3860,42 @@ byId('voice-clear').onclick = () => approve('清除 MiMo API Key？朗读会停�
   snapshot.voice = await post('/v1/voice/clear', {});
   renderVoice();
 });
+
+const feishuStates = { off: '未绑定', binding: '扫码中', connecting: '连接中', online: '在线', error: '出错' };
+let feishuPoll;
+function renderFeishu() {
+  const feishu = snapshot.imChannels?.feishu;
+  byId('feishu-card').hidden = !feishu || selectRoute().tab !== 'channels';
+  if (!feishu) return;
+  const bound = feishu.boundAt != null;
+  byId('feishu-state').textContent = feishuStates[feishu.state] + (bound && feishu.state !== 'binding' ? ' · 绑定于 ' + date(feishu.boundAt) : '')
+    + (feishu.error ? ' · ' + feishu.error : '');
+  const qr = feishu.state === 'binding' && feishu.qr;
+  byId('feishu-qr').hidden = !qr;
+  if (qr && byId('feishu-qr-image').dataset.url !== qr.url) {
+    byId('feishu-qr-image').dataset.url = qr.url;
+    byId('feishu-qr-image').src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(qr.svg);
+    byId('feishu-qr-link').href = qr.url;
+  }
+  byId('feishu-bind').textContent = feishu.state === 'binding' ? '取消' : bound ? '重新绑定' : '扫码绑定';
+  byId('feishu-unbind').hidden = !bound || feishu.state === 'binding';
+  const waiting = ['binding', 'connecting'].includes(feishu.state);
+  if (waiting && !feishuPoll) feishuPoll = setInterval(async () => {
+    try { snapshot.imChannels = await request('/v1/channels'); } catch { /* the next tick tries again */ }
+    renderFeishu();
+  }, 2000);
+  if (!waiting && feishuPoll) { clearInterval(feishuPoll); feishuPoll = undefined; }
+}
+
+async function feishuAction(path) {
+  for (const id of ['feishu-bind', 'feishu-unbind']) byId(id).disabled = true;
+  try { snapshot.imChannels = await post(path, {}); renderFeishu(); }
+  catch (error) { notice(error.message, true); }
+  finally { for (const id of ['feishu-bind', 'feishu-unbind']) byId(id).disabled = false; }
+}
+
+byId('feishu-bind').onclick = () => void feishuAction(snapshot.imChannels?.feishu.state === 'binding' ? '/v1/channels/feishu/unbind' : '/v1/channels/feishu/bind');
+byId('feishu-unbind').onclick = () => approve('解绑飞书？秘书不再从飞书收发消息。', () => feishuAction('/v1/channels/feishu/unbind'));
 
 byId('wechat-project').onchange = () => {
   byId('wechat-account').value = '';
