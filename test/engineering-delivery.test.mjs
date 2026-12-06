@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
 import { prefixCandidates } from '../dist/core/tickets.js';
+import { linkedKey, parsePullRequests, TicketPullRequestWatcher } from '../dist/core/ticket-pull-requests.js';
 import { EngineeringDelivery, engineeringScope, runDeliveryAgent, agentStatus, issueStatus } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
 import { departmentCall, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
@@ -882,4 +883,133 @@ test('work recorded before tickets gets keys in creation order once, and keeps t
   assert.deepEqual([job(state.storage, one.reportId).ticket_key, job(state.storage, two.reportId).ticket_key], ['DD-00001', 'DD-00002']);
   assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM tickets').get().n, 2);
   assert.equal((await reopened.delivery.dispatch({ projectId: 'demo', goal: '新活', session: { mode: 'new' }, backlog: true })).ticketKey, 'DD-00003');
+});
+
+const pr = (number, fields = {}) => ({ repo: 'kylin/demo', number, title: 'work', headBranch: 'feature', state: 'open', mergedAt: null,
+  url: 'https://github.com/kylin/demo/pull/' + number, ...fields });
+async function inReview(t, goal = '修飞书配对') {
+  const opened = await fixture(t);
+  const work = await opened.delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new', tool: 'codex' } });
+  opened.state.agent = async () => ({ text: '修好了，开了 PR。', sessionId: 'sess-pair' });
+  assert.equal(await opened.delivery.next(), true);
+  assert.equal(job(opened.state.storage, work.reportId).state, 'in_review');
+  return { ...opened, work, key: work.ticketKey };
+}
+
+test('a PR belongs to the ticket its branch name or title starts with; a key in the body is only a mention', () => {
+  assert.deepEqual(linkedKey({ headBranch: 'DD-00002-fix-pairing', title: 'x' }), { key: 'DD-00002', source: 'branch' });
+  assert.deepEqual(linkedKey({ headBranch: 'fix', title: '[DD-00002] 修复配对' }), { key: 'DD-00002', source: 'title' });
+  assert.equal(linkedKey({ headBranch: 'fix-DD-00002', title: '修复 DD-00002' }), undefined);
+  assert.equal(linkedKey({ headBranch: 'DD-000021', title: 'x' }).key, 'DD-000021');
+  assert.deepEqual(parsePullRequests(JSON.stringify([{ number: 66, title: 'DD-00002 修复', headRefName: 'DD-00002-fix', state: 'MERGED',
+    mergedAt: '2026-12-06T01:00:00Z', url: 'https://github.com/kylin/demo/pull/66' }])),
+    [{ repo: 'kylin/demo', number: 66, title: 'DD-00002 修复', headBranch: 'DD-00002-fix', state: 'merged', mergedAt: Date.parse('2026-12-06T01:00:00Z'),
+      url: 'https://github.com/kylin/demo/pull/66' }]);
+});
+
+test('the ticket closes once every PR of this round has an outcome and one merged, and the secretary hears it once', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  const linked = delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-pairing' }), pr(67, { title: key + ' 重连' }),
+    pr(68, { title: '评审别人的 PR，Refs ' + key }), pr(69, { headBranch: 'DD-09999-other' })]);
+  assert.deepEqual(linked, { linked: 2, changed: 0 }, 'only the branch and title prefixes link');
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-pairing', state: 'merged', mergedAt: 1 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'one PR still open');
+  delivery.observePullRequests('demo', [pr(67, { title: key + ' 重连', state: 'merged', mergedAt: 2 })]);
+  const row = job(state.storage, work.reportId);
+  assert.deepEqual([row.state, row.closed_by, row.relayed_at], ['done', 'pull_request', null]);
+  const reports = state.storage.db.prepare("SELECT body FROM department_reports WHERE report_id LIKE 'merged-%'").all();
+  assert.equal(reports.length, 1);
+  assert.match(JSON.parse(reports[0].body).summary, new RegExp('PR #67、#66 已合并，工单 ' + key + ' 自动收尾'));
+  assert.deepEqual(delivery.observePullRequests('demo', [pr(67, { title: key + ' 重连', state: 'merged', mergedAt: 2 })]), { linked: 0, changed: 0 },
+    'the same observation again changes nothing');
+  assert.deepEqual(delivery.pullRequests(key).map(item => [item.number, item.state]), [[67, 'merged'], [66, 'merged']]);
+});
+
+test('PRs of another project or of the work before a reopen do not close the ticket', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  delivery.observePullRequests('other', [pr(70, { headBranch: key + '-x', state: 'merged', mergedAt: 1 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'a same-key PR outside the project repository is not linked');
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: 1 }), pr(65, { headBranch: key + '-b', state: 'closed' })]);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+
+  // Reopened: a new delivery generation; the old PRs, even one merging now, do not close it again.
+  assert.equal(delivery.revise({ reportId: key, note: '飞书那个还有问题，再修' }).status, 'queued');
+  assert.equal(delivery.tickets.get(key).generation, 2);
+  state.agent = async () => ({ text: '又修了。', sessionId: 'sess-pair' });
+  assert.equal(await delivery.next(), true);
+  assert.equal(job(state.storage, work.reportId).closed_by, null);
+  delivery.observePullRequests('demo', [pr(65, { headBranch: key + '-b', state: 'merged', mergedAt: 3 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+  delivery.observePullRequests('demo', [pr(71, { headBranch: key + '-again', state: 'merged', mergedAt: 4 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+});
+
+test('a PR merged while an attempt runs closes the ticket only after it hands back with nothing left to do', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  delivery.revise({ reportId: key, note: '把测试补全' });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  state.agent = async () => { await gate; return { text: '测试补全了。', sessionId: 'sess-pair' }; };
+  const running = delivery.next();
+  for (let i = 0; i < 100 && job(state.storage, work.reportId).state !== 'running'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: 1 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'running');
+  release();
+  assert.equal(await running, true);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+});
+
+test('words still waiting or 先别收尾 keep the ticket open after its PRs merge', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  assert.ok(delivery.keepOpen({ reportId: key }));
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: 1 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+  assert.ok(delivery.close({ reportId: key }), 'he closes it himself');
+
+  // Reopening ends 先别收尾 for the new round.
+  delivery.revise({ reportId: key, note: '再修一下' });
+  assert.equal(delivery.tickets.get(key).keepOpen, false);
+  state.storage.db.prepare("UPDATE engineering_delivery SET state='in_review',pending_notes=? WHERE report_id=?").run(JSON.stringify(['还有一句']), work.reportId);
+  delivery.observePullRequests('demo', [pr(72, { headBranch: key + '-b', state: 'merged', mergedAt: 2 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'his words waiting for a next attempt keep it open');
+});
+
+test('a PR closed unmerged is put to the 老板 unless another replaced it; an unlinked PR never comes back', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  const asked = () => state.storage.db.prepare("SELECT body FROM department_reports WHERE report_id LIKE 'prclosed-%'").all().map(row => JSON.parse(row.body));
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a' }), pr(67, { headBranch: key + '-b' })]);
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'closed' })]);
+  assert.deepEqual(asked(), [], '#67 is still open');
+  delivery.observePullRequests('demo', [pr(67, { headBranch: key + '-b', state: 'closed' })]);
+  const [report] = asked();
+  assert.deepEqual([report.kind, report.urgency], ['blocked', 'now']);
+  assert.match(report.summary, new RegExp('PR #67 关了没合并，也没有替代的 PR。.*cancel ' + key));
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+
+  // He says #68 is not this ticket's: taken off, and a later observation does not link it again.
+  delivery.observePullRequests('demo', [pr(68, { headBranch: key + '-c' }), pr(69, { headBranch: key + '-d', state: 'merged', mergedAt: 1 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+  assert.ok(delivery.unlinkPullRequest({ reportId: key, number: 68 }));
+  assert.equal(job(state.storage, work.reportId).state, 'done', 'with #68 off, the merged #69 closes it');
+  delivery.observePullRequests('demo', [pr(68, { headBranch: key + '-c', state: 'merged', mergedAt: 2 })]);
+  assert.deepEqual(delivery.pullRequests(key).map(item => item.number), [69, 67, 66]);
+});
+
+test('the watcher asks gh in each project with open tickets every few minutes and keeps observations when gh fails', async t => {
+  const { state, delivery, repo, key } = await inReview(t);
+  let clock = 0, fail = false;
+  const calls = [];
+  const gh = async (cwd, args) => {
+    calls.push([cwd, args.slice(0, 4)]);
+    if (fail) throw new Error('gh: not logged in');
+    return JSON.stringify([{ number: 66, title: key + ' 修复', headRefName: key + '-pairing', state: 'OPEN', mergedAt: null,
+      url: 'https://github.com/kylin/demo/pull/66' }]);
+  };
+  const watcher = new TicketPullRequestWatcher(state.storage.db, 'owner', delivery, gh, () => clock, 1000);
+  assert.equal(await watcher.next(), true);
+  assert.deepEqual(calls, [[repo, ['pr', 'list', '--state', 'all']]]);
+  assert.equal(await watcher.next(), false, 'not again before the interval');
+  clock = 1000; fail = true;
+  assert.equal(await watcher.next(), false);
+  assert.deepEqual(delivery.pullRequests(key).map(item => item.state), ['open'], 'a failed query marks nothing closed');
 });

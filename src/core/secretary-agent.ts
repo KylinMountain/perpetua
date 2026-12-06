@@ -243,7 +243,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - In Review：转达说明，问一句「没问题就算完成，还是接着改？」他说没问题用 done 单号；要改用 add 单号 --note "他的原话"，同一工单在原会话、原工作区接着做，做完再给他看。
 - Blocked：说清缺什么，向他要。他给了用 add 单号 --note "他给的"；他说算了用 done 或 cancel。
 - 追加：这张单还在做或排着时他又说了要求，或者已经 Done 他说还有问题，也用 add 单号 --note "他的原话"。在做的这一轮交回后在同一会话接着做；已 Done 的会重开。
-- 他说先记下、不急：open 另加 --backlog，只记不开工。他说先放一放：park 单号。他说开始做：start 单号。他说先别收尾：keep-open 单号，PR 合并了也开着。
+- 他说先记下、不急：open 另加 --backlog，只记不开工。他说先放一放：park 单号。他说开始做：start 单号。他说先别收尾：keep-open 单号，PR 合并了也开着。他说某个 PR 不算这张单的：unlink-pr 单号 PR号。
 - 工程完成后写稿：open 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
 - 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
@@ -1008,6 +1008,13 @@ export class SecretaryAgent {
       return this.config.delivery.keepOpen({ reportId: positional[0] }) ? { ok: true, output: `工单 ${positional[0]} 先不收尾：PR 合并了也开着，等他说收尾。` }
         : fail('这张单已经收尾或取消了，用 tickets 看状态。');
     }
+    if (name === 'unlink-pr') {
+      if (!this.config.delivery) return fail('工程办理入口还没有接上。');
+      const number = Number(String(positional[1] ?? '').replace(/^#/, ''));
+      if (!positional[0] || !Number.isInteger(number) || number <= 0) return fail('用法：unlink-pr 单号 PR号');
+      return this.config.delivery.unlinkPullRequest({ reportId: positional[0], number }) ? { ok: true, output: `PR #${number} 从工单 ${positional[0]} 上摘掉了，以后不会再挂回来。` }
+        : fail(`工单 ${positional[0]} 上没有 PR #${number}，用 tickets 看。`);
+    }
     if (name === 'tickets') {
       const project = positional[0] ? findProject(positional[0]) : undefined;
       if (positional[0] && !project) return fail('找不到项目 ' + positional[0]);
@@ -1264,13 +1271,15 @@ export class SecretaryAgent {
   /** Engineering tickets, not yet closed first; each line starts with the key. */
   private ticketRows(projectId?: string) {
     return this.db.prepare(`SELECT t.key,t.project_id,t.title,t.generation,t.keep_open_generation,j.state,j.employee_id,j.attempt,j.pending_notes,
-      j.finished_at,f.ticket_key IS NOT NULL AS focused FROM tickets t
+      j.finished_at,f.ticket_key IS NOT NULL AS focused,(SELECT group_concat(label, '、') FROM (SELECT '#' || p.number || (CASE p.observed_state WHEN 'merged' THEN ' 已合并'
+        WHEN 'closed' THEN ' 已关闭' ELSE ' 待合并' END) AS label FROM ticket_pull_requests p WHERE p.owner_id=t.owner_id AND p.ticket_key=t.key
+        AND p.generation=t.generation AND p.excluded_at IS NULL ORDER BY p.number DESC)) AS pulls FROM tickets t
       JOIN engineering_delivery j ON j.owner_id=t.owner_id AND j.report_id=t.record_id AND t.record_kind='engineering'
       LEFT JOIN ticket_focus f ON f.owner_id=t.owner_id AND f.ticket_key=t.key
       WHERE t.owner_id=?${projectId ? ' AND t.project_id=?' : ''} ORDER BY t.project_id,t.seq DESC`)
       .all(...(projectId ? [this.ownerId, projectId] : [this.ownerId])) as Array<{ key: string; project_id: string; title: string; generation: number;
         keep_open_generation: number | null; state: string; employee_id: string | null; attempt: number; pending_notes: string | null;
-        finished_at: number | null; focused: number }>;
+        finished_at: number | null; focused: number; pulls: string | null }>;
   }
 
   private ticketLines(projectId?: string) {
@@ -1280,7 +1289,7 @@ export class SecretaryAgent {
       return `${row.key}  ${row.project_id} · 「${row.title}」 · ${engineeringIssueStatus(row.state).statusLabel}`
         + (row.employee_id ? ` · 负责 ${names.get(row.employee_id) ?? row.employee_id}` : '') + ` · 第 ${row.attempt} 轮`
         + (row.focused ? ' · 当前工单' : '') + (row.keep_open_generation === row.generation ? ' · 先不收尾' : '')
-        + (pending ? ` · 追加 ${pending} 条等这一轮交回` : '');
+        + (row.pulls ? ` · PR ${row.pulls}` : '') + (pending ? ` · 追加 ${pending} 条等这一轮交回` : '');
     };
     const rows = this.ticketRows(projectId);
     const open = rows.filter(row => !['done', 'cancelled'].includes(row.state));
@@ -1289,12 +1298,16 @@ export class SecretaryAgent {
   }
 
   relayNext(): Promise<boolean> {
-    const row = this.db.prepare(`SELECT j.report_id,coalesce(j.ticket_key,j.report_id) AS ticket,j.project_id,j.goal,j.state,j.detail,j.worktree,p.title FROM engineering_delivery j
+    const row = this.db.prepare(`SELECT j.report_id,coalesce(j.ticket_key,j.report_id) AS ticket,j.project_id,j.goal,j.state,j.detail,j.worktree,j.closed_by,p.title FROM engineering_delivery j
       JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE j.owner_id=?
       AND j.relayed_at IS NULL AND j.state IN ('in_review','done','blocked','unknown_start') ORDER BY j.finished_at,j.rowid LIMIT 1`)
-      .get(this.ownerId) as { report_id: string; ticket: string; project_id: string; goal: string; state: string; detail: string | null; worktree: string | null; title: string } | undefined;
+      .get(this.ownerId) as { report_id: string; ticket: string; project_id: string; goal: string; state: string; detail: string | null; worktree: string | null; closed_by: string | null; title: string } | undefined;
     if (!row) return Promise.resolve(false);
     const { goal, branch } = JSON.parse(row.goal) as { goal: string; branch?: string };
+    // Its PRs merged and nothing was left to do: one sentence, the account itself was relayed when it came back.
+    const merged = row.closed_by === 'pull_request' ? this.db.prepare(`SELECT group_concat(label, '、') AS numbers FROM (SELECT '#' || p.number AS label FROM ticket_pull_requests p
+      JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation
+      AND p.excluded_at IS NULL AND p.observed_state='merged' ORDER BY p.number DESC)`).get(this.ownerId, row.ticket) as { numbers: string | null } | undefined : undefined;
     // Work that ended without the agent's account does not say where it was; say it here.
     const where = branch && row.worktree && !(row.detail ?? '').includes(row.worktree) ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
     // The whole report goes to the secretary; it tells the Owner and asks him in one sentence what next.
@@ -1305,7 +1318,9 @@ export class SecretaryAgent {
       : '';
     // The agent's own account is passed on as written; only a system failure gets a plain explanation.
     const detail = (row.detail ?? '').includes('下面是 agent 的说明') ? row.detail : plainDetail(row.detail);
-    const text = `研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${detail}${ask}`;
+    const text = merged
+      ? `研发部：${row.title}（${row.project_id}）「${goal}」的 PR ${merged.numbers ?? ''} 已合并，工单 ${row.ticket} 自动收尾（Done）。告诉他一句就行；他说还有问题用 add ${row.ticket} --note "他的原话" 重开。`
+      : `研发部交回：${row.title}（${row.project_id}）「${goal}」${jobStates[row.state] ?? row.state}。${where}${detail}${ask}`;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.prepare('UPDATE engineering_delivery SET relayed_at=? WHERE owner_id=? AND report_id=?').run(this.now(), this.ownerId, row.report_id);

@@ -7,6 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
 import { TicketIndex } from './tickets.js';
+import { linkedKey, type PullRequest } from './ticket-pull-requests.js';
 import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
@@ -39,7 +40,7 @@ type Job = { owner_id: string; project_id: string; report_id: string; project_ve
   employee_snapshot: string | null; editor_snapshot: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null;
   team_id:string|null; artifact_digest:string|null; artifact_exclusions:string|null; artifact_summary:string|null;
   cancel_requested_at:number|null; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null; detail:string|null;
-  pending_notes:string|null; ticket_key:string|null };
+  pending_notes:string|null; ticket_key:string|null; closed_by?:string|null };
 type TrackedEngineeringTurn = { session:SessionRecord; operationId:string; replayed?:string };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 const sessionRequest = z.discriminatedUnion('mode', [
@@ -646,6 +647,105 @@ export class EngineeringDelivery {
     });
   }
 
+  /** What `gh` listed for a project: PRs naming one of its tickets are linked, linked ones are observed, then each
+   * touched ticket is checked for auto-Done. A PR closed unmerged with nothing replacing it is put to the 老板. */
+  observePullRequests(projectId: string, pulls: PullRequest[]) {
+    return this.governance.departmentTransaction(() => {
+      const touched = new Set<string>();
+      const closed: Array<{ key: string; pull: PullRequest }> = [];
+      let linked = 0, changed = 0;
+      const known = this.db.prepare('SELECT ticket_key,observed_state,excluded_at FROM ticket_pull_requests WHERE owner_id=? AND repo=? AND number=?');
+      for (const pull of pulls) {
+        const row = known.get(this.owner, pull.repo, pull.number) as { ticket_key: string; observed_state: string; excluded_at: number | null } | undefined;
+        if (row) {
+          if (row.observed_state === pull.state) continue;
+          this.db.prepare(`UPDATE ticket_pull_requests SET observed_state=?,merged_at=?,title=?,head_branch=?,observed_at=?
+            WHERE owner_id=? AND repo=? AND number=?`).run(pull.state, pull.mergedAt, pull.title.slice(0, 300), pull.headBranch.slice(0, 300),
+            this.now(), this.owner, pull.repo, pull.number);
+          changed++;
+          if (row.excluded_at !== null) continue;
+          touched.add(row.ticket_key);
+          if (pull.state === 'closed') closed.push({ key: row.ticket_key, pull });
+          continue;
+        }
+        const named = linkedKey(pull);
+        const ticket = named && this.tickets.get(named.key);
+        if (!named || !ticket || ticket.projectId !== projectId || ticket.recordKind !== 'engineering') continue;
+        this.db.prepare(`INSERT INTO ticket_pull_requests(owner_id,repo,number,ticket_key,generation,head_branch,title,url,link_source,
+          observed_state,merged_at,observed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(this.owner, pull.repo, pull.number, ticket.key,
+          ticket.generation, pull.headBranch.slice(0, 300), pull.title.slice(0, 300), pull.url.slice(0, 500), named.source, pull.state,
+          pull.mergedAt, this.now());
+        linked++;
+        touched.add(ticket.key);
+      }
+      for (const { key, pull } of closed) this.reportClosedPullRequest(key, pull);
+      for (const key of touched) this.settleTicket(key);
+      return { linked, changed };
+    });
+  }
+
+  /** He says a PR is not this ticket's delivery: it is taken off, never linked again, and the ticket is checked again. */
+  unlinkPullRequest(raw: unknown) {
+    const { reportId: key, number } = z.strictObject({ reportId: id, number: z.number().int().positive() }).parse(raw);
+    return this.governance.departmentTransaction(() => {
+      const removed = this.db.prepare(`UPDATE ticket_pull_requests SET excluded_at=? WHERE owner_id=? AND ticket_key=? AND number=?
+        AND excluded_at IS NULL`).run(this.now(), this.owner, key, number).changes > 0;
+      if (removed) this.settleTicket(key);
+      return removed;
+    });
+  }
+
+  /** The PRs of a ticket, newest first; excluded ones are left out. */
+  pullRequests(key: string) {
+    return this.db.prepare(`SELECT p.repo,p.number,p.title,p.url,p.observed_state AS state,p.merged_at AS mergedAt,
+      p.generation=t.generation AS current FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
+      WHERE p.owner_id=? AND p.ticket_key=? AND p.excluded_at IS NULL ORDER BY p.number DESC`).all(this.owner, key)
+      .map(row => ({ repo: String(row.repo), number: Number(row.number), title: String(row.title), url: String(row.url),
+        state: row.state as PullRequest['state'], mergedAt: row.mergedAt === null ? null : Number(row.mergedAt), current: Boolean(row.current) }));
+  }
+
+  // Auto-Done (docs/adr/003-tickets.md §7): one conditional update. It holds only while the work waits for a look, no
+  // words of his wait for a next attempt, he did not say "先别收尾", every PR of this generation has an outcome and at
+  // least one merged. A revision committed first makes it fail; a revision after it reopens the ticket.
+  private settleTicket(key: string) {
+    return this.governance.departmentTransaction(() => {
+      const job = this.db.prepare(`SELECT j.* FROM engineering_delivery j JOIN tickets t ON t.owner_id=j.owner_id AND t.key=j.ticket_key
+        WHERE j.owner_id=? AND j.ticket_key=? AND j.state='in_review'`).get(this.owner, key) as Job | undefined;
+      if (!job || this.controllers.has(job.report_id)) return false;
+      const done = this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,relayed_at=NULL,
+        closed_by='pull_request' WHERE owner_id=? AND ticket_key=? AND state='in_review' AND pending_notes IS NULL AND cancel_requested_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.owner_id=? AND t.key=? AND t.keep_open_generation=t.generation)
+        AND EXISTS (SELECT 1 FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
+          WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation AND p.excluded_at IS NULL AND p.observed_state='merged')
+        AND NOT EXISTS (SELECT 1 FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
+          WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation AND p.excluded_at IS NULL AND p.observed_state='open')`)
+        .run(this.now(), this.owner, key, this.owner, key, this.owner, key, this.owner, key).changes > 0;
+      if (!done) return false;
+      const merged = this.pullRequests(key).filter(pull => pull.current && pull.state === 'merged').map(pull => '#' + pull.number).join('、');
+      const receipt = this.governance.reportFromDepartment(this.owner, { reportId: receiptId('merged', job), projectId: job.project_id,
+        department: 'engineering', kind: 'result', factKey: 'delivery-' + job.report_id, causationId: job.report_id, urgency: 'digest',
+        evidenceRefs: [job.report_id], summary: headline(`「${parseScope(job.goal).goal}」PR ${merged} 已合并，工单 ${key} 自动收尾。`), createdAt: this.now() });
+      if (receipt.status === 'denied') throw new Error(receipt.reason);
+      return true;
+    });
+  }
+
+  // A PR closed without merging. If another PR of this generation is open or merged, it was replaced and nothing is
+  // said; otherwise the secretary asks him whether to drop the work or go on.
+  private reportClosedPullRequest(key: string, pull: PullRequest) {
+    const replaced = this.db.prepare(`SELECT 1 FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
+      WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation AND p.excluded_at IS NULL AND p.observed_state IN ('open','merged')
+      AND NOT (p.repo=? AND p.number=?)`).get(this.owner, key, pull.repo, pull.number);
+    const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND ticket_key=? AND state NOT IN ('done','cancelled')`)
+      .get(this.owner, key) as Job | undefined;
+    if (replaced || !job) return;
+    const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'prclosed-' + pull.repo.replace('/', '.') + '-' + pull.number,
+      projectId: job.project_id, department: 'engineering', kind: 'blocked', factKey: 'pr-closed-' + key + '-' + pull.number,
+      causationId: job.report_id, urgency: 'now', evidenceRefs: [job.report_id], createdAt: this.now(),
+      summary: headline(`工单 ${key}「${parseScope(job.goal).goal}」的 PR #${pull.number} 关了没合并，也没有替代的 PR。问老板：放弃（cancel ${key}），还是接着改（add ${key} --note "他的原话"）？`) });
+    if (receipt.status === 'denied') throw new Error(receipt.reason);
+  }
+
   // He says "先别收尾": the ticket stays open after its current PRs merge, until he closes it himself.
   keepOpen(raw: unknown) {
     const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
@@ -735,8 +835,8 @@ export class EngineeringDelivery {
       WHERE owner_id=? AND report_id=?`).run(JSON.stringify({ ...(note ? { revisionNote: note } : {}), from }), this.owner, job.report_id);
     // He asked for this himself, so the project version he is looking at now is the one the next attempt runs under.
     this.db.prepare(`UPDATE engineering_delivery SET state='queued',attempt=attempt+1,project_version=?,exit_confirmed=0,
-      actual_runtime=NULL,worker_pid=NULL,checkout=NULL,finished_at=NULL,relayed_at=NULL,retry_at=NULL,wait_reason=NULL,detail=NULL
-      WHERE owner_id=? AND report_id=?`).run(current, this.owner, job.report_id);
+      actual_runtime=NULL,worker_pid=NULL,checkout=NULL,finished_at=NULL,relayed_at=NULL,retry_at=NULL,wait_reason=NULL,detail=NULL,
+      closed_by=NULL WHERE owner_id=? AND report_id=?`).run(current, this.owner, job.report_id);
     const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'revise-' + job.report_id + '-' + (job.attempt + 1),
       projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'delivery-' + job.report_id,
       causationId: job.report_id, evidenceRefs: [job.report_id], createdAt: this.now(), urgency: 'digest', summary: headline(summary) });
@@ -1164,6 +1264,8 @@ export class EngineeringDelivery {
       this.confirmLocalCancellation(job);
       // If this cannot go on now, the job stays In Review with his words listed; his next revise takes them along.
       try { this.continueWithPendingNotes(job.report_id); } catch { /* relayed as In Review */ }
+      // Its PRs may all have merged while it ran: with nothing left to do, the ticket closes now.
+      try { if (job.ticket_key) this.settleTicket(job.ticket_key); } catch { /* checked again at the next PR observation */ }
     }
     return true;
   }

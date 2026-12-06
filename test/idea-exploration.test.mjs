@@ -669,12 +669,13 @@ test('reports waiting for a review before reviews were removed go straight to th
   db.prepare(`INSERT INTO idea_exploration_attempts(id,owner_id,idea_id,exploration_id,task_id,dispatch_id,employee_id,stage,generation,attempt,report_id)
     VALUES(?,?,?,?,?,?,?,'review',?,2,?)`).run('legacy-review-attempt', 'owner', 'legacy-review', run.id, 'legacy-review-task',
     'legacy-review-dispatch', reviewer, run.version, pending.latestReportId);
-  // Replay the lab migration and the ones after it (patrol relay, pending engineering notes, ticket keys, current ticket) on the
+  // Replay the lab migration and the ones after it (patrol relay, pending engineering notes, ticket keys, current ticket, ticket PRs) on the
   // reopened database. What the later ones add is dropped first so they can run again.
-  db.exec(`ALTER TABLE engineering_delivery DROP COLUMN pending_notes; ALTER TABLE engineering_delivery_attempts DROP COLUMN owner_notes;
+  db.exec(`DROP TABLE ticket_pull_requests; ALTER TABLE engineering_delivery DROP COLUMN closed_by;
+    ALTER TABLE engineering_delivery DROP COLUMN pending_notes; ALTER TABLE engineering_delivery_attempts DROP COLUMN owner_notes;
     DROP INDEX engineering_delivery_ticket; ALTER TABLE engineering_delivery DROP COLUMN ticket_key;
     DROP TABLE ticket_focus; DROP TABLE tickets; DROP TABLE project_ticket_prefixes;`);
-  db.prepare('DELETE FROM schema_migrations WHERE version>=(SELECT max(version)-4 FROM schema_migrations)').run();
+  db.prepare('DELETE FROM schema_migrations WHERE version>=(SELECT max(version)-5 FROM schema_migrations)').run();
   const recovered = await reopen(), upgraded = state.storage.db;
   assert.equal(upgraded.prepare("SELECT state FROM dispatches WHERE id='legacy-review-dispatch'").get().state, 'cancelled');
   assert.equal(upgraded.prepare("SELECT state FROM tasks WHERE id='legacy-review-task'").get().state, 'cancelled');

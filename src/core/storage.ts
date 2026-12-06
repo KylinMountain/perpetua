@@ -1759,6 +1759,20 @@ const migrations = [
     PRIMARY KEY(owner_id,project_id), FOREIGN KEY(owner_id,ticket_key) REFERENCES tickets(owner_id,key)
   ) STRICT;
   `,
+  // PRs delivering a ticket (docs/adr/003-tickets.md §6): a PR belongs to at most one ticket and one delivery
+  // generation. closed_by marks work its merged PRs closed, so the secretary says so once.
+  `
+  CREATE TABLE ticket_pull_requests (
+    owner_id TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL CHECK(number>0), ticket_key TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation>0), head_branch TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+    link_source TEXT NOT NULL CHECK(link_source IN ('branch','title')),
+    observed_state TEXT NOT NULL CHECK(observed_state IN ('open','merged','closed')), merged_at INTEGER,
+    observed_at INTEGER NOT NULL, excluded_at INTEGER, PRIMARY KEY(owner_id,repo,number),
+    FOREIGN KEY(owner_id,ticket_key) REFERENCES tickets(owner_id,key)
+  ) STRICT;
+  CREATE INDEX ticket_pull_requests_ticket ON ticket_pull_requests(owner_id,ticket_key,generation);
+  ALTER TABLE engineering_delivery ADD COLUMN closed_by TEXT;
+  `,
 ];
 
 export class Storage {
