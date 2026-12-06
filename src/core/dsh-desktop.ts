@@ -24,6 +24,8 @@ type PromptText = { readonly text: string; readonly sessionId: string };
 // The turn finished (the session went idle) without a reply that can be shown. Unlike a poll deadline or an
 // input request, its end is known.
 type PromptNoReply = { readonly noReply: true; readonly sessionId: string };
+export type DshTurnCheckpoint = { afterSeq: number; promptDigest: string };
+export type DshTurnObservation = { state: 'running' | 'idle' } | { state: 'completed'; text: string };
 
 // A DSH session event frame as session/wait returns it (newest first); only assistant text is read.
 type WaitValue = {
@@ -39,7 +41,9 @@ export type DshDesktop = {
   create(target: { workspaceId?: string; cwd?: string }): Promise<string>;
   // Queue one prompt on an existing session and return the assistant's final text, as the CLI's `final.text`.
   // Images ride in the first prompt as DSH image parts, so an image-capable model sees them directly.
-  prompt(sessionId: string, text: string, signal?: AbortSignal, images?: readonly PromptImage[]): Promise<PromptText | PromptNoReply | undefined>;
+  prompt(sessionId: string, text: string, signal?: AbortSignal, images?: readonly PromptImage[],
+    rememberTurn?: (checkpoint: DshTurnCheckpoint) => void): Promise<PromptText | PromptNoReply | undefined>;
+  observeTurn?(sessionId: string, checkpoint?: DshTurnCheckpoint): Promise<DshTurnObservation | undefined>;
   // Whether the session is still working on a turn or has turns queued.
   running(sessionId: string): Promise<boolean>;
   // Give a workspace or a session the title the Owner sees in the DSH app. Workspace titles are unique there.
@@ -128,6 +132,20 @@ function finalReply(records: WaitValue['output']['records']): { text: string } |
   return { text };
 }
 
+const promptDigest = (text: string) => createHash('sha256').update(text).digest('hex');
+
+function replyForTurn(records: WaitValue['output']['records'], turn: DshTurnCheckpoint) {
+  // Frames are newest first. A user message newer than ours separates its answers from ours.
+  const messages = records.map(record => record.event?.data?.message);
+  const own = messages.findIndex(message => message?.role === 'user' && promptDigest(
+    (message.content ?? []).filter(part => part.type === 'text').map(part => part.text).join(''),
+  ) === turn.promptDigest);
+  if (own < 0) return;
+  const newerUser = messages.slice(0, own).findLastIndex(message => message?.role === 'user');
+  const reply = finalReply(records.slice(newerUser + 1, own));
+  return typeof reply === 'object' ? reply.text : undefined;
+}
+
 const replyAgain = '你上一条只写了自己的思考过程，他看不到也看不懂。不要再写思考，需要查的先查完，然后直接写要对他说的话。';
 const carryOn = '刚才模型那边忙，这一轮没做完就断了。接着把它做完，然后直接回复。';
 /** Waits before asking an interrupted turn to carry on: the provider is usually busy with another session's turn. */
@@ -175,11 +193,27 @@ export async function connectDshDesktop(
       const state = await call('session/state', { sessionId }) as { running?: boolean; queue?: unknown[] | null };
       return state.running === true || (state.queue?.length ?? 0) > 0;
     },
-    async prompt(sessionId, text, signal, images = []) {
+    async observeTurn(sessionId, checkpoint) {
+      const state = await call('session/state', { sessionId }) as { running?: boolean; queue?: unknown[] | null };
+      if (state.running === true || (state.queue?.length ?? 0) > 0) return { state: 'running' };
+      if (!checkpoint) return { state: 'idle' };
+      const wait = await call('session/wait', { sessionId, timeoutMs: 1000, afterSeq: checkpoint.afterSeq }) as WaitValue;
+      if (wait.reason !== 'idle') return undefined;
+      const text = replyForTurn(wait.output.records, checkpoint);
+      return text ? { state: 'completed', text } : { state: 'idle' };
+    },
+    async prompt(sessionId, text, signal, images = [], rememberTurn) {
       const submit = async (content: string, attached: readonly PromptImage[] = []) => {
         const before = await call('session/state', { sessionId }, signal).catch(error => { throw refusedTurnEnded(error); }) as { cursor: number };
-        await call('session/prompt', { requestId: randomUUID(), sessionId, mode: 'queue',
-          content: [{ type: 'text', text: content },
+        const requestId = randomUUID();
+        // A repeated prompt or a later human turn must not pass as this request after a daemon restart.
+        const submitted = rememberTurn ? content + '\n\n[Perpetua 本轮回执标识：' + requestId + ']' : content;
+        if (rememberTurn) {
+          if (!Number.isSafeInteger(before.cursor) || before.cursor < 0) throw new Error('DSH did not provide a valid session cursor');
+          rememberTurn({ afterSeq: before.cursor, promptDigest: promptDigest(submitted) });
+        }
+        await call('session/prompt', { requestId, sessionId, mode: 'queue',
+          content: [{ type: 'text', text: submitted },
             ...attached.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal)
           .catch(error => { throw refusedTurnEnded(error); });
         return before.cursor;
@@ -262,4 +296,9 @@ export function dshSessionLastReply(sessionId: string, timeoutMs = 5_000): Promi
 /** Ask DSH to stop a session's turn that ran past any limit. Resolves true once DSH accepted the stop. */
 export async function stopDshSession(sessionId: string, timeoutMs = 5_000): Promise<boolean> {
   return (await askDesktop(async desktop => { if (!desktop.cancel) return false; await desktop.cancel(sessionId); return true; }, timeoutMs)) === true;
+}
+
+/** Inspect one engineering turn without sending or repeating a prompt. */
+export function dshObserveTurn(sessionId: string, checkpoint?: DshTurnCheckpoint): Promise<DshTurnObservation | undefined> {
+  return askDesktop(desktop => desktop.observeTurn?.(sessionId, checkpoint), 5_000);
 }

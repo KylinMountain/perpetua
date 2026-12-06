@@ -614,6 +614,34 @@ select option { background:var(--surface-2); color:var(--ink) }
 .project-stuck-box details { margin-top:6px; font-size:12px }
 .evidence-text { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; max-height:320px; overflow:auto; background:var(--surface-2, var(--bg)); padding:10px; border-radius:6px }
 .job-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:12px 0 }
+/* Tickets: one row per ticket, and the ticket page's timeline */
+.ticket-key { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:var(--accent); text-decoration:none; white-space:nowrap }
+.ticket-key:hover { text-decoration:underline }
+.ticket-row { padding:9px 0; border-bottom:1px solid var(--line) }
+.ticket-row:last-child { border-bottom:0 }
+.ticket-head { display:flex; align-items:center; gap:10px; margin:0; min-width:0 }
+.ticket-title { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.ticket-head .tier { white-space:nowrap }
+.ticket-facts { margin:4px 0 0; font-size:12px }
+.ticket-facts a { color:inherit }
+.ticket-pulls a { text-decoration:none }
+.ticket-pulls a.merged { color:var(--green) }
+.ticket-pulls a.open { color:var(--blue) }
+.ticket-pulls a.closed { color:var(--muted) }
+.project-tickets-inline { margin:8px 0; padding:2px 12px; border:1px solid var(--line); border-radius:8px }
+.project-closed { margin-top:10px }
+.project-closed summary { cursor:pointer; color:var(--muted); font-size:13px }
+.ticket-timeline { list-style:none; margin:0; padding:0 0 0 14px; border-left:1px solid var(--line-strong) }
+.ticket-event { position:relative; padding:0 0 14px 12px }
+.ticket-event::before { content:''; position:absolute; left:-19px; top:6px; width:9px; height:9px; border-radius:50%; background:var(--line-strong) }
+.ticket-event.request::before { background:var(--attn) }
+.ticket-event.handback::before { background:var(--accent) }
+.ticket-event.pull_request::before, .ticket-event.closed::before { background:var(--green) }
+.ticket-event.reopen::before { background:var(--blue) }
+.ticket-event-head { display:flex; gap:10px; align-items:baseline; margin:0 0 4px; font-size:13px }
+.ticket-event p, .ticket-event blockquote { margin:0; font-size:14px; line-height:1.6 }
+.ticket-event blockquote { padding-left:10px; border-left:2px solid var(--attn-line) }
+.ticket-event details { margin-top:4px; font-size:12px }
 .earlier-job { border-bottom:1px solid var(--line); padding:8px 0 }
 .earlier-job:last-child { border-bottom:0 }
 .earlier-job summary { cursor:pointer }
@@ -681,3 +709,32 @@ select option { background:var(--surface-2); color:var(--ink) }
 .feishu-qr { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin: 8px 0 12px; }
 .feishu-qr img { width: 200px; height: 200px; padding: 8px; background: #fff; border-radius: 8px; }
 #feishu-pairing strong { font-size: 22px; letter-spacing: 4px; font-variant-numeric: tabular-nums; }
+
+/* 工单 board: Multica's columns side by side; cards link to the ticket, draft or idea */
+.board-filters { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 14px }
+.board-filters select { width:auto; min-width:160px }
+.board-departments { display:flex; gap:6px }
+.board-departments .chip { font-size:12px; padding:3px 10px }
+.board-departments .chip.active { background:var(--accent-soft); color:var(--accent); border-color:var(--accent-line) }
+.ticket-board { display:grid; grid-template-columns:repeat(6, minmax(200px, 1fr)); gap:12px; overflow-x:auto; padding-bottom:8px; align-items:start }
+.board-column { background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:10px; min-height:120px }
+.board-column h2 { display:flex; justify-content:space-between; align-items:center; font-size:13px; font-weight:600; margin:0 0 10px; color:var(--muted) }
+.board-column.in_review h2, .board-column.blocked h2 { color:var(--attn) }
+.board-column.in_progress h2 { color:var(--accent) }
+.board-column-count { font-weight:500; font-size:12px; color:var(--faint) }
+.board-card { display:block; text-decoration:none; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:9px 10px; margin-bottom:8px }
+.board-card:hover { border-color:var(--line-strong) }
+.board-card.needs { border-left:2px solid var(--attn) }
+.board-card.working { border-left:2px solid var(--accent) }
+.board-card.done { opacity:.7 }
+.board-card p { margin:0 }
+.board-card-head { display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px !important }
+.board-department { font-size:11px; color:var(--faint) }
+.board-department.operations { color:var(--blue) }
+.board-department.lab { color:var(--green) }
+.board-card-title { font-size:13px; line-height:1.5; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden }
+.board-card-note { font-size:12px; color:var(--attn); margin-top:2px !important }
+.board-card-facts { font-size:11px; color:var(--muted); margin-top:6px !important }
+.board-card-pulls { font-size:11px; color:var(--blue); margin-top:3px !important }
+.board-empty { color:var(--faint); font-size:12px; text-align:center; margin:12px 0 }
+#board { display:block; padding:24px 28px; min-height:0 }

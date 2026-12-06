@@ -11,6 +11,7 @@ import { IdeaExploration, PrototypeNotStarted, runResearchAgent } from '../dist/
 import { DepartmentUnavailable } from '../dist/core/resource-budget.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
+import { TicketIndex } from '../dist/core/tickets.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const report = {
@@ -36,7 +37,7 @@ async function fixture(t, extra = {}) {
     const lab = new IdeaExploration(state.storage.db, g, { now, leaseMs: 10_000,
       agentFor: kind => ({ kind: state.forceKind ?? kind ?? 'codex', bin: 'fixture-' + (state.forceKind ?? kind ?? 'codex') }),
       dshTurnRunning: async id => state.dshRunning?.(id),
-      dshLastReply: async id => state.dshLastReply?.(id), dshStop: async id => state.dshStop?.(id) ?? false,
+      observeDshTurn: async (...args) => state.observeDshTurn?.(...args), dshStop: async id => state.dshStop?.(id) ?? false,
       backgroundTurns: state.backgroundTurns,
       checkQuota: kind => state.quota(kind), prototype: state.prototype,
       workspaces: state.registry,
@@ -87,8 +88,11 @@ test('capture preserves the original utterance and source, deduplicates delivery
 test('research uses named employees and core reservations; its conclusion goes straight to In Review and converts once', async t => {
   const { lab, g, state, start, team, reopen } = await fixture(t);
   const receipt = start('export'); assert.equal(receipt.status, 'accepted');
+  // The research is a ticket of its project; the idea page shows its key.
+  assert.equal(new TicketIndex(state.storage.db, 'owner').indexDepartmentRecords(), 1);
   const initial = lab.detail('owner', 'export');
   const run = initial.explorations[0];
+  assert.match(run.ticket_key, /^[A-Z]{2,5}-00001$/);
   assert.equal(team.employee(run.employee_id).role, 'researcher');
   assert.equal(run.reviewer_id, null, 'nobody else is assigned to review the conclusion');
   const work = state.storage.db.prepare('SELECT * FROM work_requests WHERE id=?').get(run.work_request_id);
@@ -306,6 +310,33 @@ test('a minimal prototype uses one durable engineering operation and shares the 
   const result = ready.materials.find(item => item.relativePath.includes('/prototype-receipts/')
     && state.registry.readArtifact(item.id).content.includes('"completed"'));
   assert.ok(result); assert.match(state.registry.readArtifact(result.id).content, /engineering-prototype/);
+});
+
+test('prototype status after restart tracks the already submitted engineering job', async t => {
+  let status = { state: 'running' };
+  let submissions = 0;
+  const prototype = { submit: async () => { submissions++; return { reportId: 'original-prototype' }; },
+    inspect: () => status, stop: () => {} };
+  const { lab, start, reopen } = await fixture(t, { prototype });
+  start('restart-prototype', { mode: 'prototype', maxUnits: 4, maxAttempts: 3,
+    prototype: { projectId: 'engineering', goal: 'One bounded prototype.', maxUnits: 2 } });
+  await lab.tick();
+  const restarted = await reopen();
+  const view = () => restarted.lab.detail('owner', 'restart-prototype');
+  assert.equal(view().attemptState, 'unknown');
+  assert.equal(await restarted.lab.tick(), true);
+  assert.deepEqual([view().status, view().statusNote], ['in_progress', '做原型']);
+  status = { state: 'queued' };
+  await restarted.lab.tick();
+  assert.equal(view().status, 'todo');
+  status = { state: 'unknown' };
+  await restarted.lab.tick();
+  assert.equal(view().status, 'blocked');
+  status = { state: 'completed', usedUnits: 1, evidence: { checked: true } };
+  await restarted.lab.tick();
+  await restarted.lab.tick();
+  assert.equal(submissions, 1);
+  assert.equal(view().status, 'in_review');
 });
 
 test('parked prototypes are stopped, keep uncertain usage reserved, and retain later evidence without advancement', async t => {
@@ -671,7 +702,10 @@ test('a DSH research turn that finished after the call stopped waiting keeps its
   let count = 0;
   const { lab, state, start } = await fixture(t, { workspaceRegistry: true, forceKind: 'dsh',
     agent: async (agent, prompt, _signal, _record, turn) => {
-      count++; researchNativeReceipt(agent, turn, 'late-native-' + count); return undefined;
+      count++;
+      researchNativeReceipt(agent, turn, 'late-native-' + count);
+      turn.onDshTurn({ afterSeq: count, promptDigest: digest('prompt ' + count) });
+      return undefined;
     },
   });
   start('late-reply', { maxAttempts: 4, deadline: state.at + 4 * 3600_000, reviewAt: state.at + 3 * 3600_000 });
@@ -679,7 +713,12 @@ test('a DSH research turn that finished after the call stopped waiting keeps its
   assert.equal(lab.detail('owner', 'late-reply').status, 'blocked');
   state.dshRunning = () => false;
   const asked = [];
-  state.dshLastReply = id => { asked.push(id); return asked.length === 1 ? 'not a report' : JSON.stringify(report); };
+  state.observeDshTurn = (id, checkpoint) => {
+    assert.equal(checkpoint.afterSeq, count);
+    assert.equal(checkpoint.promptDigest, digest('prompt ' + count));
+    asked.push(id);
+    return asked.length === 1 ? { state: 'idle' } : { state: 'completed', text: JSON.stringify(report) };
+  };
   assert.equal(await lab.tick(), true, 'a reply that is not a report settles the turn as stopped');
   assert.deepEqual(asked, ['late-native-1']);
   await lab.tick();
@@ -825,8 +864,14 @@ test('reports waiting for a review before reviews were removed go straight to th
   db.prepare(`INSERT INTO idea_exploration_attempts(id,owner_id,idea_id,exploration_id,task_id,dispatch_id,employee_id,stage,generation,attempt,report_id)
     VALUES(?,?,?,?,?,?,?,'review',?,2,?)`).run('legacy-review-attempt', 'owner', 'legacy-review', run.id, 'legacy-review-task',
     'legacy-review-dispatch', reviewer, run.version, pending.latestReportId);
-  // Replay the lab migration (and the patrol relay one after it) on the reopened database.
-  db.prepare('DELETE FROM schema_migrations WHERE version>=(SELECT max(version)-1 FROM schema_migrations)').run();
+  // Replay the lab migration and all newer migrations on the reopened database.
+  // Drop the columns and tables those later migrations added before replaying them.
+  db.exec(`ALTER TABLE workspace_session_uses DROP COLUMN dsh_checkpoint;
+    ALTER TABLE tickets DROP COLUMN generation_started_at; DROP TABLE ticket_pull_requests; ALTER TABLE engineering_delivery DROP COLUMN closed_by;
+    ALTER TABLE engineering_delivery DROP COLUMN pending_notes; ALTER TABLE engineering_delivery_attempts DROP COLUMN owner_notes;
+    DROP INDEX engineering_delivery_ticket; ALTER TABLE engineering_delivery DROP COLUMN ticket_key;
+    DROP TABLE ticket_focus; DROP TABLE tickets; DROP TABLE project_ticket_prefixes;`);
+  db.prepare('DELETE FROM schema_migrations WHERE version>=(SELECT max(version)-7 FROM schema_migrations)').run();
   const recovered = await reopen(), upgraded = state.storage.db;
   assert.equal(upgraded.prepare("SELECT state FROM dispatches WHERE id='legacy-review-dispatch'").get().state, 'cancelled');
   assert.equal(upgraded.prepare("SELECT state FROM tasks WHERE id='legacy-review-task'").get().state, 'cancelled');

@@ -41,7 +41,7 @@ async function fixture(t) {
         record('{"type":"turn.completed","usage":{"input_tokens":9,"output_tokens":4}}');
         return state.run(workspace, { agent, prompt, signal, turn });
       }, now, { workspaces: registry, discover: async () => state.discovered,
-        agentFor: kind => ({ kind, bin: 'fixture-' + kind }) });
+        agentFor: kind => ({ kind, bin: 'fixture-' + kind }), observeDshTurn: async (...args) => state.observeDsh?.(...args) });
     const patrol = new EngineeringPatrol(state.storage.db, g, 'owner', { discover: async () => [], delivery, now });
     return { g, registry, delivery, patrol };
   };
@@ -82,7 +82,7 @@ test('directory discovery exposes ambient history without claiming it as the emp
   command('RecordProjectDirective', { kind: 'choose', sourceReportId: offered, payload: { optionId: 'continue' } });
   assert.ok(patrol.applyAnswers()); assert.ok(await delivery.next());
   assert.equal(row(offered).state, 'in_review'); assert.equal(state.turns.length, 1);
-  const owned = registry.sessions({ taskRef: 'engineering:' + offered }).filter(item => item.backend === 'codex');
+  const owned = registry.sessions({ taskRef: 'ticket:' + row(offered).ticket_key }).filter(item => item.backend === 'codex');
   assert.equal(owned.length, 1); assert.equal(owned[0].nativeSessionId, 'named-engineer-session');
   assert.equal(owned[0].employeeId, row(offered).employee_id);
   const history = registry.sessions().find(item => item.sessionRef === ambient.sessionRef);
@@ -95,7 +95,7 @@ test('an unknown native engineering result retains its input and cannot be redis
   state.run = async (_workspace, { turn }) => { native(turn, 'unknown-engineer-session'); return undefined; };
   const request = { ...input, goal: 'Prepare a bounded design without assuming completion' };
   const assigned = await delivery.dispatch(request); assert.equal(assigned.status, 'queued'); await delivery.next();
-  const taskRef = 'engineering:' + assigned.reportId;
+  const taskRef = 'ticket:' + row(assigned.reportId).ticket_key;
   const session = registry.sessions({ taskRef }).find(item => item.backend === 'codex');
   assert.equal(session.state, 'unknown'); assert.equal(session.nativeSessionId, 'unknown-engineer-session');
   assert.equal(session.uses[0].receipt.outcome, 'unknown');
@@ -127,7 +127,7 @@ test('work after a verified directory-only migration runs in the new directory w
   assert.equal(row(assigned.reportId).state, 'in_review'); assert.equal(row(assigned.reportId).exit_confirmed, 1);
   const oldCheckout = row(assigned.reportId).checkout;
   assert.equal(JSON.parse(oldCheckout).workspace, repo);
-  const taskRef = 'engineering:' + assigned.reportId;
+  const taskRef = 'ticket:' + row(assigned.reportId).ticket_key;
   const oldSession = registry.sessions({ taskRef }).find(session => session.backend === 'codex');
   const workspace = registry.projectDirectory('eng'), destination = join(root, 'moved-repo');
   const moved = registry.migrateProject({ projectId: 'eng', expectedVersion: workspace.version,
@@ -168,7 +168,7 @@ test('memory withdrawn while quota admission is awaiting does not enter the new 
   assert.equal(row(assigned.reportId).state, 'in_review'); assert.equal(state.turns.length, 1);
   assert.doesNotMatch(state.turns[0].prompt, /WITHDRAWN_DURING_ENGINEERING_QUOTA/);
   assert.match(state.turns[0].prompt, /CURRENT_ENGINEERING_NOTE/);
-  const taskRef = 'engineering:' + assigned.reportId;
+  const taskRef = 'ticket:' + row(assigned.reportId).ticket_key;
   const execution = registry.sessions({ taskRef }).find(item => item.backend === 'codex');
   const saved = registry.artifacts({ sessionRef: execution.sessionRef }).find(item => item.relativePath.includes('/input-'));
   assert.ok(saved); const material = registry.readArtifact(saved.id);
@@ -188,7 +188,7 @@ test('patrol correlation IDs are not misinterpreted as accepted WorkRequest IDs'
   assert.equal(assigned.status, 'queued');
   assert.equal(await delivery.next(), true);
   assert.equal(row(assigned.reportId).state, 'in_review');
-  const nativeSession = registry.sessions({taskRef:'engineering:'+assigned.reportId}).find(item=>item.backend==='codex');
+  const nativeSession = registry.sessions({taskRef:'ticket:' + row(assigned.reportId).ticket_key}).find(item=>item.backend==='codex');
   assert.ok(nativeSession);
   assert.equal(nativeSession.workRequestId,null,'ambient goal correlation does not invent a WorkRequest acceptance');
   assert.equal(state.turns.length,1);
@@ -205,12 +205,12 @@ test('failed engineering native execution retains bounded raw stdout outside the
   assert.equal(assigned.status,'queued');
   await delivery.next();
   assert.equal(row(assigned.reportId).state,'blocked');
-  const artifacts=registry.artifacts({taskRef:'engineering:'+assigned.reportId});
+  const artifacts=registry.artifacts({taskRef:'ticket:' + row(assigned.reportId).ticket_key});
   const raw=artifacts.find(item=>item.relativePath.endsWith('/native-output.txt'));
   assert.ok(raw,'the invocation callback provides native stdout even if the provider fails');
   assert.ok(!raw.path.startsWith(repo+'/'),'the raw log must stay outside the repository');
   assert.match(registry.readArtifact(raw.id).content,/turn.completed/);
-  assert.ok(registry.sessions({taskRef:'engineering:'+assigned.reportId}).some(item=>item.state==='unknown'));
+  assert.ok(registry.sessions({taskRef:'ticket:' + row(assigned.reportId).ticket_key}).some(item=>item.state==='unknown'));
 });
 
 test('Git filenames beginning with spaces cannot bypass asynchronous or synchronous artifact digests',async t=>{
@@ -235,7 +235,7 @@ test('a revision resumes the task session the registry recorded; a changed guard
   };
   const assigned = await delivery.dispatch(input); await delivery.next();
   assert.equal(row(assigned.reportId).state, 'in_review');
-  const taskRef = 'engineering:' + assigned.reportId;
+  const taskRef = 'ticket:' + row(assigned.reportId).ticket_key;
   const first = registry.sessions({ taskRef }).find(item => item.backend === 'codex');
   assert.ok(delivery.revise({ reportId: assigned.reportId, note: 'Also export a name.' }));
   state.run = async (_workspace, { turn, prompt }) => {
@@ -267,4 +267,71 @@ test('a revision resumes the task session the registry recorded; a changed guard
   sessions = registry.sessions({ taskRef }).filter(item => item.backend === 'codex');
   assert.equal(sessions.length, 2);
   assert.equal(sessions.find(item => item.nativeSessionId === 'successor-session').predecessorSessionRef, first.sessionRef);
+});
+
+test('a prepared pre-ticket engineering operation launches after upgrading the same database', async t => {
+  const { repo, state, registry, delivery, input, row, reopen } = await fixture(t);
+  const assigned = await delivery.dispatch(input);
+  const job = row(assigned.reportId);
+  const operationId = 'engineering:' + assigned.reportId + ':1';
+  const prepared = registry.beginSession({ operationId, employeeId: job.employee_id, scopeKind: 'project',
+    projectId: job.project_id, taskRef: 'engineering:' + assigned.reportId, executionRef: operationId, attempt: 1,
+    backend: 'codex', cwd: repo, mode: 'auto', contextDigest: hash('the old work context') });
+  assert.equal(prepared.status, 'ready', JSON.stringify(prepared));
+  state.storage.db.prepare('UPDATE engineering_delivery SET ticket_key=NULL WHERE report_id=?').run(assigned.reportId);
+
+  const restarted = await reopen();
+  assert.equal(row(assigned.reportId).ticket_key, assigned.ticketKey);
+  assert.equal(await restarted.delivery.next(), true);
+  assert.equal(row(assigned.reportId).state, 'in_review', row(assigned.reportId).detail);
+  assert.equal(state.turns.length, 1);
+  const use = state.storage.db.prepare('SELECT payload,state FROM workspace_session_uses WHERE operation_id=?').get(operationId);
+  assert.equal(JSON.parse(use.payload).taskRef, 'ticket:' + assigned.ticketKey);
+  assert.equal(use.state, 'finished');
+});
+
+test('a restarted engineering DSH turn polls by session and finishes its original attempt', async t => {
+  const { state, registry, delivery, input, row, reopen } = await fixture(t);
+  const controller = new AbortController();
+  const checkpoint = { afterSeq: 42, promptDigest: hash('the exact submitted prompt') };
+  state.run = async (_workspace, { turn }) => {
+    turn.onNative({ backend: 'dsh', cwd: turn.cwd, nativeSessionId: 'native-engineering', capabilities });
+    turn.onDshTurn(checkpoint);
+    controller.abort();
+    throw controller.signal.reason;
+  };
+  const assigned = await delivery.dispatch({ ...input, session: { mode: 'new', tool: 'dsh' } });
+  assert.equal(await delivery.next(controller.signal), true);
+  assert.equal(row(assigned.reportId).state, 'running');
+  assert.equal(row(assigned.reportId).worker_pid, null);
+  assert.equal(registry.sessionForOperation('engineering:' + assigned.reportId + ':1').nativeSessionId, 'native-engineering');
+
+  let observed;
+  let checks = 0;
+  state.observeDsh = (sessionId, saved) => {
+    assert.equal(sessionId, 'native-engineering');
+    assert.deepEqual(saved, checkpoint);
+    checks++;
+    return observed;
+  };
+  let restarted = await reopen();
+  assert.equal(await restarted.delivery.next(), true);
+  assert.equal(row(assigned.reportId).wait_reason, 'dsh_status_unavailable', row(assigned.reportId).detail);
+  state.at += 5_001;
+  observed = { state: 'running' };
+  assert.equal(await restarted.delivery.next(), true);
+  assert.equal(restarted.delivery.board({})[0].statusNote, 'DSH 还在跑');
+  state.at += 5_001;
+  observed = { state: 'completed', text: '这是本轮工程交回。' };
+  restarted = await reopen();
+  assert.equal(await restarted.delivery.next(), true);
+  assert.equal(row(assigned.reportId).state, 'in_review', row(assigned.reportId).detail);
+  assert.match(row(assigned.reportId).detail, /这是本轮工程交回/);
+  const use = restarted.registry.sessionForOperation('engineering:' + assigned.reportId + ':1').uses[0];
+  assert.equal(use.receipt.outcome, 'completed');
+  assert.equal(restarted.registry.readArtifact(use.receipt.outputRef).content, observed.text);
+  assert.equal(row(assigned.reportId).attempt, 1);
+  assert.equal(state.turns.length, 1);
+  assert.equal(checks, 3);
+  assert.equal(await restarted.delivery.next(), false);
 });

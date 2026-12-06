@@ -5,6 +5,12 @@ import { agentKinds, type AgentKind } from './agent-definitions.js';
 import { id } from './domain.js';
 import { EmployeeMemory, type EmployeeMemoryRecord } from './employee-memory.js';
 
+// Used by views that join an engineering job as j and its proposal report as r.
+export const inactiveEngineeringOffer = `j.state='offered' AND (r.report_id IS NULL OR r.superseded_at IS NOT NULL
+  OR json_extract(r.body,'$.decision.expiresAt')<=?
+  OR EXISTS (SELECT 1 FROM project_directives x WHERE x.owner_id=j.owner_id AND x.source_report_id=j.report_id
+    AND json_extract(x.payload,'$.optionId')!='continue'))`;
+
 export const employeeRoles = ['secretary','engineer','qa','editor','reviewer','channel_operator','researcher'] as const;
 export type EmployeeRole = typeof employeeRoles[number];
 export const employeeDepartments = ['secretary','engineering','operations','lab'] as const;
@@ -35,7 +41,7 @@ const profile = z.strictObject({
   role: z.enum(employeeRoles).nullable().optional(), roles: z.array(z.enum(employeeRoles)).max(7).optional(),
   expectedVersion: z.number().int().positive().optional(),
 });
-type TeamJob = { id: string; projectId: string; employeeId: string; goal: string; state: string;
+type TeamJob = { id: string; projectId: string; employeeId: string; goal: string; ticketKey: string | null; state: string;
   runtime: AgentKind | null; acceptedAt: number | null; detail: string | null;
   attempt: number; requestedRuntime: AgentKind | null; exitConfirmed: number };
 export type Employee = { id:string; name:string | null; department:EmployeeDepartment | null; instructions:string;
@@ -304,10 +310,8 @@ export class EmployeeTeam {
     const employees = this.db.prepare('SELECT id FROM employees WHERE owner_id=? ORDER BY created_at,id').all(this.owner)
       .map(row => this.employee(String(row.id))!);
     const jobs = this.db.prepare(`SELECT j.report_id AS id,j.project_id AS projectId,j.employee_id AS employeeId,
-      json_extract(j.goal,'$.goal') AS goal,j.actual_runtime AS runtime,j.worktree,j.attempt,j.requested_runtime AS requestedRuntime,j.exit_confirmed AS exitConfirmed,j.accepted_at AS acceptedAt,j.detail,
-      CASE WHEN j.state='offered' AND (r.superseded_at IS NOT NULL OR json_extract(r.body,'$.decision.expiresAt')<=?
-        OR EXISTS (SELECT 1 FROM project_directives x WHERE x.owner_id=j.owner_id AND x.source_report_id=j.report_id
-        AND json_extract(x.payload,'$.optionId')!='continue')) THEN 'closed' ELSE j.state END AS state
+      json_extract(j.goal,'$.goal') AS goal,j.ticket_key AS ticketKey,j.actual_runtime AS runtime,j.worktree,j.attempt,j.requested_runtime AS requestedRuntime,j.exit_confirmed AS exitConfirmed,j.accepted_at AS acceptedAt,j.detail,
+      CASE WHEN ${inactiveEngineeringOffer} THEN 'closed' ELSE j.state END AS state
       FROM engineering_delivery j JOIN department_reports r ON r.owner_id=j.owner_id AND r.report_id=j.report_id
       WHERE j.owner_id=? AND j.employee_id IS NOT NULL ORDER BY j.rowid DESC`).all(Date.now(),this.owner) as TeamJob[];
     const history = this.db.prepare(`SELECT report_id AS jobId,attempt,runtime,detail,finished_at AS finishedAt

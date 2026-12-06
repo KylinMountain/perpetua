@@ -597,6 +597,14 @@ export function controlServer(governance: Governance, config: {
           const article = await operations().draftArticle(id.parse(decodeURIComponent(draftArticle[1])));
           return article ? json(response, 200, article) : json(response, 404, { error: 'draft_text_not_found' });
         }
+        // Every draft has a ticket, so every draft's status is needed (LIMIT -1 is no limit in SQLite).
+        if (url.pathname === '/v1/tickets') return json(response, 200, { cards: delivery().board({
+          drafts: config.operations?.drafts(-1), ideas: config.exploration?.list(config.ownerId) }) });
+        const ticket = /^\/v1\/tickets\/([A-Z]{2,5}-\d{5,})$/.exec(url.pathname);
+        if (ticket) {
+          const detail = delivery().ticketDetail(ticket[1]!);
+          return detail ? json(response, 200, detail) : json(response, 404, { error: 'ticket_not_found' });
+        }
         if (url.pathname === '/v1/engineering') {
           const projectId = url.searchParams.get('projectId');
           return json(response, 200, { deliveries: delivery().overview(projectId === null ? undefined : id.parse(projectId)) });

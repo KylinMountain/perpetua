@@ -1,4 +1,6 @@
 import { EngineeringDelivery } from './engineering-delivery.js';
+import { TicketPullRequestWatcher } from './ticket-pull-requests.js';
+import { TicketIndex } from './tickets.js';
 import { EmployeeTeam } from './employee-team.js';
 import { WorkspaceRegistry } from './workspace-registry.js';
 import { IdeaExploration, PrototypeNotStarted, type PrototypeBridge } from './idea-exploration.js';
@@ -294,6 +296,17 @@ async function start(path: string, port: number, ownerId: string, token: string,
     void channels.start().catch(error => process.stderr.write(`[feishu error] ${(error as Error).message}\n`));
     const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal),
       () => rootProjects.due()];
+    // Engineering tickets close when their PRs merge: the local gh is asked every few minutes.
+    const pullRequests = new TicketPullRequestWatcher(storage.db, ownerId, delivery);
+    observers.push(signal => pullRequests.next(signal));
+    // 运营部 drafts and 实验室 explorations get their ticket keys shortly after they start; the scan runs at most every 15 s.
+    const ticketIndex = new TicketIndex(storage.db, ownerId);
+    let indexedAt = -Infinity;
+    observers.push(async () => {
+      if (Date.now() - indexedAt < 15_000) return false;
+      indexedAt = Date.now();
+      return governance.departmentTransaction(() => ticketIndex.indexDepartmentRecords()) > 0;
+    });
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
     observers.push(signal => exploration.tick(signal), signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
       signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),

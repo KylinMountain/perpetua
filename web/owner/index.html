@@ -19,6 +19,7 @@
       <strong class="brand"><i class="brand-mark" aria-hidden="true"></i>Perpetua</strong>
       <p>办公室</p>
       <a href="#/secretary"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"/><path d="M8.5 11h7M8.5 14h4"/></svg>秘书 <span class="badge" id="secretary-count" hidden></span></a>
+      <a href="#/tickets"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16M5.5 8h2M11.5 8h2M17.5 8h1M11.5 12h2"/></svg>工单 <span class="badge" id="board-count" hidden></span></a>
       <p>部门</p>
       <a href="#/dev"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>研发部 <span id="dev-count" hidden></span></a>
       <a href="#/ops"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>运营部 <span id="ops-count" hidden></span></a>
@@ -88,8 +89,7 @@
             <h2 id="project-title"></h2>
             <p id="project-meta" class="article-meta"></p>
           </header>
-          <section class="card project-job"><h2>当前工单</h2><div id="project-job"></div></section>
-          <section class="card" id="project-earlier-panel" hidden><h2>之前的工单</h2><div id="project-earlier"></div></section>
+          <section class="card project-tickets"><h2>工单</h2><div id="project-job"></div><details id="project-earlier-panel" class="project-closed" hidden><summary id="project-earlier-summary">已收尾</summary><div id="project-earlier"></div></details></section>
           <section class="card" id="project-brief-panel" hidden><h2>简报</h2><div id="project-brief"></div></section>
         </div>
         <aside class="article-side">
@@ -104,6 +104,37 @@
             </form>
           </section>
           <section class="card"><h2>会话</h2><div id="project-sessions"></div></section>
+        </aside>
+      </div>
+      <div class="route" id="board" hidden>
+        <div class="board-filters">
+          <label class="sr-only" for="board-project">项目</label>
+          <select id="board-project"></select>
+          <nav id="board-departments" class="board-departments" aria-label="部门"></nav>
+        </div>
+        <div id="ticket-board" class="ticket-board"></div>
+      </div>
+      <div class="route article-page project-page ticket-page" id="tickets" hidden>
+        <div class="article-main">
+          <header class="article-top">
+            <a class="article-back" id="ticket-back" href="#/dev">← 研发部</a>
+            <h2 id="ticket-title"></h2>
+            <p id="ticket-meta" class="article-meta"></p>
+          </header>
+          <section class="card project-job"><div id="ticket-job"></div></section>
+          <section class="card"><h2>时间线</h2><ol id="ticket-timeline" class="ticket-timeline"></ol></section>
+        </div>
+        <aside class="article-side">
+          <section class="card article-talk">
+            <h2>跟秘书说</h2>
+            <div id="ticket-thread" class="article-thread"></div>
+            <form id="ticket-talk">
+              <label class="sr-only" for="ticket-say">关于这张工单要跟秘书说的话</label>
+              <textarea id="ticket-say" rows="3" placeholder="比如：顺便把重连也修了"></textarea>
+              <button>发给秘书</button>
+            </form>
+          </section>
+          <section class="card"><h2>会话</h2><div id="ticket-sessions"></div></section>
         </aside>
       </div>
       <div class="route" id="ops" hidden>

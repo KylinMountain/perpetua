@@ -15,13 +15,17 @@ const engineeringStatus: Record<string, IssueStatus> = { backlog: 'backlog', off
   in_review: 'in_review', done: 'done', blocked: 'blocked', cancelled: 'cancelled' };
 const engineeringNotes: Record<string, string> = { offered: '等你批准', awaiting_resource: '等额度', awaiting_worker: '等原进程退出',
   interrupted: '中断，待核对', draining: '正在停', unknown_start: '启动情况不明，确认原进程已停后用 confirm-stopped' };
-export function engineeringIssueStatus(state: string): IssueStatusView {
-  return issueView(engineeringStatus[state] ?? 'in_progress', engineeringNotes[state]);
+export function engineeringIssueStatus(state: string, waitReason?: string | null): IssueStatusView {
+  const observingDsh = state === 'awaiting_worker' && waitReason === 'dsh_still_running' ? 'DSH 还在跑'
+    : state === 'awaiting_worker' && waitReason === 'dsh_status_unavailable' ? '暂未查到 DSH 状态，稍后再查' : undefined;
+  return issueView(engineeringStatus[state] ?? 'in_progress', observingDsh ?? engineeringNotes[state]);
 }
 
 // 运营部: one 公众号 draft, from its job, its upload decision and any cancellation.
 export type DraftFacts = { draftState: string | null; draftDetail?: string | null; stage?: string | null; jobState?: string | null;
   jobReason?: string | null; revision?: number | null; cancellation?: string | null; publication?: string | null; publicationDetail?: string | null;
+  /** article_links has the public article: it went out, which is Done (docs/29-tickets.md §8). */
+  publicArticle?: boolean;
   /** Its last turn's end was missed, but DSH reports that turn still running. */
   turnRunning?: boolean };
 /** The detail an upload decision records when the 老板 answered "先不发". */
@@ -31,7 +35,9 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
   if (cancellation === 'cancelled') return issueView('cancelled');
   if (cancellation === 'draining') return issueView('in_progress', '正在停');
   if (cancellation === 'unknown') return issueView('blocked', '取消后不确定是否已停');
-  if (publication === 'published') return issueView('done', '已进草稿箱');
+  if (facts.publicArticle) return issueView('done', '已发布');
+  // In the 草稿箱 it still waits for him to send it out.
+  if (publication === 'published') return issueView('in_review', '在草稿箱，等你群发');
   if (publication === 'publishing') return issueView('in_progress', '上传草稿箱');
   const revising = (facts.revision ?? 0) > 0 || jobReason === 'owner_revision' || jobReason === 'revision_finalization';
   if (facts.turnRunning) return {
@@ -80,6 +86,11 @@ export function ideaIssueStatus(facts: IdeaFacts): IssueStatusView {
   if (phase === 'captured' && state === 'captured') return issueView('backlog', '记下了');
   // A turn whose end was missed while DSH still works on it is research in progress, not stuck work.
   if (attemptState === 'unknown' && waitReason === 'dsh_still_running') return issueView('in_progress', '研究 · DSH 还在跑');
+  if (phase === 'prototype' && attemptState === 'unknown') {
+    if (waitReason === 'prototype_running_confirmed') return issueView('in_progress', '做原型');
+    if (waitReason === 'prototype_queued_confirmed') return issueView('todo', '等研发开始做原型');
+    return issueView('blocked', labBlocked[waitReason ?? ''] ?? '原型执行需核对');
+  }
   if (attemptState === 'unknown') return issueView('blocked', labBlocked.execution_unknown);
   if (waitReason && labBlocked[waitReason]) return issueView('blocked', labBlocked[waitReason]);
   if (phase === 'research' || phase === 'prototype') {

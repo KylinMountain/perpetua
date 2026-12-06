@@ -140,6 +140,9 @@ export async function preservedAgentCall(options: {
       options.beforeStart?.();
       const turn: AgentSessionTurn = { cwd: input.cwd,
         sessionId: input.independentReview ? null : session.nativeSessionId,
+        ...(input.scopeKind === 'idea' ? {
+          onDshTurn: checkpoint => registry.recordDshCheckpoint(session.sessionRef, input.operationId, checkpoint),
+        } : {}),
         onNative: receipt => {
           const recorded = registry.recordNative(session.sessionRef, { ...receipt, operationId: input.operationId });
           if (recorded.status === 'denied') throw new ContentSessionBlocked(recorded.reason);

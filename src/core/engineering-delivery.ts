@@ -5,7 +5,11 @@ import { join, relative as relativePath, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { dshObserveTurn } from './dsh-desktop.js';
 import { id } from './domain.js';
+import { TicketIndex } from './tickets.js';
+import { linkedKey, type PullRequest } from './ticket-pull-requests.js';
+import { ticketBoard } from './ticket-board.js';
 import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
@@ -27,7 +31,7 @@ const editorialInput = z.strictObject({ projectId:id, employeeId:id.optional(), 
 // A plain object, not a strict one: rows stored before acceptance was removed may still carry check, qaEmployeeId,
 // continuation or requireOwnerReview. Those keys are dropped when read and never acted on.
 export const engineeringScope = z.object({ projectId: id, goal: z.string().trim().min(1).max(4000), employeeId: id.optional(), teamId:id.optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional(), baseCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
-  branch: z.string().regex(/^perpetua\/[a-z0-9-]{1,80}$/).optional(),
+  branch: z.string().regex(/^(?:perpetua\/[a-z0-9-]{1,80}|[A-Z]{2,5}-\d{5,}(?:-[a-z0-9-]{1,40})?)$/).optional(),
   checkout: z.string().startsWith('/').max(4096).optional(),
   editorial: editorialInput.optional(),
 });
@@ -37,7 +41,8 @@ type Job = { owner_id: string; project_id: string; report_id: string; project_ve
   exit_confirmed: number; worktree: string | null; worker_pid: number | null; attempt: number; requested_runtime: AgentKind | null; employee_id: string | null; accepted_at: number | null; requested_session: string | null;
   employee_snapshot: string | null; editor_snapshot: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null;
   team_id:string|null; artifact_digest:string|null; artifact_exclusions:string|null; artifact_summary:string|null;
-  cancel_requested_at:number|null; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null; detail:string|null };
+  cancel_requested_at:number|null; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null; detail:string|null;
+  pending_notes:string|null; ticket_key:string|null; closed_by?:string|null; finished_at?:number|null };
 type TrackedEngineeringTurn = { session:SessionRecord; operationId:string; replayed?:string };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 const sessionRequest = z.discriminatedUnion('mode', [
@@ -72,6 +77,7 @@ export type AgentRun = (agent: Agent, workspace: string, prompt: string, signal:
   turn?: EngineeringTurn) => Promise<EngineeringReply | undefined>;
 export type EngineeringConfig = {
   workspaces?: WorkspaceRegistry;
+  observeDshTurn?: typeof dshObserveTurn;
   discover?: () => Promise<DiscoveredWorkspace[]>;
   defaultRuntime?: () => AgentKind;
   defaultWriterRuntime?: () => AgentKind;
@@ -99,34 +105,56 @@ function headline(text: string) {
   return text.length <= 1000 ? text : text.slice(0, 999) + '…';
 }
 
+/** Words he can add to one piece of work before it next runs. */
+const maxPendingNotes = 20;
+
 function receiptId(kind: string, job: Job) {
   return kind + '-' + job.report_id + (job.attempt === 1 ? '' : '-' + job.attempt);
 }
 
 /** A revision carries the Owner's own words; `previous` is the last account, given only when the old session is gone.
- * `from` is where the job stood when he sent it on: blocked means his words supply what was missing. */
+ * `from` is where the job stood when he sent it on: blocked means his words supply what was missing, running means he
+ * added them while the last attempt was still working, done means he reopened finished work. */
 export type DeliveryRevision = { note: string; from?: string; previous?: string };
 
-export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revision?: DeliveryRevision) {
-  if (revision) return `你是研发部。${revision.from === 'blocked' ? '你上一轮卡住了，老板补上了缺的东西，接着做。'
-    : revision.from === 'backlog' ? '这件事之前放下了，现在接着做。' : '老板看了你上一轮交回的结果，要接着改。'}
+const revisionOpening: Record<string, string> = {
+  blocked: '你上一轮卡住了，老板补上了缺的东西，接着做。',
+  backlog: '这件事之前放下了，现在接着做。',
+  running: '你上一轮做的时候，老板又追加了要求，接着做。',
+  done: '这件事之前已经收尾，老板说还有问题，接着做。',
+};
+
+/** `added` are words he sent after this attempt was queued; they belong to this same attempt. */
+export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revision?: DeliveryRevision, added: string[] = [], ticketKey?: string) {
+  const later = added.length ? '\n老板后来又说：\n' + added.map(note => '- ' + note).join('\n') + '\n' : '';
+  // The key in branch names and commit messages is how a PR finds its ticket (docs/29-tickets.md §6).
+  const keyRule = ticketKey ? `\n- 这件事的工单号是 ${ticketKey}。新开的分支名以「${ticketKey}-」开头，提交说明也以 ${ticketKey} 开头。` : '';
+  // With a ticket, the agent pushes its branch and opens the PR. Whether a PR is merged is the 老板's decision: the
+  // agent merges only when his words say so, and the merge closes the ticket. A lab prototype and work without a key stay local.
+  const opensPr = Boolean(ticketKey) && !scope.parentExplorationId;
+  const pushRule = opensPr
+    ? `- 改完提交后推送分支并开 PR，PR 标题以 ${ticketKey} 开头；已经有这张单的 PR 就推到原分支上更新它，需要拆成几个 PR 自己定。
+- 合不合并由老板决定：老板的话里明确说可以合并（合哪个 PR）才合并，只合他说的；没说就不要合并。不要发布。`
+    : '- 不要推送，不要发布，不要开 PR。';
+  const prReport = opensPr ? '、开了哪些 PR（链接）' : '';
+  if (revision) return `你是研发部。${revisionOpening[revision.from ?? ''] ?? '老板看了你上一轮交回的结果，要接着改。'}
 
 原来的目标：${scope.goal}
 
 老板的话：${revision.note}
-
-- 在原来的工作区和分支上接着改，不要从头再来。
-- 不要推送，不要发布，不要开 PR。
-- 最后说清楚：这次改了什么、改了哪些地方、改动在哪个分支或提交上、怎么看效果，以及没做完或拿不准的地方。
+${later}
+- 在原来的工作区和分支上接着改，不要从头再来。${keyRule}
+${pushRule}
+- 最后说清楚：这次改了什么、改了哪些地方、改动在哪个分支或提交上${prReport}、怎么看效果，以及没做完或拿不准的地方。
 ${statusRule}
 ${revision.previous ? '\n## 你上一轮交回的说明\n' + revision.previous + '\n' : ''}${context ? '\n' + contextNotes(scope, context) : ''}`;
   return `你是研发部，老板交代了下面这件事，请在当前项目里完成它。
 
 目标：${scope.goal}
-
-- 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。
-- 不要推送，不要发布，不要开 PR。
-- 最后说清楚：做了什么、改了哪些地方、改动在哪个分支或提交上、怎么跑起来看效果，以及没做完或拿不准的地方。
+${later}
+- 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。${keyRule}
+${pushRule}
+- 最后说清楚：做了什么、改了哪些地方、改动在哪个分支或提交上${prReport}、怎么跑起来看效果，以及没做完或拿不准的地方。
 ${statusRule}
 ${context ? '\n' + contextNotes(scope, context) : ''}`;
 }
@@ -201,6 +229,7 @@ export const runDeliveryAgent: AgentRun = async (agent, workspace, prompt, signa
 
 export class EngineeringDelivery {
   readonly team: EmployeeTeam;
+  readonly tickets: TicketIndex;
   private active = new Map<string, Job>();
   private controllers = new Map<string, AbortController>();
 
@@ -210,6 +239,8 @@ export class EngineeringDelivery {
     private config: EngineeringConfig = {}) {
     this.team = new EmployeeTeam(db, owner, this.now);
     this.team.initializeDefaults();
+    this.tickets = new TicketIndex(db, owner, this.now);
+    this.governance.departmentTransaction(() => this.backfillTickets());
     db.prepare("UPDATE engineering_delivery SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
     db.prepare("UPDATE engineering_delivery_attempts SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
   }
@@ -269,7 +300,8 @@ export class EngineeringDelivery {
           leadEmployeeId:String(existing.employee_id),teamId:existing.team_id as string|null };
       }
       const reportId = 'work-' + randomUUID();
-      const branch = place.base ? 'perpetua/' + reportId.slice(5,13) + slug(input.goal) : undefined;
+      // The worktree branch starts with the ticket key, so the PR made from it links back to the ticket.
+      const branch = place.base ? this.tickets.nextKey(input.projectId) + slug(input.goal) : undefined;
       const scope:Scope = { projectId:input.projectId,goal:input.goal,employeeId:assignee.employeeId,teamId:assignee.teamId,
         editorial,correlationId:input.correlationId,parentRequestId:input.parentRequestId,
         parentExplorationId:input.parentExplorationId,
@@ -294,7 +326,8 @@ export class EngineeringDelivery {
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(this.owner,reportId,input.projectId,current.version,JSON.stringify(scope),input.backlog ? 'backlog' : 'queued',
           JSON.stringify(requested),requested.tool ?? null,assignee.employeeId,JSON.stringify(this.employeeSnapshot(assignee.employeeId,input.projectId)),
           JSON.stringify(this.editorSnapshot(scope)),assignee.teamId ?? null,input.operationId ?? null,requestDigest,input.correlationId ?? reportId,input.parentRequestId ?? null);
-      return { status:'queued' as const,state:input.backlog ? 'backlog' as const : 'queued' as const,reportId,where,branch:branch ?? null,leadEmployeeId:assignee.employeeId,
+      const ticketKey = this.openTicket(reportId, input.projectId, input.goal);
+      return { status:'queued' as const,state:input.backlog ? 'backlog' as const : 'queued' as const,reportId,ticketKey,where,branch:branch ?? null,leadEmployeeId:assignee.employeeId,
         teamId:assignee.teamId ?? null };
     });
   }
@@ -446,6 +479,36 @@ export class EngineeringDelivery {
       VALUES (?,?,?,0,?,'offered',?,?,?,?,?,?)`).run(this.owner,report,project,JSON.stringify(spec),engineer.employeeId,
         JSON.stringify(this.employeeSnapshot(engineer.employeeId,project)),JSON.stringify(this.editorSnapshot(spec)),
         engineer.teamId ?? null,spec.correlationId ?? report,spec.parentRequestId ?? null);
+    this.openTicket(report, project, spec.goal);
+  }
+
+  /** Every piece of engineering work is one ticket; its key replaces the record id in sessions and replies. */
+  private openTicket(reportId: string, projectId: string, goal: string) {
+    const key = this.tickets.open({ projectId, department: 'engineering', title: goal, recordKind: 'engineering', recordId: reportId }).key;
+    this.db.prepare('UPDATE engineering_delivery SET ticket_key=? WHERE owner_id=? AND report_id=?').run(key, this.owner, reportId);
+    return key;
+  }
+
+  // Work recorded before tickets existed gets keys in the order it was created. Its sessions and saved material move
+  // from the record's scope to the ticket's in the same transaction, so a running attempt keeps its lock.
+  private backfillTickets() {
+    const rows = this.db.prepare(`SELECT report_id,project_id,goal FROM engineering_delivery WHERE owner_id=? AND ticket_key IS NULL ORDER BY rowid`)
+      .all(this.owner) as Array<{ report_id: string; project_id: string; goal: string }>;
+    for (const row of rows) {
+      const key = this.openTicket(row.report_id, row.project_id, parseScope(row.goal).goal);
+      for (const table of ['workspace_sessions', 'workspace_artifacts'])
+        this.db.prepare(`UPDATE ${table} SET task_ref=? WHERE owner_id=? AND task_ref=?`).run('ticket:' + key, this.owner, 'engineering:' + row.report_id);
+    }
+  }
+
+  /** The session scope of a piece of work: its ticket, so every attempt and revision shares one session. */
+  private taskRef(job: Pick<Job, 'report_id' | 'ticket_key'>) {
+    return job.ticket_key ? 'ticket:' + job.ticket_key : 'engineering:' + job.report_id;
+  }
+
+  /** Ticket keys and record ids both name a piece of work. */
+  private recordId(reportId: string) {
+    return this.tickets.recordId('engineering', reportId);
   }
 
   private compatibleVersion(job: Job, version: number, current: number) {
@@ -529,7 +592,8 @@ export class EngineeringDelivery {
   }
 
   confirmStopped(raw: unknown) {
-    const { reportId,attempt } = z.strictObject({ reportId:id,attempt:z.number().int().positive() }).parse(raw);
+    const { reportId: given,attempt } = z.strictObject({ reportId:id,attempt:z.number().int().positive() }).parse(raw);
+    const reportId = this.recordId(given);
     if (this.controllers.has(reportId)) return false;
     const confirmed=this.governance.departmentTransaction(() => Boolean(this.db.prepare(`UPDATE engineering_delivery SET exit_confirmed=1,
         state=CASE WHEN cancel_requested_at IS NULL THEN 'interrupted' ELSE 'cancelled' END
@@ -544,7 +608,8 @@ export class EngineeringDelivery {
 
   // The Owner looked at the work and says it is fine. Only his own words reach this (the secretary's close-work).
   close(raw: unknown) {
-    const { reportId } = z.strictObject({ reportId: id }).parse(raw);
+    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const reportId = this.recordId(given);
     if (this.controllers.has(reportId)) return false;
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
@@ -555,29 +620,218 @@ export class EngineeringDelivery {
         evidenceRefs: [job.report_id], summary: headline(`「${parseScope(job.goal).goal}」老板看过，完成。`), createdAt: this.now() });
       if (receipt.status === 'denied') throw new Error(receipt.reason);
       // The account he looked at stays as the detail; the closing itself is not relayed back to him.
-      this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,
+      // He says it is fine, so words still waiting for a next attempt are settled too.
+      this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,pending_notes=NULL,
         relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=?`).run(this.now(), this.now(), this.owner, reportId);
       return true;
     });
   }
 
-  // The Owner wants changes. The same job runs again as its next attempt, in the same workspace, branch and agent
-  // session, with his words in the prompt. There is no limit and nothing happens without his asking.
+  // The Owner wants changes or adds to the work. Finished work (waiting for a look, blocked, or done and reopened) runs
+  // again as its next attempt, in the same workspace, branch and agent session, with his words in the prompt. Work that
+  // is queued or still running keeps his words: a queued attempt takes them when it starts, and a running one goes on
+  // with them as soon as it hands back. There is no limit and nothing happens without his asking.
   revise(raw: unknown) {
-    const { reportId, note } = z.strictObject({ reportId: id, note: z.string().trim().min(1).max(4000) }).parse(raw);
-    if (this.controllers.has(reportId)) return false;
+    const { reportId: given, note } = z.strictObject({ reportId: id, note: z.string().trim().min(1).max(4000) }).parse(raw);
+    const reportId = this.recordId(given);
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
-        AND state IN ('in_review','blocked') AND cancel_requested_at IS NULL AND employee_id IS NOT NULL`).get(this.owner, reportId) as Job | undefined;
+        AND cancel_requested_at IS NULL AND employee_id IS NOT NULL`).get(this.owner, reportId) as Job | undefined;
       if (!job) return false;
-      const name = this.team.employee(job.employee_id!)?.name ?? '研发部';
-      return this.requeue(job, note, `${name}按老板的话接着做「${parseScope(job.goal).goal}」。`);
+      const scope = parseScope(job.goal);
+      const pending = this.pendingNotes(job);
+      const finished = job.state === 'in_review' || job.state === 'blocked' || (job.state === 'done' && !scope.parentExplorationId);
+      if (finished && !this.controllers.has(reportId)) {
+        const name = this.team.employee(job.employee_id!)?.name ?? '研发部';
+        const result = this.requeue(job, [...pending, note].join('\n\n'),
+          `${name}按老板的话${job.state === 'done' ? '重开' : '接着做'}「${scope.goal}」。`);
+        if (result) this.setPendingNotes(reportId, []);
+        if (result && job.state === 'done' && job.ticket_key) this.tickets.nextGeneration(job.ticket_key);
+        return result;
+      }
+      if (finished || ['offered','queued','running','interrupted','awaiting_worker','awaiting_resource'].includes(job.state)) {
+        if (pending.length >= maxPendingNotes) return false;
+        if (pending.at(-1) !== note) this.setPendingNotes(reportId, [...pending, note]);
+        return { status: 'pending' as const, reportId, attempt: job.attempt };
+      }
+      return false;
+    });
+  }
+
+  /** What `gh` listed for a project: PRs naming one of its tickets are linked, linked ones are observed, then the
+   * project's tickets waiting for a look are checked for auto-Done. Settling waits for this observation, so a PR the
+   * agent opened just before handing back is seen first. A PR closed unmerged with nothing replacing it is put to the 老板. */
+  observePullRequests(projectId: string, pulls: PullRequest[], reviewsAtStart?: ReadonlyMap<string, number>) {
+    return this.governance.departmentTransaction(() => {
+      const closed: Array<{ key: string; generation: number; pull: PullRequest; transition: string }> = [];
+      let linked = 0, changed = 0;
+      const known = this.db.prepare('SELECT ticket_key,generation,observed_state,observed_at,excluded_at FROM ticket_pull_requests WHERE owner_id=? AND repo=? AND number=?');
+      for (const pull of pulls) {
+        const row = known.get(this.owner, pull.repo, pull.number) as { ticket_key: string; generation: number; observed_state: string; observed_at: number; excluded_at: number | null } | undefined;
+        if (row) {
+          if (row.observed_state === pull.state) continue;
+          // The previous observation identifies this transition, even when two polls share a timestamp.
+          const observedAt = Math.max(this.now(), row.observed_at + 1);
+          this.db.prepare(`UPDATE ticket_pull_requests SET observed_state=?,merged_at=?,title=?,head_branch=?,observed_at=?
+            WHERE owner_id=? AND repo=? AND number=?`).run(pull.state, pull.mergedAt, pull.title.slice(0, 300), pull.headBranch.slice(0, 300),
+            observedAt, this.owner, pull.repo, pull.number);
+          changed++;
+          if (row.excluded_at !== null) continue;
+          if (pull.state === 'closed') closed.push({ key: row.ticket_key, generation: Number(row.generation), pull, transition: String(row.observed_at) });
+          continue;
+        }
+        const named = linkedKey(pull);
+        const ticket = named && this.tickets.get(named.key);
+        if (!named || !ticket || ticket.projectId !== projectId || ticket.recordKind !== 'engineering') continue;
+        // First seen after a reopen but merged or closed before it: the earlier round's PR, not this one's.
+        const endedAt = pull.state === 'merged' ? pull.mergedAt : pull.state === 'closed' ? pull.closedAt ?? null : null;
+        const generation = ticket.generationStartedAt !== null && endedAt !== null && endedAt < ticket.generationStartedAt
+          ? Math.max(1, ticket.generation - 1) : ticket.generation;
+        this.db.prepare(`INSERT INTO ticket_pull_requests(owner_id,repo,number,ticket_key,generation,head_branch,title,url,link_source,
+          observed_state,merged_at,observed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(this.owner, pull.repo, pull.number, ticket.key,
+          generation, pull.headBranch.slice(0, 300), pull.title.slice(0, 300), pull.url.slice(0, 500), named.source, pull.state,
+          pull.mergedAt, this.now());
+        linked++;
+        // Opened and closed between two looks: put to him just the same.
+        if (pull.state === 'closed') closed.push({ key: ticket.key, generation, pull, transition: 'first' });
+      }
+      for (const { key, generation, pull, transition } of closed) this.reportClosedPullRequest(key, generation, pull, transition);
+      const waiting = this.db.prepare(`SELECT ticket_key,attempt FROM engineering_delivery WHERE owner_id=? AND project_id=? AND state='in_review'
+        AND ticket_key IS NOT NULL`).all(this.owner, projectId);
+      for (const row of waiting) {
+        const key = String(row.ticket_key);
+        if (!reviewsAtStart || reviewsAtStart.get(key) === Number(row.attempt)) this.settleTicket(key);
+      }
+      return { linked, changed };
+    });
+  }
+
+  /** He says a PR is not this ticket's delivery: it is taken off, never linked again, and the ticket is checked again.
+   * The same number in two repositories of one ticket needs the repository named. */
+  unlinkPullRequest(raw: unknown): boolean | 'ambiguous' {
+    const { reportId: key, number, repo } = z.strictObject({ reportId: id, number: z.number().int().positive(),
+      repo: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).optional() }).parse(raw);
+    return this.governance.departmentTransaction(() => {
+      const matches = this.db.prepare(`SELECT repo FROM ticket_pull_requests WHERE owner_id=? AND ticket_key=? AND number=? AND excluded_at IS NULL
+        AND (? IS NULL OR repo=?)`).all(this.owner, key, number, repo ?? null, repo ?? null);
+      if (matches.length > 1) return 'ambiguous';
+      if (!matches.length) return false;
+      this.db.prepare(`UPDATE ticket_pull_requests SET excluded_at=? WHERE owner_id=? AND ticket_key=? AND number=? AND repo=?`)
+        .run(this.now(), this.owner, key, number, String(matches[0]!.repo));
+      this.settleTicket(key);
+      return true;
+    });
+  }
+
+  /** The PRs of a ticket, newest first; excluded ones are left out. */
+  pullRequests(key: string) {
+    return this.db.prepare(`SELECT p.repo,p.number,p.title,p.url,p.observed_state AS state,p.merged_at AS mergedAt,
+      p.generation=t.generation AS current FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
+      WHERE p.owner_id=? AND p.ticket_key=? AND p.excluded_at IS NULL ORDER BY p.number DESC`).all(this.owner, key)
+      .map(row => ({ repo: String(row.repo), number: Number(row.number), title: String(row.title), url: String(row.url),
+        state: row.state as PullRequest['state'], mergedAt: row.mergedAt === null ? null : Number(row.mergedAt), current: Boolean(row.current) }));
+  }
+
+  // Auto-Done (docs/adr/003-tickets.md §7): one conditional update. It holds only while the work waits for a look, no
+  // words of his wait for a next attempt, he did not say "先别收尾", every PR of this generation has an outcome and at
+  // least one merged. A revision committed first makes it fail; a revision after it reopens the ticket.
+  private settleTicket(key: string) {
+    return this.governance.departmentTransaction(() => {
+      const job = this.db.prepare(`SELECT j.* FROM engineering_delivery j JOIN tickets t ON t.owner_id=j.owner_id AND t.key=j.ticket_key
+        WHERE j.owner_id=? AND j.ticket_key=? AND j.state='in_review'`).get(this.owner, key) as Job | undefined;
+      if (!job || this.controllers.has(job.report_id) || !this.engineeringProject(job.project_id)) return false;
+      const done = this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,relayed_at=NULL,
+        closed_by='pull_request' WHERE owner_id=? AND ticket_key=? AND state='in_review' AND pending_notes IS NULL AND cancel_requested_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.owner_id=? AND t.key=? AND t.keep_open_generation=t.generation)
+        AND EXISTS (SELECT 1 FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
+          WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation AND p.excluded_at IS NULL AND p.observed_state='merged')
+        AND NOT EXISTS (SELECT 1 FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
+          WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation AND p.excluded_at IS NULL AND p.observed_state='open')`)
+        .run(this.now(), this.owner, key, this.owner, key, this.owner, key, this.owner, key).changes > 0;
+      if (!done) return false;
+      const merged = this.pullRequests(key).filter(pull => pull.current && pull.state === 'merged').map(pull => '#' + pull.number).join('、');
+      const receipt = this.governance.reportFromDepartment(this.owner, { reportId: receiptId('merged', job), projectId: job.project_id,
+        department: 'engineering', kind: 'result', factKey: 'delivery-' + job.report_id, causationId: job.report_id, urgency: 'digest',
+        evidenceRefs: [job.report_id], summary: headline(`「${parseScope(job.goal).goal}」PR ${merged} 已合并，工单 ${key} 自动收尾。`), createdAt: this.now() });
+      if (receipt.status === 'denied') throw new Error(receipt.reason);
+      return true;
+    });
+  }
+
+  // A PR closed without merging. If another PR of this generation is open or merged, it was replaced and nothing is
+  // said; otherwise the secretary asks him whether to drop the work or go on.
+  private reportClosedPullRequest(key: string, generation: number, pull: PullRequest, transition: string) {
+    if (generation !== this.tickets.get(key)?.generation) return;
+    const replaced = this.db.prepare(`SELECT 1 FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
+      WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation AND p.excluded_at IS NULL AND p.observed_state IN ('open','merged')
+      AND NOT (p.repo=? AND p.number=?)`).get(this.owner, key, pull.repo, pull.number);
+    const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND ticket_key=? AND state NOT IN ('done','cancelled')`)
+      .get(this.owner, key) as Job | undefined;
+    if (replaced || !job || !this.engineeringProject(job.project_id)) return;
+    const reportId = 'prclosed-' + createHash('sha256').update(JSON.stringify([pull.repo, pull.number, transition])).digest('hex');
+    const receipt = this.governance.reportFromDepartment(this.owner, { reportId,
+      projectId: job.project_id, department: 'engineering', kind: 'blocked', factKey: reportId,
+      causationId: job.report_id, urgency: 'now', evidenceRefs: [job.report_id], createdAt: this.now(),
+      summary: headline(`工单 ${key}「${parseScope(job.goal).goal}」的 PR #${pull.number} 关了没合并，也没有替代的 PR。问老板：放弃（cancel ${key}），还是接着改（add ${key} --note "他的原话"）？`) });
+    if (receipt.status === 'denied') throw new Error(receipt.reason);
+  }
+
+  /** The project is still the engineering department's: a ticket of a project handed to another department is left as it is. */
+  private engineeringProject(projectId: string) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM projects p LEFT JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
+      WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`)
+      .get(this.owner, projectId));
+  }
+
+  // He says "先别收尾": the ticket stays open after its current PRs merge, until he closes it himself.
+  keepOpen(raw: unknown) {
+    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const reportId = this.recordId(given);
+    return this.governance.departmentTransaction(() => {
+      const job = this.db.prepare(`SELECT ticket_key FROM engineering_delivery WHERE owner_id=? AND report_id=?
+        AND state NOT IN ('done','cancelled') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Pick<Job, 'ticket_key'> | undefined;
+      return Boolean(job?.ticket_key && this.tickets.keepOpen(job.ticket_key));
+    });
+  }
+
+  private pendingNotes(job: Pick<Job, 'pending_notes'>): string[] {
+    try {
+      const notes = JSON.parse(job.pending_notes ?? '[]');
+      return Array.isArray(notes) ? notes.map(String) : [];
+    } catch { return []; }
+  }
+
+  private setPendingNotes(reportId: string, notes: string[]) {
+    this.db.prepare('UPDATE engineering_delivery SET pending_notes=? WHERE owner_id=? AND report_id=?')
+      .run(notes.length ? JSON.stringify(notes) : null, this.owner, reportId);
+  }
+
+  // After an attempt hands back for a look, words he added while it ran send it straight on in the same session.
+  // Words the attempt already had in its prompt are settled; a blocked end keeps only the ones it never saw for his next say.
+  private continueWithPendingNotes(reportId: string) {
+    this.governance.departmentTransaction(() => {
+      const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state IN ('in_review','blocked')
+        AND pending_notes IS NOT NULL AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
+      if (!job) return;
+      const used = this.db.prepare('SELECT owner_notes,state FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=? AND attempt=?')
+        .get(this.owner, reportId, job.attempt_count);
+      const remaining = this.pendingNotes(job).slice(this.pendingNotes({ pending_notes: (used?.owner_notes as string | null) ?? null }).length);
+      // Blocked after the agent had his words: they are not sent again with his next say; ones it never saw stay.
+      if (job.state === 'blocked') {
+        if (used && ['done', 'unknown'].includes(String(used.state))) this.setPendingNotes(reportId, remaining);
+        return;
+      }
+      if (!remaining.length) return this.setPendingNotes(reportId, []);
+      const name = job.employee_id ? this.team.employee(job.employee_id)?.name ?? '研发部' : '研发部';
+      if (this.requeue(job, remaining.join('\n\n'), `${name}交回这一轮后，按老板追加的话接着做「${parseScope(job.goal).goal}」。`, 'running'))
+        this.setPendingNotes(reportId, []);
     });
   }
 
   // Backlog: parked work that never starts an agent. Work not started yet, waiting for a look or blocked can be parked.
   park(raw: unknown) {
-    const { reportId } = z.strictObject({ reportId: id }).parse(raw);
+    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const reportId = this.recordId(given);
     if (this.controllers.has(reportId)) return false;
     return this.governance.departmentTransaction(() => Boolean(this.db.prepare(`UPDATE engineering_delivery SET state='backlog',
       retry_at=NULL,wait_reason=NULL,relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NULL
@@ -588,7 +842,8 @@ export class EngineeringDelivery {
   // Moving parked work to Todo starts the agent. If this attempt already ran, it continues as the next attempt in the
   // same session, like a revision without new words.
   start(raw: unknown) {
-    const { reportId } = z.strictObject({ reportId: id }).parse(raw);
+    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const reportId = this.recordId(given);
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state='backlog'
         AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
@@ -614,16 +869,16 @@ export class EngineeringDelivery {
     return row ? Number(row.version) : undefined;
   }
 
-  private requeue(job: Job, note: string | null, summary: string) {
+  private requeue(job: Job, note: string | null, summary: string, from = job.state) {
     const current = this.currentVersion(job.project_id);
     if (current === undefined) return false;
     this.db.prepare(`INSERT INTO engineering_attempt_history
       SELECT owner_id,report_id,attempt,actual_runtime,coalesce(detail,''),?,checkout,finished_at FROM engineering_delivery
-      WHERE owner_id=? AND report_id=?`).run(JSON.stringify({ ...(note ? { revisionNote: note } : {}), from: job.state }), this.owner, job.report_id);
+      WHERE owner_id=? AND report_id=?`).run(JSON.stringify({ ...(note ? { revisionNote: note } : {}), from }), this.owner, job.report_id);
     // He asked for this himself, so the project version he is looking at now is the one the next attempt runs under.
     this.db.prepare(`UPDATE engineering_delivery SET state='queued',attempt=attempt+1,project_version=?,exit_confirmed=0,
-      actual_runtime=NULL,worker_pid=NULL,checkout=NULL,finished_at=NULL,relayed_at=NULL,retry_at=NULL,wait_reason=NULL,detail=NULL
-      WHERE owner_id=? AND report_id=?`).run(current, this.owner, job.report_id);
+      actual_runtime=NULL,worker_pid=NULL,checkout=NULL,finished_at=NULL,relayed_at=NULL,retry_at=NULL,wait_reason=NULL,detail=NULL,
+      closed_by=NULL WHERE owner_id=? AND report_id=?`).run(current, this.owner, job.report_id);
     const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'revise-' + job.report_id + '-' + (job.attempt + 1),
       projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'delivery-' + job.report_id,
       causationId: job.report_id, evidenceRefs: [job.report_id], createdAt: this.now(), urgency: 'digest', summary: headline(summary) });
@@ -670,6 +925,7 @@ export class EngineeringDelivery {
 
   cancel(raw:unknown) {
     const input = z.strictObject({ reportId:id,attempt:z.number().int().positive(),note:z.string().trim().max(4000).optional() }).parse(raw);
+    input.reportId = this.recordId(input.reportId);
     const job = this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?').get(this.owner,input.reportId,input.attempt) as Job|undefined;
     if (!job) return false;
     if (job.cancel_requested_at != null) return true;
@@ -678,7 +934,7 @@ export class EngineeringDelivery {
       this.db.prepare('UPDATE engineering_delivery SET cancel_requested_at=?,state=?,exit_confirmed=?,retry_at=NULL,wait_reason=?,detail=? WHERE owner_id=? AND report_id=?')
         .run(this.now(),inFlight ? 'draining' : 'cancelled',inFlight ? 0 : 1,'cancelled',input.note ?? '老板取消本委托',this.owner,job.report_id);
     });
-    for (const session of this.config.workspaces?.sessions({taskRef:'engineering:'+job.report_id}) ?? []) {
+    for (const session of this.config.workspaces?.sessions({taskRef:this.taskRef(job)}) ?? []) {
       for (const use of session.uses.filter(item=>item.state==='prepared'))
         this.config.workspaces!.cancelPrepared(session.sessionRef,{operationId:use.operationId,reason:'engineering_work_cancelled'});
     }
@@ -721,7 +977,7 @@ export class EngineeringDelivery {
     const registry=this.config.workspaces;
     if (!registry) return;
     if (!job.employee_id) throw new Error('旧工程单尚未关联实际员工，需先明确接手人');
-    const operationId=`engineering:${job.report_id}:${attempt}`,taskRef=`engineering:${job.report_id}`;
+    const operationId=`engineering:${job.report_id}:${attempt}`,taskRef=this.taskRef(job);
     // Patrol also uses parent_request_id to reference a Goal or Commitment.
     // Only actual WorkRequest IDs are subject to WorkRequest acceptance checks.
     const workRequest=job.parent_request_id && this.db.prepare(
@@ -756,7 +1012,7 @@ export class EngineeringDelivery {
     if (!registry || !tracked) return this.run(agent,workspace,prompt,signal,record,turn);
     const {session,operationId}=tracked;
     const scope={projectId:job.project_id,employeeId:job.employee_id!,sessionRef:session.sessionRef,
-      taskRef:`engineering:${job.report_id}`,storage:'registry' as const};
+      taskRef:this.taskRef(job),storage:'registry' as const};
     const prefix=`engineering/${job.report_id}/attempt-${job.attempt_count}`;
     let launched=false,inputRef:string|undefined,raw='',native:NativeSessionReceipt|undefined;
     const retainNative=()=>{
@@ -779,7 +1035,8 @@ export class EngineeringDelivery {
         native=receipt;
       };
       const observed=Object.assign((stdout:string)=>{raw=stdout;record(stdout);},{callId:record.callId});
-      const result=await this.run(agent,workspace,prompt,signal,observed,{...turn,sessionId:session.nativeSessionId,cwd:session.cwd,onNative});
+      const result=await this.run(agent,workspace,prompt,signal,observed,{...turn,sessionId:session.nativeSessionId,cwd:session.cwd,onNative,
+        onDshTurn: checkpoint => registry.recordDshCheckpoint(session.sessionRef, operationId, checkpoint) });
       if (typeof result==='object' && result.sessionId) onNative({backend:agent.kind,cwd:session.cwd,nativeSessionId:result.sessionId,
         capabilities:nativeSessionCapabilities(result.sessionId)});
       const text=typeof result==='string'?result:result?.text;
@@ -802,7 +1059,7 @@ export class EngineeringDelivery {
   private reconcileStoppedSessions(job:Job,wholeJobStopped=false) {
     const registry=this.config.workspaces;
     if (!registry) return;
-    for (const session of registry.sessions({taskRef:`engineering:${job.report_id}`})) {
+    for (const session of registry.sessions({taskRef:this.taskRef(job)})) {
       // Older jobs may still hold a 'tool' session for a separate check process. The author's worker PID proves
       // nothing about it; only an explicit whole-job stop confirmation releases it.
       if (session.backend==='tool' && !wholeJobStopped) continue;
@@ -816,8 +1073,68 @@ export class EngineeringDelivery {
     }
   }
 
+  private async recoverTaskSession(job: Job, scope: Scope, workspace: string, signal: AbortSignal) {
+    const registry = this.config.workspaces;
+    const operationId = `engineering:${job.report_id}:${job.attempt_count}`;
+    const session = registry?.sessionForOperation(operationId);
+    const use = session?.uses.find(item => item.operationId === operationId);
+    if (!registry || !session || !use) return false;
+
+    let reply: string | undefined;
+    if (use.receipt?.outcome === 'completed' && use.receipt.outputRef) {
+      const saved = registry.readArtifact(use.receipt.outputRef);
+      if (saved.status !== 'read' || saved.encoding !== 'utf8')
+        throw new Error('已保存的工程回执暂不可读取，没有重复派工。');
+      reply = saved.content;
+    } else if (use.state !== 'finished' || use.receipt?.outcome !== 'failed') {
+      if (job.worker_pid || session.backend !== 'dsh' || !session.nativeSessionId
+        || !['launching', 'unknown'].includes(use.state)) return false;
+      const observed = await (this.config.observeDshTurn ?? dshObserveTurn)(session.nativeSessionId, use.dshCheckpoint).catch(() => undefined);
+      signal.throwIfAborted();
+      this.eligible(job, 'execution');
+      if (!observed || observed.state === 'running') {
+        this.db.prepare("UPDATE engineering_delivery SET state='awaiting_worker',retry_at=?,wait_reason=? WHERE owner_id=? AND report_id=?")
+          .run(this.now() + 5_000, observed ? 'dsh_still_running' : 'dsh_status_unavailable', this.owner, job.report_id);
+        return true;
+      }
+      if (observed.state === 'completed') reply = observed.text;
+      const outputRef = reply === undefined ? undefined : registry.saveArtifact({
+        projectId:job.project_id,employeeId:job.employee_id!,sessionRef:session.sessionRef,taskRef:this.taskRef(job),
+        operationId:operationId+':output',relativePath:`engineering/${job.report_id}/attempt-${job.attempt_count}/output.txt`,
+        content:reply,mediaType:'text/plain',storage:'registry',
+      }).id;
+      const reconciled = registry.reconcileSession(session.sessionRef, { operationId, processStopped:true,
+        evidence:outputRef ? 'DSH 已空闲，并取回本轮提交之后对应的回复。' : 'DSH 已空闲，没有核实到属于本轮的回复。',
+        outcome:outputRef ? 'completed' : 'failed', ...(outputRef ? { outputRef } : {}) });
+      if (reconciled.status === 'denied') throw new Error(reconciled.reason);
+    }
+
+    const checkout = await checkoutReference(workspace);
+    signal.throwIfAborted();
+    this.eligible(job, 'execution');
+    this.governance.departmentTransaction(() => {
+      this.db.prepare(`UPDATE engineering_delivery_attempts SET resulting_session_id=coalesce(?,resulting_session_id),
+        state=?,finished_at=coalesce(finished_at,?) WHERE owner_id=? AND report_id=? AND attempt=?`)
+        .run(session.nativeSessionId, reply === undefined ? 'unknown' : 'done', this.now(), this.owner, job.report_id, job.attempt_count);
+      this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1,checkout=? WHERE owner_id=? AND report_id=? AND attempt=?')
+        .run(checkout, this.owner, job.report_id, job.attempt);
+    });
+    await this.accept(job, scope, workspace, reply);
+    return true;
+  }
+
   async next(signal?: AbortSignal) {
     if (this.controllers.size >= 2 || signal?.aborted) return false;
+    // A crash can commit hand-back before the next attempt is queued. The pending words
+    // are durable and must be consumed before this work can settle.
+    const handedBack = this.db.prepare(`SELECT report_id FROM engineering_delivery WHERE owner_id=? AND state='in_review'
+      AND pending_notes IS NOT NULL AND cancel_requested_at IS NULL`).all(this.owner);
+    for (const row of handedBack) {
+      const reportId = String(row.report_id);
+      if (!this.active.has(reportId)) {
+        try { this.continueWithPendingNotes(reportId); } catch { /* Preserve the pending words for a later check. */ }
+      }
+    }
     const inFlight = [...this.active.values()];
     const query = `SELECT * FROM engineering_delivery WHERE owner_id=? AND (state IN ('queued','interrupted')
       OR (state IN ('awaiting_worker','awaiting_resource') AND retry_at<=?))`;
@@ -861,36 +1178,22 @@ export class EngineeringDelivery {
         const worktree=existingWorktree && this.config.workspaces
           ? this.config.workspaces.resolveProjectPath(job.project_id,existingWorktree) : job.worktree;
         workspace = await prepareWorktree(workspace,worktree,scope.baseCommit,job.attempt_count === 0,scope.branch);
-        if (recovering && !job.exit_confirmed) {
-          if (!job.worker_pid) {
-            this.finish(job,'unknown_start','启动回执缺失。请在执行主机确认 worker 已停止，再核对原工作区。');
-            return true;
-          }
-          let alive = true;
-          try { process.kill(job.worker_pid,0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false; }
-          if (alive) {
-            this.db.prepare("UPDATE engineering_delivery SET state='awaiting_worker',retry_at=? WHERE owner_id=? AND report_id=?")
-              .run(this.now()+5000,this.owner,job.report_id);
-            return true;
-          }
-        }
-        if (recovering) {
-          this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1,checkout=? WHERE owner_id=? AND report_id=?')
-            .run(await checkoutReference(workspace),this.owner,job.report_id);
-        }
       }
-      if (recovering && this.config.workspaces && !scope.baseCommit && !job.exit_confirmed) {
+      if (recovering && await this.recoverTaskSession(job, scope, workspace, signal)) return true;
+      if (recovering && !job.exit_confirmed && (scope.baseCommit || this.config.workspaces)) {
         if (!job.worker_pid) {
           this.finish(job,'unknown_start','启动回执缺失。请在执行主机确认 worker 已停止，再核对原工作区。');
           return true;
         }
-        let alive=true;
-        try { process.kill(job.worker_pid,0); } catch(error) { if ((error as NodeJS.ErrnoException).code==='ESRCH') alive=false; }
+        let alive = true;
+        try { process.kill(job.worker_pid,0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false; }
         if (alive) {
           this.db.prepare("UPDATE engineering_delivery SET state='awaiting_worker',retry_at=? WHERE owner_id=? AND report_id=?")
             .run(this.now()+5000,this.owner,job.report_id);
           return true;
         }
+      }
+      if (recovering && (scope.baseCommit || this.config.workspaces)) {
         this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1,checkout=? WHERE owner_id=? AND report_id=?')
           .run(await checkoutReference(workspace),this.owner,job.report_id);
       }
@@ -935,7 +1238,7 @@ export class EngineeringDelivery {
         const chosen = selection;
         sessionCwd = sessionDirectory(sessions.find(item => item.tool === chosen.tool && item.sessionId === chosen.sessionId)?.path, workspace);
         // The job's own session keeps the directory it ran in; without a record of one it ran in the workspace.
-        if (!sessionCwd && revisionSession) sessionCwd = sessionDirectory(this.config.workspaces?.sessions({ taskRef: `engineering:${job.report_id}` })
+        if (!sessionCwd && revisionSession) sessionCwd = sessionDirectory(this.config.workspaces?.sessions({ taskRef: this.taskRef(job) })
           .find(item => item.nativeSessionId === chosen.sessionId && item.backend === chosen.tool)?.cwd, workspace);
         // A session from a linked worktree or another checkout would edit files outside this workspace; a new
         // session in the workspace receives the project context instead.
@@ -974,11 +1277,15 @@ export class EngineeringDelivery {
             const {digest:_old,...snapshot}=context;
             context.digest=createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
           }
+          let added: string[] = [];
           this.governance.departmentTransaction(() => {
             const changed = this.db.prepare(`UPDATE engineering_delivery SET state='running',attempt_count=?,retry_at=NULL,wait_reason=NULL,exit_confirmed=0,worker_pid=NULL,actual_runtime=NULL,checkout=NULL
               WHERE owner_id=? AND report_id=? AND attempt_count=? AND state IN ('queued','awaiting_resource')`)
               .run(attempt, this.owner, job.report_id, job.attempt_count);
             if (!changed.changes) throw new Error('本次工程交付已被其他执行占用');
+            // Words he added while this attempt waited go into it. They stay listed until it hands back for a look.
+            added = this.pendingNotes(this.db.prepare('SELECT pending_notes FROM engineering_delivery WHERE owner_id=? AND report_id=?')
+              .get(this.owner, job.report_id) as Pick<Job, 'pending_notes'>);
             if (employee && job.accepted_at === null) {
               const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'accepted-' + job.report_id,
                 projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'accepted-' + job.report_id,
@@ -989,8 +1296,9 @@ export class EngineeringDelivery {
                 .run(this.now(), this.owner, job.report_id);
             }
             this.db.prepare(`INSERT INTO engineering_delivery_attempts
-              (owner_id,report_id,attempt,agent,session_id,context,state,started_at,employee_snapshot) VALUES (?,?,?,?,?,?,'running',?,?)`)
-              .run(this.owner, job.report_id, attempt, agent.kind, actualSessionId, JSON.stringify(context), this.now(), employee && JSON.stringify(employee));
+              (owner_id,report_id,attempt,agent,session_id,context,state,started_at,employee_snapshot,owner_notes) VALUES (?,?,?,?,?,?,'running',?,?,?)`)
+              .run(this.owner, job.report_id, attempt, agent.kind, actualSessionId, JSON.stringify(context), this.now(), employee && JSON.stringify(employee),
+                added.length ? JSON.stringify(added) : null);
           });
           job.attempt_count = attempt;
           invoked = true;
@@ -1000,7 +1308,8 @@ export class EngineeringDelivery {
           // The employee's role and applicable memories are already part of the context notes.
           const resumedOwnSession = revisionSession !== null && actualSessionId === revisionSession.sessionId;
           const prompt = deliveryPrompt(scope, { ...context, employee: employee ?? context.employee },
-            revision ? { note: revision.note, from: revision.from, ...(resumedOwnSession || !revision.previous ? {} : { previous: revision.previous }) } : undefined);
+            revision ? { note: revision.note, from: revision.from, ...(resumedOwnSession || !revision.previous ? {} : { previous: revision.previous }) } : undefined,
+            added, job.ticket_key ?? undefined);
           return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             started: pid => {
               this.db.prepare(`UPDATE engineering_delivery SET actual_runtime=?,worker_pid=? WHERE owner_id=? AND report_id=?
@@ -1026,6 +1335,16 @@ export class EngineeringDelivery {
       await this.accept(job, scope, workspace, reply === undefined ? undefined : said ?? '');
     } catch (error) {
       if (signal?.aborted) return true;
+      if (invoked && !processExited(error)) {
+        const session = this.config.workspaces?.sessionForOperation(`engineering:${job.report_id}:${job.attempt_count}`);
+        const running = this.db.prepare("SELECT worker_pid FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=? AND state='running'")
+          .get(this.owner, job.report_id, job.attempt);
+        if (running && !running.worker_pid && session?.backend === 'dsh' && session.nativeSessionId) {
+          this.db.prepare("UPDATE engineering_delivery SET state='awaiting_worker',retry_at=?,wait_reason='dsh_status_unavailable' WHERE owner_id=? AND report_id=?")
+            .run(this.now() + 5_000, this.owner, job.report_id);
+          return true;
+        }
+      }
       if (!invoked && isDepartmentUnavailable(error)) {
         try {
           this.eligible(job);
@@ -1042,13 +1361,80 @@ export class EngineeringDelivery {
       this.active.delete(job.report_id);
       this.controllers.delete(job.report_id);
       this.confirmLocalCancellation(job);
+      // If this cannot go on now, the job stays In Review with his words listed; his next revise takes them along.
+      try { this.continueWithPendingNotes(job.report_id); } catch { /* relayed as In Review */ }
+      // Its PRs may all have merged while it ran. Whether the ticket closes is decided at the next PR observation, which
+      // the hand-back brings forward, so a PR opened in this attempt is seen before anything closes.
     }
     return true;
   }
 
-  overview(projectId?: string) {
-    const rows = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=?${projectId ? ' AND project_id=?' : ''}
-      ORDER BY rowid DESC LIMIT 50`).all(...(projectId ? [this.owner, projectId] : [this.owner])) as unknown as Job[];
+  /** Every department's tickets for the 工单 board; drafts and ideas bring the statuses their own flows give them. */
+  board(sources: Parameters<typeof ticketBoard>[2]) {
+    return ticketBoard(this.db, this.owner, sources, this.now());
+  }
+
+  /** One ticket for its page: the work's current record, its PRs and a timeline of what was asked, each round and how it closed. */
+  ticketDetail(key: string) {
+    const ticket = this.tickets.get(key);
+    if (!ticket) return undefined;
+    // A draft's or an exploration's ticket is shown on its own page; this says where that is.
+    if (ticket.recordKind !== 'engineering') {
+      const idea = ticket.recordKind === 'exploration'
+        ? this.db.prepare('SELECT idea_id FROM idea_explorations WHERE owner_id=? AND id=?').get(this.owner, ticket.recordId) : undefined;
+      return { key, recordKind: ticket.recordKind, recordId: ticket.recordId, projectId: ticket.projectId, title: ticket.title,
+        ideaId: idea ? String(idea.idea_id) : null };
+    }
+    const job = this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(this.owner, ticket.recordId) as Job | undefined;
+    if (!job) return undefined;
+    const item = this.overview(job.project_id, job.report_id)[0]!;
+    const scope = parseScope(job.goal);
+    type Event = { at: number; kind: 'request' | 'start' | 'handback' | 'reopen' | 'pull_request' | 'closed'; text: string;
+      attempt?: number; agent?: string | null; finishedAt?: number | null; state?: string };
+    const events: Event[] = [{ at: ticket.createdAt, kind: 'request', text: scope.goal }];
+    const history = this.db.prepare(`SELECT attempt,runtime,detail,evidence,finished_at FROM engineering_attempt_history
+      WHERE owner_id=? AND report_id=? ORDER BY attempt`).all(this.owner, job.report_id);
+    const starts = this.db.prepare(`SELECT attempt,agent,owner_notes,started_at,finished_at,state FROM engineering_delivery_attempts
+      WHERE owner_id=? AND report_id=? ORDER BY attempt`).all(this.owner, job.report_id);
+    for (const start of starts) {
+      const added = this.pendingNotes({ pending_notes: start.owner_notes as string | null });
+      events.push({ at: Number(start.started_at), kind: 'start', text: added.length ? '老板后来又说：' + added.join('；') : '',
+        attempt: Number(start.attempt), agent: String(start.agent), finishedAt: start.finished_at === null ? null : Number(start.finished_at), state: String(start.state) });
+    }
+    for (const prior of history) {
+      const at = Number(prior.finished_at ?? 0);
+      let saved: { revisionNote?: string; from?: string } = {};
+      try { saved = JSON.parse(String(prior.evidence ?? '{}')); } catch { /* older row */ }
+      if (prior.detail) events.push({ at, kind: 'handback', text: String(prior.detail), attempt: Number(prior.attempt), agent: prior.runtime as string | null });
+      if (saved.from === 'done') events.push({ at: at + 1, kind: 'reopen', text: '重开' });
+      if (saved.revisionNote) events.push({ at: at + 2, kind: 'request', text: saved.revisionNote });
+    }
+    if (job.detail && ['in_review', 'blocked', 'done', 'unknown_start'].includes(job.state))
+      events.push({ at: Number(job.finished_at ?? this.now()), kind: 'handback', text: job.detail, attempt: job.attempt, agent: job.requested_runtime });
+    const pulls = this.db.prepare(`SELECT number,observed_state,merged_at,observed_at,generation FROM ticket_pull_requests
+      WHERE owner_id=? AND ticket_key=? AND excluded_at IS NULL`).all(this.owner, key);
+    for (const pull of pulls) {
+      if (pull.observed_state === 'merged') events.push({ at: Number(pull.merged_at ?? pull.observed_at), kind: 'pull_request', text: `PR #${pull.number} 已合并` });
+      if (pull.observed_state === 'closed') events.push({ at: Number(pull.observed_at), kind: 'pull_request', text: `PR #${pull.number} 关了没合并` });
+    }
+    if (job.state === 'done') events.push({ at: Number(job.finished_at ?? this.now()) + 3, kind: 'closed',
+      text: job.closed_by === 'pull_request' ? 'PR 合并，自动收尾' : '老板说可以了，收尾' });
+    if (job.state === 'cancelled') events.push({ at: Number(job.finished_at ?? job.cancel_requested_at ?? this.now()) + 3, kind: 'closed', text: '不做了' });
+    events.sort((a, b) => a.at - b.at);
+    return { ...item, key, title: ticket.title, generation: ticket.generation, keepOpen: ticket.keepOpen, createdAt: ticket.createdAt,
+      branch: scope.branch ?? null, worktree: job.worktree, pendingNoteTexts: this.pendingNotes(job), taskRef: this.taskRef(job),
+      closedBy: job.closed_by ?? null, finishedAt: job.finished_at ?? null, events };
+  }
+
+  overview(projectId?: string, reportId?: string) {
+    const rows = this.db.prepare(`WITH matching AS (
+        SELECT rowid,* FROM engineering_delivery WHERE owner_id=?${projectId ? ' AND project_id=?' : ''}${reportId ? ' AND report_id=?' : ''}
+      ), history AS (
+        SELECT * FROM matching WHERE state IN ('done','cancelled') ORDER BY rowid DESC LIMIT 50
+      )
+      SELECT * FROM matching WHERE state NOT IN ('done','cancelled')
+      UNION ALL SELECT * FROM history ORDER BY rowid DESC`).all(this.owner, ...(projectId ? [projectId] : []),
+        ...(reportId ? [reportId] : [])) as unknown as Job[];
     return rows.map(job => {
       const last = this.db.prepare(`SELECT * FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=?
         ORDER BY attempt DESC LIMIT 1`).get(this.owner, job.report_id);
@@ -1063,12 +1449,13 @@ export class EngineeringDelivery {
         || (item.cancellationState !== 'cancelled' && item.state !== 'complete'));
       const overallState = job.state !== 'done' ? job.state : pendingDependency ? 'waiting_dependency'
         : scope.editorial && !dependencies.length ? 'waiting_handoff' : 'done';
-      return { reportId: job.report_id, projectId: job.project_id, goal: scope.goal, state: job.state,
-        ...engineeringIssueStatus(job.state), attempts: job.attempt_count,
+      return { reportId: job.report_id, ticketKey: job.ticket_key, projectId: job.project_id, goal: scope.goal, state: job.state,
+        ...engineeringIssueStatus(job.state, job.wait_reason), attempts: job.attempt_count,
         attempt:job.attempt,leadEmployeeId:job.employee_id,teamId:job.team_id,
         artifactDigest:job.artifact_digest,changedFiles:changedFiles(job.artifact_summary),cancelRequestedAt:job.cancel_requested_at,
         correlationId:job.correlation_id,parentRequestId:job.parent_request_id,overallState,dependencies,
-        retryAt: job.retry_at, waitReason: job.wait_reason, detail: job.detail,
+        retryAt: job.retry_at, waitReason: job.wait_reason, detail: job.detail, pendingNotes: this.pendingNotes(job).length,
+        finishedAt: job.finished_at ?? null, pullRequests: job.ticket_key ? this.pullRequests(job.ticket_key).filter(pull => pull.current) : [],
         lastAttempt: last ? { attempt: Number(last.attempt), agent: String(last.agent), sessionId: last.session_id,
           resultingSessionId: last.resulting_session_id, context: JSON.parse(String(last.context)), state: last.state,
           employee: last.employee_snapshot ? JSON.parse(String(last.employee_snapshot)) : null,

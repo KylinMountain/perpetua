@@ -1,5 +1,6 @@
 import { engineeringArtifactDigest, engineeringArtifactDigestSync } from './engineering-context.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
+import { TicketIndex } from './tickets.js';
 import { ArticleFollowup } from './article-followup.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
@@ -321,8 +322,9 @@ export class Operations {
   }
 
   handoff(raw: unknown) {
-    const { reportId,projectId,employeeId,teamId,reviewerEmployeeId,expectedArtifactDigest } = z.strictObject({ reportId:id,projectId:id,
+    const { reportId: sourceId,projectId,employeeId,teamId,reviewerEmployeeId,expectedArtifactDigest } = z.strictObject({ reportId:id,projectId:id,
       employeeId:id.optional(),teamId:id.optional(),reviewerEmployeeId:id.optional(),expectedArtifactDigest:z.string().regex(/^[a-f0-9]{64}$/).optional() }).parse(raw);
+    const reportId = new TicketIndex(this.db, this.ownerId).recordId('engineering', sourceId);
     return this.governance.departmentTransaction(() => {
       const existing = this.db.prepare('SELECT * FROM engineering_editorial_handoffs WHERE owner_id=? AND report_id=?').get(this.ownerId,reportId);
       if (existing) return existing.project_id === projectId && (!employeeId || existing.employee_id === employeeId)
@@ -865,7 +867,8 @@ export class Operations {
       calls: this.db.prepare('SELECT project_id,role,agent,state,started_at,usage FROM department_calls WHERE owner_id=? ORDER BY rowid DESC LIMIT 50').all(this.ownerId),
       timeZone: this.timeZone(), topicAgent: this.agent('operations.topics')?.kind ?? null,
       writer: this.agent('operations.writer')?.kind ?? null, reviewer: this.agent('operations.reviewer')?.kind ?? null,
-      jobs: this.db.prepare(`SELECT j.draft_id AS draftId,d.project_id AS projectId,j.stage,j.state,j.retry_at AS retryAt,
+      jobs: this.db.prepare(`SELECT j.draft_id AS draftId,(SELECT t.key FROM tickets t WHERE t.owner_id=j.owner_id AND t.record_kind='draft'
+        AND t.record_id=j.draft_id) AS ticketKey,d.project_id AS projectId,j.stage,j.state,j.retry_at AS retryAt,
         j.reason,j.revision,j.title,j.updated_at AS updatedAt,a.author_employee_id AS leadEmployeeId,a.author_employee_id AS authorEmployeeId,
         (SELECT r.package_digest FROM content_reviews r WHERE r.owner_id=j.owner_id AND r.draft_id=j.draft_id ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) AS packageDigest,
         a.reviewer_employee_id AS reviewerEmployeeId,a.team_id AS teamId,a.cancellation_state AS cancellationState,a.exit_confirmed AS exitConfirmed,
@@ -906,16 +909,18 @@ export class Operations {
       d.directory,d.started_at AS startedAt,d.finished_at AS finishedAt,
       CASE WHEN d.state='failed' AND d.detail='pending' THEN NULL ELSE d.detail END AS detail,
       d.state AS draftState,d.detail AS draftDetail,j.stage,j.state AS jobState,j.reason AS jobReason,j.revision,
-      a.cancellation_state AS cancellation,p.state AS publication,p.detail AS publicationDetail
+      a.cancellation_state AS cancellation,p.state AS publication,p.detail AS publicationDetail,
+      EXISTS (SELECT 1 FROM article_links l WHERE l.owner_id=d.owner_id AND l.draft_id=d.directive_id) AS publicArticle,
+      (SELECT t.key FROM tickets t WHERE t.owner_id=d.owner_id AND t.record_kind='draft' AND t.record_id=d.directive_id) AS ticketKey
       FROM operations_drafts d LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
       LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
       LEFT JOIN operations_publications p ON p.owner_id=d.owner_id AND p.draft_id=d.directive_id
       WHERE d.owner_id=? ORDER BY d.started_at DESC LIMIT ?`).all(this.ownerId, limit)
-      .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, cancellation, publication, publicationDetail, ...row }) => ({ ...row,
+      .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, cancellation, publication, publicationDetail, publicArticle, ...row }) => ({ ...row,
         ...draftIssueStatus({ draftState: draftState as string | null, draftDetail: draftDetail as string | null, stage: stage as string | null,
           jobState: jobState as string | null, jobReason: jobReason as string | null, revision: revision as number | null,
           cancellation: cancellation as string | null, publication: publication as string | null, publicationDetail: publicationDetail as string | null,
-          turnRunning: this.draftChecks.get(String(row.directiveId))?.running }) })) as DraftSummary[];
+          publicArticle: Boolean(publicArticle), turnRunning: this.draftChecks.get(String(row.directiveId))?.running }) })) as DraftSummary[];
   }
 
   setPublishHost(projectId: string, host: string | null): 'ok' | 'project_not_found' | 'host_not_found' {

@@ -1731,6 +1731,57 @@ const migrations = [
   UPDATE engineering_delivery SET relayed_at=coalesce(finished_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
     WHERE requested_session IS NULL AND relayed_at IS NULL AND state IN ('in_review','done','blocked','unknown_start');
   `,
+  // Words the 老板 adds while a job waits or runs are kept for its next attempt; each attempt records the ones it got.
+  `
+  ALTER TABLE engineering_delivery ADD COLUMN pending_notes TEXT CHECK(pending_notes IS NULL OR json_valid(pending_notes));
+  ALTER TABLE engineering_delivery_attempts ADD COLUMN owner_notes TEXT CHECK(owner_notes IS NULL OR json_valid(owner_notes));
+  `,
+  // Ticket keys (docs/adr/003-tickets.md): one prefix per project, and an index from key to the department record that
+  // owns the work and its state. Existing engineering work gets its keys when the department starts.
+  `
+  CREATE TABLE project_ticket_prefixes (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, prefix TEXT NOT NULL CHECK(prefix GLOB '[A-Z][A-Z]*' AND length(prefix) BETWEEN 2 AND 5),
+    next_seq INTEGER NOT NULL CHECK(next_seq>0), PRIMARY KEY(owner_id,project_id), UNIQUE(owner_id,prefix)
+  ) STRICT;
+  CREATE TABLE tickets (
+    owner_id TEXT NOT NULL, key TEXT NOT NULL, project_id TEXT NOT NULL, seq INTEGER NOT NULL CHECK(seq>0),
+    department TEXT NOT NULL, title TEXT NOT NULL, record_kind TEXT NOT NULL, record_id TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1 CHECK(generation>0), keep_open_generation INTEGER, created_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,key), UNIQUE(owner_id,project_id,seq), UNIQUE(owner_id,record_kind,record_id)
+  ) STRICT;
+  ALTER TABLE engineering_delivery ADD COLUMN ticket_key TEXT;
+  CREATE UNIQUE INDEX engineering_delivery_ticket ON engineering_delivery(owner_id,ticket_key) WHERE ticket_key IS NOT NULL;
+  `,
+  // The current ticket per project: the one the 老板 last gave work for. Department work never moves it.
+  `
+  CREATE TABLE ticket_focus (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, ticket_key TEXT NOT NULL, updated_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,project_id), FOREIGN KEY(owner_id,ticket_key) REFERENCES tickets(owner_id,key)
+  ) STRICT;
+  `,
+  // PRs delivering a ticket (docs/adr/003-tickets.md §6): a PR belongs to at most one ticket and one delivery
+  // generation. closed_by marks work its merged PRs closed, so the secretary says so once.
+  `
+  CREATE TABLE ticket_pull_requests (
+    owner_id TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL CHECK(number>0), ticket_key TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation>0), head_branch TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+    link_source TEXT NOT NULL CHECK(link_source IN ('branch','title')),
+    observed_state TEXT NOT NULL CHECK(observed_state IN ('open','merged','closed')), merged_at INTEGER,
+    observed_at INTEGER NOT NULL, excluded_at INTEGER, PRIMARY KEY(owner_id,repo,number),
+    FOREIGN KEY(owner_id,ticket_key) REFERENCES tickets(owner_id,key)
+  ) STRICT;
+  CREATE INDEX ticket_pull_requests_ticket ON ticket_pull_requests(owner_id,ticket_key,generation);
+  ALTER TABLE engineering_delivery ADD COLUMN closed_by TEXT;
+  `,
+  // When the current delivery generation began: a PR first seen after a reopen that merged or closed before it belongs
+  // to the earlier work, not to this round.
+  `
+  ALTER TABLE tickets ADD COLUMN generation_started_at INTEGER;
+  `,
+  // A DSH session can contain many turns. Recover only the prompt submitted by this local operation.
+  `
+  ALTER TABLE workspace_session_uses ADD COLUMN dsh_checkpoint TEXT CHECK(dsh_checkpoint IS NULL OR json_valid(dsh_checkpoint));
+  `,
 ];
 
 export class Storage {

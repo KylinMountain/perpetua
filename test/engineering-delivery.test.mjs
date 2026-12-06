@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
+import { prefixCandidates } from '../dist/core/tickets.js';
+import { linkedKey, parsePullRequests, TicketPullRequestWatcher } from '../dist/core/ticket-pull-requests.js';
 import { EngineeringDelivery, engineeringScope, runDeliveryAgent, agentStatus, issueStatus } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
 import { departmentCall, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
@@ -524,10 +526,14 @@ test('secretary work follows the session it continues, and new work only shares 
 
   // Unrelated new work does not land on top of those changes: its own worktree, cut from the default branch.
   const isolated = await delivery.dispatch({ projectId: 'demo', goal: 'Write a README', session: { mode: 'new', tool: 'codex' } });
-  assert.match(isolated.branch, /^perpetua\/[a-f0-9]{8}-write-a-readme$/);
-  assert.match(summary(isolated.reportId), new RegExp('主目录有 1 个文件没提交，是别的事，从 ' + main + ' 开独立工作区，分支 perpetua/.*新开 Codex 会话'));
+  assert.equal(isolated.branch, isolated.ticketKey + '-write-a-readme', 'the worktree branch starts with the ticket key');
+  assert.match(summary(isolated.reportId), new RegExp('主目录有 1 个文件没提交，是别的事，从 ' + main + ' 开独立工作区，分支 ' + isolated.ticketKey + '-write-a-readme，新开 Codex 会话'));
   let used;
-  state.agent = async workspace => { used = workspace; await writeFile(join(workspace, 'README.md'), '# demo'); return '写好了。'; };
+  state.agent = async (workspace, { prompt }) => { used = workspace;
+    assert.match(prompt, new RegExp('工单号是 ' + isolated.ticketKey + '。新开的分支名以「' + isolated.ticketKey + '-」开头'));
+    assert.match(prompt, new RegExp('推送分支并开 PR，PR 标题以 ' + isolated.ticketKey + ' 开头'));
+    assert.match(prompt, /合不合并由老板决定：老板的话里明确说可以合并（合哪个 PR）才合并/);
+    assert.doesNotMatch(prompt, /不要推送/); await writeFile(join(workspace, 'README.md'), '# demo'); return '写好了。'; };
   assert.equal(await delivery.next(), true);
   assert.notEqual(used, repo);
   assert.equal(execFileSync('git', ['-C', used, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim(), isolated.branch);
@@ -605,18 +611,21 @@ test('finished work waits for the 老板 to look; a revision continues in its ow
 
   // He asks for changes: the same job, its next attempt, in the session it ended in, with his words.
   assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '记住我也加上' }), { status: 'queued', reportId: first.reportId, attempt: 2 });
-  assert.equal(delivery.revise({ reportId: first.reportId, note: '再来' }), false, 'a queued job is not revised again');
+  // More words before it starts belong to the same queued attempt.
+  assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '再来' }), { status: 'pending', reportId: first.reportId, attempt: 2 });
   assert.equal(job(state.storage, first.reportId).state, 'queued');
   state.agent = async (_workspace, { prompt, turn }) => {
     assert.equal(turn.sessionId, 'sess-login');
     assert.match(prompt, /原来的目标：把登录修完/);
-    assert.match(prompt, /老板的话：记住我也加上/);
+    assert.match(prompt, /老板的话：记住我也加上\n\n老板后来又说：\n- 再来/);
     assert.doesNotMatch(prompt, /你上一轮交回的说明|验收|测试命令/);
     return { text: '记住我加好了。', sessionId: 'sess-login' };
   };
   assert.equal(await delivery.next(), true);
   row = job(state.storage, first.reportId);
-  assert.deepEqual([row.state, row.attempt, row.attempt_count], ['in_review', 2, 2]);
+  assert.deepEqual([row.state, row.attempt, row.attempt_count, row.pending_notes], ['in_review', 2, 2, null], 'words the attempt had are settled');
+  assert.equal(state.storage.db.prepare('SELECT owner_notes FROM engineering_delivery_attempts WHERE report_id=? AND attempt=2').get(first.reportId).owner_notes,
+    JSON.stringify(['再来']));
   assert.match(row.detail, /记住我加好了。/);
   assert.equal(state.calls, 2);
   const history = state.storage.db.prepare('SELECT attempt,detail,evidence FROM engineering_attempt_history WHERE report_id=?').all(first.reportId);
@@ -629,7 +638,103 @@ test('finished work waits for the 老板 to look; a revision continues in its ow
   assert.equal(latest(first.reportId).kind, 'result');
   assert.match(latest(first.reportId).summary, /「把登录修完」老板看过，完成。/);
   assert.equal(delivery.close({ reportId: first.reportId }), false);
-  assert.equal(delivery.revise({ reportId: first.reportId, note: '再改' }), false, 'completed work is not reopened');
+
+  // The next day he says it still has a problem: the same job reopens in its own session.
+  assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '登录又坏了，再改' }), { status: 'queued', reportId: first.reportId, attempt: 3 });
+  state.agent = async (_workspace, { prompt, turn }) => {
+    assert.equal(turn.sessionId, 'sess-login');
+    assert.match(prompt, /这件事之前已经收尾，老板说还有问题，接着做。/);
+    assert.match(prompt, /老板的话：登录又坏了，再改/);
+    return { text: '又修好了。', sessionId: 'sess-login' };
+  };
+  assert.equal(await delivery.next(), true);
+  row = job(state.storage, first.reportId);
+  assert.deepEqual([row.state, row.attempt], ['in_review', 3]);
+  assert.match(latest(first.reportId).summary, /重开「把登录修完」|又修好了/);
+});
+
+test('words added while an attempt runs go on in the same session as soon as it hands back', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
+  const first = await delivery.dispatch({ projectId: 'demo', goal: '修飞书配对', session: { mode: 'new', tool: 'claude' } });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  state.agent = async () => { await gate; return { text: '配对修好了。', sessionId: 'sess-pair' }; };
+  const running = delivery.next();
+  for (let i = 0; i < 100 && job(state.storage, first.reportId).state !== 'running'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(job(state.storage, first.reportId).state, 'running');
+
+  assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '顺便修重连' }), { status: 'pending', reportId: first.reportId, attempt: 1 });
+  assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '顺便修重连' }), { status: 'pending', reportId: first.reportId, attempt: 1 },
+    'the same words sent twice are kept once');
+  assert.ok(delivery.revise({ reportId: first.reportId, note: '把测试补全' }));
+  assert.equal(delivery.overview('demo')[0].pendingNotes, 2);
+  release();
+  assert.equal(await running, true);
+
+  // It handed back and went straight on: not waiting for a look, the same job, its next attempt.
+  let row = job(state.storage, first.reportId);
+  assert.deepEqual([row.state, row.attempt, row.pending_notes], ['queued', 2, null]);
+  const history = state.storage.db.prepare('SELECT detail,evidence FROM engineering_attempt_history WHERE report_id=?').all(first.reportId);
+  assert.deepEqual(history.map(item => JSON.parse(item.evidence)), [{ revisionNote: '顺便修重连\n\n把测试补全', from: 'running' }]);
+  assert.match(history[0].detail, /配对修好了。/);
+
+  state.agent = async (_workspace, { prompt, turn }) => {
+    assert.equal(turn.sessionId, 'sess-pair');
+    assert.match(prompt, /你上一轮做的时候，老板又追加了要求，接着做。/);
+    assert.match(prompt, /老板的话：顺便修重连\n\n把测试补全/);
+    return { text: '重连和测试都好了。', sessionId: 'sess-pair' };
+  };
+  assert.equal(await delivery.next(), true);
+  row = job(state.storage, first.reportId);
+  assert.deepEqual([row.state, row.attempt, row.pending_notes], ['in_review', 2, null]);
+  assert.equal(state.calls, 2);
+});
+
+test('words added while an attempt runs wait when it ends blocked, and go with his next revise', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
+  const first = await delivery.dispatch({ projectId: 'demo', goal: '接上支付', session: { mode: 'new', tool: 'codex' } });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  state.agent = async () => { await gate; return { text: '缺测试密钥。\n状态：blocked', sessionId: 'pay' }; };
+  const running = delivery.next();
+  for (let i = 0; i < 100 && job(state.storage, first.reportId).state !== 'running'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(delivery.revise({ reportId: first.reportId, note: '顺便加退款' }));
+  release();
+  assert.equal(await running, true);
+  let row = job(state.storage, first.reportId);
+  assert.deepEqual([row.state, row.pending_notes], ['blocked', JSON.stringify(['顺便加退款'])]);
+  assert.equal(await delivery.next(), false, 'blocked work does not go on by itself');
+
+  assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '密钥在 .env.example 里' }), { status: 'queued', reportId: first.reportId, attempt: 2 });
+  state.agent = async (_workspace, { prompt }) => {
+    assert.match(prompt, /老板的话：顺便加退款\n\n密钥在 \.env\.example 里/);
+    return { text: '支付和退款都接上了。', sessionId: 'pay' };
+  };
+  assert.equal(await delivery.next(), true);
+  row = job(state.storage, first.reportId);
+  assert.deepEqual([row.state, row.pending_notes], ['in_review', null]);
+});
+
+test('closing settles words still waiting, and cancelled or parked work is not revised', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
+  const parked = await delivery.dispatch({ projectId: 'demo', goal: '以后再说', session: { mode: 'new' }, backlog: true });
+  assert.equal(delivery.revise({ reportId: parked.reportId, note: '加点东西' }), false, 'parked work starts with start, not revise');
+  const first = await delivery.dispatch({ projectId: 'demo', goal: '写说明', session: { mode: 'new', tool: 'codex' }, workspace: 'worktree' });
+  state.agent = async () => '写好了。\n状态：blocked';
+  assert.equal(await delivery.next(), true);
+  assert.equal(job(state.storage, first.reportId).state, 'blocked');
+  state.storage.db.prepare("UPDATE engineering_delivery SET pending_notes=? WHERE report_id=?").run(JSON.stringify(['迟到的话']), first.reportId);
+  assert.ok(delivery.close({ reportId: first.reportId }));
+  assert.equal(job(state.storage, first.reportId).pending_notes, null);
+  const cancelled = await delivery.dispatch({ projectId: 'demo', goal: '不做了', session: { mode: 'new' }, workspace: 'worktree' });
+  assert.ok(delivery.cancel({ reportId: cancelled.reportId, attempt: 1 }));
+  assert.equal(delivery.revise({ reportId: cancelled.reportId, note: '还是做吧' }), false);
 });
 
 test('a revision whose old session is gone starts a new one with the last account', async t => {
@@ -732,4 +837,408 @@ test('Backlog never starts an agent or occupies the project; start moves it to T
   assert.equal(await delivery.next(), true);
   assert.equal(job(state.storage, parked.reportId).state, 'in_review');
   assert.equal(state.calls, 2, 'the parked typo fix never ran');
+});
+
+test('ticket prefixes come from the project name, stay unique per owner and never change', () => {
+  assert.equal(prefixCandidates('perpetua')[0], 'PP');
+  assert.equal(prefixCandidates('alphaagents')[0], 'AA');
+  assert.equal(prefixCandidates('secretary-tool')[0], 'ST');
+  assert.equal(prefixCandidates('wechatGame')[0], 'WG');
+  assert.deepEqual(prefixCandidates('项目'), []);
+});
+
+test('each piece of engineering work gets a ticket key; keys name the work in every command', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
+  const first = await delivery.dispatch({ projectId: 'demo', goal: '调试 Perpetua', session: { mode: 'new', tool: 'codex' } });
+  const second = await delivery.dispatch({ projectId: 'demo', goal: '修飞书配对', session: { mode: 'new' }, workspace: 'worktree', backlog: true });
+  assert.deepEqual([first.ticketKey, second.ticketKey], ['DD-00001', 'DD-00002']);
+  assert.equal(job(state.storage, first.reportId).ticket_key, 'DD-00001');
+  assert.deepEqual(delivery.tickets.get('DD-00001'), { key: 'DD-00001', projectId: 'demo', seq: 1, department: 'engineering', title: '调试 Perpetua',
+    recordKind: 'engineering', recordId: first.reportId, generation: 1, keepOpen: false, createdAt: state.at, generationStartedAt: null });
+  assert.equal(delivery.overview('demo').find(item => item.reportId === first.reportId).ticketKey, 'DD-00001');
+
+  state.agent = async () => ({ text: '打包好了。', sessionId: 'sess-debug' });
+  assert.equal(await delivery.next(), true);
+  // The 8 PR reviews continue the same ticket by its key, in the same session.
+  assert.deepEqual(delivery.revise({ reportId: 'DD-00001', note: '给这 8 个 PR 各 @codex review' }), { status: 'queued', reportId: first.reportId, attempt: 2 });
+  state.agent = async (_workspace, { turn }) => { assert.equal(turn.sessionId, 'sess-debug'); return { text: '都请了。', sessionId: 'sess-debug' }; };
+  assert.equal(await delivery.next(), true);
+  assert.ok(delivery.close({ reportId: 'DD-00001' }));
+  assert.equal(job(state.storage, first.reportId).state, 'done');
+  assert.equal(delivery.revise({ reportId: 'DD-09999', note: '没有这张单' }), false);
+
+  // Another project gets its own prefix; a taken prefix is never reused.
+  state.storage.db.prepare('INSERT INTO project_ticket_prefixes(owner_id,project_id,prefix,next_seq) VALUES (?,?,?,1)').run('owner', 'other', 'PP');
+  assert.equal(delivery.tickets.prefix('perpetua'), 'PE');
+});
+
+test('work recorded before tickets gets keys in creation order once, and keeps them across restarts', async t => {
+  const { state, delivery } = await fixture(t);
+  const one = await delivery.dispatch({ projectId: 'demo', goal: '旧活一', session: { mode: 'new' }, backlog: true });
+  const two = await delivery.dispatch({ projectId: 'demo', goal: '旧活二', session: { mode: 'new' }, backlog: true });
+  const db = state.storage.db;
+  db.exec("UPDATE engineering_delivery SET ticket_key=NULL; DELETE FROM tickets; UPDATE project_ticket_prefixes SET next_seq=1");
+  let reopened = await state.reopen();
+  assert.deepEqual([job(state.storage, one.reportId).ticket_key, job(state.storage, two.reportId).ticket_key], ['DD-00001', 'DD-00002']);
+  reopened = await state.reopen();
+  assert.deepEqual([job(state.storage, one.reportId).ticket_key, job(state.storage, two.reportId).ticket_key], ['DD-00001', 'DD-00002']);
+  assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM tickets').get().n, 2);
+  assert.equal((await reopened.delivery.dispatch({ projectId: 'demo', goal: '新活', session: { mode: 'new' }, backlog: true })).ticketKey, 'DD-00003');
+});
+
+const pr = (number, fields = {}) => ({ repo: 'kylin/demo', number, title: 'work', headBranch: 'feature', state: 'open', mergedAt: null,
+  url: 'https://github.com/kylin/demo/pull/' + number, ...fields });
+async function inReview(t, goal = '修飞书配对') {
+  const opened = await fixture(t);
+  const work = await opened.delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new', tool: 'codex' } });
+  opened.state.agent = async () => ({ text: '修好了，开了 PR。', sessionId: 'sess-pair' });
+  assert.equal(await opened.delivery.next(), true);
+  assert.equal(job(opened.state.storage, work.reportId).state, 'in_review');
+  return { ...opened, work, key: work.ticketKey };
+}
+
+test('a restart after hand-back consumes pending owner notes exactly once', async t => {
+  const { state, work, key } = await inReview(t);
+  const note = '交回前追加的要求';
+  state.storage.db.prepare('UPDATE engineering_delivery SET pending_notes=? WHERE report_id=?').run(JSON.stringify([note]), work.reportId);
+  const restarted = await state.reopen();
+  const merged = pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: state.at });
+  restarted.delivery.observePullRequests('demo', [merged]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'the merge must wait for the pending words');
+  state.agent = async (_workspace, input) => {
+    assert.ok(input.prompt.includes(note));
+    return { text: '追加的要求已处理。', sessionId: 'sess-pair' };
+  };
+  assert.equal(await restarted.delivery.next(), true);
+  assert.equal(job(state.storage, work.reportId).attempt, 2);
+  assert.equal(job(state.storage, work.reportId).pending_notes, null);
+  assert.equal(await restarted.delivery.next(), false);
+  assert.equal(state.calls, 2);
+});
+
+test('a PR belongs to the ticket its branch name or title starts with; a key in the body is only a mention', () => {
+  assert.deepEqual(linkedKey({ headBranch: 'DD-00002-fix-pairing', title: 'x' }), { key: 'DD-00002', source: 'branch' });
+  assert.deepEqual(linkedKey({ headBranch: 'fix', title: '[DD-00002] 修复配对' }), { key: 'DD-00002', source: 'title' });
+  assert.equal(linkedKey({ headBranch: 'fix-DD-00002', title: '修复 DD-00002' }), undefined);
+  assert.equal(linkedKey({ headBranch: 'DD-000021', title: 'x' }).key, 'DD-000021');
+  assert.deepEqual(parsePullRequests(JSON.stringify([{ number: 66, title: 'DD-00002 修复', headRefName: 'DD-00002-fix', state: 'MERGED',
+    mergedAt: '2026-12-06T01:00:00Z', url: 'https://github.com/kylin/demo/pull/66' }])),
+    [{ repo: 'kylin/demo', number: 66, title: 'DD-00002 修复', headBranch: 'DD-00002-fix', state: 'merged', mergedAt: Date.parse('2026-12-06T01:00:00Z'),
+      closedAt: null, url: 'https://github.com/kylin/demo/pull/66' }]);
+});
+
+test('the ticket closes once every PR of this round has an outcome and one merged, and the secretary hears it once', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  const linked = delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-pairing' }), pr(67, { title: key + ' 重连' }),
+    pr(68, { title: '评审别人的 PR，Refs ' + key }), pr(69, { headBranch: 'DD-09999-other' })]);
+  assert.deepEqual(linked, { linked: 2, changed: 0 }, 'only the branch and title prefixes link');
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-pairing', state: 'merged', mergedAt: state.at + 1 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'one PR still open');
+  delivery.observePullRequests('demo', [pr(67, { title: key + ' 重连', state: 'merged', mergedAt: state.at + 2 })]);
+  const row = job(state.storage, work.reportId);
+  assert.deepEqual([row.state, row.closed_by, row.relayed_at], ['done', 'pull_request', null]);
+  const reports = state.storage.db.prepare("SELECT body FROM department_reports WHERE report_id LIKE 'merged-%'").all();
+  assert.equal(reports.length, 1);
+  assert.match(JSON.parse(reports[0].body).summary, new RegExp('PR #67、#66 已合并，工单 ' + key + ' 自动收尾'));
+  assert.deepEqual(delivery.observePullRequests('demo', [pr(67, { title: key + ' 重连', state: 'merged', mergedAt: state.at + 2 })]), { linked: 0, changed: 0 },
+    'the same observation again changes nothing');
+  assert.deepEqual(delivery.pullRequests(key).map(item => [item.number, item.state]), [[67, 'merged'], [66, 'merged']]);
+  // The ticket page: what was asked, the round and its hand-back, the merges and the automatic close, in order.
+  const detail = delivery.ticketDetail(key);
+  assert.deepEqual([detail.key, detail.title, detail.closedBy, detail.taskRef], [key, '修飞书配对', 'pull_request', 'ticket:' + key]);
+  assert.deepEqual(detail.events.map(event => event.kind), ['request', 'start', 'handback', 'pull_request', 'pull_request', 'closed']);
+  assert.deepEqual(detail.pullRequests.map(item => item.number), [67, 66]);
+  assert.equal(delivery.ticketDetail('DD-09999'), undefined);
+});
+
+test('PRs of another project or of the work before a reopen do not close the ticket', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  delivery.observePullRequests('other', [pr(70, { headBranch: key + '-x', state: 'merged', mergedAt: 1 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'a same-key PR outside the project repository is not linked');
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: 1 }), pr(65, { headBranch: key + '-b', state: 'closed' })]);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+
+  // Reopened: a new delivery generation; the old PRs, even one merging now, do not close it again.
+  assert.equal(delivery.revise({ reportId: key, note: '飞书那个还有问题，再修' }).status, 'queued');
+  assert.equal(delivery.tickets.get(key).generation, 2);
+  state.agent = async () => ({ text: '又修了。', sessionId: 'sess-pair' });
+  assert.equal(await delivery.next(), true);
+  assert.equal(job(state.storage, work.reportId).closed_by, null);
+  delivery.observePullRequests('demo', [pr(65, { headBranch: key + '-b', state: 'merged', mergedAt: 3 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+  delivery.observePullRequests('demo', [pr(71, { headBranch: key + '-again', state: 'merged', mergedAt: state.at + 4 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+});
+
+test('a PR merged while an attempt runs closes the ticket only at the observation after it hands back, with nothing left open', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a' })]);
+  delivery.revise({ reportId: key, note: '把测试补全' });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  state.agent = async () => { await gate; return { text: '测试补全了，另开了 PR。', sessionId: 'sess-pair' }; };
+  const running = delivery.next();
+  for (let i = 0; i < 100 && job(state.storage, work.reportId).state !== 'running'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: state.at })]);
+  assert.equal(job(state.storage, work.reportId).state, 'running');
+  release();
+  assert.equal(await running, true);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'the PR this attempt opened has not been seen yet');
+  delivery.observePullRequests('demo', [pr(73, { headBranch: key + '-tests' }), pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: state.at })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'the new PR is open');
+  delivery.observePullRequests('demo', [pr(73, { headBranch: key + '-tests', state: 'merged', mergedAt: state.at + 1 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+});
+
+test('an observation with nothing new still closes a ticket whose PR merged while it ran', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a' })]);
+  state.storage.db.prepare("UPDATE engineering_delivery SET state='running' WHERE report_id=?").run(work.reportId);
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: state.at })]);
+  state.storage.db.prepare("UPDATE engineering_delivery SET state='in_review' WHERE report_id=?").run(work.reportId);
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: state.at })]);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+});
+
+test('a PR first seen after a reopen that ended before it belongs to the earlier round', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  assert.ok(delivery.close({ reportId: key }));
+  state.at += 10;
+  assert.equal(delivery.revise({ reportId: key, note: '再修一下' }).status, 'queued');
+  state.agent = async () => ({ text: '又修了。', sessionId: 'sess-pair' });
+  assert.equal(await delivery.next(), true);
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: state.at - 5 }),
+    pr(67, { headBranch: key + '-b', state: 'closed', closedAt: state.at - 5 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'the old merged PR does not close the new round');
+  assert.deepEqual(delivery.pullRequests(key).map(item => [item.number, item.current]), [[67, false], [66, false]]);
+  assert.equal(state.storage.db.prepare("SELECT count(*) AS n FROM department_reports WHERE report_id LIKE 'prclosed-%'").get().n, 0,
+    'nor is the old closed one put to him');
+});
+
+test('a PR of the earlier round closing unmerged is not put to him', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: state.at }), pr(67, { headBranch: key + '-b' })]);
+  assert.ok(delivery.close({ reportId: key }));
+  delivery.revise({ reportId: key, note: '再修一下' });
+  delivery.observePullRequests('demo', [pr(67, { headBranch: key + '-b', state: 'closed', closedAt: state.at })]);
+  assert.equal(state.storage.db.prepare("SELECT count(*) AS n FROM department_reports WHERE report_id LIKE 'prclosed-%'").get().n, 0);
+  assert.notEqual(job(state.storage, work.reportId).state, 'done');
+});
+
+test('a PR opened and closed between two looks is put to him like one seen closing', async t => {
+  const { state, delivery, key } = await inReview(t);
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'closed', closedAt: state.at })]);
+  const reports = state.storage.db.prepare("SELECT body FROM department_reports WHERE report_id LIKE 'prclosed-%'").all();
+  assert.equal(reports.length, 1);
+  assert.match(JSON.parse(reports[0].body).summary, /PR #66 关了没合并/);
+});
+
+test('a ticket of a project handed to another department is left as it is', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  state.storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','demo','operations') ON CONFLICT DO UPDATE SET department='operations'").run();
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: state.at }),
+    pr(67, { headBranch: key + '-b', state: 'closed', closedAt: state.at })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+});
+
+test('the same PR number in two repositories of one ticket needs the repository named to unlink', async t => {
+  const { delivery, key } = await inReview(t);
+  delivery.observePullRequests('demo', [pr(7, { headBranch: key + '-a' }), pr(7, { repo: 'kylin/docs', headBranch: key + '-b',
+    url: 'https://github.com/kylin/docs/pull/7' })]);
+  assert.equal(delivery.unlinkPullRequest({ reportId: key, number: 7 }), 'ambiguous');
+  assert.equal(delivery.unlinkPullRequest({ reportId: key, number: 7, repo: 'kylin/demo' }), true);
+  assert.deepEqual(delivery.pullRequests(key).map(item => item.repo), ['kylin/docs']);
+});
+
+test('words an attempt already had are not sent again after it ends blocked', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  assert.equal(delivery.revise({ reportId: key, note: '把测试补全' }).status, 'queued');
+  assert.equal(delivery.revise({ reportId: key, note: '顺便修重连' }).status, 'pending');
+  const prompts = [];
+  state.agent = async (_, { prompt }) => { prompts.push(prompt); return undefined; };
+  assert.equal(await delivery.next(), true);
+  assert.match(prompts[0], /顺便修重连/);
+  const row = job(state.storage, work.reportId);
+  assert.deepEqual([row.state, row.pending_notes], ['blocked', null], 'the blocked attempt had them');
+  assert.equal(delivery.revise({ reportId: key, note: '凭据给你了' }).status, 'queued');
+  assert.equal(await delivery.next(), true);
+  assert.doesNotMatch(prompts[1], /顺便修重连/);
+});
+
+test('words still waiting or 先别收尾 keep the ticket open after its PRs merge', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  assert.ok(delivery.keepOpen({ reportId: key }));
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: 1 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+  assert.ok(delivery.close({ reportId: key }), 'he closes it himself');
+
+  // Reopening ends 先别收尾 for the new round.
+  delivery.revise({ reportId: key, note: '再修一下' });
+  assert.equal(delivery.tickets.get(key).keepOpen, false);
+  state.storage.db.prepare("UPDATE engineering_delivery SET state='in_review',pending_notes=? WHERE report_id=?").run(JSON.stringify(['还有一句']), work.reportId);
+  delivery.observePullRequests('demo', [pr(72, { headBranch: key + '-b', state: 'merged', mergedAt: 2 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'his words waiting for a next attempt keep it open');
+});
+
+test('a PR closed unmerged is put to the 老板 unless another replaced it; an unlinked PR never comes back', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  const asked = () => state.storage.db.prepare("SELECT body FROM department_reports WHERE report_id LIKE 'prclosed-%'").all().map(row => JSON.parse(row.body));
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a' }), pr(67, { headBranch: key + '-b' })]);
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'closed' })]);
+  assert.deepEqual(asked(), [], '#67 is still open');
+  delivery.observePullRequests('demo', [pr(67, { headBranch: key + '-b', state: 'closed' })]);
+  const [report] = asked();
+  assert.deepEqual([report.kind, report.urgency], ['blocked', 'now']);
+  assert.match(report.summary, new RegExp('PR #67 关了没合并，也没有替代的 PR。.*cancel ' + key));
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+
+  // He says #68 is not this ticket's: taken off, and a later observation does not link it again.
+  delivery.observePullRequests('demo', [pr(68, { headBranch: key + '-c' }), pr(69, { headBranch: key + '-d', state: 'merged', mergedAt: 1 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+  assert.ok(delivery.unlinkPullRequest({ reportId: key, number: 68 }));
+  assert.equal(job(state.storage, work.reportId).state, 'done', 'with #68 off, the merged #69 closes it');
+  delivery.observePullRequests('demo', [pr(68, { headBranch: key + '-c', state: 'merged', mergedAt: 2 })]);
+  assert.deepEqual(delivery.pullRequests(key).map(item => item.number), [69, 67, 66]);
+});
+
+test('reopening and closing a PR again records one new report, even in the same clock tick', async t => {
+  const { state, delivery, key } = await inReview(t);
+  const closed = pr(66, { headBranch: key + '-a', state: 'closed', closedAt: state.at });
+  const open = { ...closed, state: 'open', closedAt: null };
+  const observe = pull => delivery.observePullRequests('demo', [pull]);
+  observe(open);
+  observe(closed);
+  observe(closed);
+  observe(open);
+  observe(closed);
+  observe(closed);
+  assert.equal(delivery.pullRequests(key)[0].state, 'closed');
+  assert.equal(state.storage.db.prepare("SELECT count(*) AS n FROM department_reports WHERE report_id LIKE 'prclosed-%'").get().n, 2);
+});
+
+test('a GitHub query started before hand-back cannot settle the newly finished attempt', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  assert.equal(delivery.revise({ reportId: key, note: '加一项测试' }).status, 'queued');
+  const listed = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const old = { number: 66, title: key + ' 旧交付', headRefName: key + '-old', state: 'MERGED',
+    mergedAt: new Date(state.at).toISOString(), url: 'https://github.com/kylin/demo/pull/66' };
+  const nextPull = { ...old, number: 67, state: 'OPEN', headRefName: key + '-new', mergedAt: null,
+    url: 'https://github.com/kylin/demo/pull/67' };
+  let queries = 0;
+  const watcher = new TicketPullRequestWatcher(state.storage.db, 'owner', delivery, async () => {
+    if (++queries === 1) { started.resolve(); return listed.promise; }
+    return JSON.stringify([old, nextPull]);
+  }, () => state.at);
+  const polling = watcher.next();
+  await started.promise;
+  state.agent = async () => '测试补好了，另开了一个 PR。';
+  assert.equal(await delivery.next(), true);
+  listed.resolve(JSON.stringify([old]));
+  await polling;
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+  assert.equal(await watcher.next(), true, 'the new attempt triggers another read without waiting for the timer');
+  assert.deepEqual(delivery.pullRequests(key).map(pull => pull.state), ['open', 'merged']);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+});
+
+test('the project overview keeps its oldest open ticket alongside the latest fifty closed records', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  const db = state.storage.db;
+  const insert = db.prepare(`INSERT INTO engineering_delivery(owner_id,report_id,project_id,project_version,goal,state)
+    SELECT owner_id,?,project_id,project_version,goal,'done' FROM engineering_delivery WHERE report_id=?`);
+  for (let n = 1; n <= 52; n++) insert.run('historical-' + n, work.reportId);
+  const overview = delivery.overview('demo');
+  assert.equal(overview.length, 51);
+  assert.equal(overview.at(-1).ticketKey, key);
+  assert.equal(overview[0].reportId, 'historical-52');
+  assert.equal(overview.at(-2).reportId, 'historical-3');
+});
+
+test('the ticket board hides superseded, expired and deferred engineering proposals', async t => {
+  const { state, delivery, g } = await fixture(t);
+  assert.ok(await delivery.setup(scope));
+  const report = g.departmentReports('owner', 0).at(-1);
+  const db = state.storage.db;
+  const originalTime = state.at;
+  assert.equal(delivery.board({}).length, 1);
+  state.at = report.decision.expiresAt;
+  assert.deepEqual(delivery.board({}), []);
+  state.at = originalTime;
+  db.prepare('UPDATE department_reports SET superseded_at=? WHERE report_id=?').run(state.at, report.reportId);
+  assert.deepEqual(delivery.board({}), []);
+  db.prepare('UPDATE department_reports SET superseded_at=NULL WHERE report_id=?').run(report.reportId);
+  assert.equal(g.command('owner', { version: 1, projectId: 'demo', expectedVersion: g.status('owner')[0].version,
+    commandId: 'defer-proposal', type: 'RecordProjectDirective',
+    payload: { kind: 'choose', sourceReportId: report.reportId, payload: { optionId: 'defer' } } }).verdict, 'allow');
+  assert.equal(job(state.storage, report.reportId).state, 'offered');
+  assert.deepEqual(delivery.board({}), []);
+});
+
+test('the watcher asks gh in each project with open tickets every few minutes and keeps observations when gh fails', async t => {
+  const { state, delivery, repo, key } = await inReview(t);
+  let clock = 0, fail = false;
+  const calls = [];
+  const gh = async (cwd, args) => {
+    calls.push([cwd, args.slice(0, 4)]);
+    if (fail) throw new Error('gh: not logged in');
+    return JSON.stringify([{ number: 66, title: key + ' 修复', headRefName: key + '-pairing', state: 'OPEN', mergedAt: null,
+      url: 'https://github.com/kylin/demo/pull/66' }]);
+  };
+  const watcher = new TicketPullRequestWatcher(state.storage.db, 'owner', delivery, gh, () => clock, 1000);
+  assert.equal(await watcher.next(), true);
+  assert.deepEqual(calls, [[repo, ['pr', 'list', '--state', 'all']]]);
+  assert.equal(await watcher.next(), false, 'not again before the interval');
+  clock = 1000; fail = true;
+  assert.equal(await watcher.next(), false);
+  assert.deepEqual(delivery.pullRequests(key).map(item => item.state), ['open'], 'a failed query marks nothing closed');
+});
+
+test('the watcher asks about a linked PR that fell out of the newest list, and looks soon after a hand-back', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  delivery.observePullRequests('demo', [pr(50, { headBranch: key + '-old', url: 'https://github.com/kylin/demo/pull/50' })]);
+  const calls = [];
+  const gh = async (cwd, args) => {
+    calls.push(args.slice(0, 3).join(' '));
+    if (args[1] === 'view') return JSON.stringify({ number: 50, title: 'x', headRefName: key + '-old', state: 'MERGED',
+      mergedAt: new Date(state.at).toISOString(), closedAt: null, url: 'https://github.com/kylin/demo/pull/50' });
+    return JSON.stringify([]);
+  };
+  const watcher = new TicketPullRequestWatcher(state.storage.db, 'owner', delivery, gh, () => state.at, 60 * 60_000);
+  assert.equal(await watcher.next(), true);
+  assert.deepEqual(calls, ['pr list --state', 'pr view 50']);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+
+  // Reopened and handed back again: the next look comes before the interval is up.
+  delivery.revise({ reportId: key, note: '再修一下' });
+  state.agent = async () => ({ text: '又修了。', sessionId: 'sess-pair' });
+  state.at += 100;
+  assert.equal(await delivery.next(), true);
+  state.at += 1;
+  calls.length = 0;
+  await watcher.next();
+  assert.deepEqual(calls, ['pr list --state']);
+  calls.length = 0;
+  await watcher.next();
+  assert.deepEqual(calls, [], 'once per hand-back');
+});
+
+test('the 工单 board shows every department\'s tickets with the status their own records give them', async t => {
+  const { state, delivery, g, work, key } = await inReview(t);
+  const db = state.storage.db;
+  await delivery.dispatch({ projectId: 'demo', goal: '先记下', session: { mode: 'new' }, backlog: true });
+  db.prepare("INSERT INTO operations_drafts VALUES ('owner','demo','draft-1','report-1','topic-1','written','/tmp/d',?,?,NULL)").run(state.at + 5, state.at + 6);
+  db.prepare("INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at) VALUES ('owner','draft-1','write','running',?)").run(state.at + 5);
+  g.departmentTransaction(() => delivery.tickets.indexDepartmentRecords());
+  db.prepare("UPDATE operations_draft_jobs SET stage='review',state='complete',title='稿子一',updated_at=? WHERE draft_id='draft-1'").run(state.at + 7);
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a' })]);
+  const cards = delivery.board({ drafts: [{ directiveId: 'draft-1', status: 'in_review', statusLabel: 'In Review', statusNote: '等你定' }] });
+  assert.deepEqual(cards.map(card => [card.key, card.department, card.recordKind, card.status]),
+    [['DD-00003', 'operations', 'draft', 'in_review'], ['DD-00002', 'engineering', 'engineering', 'backlog'], [key, 'engineering', 'engineering', 'in_review']]);
+  assert.deepEqual(cards.find(card => card.key === key).pullRequests.map(pull => [pull.number, pull.state]), [[66, 'open']]);
+  assert.equal(cards[0].title, '稿子一');
+  assert.equal(delivery.board({}).some(card => card.recordKind === 'draft'), false, 'a draft without its status is left out');
+  assert.equal(job(state.storage, work.reportId).ticket_key, key);
 });

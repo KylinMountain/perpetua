@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dshHeadlessArgs, dshPatch, type Agent, type AgentKind } from './agents.js';
-import { connectDshDesktop, type DshDesktop, type PromptImage } from './dsh-desktop.js';
+import { connectDshDesktop, type DshDesktop, type DshTurnCheckpoint, type PromptImage } from './dsh-desktop.js';
 import type { RecordUsage } from './resource-budget.js';
 import type { SessionCapabilities } from './workspace-registry.js';
 
@@ -13,7 +13,7 @@ export type NativeSessionReceipt = { backend:AgentKind; cwd:string; nativeSessio
 export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDesktop?:boolean;
   /** Titles shown in the DSH app: the workspace the session is grouped under, and a new session's own title. */
   workspaceTitle?:string; title?:string;
-  onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void };
+  onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void; onDshTurn?(checkpoint:DshTurnCheckpoint):void };
 export type AgentSessionReply = { text:string; sessionId:string|null; receipt:NativeSessionReceipt };
 export type AgentSessionRequest = { agent:Agent; mode:AgentSessionMode; cwd:string; prompt:string;
   /** Pictures sent with the prompt where the backend takes them (the DSH desktop); others get the paths in the prompt. */
@@ -133,7 +133,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       // to a second headless invocation: the first prompt may already have been accepted by the backend.
       report(sid,workspaceId ?? null,!!workspaceId);
       turn?.onStarted?.();
-      const result=await desktop.prompt(sid,prompt,signal,request.images);
+      const result=await desktop.prompt(sid,prompt,signal,request.images,turn?.onDshTurn);
       record?.('');
       // The desktop reports no result on a polling deadline or an input request; the session may still be
       // working, so the caller must keep the outcome unknown rather than treat the turn as failed.
