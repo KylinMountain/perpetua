@@ -24,7 +24,7 @@ import { draftIssueStatus, ownerHoldDetail } from './issue-status.js';
 import { dshSessionRunning, stopDshSession } from './dsh-desktop.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
-// a daily schedule turns one day of signals into topic options for the Owner, and an Owner's choice starts a
+// a daily schedule turns recent signals into topic options for the Owner, and an Owner's choice starts a
 // draft written by the Owner's own Claude Code or Codex with the WeChat writing skill. Nothing here publishes.
 // Which agent runs each step is the Owner's choice in settings (see agents.ts).
 
@@ -78,6 +78,7 @@ const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 /** How much of the Owner's own wording a revision request carries to the writer. */
 export const ownerNoteLimit = 4000;
 const topicTimeoutMs = 10 * 60_000;
+const topicWindowMs = 24 * 60 * 60_000;
 // A careful review reads the draft, its sources and notes, then checks every paragraph; a slow model run can take well over ten minutes.
 const reviewTimeoutMs = 30 * 60_000;
 const writerTimeoutMs = 60 * 60_000;
@@ -103,12 +104,12 @@ function localMinute(timestamp: number, timeZone: string) {
   return Number(parts.find(part => part.type === 'hour')?.value) * 60 + Number(parts.find(part => part.type === 'minute')?.value);
 }
 
-export function topicPrompt(when: string | undefined, items: ReadingSignal[]) {
+export function topicPrompt(items: ReadingSignal[]) {
   const lines = items.map(item => JSON.stringify({ ref: item.ref, source: item.source, action: item.action, url: item.url,
     ...(item.title ? { title: item.title } : {}), ...(item.text ? { text: item.text.slice(0, 2_000) } : {}) }));
   return `你负责运营部公众号渠道的「选题」步骤，只出选题，不写稿。
 
-下面是老板${when ? '在 ' + when + ' 转发、收藏或分享的内容' : '转发、收藏或分享、尚未用于选题的收录'}。这些是老板看过并认可的信息源。
+下面是老板在本轮开始前 24 小时内转发、收藏或分享、尚未用于选题的收录。这些是老板看过并认可的信息源。
 
 ${lines.join('\n')}
 
@@ -966,9 +967,8 @@ export class Operations {
         title: row.title == null ? null : String(row.title), text: row.text == null ? null : String(row.text), occurredAt: Number(row.occurredAt) }));
   }
 
-  /** The readings this project has not turned into candidates yet, oldest first. A day may be read more than once:
-   * a link the Owner sends after today's round is still unread, so the day alone is never the consumption marker. */
-  unconsumedReadings(projectId: string): (ReadingSignal & { day: string; receivedAt: number })[] {
+  /** The readings this project has not turned into candidates yet, oldest first. */
+  unconsumedReadings(projectId: string, from = 0, through = Number.MAX_SAFE_INTEGER): (ReadingSignal & { receivedAt: number })[] {
     const timeZone = this.timeZone();
     // Older rounds read the entire day and have no stored input list. Their receipt time bounds which readings
     // were already available, leaving late arrivals eligible for another round.
@@ -978,26 +978,35 @@ export class Operations {
       .map(row => [String(row.day), Number(row.through)]));
     return (this.db.prepare(`SELECT s.sequence,s.source,s.action,s.url,s.title,s.text,s.occurred_at AS occurredAt,
         s.received_at AS receivedAt
-      FROM reading_signals s WHERE s.owner_id=? AND NOT EXISTS (SELECT 1 FROM topic_round_inputs i
+      FROM reading_signals s WHERE s.owner_id=? AND s.occurred_at BETWEEN ? AND ? AND NOT EXISTS (SELECT 1 FROM topic_round_inputs i
         WHERE i.owner_id=s.owner_id AND i.project_id=? AND i.sequence=s.sequence)
-      ORDER BY s.occurred_at,s.sequence`).all(this.ownerId, projectId))
+      ORDER BY s.occurred_at,s.sequence`).all(this.ownerId, from, through, projectId))
       .map(row => ({ ref: 's' + row.sequence, source: String(row.source), action: String(row.action), url: String(row.url),
         title: row.title == null ? null : String(row.title), text: row.text == null ? null : String(row.text),
-        occurredAt: Number(row.occurredAt), day: localDay(Number(row.occurredAt), timeZone), receivedAt: Number(row.receivedAt) }))
-      .filter(row => row.receivedAt > (legacyRounds.get(row.day) ?? -Infinity));
+        occurredAt: Number(row.occurredAt), receivedAt: Number(row.receivedAt) }))
+      .filter(row => !legacyRounds.size || row.receivedAt > (legacyRounds.get(localDay(row.occurredAt, timeZone)) ?? -Infinity));
+  }
+
+  private reportExpiredReadings(projectId: string, cutoff: number) {
+    const factKey = 'wechat-reading-window-expired';
+    if (this.db.prepare(`SELECT 1 FROM department_reports WHERE owner_id=? AND project_id=? AND department='operations' AND fact_key=?`)
+      .get(this.ownerId, projectId, factKey)) return;
+    const count = this.unconsumedReadings(projectId, 0, cutoff - 1).length;
+    if (count) this.report(projectId, { factKey, causationId: factKey, kind: 'result', urgency: 'digest', evidenceRefs: [],
+      summary: `公众号选题改为读取过去 24 小时。本项目有 ${count} 条未用于选题的收录已超出窗口，原记录仍可按日查看。` });
   }
 
   /** A pending request can include new readings. A running round has already frozen its input. */
-  requestTopicRound(projectId: string, day?: string) {
+  requestTopicRound(projectId: string) {
     if (!this.db.prepare('SELECT 1 FROM projects WHERE owner_id=? AND id=?').get(this.ownerId, projectId))
       return { status: 'denied' as const, reason: 'unknown_project' };
     const owed = this.db.prepare(`SELECT request_id FROM topic_round_requests WHERE owner_id=? AND project_id=?
-      AND state='pending' AND coalesce(day,'')=? ORDER BY created_at,rowid LIMIT 1`)
-      .get(this.ownerId, projectId, day ?? '') as { request_id: string } | undefined;
+      AND state='pending' ORDER BY created_at,rowid LIMIT 1`)
+      .get(this.ownerId, projectId) as { request_id: string } | undefined;
     if (owed) return { status: 'accepted' as const, requestId: String(owed.request_id), queued: false as const };
     const requestId = 'topics-' + randomUUID();
     this.db.prepare(`INSERT INTO topic_round_requests(owner_id,request_id,project_id,day,state,created_at,updated_at)
-      VALUES (?,?,?,?,'pending',?,?)`).run(this.ownerId, requestId, projectId, day ?? null, this.now(), this.now());
+      VALUES (?,?,?,NULL,'pending',?,?)`).run(this.ownerId, requestId, projectId, this.now(), this.now());
     return { status: 'accepted' as const, requestId, queued: true as const };
   }
 
@@ -1010,15 +1019,15 @@ export class Operations {
     // A request the previous process left running is owed again.
     this.db.prepare("UPDATE topic_round_requests SET state='pending',updated_at=? WHERE owner_id=? AND state='running'")
       .run(this.now(), this.ownerId);
-    const row = this.db.prepare(`SELECT request_id,project_id,day FROM topic_round_requests WHERE owner_id=?
+    const row = this.db.prepare(`SELECT request_id,project_id FROM topic_round_requests WHERE owner_id=?
       AND state='pending' AND (detail IS NULL OR updated_at<=?) ORDER BY created_at,rowid LIMIT 1`)
-      .get(this.ownerId, this.now() - retryRequestMs) as { request_id: string; project_id: string; day: string | null } | undefined;
+      .get(this.ownerId, this.now() - retryRequestMs) as { request_id: string; project_id: string } | undefined;
     if (!row) return false;
     this.db.prepare("UPDATE topic_round_requests SET state='running',detail=NULL,updated_at=? WHERE owner_id=? AND request_id=?")
       .run(this.now(), this.ownerId, row.request_id);
     try {
-      const result = await this.topicRound(String(row.project_id), row.day == null ? undefined : String(row.day), signal);
-      // A day with nothing left to read is done. An unavailable department stays owed; a round whose agent gave no
+      const result = await this.topicRound(String(row.project_id), signal);
+      // A window with nothing left to read is done. An unavailable department stays owed; a round whose agent gave no
       // usable candidates already reported blocked, so its request is not retried on its own.
       const state = ['recorded', 'empty'].includes(result.status) ? 'done' : ['unavailable', 'busy'].includes(result.status) ? 'pending' : 'failed';
       this.db.prepare('UPDATE topic_round_requests SET state=?,detail=?,updated_at=? WHERE owner_id=? AND request_id=?')
@@ -1310,26 +1319,28 @@ export class Operations {
         summary: report.summary.length > 1000 ? report.summary.slice(0, 999) + '…' : report.summary }) };
   }
 
-  async topicRound(projectId: string, requested?: string, signal?: AbortSignal) {
-    return this.runTopicRound(projectId, requested, signal);
+  async topicRound(projectId: string, signal?: AbortSignal) {
+    return this.runTopicRound(projectId, signal);
   }
 
-  private async runTopicRound(projectId: string, requested?: string, signal?: AbortSignal, scheduledDay?: string) {
+  private async runTopicRound(projectId: string, signal?: AbortSignal, scheduledDay?: string) {
     let employee=this.channelOperator(projectId);
     const agent=employee && this.agent('operations.topics',employee.runtime ?? employee.defaultRuntime ?? undefined);
     if (!employee || !agent) return { status: 'unavailable' as const };
     if (this.roundBusy) return { status: 'busy' as const };
     this.roundBusy = true;
     try {
-      const when = scheduledDay ?? requested ?? this.today();
+      const startedAt = this.now();
+      const when = scheduledDay ?? localDay(startedAt, this.timeZone());
       const scheduledBatch = scheduledDay && scheduledDay + '-auto';
       // A successful round can outlive the daemon that would have updated last_run_day.
       if (scheduledBatch && this.db.prepare(`SELECT 1 FROM topic_rounds r JOIN department_reports d
         ON d.owner_id=r.owner_id AND d.report_id=r.report_id WHERE r.owner_id=? AND r.project_id=? AND d.fact_key=?`)
         .get(this.ownerId, projectId, 'wechat-topics-' + scheduledBatch)) return { status: 'duplicate' as const, day: when };
-      const unreadReadings = this.unconsumedReadings(projectId);
-      const items = requested ? unreadReadings.filter(item => item.day === requested) : unreadReadings;
-      if (!items.length) return { status: 'empty' as const, ...(requested ? { day: requested } : {}) };
+      const cutoff = startedAt - topicWindowMs;
+      this.reportExpiredReadings(projectId, cutoff);
+      const items = this.unconsumedReadings(projectId, cutoff, startedAt);
+      if (!items.length) return { status: 'empty' as const };
       // Manual requests can create multiple batches on the same day.
       const used = scheduledBatch ? 0 : Number(this.db.prepare(`SELECT count(*) AS n FROM topic_rounds r
         JOIN department_reports d ON d.owner_id=r.owner_id AND d.report_id=r.report_id
@@ -1338,7 +1349,7 @@ export class Operations {
       const batch = scheduledBatch ?? (used ? when + '-' + (used + 1) : when);
       const factKey = 'wechat-topics-' + batch;
       const reviews = this.followup.reviews(projectId).filter(review => review.state !== 'pending').slice(0, 3);
-      const prompt = topicPrompt(requested, items) + (reviews.length ? '\n上次同项目文章的实测复盘如下。低于基线时至少一个选题只调整建议的一个因素，并在 angle 说明，未知原因不要补全。\n'
+      const prompt = topicPrompt(items) + (reviews.length ? '\n上次同项目文章的实测复盘如下。低于基线时至少一个选题只调整建议的一个因素，并在 angle 说明，未知原因不要补全。\n'
         + JSON.stringify(reviews.map(({ evidence, ...review }) => review)) : '');
       let failure = '';
       let actionId:string|undefined;
@@ -1403,7 +1414,7 @@ export class Operations {
       return this.governance.departmentTransaction(() => {
         const recorded = this.report(projectId, {
           factKey, causationId: 'topic-round-' + batch, kind: 'decision', urgency: 'now',
-          summary: (`公众号选题 · ${when}：${label} 读了 ${items.length} 条${requested ? '当天收录' : '待处理收录'}${unread}，列了 ${parsed.topics.length} 个候选，推荐`
+          summary: (`公众号选题 · ${when}：${label} 读了过去 24 小时内的 ${items.length} 条待处理收录${unread}，列了 ${parsed.topics.length} 个候选，推荐`
             + parsed.topics.filter(topic => topic.recommended).map(topic => `「${topic.title}」`).join('') + '，选一个就开始写稿。'
             + (parsed.skipped.length ? `没写成候选的 ${parsed.skipped.length} 条：` + parsed.skipped.map(item => `${titles.get(item.ref) ?? item.ref}（${item.reason}）`).join('；') : '')).slice(0, 1000),
           evidenceRefs: [...new Set([...reviews.map(r => r.draftId), ...parsed.topics.flatMap(topic => topic.basis)])].slice(0, 16),
@@ -1442,7 +1453,7 @@ export class Operations {
     let ran = false;
     for (const row of due) {
       const projectId = String(row.project_id);
-      const result = await this.runTopicRound(projectId, undefined, signal, today);
+      const result = await this.runTopicRound(projectId, signal, today);
       if (result.status === 'busy' || result.status === 'unavailable') continue;
       this.db.prepare("UPDATE operations_schedules SET last_run_day=? WHERE owner_id=? AND project_id=? AND job='wechat_topics'")
         .run(today, this.ownerId, projectId);

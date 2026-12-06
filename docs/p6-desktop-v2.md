@@ -204,14 +204,14 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
 
 - 采集与选题分离：采集端（例如 KnowLeaf）把 Owner 转发、收藏、分享的内容推给 Perpetua，Perpetua 只读自己库里的记录。
 - 老板发链接过来直接要写（「这篇可以写」）：`collect 链接1 链接2 … --write [--title 标题] [--angle 角度] [--note 他的原话] [--project 项目]`。几条链接是同一篇的素材，一次性开一张稿单（`operations_owner_briefs` 存标题、角度、链接和原话），写稿员工拿着这些链接直接写，写完照常独立审稿后交老板；中间没有选题、没有候选要挑，也不问提纲。
-- 老板只是分享链接、没说写不写：`collect 链接…`（不加 `--write`）把它记成当天的收录（`source=owner`），并留下一条持久选题请求，daemon 恢复或部门空闲时接着跑；一天可以出多轮，每轮只读自己还没读过的那几条（`topic_round_inputs` 记录每轮消费的收录）。`topics 项目 --today` 也是按当天出题。秘书只在这条请求被受理后才答复「已安排」。
+- 老板只是分享链接、没说写不写：`collect 链接…`（不加 `--write`）记录收录（`source=owner`）并留下持久选题请求，daemon 恢复或部门空闲时接着跑。重复分享同一个链接只更新原收录的标题或正文。秘书只在请求受理后才答复「已安排」。
   - `POST /v1/reading-signals`：参数 `{signals:[{source, externalId, action, url, title?, text?, occurredAt}]}`，每批最多 500 条，可以重复推送。同一条记录再次推送时，补上之前缺的标题和正文。
   - `GET /v1/reading-signals?day=`：按 Owner 时区查某一天的记录。
   - KnowLeaf 的适配在采集端，不在 daemon 里：`perpetua employee push-knowleaf KNOWLEAF_DB` 读取 KnowLeaf 收件端的库，再通过上面的接口推入。
 - 运营部时间表：`POST /v1/operations/schedule {projectId, time:"HH:MM"|null}`（CLI：`schedule-topics PROJECT_ID HH:MM|off`）。
-  - 按 Owner 时区每天到点跑一轮，读本项目尚未用于选题的收录，包括今天新增的和之前积压的。成功汇报时逐条记下已消费的收录，运行中新增的留给下一轮。
+  - 按 Owner 时区每天到点跑一轮，读取实际开跑前 24 小时内、本项目尚未用于选题的收录，包含正好 24 小时的条目。成功汇报时逐条记下已消费的收录；运行中新增的条目在后续轮次开跑时重新判断是否在窗口内。
   - 选题用哪个 agent 在设置里选（见下面的「Agent 设置」）。选题结果记为运营部的 `decision` 汇报，`urgency` 为 `now`。agent 没给出可用结果时，记一份 `blocked` 汇报。
-  - 也可以手动触发：`POST /v1/operations/wechat-topics {projectId, day?}`。指定日期时只读那天；重复分享同一个链接只更新原收录的标题或正文。
+  - 手动触发用 `topics 项目` 或 `POST /v1/operations/wechat-topics {projectId}`，也读取开跑前 24 小时。超时的原始记录仍可按日查询；每个项目首次检测到超时未消费收录时发一条说明。
 - 写稿：Owner 在秘书页选定选题后（`choose` 指令），运营部用设置里给「写稿」选的 Claude Code、Codex 或 DSH 写稿。
   - 用的是 Owner 本机的 skill（放在 `~/.agents/skills`：Codex 和 DSH 原生读这个目录，Claude Code 通过 `~/.claude/skills` 里的软链接读到）和浏览器工具写稿：Agents 设置里给「写稿」指定了 skill 就用它，没指定就由 agent 自己从 skill 列表里挑。稿件写在项目目录的 `drafts/<日期>-<选题>/` 下写稿，产出 `final.md` 和 `final.wx.html`。
   - 写完报 `result`，失败或没生成 `final.md` 报 `blocked`。都不会发布。

@@ -99,30 +99,30 @@ test('reading signals are pushed idempotently and grouped by the Owner local day
   assert.throws(() => operations.pushSignals({ signals: [] }));
 });
 
-test('explicit topic rounds only read the requested day and block on unusable output', async t => {
+test('manual topic rounds read the rolling window and block on unusable output', async t => {
   const { operations, kernel, prompts, choose } = await setup(t);
   assert.deepEqual(await operations.topicRound('wechat'), { status: 'empty' });
-  operations.pushSignals({ signals: [signal('1', '2026-11-24T01:00:00Z'), signal('2', '2026-11-25T01:00:00Z'),
-    signal('3', '2026-11-25T02:00:00Z'), signal('4', '2026-11-26T00:10:00Z')] });
-  const round = await operations.topicRound('wechat', '2026-11-25');
+  operations.pushSignals({ signals: [signal('1', '2026-11-25T00:29:59.999Z'), signal('2', '2026-11-25T00:30:00Z'),
+    signal('3', '2026-11-26T00:30:00Z'), signal('4', '2026-11-26T00:30:00.001Z')] });
+  const round = await operations.topicRound('wechat');
   assert.equal(round.status, 'recorded');
-  assert.equal(round.day, '2026-11-25');
+  assert.equal(round.day, '2026-11-26');
   assert.equal(round.items, 2);
-  assert.match(prompts[0], /2026-11-25/);
-  assert.doesNotMatch(prompts[0], /status\/4"/);
+  assert.deepEqual(promptRefs(prompts[0]), ['s2', 's3']);
   assert.deepEqual(round.topics[0].basis, ['s2']);
-  const [report] = kernel.departmentReports('owner', 0);
-  assert.deepEqual([report.department, report.kind, report.urgency, report.factKey], ['operations', 'decision', 'now', 'wechat-topics-2026-11-25']);
+  const [notice, report] = kernel.departmentReports('owner', 0);
+  assert.equal(notice.factKey, 'wechat-reading-window-expired');
+  assert.match(notice.summary, /1 条未用于选题的收录已超出窗口/);
+  assert.deepEqual([report.department, report.kind, report.urgency, report.factKey], ['operations', 'decision', 'now', 'wechat-topics-2026-11-26']);
   assert.deepEqual(report.decision.options.map(option => option.label), ['选题一', '选题二', '选题三']);
   assert.match(report.summary, /列了 3 个候选，推荐「选题一」「选题二」「选题三」/);
   assert.equal(kernel.secretaryFeed('owner', 0).pendingCount, 1);
-  assert.equal((await operations.topicRound('wechat', '2026-11-24')).day, '2026-11-24');
-  assert.equal((await operations.topicRound('wechat', '2026-11-25')).status, 'empty');
-  assert.deepEqual(operations.unconsumedReadings('wechat').map(item => item.ref), ['s4']);
+  assert.deepEqual(await operations.topicRound('wechat'), { status: 'empty' });
+  assert.deepEqual(operations.unconsumedReadings('wechat').map(item => item.ref), ['s1', 's4']);
   assert.equal(choose(report.reportId, report.decision.options[1].id).verdict, 'allow');
   // Every round stays reachable from the 选题 page, newest first, with the option the Owner chose.
   assert.deepEqual(kernel.topicRounds('owner').map(item => [item.factKey, item.state, item.chosenOptionId]),
-    [['wechat-topics-2026-11-24', 'open', null], ['wechat-topics-2026-11-25', 'answered', report.decision.options[1].id]]);
+    [['wechat-topics-2026-11-26', 'answered', report.decision.options[1].id]]);
 
   const broken = await setup(t, { runAgent: async () => 'not json' });
   broken.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
@@ -143,14 +143,15 @@ test('topic rounds use the named channel operator runtime, instructions and curr
   const actual=[];
   config.agentFor=(_step,preferred)=>({kind:preferred ?? 'claude',bin:'fixture'});
   config.runAgent=async(agent,prompt)=>{actual.push(agent.kind);prompts.push(prompt);return topics(promptRefs(prompt));};
-  operations.pushSignals({signals:[signal('named-1','2026-11-25T01:00:00Z'),signal('named-2','2026-11-24T01:00:00Z')]});
-  await operations.topicRound('wechat','2026-11-25');
+  operations.pushSignals({signals:[signal('named-1','2026-11-25T01:00:00Z')]});
+  await operations.topicRound('wechat');
   assert.equal(actual[0],'codex'); assert.match(prompts[0],/选题同事/); assert.match(prompts[0],/先查来源，再确认读者/);
   assert.match(prompts[0],/本项目读者需要清晰的操作步骤/); assert.doesNotMatch(prompts[0],/其它项目的秘密选题/);
   const first=operations.overview().topicRounds[0];
   assert.deepEqual([first.operatorEmployeeId,first.operatorName,first.operatorRuntime],[operator.id,'选题同事','codex']);
   assert.ok(team.memories.withdraw({employeeId:operator.id,memoryId:'relevant'}));
-  await operations.topicRound('wechat','2026-11-24');
+  operations.pushSignals({signals:[signal('named-2','2026-11-26T00:20:00Z')]});
+  await operations.topicRound('wechat');
   assert.doesNotMatch(prompts[1],/本项目读者需要清晰的操作步骤/);
   assert.equal(operations.overview().channelActions[0].snapshot.memories.length,0);
 });
@@ -233,43 +234,58 @@ test('a topic round shows every candidate, which ones are recommended, and why t
     .topics.map(topic => topic.recommended), [true, true, true, false], 'without flags the first three stand as the recommendation');
 });
 
-test('the channel schedule reads today and the backlog once per local day', async t => {
+test('the channel schedule reads the rolling window once per local day', async t => {
   const { operations, clock, prompts, kernel } = await setup(t);
   operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z'), signal('2', '2026-11-25T16:15:00Z')] });
   assert.equal(operations.setSchedule('missing', '07:30'), false);
   assert.equal(operations.setSchedule('wechat', '08:45'), true);
   assert.equal(await operations.runDueRounds(), false);
   clock.value = at('2026-11-26T00:46:00Z');
+  operations.pushSignals({ signals: [signal('expired', '2026-11-25T00:45:59.999Z')] });
   assert.equal(await operations.runDueRounds(), true);
   assert.deepEqual(prompts.map(promptRefs), [['s1', 's2']]);
-  operations.pushSignals({ signals: [signal('3', '2026-11-26T00:46:00Z')] });
+  operations.pushSignals({ signals: [signal('3', '2026-11-26T00:47:00Z')] });
   clock.value += 60_000;
   assert.equal(await operations.runDueRounds(), false);
   assert.equal(operations.overview().schedules[0].lastRunDay, '2026-11-26');
   clock.value += 86_400_000;
   assert.equal(await operations.runDueRounds(), true);
-  assert.deepEqual(prompts.map(promptRefs), [['s1', 's2'], ['s3']]);
+  assert.deepEqual(prompts.map(promptRefs), [['s1', 's2'], ['s4']]);
   assert.deepEqual(kernel.departmentReports('owner', 0).map(report => report.factKey),
-    ['wechat-topics-2026-11-26-auto', 'wechat-topics-2026-11-27-auto']);
+    ['wechat-reading-window-expired', 'wechat-topics-2026-11-26-auto', 'wechat-topics-2026-11-27-auto']);
   assert.deepEqual(operations.overview().topicRounds.map(round => round.taskRef),
     ['topics:wechat:2026-11-27-auto', 'topics:wechat:2026-11-26-auto']);
   assert.equal(operations.setSchedule('wechat', null), true);
   assert.deepEqual(operations.overview().schedules, []);
 });
 
-test('the scheduled watermark survives restart and leaves earlier gaps for the next round', async t => {
+test('an expired-only window reports the backlog without starting an agent', async t => {
+  const { operations, prompts, kernel } = await setup(t);
+  operations.pushSignals({ signals: [signal('expired', '2026-11-25T00:29:59.999Z')] });
+  assert.equal(operations.setSchedule('wechat', '08:00'), true);
+  assert.equal(await operations.runDueRounds(), true);
+  assert.deepEqual(await operations.topicRound('wechat'), { status: 'empty' });
+  assert.equal(prompts.length, 0);
+  const [notice] = kernel.departmentReports('owner', 0);
+  assert.match(notice.summary, /1 条未用于选题的收录已超出窗口/);
+  assert.equal(kernel.departmentReports('owner', 0).length, 1);
+  assert.equal(operations.signals('2026-11-25').length, 1);
+});
+
+test('the scheduled window and expired-reading notice stay consistent after restart', async t => {
   const run = await setup(t, { disk: true });
-  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z'), signal('2', '2026-11-26T00:10:00Z')] });
-  assert.equal((await run.operations.topicRound('wechat', '2026-11-26')).status, 'recorded');
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z'), signal('expired', '2026-11-25T00:29:59Z')] });
+  assert.equal((await run.operations.topicRound('wechat')).status, 'recorded');
+  run.operations.pushSignals({ signals: [signal('3', '2026-11-26T00:10:00Z')] });
   assert.equal(run.operations.setSchedule('wechat', '08:00'), true);
   const agent = run.config.runAgent;
   run.config.runAgent = (...args) => {
-    run.operations.pushSignals({ signals: [signal('3', '2026-11-26T00:30:00Z')] });
+    run.operations.pushSignals({ signals: [signal('4', '2026-11-26T00:30:00Z'), signal('5', '2026-11-26T00:29:59.999Z')] });
     return agent(...args);
   };
   assert.equal(await run.operations.runDueRounds(), true);
   run.config.runAgent = agent;
-  assert.deepEqual(run.prompts.map(promptRefs), [['s2'], ['s1']]);
+  assert.deepEqual(run.prompts.map(promptRefs), [['s1'], ['s3']]);
   // Simulate a stop after the round committed and before the scheduler marked the local day.
   run.storage.db.exec('UPDATE operations_schedules SET last_run_day=NULL');
   run.storage.close();
@@ -278,11 +294,13 @@ test('the scheduled watermark survives restart and leaves earlier gaps for the n
   const kernel = new Governance(storage, { now: () => run.clock.value });
   const operations = new Operations(storage.db, kernel, 'owner', run.config);
   assert.equal(await operations.runDueRounds(), true);
-  assert.deepEqual(run.prompts.map(promptRefs), [['s2'], ['s1']], 'the committed scheduled round is not rerun');
+  assert.deepEqual(run.prompts.map(promptRefs), [['s1'], ['s3']], 'the committed scheduled round is not rerun');
   assert.equal(operations.overview().schedules[0].lastRunDay, '2026-11-26');
   run.clock.value += 86_400_000;
   assert.equal(await operations.runDueRounds(), true);
-  assert.deepEqual(run.prompts.map(promptRefs), [['s2'], ['s1'], ['s3']]);
+  assert.deepEqual(run.prompts.map(promptRefs), [['s1'], ['s3'], ['s4']]);
+  assert.equal(kernel.departmentReports('owner', 0).filter(report => report.factKey === 'wechat-reading-window-expired').length, 1);
+  assert.deepEqual(operations.unconsumedReadings('wechat').map(item => item.ref), ['s2', 's5']);
 });
 
 test('choosing a topic starts one draft and reports the result to the secretary', async t => {
@@ -323,9 +341,9 @@ test('a written draft asks the Owner before it is pushed to the draft box on the
       return outcome;
     },
   });
-  const write = async (optionId, day = '2026-11-25') => {
-    operations.pushSignals({ signals: [signal(optionId + day, day + 'T01:00:00Z')] });
-    const round = await operations.topicRound('wechat', day);
+  const write = async optionId => {
+    operations.pushSignals({ signals: [signal(optionId, new Date(clock.value).toISOString())] });
+    const round = await operations.topicRound('wechat');
     assert.equal(choose(round.report.reportId, optionId).verdict, 'allow');
     assert.equal(await operations.writeChosenDrafts(), true);
     return kernel.departmentReports('owner', 0).at(-1);
@@ -364,7 +382,7 @@ test('a written draft asks the Owner before it is pushed to the draft box on the
   assert.equal(await operations.publishApproved(), false);
   assert.equal(published.length, 1);
   assert.deepEqual([published[0].host, published[0].article.title], ['aliyun', '成稿标题']);
-  assert.match(published[0].directory, /drafts\/2026-11-25-topic-1$/);
+  assert.match(published[0].directory, /drafts\/2026-11-26-topic-1$/);
   assert.match(published[0].id, /^[A-Za-z0-9-]+$/);
   assert.deepEqual([latest().kind, /已推到公众号草稿箱（经 阿里云，上传 3 张图片）/.test(latest().summary)], ['result', true]);
   assert.deepEqual([publication(firstDraft).state, publication(firstDraft).mediaId], ['published', 'media-1']);
@@ -482,10 +500,13 @@ test('collectors push through the control API, and topics come back over it', as
   assert.deepEqual([day.timeZone, day.signals.length], ['Asia/Shanghai', 1]);
   assert.equal((await post('/operations/schedule', { projectId: 'wechat', time: '25:00' })).status, 400);
   assert.equal((await (await post('/operations/schedule', { projectId: 'wechat', time: '07:30' })).json()).schedules[0].minute, 450);
-  const round = await post('/operations/wechat-topics', { projectId: 'wechat', day: '2026-11-25' });
+  const dated = await post('/operations/wechat-topics', { projectId: 'wechat', day: '2026-11-25' });
+  assert.equal(dated.status, 400);
+  assert.equal((await dated.json()).error, 'topic_date_not_supported');
+  const round = await post('/operations/wechat-topics', { projectId: 'wechat' });
   assert.equal(round.status, 200);
   assert.equal((await round.json()).status, 'recorded');
-  assert.equal((await post('/operations/wechat-topics', { projectId: 'wechat', day: '2026-11-20' })).status, 404);
+  assert.equal((await post('/operations/wechat-topics', { projectId: 'wechat' })).status, 404);
 
   const storage = await Storage.open(':memory:');
   t.after(() => storage.close());
@@ -604,7 +625,7 @@ test('changed draft needs fresh approval and publication evidence feeds later to
   assert.equal(operations.followup.record(sample),true);
   assert.equal(operations.followup.record({...sample,articleId:'456_1'}),false);
   assert.equal(operations.followup.record(sample),true);
-  operations.pushSignals({signals:[signal('2','2026-11-24T01:00:00Z')]});
+  operations.pushSignals({signals:[signal('2',new Date(clock.value).toISOString())]});
   await operations.topicRound('wechat');
   assert.match(prompts.at(-1),/"articleId":"123_1"/);
   assert.match(prompts.at(-1),/"reads":0/);
@@ -750,13 +771,14 @@ test('a skill pinned in settings is named to the writer and the reviewer; otherw
   const run = await setup(t, { runReviewer: async (_agent, prompt) => { reviewPrompts.push(prompt); return reviewResult(reviewPackage(prompt)); } });
   const pinned = { 'operations.writer': 'tech-essay-writer', 'operations.reviewer': 'wechat-editorial-review' };
   run.config.skillFor = step => pinned[step];
-  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z'), signal('2', '2026-11-24T02:00:00Z')] });
-  run.choose((await run.operations.topicRound('wechat', '2026-11-25')).report.reportId, 'topic-1');
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
   assert.match(run.writes[0].prompt, /请用 tech-essay-writer skill 写一篇公众号文章/);
   assert.match(reviewPrompts[0], /用 wechat-editorial-review skill，写一份给老板看的完整审稿报告/);
   run.config.skillFor = () => undefined;
-  run.choose((await run.operations.topicRound('wechat', '2026-11-24')).report.reportId, 'topic-1');
+  run.operations.pushSignals({ signals: [signal('2', '2026-11-26T00:20:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
   assert.match(run.writes[1].prompt, /请用你认为合适的写作 skill/);
   assert.match(reviewPrompts[1], /用你认为合适的审稿 skill/);
@@ -942,13 +964,13 @@ test('a link the Owner sends the secretary joins today\'s readings and a later l
   // The link is the identity; the title is just what is shown.
   assert.equal(run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/abc', title: '换个标题' }).received, 0,
     'sending the same link again updates it instead of recording it twice');
-  const round = await run.operations.topicRound('wechat', recorded.day);
+  const round = await run.operations.topicRound('wechat');
   assert.equal(round.status, 'recorded');
   assert.deepEqual(round.items, 1, 'the round reads the link he just sent');
   assert.deepEqual(run.operations.unconsumedReadings('wechat').length, 0, 'the round consumed what it read');
   // Another link the same day, after the round: it joins a new batch of that day instead of waiting for tomorrow.
   run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/def', title: '第二篇' });
-  const next = await run.operations.topicRound('wechat', recorded.day);
+  const next = await run.operations.topicRound('wechat');
   assert.equal(next.status, 'recorded');
   assert.deepEqual(next.items, 1, 'only the new link is read again');
   assert.notEqual(next.day, undefined);
@@ -989,12 +1011,11 @@ test('links the Owner sends with 写这篇 become one draft without a topic roun
 
 test('several links sent at once are all read by the one owed round', async t => {
   const run = await setup(t);
-  const day = run.operations.today();
   for (const slug of ['a', 'b', 'c']) run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/' + slug, title: slug });
   assert.equal(run.operations.unconsumedReadings('wechat').length, 3);
-  const first = run.operations.requestTopicRound('wechat', day);
-  const second = run.operations.requestTopicRound('wechat', day);
-  assert.equal(second.requestId, first.requestId, 'one owed request per project and day: the other links ride with it');
+  const first = run.operations.requestTopicRound('wechat');
+  const second = run.operations.requestTopicRound('wechat');
+  assert.equal(second.requestId, first.requestId, 'one pending request per project can include the other links');
   assert.equal(await run.operations.runRequestedRounds(), true);
   assert.equal(run.operations.unconsumedReadings('wechat').length, 0);
   for (const slug of ['a', 'b', 'c']) assert.match(run.prompts[0], new RegExp('mp\\.weixin\\.qq\\.com/s/' + slug));
@@ -1008,12 +1029,11 @@ test('a round asked for while the department is busy runs after it instead of be
     if (blocked) { blocked = false; await new Promise(resolve => { release = resolve; }); }
     return topics(promptRefs(prompt));
   } });
-  const day = run.operations.today();
   run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' });
-  const running = run.operations.topicRound('wechat', day);
+  const running = run.operations.topicRound('wechat');
   while (!release) await new Promise(resolve => setTimeout(resolve, 0));
   run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/b' });
-  assert.equal(run.operations.requestTopicRound('wechat', day).status, 'accepted');
+  assert.equal(run.operations.requestTopicRound('wechat').status, 'accepted');
   assert.equal(await run.operations.runRequestedRounds(), false, 'the department is still reading the first round');
   release();
   assert.equal((await running).status, 'recorded');
@@ -1031,14 +1051,13 @@ test('another link queues a fresh request when an owed round is already reading'
     return topics(promptRefs(prompt));
   } });
   assert.equal(run.command('ActivateCharter', { purpose: 'Read new links', reportIntervalMs: 60000 }).verdict, 'allow');
-  const day = run.operations.today();
   run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' });
-  const first = run.operations.requestTopicRound('wechat', day);
+  const first = run.operations.requestTopicRound('wechat');
   const running = run.operations.runRequestedRounds();
   assert.equal(await Promise.race([entered.promise, running.then(() => false)]), true,
     run.kernel.departmentReports('owner', 0).at(-1)?.summary);
   run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/b' });
-  const second = run.operations.requestTopicRound('wechat', day);
+  const second = run.operations.requestTopicRound('wechat');
   release();
   assert.equal(await running, true);
   assert.notEqual(second.requestId, first.requestId);
@@ -1057,7 +1076,7 @@ test('an Owner link re-shared during a round keeps its sequence and is not consu
   } });
   const url = 'https://mp.weixin.qq.com/s/reshared';
   const first = run.operations.collectOwnerLink({ url, text: '旧摘录' });
-  const running = run.operations.topicRound('wechat', first.day);
+  const running = run.operations.topicRound('wechat');
   while (!release) await new Promise(resolve => setTimeout(resolve, 0));
   run.clock.value += 86_400_000;
   const second = run.operations.collectOwnerLink({ url, text: '新摘录' });
@@ -1065,7 +1084,7 @@ test('an Owner link re-shared during a round keeps its sequence and is not consu
   assert.equal(run.operations.signals(first.day)[0].text, '新摘录');
   release();
   assert.equal((await running).status, 'recorded');
-  assert.equal((await run.operations.topicRound('wechat', second.day)).status, 'empty');
+  assert.equal((await run.operations.topicRound('wechat')).status, 'empty');
   assert.equal(run.operations.setSchedule('wechat', '08:00'), true);
   assert.equal(await run.operations.runDueRounds(), true);
   assert.equal(run.prompts.length, 1);
@@ -1082,8 +1101,8 @@ test('a requested round interrupted by shutdown resumes after restart', async t 
     return topics(promptRefs(prompt));
   } });
   assert.equal(run.command('ActivateCharter', { purpose: 'Resume reading after restart', reportIntervalMs: 60000 }).verdict, 'allow');
-  const day = run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' }).day;
-  run.operations.requestTopicRound('wechat', day);
+  run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' });
+  run.operations.requestTopicRound('wechat');
   const stop = new AbortController();
   const running = run.operations.runRequestedRounds(stop.signal);
   assert.equal(await Promise.race([entered.promise, running.then(() => false)]), true);
@@ -1129,22 +1148,21 @@ test('a round recorded before input tracking leaves only late arrivals unread', 
   const run = await setup(t);
   const day = '2026-11-25';
   run.operations.pushSignals({ signals: [signal('1', day + 'T01:00:00Z')] });
-  assert.equal((await run.operations.topicRound('wechat', day)).status, 'recorded');
-  run.storage.db.exec('DELETE FROM topic_round_inputs');
+  assert.equal((await run.operations.topicRound('wechat')).status, 'recorded');
+  run.storage.db.exec("DELETE FROM topic_round_inputs; UPDATE topic_rounds SET day='2026-11-25'");
   assert.deepEqual(run.operations.unconsumedReadings('wechat'), [], 'the upgrade does not replay the previous round');
   run.clock.value += 60_000;
   run.operations.pushSignals({ signals: [signal('2', day + 'T02:00:00Z')] });
-  assert.equal((await run.operations.topicRound('wechat', day)).items, 1);
+  assert.equal((await run.operations.topicRound('wechat')).items, 1);
 });
 
 test('two projects asking for topics at once each get their own round', async t => {
   const run = await setup(t);
   assert.equal(run.command('CreateProject', { title: '第二号', workspace: join(run.root, 'second') }, 'second').verdict, 'allow');
   run.storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','second','operations')").run();
-  const day = run.operations.today();
   run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/shared' });
-  assert.equal(run.operations.requestTopicRound('wechat', day).status, 'accepted');
-  assert.equal(run.operations.requestTopicRound('second', day).status, 'accepted');
+  assert.equal(run.operations.requestTopicRound('wechat').status, 'accepted');
+  assert.equal(run.operations.requestTopicRound('second').status, 'accepted');
   assert.equal(await run.operations.runRequestedRounds(), true);
   run.clock.value += 6_000;
   assert.equal(await run.operations.runRequestedRounds(), true);
@@ -1153,26 +1171,29 @@ test('two projects asking for topics at once each get their own round', async t 
   assert.deepEqual(rounds, ['second', 'wechat'], 'both projects get their own decision, one after the other');
 });
 
-test('a topic request survives a daemon restart and runs when it comes back', async t => {
+test('a legacy topic request survives restart and uses the window at execution', async t => {
   const run = await setup(t, { disk: true });
   const day = run.operations.today();
   run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' });
-  assert.equal(run.operations.requestTopicRound('wechat', day).status, 'accepted');
+  assert.equal(run.operations.requestTopicRound('wechat').status, 'accepted');
+  run.storage.db.prepare('UPDATE topic_round_requests SET day=?').run(day);
   run.storage.close();
+  run.clock.value += 86_400_001;
   const storage = await Storage.open(run.storagePath);
   t.after(() => storage.close());
   const kernel = new Governance(storage, { now: () => run.clock.value });
   const operations = new Operations(storage.db, kernel, 'owner', run.config);
+  operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/b' });
   assert.equal(await operations.runRequestedRounds(), true, 'the request made before the crash is still owed');
-  assert.equal(operations.unconsumedReadings('wechat').length, 0);
-  assert.ok(kernel.departmentReports('owner', 0).some(report => report.factKey === 'wechat-topics-' + day));
+  assert.deepEqual(run.prompts.map(promptRefs), [['s2']]);
+  assert.deepEqual(operations.unconsumedReadings('wechat').map(item => item.ref), ['s1']);
+  assert.ok(kernel.departmentReports('owner', 0).some(report => report.factKey === 'wechat-topics-' + operations.today()));
 });
 
 test('a topic request waits while no agent is configured and runs by itself once one is', async t => {
   const run = await setup(t);
-  const day = run.operations.today();
   run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' });
-  run.operations.requestTopicRound('wechat', day);
+  run.operations.requestTopicRound('wechat');
   const agent = run.config.topicAgent;
   run.config.topicAgent = undefined;
   assert.equal(await run.operations.runRequestedRounds(), false);
@@ -1809,7 +1830,7 @@ test('content sessions preserve project materials and separate writer and review
   const source = artifacts.find(item => item.relativePath.endsWith('/files/sources/source.md'));
   assert.match(config.workspaces.readArtifact(source.id).content, /受控测试来源/);
   const before = Number(storage.db.prepare('SELECT count(*) AS n FROM department_calls').get().n);
-  await operations.topicRound('wechat', '2026-11-25');
+  await operations.topicRound('wechat');
   assert.equal(calls.filter(item => item.step === 'topics').length, 1, 'a replay reads the saved topic output');
   assert.equal(Number(storage.db.prepare('SELECT count(*) AS n FROM department_calls').get().n), before, 'a replay is not a new billable call');
   assert.equal(await operations.writeChosenDrafts(), false);
