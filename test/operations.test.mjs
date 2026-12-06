@@ -983,6 +983,41 @@ test('a round asked for while the department is busy runs after it instead of be
   assert.equal(run.operations.unconsumedReadings('wechat').length, 0, 'the link sent during the round is read too');
 });
 
+test('another link queues a fresh request when an owed round is already reading', async t => {
+  let release;
+  const run = await setup(t, { runAgent: async (_agent, prompt) => {
+    run.prompts.push(prompt);
+    if (run.prompts.length === 1) await new Promise(resolve => { release = resolve; });
+    return topics(promptRefs(prompt));
+  } });
+  const day = run.operations.today();
+  run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' });
+  const first = run.operations.requestTopicRound('wechat', day);
+  const running = run.operations.runRequestedRounds();
+  while (!release) await new Promise(resolve => setTimeout(resolve, 0));
+  run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/b' });
+  const second = run.operations.requestTopicRound('wechat', day);
+  release();
+  assert.equal(await running, true);
+  assert.notEqual(second.requestId, first.requestId);
+  run.clock.value += 6_000;
+  assert.equal(await run.operations.runRequestedRounds(), true);
+  assert.match(run.prompts[1], /mp\.weixin\.qq\.com\/s\/b/);
+  assert.doesNotMatch(run.prompts[1], /mp\.weixin\.qq\.com\/s\/a/);
+});
+
+test('a round recorded before input tracking leaves only late arrivals unread', async t => {
+  const run = await setup(t);
+  const day = '2026-11-25';
+  run.operations.pushSignals({ signals: [signal('1', day + 'T01:00:00Z')] });
+  assert.equal((await run.operations.topicRound('wechat', day)).status, 'recorded');
+  run.storage.db.exec('DELETE FROM topic_round_inputs');
+  assert.equal(run.operations.nextDay('wechat'), undefined, 'the upgrade does not replay the previous round');
+  run.clock.value += 60_000;
+  run.operations.pushSignals({ signals: [signal('2', day + 'T02:00:00Z')] });
+  assert.equal((await run.operations.topicRound('wechat', day)).items, 1);
+});
+
 test('two projects asking for topics at once each get their own round', async t => {
   const run = await setup(t);
   assert.equal(run.command('CreateProject', { title: '第二号', workspace: join(run.root, 'second') }, 'second').verdict, 'allow');

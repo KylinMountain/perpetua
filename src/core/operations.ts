@@ -924,10 +924,10 @@ export class Operations {
     const angle = input.angle ?? input.note ?? '按他给的链接写成一篇公众号文章，围绕他提到的重点';
     const draftId = 'draft-' + randomUUID();
     const directory = join(this.projectPath(input.projectId, String(project.workspace)), 'drafts', this.today() + '-owner-' + draftId.slice(-8));
-    const recorded = this.report(input.projectId, { kind: 'accepted', factKey: draftId, causationId: draftId, evidenceRefs: [draftId],
-      urgency: 'digest', summary: `${editor.employee.name ?? '编辑'}按你发来的 ${urls.length} 条链接开始写《${title}》，写完直接给你看。`.slice(0, 1000) });
-    if (recorded.status !== 'recorded') return { status: 'denied' as const, reason: 'report_conflict' };
-    this.governance.departmentTransaction(() => {
+    return this.governance.departmentTransaction(() => {
+      const recorded = this.report(input.projectId, { kind: 'accepted', factKey: draftId, causationId: draftId, evidenceRefs: [draftId],
+        urgency: 'digest', summary: `${editor.employee.name ?? '编辑'}接下了你发来的 ${urls.length} 条链接，写完《${title}》给你看。`.slice(0, 1000) });
+      if (recorded.status !== 'recorded') return { status: 'denied' as const, reason: 'report_conflict' };
       this.db.prepare(`INSERT INTO operations_owner_briefs(owner_id,draft_id,project_id,title,angle,urls,note,created_at)
         VALUES (?,?,?,?,?,?,?,?)`).run(this.ownerId, draftId, input.projectId, title, angle, JSON.stringify(urls),
         input.note ?? null, this.now());
@@ -936,8 +936,8 @@ export class Operations {
         .run(this.ownerId, input.projectId, draftId, recorded.reportId, directory, this.now());
       this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at) VALUES (?,?,'write','pending',?)`)
         .run(this.ownerId, draftId, this.now());
+      return { status: 'accepted' as const, draftId, title, links: urls.length, reportId: recorded.reportId };
     });
-    return { status: 'accepted' as const, draftId, title, links: urls.length, reportId: recorded.reportId };
   }
 
   /** The Owner's own date, the day a reading recorded now belongs to. */
@@ -956,28 +956,37 @@ export class Operations {
    * a link the Owner sends after today's round is still unread, so the day alone is never the consumption marker. */
   unconsumedReadings(projectId: string): (ReadingSignal & { day: string })[] {
     const timeZone = this.timeZone();
-    return (this.db.prepare(`SELECT s.sequence,s.source,s.action,s.url,s.title,s.text,s.occurred_at AS occurredAt
+    // Older rounds read the entire day and have no stored input list. Their receipt time bounds which readings
+    // were already available, leaving late arrivals eligible for another round.
+    const legacyRounds = new Map(this.db.prepare(`SELECT r.day,max(r.created_at) AS through FROM topic_rounds r
+      WHERE r.owner_id=? AND r.project_id=? AND NOT EXISTS (SELECT 1 FROM topic_round_inputs i
+        WHERE i.owner_id=r.owner_id AND i.report_id=r.report_id) GROUP BY r.day`).all(this.ownerId, projectId)
+      .map(row => [String(row.day), Number(row.through)]));
+    return (this.db.prepare(`SELECT s.sequence,s.source,s.action,s.url,s.title,s.text,s.occurred_at AS occurredAt,
+        s.received_at AS receivedAt
       FROM reading_signals s WHERE s.owner_id=? AND NOT EXISTS (SELECT 1 FROM topic_round_inputs i
         WHERE i.owner_id=s.owner_id AND i.project_id=? AND i.sequence=s.sequence)
       ORDER BY s.occurred_at,s.sequence`).all(this.ownerId, projectId))
       .map(row => ({ ref: 's' + row.sequence, source: String(row.source), action: String(row.action), url: String(row.url),
         title: row.title == null ? null : String(row.title), text: row.text == null ? null : String(row.text),
-        occurredAt: Number(row.occurredAt), day: localDay(Number(row.occurredAt), timeZone) }));
+        occurredAt: Number(row.occurredAt), day: localDay(Number(row.occurredAt), timeZone), receivedAt: Number(row.receivedAt) }))
+      .filter(row => row.receivedAt > (legacyRounds.get(row.day) ?? -Infinity))
+      .map(({ receivedAt, ...row }) => row);
   }
 
-  // The oldest day with readings this project has not proposed topics for, never today: the scheduled round reads
+  // The most recent day with unconsumed readings, never today: the scheduled round reads
   // complete days. A round asked for an explicit day, like the Owner's own link, reads that day.
   nextDay(projectId: string): string | undefined {
     const today = this.today();
     return this.unconsumedReadings(projectId).map(item => item.day).filter(day => day < today).sort().at(-1);
   }
 
-  /** The durable request for a topic round. Asking again while one is owed returns the same request. */
+  /** A pending request can include new readings. A running round has already frozen its input. */
   requestTopicRound(projectId: string, day?: string) {
     if (!this.db.prepare('SELECT 1 FROM projects WHERE owner_id=? AND id=?').get(this.ownerId, projectId))
       return { status: 'denied' as const, reason: 'unknown_project' };
     const owed = this.db.prepare(`SELECT request_id FROM topic_round_requests WHERE owner_id=? AND project_id=?
-      AND state IN ('pending','running') AND coalesce(day,'')=? ORDER BY created_at,rowid LIMIT 1`)
+      AND state='pending' AND coalesce(day,'')=? ORDER BY created_at,rowid LIMIT 1`)
       .get(this.ownerId, projectId, day ?? '') as { request_id: string } | undefined;
     if (owed) return { status: 'accepted' as const, requestId: String(owed.request_id), queued: false as const };
     const requestId = 'topics-' + randomUUID();
@@ -1308,7 +1317,10 @@ export class Operations {
           invoke: (turn, record) => (this.config.runAgent ?? runTopicAgent)(agent, fullPrompt, signal, record,
             { ...turn, ...this.desktopLabels(projectId, '选题：' + when) }),
         });
-      } catch (error) { failure = String((error as Error).message ?? error).slice(0, 180); }
+      } catch (error) {
+        if (isDepartmentUnavailable(error)) return { status: 'unavailable' as const };
+        failure = String((error as Error).message ?? error).slice(0, 180);
+      }
       const parsed = text === undefined ? undefined : parseTopics(text, items);
       if (!parsed) {
         const blocked = this.report(projectId, { factKey, causationId: 'topic-round-' + batch, kind: 'blocked', urgency: 'digest',
@@ -1320,27 +1332,29 @@ export class Operations {
       const label = employee.name+'（'+agentNames[agent.kind]+'）';
       const unread = parsed.unread.length ? `，其中 ${parsed.unread.length} 条没读到正文` : '';
       const now = this.now();
-      const recorded = this.report(projectId, {
-        factKey, causationId: 'topic-round-' + batch, kind: 'decision', urgency: 'now',
-        summary: (`公众号选题 · ${when}：${label} 读了你当天收录的 ${items.length} 条${unread}，列了 ${parsed.topics.length} 个候选，推荐`
-          + parsed.topics.filter(topic => topic.recommended).map(topic => `「${topic.title}」`).join('') + '，选一个就开始写稿。'
-          + (parsed.skipped.length ? `没写成候选的 ${parsed.skipped.length} 条：` + parsed.skipped.map(item => `${titles.get(item.ref) ?? item.ref}（${item.reason}）`).join('；') : '')).slice(0, 1000),
-        evidenceRefs: [...new Set([...reviews.map(r => r.draftId), ...parsed.topics.flatMap(topic => topic.basis)])].slice(0, 16),
-        decision: {
-          options: parsed.topics.map((topic, index) => ({ id: `topic-${index + 1}`, label: topic.title.slice(0, 160),
-            cost: (topic.recommended ? '推荐 · ' : '') + `依据 ${topic.basis.length} 条收录`, consequence: topic.angle.slice(0, 1000) })),
-          recommendedOptionId: `topic-${parsed.topics.findIndex(topic => topic.recommended) + 1}`, expiresAt: now + 24 * 3_600_000, safeDefault: 'defer',
-        },
+      return this.governance.departmentTransaction(() => {
+        const recorded = this.report(projectId, {
+          factKey, causationId: 'topic-round-' + batch, kind: 'decision', urgency: 'now',
+          summary: (`公众号选题 · ${when}：${label} 读了你当天收录的 ${items.length} 条${unread}，列了 ${parsed.topics.length} 个候选，推荐`
+            + parsed.topics.filter(topic => topic.recommended).map(topic => `「${topic.title}」`).join('') + '，选一个就开始写稿。'
+            + (parsed.skipped.length ? `没写成候选的 ${parsed.skipped.length} 条：` + parsed.skipped.map(item => `${titles.get(item.ref) ?? item.ref}（${item.reason}）`).join('；') : '')).slice(0, 1000),
+          evidenceRefs: [...new Set([...reviews.map(r => r.draftId), ...parsed.topics.flatMap(topic => topic.basis)])].slice(0, 16),
+          decision: {
+            options: parsed.topics.map((topic, index) => ({ id: `topic-${index + 1}`, label: topic.title.slice(0, 160),
+              cost: (topic.recommended ? '推荐 · ' : '') + `依据 ${topic.basis.length} 条收录`, consequence: topic.angle.slice(0, 1000) })),
+            recommendedOptionId: `topic-${parsed.topics.findIndex(topic => topic.recommended) + 1}`, expiresAt: now + 24 * 3_600_000, safeDefault: 'defer',
+          },
+        });
+        if (recorded.status === 'recorded') {
+          this.db.prepare('INSERT INTO topic_rounds VALUES (?,?,?,?,?,?,?)').run(this.ownerId, projectId, recorded.reportId, when, agent.kind,
+            JSON.stringify(parsed.topics.map(topic => ({ ...topic, urls: topic.basis.map(ref => urls.get(ref)) }))), now);
+          // The batch is what was read, not the day: the readings it used are never offered to this project again.
+          const consumed = this.db.prepare('INSERT OR IGNORE INTO topic_round_inputs(owner_id,project_id,report_id,sequence,created_at) VALUES (?,?,?,?,?)');
+          for (const item of items) consumed.run(this.ownerId, projectId, recorded.reportId, Number(item.ref.slice(1)), now);
+          if (actionId) this.db.prepare('UPDATE operations_channel_actions SET report_id=? WHERE owner_id=? AND action_id=?').run(recorded.reportId,this.ownerId,actionId);
+        }
+        return { status: recorded.status, day: when, taskRef, items: items.length, topics: parsed.topics, skipped: parsed.skipped, unread: parsed.unread, report: recorded };
       });
-      if (recorded.status === 'recorded') {
-        this.db.prepare('INSERT INTO topic_rounds VALUES (?,?,?,?,?,?,?)').run(this.ownerId, projectId, recorded.reportId, when, agent.kind,
-          JSON.stringify(parsed.topics.map(topic => ({ ...topic, urls: topic.basis.map(ref => urls.get(ref)) }))), now);
-        // The batch is what was read, not the day: the readings it used are never offered to this project again.
-        const consumed = this.db.prepare('INSERT OR IGNORE INTO topic_round_inputs(owner_id,project_id,report_id,sequence,created_at) VALUES (?,?,?,?,?)');
-        for (const item of items) consumed.run(this.ownerId, projectId, recorded.reportId, Number(item.ref.slice(1)), now);
-        if (actionId) this.db.prepare('UPDATE operations_channel_actions SET report_id=? WHERE owner_id=? AND action_id=?').run(recorded.reportId,this.ownerId,actionId);
-      }
-      return { status: recorded.status, day: when, taskRef, items: items.length, topics: parsed.topics, skipped: parsed.skipped, unread: parsed.unread, report: recorded };
     } finally {
       this.roundBusy = false;
     }
@@ -1357,13 +1371,16 @@ export class Operations {
     const minute = localMinute(now, timeZone);
     const due = this.db.prepare(`SELECT project_id FROM operations_schedules WHERE owner_id=? AND job='wechat_topics'
       AND minute<=? AND (last_run_day IS NULL OR last_run_day<>?)`).all(this.ownerId, minute, today);
+    let ran = false;
     for (const row of due) {
       const projectId = String(row.project_id);
+      const result = await this.topicRound(projectId, undefined, signal);
+      if (result.status === 'busy' || result.status === 'unavailable') continue;
       this.db.prepare("UPDATE operations_schedules SET last_run_day=? WHERE owner_id=? AND project_id=? AND job='wechat_topics'")
         .run(today, this.ownerId, projectId);
-      await this.topicRound(projectId, undefined, signal);
+      ran = true;
     }
-    return due.length > 0;
+    return ran;
   }
 
   private nextChoice(): DraftRow | undefined {
