@@ -16,6 +16,7 @@ import { budgetExposure, departmentCall, isDepartmentUnavailable, type CheckQuot
 import { secretarySchedule } from './secretary.js';
 import { setLocalPlacementState } from './local-placement.js';
 import { ideaIssueStatus, type IssueStatusView } from './issue-status.js';
+import { dshSessionLastReply, dshSessionRunning, stopDshSession } from './dsh-desktop.js';
 
 const natural = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const positive = natural.min(1);
@@ -90,7 +91,23 @@ export type ResearchAgentRun = (agent: Agent, prompt: string, signal?: AbortSign
 export type IdeaExplorationConfig = {
   now?: () => number; agentFor?: (preferred?: AgentKind) => Agent | undefined; runAgent?: ResearchAgentRun;
   checkQuota?: CheckQuota; prototype?: PrototypeBridge; leaseMs?: number; workspaces?: WorkspaceRegistry;
+  /** Asks DSH whether a session still works on a turn; undefined when it cannot tell. Injected in tests. */
+  dshTurnRunning?: (nativeSessionId: string) => Promise<boolean | undefined>;
+  /** The final reply of an idle DSH session, and a stop for one that ran past any limit. Injected in tests. */
+  dshLastReply?: (nativeSessionId: string) => Promise<string | undefined>;
+  dshStop?: (nativeSessionId: string) => Promise<boolean>;
+  /** Run research turns beside the observer loop instead of inside it, so one long turn does not hold up the rest
+   * of the lab. The daemon sets this; tests await each turn inside tick. */
+  backgroundTurns?: boolean;
 };
+// A research turn may run this long. Deeper research in DSH often takes more than ten minutes; at the limit DSH is
+// asked to stop the turn and confirm it stopped, and only then is the call itself given up, a little later.
+export const researchTurnMs = 60 * 60_000;
+const researchGraceMs = 2 * 60_000;
+// A research turn whose end was missed (a DSH turn past the wait, a restarted daemon) is checked by the lab itself,
+// never by the 老板: an idle DSH session has stopped, and so has any turn older than every research timeout.
+const staleTurnMs = 90 * 60_000;
+const selfCheckEveryMs = 60_000;
 type IdeaRow = { owner_id: string; id: string; text: string; version: number; state: string; source_key: string | null;
   proposed_project_id: string; converted_project_id: string | null; latest_report_id: string | null;
   parked_until: number | null; parked_condition: string | null; parked_evidence_generation: number; evidence_generation: number };
@@ -117,7 +134,7 @@ export type IdeaDecisionResult = { status: 'decided'; ideaId: string; state: str
 /** Real research uses a fresh, read-only invocation. No prior private project session is inherited. */
 export const runResearchAgent: ResearchAgentRun = async (agent, prompt, signal, record, turn) => {
   const cwd = turn?.cwd ?? await mkdtemp(join(tmpdir(), 'perpetua-research-'));
-  return (await runAgentSession({ agent, mode: 'research', cwd, prompt, signal, record, turn, timeoutMs: 10 * 60_000 }))?.text;
+  return (await runAgentSession({ agent, mode: 'research', cwd, prompt, signal, record, turn, timeoutMs: researchTurnMs }))?.text;
 };
 
 /** The DSH app shows all of the lab's research under one workspace, each idea as its own titled session. */
@@ -429,6 +446,7 @@ export class IdeaExploration {
   async tick(signal?: AbortSignal): Promise<boolean> {
     if (signal?.aborted) return false;
     if (this.recoverSavedOutputs()) return true;
+    if (await this.checkUnknownAttempts(signal)) return true;
     const now = this.now();
     let changed = this.transaction(() => {
       let changed = false;
@@ -479,7 +497,13 @@ export class IdeaExploration {
       if (attempt.stage === 'prototype' && !this.config.prototype) { this.transaction(() => this.wait(run, 'prototype_bridge_unavailable')); continue; }
       if (!this.transaction(() => this.claim(run, attempt))) continue;
       if (attempt.stage === 'prototype') await this.launchPrototype(run, attempt, signal);
-      else await this.executeText(run, attempt, agent!, employee, signal);
+      else if (this.config.backgroundTurns) {
+        // The turn may run an hour; the lab keeps checking other ideas meanwhile. Capacity bounds how many run at once.
+        const turn: Promise<unknown> = this.executeText(run, attempt, agent!, employee, signal)
+          .catch(error => console.error('Lab research turn failed:', (error as Error).message))
+          .finally(() => this.turns.delete(turn));
+        this.turns.add(turn);
+      } else await this.executeText(run, attempt, agent!, employee, signal);
       return true;
     }
     return changed;
@@ -546,11 +570,16 @@ export class IdeaExploration {
   }
   private async executeText(run: Run, attempt: Attempt, agent: Agent, employee: unknown, stopping?: AbortSignal) {
     const controller = new AbortController(); this.controllers.set(attempt.dispatch_id, controller);
-    const timeout = AbortSignal.timeout(Math.max(1, Math.min(10 * 60_000, run.deadline - this.now())));
+    const timeout = AbortSignal.timeout(Math.max(1, Math.min(researchTurnMs + researchGraceMs, run.deadline - this.now())));
     const signal = AbortSignal.any([controller.signal, timeout, ...(stopping ? [stopping] : [])]);
+    const leaseMs = this.config.leaseMs ?? 15 * 60_000;
+    let renewedAt = this.now();
     const watch = setInterval(() => {
       const current = this.run(run.owner_id, run.id), row = this.db.prepare('SELECT stop_requested_at FROM dispatches WHERE id=?').get(attempt.dispatch_id);
-      if (!current || !this.isCurrent(current) || current.version !== attempt.generation || row?.stop_requested_at !== null) controller.abort();
+      if (!current || !this.isCurrent(current) || current.version !== attempt.generation || row?.stop_requested_at !== null) { controller.abort(); return; }
+      // A turn may outlast its first lease; keep it held while this call still waits on it, or recovery would
+      // take a running turn for a lost one.
+      if (this.now() - renewedAt >= leaseMs / 3) { renewedAt = this.now(); this.renewLease(run, attempt); }
     }, 1000);
     watch.unref();
     let launched = false;
@@ -607,6 +636,10 @@ export class IdeaExploration {
       });
     } finally { clearInterval(watch); this.controllers.delete(attempt.dispatch_id); }
   }
+  private renewLease(run: Run, attempt: Attempt) {
+    this.db.prepare(`UPDATE dispatches SET lease_expires_at=? WHERE id=? AND state IN('claimed','running') AND lease_owner=?`)
+      .run(Math.min(run.deadline, this.now() + (this.config.leaseMs ?? 15 * 60_000)), attempt.dispatch_id, this.leaseOwner);
+  }
   private completeAttempt(run: Run, attempt: Attempt, usedUnits: number, success: boolean) {
     const current = this.db.prepare('SELECT d.state,a.output FROM dispatches d JOIN idea_exploration_attempts a ON a.dispatch_id=d.id WHERE d.id=?').get(attempt.dispatch_id);
     if (current?.state === 'unknown') {
@@ -624,6 +657,85 @@ export class IdeaExploration {
     this.db.prepare('UPDATE idea_exploration_attempts SET finished_at=? WHERE id=?').run(this.now(), attempt.id);
     setLocalPlacementState(this.db, { ownerId: run.owner_id, projectId: run.project_id }, attempt.dispatch_id, 'released', this.now());
     return true;
+  }
+  private selfCheckedAt = new Map<string, number>();
+  private turns = new Set<Promise<unknown>>();
+  /** Research whose outcome is unknown: the lab checks whether that turn stopped. A DSH turn that finished after
+   * the call stopped waiting keeps its reply as the result; any other stopped turn is settled and the research goes
+   * on (the same path the 老板's confirmation takes). A turn still running is left alone, and one still running past
+   * any research limit is asked to stop. Every owner's lab runs on this one observer, as the rest of tick does. */
+  private async checkUnknownAttempts(signal?: AbortSignal): Promise<boolean> {
+    // Chosen by the unknown dispatch, not the run's wait reason: restart recovery marks a turn that was running
+    // unknown without touching the run.
+    const runs = this.db.prepare(`SELECT DISTINCT x.* FROM idea_explorations x
+      JOIN idea_exploration_attempts a ON a.exploration_id=x.id JOIN dispatches d ON d.id=a.dispatch_id
+      WHERE d.state='unknown' AND a.stage<>'prototype' AND x.stopped_at IS NULL AND x.finished_at IS NULL`).all() as unknown as Run[];
+    let changed = false;
+    for (const run of runs) {
+      for (const attempt of this.attempts(run).filter(item => item.state === 'unknown' && item.stage !== 'prototype')) {
+        if (signal?.aborted) return changed;
+        if (this.controllers.has(attempt.dispatch_id) || this.now() - (this.selfCheckedAt.get(attempt.id) ?? -Infinity) < selfCheckEveryMs) continue;
+        this.selfCheckedAt.set(attempt.id, this.now());
+        const stopped = await this.attemptStopped(attempt);
+        if (!stopped) continue;
+        if (stopped.idleSession) {
+          const reply = await (this.config.dshLastReply ?? dshSessionLastReply)(stopped.idleSession).catch(() => undefined);
+          if (reply !== undefined && this.harvest(run, attempt, reply)) {
+            this.selfCheckedAt.delete(attempt.id);
+            this.transaction(() => this.event(run, 'idea.execution_self_checked', { attemptId: attempt.id, evidence: 'dsh_reply_kept' }));
+            changed = true; continue;
+          }
+        }
+        const reserved = Number(this.db.prepare('SELECT amount FROM reservations WHERE dispatch_id=?').get(attempt.dispatch_id)?.amount ?? 0);
+        const result = this.reconcile(run.owner_id, { ideaId: run.idea_id, attemptId: attempt.id, processStopped: true,
+          evidenceDigest: digest(['lab-self-check', attempt.id, stopped.evidence]), usedUnits: Math.min(1, reserved) });
+        if (result.status !== 'reconciled') continue;
+        this.selfCheckedAt.delete(attempt.id);
+        this.transaction(() => this.event(run, 'idea.execution_self_checked', { attemptId: attempt.id, evidence: stopped.evidence }));
+        changed = true;
+      }
+    }
+    return changed;
+  }
+  private async attemptStopped(attempt: Attempt): Promise<{ evidence: string; idleSession?: string } | undefined> {
+    const session = this.config.workspaces?.sessionForOperation(attempt.operation_id);
+    const use = session?.uses.find(item => item.operationId === attempt.operation_id);
+    const started = use?.launchedAt ?? attempt.started_at;
+    const stale = started !== null && this.now() - started >= staleTurnMs;
+    if (session?.backend === 'dsh' && session.nativeSessionId) {
+      const running = await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId).catch(() => undefined);
+      if (running === false) return { evidence: 'dsh_session_idle', idleSession: session.nativeSessionId };
+      if (running === true) {
+        // Still working long past any research turn: stop it, and a later check finds it idle.
+        if (stale) await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
+        return;
+      }
+    }
+    return stale ? { evidence: 'older_than_any_research_turn' } : undefined;
+  }
+  /** Keep the final reply of a DSH turn that finished after the call stopped waiting, instead of running the
+   * research again. Only a report of this turn counts: a reply that is not a research report, or one an earlier
+   * attempt already returned, settles nothing. */
+  private harvest(run: Run, attempt: Attempt, output: string): boolean {
+    if (!researchReportSchema.safeParse(jsonObject(output)).success) return false;
+    if (this.attempts(run).some(item => item.id !== attempt.id && item.output === output)) return false;
+    try { this.preserveReport(run, attempt, output); } catch { return false; }
+    const registry = this.config.workspaces;
+    const session = registry?.ownerId === run.owner_id ? registry.sessionForOperation(attempt.operation_id) : undefined;
+    const use = session?.uses.find(item => item.operationId === attempt.operation_id);
+    return this.transaction(() => {
+      if (session && use && ['launching', 'unknown'].includes(use.state)) {
+        const result = registry!.reconcileSession(session.sessionRef, { operationId: attempt.operation_id, processStopped: true,
+          evidence: 'The DSH session went idle; its final reply is attempt ' + attempt.id + "'s result" });
+        if (result.status === 'denied') return false;
+      }
+      if (!this.db.prepare('UPDATE idea_exploration_attempts SET output=?,finished_at=? WHERE id=? AND output IS NULL')
+        .run(output, this.now(), attempt.id).changes) return false;
+      const current = this.run(run.owner_id, run.id)!;
+      if (!this.isCurrent(current) || current.version !== attempt.generation) this.finishLate(run, attempt, 1);
+      else this.receiveResearch(current, attempt, output);
+      return true;
+    });
   }
   private unknown(run: Run, attempt: Attempt, reason: string) {
     const changed = this.db.prepare("UPDATE dispatches SET state='unknown',lease_owner=NULL,lease_expires_at=NULL WHERE id=? AND state='running'").run(attempt.dispatch_id).changes;

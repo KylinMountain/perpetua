@@ -34,7 +34,10 @@ async function fixture(t, extra = {}) {
     const team = new EmployeeTeam(state.storage.db, 'owner', now); team.initializeDefaults();
     state.registry = state.workspaceRegistry ? new WorkspaceRegistry(state.storage.db, 'owner', { dataDirectory: join(directory, 'data'), now }) : undefined;
     const lab = new IdeaExploration(state.storage.db, g, { now, leaseMs: 10_000,
-      agentFor: kind => ({ kind: kind ?? 'codex', bin: 'fixture-' + (kind ?? 'codex') }),
+      agentFor: kind => ({ kind: state.forceKind ?? kind ?? 'codex', bin: 'fixture-' + (state.forceKind ?? kind ?? 'codex') }),
+      dshTurnRunning: async id => state.dshRunning?.(id),
+      dshLastReply: async id => state.dshLastReply?.(id), dshStop: async id => state.dshStop?.(id) ?? false,
+      backgroundTurns: state.backgroundTurns,
       checkQuota: kind => state.quota(kind), prototype: state.prototype,
       workspaces: state.registry,
       runAgent: async (...args) => { state.calls.push({ kind: args[0].kind, prompt: args[1] }); return state.agent(...args); } });
@@ -591,6 +594,156 @@ test('reconciled unknown native research releases exactly its own session writer
   await restarted.lab.tick(); await restarted.lab.tick();
   assert.equal(count, 2, 'research retries once and nothing reviews it');
   assert.equal(restarted.lab.detail('owner', 'native-recovery').status, 'in_review');
+});
+
+test('the lab checks for itself that a DSH research turn whose end was missed has stopped, then goes on', async t => {
+  let count = 0;
+  const probes = [];
+  const { lab, state, start } = await fixture(t, { workspaceRegistry: true, forceKind: 'dsh',
+    agent: async (agent, prompt, _signal, _record, turn) => {
+      count++;
+      researchNativeReceipt(agent, turn, 'self-check-native-' + count);
+      return count === 1 ? undefined : JSON.stringify(report);
+    },
+  });
+  start('self-check', { maxAttempts: 4, deadline: state.at + 4 * 3600_000, reviewAt: state.at + 3 * 3600_000 });
+  await lab.tick();
+  assert.equal(lab.detail('owner', 'self-check').status, 'blocked');
+  let running = true;
+  state.dshRunning = id => { probes.push(id); return running; };
+  assert.equal(await lab.tick(), false, 'still running in DSH: left alone');
+  assert.deepEqual(probes, ['self-check-native-1']);
+  assert.equal(await lab.tick(), false); assert.equal(probes.length, 1, 'asked at most once a minute');
+  running = false; state.at += 61_000;
+  assert.equal(await lab.tick(), true, 'idle in DSH: settled without asking the 老板');
+  const old = lab.detail('owner', 'self-check').sessions.find(item => item.nativeSessionId === 'self-check-native-1');
+  assert.equal(old.uses[0].state, 'finished');
+  await lab.tick(); await lab.tick();
+  assert.equal(count, 2, 'the research goes on once');
+  assert.equal(lab.detail('owner', 'self-check').status, 'in_review');
+});
+
+test('a research turn older than any turn may run is taken as stopped when nothing can be asked', async t => {
+  let count = 0;
+  const { lab, state, start } = await fixture(t, { workspaceRegistry: true,
+    agent: async (agent, prompt, _signal, _record, turn) => {
+      count++;
+      researchNativeReceipt(agent, turn, 'stale-native-' + count);
+      return count === 1 ? undefined : JSON.stringify(report);
+    },
+  });
+  start('stale-turn', { maxAttempts: 4, deadline: state.at + 4 * 3600_000, reviewAt: state.at + 3 * 3600_000 });
+  await lab.tick();
+  assert.equal(await lab.tick(), false, 'a codex turn of a minute ago may still run');
+  state.at += 91 * 60_000;
+  assert.equal(await lab.tick(), true);
+  await lab.tick(); await lab.tick();
+  assert.equal(count, 2);
+});
+
+test('research a restart found running is checked by the lab too, though the run carries no wait reason', async t => {
+  let count = 0;
+  const { lab, state, start, reopen } = await fixture(t, { agent: async () => { count++; return JSON.stringify(report); } });
+  start('restarted', { maxAttempts: 4, deadline: state.at + 4 * 3600_000, reviewAt: state.at + 3 * 3600_000 });
+  // The daemon stopped mid-turn: the dispatch was running and the run waits on nothing.
+  const db = state.storage.db;
+  const attempt = db.prepare('SELECT a.id,a.dispatch_id,a.task_id FROM idea_exploration_attempts a').get();
+  db.prepare("UPDATE dispatches SET state='claimed',lease_owner='old-daemon',lease_epoch=lease_epoch+1,lease_expires_at=? WHERE id=?")
+    .run(state.at + 600_000, attempt.dispatch_id);
+  db.prepare("UPDATE dispatches SET state='running',launch_committed_at=? WHERE id=?").run(state.at, attempt.dispatch_id);
+  db.prepare("UPDATE tasks SET state='running' WHERE id=?").run(attempt.task_id);
+  db.prepare('UPDATE idea_exploration_attempts SET started_at=? WHERE id=?').run(state.at, attempt.id);
+  const restarted = await reopen();
+  assert.equal(state.storage.db.prepare('SELECT state FROM dispatches WHERE id=?').get(attempt.dispatch_id).state, 'unknown');
+  assert.equal(state.storage.db.prepare('SELECT wait_reason FROM idea_explorations').get().wait_reason, null);
+  assert.equal(await restarted.lab.tick(), false, 'a turn of a moment ago may still run');
+  state.at += 91 * 60_000;
+  assert.equal(await restarted.lab.tick(), true, 'older than any research turn: settled without asking');
+  await restarted.lab.tick(); await restarted.lab.tick();
+  assert.equal(count, 1, 'the research went on once');
+  assert.equal(restarted.lab.detail('owner', 'restarted').status, 'in_review');
+});
+
+test('a DSH research turn that finished after the call stopped waiting keeps its reply instead of running again', async t => {
+  let count = 0;
+  const { lab, state, start } = await fixture(t, { workspaceRegistry: true, forceKind: 'dsh',
+    agent: async (agent, prompt, _signal, _record, turn) => {
+      count++; researchNativeReceipt(agent, turn, 'late-native-' + count); return undefined;
+    },
+  });
+  start('late-reply', { maxAttempts: 4, deadline: state.at + 4 * 3600_000, reviewAt: state.at + 3 * 3600_000 });
+  await lab.tick();
+  assert.equal(lab.detail('owner', 'late-reply').status, 'blocked');
+  state.dshRunning = () => false;
+  const asked = [];
+  state.dshLastReply = id => { asked.push(id); return asked.length === 1 ? 'not a report' : JSON.stringify(report); };
+  assert.equal(await lab.tick(), true, 'a reply that is not a report settles the turn as stopped');
+  assert.deepEqual(asked, ['late-native-1']);
+  await lab.tick();
+  assert.equal(count, 2, 'research went on once');
+  state.at += 61_000;
+  assert.equal(await lab.tick(), true);
+  assert.deepEqual(asked, ['late-native-1', 'late-native-1'], 'the research resumed the same DSH session');
+  assert.equal(count, 2, 'the late reply is kept; the research is not run a third time');
+  assert.equal(lab.detail('owner', 'late-reply').status, 'in_review');
+  assert.equal(lab.detail('owner', 'late-reply').reports.length, 1);
+  const kept = state.storage.db.prepare("SELECT payload FROM outbox WHERE type='idea.execution_self_checked' ORDER BY rowid").all()
+    .map(row => JSON.parse(row.payload).evidence);
+  assert.deepEqual(kept, ['dsh_session_idle', 'dsh_reply_kept']);
+});
+
+test('a DSH research turn still running past any research limit is asked to stop, then settled once idle', async t => {
+  let count = 0;
+  const { lab, state, start } = await fixture(t, { workspaceRegistry: true, forceKind: 'dsh',
+    agent: async (agent, prompt, _signal, _record, turn) => {
+      count++; researchNativeReceipt(agent, turn, 'stuck-native-' + count);
+      return count === 1 ? undefined : JSON.stringify(report);
+    },
+  });
+  start('stuck', { maxAttempts: 4, deadline: state.at + 4 * 3600_000, reviewAt: state.at + 3 * 3600_000 });
+  await lab.tick();
+  let running = true; const stops = [];
+  state.dshRunning = () => running; state.dshStop = id => { stops.push(id); running = false; return true; };
+  assert.equal(await lab.tick(), false); assert.deepEqual(stops, [], 'a turn within its limit is left alone');
+  state.at += 91 * 60_000;
+  assert.equal(await lab.tick(), false); assert.deepEqual(stops, ['stuck-native-1']);
+  state.at += 61_000;
+  assert.equal(await lab.tick(), true, 'stopped and idle: settled');
+  await lab.tick(); await lab.tick();
+  assert.equal(count, 2);
+});
+
+test('a research turn keeps its dispatch lease while the call still waits on it', async t => {
+  let release;
+  const { lab, state, start } = await fixture(t, {
+    agent: () => new Promise(resolve => { release = () => resolve(JSON.stringify(report)); }),
+  });
+  start('long-turn', { deadline: state.at + 4 * 3600_000, reviewAt: state.at + 3 * 3600_000 });
+  const ticking = lab.tick();
+  while (!release) await new Promise(resolve => setTimeout(resolve, 10));
+  const lease = () => state.storage.db.prepare("SELECT d.state,d.lease_expires_at AS at FROM dispatches d JOIN idea_exploration_attempts a ON a.dispatch_id=d.id").get();
+  const first = lease().at;
+  state.at += 5_000;
+  await new Promise(resolve => setTimeout(resolve, 1_200));
+  assert.equal(lease().state, 'running');
+  assert.equal(lease().at, state.at + 10_000, 'the lease is renewed before it runs out');
+  assert.ok(lease().at > first);
+  release(); assert.equal(await ticking, true);
+  assert.equal(lab.detail('owner', 'long-turn').status, 'in_review');
+});
+
+test('with background turns one long research turn does not hold up the lab', async t => {
+  let release;
+  const { lab, state, start } = await fixture(t, { backgroundTurns: true,
+    agent: () => new Promise(resolve => { release = () => resolve(JSON.stringify(report)); }),
+  });
+  start('background', { deadline: state.at + 4 * 3600_000, reviewAt: state.at + 3 * 3600_000 });
+  assert.equal(await lab.tick(), true, 'the turn starts and tick returns');
+  while (!release) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(await lab.tick(), false, 'the lab goes on checking while the turn runs');
+  release();
+  for (let i = 0; i < 100 && lab.detail('owner', 'background').status !== 'in_review'; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(lab.detail('owner', 'background').status, 'in_review');
 });
 
 test('parking a concluded idea leaves its finished exploration and conclusion report untouched', async t => {

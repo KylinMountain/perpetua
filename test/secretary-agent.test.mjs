@@ -203,20 +203,26 @@ test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven 
 });
 
 test('a stuck draft is picked back up from what was already written', async t => {
-  const retried = [];
-  const operations = { retryDraft: (draftId, checked) => { retried.push([draftId, checked]); return draftId === 'draft-1'; } };
+  const retried = [], asked = [];
+  const operations = { retryDraft: (draftId, checked, evidence) => { retried.push([draftId, checked, evidence]); return draftId.startsWith('draft-'); },
+    draftTurnsStopped: async draftId => { asked.push(draftId); return draftId === 'draft-2' ? { stopped: true }
+      : { stopped: false, why: draftId === 'gone' ? '上一轮还在 DSH 里跑，跑完运营部会接着走。' : undefined }; } };
   const { secretary, replies } = await setup(t, { operations });
   const outputs = [];
-  secretary.say('我看过了，写稿已经停了，接着走吧');
+  secretary.say('那篇卡住的接着走吧');
   replies.push(async tool => {
-    outputs.push(await tool('retry-draft', 'draft-1'), await tool('retry-draft', 'gone'), await tool('retry-draft', 'draft-1', '--checked'));
+    outputs.push(await tool('retry-draft', 'draft-1'), await tool('retry-draft', 'gone'), await tool('retry-draft', 'draft-2'),
+      await tool('retry-draft', 'draft-3', '--checked'));
     return '稿子写好了，已经接着去审稿了。';
   });
   await secretary.answerNext();
-  assert.deepEqual(outputs.map(item => item.code), [0, 1, 0]);
+  assert.deepEqual(outputs.map(item => item.code), [0, 1, 0, 0]);
   assert.match(outputs[0].out, /直接去审稿/);
-  assert.match(outputs[1].out, /--checked/);
-  assert.deepEqual(retried, [['draft-1', false], ['gone', false], ['draft-1', true]], 'only an explicit --checked closes an unconfirmed writer');
+  assert.match(outputs[1].out, /还在 DSH 里跑/, 'he hears why it cannot go on yet');
+  assert.deepEqual(retried.map(item => item.slice(0, 2)), [['draft-1', false], ['gone', false], ['draft-2', true], ['draft-3', true]],
+    'the department checks for itself whether the last writer turn stopped; the 老板 is not asked');
+  assert.deepEqual(asked, ['draft-1', 'gone', 'draft-2'], 'his own word that it stopped needs no check');
+  assert.match(retried[2][2], /运营部自己核对/);
 });
 
 test('the Owner asks for a revision in his own words and the writer gets them', async t => {

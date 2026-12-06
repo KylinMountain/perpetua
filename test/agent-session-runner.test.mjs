@@ -190,12 +190,19 @@ test('a department DSH turn resumes its session in the running Desktop app inste
   await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'},'the headless CLI is not started beside the Desktop app');
 });
 
-test('independent review of a DSH reviewer stays on the CLI, whose read-only flags the Desktop cannot enforce',async t=>{
+test('independent review of a DSH reviewer runs in the open DSH app as a new titled session, and on the CLI without it',async t=>{
   const {cwd}=await fixture(t,'desktop-review');
   const bin=await fakeCli(cwd,"process.stdout.write(JSON.stringify({type:'final',sessionId:'session-review',reason:{kind:'completed'},text:'ok'})+'\\n');");
-  let connections=0;
-  await runAgentSession({agent:{kind:'dsh',bin},mode:'review',cwd,prompt:'Review.',connectDesktop:async()=>{connections++;return undefined;}});
-  assert.equal(connections,0);
+  const created=[],renames=[];
+  const desktop={workspaceFor:async()=> 'wechat-workspace',create:async target=>{created.push(target);return 'review-session';},
+    rename:async(target,title)=>{renames.push([target,title]);},prompt:async sessionId=>({sessionId,text:'审稿报告'})};
+  const result=await runAgentSession({agent:{kind:'dsh',bin},mode:'review',cwd,prompt:'Review.',connectDesktop:async()=>desktop,
+    turn:{sessionId:null,title:'审稿：AI 写完代码之后'}});
+  assert.deepEqual([result.text,result.sessionId],['审稿报告','review-session']);
+  assert.deepEqual(created,[{workspaceId:'wechat-workspace'}],'always a new session');
+  assert.deepEqual(renames,[[{sessionId:'review-session'},'审稿：AI 写完代码之后']]);
+  await assert.rejects(stat(join(cwd,'invocation.json')),'the CLI was not used');
+  await runAgentSession({agent:{kind:'dsh',bin},mode:'review',cwd,prompt:'Review.',connectDesktop:async()=>undefined});
   await stat(join(cwd,'invocation.json'));
 });
 
