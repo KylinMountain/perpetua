@@ -267,7 +267,7 @@ async function start(path: string, port: number, ownerId: string, token: string,
         if (job) delivery.cancel({ reportId, attempt: Number(job.attempt), note: reason });
       },
     };
-    const exploration = new IdeaExploration(storage.db,governance,{ workspaces:workspaceRegistry, checkQuota, agentFor: preferred => agents.agentFor('lab',preferred), prototype });
+    const exploration = new IdeaExploration(storage.db,governance,{ workspaces:workspaceRegistry, checkQuota, agentFor: preferred => agents.agentFor('lab',preferred), prototype, backgroundTurns:true });
     const hosts = new HostRegistry(storage.db, ownerId, { sshConfigPath: process.env.PERPETUA_SSH_CONFIG || undefined });
     const secretary = new SecretaryAgent(storage.db, governance, ownerId, { workspaces:workspaceRegistry, checkQuota, agent: () => {
       const assigned=new EmployeeTeam(storage!.db,ownerId).resolveRecipient({role:'secretary'});

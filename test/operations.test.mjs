@@ -60,12 +60,13 @@ async function setup(t, options = {}) {
   const writes = [];
   const reviews = [];
   const config = {
-    topicAgent: { kind: 'claude', bin: '/fixture/claude' }, writer: options.writer === null ? undefined : { kind: 'claude', bin: '/fixture/claude' }, now,
-    reviewer: options.reviewer === null ? undefined : { kind: 'codex', bin: '/fixture/codex' }, 
+    topicAgent: { kind: 'claude', bin: '/fixture/claude' }, writer: options.writer === null ? undefined : options.writer ?? { kind: 'claude', bin: '/fixture/claude' }, now,
+    reviewer: options.reviewer === null ? undefined : options.reviewer ?? { kind: 'codex', bin: '/fixture/codex' }, 
     checkQuota: options.checkQuota,
     workspaces: options.workspaceRegistry ? new WorkspaceRegistry(storage.db, 'owner', { dataDirectory: join(root, 'data'), now }) : undefined,
     runAgent: options.runAgent ?? (async (_agent, prompt) => { prompts.push(prompt); return topics(promptRefs(prompt)); }),
     runPublish: options.runPublish,
+    dshTurnRunning: options.dshTurnRunning, dshStop: options.dshStop,
     runReviewer: options.runReviewer ?? (async (_agent, prompt) => { reviews.push(reviewPackage(prompt)); return reviewResult(reviewPackage(prompt)); }),
     runWriter: async (writer, directory, prompt, signal, record, turn) => {
       if (options.sources !== false) {
@@ -1269,10 +1270,10 @@ test('content sessions preserve project materials and separate writer and review
 });
 
 test('an unknown writer keeps its materials and native reference and cannot be retried as another draft or review', async t => {
-  let writes = 0, reviews = 0;
-  const { operations, config, command, choose } = await setup(t, { workspaceRegistry: true,
+  let writes = 0, reviews = 0, writerTurn;
+  const { operations, config, command, choose, clock } = await setup(t, { workspaceRegistry: true,
     runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
-      writes++; nativeReceipt(agent, turn, 'uncertain-writer');
+      writes++; writerTurn = turn; nativeReceipt(agent, turn, 'uncertain-writer');
       await writeFile(join(directory, 'final.md'), '# The partial file is not an exit receipt');
       return undefined;
     },
@@ -1283,6 +1284,8 @@ test('an unknown writer keeps its materials and native reference and cannot be r
   const round = await operations.topicRound('wechat'); assert.equal(round.status, 'recorded');
   choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
   const draft = operations.overview().drafts[0], taskRef = 'draft:' + draft.directiveId;
+  assert.match(writerTurn.workspaceTitle, /^运营部·/, 'the DSH app shows the department as its own workspace');
+  assert.match(writerTurn.title, /^写稿：/);
   assert.equal(operations.retryDraft(draft.directiveId), false);
   assert.equal((await operations.requestReview({ draftId: draft.directiveId })).reason, 'draft_execution_requires_reconciliation');
   assert.equal(await operations.writeChosenDrafts(), false); assert.equal(writes, 1); assert.equal(reviews, 0);
@@ -1292,11 +1295,68 @@ test('an unknown writer keeps its materials and native reference and cannot be r
   assert.ok(config.workspaces.artifacts({ taskRef }).some(item => item.relativePath.endsWith('/files/final.md')));
   assert.equal(operations.overview().drafts[0].state, 'failed');
   await writeFile(join(draft.directory, 'final.wx.html'), '<p>laid out after final.md</p>');
-  assert.equal(operations.retryDraft(draft.directiveId, true), true, 'the Owner checked the folder and says the writer is done');
+  const early = await operations.draftTurnsStopped(draft.directiveId);
+  assert.equal(early.stopped, false, 'a writer turn of a moment ago may still run');
+  assert.match(early.why, /约 90 分钟后/, 'he is told when the department can confirm it, not that it is still writing');
+  clock.value += 91 * 60_000;
+  assert.deepEqual(await operations.draftTurnsStopped(draft.directiveId), { stopped: true }, 'older than any writer turn: it has stopped');
+  assert.equal(operations.retryDraft(draft.directiveId, true), true, 'the department checked and the writer is done');
   assert.notEqual(config.workspaces.sessions({ taskRef })[0].state, 'unknown');
   const checked = operations.overview().drafts[0];
   assert.equal(checked.state, 'written'); assert.equal(checked.detail, 'The partial file is not an exit receipt');
   assert.equal(writes, 1, 'the article already in the folder goes to review instead of being written again');
+});
+
+test('a DSH writer turn still running past any writer turn is stopped by the department, then picked up', async t => {
+  let running = true; const stops = [];
+  const { operations, config, command, choose, clock } = await setup(t, { workspaceRegistry: true,
+    writer: { kind: 'dsh', bin: '/fixture/dsh' },
+    dshTurnRunning: async () => running, dshStop: async id => { stops.push(id); return true; },
+    runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'stuck-dsh-writer');
+      await writeFile(join(directory, 'final.md'), '# Written in DSH');
+      return undefined;
+    },
+  });
+  assert.equal(command('ActivateCharter', { purpose: 'Bounded writing with a stuck DSH turn', reportIntervalMs: 60000 }).verdict, 'allow');
+  operations.pushSignals({ signals: [signal('stuck-1', '2026-11-25T01:00:00Z'), signal('stuck-2', '2026-11-25T02:00:00Z')] });
+  const round = await operations.topicRound('wechat'); assert.equal(round.status, 'recorded');
+  choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
+  const draft = operations.overview().drafts[0];
+  assert.match((await operations.draftTurnsStopped(draft.directiveId)).why, /还在 DSH 里跑/);
+  assert.deepEqual(stops, []);
+  clock.value += 91 * 60_000;
+  assert.match((await operations.draftTurnsStopped(draft.directiveId)).why, /已经让它停下/);
+  assert.deepEqual(stops, ['stuck-dsh-writer']);
+  running = false;
+  assert.deepEqual(await operations.draftTurnsStopped(draft.directiveId), { stopped: true });
+  assert.equal(operations.retryDraft(draft.directiveId, true), true);
+  assert.notEqual(config.workspaces.sessions({ taskRef: 'draft:' + draft.directiveId })[0].state, 'unknown');
+});
+
+test('a DSH review that changes anything in the project folder does not count', async t => {
+  let stray = true;
+  const { operations, storage, command, choose } = await setup(t, { workspaceRegistry: true,
+    reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
+    runReviewer: async (_agent, prompt, _signal, _record, turn) => {
+      if (stray) { stray = false; await writeFile(join(turn.cwd, 'stray-note.md'), 'written by a review'); }
+      return reviewResult(reviewPackage(prompt));
+    },
+  });
+  assert.equal(command('ActivateCharter', { purpose: 'Bounded writing with a DSH review', reportIntervalMs: 60000 }).verdict, 'allow');
+  operations.pushSignals({ signals: [signal('review-1', '2026-11-25T01:00:00Z'), signal('review-2', '2026-11-25T02:00:00Z')] });
+  const round = await operations.topicRound('wechat'); assert.equal(round.status, 'recorded');
+  choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
+  const draft = operations.overview().drafts[0];
+  const reviews = () => storage.db.prepare("SELECT state,result_json FROM content_reviews WHERE owner_id='owner' ORDER BY rowid").all();
+  assert.equal(reviews()[0].state, 'unknown');
+  assert.equal(JSON.parse(reviews()[0].result_json).reason, 'project_changed_during_review');
+  assert.deepEqual(JSON.parse(reviews()[0].result_json).paths, ['stray-note.md']);
+  assert.equal(operations.overview().drafts[0].status, 'blocked');
+  assert.equal(operations.retryDraft(draft.directiveId), true);
+  await operations.writeChosenDrafts();
+  assert.equal(reviews().at(-1).state, 'passed', 'a review that changes nothing counts');
+  assert.equal(operations.overview().drafts[0].status, 'in_review');
 });
 
 test('a retry after an interrupted finalization reuses the saved writer result from the project-folder session', async t => {
