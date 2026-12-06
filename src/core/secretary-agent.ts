@@ -1300,7 +1300,7 @@ export class SecretaryAgent {
       if (request.status !== 'accepted') return fail('找不到项目 ' + project.id + '。');
       performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
       return { ok: true, output: '运营部已经接下出选题' + (day ? '（' + day + ' 的收录）' : '')
-        + '，会读' + (day ? '指定日期的' : '') + '未用于选题的收录，列出候选并标出推荐。出完会有 [运营部汇报]。' };
+        + '，会读' + (day ? '指定日期的' : '') + '未用于选题的收录，列出所有候选并标出推荐。出完会有 [运营部汇报]。' };
     }
     // Asking a project that was never started to move on starts it, the same way handing it work does.
     if (name === 'continue') {
