@@ -42,6 +42,8 @@ export type DshDesktop = {
   prompt(sessionId: string, text: string, signal?: AbortSignal, images?: readonly PromptImage[]): Promise<PromptText | PromptNoReply | undefined>;
   // Whether the session is still working on a turn or has turns queued.
   running(sessionId: string): Promise<boolean>;
+  // Give a workspace or a session the title the Owner sees in the DSH app. Workspace titles are unique there.
+  rename?(target: { workspaceId: string } | { sessionId: string }, title: string): Promise<void>;
 };
 
 // Every LISTEN socket whose owning process command mentions DeepSeek; the desktop app's API port is among them.
@@ -148,6 +150,10 @@ export async function connectDshDesktop(
     async workspaceFor(path) {
       const value = await call('workspace/create', { path }) as { workspace: { workspaceId: string } };
       return value.workspace.workspaceId;
+    },
+    async rename(target, title) {
+      if ('workspaceId' in target) await call('workspace/rename', { workspaceId: target.workspaceId, title });
+      else await call('session/rename', { sessionId: target.sessionId, title });
     },
     async create(target) {
       const value = await call('session/create', target) as { sessionId: string };

@@ -247,3 +247,18 @@ test('desktop API: a deadline whose cancel is not confirmed keeps the outcome un
   assert.equal(await desktop.prompt('session-x', '查一下', undefined), undefined);
   server.close();
 });
+
+test('desktop API: rename titles a workspace or a session', async () => {
+  const home = await fakeHome();
+  const calls = [];
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'workspace/rename': ({ request }) => { calls.push(['workspace', request]); return {}; },
+    'session/rename': ({ request }) => { calls.push(['session', request]); return {}; },
+  });
+  const desktop = await connectDshDesktop({ home, discover: async () => [server.address().port] });
+  await desktop.rename({ workspaceId: 'ws-lab' }, '实验室');
+  await desktop.rename({ sessionId: 's-1' }, '研究：本机部署');
+  assert.deepEqual(calls, [['workspace', { workspaceId: 'ws-lab', title: '实验室' }], ['session', { sessionId: 's-1', title: '研究：本机部署' }]]);
+  server.close();
+});
