@@ -61,6 +61,34 @@ test('desktop API: prompt queues and returns the assistant final text', async ()
   server.close();
 });
 
+test('desktop API: recovery reads only the reply for a saved turn after its cursor', async t => {
+  const home = await fakeHome();
+  const frame = (role, text) => ({ event: { data: { message: { role, content: [{ type: 'text', text }] } } } });
+  let saved, submitted, omitOriginal = false;
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({ models: [] }),
+    'session/state': () => ({ cursor: 13, running: false, queue: [] }),
+    'session/prompt': ({ request }) => {
+      assert.equal(saved.afterSeq, 13, 'the checkpoint is durable before submission');
+      submitted = request.content[0].text;
+      return { accepted: true };
+    },
+    'session/wait': ({ request }) => {
+      assert.equal(request.afterSeq, 13);
+      return { reason: 'idle', output: { records: [
+        frame('assistant', '人后来发的另一轮回复'), frame('user', '后来的另一轮'),
+        ...(omitOriginal ? [] : [frame('assistant', '工单这一轮的回复'), frame('user', submitted)]),
+      ] } };
+    },
+  });
+  t.after(() => server.close());
+  const desktop = await connectDshDesktop({ home, discover: async () => [server.address().port] });
+  await desktop.prompt('session-x', '工单要求', undefined, [], checkpoint => { saved = checkpoint; });
+  assert.deepEqual(await desktop.observeTurn('session-x', saved), { state: 'completed', text: '工单这一轮的回复' });
+  omitOriginal = true;
+  assert.deepEqual(await desktop.observeTurn('session-x', saved), { state: 'idle' });
+});
+
 test('desktop API: pictures go into the prompt as DSH image parts', async () => {
   const home = await fakeHome();
   const prompts = [];

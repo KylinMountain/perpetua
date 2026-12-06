@@ -1778,6 +1778,10 @@ const migrations = [
   `
   ALTER TABLE tickets ADD COLUMN generation_started_at INTEGER;
   `,
+  // A DSH session can contain many turns. Recover only the prompt submitted by this local operation.
+  `
+  ALTER TABLE workspace_session_uses ADD COLUMN dsh_checkpoint TEXT CHECK(dsh_checkpoint IS NULL OR json_valid(dsh_checkpoint));
+  `,
 ];
 
 export class Storage {

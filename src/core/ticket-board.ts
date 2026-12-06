@@ -15,7 +15,7 @@ const closedShown = 40;
 
 export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, now: number): BoardCard[] {
   const rows = db.prepare(`SELECT t.key,t.project_id,t.department,t.record_kind,t.record_id,t.title,t.created_at,
-      j.state AS engineering_state,j.employee_id AS engineering_lead,
+      j.state AS engineering_state,j.wait_reason AS engineering_wait,j.employee_id AS engineering_lead,
       coalesce(j.finished_at,(SELECT max(a.started_at) FROM engineering_delivery_attempts a WHERE a.owner_id=j.owner_id AND a.report_id=j.report_id)) AS engineering_at,
       da.author_employee_id AS draft_lead,dj.updated_at AS draft_at,dj.title AS draft_title,
       x.idea_id,x.employee_id AS exploration_lead,x.created_at AS exploration_at,
@@ -37,7 +37,7 @@ export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, n
     let view: IssueStatusView | undefined, lead: unknown = null, at: unknown = null;
     if (kind === 'engineering') {
       if (row.engineering_state === null) return [];
-      view = engineeringIssueStatus(String(row.engineering_state)); lead = row.engineering_lead; at = row.engineering_at;
+      view = engineeringIssueStatus(String(row.engineering_state), row.engineering_wait == null ? null : String(row.engineering_wait)); lead = row.engineering_lead; at = row.engineering_at;
     } else if (kind === 'draft') {
       view = drafts.get(String(row.record_id)); lead = row.draft_lead; at = row.draft_at;
     } else {

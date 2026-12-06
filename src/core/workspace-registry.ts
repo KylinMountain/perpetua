@@ -1,3 +1,4 @@
+import type { DshTurnCheckpoint } from './dsh-desktop.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { constants, closeSync, existsSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
@@ -28,7 +29,7 @@ export type SessionRecord = { id:string; sessionRef:string; ownerId:string; empl
   activeOperationId:string|null; createdAt:number; updatedAt:number; uses:SessionUse[] };
 export type SessionUse = { operationId:string; executionRef:string|null; attempt:number|null;
   state:'prepared'|'launching'|'finished'|'unknown'; createdAt:number; launchedAt:number|null; finishedAt:number|null;
-  receipt:SessionReceipt|null };
+  receipt:SessionReceipt|null; dshCheckpoint?:DshTurnCheckpoint };
 export type SessionReceipt = { operationId:string; outcome:'completed'|'failed'|'unknown'|'not_started';
   outputRef?:string; evidence?:unknown; checkpoint?:unknown; reason?:string };
 export type SessionInput = { operationId:string; employeeId:string; scopeKind:'owner'|'project'|'idea';
@@ -673,7 +674,8 @@ export class WorkspaceRegistry {
       .all(this.ownerId,sessionRef) as Row[]).map(item=>({operationId:String(item.operation_id),executionRef:item.execution_ref as string|null,
         attempt:item.attempt===null?null:Number(item.attempt),state:item.state as SessionUse['state'],createdAt:Number(item.created_at),
         launchedAt:item.launched_at===null?null:Number(item.launched_at),finishedAt:item.finished_at===null?null:Number(item.finished_at),
-        receipt:item.receipt?JSON.parse(String(item.receipt)) as SessionReceipt:null}));
+        receipt:item.receipt?JSON.parse(String(item.receipt)) as SessionReceipt:null,
+        ...(item.dsh_checkpoint ? { dshCheckpoint: JSON.parse(String(item.dsh_checkpoint)) as DshTurnCheckpoint } : {}) }));
     const active=uses.find(item=>item.state==='unknown') ?? uses.find(item=>item.state==='launching') ?? uses.find(item=>item.state==='prepared');
     let state:SessionRecord['state']=active?(active.state==='launching'?'busy':active.state==='unknown'?'unknown':'prepared')
       :row.availability as SessionRecord['state'];
@@ -807,7 +809,18 @@ export class WorkspaceRegistry {
       const input=this.normalizedInput(raw),payloadDigest=this.sessionIntentDigest(input);
       const oldUse=this.use(input.operationId);
       if (oldUse) {
-        if (oldUse.payload_digest!==payloadDigest) fail('operation_payload_conflict');
+        if (oldUse.payload_digest!==payloadDigest) {
+          // Older engineering operations were prepared under the report ID. The ticket index
+          // proves that the new name belongs to the same work, and all other intent fields must match.
+          const legacy = JSON.parse(String(oldUse.payload)) as SessionInput;
+          const ticket = input.taskRef.startsWith('ticket:') && this.db.prepare(`SELECT 1 FROM tickets
+            WHERE owner_id=? AND key=? AND project_id=? AND record_kind='engineering' AND ('engineering:' || record_id)=?`)
+            .get(this.ownerId,input.taskRef.slice(7),input.projectId ?? null,legacy.taskRef);
+          if (!ticket || oldUse.payload_digest!==this.sessionIntentDigest({...input,taskRef:legacy.taskRef}))
+            fail('operation_payload_conflict');
+          this.db.prepare('UPDATE workspace_session_uses SET payload=?,payload_digest=? WHERE owner_id=? AND operation_id=?')
+            .run(stable({...legacy,taskRef:input.taskRef}),payloadDigest,this.ownerId,input.operationId);
+        }
         if (oldUse.state==='finished') return {status:'replayed' as const,session:this.session(String(oldUse.session_ref))!,
           receipt:JSON.parse(String(oldUse.receipt)) as SessionReceipt};
         if (oldUse.state!=='prepared') return this.waiting(oldUse);
@@ -876,7 +889,7 @@ export class WorkspaceRegistry {
       const writer=this.db.prepare("SELECT * FROM workspace_session_uses WHERE session_ref=? AND state IN ('launching','unknown')")
         .get(sessionRef) as Row|undefined;
       if (writer) return this.waiting(writer);
-      this.db.prepare("UPDATE workspace_session_uses SET state='launching',launched_at=?,receipt=NULL WHERE owner_id=? AND operation_id=? AND state='prepared'")
+      this.db.prepare("UPDATE workspace_session_uses SET state='launching',launched_at=?,receipt=NULL,dsh_checkpoint=NULL WHERE owner_id=? AND operation_id=? AND state='prepared'")
         .run(this.now(),this.ownerId,input.operationId);
       this.db.prepare('UPDATE workspace_sessions SET updated_at=?,execution_ref=?,attempt=?,dispatch_id=?,task_id=? WHERE owner_id=? AND id=?')
         .run(this.now(),original.executionRef ?? null,original.attempt ?? null,original.dispatchId ?? null,original.taskId ?? null,this.ownerId,sessionRef);
@@ -909,6 +922,16 @@ export class WorkspaceRegistry {
           openTarget,this.now(),this.ownerId,sessionRef);
       return {status:'recorded' as const,session:this.session(sessionRef)!};
     }));
+  }
+
+  recordDshCheckpoint(sessionRef: string, operationId: string, checkpoint: DshTurnCheckpoint) {
+    if (!Number.isSafeInteger(checkpoint.afterSeq) || checkpoint.afterSeq < 0 || !/^[0-9a-f]{64}$/.test(checkpoint.promptDigest))
+      fail('invalid_dsh_turn_checkpoint');
+    const recorded = this.db.prepare(`UPDATE workspace_session_uses SET dsh_checkpoint=?
+      WHERE owner_id=? AND operation_id=? AND session_ref=? AND state='launching'
+        AND EXISTS (SELECT 1 FROM workspace_sessions WHERE owner_id=? AND id=? AND backend='dsh')`)
+      .run(JSON.stringify(checkpoint),this.ownerId,operationId,sessionRef,this.ownerId,sessionRef);
+    if (!recorded.changes) fail('session_operation_mismatch');
   }
 
   finishSession(sessionRef:string,receipt:SessionReceipt):{status:'recorded';session:SessionRecord;receipt:SessionReceipt}|RegistryDenial {

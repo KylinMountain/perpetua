@@ -5,6 +5,7 @@ import { join, relative as relativePath, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { dshObserveTurn } from './dsh-desktop.js';
 import { id } from './domain.js';
 import { TicketIndex } from './tickets.js';
 import { linkedKey, type PullRequest } from './ticket-pull-requests.js';
@@ -76,6 +77,7 @@ export type AgentRun = (agent: Agent, workspace: string, prompt: string, signal:
   turn?: EngineeringTurn) => Promise<EngineeringReply | undefined>;
 export type EngineeringConfig = {
   workspaces?: WorkspaceRegistry;
+  observeDshTurn?: typeof dshObserveTurn;
   discover?: () => Promise<DiscoveredWorkspace[]>;
   defaultRuntime?: () => AgentKind;
   defaultWriterRuntime?: () => AgentKind;
@@ -1033,7 +1035,8 @@ export class EngineeringDelivery {
         native=receipt;
       };
       const observed=Object.assign((stdout:string)=>{raw=stdout;record(stdout);},{callId:record.callId});
-      const result=await this.run(agent,workspace,prompt,signal,observed,{...turn,sessionId:session.nativeSessionId,cwd:session.cwd,onNative});
+      const result=await this.run(agent,workspace,prompt,signal,observed,{...turn,sessionId:session.nativeSessionId,cwd:session.cwd,onNative,
+        onDshTurn: checkpoint => registry.recordDshCheckpoint(session.sessionRef, operationId, checkpoint) });
       if (typeof result==='object' && result.sessionId) onNative({backend:agent.kind,cwd:session.cwd,nativeSessionId:result.sessionId,
         capabilities:nativeSessionCapabilities(result.sessionId)});
       const text=typeof result==='string'?result:result?.text;
@@ -1070,8 +1073,68 @@ export class EngineeringDelivery {
     }
   }
 
+  private async recoverTaskSession(job: Job, scope: Scope, workspace: string, signal: AbortSignal) {
+    const registry = this.config.workspaces;
+    const operationId = `engineering:${job.report_id}:${job.attempt_count}`;
+    const session = registry?.sessionForOperation(operationId);
+    const use = session?.uses.find(item => item.operationId === operationId);
+    if (!registry || !session || !use) return false;
+
+    let reply: string | undefined;
+    if (use.receipt?.outcome === 'completed' && use.receipt.outputRef) {
+      const saved = registry.readArtifact(use.receipt.outputRef);
+      if (saved.status !== 'read' || saved.encoding !== 'utf8')
+        throw new Error('已保存的工程回执暂不可读取，没有重复派工。');
+      reply = saved.content;
+    } else if (use.state !== 'finished' || use.receipt?.outcome !== 'failed') {
+      if (job.worker_pid || session.backend !== 'dsh' || !session.nativeSessionId
+        || !['launching', 'unknown'].includes(use.state)) return false;
+      const observed = await (this.config.observeDshTurn ?? dshObserveTurn)(session.nativeSessionId, use.dshCheckpoint).catch(() => undefined);
+      signal.throwIfAborted();
+      this.eligible(job, 'execution');
+      if (!observed || observed.state === 'running') {
+        this.db.prepare("UPDATE engineering_delivery SET state='awaiting_worker',retry_at=?,wait_reason=? WHERE owner_id=? AND report_id=?")
+          .run(this.now() + 5_000, observed ? 'dsh_still_running' : 'dsh_status_unavailable', this.owner, job.report_id);
+        return true;
+      }
+      if (observed.state === 'completed') reply = observed.text;
+      const outputRef = reply === undefined ? undefined : registry.saveArtifact({
+        projectId:job.project_id,employeeId:job.employee_id!,sessionRef:session.sessionRef,taskRef:this.taskRef(job),
+        operationId:operationId+':output',relativePath:`engineering/${job.report_id}/attempt-${job.attempt_count}/output.txt`,
+        content:reply,mediaType:'text/plain',storage:'registry',
+      }).id;
+      const reconciled = registry.reconcileSession(session.sessionRef, { operationId, processStopped:true,
+        evidence:outputRef ? 'DSH 已空闲，并取回本轮提交之后对应的回复。' : 'DSH 已空闲，没有核实到属于本轮的回复。',
+        outcome:outputRef ? 'completed' : 'failed', ...(outputRef ? { outputRef } : {}) });
+      if (reconciled.status === 'denied') throw new Error(reconciled.reason);
+    }
+
+    const checkout = await checkoutReference(workspace);
+    signal.throwIfAborted();
+    this.eligible(job, 'execution');
+    this.governance.departmentTransaction(() => {
+      this.db.prepare(`UPDATE engineering_delivery_attempts SET resulting_session_id=coalesce(?,resulting_session_id),
+        state=?,finished_at=coalesce(finished_at,?) WHERE owner_id=? AND report_id=? AND attempt=?`)
+        .run(session.nativeSessionId, reply === undefined ? 'unknown' : 'done', this.now(), this.owner, job.report_id, job.attempt_count);
+      this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1,checkout=? WHERE owner_id=? AND report_id=? AND attempt=?')
+        .run(checkout, this.owner, job.report_id, job.attempt);
+    });
+    await this.accept(job, scope, workspace, reply);
+    return true;
+  }
+
   async next(signal?: AbortSignal) {
     if (this.controllers.size >= 2 || signal?.aborted) return false;
+    // A crash can commit hand-back before the next attempt is queued. The pending words
+    // are durable and must be consumed before this work can settle.
+    const handedBack = this.db.prepare(`SELECT report_id FROM engineering_delivery WHERE owner_id=? AND state='in_review'
+      AND pending_notes IS NOT NULL AND cancel_requested_at IS NULL`).all(this.owner);
+    for (const row of handedBack) {
+      const reportId = String(row.report_id);
+      if (!this.active.has(reportId)) {
+        try { this.continueWithPendingNotes(reportId); } catch { /* Preserve the pending words for a later check. */ }
+      }
+    }
     const inFlight = [...this.active.values()];
     const query = `SELECT * FROM engineering_delivery WHERE owner_id=? AND (state IN ('queued','interrupted')
       OR (state IN ('awaiting_worker','awaiting_resource') AND retry_at<=?))`;
@@ -1115,36 +1178,22 @@ export class EngineeringDelivery {
         const worktree=existingWorktree && this.config.workspaces
           ? this.config.workspaces.resolveProjectPath(job.project_id,existingWorktree) : job.worktree;
         workspace = await prepareWorktree(workspace,worktree,scope.baseCommit,job.attempt_count === 0,scope.branch);
-        if (recovering && !job.exit_confirmed) {
-          if (!job.worker_pid) {
-            this.finish(job,'unknown_start','启动回执缺失。请在执行主机确认 worker 已停止，再核对原工作区。');
-            return true;
-          }
-          let alive = true;
-          try { process.kill(job.worker_pid,0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false; }
-          if (alive) {
-            this.db.prepare("UPDATE engineering_delivery SET state='awaiting_worker',retry_at=? WHERE owner_id=? AND report_id=?")
-              .run(this.now()+5000,this.owner,job.report_id);
-            return true;
-          }
-        }
-        if (recovering) {
-          this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1,checkout=? WHERE owner_id=? AND report_id=?')
-            .run(await checkoutReference(workspace),this.owner,job.report_id);
-        }
       }
-      if (recovering && this.config.workspaces && !scope.baseCommit && !job.exit_confirmed) {
+      if (recovering && await this.recoverTaskSession(job, scope, workspace, signal)) return true;
+      if (recovering && !job.exit_confirmed && (scope.baseCommit || this.config.workspaces)) {
         if (!job.worker_pid) {
           this.finish(job,'unknown_start','启动回执缺失。请在执行主机确认 worker 已停止，再核对原工作区。');
           return true;
         }
-        let alive=true;
-        try { process.kill(job.worker_pid,0); } catch(error) { if ((error as NodeJS.ErrnoException).code==='ESRCH') alive=false; }
+        let alive = true;
+        try { process.kill(job.worker_pid,0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false; }
         if (alive) {
           this.db.prepare("UPDATE engineering_delivery SET state='awaiting_worker',retry_at=? WHERE owner_id=? AND report_id=?")
             .run(this.now()+5000,this.owner,job.report_id);
           return true;
         }
+      }
+      if (recovering && (scope.baseCommit || this.config.workspaces)) {
         this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1,checkout=? WHERE owner_id=? AND report_id=?')
           .run(await checkoutReference(workspace),this.owner,job.report_id);
       }
@@ -1286,6 +1335,16 @@ export class EngineeringDelivery {
       await this.accept(job, scope, workspace, reply === undefined ? undefined : said ?? '');
     } catch (error) {
       if (signal?.aborted) return true;
+      if (invoked && !processExited(error)) {
+        const session = this.config.workspaces?.sessionForOperation(`engineering:${job.report_id}:${job.attempt_count}`);
+        const running = this.db.prepare("SELECT worker_pid FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=? AND state='running'")
+          .get(this.owner, job.report_id, job.attempt);
+        if (running && !running.worker_pid && session?.backend === 'dsh' && session.nativeSessionId) {
+          this.db.prepare("UPDATE engineering_delivery SET state='awaiting_worker',retry_at=?,wait_reason='dsh_status_unavailable' WHERE owner_id=? AND report_id=?")
+            .run(this.now() + 5_000, this.owner, job.report_id);
+          return true;
+        }
+      }
       if (!invoked && isDepartmentUnavailable(error)) {
         try {
           this.eligible(job);
@@ -1391,7 +1450,7 @@ export class EngineeringDelivery {
       const overallState = job.state !== 'done' ? job.state : pendingDependency ? 'waiting_dependency'
         : scope.editorial && !dependencies.length ? 'waiting_handoff' : 'done';
       return { reportId: job.report_id, ticketKey: job.ticket_key, projectId: job.project_id, goal: scope.goal, state: job.state,
-        ...engineeringIssueStatus(job.state), attempts: job.attempt_count,
+        ...engineeringIssueStatus(job.state, job.wait_reason), attempts: job.attempt_count,
         attempt:job.attempt,leadEmployeeId:job.employee_id,teamId:job.team_id,
         artifactDigest:job.artifact_digest,changedFiles:changedFiles(job.artifact_summary),cancelRequestedAt:job.cancel_requested_at,
         correlationId:job.correlation_id,parentRequestId:job.parent_request_id,overallState,dependencies,

@@ -15,8 +15,10 @@ const engineeringStatus: Record<string, IssueStatus> = { backlog: 'backlog', off
   in_review: 'in_review', done: 'done', blocked: 'blocked', cancelled: 'cancelled' };
 const engineeringNotes: Record<string, string> = { offered: '等你批准', awaiting_resource: '等额度', awaiting_worker: '等原进程退出',
   interrupted: '中断，待核对', draining: '正在停', unknown_start: '启动情况不明，确认原进程已停后用 confirm-stopped' };
-export function engineeringIssueStatus(state: string): IssueStatusView {
-  return issueView(engineeringStatus[state] ?? 'in_progress', engineeringNotes[state]);
+export function engineeringIssueStatus(state: string, waitReason?: string | null): IssueStatusView {
+  const observingDsh = state === 'awaiting_worker' && waitReason === 'dsh_still_running' ? 'DSH 还在跑'
+    : state === 'awaiting_worker' && waitReason === 'dsh_status_unavailable' ? '暂未查到 DSH 状态，稍后再查' : undefined;
+  return issueView(engineeringStatus[state] ?? 'in_progress', observingDsh ?? engineeringNotes[state]);
 }
 
 // 运营部: one 公众号 draft, from its job, its upload decision and any cancellation.
@@ -84,6 +86,11 @@ export function ideaIssueStatus(facts: IdeaFacts): IssueStatusView {
   if (phase === 'captured' && state === 'captured') return issueView('backlog', '记下了');
   // A turn whose end was missed while DSH still works on it is research in progress, not stuck work.
   if (attemptState === 'unknown' && waitReason === 'dsh_still_running') return issueView('in_progress', '研究 · DSH 还在跑');
+  if (phase === 'prototype' && attemptState === 'unknown') {
+    if (waitReason === 'prototype_running_confirmed') return issueView('in_progress', '做原型');
+    if (waitReason === 'prototype_queued_confirmed') return issueView('todo', '等研发开始做原型');
+    return issueView('blocked', labBlocked[waitReason ?? ''] ?? '原型执行需核对');
+  }
   if (attemptState === 'unknown') return issueView('blocked', labBlocked.execution_unknown);
   if (waitReason && labBlocked[waitReason]) return issueView('blocked', labBlocked[waitReason]);
   if (phase === 'research' || phase === 'prototype') {

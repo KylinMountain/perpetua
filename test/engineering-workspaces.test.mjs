@@ -41,7 +41,7 @@ async function fixture(t) {
         record('{"type":"turn.completed","usage":{"input_tokens":9,"output_tokens":4}}');
         return state.run(workspace, { agent, prompt, signal, turn });
       }, now, { workspaces: registry, discover: async () => state.discovered,
-        agentFor: kind => ({ kind, bin: 'fixture-' + kind }) });
+        agentFor: kind => ({ kind, bin: 'fixture-' + kind }), observeDshTurn: async (...args) => state.observeDsh?.(...args) });
     const patrol = new EngineeringPatrol(state.storage.db, g, 'owner', { discover: async () => [], delivery, now });
     return { g, registry, delivery, patrol };
   };
@@ -267,4 +267,71 @@ test('a revision resumes the task session the registry recorded; a changed guard
   sessions = registry.sessions({ taskRef }).filter(item => item.backend === 'codex');
   assert.equal(sessions.length, 2);
   assert.equal(sessions.find(item => item.nativeSessionId === 'successor-session').predecessorSessionRef, first.sessionRef);
+});
+
+test('a prepared pre-ticket engineering operation launches after upgrading the same database', async t => {
+  const { repo, state, registry, delivery, input, row, reopen } = await fixture(t);
+  const assigned = await delivery.dispatch(input);
+  const job = row(assigned.reportId);
+  const operationId = 'engineering:' + assigned.reportId + ':1';
+  const prepared = registry.beginSession({ operationId, employeeId: job.employee_id, scopeKind: 'project',
+    projectId: job.project_id, taskRef: 'engineering:' + assigned.reportId, executionRef: operationId, attempt: 1,
+    backend: 'codex', cwd: repo, mode: 'auto', contextDigest: hash('the old work context') });
+  assert.equal(prepared.status, 'ready', JSON.stringify(prepared));
+  state.storage.db.prepare('UPDATE engineering_delivery SET ticket_key=NULL WHERE report_id=?').run(assigned.reportId);
+
+  const restarted = await reopen();
+  assert.equal(row(assigned.reportId).ticket_key, assigned.ticketKey);
+  assert.equal(await restarted.delivery.next(), true);
+  assert.equal(row(assigned.reportId).state, 'in_review', row(assigned.reportId).detail);
+  assert.equal(state.turns.length, 1);
+  const use = state.storage.db.prepare('SELECT payload,state FROM workspace_session_uses WHERE operation_id=?').get(operationId);
+  assert.equal(JSON.parse(use.payload).taskRef, 'ticket:' + assigned.ticketKey);
+  assert.equal(use.state, 'finished');
+});
+
+test('a restarted engineering DSH turn polls by session and finishes its original attempt', async t => {
+  const { state, registry, delivery, input, row, reopen } = await fixture(t);
+  const controller = new AbortController();
+  const checkpoint = { afterSeq: 42, promptDigest: hash('the exact submitted prompt') };
+  state.run = async (_workspace, { turn }) => {
+    turn.onNative({ backend: 'dsh', cwd: turn.cwd, nativeSessionId: 'native-engineering', capabilities });
+    turn.onDshTurn(checkpoint);
+    controller.abort();
+    throw controller.signal.reason;
+  };
+  const assigned = await delivery.dispatch({ ...input, session: { mode: 'new', tool: 'dsh' } });
+  assert.equal(await delivery.next(controller.signal), true);
+  assert.equal(row(assigned.reportId).state, 'running');
+  assert.equal(row(assigned.reportId).worker_pid, null);
+  assert.equal(registry.sessionForOperation('engineering:' + assigned.reportId + ':1').nativeSessionId, 'native-engineering');
+
+  let observed;
+  let checks = 0;
+  state.observeDsh = (sessionId, saved) => {
+    assert.equal(sessionId, 'native-engineering');
+    assert.deepEqual(saved, checkpoint);
+    checks++;
+    return observed;
+  };
+  let restarted = await reopen();
+  assert.equal(await restarted.delivery.next(), true);
+  assert.equal(row(assigned.reportId).wait_reason, 'dsh_status_unavailable', row(assigned.reportId).detail);
+  state.at += 5_001;
+  observed = { state: 'running' };
+  assert.equal(await restarted.delivery.next(), true);
+  assert.equal(restarted.delivery.board({})[0].statusNote, 'DSH 还在跑');
+  state.at += 5_001;
+  observed = { state: 'completed', text: '这是本轮工程交回。' };
+  restarted = await reopen();
+  assert.equal(await restarted.delivery.next(), true);
+  assert.equal(row(assigned.reportId).state, 'in_review', row(assigned.reportId).detail);
+  assert.match(row(assigned.reportId).detail, /这是本轮工程交回/);
+  const use = restarted.registry.sessionForOperation('engineering:' + assigned.reportId + ':1').uses[0];
+  assert.equal(use.receipt.outcome, 'completed');
+  assert.equal(restarted.registry.readArtifact(use.receipt.outputRef).content, observed.text);
+  assert.equal(row(assigned.reportId).attempt, 1);
+  assert.equal(state.turns.length, 1);
+  assert.equal(checks, 3);
+  assert.equal(await restarted.delivery.next(), false);
 });

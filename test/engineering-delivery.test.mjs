@@ -899,6 +899,25 @@ async function inReview(t, goal = '修飞书配对') {
   return { ...opened, work, key: work.ticketKey };
 }
 
+test('a restart after hand-back consumes pending owner notes exactly once', async t => {
+  const { state, work, key } = await inReview(t);
+  const note = '交回前追加的要求';
+  state.storage.db.prepare('UPDATE engineering_delivery SET pending_notes=? WHERE report_id=?').run(JSON.stringify([note]), work.reportId);
+  const restarted = await state.reopen();
+  const merged = pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: state.at });
+  restarted.delivery.observePullRequests('demo', [merged]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'the merge must wait for the pending words');
+  state.agent = async (_workspace, input) => {
+    assert.ok(input.prompt.includes(note));
+    return { text: '追加的要求已处理。', sessionId: 'sess-pair' };
+  };
+  assert.equal(await restarted.delivery.next(), true);
+  assert.equal(job(state.storage, work.reportId).attempt, 2);
+  assert.equal(job(state.storage, work.reportId).pending_notes, null);
+  assert.equal(await restarted.delivery.next(), false);
+  assert.equal(state.calls, 2);
+});
+
 test('a PR belongs to the ticket its branch name or title starts with; a key in the body is only a mention', () => {
   assert.deepEqual(linkedKey({ headBranch: 'DD-00002-fix-pairing', title: 'x' }), { key: 'DD-00002', source: 'branch' });
   assert.deepEqual(linkedKey({ headBranch: 'fix', title: '[DD-00002] 修复配对' }), { key: 'DD-00002', source: 'title' });
