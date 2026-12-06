@@ -375,7 +375,7 @@ export class SecretaryAgent {
   private discovery: { at: number; workspaces: DiscoveredWorkspace[] } | undefined;
   private readonly notifications: NotificationDeliveries;
   private readonly presentations: SecretaryPresentations;
-  private toolMessage: { id: string; text: string; origin: string } | undefined;
+  private toolMessage: { id: string; text: string; origin: string; texts: string[] } | undefined;
   /** Pictures of the message the current turn answers. */
   private turnImages: SecretaryImage[] = [];
   /** Copies of this turn's pictures in the secretary's folder; removed when the turn ends, the database keeps them. */
@@ -443,8 +443,10 @@ export class SecretaryAgent {
   }
 
   private decisionAmbiguous() {
-    const bare = this.toolMessage?.text.trim().replace(/[。！!，,\s]+$/g, '') ?? '';
-    if (!/^(通过|批准|同意|可以|好|好的|没问题|继续|pass|approve|yes|ok)$/i.test(bare)) return false;
+    // Messages sent in a row are checked one by one: a bare approval among them still names no decision.
+    const bare = (text: string) => /^(通过|批准|同意|可以|好|好的|没问题|继续|pass|approve|yes|ok)$/i
+      .test(text.trim().replace(/[。！!，,\s]+$/g, ''));
+    if (!(this.toolMessage?.texts ?? []).some(bare)) return false;
     const current = this.presentations.pending().filter(item => this.currentPresentation(item)?.digest === item.digest);
     return new Set(current.map(item => item.kind + ':' + item.subjectId)).size > 1;
   }
@@ -1305,14 +1307,26 @@ export class SecretaryAgent {
       // He often sends several short messages in a row, faster than a turn takes. Everything he has sent on the same
       // channel and still waits is read together and answered once, under his latest message.
       const channel = (id: string) => id.startsWith('feishu-');
-      const batch = first.origin !== 'owner' ? [first] : (this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages
+      let batch = first.origin !== 'owner' ? [first] : (this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages
         WHERE owner_id=? AND state='thinking' AND origin='owner' ORDER BY created_at,rowid LIMIT ?`).all(this.ownerId, maxBatchedMessages) as Waiting[])
         .filter(item => channel(item.id) === channel(first.id));
+      // A turn already started for these messages keeps the batch it was given: a saved answer covers only what that
+      // turn read, and messages that arrived later wait for the next turn. The operation id records the batch.
+      const single = 'secretary-message:' + first.id, ranged = single + '..';
+      const started = this.config.workspaces ? this.db.prepare(`SELECT operation_id FROM workspace_session_uses WHERE owner_id=?
+        AND (operation_id=? OR substr(operation_id,1,?)=?) ORDER BY created_at DESC,rowid DESC LIMIT 1`)
+        .get(this.ownerId, single, ranged.length, ranged) as { operation_id: string } | undefined : undefined;
+      if (started) {
+        const lastId = started.operation_id === single ? first.id : started.operation_id.slice(ranged.length);
+        const end = batch.findIndex(item => item.id === lastId);
+        batch = batch.slice(0, end < 0 ? 1 : end + 1);
+      }
       const row = batch.at(-1)!;
+      const operationId = batch.length > 1 ? ranged + row.id : single;
       const words = batch.length > 1 ? batch.map((item, index) => `${index + 1}. ${item.text}`).join('\n') : row.text;
       // Tool actions and the turn keep the oldest message's identity, so a turn retried after more messages arrived is
       // still the same operation.
-      this.toolMessage = { id: first.id, text: words, origin: first.origin };
+      this.toolMessage = { id: first.id, text: words, origin: first.origin, texts: batch.map(item => item.text) };
       this.pendingPresentations = [...new Map(batch.flatMap(item => JSON.parse(item.presented) as Presentation[])
         .map(item => [item.digest, item])).values()];
       try {
@@ -1339,9 +1353,9 @@ export class SecretaryAgent {
         const local = new Date(this.now()).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false, weekday: 'short' });
         const pictures = await this.attachImages(batch.map(item => item.id));
         const said = (row.origin === 'department' ? `[部门汇报] ${row.text}`
-          : batch.length > 1 ? `[老板连发了 ${batch.length} 条，看完一起回一次]\n${words}` : `[老板说] ${row.text}`)
+          : batch.length > 1 ? `[老板说]（他连发了 ${batch.length} 条，看完一起回一次）\n${words}` : `[老板说] ${row.text}`)
           + (pictures.length ? `\n\n[他附了 ${pictures.length} 张图，先看图再回话。图片文件：]\n${pictures.map(path => '- ' + path).join('\n')}` : '');
-        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。按 AGENTS.md 直接回复他。）`, signal, performed,'secretary-message:'+first.id);
+        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。按 AGENTS.md 直接回复他。）`, signal, performed,operationId);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy) return false; // The message stays waiting and is retried.
         finish('failed', `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));

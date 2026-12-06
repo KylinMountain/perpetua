@@ -918,3 +918,19 @@ test('what the secretary calls the Owner is a setting, 老板 by default', async
   assert.deepEqual(await (await save('  ')).json(), { title: '老板' }, 'an empty title goes back to the default');
   assert.deepEqual(await (await save(null)).json(), { title: '老板' });
 });
+
+test('bare approvals sent in a row still name no decision when several wait for him', async t => {
+  const { storage, secretary, clock, report, replies } = await setup(t);
+  report('alpha', { kind: 'decision', urgency: 'now', summary: '《DSH》写好了，要推送吗？', decision: decision(clock.value + day) });
+  report('beta', { kind: 'decision', urgency: 'now', summary: '《B》写好了，要推送吗？', decision: decision(clock.value + day) });
+  assert.equal(await secretary.speakNext(), true);
+  replies.push('两篇都写好了，推哪篇？');
+  assert.equal(await secretary.answerNext(), true);
+  const reportId = storage.db.prepare("SELECT report_id FROM department_reports WHERE json_extract(body,'$.summary')=?").get('《DSH》写好了，要推送吗？').report_id;
+  secretary.say('通过', 'bare-1'); secretary.say('好的', 'bare-2');
+  let refused;
+  replies.push(async tool => { refused = await tool('choose', reportId, 'publish'); return '你说的是哪一篇？'; });
+  assert.equal(await secretary.answerNext(), true);
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.out, /多项待决定/);
+});
