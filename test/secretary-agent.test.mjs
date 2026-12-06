@@ -173,6 +173,45 @@ test('asking for topics starts a quiet 运营 project and hands the round to 运
   finish({ status: 'recorded' });
 });
 
+test('asking for topics today reads the day the Owner just sent links for', async t => {
+  const rounds = [];
+  const operations = { today: () => '2026-12-03',
+    topicRound: (projectId, day) => { rounds.push([projectId, day]); return Promise.resolve({ status: 'recorded' }); } };
+  const { storage, secretary, replies } = await setup(t, { operations });
+  storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','alpha','operations')").run();
+  secretary.say('看今天的题');
+  replies.push(async tool => (await tool('topics', 'alpha', '--today')).out);
+  await secretary.answerNext();
+  assert.deepEqual(rounds, [['alpha', '2026-12-03']]);
+});
+
+test('a link the Owner sends himself is recorded and starts today\'s round instead of a refusal', async t => {
+  const rounds = [], collected = [];
+  let existing;
+  const operations = {
+    collectOwnerLink: input => { collected.push(input); return { received: 1, updated: 0, day: '2026-12-03' }; },
+    roundFor: () => existing,
+    today: () => '2026-12-03',
+    topicRound: (projectId, day) => { rounds.push([projectId, day]); return Promise.resolve({ status: 'recorded' }); },
+  };
+  const { storage, secretary, replies } = await setup(t, { operations });
+  storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','alpha','operations')").run();
+  secretary.say('这篇可以写 https://mp.weixin.qq.com/s/abc');
+  replies.push(async tool => (await tool('collect', 'https://mp.weixin.qq.com/s/abc', '--title', '一篇公众号')).out);
+  await secretary.answerNext();
+  assert.deepEqual(collected, [{ url: 'https://mp.weixin.qq.com/s/abc', title: '一篇公众号' }]);
+  assert.deepEqual(rounds, [['alpha', '2026-12-03']], 'the round reads the day he sent it, not the previous day');
+  assert.match(secretary.messages().at(-1).reply, /出选题/);
+  assert.deepEqual(secretary.messages().at(-1).actions.map(action => action.type), ['topics']);
+  existing = { reportId: 'round-today' };
+  rounds.length = 0;
+  secretary.say('再来一篇 https://mp.weixin.qq.com/s/def');
+  replies.push(async tool => (await tool('collect', 'https://mp.weixin.qq.com/s/def')).out);
+  await secretary.answerNext();
+  assert.deepEqual(rounds, [], 'a day that already has its round is not read twice');
+  assert.match(secretary.messages().at(-1).reply, /下一轮/);
+});
+
 test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven statuses and asks about a conclusion in one sentence', async t => {
   const drafts = [
     { projectId: 'gamma', directiveId: 'draft-review', detail: '《读书笔记》', status: 'in_review', statusLabel: 'In Review', statusNote: '审完了，等你定' },

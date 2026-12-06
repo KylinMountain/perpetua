@@ -210,6 +210,18 @@ test('daily call admission waits durably and resumes the same approved job after
   assert.equal(job(state.storage, id).attempt_count, 1);
 });
 
+test('a job waiting for its daily quota reads as Todo, the same status the ticket board counts', async t => {
+  const { state, delivery, g, patrol } = await fixture(t);
+  setCallLimit(state.storage.db, 'owner', 'engineering', 1);
+  await departmentCall(state.storage.db, 'owner', null, 'engineering', 'codex', undefined, async () => 'previous call', () => state.at);
+  const employeeId = delivery.team.save({ name: '小林', department: 'engineering', runtime: 'codex', instructions: '先复现再修改' });
+  await approve(g, patrol, { ...scope, employeeId }, delivery);
+  await delivery.next();
+  const waiting = delivery.team.overview().jobs[0];
+  assert.deepEqual([waiting.state, waiting.issueStatus.status, waiting.issueStatus.statusNote], ['awaiting_resource', 'todo', '等额度'],
+    '等额度 is not someone working, so 公司此刻 and 进行中 must not count it');
+});
+
 test('provider admission is retryable only before invocation; unknown execution is not replayed', async t => {
   const { state, g, delivery, patrol } = await fixture(t);
   state.quota = async () => { throw new DepartmentUnavailable('quota_unknown', state.at + 60_000); };

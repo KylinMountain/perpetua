@@ -44,7 +44,12 @@ test('the Owner dashboard counts a still-running DSH writer but leaves the revie
   await page.route('**/v1/employees', route => route.fulfill({ json: { employees: [
     { id: 'fixture-writer', name: '测试执笔', status: 'active', department: 'operations' },
     { id: 'fixture-reviewer', name: '测试审稿', status: 'active', department: 'operations' },
-  ], jobs: [], drafts: [] } }));
+    { id: 'fixture-engineer', name: '测试研发', status: 'active', department: 'engineering' },
+  ], jobs: [
+    // 等额度 is Todo on the ticket board, so its engineer is idle here too.
+    { id: 'waiting-quota', employeeId: 'fixture-engineer', state: 'awaiting_resource',
+      issueStatus: { status: 'todo', statusLabel: 'Todo', statusNote: '等额度' } },
+  ], drafts: [] } }));
   await page.route('**/v1/operations', route => route.fulfill({ json: {
     drafts: [
       { directiveId: 'still-writing', status: 'in_progress', turnRunning: true },
@@ -62,6 +67,9 @@ test('the Owner dashboard counts a still-running DSH writer but leaves the revie
   await page.locator('#team-now [data-employee="fixture-reviewer"]').getByText('空闲').waitFor();
   await page.locator('#running').getByText('运营部 · 测试执笔').waitFor();
   assert.equal(await page.locator('#running').getByText('运营部 · 测试审稿').count(), 0);
+  // A job waiting for quota is Todo on the board; 公司此刻 and 进行中 must agree and show its engineer idle.
+  await page.locator('#team-now [data-employee="fixture-engineer"]').getByText('空闲').waitFor();
+  assert.equal(await page.locator('#running').getByText('研发部 · 测试研发').count(), 0);
 });
 test('desktop v2 renders every route and preserves the local Owner approval flows', { skip: !playwrightModule }, async t => {
   const { chromium } = await import(playwrightModule);

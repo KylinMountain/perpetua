@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { agentKinds, type AgentKind } from './agent-definitions.js';
 import { id } from './domain.js';
 import { EmployeeMemory, type EmployeeMemoryRecord } from './employee-memory.js';
+import { engineeringIssueStatus } from './issue-status.js';
 
 // Used by views that join an engineering job as j and its proposal report as r.
 export const inactiveEngineeringOffer = `j.state='offered' AND (r.report_id IS NULL OR r.superseded_at IS NOT NULL
@@ -330,6 +331,10 @@ export class EmployeeTeam {
     // The secretary the agent actually runs as; the page shows this one's name.
     const secretary = this.resolveRecipient({ role:'secretary' });
     return { employees,teams:this.teams().map(team => ({ ...team,memberIds:employees.filter(employee => employee.department === team.department).map(employee => employee.id) })),
-      secretaryId:secretary.status === 'resolved' ? secretary.employeeId : null,defaults,drafts,jobs: jobs.map(job => ({ ...job, history: attempts.get(String(job.id)) ?? [] })) };
+      secretaryId:secretary.status === 'resolved' ? secretary.employeeId : null,defaults,drafts,
+      // Each job carries the status the ticket board shows, so 公司此刻 and 进行中 cannot call a job 在做 while the board
+      // calls it Todo. A closed offer is not on the board at all.
+      jobs: jobs.map(job => ({ ...job, issueStatus: job.state === 'closed' ? null : engineeringIssueStatus(String(job.state)),
+        history: attempts.get(String(job.id)) ?? [] })) };
   }
 }

@@ -688,10 +688,13 @@ export class Operations {
     return this.governance.departmentTransaction(() => {
       const draft = this.db.prepare('SELECT project_id,directory,state FROM operations_drafts WHERE owner_id=? AND directive_id=?')
         .get(this.ownerId, directiveId) as { project_id: string; directory: string | null; state: string } | undefined;
-      const job = this.db.prepare('SELECT stage,state,title FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null } | undefined;
+      const job = this.db.prepare('SELECT stage,state,title,revision FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null; revision: number } | undefined;
       if (!draft?.directory || draft.state !== 'failed' || job?.stage !== 'write' || job.state !== 'blocked') return false;
       const article = this.completedArticle(this.projectPath(draft.project_id, draft.directory));
       if (article === undefined) return false;
+      // A revision has to leave something new behind. The folder still holding the text the reviewer read means the
+      // revision turn never landed, and calling that 改完了 tells the Owner work happened that did not.
+      if (Number(job.revision) > 0 && this.unchangedSinceReview(directiveId, article)) return false;
       const heading = /^#\s+(.+)$/m.exec(article)?.[1]?.trim().slice(0, 160);
       const title = heading || job.title || directiveId;
       this.db.prepare("UPDATE operations_drafts SET state='written',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
@@ -700,6 +703,17 @@ export class Operations {
         .run(title, this.now(), this.ownerId, directiveId);
       return true;
     });
+  }
+
+  /** Whether the article in the draft folder is still the exact text the last review read. */
+  private unchangedSinceReview(directiveId: string, article: string) {
+    const row = this.db.prepare(`SELECT snapshot_json FROM content_reviews WHERE owner_id=? AND draft_id=?
+      ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, directiveId) as { snapshot_json: string } | undefined;
+    if (!row) return false;
+    try {
+      const frozen = JSON.parse(row.snapshot_json) as { markdown?: { text?: string } };
+      return frozen.markdown?.text === article;
+    } catch { return false; }
   }
 
   // final.md counts as finished only once the writer went on to lay it out: final.wx.html is written after it.
@@ -820,6 +834,25 @@ export class Operations {
       throw error;
     }
     return { received, updated: signals.length - received };
+  }
+
+  /** A link the Owner sent the secretary himself: it becomes one of today's readings, timed by the daemon's clock so
+   * the topic round that follows reads it on the same local day. */
+  collectOwnerLink(input: { url: string; title?: string; text?: string }) {
+    const externalId = 'owner-' + createHash('sha256').update(input.url + '\n' + (input.title ?? '')).digest('hex').slice(0, 32);
+    const received = this.pushSignals({ signals: [{ source: 'owner', externalId, action: 'share', url: input.url,
+      ...(input.title ? { title: input.title } : {}), ...(input.text ? { text: input.text } : {}), occurredAt: this.now() }] });
+    return { ...received, day: this.today() };
+  }
+
+  /** The Owner's own date, the day a reading recorded now belongs to. */
+  today() { return localDay(this.now(), this.timeZone()); }
+
+  /** The topic round already made for that day: one round per day carries his decision, so a second is not started. */
+  roundFor(projectId: string, day: string) {
+    const row = this.db.prepare('SELECT report_id FROM topic_rounds WHERE owner_id=? AND project_id=? AND day=? ORDER BY created_at DESC LIMIT 1')
+      .get(this.ownerId, projectId, day) as { report_id: string } | undefined;
+    return row ? { reportId: String(row.report_id) } : undefined;
   }
 
   signals(when: string): ReadingSignal[] {

@@ -277,7 +277,8 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   3. 开新单要他说。项目里没有没收尾的单，或者看着是另一件事：先问一句「单开一张『…』？」，他说开才开。他的话本身就是开新单（「开一单…」「这是另一件事」「单独做」）就直接开。
   4. 开新单时用 sessions 看这个项目的会话。哪个会话做的就是这件事或紧密相关的事，就 --resume 那个；都不相关就 --new。新开时用他在这个项目上常用的工具，看不出来就不写。然后用 open 开单派出去，--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
   5. 告诉他记在哪张单上：挂上去的说单号 和接着在做；新开的说交给了研发部、在哪个会话里做、在主目录还是独立工作区（open 的输出里有）。做完研发部会汇报，你再转告他。
-- 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
+- 他直接发来链接、说「这篇可以写」「看看这几个链接」：先用 collect 链接 [--title 标题] [--text 摘录] [--project 运营项目id] 把链接记进当天的收录，运营部会马上按那天（含这条）出题；一次发几条就逐条 collect，只有第一条会起一轮。不要回他「只能从选题里写」。
+- 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），只要今天这几条就加 --today。告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
 - 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
 - 运营部汇报公众号稿件「审完了」或「改好了」：只有当前汇报所附的审稿正文才能用来概括这一版的结论。按汇报 ID、审稿 ID 和冻结包核对，以附文为准；没有附文就只报当前状态。「改好了」不代表又审过。结合当前选项问他下一步。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
 - 运营部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
@@ -1237,15 +1238,40 @@ export class SecretaryAgent {
       performed.push({ type: 'notify', feedSequence, label, status: retried ? 'done' : 'denied', ...(retried ? {} : { reason: '这条已经发出去或不用发了' }) });
       return retried ? { ok: true, output: '办好了：' + label + '，马上会再发一次。' } : fail(`没办成：${label}。这条已经发出去或不用发了。`);
     }
+    if (name === 'collect') {
+      // He sent a link himself. It joins today's readings, so the department can turn it into topics right away
+      // instead of answering that writing only starts from a topic list.
+      const url = positional[0];
+      if (!url || !/^https?:\/\/\S+$/.test(url)) return fail('给一个 http(s) 链接，例如 collect https://…');
+      const operations = this.config.operations;
+      if (!operations) return fail('运营部还没接上。');
+      const named = text('project') ? findProject(text('project')) : undefined;
+      if (text('project') && !named) return fail('找不到项目 ' + text('project') + '，用 projects 看 id。');
+      if (named && named.department !== 'operations') return fail(`「${named.title}」不归运营部。`);
+      if (named?.stopped) return fail(`「${named.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
+      const candidates = projects.filter(project => project.department === 'operations' && !project.stopped && project.state !== 'draft');
+      const project = named ?? (candidates.length === 1 ? candidates[0] : undefined);
+      if (!project) return fail('用 --project 指明让哪个运营项目出题。');
+      const ready = this.ready(project);
+      if (ready) return fail(ready);
+      const recorded = operations.collectOwnerLink({ url, ...(text('title') ? { title: text('title')! } : {}), ...(text('text') ? { text: text('text')! } : {}) });
+      const label = `记下他发来的链接：${project.title}`;
+      performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
+      if (operations.roundFor(project.id, recorded.day))
+        return { ok: true, output: `记下了（${recorded.received ? '新的一条' : '之前就有'}）。${recorded.day} 这天的选题已经出过一轮，这条会进下一轮选题。` };
+      void operations.topicRound(project.id, recorded.day).catch(() => undefined);
+      return { ok: true, output: `记下了，运营部现在按 ${recorded.day} 的收录（含这条链接）出选题，出完会有 [运营部汇报]，你选一个就开始写稿。` };
+    }
     if (name === 'topics') {
       const project = findProject(positional[0]);
       if (!project) return fail('找不到项目 ' + (positional[0] ?? '') + '，用 projects 看 id。');
       if (project.department !== 'operations') return fail(`「${project.title}」不归运营部。`);
       if (project.stopped) return fail(`「${project.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
-      const day = text('day');
-      if (day !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(day)) return fail('--day 要写成 2026-12-03 这样的日期。');
       const operations = this.config.operations;
       if (!operations) return fail('运营部还没接上。');
+      const explicitDay = text('day');
+      if (explicitDay !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(explicitDay)) return fail('--day 要写成 2026-12-03 这样的日期。');
+      const day = explicitDay ?? (flags.get('today') ? operations.today() : undefined);
       const label = `交给运营部出选题：${project.title}${day ? '（' + day + ' 的收录）' : ''}`;
       const ready = this.ready(project);
       if (ready) {

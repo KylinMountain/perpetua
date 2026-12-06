@@ -203,6 +203,7 @@ P6.2 接口约定
 P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己跑完。
 
 - 采集与选题分离：采集端（例如 KnowLeaf）把 Owner 转发、收藏、分享的内容推给 Perpetua，Perpetua 只读自己库里的记录。
+- 老板直接把链接发给秘书（「这篇可以写」）：秘书用 `collect 链接 [--title 标题] [--text 摘录] [--project 项目]` 把它记成当天的收录（`source=owner`），再按当天出题；当天已经出过一轮就不再重跑，新的几条进下一轮。`topics 项目 --today` 也是按当天出题。
   - `POST /v1/reading-signals`：参数 `{signals:[{source, externalId, action, url, title?, text?, occurredAt}]}`，每批最多 500 条，可以重复推送。同一条记录再次推送时，补上之前缺的标题和正文。
   - `GET /v1/reading-signals?day=`：按 Owner 时区查某一天的记录。
   - KnowLeaf 的适配在采集端，不在 daemon 里：`perpetua employee push-knowleaf KNOWLEAF_DB` 读取 KnowLeaf 收件端的库，再通过上面的接口推入。

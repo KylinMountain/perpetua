@@ -808,6 +808,51 @@ test('the Owner decides after one review, and a revision he asks for comes back 
   assert.equal(run.operations.overview().publications[0].state,'published');
 });
 
+test('a revision whose turn never landed is not reported as 改完了 after the department checks it stopped', async t => {
+  let writeCalls = 0;
+  const run = await setup(t, { runWriter: async (_agent, directory) => {
+    writeCalls++;
+    if (writeCalls === 1) {
+      await writeFile(join(directory, 'final.md'), '版本一正文');
+      await writeFile(join(directory, 'final.wx.html'), '<p>版本一正文</p>');
+      return '{"title":"受控稿件"}';
+    }
+    // The revision turn stopped before it touched the folder: it still holds the article the reviewer read.
+    throw new Error('dsh turn ended without a receipt');
+  } });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const first = run.kernel.departmentReports('owner', 0).at(-1);
+  assert.equal(first.decision.recommendedOptionId, 'revise');
+  assert.equal(run.choose(first.reportId, 'revise').verdict, 'allow');
+  assert.equal(await run.operations.publishApproved(), true);
+  await run.operations.writeChosenDrafts();
+  const draftId = run.operations.overview().drafts[0].directiveId;
+  const stopped = run.operations.overview().jobs[0];
+  assert.deepEqual([stopped.stage, stopped.state, stopped.revision], ['write', 'blocked', 1]);
+  // The department confirms the turn stopped. The folder is unchanged, so this is not a finished revision.
+  assert.equal(run.operations.retryDraft(draftId, true), true);
+  const retried = run.operations.overview().jobs[0];
+  assert.deepEqual([retried.stage, retried.state, retried.reason], ['write', 'pending', 'explicit_write_retry'],
+    'the revision is written again in a new folder instead of claiming the reviewed article was revised');
+});
+
+test('a link the Owner sends the secretary joins today\'s readings so a round can use it', async t => {
+  const run = await setup(t);
+  const recorded = run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/abc', title: '一篇公众号' });
+  assert.equal(recorded.day, '2026-11-26', 'the local day the owner sent it, not the previous day the rounds read');
+  assert.deepEqual(run.operations.signals(recorded.day).map(item => [item.source, item.title, item.url]),
+    [['owner', '一篇公众号', 'https://mp.weixin.qq.com/s/abc']]);
+  assert.equal(run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/abc', title: '一篇公众号' }).received, 0,
+    'sending the same link twice records it once');
+  assert.equal(run.operations.roundFor('wechat', recorded.day), undefined, 'no round has been made for that day yet');
+  const round = await run.operations.topicRound('wechat', recorded.day);
+  assert.equal(round.status, 'recorded');
+  assert.deepEqual(round.items, 1, 'the round reads the link he just sent');
+  assert.ok(run.operations.roundFor('wechat', recorded.day));
+});
+
 test('the Owner can ask for a revision in his own words through the secretary', async t => {
   const writerPrompts = [];
   let reviewCalls = 0;
