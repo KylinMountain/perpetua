@@ -168,6 +168,43 @@ test('an unknown secretary invocation keeps its actual native ID and blocks anot
   assert.equal(context.registry.session(unknown.sessionRef).activeOperationId,'secretary-message:unknown-first');
 });
 
+test('messages he sends in a row are read together and answered once, without mixing Feishu and the desktop',async t=>{
+  const context=await setup(t),{secretary,calls}=context;
+  secretary.say('先看下公众号那篇','desk-1');secretary.say('再看看 alphaagents 卡在哪','desk-2');
+  secretary.say('手机上问一句','feishu-om_1');secretary.say('还有一句','desk-3');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls.length,1);
+  assert.match(calls[0].prompt,/\[老板说\]（他连发了 3 条/,'the batch keeps the marker that lets the secretary act on his words');
+  assert.match(calls[0].prompt,/1\. 先看下公众号那篇\n2\. 再看看 alphaagents 卡在哪\n3\. 还有一句/);
+  assert.doesNotMatch(calls[0].prompt,/手机上问一句/,'a Feishu message is answered on Feishu, not under a desktop message');
+  const state=id=>secretary.messages(30,id)[0];
+  assert.deepEqual(['desk-1','desk-2'].map(id=>[state(id).state,state(id).reply]),[['answered',null],['answered',null]]);
+  assert.equal(state('desk-3').reply,'Saved secretary answer 1.');
+  assert.equal(state('feishu-om_1').state,'thinking');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls.length,2);assert.match(calls[1].prompt,/\[老板说\] 手机上问一句/);
+  assert.equal(state('feishu-om_1').state,'answered');
+});
+
+test('a saved answer for a batch covers only the messages that turn read; later ones wait for the next turn',async t=>{
+  const context=await setup(t),{secretary,calls}=context;
+  const abort=new AbortController();
+  context.setResponder(async(_input,call)=>{abort.abort();return {text:'Answer to one and two.',sessionId:call.nativeSessionId};});
+  secretary.say('一','batch-1');secretary.say('二','batch-2');
+  assert.equal(await secretary.answerNext(abort.signal),false,'the acknowledgement is interrupted after the turn completed');
+  secretary.say('三','batch-3');
+  context.setResponder(async(_input,call)=>({text:'Answer to three.',sessionId:call.nativeSessionId}));
+  const restarted=context.restart();
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(calls.length,1,'the saved answer is replayed, not asked again');
+  const state=id=>restarted.messages(30,id)[0];
+  assert.deepEqual([state('batch-1').state,state('batch-2').reply],['answered','Answer to one and two.']);
+  assert.equal(state('batch-3').state,'thinking','a message the turn never saw is not marked answered');
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(calls.length,2);assert.match(calls[1].prompt,/\[老板说\] 三/);
+  assert.equal(state('batch-3').reply,'Answer to three.');
+});
+
 test('a finished turn without a reply fails that message only and the next message starts a fresh native session',async t=>{
   const context=await setup(t),{secretary,employeeId}=context;
   context.setResponder(async()=>undefined);
