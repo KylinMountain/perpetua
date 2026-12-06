@@ -13,8 +13,8 @@ const usage = `./perpetua 命令
   sessions 项目id                   这个项目最近的 Claude Code / Codex / DSH 会话：工具、会话 id、标题、时间
   team                             员工、岗位、部门团队与在办工单
   decisions                        待决事项及已向老板展示的固定版本
-  work 项目id --goal "要做的事" (--resume 工具:会话id | --new [工具]) [--worktree | --main]
-                                   开新单交给研发部，立刻开干。他说开新单才用；项目里有没收尾的单就用 revise-work 挂上去。
+  open 项目id --goal "要做的事" (--resume 工具:会话id | --new [工具]) [--worktree | --main]
+                                   开新单交给研发部，立刻开干。他说开新单才用；项目里有没收尾的单就用 add 挂上去。
                                    工具是 claude、codex 或 dsh。
                                    --resume 在那个会话所在的目录接着做；--new 时主目录干净、在主分支、
                                    没人在用就在主目录做，否则从主分支开独立工作区和分支。
@@ -22,18 +22,21 @@ const usage = `./perpetua 命令
                                    可加 --employee 员工id 或 --team 团队id
                                    --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]
                                    加 --backlog 只记下不开工（Backlog）
-                                   做完是 In Review：他说没问题用 close-work，要改用 revise-work；缺东西是 Blocked
+                                   做完是 In Review：他说没问题用 done，要改用 add；缺东西是 Blocked
+  tickets [项目id]                  工单：单号、标题、状态、负责人、第几轮、当前工单、追加；已收尾的在后面
   jobs [项目id]                     研发部的工单和进度，每行开头是工单 id
   work-requests [项目id]            通用工单、牵头人、分配版本及可移交状态
   transfer-work-request 工单id --project 项目id --version N (--employee 员工id | --team 团队id) --note "原因"
                                    老板明确指定接手人后移交；在途或未知执行先核对，不扩大原授权
-  close-work 工单id                 In Review 或 Blocked 的工单，他说没问题：Done
-  revise-work 工单id --note "他的原话"  他要改、补上缺的或追加要求：同一工单在原会话、原工作区接着做（Todo）；
+  done 单号                        In Review 或 Blocked 的工单，他说没问题：Done
+  add 单号 --note "他的原话"         他要改、补上缺的或追加要求：同一工单在原会话、原工作区接着做（Todo）；
                                    正在做或排着的，这一轮交回后接着做；已 Done 的重开
-  park-work 工单id                  先放着（Backlog）：还没开工的、In Review 或 Blocked 的
-  start-work 工单id                 Backlog 的工单开工（Todo）
+  park 单号                        先放着（Backlog）：还没开工的、In Review 或 Blocked 的
+  start 单号                       Backlog 的工单开工（Todo）
+  keep-open 单号                   他说先别收尾：PR 合并了也开着，等他说收尾
+  cancel 单号 --note "原因"         不做了，取消这张单（在做的先停）
+                                   旧名 work / revise-work / close-work / park-work / start-work / cancel-work 照样能用
   confirm-stopped 工单id --attempt N  已经确认原 worker 退出后核对恢复
-  cancel-work 工单id --attempt N --note "原因"  取消这一份交付
   handoff 工单id --project 运营项目id [--employee 编辑id]  交接工程材料
   review-draft 稿件id [--employee 审稿id] [--digest 材料摘要]  独立审稿
   cancel-draft 稿件id --note "原因"   取消文章及其在途工作

@@ -851,7 +851,7 @@ test('each piece of engineering work gets a ticket key; keys name the work in ev
   assert.deepEqual([first.ticketKey, second.ticketKey], ['DD-00001', 'DD-00002']);
   assert.equal(job(state.storage, first.reportId).ticket_key, 'DD-00001');
   assert.deepEqual(delivery.tickets.get('DD-00001'), { key: 'DD-00001', projectId: 'demo', seq: 1, department: 'engineering', title: '调试 Perpetua',
-    recordKind: 'engineering', recordId: first.reportId, generation: 1, createdAt: state.at });
+    recordKind: 'engineering', recordId: first.reportId, generation: 1, keepOpen: false, createdAt: state.at });
   assert.equal(delivery.overview('demo').find(item => item.reportId === first.reportId).ticketKey, 'DD-00001');
 
   state.agent = async () => ({ text: '打包好了。', sessionId: 'sess-debug' });

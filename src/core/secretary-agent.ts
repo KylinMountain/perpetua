@@ -23,6 +23,7 @@ import type { DiscoveredWorkspace } from './project-discovery.js';
 import { pendingOwnerDecisions } from './owner-reports.js';
 import { ownerTitle, secretarySchedule } from './secretary.js';
 import { engineeringIssueStatus, type IssueStatusView } from './issue-status.js';
+import { TicketIndex } from './tickets.js';
 
 // The secretary is the Owner's always-on counterpart. It is one long-lived agent session (DSH by default) with a
 // working directory of its own: instructions Perpetua keeps current, a memory file only the secretary writes, and a
@@ -145,6 +146,7 @@ const departments: Record<string, string> = { engineering: '研发部', operatio
 const issueLine = (view: IssueStatusView) => view.statusLabel + (view.statusNote ? ' · ' + view.statusNote : '');
 const reportKinds: Record<string, string> = { accepted: '接单', review: '等他定', result: '进展', decision: '待定', blocked: '卡住', stalled: '停滞', risk: '风险' };
 const toolNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
+const ticketCommands: Record<string, string> = { open: 'work', add: 'revise-work', done: 'close-work', park: 'park-work', start: 'start-work', cancel: 'cancel-work' };
 const jobStates: Record<string, string> = { queued: '排队中', running: '在做', interrupted: '被中断', awaiting_worker: '等执行进程',
   awaiting_resource: '等额度', in_review: '做完了，等他看', done: '完成', blocked: '卡住了，缺东西', unknown_start: '启动情况不明', offered: '等确认',
   draining: '正在停', cancelled: '已取消', backlog: '先放着' };
@@ -233,18 +235,18 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 # 你手里的工具
 
 在你的目录里运行 ./perpetua，可以查 Perpetua 的实时状态，也可以直接办事。./perpetua help 列出全部命令。
-- 查：./perpetua projects、./perpetua sessions 项目id、./perpetua jobs
+- 查：./perpetua projects、./perpetua sessions 项目id、./perpetua tickets
 - 找人：./perpetua team。秘书协调；研发工程师写代码；运营编辑写稿、审稿人独立核查、渠道运营选题与复盘；实验室研究员调查未知。
-- 开新单：./perpetua work 项目id --goal "要做的事" --resume 工具:会话id，或者 --new [工具]。--resume 就在那个会话所在的目录接着做（主目录或它的独立工作区）；--new 时研发部看主目录：干净、在主分支上、没人在用就在主目录做，否则从主分支开独立工作区（worktree）。他明确要求时才加 --worktree 或 --main
+- 开新单：./perpetua open 项目id --goal "要做的事" --resume 工具:会话id，或者 --new [工具]。--resume 就在那个会话所在的目录接着做（主目录或它的独立工作区）；--new 时研发部看主目录：干净、在主分支上、没人在用就在主目录做，否则从主分支开独立工作区（worktree）。他明确要求时才加 --worktree 或 --main
 - 派给人用 --employee 员工id，整队接单用 --team 团队id。
 - 研发部工单状态：Backlog（先放着，不开工）→ Todo（排队，进来就开工）→ In Progress（在做）→ In Review（做完了，等他看）→ Done；另有 Blocked（缺东西做不下去）、Cancelled。Done 只由他定。
-- In Review：转达说明，问一句「没问题就算完成，还是接着改？」他说没问题用 close-work 工单id；要改用 revise-work 工单id --note "他的原话"，同一工单在原会话、原工作区接着做，做完再给他看。
-- Blocked：说清缺什么，向他要。他给了用 revise-work 工单id --note "他给的"；他说算了用 close-work 或 cancel-work。
-- 追加：这张单还在做或排着时他又说了要求，或者已经 Done 他说还有问题，也用 revise-work 工单id --note "他的原话"。在做的这一轮交回后在同一会话接着做；已 Done 的会重开。
-- 他说先记下、不急：work 另加 --backlog，只记不开工。他说先放一放：park-work 工单id。他说开始做：start-work 工单id。
-- 工程完成后写稿：work 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
+- In Review：转达说明，问一句「没问题就算完成，还是接着改？」他说没问题用 done 单号；要改用 add 单号 --note "他的原话"，同一工单在原会话、原工作区接着做，做完再给他看。
+- Blocked：说清缺什么，向他要。他给了用 add 单号 --note "他给的"；他说算了用 done 或 cancel。
+- 追加：这张单还在做或排着时他又说了要求，或者已经 Done 他说还有问题，也用 add 单号 --note "他的原话"。在做的这一轮交回后在同一会话接着做；已 Done 的会重开。
+- 他说先记下、不急：open 另加 --backlog，只记不开工。他说先放一放：park 单号。他说开始做：start 单号。他说先别收尾：keep-open 单号，PR 合并了也开着。
+- 工程完成后写稿：open 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
-- 停止与取消：confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
+- 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；老板明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
 - 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。
 - 实验室额度：可选，lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只在老板主动要求限额时办理。
@@ -267,10 +269,10 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 - 问情况、闲聊：用 ./perpetua 和项目目录查清楚再回答。说具体的，查不到就说查不到，不要编。
 - 让某个项目做事（改功能、修 bug、写文档、继续迭代、继续推进研究）：
   1. 用 projects 认出是哪个项目。对不上就直接问他是哪个，不要猜。
-  2. 用 jobs 项目id 看这个项目没收尾的工单（Todo、In Progress、In Review、Blocked）。他说的是其中一件的事，或接着那件事做（补测试、修审查意见、分几个 PR、再查查都算），就用 revise-work 工单id --note "他的原话" 挂上去，不开新单、不换会话；正在做的也能挂。他指着已经 Done 的那件说还有问题，也用 revise-work，会重开。几张没收尾的单对不上是哪张，就问他挂哪张。
+  2. 用 tickets 项目id 看这个项目没收尾的工单（Todo、In Progress、In Review、Blocked），当前工单有标记，projects.md 里也有。他说的是其中一件的事，或接着那件事做（补测试、修审查意见、分几个 PR、再查查都算），就用 add 单号 --note "他的原话" 挂上去；没点名哪件就挂当前工单，不开新单、不换会话；正在做的也能挂。他指着已经 Done 的那件说还有问题，也用 add，会重开。几张没收尾的单对不上是哪张，就问他挂哪张。
   3. 开新单要他说。项目里没有没收尾的单，或者看着是另一件事：先问一句「单开一张『…』？」，他说开才开。他的话本身就是开新单（「开一单…」「这是另一件事」「单独做」）就直接开。
-  4. 开新单时用 sessions 看这个项目的会话。哪个会话做的就是这件事或紧密相关的事，就 --resume 那个；都不相关就 --new。新开时用他在这个项目上常用的工具，看不出来就不写。然后用 work 派出去，--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
-  5. 告诉他记在哪张单上：挂上去的说工单 id 和接着在做；新开的说交给了研发部、在哪个会话里做、在主目录还是独立工作区（work 的输出里有）。做完研发部会汇报，你再转告他。
+  4. 开新单时用 sessions 看这个项目的会话。哪个会话做的就是这件事或紧密相关的事，就 --resume 那个；都不相关就 --new。新开时用他在这个项目上常用的工具，看不出来就不写。然后用 open 开单派出去，--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
+  5. 告诉他记在哪张单上：挂上去的说单号 和接着在做；新开的说交给了研发部、在哪个会话里做、在主目录还是独立工作区（open 的输出里有）。做完研发部会汇报，你再转告他。
 - 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
 - 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
 - 运营部汇报公众号稿件「审完了」或「改好了」：用一两句话说审稿报告最要紧的几条（全文在文章页），问他「按意见改一版，还是推到草稿箱？」。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
@@ -547,7 +549,14 @@ export class SecretaryAgent {
         `- 部门: ${departments[item.department ?? 'engineering']}`, `- 目录: ${item.workspace}`,
         ...(workspace?.git?.branch ? [`- 分支: ${workspace.git.branch}`] : []),
         ...(sessions?.length ? [`- 最近会话: ${sessions.join('；')}`] : []),
-        ...(latest.has(item.id) ? [`- 最近汇报: ${latest.get(item.id)!.summary}`] : []), ''].join('\n');
+        ...(latest.has(item.id) ? [`- 最近汇报: ${latest.get(item.id)!.summary}`] : []),
+        ...ticketsIn(item.id), ''].join('\n');
+    };
+    const ticketsIn = (projectId: string) => {
+      const open = this.ticketRows(projectId).filter(row => !['done', 'cancelled'].includes(row.state));
+      const focused = this.ticketRows(projectId).find(row => row.focused);
+      return [...(focused ? [`- 当前工单: ${focused.key}「${focused.title}」${engineeringIssueStatus(focused.state).statusLabel}`] : []),
+        ...(open.length ? [`- 没收尾的单: ${open.slice(0, 8).map(row => `${row.key}「${row.title}」${engineeringIssueStatus(row.state).statusLabel}`).join('；')}`] : [])];
     };
     const members = new EmployeeTeam(this.db, this.ownerId,() => this.now());
     const assignedSecretary = members.resolveRecipient({role:'secretary'});
@@ -881,7 +890,7 @@ export class SecretaryAgent {
   }
 
   private async invokeTool(args: string[], performed: SecretaryAction[]) {
-    const readOnly = ['projects','sessions','jobs','team','ideas','idea-detail','publication','notifications','decisions','work-requests'].includes(args[0]!);
+    const readOnly = ['projects','sessions','jobs','tickets','team','ideas','idea-detail','publication','notifications','decisions','work-requests'].includes(args[0]!);
     if (readOnly) return this.tool(args, performed);
     if (!this.toolMessage || this.toolMessage.origin !== 'owner') return { ok: false, output: '部门汇报与定时简报没有老板的新指令，只能查询；不会据此批准或派出新工作。' };
     const digest = presentationDigest(toolIntent(args));
@@ -907,7 +916,9 @@ export class SecretaryAgent {
   }
 
   private async tool(args: string[], performed: SecretaryAction[]): Promise<{ ok: boolean; output: string }> {
-    const { name,positional,flags } = parseToolArgs(args);
+    const { name: given,positional,flags } = parseToolArgs(args);
+    // Ticket words (docs/29-tickets.md §10) and the older work-* names do the same things.
+    const name = ticketCommands[given ?? ''] ?? given;
     const text = (key: string) => { const value = flags.get(key); return typeof value === 'string' ? value : undefined; };
     const now = this.operationStartedAt ?? this.now();
     let projects = this.projects();
@@ -991,29 +1002,44 @@ export class SecretaryAgent {
       return this.config.operations.retryDraft(draftId, flags.get('checked') === true) ? { ok: true, output: '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
         : fail('这篇稿子现在不能接着走：可能还在写、已取消、已发出去，或者找不到。上一轮写稿结束没有被确认时，要他看过稿件目录、说写稿已经停了，再加 --checked。');
     }
+    if (name === 'keep-open') {
+      if (!this.config.delivery) return fail('工程办理入口还没有接上。');
+      if (!positional[0]) return fail('需要单号，用 tickets 看。');
+      return this.config.delivery.keepOpen({ reportId: positional[0] }) ? { ok: true, output: `工单 ${positional[0]} 先不收尾：PR 合并了也开着，等他说收尾。` }
+        : fail('这张单已经收尾或取消了，用 tickets 看状态。');
+    }
+    if (name === 'tickets') {
+      const project = positional[0] ? findProject(positional[0]) : undefined;
+      if (positional[0] && !project) return fail('找不到项目 ' + positional[0]);
+      return { ok: true, output: this.ticketLines(project?.id).join('\n') || '还没有工单。' };
+    }
     if (['close-work','revise-work','park-work','start-work'].includes(name!)) {
       if (!this.config.delivery) return fail('工程办理入口还没有接上。');
       const reportId = positional[0];
-      if (!reportId) return fail('需要工单 id，用 jobs 看。');
+      if (!reportId) return fail('需要单号，用 tickets 看。');
       if (name === 'park-work') return this.config.delivery.park({ reportId }) ? { ok: true, output: `工单 ${reportId} 先放着了（Backlog），不会开工。` }
-        : fail('这张工单现在不能放下：只有还没开工的、等他看的或卡住的才行，用 jobs 看状态。');
+        : fail('这张工单现在不能放下：只有还没开工的、等他看的或卡住的才行，用 tickets 看状态。');
       if (name === 'start-work') {
         const started = this.config.delivery.start({ reportId });
         return started ? { ok: true, output: `工单 ${reportId} 开工了（Todo），第 ${started.attempt} 轮。` }
-          : fail('这张工单现在不能开工：只有先放着（Backlog）的才行，用 jobs 看状态。');
+          : fail('这张工单现在不能开工：只有先放着（Backlog）的才行，用 tickets 看状态。');
       }
       if (name === 'close-work') return this.config.delivery.close({ reportId }) ? { ok: true, output: '工单 ' + reportId + ' 完成了。' }
-        : fail('这张工单现在不能算完成：只有等他看或卡住的才行，用 jobs 看状态。');
+        : fail('这张工单现在不能算完成：只有等他看或卡住的才行，用 tickets 看状态。');
       const note = text('note');
       if (!note) return fail('要接着做，--note 写上他的原话（卡住的就写他补上的东西）。');
       if (note.length > 4000) return fail('--note 超过 4000 字。');
       const result = this.config.delivery.revise({ reportId, note });
+      if (result) this.focusTicket(reportId);
       if (result && result.status === 'pending') return { ok: true, output: `记在工单 ${reportId} 上了：这张单正在做或排着，这一轮交回后在同一会话接着做这条。` };
       return result ? { ok: true, output: `交回研发部接着做了：工单 ${reportId} 第 ${result.attempt} 轮，在原会话、原工作区接着做（已收尾的就重开），做完再给他看。` }
-        : fail('这张工单现在不能接着做：先放着的用 start-work，已取消或结果不明的先用 jobs 看状态；追加太多条的等这一轮交回再说。');
+        : fail('这张工单现在不能接着做：先放着的用 start-work，已取消或结果不明的先用 tickets 看状态；追加太多条的等这一轮交回再说。');
     }
     if (['confirm-stopped','cancel-work','handoff','review-draft','cancel-draft','confirm-draft-stopped'].includes(name!)) {
-      const reportId = positional[0], attempt = Number(text('attempt'));
+      const reportId = positional[0];
+      const current = given === 'cancel' && !text('attempt') && reportId ? this.db.prepare(`SELECT attempt FROM engineering_delivery
+        WHERE owner_id=? AND (report_id=? OR ticket_key=?)`).get(this.ownerId, reportId, reportId) : undefined;
+      const attempt = Number(text('attempt') ?? current?.attempt);
       let result: unknown;
       if (['confirm-stopped','cancel-work'].includes(name!)) {
         if (!this.config.delivery) return fail('工程办理入口还没有接上。');
@@ -1104,8 +1130,9 @@ export class SecretaryAgent {
         return fail(reason);
       }
       if (result.status === 'queued') performed.push({ type: 'work', projectId: project.id, goal, label, status: 'done', ...('reportId' in result && result.reportId ? { jobId: String(result.reportId) } : {}) });
+      if (result.status === 'queued' && 'ticketKey' in result && result.ticketKey) new TicketIndex(this.db, this.ownerId, () => this.now()).focus(result.ticketKey);
       return { ok: true, output: result.status === 'duplicate' ? '同样的活已经在做了。'
-        : backlog ? `记下了，工单 ${'ticketKey' in result ? result.ticketKey : ''}，先放着（Backlog），不开工。他说开始时用 start-work ${'ticketKey' in result ? result.ticketKey : ''}。`
+        : backlog ? `记下了，工单 ${'ticketKey' in result ? result.ticketKey : ''}，先放着（Backlog），不开工。他说开始时用 start ${'ticketKey' in result ? result.ticketKey : ''}。`
         : `研发部接了，工单 ${'ticketKey' in result ? result.ticketKey : ''}：${result.where ?? '在 ' + project.workspace + ' 里做'}。做完会有 [研发部汇报]。` };
     }
     if (name === 'publication' || name === 'publish') {
@@ -1227,6 +1254,40 @@ export class SecretaryAgent {
       : '秘书的会话正在 DSH 里打开着，被那个窗口占用。在 DSH 里关掉这个会话，她就接着回你。';
   }
 
+  /** Work he gave for a ticket makes it the project's current ticket. */
+  private focusTicket(reportId: string) {
+    const row = this.db.prepare('SELECT ticket_key FROM engineering_delivery WHERE owner_id=? AND (report_id=? OR ticket_key=?)')
+      .get(this.ownerId, reportId, reportId);
+    if (row?.ticket_key) new TicketIndex(this.db, this.ownerId, () => this.now()).focus(String(row.ticket_key));
+  }
+
+  /** Engineering tickets, not yet closed first; each line starts with the key. */
+  private ticketRows(projectId?: string) {
+    return this.db.prepare(`SELECT t.key,t.project_id,t.title,t.generation,t.keep_open_generation,j.state,j.employee_id,j.attempt,j.pending_notes,
+      j.finished_at,f.ticket_key IS NOT NULL AS focused FROM tickets t
+      JOIN engineering_delivery j ON j.owner_id=t.owner_id AND j.report_id=t.record_id AND t.record_kind='engineering'
+      LEFT JOIN ticket_focus f ON f.owner_id=t.owner_id AND f.ticket_key=t.key
+      WHERE t.owner_id=?${projectId ? ' AND t.project_id=?' : ''} ORDER BY t.project_id,t.seq DESC`)
+      .all(...(projectId ? [this.ownerId, projectId] : [this.ownerId])) as Array<{ key: string; project_id: string; title: string; generation: number;
+        keep_open_generation: number | null; state: string; employee_id: string | null; attempt: number; pending_notes: string | null;
+        finished_at: number | null; focused: number }>;
+  }
+
+  private ticketLines(projectId?: string) {
+    const names = new Map(new EmployeeTeam(this.db, this.ownerId, () => this.now()).overview().employees.map(item => [item.id, item.name ?? item.id]));
+    const line = (row: ReturnType<SecretaryAgent['ticketRows']>[number]) => {
+      const pending = row.pending_notes ? (JSON.parse(row.pending_notes) as unknown[]).length : 0;
+      return `${row.key}  ${row.project_id} · 「${row.title}」 · ${engineeringIssueStatus(row.state).statusLabel}`
+        + (row.employee_id ? ` · 负责 ${names.get(row.employee_id) ?? row.employee_id}` : '') + ` · 第 ${row.attempt} 轮`
+        + (row.focused ? ' · 当前工单' : '') + (row.keep_open_generation === row.generation ? ' · 先不收尾' : '')
+        + (pending ? ` · 追加 ${pending} 条等这一轮交回` : '');
+    };
+    const rows = this.ticketRows(projectId);
+    const open = rows.filter(row => !['done', 'cancelled'].includes(row.state));
+    const closed = rows.filter(row => ['done', 'cancelled'].includes(row.state)).sort((a, b) => (b.finished_at ?? 0) - (a.finished_at ?? 0)).slice(0, 10);
+    return [...open.map(line), ...(closed.length ? ['已收尾：', ...closed.map(line)] : [])];
+  }
+
   relayNext(): Promise<boolean> {
     const row = this.db.prepare(`SELECT j.report_id,coalesce(j.ticket_key,j.report_id) AS ticket,j.project_id,j.goal,j.state,j.detail,j.worktree,p.title FROM engineering_delivery j
       JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE j.owner_id=?
@@ -1238,9 +1299,9 @@ export class SecretaryAgent {
     const where = branch && row.worktree && !(row.detail ?? '').includes(row.worktree) ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
     // The whole report goes to the secretary; it tells the Owner and asks him in one sentence what next.
     const ask = row.state === 'in_review'
-      ? `\n（In Review，工单 ${row.ticket}：转达后问他一句「没问题就算完成，还是接着改？」他说完成用 close-work ${row.ticket}，说要改用 revise-work ${row.ticket} --note "他的原话"）`
+      ? `\n（In Review，工单 ${row.ticket}：转达后问他一句「没问题就算完成，还是接着改？」他说完成用 done ${row.ticket}，说要改用 add ${row.ticket} --note "他的原话"）`
       : row.state === 'blocked'
-      ? `\n（Blocked，工单 ${row.ticket}：照说明告诉他缺什么，向他要。他给了用 revise-work ${row.ticket} --note "他给的"，他说算了用 close-work 或 cancel-work）`
+      ? `\n（Blocked，工单 ${row.ticket}：照说明告诉他缺什么，向他要。他给了用 add ${row.ticket} --note "他给的"，他说算了用 done 或 cancel）`
       : '';
     // The agent's own account is passed on as written; only a system failure gets a plain explanation.
     const detail = (row.detail ?? '').includes('下面是 agent 的说明') ? row.detail : plainDetail(row.detail);

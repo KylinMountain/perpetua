@@ -323,7 +323,7 @@ test('finished work waits for the 老板 to look; only his own words close it or
   assert.ok(relayed.includes(account), 'the whole account reaches the secretary');
   assert.match(relayed, /^研发部交回：ALPHA（alpha）「把登录修完」做完了，等他看。/);
   assert.match(relayed, /没问题就算完成，还是接着改？/);
-  assert.ok(relayed.includes('close-work ' + id) && relayed.includes('revise-work ' + id));
+  assert.ok(relayed.includes('done ' + id) && relayed.includes('add ' + id));
   assert.doesNotMatch(relayed, /验收|测试通过|退回/);
 
   // A department report is not the 老板 speaking: it cannot close or send back the work.
@@ -367,6 +367,46 @@ test('finished work waits for the 老板 to look; only his own words close it or
   assert.equal(closed.code, 0, closed.out);
   assert.equal(job().state, 'done');
   assert.equal(await secretary.relayNext(), false, 'closing is not relayed back to him');
+});
+
+test('the secretary opens tickets, follows up on the current one by key and can keep it open', async t => {
+  const repo = await mkdtemp(join(tmpdir(), 'perpetua-secretary-repo-'));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  await new Promise((resolve, reject) => execFile('git', ['-C', repo, 'init', '-q'], error => error ? reject(error) : resolve()));
+  const calls = [];
+  const { storage, secretary, replies, delivery, context } = await setup(t, {
+    deliveryAgent: (kind = 'codex') => ({ kind, bin: 'fixture-' + kind }),
+    run: async (agent, workspace, prompt, signal, record, turn) => { turn.started?.(); calls.push({ prompt, sessionId: turn.sessionId }); return { text: '好了。', sessionId: 'sess-debug' }; },
+  });
+  storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(repo);
+  secretary.say('alpha 开一单，调试 Perpetua');
+  let opened;
+  replies.push(async tool => { opened = await tool('open', 'alpha', '--goal', '调试 Perpetua', '--new', 'codex'); return opened.out; });
+  await secretary.answerNext();
+  assert.equal(opened.code, 0, opened.out);
+  assert.match(opened.out, /工单 AA-00001/);
+  assert.equal(await delivery.next(), true);
+
+  secretary.say('给这 8 个 PR 各 @codex review');
+  const outputs = [];
+  replies.push(async tool => {
+    outputs.push(await tool('tickets', 'alpha'), await tool('add', 'AA-00001', '--note', '给这 8 个 PR 各 @codex review'), await tool('keep-open', 'AA-00001'),
+      await tool('tickets'));
+    return '记在 AA-00001 下接着做。';
+  });
+  await secretary.answerNext();
+  assert.deepEqual(outputs.map(item => item.code), [0, 0, 0, 0]);
+  assert.match(outputs[0].out, /^AA-00001 {2}alpha · 「调试 Perpetua」 · In Review · 负责 \S+ · 第 1 轮 · 当前工单$/);
+  assert.match(outputs[1].out, /工单 AA-00001 第 2 轮/);
+  assert.match(outputs[3].out, /AA-00001 .*In Progress|AA-00001 .*Todo/);
+  assert.match(outputs[3].out, /先不收尾/);
+  assert.equal(await delivery.next(), true);
+  assert.deepEqual(calls.map(call => call.sessionId), [null, 'sess-debug'], 'the follow-up resumes the ticket session');
+
+  secretary.say('alpha 现在什么情况');
+  replies.push('在等你看。');
+  await secretary.answerNext();
+  assert.match(await context('projects.md'), /- 当前工单: AA-00001「调试 Perpetua」In Review\n- 没收尾的单: AA-00001「调试 Perpetua」In Review/);
 });
 
 test('a turn that did work but only left working notes still reports the work', async t => {

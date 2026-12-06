@@ -631,6 +631,7 @@ export class EngineeringDelivery {
         const result = this.requeue(job, [...pending, note].join('\n\n'),
           `${name}按老板的话${job.state === 'done' ? '重开' : '接着做'}「${scope.goal}」。`);
         if (result) this.setPendingNotes(reportId, []);
+        if (result && job.state === 'done' && job.ticket_key) this.tickets.nextGeneration(job.ticket_key);
         return result;
       }
       if (finished || ['offered','queued','running','interrupted','awaiting_worker','awaiting_resource'].includes(job.state)) {
@@ -639,6 +640,17 @@ export class EngineeringDelivery {
         return { status: 'pending' as const, reportId, attempt: job.attempt };
       }
       return false;
+    });
+  }
+
+  // He says "先别收尾": the ticket stays open after its current PRs merge, until he closes it himself.
+  keepOpen(raw: unknown) {
+    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const reportId = this.recordId(given);
+    return this.governance.departmentTransaction(() => {
+      const job = this.db.prepare(`SELECT ticket_key FROM engineering_delivery WHERE owner_id=? AND report_id=?
+        AND state NOT IN ('done','cancelled') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Pick<Job, 'ticket_key'> | undefined;
+      return Boolean(job?.ticket_key && this.tickets.keepOpen(job.ticket_key));
     });
   }
 

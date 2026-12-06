@@ -1752,6 +1752,13 @@ const migrations = [
   ALTER TABLE engineering_delivery ADD COLUMN ticket_key TEXT;
   CREATE UNIQUE INDEX engineering_delivery_ticket ON engineering_delivery(owner_id,ticket_key) WHERE ticket_key IS NOT NULL;
   `,
+  // The current ticket per project: the one the 老板 last gave work for. Department work never moves it.
+  `
+  CREATE TABLE ticket_focus (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, ticket_key TEXT NOT NULL, updated_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,project_id), FOREIGN KEY(owner_id,ticket_key) REFERENCES tickets(owner_id,key)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

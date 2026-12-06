@@ -7,7 +7,7 @@ export const ticketKeyPattern = /^[A-Z]{2,5}-\d{5,}$/;
 
 export type TicketRecordKind = 'engineering';
 export type Ticket = { key: string; projectId: string; seq: number; department: string; title: string;
-  recordKind: TicketRecordKind; recordId: string; generation: number; createdAt: number };
+  recordKind: TicketRecordKind; recordId: string; generation: number; keepOpen: boolean; createdAt: number };
 
 /** Prefix candidates for a project: initials of a multi-word name, then the first letter doubled, then its first letters. */
 export function prefixCandidates(name: string) {
@@ -64,6 +64,31 @@ export class TicketIndex {
     return row ? ticket(row) : undefined;
   }
 
+  /** The 老板 gave work for this ticket: it becomes the project's current ticket. */
+  focus(key: string) {
+    const found = this.get(key);
+    if (!found) return false;
+    this.db.prepare(`INSERT INTO ticket_focus(owner_id,project_id,ticket_key,updated_at) VALUES (?,?,?,?)
+      ON CONFLICT(owner_id,project_id) DO UPDATE SET ticket_key=excluded.ticket_key,updated_at=excluded.updated_at`)
+      .run(this.owner, found.projectId, key, this.now());
+    return true;
+  }
+
+  focused(projectId: string) {
+    const row = this.db.prepare('SELECT ticket_key FROM ticket_focus WHERE owner_id=? AND project_id=?').get(this.owner, projectId);
+    return row ? String(row.ticket_key) : undefined;
+  }
+
+  /** Reopening starts a new delivery generation; PRs of earlier generations no longer close it. */
+  nextGeneration(key: string) {
+    this.db.prepare('UPDATE tickets SET generation=generation+1 WHERE owner_id=? AND key=?').run(this.owner, key);
+  }
+
+  /** He said "先别收尾": the current generation stays open after its PRs merge. */
+  keepOpen(key: string) {
+    return this.db.prepare('UPDATE tickets SET keep_open_generation=generation WHERE owner_id=? AND key=?').run(this.owner, key).changes > 0;
+  }
+
   /** Accepts a ticket key or a record id and returns the record id, so old ids keep working. */
   recordId(recordKind: TicketRecordKind, idOrKey: string) {
     if (!ticketKeyPattern.test(idOrKey)) return idOrKey;
@@ -75,5 +100,5 @@ export class TicketIndex {
 function ticket(row: Record<string, unknown>): Ticket {
   return { key: String(row.key), projectId: String(row.project_id), seq: Number(row.seq), department: String(row.department),
     title: String(row.title), recordKind: row.record_kind as TicketRecordKind, recordId: String(row.record_id),
-    generation: Number(row.generation), createdAt: Number(row.created_at) };
+    generation: Number(row.generation), keepOpen: row.keep_open_generation === row.generation, createdAt: Number(row.created_at) };
 }
