@@ -11,6 +11,7 @@ import { knowLeafSignals } from '../dist/core/knowleaf.js';
 import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
 import { callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
+import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 import { TicketIndex } from '../dist/core/tickets.js';
 
@@ -830,6 +831,68 @@ test('the Owner can ask for a revision in his own words through the secretary', 
   assert.equal(reviewCalls,1);
   assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/改好了，没有再审稿.*还没有排版版/);
   assert.equal(run.operations.reviseDraft({draftId}),true,'he can ask for another round after reading it');
+});
+
+test('the secretary gets the exact review quoted by the current draft decision after a revision', async t => {
+  let revision = 0;
+  const verdicts = [];
+  const run = await setup(t, { runWriter: async (_agent, directory) => {
+    await writeFile(join(directory, 'final.md'), '# 第 ' + ++revision + ' 版正文');
+    return '{"title":"受控稿件"}';
+  }, runReviewer: async (_agent, prompt) => {
+    const frozen = reviewPackage(prompt);
+    const finding = revision === 1 ? '旧版结论：还没有手机导航。' : '新版结论：把五个并列项拆成列表。';
+    verdicts.push({ digest: frozen.packageDigest, finding });
+    return finding + '\n' + reviewResult(frozen);
+  } });
+  const secretaryPrompts = [];
+  const secretaryWorkspace = join(run.root, 'secretary');
+  const secretary = new SecretaryAgent(run.storage.db, run.kernel, 'owner', {
+    now: () => run.clock.value, workspace: secretaryWorkspace, operations: run.operations,
+    agent: () => ({ kind: 'codex', bin: '/fixture/secretary' }),
+    turn: async ({ prompt }) => { secretaryPrompts.push(prompt); return { text: '已按当前审稿材料转达。', sessionId: 'fixture-secretary' }; },
+  });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  const topic = (await run.operations.topicRound('wechat')).report;
+  assert.equal(run.choose(topic.reportId, 'topic-1').verdict, 'allow');
+  assert.equal(await secretary.speakNext(), true);
+  assert.equal(await secretary.answerNext(), true);
+
+  run.clock.value = at('2026-11-26T06:01:00Z');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const draftId = run.operations.drafts()[0].directiveId;
+  const original = run.operations.overview().publications[0];
+  assert.equal(await secretary.speakNext(), true, 'the old review is queued for a secretary turn');
+
+  run.clock.value = at('2026-11-26T07:44:00Z');
+  assert.equal(run.operations.reviseDraft({ draftId }), true);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(await secretary.answerNext(), true, 'the outdated queued review is consumed');
+  assert.equal(secretaryPrompts.length, 1, 'superseded material never reaches the model');
+  assert.equal(await secretary.speakNext(), true);
+  assert.equal(await secretary.answerNext(), true);
+  assert.match(secretaryPrompts.at(-1), /改好了，没有再审稿/);
+  assert.doesNotMatch(secretaryPrompts.at(-1), /旧版结论/);
+
+  run.clock.value = at('2026-11-26T08:09:00Z');
+  const request = await run.operations.requestReview({ draftId });
+  assert.equal(request.status, 'queued');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(verdicts.length, 2);
+  assert.notEqual(verdicts[0].digest, verdicts[1].digest);
+  const reports = run.kernel.departmentReports('owner', 0);
+  assert.equal(reports.find(report => report.reportId === original.reportId).state, 'superseded');
+  assert.ok(reports.at(-1).evidenceRefs.includes(request.reviewId));
+  assert.equal(await secretary.speakNext(), true);
+  assert.equal(await secretary.answerNext(), true);
+  const prompt = secretaryPrompts.at(-1);
+  assert.ok(prompt.includes(request.reviewId));
+  assert.ok(prompt.includes(verdicts[1].digest));
+  assert.ok(prompt.includes(verdicts[1].finding));
+  assert.ok(!prompt.includes(verdicts[0].finding));
+  const context = await readFile(join(secretaryWorkspace, 'context', 'reports.md'), 'utf8');
+  assert.ok(context.includes(verdicts[1].finding));
+  assert.ok(!context.includes(verdicts[0].finding));
 });
 
 test('a revised draft whose hand-off to the Owner fails waits and retries without rewriting or reviewing it', async t => {
