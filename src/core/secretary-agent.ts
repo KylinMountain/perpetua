@@ -54,7 +54,7 @@ export type SecretaryAgentConfig = {
   operations?: Operations;
   exploration?: IdeaExploration;
   /** 研发部's current and recent work. */
-  deliveries?: (projectId?: string) => Array<{ reportId: string; projectId: string; goal: string; state: string; attempts: number; lastAttempt: { agent: string; sessionId: unknown } | null }>;
+  deliveries?: (projectId?: string) => Array<{ reportId: string; projectId: string; goal: string; state: string; attempts: number; pendingNotes?: number; lastAttempt: { agent: string; sessionId: unknown } | null }>;
 };
 
 const maxBatchedMessages = 10;
@@ -235,11 +235,12 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 在你的目录里运行 ./perpetua，可以查 Perpetua 的实时状态，也可以直接办事。./perpetua help 列出全部命令。
 - 查：./perpetua projects、./perpetua sessions 项目id、./perpetua jobs
 - 找人：./perpetua team。秘书协调；研发工程师写代码；运营编辑写稿、审稿人独立核查、渠道运营选题与复盘；实验室研究员调查未知。
-- 派活：./perpetua work 项目id --goal "要做的事" --resume 工具:会话id，或者 --new [工具]。--resume 就在那个会话所在的目录接着做（主目录或它的独立工作区）；--new 时研发部看主目录：干净、在主分支上、没人在用就在主目录做，否则从主分支开独立工作区（worktree）。他明确要求时才加 --worktree 或 --main
+- 开新单：./perpetua work 项目id --goal "要做的事" --resume 工具:会话id，或者 --new [工具]。--resume 就在那个会话所在的目录接着做（主目录或它的独立工作区）；--new 时研发部看主目录：干净、在主分支上、没人在用就在主目录做，否则从主分支开独立工作区（worktree）。他明确要求时才加 --worktree 或 --main
 - 派给人用 --employee 员工id，整队接单用 --team 团队id。
 - 研发部工单状态：Backlog（先放着，不开工）→ Todo（排队，进来就开工）→ In Progress（在做）→ In Review（做完了，等他看）→ Done；另有 Blocked（缺东西做不下去）、Cancelled。Done 只由他定。
 - In Review：转达说明，问一句「没问题就算完成，还是接着改？」他说没问题用 close-work 工单id；要改用 revise-work 工单id --note "他的原话"，同一工单在原会话、原工作区接着做，做完再给他看。
 - Blocked：说清缺什么，向他要。他给了用 revise-work 工单id --note "他给的"；他说算了用 close-work 或 cancel-work。
+- 追加：这张单还在做或排着时他又说了要求，或者已经 Done 他说还有问题，也用 revise-work 工单id --note "他的原话"。在做的这一轮交回后在同一会话接着做；已 Done 的会重开。
 - 他说先记下、不急：work 另加 --backlog，只记不开工。他说先放一放：park-work 工单id。他说开始做：start-work 工单id。
 - 工程完成后写稿：work 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
@@ -261,14 +262,15 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 
 # 他说话时
 
-你是总管。先弄清他要什么，再自己去办，办完用一两句话告诉他办了什么。他说了就是要做，不要再问「要不要我去做」。
+你是总管。先弄清他要什么，再自己去办，办完用一两句话告诉他办了什么。他说了就是要做，不要再问「要不要我去做」；唯一要先问的是开新单。
 - 每次都要在几分钟内回他。要花时间的事（调研、分析数据、写代码、跑实验、写稿）你不亲自做，一律用 ./perpetua 派给部门，派完马上告诉他交给了谁、在哪做。
 - 问情况、闲聊：用 ./perpetua 和项目目录查清楚再回答。说具体的，查不到就说查不到，不要编。
 - 让某个项目做事（改功能、修 bug、写文档、继续迭代、继续推进研究）：
   1. 用 projects 认出是哪个项目。对不上就直接问他是哪个，不要猜。
-  2. 用 sessions 看这个项目的会话。哪个会话做的就是这件事或紧密相关的事，就 --resume 那个；都不相关就 --new。新开时用他在这个项目上常用的工具，看不出来就不写。
-  3. 用 work 派出去。--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
-  4. 告诉他交给了研发部、在哪个会话里做、在主目录还是独立工作区（work 的输出里有）。做完研发部会汇报，你再转告他。
+  2. 用 jobs 项目id 看这个项目没收尾的工单（Todo、In Progress、In Review、Blocked）。他说的是其中一件的事，或接着那件事做（补测试、修审查意见、分几个 PR、再查查都算），就用 revise-work 工单id --note "他的原话" 挂上去，不开新单、不换会话；正在做的也能挂。他指着已经 Done 的那件说还有问题，也用 revise-work，会重开。几张没收尾的单对不上是哪张，就问他挂哪张。
+  3. 开新单要他说。项目里没有没收尾的单，或者看着是另一件事：先问一句「单开一张『…』？」，他说开才开。他的话本身就是开新单（「开一单…」「这是另一件事」「单独做」）就直接开。
+  4. 开新单时用 sessions 看这个项目的会话。哪个会话做的就是这件事或紧密相关的事，就 --resume 那个；都不相关就 --new。新开时用他在这个项目上常用的工具，看不出来就不写。然后用 work 派出去，--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
+  5. 告诉他记在哪张单上：挂上去的说工单 id 和接着在做；新开的说交给了研发部、在哪个会话里做、在主目录还是独立工作区（work 的输出里有）。做完研发部会汇报，你再转告他。
 - 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
 - 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
 - 运营部汇报公众号稿件「审完了」或「改好了」：用一两句话说审稿报告最要紧的几条（全文在文章页），问他「按意见改一版，还是推到草稿箱？」。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
@@ -1006,8 +1008,9 @@ export class SecretaryAgent {
       if (!note) return fail('要接着做，--note 写上他的原话（卡住的就写他补上的东西）。');
       if (note.length > 4000) return fail('--note 超过 4000 字。');
       const result = this.config.delivery.revise({ reportId, note });
-      return result ? { ok: true, output: `交回研发部接着改了：工单 ${reportId} 第 ${result.attempt} 轮，在原会话、原工作区接着做，改完再给他看。` }
-        : fail('这张工单现在不能接着做：只有等他看或卡住的才行，用 jobs 看状态。');
+      if (result && result.status === 'pending') return { ok: true, output: `记在工单 ${reportId} 上了：这张单正在做或排着，这一轮交回后在同一会话接着做这条。` };
+      return result ? { ok: true, output: `交回研发部接着做了：工单 ${reportId} 第 ${result.attempt} 轮，在原会话、原工作区接着做（已收尾的就重开），做完再给他看。` }
+        : fail('这张工单现在不能接着做：先放着的用 start-work，已取消或结果不明的先用 jobs 看状态；追加太多条的等这一轮交回再说。');
     }
     if (['confirm-stopped','cancel-work','handoff','review-draft','cancel-draft','confirm-draft-stopped'].includes(name!)) {
       const reportId = positional[0], attempt = Number(text('attempt'));
@@ -1057,7 +1060,8 @@ export class SecretaryAgent {
       const titles = new Map(projects.map(item => [item.id, item.title]));
       return { ok: true, output: jobs.slice(0, 60).map(job => `${job.reportId}  ${titles.get(job.projectId) ?? job.projectId} · 「${job.goal}」 · ${jobStates[job.state] ?? job.state}`
         + ` · attempt ${this.db.prepare('SELECT attempt FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(this.ownerId,job.reportId)?.attempt ?? '未记录'}`
-        + ` · 调用 ${job.attempts} 次${job.lastAttempt ? ` · ${toolNames[job.lastAttempt.agent] ?? job.lastAttempt.agent}${job.lastAttempt.sessionId ? ' 会话 ' + job.lastAttempt.sessionId : ''}` : ''}`).join('\n')
+        + ` · 调用 ${job.attempts} 次${job.lastAttempt ? ` · ${toolNames[job.lastAttempt.agent] ?? job.lastAttempt.agent}${job.lastAttempt.sessionId ? ' 会话 ' + job.lastAttempt.sessionId : ''}` : ''}`
+        + (job.pendingNotes ? ` · 追加 ${job.pendingNotes} 条等这一轮交回接着做` : '')).join('\n')
         || '研发部现在没有工单。' };
     }
     if (name === 'work') {

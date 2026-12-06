@@ -14,7 +14,8 @@ const usage = `./perpetua 命令
   team                             员工、岗位、部门团队与在办工单
   decisions                        待决事项及已向老板展示的固定版本
   work 项目id --goal "要做的事" (--resume 工具:会话id | --new [工具]) [--worktree | --main]
-                                   交给研发部，立刻开干。工具是 claude、codex 或 dsh。
+                                   开新单交给研发部，立刻开干。他说开新单才用；项目里有没收尾的单就用 revise-work 挂上去。
+                                   工具是 claude、codex 或 dsh。
                                    --resume 在那个会话所在的目录接着做；--new 时主目录干净、在主分支、
                                    没人在用就在主目录做，否则从主分支开独立工作区和分支。
                                    --worktree / --main 强制其中一种
@@ -27,7 +28,8 @@ const usage = `./perpetua 命令
   transfer-work-request 工单id --project 项目id --version N (--employee 员工id | --team 团队id) --note "原因"
                                    老板明确指定接手人后移交；在途或未知执行先核对，不扩大原授权
   close-work 工单id                 In Review 或 Blocked 的工单，他说没问题：Done
-  revise-work 工单id --note "他的原话"  他要改或补上了缺的：同一工单在原会话、原工作区接着做（Todo）
+  revise-work 工单id --note "他的原话"  他要改、补上缺的或追加要求：同一工单在原会话、原工作区接着做（Todo）；
+                                   正在做或排着的，这一轮交回后接着做；已 Done 的重开
   park-work 工单id                  先放着（Backlog）：还没开工的、In Review 或 Blocked 的
   start-work 工单id                 Backlog 的工单开工（Todo）
   confirm-stopped 工单id --attempt N  已经确认原 worker 退出后核对恢复

@@ -37,7 +37,8 @@ type Job = { owner_id: string; project_id: string; report_id: string; project_ve
   exit_confirmed: number; worktree: string | null; worker_pid: number | null; attempt: number; requested_runtime: AgentKind | null; employee_id: string | null; accepted_at: number | null; requested_session: string | null;
   employee_snapshot: string | null; editor_snapshot: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null;
   team_id:string|null; artifact_digest:string|null; artifact_exclusions:string|null; artifact_summary:string|null;
-  cancel_requested_at:number|null; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null; detail:string|null };
+  cancel_requested_at:number|null; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null; detail:string|null;
+  pending_notes:string|null };
 type TrackedEngineeringTurn = { session:SessionRecord; operationId:string; replayed?:string };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 const sessionRequest = z.discriminatedUnion('mode', [
@@ -99,22 +100,34 @@ function headline(text: string) {
   return text.length <= 1000 ? text : text.slice(0, 999) + '…';
 }
 
+/** Words he can add to one piece of work before it next runs. */
+const maxPendingNotes = 20;
+
 function receiptId(kind: string, job: Job) {
   return kind + '-' + job.report_id + (job.attempt === 1 ? '' : '-' + job.attempt);
 }
 
 /** A revision carries the Owner's own words; `previous` is the last account, given only when the old session is gone.
- * `from` is where the job stood when he sent it on: blocked means his words supply what was missing. */
+ * `from` is where the job stood when he sent it on: blocked means his words supply what was missing, running means he
+ * added them while the last attempt was still working, done means he reopened finished work. */
 export type DeliveryRevision = { note: string; from?: string; previous?: string };
 
-export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revision?: DeliveryRevision) {
-  if (revision) return `你是研发部。${revision.from === 'blocked' ? '你上一轮卡住了，老板补上了缺的东西，接着做。'
-    : revision.from === 'backlog' ? '这件事之前放下了，现在接着做。' : '老板看了你上一轮交回的结果，要接着改。'}
+const revisionOpening: Record<string, string> = {
+  blocked: '你上一轮卡住了，老板补上了缺的东西，接着做。',
+  backlog: '这件事之前放下了，现在接着做。',
+  running: '你上一轮做的时候，老板又追加了要求，接着做。',
+  done: '这件事之前已经收尾，老板说还有问题，接着做。',
+};
+
+/** `added` are words he sent after this attempt was queued; they belong to this same attempt. */
+export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revision?: DeliveryRevision, added: string[] = []) {
+  const later = added.length ? '\n老板后来又说：\n' + added.map(note => '- ' + note).join('\n') + '\n' : '';
+  if (revision) return `你是研发部。${revisionOpening[revision.from ?? ''] ?? '老板看了你上一轮交回的结果，要接着改。'}
 
 原来的目标：${scope.goal}
 
 老板的话：${revision.note}
-
+${later}
 - 在原来的工作区和分支上接着改，不要从头再来。
 - 不要推送，不要发布，不要开 PR。
 - 最后说清楚：这次改了什么、改了哪些地方、改动在哪个分支或提交上、怎么看效果，以及没做完或拿不准的地方。
@@ -123,7 +136,7 @@ ${revision.previous ? '\n## 你上一轮交回的说明\n' + revision.previous +
   return `你是研发部，老板交代了下面这件事，请在当前项目里完成它。
 
 目标：${scope.goal}
-
+${later}
 - 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。
 - 不要推送，不要发布，不要开 PR。
 - 最后说清楚：做了什么、改了哪些地方、改动在哪个分支或提交上、怎么跑起来看效果，以及没做完或拿不准的地方。
@@ -555,23 +568,68 @@ export class EngineeringDelivery {
         evidenceRefs: [job.report_id], summary: headline(`「${parseScope(job.goal).goal}」老板看过，完成。`), createdAt: this.now() });
       if (receipt.status === 'denied') throw new Error(receipt.reason);
       // The account he looked at stays as the detail; the closing itself is not relayed back to him.
-      this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,
+      // He says it is fine, so words still waiting for a next attempt are settled too.
+      this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,pending_notes=NULL,
         relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=?`).run(this.now(), this.now(), this.owner, reportId);
       return true;
     });
   }
 
-  // The Owner wants changes. The same job runs again as its next attempt, in the same workspace, branch and agent
-  // session, with his words in the prompt. There is no limit and nothing happens without his asking.
+  // The Owner wants changes or adds to the work. Finished work (waiting for a look, blocked, or done and reopened) runs
+  // again as its next attempt, in the same workspace, branch and agent session, with his words in the prompt. Work that
+  // is queued or still running keeps his words: a queued attempt takes them when it starts, and a running one goes on
+  // with them as soon as it hands back. There is no limit and nothing happens without his asking.
   revise(raw: unknown) {
     const { reportId, note } = z.strictObject({ reportId: id, note: z.string().trim().min(1).max(4000) }).parse(raw);
-    if (this.controllers.has(reportId)) return false;
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
-        AND state IN ('in_review','blocked') AND cancel_requested_at IS NULL AND employee_id IS NOT NULL`).get(this.owner, reportId) as Job | undefined;
+        AND cancel_requested_at IS NULL AND employee_id IS NOT NULL`).get(this.owner, reportId) as Job | undefined;
       if (!job) return false;
-      const name = this.team.employee(job.employee_id!)?.name ?? '研发部';
-      return this.requeue(job, note, `${name}按老板的话接着做「${parseScope(job.goal).goal}」。`);
+      const scope = parseScope(job.goal);
+      const pending = this.pendingNotes(job);
+      const finished = job.state === 'in_review' || job.state === 'blocked' || (job.state === 'done' && !scope.parentExplorationId);
+      if (finished && !this.controllers.has(reportId)) {
+        const name = this.team.employee(job.employee_id!)?.name ?? '研发部';
+        const result = this.requeue(job, [...pending, note].join('\n\n'),
+          `${name}按老板的话${job.state === 'done' ? '重开' : '接着做'}「${scope.goal}」。`);
+        if (result) this.setPendingNotes(reportId, []);
+        return result;
+      }
+      if (finished || ['offered','queued','running','interrupted','awaiting_worker','awaiting_resource'].includes(job.state)) {
+        if (pending.length >= maxPendingNotes) return false;
+        if (pending.at(-1) !== note) this.setPendingNotes(reportId, [...pending, note]);
+        return { status: 'pending' as const, reportId, attempt: job.attempt };
+      }
+      return false;
+    });
+  }
+
+  private pendingNotes(job: Pick<Job, 'pending_notes'>): string[] {
+    try {
+      const notes = JSON.parse(job.pending_notes ?? '[]');
+      return Array.isArray(notes) ? notes.map(String) : [];
+    } catch { return []; }
+  }
+
+  private setPendingNotes(reportId: string, notes: string[]) {
+    this.db.prepare('UPDATE engineering_delivery SET pending_notes=? WHERE owner_id=? AND report_id=?')
+      .run(notes.length ? JSON.stringify(notes) : null, this.owner, reportId);
+  }
+
+  // After an attempt hands back for a look, words he added while it ran send it straight on in the same session.
+  // Words the attempt already had in its prompt are settled; a blocked or unknown end keeps them for his next say.
+  private continueWithPendingNotes(reportId: string) {
+    this.governance.departmentTransaction(() => {
+      const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state='in_review'
+        AND pending_notes IS NOT NULL AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
+      if (!job) return;
+      const used = this.db.prepare('SELECT owner_notes FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=? AND attempt=?')
+        .get(this.owner, reportId, job.attempt_count);
+      const remaining = this.pendingNotes(job).slice(this.pendingNotes({ pending_notes: (used?.owner_notes as string | null) ?? null }).length);
+      if (!remaining.length) return this.setPendingNotes(reportId, []);
+      const name = job.employee_id ? this.team.employee(job.employee_id)?.name ?? '研发部' : '研发部';
+      if (this.requeue(job, remaining.join('\n\n'), `${name}交回这一轮后，按老板追加的话接着做「${parseScope(job.goal).goal}」。`, 'running'))
+        this.setPendingNotes(reportId, []);
     });
   }
 
@@ -614,12 +672,12 @@ export class EngineeringDelivery {
     return row ? Number(row.version) : undefined;
   }
 
-  private requeue(job: Job, note: string | null, summary: string) {
+  private requeue(job: Job, note: string | null, summary: string, from = job.state) {
     const current = this.currentVersion(job.project_id);
     if (current === undefined) return false;
     this.db.prepare(`INSERT INTO engineering_attempt_history
       SELECT owner_id,report_id,attempt,actual_runtime,coalesce(detail,''),?,checkout,finished_at FROM engineering_delivery
-      WHERE owner_id=? AND report_id=?`).run(JSON.stringify({ ...(note ? { revisionNote: note } : {}), from: job.state }), this.owner, job.report_id);
+      WHERE owner_id=? AND report_id=?`).run(JSON.stringify({ ...(note ? { revisionNote: note } : {}), from }), this.owner, job.report_id);
     // He asked for this himself, so the project version he is looking at now is the one the next attempt runs under.
     this.db.prepare(`UPDATE engineering_delivery SET state='queued',attempt=attempt+1,project_version=?,exit_confirmed=0,
       actual_runtime=NULL,worker_pid=NULL,checkout=NULL,finished_at=NULL,relayed_at=NULL,retry_at=NULL,wait_reason=NULL,detail=NULL
@@ -974,11 +1032,15 @@ export class EngineeringDelivery {
             const {digest:_old,...snapshot}=context;
             context.digest=createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
           }
+          let added: string[] = [];
           this.governance.departmentTransaction(() => {
             const changed = this.db.prepare(`UPDATE engineering_delivery SET state='running',attempt_count=?,retry_at=NULL,wait_reason=NULL,exit_confirmed=0,worker_pid=NULL,actual_runtime=NULL,checkout=NULL
               WHERE owner_id=? AND report_id=? AND attempt_count=? AND state IN ('queued','awaiting_resource')`)
               .run(attempt, this.owner, job.report_id, job.attempt_count);
             if (!changed.changes) throw new Error('本次工程交付已被其他执行占用');
+            // Words he added while this attempt waited go into it. They stay listed until it hands back for a look.
+            added = this.pendingNotes(this.db.prepare('SELECT pending_notes FROM engineering_delivery WHERE owner_id=? AND report_id=?')
+              .get(this.owner, job.report_id) as Pick<Job, 'pending_notes'>);
             if (employee && job.accepted_at === null) {
               const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'accepted-' + job.report_id,
                 projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'accepted-' + job.report_id,
@@ -989,8 +1051,9 @@ export class EngineeringDelivery {
                 .run(this.now(), this.owner, job.report_id);
             }
             this.db.prepare(`INSERT INTO engineering_delivery_attempts
-              (owner_id,report_id,attempt,agent,session_id,context,state,started_at,employee_snapshot) VALUES (?,?,?,?,?,?,'running',?,?)`)
-              .run(this.owner, job.report_id, attempt, agent.kind, actualSessionId, JSON.stringify(context), this.now(), employee && JSON.stringify(employee));
+              (owner_id,report_id,attempt,agent,session_id,context,state,started_at,employee_snapshot,owner_notes) VALUES (?,?,?,?,?,?,'running',?,?,?)`)
+              .run(this.owner, job.report_id, attempt, agent.kind, actualSessionId, JSON.stringify(context), this.now(), employee && JSON.stringify(employee),
+                added.length ? JSON.stringify(added) : null);
           });
           job.attempt_count = attempt;
           invoked = true;
@@ -1000,7 +1063,8 @@ export class EngineeringDelivery {
           // The employee's role and applicable memories are already part of the context notes.
           const resumedOwnSession = revisionSession !== null && actualSessionId === revisionSession.sessionId;
           const prompt = deliveryPrompt(scope, { ...context, employee: employee ?? context.employee },
-            revision ? { note: revision.note, from: revision.from, ...(resumedOwnSession || !revision.previous ? {} : { previous: revision.previous }) } : undefined);
+            revision ? { note: revision.note, from: revision.from, ...(resumedOwnSession || !revision.previous ? {} : { previous: revision.previous }) } : undefined,
+            added);
           return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             started: pid => {
               this.db.prepare(`UPDATE engineering_delivery SET actual_runtime=?,worker_pid=? WHERE owner_id=? AND report_id=?
@@ -1042,6 +1106,8 @@ export class EngineeringDelivery {
       this.active.delete(job.report_id);
       this.controllers.delete(job.report_id);
       this.confirmLocalCancellation(job);
+      // If this cannot go on now, the job stays In Review with his words listed; his next revise takes them along.
+      try { this.continueWithPendingNotes(job.report_id); } catch { /* relayed as In Review */ }
     }
     return true;
   }
@@ -1068,7 +1134,7 @@ export class EngineeringDelivery {
         attempt:job.attempt,leadEmployeeId:job.employee_id,teamId:job.team_id,
         artifactDigest:job.artifact_digest,changedFiles:changedFiles(job.artifact_summary),cancelRequestedAt:job.cancel_requested_at,
         correlationId:job.correlation_id,parentRequestId:job.parent_request_id,overallState,dependencies,
-        retryAt: job.retry_at, waitReason: job.wait_reason, detail: job.detail,
+        retryAt: job.retry_at, waitReason: job.wait_reason, detail: job.detail, pendingNotes: this.pendingNotes(job).length,
         lastAttempt: last ? { attempt: Number(last.attempt), agent: String(last.agent), sessionId: last.session_id,
           resultingSessionId: last.resulting_session_id, context: JSON.parse(String(last.context)), state: last.state,
           employee: last.employee_snapshot ? JSON.parse(String(last.employee_snapshot)) : null,

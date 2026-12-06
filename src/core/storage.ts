@@ -1731,6 +1731,11 @@ const migrations = [
   UPDATE engineering_delivery SET relayed_at=coalesce(finished_at,CAST(unixepoch('subsec')*1000 AS INTEGER))
     WHERE requested_session IS NULL AND relayed_at IS NULL AND state IN ('in_review','done','blocked','unknown_start');
   `,
+  // Words the 老板 adds while a job waits or runs are kept for its next attempt; each attempt records the ones it got.
+  `
+  ALTER TABLE engineering_delivery ADD COLUMN pending_notes TEXT CHECK(pending_notes IS NULL OR json_valid(pending_notes));
+  ALTER TABLE engineering_delivery_attempts ADD COLUMN owner_notes TEXT CHECK(owner_notes IS NULL OR json_valid(owner_notes));
+  `,
 ];
 
 export class Storage {

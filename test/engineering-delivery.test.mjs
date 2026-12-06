@@ -605,18 +605,21 @@ test('finished work waits for the 老板 to look; a revision continues in its ow
 
   // He asks for changes: the same job, its next attempt, in the session it ended in, with his words.
   assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '记住我也加上' }), { status: 'queued', reportId: first.reportId, attempt: 2 });
-  assert.equal(delivery.revise({ reportId: first.reportId, note: '再来' }), false, 'a queued job is not revised again');
+  // More words before it starts belong to the same queued attempt.
+  assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '再来' }), { status: 'pending', reportId: first.reportId, attempt: 2 });
   assert.equal(job(state.storage, first.reportId).state, 'queued');
   state.agent = async (_workspace, { prompt, turn }) => {
     assert.equal(turn.sessionId, 'sess-login');
     assert.match(prompt, /原来的目标：把登录修完/);
-    assert.match(prompt, /老板的话：记住我也加上/);
+    assert.match(prompt, /老板的话：记住我也加上\n\n老板后来又说：\n- 再来/);
     assert.doesNotMatch(prompt, /你上一轮交回的说明|验收|测试命令/);
     return { text: '记住我加好了。', sessionId: 'sess-login' };
   };
   assert.equal(await delivery.next(), true);
   row = job(state.storage, first.reportId);
-  assert.deepEqual([row.state, row.attempt, row.attempt_count], ['in_review', 2, 2]);
+  assert.deepEqual([row.state, row.attempt, row.attempt_count, row.pending_notes], ['in_review', 2, 2, null], 'words the attempt had are settled');
+  assert.equal(state.storage.db.prepare('SELECT owner_notes FROM engineering_delivery_attempts WHERE report_id=? AND attempt=2').get(first.reportId).owner_notes,
+    JSON.stringify(['再来']));
   assert.match(row.detail, /记住我加好了。/);
   assert.equal(state.calls, 2);
   const history = state.storage.db.prepare('SELECT attempt,detail,evidence FROM engineering_attempt_history WHERE report_id=?').all(first.reportId);
@@ -629,7 +632,103 @@ test('finished work waits for the 老板 to look; a revision continues in its ow
   assert.equal(latest(first.reportId).kind, 'result');
   assert.match(latest(first.reportId).summary, /「把登录修完」老板看过，完成。/);
   assert.equal(delivery.close({ reportId: first.reportId }), false);
-  assert.equal(delivery.revise({ reportId: first.reportId, note: '再改' }), false, 'completed work is not reopened');
+
+  // The next day he says it still has a problem: the same job reopens in its own session.
+  assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '登录又坏了，再改' }), { status: 'queued', reportId: first.reportId, attempt: 3 });
+  state.agent = async (_workspace, { prompt, turn }) => {
+    assert.equal(turn.sessionId, 'sess-login');
+    assert.match(prompt, /这件事之前已经收尾，老板说还有问题，接着做。/);
+    assert.match(prompt, /老板的话：登录又坏了，再改/);
+    return { text: '又修好了。', sessionId: 'sess-login' };
+  };
+  assert.equal(await delivery.next(), true);
+  row = job(state.storage, first.reportId);
+  assert.deepEqual([row.state, row.attempt], ['in_review', 3]);
+  assert.match(latest(first.reportId).summary, /重开「把登录修完」|又修好了/);
+});
+
+test('words added while an attempt runs go on in the same session as soon as it hands back', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
+  const first = await delivery.dispatch({ projectId: 'demo', goal: '修飞书配对', session: { mode: 'new', tool: 'claude' } });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  state.agent = async () => { await gate; return { text: '配对修好了。', sessionId: 'sess-pair' }; };
+  const running = delivery.next();
+  for (let i = 0; i < 100 && job(state.storage, first.reportId).state !== 'running'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(job(state.storage, first.reportId).state, 'running');
+
+  assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '顺便修重连' }), { status: 'pending', reportId: first.reportId, attempt: 1 });
+  assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '顺便修重连' }), { status: 'pending', reportId: first.reportId, attempt: 1 },
+    'the same words sent twice are kept once');
+  assert.ok(delivery.revise({ reportId: first.reportId, note: '把测试补全' }));
+  assert.equal(delivery.overview('demo')[0].pendingNotes, 2);
+  release();
+  assert.equal(await running, true);
+
+  // It handed back and went straight on: not waiting for a look, the same job, its next attempt.
+  let row = job(state.storage, first.reportId);
+  assert.deepEqual([row.state, row.attempt, row.pending_notes], ['queued', 2, null]);
+  const history = state.storage.db.prepare('SELECT detail,evidence FROM engineering_attempt_history WHERE report_id=?').all(first.reportId);
+  assert.deepEqual(history.map(item => JSON.parse(item.evidence)), [{ revisionNote: '顺便修重连\n\n把测试补全', from: 'running' }]);
+  assert.match(history[0].detail, /配对修好了。/);
+
+  state.agent = async (_workspace, { prompt, turn }) => {
+    assert.equal(turn.sessionId, 'sess-pair');
+    assert.match(prompt, /你上一轮做的时候，老板又追加了要求，接着做。/);
+    assert.match(prompt, /老板的话：顺便修重连\n\n把测试补全/);
+    return { text: '重连和测试都好了。', sessionId: 'sess-pair' };
+  };
+  assert.equal(await delivery.next(), true);
+  row = job(state.storage, first.reportId);
+  assert.deepEqual([row.state, row.attempt, row.pending_notes], ['in_review', 2, null]);
+  assert.equal(state.calls, 2);
+});
+
+test('words added while an attempt runs wait when it ends blocked, and go with his next revise', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
+  const first = await delivery.dispatch({ projectId: 'demo', goal: '接上支付', session: { mode: 'new', tool: 'codex' } });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  state.agent = async () => { await gate; return { text: '缺测试密钥。\n状态：blocked', sessionId: 'pay' }; };
+  const running = delivery.next();
+  for (let i = 0; i < 100 && job(state.storage, first.reportId).state !== 'running'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(delivery.revise({ reportId: first.reportId, note: '顺便加退款' }));
+  release();
+  assert.equal(await running, true);
+  let row = job(state.storage, first.reportId);
+  assert.deepEqual([row.state, row.pending_notes], ['blocked', JSON.stringify(['顺便加退款'])]);
+  assert.equal(await delivery.next(), false, 'blocked work does not go on by itself');
+
+  assert.deepEqual(delivery.revise({ reportId: first.reportId, note: '密钥在 .env.example 里' }), { status: 'queued', reportId: first.reportId, attempt: 2 });
+  state.agent = async (_workspace, { prompt }) => {
+    assert.match(prompt, /老板的话：顺便加退款\n\n密钥在 \.env\.example 里/);
+    return { text: '支付和退款都接上了。', sessionId: 'pay' };
+  };
+  assert.equal(await delivery.next(), true);
+  row = job(state.storage, first.reportId);
+  assert.deepEqual([row.state, row.pending_notes], ['in_review', null]);
+});
+
+test('closing settles words still waiting, and cancelled or parked work is not revised', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
+  const parked = await delivery.dispatch({ projectId: 'demo', goal: '以后再说', session: { mode: 'new' }, backlog: true });
+  assert.equal(delivery.revise({ reportId: parked.reportId, note: '加点东西' }), false, 'parked work starts with start, not revise');
+  const first = await delivery.dispatch({ projectId: 'demo', goal: '写说明', session: { mode: 'new', tool: 'codex' }, workspace: 'worktree' });
+  state.agent = async () => '写好了。\n状态：blocked';
+  assert.equal(await delivery.next(), true);
+  assert.equal(job(state.storage, first.reportId).state, 'blocked');
+  state.storage.db.prepare("UPDATE engineering_delivery SET pending_notes=? WHERE report_id=?").run(JSON.stringify(['迟到的话']), first.reportId);
+  assert.ok(delivery.close({ reportId: first.reportId }));
+  assert.equal(job(state.storage, first.reportId).pending_notes, null);
+  const cancelled = await delivery.dispatch({ projectId: 'demo', goal: '不做了', session: { mode: 'new' }, workspace: 'worktree' });
+  assert.ok(delivery.cancel({ reportId: cancelled.reportId, attempt: 1 }));
+  assert.equal(delivery.revise({ reportId: cancelled.reportId, note: '还是做吧' }), false);
 });
 
 test('a revision whose old session is gone starts a new one with the last account', async t => {
