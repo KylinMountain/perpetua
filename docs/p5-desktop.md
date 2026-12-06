@@ -17,7 +17,7 @@ Linux 可将 [systemd 用户服务](../deploy/perpetua.service) 放在 `~/.confi
 
 ### 桌面壳
 
-macOS 安装通用版 `.dmg` 后，直接打开 Perpetua。应用内带有 Node 24、编译好的 Employee daemon 和工作台资源。应用启动时在回环地址启动 daemon，并用一次启动生成的令牌自动连接。退出应用后，daemon 收到关闭通知并释放数据库锁。默认使用 `~/.perpetua/employee.sqlite`。Codex、Claude Code 或 DSH 仍由用户单独安装和登录，在工作台的「设置 → Agents」选用。
+macOS 安装通用版 `.dmg` 后，直接打开 Perpetua。应用内带有 Node 24、编译好的 Employee daemon 和工作台资源。应用启动时在 127.0.0.1:7431 启动自带服务，并用数据目录中的 control-token 自动连接。令牌在首次启动时生成并一直沿用，本机集成可复用同一地址和令牌。若该端口已被占用，daemon 会在日志里指明是哪个地址被占，可给 daemon 和桌面进程设置同一个 `PERPETUA_CONTROL_PORT` 一起换端口。退出应用后，daemon 收到关闭通知并释放数据库锁。默认使用 `~/.perpetua/employee.sqlite`。Codex、Claude Code 或 DSH 仍由用户单独安装和登录，在工作台的「设置 → Agents」选用。
 
 Windows 和 Linux 桌面窗口连接单独运行的 Employee daemon。先设置 `PERPETUA_CONTROL_TOKEN`，执行 `perpetua employee start`，再打开桌面窗口并输入令牌。默认地址为 `http://127.0.0.1:7431/`。使用自定义端口时，分别为 daemon 和桌面进程设置相同的 `PERPETUA_CONTROL_PORT`。在 macOS 上显式设置该变量也可连接一个已有 daemon。窗口导航限制在配置的本机来源。
 

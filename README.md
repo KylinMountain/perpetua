@@ -43,7 +43,7 @@ From the employee roster, assign a scoped order like **“Fix Markdown export in
 
 ### Install on macOS
 
-When a release is published, download the universal `.dmg` from [GitHub Releases](https://github.com/KylinMountain/perpetua/releases), drag Perpetua to Applications, and open it. The app starts its bundled daemon and connects to the workbench automatically. In **设置 → Agents**, choose an installed runtime for the secretary, then type a message in **秘书**.
+When a release is published, download the universal `.dmg` from [GitHub Releases](https://github.com/KylinMountain/perpetua/releases), drag Perpetua to Applications, and open it. The app starts its bundled daemon on `127.0.0.1:7431` and connects to the workbench automatically. Local integrations can use the token in `~/.perpetua/control-token` while the app is running. In **设置 → Agents**, choose an installed runtime for the secretary, then type a message in **秘书**.
 
 Windows and Linux desktop packages connect to a separately running daemon. [Desktop setup](docs/p5-desktop.md#桌面壳)
 

@@ -1160,6 +1160,9 @@ const relayIcons = {
 };
 const relayTones = { engineering:'var(--accent)', operations:'var(--attn)', lab:'var(--purple)' };
 const liveJobStates = new Set(['queued','running','awaiting_resource','awaiting_worker','unknown_start']);
+/** Whether its worker is at work: only when the ticket board also shows the job as In Progress. A job that waits for
+ * quota (等额度) or its turn in the queue is Todo on the board, so it must not count as someone working here either. */
+const jobWorking = job => job.issueStatus ? job.issueStatus.status === 'in_progress' : liveJobStates.has(job.state);
 const relayPlayed = new Set(), relayNodes = new Map(), relayOpen = new Map();
 let relayLatest = null;
 // The newest answeredAt in the first snapshot; only replies answered after it play their hand-off.
@@ -1344,7 +1347,7 @@ function workNow() {
   const articleFor = person => articles.find(item => (draftActive.has(item.state) || stillRunning.has(item.draftId))
     && (item.stage === 'write' ? item.leadEmployeeId : item.reviewerEmployeeId) === person.id);
   return people.filter(person => person.status === 'active').map(person => {
-    const job = jobs.find(item => item.employeeId === person.id && liveJobStates.has(item.state));
+    const job = jobs.find(item => item.employeeId === person.id && jobWorking(item));
     const draft = drafts.find(item => item.employeeId === person.id && item.stage === 'write' && draftActive.has(item.state));
     const article = draft ? undefined : articleFor(person);
     // Lab research runs as an exploration attempt, not a team job: its researcher is at work while the research is in
@@ -4017,7 +4020,7 @@ setInterval(() => { if (!byId('workspace').hidden) void refresh(); }, 30_000);
 // The native webview injects this value into the loopback document at launch.
 const desktopCredential = globalThis.__PERPETUA_DESKTOP_TOKEN__;
 delete globalThis.__PERPETUA_DESKTOP_TOKEN__;
-if (typeof desktopCredential === 'string' && /^[a-f0-9]{64}$/.test(desktopCredential)) {
+if (typeof desktopCredential === 'string' && /^[\x21-\x7e]+$/.test(desktopCredential)) {
   // The desktop app connects itself; there is nothing to connect or disconnect by hand.
   document.body.classList.add('desktop-app');
   void connect(desktopCredential).then(connected => {

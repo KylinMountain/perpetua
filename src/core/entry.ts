@@ -9,7 +9,7 @@ import { ZodError } from 'zod';
 import { randomBytes } from 'node:crypto';
 
 import { once } from 'node:events';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -114,7 +114,41 @@ function acquireDirectoryLock(directory: string) {
   }
 }
 
-async function start(path: string, port: number, ownerId: string, token: string, desktop = false): Promise<void> {
+// A credential the whole local control surface hangs on: long enough that guessing it is not a thing a person does in
+// an afternoon, and only visible ASCII so it survives every launcher and shell that passes it along.
+const usableControlToken = (token: string) => /^[\x21-\x7e]{32,}$/.test(token);
+/** The desktop credential lives beside the database so local integrations keep working across launches, and so the
+ * workbench reconnects to an existing daemon instead of a token that changed with the last start. A file that is not a
+ * plain file of this user, or that anyone else can read, is not used as it stands. */
+function desktopControlToken(directory: string): string {
+  const file = join(directory, 'control-token');
+  const fresh = () => randomBytes(32).toString('hex') + '\n';
+  const write = (token: string) => { writeFileSync(file, token, { flag: 'wx', mode: 0o600 }); return token.trim(); };
+  const replace = (why: string) => {
+    rmSync(file, { force: true });
+    process.stderr.write('[control-token] ' + why + '; wrote a new one\n');
+    return write(fresh());
+  };
+  let stats: Stats;
+  try {
+    stats = lstatSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return write(fresh());
+  }
+  if (!stats.isFile() || stats.isSymbolicLink() || (process.platform !== 'win32' && stats.uid !== process.getuid?.()))
+    return replace('the stored control token is not a plain file of this user');
+  const stored = readFileSync(file, 'utf8').trim();
+  if (!usableControlToken(stored)) return replace('the stored control token was unreadable');
+  // Owner-only: another local account reading it would get the same control over every department.
+  if (process.platform !== 'win32' && (stats.mode & 0o077)) {
+    chmodSync(file, 0o600);
+    process.stderr.write('[control-token] closed up the stored control token to owner-only\n');
+  }
+  return stored;
+}
+
+async function start(path: string, port: number, ownerId: string, configuredToken: string | undefined, desktop = false): Promise<void> {
   if (await isBundleDatabase(path)) throw new Error('Use restore-backup to stage an Employee backup bundle');
   const slots = Number(process.env.PERPETUA_LOCAL_SLOTS ?? '2');
   if (!Number.isInteger(slots) || slots < 1 || slots > 16) throw new Error('PERPETUA_LOCAL_SLOTS must be an integer from 1 to 16');
@@ -168,6 +202,8 @@ async function start(path: string, port: number, ownerId: string, token: string,
     process.stdin.resume();
   }
   try {
+    const token = desktop ? desktopControlToken(directory) : configuredToken;
+    if (!token || /[^\x21-\x7e]/.test(token)) throw new Error('Invalid Perpetua control token');
     storage = await Storage.open(path);
     if (stopping) return;
     const fixtureNode = localFixtureNode(slots, projects, ownerId, dshText !== undefined, requireGrants === '1');
@@ -287,8 +323,14 @@ async function start(path: string, port: number, ownerId: string, token: string,
       workspaces:workspaceRegistry,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     server = controlServer(governance, control);
+    // The desktop daemon keeps one fixed address so local integrations can find it; say which process blocked it.
+    const bound = once(server, 'listening');
     server.listen(port, '127.0.0.1');
-    await once(server, 'listening');
+    await bound.catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
+      throw new Error('127.0.0.1:' + port + ' is already in use. Close the other Perpetua instance, or set '
+        + 'PERPETUA_CONTROL_PORT to a free port.', { cause: error });
+    });
     const closed = once(server, 'close');
     print({ kind: 'employee.listening', address: server.address(), ...(desktop ? { desktopToken: token } : {}) });
     if (stopping) server.close();
@@ -308,7 +350,8 @@ async function start(path: string, port: number, ownerId: string, token: string,
       return governance.departmentTransaction(() => ticketIndex.indexDepartmentRecords()) > 0;
     });
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
-    observers.push(signal => exploration.tick(signal), signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
+    observers.push(signal => exploration.tick(signal), signal => operations.runDueRounds(signal),
+      signal => operations.runRequestedRounds(signal), signal => operations.writeChosenDrafts(signal),
       signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
       signal => secretary.answerNext(signal), () => secretary.relayNext(), () => secretary.speakNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext(), () => channels!.deliverNext());
     const run = runtime.run(controller.signal, observers);
@@ -386,8 +429,10 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
   }
   // The macOS launcher owns this child through its private stdin/stdout pipes.
   const desktop = action === 'start' && process.env.PERPETUA_DESKTOP_CHILD === '1';
-  const token = desktop ? randomBytes(32).toString('hex') : process.env.PERPETUA_CONTROL_TOKEN;
-  if (!token || /[^\x21-\x7e]/.test(token)) throw new Error('PERPETUA_CONTROL_TOKEN must be a nonempty visible ASCII token');
+  const token = process.env.PERPETUA_CONTROL_TOKEN;
+  if (!desktop && (!token || /[^\x21-\x7e]/.test(token))) {
+    throw new Error('PERPETUA_CONTROL_TOKEN must be a nonempty visible ASCII token');
+  }
   const port = portNumber((action === 'start' ? argument : undefined) ?? process.env.PERPETUA_CONTROL_PORT ?? '7431');
   if (action === 'start') {
     await start(employeeDatabasePath(), port, id.parse(process.env.PERPETUA_OWNER_ID ?? 'owner'), token, desktop);
