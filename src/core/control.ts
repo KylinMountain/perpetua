@@ -596,6 +596,8 @@ export function controlServer(governance: Governance, config: {
           const article = await operations().draftArticle(id.parse(decodeURIComponent(draftArticle[1])));
           return article ? json(response, 200, article) : json(response, 404, { error: 'draft_text_not_found' });
         }
+        if (url.pathname === '/v1/tickets') return json(response, 200, { cards: delivery().board({
+          drafts: config.operations?.drafts(500), ideas: config.exploration?.list(config.ownerId) }) });
         const ticket = /^\/v1\/tickets\/([A-Z]{2,5}-\d{5,})$/.exec(url.pathname);
         if (ticket) {
           const detail = delivery().ticketDetail(ticket[1]!);

@@ -1,11 +1,13 @@
 const byId = id => document.getElementById(id);
-const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单' };
+const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单', board: '工单' };
 const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'voice', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
   minigame: { title: '微信小游戏' }, douyin: { title: '抖音' },
 };
 const departments = { secretary: '秘书', engineering: '研发部', operations: '运营部', lab: '实验室' };
+// The 工单 board's cards and filters; render() reads it on every page, for the sidebar count.
+const boardState = { at: 0, cards: null, loading: false, project: '', department: '' };
 const memberRoles = { secretary: ['秘书', 'secretary'], engineer: ['研发工程师', 'engineering'], qa: ['QA', 'engineering'],
   editor: ['内容编辑', 'operations'], reviewer: ['内容审稿人', 'operations'], channel_operator: ['渠道运营', 'operations'], researcher: ['研究／探索员', 'lab'] };
 const memberStatuses = { active: '在岗', suspended: '已停用', retired: '已离职' };
@@ -572,6 +574,8 @@ function projectOptions(id, items, placeholder) {
 
 function selectRoute() {
   const [prefix, root, rawChild, ...rest] = location.hash.split('/');
+  // #/tickets is the board of every ticket; #/tickets/KEY is one engineering ticket.
+  if (prefix === '#' && root === 'tickets' && !rawChild && !rest.length) return { page: 'board', channel: 'wechat', tab: settingsTabs[0] };
   // The project sources and project directories pages were merged; old links still land on the merged page.
   const child = root === 'settings' && ['sources', 'workspaces'].includes(rawChild) ? 'projects'
     : root === 'settings' && rawChild === 'departments' ? 'content' : rawChild;
@@ -598,11 +602,11 @@ function render() {
   byId('page-title').dataset.page = page;
   byId('page-subtitle').textContent = {
     employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
-    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '',
+    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '', board: '',
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
   for (const link of document.querySelectorAll('.sidebar a')) {
-    if (link.hash === '#/' + ({ article: 'ops', project: 'dev', tickets: 'dev' }[page] ?? page)) link.setAttribute('aria-current', 'page');
+    if (link.hash === '#/' + ({ article: 'ops', project: 'dev', tickets: 'tickets', board: 'tickets' }[page] ?? page)) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
   count('secretary', (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
@@ -629,6 +633,8 @@ function render() {
   if (page === 'topics') renderTopics(selectRoute().topicReportId);
   if (page === 'project') renderProject(selectRoute().projectId);
   if (page === 'tickets') renderTicket(selectRoute().ticketKey);
+  if (page === 'board') renderBoard();
+  count('board', boardState.cards ? boardState.cards.filter(card => card.status === 'in_review' || card.status === 'blocked').length || null : null);
   if (page === 'settings') {
     for (const section of document.querySelectorAll('#settings [data-tab]')) section.hidden = section.dataset.tab !== tab;
     for (const link of document.querySelectorAll('.settings-tabs a')) {
@@ -2449,6 +2455,69 @@ function renderTicket(key) {
     return turn;
   }));
   pollSecretary();
+}
+
+// The 工单 board: every department's tickets in Multica's columns, newest first in each. Done and Cancelled share
+// the last column and only the recent ones are sent.
+const boardColumns = [['backlog', 'Backlog'], ['todo', 'Todo'], ['in_progress', 'In Progress'], ['in_review', 'In Review'],
+  ['blocked', 'Blocked'], ['done', 'Done']];
+const boardRefreshMs = 10_000;
+function loadBoard() {
+  if (boardState.loading || Date.now() - boardState.at < boardRefreshMs) return;
+  boardState.loading = true;
+  const session = generation;
+  request('/v1/tickets')
+    .then(result => { boardState.cards = result.cards ?? []; })
+    .catch(() => { boardState.cards ??= []; })
+    .finally(() => { boardState.loading = false; boardState.at = Date.now(); if (session === generation && selectRoute().page === 'board') render(); });
+}
+function boardHref(card) {
+  if (card.recordKind === 'draft') return '#/article/' + encodeURIComponent(card.recordId);
+  if (card.recordKind === 'exploration') return card.ideaId ? '#/lab/' + encodeURIComponent(card.ideaId) : '#/lab';
+  return '#/tickets/' + card.key;
+}
+function boardCard(card) {
+  const item = node('a', undefined, 'board-card ' + statusTier(card));
+  item.href = boardHref(card);
+  const head = node('p', undefined, 'board-card-head');
+  head.append(node('span', card.key, 'ticket-key'), node('span', departments[card.department] ?? card.department, 'board-department ' + card.department));
+  item.append(head, node('p', card.title, 'board-card-title'));
+  if (card.statusNote) item.append(node('p', card.statusNote, 'board-card-note'));
+  const facts = node('p', undefined, 'board-card-facts');
+  const add = text => { if (!text) return; if (facts.childNodes.length) facts.append(' · '); facts.append(text); };
+  add(projectName(card.projectId));
+  const person = card.leadEmployeeId && snapshot.team?.employees?.find(person => person.id === card.leadEmployeeId);
+  add(person ? person.name : '');
+  add(new Date(card.updatedAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }));
+  item.append(facts);
+  if (card.pullRequests?.length) item.append(node('p', card.pullRequests.map(pull => '#' + pull.number + ' ' + (pullStates[pull.state] ?? pull.state)).join('、'), 'board-card-pulls'));
+  return item;
+}
+function renderBoard() {
+  loadBoard();
+  const cards = boardState.cards;
+  const select = byId('board-project');
+  const projectIds = [...new Set((cards ?? []).map(card => card.projectId))];
+  if (boardState.project && !projectIds.includes(boardState.project)) boardState.project = '';
+  select.replaceChildren(new Option('全部项目', ''), ...projectIds.map(id => new Option(projectName(id), id)));
+  select.value = boardState.project;
+  select.onchange = () => { boardState.project = select.value; render(); };
+  byId('board-departments').replaceChildren(...[['', '全部'], ['engineering', '研发部'], ['operations', '运营部'], ['lab', '实验室']].map(([id, label]) => {
+    const chip = button(label, () => { boardState.department = id; render(); }, 'secondary small chip' + (boardState.department === id ? ' active' : ''));
+    chip.setAttribute('aria-pressed', String(boardState.department === id));
+    return chip;
+  }));
+  const board = byId('ticket-board');
+  if (!cards) { board.replaceChildren(node('p', '正在读取工单…', 'muted')); return; }
+  const shown = cards.filter(card => (!boardState.project || card.projectId === boardState.project)
+    && (!boardState.department || card.department === boardState.department));
+  board.replaceChildren(...boardColumns.map(([status, label]) => {
+    const column = node('section', undefined, 'board-column ' + status);
+    const inColumn = shown.filter(card => status === 'done' ? card.status === 'done' || card.status === 'cancelled' : card.status === status);
+    const head = node('h2'); head.append(label, node('span', String(inColumn.length), 'board-column-count'));
+    column.append(head, ...(inColumn.length ? inColumn.map(boardCard) : [node('p', '—', 'board-empty')]));
+    return column;
+  }));
 }
 
 function duration(ms) {

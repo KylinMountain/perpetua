@@ -530,7 +530,9 @@ test('secretary work follows the session it continues, and new work only shares 
   assert.match(summary(isolated.reportId), new RegExp('主目录有 1 个文件没提交，是别的事，从 ' + main + ' 开独立工作区，分支 ' + isolated.ticketKey + '-write-a-readme，新开 Codex 会话'));
   let used;
   state.agent = async (workspace, { prompt }) => { used = workspace;
-    assert.match(prompt, new RegExp('工单号是 ' + isolated.ticketKey + '。新开的分支名以「' + isolated.ticketKey + '-」开头')); await writeFile(join(workspace, 'README.md'), '# demo'); return '写好了。'; };
+    assert.match(prompt, new RegExp('工单号是 ' + isolated.ticketKey + '。新开的分支名以「' + isolated.ticketKey + '-」开头'));
+    assert.match(prompt, new RegExp('推送分支并开 PR，PR 标题以 ' + isolated.ticketKey + ' 开头.*不要合并 PR'));
+    assert.doesNotMatch(prompt, /不要推送/); await writeFile(join(workspace, 'README.md'), '# demo'); return '写好了。'; };
   assert.equal(await delivery.next(), true);
   assert.notEqual(used, repo);
   assert.equal(execFileSync('git', ['-C', used, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim(), isolated.branch);
@@ -1018,4 +1020,21 @@ test('the watcher asks gh in each project with open tickets every few minutes an
   clock = 1000; fail = true;
   assert.equal(await watcher.next(), false);
   assert.deepEqual(delivery.pullRequests(key).map(item => item.state), ['open'], 'a failed query marks nothing closed');
+});
+
+test('the 工单 board shows every department\'s tickets with the status their own records give them', async t => {
+  const { state, delivery, g, work, key } = await inReview(t);
+  const db = state.storage.db;
+  await delivery.dispatch({ projectId: 'demo', goal: '先记下', session: { mode: 'new' }, backlog: true });
+  db.prepare("INSERT INTO operations_drafts VALUES ('owner','demo','draft-1','report-1','topic-1','written','/tmp/d',?,?,NULL)").run(state.at + 5, state.at + 6);
+  db.prepare("INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,title,updated_at) VALUES ('owner','draft-1','review','complete','稿子一',?)").run(state.at + 7);
+  g.departmentTransaction(() => delivery.tickets.indexDepartmentRecords());
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a' })]);
+  const cards = delivery.board({ drafts: [{ directiveId: 'draft-1', status: 'in_review', statusLabel: 'In Review', statusNote: '等你定' }] });
+  assert.deepEqual(cards.map(card => [card.key, card.department, card.recordKind, card.status]),
+    [['DD-00003', 'operations', 'draft', 'in_review'], ['DD-00002', 'engineering', 'engineering', 'backlog'], [key, 'engineering', 'engineering', 'in_review']]);
+  assert.deepEqual(cards.find(card => card.key === key).pullRequests.map(pull => [pull.number, pull.state]), [[66, 'open']]);
+  assert.equal(cards[0].title, '稿子一');
+  assert.equal(delivery.board({}).some(card => card.recordKind === 'draft'), false, 'a draft without its status is left out');
+  assert.equal(job(state.storage, work.reportId).ticket_key, key);
 });

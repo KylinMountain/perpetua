@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { id } from './domain.js';
 import { TicketIndex } from './tickets.js';
 import { linkedKey, type PullRequest } from './ticket-pull-requests.js';
+import { ticketBoard } from './ticket-board.js';
 import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
@@ -126,6 +127,13 @@ export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revis
   const later = added.length ? '\n老板后来又说：\n' + added.map(note => '- ' + note).join('\n') + '\n' : '';
   // The key in branch names and commit messages is how a PR finds its ticket (docs/29-tickets.md §6).
   const keyRule = ticketKey ? `\n- 这件事的工单号是 ${ticketKey}。新开的分支名以「${ticketKey}-」开头，提交说明也以 ${ticketKey} 开头。` : '';
+  // With a ticket, the agent pushes its branch and opens the PR; the 老板 merges it himself, and its merge closes the
+  // ticket. A lab prototype and work without a key stay local.
+  const opensPr = Boolean(ticketKey) && !scope.parentExplorationId;
+  const pushRule = opensPr
+    ? `- 改完提交后推送分支并开 PR，PR 标题以 ${ticketKey} 开头；已经有这张单的 PR 就推到原分支上更新它，需要拆成几个 PR 自己定。不要合并 PR，不要发布。`
+    : '- 不要推送，不要发布，不要开 PR。';
+  const prReport = opensPr ? '、开了哪些 PR（链接）' : '';
   if (revision) return `你是研发部。${revisionOpening[revision.from ?? ''] ?? '老板看了你上一轮交回的结果，要接着改。'}
 
 原来的目标：${scope.goal}
@@ -133,8 +141,8 @@ export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revis
 老板的话：${revision.note}
 ${later}
 - 在原来的工作区和分支上接着改，不要从头再来。${keyRule}
-- 不要推送，不要发布，不要开 PR。
-- 最后说清楚：这次改了什么、改了哪些地方、改动在哪个分支或提交上、怎么看效果，以及没做完或拿不准的地方。
+${pushRule}
+- 最后说清楚：这次改了什么、改了哪些地方、改动在哪个分支或提交上${prReport}、怎么看效果，以及没做完或拿不准的地方。
 ${statusRule}
 ${revision.previous ? '\n## 你上一轮交回的说明\n' + revision.previous + '\n' : ''}${context ? '\n' + contextNotes(scope, context) : ''}`;
   return `你是研发部，老板交代了下面这件事，请在当前项目里完成它。
@@ -142,8 +150,8 @@ ${revision.previous ? '\n## 你上一轮交回的说明\n' + revision.previous +
 目标：${scope.goal}
 ${later}
 - 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。${keyRule}
-- 不要推送，不要发布，不要开 PR。
-- 最后说清楚：做了什么、改了哪些地方、改动在哪个分支或提交上、怎么跑起来看效果，以及没做完或拿不准的地方。
+${pushRule}
+- 最后说清楚：做了什么、改了哪些地方、改动在哪个分支或提交上${prReport}、怎么跑起来看效果，以及没做完或拿不准的地方。
 ${statusRule}
 ${context ? '\n' + contextNotes(scope, context) : ''}`;
 }
@@ -1268,6 +1276,11 @@ export class EngineeringDelivery {
       try { if (job.ticket_key) this.settleTicket(job.ticket_key); } catch { /* checked again at the next PR observation */ }
     }
     return true;
+  }
+
+  /** Every department's tickets for the 工单 board; drafts and ideas bring the statuses their own flows give them. */
+  board(sources: Parameters<typeof ticketBoard>[2]) {
+    return ticketBoard(this.db, this.owner, sources);
   }
 
   /** One ticket for its page: the work's current record, its PRs and a timeline of what was asked, each round and how it closed. */
