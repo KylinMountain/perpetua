@@ -1406,7 +1406,7 @@ function pulseTeam(key) {
 function topicReports() {
   return [...(snapshot.topicRounds?.rounds ?? [])].sort((left, right) => topicDay(right).localeCompare(topicDay(left)));
 }
-function topicDay(report) { return report.factKey.replace('wechat-topics-', ''); }
+function topicDay(report) { return report.factKey.slice('wechat-topics-'.length, 'wechat-topics-'.length + 10); }
 const dayLabel = day => { const [y, m, d] = day.split('-').map(Number); return m + '/' + d + ' ' + new Intl.DateTimeFormat('zh-CN', { weekday: 'short' }).format(new Date(y, m - 1, d)); };
 // One line per round: still to choose, what the chosen article is doing now, or left to expire.
 function topicStatus(report) {

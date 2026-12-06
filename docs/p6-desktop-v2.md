@@ -209,9 +209,9 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
   - `GET /v1/reading-signals?day=`：按 Owner 时区查某一天的记录。
   - KnowLeaf 的适配在采集端，不在 daemon 里：`perpetua employee push-knowleaf KNOWLEAF_DB` 读取 KnowLeaf 收件端的库，再通过上面的接口推入。
 - 运营部时间表：`POST /v1/operations/schedule {projectId, time:"HH:MM"|null}`（CLI：`schedule-topics PROJECT_ID HH:MM|off`）。
-  - 每天到点后跑一轮，只看一天：选最近一个早于今天、有记录、还没出过选题的日子。
+  - 按 Owner 时区每天到点跑一轮，读本项目尚未用于选题的收录，包括今天新增的和之前积压的。成功汇报时逐条记下已消费的收录，运行中新增的留给下一轮。
   - 选题用哪个 agent 在设置里选（见下面的「Agent 设置」）。选题结果记为运营部的 `decision` 汇报，`urgency` 为 `now`。agent 没给出可用结果时，记一份 `blocked` 汇报。
-  - 也可以手动触发：`POST /v1/operations/wechat-topics {projectId, day?}`。
+  - 也可以手动触发：`POST /v1/operations/wechat-topics {projectId, day?}`。指定日期时只读那天；重复分享同一个链接只更新原收录的标题或正文。
 - 写稿：Owner 在秘书页选定选题后（`choose` 指令），运营部用设置里给「写稿」选的 Claude Code、Codex 或 DSH 写稿。
   - 用的是 Owner 本机的 skill（放在 `~/.agents/skills`：Codex 和 DSH 原生读这个目录，Claude Code 通过 `~/.claude/skills` 里的软链接读到）和浏览器工具写稿：Agents 设置里给「写稿」指定了 skill 就用它，没指定就由 agent 自己从 skill 列表里挑。稿件写在项目目录的 `drafts/<日期>-<选题>/` 下写稿，产出 `final.md` 和 `final.wx.html`。
   - 写完报 `result`，失败或没生成 `final.md` 报 `blocked`。都不会发布。
