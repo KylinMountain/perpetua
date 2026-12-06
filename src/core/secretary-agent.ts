@@ -54,7 +54,7 @@ export type SecretaryAgentConfig = {
   operations?: Operations;
   exploration?: IdeaExploration;
   /** 研发部's current and recent work. */
-  deliveries?: (projectId?: string) => Array<{ reportId: string; projectId: string; goal: string; state: string; attempts: number; pendingNotes?: number; lastAttempt: { agent: string; sessionId: unknown } | null }>;
+  deliveries?: (projectId?: string) => Array<{ reportId: string; ticketKey?: string | null; projectId: string; goal: string; state: string; attempts: number; pendingNotes?: number; lastAttempt: { agent: string; sessionId: unknown } | null }>;
 };
 
 const maxBatchedMessages = 10;
@@ -1058,7 +1058,7 @@ export class SecretaryAgent {
       if (positional[0] && !project) return fail('找不到项目 ' + positional[0]);
       const jobs = this.config.deliveries?.(project?.id) ?? [];
       const titles = new Map(projects.map(item => [item.id, item.title]));
-      return { ok: true, output: jobs.slice(0, 60).map(job => `${job.reportId}  ${titles.get(job.projectId) ?? job.projectId} · 「${job.goal}」 · ${jobStates[job.state] ?? job.state}`
+      return { ok: true, output: jobs.slice(0, 60).map(job => `${job.ticketKey ?? job.reportId}  ${titles.get(job.projectId) ?? job.projectId} · 「${job.goal}」 · ${jobStates[job.state] ?? job.state}`
         + ` · attempt ${this.db.prepare('SELECT attempt FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(this.ownerId,job.reportId)?.attempt ?? '未记录'}`
         + ` · 调用 ${job.attempts} 次${job.lastAttempt ? ` · ${toolNames[job.lastAttempt.agent] ?? job.lastAttempt.agent}${job.lastAttempt.sessionId ? ' 会话 ' + job.lastAttempt.sessionId : ''}` : ''}`
         + (job.pendingNotes ? ` · 追加 ${job.pendingNotes} 条等这一轮交回接着做` : '')).join('\n')
@@ -1105,8 +1105,8 @@ export class SecretaryAgent {
       }
       if (result.status === 'queued') performed.push({ type: 'work', projectId: project.id, goal, label, status: 'done', ...('reportId' in result && result.reportId ? { jobId: String(result.reportId) } : {}) });
       return { ok: true, output: result.status === 'duplicate' ? '同样的活已经在做了。'
-        : backlog ? `记下了，先放着（Backlog），不开工。他说开始时用 start-work ${'reportId' in result ? result.reportId : ''}。`
-        : `研发部接了：${result.where ?? '在 ' + project.workspace + ' 里做'}。做完会有 [研发部汇报]。` };
+        : backlog ? `记下了，工单 ${'ticketKey' in result ? result.ticketKey : ''}，先放着（Backlog），不开工。他说开始时用 start-work ${'ticketKey' in result ? result.ticketKey : ''}。`
+        : `研发部接了，工单 ${'ticketKey' in result ? result.ticketKey : ''}：${result.where ?? '在 ' + project.workspace + ' 里做'}。做完会有 [研发部汇报]。` };
     }
     if (name === 'publication' || name === 'publish') {
       const [projectId, publicationId, verdict] = positional;
@@ -1228,19 +1228,19 @@ export class SecretaryAgent {
   }
 
   relayNext(): Promise<boolean> {
-    const row = this.db.prepare(`SELECT j.report_id,j.project_id,j.goal,j.state,j.detail,j.worktree,p.title FROM engineering_delivery j
+    const row = this.db.prepare(`SELECT j.report_id,coalesce(j.ticket_key,j.report_id) AS ticket,j.project_id,j.goal,j.state,j.detail,j.worktree,p.title FROM engineering_delivery j
       JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE j.owner_id=?
       AND j.relayed_at IS NULL AND j.state IN ('in_review','done','blocked','unknown_start') ORDER BY j.finished_at,j.rowid LIMIT 1`)
-      .get(this.ownerId) as { report_id: string; project_id: string; goal: string; state: string; detail: string | null; worktree: string | null; title: string } | undefined;
+      .get(this.ownerId) as { report_id: string; ticket: string; project_id: string; goal: string; state: string; detail: string | null; worktree: string | null; title: string } | undefined;
     if (!row) return Promise.resolve(false);
     const { goal, branch } = JSON.parse(row.goal) as { goal: string; branch?: string };
     // Work that ended without the agent's account does not say where it was; say it here.
     const where = branch && row.worktree && !(row.detail ?? '').includes(row.worktree) ? `改动在独立工作区 ${row.worktree} 的分支 ${branch} 上，还没合进主目录。` : '';
     // The whole report goes to the secretary; it tells the Owner and asks him in one sentence what next.
     const ask = row.state === 'in_review'
-      ? `\n（In Review，工单 ${row.report_id}：转达后问他一句「没问题就算完成，还是接着改？」他说完成用 close-work ${row.report_id}，说要改用 revise-work ${row.report_id} --note "他的原话"）`
+      ? `\n（In Review，工单 ${row.ticket}：转达后问他一句「没问题就算完成，还是接着改？」他说完成用 close-work ${row.ticket}，说要改用 revise-work ${row.ticket} --note "他的原话"）`
       : row.state === 'blocked'
-      ? `\n（Blocked，工单 ${row.report_id}：照说明告诉他缺什么，向他要。他给了用 revise-work ${row.report_id} --note "他给的"，他说算了用 close-work 或 cancel-work）`
+      ? `\n（Blocked，工单 ${row.ticket}：照说明告诉他缺什么，向他要。他给了用 revise-work ${row.ticket} --note "他给的"，他说算了用 close-work 或 cancel-work）`
       : '';
     // The agent's own account is passed on as written; only a system failure gets a plain explanation.
     const detail = (row.detail ?? '').includes('下面是 agent 的说明') ? row.detail : plainDetail(row.detail);

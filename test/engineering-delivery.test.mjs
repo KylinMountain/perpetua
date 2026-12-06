@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
+import { prefixCandidates } from '../dist/core/tickets.js';
 import { EngineeringDelivery, engineeringScope, runDeliveryAgent, agentStatus, issueStatus } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
 import { departmentCall, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
@@ -831,4 +832,53 @@ test('Backlog never starts an agent or occupies the project; start moves it to T
   assert.equal(await delivery.next(), true);
   assert.equal(job(state.storage, parked.reportId).state, 'in_review');
   assert.equal(state.calls, 2, 'the parked typo fix never ran');
+});
+
+test('ticket prefixes come from the project name, stay unique per owner and never change', () => {
+  assert.equal(prefixCandidates('perpetua')[0], 'PP');
+  assert.equal(prefixCandidates('alphaagents')[0], 'AA');
+  assert.equal(prefixCandidates('secretary-tool')[0], 'ST');
+  assert.equal(prefixCandidates('wechatGame')[0], 'WG');
+  assert.deepEqual(prefixCandidates('项目'), []);
+});
+
+test('each piece of engineering work gets a ticket key; keys name the work in every command', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
+  const first = await delivery.dispatch({ projectId: 'demo', goal: '调试 Perpetua', session: { mode: 'new', tool: 'codex' } });
+  const second = await delivery.dispatch({ projectId: 'demo', goal: '修飞书配对', session: { mode: 'new' }, workspace: 'worktree', backlog: true });
+  assert.deepEqual([first.ticketKey, second.ticketKey], ['DD-00001', 'DD-00002']);
+  assert.equal(job(state.storage, first.reportId).ticket_key, 'DD-00001');
+  assert.deepEqual(delivery.tickets.get('DD-00001'), { key: 'DD-00001', projectId: 'demo', seq: 1, department: 'engineering', title: '调试 Perpetua',
+    recordKind: 'engineering', recordId: first.reportId, generation: 1, createdAt: state.at });
+  assert.equal(delivery.overview('demo').find(item => item.reportId === first.reportId).ticketKey, 'DD-00001');
+
+  state.agent = async () => ({ text: '打包好了。', sessionId: 'sess-debug' });
+  assert.equal(await delivery.next(), true);
+  // The 8 PR reviews continue the same ticket by its key, in the same session.
+  assert.deepEqual(delivery.revise({ reportId: 'DD-00001', note: '给这 8 个 PR 各 @codex review' }), { status: 'queued', reportId: first.reportId, attempt: 2 });
+  state.agent = async (_workspace, { turn }) => { assert.equal(turn.sessionId, 'sess-debug'); return { text: '都请了。', sessionId: 'sess-debug' }; };
+  assert.equal(await delivery.next(), true);
+  assert.ok(delivery.close({ reportId: 'DD-00001' }));
+  assert.equal(job(state.storage, first.reportId).state, 'done');
+  assert.equal(delivery.revise({ reportId: 'DD-09999', note: '没有这张单' }), false);
+
+  // Another project gets its own prefix; a taken prefix is never reused.
+  state.storage.db.prepare('INSERT INTO project_ticket_prefixes(owner_id,project_id,prefix,next_seq) VALUES (?,?,?,1)').run('owner', 'other', 'PP');
+  assert.equal(delivery.tickets.prefix('perpetua'), 'PE');
+});
+
+test('work recorded before tickets gets keys in creation order once, and keeps them across restarts', async t => {
+  const { state, delivery } = await fixture(t);
+  const one = await delivery.dispatch({ projectId: 'demo', goal: '旧活一', session: { mode: 'new' }, backlog: true });
+  const two = await delivery.dispatch({ projectId: 'demo', goal: '旧活二', session: { mode: 'new' }, backlog: true });
+  const db = state.storage.db;
+  db.exec("UPDATE engineering_delivery SET ticket_key=NULL; DELETE FROM tickets; UPDATE project_ticket_prefixes SET next_seq=1");
+  let reopened = await state.reopen();
+  assert.deepEqual([job(state.storage, one.reportId).ticket_key, job(state.storage, two.reportId).ticket_key], ['DD-00001', 'DD-00002']);
+  reopened = await state.reopen();
+  assert.deepEqual([job(state.storage, one.reportId).ticket_key, job(state.storage, two.reportId).ticket_key], ['DD-00001', 'DD-00002']);
+  assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM tickets').get().n, 2);
+  assert.equal((await reopened.delivery.dispatch({ projectId: 'demo', goal: '新活', session: { mode: 'new' }, backlog: true })).ticketKey, 'DD-00003');
 });

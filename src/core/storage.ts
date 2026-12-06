@@ -1736,6 +1736,22 @@ const migrations = [
   ALTER TABLE engineering_delivery ADD COLUMN pending_notes TEXT CHECK(pending_notes IS NULL OR json_valid(pending_notes));
   ALTER TABLE engineering_delivery_attempts ADD COLUMN owner_notes TEXT CHECK(owner_notes IS NULL OR json_valid(owner_notes));
   `,
+  // Ticket keys (docs/adr/003-tickets.md): one prefix per project, and an index from key to the department record that
+  // owns the work and its state. Existing engineering work gets its keys when the department starts.
+  `
+  CREATE TABLE project_ticket_prefixes (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, prefix TEXT NOT NULL CHECK(prefix GLOB '[A-Z][A-Z]*' AND length(prefix) BETWEEN 2 AND 5),
+    next_seq INTEGER NOT NULL CHECK(next_seq>0), PRIMARY KEY(owner_id,project_id), UNIQUE(owner_id,prefix)
+  ) STRICT;
+  CREATE TABLE tickets (
+    owner_id TEXT NOT NULL, key TEXT NOT NULL, project_id TEXT NOT NULL, seq INTEGER NOT NULL CHECK(seq>0),
+    department TEXT NOT NULL, title TEXT NOT NULL, record_kind TEXT NOT NULL, record_id TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1 CHECK(generation>0), keep_open_generation INTEGER, created_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,key), UNIQUE(owner_id,project_id,seq), UNIQUE(owner_id,record_kind,record_id)
+  ) STRICT;
+  ALTER TABLE engineering_delivery ADD COLUMN ticket_key TEXT;
+  CREATE UNIQUE INDEX engineering_delivery_ticket ON engineering_delivery(owner_id,ticket_key) WHERE ticket_key IS NOT NULL;
+  `,
 ];
 
 export class Storage {

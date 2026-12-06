@@ -304,7 +304,7 @@ test('finished work waits for the 老板 to look; only his own words close it or
     run: async (agent, workspace, prompt, signal, record, turn) => { turn.started?.(); calls.push({ prompt, sessionId: turn.sessionId }); return { text: reply, sessionId: 'sess-login' }; },
   });
   storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(repo);
-  const job = () => storage.db.prepare("SELECT report_id,state,detail,attempt,attempt_count FROM engineering_delivery WHERE project_id='alpha'").get();
+  const job = () => storage.db.prepare("SELECT report_id,ticket_key,state,detail,attempt,attempt_count FROM engineering_delivery WHERE project_id='alpha'").get();
   secretary.say('alpha 把登录修完');
   replies.push(async tool => (await tool('work', 'alpha', '--goal', '把登录修完', '--new', 'codex')).out);
   await secretary.answerNext();
@@ -312,7 +312,8 @@ test('finished work waits for the 老板 to look; only his own words close it or
   assert.equal(await delivery.next(), true);
   assert.equal(calls.length, 1, 'the agent is called once');
   assert.doesNotMatch(calls[0].prompt, /验收|测试命令|check/);
-  const id = job().report_id;
+  const id = job().ticket_key;
+  assert.equal(id, 'AA-00001', 'the work has a ticket key from the project name');
   assert.deepEqual([job().state, job().attempt_count], ['in_review', 1]);
   assert.ok(job().detail.includes(account), 'the agent account is kept in full');
   assert.equal(await delivery.next(), false, 'nothing is retried or checked afterwards');

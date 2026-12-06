@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
+import { TicketIndex } from './tickets.js';
 import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
@@ -38,7 +39,7 @@ type Job = { owner_id: string; project_id: string; report_id: string; project_ve
   employee_snapshot: string | null; editor_snapshot: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null;
   team_id:string|null; artifact_digest:string|null; artifact_exclusions:string|null; artifact_summary:string|null;
   cancel_requested_at:number|null; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null; detail:string|null;
-  pending_notes:string|null };
+  pending_notes:string|null; ticket_key:string|null };
 type TrackedEngineeringTurn = { session:SessionRecord; operationId:string; replayed?:string };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 const sessionRequest = z.discriminatedUnion('mode', [
@@ -214,6 +215,7 @@ export const runDeliveryAgent: AgentRun = async (agent, workspace, prompt, signa
 
 export class EngineeringDelivery {
   readonly team: EmployeeTeam;
+  readonly tickets: TicketIndex;
   private active = new Map<string, Job>();
   private controllers = new Map<string, AbortController>();
 
@@ -223,6 +225,8 @@ export class EngineeringDelivery {
     private config: EngineeringConfig = {}) {
     this.team = new EmployeeTeam(db, owner, this.now);
     this.team.initializeDefaults();
+    this.tickets = new TicketIndex(db, owner, this.now);
+    this.governance.departmentTransaction(() => this.backfillTickets());
     db.prepare("UPDATE engineering_delivery SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
     db.prepare("UPDATE engineering_delivery_attempts SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
   }
@@ -307,7 +311,8 @@ export class EngineeringDelivery {
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(this.owner,reportId,input.projectId,current.version,JSON.stringify(scope),input.backlog ? 'backlog' : 'queued',
           JSON.stringify(requested),requested.tool ?? null,assignee.employeeId,JSON.stringify(this.employeeSnapshot(assignee.employeeId,input.projectId)),
           JSON.stringify(this.editorSnapshot(scope)),assignee.teamId ?? null,input.operationId ?? null,requestDigest,input.correlationId ?? reportId,input.parentRequestId ?? null);
-      return { status:'queued' as const,state:input.backlog ? 'backlog' as const : 'queued' as const,reportId,where,branch:branch ?? null,leadEmployeeId:assignee.employeeId,
+      const ticketKey = this.openTicket(reportId, input.projectId, input.goal);
+      return { status:'queued' as const,state:input.backlog ? 'backlog' as const : 'queued' as const,reportId,ticketKey,where,branch:branch ?? null,leadEmployeeId:assignee.employeeId,
         teamId:assignee.teamId ?? null };
     });
   }
@@ -459,6 +464,36 @@ export class EngineeringDelivery {
       VALUES (?,?,?,0,?,'offered',?,?,?,?,?,?)`).run(this.owner,report,project,JSON.stringify(spec),engineer.employeeId,
         JSON.stringify(this.employeeSnapshot(engineer.employeeId,project)),JSON.stringify(this.editorSnapshot(spec)),
         engineer.teamId ?? null,spec.correlationId ?? report,spec.parentRequestId ?? null);
+    this.openTicket(report, project, spec.goal);
+  }
+
+  /** Every piece of engineering work is one ticket; its key replaces the record id in sessions and replies. */
+  private openTicket(reportId: string, projectId: string, goal: string) {
+    const key = this.tickets.open({ projectId, department: 'engineering', title: goal, recordKind: 'engineering', recordId: reportId }).key;
+    this.db.prepare('UPDATE engineering_delivery SET ticket_key=? WHERE owner_id=? AND report_id=?').run(key, this.owner, reportId);
+    return key;
+  }
+
+  // Work recorded before tickets existed gets keys in the order it was created. Its sessions and saved material move
+  // from the record's scope to the ticket's in the same transaction, so a running attempt keeps its lock.
+  private backfillTickets() {
+    const rows = this.db.prepare(`SELECT report_id,project_id,goal FROM engineering_delivery WHERE owner_id=? AND ticket_key IS NULL ORDER BY rowid`)
+      .all(this.owner) as Array<{ report_id: string; project_id: string; goal: string }>;
+    for (const row of rows) {
+      const key = this.openTicket(row.report_id, row.project_id, parseScope(row.goal).goal);
+      for (const table of ['workspace_sessions', 'workspace_artifacts'])
+        this.db.prepare(`UPDATE ${table} SET task_ref=? WHERE owner_id=? AND task_ref=?`).run('ticket:' + key, this.owner, 'engineering:' + row.report_id);
+    }
+  }
+
+  /** The session scope of a piece of work: its ticket, so every attempt and revision shares one session. */
+  private taskRef(job: Pick<Job, 'report_id' | 'ticket_key'>) {
+    return job.ticket_key ? 'ticket:' + job.ticket_key : 'engineering:' + job.report_id;
+  }
+
+  /** Ticket keys and record ids both name a piece of work. */
+  private recordId(reportId: string) {
+    return this.tickets.recordId('engineering', reportId);
   }
 
   private compatibleVersion(job: Job, version: number, current: number) {
@@ -542,7 +577,8 @@ export class EngineeringDelivery {
   }
 
   confirmStopped(raw: unknown) {
-    const { reportId,attempt } = z.strictObject({ reportId:id,attempt:z.number().int().positive() }).parse(raw);
+    const { reportId: given,attempt } = z.strictObject({ reportId:id,attempt:z.number().int().positive() }).parse(raw);
+    const reportId = this.recordId(given);
     if (this.controllers.has(reportId)) return false;
     const confirmed=this.governance.departmentTransaction(() => Boolean(this.db.prepare(`UPDATE engineering_delivery SET exit_confirmed=1,
         state=CASE WHEN cancel_requested_at IS NULL THEN 'interrupted' ELSE 'cancelled' END
@@ -557,7 +593,8 @@ export class EngineeringDelivery {
 
   // The Owner looked at the work and says it is fine. Only his own words reach this (the secretary's close-work).
   close(raw: unknown) {
-    const { reportId } = z.strictObject({ reportId: id }).parse(raw);
+    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const reportId = this.recordId(given);
     if (this.controllers.has(reportId)) return false;
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
@@ -580,7 +617,8 @@ export class EngineeringDelivery {
   // is queued or still running keeps his words: a queued attempt takes them when it starts, and a running one goes on
   // with them as soon as it hands back. There is no limit and nothing happens without his asking.
   revise(raw: unknown) {
-    const { reportId, note } = z.strictObject({ reportId: id, note: z.string().trim().min(1).max(4000) }).parse(raw);
+    const { reportId: given, note } = z.strictObject({ reportId: id, note: z.string().trim().min(1).max(4000) }).parse(raw);
+    const reportId = this.recordId(given);
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
         AND cancel_requested_at IS NULL AND employee_id IS NOT NULL`).get(this.owner, reportId) as Job | undefined;
@@ -635,7 +673,8 @@ export class EngineeringDelivery {
 
   // Backlog: parked work that never starts an agent. Work not started yet, waiting for a look or blocked can be parked.
   park(raw: unknown) {
-    const { reportId } = z.strictObject({ reportId: id }).parse(raw);
+    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const reportId = this.recordId(given);
     if (this.controllers.has(reportId)) return false;
     return this.governance.departmentTransaction(() => Boolean(this.db.prepare(`UPDATE engineering_delivery SET state='backlog',
       retry_at=NULL,wait_reason=NULL,relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NULL
@@ -646,7 +685,8 @@ export class EngineeringDelivery {
   // Moving parked work to Todo starts the agent. If this attempt already ran, it continues as the next attempt in the
   // same session, like a revision without new words.
   start(raw: unknown) {
-    const { reportId } = z.strictObject({ reportId: id }).parse(raw);
+    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const reportId = this.recordId(given);
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state='backlog'
         AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
@@ -728,6 +768,7 @@ export class EngineeringDelivery {
 
   cancel(raw:unknown) {
     const input = z.strictObject({ reportId:id,attempt:z.number().int().positive(),note:z.string().trim().max(4000).optional() }).parse(raw);
+    input.reportId = this.recordId(input.reportId);
     const job = this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?').get(this.owner,input.reportId,input.attempt) as Job|undefined;
     if (!job) return false;
     if (job.cancel_requested_at != null) return true;
@@ -736,7 +777,7 @@ export class EngineeringDelivery {
       this.db.prepare('UPDATE engineering_delivery SET cancel_requested_at=?,state=?,exit_confirmed=?,retry_at=NULL,wait_reason=?,detail=? WHERE owner_id=? AND report_id=?')
         .run(this.now(),inFlight ? 'draining' : 'cancelled',inFlight ? 0 : 1,'cancelled',input.note ?? '老板取消本委托',this.owner,job.report_id);
     });
-    for (const session of this.config.workspaces?.sessions({taskRef:'engineering:'+job.report_id}) ?? []) {
+    for (const session of this.config.workspaces?.sessions({taskRef:this.taskRef(job)}) ?? []) {
       for (const use of session.uses.filter(item=>item.state==='prepared'))
         this.config.workspaces!.cancelPrepared(session.sessionRef,{operationId:use.operationId,reason:'engineering_work_cancelled'});
     }
@@ -779,7 +820,7 @@ export class EngineeringDelivery {
     const registry=this.config.workspaces;
     if (!registry) return;
     if (!job.employee_id) throw new Error('旧工程单尚未关联实际员工，需先明确接手人');
-    const operationId=`engineering:${job.report_id}:${attempt}`,taskRef=`engineering:${job.report_id}`;
+    const operationId=`engineering:${job.report_id}:${attempt}`,taskRef=this.taskRef(job);
     // Patrol also uses parent_request_id to reference a Goal or Commitment.
     // Only actual WorkRequest IDs are subject to WorkRequest acceptance checks.
     const workRequest=job.parent_request_id && this.db.prepare(
@@ -814,7 +855,7 @@ export class EngineeringDelivery {
     if (!registry || !tracked) return this.run(agent,workspace,prompt,signal,record,turn);
     const {session,operationId}=tracked;
     const scope={projectId:job.project_id,employeeId:job.employee_id!,sessionRef:session.sessionRef,
-      taskRef:`engineering:${job.report_id}`,storage:'registry' as const};
+      taskRef:this.taskRef(job),storage:'registry' as const};
     const prefix=`engineering/${job.report_id}/attempt-${job.attempt_count}`;
     let launched=false,inputRef:string|undefined,raw='',native:NativeSessionReceipt|undefined;
     const retainNative=()=>{
@@ -860,7 +901,7 @@ export class EngineeringDelivery {
   private reconcileStoppedSessions(job:Job,wholeJobStopped=false) {
     const registry=this.config.workspaces;
     if (!registry) return;
-    for (const session of registry.sessions({taskRef:`engineering:${job.report_id}`})) {
+    for (const session of registry.sessions({taskRef:this.taskRef(job)})) {
       // Older jobs may still hold a 'tool' session for a separate check process. The author's worker PID proves
       // nothing about it; only an explicit whole-job stop confirmation releases it.
       if (session.backend==='tool' && !wholeJobStopped) continue;
@@ -993,7 +1034,7 @@ export class EngineeringDelivery {
         const chosen = selection;
         sessionCwd = sessionDirectory(sessions.find(item => item.tool === chosen.tool && item.sessionId === chosen.sessionId)?.path, workspace);
         // The job's own session keeps the directory it ran in; without a record of one it ran in the workspace.
-        if (!sessionCwd && revisionSession) sessionCwd = sessionDirectory(this.config.workspaces?.sessions({ taskRef: `engineering:${job.report_id}` })
+        if (!sessionCwd && revisionSession) sessionCwd = sessionDirectory(this.config.workspaces?.sessions({ taskRef: this.taskRef(job) })
           .find(item => item.nativeSessionId === chosen.sessionId && item.backend === chosen.tool)?.cwd, workspace);
         // A session from a linked worktree or another checkout would edit files outside this workspace; a new
         // session in the workspace receives the project context instead.
@@ -1129,7 +1170,7 @@ export class EngineeringDelivery {
         || (item.cancellationState !== 'cancelled' && item.state !== 'complete'));
       const overallState = job.state !== 'done' ? job.state : pendingDependency ? 'waiting_dependency'
         : scope.editorial && !dependencies.length ? 'waiting_handoff' : 'done';
-      return { reportId: job.report_id, projectId: job.project_id, goal: scope.goal, state: job.state,
+      return { reportId: job.report_id, ticketKey: job.ticket_key, projectId: job.project_id, goal: scope.goal, state: job.state,
         ...engineeringIssueStatus(job.state), attempts: job.attempt_count,
         attempt:job.attempt,leadEmployeeId:job.employee_id,teamId:job.team_id,
         artifactDigest:job.artifact_digest,changedFiles:changedFiles(job.artifact_summary),cancelRequestedAt:job.cancel_requested_at,
