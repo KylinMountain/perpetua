@@ -109,12 +109,17 @@ function toolIntent(args: string[]) {
 const dayMs = 86_400_000;
 const briefWindowMs = 12 * 3_600_000;
 const turnTimeoutMs = 8 * 60_000;
-// Longer than any secretary turn may run, so a turn still unaccounted for after this has certainly stopped.
+// Longer than any secretary turn may run, so a CLI turn of ours still unaccounted for after this has certainly stopped.
 const stuckTurnMs = 10 * 60_000;
+// Asking DSH whether a turn still runs never holds the secretary up: a stalled app counts as "cannot tell".
+const sessionProbeMs = 5_000;
 const dshSessionRunning = async (backend: string, nativeSessionId: string) => {
   if (backend !== 'dsh') return undefined;
-  const desktop = await connectDshDesktop({}).catch(() => undefined);
-  return desktop?.running(nativeSessionId).catch(() => undefined);
+  const ask = (async () => {
+    const desktop = await connectDshDesktop({}).catch(() => undefined);
+    return desktop?.running(nativeSessionId).catch(() => undefined);
+  })();
+  return Promise.race([ask, new Promise<undefined>(resolve => { (setTimeout(resolve, sessionProbeMs) as unknown as { unref?: () => void }).unref?.(); })]);
 };
 const discoveryFreshMs = 5 * 60_000;
 // A proposal is confirmed against the state it was made in, so it does not stay open for long.
@@ -635,7 +640,9 @@ export class SecretaryAgent {
           ? await (this.config.sessionRunning ?? dshSessionRunning)(session.backend,session.nativeSessionId).catch(()=>undefined) : undefined;
         if (running===true) continue;
         const idle=running===false && use.state==='unknown';
-        const old=this.now()-(use.finishedAt ?? use.launchedAt ?? use.createdAt)>=stuckTurnMs;
+        // A DSH turn runs in the app, not in a process of ours: our polling deadline does not stop it. Only the app
+        // saying the session is idle settles it; while the app cannot be asked, the turn stays unknown.
+        const old=session.backend!=='dsh' && this.now()-(use.finishedAt ?? use.launchedAt ?? use.createdAt)>=stuckTurnMs;
         if (!idle && !old) continue;
         const result=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
           evidence:idle?`秘书自动核对：${session.backend} 会话已空闲，这一轮没有在运行。`:'秘书自动核对：这一轮超过 10 分钟没有结果，按已停止处理。'});

@@ -206,6 +206,23 @@ test('an unknown turn whose backend cannot be asked is settled once it is older 
     .uses[0].receipt.evidence.text,/超过 10 分钟/);
 });
 
+test('a DSH turn the app cannot be asked about stays unknown however old, and settles once the app says it is idle',async t=>{
+  const context=await setup(t),{secretary,employeeId}=context;
+  context.setAgent({kind:'dsh',bin:'unused-dsh'});
+  context.setResponder(async()=>{throw new Error('desktop connection lost');});
+  secretary.say('Lost in the app.','lost-dsh');assert.equal(await secretary.answerNext(),true);
+  context.setResponder(async(_input,call)=>({text:'Recovered.',sessionId:call.nativeSessionId}));
+  context.setRunning(async()=>undefined);
+  context.clock.value+=60*60_000;
+  secretary.say('Still there?','unreachable');assert.equal(await secretary.answerNext(),true);
+  assert.match(secretary.messages(30,'unreachable')[0].reply,/核对/,'our polling deadline does not stop a turn running in the app');
+  context.setRunning(async()=>false);
+  secretary.say('Now?','idle-dsh');assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(30,'idle-dsh')[0].state,'answered');
+  assert.match(context.registry.sessions({employeeId}).find(item=>item.uses.some(use=>use.operationId==='secretary-message:lost-dsh'))
+    .uses[0].receipt.evidence.text,/已空闲/);
+});
+
 test('a finished turn without a reply fails that message only and the next message starts a fresh native session',async t=>{
   const context=await setup(t),{secretary,employeeId}=context;
   context.setResponder(async()=>undefined);
