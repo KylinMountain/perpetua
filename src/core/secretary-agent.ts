@@ -644,29 +644,27 @@ export class SecretaryAgent {
     let settled=false;
     for (const session of registry.sessions().filter(item=>item.scopeKind==='owner' && item.taskRef==='secretary:'+employeeId)) {
       for (const use of session.uses.filter(item=>item.state==='unknown' || item.state==='launching')) {
-        const running=session.nativeSessionId
-          ? await (this.config.sessionRunning ?? dshSessionRunning)(session.backend,session.nativeSessionId).catch(()=>undefined) : undefined;
+        // A turn we started as a child process (a CLI, or DSH run headless when the app was unreachable) can outlive a
+        // crashed daemon, whose timeout died with it. While that same process runs, nothing else settles the turn.
+        const saved=this.turnPid(use.operationId);
+        let exited=false;
+        if (saved) {
+          const start=(this.config.processStart ?? processStart)(saved.pid);
+          // Still the same process only while its start time matches the one recorded when it was spawned.
+          if (start!==undefined && (saved.start===undefined || start===saved.start)) continue;
+          exited=true;
+        }
+        const running=exited || !session.nativeSessionId ? undefined
+          : await (this.config.sessionRunning ?? dshSessionRunning)(session.backend,session.nativeSessionId).catch(()=>undefined);
         if (running===true) continue;
         const idle=running===false && use.state==='unknown';
-        // A DSH turn runs in the app, not in a process of ours: our polling deadline does not stop it. Only the app
-        // saying the session is idle settles it; while the app cannot be asked, the turn stays unknown.
-        // A CLI turn is a child process that can outlive a crashed daemon (its timeout dies with us). When its pid was
-        // recorded, only that process being gone settles it; without a pid the CLI never started, so age is enough.
-        let exited=false,old=false;
-        if (!idle && session.backend!=='dsh') {
-          const saved=this.turnPid(use.operationId);
-          if (saved) {
-            const start=(this.config.processStart ?? processStart)(saved.pid);
-            // Still the same process only while its start time matches the one recorded when it was spawned.
-            if (start!==undefined && (saved.start===undefined || start===saved.start)) continue;
-            exited=true;
-          }
-          else old=this.now()-(use.finishedAt ?? use.launchedAt ?? use.createdAt)>=stuckTurnMs;
-        }
-        if (!idle && !exited && !old) continue;
+        // A DSH turn in the app is not a process of ours: our polling deadline does not stop it. Only the app saying the
+        // session is idle settles it. A turn with no recorded process never started one, so age is enough there.
+        const old=!saved && session.backend!=='dsh' && this.now()-(use.finishedAt ?? use.launchedAt ?? use.createdAt)>=stuckTurnMs;
+        if (!exited && !idle && !old) continue;
         const result=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
-          evidence:idle?`秘书自动核对：${session.backend} 会话已空闲，这一轮没有在运行。`
-            :exited?`秘书自动核对：${session.backend} 进程已退出，这一轮没有在运行。`
+          evidence:exited?`秘书自动核对：${session.backend} 进程已退出，这一轮没有在运行。`
+            :idle?`秘书自动核对：${session.backend} 会话已空闲，这一轮没有在运行。`
             :'秘书自动核对：这一轮超过 10 分钟没有启动进程，按未运行处理。'});
         if (result.status!=='recorded') { console.error(`[secretary] could not settle ${use.operationId}: ${result.reason}`); continue; }
         // Like a failed turn, the session is not resumed; the next turn starts fresh.

@@ -259,6 +259,24 @@ test('a DSH turn the app cannot be asked about stays unknown however old, and se
     .uses[0].receipt.evidence.text,/已空闲/);
 });
 
+test('a headless DSH turn whose process survives stays unknown even when the app says the session is idle',async t=>{
+  const context=await setup(t),{secretary,employeeId}=context;
+  context.setAgent({kind:'dsh',bin:'unused-dsh'});context.setPid(5151);
+  context.setResponder(async()=>{throw new Error('desktop connection lost');});
+  secretary.say('Headless.','lost-headless');assert.equal(await secretary.answerNext(),true);
+  context.setPid(undefined);
+  context.setResponder(async(_input,call)=>({text:'Recovered.',sessionId:call.nativeSessionId}));
+  context.setRunning(async()=>false);
+  const restarted=context.restart();
+  restarted.say('Still writing?','headless-alive');assert.equal(await restarted.answerNext(),true);
+  assert.match(restarted.messages(30,'headless-alive')[0].reply,/核对/,'the app being idle does not stop a headless writer');
+  context.setStarted(()=>undefined);
+  restarted.say('Done now?','headless-gone');assert.equal(await restarted.answerNext(),true);
+  assert.equal(restarted.messages(30,'headless-gone')[0].state,'answered');
+  assert.match(context.registry.sessions({employeeId}).find(item=>item.uses.some(use=>use.operationId==='secretary-message:lost-headless'))
+    .uses[0].receipt.evidence.text,/进程已退出/);
+});
+
 test('a finished turn without a reply fails that message only and the next message starts a fresh native session',async t=>{
   const context=await setup(t),{secretary,employeeId}=context;
   context.setResponder(async()=>undefined);
