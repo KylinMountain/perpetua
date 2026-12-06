@@ -1307,16 +1307,35 @@ function relays(message) {
 // Who is at work right now, by department, from the jobs and drafts the daemon recorded.
 // A hand-off names its writer: she is at work only while the draft is pending or running in the write stage, not when blocked or under review.
 const draftActive = new Set(['pending','running']);
-function renderTeamNow() {
+/** Who is at work right now, per active employee: one reading shared by 公司此刻 and 进行中 so they never disagree. */
+function workNow() {
   const people = snapshot.team?.employees ?? [];
   const jobs = snapshot.team?.jobs ?? [], drafts = snapshot.team?.drafts ?? [];
   // Ordinary articles are content jobs: the author is at work while it is written, the reviewer while it is reviewed.
+  // A draft whose missed turn DSH still runs counts as at work too.
   const articles = snapshot.operations?.jobs ?? [];
+  const stillRunning = new Set((snapshot.operations?.drafts ?? []).filter(item => item.turnRunning).map(item => item.directiveId));
   const ideas = snapshot.lab?.ideas ?? [];
-  const articleFor = person => articles.find(item => draftActive.has(item.state)
+  const articleFor = person => articles.find(item => (draftActive.has(item.state) || stillRunning.has(item.draftId))
     && (item.stage === 'write' ? item.leadEmployeeId : item.reviewerEmployeeId) === person.id);
+  return people.filter(person => person.status === 'active').map(person => {
+    const job = jobs.find(item => item.employeeId === person.id && liveJobStates.has(item.state));
+    const draft = drafts.find(item => item.employeeId === person.id && item.stage === 'write' && draftActive.has(item.state));
+    const article = draft ? undefined : articleFor(person);
+    // Lab research runs as an exploration attempt, not a team job: its researcher is at work while the research is in
+    // progress or queued; research whose outcome is unknown and not running is stuck, not work.
+    const research = job || draft || article ? undefined : ideas.find(idea => idea.employeeId === person.id
+      && (idea.status === 'in_progress' || ['queued', 'claimed'].includes(idea.attemptState)));
+    const doing = job ? headline(job.goal, 14) + (job.runtime ? ' · ' + agents[job.runtime] : '') : draft ? '写稿' + (draft.runtime ? ' · ' + agents[draft.runtime] : '')
+      : article ? (article.stage === 'write' ? '写稿' : '审稿') + (article.actualRuntime ? ' · ' + agents[article.actualRuntime] : '')
+      : research ? (research.status === 'in_progress' ? '研究 · ' : '排队研究 · ') + headline(research.text, 12) : '空闲';
+    return { person, doing, working: Boolean(job || draft || article || research) };
+  });
+}
+function renderTeamNow() {
+  const work = workNow();
   const sections = ['engineering', 'operations', 'lab'].map(department => {
-    const members = people.filter(person => person.department === department && person.status === 'active');
+    const members = work.filter(item => item.person.department === department);
     if (!members.length) return null;
     const row = node('div', undefined, 'team-now-row');
     row.dataset.department = department;
@@ -1325,16 +1344,7 @@ function renderTeamNow() {
     const icon = node('span'); icon.innerHTML = relayIcons[department];
     const grid = node('div', undefined, 'team-now-grid');
     let busy = 0;
-    for (const person of members) {
-      const job = jobs.find(item => item.employeeId === person.id && liveJobStates.has(item.state));
-      const draft = drafts.find(item => item.employeeId === person.id && item.stage === 'write' && draftActive.has(item.state));
-      const article = draft ? undefined : articleFor(person);
-      // Lab research runs as an exploration attempt, not a team job: its researcher is busy while an attempt is live.
-      const research = job || draft || article ? undefined : ideas.find(idea => idea.employeeId === person.id && idea.attemptState);
-      const doing = job ? headline(job.goal, 14) + (job.runtime ? ' · ' + agents[job.runtime] : '') : draft ? '写稿' + (draft.runtime ? ' · ' + agents[draft.runtime] : '')
-        : article ? (article.stage === 'write' ? '写稿' : '审稿') + (article.actualRuntime ? ' · ' + agents[article.actualRuntime] : '')
-        : research ? (research.attemptState === 'queued' ? '排队研究 · ' : '研究 · ') + headline(research.text, 12) : '空闲';
-      const working = Boolean(job || draft || article || research);
+    for (const { person, doing, working } of members) {
       if (working) busy++;
       const mate = node('a', undefined, 'team-now-mate' + (working ? ' working' : ''));
       mate.href = '#/employees/' + person.id;
@@ -1766,6 +1776,9 @@ function renderSecretary(active) {
     if (action) item.append(action);
     return item;
   }));
+  // Department work (research, writing, reviews, engineering jobs) is in progress too, as 公司此刻 shows it.
+  for (const { person, doing } of workNow().filter(item => item.working))
+    running.push(entry(departments[person.department] + ' · ' + person.name, doing));
   fill('running', running, '暂无进行中的任务。');
   renderNotifications();
   renderTeamNow();
@@ -2372,7 +2385,7 @@ function renderOperations(channel) {
 
 const labPhases = {captured:'已记录',research:'研究中',review:'等你决定',prototype:'原型验证',conclusion:'等你决定',
   stopped:'已停止，待核对',parked:'暂存',discarded:'已放弃',converted:'已转入项目',triaged:'范围已明确',proposed:'等待决定'};
-const labWaits = {lab_weekly_budget:'本周实验室预算已用完',lab_concurrency:'等待实验室执行名额',
+const labWaits = {execution_unknown:'执行情况不明，实验室在核对',dsh_still_running:'DSH 还在跑，跑完自动取结果',lab_weekly_budget:'本周实验室预算已用完',lab_concurrency:'等待实验室执行名额',
   exploration_budget:'本次探索预算已用完',exploration_attempts:'本次执行次数已用完',reconciled_requires_new_evidence:'已核对退出，等待新证据',agent_unavailable:'执行工具暂不可用',
   no_new_evidence:'尚无新证据',exploration_deadline_expired:'探索授权已到期'};
 function labPhaseText(idea) { return labPhases[idea.phase || idea.state] || '待核对进度'; }

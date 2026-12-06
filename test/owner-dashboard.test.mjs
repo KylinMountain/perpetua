@@ -26,6 +26,43 @@ test('workbench controls have unique DOM targets and preserve legacy employee li
   assert.ok(html.includes('href="#/settings/team"'));
   assert.ok(html.includes('id="employees"'),'old employee links retain a real route');
 });
+test('the Owner dashboard counts a still-running DSH writer but leaves the reviewer idle during upload', { skip: !playwrightModule }, async t => {
+  const { chromium } = await import(playwrightModule);
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const token = 'fixture-work-now';
+  const server = controlServer(new Governance(storage), { ownerId: 'owner', token });
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  server.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  });
+  await once(server, 'listening');
+  const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+  page.setDefaultTimeout(8_000);
+  await page.route('**/v1/employees', route => route.fulfill({ json: { employees: [
+    { id: 'fixture-writer', name: '测试执笔', status: 'active', department: 'operations' },
+    { id: 'fixture-reviewer', name: '测试审稿', status: 'active', department: 'operations' },
+  ], jobs: [], drafts: [] } }));
+  await page.route('**/v1/operations', route => route.fulfill({ json: {
+    drafts: [
+      { directiveId: 'still-writing', status: 'in_progress', turnRunning: true },
+      { directiveId: 'uploading', status: 'in_progress', statusNote: '上传草稿箱' },
+    ],
+    jobs: [
+      { draftId: 'still-writing', state: 'blocked', stage: 'write', leadEmployeeId: 'fixture-writer' },
+      { draftId: 'uploading', state: 'complete', stage: 'review', reviewerEmployeeId: 'fixture-reviewer' },
+    ],
+  } }));
+  await page.goto('http://127.0.0.1:' + server.address().port + '/');
+  await page.locator('#token').fill(token);
+  await page.getByRole('button', { name: '连接', exact: true }).click();
+  await page.locator('#team-now [data-employee="fixture-writer"].working').getByText('写稿').waitFor();
+  await page.locator('#team-now [data-employee="fixture-reviewer"]').getByText('空闲').waitFor();
+  await page.locator('#running').getByText('运营部 · 测试执笔').waitFor();
+  assert.equal(await page.locator('#running').getByText('运营部 · 测试审稿').count(), 0);
+});
 test('desktop v2 renders every route and preserves the local Owner approval flows', { skip: !playwrightModule }, async t => {
   const { chromium } = await import(playwrightModule);
   const storage = await Storage.open(':memory:');

@@ -677,7 +677,13 @@ export class IdeaExploration {
         if (this.controllers.has(attempt.dispatch_id) || this.now() - (this.selfCheckedAt.get(attempt.id) ?? -Infinity) < selfCheckEveryMs) continue;
         this.selfCheckedAt.set(attempt.id, this.now());
         const stopped = await this.attemptStopped(attempt);
-        if (!stopped) continue;
+        // Shown as research in progress while DSH still works on the turn; back to unknown when that is not known.
+        const waitReason = stopped === 'running' ? 'dsh_still_running' : 'execution_unknown';
+        if (stopped === 'running' || !stopped) {
+          this.db.prepare('UPDATE idea_explorations SET wait_reason=? WHERE id=? AND wait_reason IS NOT ? AND stopped_at IS NULL AND finished_at IS NULL')
+            .run(waitReason, run.id, waitReason);
+        }
+        if (!stopped || stopped === 'running') continue;
         if (stopped.idleSession) {
           const reply = await (this.config.dshLastReply ?? dshSessionLastReply)(stopped.idleSession).catch(() => undefined);
           if (reply !== undefined && this.harvest(run, attempt, reply)) {
@@ -697,7 +703,7 @@ export class IdeaExploration {
     }
     return changed;
   }
-  private async attemptStopped(attempt: Attempt): Promise<{ evidence: string; idleSession?: string } | undefined> {
+  private async attemptStopped(attempt: Attempt): Promise<{ evidence: string; idleSession?: string } | 'running' | undefined> {
     const session = this.config.workspaces?.sessionForOperation(attempt.operation_id);
     const use = session?.uses.find(item => item.operationId === attempt.operation_id);
     const started = use?.launchedAt ?? attempt.started_at;
@@ -708,7 +714,7 @@ export class IdeaExploration {
       if (running === true) {
         // Still working long past any research turn: stop it, and a later check finds it idle.
         if (stale) await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
-        return;
+        return 'running';
       }
     }
     return stale ? { evidence: 'older_than_any_research_turn' } : undefined;
