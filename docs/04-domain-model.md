@@ -48,7 +48,7 @@
 | Artifact | digest, bytes, project, producer, storageRef | staged/verified/retained/deleted |
 | FinanceEntry | sourceReceipt, project/allocation, currency, amount, kind | append-only posted/correction; unknown exposure separate |
 ## 状态与权威约束
-员工 Agent 对应 Employee，执行后端与 Session 独立记录。Team 为部门内的派单对象，成员和默认收单人关系不授予权限。WorkRequest 接受时具有唯一 leadEmployeeId；直接派人由本人牵头，团队收单后记录具名牵头人，请人协助保留原牵头人。牵头转交须有接受回执并校验版本，不隐式转移项目 Responsibility。整体委托按 correlationId 关联现有目标、承诺和工单，各记录保留项目作用域；汇总进度为读模型，跨项目交接分别验证授权。执行和验收记录实际员工、轮次与产物版本，作者不能签署自己产物的独立验收。以上为 [26](26-secretary-led-team.md) 的目标契约，具体迁移与场景仍待实现。[29 工单设计](29-tickets.md) 在同一 WorkRequest 业务记录上补充稳定编号、七态展示、追加要求及交付代次；研发 PR 交付单的当前有效 PR 全部合并且无已知剩余工作、未知执行或保持开放的有效决定时可自动收尾，非 PR 交付按各自流程；Done 可 Reopen，历史交付不重新关闭新代次。收尾与追加要求按同一工单版本原子核对，具体契约见 [29 §5、§7](29-tickets.md)。工单收尾不伪造 Task 验收或 Commitment 兑现，不另建可独立派工的 Ticket 状态机。
+员工 Agent 对应 Employee，执行后端与 Session 独立记录。Team 为部门内的派单对象，成员和默认收单人关系不授予权限。WorkRequest 接受时具有唯一 leadEmployeeId；直接派人由本人牵头，团队收单后记录具名牵头人，请人协助保留原牵头人。牵头转交须有接受回执并校验版本，不隐式转移项目 Responsibility。整体委托按 correlationId 关联现有目标、承诺和工单，各记录保留项目作用域；汇总进度为读模型，跨项目交接分别验证授权。执行和验收记录实际员工、轮次与产物版本，作者不能签署自己产物的独立验收。以上为 [26](26-secretary-led-team.md) 的目标契约，具体迁移与场景仍待实现。[29 工单](29-tickets.md) 的单号是编号索引，不持有状态：研发工单的状态在 `engineering_delivery`，运营、实验室沿用各自流程，WorkRequest 仍是一次性委托合约，不作为工单（[ADR 003](adr/003-tickets.md)）。
 
 Session 的员工归属与作用域创建后固定；秘书的 Owner 协调作用域和项目任务作用域分开，Idea 研究仍关联已授权实验室项目。executionRefs 关联使用该上下文的既有 Dispatch 或 OperatingCycle，不复制它们的执行状态；新尝试保留自己的 attempt、授权与预算记录。工作区引用按 owner/node/canonical path 识别，原生会话引用包含 integration/node/backend/session ID；仅有相同路径或可见的 DSH 分组不足以认定员工归属或访问权限。个人目录与项目目录是存储映射，不产生新责任或调度器。字段、迁移及验收目标见 [28](28-workspaces-and-sessions.md)，尚未实现统一登记的范围见 [27](27-team-implementation.md)。
 
