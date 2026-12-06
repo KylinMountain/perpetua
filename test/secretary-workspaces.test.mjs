@@ -30,8 +30,8 @@ async function setup(t,{legacySession=false}={}) {
   const calls=[],quotaChecks=[];
   let agent={kind:'codex',bin:'unused-real-agent'},registry=new WorkspaceRegistry(storage.db,'owner',{dataDirectory,now});
   let respond=async(_input,call)=>({text:'Saved secretary answer '+calls.length+'.',sessionId:call.nativeSessionId});
-  let quotaHook=async()=>{},running=async()=>undefined,pid,alive=()=>true;
-  const config={workspace:legacyHome,now,agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),processAlive:value=>alive(value),
+  let quotaHook=async()=>{},running=async()=>undefined,pid,started=()=>'Sun Dec  6 06:00:00 2026';
+  const config={workspace:legacyHome,now,agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),processStart:value=>started(value),
     checkQuota:async kind=>{quotaChecks.push(kind);await quotaHook(kind);},
     turn:async input=>{
       const nativeSessionId=input.sessionId ?? input.agent.kind+'-secretary-native-'+(calls.length+1);
@@ -50,7 +50,7 @@ async function setup(t,{legacySession=false}={}) {
   };
   const secretary=restart();
   return {root,dataDirectory,legacyHome,legacyMemory,storage,clock,governance,team,employeeId,calls,quotaChecks,secretary,restart,
-    get registry(){return registry;},setAgent:value=>{agent=value;},setResponder:value=>{respond=value;},setQuotaHook:value=>{quotaHook=value;},setRunning:value=>{running=value;},setPid:value=>{pid=value;},setAlive:value=>{alive=value;}};
+    get registry(){return registry;},setAgent:value=>{agent=value;},setResponder:value=>{respond=value;},setQuotaHook:value=>{quotaHook=value;},setRunning:value=>{running=value;},setPid:value=>{pid=value;},setStarted:value=>{started=value;}};
 }
 
 test('the tracked secretary preserves the legacy home and native conversation across messages and restart',async t=>{
@@ -199,13 +199,28 @@ test('an unknown CLI turn settles only once its recorded process is gone, howeve
   secretary.say('Lost.','lost-pid');assert.equal(await secretary.answerNext(),true);
   context.setPid(undefined);
   context.setResponder(async(_input,call)=>({text:'Recovered.',sessionId:call.nativeSessionId}));
-  const checked=[];context.setAlive(value=>{checked.push(value);return true;});
+  const checked=[];context.setStarted(value=>{checked.push(value);return 'Sun Dec  6 06:00:00 2026';});
   context.clock.value+=60*60_000;
   const restarted=context.restart();
   restarted.say('Orphan still running?','orphan');assert.equal(await restarted.answerNext(),true);
   assert.match(restarted.messages(30,'orphan')[0].reply,/核对/,'a surviving CLI child is never settled by age');
   assert.deepEqual(checked,[4242]);
-  context.setAlive(()=>false);
+  context.setStarted(()=>'Mon Dec  7 09:00:00 2026');
+  restarted.say('Reused pid?','pid-reused');assert.equal(await restarted.answerNext(),true);
+  assert.equal(restarted.messages(30,'pid-reused')[0].state,'answered','a pid now naming a later process is not the turn');
+  assert.match(context.registry.sessions({employeeId}).find(item=>item.uses.some(use=>use.operationId==='secretary-message:lost-pid'))
+    .uses[0].receipt.evidence.text,/进程已退出/);
+});
+
+test('an unknown CLI turn settles once no process has its recorded pid',async t=>{
+  const context=await setup(t),{secretary,employeeId}=context;
+  context.setPid(4242);
+  context.setResponder(async()=>{throw new Error('desktop connection lost');});
+  secretary.say('Lost.','lost-pid');assert.equal(await secretary.answerNext(),true);
+  context.setPid(undefined);
+  context.setResponder(async(_input,call)=>({text:'Recovered.',sessionId:call.nativeSessionId}));
+  const restarted=context.restart();
+  context.setStarted(()=>undefined);
   restarted.say('Gone now?','orphan-gone');assert.equal(await restarted.answerNext(),true);
   assert.equal(restarted.messages(30,'orphan-gone')[0].state,'answered');
   assert.match(context.registry.sessions({employeeId}).find(item=>item.uses.some(use=>use.operationId==='secretary-message:lost-pid'))

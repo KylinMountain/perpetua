@@ -4,7 +4,7 @@ import { ownerNoteLimit, type Operations } from './operations.js';
 import type { IdeaExploration } from './idea-exploration.js';
 import { SecretaryPresentations, presentationDigest, type Presentation } from './secretary-presentations.js';
 import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -43,8 +43,8 @@ export type SecretaryAgentConfig = {
   turn?: SecretaryTurn;
   /** Whether a native session is still running a turn; undefined when its backend cannot say. Test seam. */
   sessionRunning?: (backend: string, nativeSessionId: string) => Promise<boolean | undefined>;
-  /** Whether a process still exists; tests inject it instead of signalling real pids. */
-  processAlive?: (pid: number) => boolean;
+  /** When the process with this pid started, or undefined when there is none; tests inject it instead of real pids. */
+  processStart?: (pid: number) => string | undefined;
   notify?: Notify;
   notificationsEnabled?: () => boolean;
   now?: () => number;
@@ -113,8 +113,10 @@ const briefWindowMs = 12 * 3_600_000;
 const turnTimeoutMs = 8 * 60_000;
 // Longer than any secretary turn may run, so a CLI turn of ours still unaccounted for after this has certainly stopped.
 const stuckTurnMs = 10 * 60_000;
-function processAlive(pid:number) {
-  try { process.kill(pid,0); return true; } catch (error) { return (error as {code?:string}).code==='EPERM'; }
+// A pid alone is not an identity: after a reboot or pid reuse it may name another process. Its start time tells them apart.
+function processStart(pid:number):string|undefined {
+  try { return execFileSync('ps',['-o','lstart=','-p',String(pid)],{encoding:'utf8',timeout:5_000}).trim() || undefined; }
+  catch { return undefined; }
 }
 // Asking DSH whether a turn still runs never holds the secretary up: a stalled app counts as "cannot tell".
 const sessionProbeMs = 5_000;
@@ -652,8 +654,13 @@ export class SecretaryAgent {
         // recorded, only that process being gone settles it; without a pid the CLI never started, so age is enough.
         let exited=false,old=false;
         if (!idle && session.backend!=='dsh') {
-          const pid=this.turnPid(use.operationId);
-          if (pid!==undefined) { if ((this.config.processAlive ?? processAlive)(pid)) continue; exited=true; }
+          const saved=this.turnPid(use.operationId);
+          if (saved) {
+            const start=(this.config.processStart ?? processStart)(saved.pid);
+            // Still the same process only while its start time matches the one recorded when it was spawned.
+            if (start!==undefined && (saved.start===undefined || start===saved.start)) continue;
+            exited=true;
+          }
           else old=this.now()-(use.finishedAt ?? use.launchedAt ?? use.createdAt)>=stuckTurnMs;
         }
         if (!idle && !exited && !old) continue;
@@ -675,11 +682,13 @@ export class SecretaryAgent {
   private turnPidFile(operationId:string) { return join(this.workspace(),'.perpetua','turn-pids',presentationDigest(operationId)+'.json'); }
   private rememberTurnPid(operationId:string,pid:number) {
     const file=this.turnPidFile(operationId);mkdirSync(join(file,'..'),{recursive:true,mode:0o700});
-    writeFileSync(file,JSON.stringify({operationId,pid}),{mode:0o600});
+    const start=(this.config.processStart ?? processStart)(pid);
+    writeFileSync(file,JSON.stringify({operationId,pid,...(start?{start}:{})}),{mode:0o600});
   }
-  private turnPid(operationId:string):number|undefined {
-    try { const saved=JSON.parse(readFileSync(this.turnPidFile(operationId),'utf8')) as {pid?:unknown};
-      return Number.isInteger(saved.pid) && (saved.pid as number)>0?saved.pid as number:undefined; } catch { return undefined; }
+  private turnPid(operationId:string):{pid:number;start?:string}|undefined {
+    try { const saved=JSON.parse(readFileSync(this.turnPidFile(operationId),'utf8')) as {pid?:unknown;start?:unknown};
+      if (!Number.isInteger(saved.pid) || (saved.pid as number)<=0) return undefined;
+      return {pid:saved.pid as number,...(typeof saved.start==='string'?{start:saved.start}:{})}; } catch { return undefined; }
   }
   private forgetTurnPid(operationId:string) { try { rmSync(this.turnPidFile(operationId),{force:true}); } catch { /* best effort */ } }
 
