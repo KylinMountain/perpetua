@@ -18,7 +18,7 @@
 - [秘书接单、部门员工、默认编制、想法探索与持续交付（产品需求与验收）](26-secretary-led-team.md)
 - [默认团队、具名交付与实验室的实现记录](27-team-implementation.md)
 - [员工个人空间、项目工作区与任务会话（目标设计与验收）](28-workspaces-and-sessions.md)
-- [工单：老板开单、一单一会话、和 Git 关联（目标设计）](29-tickets.md)
+- [工单：持续工作、会话续接与 Git 关联（目标设计）](29-tickets.md)
 - [实施路线](08-roadmap.md) / [验收矩阵](17-acceptance.md)
 - [外部源码论证](02-reference-research.md) / [许可证](09-license-review.md) / [修订追踪](18-review-v2.md)
 ## 规范规则
