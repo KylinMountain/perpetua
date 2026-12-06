@@ -19,6 +19,7 @@ import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.j
 import type { SessionUse, WorkspaceRegistry } from './workspace-registry.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from './content-session.js';
 import { draftIssueStatus, ownerHoldDetail, type IssueStatusView } from './issue-status.js';
+import { dshSessionRunning } from './dsh-desktop.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
 // a daily schedule turns one day of signals into topic options for the Owner, and an Owner's choice starts a
@@ -33,9 +34,13 @@ export type ReadingSignal = { ref: string; source: string; action: string; url: 
 export type Topic = { title: string; angle: string; basis: string[] };
 type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal, record?: RecordUsage, turn?: AgentSessionTurn) => Promise<string | undefined>;
 type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal?: AbortSignal, record?: RecordUsage, turn?: AgentSessionTurn) => Promise<string | undefined>;
+// Longer than any writer turn (an hour) may run: a turn still unaccounted for after this has stopped.
+const staleDraftTurnMs = 90 * 60_000;
 export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
   runAgent?: AgentRun; runWriter?: WriterRun; runReviewer?: AgentRun; runPublish?: PublishRun;
   defaultWriterRuntime?: () => WriterAgent['kind']; workspaces?: WorkspaceRegistry;
+  /** Asks DSH whether a session still works on a turn; undefined when it cannot tell. Injected in tests. */
+  dshTurnRunning?: (nativeSessionId: string) => Promise<boolean | undefined>;
   agentFor?: (step: Step, preferred?: WriterAgent['kind']) => { kind: string; bin: string } | undefined; now?: () => number;
   /** The skill the Owner pinned for a step in settings; undefined lets the agent pick from its own list. */
   skillFor?: (step: Step) => string | undefined };
@@ -486,9 +491,26 @@ export class Operations {
         { material: string; employeeId: string; snapshot: string | null } | undefined;
   }
 
+  /** Whether every turn of this draft whose end was missed has really stopped, checked by the department itself:
+   * an idle DSH session has stopped, and so has a turn older than any writer or review turn may run. */
+  async draftTurnsStopped(directiveId: string): Promise<boolean> {
+    const sessions = (this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? []).filter(session => session.state === 'unknown');
+    if (!sessions.length) return false;
+    for (const session of sessions) {
+      const uses = session.uses.filter(use => use.state === 'unknown' || use.state === 'launching');
+      if (session.backend === 'dsh' && session.nativeSessionId) {
+        const running = await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId);
+        if (running === true) return false;
+        if (running === false) continue;
+      }
+      if (uses.some(use => use.launchedAt === null || this.now() - use.launchedAt < staleDraftTurnMs)) return false;
+    }
+    return true;
+  }
+
   /** `checked`: the Owner looked at the draft folder and says the writer is done. A writer turn whose end Perpetua
    * could not confirm is then closed as stopped, and a finished article already in the folder goes on to review. */
-  retryDraft(directiveId: string, checked = false) {
+  retryDraft(directiveId: string, checked = false, evidence = '老板核对了稿件目录，确认写稿已经结束。') {
     if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || !this.currentMaterial(directiveId)) return false;
     const registry = this.config.workspaces;
     const sessions = registry?.sessions({ taskRef: 'draft:' + directiveId }) ?? [];
@@ -502,7 +524,7 @@ export class Operations {
           (() => {
             for (const session of sessions) for (const use of session.uses.filter(use => use.state === 'unknown' || use.state === 'launching')) {
               const result = registry.reconcileSession(session.sessionRef, { operationId: use.operationId, processStopped: true,
-                evidence: '老板核对了稿件目录，确认写稿已经结束。' }) as { status?: string };
+                evidence }) as { status?: string };
               if (result.status !== 'recorded') throw new DraftNotClosed();
             }
             if (registry.sessions({ taskRef: 'draft:' + directiveId }).some(session => session.state === 'busy' || session.state === 'unknown'))

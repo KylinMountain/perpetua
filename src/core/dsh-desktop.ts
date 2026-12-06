@@ -209,3 +209,13 @@ export async function connectDshDesktop(
     },
   };
 }
+
+/** Whether a DSH desktop session is still working on a turn: true, false, or undefined when the app cannot be
+ * reached in time. Asking never holds the caller up for longer than `timeoutMs`. */
+export async function dshSessionRunning(sessionId: string, timeoutMs = 5_000): Promise<boolean | undefined> {
+  const ask = (async () => {
+    const desktop = await connectDshDesktop({}).catch(() => undefined);
+    return desktop?.running(sessionId).catch(() => undefined);
+  })();
+  return Promise.race([ask, new Promise<undefined>(resolve => { (setTimeout(resolve, timeoutMs) as unknown as { unref?: () => void }).unref?.(); })]);
+}

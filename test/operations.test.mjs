@@ -65,6 +65,7 @@ async function setup(t, options = {}) {
     workspaces: options.workspaceRegistry ? new WorkspaceRegistry(storage.db, 'owner', { dataDirectory: join(root, 'data'), now }) : undefined,
     runAgent: options.runAgent ?? (async (_agent, prompt) => { prompts.push(prompt); return topics(promptRefs(prompt)); }),
     runPublish: options.runPublish,
+    dshTurnRunning: options.dshTurnRunning,
     runReviewer: options.runReviewer ?? (async (_agent, prompt) => { reviews.push(reviewPackage(prompt)); return reviewResult(reviewPackage(prompt)); }),
     runWriter: async (writer, directory, prompt, signal, record, turn) => {
       if (options.sources !== false) {
@@ -1262,7 +1263,7 @@ test('content sessions preserve project materials and separate writer and review
 
 test('an unknown writer keeps its materials and native reference and cannot be retried as another draft or review', async t => {
   let writes = 0, reviews = 0;
-  const { operations, config, command, choose } = await setup(t, { workspaceRegistry: true,
+  const { operations, config, command, choose, clock } = await setup(t, { workspaceRegistry: true,
     runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
       writes++; nativeReceipt(agent, turn, 'uncertain-writer');
       await writeFile(join(directory, 'final.md'), '# The partial file is not an exit receipt');
@@ -1284,7 +1285,10 @@ test('an unknown writer keeps its materials and native reference and cannot be r
   assert.ok(config.workspaces.artifacts({ taskRef }).some(item => item.relativePath.endsWith('/files/final.md')));
   assert.equal(operations.overview().drafts[0].state, 'failed');
   await writeFile(join(draft.directory, 'final.wx.html'), '<p>laid out after final.md</p>');
-  assert.equal(operations.retryDraft(draft.directiveId, true), true, 'the Owner checked the folder and says the writer is done');
+  assert.equal(await operations.draftTurnsStopped(draft.directiveId), false, 'a writer turn of a moment ago may still run');
+  clock.value += 91 * 60_000;
+  assert.equal(await operations.draftTurnsStopped(draft.directiveId), true, 'older than any writer turn: it has stopped');
+  assert.equal(operations.retryDraft(draft.directiveId, true), true, 'the department checked and the writer is done');
   assert.notEqual(config.workspaces.sessions({ taskRef })[0].state, 'unknown');
   const checked = operations.overview().drafts[0];
   assert.equal(checked.state, 'written'); assert.equal(checked.detail, 'The partial file is not an exit receipt');

@@ -342,4 +342,4 @@ Perpetua 只做独立验收。开始前记下验收文件的摘要；agent 结�
 {"projectId":"wechat","draftId":"ops-203","accountId":"my-account","articleId":"10001_1","hours":6,"windowEnd":1796277600000,"readUsers":0,"evidence":"后台导出记录 203-6h"}
 ```
 
-运营页展示各窗口状态。可比基线取同项目、同账号、同栏目、同窗口的较早文章，至少两篇有读数才计算中位数。低于基线时，下一次选题收到读数、基线和只改标题角度的实验建议。写稿中断会向秘书报告已有目录，核对后用 `perpetua employee retry-draft DRAFT_ID` 在新目录重写。
+运营页展示各窗口状态。可比基线取同项目、同账号、同栏目、同窗口的较早文章，至少两篇有读数才计算中位数。低于基线时，下一次选题收到读数、基线和只改标题角度的实验建议。写稿中断会向秘书报告已有目录，秘书用 `perpetua employee retry-draft DRAFT_ID` 接着走：上一轮停没停由运营部自己核对（DSH 会话已空闲，或超过 90 分钟），不问老板。

@@ -448,7 +448,8 @@ export function controlServer(governance: Governance, config: {
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/retry-draft') {
         const { draftId, checked } = z.strictObject({ draftId: id, checked: z.literal(true).optional() }).parse(await body(request));
-        const ok = operations().retryDraft(draftId, checked === true);
+        const stopped = checked !== true && await operations().draftTurnsStopped(draftId);
+        const ok = operations().retryDraft(draftId, checked === true || stopped, stopped ? '运营部自己核对：上一轮的会话已经空闲或早已超时，没有在运行。' : undefined);
         return json(response, ok ? 200 : 409, { ok });
       }
       if (url.pathname === '/v1/employees' && (request.method === 'GET' || request.method === 'POST')) {

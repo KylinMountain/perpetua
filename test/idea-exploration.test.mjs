@@ -34,7 +34,8 @@ async function fixture(t, extra = {}) {
     const team = new EmployeeTeam(state.storage.db, 'owner', now); team.initializeDefaults();
     state.registry = state.workspaceRegistry ? new WorkspaceRegistry(state.storage.db, 'owner', { dataDirectory: join(directory, 'data'), now }) : undefined;
     const lab = new IdeaExploration(state.storage.db, g, { now, leaseMs: 10_000,
-      agentFor: kind => ({ kind: kind ?? 'codex', bin: 'fixture-' + (kind ?? 'codex') }),
+      agentFor: kind => ({ kind: state.forceKind ?? kind ?? 'codex', bin: 'fixture-' + (state.forceKind ?? kind ?? 'codex') }),
+      dshTurnRunning: async id => state.dshRunning?.(id),
       checkQuota: kind => state.quota(kind), prototype: state.prototype,
       workspaces: state.registry,
       runAgent: async (...args) => { state.calls.push({ kind: args[0].kind, prompt: args[1] }); return state.agent(...args); } });
@@ -591,6 +592,51 @@ test('reconciled unknown native research releases exactly its own session writer
   await restarted.lab.tick(); await restarted.lab.tick();
   assert.equal(count, 2, 'research retries once and nothing reviews it');
   assert.equal(restarted.lab.detail('owner', 'native-recovery').status, 'in_review');
+});
+
+test('the lab checks for itself that a DSH research turn whose end was missed has stopped, then goes on', async t => {
+  let count = 0;
+  const probes = [];
+  const { lab, state, start } = await fixture(t, { workspaceRegistry: true, forceKind: 'dsh',
+    agent: async (agent, prompt, _signal, _record, turn) => {
+      count++;
+      researchNativeReceipt(agent, turn, 'self-check-native-' + count);
+      return count === 1 ? undefined : JSON.stringify(report);
+    },
+  });
+  start('self-check', { maxAttempts: 4, deadline: state.at + 4 * 3600_000, reviewAt: state.at + 3 * 3600_000 });
+  await lab.tick();
+  assert.equal(lab.detail('owner', 'self-check').status, 'blocked');
+  let running = true;
+  state.dshRunning = id => { probes.push(id); return running; };
+  assert.equal(await lab.tick(), false, 'still running in DSH: left alone');
+  assert.deepEqual(probes, ['self-check-native-1']);
+  assert.equal(await lab.tick(), false); assert.equal(probes.length, 1, 'asked at most once a minute');
+  running = false; state.at += 61_000;
+  assert.equal(await lab.tick(), true, 'idle in DSH: settled without asking the 老板');
+  const old = lab.detail('owner', 'self-check').sessions.find(item => item.nativeSessionId === 'self-check-native-1');
+  assert.equal(old.uses[0].state, 'finished');
+  await lab.tick(); await lab.tick();
+  assert.equal(count, 2, 'the research goes on once');
+  assert.equal(lab.detail('owner', 'self-check').status, 'in_review');
+});
+
+test('a research turn older than any turn may run is taken as stopped when nothing can be asked', async t => {
+  let count = 0;
+  const { lab, state, start } = await fixture(t, { workspaceRegistry: true,
+    agent: async (agent, prompt, _signal, _record, turn) => {
+      count++;
+      researchNativeReceipt(agent, turn, 'stale-native-' + count);
+      return count === 1 ? undefined : JSON.stringify(report);
+    },
+  });
+  start('stale-turn', { maxAttempts: 4, deadline: state.at + 4 * 3600_000, reviewAt: state.at + 3 * 3600_000 });
+  await lab.tick();
+  assert.equal(await lab.tick(), false, 'a codex turn of a minute ago may still run');
+  state.at += 91 * 60_000;
+  assert.equal(await lab.tick(), true);
+  await lab.tick(); await lab.tick();
+  assert.equal(count, 2);
 });
 
 test('parking a concluded idea leaves its finished exploration and conclusion report untouched', async t => {
