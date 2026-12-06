@@ -97,8 +97,7 @@
             <h2 id="project-title"></h2>
             <p id="project-meta" class="article-meta"></p>
           </header>
-          <section class="card project-job"><h2>当前工单</h2><div id="project-job"></div></section>
-          <section class="card" id="project-earlier-panel" hidden><h2>之前的工单</h2><div id="project-earlier"></div></section>
+          <section class="card project-tickets"><h2>工单</h2><div id="project-job"></div><details id="project-earlier-panel" class="project-closed" hidden><summary id="project-earlier-summary">已收尾</summary><div id="project-earlier"></div></details></section>
           <section class="card" id="project-brief-panel" hidden><h2>简报</h2><div id="project-brief"></div></section>
           <p class="topics-records-line"><button type="button" id="project-records" class="secondary small">后台记录</button></p>
         </div>
@@ -114,6 +113,29 @@
             </form>
           </section>
           <section class="card"><h2>会话</h2><div id="project-sessions"></div></section>
+        </aside>
+      </div>
+      <div class="route article-page project-page ticket-page" id="tickets" hidden>
+        <div class="article-main">
+          <header class="article-top">
+            <a class="article-back" id="ticket-back" href="#/dev">← 研发部</a>
+            <h2 id="ticket-title"></h2>
+            <p id="ticket-meta" class="article-meta"></p>
+          </header>
+          <section class="card project-job"><div id="ticket-job"></div></section>
+          <section class="card"><h2>时间线</h2><ol id="ticket-timeline" class="ticket-timeline"></ol></section>
+        </div>
+        <aside class="article-side">
+          <section class="card article-talk">
+            <h2>跟秘书说</h2>
+            <div id="ticket-thread" class="article-thread"></div>
+            <form id="ticket-talk">
+              <label class="sr-only" for="ticket-say">关于这张工单要跟秘书说的话</label>
+              <textarea id="ticket-say" rows="3" placeholder="比如：顺便把重连也修了"></textarea>
+              <button>发给秘书</button>
+            </form>
+          </section>
+          <section class="card"><h2>会话</h2><div id="ticket-sessions"></div></section>
         </aside>
       </div>
       <div class="route" id="ops" hidden>

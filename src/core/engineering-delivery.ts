@@ -40,7 +40,7 @@ type Job = { owner_id: string; project_id: string; report_id: string; project_ve
   employee_snapshot: string | null; editor_snapshot: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null;
   team_id:string|null; artifact_digest:string|null; artifact_exclusions:string|null; artifact_summary:string|null;
   cancel_requested_at:number|null; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null; detail:string|null;
-  pending_notes:string|null; ticket_key:string|null; closed_by?:string|null };
+  pending_notes:string|null; ticket_key:string|null; closed_by?:string|null; finished_at?:number|null };
 type TrackedEngineeringTurn = { session:SessionRecord; operationId:string; replayed?:string };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 const sessionRequest = z.discriminatedUnion('mode', [
@@ -1270,9 +1270,54 @@ export class EngineeringDelivery {
     return true;
   }
 
-  overview(projectId?: string) {
-    const rows = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=?${projectId ? ' AND project_id=?' : ''}
-      ORDER BY rowid DESC LIMIT 50`).all(...(projectId ? [this.owner, projectId] : [this.owner])) as unknown as Job[];
+  /** One ticket for its page: the work's current record, its PRs and a timeline of what was asked, each round and how it closed. */
+  ticketDetail(key: string) {
+    const ticket = this.tickets.get(key);
+    if (!ticket || ticket.recordKind !== 'engineering') return undefined;
+    const job = this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(this.owner, ticket.recordId) as Job | undefined;
+    if (!job) return undefined;
+    const item = this.overview(job.project_id, job.report_id)[0]!;
+    const scope = parseScope(job.goal);
+    type Event = { at: number; kind: 'request' | 'start' | 'handback' | 'reopen' | 'pull_request' | 'closed'; text: string;
+      attempt?: number; agent?: string | null; finishedAt?: number | null; state?: string };
+    const events: Event[] = [{ at: ticket.createdAt, kind: 'request', text: scope.goal }];
+    const history = this.db.prepare(`SELECT attempt,runtime,detail,evidence,finished_at FROM engineering_attempt_history
+      WHERE owner_id=? AND report_id=? ORDER BY attempt`).all(this.owner, job.report_id);
+    const starts = this.db.prepare(`SELECT attempt,agent,owner_notes,started_at,finished_at,state FROM engineering_delivery_attempts
+      WHERE owner_id=? AND report_id=? ORDER BY attempt`).all(this.owner, job.report_id);
+    for (const start of starts) {
+      const added = this.pendingNotes({ pending_notes: start.owner_notes as string | null });
+      events.push({ at: Number(start.started_at), kind: 'start', text: added.length ? '老板后来又说：' + added.join('；') : '',
+        attempt: Number(start.attempt), agent: String(start.agent), finishedAt: start.finished_at === null ? null : Number(start.finished_at), state: String(start.state) });
+    }
+    for (const prior of history) {
+      const at = Number(prior.finished_at ?? 0);
+      let saved: { revisionNote?: string; from?: string } = {};
+      try { saved = JSON.parse(String(prior.evidence ?? '{}')); } catch { /* older row */ }
+      if (prior.detail) events.push({ at, kind: 'handback', text: String(prior.detail), attempt: Number(prior.attempt), agent: prior.runtime as string | null });
+      if (saved.from === 'done') events.push({ at: at + 1, kind: 'reopen', text: '重开' });
+      if (saved.revisionNote) events.push({ at: at + 2, kind: 'request', text: saved.revisionNote });
+    }
+    if (job.detail && ['in_review', 'blocked', 'done', 'unknown_start'].includes(job.state))
+      events.push({ at: Number(job.finished_at ?? this.now()), kind: 'handback', text: job.detail, attempt: job.attempt, agent: job.requested_runtime });
+    const pulls = this.db.prepare(`SELECT number,observed_state,merged_at,observed_at,generation FROM ticket_pull_requests
+      WHERE owner_id=? AND ticket_key=? AND excluded_at IS NULL`).all(this.owner, key);
+    for (const pull of pulls) {
+      if (pull.observed_state === 'merged') events.push({ at: Number(pull.merged_at ?? pull.observed_at), kind: 'pull_request', text: `PR #${pull.number} 已合并` });
+      if (pull.observed_state === 'closed') events.push({ at: Number(pull.observed_at), kind: 'pull_request', text: `PR #${pull.number} 关了没合并` });
+    }
+    if (job.state === 'done') events.push({ at: Number(job.finished_at ?? this.now()) + 3, kind: 'closed',
+      text: job.closed_by === 'pull_request' ? 'PR 合并，自动收尾' : '老板说可以了，收尾' });
+    if (job.state === 'cancelled') events.push({ at: Number(job.finished_at ?? job.cancel_requested_at ?? this.now()) + 3, kind: 'closed', text: '不做了' });
+    events.sort((a, b) => a.at - b.at);
+    return { ...item, key, title: ticket.title, generation: ticket.generation, keepOpen: ticket.keepOpen, createdAt: ticket.createdAt,
+      branch: scope.branch ?? null, worktree: job.worktree, pendingNoteTexts: this.pendingNotes(job), taskRef: this.taskRef(job),
+      closedBy: job.closed_by ?? null, finishedAt: job.finished_at ?? null, events };
+  }
+
+  overview(projectId?: string, reportId?: string) {
+    const rows = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=?${projectId ? ' AND project_id=?' : ''}${reportId ? ' AND report_id=?' : ''}
+      ORDER BY rowid DESC LIMIT 50`).all(...[this.owner, ...(projectId ? [projectId] : []), ...(reportId ? [reportId] : [])]) as unknown as Job[];
     return rows.map(job => {
       const last = this.db.prepare(`SELECT * FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=?
         ORDER BY attempt DESC LIMIT 1`).get(this.owner, job.report_id);
@@ -1293,6 +1338,7 @@ export class EngineeringDelivery {
         artifactDigest:job.artifact_digest,changedFiles:changedFiles(job.artifact_summary),cancelRequestedAt:job.cancel_requested_at,
         correlationId:job.correlation_id,parentRequestId:job.parent_request_id,overallState,dependencies,
         retryAt: job.retry_at, waitReason: job.wait_reason, detail: job.detail, pendingNotes: this.pendingNotes(job).length,
+        finishedAt: job.finished_at ?? null, pullRequests: job.ticket_key ? this.pullRequests(job.ticket_key).filter(pull => pull.current) : [],
         lastAttempt: last ? { attempt: Number(last.attempt), agent: String(last.agent), sessionId: last.session_id,
           resultingSessionId: last.resulting_session_id, context: JSON.parse(String(last.context)), state: last.state,
           employee: last.employee_snapshot ? JSON.parse(String(last.employee_snapshot)) : null,

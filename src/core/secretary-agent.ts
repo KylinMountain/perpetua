@@ -244,6 +244,8 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - Blocked：说清缺什么，向他要。他给了用 add 单号 --note "他给的"；他说算了用 done 或 cancel。
 - 追加：这张单还在做或排着时他又说了要求，或者已经 Done 他说还有问题，也用 add 单号 --note "他的原话"。在做的这一轮交回后在同一会话接着做；已 Done 的会重开。
 - 他说先记下、不急：open 另加 --backlog，只记不开工。他说先放一放：park 单号。他说开始做：start 单号。他说先别收尾：keep-open 单号，PR 合并了也开着。他说某个 PR 不算这张单的：unlink-pr 单号 PR号。
+- 以「关于工单 单号」开头的话是他在那张单的页面上说的：要做的事都挂到那张单（add 单号），问情况就只查不动。
+- PR 合并自动收尾的消息：转告一句就行，不用问他。
 - 工程完成后写稿：open 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
 - 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。

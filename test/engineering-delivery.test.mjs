@@ -912,17 +912,23 @@ test('the ticket closes once every PR of this round has an outcome and one merge
   const linked = delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-pairing' }), pr(67, { title: key + ' 重连' }),
     pr(68, { title: '评审别人的 PR，Refs ' + key }), pr(69, { headBranch: 'DD-09999-other' })]);
   assert.deepEqual(linked, { linked: 2, changed: 0 }, 'only the branch and title prefixes link');
-  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-pairing', state: 'merged', mergedAt: 1 })]);
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-pairing', state: 'merged', mergedAt: state.at + 1 })]);
   assert.equal(job(state.storage, work.reportId).state, 'in_review', 'one PR still open');
-  delivery.observePullRequests('demo', [pr(67, { title: key + ' 重连', state: 'merged', mergedAt: 2 })]);
+  delivery.observePullRequests('demo', [pr(67, { title: key + ' 重连', state: 'merged', mergedAt: state.at + 2 })]);
   const row = job(state.storage, work.reportId);
   assert.deepEqual([row.state, row.closed_by, row.relayed_at], ['done', 'pull_request', null]);
   const reports = state.storage.db.prepare("SELECT body FROM department_reports WHERE report_id LIKE 'merged-%'").all();
   assert.equal(reports.length, 1);
   assert.match(JSON.parse(reports[0].body).summary, new RegExp('PR #67、#66 已合并，工单 ' + key + ' 自动收尾'));
-  assert.deepEqual(delivery.observePullRequests('demo', [pr(67, { title: key + ' 重连', state: 'merged', mergedAt: 2 })]), { linked: 0, changed: 0 },
+  assert.deepEqual(delivery.observePullRequests('demo', [pr(67, { title: key + ' 重连', state: 'merged', mergedAt: state.at + 2 })]), { linked: 0, changed: 0 },
     'the same observation again changes nothing');
   assert.deepEqual(delivery.pullRequests(key).map(item => [item.number, item.state]), [[67, 'merged'], [66, 'merged']]);
+  // The ticket page: what was asked, the round and its hand-back, the merges and the automatic close, in order.
+  const detail = delivery.ticketDetail(key);
+  assert.deepEqual([detail.key, detail.title, detail.closedBy, detail.taskRef], [key, '修飞书配对', 'pull_request', 'ticket:' + key]);
+  assert.deepEqual(detail.events.map(event => event.kind), ['request', 'start', 'handback', 'pull_request', 'pull_request', 'closed']);
+  assert.deepEqual(detail.pullRequests.map(item => item.number), [67, 66]);
+  assert.equal(delivery.ticketDetail('DD-09999'), undefined);
 });
 
 test('PRs of another project or of the work before a reopen do not close the ticket', async t => {

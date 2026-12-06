@@ -1,5 +1,5 @@
 const byId = id => document.getElementById(id);
-const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目' };
+const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单' };
 const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'voice', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
@@ -119,9 +119,25 @@ function inline(parent, text, authored = false) {
     if (!part) continue;
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) parent.append(node('strong', part.slice(2, -2)));
     else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) parent.append(node('code', part.slice(1, -1)));
-    else parent.append(document.createTextNode(authored ? part : reasonWords(part)));
+    else if (authored) parent.append(document.createTextNode(part));
+    else ticketLinks(parent, reasonWords(part));
   }
   return parent;
+}
+
+// Ticket keys in the secretary's and departments' words open the ticket.
+const ticketKeyPattern = /^[A-Z]{2,5}-\d{5,}$/;
+function ticketLinks(parent, text) {
+  for (const part of text.split(/(?<![A-Za-z0-9-])([A-Z]{2,5}-\d{5,})(?![0-9])/)) {
+    if (!part) continue;
+    if (ticketKeyPattern.test(part)) parent.append(ticketLink(part));
+    else parent.append(document.createTextNode(part));
+  }
+}
+function ticketLink(key, text = key) {
+  const link = node('a', text, 'ticket-key');
+  link.href = '#/tickets/' + key;
+  return link;
 }
 
 // An article is the writer's text and is shown as written; only operational messages get their tool errors
@@ -560,9 +576,10 @@ function selectRoute() {
   const child = root === 'settings' && ['sources', 'workspaces'].includes(rawChild) ? 'projects'
     : root === 'settings' && rawChild === 'departments' ? 'content' : rawChild;
   const page = prefix === '#' && Object.hasOwn(names, root) && !rest.length
-    && (!child || (['employees','lab','article','topics','project'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (!['article','project'].includes(root) || child) ? root : 'secretary';
+    && (!child || (['employees','lab','article','topics','project'].includes(root) && /^[A-Za-z0-9._-]{1,128}$/.test(child)) || (root === 'tickets' && ticketKeyPattern.test(child)) || (root === 'ops' && Object.hasOwn(channels, child)) || (root === 'settings' && settingsTabs.includes(child))) && (!['article','project','tickets'].includes(root) || child) ? root : 'secretary';
   return { page, employeeId: page === 'employees' ? child : undefined, ideaId: page === 'lab' ? child : undefined,
     draftId: page === 'article' ? child : undefined, topicReportId: page === 'topics' ? child : undefined, projectId: page === 'project' ? child : undefined,
+    ticketKey: page === 'tickets' ? child : undefined,
     channel: page === 'ops' && child ? child : 'wechat', tab: page === 'settings' && child ? child : settingsTabs[0] };
 }
 
@@ -581,11 +598,11 @@ function render() {
   byId('page-title').dataset.page = page;
   byId('page-subtitle').textContent = {
     employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
-    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '',
+    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '',
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
   for (const link of document.querySelectorAll('.sidebar a')) {
-    if (link.hash === '#/' + ({ article: 'ops', project: 'dev' }[page] ?? page)) link.setAttribute('aria-current', 'page');
+    if (link.hash === '#/' + ({ article: 'ops', project: 'dev', tickets: 'dev' }[page] ?? page)) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
   count('secretary', (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
@@ -611,6 +628,7 @@ function render() {
   if (page === 'article') renderArticle(selectRoute().draftId);
   if (page === 'topics') renderTopics(selectRoute().topicReportId);
   if (page === 'project') renderProject(selectRoute().projectId);
+  if (page === 'tickets') renderTicket(selectRoute().ticketKey);
   if (page === 'settings') {
     for (const section of document.querySelectorAll('#settings [data-tab]')) section.hidden = section.dataset.tab !== tab;
     for (const link of document.querySelectorAll('.settings-tabs a')) {
@@ -702,9 +720,10 @@ async function textDigest(text) {
 function teamJob(job) {
   const status = job.state === 'queued' && job.attempt > 1 ? '等待续办 · ' + agents[job.requestedRuntime] : job.state === 'running' && !job.runtime ? '已接单，等待启动' : jobStates[job.state] || job.state;
   const card = entry(headline(job.goal), projectName(job.projectId) + ' · ' + status + (job.runtime ? ' · 执行工具 ' + agents[job.runtime] : ''));
+  if (job.ticketKey) card.querySelector('h3').prepend(ticketLink(job.ticketKey), ' ');
   if (headline(job.goal) !== job.goal) { const full = node('details', undefined, 'order-text'); full.append(node('summary', '工单原文'), node('p', job.goal)); card.append(full); }
   card.append(employeeLink(job.employeeId));
-  card.append(workspaceLink({taskRef:'engineering:'+job.id},'后台记录'));
+  card.append(workspaceLink({taskRef:job.ticketKey ? 'ticket:'+job.ticketKey : 'engineering:'+job.id},'后台记录'));
   if (job.worktree) card.append(node('p', '工作区 · ' + job.worktree));
   if (job.detail) card.append(node('p', humanize(job.detail), 'muted'));
   if (job.history?.length) {
@@ -2139,19 +2158,22 @@ function renderDevelopment(engineering, active) {
   const expanded = new Set([...document.querySelectorAll('#dev [data-project]:has(details[open])')].map(row => row.dataset.project));
   const now = Date.now();
   const rows = engineering.map(project => {
-    const found = registered.get(project.id), delivery = latestDelivery.get(project.id), sessionAt = lastSessionAt(found);
-    return { project, found, delivery, brief: briefs.get(project.id), sessionAt, tier: projectTier(project, delivery, sessionAt, now) };
+    // The project shows its open tickets; the one needing him most sets its tier.
+    const open = (snapshot.engineering?.deliveries ?? []).filter(item => item.projectId === project.id && item.ticketKey && !closedTicket(item))
+      .sort((a, b) => tierOrder.indexOf(deliveryTiers[a.state]) - tierOrder.indexOf(deliveryTiers[b.state]) || ticketOrder.indexOf(a.status) - ticketOrder.indexOf(b.status));
+    const found = registered.get(project.id), delivery = open[0] ?? latestDelivery.get(project.id), sessionAt = lastSessionAt(found);
+    return { project, found, delivery, open, brief: briefs.get(project.id), sessionAt, tier: projectTier(project, delivery, sessionAt, now) };
   });
   const byRecent = (a, b) => (b.sessionAt ?? -Infinity) - (a.sessionAt ?? -Infinity) || a.project.title.localeCompare(b.project.title);
   const moving = rows.filter(row => row.tier).sort((a, b) => tierOrder.indexOf(a.tier) - tierOrder.indexOf(b.tier) || byRecent(a, b));
   const idle = rows.filter(row => !row.tier).sort(byRecent);
-  byId('projects').replaceChildren(...moving.map(({ project, found, delivery, brief, tier }) => {
+  byId('projects').replaceChildren(...moving.map(({ project, found, delivery, open, brief, tier }) => {
     const row = node('div', undefined, 'project-row');
     row.dataset.project = project.id;
     const main = node('div'), title = node('h3');
     title.append(projectPageLink(project), node('span', tierLabels[tier], 'tier ' + tier));
     main.append(title);
-    const summary = projectSummary(delivery, brief, found);
+    const summary = projectSummary(open.length ? null : delivery, brief, found);
     if (summary) main.append(node('p', summary, 'project-summary'));
     // What stops it, in words, right where the Owner sees that it stopped.
     const stuck = delivery && delivery.state === 'interrupted'
@@ -2163,6 +2185,7 @@ function renderDevelopment(engineering, active) {
       link.href = '#/secretary';
       main.append(link);
     }
+    if (open.length) { const list = node('div', undefined, 'project-tickets-inline'); list.append(...open.slice(0, 5).map(item => ticketRow(item))); main.append(list); }
     main.append(node('p', found?.workspace ?? project.workspace, 'muted'));
     row.append(main, sessionCell(found, project, expanded));
     return row;
@@ -2266,68 +2289,167 @@ function deliveryReport(item) {
   return detail;
 }
 
-function renderProjectJob({ delivery, job }) {
-  const box = byId('project-job');
-  if (!delivery && !job) { box.replaceChildren(node('p', '还没有工单。跟秘书说要做什么就行。', 'muted')); return; }
-  const goal = delivery?.goal ?? job.goal, state = job?.state ?? delivery.state;
-  const progress = jobProgress(state);
-  // The team job carries the failure in the Owner's words; without one, the delivery's own record says why.
-  const failure = job?.detail || delivery?.waitReason || delivery?.detail || '';
-  const reason = failure && progress.stuck ? stuckReason(failure) : '';
-  const items = [node('h3', headline(goal, 80))];
-  if (headline(goal, 80) !== goal) { const full = node('details', undefined, 'order-text'); full.append(node('summary', '工单原文'), node('p', goal)); items.push(full); }
-  if (progress.shelved) items.push(node('p', jobStates[state] || state, 'muted'));
+// A ticket's PRs as "#64 已合并" links; the open ones say they wait for his merge.
+const pullStates = { merged: '已合并', closed: '已关闭', open: '待合并' };
+function pullLinks(pulls) {
+  const span = node('span', undefined, 'ticket-pulls');
+  for (const pull of pulls ?? []) {
+    if (span.childNodes.length) span.append('、');
+    const link = node('a', '#' + pull.number + ' ' + (pullStates[pull.state] ?? pull.state), 'pull ' + pull.state);
+    link.href = pull.url; link.target = '_blank'; link.rel = 'noreferrer';
+    span.append(link);
+  }
+  return span;
+}
+
+// Open tickets first, the busiest first; closed ones newest first.
+const ticketOrder = ['in_progress', 'in_review', 'blocked', 'todo', 'backlog'];
+const closedTicket = item => ['done', 'cancelled'].includes(item.status);
+function ticketRow(item, { project } = {}) {
+  const row = node('div', undefined, 'ticket-row');
+  const head = node('p', undefined, 'ticket-head');
+  head.append(item.ticketKey ? ticketLink(item.ticketKey) : node('span', '无单号', 'muted'), node('span', headline(item.goal, 60), 'ticket-title'));
+  const chip = statusChip(item);
+  if (chip) head.append(chip);
+  row.append(head);
+  const facts = node('p', undefined, 'muted ticket-facts');
+  const add = value => { if (!value) return; if (facts.childNodes.length) facts.append(' · '); facts.append(value); };
+  if (project) add(projectPageLink(project));
+  if (item.leadEmployeeId) add(employeeLink(item.leadEmployeeId));
+  const at = item.finishedAt ?? item.lastAttempt?.finishedAt ?? item.lastAttempt?.startedAt;
+  if (at) add('第 ' + item.attempt + ' 轮 · ' + date(at));
+  if (item.pullRequests?.length) add(pullLinks(item.pullRequests));
+  if (item.pendingNotes) add('追加 ' + item.pendingNotes + ' 条');
+  if (facts.childNodes.length) row.append(facts);
+  return row;
+}
+
+function renderProjectTickets({ deliveries }) {
+  const open = deliveries.filter(item => !closedTicket(item))
+    .sort((a, b) => ticketOrder.indexOf(a.status) - ticketOrder.indexOf(b.status));
+  const closed = deliveries.filter(closedTicket).sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0));
+  byId('project-job').replaceChildren(...(open.length ? open.map(item => ticketRow(item))
+    : [node('p', deliveries.length ? '没有在办的单。' : '还没有工单。跟秘书说要做什么就行。', 'muted')]));
+  byId('project-earlier-panel').hidden = !closed.length;
+  byId('project-earlier-summary').textContent = '已收尾（' + closed.length + '）';
+  byId('project-earlier').replaceChildren(...closed.map(item => ticketRow(item)));
+}
+
+// Ticket pages read their ticket from the daemon; a refresh within a few seconds reuses it.
+const ticketDetails = new Map();
+const ticketDetailMs = 10_000;
+function loadTicket(key) {
+  const cached = ticketDetails.get(key);
+  if (cached && (cached.loading || Date.now() - cached.at < ticketDetailMs)) return cached;
+  const entry = { at: Date.now(), detail: cached?.detail, missing: false, loading: true };
+  ticketDetails.set(key, entry);
+  const session = generation;
+  request('/v1/tickets/' + key)
+    .then(detail => { entry.detail = detail; })
+    .catch(() => { entry.missing = !entry.detail; })
+    .finally(() => { entry.loading = false; entry.at = Date.now(); if (session === generation && selectRoute().ticketKey === key) render(); });
+  return entry;
+}
+
+const ticketEventLabels = { request: '老板说', start: '开始', handback: '交回', reopen: '重开', pull_request: 'PR', closed: '收尾' };
+const ticketPrefix = (key, title) => '关于工单 ' + key + '「' + headline(title, 30) + '」：';
+
+function renderTicket(key) {
+  scopeComposer('ticket-talk', 'ticket-say', key ?? '');
+  const { detail, missing } = loadTicket(key);
+  const meta = byId('ticket-meta');
+  meta.replaceChildren();
+  byId('ticket-title').textContent = detail ? key + ' · ' + headline(detail.title, 60) : key;
+  const project = detail && projects().find(item => item.id === detail.projectId);
+  const back = byId('ticket-back');
+  back.href = project ? '#/project/' + encodeURIComponent(project.id) : '#/dev';
+  back.textContent = '← ' + (project?.title ?? '研发部');
+  if (!detail) {
+    for (const id of ['ticket-job', 'ticket-timeline', 'ticket-sessions', 'ticket-thread']) byId(id).replaceChildren();
+    byId('ticket-talk').hidden = true;
+    if (missing) meta.append('找不到这张工单。');
+    return;
+  }
+  byId('ticket-talk').hidden = false;
+  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), value); meta.append(item); };
+  fact('状态', statusChip(detail));
+  fact('负责', detail.leadEmployeeId ? employeeLink(detail.leadEmployeeId) : '');
+  fact('项目', project ? projectPageLink(project) : detail.projectId);
+  if (detail.keepOpen) fact('', '先不收尾');
+
+  // Where the work is, and the PRs it delivered.
+  const job = (snapshot.team?.jobs ?? []).find(item => item.id === detail.reportId);
+  const progress = jobProgress(detail.state);
+  const items = [];
+  if (progress.shelved) items.push(node('p', jobStates[detail.state] || detail.state, 'muted'));
   else items.push(pipelineSteps(node('ol', undefined, 'article-pipeline'), jobSteps, progress.at, progress.stuck));
-  if (reason) {
-    const stuck = node('div', undefined, 'project-stuck-box');
-    stuck.append(node('p', '卡在：' + reason, 'project-stuck'));
-    const full = humanize(String(failure));
-    if (full.trim() !== reason) { const more = node('details'); more.append(node('summary', '完整原因'), node('pre', full, 'evidence-text')); stuck.append(more); }
-    items.push(stuck);
-  }
+  const failure = job?.detail || detail.waitReason || detail.detail || '';
+  if (failure && progress.stuck) items.push(node('p', '卡在：' + stuckReason(failure), 'project-stuck'));
   const facts = node('p', undefined, 'article-meta');
-  const fact = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), typeof value === 'string' ? document.createTextNode(value) : value); facts.append(item); };
-  fact('状态', jobStates[state] || deliveryStates[state] || state);
-  fact('牵头', delivery?.leadEmployeeId || job?.employeeId ? employeeLink(delivery?.leadEmployeeId || job.employeeId) : '');
-  const tool = delivery?.lastAttempt?.agent || job?.runtime;
-  fact('工具', tool ? agents[tool] || tool : '');
-  if (delivery?.retryAt != null) fact('下次检查', date(delivery.retryAt));
-  items.push(facts);
-  // Every attempt in order, newest last: what ran, with which tool, and how it ended.
-  const attempts = [...(job?.history ?? []).map(prior => ({ attempt: prior.attempt, tool: prior.runtime, detail: prior.detail }))];
-  const last = delivery?.lastAttempt;
-  if (last) attempts.push({ attempt: last.attempt, tool: last.agent, detail: [last.startedAt ? date(last.startedAt) : '', last.finishedAt ? '— ' + date(last.finishedAt) : '',
-    last.sessionId ? '接着上次的会话' : '从项目状态重新开始'].filter(Boolean).join(' ') });
-  if (attempts.length) {
-    const timeline = node('ol', undefined, 'work-timeline');
-    for (const attempt of attempts) {
-      const step = node('li');
-      step.append(node('span', '第 ' + attempt.attempt + ' 次 · ' + (agents[attempt.tool] || '工具未记录')));
-      if (attempt.detail) step.append(node('p', humanize(String(attempt.detail)).split('\n')[0], 'muted'));
-      timeline.append(step);
-    }
-    const section = node('section', undefined, 'research-section');
-    section.append(node('h3', '执行记录'), timeline);
-    items.push(section);
-  }
-  const report = delivery && deliveryReport(delivery);
+  const line = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), value); facts.append(item); };
+  line('分支', detail.branch ?? '');
+  line('工作区', detail.worktree ?? '');
+  line('PR', detail.pullRequests?.length ? pullLinks(detail.pullRequests) : '');
+  const tool = detail.lastAttempt?.agent;
+  line('工具', tool ? agents[tool] || tool : '');
+  if (detail.pendingNoteTexts?.length) line('等这一轮交回', detail.pendingNoteTexts.join('；'));
+  if (facts.childNodes.length) items.push(facts);
+  const report = deliveryReport(detail);
   if (report) items.push(report);
-  if (delivery?.overallState === 'waiting_handoff') items.push(node('p', '研发已完成，等交给内容运营。', 'muted'));
-  if (delivery?.overallState === 'waiting_dependency') items.push(node('p', '研发已完成，内容那边还在做。', 'muted'));
-  for (const dependency of delivery?.dependencies ?? []) {
-    const step = node('p', '内容' + (dependency.stage === 'review' ? '审稿' : '写作') + ' · ' + (dependency.cancellationState === 'cancelled' ? '已取消' : dependency.state === 'complete' ? '已完成' : '在做') + ' · ');
-    if (dependency.leadEmployeeId) step.append(employeeLink(dependency.leadEmployeeId));
-    if (dependency.reviewerEmployeeId) step.append(' · 审稿 ', employeeLink(dependency.reviewerEmployeeId));
-    items.push(step);
-  }
   if (job) { const actions = node('div', undefined, 'job-actions'); actions.append(...jobActions(job)); if (actions.childNodes.length) items.push(actions); }
-  if (delivery || job) items.push(workspaceLink({ taskRef: 'engineering:' + (delivery?.reportId ?? job.id) }, '这张工单的后台记录'));
-  // A refresh redraws the job; folds the Owner opened stay open.
-  const key = delivery?.reportId ?? job.id;
-  const opened = box.dataset.report === key ? new Set([...box.querySelectorAll('details[open] > summary')].map(summary => summary.textContent)) : new Set();
-  box.dataset.report = key;
+  const box = byId('ticket-job');
+  const opened = box.dataset.ticket === key ? new Set([...box.querySelectorAll('details[open] > summary')].map(summary => summary.textContent)) : new Set();
+  box.dataset.ticket = key;
   box.replaceChildren(...items);
   for (const summary of box.querySelectorAll('details > summary')) if (opened.has(summary.textContent)) summary.parentElement.open = true;
+
+  // What was asked, each round and how it ended, newest at the bottom.
+  const timeline = byId('ticket-timeline');
+  const fresh = timeline.dataset.ticket !== key || timeline.childElementCount !== detail.events.length;
+  timeline.dataset.ticket = key;
+  timeline.replaceChildren(...detail.events.map(event => {
+    const item = node('li', undefined, 'ticket-event ' + event.kind);
+    const head = node('p', undefined, 'ticket-event-head');
+    const label = event.kind === 'start' || event.kind === 'handback'
+      ? ticketEventLabels[event.kind] + ' · 第 ' + event.attempt + ' 轮' + (event.agent ? ' · ' + (agents[event.agent] || event.agent) : '')
+      : ticketEventLabels[event.kind];
+    head.append(node('strong', label), node('span', date(event.at), 'muted'));
+    if (event.kind === 'start' && event.finishedAt) head.append(node('span', '用时 ' + duration(event.finishedAt - event.at), 'muted'));
+    item.append(head);
+    if (event.kind === 'handback') {
+      const text = humanize(String(event.text));
+      // The agent's own first sentence, not the line that introduces its account.
+      const marker = text.indexOf('下面是 agent 的说明。');
+      const own = marker >= 0 ? text.slice(marker + '下面是 agent 的说明。'.length) : text;
+      const first = own.split('\n').find(row => row.trim()) ?? text.split('\n').find(row => row.trim()) ?? '';
+      item.append(node('p', headline(first, 120)));
+      if (text.trim() !== first.trim()) { const more = node('details'); more.append(node('summary', '完整说明'), node('pre', text, 'evidence-text')); item.append(more); }
+    } else if (event.text) item.append(event.kind === 'request' ? node('blockquote', event.text) : node('p', event.text));
+    return item;
+  }));
+  if (fresh) requestAnimationFrame(() => timeline.lastElementChild?.scrollIntoView({ block: 'nearest' }));
+
+  const sessions = byId('ticket-sessions');
+  const last = detail.lastAttempt;
+  sessions.replaceChildren(node('p', last?.resultingSessionId || last?.sessionId
+    ? (agents[last.agent] || last.agent) + ' 会话 ' + (last.resultingSessionId || last.sessionId) : '还没有会话', 'muted'),
+  workspaceLink({ taskRef: detail.taskRef }, '会话与后台记录'));
+
+  const prefix = ticketPrefix(key, detail.title);
+  const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith('关于工单 ' + key)).slice(-3);
+  byId('ticket-thread').replaceChildren(...said.map(message => {
+    const turn = node('div', undefined, 'article-turn');
+    turn.append(node('p', message.text.startsWith(prefix) ? message.text.slice(prefix.length) : message.text, 'mine'));
+    if (message.state === 'thinking') turn.append(node('p', '秘书在处理…', 'muted'));
+    else if (message.reply) turn.append(markdown(message.reply, 'theirs'));
+    return turn;
+  }));
+  pollSecretary();
+}
+
+function duration(ms) {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  return minutes < 60 ? minutes + ' 分钟' : Math.floor(minutes / 60) + ' 小时' + (minutes % 60 ? ' ' + minutes % 60 + ' 分' : '');
 }
 
 // The id keeps two projects with the same title apart, for the thread and for the secretary.
@@ -2361,23 +2483,7 @@ function renderProject(projectId) {
   fact('状态', project.departmentStatus?.stoppedAt != null ? '已停止' : tier ? tierLabels[tier] : '安静');
   fact('目录', found?.workspace ?? project.workspace ?? '');
   fact('上次会话', sessionAt != null ? date(sessionAt) : '');
-  renderProjectJob(facts);
-
-  const earlier = deliveries.slice(1);
-  byId('project-earlier-panel').hidden = !earlier.length;
-  const opened = new Set([...byId('project-earlier').querySelectorAll('details[open][data-report]')].map(item => item.dataset.report));
-  byId('project-earlier').replaceChildren(...earlier.map(item => {
-    const row = node('details', undefined, 'earlier-job');
-    row.dataset.report = item.reportId;
-    row.open = opened.has(item.reportId);
-    row.append(node('summary', headline(item.goal, 60) + ' · ' + (deliveryStates[item.state] || item.state)
-      + (item.lastAttempt?.finishedAt ? ' · ' + date(item.lastAttempt.finishedAt) : '')));
-    if (headline(item.goal, 60) !== item.goal) row.append(node('p', item.goal));
-    const report = deliveryReport(item);
-    if (report) row.append(report);
-    row.append(workspaceLink({ taskRef: 'engineering:' + item.reportId }, '后台记录'));
-    return row;
-  }));
+  renderProjectTickets(facts);
 
   byId('project-brief-panel').hidden = !brief;
   if (brief) {
@@ -3610,6 +3716,23 @@ bindForm('project-talk', async (form, session) => {
   byId('project-say').value = '';
   delete form.dataset.messagePayload;
   snapshot.secretaryChat = { messages: result.messages };
+  render();
+});
+
+// What he says on a ticket's page goes to the secretary naming the ticket; work he asks for is added to it.
+bindForm('ticket-talk', async (form, session) => {
+  const say = byId('ticket-say').value.trim();
+  const key = selectRoute().ticketKey;
+  const detail = ticketDetails.get(key)?.detail;
+  if (!say || !detail) return;
+  const text = ticketPrefix(key, detail.title) + say;
+  const messageId = stableRequestId(form, { text }, 'message');
+  const result = await post('/v1/secretary/messages', { text, messageId });
+  if (session !== generation) return;
+  byId('ticket-say').value = '';
+  delete form.dataset.messagePayload;
+  snapshot.secretaryChat = { messages: result.messages };
+  ticketDetails.delete(key);
   render();
 });
 
