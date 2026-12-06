@@ -13,7 +13,7 @@ const run = (program, args, cwd) => execFileSync(program, args, { cwd, stdio: 'i
 const version = 'v' + process.versions.node;
 const url = 'https://nodejs.org/dist/' + version;
 // Downloads are kept per Node version, so packaging again does not fetch the same archives.
-const cache = process.env.PERPETUA_NODE_CACHE || join(homedir(), 'Library', 'Caches', 'perpetua', 'node', version);
+const cache = join(process.env.PERPETUA_NODE_CACHE || join(homedir(), 'Library', 'Caches', 'perpetua', 'node'), version);
 const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 const download = (name, path) => {
   const partial = path + '.partial';
