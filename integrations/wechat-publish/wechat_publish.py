@@ -8,7 +8,8 @@ HTML references, then runs:  python3 wechat_publish.py <directory>
 Credentials never leave this host. They are read from the environment or from
 ~/.perpetua/wechat.env (WECHAT_APP_ID=..., WECHAT_APP_SECRET=...; keep it chmod 600).
 
-It only creates a draft. Mass-sending stays a manual step in the WeChat admin page.
+It only creates a draft, or updates the draft named in an optional update.json (the same media id, new content).
+Mass-sending stays a manual step in the WeChat admin page.
 Prints one JSON line: {"mediaId": ..., "images": n} on success, {"error": ...} on failure.
 Standard library only.
 """
@@ -29,7 +30,9 @@ URL_ALLOWANCE = 140  # a mmbiz.qpic.cn image URL is about this long
 
 
 class PublishError(Exception):
-    pass
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 def credentials():
@@ -71,7 +74,8 @@ def call(path, body=None, files=None):
     except urllib.error.URLError as error:
         raise PublishError('连不上公众号接口：%s' % error)
     if result.get('errcode'):
-        raise PublishError('公众号接口 %s 返回 %s：%s' % (path.split('?')[0], result.get('errcode'), result.get('errmsg')))
+        raise PublishError('公众号接口 %s 返回 %s：%s' % (path.split('?')[0], result.get('errcode'), result.get('errmsg')),
+                           result.get('errcode'))
     return result
 
 
@@ -90,9 +94,22 @@ def read(directory, name):
         return handle.read()
 
 
+# A draft that is no longer in the draft box (deleted, or already mass-sent) cannot be updated in place.
+MISSING_DRAFT_ERRORS = (40007, 40033)
+
+
+def update_media_id(directory):
+    path = os.path.join(directory, 'update.json')
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding='utf-8') as handle:
+        return json.load(handle).get('mediaId') or None
+
+
 def publish(directory):
     with open(os.path.join(directory, 'article.json'), encoding='utf-8') as handle:
         article = json.load(handle)
+    replace = update_media_id(directory)
     with open(os.path.join(directory, 'final.wx.html'), encoding='utf-8') as handle:
         html = handle.read()
     occurrences = [source for source in re.findall(r'<img\b[^>]*?\bsrc\s*=\s*["\']([^"\']+)["\']', html, flags=re.I)
@@ -130,8 +147,16 @@ def publish(directory):
         'need_open_comment': 0,
         'only_fans_can_comment': 0,
     }
+    if replace:
+        # Updating in place keeps the draft box entry and its media id: a rewritten article is not a second draft.
+        try:
+            call('draft/update?access_token=' + access, {'media_id': replace, 'index': 0, 'articles': [draft]})
+            return {'mediaId': replace, 'images': len(uploaded), 'updated': True}
+        except PublishError as error:
+            if error.code not in MISSING_DRAFT_ERRORS:
+                raise
     result = call('draft/add?access_token=' + access, {'articles': [draft]})
-    return {'mediaId': result['media_id'], 'images': len(uploaded)}
+    return {'mediaId': result['media_id'], 'images': len(uploaded), **({'updated': False} if replace else {})}
 
 
 def main():

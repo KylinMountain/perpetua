@@ -9,8 +9,11 @@ import { fileURLToPath } from 'node:url';
 // directory is staged locally, piped over ssh as a tar stream, and the host runs
 // integrations/wechat-publish/wechat_publish.py with its own credentials.
 
-export type PublishRun = (host: string, directory: string, article: { title: string; digest?: string; stillAuthorized?: () => boolean }, id: string, signal?: AbortSignal)
-  => Promise<{ mediaId: string; images: number }>;
+// `updateMediaId` names the draft this version replaces: the 草稿箱 entry is updated in place instead of a second
+// draft appearing beside it. The media id is staged in its own file, so it never enters the approved content digest.
+export type PublishArticle = { title: string; digest?: string; stillAuthorized?: () => boolean; updateMediaId?: string };
+export type PublishRun = (host: string, directory: string, article: PublishArticle, id: string, signal?: AbortSignal)
+  => Promise<{ mediaId: string; images: number; updated?: boolean }>;
 
 const imageLimit = 1024 * 1024;
 export const publishScript = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'integrations', 'wechat-publish', 'wechat_publish.py');
@@ -29,7 +32,7 @@ const run = (command: string, args: string[]) => new Promise<void>((resolve, rej
 // Copies final.wx.html and the images it uses into a fresh directory as files under images/.
 // Inline data: images are decoded. WeChat body images must be PNG or JPEG under 1MB, so on
 // macOS anything else or anything larger is re-encoded to JPEG with sips.
-export async function stagePublication(directory: string, article: { title: string }) {
+export async function stagePublication(directory: string, article: { title: string; updateMediaId?: string }) {
   const staging = await mkdtemp(join(tmpdir(), 'perpetua-publish-'));
   try {
     const root = await realpath(directory);
@@ -73,6 +76,7 @@ export async function stagePublication(directory: string, article: { title: stri
     html = html.replace(imageSource, (_match, open: string, source: string, close: string) => open + (staged.get(source) ?? source) + close);
     await writeFile(join(staging, 'final.wx.html'), html);
     await writeFile(join(staging, 'article.json'), JSON.stringify({ title: article.title }));
+    if (article.updateMediaId) await writeFile(join(staging, 'update.json'), JSON.stringify({ mediaId: article.updateMediaId }));
     await copyFile(publishScript, join(staging, 'wechat_publish.py'));
     return staging;
   } catch (error) {
@@ -94,13 +98,14 @@ export async function draftDigest(directory: string, title: string) {
   finally { await rm(staging, { recursive: true, force: true }); }
 }
 
-export function publishResult(stdout: string): { mediaId: string; images: number } {
+export function publishResult(stdout: string): { mediaId: string; images: number; updated?: boolean } {
   const line = stdout.trim().split('\n').at(-1) ?? '';
-  let parsed: { mediaId?: unknown; images?: unknown; error?: unknown };
+  let parsed: { mediaId?: unknown; images?: unknown; updated?: unknown; error?: unknown };
   try { parsed = JSON.parse(line); } catch { throw new Error('发布脚本没有给出结果：' + line.slice(0, 300)); }
   if (typeof parsed.error === 'string') throw new Error(parsed.error);
   if (typeof parsed.mediaId !== 'string') throw new Error('发布脚本没有返回草稿 ID。');
-  return { mediaId: parsed.mediaId, images: typeof parsed.images === 'number' ? parsed.images : 0 };
+  return { mediaId: parsed.mediaId, images: typeof parsed.images === 'number' ? parsed.images : 0,
+    ...(typeof parsed.updated === 'boolean' ? { updated: parsed.updated } : {}) };
 }
 
 const exitCode = (child: ChildProcess) => new Promise<number | null>((resolve, reject) => {

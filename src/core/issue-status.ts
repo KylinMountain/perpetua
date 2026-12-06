@@ -36,8 +36,8 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
   if (cancellation === 'draining') return issueView('in_progress', '正在停');
   if (cancellation === 'unknown') return issueView('blocked', '取消后不确定是否已停');
   if (facts.publicArticle) return issueView('done', '已发布');
-  // In the 草稿箱 it still waits for him to send it out.
-  if (publication === 'published') return issueView('in_review', '在草稿箱，等你群发');
+  // In the 草稿箱 it still waits for him to send it out; it is not published, so it can still be rewritten.
+  if (publication === 'published') return issueView('in_review', '在草稿箱，等你群发（要改就说）');
   if (publication === 'publishing') return issueView('in_progress', '上传草稿箱');
   const revising = (facts.revision ?? 0) > 0 || jobReason === 'owner_revision' || jobReason === 'revision_finalization';
   if (facts.turnRunning) return {

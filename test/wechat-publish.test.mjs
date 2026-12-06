@@ -104,6 +104,55 @@ test('the publish script uploads images and the cover, then adds one draft with 
   assert.equal(article.content, '<p>中文正文<img src="https://mmbiz.qpic.cn/uploaded-2.png"><img src="https://mmbiz.qpic.cn/uploaded-3.png"></p>');
 });
 
+test('a rewritten article updates the draft it came from instead of adding a second one', async t => {
+  const calls = [];
+  let updateError = null;
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const path = request.url.split('?')[0];
+    calls.push({ path, body: Buffer.concat(chunks) });
+    const reply = updateError && path === '/draft/update' ? updateError : {
+      '/stable_token': { access_token: 'token-1', expires_in: 7200 },
+      '/media/uploadimg': { url: 'https://mmbiz.qpic.cn/uploaded-' + calls.length + '.png' },
+      '/material/add_material': { media_id: 'thumb-1', url: 'https://mmbiz.qpic.cn/thumb.png' },
+      '/draft/update': { errcode: 0, errmsg: 'ok' },
+      '/draft/add': { media_id: 'draft-2' },
+    }[path] ?? { errcode: 40001, errmsg: 'unknown' };
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify(reply));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const staging = await stagePublication(await draft(t, '<p>改过的正文<img src="shots/c.png"></p>'), { title: '改过的标题', updateMediaId: 'draft-1' });
+  t.after(() => rm(staging, { recursive: true, force: true }));
+  assert.deepEqual(JSON.parse(await readFile(join(staging, 'article.json'), 'utf8')), { title: '改过的标题' },
+    'the media id stays out of the approved content digest');
+  assert.deepEqual(JSON.parse(await readFile(join(staging, 'update.json'), 'utf8')), { mediaId: 'draft-1' });
+  const home = await mkdtemp(join(tmpdir(), 'perpetua-publish-home-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await mkdir(join(home, '.perpetua'));
+  await writeFile(join(home, '.perpetua', 'wechat.env'), 'WECHAT_APP_ID=app-1\nWECHAT_APP_SECRET=secret-1\n');
+  const run = () => new Promise(resolve => execFile('python3', [join(staging, 'wechat_publish.py'), staging],
+    { env: { PATH: process.env.PATH, HOME: home, PERPETUA_WECHAT_API: `http://127.0.0.1:${server.address().port}/` } },
+    (error, stdout) => resolve({ code: error?.code ?? 0, stdout })));
+
+  const updated = await run();
+  assert.deepEqual(JSON.parse(updated.stdout), { mediaId: 'draft-1', images: 1, updated: true });
+  assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/media/uploadimg', '/material/add_material', '/draft/update']);
+  const body = JSON.parse(calls.at(-1).body);
+  assert.deepEqual([body.media_id, body.index], ['draft-1', 0]);
+  assert.equal(body.articles[0].title, '改过的标题');
+
+  // The draft it came from is gone: say so instead of pretending to have covered it.
+  updateError = { errcode: 40007, errmsg: 'invalid media_id' };
+  calls.length = 0;
+  const added = await run();
+  assert.deepEqual(JSON.parse(added.stdout), { mediaId: 'draft-2', images: 1, updated: false });
+  assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/media/uploadimg', '/material/add_material', '/draft/update', '/draft/add']);
+});
+
 test('src attributes with spaces around = are rewritten too', async t => {
   const inline = 'data:image/png;base64,' + png.toString('base64');
   const staging = await stagePublication(await draft(t, `<img src = "${inline}"><IMG SRC= 'shots/c.png'>`), { title: 'x' });

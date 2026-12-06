@@ -192,7 +192,7 @@ test('draft upload and existing followup retain named channel ownership while le
   const tickets=new TicketIndex(storage.db,'owner');
   assert.equal(tickets.indexDepartmentRecords(),1); assert.equal(tickets.indexDepartmentRecords(),0,'keyed once');
   const draft=()=>operations.drafts().find(row=>row.directiveId===publication.draftId);
-  assert.deepEqual([draft().ticketKey,draft().statusLabel,draft().statusNote],['WW-00001','In Review','在草稿箱，等你群发']);
+  assert.deepEqual([draft().ticketKey,draft().statusLabel,draft().statusNote],['WW-00001','In Review','在草稿箱，等你群发（要改就说）']);
   assert.equal(operations.overview().jobs.find(row=>row.draftId===publication.draftId).ticketKey,'WW-00001');
   const subject={projectId:'wechat',draftId:publication.draftId,accountId:'named-account',articleId:'321_1'};
   assert.ok(operations.followup.link({...subject,publishedAt:clock.value,cohort:'news',windowPolicy:'elapsed',
@@ -400,7 +400,8 @@ test('legacy drafts that already have an upload decision keep the Owner choice; 
   const insertDraft = (id, detail) => run.storage.db.prepare(`INSERT INTO operations_drafts VALUES
     ('owner','wechat',?,'legacy-report','topic-1','written',?,?,?,?)`).run(id, join(run.root, id), run.clock.value, run.clock.value, detail);
   insertDraft('held-draft', '已暂缓的稿件');
-  run.storage.db.prepare(`INSERT INTO operations_publications VALUES ('owner','held-draft','wechat','legacy-decision','held',NULL,NULL,?,?,NULL,0)`)
+  run.storage.db.prepare(`INSERT INTO operations_publications(owner_id,draft_id,project_id,report_id,state,host,media_id,created_at,finished_at,detail,attempts)
+    VALUES ('owner','held-draft','wechat','legacy-decision','held',NULL,NULL,?,?,NULL,0)`)
     .run(run.clock.value, run.clock.value);
   assert.equal(await run.operations.writeChosenDrafts(), false);
   assert.deepEqual(run.operations.overview().jobs, []);
@@ -833,6 +834,90 @@ test('the Owner can ask for a revision in his own words through the secretary', 
   assert.equal(run.operations.reviseDraft({draftId}),true,'he can ask for another round after reading it');
 });
 
+test('a draft already in the draft box can be revised, and the next push replaces that draft', async t => {
+  const published = [];
+  let upload = { mediaId: 'box-1', images: 2 };
+  const writerPrompts = [];
+  let writeCalls = 0;
+  const run = await setup(t, { runWriter: async (_agent, directory, prompt) => {
+    writerPrompts.push(prompt); writeCalls++;
+    await writeFile(join(directory, 'final.md'), '# 第 ' + writeCalls + ' 版正文');
+    await writeFile(join(directory, 'final.wx.html'), '<p>第 ' + writeCalls + ' 版正文</p>');
+    return '{"title":"第 ' + writeCalls + ' 版标题"}';
+  }, runPublish: async (host, directory, article) => { published.push({ host, article }); return upload; } });
+  run.storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
+  assert.equal(run.operations.setPublishHost('wechat', 'aliyun'), 'ok');
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const draftId = run.operations.drafts()[0].directiveId;
+  assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'publish').verdict, 'allow');
+  assert.equal(await run.operations.publishApproved(), true);
+  const box = () => run.operations.overview().publications[0];
+  assert.deepEqual([box().state, box().mediaId, box().uploadedRevision, published[0].article.updateMediaId],
+    ['published', 'box-1', 0, undefined], 'the first push creates the draft');
+
+  // 草稿箱 != 发布：他看过之后还能改结构、换标题。
+  assert.equal(run.operations.reviseDraft({ draftId, note: '标题改成《一个 PR 一夜评审了五十多轮》，结构按他追问的顺序重排' }), true);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.match(writerPrompts[1], /标题改成《一个 PR 一夜评审了五十多轮》/);
+  assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary,
+    /《第 2 版标题》按你的意思改好了，没有再审稿.*要推到公众号草稿箱，还是再改一版/);
+  assert.equal(box().state, 'waiting', 'the new version comes back as an upload decision, not a permanent block');
+
+  upload = { mediaId: 'box-1', images: 2, updated: true };
+  assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'publish').verdict, 'allow');
+  assert.equal(await run.operations.publishApproved(), true);
+  assert.equal(published[1].article.updateMediaId, 'box-1', 'the same draft is updated, not a second one added');
+  const receipt = run.kernel.departmentReports('owner', 0).at(-1);
+  assert.equal(receipt.kind, 'result');
+  assert.match(receipt.summary, /《第 2 版标题》第 2 版已推到公众号草稿箱（经 阿里云，上传 2 张图片，覆盖了草稿箱里第 1 版）/);
+  assert.deepEqual([box().state, box().mediaId, box().uploadedRevision, box().replacedRevision],
+    ['published', 'box-1', 1, 0]);
+
+  // A third round keeps working, and says so when the old draft is gone instead of claiming to have covered it.
+  upload = { mediaId: 'box-2', images: 1, updated: false };
+  assert.equal(run.operations.reviseDraft({ draftId }), true);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'publish').verdict, 'allow');
+  assert.equal(await run.operations.publishApproved(), true);
+  assert.equal(published[2].article.updateMediaId, 'box-1');
+  assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary,
+    /《第 3 版标题》第 3 版已推到公众号草稿箱（经 阿里云，上传 1 张图片，原来那条草稿已经不在，这次新建了一条）/);
+  assert.deepEqual([box().mediaId, box().uploadedRevision, box().replacedRevision], ['box-2', 2, null]);
+});
+
+test('a draft that already went out to readers, is uploading or is still being worked on is not revised', async t => {
+  const run = await setup(t, { runWriter: async (_agent, directory) => {
+    await writeFile(join(directory, 'final.md'), '# 正文'); await writeFile(join(directory, 'final.wx.html'), '<p>正文</p>');
+    return '{"title":"稿件"}';
+  }, runPublish: async () => ({ mediaId: 'box-1', images: 0 }) });
+  run.storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
+  run.operations.setPublishHost('wechat', 'aliyun');
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const draftId = run.operations.drafts()[0].directiveId;
+
+  // Still writing or reviewing: the job has not come back to him yet.
+  run.storage.db.prepare("UPDATE operations_draft_jobs SET state='running'").run();
+  assert.equal(run.operations.reviseDraft({ draftId, note: '改一下' }), false, 'a draft in the writer is not opened');
+  run.storage.db.prepare("UPDATE operations_draft_jobs SET state='complete'").run();
+
+  assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'publish').verdict, 'allow');
+  assert.equal(await run.operations.publishApproved(), true);
+  run.storage.db.prepare("UPDATE operations_publications SET state='publishing'").run();
+  assert.equal(run.operations.reviseDraft({ draftId, note: '改一下' }), false, 'an upload in flight is not revised');
+
+  // Mass-sent: the public article is on record, so this one is finished and stays finished.
+  run.storage.db.prepare("UPDATE operations_publications SET state='published'").run();
+  run.clock.value += 3_600_000;
+  const subject = { projectId: 'wechat', draftId, accountId: 'demo', articleId: '123_1' };
+  assert.equal(run.operations.followup.link({ ...subject, publishedAt: run.clock.value, cohort: 'news',
+    evidence: manualEvidence(subject, run.clock.value, 'box-1') }), true);
+  assert.equal(run.operations.reviseDraft({ draftId, note: '改一下' }), false, 'a published article cannot be rewritten');
+});
+
 test('the secretary gets the exact review quoted by the current draft decision after a revision', async t => {
   let revision = 0;
   const verdicts = [];
@@ -1160,7 +1245,7 @@ test('external publication evidence must resolve a stored observation with match
   const {operations,storage,clock} = await setup(t);
   const publishedAt = clock.value-86400000;
   storage.db.prepare("INSERT INTO draft_approvals VALUES ('owner','approved','digest','host')").run();
-  storage.db.prepare("INSERT INTO operations_publications VALUES ('owner','draft','wechat','approved','published','host','media',1,1,'uploaded',0)").run();
+  storage.db.prepare("INSERT INTO operations_publications(owner_id,draft_id,project_id,report_id,state,host,media_id,created_at,finished_at,detail,attempts) VALUES ('owner','draft','wechat','approved','published','host','media',1,1,'uploaded',0)").run();
   const subject = {projectId:'wechat',draftId:'draft',accountId:'demo',articleId:'123_1'};
   const request = {...subject,publishedAt,cohort:'news',evidence:{kind:'external',reference:'wechat-read:99',
     receipt:{accountId:'demo',articleId:'123_1',publishedAt,mediaId:'media'}}};
@@ -1173,7 +1258,7 @@ test('external publication evidence must resolve a stored observation with match
   assert.equal(operations.followup.publication('draft').evidenceAssurance,'source_identity_verified');
   assert.equal(operations.followup.publication('draft').sourceDigest,'source-digest');
   assert.equal(operations.followup.link({...request,articleId:'456_1'}),false);
-  storage.db.prepare("INSERT INTO operations_publications VALUES ('owner','another-draft','wechat','approved','published','host','media',1,1,'uploaded',0)").run();
+  storage.db.prepare("INSERT INTO operations_publications(owner_id,draft_id,project_id,report_id,state,host,media_id,created_at,finished_at,detail,attempts) VALUES ('owner','another-draft','wechat','approved','published','host','media',1,1,'uploaded',0)").run();
   assert.equal(operations.followup.link({...request,draftId:'another-draft'}),false);
   assert.equal(storage.db.prepare("SELECT 1 FROM article_publication_evidence WHERE owner_id='owner' AND draft_id='another-draft'").get(),undefined);
 });
@@ -1182,7 +1267,7 @@ test('legacy article attestation exposes its immutable identity and preserves el
   const {operations,storage,clock} = await setup(t);
   const publishedAt = clock.value-4*86400000;
   storage.db.prepare("INSERT INTO draft_approvals VALUES ('owner','approved','digest','host')").run();
-  storage.db.prepare("INSERT INTO operations_publications VALUES ('owner','draft','wechat','approved','published','host','media',1,1,'uploaded',0)").run();
+  storage.db.prepare("INSERT INTO operations_publications(owner_id,draft_id,project_id,report_id,state,host,media_id,created_at,finished_at,detail,attempts) VALUES ('owner','draft','wechat','approved','published','host','media',1,1,'uploaded',0)").run();
   storage.db.prepare('INSERT INTO article_links VALUES (?,?,?,?,?,?,?,?)')
     .run('owner','wechat','draft','digest','demo','123_1',publishedAt,'legacy-cohort');
   storage.db.prepare("INSERT INTO article_windows VALUES ('owner','draft',6,?,'observed',23,'legacy-source',?,NULL)")

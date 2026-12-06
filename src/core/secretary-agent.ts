@@ -258,7 +258,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明的研究：实验室会自己核对上一轮停没停，停了就自动接着研究。不要问他停没停；他又要研究时告诉他实验室在核对，核对完就接着做。只有他自己说上一轮已经停了，才照他的话用 idea-reconcile 填他说的核对证据。
 - 实验室想法和运营部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
 - 研究交回结论就是 In Review，没有人再复核。转达结论，问一句「接着研究、先放着、不做，还是转成项目？」接着研究用 research 开新一轮；放着、不做、转项目用 idea-decide 的 park、discard、convert。
-- 稿子 In Review：问一句「改一版、推到草稿箱，还是先放着？」改用 revise-draft；推和放着用 choose 回那条决定。
+- 稿子 In Review：问一句「改一版、推到草稿箱，还是先放着？」改用 revise-draft；推和放着用 choose 回那条决定。推到草稿箱不是发布：在草稿箱里的稿子他照样能改，改完重推会更新那一条草稿，不用新开稿；只有已经群发出去（有公开文章回执）的稿子不能改。
 - 实验室或运营部 Blocked：说清缺什么（额度、预算、核对、上传），向他要，他给了再办。
 - 模拟发布：./perpetua publication 项目id 发布id 看稿；./perpetua publish 项目id 发布id approve 或 cancel
 - 系统通知：./perpetua notifications 看没发出去的；./perpetua notify-retry 序号 重发（不确定发没发出去的要加 --again）
@@ -1034,7 +1034,7 @@ export class SecretaryAgent {
       if ((text('note')?.length ?? 0) > ownerNoteLimit) return fail(`他的改法超过 ${ownerNoteLimit} 字，挑最要紧的几条放进 --note，其余留给审稿报告。`);
       return this.config.operations.reviseDraft({ draftId, ...(text('note') ? { note: text('note') } : {}) })
         ? { ok: true, output: '已交给原写稿员工按审稿意见改一版，改完直接拿给他看，不再审稿。' }
-        : fail('这篇现在不能改：可能还在写或在审、已推到草稿箱、已取消，或者还没有审稿报告（没有报告时要带上他说的改法 --note）。');
+        : fail('这篇现在不能改：可能还在写或在审、正在传草稿箱、已经群发出去，或者还没有审稿报告（没有报告时要带上他说的改法 --note）。在草稿箱里的稿子可以改。');
     }
     if (name === 'retry-draft') {
       if (!this.config.operations) return fail('内容运营办理入口还没有接上。');

@@ -1782,6 +1782,12 @@ const migrations = [
   `
   ALTER TABLE workspace_session_uses ADD COLUMN dsh_checkpoint TEXT CHECK(dsh_checkpoint IS NULL OR json_valid(dsh_checkpoint));
   `,
+  // Which revision of the draft the 草稿箱 entry holds: an upload is not a publication, so a revised version replaces
+  // the same draft. Without it the 汇报 could not say which version it covered.
+  `
+  ALTER TABLE operations_publications ADD COLUMN uploaded_revision INTEGER CHECK(uploaded_revision IS NULL OR uploaded_revision>=0);
+  ALTER TABLE operations_publications ADD COLUMN replaced_revision INTEGER CHECK(replaced_revision IS NULL OR replaced_revision>=0);
+  `,
 ];
 
 export class Storage {

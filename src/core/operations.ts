@@ -890,6 +890,7 @@ export class Operations {
       publishHosts: this.db.prepare(`SELECT project_id AS projectId,host FROM operations_publish_hosts WHERE owner_id=?
         ORDER BY project_id`).all(this.ownerId),
       publications: this.db.prepare(`SELECT draft_id AS draftId,project_id AS projectId,report_id AS reportId,state,host,media_id AS mediaId,
+        uploaded_revision AS uploadedRevision,replaced_revision AS replacedRevision,
         created_at AS createdAt,finished_at AS finishedAt,detail FROM operations_publications WHERE owner_id=?
         ORDER BY created_at DESC,rowid DESC LIMIT 20`).all(this.ownerId).map(row => {
           const publicArticle = this.followup.publication(String(row.draftId));
@@ -944,8 +945,10 @@ export class Operations {
   // Runs the Owner's answer to a "push to the draft box?" decision: hold it, or publish it on the project's publish host.
   async publishApproved(signal?: AbortSignal): Promise<boolean> {
     if (this.deliverUploadReceipt()) return true;
-    const row = this.db.prepare(`SELECT p.draft_id,p.project_id,p.report_id,d.directory,d.detail AS title,x.directive_id,x.payload
+    const row = this.db.prepare(`SELECT p.draft_id,p.project_id,p.report_id,p.media_id,p.uploaded_revision,
+      d.directory,d.detail AS title,x.directive_id,x.payload,j.revision AS job_revision
       FROM operations_publications p JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
+      LEFT JOIN operations_draft_jobs j ON j.owner_id=p.owner_id AND j.draft_id=p.draft_id
       JOIN project_directives x ON x.owner_id=p.owner_id AND x.kind='choose' AND x.source_report_id=p.report_id
       JOIN projects project ON project.owner_id=p.owner_id AND project.id=p.project_id
       LEFT JOIN project_department dept ON dept.owner_id=p.owner_id AND dept.project_id=p.project_id
@@ -956,10 +959,14 @@ export class Operations {
       this.db.prepare("UPDATE operations_publications SET state='held',detail='cancelled_or_source_changed' WHERE owner_id=? AND draft_id=?").run(this.ownerId,row.draft_id);
       return true;
     }
-    const finish = (state: 'published' | 'held', detail: string, host: string | null, mediaId: string | null = null) =>
+    const finish = (state: 'held', detail: string, host: string | null, mediaId: string | null = null) =>
       this.db.prepare(`UPDATE operations_publications SET state=?,host=?,media_id=?,finished_at=?,detail=? WHERE owner_id=? AND draft_id=?`)
         .run(state, host, mediaId, this.now(), detail, this.ownerId, row.draft_id);
     const title = row.title || '未命名稿件';
+    // A draft already in the 草稿箱 is updated in place; the version in it is what the new one replaces.
+    const draftInBox = row.media_id ? String(row.media_id) : undefined;
+    const version = Number(row.job_revision ?? 0);
+    const replacedVersion = row.uploaded_revision == null ? null : Number(row.uploaded_revision);
     const option = String(JSON.parse(row.payload).optionId);
     if (option === 'revise') {
       if (!this.reviseDraft({ draftId: row.draft_id })) finish('held', '稿件现在改不了，再跟秘书说一次要改。', null);
@@ -1007,7 +1014,8 @@ export class Operations {
     const publicationSignal = signal ? AbortSignal.any([signal,stopped.signal]) : stopped.signal;
     try {
       const id = row.draft_id.replace(/[^A-Za-z0-9-]/g, '-').slice(0, 80);
-      result = await (this.config.runPublish ?? runPublication)(host.alias, directory, { title, digest, stillAuthorized }, id, publicationSignal);
+      result = await (this.config.runPublish ?? runPublication)(host.alias, directory,
+        { title, digest, stillAuthorized, ...(draftInBox ? { updateMediaId: draftInBox } : {}) }, id, publicationSignal);
     } catch (error) {
       if ((this.assignment(row.draft_id)?.cancellation_state ?? 'none') !== 'none') {
         this.db.prepare("UPDATE operations_publications SET state='failed',detail='cancelled_upload_outcome_unknown',finished_at=? WHERE owner_id=? AND draft_id=?")
@@ -1018,8 +1026,18 @@ export class Operations {
       if (signal?.aborted) throw error;
       return fail(String((error as Error).message ?? error).slice(0,300),host.alias,digest);
     } finally { this.activeDrafts.delete(row.draft_id); }
-    // Once the remote receipt exists, only report delivery is retryable.
-    finish('published', `已进草稿箱，上传了 ${result.images} 张图片。`, host.alias, result.mediaId);
+    // Once the remote receipt exists, only report delivery is retryable. A rewritten article replaces the draft it
+    // came from, and the 汇报 names both versions: which one went in, and which one it covered.
+    const updated = result.updated ?? (draftInBox !== undefined && result.mediaId === draftInBox);
+    const detail = '已进草稿箱，上传了 ' + result.images + ' 张图片'
+      + (draftInBox && updated ? `，覆盖了草稿箱里第 ${(replacedVersion ?? 0) + 1} 版` : '')
+      + (draftInBox && !updated ? '，原来那条草稿已经不在，这次新建了一条' : '') + '。';
+    this.governance.departmentTransaction(() => {
+      this.db.prepare(`UPDATE operations_publications SET state='published',host=?,media_id=?,finished_at=?,detail=?,
+        uploaded_revision=?,replaced_revision=?,attempts=0 WHERE owner_id=? AND draft_id=?`)
+        .run(host.alias, result.mediaId, this.now(), detail, version,
+          draftInBox && updated ? replacedVersion ?? 0 : null, this.ownerId, row.draft_id);
+    });
     this.db.prepare("UPDATE operations_draft_assignments SET cancellation_state='cancelled',exit_confirmed=1 WHERE owner_id=? AND draft_id=? AND cancellation_state='draining'").run(this.ownerId,row.draft_id);
     this.deliverUploadReceipt();
     return true;
@@ -1038,7 +1056,7 @@ export class Operations {
   }
 
   private reportKnownUpload() {
-    const row = this.db.prepare(`SELECT p.project_id,p.draft_id,p.detail,p.host,d.detail AS title,x.directive_id,
+    const row = this.db.prepare(`SELECT p.project_id,p.draft_id,p.detail,p.host,p.uploaded_revision,d.detail AS title,x.directive_id,
         coalesce(h.label,p.host) AS label
       FROM operations_publications p JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
       JOIN project_directives x ON x.owner_id=p.owner_id AND x.kind='choose' AND x.source_report_id=p.report_id
@@ -1050,9 +1068,12 @@ export class Operations {
         AND json_extract(r.body,'$.causationId')=x.directive_id)
       ORDER BY p.finished_at LIMIT 1`).get(this.ownerId) as Record<string,string> | undefined;
     if (!row) return false;
+    const version = Number(row.uploaded_revision ?? 0) + 1;
+    // The receipt keeps the publish fact key: a new version's receipt supersedes the previous one, and a retry
+    // question that this upload answered.
     const recorded = this.report(row.project_id, { factKey:'wechat-publish-' + row.draft_id.slice(0,32),
       causationId:row.directive_id, kind:'result', urgency:'now', evidenceRefs:[row.directive_id],
-      summary:`《${row.title}》已推到公众号草稿箱（经 ${row.label}，${row.detail.replace(/^已进草稿箱，上传了 /,'上传 ').replace(/。$/,'')}）。去公众号后台的草稿箱预览，确认后再群发。` });
+      summary:`《${row.title}》${version > 1 ? '第 ' + version + ' 版' : ''}已推到公众号草稿箱（经 ${row.label}，${row.detail.replace(/^已进草稿箱，/,'').replace(/^上传了 /,'上传 ').replace(/。$/,'')}）。去公众号后台的草稿箱预览，确认后再群发。` });
     return recorded.status === 'recorded';
   }
 
@@ -1651,9 +1672,12 @@ export class Operations {
           expiresAt: this.now() + 3 * 86_400_000, safeDefault: 'defer' } });
       if (recorded.status === 'denied') throw new Error('Review report denied: ' + recorded.reason);
       if (frozen.uploadDigest) this.saveApproval(recorded.reportId, frozen.uploadDigest, host?.alias ?? null);
-      this.db.prepare(`INSERT INTO operations_publications VALUES (?,?,?,?,'waiting',NULL,NULL,?,NULL,NULL,0)
+      // An earlier upload of this draft is not a publication: the new version takes its place in the 草稿箱, keeping the
+      // media id it replaces so the upload updates that draft. Only an upload in flight is left alone.
+      this.db.prepare(`INSERT INTO operations_publications(owner_id,draft_id,project_id,report_id,state,created_at)
+        VALUES (?,?,?,?,'waiting',?)
         ON CONFLICT(owner_id,draft_id) DO UPDATE SET report_id=excluded.report_id,state='waiting',detail=NULL
-        WHERE operations_publications.state NOT IN ('publishing','published')`)
+        WHERE operations_publications.state<>'publishing'`)
         .run(this.ownerId, job.draft_id, job.project_id, recorded.reportId, this.now());
       this.updateJob(job, 'complete', revised ? 'revised' : null);
     });
@@ -1666,7 +1690,10 @@ export class Operations {
     const job = this.job(draftId);
     if (!job || !this.draftEligible(job) || this.activeDrafts.has(draftId) || !['complete', 'blocked'].includes(job.state)) return false;
     if (this.config.workspaces?.sessions({ taskRef: 'draft:' + draftId }).some(session => session.state === 'busy' || session.state === 'unknown')) return false;
-    if (this.db.prepare("SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=? AND state IN ('publishing','published')").get(this.ownerId, draftId)) return false;
+    // Being in the 草稿箱 is not being published: the article can still be rewritten and pushed over that draft.
+    // An upload in flight cannot be revised, and neither can an article that already went out to readers.
+    if (this.db.prepare("SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=? AND state='publishing'").get(this.ownerId, draftId)) return false;
+    if (this.followup.publication(draftId)) return false;
     const draft = this.db.prepare('SELECT state FROM operations_drafts WHERE owner_id=? AND directive_id=?').get(this.ownerId, draftId);
     if (draft?.state !== 'written' || (!note && !this.hasReview(draftId))) return false;
     return this.governance.departmentTransaction(() => {
