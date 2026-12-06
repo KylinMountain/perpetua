@@ -244,6 +244,10 @@ export class Operations {
       JOIN operations_drafts d ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id
       WHERE j.owner_id=? AND j.stage='review' AND j.state='running'`).all(ownerId) as Array<{ draft_id: string; project_id: string; title: string | null }>;
     for (const row of cutShort) {
+      // The daemon marks a turn that was launching as unknown before this runs, and a review never starts beside an
+      // unknown turn. A review turn of this draft is closed here: it only read the frozen draft. Any other unknown
+      // turn (a writer) still needs checking, so that draft stays stuck rather than promising a restart.
+      if (!this.closeInterruptedReviewTurns(row.draft_id)) continue;
       db.prepare(`UPDATE operations_draft_jobs SET state='pending',reason='review_resumed',retry_at=NULL,updated_at=?
         WHERE owner_id=? AND draft_id=?`).run(this.now(), ownerId, row.draft_id);
       this.supersedeDraftReports(row.draft_id);
@@ -942,6 +946,20 @@ export class Operations {
       causationId:row.directive_id, kind:'result', urgency:'now', evidenceRefs:[row.directive_id],
       summary:`《${row.title}》已推到公众号草稿箱（经 ${row.label}，${row.detail.replace(/^已进草稿箱，上传了 /,'上传 ').replace(/。$/,'')}）。去公众号后台的草稿箱预览，确认后再群发。` });
     return recorded.status === 'recorded';
+  }
+
+  private closeInterruptedReviewTurns(draftId: string) {
+    const registry = this.config.workspaces;
+    if (!registry) return true;
+    for (const session of registry.sessions({ taskRef: 'draft:' + draftId })) {
+      for (const use of session.uses.filter(item => item.state === 'unknown' || item.state === 'launching')) {
+        if (!use.operationId.startsWith('operations-review:')) return false;
+        const result = registry.reconcileSession(session.sessionRef, { operationId: use.operationId, processStopped: true,
+          evidence: '服务重启打断了这一轮审稿；审稿只读冻结的稿件，按已停止处理，重新审稿。' }) as { status?: string };
+        if (result.status !== 'recorded') return false;
+      }
+    }
+    return !registry.sessions({ taskRef: 'draft:' + draftId }).some(session => session.state === 'busy' || session.state === 'unknown');
   }
 
   /** The draft's earlier reports (a verdict waiting for him, a stuck notice) stop being current once it is reviewed again. */

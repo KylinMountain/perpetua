@@ -1410,3 +1410,23 @@ test('a review cut short by a restart starts again by itself and sets the earlie
   assert.match(JSON.parse(reports.at(-1).body).summary, /《AI 写完代码之后》的审稿被服务重启打断，已自动重新开审/);
   storage.close();
 });
+
+test('with the session registry, a review cut short by a restart is closed and runs again instead of staying blocked', async t => {
+  const run = await setup(t, { workspaceRegistry: true });
+  assert.equal(run.command('ActivateCharter', { purpose: 'Publish reviewed articles', reportIntervalMs: 60000 }).verdict, 'allow');
+  assert.equal(run.command('RecordProjectDirective', { kind: 'handover', payload: { department: 'operations' } }).verdict, 'allow');
+  run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1');
+  await run.operations.writeChosenDrafts();
+  assert.equal(run.reviews.length, 1);
+  // The daemon stopped while the reviewer was running: its turn was launching, and startup marks it unknown.
+  run.storage.db.prepare("UPDATE workspace_session_uses SET state='launching',finished_at=NULL WHERE operation_id LIKE 'operations-review:%'").run();
+  run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
+  run.storage.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='running'").run();
+  run.config.workspaces.recoverLaunching();
+  const restored = new Operations(run.storage.db, run.kernel, 'owner', run.config);
+  assert.equal(restored.overview().jobs[0].state, 'pending');
+  assert.equal(await restored.writeChosenDrafts(), true);
+  assert.equal(run.reviews.length, 2, 'the reviewer is invoked again, not blocked on the unknown turn');
+  assert.equal(run.writes.length, 1);
+});
