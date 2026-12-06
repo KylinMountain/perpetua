@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,8 +9,84 @@ import { Script } from 'node:vm';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { Storage } from '../dist/core/storage.js';
-import { wechatReader } from '../dist/core/wechat-article-reader.js';
+import { wechatReader, wechatReaderOnHost } from '../dist/core/wechat-article-reader.js';
 import { captureDatabase, rebuildHistoricalDatabase } from './helpers/historical-storage.mjs';
+
+test('a project can authorize and read through its publishing host without a desktop token', async t => {
+  const accountId = 'wx0123456789abcdef', publishedOn = '2026-04-12';
+  const hostSecret = 'fixture-host-secret';
+  const calls = [];
+  const provider = createServer(async (request, response) => {
+    const url = new URL(request.url, 'http://fixture');
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    calls.push([url.pathname, url.searchParams.get('access_token'), body]);
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify(url.pathname === '/cgi-bin/stable_token' ? { access_token: 'fixture-short-token' }
+      : { is_delay: false, list: [{ ref_date: publishedOn, msgid: '101_1', title: '统计',
+        detail_list: [{ stat_date: publishedOn, read_user: 23 }] }] }));
+  });
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  t.after(() => new Promise(done => provider.close(done)));
+  const home = mkdtempSync(join(tmpdir(), 'wechat-stats-host-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, '.perpetua'));
+  writeFileSync(join(home, '.perpetua', 'wechat.env'), `WECHAT_APP_ID=${accountId}\nWECHAT_APP_SECRET=${hostSecret}\n`);
+  const ssh = join(home, 'fake-ssh');
+  writeFileSync(ssh, `#!/bin/sh
+test "$6" = aliyun || exit 99
+shift 6
+unset WECHAT_APP_ID WECHAT_APP_SECRET
+export HOME='${home}' PERPETUA_WECHAT_API='http://127.0.0.1:${provider.address().port}/cgi-bin/'
+exec "$@"
+`, { mode: 0o700 });
+  let hostSelected = true;
+  const resolve = (project, account) => project === 'garden' && hostSelected
+    ? wechatReaderOnHost(account, 'aliyun', () => hostSelected, ssh) : undefined;
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const now = Date.UTC(2026, 3, 17, 3);
+  const kernel = new Governance(storage, { now: () => now });
+  const command = (type, payload) => {
+    const project = kernel.status('owner').find(item => item.id === 'garden');
+    return kernel.command('owner', { type, payload, projectId: 'garden', version: 1, commandId: 'stats-' + type,
+      ...(project ? { expectedVersion: project.version } : {}) });
+  };
+  assert.equal(command('CreateProject', { title: '公众号', workspace: '/fixture' }).verdict, 'allow');
+  assert.equal(command('ActivateCharter', { purpose: 'Read WeChat statistics', reportIntervalMs: 60_000 }).verdict, 'allow');
+  const config = { ownerId: 'owner', token: 'fixture-control', operations: { wechatStatsReader: resolve } };
+  const server = controlServer(kernel, config);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(done => server.close(done)));
+  const send = (path, body) => fetch(`http://127.0.0.1:${server.address().port}/v1/wechat/${path}`, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + config.token, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const sample = { projectId: 'garden', accountId, publishedOn };
+  assert.equal((await send('read', sample)).status, 403);
+  assert.equal(calls.length, 0);
+  const { version } = kernel.status('owner')[0];
+  assert.equal((await send('setup', { projectId: 'garden', accountId, expectedVersion: version })).status, 200);
+  assert.equal(config.wechat, undefined);
+  assert.equal((await (await send('read', sample)).json()).status, 'recorded');
+  assert.deepEqual(calls, [
+    ['/cgi-bin/stable_token', null, { grant_type: 'client_credential', appid: accountId, secret: hostSecret }],
+    ['/datacube/getarticletotaldetail', 'fixture-short-token', { begin_date: publishedOn, end_date: publishedOn }],
+  ]);
+  assert.equal(kernel.wechatReads('owner', 0)[0].snapshot.articles[0].days[0].readUsers, 23);
+  assert.ok(!JSON.stringify(kernel.wechatReads('owner', 0)).includes(hostSecret));
+  const mismatch = await resolve('garden', 'wxdeadbeefdeadbeef').read(publishedOn, now);
+  assert.equal(mismatch.reason, 'wechat_host_account_mismatch');
+  assert.equal(calls.length, 2);
+  assert.equal(command('ScheduleWechatBackfill', { backfillId: 'stats-test', accountId, beginOn: publishedOn, endOn: publishedOn }).verdict, 'allow');
+  hostSelected = false;
+  assert.equal(await kernel.synchronizeWechat('owner', resolve, new AbortController().signal), false);
+  assert.equal(calls.length, 2);
+  hostSelected = true;
+  assert.equal(await kernel.synchronizeWechat('owner', resolve, new AbortController().signal), true);
+  assert.equal(kernel.wechatBackfills('owner', 0)[0].state, 'completed');
+});
 
 test('the authorized WeChat reader preserves cumulative windows, zero and unknown, and fences revocation', async t => {
   const storage = await Storage.open(':memory:');

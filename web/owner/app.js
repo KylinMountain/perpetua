@@ -72,6 +72,8 @@ const reasons = {
   secretary_action_unavailable: '这条提案已失效，请查看最新状态。',
   notification_not_retryable: '这条通知已在投递或不能重试，请刷新后查看。',
   wechat_reader_busy: '正在读取公众号数据，请稍后重试。',
+  wechat_app_id_required: '请填写发布主机上配置的公众号 AppID。',
+  wechat_publish_host_required: '请先为项目选择公众号发布主机。',
   wechat_account_already_configured: '本机服务已配置另一个公众号。切换账号需先重启服务。',
   wechat_account_scope_conflict: '这个公众号已授权给另一个项目。',
 };
@@ -2981,6 +2983,7 @@ function renderSettings() {
   const wechatProject = byId('wechat-project').value;
   projectOptions('wechat-project', available);
   if (wechatProject !== byId('wechat-project').value) byId('wechat-project').onchange();
+  renderWechatReadSetup();
   const sources = snapshot.discovery?.projects.flatMap(project => project.sources) ?? [];
   const roster = snapshot.agents;
   fill('agent-status', Object.entries(agents).map(([id, name]) => {
@@ -3897,18 +3900,31 @@ bindForm('feishu-app-form', async () => {
 });
 byId('feishu-unbind').onclick = () => approve('解绑飞书？秘书不再从飞书收发消息。', () => feishuAction('/v1/channels/feishu/unbind'));
 
+function renderWechatReadSetup() {
+  const projectId = byId('wechat-project').value;
+  const host = snapshot.operations?.publishHosts?.find(item => item.projectId === projectId)?.host;
+  byId('wechat-account-label').textContent = host ? '公众号 AppID' : '公众号账号标识';
+  byId('wechat-secret-field').hidden = Boolean(host);
+  byId('wechat-secret').required = !host;
+  byId('wechat-setup-note').textContent = host ? '经 ' + host + ' 读取统计，沿用主机上的公众号凭据。'
+    : '项目还没选发布主机。此处可临时填写 Access Token，服务重启或令牌过期后需重填。';
+  return Boolean(host);
+}
+
 byId('wechat-project').onchange = () => {
   byId('wechat-account').value = '';
   byId('wechat-secret').value = '';
+  renderWechatReadSetup();
 };
 
 bindForm('wechat-setup', async () => {
   const project = projects().find(project => project.id === byId('wechat-project').value);
   if (!project) return;
-  const accountId = byId('wechat-account').value.trim(), accessToken = byId('wechat-secret').value.trim();
+  const accountId = byId('wechat-account').value.trim();
+  const accessToken = renderWechatReadSetup() ? undefined : byId('wechat-secret').value.trim();
   byId('wechat-secret').value = '';
   approve('授权「' + project.title + '」只读接入公众号 ' + accountId + '？', () => post('/v1/wechat/setup', {
-    projectId: project.id, expectedVersion: project.version, accountId, accessToken,
+    projectId: project.id, expectedVersion: project.version, accountId, ...(accessToken ? { accessToken } : {}),
   }));
 });
 

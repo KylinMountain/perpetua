@@ -8,7 +8,8 @@ HTML references, then runs:  python3 wechat_publish.py <directory>
 Credentials never leave this host. They are read from the environment or from
 ~/.perpetua/wechat.env (WECHAT_APP_ID=..., WECHAT_APP_SECRET=...; keep it chmod 600).
 
-It only creates a draft. Mass-sending stays a manual step in the WeChat admin page.
+It only creates a draft, or updates the draft named in an optional update.json (the same media id, new content).
+Mass-sending stays a manual step in the WeChat admin page.
 Prints one JSON line: {"mediaId": ..., "images": n} on success, {"error": ...} on failure.
 Standard library only.
 """
@@ -18,6 +19,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -29,7 +31,9 @@ URL_ALLOWANCE = 140  # a mmbiz.qpic.cn image URL is about this long
 
 
 class PublishError(Exception):
-    pass
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 def credentials():
@@ -49,8 +53,8 @@ def credentials():
     return app_id, secret
 
 
-def call(path, body=None, files=None):
-    url = API + path
+def call(path, body=None, files=None, limit=None):
+    url = urllib.parse.urljoin(API, path)
     if files:
         boundary = uuid.uuid4().hex
         parts = []
@@ -67,17 +71,40 @@ def call(path, body=None, files=None):
     request = urllib.request.Request(url, data=payload, headers=headers, method='POST')
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            result = json.loads(response.read().decode('utf-8'))
+            data = response.read() if limit is None else response.read(limit + 1)
+            if limit is not None and len(data) > limit:
+                raise PublishError('wechat_response_too_large')
+            result = json.loads(data.decode('utf-8'))
     except urllib.error.URLError as error:
         raise PublishError('连不上公众号接口：%s' % error)
     if result.get('errcode'):
-        raise PublishError('公众号接口 %s 返回 %s：%s' % (path.split('?')[0], result.get('errcode'), result.get('errmsg')))
+        raise PublishError('公众号接口 %s 返回 %s：%s' % (path.split('?')[0], result.get('errcode'), result.get('errmsg')),
+                           result.get('errcode'))
     return result
 
 
 def token(app_id, secret):
     # stable_token does not invalidate tokens other tools on the same account already hold.
     return call('stable_token', {'grant_type': 'client_credential', 'appid': app_id, 'secret': secret})['access_token']
+
+
+def read_stats(account, day):
+    try:
+        app_id, secret = credentials()
+        if account != app_id:
+            return {'hostError': 'wechat_host_account_mismatch'}
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
+            return {'hostError': 'wechat_read_date_invalid'}
+        access = token(app_id, secret)
+        query = urllib.parse.urlencode({'access_token': access})
+        return call('../datacube/getarticletotaldetail?' + query,
+                    {'begin_date': day, 'end_date': day}, limit=2 * 1024 * 1024)
+    except PublishError as error:
+        if isinstance(error.code, int):
+            return {'errcode': error.code}
+        return {'hostError': 'wechat_host_request_failed'}
+    except (OSError, KeyError, ValueError):
+        return {'hostError': 'wechat_host_request_failed'}
 
 
 def read(directory, name):
@@ -90,9 +117,22 @@ def read(directory, name):
         return handle.read()
 
 
+# The API rejects an unrecognized media ID with 40007. Other errors leave the draft alone.
+INVALID_MEDIA_ID = 40007
+
+
+def update_media_id(directory):
+    path = os.path.join(directory, 'update.json')
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding='utf-8') as handle:
+        return json.load(handle).get('mediaId') or None
+
+
 def publish(directory):
     with open(os.path.join(directory, 'article.json'), encoding='utf-8') as handle:
         article = json.load(handle)
+    replace = update_media_id(directory)
     with open(os.path.join(directory, 'final.wx.html'), encoding='utf-8') as handle:
         html = handle.read()
     occurrences = [source for source in re.findall(r'<img\b[^>]*?\bsrc\s*=\s*["\']([^"\']+)["\']', html, flags=re.I)
@@ -130,11 +170,22 @@ def publish(directory):
         'need_open_comment': 0,
         'only_fans_can_comment': 0,
     }
+    if replace:
+        # Updating in place keeps the draft box entry and its media id: a rewritten article is not a second draft.
+        try:
+            call('draft/update?access_token=' + access, {'media_id': replace, 'index': 0, 'articles': draft})
+            return {'mediaId': replace, 'images': len(uploaded), 'updated': True}
+        except PublishError as error:
+            if error.code != INVALID_MEDIA_ID:
+                raise
     result = call('draft/add?access_token=' + access, {'articles': [draft]})
-    return {'mediaId': result['media_id'], 'images': len(uploaded)}
+    return {'mediaId': result['media_id'], 'images': len(uploaded), **({'updated': False} if replace else {})}
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == '--read-stats':
+        print(json.dumps(read_stats(sys.argv[2], sys.argv[3]), ensure_ascii=False, separators=(',', ':')))
+        return 0
     if len(sys.argv) != 2:
         print(json.dumps({'error': 'usage: wechat_publish.py <directory>'}))
         return 2

@@ -27,8 +27,8 @@ import { dshRequestMandate, eligibleWorkRequests, projectWorkRequests, proposeWo
 import { feedbackReceipts, pendingSupportReviews, recordCustomerFeedback, reviewCustomerFeedback } from './customer-feedback.js';
 import { ownerMessageReceipt, ownerMessages, recordOwnerMessage } from './owner-messages.js';
 import { diagnosePublicationReach, publicationReachReports, recordPublicationEngagement } from './publication-reach.js';
-import { saveWechatRead, validWechatReadDate, wechatGrant, wechatReadHistory } from './wechat-article-reader.js';
-import type { WechatReadGrant, WechatReader, WechatReadResult } from './wechat-article-reader.js';
+import { resolveWechatReader, saveWechatRead, validWechatReadDate, wechatGrant, wechatReadHistory } from './wechat-article-reader.js';
+import type { WechatReadGrant, WechatReader, WechatReaderFor, WechatReadResult } from './wechat-article-reader.js';
 import { cancelWechatBackfillsForGrant, claimWechatBackfill, finishWechatBackfill, scheduleWechatBackfill,
   wechatBackfillHistory } from './wechat-backfill.js';
 import { diagnoseWechatReach, wechatReachReports } from './wechat-reach.js';
@@ -1780,17 +1780,18 @@ export class Governance {
     return this.project(scope)?.version === expectedVersion && !!wechatGrant(this.storage.db, scope, accountId);
   }
 
-  async readWechatArticles(ownerId: string, raw: unknown, adapter?: WechatReader) {
+  async readWechatArticles(ownerId: string, raw: unknown, configured?: WechatReader | WechatReaderFor, signal?: AbortSignal) {
     const request = wechatReadRequestSchema.parse(raw);
     const { accountId, publishedOn } = request;
     const scope = { ownerId, projectId: request.projectId };
     const db = this.storage.db;
     const grant = wechatGrant(db, scope, accountId);
     if (!grant) return { status: 'denied' as const, reason: 'wechat_read_not_granted' };
-    if (adapter?.accountId !== accountId) return { status: 'unavailable' as const, reason: 'wechat_adapter_not_configured' };
+    const adapter = resolveWechatReader(configured, scope.projectId, accountId);
+    if (!adapter) return { status: 'unavailable' as const, reason: 'wechat_adapter_not_configured' };
     const now = this.clock.now();
     if (!validWechatReadDate(publishedOn, now)) return { status: 'invalid' as const, reason: 'wechat_read_date_invalid' };
-    const result = await adapter.read(publishedOn, now);
+    const result = await adapter.read(publishedOn, now, signal);
     return this.storage.transaction(() => {
       if (wechatGrant(db, scope, accountId)?.version !== grant.version) {
         return { status: 'denied' as const, reason: 'wechat_read_grant_changed' };
@@ -1807,11 +1808,13 @@ export class Governance {
     return { status: receipt.changed ? 'recorded' as const : 'duplicate' as const, sequence: receipt.sequence, revision: receipt.revision };
   }
 
-  async synchronizeWechat(ownerId: string, reader: WechatReader, stopping: AbortSignal): Promise<boolean> {
+  async synchronizeWechat(ownerId: string, configured: WechatReader | WechatReaderFor, stopping: AbortSignal): Promise<boolean> {
     if (stopping.aborted) return false;
     const db = this.storage.db;
-    const claim = this.storage.transaction(() => claimWechatBackfill(db, ownerId, reader.accountId, this.clock.now()));
+    const claim = this.storage.transaction(() => claimWechatBackfill(db, ownerId, this.clock.now(),
+      (projectId, accountId) => Boolean(resolveWechatReader(configured, projectId, accountId))));
     if (!claim) return false;
+    const reader = resolveWechatReader(configured, claim.projectId, claim.accountId)!;
     const result = await reader.read(claim.publishedOn, this.clock.now(), stopping);
     if (stopping.aborted) return true;
     this.storage.transaction(() => {

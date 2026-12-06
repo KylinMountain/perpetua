@@ -1820,6 +1820,18 @@ const migrations = [
     created_at INTEGER NOT NULL, PRIMARY KEY(owner_id,draft_id)
   ) STRICT;
   `,
+  // Which revision of the draft the 草稿箱 entry holds: an upload is not a publication, so a revised version replaces
+  // the same draft. Without it the 汇报 could not say which version it covered.
+  `
+  ALTER TABLE operations_publications ADD COLUMN uploaded_revision INTEGER CHECK(uploaded_revision IS NULL OR uploaded_revision>=0);
+  ALTER TABLE operations_publications ADD COLUMN replaced_revision INTEGER CHECK(replaced_revision IS NULL OR replaced_revision>=0);
+  ALTER TABLE operations_publications ADD COLUMN uploaded_report_id TEXT;
+  ALTER TABLE operations_publications ADD COLUMN uploaded_at INTEGER;
+  UPDATE operations_publications AS p SET uploaded_report_id=report_id,uploaded_at=finished_at,
+    uploaded_revision=coalesce((SELECT j.revision FROM operations_draft_jobs j
+      WHERE j.owner_id=p.owner_id AND j.draft_id=p.draft_id),0)
+    WHERE state='published' AND media_id IS NOT NULL;
+  `,
 ];
 
 export class Storage {

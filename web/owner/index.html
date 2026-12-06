@@ -372,10 +372,10 @@
             <p class="empty" id="wechat-empty">暂无可授权的项目。</p>
             <form id="wechat-setup" method="post" hidden>
               <h3>公众号只读接入</h3>
-              <p class="muted">令牌保存在本机服务内存中，服务重启或令牌过期后需重新填写。</p>
+              <p class="muted" id="wechat-setup-note"></p>
               <label>授权项目 <select id="wechat-project" required></select></label>
-              <label>公众号账号标识 <input id="wechat-account" required autocomplete="off" spellcheck="false"></label>
-              <label>Access Token <input id="wechat-secret" type="password" required autocomplete="off" spellcheck="false"></label>
+              <label><span id="wechat-account-label">公众号账号标识</span> <input id="wechat-account" required autocomplete="off" spellcheck="false"></label>
+              <label id="wechat-secret-field">Access Token <input id="wechat-secret" type="password" required autocomplete="off" spellcheck="false"></label>
               <button>保存并授权读取</button>
             </form>
           </section>

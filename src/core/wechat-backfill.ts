@@ -21,21 +21,28 @@ export function scheduleWechatBackfill(db: DatabaseSync, scope: ProjectScope, sc
   return stored.changes ? undefined : 'wechat_backfill_exists';
 }
 
-export function claimWechatBackfill(db: DatabaseSync, ownerId: string, accountId: string, now: number): WechatBackfillClaim | undefined {
-  const row = db.prepare(`SELECT q.owner_id AS ownerId,q.project_id AS projectId,q.id AS backfillId,q.account_id AS accountId,
+export function claimWechatBackfill(db: DatabaseSync, ownerId: string, now: number,
+  canRead: (projectId: string, accountId: string) => boolean): WechatBackfillClaim | undefined {
+  const rows = db.prepare(`SELECT q.owner_id AS ownerId,q.project_id AS projectId,q.id AS backfillId,q.account_id AS accountId,
       q.grant_version AS version,q.next_on AS publishedOn,q.end_on AS endOn,q.attempts
     FROM wechat_read_backfills q JOIN wechat_article_read_grants g ON g.owner_id=q.owner_id AND g.project_id=q.project_id
       AND g.account_id=q.account_id AND g.version=q.grant_version AND g.revoked_at IS NULL
     JOIN projects p ON p.owner_id=q.owner_id AND p.id=q.project_id AND p.state IN ('active','paused')
-    WHERE q.owner_id=? AND q.account_id=? AND q.state='pending' AND q.due_at<=?
+    WHERE q.owner_id=? AND q.state='pending' AND q.due_at<=?
       AND (q.claim_expires_at IS NULL OR q.claim_expires_at<=?)
       AND NOT EXISTS (SELECT 1 FROM wechat_read_backfills active WHERE active.owner_id=q.owner_id AND active.account_id=q.account_id
         AND active.claim_expires_at>?)
-    ORDER BY q.due_at,q.sequence LIMIT 1`).get(ownerId, accountId, now, now, now) as Omit<WechatBackfillClaim, 'token'> | undefined;
+    ORDER BY q.due_at,q.sequence`).iterate(ownerId, now, now, now);
+  let row: Omit<WechatBackfillClaim, 'token'> | undefined;
+  for (const candidate of rows) {
+    if (!canRead(String(candidate.projectId), String(candidate.accountId))) continue;
+    row = candidate as Omit<WechatBackfillClaim, 'token'>;
+    break;
+  }
   if (!row) return;
   const token = randomUUID();
   db.prepare(`UPDATE wechat_read_backfills SET claim_token=?,claim_expires_at=? WHERE owner_id=? AND project_id=? AND id=?`)
-    .run(token, timeAfter(now, 30_000), ownerId, row.projectId, row.backfillId);
+    .run(token, timeAfter(now, 60_000), ownerId, row.projectId, row.backfillId);
   return { ...row, token };
 }
 
