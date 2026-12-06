@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { id } from './domain.js';
 import type { Governance } from './governance.js';
 import { decimalHalf, twiceMedian } from './publication-reach.js';
-import { wechatGrant, type WechatReader, type WechatSnapshot, validWechatReadDate } from './wechat-article-reader.js';
+import { resolveWechatReader, wechatGrant, type WechatReader, type WechatReaderFor, type WechatSnapshot, validWechatReadDate } from './wechat-article-reader.js';
 
 const articleId = z.string().regex(/^\d{1,24}_\d{1,8}$/);
 const subject = z.strictObject({ projectId: id, draftId: id, accountId: id, articleId });
@@ -163,19 +163,21 @@ export class ArticleFollowup {
     return key+'-'+row.state;
   }
 
-  async due(reader?: WechatReader) {
+  async due(configured?: WechatReader | WechatReaderFor, signal?: AbortSignal) {
     const row = this.db.prepare('SELECT ' + fields + from + ` WHERE l.owner_id=? AND w.due_at<=? AND w.state='pending' AND (w.requested_at IS NULL OR w.requested_at<=?)
       ORDER BY w.due_at LIMIT 1`).get(this.owner,this.now(),this.now()-hour) as Window | undefined;
     if (!row) return false;
     const scope = { ownerId:this.owner, projectId:row.project_id };
     const date = localDate(row.published_at);
+    const reader = resolveWechatReader(configured, row.project_id, row.account_id);
     const aligned = (row.due_at + 8 * hour) % day === 0;
     const canRead=Boolean(aligned && reader && reader.accountId === row.account_id && wechatGrant(this.db,scope,row.account_id) && validWechatReadDate(date,this.now()));
     const operator=this.operator?.(row.project_id,row.draft_id,row.hours,canRead ? 'wechat-reader' : 'article-followup');
     if ((this.operator && !operator) || (operator && !operator.current())) return false;
     if (aligned && reader && reader.accountId === row.account_id && wechatGrant(this.db,scope,row.account_id) && validWechatReadDate(date,this.now())) {
       operator?.record();
-      const result = await this.governance.readWechatArticles(this.owner,{ projectId:row.project_id,accountId:row.account_id,publishedOn:date },reader);
+      const result = await this.governance.readWechatArticles(this.owner,{ projectId:row.project_id,accountId:row.account_id,publishedOn:date },reader,signal);
+      if (signal?.aborted) return false;
       if (operator && !operator.current()) return false;
       if ((result.status === 'recorded' || result.status === 'duplicate') && wechatGrant(this.db,scope,row.account_id)) {
         const statDate = row.stat_date ?? localDate(row.due_at - 1);

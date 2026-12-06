@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -52,8 +53,8 @@ def credentials():
     return app_id, secret
 
 
-def call(path, body=None, files=None):
-    url = API + path
+def call(path, body=None, files=None, limit=None):
+    url = urllib.parse.urljoin(API, path)
     if files:
         boundary = uuid.uuid4().hex
         parts = []
@@ -70,7 +71,10 @@ def call(path, body=None, files=None):
     request = urllib.request.Request(url, data=payload, headers=headers, method='POST')
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            result = json.loads(response.read().decode('utf-8'))
+            data = response.read() if limit is None else response.read(limit + 1)
+            if limit is not None and len(data) > limit:
+                raise PublishError('wechat_response_too_large')
+            result = json.loads(data.decode('utf-8'))
     except urllib.error.URLError as error:
         raise PublishError('连不上公众号接口：%s' % error)
     if result.get('errcode'):
@@ -82,6 +86,25 @@ def call(path, body=None, files=None):
 def token(app_id, secret):
     # stable_token does not invalidate tokens other tools on the same account already hold.
     return call('stable_token', {'grant_type': 'client_credential', 'appid': app_id, 'secret': secret})['access_token']
+
+
+def read_stats(account, day):
+    try:
+        app_id, secret = credentials()
+        if account != app_id:
+            return {'hostError': 'wechat_host_account_mismatch'}
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
+            return {'hostError': 'wechat_read_date_invalid'}
+        access = token(app_id, secret)
+        query = urllib.parse.urlencode({'access_token': access})
+        return call('../datacube/getarticletotaldetail?' + query,
+                    {'begin_date': day, 'end_date': day}, limit=2 * 1024 * 1024)
+    except PublishError as error:
+        if isinstance(error.code, int):
+            return {'errcode': error.code}
+        return {'hostError': 'wechat_host_request_failed'}
+    except (OSError, KeyError, ValueError):
+        return {'hostError': 'wechat_host_request_failed'}
 
 
 def read(directory, name):
@@ -160,6 +183,9 @@ def publish(directory):
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == '--read-stats':
+        print(json.dumps(read_stats(sys.argv[2], sys.argv[3]), ensure_ascii=False, separators=(',', ':')))
+        return 0
     if len(sys.argv) != 2:
         print(json.dumps({'error': 'usage: wechat_publish.py <directory>'}))
         return 2

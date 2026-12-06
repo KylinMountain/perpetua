@@ -322,6 +322,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       ...(process.platform === 'darwin' ? { pickFolder } : {}),
       workspaces:workspaceRegistry,
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
+    const statsReader = (projectId: string, accountId: string) => operations.wechatStatsReader(projectId, accountId)
+      ?? (control.wechat?.accountId === accountId ? control.wechat : undefined);
     server = controlServer(governance, control);
     // The desktop daemon keeps one fixed address so local integrations can find it; say which process blocked it.
     const bound = once(server, 'listening');
@@ -349,10 +351,10 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       indexedAt = Date.now();
       return governance.departmentTransaction(() => ticketIndex.indexDepartmentRecords()) > 0;
     });
-    observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
+    observers.push(signal => governance.synchronizeWechat(ownerId, statsReader, signal));
     observers.push(signal => exploration.tick(signal), signal => operations.runDueRounds(signal),
       signal => operations.runRequestedRounds(signal), signal => operations.writeChosenDrafts(signal),
-      signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
+      signal => operations.publishApproved(signal), signal => operations.followup.due(statsReader, signal), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
       signal => secretary.answerNext(signal), () => secretary.relayNext(), () => secretary.speakNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext(), () => channels!.deliverNext());
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
@@ -612,7 +614,7 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
       throw new Error('Unknown employee command. Run perpetua employee --help.');
   }
   const response = await fetch(`http://127.0.0.1:${port}/v1/${route}`, { ...request,
-    signal: AbortSignal.timeout(action === 'wechat-topics' ? 11 * 60_000 : action === 'wechat-read' ? 12_000 : action.endsWith('-projects') ? 30_000 : 10_000) });
+    signal: AbortSignal.timeout(action === 'wechat-topics' ? 11 * 60_000 : action === 'wechat-read' ? 50_000 : action.endsWith('-projects') ? 30_000 : 10_000) });
   const result = await response.json();
   print(result);
   if (!response.ok || result.verdict === 'deny' || result.decision?.verdict === 'deny') process.exitCode = 1;

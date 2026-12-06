@@ -21,7 +21,7 @@
 
 source 标识包含 IntegrationInstance。一次被接受的收件可按各项目独立授权生成多条 Observation，收件、授予范围内的全部投影与游标同事务提交。重投不得重新推导已处理范围。需要用历史事实支持新项目时，走显式回填命令并重新校验授权。
 
-微信公众号只读统计由 daemon 通过 `PERPETUA_WECHAT_ACCOUNT_ID` 和 `PERPETUA_WECHAT_ACCESS_TOKEN` 配置。Owner 用 `GrantWechatArticleRead` 将 `accountId` 绑定到项目，`RevokeWechatArticleRead` 结束采集授权。`perpetua employee wechat-read FILE` 接收 `projectId`、`accountId`、`publishedOn`（北京时间的发布日期），通过官方接口读取这一日发布的图文及其累计统计。`wechat-reads [AFTER_SEQUENCE]` 返回版本化文章清单与证据摘要。无凭据、接口错误、延迟和缺失读数分别处理。凭据只配置到 daemon。[官方图文发表总数据](https://developers.weixin.qq.com/doc/subscription/api/wedata/news/api_getarticletotaldetail.html)
+微信公众号只读统计可以复用项目的发布主机。在「设置 → 渠道账号 → 公众号只读接入」选择项目，使用发布主机上配置的 AppID 授权。手动查询、历史回填及阅读复盘都经该主机请求微信。主机从 `~/.perpetua/wechat.env` 读取凭据，每次查询取得可用的稳定令牌，本机只收到统计响应。`GrantWechatArticleRead` 将账号绑定到项目，`RevokeWechatArticleRead` 结束采集授权。`perpetua employee wechat-read FILE` 接收 `projectId`、`accountId`、`publishedOn`（北京时间的发布日期）。`wechat-reads [AFTER_SEQUENCE]` 返回版本化文章清单与证据摘要。项目未配置发布主机时，仍可由 daemon 用 `PERPETUA_WECHAT_ACCOUNT_ID` 和 `PERPETUA_WECHAT_ACCESS_TOKEN` 直连，或者在设置页临时填写令牌。[官方图文发表总数据](https://developers.weixin.qq.com/doc/subscription/api/wedata/news/api_getarticletotaldetail.html)
 
 桌面 Owner 工作台连接本机 Employee 后，选择已激活的项目，在「公众号只读接入」中填写账号标识和 Access Token，点击「保存并授权读取」。设置接口 `POST /v1/wechat/setup` 需要 Owner 控制令牌和项目当前版本。保存时在本机建立读取配置，返回项目与账号标识。凭据仅保存在守护进程内存，服务重启或令牌过期后可在同一入口重填。已有项目授权沿用原版本，排队补拉可继续使用更新后的令牌。
 

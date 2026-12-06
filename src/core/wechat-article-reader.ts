@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
 import type { ProjectScope } from './domain.js';
+import { publishScript } from './wechat-publish.js';
 
 const dayMs = 86_400_000;
 const responseLimit = 2 * 1024 * 1024;
@@ -24,6 +27,10 @@ export type WechatReadResult = { status: 'observed'; sourceDigest: string; snaps
   | { status: 'unavailable'; reason: string; providerCode?: number };
 export type WechatReader = { accountId: string; readonly busy?: boolean;
   read: (publishedOn: string, now: number, stopping?: AbortSignal) => Promise<WechatReadResult> };
+export type WechatReaderFor = (projectId: string, accountId: string) => WechatReader | undefined;
+export const resolveWechatReader = (configured: WechatReader | WechatReaderFor | undefined, projectId: string, accountId: string) =>
+  typeof configured === 'function' ? configured(projectId, accountId) : configured?.accountId === accountId ? configured : undefined;
+export const wechatAppId = z.string().regex(/^wx[a-zA-Z0-9]{16}$/);
 export type WechatReadGrant = ProjectScope & { accountId: string; publishedOn: string; version: number };
 
 export function validWechatReadDate(publishedOn: string, now: number): boolean {
@@ -43,18 +50,40 @@ function articleUrl(raw?: string): string | null {
 export function wechatReader(accountId: string, token: string, fetcher = fetch): WechatReader {
   id.parse(accountId);
   if (!/^[A-Za-z0-9._-]{1,2048}$/.test(token)) throw new Error('Invalid WeChat access token format');
+  const url = new URL('https://api.weixin.qq.com/datacube/getarticletotaldetail');
+  url.searchParams.set('access_token', token);
+  return createReader(accountId, (day, signal) => fetcher(url, { method: 'POST', redirect: 'error', signal,
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ begin_date: day, end_date: day }) }));
+}
+
+export function wechatReaderOnHost(accountId: string, host: string, stillCurrent: () => boolean, ssh = 'ssh'): WechatReader {
+  wechatAppId.parse(accountId);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(host)) throw new Error('Invalid WeChat host alias');
+  return createReader(accountId, async (day, signal) => {
+    const script = await readFile(publishScript);
+    if (!stillCurrent()) return Response.json({ hostError: 'wechat_host_changed' });
+    const body = await new Promise<string>((resolve, reject) => {
+      const process = execFile(ssh, ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '--', host,
+        'python3', '-', '--read-stats', accountId, day], { signal, maxBuffer: responseLimit },
+        (error, stdout) => error ? reject(error) : resolve(stdout));
+      process.stdin?.on('error', () => {});
+      process.stdin?.end(script);
+    });
+    return stillCurrent() ? new Response(body) : Response.json({ hostError: 'wechat_host_changed' });
+  }, 45_000);
+}
+
+function createReader(accountId: string, request: (publishedOn: string, signal: AbortSignal) => Promise<Response>,
+  timeoutMs = 10_000): WechatReader {
   let reading = false;
   return { accountId, get busy() { return reading; }, async read(publishedOn, now, stopping) {
     if (!validWechatReadDate(publishedOn, now)) return { status: 'unavailable', reason: 'wechat_read_date_invalid' };
     if (reading) return { status: 'unavailable', reason: 'wechat_reader_busy' };
-    const url = new URL('https://api.weixin.qq.com/datacube/getarticletotaldetail');
-    url.searchParams.set('access_token', token);
     reading = true;
     try {
-      const timeout = AbortSignal.timeout(10_000);
+      const timeout = AbortSignal.timeout(timeoutMs);
       const signal = stopping ? AbortSignal.any([stopping, timeout]) : timeout;
-      const response = await fetcher(url, { method: 'POST', redirect: 'error', signal,
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ begin_date: publishedOn, end_date: publishedOn }) });
+      const response = await request(publishedOn, signal);
       if (!response.ok || !response.body) {
         await response.body?.cancel();
         return { status: 'unavailable', reason: 'wechat_http_error' };
@@ -68,6 +97,9 @@ export function wechatReader(accountId: string, token: string, fetcher = fetch):
       }
       const bytes = Buffer.concat(chunks);
       const raw: unknown = JSON.parse(bytes.toString('utf8'));
+      const hostError = z.object({ hostError: z.enum(['wechat_host_account_mismatch', 'wechat_host_changed',
+        'wechat_read_date_invalid', 'wechat_host_request_failed']) }).safeParse(raw);
+      if (hostError.success) return { status: 'unavailable', reason: hostError.data.hostError };
       const error = z.object({ errcode: z.number().int() }).safeParse(raw);
       if (error.success && error.data.errcode !== 0) {
         return { status: 'unavailable', reason: 'wechat_provider_error', providerCode: error.data.errcode };

@@ -14,7 +14,7 @@ import { serveOwnerDashboard } from './owner-dashboard.js';
 import { discoveredProjects, discoveryTools, importCommandId } from './project-discovery.js';
 import type { Discovery } from './project-discovery.js';
 import type { WechatReader } from './wechat-article-reader.js';
-import { wechatReader } from './wechat-article-reader.js';
+import { wechatAppId, wechatReader } from './wechat-article-reader.js';
 import type { AgentRoster } from './agents.js';
 import type { HostRegistry } from './hosts.js';
 import type { SecretaryAgent } from './secretary-agent.js';
@@ -237,21 +237,30 @@ export function controlServer(governance: Governance, config: {
         return json(response, result.status === 'denied' ? 409 : 200, result);
       }
       if (request.method === 'POST' && url.pathname === '/v1/wechat/read') {
-        const result = await governance.readWechatArticles(config.ownerId, await body(request), config.wechat);
+        const result = await governance.readWechatArticles(config.ownerId, await body(request),
+          (projectId, accountId) => config.operations?.wechatStatsReader(projectId, accountId)
+            ?? (config.wechat?.accountId === accountId ? config.wechat : undefined));
         return json(response, result.status === 'denied' ? 403 : result.status === 'invalid' ? 400 : result.status === 'unavailable' ? 502 : 200, result);
       }
       if (request.method === 'POST' && url.pathname === '/v1/wechat/setup') {
         const data = z.strictObject({ projectId: id, expectedVersion: z.number().int().positive(), accountId: id,
-          accessToken: z.string().regex(/^[A-Za-z0-9._-]{1,2048}$/) }).parse(await body(request));
-        if (config.wechat && config.wechat.accountId !== data.accountId) return json(response, 409, { error: 'wechat_account_already_configured' });
-        if (config.wechat?.busy) return json(response, 409, { error: 'wechat_reader_busy' });
-        const reader = wechatReader(data.accountId, data.accessToken);
+          accessToken: z.string().regex(/^[A-Za-z0-9._-]{1,2048}$/).optional() }).parse(await body(request));
+        let reader: WechatReader | undefined;
+        if (data.accessToken) {
+          if (config.wechat && config.wechat.accountId !== data.accountId) return json(response, 409, { error: 'wechat_account_already_configured' });
+          if (config.wechat?.busy) return json(response, 409, { error: 'wechat_reader_busy' });
+          reader = wechatReader(data.accountId, data.accessToken);
+        } else {
+          if (!wechatAppId.safeParse(data.accountId).success) return json(response, 400, { error: 'wechat_app_id_required' });
+          if (!config.operations?.wechatStatsReader(data.projectId, data.accountId))
+            return json(response, 409, { error: 'wechat_publish_host_required' });
+        }
         if (!governance.hasWechatGrant(config.ownerId, data.projectId, data.accountId, data.expectedVersion)) {
           const decision = governance.command(config.ownerId, { type: 'GrantWechatArticleRead', version: 1, commandId: randomUUID(),
             projectId: data.projectId, expectedVersion: data.expectedVersion, payload: { accountId: data.accountId } });
           if (decision.verdict !== 'allow') return json(response, 409, { error: decision.reason });
         }
-        config.wechat = reader;
+        if (reader) config.wechat = reader;
         return json(response, 200, { accountId: data.accountId, projectId: data.projectId });
       }
       if (request.method === 'POST' && url.pathname === '/v1/folder-picker') {

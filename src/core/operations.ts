@@ -2,6 +2,7 @@ import { engineeringArtifactDigest, engineeringArtifactDigestSync } from './engi
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { TicketIndex } from './tickets.js';
 import { ArticleFollowup } from './article-followup.js';
+import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1123,6 +1124,12 @@ export class Operations {
     const row = this.db.prepare(`SELECT p.host,COALESCE(h.label,p.host) AS label FROM operations_publish_hosts p
       JOIN hosts h ON h.owner_id=p.owner_id AND h.alias=p.host WHERE p.owner_id=? AND p.project_id=?`).get(this.ownerId, projectId);
     return row ? { alias: String(row.host), label: String(row.label) } : undefined;
+  }
+
+  wechatStatsReader(projectId: string, accountId: string) {
+    if (!wechatAppId.safeParse(accountId).success) return undefined;
+    const host = this.publishHost(projectId);
+    if (host) return wechatReaderOnHost(accountId, host.alias, () => this.publishHost(projectId)?.alias === host.alias);
   }
 
   // Runs the Owner's answer to a "push to the draft box?" decision: hold it, or publish it on the project's publish host.
