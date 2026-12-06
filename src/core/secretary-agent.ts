@@ -4,14 +4,15 @@ import { ownerNoteLimit, type Operations } from './operations.js';
 import type { IdeaExploration } from './idea-exploration.js';
 import { SecretaryPresentations, presentationDigest, type Presentation } from './secretary-presentations.js';
 import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { connectDshDesktop } from './dsh-desktop.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionReceipt } from './workspace-registry.js';
 import type { Governance } from './governance.js';
@@ -40,6 +41,10 @@ export type SecretaryAgentConfig = {
   workspace: string;
   discover?: () => Promise<DiscoveredWorkspace[]>;
   turn?: SecretaryTurn;
+  /** Whether a native session is still running a turn; undefined when its backend cannot say. Test seam. */
+  sessionRunning?: (backend: string, nativeSessionId: string) => Promise<boolean | undefined>;
+  /** When the process with this pid started, or undefined when there is none; tests inject it instead of real pids. */
+  processStart?: (pid: number) => string | undefined;
   notify?: Notify;
   notificationsEnabled?: () => boolean;
   now?: () => number;
@@ -107,6 +112,23 @@ function toolIntent(args: string[]) {
 const dayMs = 86_400_000;
 const briefWindowMs = 12 * 3_600_000;
 const turnTimeoutMs = 8 * 60_000;
+// Longer than any secretary turn may run, so a CLI turn of ours still unaccounted for after this has certainly stopped.
+const stuckTurnMs = 10 * 60_000;
+// A pid alone is not an identity: after a reboot or pid reuse it may name another process. Its start time tells them apart.
+function processStart(pid:number):string|undefined {
+  try { return execFileSync('ps',['-o','lstart=','-p',String(pid)],{encoding:'utf8',timeout:5_000}).trim() || undefined; }
+  catch { return undefined; }
+}
+// Asking DSH whether a turn still runs never holds the secretary up: a stalled app counts as "cannot tell".
+const sessionProbeMs = 5_000;
+const dshSessionRunning = async (backend: string, nativeSessionId: string) => {
+  if (backend !== 'dsh') return undefined;
+  const ask = (async () => {
+    const desktop = await connectDshDesktop({}).catch(() => undefined);
+    return desktop?.running(nativeSessionId).catch(() => undefined);
+  })();
+  return Promise.race([ask, new Promise<undefined>(resolve => { (setTimeout(resolve, sessionProbeMs) as unknown as { unref?: () => void }).unref?.(); })]);
+};
 const discoveryFreshMs = 5 * 60_000;
 // A proposal is confirmed against the state it was made in, so it does not stay open for long.
 const proposalTtlMs = dayMs;
@@ -617,6 +639,61 @@ export class SecretaryAgent {
     }
   }
 
+  /**
+   * Records an earlier secretary turn as stopped when its end was never recorded: at once when the backend says the
+   * session is idle or its CLI process is gone, otherwise (no process was ever started) once it is older than any turn
+   * may run. Returns whether anything was settled.
+   */
+  private async settleStuckTurns(registry:WorkspaceRegistry,employeeId:string) {
+    let settled=false;
+    for (const session of registry.sessions().filter(item=>item.scopeKind==='owner' && item.taskRef==='secretary:'+employeeId)) {
+      for (const use of session.uses.filter(item=>item.state==='unknown' || item.state==='launching')) {
+        // A turn we started as a child process (a CLI, or DSH run headless when the app was unreachable) can outlive a
+        // crashed daemon, whose timeout died with it. While that same process runs, nothing else settles the turn.
+        const saved=this.turnPid(use.operationId);
+        let exited=false;
+        if (saved) {
+          const start=(this.config.processStart ?? processStart)(saved.pid);
+          // Still the same process only while its start time matches the one recorded when it was spawned.
+          if (start!==undefined && (saved.start===undefined || start===saved.start)) continue;
+          exited=true;
+        }
+        const running=exited || !session.nativeSessionId ? undefined
+          : await (this.config.sessionRunning ?? dshSessionRunning)(session.backend,session.nativeSessionId).catch(()=>undefined);
+        if (running===true) continue;
+        const idle=running===false && use.state==='unknown';
+        // A DSH turn in the app is not a process of ours: our polling deadline does not stop it. Only the app saying the
+        // session is idle settles it. A turn with no recorded process never started one, so age is enough there.
+        const old=!saved && session.backend!=='dsh' && this.now()-(use.finishedAt ?? use.launchedAt ?? use.createdAt)>=stuckTurnMs;
+        if (!exited && !idle && !old) continue;
+        const result=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
+          evidence:exited?`秘书自动核对：${session.backend} 进程已退出，这一轮没有在运行。`
+            :idle?`秘书自动核对：${session.backend} 会话已空闲，这一轮没有在运行。`
+            :'秘书自动核对：这一轮超过 10 分钟没有启动进程，按未运行处理。'});
+        if (result.status!=='recorded') { console.error(`[secretary] could not settle ${use.operationId}: ${result.reason}`); continue; }
+        // Like a failed turn, the session is not resumed; the next turn starts fresh.
+        registry.retireSession(session.sessionRef,'turn_failed');
+        this.forgetTurnPid(use.operationId);
+        settled=true;
+      }
+    }
+    return settled;
+  }
+
+  // The pid of a running CLI turn is kept on disk so a restarted daemon can tell whether that process still runs.
+  private turnPidFile(operationId:string) { return join(this.workspace(),'.perpetua','turn-pids',presentationDigest(operationId)+'.json'); }
+  private rememberTurnPid(operationId:string,pid:number) {
+    const file=this.turnPidFile(operationId);mkdirSync(join(file,'..'),{recursive:true,mode:0o700});
+    const start=(this.config.processStart ?? processStart)(pid);
+    writeFileSync(file,JSON.stringify({operationId,pid,...(start?{start}:{})}),{mode:0o600});
+  }
+  private turnPid(operationId:string):{pid:number;start?:string}|undefined {
+    try { const saved=JSON.parse(readFileSync(this.turnPidFile(operationId),'utf8')) as {pid?:unknown;start?:unknown};
+      if (!Number.isInteger(saved.pid) || (saved.pid as number)<=0) return undefined;
+      return {pid:saved.pid as number,...(typeof saved.start==='string'?{start:saved.start}:{})}; } catch { return undefined; }
+  }
+  private forgetTurnPid(operationId:string) { try { rmSync(this.turnPidFile(operationId),{force:true}); } catch { /* best effort */ } }
+
   private async trackedAgentTurn(agent:TopicAgent,prompt:string,operationId:string,signal?:AbortSignal):Promise<string|undefined> {
     const registry=this.config.workspaces!;
     const savedAnswer=(receipt:SessionReceipt) => {
@@ -657,6 +734,8 @@ export class SecretaryAgent {
         contextDigest:presentationDigest(guard),contextSnapshot:guard})};
     };
     let {result:prepared}=freeze();
+    // An earlier turn whose end was never recorded would hold every later turn; settle it here instead of asking him.
+    if (prepared.status==='waiting' && await this.settleStuckTurns(registry,assigned.employeeId)) ({result:prepared}=freeze());
     if (prepared.status==='waiting' || prepared.status==='denied') throw new Error('秘书会话需要核对：'+prepared.reason);
     if (prepared.status==='replayed') return savedAnswer(prepared.receipt);
     // A caller abandons this operation after a non-busy failure, so an intent that never launched is withdrawn;
@@ -695,9 +774,10 @@ export class SecretaryAgent {
           const native=registry.recordNative(session.sessionRef,{...receipt,operationId});
           if (native.status==='denied') throw new Error(native.reason);
         };
+        const onStarted:AgentSessionTurn['onStarted']=pid=>{ if (pid) this.rememberTurnPid(operationId,pid); };
         const output=await (this.config.turn ?? runSecretaryTurn)({agent,record,workspace:this.workspace(),
           prompt:actualPrompt,images:this.turnImages,
-          sessionId:session.nativeSessionId,signal,turn:{onNative}});
+          sessionId:session.nativeSessionId,signal,turn:{onNative,onStarted}});
         if (output?.sessionId) onNative(output.receipt ?? {backend:agent.kind,cwd:session.cwd,nativeSessionId:output.sessionId,
           capabilities:nativeSessionCapabilities(output.sessionId)});
         const outputRef=output===undefined?undefined:registry.saveArtifact({...materialScope,operationId:operationId+':output',
@@ -708,6 +788,7 @@ export class SecretaryAgent {
           ...(output===undefined?{reason:'no_reply'}:{}),
           evidence:{preview:output?.text.slice(0,1000) ?? null,departmentCallId:record.callId ?? null},checkpoint:{inputRef}});
         if (finished.status==='denied') throw new Error(finished.reason);
+        this.forgetTurnPid(operationId);
         if (output===undefined) registry.retireSession(session.sessionRef,'turn_failed');
         return output;
       },()=>this.now());
@@ -728,6 +809,8 @@ export class SecretaryAgent {
         reason:locked?'native_session_busy':String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
       // Like the earlier fallback, a session whose turn failed is not resumed again; the next turn starts fresh.
       if (ended) registry.retireSession(session.sessionRef,'turn_failed');
+      // An unknown turn keeps its pid so a later check can see whether the process still runs.
+      if (locked || !launched || ended) this.forgetTurnPid(operationId);
       if (locked) {this.busyCheckedAt=this.now();this.busySince ??=this.now();throw new SessionBusy();}
       throw error;
     }
