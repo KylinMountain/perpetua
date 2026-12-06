@@ -1262,10 +1262,10 @@ test('content sessions preserve project materials and separate writer and review
 });
 
 test('an unknown writer keeps its materials and native reference and cannot be retried as another draft or review', async t => {
-  let writes = 0, reviews = 0;
+  let writes = 0, reviews = 0, writerTurn;
   const { operations, config, command, choose, clock } = await setup(t, { workspaceRegistry: true,
     runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
-      writes++; nativeReceipt(agent, turn, 'uncertain-writer');
+      writes++; writerTurn = turn; nativeReceipt(agent, turn, 'uncertain-writer');
       await writeFile(join(directory, 'final.md'), '# The partial file is not an exit receipt');
       return undefined;
     },
@@ -1276,6 +1276,8 @@ test('an unknown writer keeps its materials and native reference and cannot be r
   const round = await operations.topicRound('wechat'); assert.equal(round.status, 'recorded');
   choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
   const draft = operations.overview().drafts[0], taskRef = 'draft:' + draft.directiveId;
+  assert.match(writerTurn.workspaceTitle, /^运营部·/, 'the DSH app shows the department as its own workspace');
+  assert.match(writerTurn.title, /^写稿：/);
   assert.equal(operations.retryDraft(draft.directiveId), false);
   assert.equal((await operations.requestReview({ draftId: draft.directiveId })).reason, 'draft_execution_requires_reconciliation');
   assert.equal(await operations.writeChosenDrafts(), false); assert.equal(writes, 1); assert.equal(reviews, 0);

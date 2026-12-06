@@ -492,6 +492,14 @@ export class Operations {
         { material: string; employeeId: string; snapshot: string | null } | undefined;
   }
 
+  /** How the department's work is labelled in the DSH app: the project's workspace is 「运营部·<project>」, like the
+   * lab's 「实验室」, and each new session is titled by what it does. Other agents have no such labels. */
+  private desktopLabels(projectId: string, title: string) {
+    const project = this.db.prepare('SELECT title FROM projects WHERE owner_id=? AND id=?').get(this.ownerId, projectId) as { title?: string } | undefined;
+    const text = title.replace(/\s+/g, ' ').trim();
+    return { workspaceTitle: '运营部·' + (project?.title || projectId), title: text.length > 34 ? text.slice(0, 34) + '…' : text };
+  }
+
   /** Whether every turn of this draft whose end was missed has really stopped, checked by the department itself:
    * an idle DSH session has stopped, and so has a turn older than any writer or review turn may run. */
   async draftTurnsStopped(directiveId: string): Promise<boolean> {
@@ -1042,7 +1050,8 @@ export class Operations {
           },
           admit: invoke => departmentCall(this.db, this.ownerId, projectId, 'operations.topics', agent.kind,
             undefined, invoke, () => this.now()),
-          invoke: (turn, record) => (this.config.runAgent ?? runTopicAgent)(agent, fullPrompt, signal, record, turn),
+          invoke: (turn, record) => (this.config.runAgent ?? runTopicAgent)(agent, fullPrompt, signal, record,
+            { ...turn, ...this.desktopLabels(projectId, '选题：' + when) }),
         });
       } catch (error) { failure = String((error as Error).message ?? error).slice(0, 180); }
       const parsed = text === undefined ? undefined : parseTopics(text, items);
@@ -1322,7 +1331,8 @@ export class Operations {
               .run(this.ownerId, job!.draft_id);
           },
           admit: invoke => departmentCall(this.db, this.ownerId, job!.project_id, 'operations.writer', writer.kind, undefined, invoke, () => this.now()),
-          invoke: (turn, record) => (this.config.runWriter ?? runWriter)(writer, job!.directory, place + prompt + revision, signal, record, turn),
+          invoke: (turn, record) => (this.config.runWriter ?? runWriter)(writer, job!.directory, place + prompt + revision, signal, record,
+            { ...turn, ...this.desktopLabels(job!.project_id, (job!.revision ? '改稿：' : '写稿：') + topic.title) }),
         });
         await preserveDraftFiles(this.config.workspaces, { operationId, projectId: job.project_id, employeeId: editor.id, taskRef }, job.directory, relativePath);
         if (text === undefined) throw new ContentSessionBlocked('writer_result_unknown');
@@ -1458,7 +1468,7 @@ export class Operations {
         },
         admit: invoke => departmentCall(this.db, this.ownerId, job.project_id, 'operations.reviewer', reviewer.kind, undefined, invoke, () => this.now()),
         invoke: (turn, record) => (this.config.runReviewer ?? runReviewAgent)(reviewer, prompt, signal, record,
-          { ...turn, title: '审稿：' + (frozen.title.length > 30 ? frozen.title.slice(0, 30) + '…' : frozen.title) }),
+          { ...turn, ...this.desktopLabels(job.project_id, '审稿：' + frozen.title) }),
       });
       if (!this.draftCurrent(job) || !await this.currentSource(job.draft_id)) {
         this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?").run(JSON.stringify({reason:'cancelled_or_source_changed'}),this.now(),this.ownerId,reviewId);
