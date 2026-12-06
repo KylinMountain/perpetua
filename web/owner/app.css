@@ -237,16 +237,9 @@ button.small { padding:4px 10px; font-size:13px }
 .dialog-form .actions { justify-content:flex-end }
 .workspace-summary { margin:12px 0; padding:12px; background:var(--side); border-radius:8px; overflow-wrap:anywhere }
 .workspace-summary p:last-child { margin-bottom:0 }
-.workspace-links { margin-bottom:14px; flex-wrap:wrap }
-.workspace-inspector { width:min(900px,calc(100% - 32px)); max-height:85vh }
-.workspace-inspector section { margin:18px 0 }
-.workspace-inspector dl, .workspace-summary dl { display:grid; grid-template-columns:minmax(90px,auto) minmax(0,1fr); gap:6px 14px; font-size:13px }
-.workspace-inspector dt, .workspace-summary dt { color:var(--muted) }
-.workspace-inspector dd, .workspace-summary dd { margin:0; white-space:pre-wrap; overflow-wrap:anywhere }
-.workspace-inspector pre { padding:12px; background:var(--side); border-radius:8px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:45vh; overflow:auto }
-.workspace-inspector .entry { padding:12px 0 }
-.workspace-inspector fieldset { border:0; margin:0; padding:12px 0; display:grid; gap:12px; min-width:0 }
-.workspace-inspector label:has(input[type="checkbox"]) { display:flex; align-items:flex-start; gap:8px }
+.workspace-summary dl { display:grid; grid-template-columns:minmax(90px,auto) minmax(0,1fr); gap:6px 14px; font-size:13px }
+.workspace-summary dt { color:var(--muted) }
+.workspace-summary dd { margin:0; white-space:pre-wrap; overflow-wrap:anywhere }
 #project-workspace-migration label { display:grid; gap:4px }
 #project-workspace-list { margin-top:18px }
 .work-panel { margin-top:18px }
@@ -347,15 +340,13 @@ aside h2 { font-size:11px; font-weight:650; letter-spacing:.12em; color:var(--fa
 .settings-tabs a { color:var(--muted) }
 .settings-tabs a:hover { background:var(--surface-2); color:var(--ink) }
 .settings-tabs a[aria-current] { border:1px solid var(--accent-line) }
-.workspace-summary, .workspace-inspector pre { background:var(--surface-2) }
+.workspace-summary { background:var(--surface-2) }
 .host { background:var(--surface-2) }
 .quota-bar { background:var(--surface-3) }
 .quota-bar > span { background:linear-gradient(90deg, var(--accent), var(--blue)) }
 .tag { border-color:var(--line-strong) }
 select option { background:var(--surface-2); color:var(--ink) }
 /* 看稿 */
-a.button-link { display:inline-flex; align-items:center; border:1px solid var(--line-strong); background:var(--surface-2); color:var(--ink); border-radius:8px; padding:4px 10px; font-size:12.5px; text-decoration:none }
-a.button-link:hover { border-color:var(--accent); color:var(--accent) }
 .article-page { grid-template-columns:minmax(0,1fr) 340px }
 .article-main { padding:22px 32px 60px; min-width:0 }
 .article-back { font-size:12.5px; color:var(--muted); text-decoration:none }
@@ -568,7 +559,6 @@ a.button-link:hover { border-color:var(--accent); color:var(--accent) }
 .topics-talk[hidden] { display:none }
 .topics-talk label { font-size:13px; color:var(--muted) }
 .topics-talk-row { display:grid; grid-template-columns:1fr auto; gap:10px; align-items:end }
-.topics-records-line { margin-top:28px }
 
 .sidebar a.sub-link { padding-left:30px; font-size:13px }
 .sidebar a.sub-link .nav-icon { width:15px; height:15px }
@@ -594,7 +584,6 @@ a.button-link:hover { border-color:var(--accent); color:var(--accent) }
 .topic-draft small { color:var(--muted); font-size:12px }
 .topic-draft.stuck small { color:var(--attn) }
 
-.records-footer { margin-top:28px; padding-top:16px; border-top:1px solid var(--line) }
 .project-stuck { color:var(--attn); font-size:13px; margin:4px 0 }
 .ops-work-row { display:grid; gap:4px }
 .ops-work-row.stuck { border-color:color-mix(in srgb, var(--attn) 40%, var(--line)) }

@@ -77,15 +77,6 @@
             <details id="idle-projects" hidden><summary id="idle-summary"></summary><div id="idle-list"></div></details>
             <details id="quiet-projects" hidden><summary id="quiet-summary"></summary><div id="quiet-list"></div></details>
           </section>
-          <details id="engineering-setup-panel" class="card work-panel" hidden>
-            <summary>设置工程目标</summary>
-            <form id="engineering-setup" class="dialog-form" method="post">
-              <label>项目 <select id="engineering-project" required></select></label>
-              <label>本次目标 <textarea id="engineering-goal" rows="3" maxlength="500" required></textarea></label>
-              <p class="muted">确认后 agent 做一次，交回说明。</p>
-              <button>生成执行确认</button>
-            </form>
-          </details>
         </div>
         <aside><section><h2>研发团队</h2><div id="dev-team"></div></section><section><h2>本周</h2><div id="dev-summary"></div></section>
           <section><h2>研发部规则</h2><div id="dev-rules"></div><a href="#/settings/agents">查看设置</a></section></aside>
@@ -100,7 +91,6 @@
           <section class="card project-job"><h2>当前工单</h2><div id="project-job"></div></section>
           <section class="card" id="project-earlier-panel" hidden><h2>之前的工单</h2><div id="project-earlier"></div></section>
           <section class="card" id="project-brief-panel" hidden><h2>简报</h2><div id="project-brief"></div></section>
-          <p class="topics-records-line"><button type="button" id="project-records" class="secondary small">后台记录</button></p>
         </div>
         <aside class="article-side">
           <section class="card article-talk">
@@ -130,8 +120,6 @@
             <h2 class="section-title">其他渠道的模拟发布</h2><div id="fixture-pending"></div>
           </section>
           <section class="work-panel"><h2>稿件</h2><div id="ops-drafts" class="draft-shelf"></div></section>
-          <section class="work-panel"><h2>草稿箱与公开文章</h2><div id="ops-publications"></div></section>
-          <div id="ops-workspace-links" class="actions workspace-links records-footer"></div>
         </div>
         <aside><section><h2>运营部内容团队</h2><div id="ops-team"></div></section><section><h2>发布复盘</h2><div id="reach"></div><div id="article-windows"></div></section></aside>
       </div>
@@ -149,7 +137,6 @@
             <label for="topics-say">跟秘书说选哪个</label>
             <div class="topics-talk-row"><textarea id="topics-say" rows="2" placeholder="比如：写第 2 个，角度偏实操"></textarea><button>发给秘书</button></div>
           </form>
-          <p class="topics-records-line"><button type="button" id="topics-records" class="secondary small" hidden>后台记录</button></p>
         </div>
       </div>
       <div class="route article-page" id="article" hidden>
@@ -193,12 +180,6 @@
             <div id="lab-access" class="card" role="status"></div>
             <section class="card lab-list" aria-label="想法"><div id="ideas"></div></section>
             <p id="lab-summary" class="muted"></p>
-            <details class="card work-panel"><summary>实验室预算与团队</summary><div id="lab-team"></div><div id="lab-policies"></div><form id="lab-policy-form" class="dialog-form" method="post">
-              <label>已授权实验室项目 <select id="lab-policy-project" required></select></label>
-              <label>每周最多调用单位 <input name="weeklyUnits" type="number" min="1" max="10000" value="10" required></label>
-              <label>同时执行上限 <input name="maxConcurrent" type="number" min="1" max="16" value="1" required></label>
-              <p id="lab-policy-version" class="muted"></p><div class="actions"><button>保存实验室预算</button><button id="reload-lab-policy" type="button" class="secondary">读取当前设置</button></div>
-            </form></details>
           </div>
           <div id="lab-page" class="lab-page" hidden>
             <div class="lab-page-main">
@@ -302,6 +283,14 @@
           </section>
           <section class="card" data-tab="lab"><h2>实验室</h2>
             <div id="lab-workspace-list"></div>
+            <h3>预算</h3>
+            <div id="lab-policies"></div>
+            <form id="lab-policy-form" class="dialog-form" method="post">
+              <label>已授权实验室项目 <select id="lab-policy-project" required></select></label>
+              <label>每周最多调用单位 <input name="weeklyUnits" type="number" min="1" max="10000" value="10" required></label>
+              <label>同时执行上限 <input name="maxConcurrent" type="number" min="1" max="16" value="1" required></label>
+              <p id="lab-policy-version" class="muted"></p><div class="actions"><button>保存实验室预算</button><button id="reload-lab-policy" type="button" class="secondary">读取当前设置</button></div>
+            </form>
           </section>
           <section class="card" data-tab="attention"><h2>汇报</h2>
             <div id="attention"></div>
@@ -394,26 +383,6 @@
     <h2 id="session-title">续接会话</h2><p id="session-note"></p>
     <textarea id="command" rows="3" readonly aria-label="续接命令"></textarea>
     <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button><button type="button" id="copy-command">复制命令</button></form>
-  </dialog>
-  <dialog id="workspace-inspector" class="workspace-inspector" aria-labelledby="workspace-inspector-title">
-    <div class="card-head"><h2 id="workspace-inspector-title">后台记录</h2><button id="workspace-inspector-reload" type="button" class="secondary small">刷新记录</button></div>
-    <p class="muted">这里查看已保存的记录和材料。继续工作请通过秘书或原工单办理。</p>
-    <div id="workspace-inspector-content" aria-live="polite"></div>
-    <form method="dialog" class="actions"><button class="secondary" value="close">关闭</button></form>
-  </dialog>
-  <dialog id="article-link-dialog" aria-labelledby="article-link-title">
-    <h2 id="article-link-title">关联已公开发布的文章</h2>
-    <p id="article-link-draft" class="muted"></p>
-    <form id="article-link-form" class="dialog-form" method="post">
-      <label>公众号账号标识 <input id="article-account" required maxlength="128" autocomplete="off"></label>
-      <label>文章 ID <input id="article-id" required pattern="[0-9]{1,24}_[0-9]{1,8}" placeholder="如 123456789_1" autocomplete="off"></label>
-      <label>实际发布时间（本地时间） <input id="article-published-at" type="datetime-local" step="1" required></label>
-      <label>同类文章分组 <input id="article-cohort" required maxlength="100" placeholder="如 技术实践"></label>
-      <label>公开文章链接（可选） <input id="article-url" type="url" placeholder="https://mp.weixin.qq.com/s/..." autocomplete="off"></label>
-      <label>确认依据 <textarea id="article-note" rows="3" maxlength="500" required placeholder="说明在哪里核实了文章已公开发布及发布时间"></textarea></label>
-      <p id="article-window-note" class="muted">此处记录你的人工确认。后续按公众号统计日读取发表日、第 3 日、第 7 日的数据。</p>
-      <div class="actions"><button type="submit">记录发布关联</button><button type="button" class="secondary" id="article-link-cancel">取消</button></div>
-    </form>
   </dialog>
 </body>
 </html>
