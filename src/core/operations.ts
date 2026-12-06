@@ -238,6 +238,24 @@ export class Operations {
       WHERE owner_id=? AND stage='review' AND state='running' AND (SELECT state FROM content_reviews r
       WHERE r.owner_id=operations_draft_jobs.owner_id AND r.draft_id=operations_draft_jobs.draft_id
       ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) IN ('passed','rejected')`).run(this.now(), ownerId);
+    // A review only reads the frozen draft, so one cut short by a restart starts again by itself. The verdict the
+    // Owner saw before is no longer the current answer: it is set aside, and he is told the review restarted.
+    const cutShort = db.prepare(`SELECT j.draft_id,d.project_id,j.title FROM operations_draft_jobs j
+      JOIN operations_drafts d ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id
+      WHERE j.owner_id=? AND j.stage='review' AND j.state='running'`).all(ownerId) as Array<{ draft_id: string; project_id: string; title: string | null }>;
+    for (const row of cutShort) {
+      // The daemon marks a turn that was launching as unknown before this runs, and a review never starts beside an
+      // unknown turn. A review turn of this draft is closed here: it only read the frozen draft. Any other unknown
+      // turn (a writer) still needs checking, so that draft stays stuck rather than promising a restart.
+      if (!this.closeInterruptedReviewTurns(row.draft_id)) continue;
+      db.prepare(`UPDATE operations_draft_jobs SET state='pending',reason='review_resumed',retry_at=NULL,updated_at=?
+        WHERE owner_id=? AND draft_id=?`).run(this.now(), ownerId, row.draft_id);
+      this.supersedeDraftReports(row.draft_id);
+      this.report(row.project_id, { factKey: 'wechat-draft-' + row.draft_id.slice(0, 32), causationId: row.draft_id,
+        kind: 'result', urgency: 'digest', evidenceRefs: [row.draft_id],
+        summary: `${row.title ? '《' + row.title + '》' : '一篇稿子'}的审稿被服务重启打断，已自动重新开审，之前的审稿结论不再作数。` });
+    }
+    // A review job without its draft row cannot be reviewed again; it stays visibly stuck.
     db.prepare(`UPDATE operations_draft_jobs SET state='blocked',reason='review_interrupted',updated_at=?
       WHERE owner_id=? AND stage='review' AND state='running'`).run(this.now(), ownerId);
     // A publish cut short by a restart may or may not have reached the draft box; never retry it blindly.
@@ -453,6 +471,7 @@ export class Operations {
           frozen.packageDigest,frozen.uploadDigest,JSON.stringify(frozen),this.now(),assignment.author_employee_id,assigned.employeeId,JSON.stringify(snapshot),JSON.stringify(context),input.operationId ?? null,requestDigest);
       this.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',reason='direct_review',retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?")
         .run(this.now(),this.ownerId,input.draftId);
+      this.supersedeDraftReports(input.draftId);
       return {status:'queued' as const,reviewId,leadEmployeeId:assignment.author_employee_id,reviewerEmployeeId:assigned.employeeId,packageDigest:frozen.packageDigest};
     });
   }
@@ -507,6 +526,7 @@ export class Operations {
         const handOff = Number(this.job(directiveId)?.revision ?? 0) > 0 && this.hasReview(directiveId);
         this.db.prepare("UPDATE operations_draft_jobs SET state='pending',retry_at=NULL,reason=?,updated_at=? WHERE owner_id=? AND draft_id=?")
           .run(handOff ? 'revision_finalization' : 'explicit_review_retry', this.now(), this.ownerId, directiveId);
+        if (!handOff) this.supersedeDraftReports(directiveId);
         return true;
       }
       const draft = this.db.prepare('SELECT * FROM operations_drafts WHERE owner_id=? AND directive_id=?').get(this.ownerId, directiveId);
@@ -926,6 +946,27 @@ export class Operations {
       causationId:row.directive_id, kind:'result', urgency:'now', evidenceRefs:[row.directive_id],
       summary:`《${row.title}》已推到公众号草稿箱（经 ${row.label}，${row.detail.replace(/^已进草稿箱，上传了 /,'上传 ').replace(/。$/,'')}）。去公众号后台的草稿箱预览，确认后再群发。` });
     return recorded.status === 'recorded';
+  }
+
+  private closeInterruptedReviewTurns(draftId: string) {
+    const registry = this.config.workspaces;
+    if (!registry) return true;
+    for (const session of registry.sessions({ taskRef: 'draft:' + draftId })) {
+      for (const use of session.uses.filter(item => item.state === 'unknown' || item.state === 'launching')) {
+        if (!use.operationId.startsWith('operations-review:')) return false;
+        const result = registry.reconcileSession(session.sessionRef, { operationId: use.operationId, processStopped: true,
+          evidence: '服务重启打断了这一轮审稿；审稿只读冻结的稿件，按已停止处理，重新审稿。' }) as { status?: string };
+        if (result.status !== 'recorded') return false;
+      }
+    }
+    return !registry.sessions({ taskRef: 'draft:' + draftId }).some(session => session.state === 'busy' || session.state === 'unknown');
+  }
+
+  /** The draft's earlier reports (a verdict waiting for him, a stuck notice) stop being current once it is reviewed again. */
+  private supersedeDraftReports(draftId: string) {
+    this.db.prepare(`UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND department='operations'
+      AND superseded_at IS NULL AND substr(fact_key,1,?)=?`).run(this.now(), this.ownerId, 13 + Math.min(32, draftId.length),
+      'wechat-draft-' + draftId.slice(0, 32));
   }
 
   private report(projectId: string, report: Omit<DepartmentReport, 'reportId' | 'department' | 'projectId' | 'createdAt'>) {

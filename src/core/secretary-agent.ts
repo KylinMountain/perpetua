@@ -57,6 +57,7 @@ export type SecretaryAgentConfig = {
   deliveries?: (projectId?: string) => Array<{ reportId: string; projectId: string; goal: string; state: string; attempts: number; lastAttempt: { agent: string; sessionId: unknown } | null }>;
 };
 
+const maxBatchedMessages = 10;
 const toolScript = fileURLToPath(new URL('../secretary-tool.js', import.meta.url));
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
@@ -269,6 +270,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   3. 用 work 派出去。--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
   4. 告诉他交给了研发部、在哪个会话里做、在主目录还是独立工作区（work 的输出里有）。做完研发部会汇报，你再转告他。
 - 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
+- 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
 - 运营部汇报公众号稿件「审完了」或「改好了」：用一两句话说审稿报告最要紧的几条（全文在文章页），问他「按意见改一版，还是推到草稿箱？」。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
 - 运营部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
 - 运营部汇报写稿「执行结果无法确认」：不要自己重试。告诉他哪篇卡住了、稿件目录在哪，请他看一眼写稿是不是已经停了；他说停了，再用 retry-draft 稿件id --checked。
@@ -396,7 +398,7 @@ export class SecretaryAgent {
   private discovery: { at: number; workspaces: DiscoveredWorkspace[] } | undefined;
   private readonly notifications: NotificationDeliveries;
   private readonly presentations: SecretaryPresentations;
-  private toolMessage: { id: string; text: string; origin: string } | undefined;
+  private toolMessage: { id: string; text: string; origin: string; texts: string[] } | undefined;
   /** Pictures of the message the current turn answers. */
   private turnImages: SecretaryImage[] = [];
   /** Copies of this turn's pictures in the secretary's folder; removed when the turn ends, the database keeps them. */
@@ -464,8 +466,10 @@ export class SecretaryAgent {
   }
 
   private decisionAmbiguous() {
-    const bare = this.toolMessage?.text.trim().replace(/[。！!，,\s]+$/g, '') ?? '';
-    if (!/^(通过|批准|同意|可以|好|好的|没问题|继续|pass|approve|yes|ok)$/i.test(bare)) return false;
+    // Messages sent in a row are checked one by one: a bare approval among them still names no decision.
+    const bare = (text: string) => /^(通过|批准|同意|可以|好|好的|没问题|继续|pass|approve|yes|ok)$/i
+      .test(text.trim().replace(/[。！!，,\s]+$/g, ''));
+    if (!(this.toolMessage?.texts ?? []).some(bare)) return false;
     const current = this.presentations.pending().filter(item => this.currentPresentation(item)?.digest === item.digest);
     return new Set(current.map(item => item.kind + ':' + item.subjectId)).size > 1;
   }
@@ -608,14 +612,14 @@ export class SecretaryAgent {
   // session is long, or resuming it failed.
   /** Holds the pictures of a message for this turn's prompt, and writes them into the secretary's folder for agents
    * that only open images by path. */
-  private async attachImages(messageId: string): Promise<string[]> {
-    const rows = this.db.prepare('SELECT position,mime,data FROM secretary_message_images WHERE owner_id=? AND message_id=? ORDER BY position')
-      .all(this.ownerId, messageId) as Array<{ position: number; mime: SecretaryImage['mime']; data: Uint8Array }>;
+  private async attachImages(messageIds: string[]): Promise<string[]> {
+    const rows = messageIds.flatMap(messageId => (this.db.prepare('SELECT position,mime,data FROM secretary_message_images WHERE owner_id=? AND message_id=? ORDER BY position')
+      .all(this.ownerId, messageId) as Array<{ position: number; mime: SecretaryImage['mime']; data: Uint8Array }>).map(row => ({ ...row, messageId })));
     this.turnImages = rows.map(row => ({ mime: row.mime, data: Buffer.from(row.data) }));
     if (!rows.length) return [];
     const folder = join(this.workspace(), 'attachments');
     await mkdir(folder, { recursive: true, mode: 0o700 });
-    this.turnImageFiles = rows.map(row => join(folder, `${messageId}-${row.position}.${imageExtensions[row.mime]}`));
+    this.turnImageFiles = rows.map(row => join(folder, `${row.messageId}-${row.position}.${imageExtensions[row.mime]}`));
     await Promise.all(rows.map((row, index) => writeFile(this.turnImageFiles[index]!, row.data, { mode: 0o600 })));
     return this.turnImageFiles;
   }
@@ -1380,16 +1384,42 @@ export class SecretaryAgent {
   // Runtime observer: answers the oldest message still waiting for the secretary.
   answerNext(signal?: AbortSignal): Promise<boolean> {
     return this.exclusive(async () => {
-      const row = this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages WHERE owner_id=? AND state='thinking'
-        ORDER BY created_at,rowid LIMIT 1`).get(this.ownerId) as { id: string; text: string; origin: string; presented: string } | undefined;
-      if (!row) return false;
-      this.toolMessage = row;
-      this.pendingPresentations = JSON.parse(row.presented) as Presentation[];
+      type Waiting = { id: string; text: string; origin: string; presented: string };
+      const first = this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages WHERE owner_id=? AND state='thinking'
+        ORDER BY created_at,rowid LIMIT 1`).get(this.ownerId) as Waiting | undefined;
+      if (!first) return false;
+      // He often sends several short messages in a row, faster than a turn takes. Everything he has sent on the same
+      // channel and still waits is read together and answered once, under his latest message.
+      const channel = (id: string) => id.startsWith('feishu-');
+      let batch = first.origin !== 'owner' ? [first] : (this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages
+        WHERE owner_id=? AND state='thinking' AND origin='owner' ORDER BY created_at,rowid LIMIT ?`).all(this.ownerId, maxBatchedMessages) as Waiting[])
+        .filter(item => channel(item.id) === channel(first.id));
+      // A turn already started for these messages keeps the batch it was given: a saved answer covers only what that
+      // turn read, and messages that arrived later wait for the next turn. The operation id records the batch.
+      const single = 'secretary-message:' + first.id, ranged = single + '..';
+      const started = this.config.workspaces ? this.db.prepare(`SELECT operation_id FROM workspace_session_uses WHERE owner_id=?
+        AND (operation_id=? OR substr(operation_id,1,?)=?) ORDER BY created_at DESC,rowid DESC LIMIT 1`)
+        .get(this.ownerId, single, ranged.length, ranged) as { operation_id: string } | undefined : undefined;
+      if (started) {
+        const lastId = started.operation_id === single ? first.id : started.operation_id.slice(ranged.length);
+        const end = batch.findIndex(item => item.id === lastId);
+        batch = batch.slice(0, end < 0 ? 1 : end + 1);
+      }
+      const row = batch.at(-1)!;
+      const operationId = batch.length > 1 ? ranged + row.id : single;
+      const words = batch.length > 1 ? batch.map((item, index) => `${index + 1}. ${item.text}`).join('\n') : row.text;
+      // Tool actions and the turn keep the oldest message's identity, so a turn retried after more messages arrived is
+      // still the same operation.
+      this.toolMessage = { id: first.id, text: words, origin: first.origin, texts: batch.map(item => item.text) };
+      this.pendingPresentations = [...new Map(batch.flatMap(item => JSON.parse(item.presented) as Presentation[])
+        .map(item => [item.digest, item])).values()];
       try {
       const finish = (state: 'answered' | 'failed', reply: string, actions: SecretaryAction[] = []) => {
         this.db.exec('BEGIN IMMEDIATE');
         try {
           const displayed = state === 'answered' ? this.finishPresentations(row.id,reply) : reply;
+          for (const earlier of batch.slice(0, -1)) this.db.prepare('UPDATE secretary_messages SET state=?,reply=NULL,answered_at=? WHERE owner_id=? AND id=?')
+            .run(state, this.now(), this.ownerId, earlier.id);
           this.db.prepare('UPDATE secretary_messages SET state=?,reply=?,actions=?,answered_at=? WHERE owner_id=? AND id=?')
             .run(state, displayed, JSON.stringify(actions), this.now(), this.ownerId, row.id);
           this.db.exec('COMMIT');
@@ -1405,10 +1435,11 @@ export class SecretaryAgent {
       try {
         await this.prepare();
         const local = new Date(this.now()).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false, weekday: 'short' });
-        const pictures = await this.attachImages(row.id);
-        const said = (row.origin === 'department' ? `[部门汇报] ${row.text}` : `[老板说] ${row.text}`)
+        const pictures = await this.attachImages(batch.map(item => item.id));
+        const said = (row.origin === 'department' ? `[部门汇报] ${row.text}`
+          : batch.length > 1 ? `[老板说]（他连发了 ${batch.length} 条，看完一起回一次）\n${words}` : `[老板说] ${row.text}`)
           + (pictures.length ? `\n\n[他附了 ${pictures.length} 张图，先看图再回话。图片文件：]\n${pictures.map(path => '- ' + path).join('\n')}` : '');
-        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。按 AGENTS.md 直接回复他。）`, signal, performed,'secretary-message:'+row.id);
+        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。按 AGENTS.md 直接回复他。）`, signal, performed,operationId);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy) return false; // The message stays waiting and is retried.
         finish('failed', `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));

@@ -32,7 +32,8 @@ type Stage = z.infer<typeof stageSchema>;
 export const ideaCaptureRequest = z.strictObject({
   ideaId: id.optional(), messageId: id.optional(), source: text.max(200).default('owner'),
   text: z.string().min(1).max(8000).refine(value => value.trim().length > 0),
-  originalText: z.string().min(1).max(8000).optional(),
+  // Up to ten messages sent in a row are the original words of one idea.
+  originalText: z.string().min(1).max(48_000).optional(),
   proposedProjectId: id.optional(), relatedIdeaIds: z.array(id).max(32).default([]),
 });
 export const labPolicyRequest = z.strictObject({ projectId: id, weeklyUnits: positive, maxConcurrent: positive.max(16).default(1),
