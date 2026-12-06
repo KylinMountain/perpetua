@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 
 export const ticketKeyPattern = /^[A-Z]{2,5}-\d{5,}$/;
 
-export type TicketRecordKind = 'engineering';
+export type TicketRecordKind = 'engineering' | 'draft' | 'exploration';
 export type Ticket = { key: string; projectId: string; seq: number; department: string; title: string;
   recordKind: TicketRecordKind; recordId: string; generation: number; keepOpen: boolean; createdAt: number };
 
@@ -92,6 +92,23 @@ export class TicketIndex {
   /** He said "先别收尾": the current generation stays open after its PRs merge. */
   keepOpen(key: string) {
     return this.db.prepare('UPDATE tickets SET keep_open_generation=generation WHERE owner_id=? AND key=?').run(this.owner, key).changes > 0;
+  }
+
+  /** 运营部 drafts and 实验室 explorations keep their own flows; each gets a key in the order it was started
+   * (docs/29-tickets.md §8). Call inside a transaction; returns how many were keyed. */
+  indexDepartmentRecords() {
+    const records = this.db.prepare(`SELECT 'draft' AS kind,d.directive_id AS id,d.project_id,coalesce(j.title,d.option_id) AS title,d.started_at AS at,'operations' AS department
+        FROM operations_drafts d LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id WHERE d.owner_id=?
+        AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.owner_id=d.owner_id AND t.record_kind='draft' AND t.record_id=d.directive_id)
+      UNION ALL SELECT 'exploration',x.id,x.project_id,x.question,x.created_at,'lab' FROM idea_explorations x WHERE x.owner_id=?
+        AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.owner_id=x.owner_id AND t.record_kind='exploration' AND t.record_id=x.id)
+      ORDER BY at`).all(this.owner, this.owner) as Array<{ kind: TicketRecordKind; id: string; project_id: string; title: string; at: number; department: string }>;
+    let keyed = 0;
+    for (const record of records) {
+      this.open({ projectId: record.project_id, department: record.department, title: record.title || record.id, recordKind: record.kind, recordId: record.id });
+      keyed++;
+    }
+    return keyed;
   }
 
   /** Accepts a ticket key or a record id and returns the record id, so old ids keep working. */

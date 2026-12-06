@@ -11,6 +11,7 @@ import { IdeaExploration, PrototypeNotStarted, runResearchAgent } from '../dist/
 import { DepartmentUnavailable } from '../dist/core/resource-budget.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
+import { TicketIndex } from '../dist/core/tickets.js';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const report = {
@@ -84,8 +85,11 @@ test('capture preserves the original utterance and source, deduplicates delivery
 test('research uses named employees and core reservations; its conclusion goes straight to In Review and converts once', async t => {
   const { lab, g, state, start, team, reopen } = await fixture(t);
   const receipt = start('export'); assert.equal(receipt.status, 'accepted');
+  // The research is a ticket of its project; the idea page shows its key.
+  assert.equal(new TicketIndex(state.storage.db, 'owner').indexDepartmentRecords(), 1);
   const initial = lab.detail('owner', 'export');
   const run = initial.explorations[0];
+  assert.match(run.ticket_key, /^[A-Z]{2,5}-00001$/);
   assert.equal(team.employee(run.employee_id).role, 'researcher');
   assert.equal(run.reviewer_id, null, 'nobody else is assigned to review the conclusion');
   const work = state.storage.db.prepare('SELECT * FROM work_requests WHERE id=?').get(run.work_request_id);

@@ -1273,7 +1273,14 @@ export class EngineeringDelivery {
   /** One ticket for its page: the work's current record, its PRs and a timeline of what was asked, each round and how it closed. */
   ticketDetail(key: string) {
     const ticket = this.tickets.get(key);
-    if (!ticket || ticket.recordKind !== 'engineering') return undefined;
+    if (!ticket) return undefined;
+    // A draft's or an exploration's ticket is shown on its own page; this says where that is.
+    if (ticket.recordKind !== 'engineering') {
+      const idea = ticket.recordKind === 'exploration'
+        ? this.db.prepare('SELECT idea_id FROM idea_explorations WHERE owner_id=? AND id=?').get(this.owner, ticket.recordId) : undefined;
+      return { key, recordKind: ticket.recordKind, recordId: ticket.recordId, projectId: ticket.projectId, title: ticket.title,
+        ideaId: idea ? String(idea.idea_id) : null };
+    }
     const job = this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(this.owner, ticket.recordId) as Job | undefined;
     if (!job) return undefined;
     const item = this.overview(job.project_id, job.report_id)[0]!;

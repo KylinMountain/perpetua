@@ -1753,6 +1753,7 @@ function renderArticle(draftId) {
   const version = [draft?.state, draft?.finishedAt, job?.stage, job?.state, job?.revision, review?.reviewId].join('|');
   const loaded = loadArticle(draftId, version, articleShown?.draftId !== draftId), data = loaded.data;
   byId('article-title').textContent = title;
+  if (job?.ticketKey) byId('article-title').prepend(node('span', job.ticketKey, 'ticket-key article-ticket'), ' ');
   byId('article-back').href = '#/ops';
 
   const text = data?.text ?? '';
@@ -2357,6 +2358,9 @@ const ticketPrefix = (key, title) => '关于工单 ' + key + '「' + headline(ti
 function renderTicket(key) {
   scopeComposer('ticket-talk', 'ticket-say', key ?? '');
   const { detail, missing } = loadTicket(key);
+  // 运营部 and 实验室 tickets are their draft's and idea's own pages.
+  if (detail?.recordKind === 'draft') { location.replace('#/article/' + encodeURIComponent(detail.recordId)); return; }
+  if (detail?.recordKind === 'exploration' && detail.ideaId) { location.replace('#/lab/' + encodeURIComponent(detail.ideaId)); return; }
   const meta = byId('ticket-meta');
   meta.replaceChildren();
   byId('ticket-title').textContent = detail ? key + ' · ' + headline(detail.title, 60) : key;
@@ -2861,6 +2865,8 @@ function renderLabDetail(detail) {
   fact('状态', statusChip(detail.statusLabel ? detail : listed));
   fact('阶段', Object.hasOwn(labOutcomes, phase) ? labOutcomes[phase] : labPhaseText(detail));
   if (detail.employeeId) fact('牵头', employeeLink(detail.employeeId));
+  const keys = (detail.explorations ?? []).map(run => run.ticket_key).filter(Boolean);
+  if (keys.length) { const span = node('span', undefined, 'ticket-keys'); keys.forEach((key, index) => span.append(...(index ? ['、'] : []), node('span', key, 'ticket-key'))); fact('单号', span); }
   fact('记录于', date(detail.createdAt));
   if (detail.reviewAt) fact('复查', date(detail.reviewAt));
   if (detail.convertedProjectId) { const link = node('a', projectName(detail.convertedProjectId)); link.href = '#/project/' + encodeURIComponent(detail.convertedProjectId); fact('项目', link); }
@@ -2872,7 +2878,9 @@ function renderLabDetail(detail) {
   const reconciles = [];
   for (const run of runs) {
     const section = node('section',undefined,'exploration-record');
-    section.append(node('h3',run.question),node('p','标准 · ' + run.criteria),node('p','停止条件 · ' + run.spec.stopCondition,'muted'));
+    const heading = node('h3',run.question);
+    if (run.ticket_key) heading.prepend(node('span', run.ticket_key, 'ticket-key'), ' ');
+    section.append(heading,node('p','标准 · ' + run.criteria),node('p','停止条件 · ' + run.spec.stopCondition,'muted'));
     const person = node('p','牵头 · '); person.append(employeeLink(run.employee_id)); section.append(person);
     section.append(node('p','预算已使用或预留 ' + run.budget.committedUnits + ' / ' + run.budget.limitUnits + ' 单位 · 最多 ' + run.max_attempts
       + ' 次执行 · 截止 ' + date(run.deadline),'muted'));

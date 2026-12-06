@@ -21,7 +21,9 @@ export function engineeringIssueStatus(state: string): IssueStatusView {
 
 // 运营部: one 公众号 draft, from its job, its upload decision and any cancellation.
 export type DraftFacts = { draftState: string | null; draftDetail?: string | null; stage?: string | null; jobState?: string | null;
-  jobReason?: string | null; revision?: number | null; cancellation?: string | null; publication?: string | null; publicationDetail?: string | null };
+  jobReason?: string | null; revision?: number | null; cancellation?: string | null; publication?: string | null; publicationDetail?: string | null;
+  /** article_links has the public article: it went out, which is Done (docs/29-tickets.md §8). */
+  publicArticle?: boolean };
 /** The detail an upload decision records when the 老板 answered "先不发". */
 export const ownerHoldDetail = '你选了先不发。';
 export function draftIssueStatus(facts: DraftFacts): IssueStatusView {
@@ -29,7 +31,9 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView {
   if (cancellation === 'cancelled') return issueView('cancelled');
   if (cancellation === 'draining') return issueView('in_progress', '正在停');
   if (cancellation === 'unknown') return issueView('blocked', '取消后不确定是否已停');
-  if (publication === 'published') return issueView('done', '已进草稿箱');
+  if (facts.publicArticle) return issueView('done', '已发布');
+  // In the 草稿箱 it still waits for him to send it out.
+  if (publication === 'published') return issueView('in_review', '在草稿箱，等你群发');
   if (publication === 'publishing') return issueView('in_progress', '上传草稿箱');
   const revising = (facts.revision ?? 0) > 0 || jobReason === 'owner_revision' || jobReason === 'revision_finalization';
   if (jobState && jobState !== 'complete') {

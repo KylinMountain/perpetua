@@ -12,6 +12,7 @@ import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
 import { callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
+import { TicketIndex } from '../dist/core/tickets.js';
 
 const at = (iso) => Date.parse(iso);
 const signal = (externalId, occurredAt, extra = {}) => ({ source: 'x', externalId, action: 'repost',
@@ -185,9 +186,16 @@ test('draft upload and existing followup retain named channel ownership while le
   status('active'); assert.equal(await operations.publishApproved(),true); assert.equal(uploads.length,1);
   const publication=operations.overview().publications[0];
   assert.deepEqual([publication.operatorEmployeeId,publication.operatorRuntime],[employeeId,'wechat-publish']);
+  // Each draft is a ticket of its project; in the 草稿箱 it waits for him, published publicly it is Done.
+  const tickets=new TicketIndex(storage.db,'owner');
+  assert.equal(tickets.indexDepartmentRecords(),1); assert.equal(tickets.indexDepartmentRecords(),0,'keyed once');
+  const draft=()=>operations.drafts().find(row=>row.directiveId===publication.draftId);
+  assert.deepEqual([draft().ticketKey,draft().statusLabel,draft().statusNote],['WW-00001','In Review','在草稿箱，等你群发']);
+  assert.equal(operations.overview().jobs.find(row=>row.draftId===publication.draftId).ticketKey,'WW-00001');
   const subject={projectId:'wechat',draftId:publication.draftId,accountId:'named-account',articleId:'321_1'};
   assert.ok(operations.followup.link({...subject,publishedAt:clock.value,cohort:'news',windowPolicy:'elapsed',
     evidence:manualEvidence(subject,clock.value,'named-channel-media')}));
+  assert.deepEqual([draft().statusLabel,draft().statusNote],['Done','已发布']);
   clock.value+=6*3_600_000;
   status('suspended'); assert.equal(await operations.followup.due(),false);
   assert.equal(operations.overview().reviews.find(row=>row.hours===6).state,'pending');

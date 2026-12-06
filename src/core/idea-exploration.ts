@@ -199,7 +199,8 @@ export class IdeaExploration {
   }
   detail(ownerId: string, ideaId: string) {
     const idea = this.idea(ownerId, ideaId); if (!idea) return null;
-    const explorations = this.db.prepare('SELECT * FROM idea_explorations WHERE owner_id=? AND idea_id=? ORDER BY created_at,rowid').all(ownerId, ideaId) as unknown as Run[];
+    const explorations = this.db.prepare(`SELECT x.*,(SELECT t.key FROM tickets t WHERE t.owner_id=x.owner_id AND t.record_kind='exploration'
+      AND t.record_id=x.id) AS ticket_key FROM idea_explorations x WHERE x.owner_id=? AND x.idea_id=? ORDER BY x.created_at,x.rowid`).all(ownerId, ideaId) as unknown as Run[];
     const observations = this.db.prepare(`SELECT event_id AS eventId,digest,body AS summary,satisfied_condition AS satisfiedCondition,created_at AS createdAt
       FROM idea_evidence_events WHERE owner_id=? AND idea_id=? ORDER BY created_at,rowid`).all(ownerId, ideaId);
     return { ...this.list(ownerId).find(row => row.id === ideaId), observations, evidenceDigest: observations.at(-1)?.digest ?? null,
