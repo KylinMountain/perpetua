@@ -959,21 +959,26 @@ export class Operations {
       this.db.prepare("UPDATE operations_publications SET state='held',detail='cancelled_or_source_changed' WHERE owner_id=? AND draft_id=?").run(this.ownerId,row.draft_id);
       return true;
     }
-    const finish = (state: 'held', detail: string, host: string | null, mediaId: string | null = null) =>
-      this.db.prepare(`UPDATE operations_publications SET state=?,host=?,media_id=?,finished_at=?,detail=? WHERE owner_id=? AND draft_id=?`)
-        .run(state, host, mediaId, this.now(), detail, this.ownerId, row.draft_id);
+    const hold = (detail: string) =>
+      this.db.prepare(`UPDATE operations_publications SET state='held',finished_at=?,detail=?
+        WHERE owner_id=? AND draft_id=? AND state='waiting' AND report_id=?`)
+        .run(this.now(), detail, this.ownerId, row.draft_id, row.report_id);
     const title = row.title || '未命名稿件';
     // A draft already in the 草稿箱 is updated in place; the version in it is what the new one replaces.
     const draftInBox = row.media_id ? String(row.media_id) : undefined;
     const version = Number(row.job_revision ?? 0);
     const replacedVersion = row.uploaded_revision == null ? null : Number(row.uploaded_revision);
     const option = String(JSON.parse(row.payload).optionId);
+    if (this.followup.publication(row.draft_id)) {
+      hold('已登记公开文章回执。');
+      return true;
+    }
     if (option === 'revise') {
-      if (!this.reviseDraft({ draftId: row.draft_id })) finish('held', '稿件现在改不了，再跟秘书说一次要改。', null);
+      if (!this.reviseDraft({ draftId: row.draft_id })) hold('稿件现在改不了，再跟秘书说一次要改。');
       return true;
     }
     if (option !== 'publish') {
-      finish('held', ownerHoldDetail, null);
+      hold(ownerHoldDetail);
       return true;
     }
     const operator=this.channelOperator(row.project_id);
@@ -982,6 +987,8 @@ export class Operations {
     if (!await this.currentSource(row.draft_id) || !this.hasReview(row.draft_id)) return this.requireReview(row.draft_id, row.project_id, title);
     const approval = this.db.prepare('SELECT digest,host FROM draft_approvals WHERE owner_id=? AND report_id=?').get(this.ownerId, row.report_id);
     const fail = (reason: string, host: string | null, digest?: string) => this.governance.departmentTransaction(() => {
+      if (!this.db.prepare(`SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=?
+        AND report_id=? AND state IN ('waiting','publishing')`).get(this.ownerId, row.draft_id, row.report_id)) return false;
       this.askToRetry(row.draft_id, row.project_id, title, host, reason, row.directive_id);
       const next = this.db.prepare('SELECT report_id FROM operations_publications WHERE owner_id=? AND draft_id=?').get(this.ownerId, row.draft_id);
       if (next && digest) this.saveApproval(String(next.report_id), digest, host);
@@ -993,7 +1000,8 @@ export class Operations {
     try { digest = await draftDigest(directory, title); }
     catch (error) { return fail(String(error), host.alias); }
     if (approval?.digest !== digest || approval.host !== host.alias) return fail('稿件版本或发布主机已变化，请核对新版 ' + digest.slice(0, 12), host.alias, digest);
-    const stillAuthorized = () => this.channelCurrent(operator.id) && (this.assignment(row.draft_id)?.cancellation_state ?? 'none') === 'none' && this.currentMaterial(row.draft_id)
+    const stillAuthorized = () => this.channelCurrent(operator.id) && (this.assignment(row.draft_id)?.cancellation_state ?? 'none') === 'none'
+      && this.currentMaterial(row.draft_id) && !this.followup.publication(row.draft_id)
       && this.publishHost(row.project_id)?.alias === host.alias && Boolean(this.db.prepare(`SELECT 1
       FROM projects p JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
       WHERE p.owner_id=? AND p.id=? AND p.state!='paused' AND d.department='operations' AND d.stopped_at IS NULL`).get(this.ownerId,row.project_id));
@@ -1031,12 +1039,12 @@ export class Operations {
     const updated = result.updated ?? (draftInBox !== undefined && result.mediaId === draftInBox);
     const detail = '已进草稿箱，上传了 ' + result.images + ' 张图片'
       + (draftInBox && updated ? `，覆盖了草稿箱里第 ${(replacedVersion ?? 0) + 1} 版` : '')
-      + (draftInBox && !updated ? '，原来那条草稿已经不在，这次新建了一条' : '') + '。';
+      + (draftInBox && !updated ? '，公众号未识别原草稿 ID，这次新建了一条' : '') + '。';
     this.governance.departmentTransaction(() => {
       this.db.prepare(`UPDATE operations_publications SET state='published',host=?,media_id=?,finished_at=?,detail=?,
-        uploaded_revision=?,replaced_revision=?,attempts=0 WHERE owner_id=? AND draft_id=?`)
+        uploaded_revision=?,replaced_revision=?,uploaded_report_id=?,uploaded_at=?,attempts=0 WHERE owner_id=? AND draft_id=?`)
         .run(host.alias, result.mediaId, this.now(), detail, version,
-          draftInBox && updated ? replacedVersion ?? 0 : null, this.ownerId, row.draft_id);
+          draftInBox && updated ? replacedVersion ?? 0 : null, row.report_id, this.now(), this.ownerId, row.draft_id);
     });
     this.db.prepare("UPDATE operations_draft_assignments SET cancellation_state='cancelled',exit_confirmed=1 WHERE owner_id=? AND draft_id=? AND cancellation_state='draining'").run(this.ownerId,row.draft_id);
     this.deliverUploadReceipt();
@@ -1702,7 +1710,10 @@ export class Operations {
       // The open "revise or push?" question is answered by this request.
       this.db.prepare(`UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND superseded_at IS NULL AND report_id IN
         (SELECT report_id FROM operations_publications WHERE owner_id=? AND draft_id=?)`).run(this.now(), this.ownerId, this.ownerId, draftId);
-      this.db.prepare("UPDATE operations_publications SET state='held',detail='revising' WHERE owner_id=? AND draft_id=? AND state IN ('waiting','failed','held')")
+      this.db.prepare(`UPDATE operations_publications SET state='held',detail='revising',
+        uploaded_report_id=coalesce(uploaded_report_id,CASE WHEN state='published' THEN report_id END),
+        uploaded_at=coalesce(uploaded_at,CASE WHEN state='published' THEN finished_at END)
+        WHERE owner_id=? AND draft_id=? AND state<>'publishing'`)
         .run(this.ownerId, draftId);
       return true;
     });

@@ -871,7 +871,8 @@ test('reports waiting for a review before reviews were removed go straight to th
     ALTER TABLE engineering_delivery DROP COLUMN pending_notes; ALTER TABLE engineering_delivery_attempts DROP COLUMN owner_notes;
     DROP INDEX engineering_delivery_ticket; ALTER TABLE engineering_delivery DROP COLUMN ticket_key;
     DROP TABLE ticket_focus; DROP TABLE tickets; DROP TABLE project_ticket_prefixes;
-    ALTER TABLE operations_publications DROP COLUMN uploaded_revision; ALTER TABLE operations_publications DROP COLUMN replaced_revision;`);
+    ALTER TABLE operations_publications DROP COLUMN uploaded_revision; ALTER TABLE operations_publications DROP COLUMN replaced_revision;
+    ALTER TABLE operations_publications DROP COLUMN uploaded_report_id; ALTER TABLE operations_publications DROP COLUMN uploaded_at;`);
   db.prepare('DELETE FROM schema_migrations WHERE version>=(SELECT max(version)-8 FROM schema_migrations)').run();
   const recovered = await reopen(), upgraded = state.storage.db;
   assert.equal(upgraded.prepare("SELECT state FROM dispatches WHERE id='legacy-review-dispatch'").get().state, 'cancelled');

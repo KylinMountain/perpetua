@@ -94,8 +94,8 @@ def read(directory, name):
         return handle.read()
 
 
-# A draft that is no longer in the draft box (deleted, or already mass-sent) cannot be updated in place.
-MISSING_DRAFT_ERRORS = (40007, 40033)
+# The API rejects an unrecognized media ID with 40007. Other errors leave the draft alone.
+INVALID_MEDIA_ID = 40007
 
 
 def update_media_id(directory):
@@ -150,10 +150,10 @@ def publish(directory):
     if replace:
         # Updating in place keeps the draft box entry and its media id: a rewritten article is not a second draft.
         try:
-            call('draft/update?access_token=' + access, {'media_id': replace, 'index': 0, 'articles': [draft]})
+            call('draft/update?access_token=' + access, {'media_id': replace, 'index': 0, 'articles': draft})
             return {'mediaId': replace, 'images': len(uploaded), 'updated': True}
         except PublishError as error:
-            if error.code not in MISSING_DRAFT_ERRORS:
+            if error.code != INVALID_MEDIA_ID:
                 raise
     result = call('draft/add?access_token=' + access, {'articles': [draft]})
     return {'mediaId': result['media_id'], 'images': len(uploaded), **({'updated': False} if replace else {})}

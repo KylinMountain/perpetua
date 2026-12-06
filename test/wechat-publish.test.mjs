@@ -111,8 +111,11 @@ test('a rewritten article updates the draft it came from instead of adding a sec
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const path = request.url.split('?')[0];
-    calls.push({ path, body: Buffer.concat(chunks) });
-    const reply = updateError && path === '/draft/update' ? updateError : {
+    const body = Buffer.concat(chunks);
+    calls.push({ path, body });
+    const update = path === '/draft/update' ? JSON.parse(body) : null;
+    const invalidUpdate = update && (Array.isArray(update.articles) || typeof update.articles?.title !== 'string');
+    const reply = invalidUpdate ? { errcode: 40032, errmsg: 'invalid articles' } : updateError && update ? updateError : {
       '/stable_token': { access_token: 'token-1', expires_in: 7200 },
       '/media/uploadimg': { url: 'https://mmbiz.qpic.cn/uploaded-' + calls.length + '.png' },
       '/material/add_material': { media_id: 'thumb-1', url: 'https://mmbiz.qpic.cn/thumb.png' },
@@ -143,7 +146,14 @@ test('a rewritten article updates the draft it came from instead of adding a sec
   assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/media/uploadimg', '/material/add_material', '/draft/update']);
   const body = JSON.parse(calls.at(-1).body);
   assert.deepEqual([body.media_id, body.index], ['draft-1', 0]);
-  assert.equal(body.articles[0].title, '改过的标题');
+  assert.equal(body.articles.title, '改过的标题');
+
+  updateError = { errcode: 40033, errmsg: 'invalid charset' };
+  calls.length = 0;
+  const rejected = await run();
+  assert.equal(rejected.code, 1);
+  assert.match(JSON.parse(rejected.stdout).error, /40033/);
+  assert.equal(calls.at(-1).path, '/draft/update');
 
   // The draft it came from is gone: say so instead of pretending to have covered it.
   updateError = { errcode: 40007, errmsg: 'invalid media_id' };

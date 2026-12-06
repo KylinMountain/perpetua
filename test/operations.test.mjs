@@ -859,6 +859,7 @@ test('a draft already in the draft box can be revised, and the next push replace
 
   // 草稿箱 != 发布：他看过之后还能改结构、换标题。
   assert.equal(run.operations.reviseDraft({ draftId, note: '标题改成《一个 PR 一夜评审了五十多轮》，结构按他追问的顺序重排' }), true);
+  assert.deepEqual([run.operations.drafts()[0].status, run.operations.drafts()[0].statusNote], ['in_progress', '改稿']);
   assert.equal(await run.operations.writeChosenDrafts(), true);
   assert.match(writerPrompts[1], /标题改成《一个 PR 一夜评审了五十多轮》/);
   assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary,
@@ -883,15 +884,30 @@ test('a draft already in the draft box can be revised, and the next push replace
   assert.equal(await run.operations.publishApproved(), true);
   assert.equal(published[2].article.updateMediaId, 'box-1');
   assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary,
-    /《第 3 版标题》第 3 版已推到公众号草稿箱（经 阿里云，上传 1 张图片，原来那条草稿已经不在，这次新建了一条）/);
+    /《第 3 版标题》第 3 版已推到公众号草稿箱（经 阿里云，上传 1 张图片，公众号未识别原草稿 ID，这次新建了一条）/);
   assert.deepEqual([box().mediaId, box().uploadedRevision, box().replacedRevision], ['box-2', 2, null]);
+
+  assert.equal(run.operations.reviseDraft({ draftId }), true);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'hold').verdict, 'allow');
+  assert.equal(await run.operations.publishApproved(), true);
+  assert.deepEqual([box().state, box().mediaId, box().uploadedRevision], ['held', 'box-2', 2]);
+  assert.equal(run.operations.reviseDraft({ draftId }), true);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  upload = { mediaId: 'box-2', images: 1, updated: true };
+  assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'publish').verdict, 'allow');
+  assert.equal(await run.operations.publishApproved(), true);
+  assert.equal(published[3].article.updateMediaId, 'box-2', 'holding a revision keeps the earlier upload target');
 });
 
 test('a draft that already went out to readers, is uploading or is still being worked on is not revised', async t => {
+  let drafts = 0;
+  let uploads = 0;
   const run = await setup(t, { runWriter: async (_agent, directory) => {
-    await writeFile(join(directory, 'final.md'), '# 正文'); await writeFile(join(directory, 'final.wx.html'), '<p>正文</p>');
+    await writeFile(join(directory, 'final.md'), '# 正文 ' + ++drafts);
+    await writeFile(join(directory, 'final.wx.html'), '<p>正文 ' + drafts + '</p>');
     return '{"title":"稿件"}';
-  }, runPublish: async () => ({ mediaId: 'box-1', images: 0 }) });
+  }, runPublish: async () => { uploads++; return { mediaId: 'box-1', images: 0 }; } });
   run.storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
   run.operations.setPublishHost('wechat', 'aliyun');
   run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
@@ -911,11 +927,16 @@ test('a draft that already went out to readers, is uploading or is still being w
 
   // Mass-sent: the public article is on record, so this one is finished and stays finished.
   run.storage.db.prepare("UPDATE operations_publications SET state='published'").run();
+  assert.equal(run.operations.reviseDraft({ draftId, note: '改一下' }), true);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'publish').verdict, 'allow');
   run.clock.value += 3_600_000;
   const subject = { projectId: 'wechat', draftId, accountId: 'demo', articleId: '123_1' };
   assert.equal(run.operations.followup.link({ ...subject, publishedAt: run.clock.value, cohort: 'news',
     evidence: manualEvidence(subject, run.clock.value, 'box-1') }), true);
   assert.equal(run.operations.reviseDraft({ draftId, note: '改一下' }), false, 'a published article cannot be rewritten');
+  assert.equal(await run.operations.publishApproved(), true);
+  assert.equal(uploads, 1, 'the public receipt invalidates the pending upload');
 });
 
 test('the secretary gets the exact review quoted by the current draft decision after a revision', async t => {
