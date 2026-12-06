@@ -143,7 +143,8 @@ const runTopicAgent: AgentRun = async (agent, prompt, signal, record, turn) => {
   return (await runAgentSession({ agent, mode: 'topics', cwd, prompt, signal, record, turn, timeoutMs: topicTimeoutMs }))?.text;
 };
 
-// A fresh, separate invocation receives only the frozen review package. It is never given the writer's session.
+// A fresh, separate invocation receives only the frozen review package. It is never given the writer's session. With
+// DSH it runs in the open DSH app as a new titled session; the draft is checked unchanged after it.
 export const runReviewAgent: AgentRun = async (agent, prompt, signal, record, turn) => {
   const cwd = turn?.cwd ?? await mkdtemp(join(tmpdir(), 'perpetua-review-'));
   return (await runAgentSession({ agent, mode: 'review', cwd, prompt, signal, record,
@@ -1456,7 +1457,8 @@ export class Operations {
             .run(reviewer.kind,JSON.stringify(reviewerSnapshot),this.ownerId,reviewId);
         },
         admit: invoke => departmentCall(this.db, this.ownerId, job.project_id, 'operations.reviewer', reviewer.kind, undefined, invoke, () => this.now()),
-        invoke: (turn, record) => (this.config.runReviewer ?? runReviewAgent)(reviewer, prompt, signal, record, turn),
+        invoke: (turn, record) => (this.config.runReviewer ?? runReviewAgent)(reviewer, prompt, signal, record,
+          { ...turn, title: '审稿：' + (frozen.title.length > 30 ? frozen.title.slice(0, 30) + '…' : frozen.title) }),
       });
       if (!this.draftCurrent(job) || !await this.currentSource(job.draft_id)) {
         this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?").run(JSON.stringify({reason:'cancelled_or_source_changed'}),this.now(),this.ownerId,reviewId);
