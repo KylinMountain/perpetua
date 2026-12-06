@@ -1326,6 +1326,36 @@ test('a DSH writer turn still running past any writer turn is stopped by the dep
   assert.notEqual(config.workspaces.sessions({ taskRef: 'draft:' + draft.directiveId })[0].state, 'unknown');
 });
 
+test('a draft whose missed DSH turn still runs shows in progress, and the department picks it up once DSH is idle', async t => {
+  let running = true, writes = 0;
+  const { operations, config, command, choose, clock } = await setup(t, { workspaceRegistry: true,
+    writer: { kind: 'dsh', bin: '/fixture/dsh' },
+    dshTurnRunning: async () => running,
+    runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
+      writes++; nativeReceipt(agent, turn, 'restarted-dsh-writer');
+      await writeFile(join(directory, 'final.md'), '# 成稿标题\n\nWritten in DSH while Perpetua restarted.');
+      await writeFile(join(directory, 'final.wx.html'), '<p>Written in DSH while Perpetua restarted.</p>');
+      return undefined;
+    },
+  });
+  assert.equal(command('ActivateCharter', { purpose: 'Bounded writing across a restart', reportIntervalMs: 60000 }).verdict, 'allow');
+  operations.pushSignals({ signals: [signal('restart-1', '2026-11-25T01:00:00Z'), signal('restart-2', '2026-11-25T02:00:00Z')] });
+  const round = await operations.topicRound('wechat'); assert.equal(round.status, 'recorded');
+  choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
+  const draft = () => operations.overview().drafts[0];
+  assert.equal(draft().status, 'blocked');
+  assert.equal(await operations.writeChosenDrafts(), false, 'DSH still writes: nothing is picked up');
+  assert.deepEqual([draft().status, draft().statusNote], ['in_progress', '写稿 · DSH 还在跑']);
+  running = false;
+  assert.equal(await operations.writeChosenDrafts(), false, 'checked at most once a minute');
+  clock.value += 61_000;
+  assert.equal(await operations.writeChosenDrafts(), true, 'idle in DSH: the department picks the draft up by itself');
+  assert.notEqual(config.workspaces.sessions({ taskRef: 'draft:' + draft().directiveId })[0].state, 'unknown');
+  await operations.writeChosenDrafts();
+  assert.equal(writes, 1, 'what DSH wrote goes on to review; it is not written again');
+  assert.equal(draft().status, 'in_review');
+});
+
 test('a DSH review that changes anything in the project folder does not count', async t => {
   let stray = true;
   const { operations, storage, command, choose } = await setup(t, { workspaceRegistry: true,

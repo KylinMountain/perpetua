@@ -21,7 +21,9 @@ export function engineeringIssueStatus(state: string): IssueStatusView {
 
 // 运营部: one 公众号 draft, from its job, its upload decision and any cancellation.
 export type DraftFacts = { draftState: string | null; draftDetail?: string | null; stage?: string | null; jobState?: string | null;
-  jobReason?: string | null; revision?: number | null; cancellation?: string | null; publication?: string | null; publicationDetail?: string | null };
+  jobReason?: string | null; revision?: number | null; cancellation?: string | null; publication?: string | null; publicationDetail?: string | null;
+  /** Its last turn's end was missed, but DSH reports that turn still running. */
+  turnRunning?: boolean };
 /** The detail an upload decision records when the 老板 answered "先不发". */
 export const ownerHoldDetail = '你选了先不发。';
 export function draftIssueStatus(facts: DraftFacts): IssueStatusView {
@@ -32,6 +34,7 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView {
   if (publication === 'published') return issueView('done', '已进草稿箱');
   if (publication === 'publishing') return issueView('in_progress', '上传草稿箱');
   const revising = (facts.revision ?? 0) > 0 || jobReason === 'owner_revision' || jobReason === 'revision_finalization';
+  if (facts.turnRunning) return issueView('in_progress', (stage === 'review' && !revising ? '审稿' : revising ? '改稿' : '写稿') + ' · DSH 还在跑');
   if (jobState && jobState !== 'complete') {
     if (jobState === 'blocked') return issueView('blocked', stage === 'review' ? '审稿卡住'
       : draftState === 'written' ? '写完了，审稿没开始' : '写稿结果不明');
@@ -58,7 +61,7 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView {
 export type IdeaFacts = { state: string; phase: string; waitReason?: string | null; attemptState?: string | null; stopReason?: string | null };
 const labBlocked: Record<string, string> = { lab_weekly_budget: '等本周实验室额度', project_or_portfolio_budget: '等项目预算',
   budget_limit: '这次研究的额度用完了', attempt_limit: '次数用完了', deadline: '到期停了', prototype_failed: '原型没做成',
-  authorization_changed: '授权变了', execution_unknown: '执行情况不明，需核对', prototype_reconciliation_required: '原型执行需核对',
+  authorization_changed: '授权变了', execution_unknown: '执行情况不明，实验室在核对', prototype_reconciliation_required: '原型执行需核对',
   invalid_research_report: '研究结果读不出来', research_backend_unavailable: '没有可用的研究工具', prototype_bridge_unavailable: '研发部没接上',
   saved_execution_output_unavailable: '保存的结果读不出来', research_material_save_failed: '研究材料没保存下来' };
 // Waits that clear by themselves: the work is arranged and starts when a slot or quota frees up.
@@ -72,6 +75,8 @@ export function ideaIssueStatus(facts: IdeaFacts): IssueStatusView {
   if (phase === 'conclusion') return issueView('in_review', '研究有结论，等你定');
   if (phase === 'stopped') return issueView('blocked', labBlocked[facts.stopReason ?? waitReason ?? ''] ?? '研究停了');
   if (phase === 'captured' && state === 'captured') return issueView('backlog', '记下了');
+  // A turn whose end was missed while DSH still works on it is research in progress, not stuck work.
+  if (attemptState === 'unknown' && waitReason === 'dsh_still_running') return issueView('in_progress', '研究 · DSH 还在跑');
   if (attemptState === 'unknown') return issueView('blocked', labBlocked.execution_unknown);
   if (waitReason && labBlocked[waitReason]) return issueView('blocked', labBlocked[waitReason]);
   if (phase === 'research' || phase === 'prototype') {

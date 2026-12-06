@@ -613,6 +613,9 @@ test('the lab checks for itself that a DSH research turn whose end was missed ha
   state.dshRunning = id => { probes.push(id); return running; };
   assert.equal(await lab.tick(), false, 'still running in DSH: left alone');
   assert.deepEqual(probes, ['self-check-native-1']);
+  assert.deepEqual([lab.detail('owner', 'self-check').status, lab.detail('owner', 'self-check').statusNote], ['in_progress', '研究 · DSH 还在跑'],
+    'research DSH still works on is shown in progress, not stuck');
+  assert.equal(lab.list('owner').find(idea => idea.id === 'self-check').statusNote, '研究 · DSH 还在跑');
   assert.equal(await lab.tick(), false); assert.equal(probes.length, 1, 'asked at most once a minute');
   running = false; state.at += 61_000;
   assert.equal(await lab.tick(), true, 'idle in DSH: settled without asking the 老板');
