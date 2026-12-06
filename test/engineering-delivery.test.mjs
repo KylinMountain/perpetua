@@ -525,10 +525,11 @@ test('secretary work follows the session it continues, and new work only shares 
 
   // Unrelated new work does not land on top of those changes: its own worktree, cut from the default branch.
   const isolated = await delivery.dispatch({ projectId: 'demo', goal: 'Write a README', session: { mode: 'new', tool: 'codex' } });
-  assert.match(isolated.branch, /^perpetua\/[a-f0-9]{8}-write-a-readme$/);
-  assert.match(summary(isolated.reportId), new RegExp('主目录有 1 个文件没提交，是别的事，从 ' + main + ' 开独立工作区，分支 perpetua/.*新开 Codex 会话'));
+  assert.equal(isolated.branch, isolated.ticketKey + '-write-a-readme', 'the worktree branch starts with the ticket key');
+  assert.match(summary(isolated.reportId), new RegExp('主目录有 1 个文件没提交，是别的事，从 ' + main + ' 开独立工作区，分支 ' + isolated.ticketKey + '-write-a-readme，新开 Codex 会话'));
   let used;
-  state.agent = async workspace => { used = workspace; await writeFile(join(workspace, 'README.md'), '# demo'); return '写好了。'; };
+  state.agent = async (workspace, { prompt }) => { used = workspace;
+    assert.match(prompt, new RegExp('工单号是 ' + isolated.ticketKey + '。新开的分支名以「' + isolated.ticketKey + '-」开头')); await writeFile(join(workspace, 'README.md'), '# demo'); return '写好了。'; };
   assert.equal(await delivery.next(), true);
   assert.notEqual(used, repo);
   assert.equal(execFileSync('git', ['-C', used, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim(), isolated.branch);

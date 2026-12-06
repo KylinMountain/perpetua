@@ -28,7 +28,7 @@ const editorialInput = z.strictObject({ projectId:id, employeeId:id.optional(), 
 // A plain object, not a strict one: rows stored before acceptance was removed may still carry check, qaEmployeeId,
 // continuation or requireOwnerReview. Those keys are dropped when read and never acted on.
 export const engineeringScope = z.object({ projectId: id, goal: z.string().trim().min(1).max(4000), employeeId: id.optional(), teamId:id.optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional(), baseCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
-  branch: z.string().regex(/^perpetua\/[a-z0-9-]{1,80}$/).optional(),
+  branch: z.string().regex(/^(?:perpetua\/[a-z0-9-]{1,80}|[A-Z]{2,5}-\d{5,}(?:-[a-z0-9-]{1,40})?)$/).optional(),
   checkout: z.string().startsWith('/').max(4096).optional(),
   editorial: editorialInput.optional(),
 });
@@ -121,15 +121,17 @@ const revisionOpening: Record<string, string> = {
 };
 
 /** `added` are words he sent after this attempt was queued; they belong to this same attempt. */
-export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revision?: DeliveryRevision, added: string[] = []) {
+export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revision?: DeliveryRevision, added: string[] = [], ticketKey?: string) {
   const later = added.length ? '\n老板后来又说：\n' + added.map(note => '- ' + note).join('\n') + '\n' : '';
+  // The key in branch names and commit messages is how a PR finds its ticket (docs/29-tickets.md §6).
+  const keyRule = ticketKey ? `\n- 这件事的工单号是 ${ticketKey}。新开的分支名以「${ticketKey}-」开头，提交说明也以 ${ticketKey} 开头。` : '';
   if (revision) return `你是研发部。${revisionOpening[revision.from ?? ''] ?? '老板看了你上一轮交回的结果，要接着改。'}
 
 原来的目标：${scope.goal}
 
 老板的话：${revision.note}
 ${later}
-- 在原来的工作区和分支上接着改，不要从头再来。
+- 在原来的工作区和分支上接着改，不要从头再来。${keyRule}
 - 不要推送，不要发布，不要开 PR。
 - 最后说清楚：这次改了什么、改了哪些地方、改动在哪个分支或提交上、怎么看效果，以及没做完或拿不准的地方。
 ${statusRule}
@@ -138,7 +140,7 @@ ${revision.previous ? '\n## 你上一轮交回的说明\n' + revision.previous +
 
 目标：${scope.goal}
 ${later}
-- 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。
+- 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。${keyRule}
 - 不要推送，不要发布，不要开 PR。
 - 最后说清楚：做了什么、改了哪些地方、改动在哪个分支或提交上、怎么跑起来看效果，以及没做完或拿不准的地方。
 ${statusRule}
@@ -286,7 +288,8 @@ export class EngineeringDelivery {
           leadEmployeeId:String(existing.employee_id),teamId:existing.team_id as string|null };
       }
       const reportId = 'work-' + randomUUID();
-      const branch = place.base ? 'perpetua/' + reportId.slice(5,13) + slug(input.goal) : undefined;
+      // The worktree branch starts with the ticket key, so the PR made from it links back to the ticket.
+      const branch = place.base ? this.tickets.nextKey(input.projectId) + slug(input.goal) : undefined;
       const scope:Scope = { projectId:input.projectId,goal:input.goal,employeeId:assignee.employeeId,teamId:assignee.teamId,
         editorial,correlationId:input.correlationId,parentRequestId:input.parentRequestId,
         parentExplorationId:input.parentExplorationId,
@@ -1117,7 +1120,7 @@ export class EngineeringDelivery {
           const resumedOwnSession = revisionSession !== null && actualSessionId === revisionSession.sessionId;
           const prompt = deliveryPrompt(scope, { ...context, employee: employee ?? context.employee },
             revision ? { note: revision.note, from: revision.from, ...(resumedOwnSession || !revision.previous ? {} : { previous: revision.previous }) } : undefined,
-            added);
+            added, job.ticket_key ?? undefined);
           return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             started: pid => {
               this.db.prepare(`UPDATE engineering_delivery SET actual_runtime=?,worker_pid=? WHERE owner_id=? AND report_id=?

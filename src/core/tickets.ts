@@ -39,14 +39,19 @@ export class TicketIndex {
     return prefix;
   }
 
+  /** The key the next open() in this project will get. Call inside the same transaction as that open(). */
+  nextKey(projectId: string) {
+    const prefix = this.prefix(projectId);
+    const row = this.db.prepare('SELECT next_seq FROM project_ticket_prefixes WHERE owner_id=? AND project_id=?').get(this.owner, projectId);
+    return prefix + '-' + String(Number(row!.next_seq)).padStart(5, '0');
+  }
+
   /** Opens the ticket for a department record, or returns the one it already has. Call inside the caller's transaction. */
   open(input: { projectId: string; department: string; title: string; recordKind: TicketRecordKind; recordId: string }) {
     const existing = this.forRecord(input.recordKind, input.recordId);
     if (existing) return existing;
-    const prefix = this.prefix(input.projectId);
-    const row = this.db.prepare('SELECT next_seq FROM project_ticket_prefixes WHERE owner_id=? AND project_id=?').get(this.owner, input.projectId);
-    const seq = Number(row!.next_seq);
-    const key = prefix + '-' + String(seq).padStart(5, '0');
+    const key = this.nextKey(input.projectId);
+    const seq = Number(key.slice(key.indexOf('-') + 1));
     this.db.prepare('UPDATE project_ticket_prefixes SET next_seq=? WHERE owner_id=? AND project_id=?').run(seq + 1, this.owner, input.projectId);
     this.db.prepare(`INSERT INTO tickets(owner_id,key,project_id,seq,department,title,record_kind,record_id,generation,created_at)
       VALUES (?,?,?,?,?,?,?,?,1,?)`).run(this.owner, key, input.projectId, seq, input.department, input.title.slice(0, 200),
