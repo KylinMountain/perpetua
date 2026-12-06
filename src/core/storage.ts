@@ -1773,6 +1773,11 @@ const migrations = [
   CREATE INDEX ticket_pull_requests_ticket ON ticket_pull_requests(owner_id,ticket_key,generation);
   ALTER TABLE engineering_delivery ADD COLUMN closed_by TEXT;
   `,
+  // When the current delivery generation began: a PR first seen after a reopen that merged or closed before it belongs
+  // to the earlier work, not to this round.
+  `
+  ALTER TABLE tickets ADD COLUMN generation_started_at INTEGER;
+  `,
 ];
 
 export class Storage {

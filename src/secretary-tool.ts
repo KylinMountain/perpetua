@@ -34,7 +34,7 @@ const usage = `./perpetua 命令
   park 单号                        先放着（Backlog）：还没开工的、In Review 或 Blocked 的
   start 单号                       Backlog 的工单开工（Todo）
   keep-open 单号                   他说先别收尾：PR 合并了也开着，等他说收尾
-  unlink-pr 单号 PR号              他说这个 PR 不算这张单的：摘掉，不再自动挂回
+  unlink-pr 单号 PR号 [--repo 仓库] 他说这个 PR 不算这张单的：摘掉，不再自动挂回
   cancel 单号 --note "原因"         不做了，取消这张单（在做的先停）
                                    旧名 work / revise-work / close-work / park-work / start-work / cancel-work 照样能用
   confirm-stopped 工单id --attempt N  已经确认原 worker 退出后核对恢复

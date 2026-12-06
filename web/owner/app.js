@@ -633,8 +633,8 @@ function render() {
   if (page === 'topics') renderTopics(selectRoute().topicReportId);
   if (page === 'project') renderProject(selectRoute().projectId);
   if (page === 'tickets') renderTicket(selectRoute().ticketKey);
-  if (page === 'board') renderBoard();
-  count('board', boardState.cards ? boardState.cards.filter(card => card.status === 'in_review' || card.status === 'blocked').length || null : null);
+  if (page === 'board') renderBoard(); else loadBoard();
+  boardBadge();
   if (page === 'settings') {
     for (const section of document.querySelectorAll('#settings [data-tab]')) section.hidden = section.dataset.tab !== tab;
     for (const link of document.querySelectorAll('.settings-tabs a')) {
@@ -2469,7 +2469,15 @@ function loadBoard() {
   request('/v1/tickets')
     .then(result => { boardState.cards = result.cards ?? []; })
     .catch(() => { boardState.cards ??= []; })
-    .finally(() => { boardState.loading = false; boardState.at = Date.now(); if (session === generation && selectRoute().page === 'board') render(); });
+    .finally(() => {
+      boardState.loading = false; boardState.at = Date.now();
+      if (session !== generation) return;
+      if (selectRoute().page === 'board') render(); else boardBadge();
+    });
+}
+// The sidebar badge: tickets waiting for him (In Review or Blocked), kept current on every page.
+function boardBadge() {
+  count('board', boardState.cards ? boardState.cards.filter(card => card.status === 'in_review' || card.status === 'blocked').length || null : null);
 }
 function boardHref(card) {
   if (card.recordKind === 'draft') return '#/article/' + encodeURIComponent(card.recordId);

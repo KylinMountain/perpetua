@@ -555,8 +555,9 @@ export class SecretaryAgent {
         ...ticketsIn(item.id), ''].join('\n');
     };
     const ticketsIn = (projectId: string) => {
-      const open = this.ticketRows(projectId).filter(row => !['done', 'cancelled'].includes(row.state));
-      const focused = this.ticketRows(projectId).find(row => row.focused);
+      const rows = this.ticketRows(projectId);
+      const open = rows.filter(row => !['done', 'cancelled'].includes(row.state));
+      const focused = rows.find(row => row.focused);
       return [...(focused ? [`- 当前工单: ${focused.key}「${focused.title}」${engineeringIssueStatus(focused.state).statusLabel}`] : []),
         ...(open.length ? [`- 没收尾的单: ${open.slice(0, 8).map(row => `${row.key}「${row.title}」${engineeringIssueStatus(row.state).statusLabel}`).join('；')}`] : [])];
     };
@@ -1013,8 +1014,11 @@ export class SecretaryAgent {
     if (name === 'unlink-pr') {
       if (!this.config.delivery) return fail('工程办理入口还没有接上。');
       const number = Number(String(positional[1] ?? '').replace(/^#/, ''));
-      if (!positional[0] || !Number.isInteger(number) || number <= 0) return fail('用法：unlink-pr 单号 PR号');
-      return this.config.delivery.unlinkPullRequest({ reportId: positional[0], number }) ? { ok: true, output: `PR #${number} 从工单 ${positional[0]} 上摘掉了，以后不会再挂回来。` }
+      if (!positional[0] || !Number.isInteger(number) || number <= 0) return fail('用法：unlink-pr 单号 PR号 [--repo 仓库]');
+      const repo = text('repo');
+      const result = this.config.delivery.unlinkPullRequest({ reportId: positional[0], number, ...(repo ? { repo } : {}) });
+      if (result === 'ambiguous') return fail(`工单 ${positional[0]} 上有两个仓库的 PR #${number}，加 --repo 仓库（owner/name）说是哪个。`);
+      return result ? { ok: true, output: `PR #${number} 从工单 ${positional[0]} 上摘掉了，以后不会再挂回来。` }
         : fail(`工单 ${positional[0]} 上没有 PR #${number}，用 tickets 看。`);
     }
     if (name === 'tickets') {

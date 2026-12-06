@@ -7,7 +7,8 @@ export const ticketKeyPattern = /^[A-Z]{2,5}-\d{5,}$/;
 
 export type TicketRecordKind = 'engineering' | 'draft' | 'exploration';
 export type Ticket = { key: string; projectId: string; seq: number; department: string; title: string;
-  recordKind: TicketRecordKind; recordId: string; generation: number; keepOpen: boolean; createdAt: number };
+  recordKind: TicketRecordKind; recordId: string; generation: number; keepOpen: boolean; createdAt: number;
+  generationStartedAt: number | null };
 
 /** Prefix candidates for a project: initials of a multi-word name, then the first letter doubled, then its first letters. */
 export function prefixCandidates(name: string) {
@@ -86,7 +87,7 @@ export class TicketIndex {
 
   /** Reopening starts a new delivery generation; PRs of earlier generations no longer close it. */
   nextGeneration(key: string) {
-    this.db.prepare('UPDATE tickets SET generation=generation+1 WHERE owner_id=? AND key=?').run(this.owner, key);
+    this.db.prepare('UPDATE tickets SET generation=generation+1,generation_started_at=? WHERE owner_id=? AND key=?').run(this.now(), this.owner, key);
   }
 
   /** He said "先别收尾": the current generation stays open after its PRs merge. */
@@ -122,5 +123,6 @@ export class TicketIndex {
 function ticket(row: Record<string, unknown>): Ticket {
   return { key: String(row.key), projectId: String(row.project_id), seq: Number(row.seq), department: String(row.department),
     title: String(row.title), recordKind: row.record_kind as TicketRecordKind, recordId: String(row.record_id),
-    generation: Number(row.generation), keepOpen: row.keep_open_generation === row.generation, createdAt: Number(row.created_at) };
+    generation: Number(row.generation), keepOpen: row.keep_open_generation === row.generation, createdAt: Number(row.created_at),
+    generationStartedAt: row.generation_started_at == null ? null : Number(row.generation_started_at) };
 }

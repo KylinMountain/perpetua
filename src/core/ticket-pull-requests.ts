@@ -7,14 +7,15 @@ import { z } from 'zod';
 // recording and the auto-Done check happen in the engineering department, which owns the ticket's state.
 
 export type PullRequest = { repo: string; number: number; title: string; headBranch: string; state: 'open' | 'merged' | 'closed';
-  mergedAt: number | null; url: string };
+  mergedAt: number | null; closedAt?: number | null; url: string };
 export type GhRunner = (cwd: string, args: string[], signal?: AbortSignal) => Promise<string>;
 
 const listed = z.array(z.object({
   number: z.number().int().positive(), title: z.string().max(1000), headRefName: z.string().max(400),
-  state: z.enum(['OPEN', 'CLOSED', 'MERGED']), mergedAt: z.string().nullable().optional(), url: z.string().url(),
+  state: z.enum(['OPEN', 'CLOSED', 'MERGED']), mergedAt: z.string().nullable().optional(), closedAt: z.string().nullable().optional(),
+  url: z.string().url(),
 })).max(200);
-const fields = 'number,title,headRefName,state,mergedAt,url';
+const fields = 'number,title,headRefName,state,mergedAt,closedAt,url';
 
 /** owner/name from a github.com PR URL. */
 export function repoOf(url: string) {
@@ -35,10 +36,10 @@ export function parsePullRequests(output: string): PullRequest[] {
   return listed.parse(JSON.parse(output)).flatMap(item => {
     const repo = repoOf(item.url);
     if (!repo) return [];
-    const mergedAt = item.mergedAt ? Date.parse(item.mergedAt) : NaN;
+    const time = (value: string | null | undefined) => { const at = value ? Date.parse(value) : NaN; return Number.isFinite(at) ? at : null; };
     return [{ repo, number: item.number, title: item.title, headBranch: item.headRefName, url: item.url,
       state: item.state === 'MERGED' ? 'merged' as const : item.state === 'CLOSED' ? 'closed' as const : 'open' as const,
-      mergedAt: Number.isFinite(mergedAt) ? mergedAt : null }];
+      mergedAt: time(item.mergedAt), closedAt: time(item.closedAt) }];
   });
 }
 
@@ -49,7 +50,9 @@ export const ghRunner: GhRunner = (cwd, args, signal) => new Promise((resolve, r
 
 type Observer = { observePullRequests(projectId: string, pulls: PullRequest[]): { linked: number; changed: number } };
 
-/** Daemon observer: every few minutes, projects with an open ticket or an open PR are checked once each. */
+/** Daemon observer: every few minutes, and soon after a ticket's work hands back for a look, projects with an open
+ * ticket or an open PR are checked once each. The newest PRs are listed to find new ones; linked PRs still open that
+ * fell out of that list are asked about one by one, so a long-open PR's merge is still seen. */
 export class TicketPullRequestWatcher {
   private lastRun = -Infinity;
 
@@ -57,23 +60,39 @@ export class TicketPullRequestWatcher {
     private now: () => number = Date.now, private intervalMs = 5 * 60_000) {}
 
   async next(signal?: AbortSignal): Promise<boolean> {
-    if (this.now() - this.lastRun < this.intervalMs) return false;
+    const due = this.now() - this.lastRun >= this.intervalMs || Boolean(this.db.prepare(`SELECT 1 FROM engineering_delivery
+      WHERE owner_id=? AND ticket_key IS NOT NULL AND state='in_review' AND finished_at>?`).get(this.owner, this.lastRun));
+    if (!due) return false;
     this.lastRun = this.now();
     const projects = this.db.prepare(`SELECT DISTINCT t.project_id,p.workspace FROM tickets t
       JOIN projects p ON p.owner_id=t.owner_id AND p.id=t.project_id AND p.state='active'
+      LEFT JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
       LEFT JOIN engineering_delivery j ON j.owner_id=t.owner_id AND j.ticket_key=t.key
-      WHERE t.owner_id=? AND t.record_kind='engineering' AND (j.state NOT IN ('done','cancelled')
+      WHERE t.owner_id=? AND t.record_kind='engineering' AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'
+        AND (j.state NOT IN ('done','cancelled')
         OR EXISTS (SELECT 1 FROM ticket_pull_requests r WHERE r.owner_id=t.owner_id AND r.ticket_key=t.key AND r.observed_state='open'))`)
       .all(this.owner) as Array<{ project_id: string; workspace: string }>;
+    const tracked = this.db.prepare(`SELECT r.repo,r.number FROM ticket_pull_requests r JOIN tickets t ON t.owner_id=r.owner_id AND t.key=r.ticket_key
+      WHERE r.owner_id=? AND t.project_id=? AND r.observed_state='open' AND r.excluded_at IS NULL`);
     let changed = false;
     for (const project of projects) {
       if (signal?.aborted) break;
       let pulls: PullRequest[];
       // A failed query keeps what was observed before; nothing is marked closed for lack of an answer.
-      try { pulls = parsePullRequests(await this.gh(project.workspace, ['pr', 'list', '--state', 'all', '--limit', '100', '--json', fields], signal)); }
-      catch { continue; }
-      const result = this.delivery.observePullRequests(project.project_id, pulls);
-      changed ||= result.linked + result.changed > 0;
+      try {
+        pulls = parsePullRequests(await this.gh(project.workspace, ['pr', 'list', '--state', 'all', '--limit', '100', '--json', fields], signal));
+        const listed = new Set(pulls.map(pull => pull.repo + '#' + pull.number));
+        for (const row of tracked.all(this.owner, project.project_id) as Array<{ repo: string; number: number }>) {
+          if (listed.has(row.repo + '#' + row.number)) continue;
+          pulls.push(...parsePullRequests('[' + await this.gh(project.workspace,
+            ['pr', 'view', String(row.number), '--repo', row.repo, '--json', fields], signal) + ']'));
+        }
+      } catch { continue; }
+      // One project's trouble (handed to another department meanwhile, a refused report) does not stop the others.
+      try {
+        const result = this.delivery.observePullRequests(project.project_id, pulls);
+        changed ||= result.linked + result.changed > 0;
+      } catch { /* observed again at the next run */ }
     }
     return changed;
   }

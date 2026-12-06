@@ -40,7 +40,7 @@
 
 - `engineering_delivery.pending_notes`：JSON 数组，按到达顺序存老板还没被某一轮带上的话，最多 20 条；与上一条相同的话不重复追加（同一消息重复投递、命令重试）。
 - 一轮启动时，把当时的 `pending_notes` 写入提示（“老板后来又说：”），并记在这一轮的 `engineering_delivery_attempts.owner_notes` 上。
-- 在跑时追加：只追加 `pending_notes`，状态不变。一轮交回 In Review 后，若还有这一轮没带上的话，直接按 `revise` 的路径排下一轮（同一会话、同一 worktree，`from='running'`），不停在 In Review。交回 Blocked 时话留着，随他下一次 `add` 一起带上。
+- 在跑时追加：只追加 `pending_notes`，状态不变。一轮交回 In Review 后，若还有这一轮没带上的话，直接按 `revise` 的路径排下一轮（同一会话、同一 worktree，`from='running'`），不停在 In Review。交回 Blocked 时，这一轮已经带上的话清掉（不再当新要求重发），没带上的留着，随他下一次 `add` 一起带上。
 - `done`（老板收尾）清空 `pending_notes`；`cancelled` / `backlog` 的单不接受追加。
 
 首版没做：员工交回时留下的“下一步”不写成要求（员工自己判断做完写 `状态：in_review`，缺东西写 `blocked`）；挂错纠正（把要求从一张单挪到另一张）没有命令。需要时再补表。
@@ -55,19 +55,20 @@
 
 - `tickets.generation` 从 1 开始。对 `done` 的单追加要求，在一个事务里：`generation + 1`、`engineering_delivery` 回到 `queued` 并进入下一轮（`closed_by` 清空）。`cancelled` 的单不重开，老板要做就开新单。
 - PR 首次关联时记下当时的 `generation`。只有当前代次的 PR 参与自动收尾；旧代次 PR 的迟到或重复合并通知只更新观察记录。
+- 重开时记 `tickets.generation_started_at`。重开后才第一次看到、但在那之前就已合并或关闭的 PR（`mergedAt` / `closedAt` 早于它）记到上一代次，不算这一轮的交付。
 - `keep_open_generation = generation` 表示老板说过“先别收尾”；重开后自然失效。
 
 ## 决定 6：PR 关联与观察
 
 - `ticket_pull_requests(owner_id, repo, number, ticket_key, generation, head_branch, title, url, link_source, observed_state, merged_at, observed_at, excluded_at)`，主键 `(owner_id, repo, number)`：一个 PR 至多属于一张单。`observed_state` 只有 `open` / `merged` / `closed`。
-- 只认项目自己的仓库：在项目目录里跑 `gh pr list --state all --limit 100`，`repo` 取自 PR 链接；单号必须属于这个项目。分支名以单号开头或标题以单号开头（允许 `[PP-00012]`）才关联（`link_source` 记 `branch` / `title`）。正文提到不关联。
-- 守护进程每 5 分钟对“有没收尾研发单或仍有 open PR”的项目各查一次（`src/core/ticket-pull-requests.ts`，`gh` 可注入，便于测试）。用的是本机 `gh` 当前登录的账号，首版没有按项目切换账号。查询失败保持原观察，不写 `closed`。
-- `excluded_at` 非空的 PR 不再被自动挂回；老板用 `unlink-pr 单号 PR号` 摘除。被替换或摘除的 PR 保留记录。
-- PR 关闭未合并、本代次又没有别的 open / merged PR：写一条 `urgency='now'`、`kind='blocked'` 的部门汇报，秘书问老板放弃还是接着改。
+- 只认项目自己的仓库：在项目目录里跑 `gh pr list --state all --limit 100` 找新 PR；已关联、仍是 open、又不在这 100 个里的 PR 逐个 `gh pr view` 刷新，老 PR 合并也看得到。`repo` 取自 PR 链接；单号必须属于这个项目。分支名以单号开头或标题以单号开头（允许 `[PP-00012]`）才关联（`link_source` 记 `branch` / `title`）。正文提到不关联。
+- 守护进程每 5 分钟，以及有研发单刚交回 In Review 时，对“仍归研发部、有没收尾研发单或仍有 open PR”的项目各查一次（`src/core/ticket-pull-requests.ts`，`gh` 可注入，便于测试）。用的是本机 `gh` 当前登录的账号，首版没有按项目切换账号。查询失败保持原观察，不写 `closed`；某个项目观察出错只跳过它，不影响守护进程。
+- `excluded_at` 非空的 PR 不再被自动挂回；老板用 `unlink-pr 单号 PR号` 摘除；同一张单上两个仓库有同号 PR 时要加 `--repo owner/name`。被替换或摘除的 PR 保留记录。
+- 当前代次的 PR 关闭未合并（包括两次观察之间开了又关、第一次看到就已关闭的），本代次又没有别的 open / merged PR：写一条 `urgency='now'`、`kind='blocked'` 的部门汇报，秘书问老板放弃还是接着改。
 
 ## 决定 7：自动收尾是一次条件更新
 
-在以下时机重新判定：PR 观察变化、一轮结束、`keep-open` 变化。判定在部门事务内用一条条件 UPDATE 完成，SQLite 单写事务保证与追加要求串行：
+在每次 PR 观察后重新判定（这个项目所有 In Review 的单），以及 `unlink-pr` 之后。判定在部门事务内用一条条件 UPDATE 完成，SQLite 单写事务保证与追加要求串行：
 
 ```sql
 UPDATE engineering_delivery SET state='done', finished_at=:now, relayed_at=NULL, closed_by='pull_request'
@@ -82,7 +83,7 @@ WHERE owner_id=:owner AND ticket_key=:key AND state='in_review'
                     AND p.excluded_at IS NULL AND p.observed_state='open');
 ```
 
-判定时机：PR 观察变化、一轮结束（`continueWithPendingNotes` 之后）、`unlink-pr`。这一轮还在跑（有 controller）时不判定。更新成功才写一次收尾汇报（沿用 `reportFromDepartment` 的 `factKey` 幂等）；`closed_by='pull_request'` 加 `relayed_at=NULL` 让秘书的 `relayNext` 转告一句“PR 已合并，自动收尾”，只转一次。追加要求先提交，条件不成立，单子继续；收尾先提交，后到的追加按决定 5 重开。外部 `gh` 调用在事务外完成，先写观察再判定。
+判定时机：每次 PR 观察之后、`unlink-pr` 之后。一轮交回时不当场判定，而是让守护进程提前查一次 PR：这一轮刚开的 PR 先被看到，才不会拿上一轮已合并的 PR 把单子收掉。这一轮还在跑（有 controller）时不判定；项目已移交别的部门时不判定、也不问关闭的 PR。更新成功才写一次收尾汇报（沿用 `reportFromDepartment` 的 `factKey` 幂等）；`closed_by='pull_request'` 加 `relayed_at=NULL` 让秘书的 `relayNext` 转告一句“PR 已合并，自动收尾”，只转一次。追加要求先提交，条件不成立，单子继续；收尾先提交，后到的追加按决定 5 重开。外部 `gh` 调用在事务外完成，先写观察再判定。
 
 ## 决定 8：当前工单
 
@@ -111,7 +112,7 @@ WHERE owner_id=:owner AND ticket_key=:key AND state='in_review'
 1. 同一消息重复投递只产生一条要求。
 2. 在跑时追加：这一轮结束直接续跑，不进 In Review，同一会话、无作用域冲突。
 3. 重开后旧代次 PR 的合并通知不收尾。
-4. PR 合并时一轮仍在跑：不收尾；这一轮结束且无待跑要求后收尾。
+4. PR 合并时一轮仍在跑：不收尾；这一轮交回后，下一次 PR 观察里没有 open PR、无待跑要求才收尾。
 5. `keep-open` 生效时不自动收尾；重开后失效。
 6. 未登记仓库里的同名单号 PR 不关联；被摘除的 PR 不重新挂回。
 7. 追加与收尾两种提交顺序都不丢要求、不重复汇报。
@@ -119,4 +120,4 @@ WHERE owner_id=:owner AND ticket_key=:key AND state='in_review'
 9. 迁移运行两次单号不变；同一原生 session ID 的不同行不被合并。
 10. 换工具接手：后继会话在原 worktree 启动前，前一轮退出已核实。
 
-对应测试：1、2、7 在 `test/engineering-delivery.test.mjs`（“words added while an attempt runs…”“closing settles words…”）；3–6 在同文件的 PR 与自动收尾用例（“PRs of another project or of the work before a reopen…”等）和 `test/secretary-agent.test.mjs` 的自动收尾转告；8、10 沿用原有的重启与换工具用例；9 是“work recorded before tickets gets keys…”。
+对应测试：1、2、7 在 `test/engineering-delivery.test.mjs`（“words added while an attempt runs…”“closing settles words…”）；3–6 在同文件的 PR 与自动收尾用例（“PRs of another project or of the work before a reopen…”“a PR first seen after a reopen…”“a PR merged while an attempt runs…”等）和 `test/secretary-agent.test.mjs` 的自动收尾转告；8、10 沿用原有的重启与换工具用例；9 是“work recorded before tickets gets keys…”。

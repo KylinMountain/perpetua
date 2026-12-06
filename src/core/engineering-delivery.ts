@@ -656,16 +656,17 @@ export class EngineeringDelivery {
     });
   }
 
-  /** What `gh` listed for a project: PRs naming one of its tickets are linked, linked ones are observed, then each
-   * touched ticket is checked for auto-Done. A PR closed unmerged with nothing replacing it is put to the 老板. */
+  /** What `gh` listed for a project: PRs naming one of its tickets are linked, linked ones are observed, then the
+   * project's tickets waiting for a look are checked for auto-Done. Settling waits for this observation, so a PR the
+   * agent opened just before handing back is seen first. A PR closed unmerged with nothing replacing it is put to the 老板. */
   observePullRequests(projectId: string, pulls: PullRequest[]) {
     return this.governance.departmentTransaction(() => {
       const touched = new Set<string>();
-      const closed: Array<{ key: string; pull: PullRequest }> = [];
+      const closed: Array<{ key: string; generation: number; pull: PullRequest }> = [];
       let linked = 0, changed = 0;
-      const known = this.db.prepare('SELECT ticket_key,observed_state,excluded_at FROM ticket_pull_requests WHERE owner_id=? AND repo=? AND number=?');
+      const known = this.db.prepare('SELECT ticket_key,generation,observed_state,excluded_at FROM ticket_pull_requests WHERE owner_id=? AND repo=? AND number=?');
       for (const pull of pulls) {
-        const row = known.get(this.owner, pull.repo, pull.number) as { ticket_key: string; observed_state: string; excluded_at: number | null } | undefined;
+        const row = known.get(this.owner, pull.repo, pull.number) as { ticket_key: string; generation: number; observed_state: string; excluded_at: number | null } | undefined;
         if (row) {
           if (row.observed_state === pull.state) continue;
           this.db.prepare(`UPDATE ticket_pull_requests SET observed_state=?,merged_at=?,title=?,head_branch=?,observed_at=?
@@ -674,33 +675,47 @@ export class EngineeringDelivery {
           changed++;
           if (row.excluded_at !== null) continue;
           touched.add(row.ticket_key);
-          if (pull.state === 'closed') closed.push({ key: row.ticket_key, pull });
+          if (pull.state === 'closed') closed.push({ key: row.ticket_key, generation: Number(row.generation), pull });
           continue;
         }
         const named = linkedKey(pull);
         const ticket = named && this.tickets.get(named.key);
         if (!named || !ticket || ticket.projectId !== projectId || ticket.recordKind !== 'engineering') continue;
+        // First seen after a reopen but merged or closed before it: the earlier round's PR, not this one's.
+        const endedAt = pull.state === 'merged' ? pull.mergedAt : pull.state === 'closed' ? pull.closedAt ?? null : null;
+        const generation = ticket.generationStartedAt !== null && endedAt !== null && endedAt < ticket.generationStartedAt
+          ? Math.max(1, ticket.generation - 1) : ticket.generation;
         this.db.prepare(`INSERT INTO ticket_pull_requests(owner_id,repo,number,ticket_key,generation,head_branch,title,url,link_source,
           observed_state,merged_at,observed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(this.owner, pull.repo, pull.number, ticket.key,
-          ticket.generation, pull.headBranch.slice(0, 300), pull.title.slice(0, 300), pull.url.slice(0, 500), named.source, pull.state,
+          generation, pull.headBranch.slice(0, 300), pull.title.slice(0, 300), pull.url.slice(0, 500), named.source, pull.state,
           pull.mergedAt, this.now());
         linked++;
         touched.add(ticket.key);
+        // Opened and closed between two looks: put to him just the same.
+        if (pull.state === 'closed') closed.push({ key: ticket.key, generation, pull });
       }
-      for (const { key, pull } of closed) this.reportClosedPullRequest(key, pull);
-      for (const key of touched) this.settleTicket(key);
+      for (const { key, generation, pull } of closed) this.reportClosedPullRequest(key, generation, pull);
+      const waiting = this.db.prepare(`SELECT ticket_key FROM engineering_delivery WHERE owner_id=? AND project_id=? AND state='in_review'
+        AND ticket_key IS NOT NULL`).all(this.owner, projectId).map(row => String(row.ticket_key));
+      for (const key of new Set([...touched, ...waiting])) this.settleTicket(key);
       return { linked, changed };
     });
   }
 
-  /** He says a PR is not this ticket's delivery: it is taken off, never linked again, and the ticket is checked again. */
-  unlinkPullRequest(raw: unknown) {
-    const { reportId: key, number } = z.strictObject({ reportId: id, number: z.number().int().positive() }).parse(raw);
+  /** He says a PR is not this ticket's delivery: it is taken off, never linked again, and the ticket is checked again.
+   * The same number in two repositories of one ticket needs the repository named. */
+  unlinkPullRequest(raw: unknown): boolean | 'ambiguous' {
+    const { reportId: key, number, repo } = z.strictObject({ reportId: id, number: z.number().int().positive(),
+      repo: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).optional() }).parse(raw);
     return this.governance.departmentTransaction(() => {
-      const removed = this.db.prepare(`UPDATE ticket_pull_requests SET excluded_at=? WHERE owner_id=? AND ticket_key=? AND number=?
-        AND excluded_at IS NULL`).run(this.now(), this.owner, key, number).changes > 0;
-      if (removed) this.settleTicket(key);
-      return removed;
+      const matches = this.db.prepare(`SELECT repo FROM ticket_pull_requests WHERE owner_id=? AND ticket_key=? AND number=? AND excluded_at IS NULL
+        AND (? IS NULL OR repo=?)`).all(this.owner, key, number, repo ?? null, repo ?? null);
+      if (matches.length > 1) return 'ambiguous';
+      if (!matches.length) return false;
+      this.db.prepare(`UPDATE ticket_pull_requests SET excluded_at=? WHERE owner_id=? AND ticket_key=? AND number=? AND repo=?`)
+        .run(this.now(), this.owner, key, number, String(matches[0]!.repo));
+      this.settleTicket(key);
+      return true;
     });
   }
 
@@ -720,7 +735,7 @@ export class EngineeringDelivery {
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT j.* FROM engineering_delivery j JOIN tickets t ON t.owner_id=j.owner_id AND t.key=j.ticket_key
         WHERE j.owner_id=? AND j.ticket_key=? AND j.state='in_review'`).get(this.owner, key) as Job | undefined;
-      if (!job || this.controllers.has(job.report_id)) return false;
+      if (!job || this.controllers.has(job.report_id) || !this.engineeringProject(job.project_id)) return false;
       const done = this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,relayed_at=NULL,
         closed_by='pull_request' WHERE owner_id=? AND ticket_key=? AND state='in_review' AND pending_notes IS NULL AND cancel_requested_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.owner_id=? AND t.key=? AND t.keep_open_generation=t.generation)
@@ -741,18 +756,26 @@ export class EngineeringDelivery {
 
   // A PR closed without merging. If another PR of this generation is open or merged, it was replaced and nothing is
   // said; otherwise the secretary asks him whether to drop the work or go on.
-  private reportClosedPullRequest(key: string, pull: PullRequest) {
+  private reportClosedPullRequest(key: string, generation: number, pull: PullRequest) {
+    if (generation !== this.tickets.get(key)?.generation) return;
     const replaced = this.db.prepare(`SELECT 1 FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
       WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation AND p.excluded_at IS NULL AND p.observed_state IN ('open','merged')
       AND NOT (p.repo=? AND p.number=?)`).get(this.owner, key, pull.repo, pull.number);
     const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND ticket_key=? AND state NOT IN ('done','cancelled')`)
       .get(this.owner, key) as Job | undefined;
-    if (replaced || !job) return;
+    if (replaced || !job || !this.engineeringProject(job.project_id)) return;
     const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'prclosed-' + pull.repo.replace('/', '.') + '-' + pull.number,
       projectId: job.project_id, department: 'engineering', kind: 'blocked', factKey: 'pr-closed-' + key + '-' + pull.number,
       causationId: job.report_id, urgency: 'now', evidenceRefs: [job.report_id], createdAt: this.now(),
       summary: headline(`工单 ${key}「${parseScope(job.goal).goal}」的 PR #${pull.number} 关了没合并，也没有替代的 PR。问老板：放弃（cancel ${key}），还是接着改（add ${key} --note "他的原话"）？`) });
     if (receipt.status === 'denied') throw new Error(receipt.reason);
+  }
+
+  /** The project is still the engineering department's: a ticket of a project handed to another department is left as it is. */
+  private engineeringProject(projectId: string) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM projects p LEFT JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
+      WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`)
+      .get(this.owner, projectId));
   }
 
   // He says "先别收尾": the ticket stays open after its current PRs merge, until he closes it himself.
@@ -779,15 +802,20 @@ export class EngineeringDelivery {
   }
 
   // After an attempt hands back for a look, words he added while it ran send it straight on in the same session.
-  // Words the attempt already had in its prompt are settled; a blocked or unknown end keeps them for his next say.
+  // Words the attempt already had in its prompt are settled; a blocked end keeps only the ones it never saw for his next say.
   private continueWithPendingNotes(reportId: string) {
     this.governance.departmentTransaction(() => {
-      const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state='in_review'
+      const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state IN ('in_review','blocked')
         AND pending_notes IS NOT NULL AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
       if (!job) return;
-      const used = this.db.prepare('SELECT owner_notes FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=? AND attempt=?')
+      const used = this.db.prepare('SELECT owner_notes,state FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=? AND attempt=?')
         .get(this.owner, reportId, job.attempt_count);
       const remaining = this.pendingNotes(job).slice(this.pendingNotes({ pending_notes: (used?.owner_notes as string | null) ?? null }).length);
+      // Blocked after the agent had his words: they are not sent again with his next say; ones it never saw stay.
+      if (job.state === 'blocked') {
+        if (used && ['done', 'unknown'].includes(String(used.state))) this.setPendingNotes(reportId, remaining);
+        return;
+      }
       if (!remaining.length) return this.setPendingNotes(reportId, []);
       const name = job.employee_id ? this.team.employee(job.employee_id)?.name ?? '研发部' : '研发部';
       if (this.requeue(job, remaining.join('\n\n'), `${name}交回这一轮后，按老板追加的话接着做「${parseScope(job.goal).goal}」。`, 'running'))
@@ -1273,8 +1301,8 @@ export class EngineeringDelivery {
       this.confirmLocalCancellation(job);
       // If this cannot go on now, the job stays In Review with his words listed; his next revise takes them along.
       try { this.continueWithPendingNotes(job.report_id); } catch { /* relayed as In Review */ }
-      // Its PRs may all have merged while it ran: with nothing left to do, the ticket closes now.
-      try { if (job.ticket_key) this.settleTicket(job.ticket_key); } catch { /* checked again at the next PR observation */ }
+      // Its PRs may all have merged while it ran. Whether the ticket closes is decided at the next PR observation, which
+      // the hand-back brings forward, so a PR opened in this attempt is seen before anything closes.
     }
     return true;
   }
