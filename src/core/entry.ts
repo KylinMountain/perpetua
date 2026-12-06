@@ -9,7 +9,7 @@ import { ZodError } from 'zod';
 import { randomBytes } from 'node:crypto';
 
 import { once } from 'node:events';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -114,29 +114,38 @@ function acquireDirectoryLock(directory: string) {
   }
 }
 
-const usableControlToken = (token: string) => /^[\x21-\x7e]+$/.test(token);
+// A credential the whole local control surface hangs on: long enough that guessing it is not a thing a person does in
+// an afternoon, and only visible ASCII so it survives every launcher and shell that passes it along.
+const usableControlToken = (token: string) => /^[\x21-\x7e]{32,}$/.test(token);
 /** The desktop credential lives beside the database so local integrations keep working across launches, and so the
- * workbench reconnects to an existing daemon instead of a token that changed with the last start. */
+ * workbench reconnects to an existing daemon instead of a token that changed with the last start. A file that is not a
+ * plain file of this user, or that anyone else can read, is not used as it stands. */
 function desktopControlToken(directory: string): string {
   const file = join(directory, 'control-token');
   const fresh = () => randomBytes(32).toString('hex') + '\n';
-  let stored: string;
+  const write = (token: string) => { writeFileSync(file, token, { flag: 'wx', mode: 0o600 }); return token.trim(); };
+  const replace = (why: string) => {
+    rmSync(file, { force: true });
+    process.stderr.write('[control-token] ' + why + '; wrote a new one\n');
+    return write(fresh());
+  };
+  let stats: Stats;
   try {
-    stored = readFileSync(file, 'utf8');
+    stats = lstatSync(file);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    const created = fresh();
-    writeFileSync(file, created, { flag: 'wx', mode: 0o600 });
-    return created.trim();
+    return write(fresh());
   }
-  if (usableControlToken(stored.trim())) return stored.trim();
-  // A damaged file would otherwise leave the app unable to start and every configured collector without a credential.
-  // Recreating it also restores the owner-only mode a hand-edited copy may have lost.
-  rmSync(file, { force: true });
-  const replaced = fresh();
-  writeFileSync(file, replaced, { flag: 'wx', mode: 0o600 });
-  process.stderr.write('[control-token] the stored token was unreadable; wrote a new one\n');
-  return replaced.trim();
+  if (!stats.isFile() || stats.isSymbolicLink() || (process.platform !== 'win32' && stats.uid !== process.getuid?.()))
+    return replace('the stored control token is not a plain file of this user');
+  const stored = readFileSync(file, 'utf8').trim();
+  if (!usableControlToken(stored)) return replace('the stored control token was unreadable');
+  // Owner-only: another local account reading it would get the same control over every department.
+  if (process.platform !== 'win32' && (stats.mode & 0o077)) {
+    chmodSync(file, 0o600);
+    process.stderr.write('[control-token] closed up the stored control token to owner-only\n');
+  }
+  return stored;
 }
 
 async function start(path: string, port: number, ownerId: string, configuredToken: string | undefined, desktop = false): Promise<void> {
@@ -341,7 +350,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       return governance.departmentTransaction(() => ticketIndex.indexDepartmentRecords()) > 0;
     });
     observers.push(signal => control.wechat ? governance.synchronizeWechat(ownerId, control.wechat, signal) : Promise.resolve(false));
-    observers.push(signal => exploration.tick(signal), signal => operations.runDueRounds(signal), signal => operations.writeChosenDrafts(signal),
+    observers.push(signal => exploration.tick(signal), signal => operations.runDueRounds(signal),
+      signal => operations.runRequestedRounds(signal), signal => operations.writeChosenDrafts(signal),
       signal => operations.publishApproved(signal), () => operations.followup.due(control.wechat), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
       signal => secretary.answerNext(signal), () => secretary.relayNext(), () => secretary.speakNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext(), () => channels!.deliverNext());
     const run = runtime.run(controller.signal, observers);

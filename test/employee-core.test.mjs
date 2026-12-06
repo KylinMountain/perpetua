@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2964,6 +2964,56 @@ test('the desktop daemon replaces a damaged control token instead of leaving the
   assert.match(stderr, /control-token/);
   child.stdin.end();
   assert.equal((await closed)[0], 0, stderr);
+});
+
+test('the desktop daemon closes up a control token others could read and keeps using it', { timeout: 20_000 }, async t => {
+  const directory = tempdir(t);
+  const tokenFile = join(directory, 'control-token');
+  const token = 'b'.repeat(64);
+  writeFileSync(tokenFile, token + '\n');
+  if (process.platform !== 'win32') chmodSync(tokenFile, 0o644);
+  const env = { ...process.env, PERPETUA_DESKTOP_CHILD: '1', PERPETUA_NOTIFY: '0',
+    PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite') };
+  const child = spawn(process.execPath, ['dist/cli.js', 'employee', 'start', '0'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => child.kill('SIGKILL'));
+  const closed = once(child, 'close');
+  const lines = createInterface({ input: child.stdout });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const ready = await Promise.race([
+    once(lines, 'line').then(([line]) => JSON.parse(line)),
+    closed.then(([code]) => { throw new Error('Desktop daemon exited ' + code + ': ' + stderr); }),
+  ]);
+  assert.equal(ready.desktopToken, token, 'the token itself is kept, only its permissions were wrong');
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(tokenFile).mode & 0o777, 0o600);
+    assert.match(stderr, /closed up the stored control token/);
+  }
+  child.stdin.end();
+  assert.equal((await closed)[0], 0, stderr);
+});
+
+test('the desktop daemon refuses a control token that is not a plain file of its own', { timeout: 20_000 }, async t => {
+  const directory = tempdir(t);
+  const tokenFile = join(directory, 'control-token');
+  const elsewhere = join(directory, 'someone-elses-token');
+  writeFileSync(elsewhere, 'c'.repeat(64) + '\n');
+  symlinkSync(elsewhere, tokenFile);
+  const env = { ...process.env, PERPETUA_DESKTOP_CHILD: '1', PERPETUA_NOTIFY: '0',
+    PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite') };
+  const child = spawn(process.execPath, ['dist/cli.js', 'employee', 'start', '0'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => child.kill('SIGKILL'));
+  const closed = once(child, 'close');
+  const lines = createInterface({ input: child.stdout });
+  const ready = await Promise.race([
+    once(lines, 'line').then(([line]) => JSON.parse(line)),
+    closed.then(([code]) => { throw new Error('Desktop daemon exited ' + code); }),
+  ]);
+  assert.notEqual(ready.desktopToken, 'c'.repeat(64), 'a link to another file is not used as the credential');
+  assert.equal(readFileSync(tokenFile, 'utf8').trim(), ready.desktopToken, 'a plain file replaces it');
+  assert.equal(lstatSync(tokenFile).isSymbolicLink(), false);
+  child.stdin.end();
+  assert.equal((await closed)[0], 0);
 });
 
 test('the desktop daemon names the process holding the control port it needs', { timeout: 20_000 }, async t => {

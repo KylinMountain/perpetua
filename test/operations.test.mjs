@@ -76,7 +76,8 @@ async function setup(t, options = {}) {
       }
       if (options.runWriter) return options.runWriter(writer, directory, prompt, signal, record, turn);
       writes.push({ directory, prompt });
-      await writeFile(join(directory, 'final.md'), '# 稿件');
+      // Every write leaves something new behind, as a real writer would: a revision that changes nothing is a failure.
+      await writeFile(join(directory, 'final.md'), '# 稿件 ' + writes.length);
       return '{"title":"成稿标题"}';
     },
   };
@@ -838,19 +839,165 @@ test('a revision whose turn never landed is not reported as 改完了 after the 
     'the revision is written again in a new folder instead of claiming the reviewed article was revised');
 });
 
-test('a link the Owner sends the secretary joins today\'s readings so a round can use it', async t => {
+test('a second revision that never landed is not reported as 改完了 either', async t => {
+  let writeCalls = 0;
+  const run = await setup(t, { runWriter: async (_agent, directory) => {
+    writeCalls++;
+    if (writeCalls === 3) throw new Error('the second revision turn ended without a receipt');
+    await writeFile(join(directory, 'final.md'), '正文版本 ' + writeCalls);
+    await writeFile(join(directory, 'final.wx.html'), '<p>正文版本 ' + writeCalls + '</p>');
+    return '{"title":"受控稿件 ' + writeCalls + '"}';
+  } });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const draftId = run.operations.overview().drafts[0].directiveId;
+  const reviewed = run.kernel.departmentReports('owner', 0).at(-1);
+  assert.equal(run.choose(reviewed.reportId, 'revise').verdict, 'allow');
+  assert.equal(await run.operations.publishApproved(), true);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(run.operations.overview().jobs[0].revision, 1);
+  // A second revision on top of the first: the article now reads V2, and this turn never lands.
+  assert.equal(run.operations.reviseDraft({ draftId }), true);
+  await run.operations.writeChosenDrafts();
+  const blocked = run.operations.overview().jobs[0];
+  assert.deepEqual([blocked.stage, blocked.state, blocked.revision], ['write', 'blocked', 2]);
+  assert.equal(run.operations.retryDraft(draftId, true), true);
+  const retried = run.operations.overview().jobs[0];
+  assert.deepEqual([retried.stage, retried.state, retried.reason], ['write', 'pending', 'explicit_write_retry'],
+    'V2 is not the revision this turn was asked for, so it is written again instead of reported as 改完了');
+});
+
+test('a revision that landed before its receipt was lost goes back to the Owner without a second review', async t => {
+  let writeCalls = 0, reviewCalls = 0;
+  const run = await setup(t, { runWriter: async (_agent, directory) => {
+    writeCalls++;
+    await writeFile(join(directory, 'final.md'), '正文版本 ' + writeCalls);
+    await writeFile(join(directory, 'final.wx.html'), '<p>正文版本 ' + writeCalls + '</p>');
+    if (writeCalls === 2) throw new Error('the revision was written, then the turn lost its receipt');
+    return '{"title":"受控稿件 ' + writeCalls + '"}';
+  }, runReviewer: async (_agent, prompt) => { reviewCalls++; return reviewResult(reviewPackage(prompt)); } });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const draftId = run.operations.overview().drafts[0].directiveId;
+  const reviewed = run.kernel.departmentReports('owner', 0).at(-1);
+  assert.equal(run.choose(reviewed.reportId, 'revise').verdict, 'allow');
+  assert.equal(await run.operations.publishApproved(), true);
+  await run.operations.writeChosenDrafts();
+  assert.equal(run.operations.overview().jobs[0].state, 'blocked');
+  // The department checks the turn stopped and finds the new text already on disk: it goes back to him, unreviewed.
+  assert.equal(run.operations.retryDraft(draftId, true), true);
+  assert.deepEqual([run.operations.overview().jobs[0].stage, run.operations.overview().jobs[0].reason], ['review', 'revision_finalization']);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(reviewCalls, 1, 'the revision is not reviewed a second time');
+  assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary, /按你的意思改好了，没有再审稿/);
+});
+
+test('a link the Owner sends the secretary joins today\'s readings and a later link joins a new batch', async t => {
   const run = await setup(t);
   const recorded = run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/abc', title: '一篇公众号' });
   assert.equal(recorded.day, '2026-11-26', 'the local day the owner sent it, not the previous day the rounds read');
   assert.deepEqual(run.operations.signals(recorded.day).map(item => [item.source, item.title, item.url]),
     [['owner', '一篇公众号', 'https://mp.weixin.qq.com/s/abc']]);
-  assert.equal(run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/abc', title: '一篇公众号' }).received, 0,
-    'sending the same link twice records it once');
-  assert.equal(run.operations.roundFor('wechat', recorded.day), undefined, 'no round has been made for that day yet');
+  // The link is the identity; the title is just what is shown.
+  assert.equal(run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/abc', title: '换个标题' }).received, 0,
+    'sending the same link again updates it instead of recording it twice');
   const round = await run.operations.topicRound('wechat', recorded.day);
   assert.equal(round.status, 'recorded');
   assert.deepEqual(round.items, 1, 'the round reads the link he just sent');
-  assert.ok(run.operations.roundFor('wechat', recorded.day));
+  assert.deepEqual(run.operations.unconsumedReadings('wechat').length, 0, 'the round consumed what it read');
+  // Another link the same day, after the round: it joins a new batch of that day instead of waiting for tomorrow.
+  run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/def', title: '第二篇' });
+  const next = await run.operations.topicRound('wechat', recorded.day);
+  assert.equal(next.status, 'recorded');
+  assert.deepEqual(next.items, 1, 'only the new link is read again');
+  assert.notEqual(next.day, undefined);
+  assert.deepEqual(run.operations.unconsumedReadings('wechat').length, 0);
+  const rounds = run.kernel.departmentReports('owner', 0).filter(report => report.factKey.startsWith('wechat-topics-'));
+  assert.deepEqual(rounds.map(report => report.factKey), ['wechat-topics-2026-11-26', 'wechat-topics-2026-11-26-2'],
+    'the two batches of one day are separate decisions');
+});
+
+test('several links sent at once are all read by the one owed round', async t => {
+  const run = await setup(t);
+  const day = run.operations.today();
+  for (const slug of ['a', 'b', 'c']) run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/' + slug, title: slug });
+  assert.equal(run.operations.unconsumedReadings('wechat').length, 3);
+  const first = run.operations.requestTopicRound('wechat', day);
+  const second = run.operations.requestTopicRound('wechat', day);
+  assert.equal(second.requestId, first.requestId, 'one owed request per project and day: the other links ride with it');
+  assert.equal(await run.operations.runRequestedRounds(), true);
+  assert.equal(run.operations.unconsumedReadings('wechat').length, 0);
+  for (const slug of ['a', 'b', 'c']) assert.match(run.prompts[0], new RegExp('mp\\.weixin\\.qq\\.com/s/' + slug));
+});
+
+test('a round asked for while the department is busy runs after it instead of being dropped', async t => {
+  let release;
+  let blocked = true;
+  const run = await setup(t, { runAgent: async (_agent, prompt) => {
+    run.prompts.push(prompt);
+    if (blocked) { blocked = false; await new Promise(resolve => { release = resolve; }); }
+    return topics(promptRefs(prompt));
+  } });
+  const day = run.operations.today();
+  run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' });
+  const running = run.operations.topicRound('wechat', day);
+  while (!release) await new Promise(resolve => setTimeout(resolve, 0));
+  run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/b' });
+  assert.equal(run.operations.requestTopicRound('wechat', day).status, 'accepted');
+  assert.equal(await run.operations.runRequestedRounds(), false, 'the department is still reading the first round');
+  release();
+  assert.equal((await running).status, 'recorded');
+  run.clock.value += 6_000;
+  assert.equal(await run.operations.runRequestedRounds(), true, 'the owed round runs once the department is free');
+  assert.equal(run.operations.unconsumedReadings('wechat').length, 0, 'the link sent during the round is read too');
+});
+
+test('two projects asking for topics at once each get their own round', async t => {
+  const run = await setup(t);
+  assert.equal(run.command('CreateProject', { title: '第二号', workspace: join(run.root, 'second') }, 'second').verdict, 'allow');
+  run.storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','second','operations')").run();
+  const day = run.operations.today();
+  run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/shared' });
+  assert.equal(run.operations.requestTopicRound('wechat', day).status, 'accepted');
+  assert.equal(run.operations.requestTopicRound('second', day).status, 'accepted');
+  assert.equal(await run.operations.runRequestedRounds(), true);
+  run.clock.value += 6_000;
+  assert.equal(await run.operations.runRequestedRounds(), true);
+  const rounds = run.kernel.departmentReports('owner', 0).filter(report => report.factKey.startsWith('wechat-topics-'))
+    .map(report => report.projectId).sort();
+  assert.deepEqual(rounds, ['second', 'wechat'], 'both projects get their own decision, one after the other');
+});
+
+test('a topic request survives a daemon restart and runs when it comes back', async t => {
+  const run = await setup(t, { disk: true });
+  const day = run.operations.today();
+  run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' });
+  assert.equal(run.operations.requestTopicRound('wechat', day).status, 'accepted');
+  run.storage.close();
+  const storage = await Storage.open(run.storagePath);
+  t.after(() => storage.close());
+  const kernel = new Governance(storage, { now: () => run.clock.value });
+  const operations = new Operations(storage.db, kernel, 'owner', run.config);
+  assert.equal(await operations.runRequestedRounds(), true, 'the request made before the crash is still owed');
+  assert.equal(operations.unconsumedReadings('wechat').length, 0);
+  assert.ok(kernel.departmentReports('owner', 0).some(report => report.factKey === 'wechat-topics-' + day));
+});
+
+test('a topic request waits while no agent is configured and runs by itself once one is', async t => {
+  const run = await setup(t);
+  const day = run.operations.today();
+  run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' });
+  run.operations.requestTopicRound('wechat', day);
+  const agent = run.config.topicAgent;
+  run.config.topicAgent = undefined;
+  assert.equal(await run.operations.runRequestedRounds(), false);
+  assert.equal(run.operations.unconsumedReadings('wechat').length, 1, 'nothing is read while the department has no agent');
+  run.config.topicAgent = agent;
+  run.clock.value += 61_000;
+  assert.equal(await run.operations.runRequestedRounds(), true, 'the owed request runs by itself once the agent is back');
+  assert.equal(run.operations.unconsumedReadings('wechat').length, 0);
 });
 
 test('the Owner can ask for a revision in his own words through the secretary', async t => {

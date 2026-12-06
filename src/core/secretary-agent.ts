@@ -1256,11 +1256,12 @@ export class SecretaryAgent {
       if (ready) return fail(ready);
       const recorded = operations.collectOwnerLink({ url, ...(text('title') ? { title: text('title')! } : {}), ...(text('text') ? { text: text('text')! } : {}) });
       const label = `记下他发来的链接：${project.title}`;
+      // A day is read again, so the link joins the next batch of its day even when a round already ran. The request is
+      // durable and accepted here: only after that does the secretary say the department took it on.
+      const request = operations.requestTopicRound(project.id, recorded.day);
+      if (request.status !== 'accepted') return fail('找不到项目 ' + project.id + '。');
       performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
-      if (operations.roundFor(project.id, recorded.day))
-        return { ok: true, output: `记下了（${recorded.received ? '新的一条' : '之前就有'}）。${recorded.day} 这天的选题已经出过一轮，这条会进下一轮选题。` };
-      void operations.topicRound(project.id, recorded.day).catch(() => undefined);
-      return { ok: true, output: `记下了，运营部现在按 ${recorded.day} 的收录（含这条链接）出选题，出完会有 [运营部汇报]，你选一个就开始写稿。` };
+      return { ok: true, output: `记下了（${recorded.received ? '新的一条' : '之前就有'}）。运营部已经接下按 ${recorded.day} 的收录出选题（含这条链接），出完会有 [运营部汇报]，你选一个就开始写稿。` };
     }
     if (name === 'topics') {
       const project = findProject(positional[0]);
@@ -1278,10 +1279,13 @@ export class SecretaryAgent {
         performed.push({ type: 'topics', projectId: project.id, label, status: 'denied', reason: ready });
         return fail(ready);
       }
-      // A round reads every item of the day and can take minutes; its result comes back as a 运营部 report.
-      void operations.topicRound(project.id, day).catch(() => undefined);
+      // The request is durable: it survives a restart and a busy department, and the reply says what the department
+      // actually took on, not that a model call is already running.
+      const request = operations.requestTopicRound(project.id, day);
+      if (request.status !== 'accepted') return fail('找不到项目 ' + project.id + '。');
       performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
-      return { ok: true, output: '运营部开始出选题了：会读完那天的全部收录，列出所有候选并标出推荐。出完会有 [运营部汇报]。' };
+      return { ok: true, output: '运营部已经接下出选题' + (day ? '（' + day + ' 的收录）' : '')
+        + '：会读完那天还没读过的收录，列出所有候选并标出推荐。出完会有 [运营部汇报]。' };
     }
     // Asking a project that was never started to move on starts it, the same way handing it work does.
     if (name === 'continue') {
