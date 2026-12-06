@@ -531,7 +531,8 @@ test('secretary work follows the session it continues, and new work only shares 
   let used;
   state.agent = async (workspace, { prompt }) => { used = workspace;
     assert.match(prompt, new RegExp('工单号是 ' + isolated.ticketKey + '。新开的分支名以「' + isolated.ticketKey + '-」开头'));
-    assert.match(prompt, new RegExp('推送分支并开 PR，PR 标题以 ' + isolated.ticketKey + ' 开头.*不要合并 PR'));
+    assert.match(prompt, new RegExp('推送分支并开 PR，PR 标题以 ' + isolated.ticketKey + ' 开头'));
+    assert.match(prompt, /合不合并由老板决定：老板的话里明确说可以合并（合哪个 PR）才合并/);
     assert.doesNotMatch(prompt, /不要推送/); await writeFile(join(workspace, 'README.md'), '# demo'); return '写好了。'; };
   assert.equal(await delivery.next(), true);
   assert.notEqual(used, repo);

@@ -127,11 +127,12 @@ export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revis
   const later = added.length ? '\n老板后来又说：\n' + added.map(note => '- ' + note).join('\n') + '\n' : '';
   // The key in branch names and commit messages is how a PR finds its ticket (docs/29-tickets.md §6).
   const keyRule = ticketKey ? `\n- 这件事的工单号是 ${ticketKey}。新开的分支名以「${ticketKey}-」开头，提交说明也以 ${ticketKey} 开头。` : '';
-  // With a ticket, the agent pushes its branch and opens the PR; the 老板 merges it himself, and its merge closes the
-  // ticket. A lab prototype and work without a key stay local.
+  // With a ticket, the agent pushes its branch and opens the PR. Whether a PR is merged is the 老板's decision: the
+  // agent merges only when his words say so, and the merge closes the ticket. A lab prototype and work without a key stay local.
   const opensPr = Boolean(ticketKey) && !scope.parentExplorationId;
   const pushRule = opensPr
-    ? `- 改完提交后推送分支并开 PR，PR 标题以 ${ticketKey} 开头；已经有这张单的 PR 就推到原分支上更新它，需要拆成几个 PR 自己定。不要合并 PR，不要发布。`
+    ? `- 改完提交后推送分支并开 PR，PR 标题以 ${ticketKey} 开头；已经有这张单的 PR 就推到原分支上更新它，需要拆成几个 PR 自己定。
+- 合不合并由老板决定：老板的话里明确说可以合并（合哪个 PR）才合并，只合他说的；没说就不要合并。不要发布。`
     : '- 不要推送，不要发布，不要开 PR。';
   const prReport = opensPr ? '、开了哪些 PR（链接）' : '';
   if (revision) return `你是研发部。${revisionOpening[revision.from ?? ''] ?? '老板看了你上一轮交回的结果，要接着改。'}
