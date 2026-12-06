@@ -21,7 +21,7 @@ macOS 安装通用版 `.dmg` 后，直接打开 Perpetua。应用内带有 Node 
 
 Windows 和 Linux 桌面窗口连接单独运行的 Employee daemon。先设置 `PERPETUA_CONTROL_TOKEN`，执行 `perpetua employee start`，再打开桌面窗口并输入令牌。默认地址为 `http://127.0.0.1:7431/`。使用自定义端口时，分别为 daemon 和桌面进程设置相同的 `PERPETUA_CONTROL_PORT`。在 macOS 上显式设置该变量也可连接一个已有 daemon。窗口导航限制在配置的本机来源。
 
-构建 macOS 安装包时，在仓库根目录运行 `pnpm install --frozen-lockfile --ignore-scripts`、`rustup target add aarch64-apple-darwin x86_64-apple-darwin` 和 `node scripts/prepare-macos-daemon.mjs`。然后进入 `desktop/` 并执行：
+构建 macOS 安装包时，在仓库根目录运行 `pnpm install --frozen-lockfile --ignore-scripts`、`rustup target add aarch64-apple-darwin x86_64-apple-darwin` 和 `node scripts/prepare-macos-daemon.mjs`。下载的 Node 按版本缓存在 `~/Library/Caches/perpetua/node/`（可用 `PERPETUA_NODE_CACHE` 改位置），校验和一致就不再重复下载。然后进入 `desktop/` 并执行：
 
 ```sh
 pnpm dlx @tauri-apps/cli@2.13.0 build --target universal-apple-darwin --bundles dmg
