@@ -986,16 +986,19 @@ test('a round asked for while the department is busy runs after it instead of be
 
 test('another link queues a fresh request when an owed round is already reading', async t => {
   let release;
-  const run = await setup(t, { runAgent: async (_agent, prompt) => {
+  const entered = Promise.withResolvers();
+  const run = await setup(t, { workspaceRegistry: true, runAgent: async (_agent, prompt) => {
     run.prompts.push(prompt);
-    if (run.prompts.length === 1) await new Promise(resolve => { release = resolve; });
+    if (run.prompts.length === 1) await new Promise(resolve => { release = resolve; entered.resolve(true); });
     return topics(promptRefs(prompt));
   } });
+  assert.equal(run.command('ActivateCharter', { purpose: 'Read new links', reportIntervalMs: 60000 }).verdict, 'allow');
   const day = run.operations.today();
   run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' });
   const first = run.operations.requestTopicRound('wechat', day);
   const running = run.operations.runRequestedRounds();
-  while (!release) await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(await Promise.race([entered.promise, running.then(() => false)]), true,
+    run.kernel.departmentReports('owner', 0).at(-1)?.summary);
   run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/b' });
   const second = run.operations.requestTopicRound('wechat', day);
   release();
@@ -1005,6 +1008,79 @@ test('another link queues a fresh request when an owed round is already reading'
   assert.equal(await run.operations.runRequestedRounds(), true);
   assert.match(run.prompts[1], /mp\.weixin\.qq\.com\/s\/b/);
   assert.doesNotMatch(run.prompts[1], /mp\.weixin\.qq\.com\/s\/a/);
+});
+
+test('a re-shared link is read with its new excerpt even if the previous round was still reading it', async t => {
+  let release;
+  const run = await setup(t, { runAgent: async (_agent, prompt) => {
+    run.prompts.push(prompt);
+    if (run.prompts.length === 1) await new Promise(resolve => { release = resolve; });
+    return topics(promptRefs(prompt));
+  } });
+  const url = 'https://mp.weixin.qq.com/s/reshared';
+  const first = run.operations.collectOwnerLink({ url, text: '旧摘录' });
+  const running = run.operations.topicRound('wechat', first.day);
+  while (!release) await new Promise(resolve => setTimeout(resolve, 0));
+  run.clock.value += 86_400_000;
+  const second = run.operations.collectOwnerLink({ url, text: '新摘录' });
+  release();
+  assert.equal((await running).status, 'recorded');
+  assert.equal((await run.operations.topicRound('wechat', second.day)).status, 'recorded');
+  assert.match(run.prompts[1], /新摘录/);
+});
+
+test('a requested round interrupted by shutdown resumes after restart', async t => {
+  const entered = Promise.withResolvers();
+  const run = await setup(t, { disk: true, workspaceRegistry: true, runAgent: async (_agent, prompt, signal) => {
+    run.prompts.push(prompt);
+    if (run.prompts.length === 1) await new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(Object.assign(new Error('agent exited on shutdown'), { processExited: true })), { once: true });
+      entered.resolve(true);
+    });
+    return topics(promptRefs(prompt));
+  } });
+  assert.equal(run.command('ActivateCharter', { purpose: 'Resume reading after restart', reportIntervalMs: 60000 }).verdict, 'allow');
+  const day = run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/a' }).day;
+  run.operations.requestTopicRound('wechat', day);
+  const stop = new AbortController();
+  const running = run.operations.runRequestedRounds(stop.signal);
+  assert.equal(await Promise.race([entered.promise, running.then(() => false)]), true);
+  stop.abort();
+  assert.equal(await running, false);
+  assert.equal(run.storage.db.prepare('SELECT state FROM topic_round_requests').get().state, 'pending');
+  run.storage.close();
+  const storage = await Storage.open(run.storagePath);
+  t.after(() => storage.close());
+  const kernel = new Governance(storage, { now: () => run.clock.value });
+  const workspaces = new WorkspaceRegistry(storage.db, 'owner', { dataDirectory: join(run.root, 'data'), now: () => run.clock.value });
+  const operations = new Operations(storage.db, kernel, 'owner', { ...run.config, workspaces });
+  assert.equal(await operations.runRequestedRounds(), true);
+  assert.equal(run.prompts.length, 2);
+});
+
+test('a failed owner-link draft retries from its brief and accepts a revision that only changes a picture', async t => {
+  let attempts = 0;
+  const run = await setup(t, { runWriter: async (_agent, directory, prompt) => {
+    assert.match(prompt, /example\.com\/original/);
+    if (++attempts === 1) return '{"title":"配图稿件"}';
+    await mkdir(join(directory, 'shots'), { recursive: true });
+    if (attempts === 2) {
+      await writeFile(join(directory, 'final.md'), '# 配图稿件\n\n![图](shots/chart.png)');
+      await writeFile(join(directory, 'final.wx.html'), '<img src="shots/chart.png">');
+    }
+    await writeFile(join(directory, 'shots', 'chart.png'), '图的版本 ' + attempts);
+    return '{"title":"配图稿件"}';
+  } });
+  const { draftId } = run.operations.startDraftFromLinks({ projectId: 'wechat', urls: ['https://example.com/original'] });
+  await run.operations.writeChosenDrafts();
+  assert.equal(run.operations.overview().jobs[0].state, 'blocked');
+  assert.equal(run.operations.retryDraft(draftId), true);
+  await run.operations.writeChosenDrafts();
+  assert.equal(run.operations.overview().jobs[0].state, 'complete');
+  assert.equal(run.operations.reviseDraft({ draftId, note: '只换图' }), true);
+  await run.operations.writeChosenDrafts();
+  assert.equal(run.operations.overview().jobs[0].state, 'complete');
+  assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary, /改好了/);
 });
 
 test('a round recorded before input tracking leaves only late arrivals unread', async t => {

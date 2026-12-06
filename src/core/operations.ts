@@ -31,6 +31,10 @@ import { dshSessionRunning, stopDshSession } from './dsh-desktop.js';
 export type TopicAgent = { kind: 'claude' | 'codex' | 'dsh'; bin: string };
 export type WriterAgent = TopicAgent;
 type Step = 'operations.topics' | 'operations.writer' | 'operations.reviewer';
+const localArticleImage = (target: string) => !/^[a-z]+:|^\/|(^|\/)\.\.(\/|$)/i.test(target);
+const articleImageTargets = (text: string, layout: string) => [...new Set([
+  ...[...text.matchAll(/!\[[^\]\n]*\]\(([^)\s]+)\)/g)].map(match => match[1]), ...localImages(layout),
+])];
 export type ReadingSignal = { ref: string; source: string; action: string; url: string; title: string | null;
   text: string | null; occurredAt: number };
 export type Topic = { title: string; angle: string; basis: string[] };
@@ -650,7 +654,7 @@ export class Operations {
       }
       if (draft.state !== 'failed' || (job ? job.stage !== 'write' || job.state !== 'blocked' : draft.detail !== 'interrupted')) return false;
       const choice = this.choiceFor(directiveId);
-      if (!choice && !this.editorial(directiveId)) return false;
+      if (!choice && !this.editorial(directiveId) && !this.ownerBrief(directiveId)) return false;
       // The native result was saved but local task finalization may have been interrupted.
       // Reuse that output and its original directory before considering another invocation.
       // Writers now start in the project folder, so a turn is matched to this article by the directory its
@@ -721,9 +725,20 @@ export class Operations {
       try {
         const bytes = readFileSync(join(directory, name));
         hash.update(name + '\0' + bytes.byteLength + '\0').update(bytes);
+        return bytes;
       } catch { hash.update(name + '\0absent\0'); }
     };
-    read('final.md'); read('final.wx.html');
+    const targets = articleImageTargets(read('final.md')?.toString('utf8') ?? '', read('final.wx.html')?.toString('utf8') ?? '');
+    const root = realpathSync(directory);
+    for (const target of targets.sort()) {
+      try {
+        const name = decodeURIComponent(target);
+        if (!localArticleImage(name)) continue;
+        const path = join(root, name), metadata = lstatSync(path);
+        if (metadata.isFile() && metadata.size <= 6 * 1024 * 1024 && realpathSync(path).startsWith(root + sep))
+          read(name);
+      } catch { /* missing media is absent from this version */ }
+    }
     const sources = join(directory, 'sources');
     try {
       for (const entry of readdirSync(sources).sort()) {
@@ -820,11 +835,10 @@ export class Operations {
     const types: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
     const images: Record<string, string> = {};
     // Pictures the text names and pictures only the layout names (publishing uploads those from the same folder).
-    const targets = [...[...article.text.matchAll(/!\[[^\]\n]*\]\(([^)\s]+)\)/g)].map(match => match[1]),
-      ...(layout ? localImages(layout).filter(source => !/^data:/i.test(source)) : [])];
+    const targets = articleImageTargets(article.text, layout ?? '');
     for (const target of targets) {
       const type = types[/\.([a-z]+)$/i.exec(target)?.[1]?.toLowerCase() ?? ''];
-      if (!type || target in images || Object.keys(images).length >= 40 || /^[a-z]+:|^\/|(^|\/)\.\.(\/|$)/i.test(target)) continue;
+      if (!type || target in images || Object.keys(images).length >= 40 || !localArticleImage(target)) continue;
       try { images[target] = 'data:' + type + ';base64,' + (await readFile((await inside(target, 6 * 1024 * 1024)).path)).toString('base64'); }
       catch { /* a missing or outside picture is shown as its caption */ }
     }
@@ -872,7 +886,8 @@ export class Operations {
     const exists = this.db.prepare('SELECT 1 FROM reading_signals WHERE owner_id=? AND source=? AND external_id=? AND action=?');
     const upsert = this.db.prepare(`INSERT INTO reading_signals(owner_id,source,external_id,action,url,title,text,occurred_at,received_at)
       VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(owner_id,source,external_id,action) DO UPDATE SET
-      title=coalesce(excluded.title,title),text=coalesce(excluded.text,text),occurred_at=excluded.occurred_at`);
+      title=coalesce(excluded.title,title),text=coalesce(excluded.text,text),occurred_at=excluded.occurred_at,
+      received_at=CASE WHEN source='owner' THEN max(received_at+1,excluded.received_at) ELSE received_at END`);
     let received = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -955,7 +970,7 @@ export class Operations {
 
   /** The readings this project has not turned into candidates yet, oldest first. A day may be read more than once:
    * a link the Owner sends after today's round is still unread, so the day alone is never the consumption marker. */
-  unconsumedReadings(projectId: string): (ReadingSignal & { day: string })[] {
+  unconsumedReadings(projectId: string): (ReadingSignal & { day: string; receivedAt: number })[] {
     const timeZone = this.timeZone();
     // Older rounds read the entire day and have no stored input list. Their receipt time bounds which readings
     // were already available, leaving late arrivals eligible for another round.
@@ -966,13 +981,12 @@ export class Operations {
     return (this.db.prepare(`SELECT s.sequence,s.source,s.action,s.url,s.title,s.text,s.occurred_at AS occurredAt,
         s.received_at AS receivedAt
       FROM reading_signals s WHERE s.owner_id=? AND NOT EXISTS (SELECT 1 FROM topic_round_inputs i
-        WHERE i.owner_id=s.owner_id AND i.project_id=? AND i.sequence=s.sequence)
+        WHERE i.owner_id=s.owner_id AND i.project_id=? AND i.sequence=s.sequence AND i.created_at>=s.received_at)
       ORDER BY s.occurred_at,s.sequence`).all(this.ownerId, projectId))
       .map(row => ({ ref: 's' + row.sequence, source: String(row.source), action: String(row.action), url: String(row.url),
         title: row.title == null ? null : String(row.title), text: row.text == null ? null : String(row.text),
         occurredAt: Number(row.occurredAt), day: localDay(Number(row.occurredAt), timeZone), receivedAt: Number(row.receivedAt) }))
-      .filter(row => row.receivedAt > (legacyRounds.get(row.day) ?? -Infinity))
-      .map(({ receivedAt, ...row }) => row);
+      .filter(row => row.receivedAt > (legacyRounds.get(row.day) ?? -Infinity));
   }
 
   // The most recent day with unconsumed readings, never today: the scheduled round reads
@@ -1021,7 +1035,7 @@ export class Operations {
       return state === 'done';
     } catch (error) {
       this.db.prepare("UPDATE topic_round_requests SET state='pending',detail=?,updated_at=? WHERE owner_id=? AND request_id=?")
-        .run(String((error as Error).message ?? error).slice(0, 200), this.now(), this.ownerId, row.request_id);
+        .run(signal?.aborted ? null : String((error as Error).message ?? error).slice(0, 200), this.now(), this.ownerId, row.request_id);
       return false;
     }
   }
@@ -1324,23 +1338,34 @@ export class Operations {
         + JSON.stringify(reviews.map(({ evidence, ...review }) => review)) : '');
       let failure = '';
       let actionId:string|undefined;
-      const operationId = 'operations-topics:' + projectId + ':' + batch, taskRef = 'topics:' + projectId + ':' + batch;
+      const taskRef = 'topics:' + projectId + ':' + batch;
       let text: string | undefined;
       try {
-        if (needsNativeCall(this.config.workspaces, taskRef, operationId)) await this.config.checkQuota?.(agent.kind);
         const current = this.channelOperator(projectId, employee.id, agent.kind);
         if (!current || (current.runtime && current.runtime !== agent.kind)) throw new ContentSessionBlocked('channel_operator_unavailable');
         employee = current;
-        const scope = { operationId, projectId, employeeId: current.id, taskRef };
-        const relativePath = 'topics/' + when;
         const material = { projectId, day: when, employee: current, sources: items.map(item => ({ ...item,
           kind: item.text ? 'provided_excerpt' : 'external_reference', collectedAt: item.occurredAt })), reviews };
+        const inputKey = contentDigest(material).slice(0, 16);
+        let attempt = 1;
+        const operationKey = (n: number) => 'operations-topics:' + projectId + ':' + batch + ':' + inputKey + ':' + n;
+        // A cancelled turn can leave a terminal receipt. It cannot be replayed as a successful read.
+        for (;;) {
+          const operationId = operationKey(attempt);
+          const use = this.config.workspaces?.sessionForOperation(operationId)?.uses.find(item => item.operationId === operationId);
+          if (use?.state !== 'finished' || use.receipt?.outcome === 'completed') break;
+          attempt++;
+        }
+        const operationId = operationKey(attempt);
+        if (needsNativeCall(this.config.workspaces, taskRef, operationId)) await this.config.checkQuota?.(agent.kind);
+        const scope = { operationId, projectId, employeeId: current.id, taskRef };
+        const relativePath = 'topics/' + batch + '/' + inputKey + '-' + attempt;
         const fullPrompt = '具名渠道运营与本次适用记忆：' + JSON.stringify(current) + '\n' + prompt;
         const cwd = contentExecutionDirectory(this.config.workspaces, scope, relativePath, material)
           ?? await mkdtemp(join(tmpdir(), 'perpetua-topics-'));
         text = await preservedAgentCall({ registry: this.config.workspaces,
           session: { ...scope, scopeKind: 'project', backend: agent.kind, cwd, mode: 'auto',
-            contextDigest: contentDigest(material), contextSnapshot: material, executionRef: operationId, attempt: 1 },
+            contextDigest: contentDigest(material), contextSnapshot: material, executionRef: operationId, attempt },
           relativePath, prompt: fullPrompt, input: material, sources: material.sources,
           beforeStart: () => {
             const live = this.channelOperator(projectId, current.id, agent.kind);
@@ -1354,9 +1379,12 @@ export class Operations {
             { ...turn, ...this.desktopLabels(projectId, '选题：' + when) }),
         });
       } catch (error) {
-        if (isDepartmentUnavailable(error)) return { status: 'unavailable' as const };
+        signal?.throwIfAborted();
+        if (isDepartmentUnavailable(error) || (error instanceof ContentSessionBlocked &&
+          ['session_result_unknown', 'session_busy', 'session_intent_pending'].includes(error.reason))) return { status: 'unavailable' as const };
         failure = String((error as Error).message ?? error).slice(0, 180);
       }
+      signal?.throwIfAborted();
       const parsed = text === undefined ? undefined : parseTopics(text, items);
       if (!parsed) {
         const blocked = this.report(projectId, { factKey, causationId: 'topic-round-' + batch, kind: 'blocked', urgency: 'digest',
@@ -1385,8 +1413,9 @@ export class Operations {
           this.db.prepare('INSERT INTO topic_rounds VALUES (?,?,?,?,?,?,?)').run(this.ownerId, projectId, recorded.reportId, when, agent.kind,
             JSON.stringify(parsed.topics.map(topic => ({ ...topic, urls: topic.basis.map(ref => urls.get(ref)) }))), now);
           // The batch is what was read, not the day: the readings it used are never offered to this project again.
-          const consumed = this.db.prepare('INSERT OR IGNORE INTO topic_round_inputs(owner_id,project_id,report_id,sequence,created_at) VALUES (?,?,?,?,?)');
-          for (const item of items) consumed.run(this.ownerId, projectId, recorded.reportId, Number(item.ref.slice(1)), now);
+          const consumed = this.db.prepare(`INSERT INTO topic_round_inputs(owner_id,project_id,report_id,sequence,created_at) VALUES (?,?,?,?,?)
+            ON CONFLICT(owner_id,project_id,sequence) DO UPDATE SET report_id=excluded.report_id,created_at=excluded.created_at`);
+          for (const item of items) consumed.run(this.ownerId, projectId, recorded.reportId, Number(item.ref.slice(1)), item.receivedAt);
           if (actionId) this.db.prepare('UPDATE operations_channel_actions SET report_id=? WHERE owner_id=? AND action_id=?').run(recorded.reportId,this.ownerId,actionId);
         }
         return { status: recorded.status, day: when, taskRef, items: items.length, topics: parsed.topics, skipped: parsed.skipped, unread: parsed.unread, report: recorded };
