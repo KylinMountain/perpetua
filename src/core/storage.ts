@@ -1782,6 +1782,44 @@ const migrations = [
   `
   ALTER TABLE workspace_session_uses ADD COLUMN dsh_checkpoint TEXT CHECK(dsh_checkpoint IS NULL OR json_valid(dsh_checkpoint));
   `,
+  // A revision compares the folder it starts from with the one it leaves: the baseline records what the writer was
+  // given, bound to the operation and revision that must change it.
+  `
+  CREATE TABLE operations_draft_inputs (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>=0),
+    operation_id TEXT NOT NULL, digest TEXT NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,draft_id,revision)
+  ) STRICT;
+  `,
+  // Which readings a topic round already turned into candidates. A day is read more than once, so the day is not the
+  // marker: each round records the reading signals it consumed.
+  `
+  CREATE TABLE topic_round_inputs (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, report_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL CHECK(sequence>0), created_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,project_id,sequence)
+  ) STRICT;
+  CREATE INDEX topic_round_inputs_report ON topic_round_inputs(owner_id,report_id);
+  `,
+  // Topic rounds still owed to the Owner. Asking survives a restart: the request is durable and the daemon picks it
+  // up again, so a crash, a busy department or a missing agent never silently drops it.
+  `
+  CREATE TABLE topic_round_requests (
+    owner_id TEXT NOT NULL, request_id TEXT NOT NULL, project_id TEXT NOT NULL, day TEXT,
+    state TEXT NOT NULL CHECK(state IN ('pending','running','done','failed')), detail TEXT,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(owner_id,request_id)
+  ) STRICT;
+  CREATE INDEX topic_round_requests_pending ON topic_round_requests(owner_id,state,created_at);
+  `,
+  // A draft the Owner started by sending links himself: his links and angle are the brief, so no topic round stands
+  // between what he sent and the article he asked for.
+  `
+  CREATE TABLE operations_owner_briefs (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    title TEXT NOT NULL, angle TEXT NOT NULL, urls TEXT NOT NULL CHECK(json_valid(urls)), note TEXT,
+    created_at INTEGER NOT NULL, PRIMARY KEY(owner_id,draft_id)
+  ) STRICT;
+  `,
   // Which revision of the draft the 草稿箱 entry holds: an upload is not a publication, so a revised version replaces
   // the same draft. Without it the 汇报 could not say which version it covered.
   `

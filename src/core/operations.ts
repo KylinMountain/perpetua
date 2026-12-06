@@ -5,7 +5,7 @@ import { ArticleFollowup } from './article-followup.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
@@ -77,6 +77,8 @@ const topicTimeoutMs = 10 * 60_000;
 const reviewTimeoutMs = 30 * 60_000;
 const writerTimeoutMs = 60 * 60_000;
 const checkIntervalMs = 5_000;
+// How long a topic round that could not run (no agent, department busy) waits before the daemon tries it again.
+const retryRequestMs = 60_000;
 const signalInput = z.strictObject({
   source: id, externalId: z.string().min(1).max(256), action: z.enum(['share', 'repost', 'favorite', 'like', 'read']),
   url: z.string().url().max(2048).refine(url => /^https?:/.test(url)), title: z.string().trim().max(500).optional(),
@@ -228,6 +230,7 @@ export class Operations {
   readonly followup: ArticleFollowup;
   private roundBusy = false;
   private checkedAt = 0;
+  private requestsCheckedAt = 0;
   private retryReceiptReportAt = 0;
   private draftBusy = false;
   private activeDrafts = new Map<string,AbortController>();
@@ -688,18 +691,80 @@ export class Operations {
     return this.governance.departmentTransaction(() => {
       const draft = this.db.prepare('SELECT project_id,directory,state FROM operations_drafts WHERE owner_id=? AND directive_id=?')
         .get(this.ownerId, directiveId) as { project_id: string; directory: string | null; state: string } | undefined;
-      const job = this.db.prepare('SELECT stage,state,title FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null } | undefined;
+      const job = this.db.prepare('SELECT stage,state,title,revision FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null; revision: number } | undefined;
       if (!draft?.directory || draft.state !== 'failed' || job?.stage !== 'write' || job.state !== 'blocked') return false;
       const article = this.completedArticle(this.projectPath(draft.project_id, draft.directory));
       if (article === undefined) return false;
+      // A revision has to leave something new behind. Compare with the folder this turn started from; a draft written
+      // before baselines were recorded falls back to the text the reviewer read.
+      if (Number(job.revision) > 0) {
+        const baseline = this.inputBaseline(directiveId, Number(job.revision));
+        const unchanged = baseline
+          ? this.folderSignature(this.projectPath(draft.project_id, draft.directory)) === baseline
+          : this.unchangedSinceReview(directiveId, article);
+        if (unchanged) return false;
+      }
       const heading = /^#\s+(.+)$/m.exec(article)?.[1]?.trim().slice(0, 160);
       const title = heading || job.title || directiveId;
       this.db.prepare("UPDATE operations_drafts SET state='written',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
         .run(title, this.now(), this.ownerId, directiveId);
-      this.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',retry_at=NULL,reason='owner_checked_written_article',title=?,updated_at=? WHERE owner_id=? AND draft_id=?")
-        .run(title, this.now(), this.ownerId, directiveId);
+      this.finishWrite({ draft_id: directiveId, revision: Number(job.revision) }, title);
       return true;
     });
+  }
+
+  /** What the writer was given and could change: the article, its layout and the saved sources, by content. */
+  private folderSignature(directory: string) {
+    const hash = createHash('sha256');
+    const read = (name: string) => {
+      try {
+        const bytes = readFileSync(join(directory, name));
+        hash.update(name + '\0' + bytes.byteLength + '\0').update(bytes);
+      } catch { hash.update(name + '\0absent\0'); }
+    };
+    read('final.md'); read('final.wx.html');
+    const sources = join(directory, 'sources');
+    try {
+      for (const entry of readdirSync(sources).sort()) {
+        if (!lstatSync(join(sources, entry)).isFile()) continue;
+        const bytes = readFileSync(join(sources, entry));
+        hash.update('sources/' + entry + '\0' + bytes.byteLength + '\0').update(bytes);
+      }
+    } catch { hash.update('sources\0absent\0'); }
+    return hash.digest('hex');
+  }
+
+  /** The folder this writer turn started from, bound to its revision, so recovery compares against this turn's input
+   * and not against an older draft or an earlier review. */
+  private recordInputBaseline(job: { draft_id: string; revision: number }, operationId: string, directory: string) {
+    this.db.prepare(`INSERT INTO operations_draft_inputs(owner_id,draft_id,revision,operation_id,digest,created_at)
+      VALUES (?,?,?,?,?,?) ON CONFLICT(owner_id,draft_id,revision) DO UPDATE SET
+      operation_id=excluded.operation_id,digest=excluded.digest,created_at=excluded.created_at`)
+      .run(this.ownerId, job.draft_id, Number(job.revision) || 0, operationId, this.folderSignature(directory), this.now());
+  }
+
+  private inputBaseline(draftId: string, revision: number) {
+    const row = this.db.prepare('SELECT digest FROM operations_draft_inputs WHERE owner_id=? AND draft_id=? AND revision=?')
+      .get(this.ownerId, draftId, Number(revision) || 0) as { digest: string } | undefined;
+    return row?.digest;
+  }
+
+  /** One write leaves the writer stage exactly one way, whether the turn answered or recovery found its files: a first
+   * draft goes on to independent review, a revision the Owner asked for goes back to him without a second review. */
+  private finishWrite(job: { draft_id: string; revision?: number }, title: string) {
+    this.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',retry_at=NULL,reason=?,title=?,updated_at=? WHERE owner_id=? AND draft_id=?")
+      .run(Number(job.revision) > 0 ? 'revision_finalization' : null, title, this.now(), this.ownerId, job.draft_id);
+  }
+
+  /** Whether the article in the draft folder is still the exact text the last review read. */
+  private unchangedSinceReview(directiveId: string, article: string) {
+    const row = this.db.prepare(`SELECT snapshot_json FROM content_reviews WHERE owner_id=? AND draft_id=?
+      ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, directiveId) as { snapshot_json: string } | undefined;
+    if (!row) return false;
+    try {
+      const frozen = JSON.parse(row.snapshot_json) as { markdown?: { text?: string } };
+      return frozen.markdown?.text === article;
+    } catch { return false; }
   }
 
   // final.md counts as finished only once the writer went on to lay it out: final.wx.html is written after it.
@@ -806,7 +871,7 @@ export class Operations {
     const exists = this.db.prepare('SELECT 1 FROM reading_signals WHERE owner_id=? AND source=? AND external_id=? AND action=?');
     const upsert = this.db.prepare(`INSERT INTO reading_signals(owner_id,source,external_id,action,url,title,text,occurred_at,received_at)
       VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(owner_id,source,external_id,action) DO UPDATE SET
-      title=coalesce(excluded.title,title),text=coalesce(excluded.text,text)`);
+      title=coalesce(excluded.title,title),text=coalesce(excluded.text,text),occurred_at=excluded.occurred_at`);
     let received = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -822,6 +887,62 @@ export class Operations {
     return { received, updated: signals.length - received };
   }
 
+  /** A link the Owner sent the secretary himself: it becomes one of today's readings, timed by the daemon's clock so
+   * the topic round that follows reads it on the same local day. The URL is the link's identity; a different title
+   * describes the same link and only updates what is shown. */
+  collectOwnerLink(input: { url: string; title?: string; text?: string }) {
+    const externalId = 'owner-' + createHash('sha256').update(input.url).digest('hex').slice(0, 32);
+    const received = this.pushSignals({ signals: [{ source: 'owner', externalId, action: 'share', url: input.url,
+      ...(input.title ? { title: input.title } : {}), ...(input.text ? { text: input.text } : {}), occurredAt: this.now() }] });
+    return { ...received, day: this.today() };
+  }
+
+  /** The links and angle the Owner sent with「写这篇」: the brief the writer works from, with no topic round in between. */
+  private ownerBrief(draftId: string) {
+    const row = this.db.prepare('SELECT title,angle,urls,note FROM operations_owner_briefs WHERE owner_id=? AND draft_id=?')
+      .get(this.ownerId, draftId) as { title: string; angle: string; urls: string; note: string | null } | undefined;
+    return row ? { title: String(row.title), angle: String(row.angle), urls: JSON.parse(String(row.urls)) as string[],
+      note: row.note == null ? undefined : String(row.note) } : undefined;
+  }
+
+  /** He sent links and said 写这篇: one draft from those links, no candidate list and no outline to confirm. Several
+   * links are material for the same article, not one article each. */
+  startDraftFromLinks(raw: unknown) {
+    const input = z.strictObject({ projectId: id,
+      urls: z.array(z.string().url().max(2048).refine(url => /^https?:/.test(url))).min(1).max(20),
+      title: z.string().trim().min(1).max(160).optional(),
+      angle: z.string().trim().min(1).max(400).optional(),
+      note: z.string().trim().min(1).max(ownerNoteLimit).optional() }).parse(raw);
+    if (!this.projectEligible(input.projectId)) return { status: 'denied' as const, reason: 'project_not_available' };
+    const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?')
+      .get(this.ownerId, input.projectId) as { workspace: string } | undefined;
+    if (!project) return { status: 'denied' as const, reason: 'project_not_available' };
+    const editor = this.team.resolveRecipient({ role: 'editor' });
+    if (editor.status !== 'resolved') return { status: 'denied' as const, reason: 'no_editor' };
+    const urls = [...new Set(input.urls)];
+    const title = input.title ?? (urls.length === 1 ? '按你发的这条链接写一篇' : '按你发来的 ' + urls.length + ' 条链接写一篇');
+    const angle = input.angle ?? input.note ?? '按他给的链接写成一篇公众号文章，围绕他提到的重点';
+    const draftId = 'draft-' + randomUUID();
+    const directory = join(this.projectPath(input.projectId, String(project.workspace)), 'drafts', this.today() + '-owner-' + draftId.slice(-8));
+    return this.governance.departmentTransaction(() => {
+      const recorded = this.report(input.projectId, { kind: 'accepted', factKey: draftId, causationId: draftId, evidenceRefs: [draftId],
+        urgency: 'digest', summary: `${editor.employee.name ?? '编辑'}接下了你发来的 ${urls.length} 条链接，写完《${title}》给你看。`.slice(0, 1000) });
+      if (recorded.status !== 'recorded') return { status: 'denied' as const, reason: 'report_conflict' };
+      this.db.prepare(`INSERT INTO operations_owner_briefs(owner_id,draft_id,project_id,title,angle,urls,note,created_at)
+        VALUES (?,?,?,?,?,?,?,?)`).run(this.ownerId, draftId, input.projectId, title, angle, JSON.stringify(urls),
+        input.note ?? null, this.now());
+      this.db.prepare(`INSERT INTO operations_drafts(owner_id,project_id,directive_id,report_id,option_id,state,directory,started_at,finished_at,detail)
+        VALUES (?,?,?,?,'owner','failed',?,?,NULL,'pending')`)
+        .run(this.ownerId, input.projectId, draftId, recorded.reportId, directory, this.now());
+      this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at) VALUES (?,?,'write','pending',?)`)
+        .run(this.ownerId, draftId, this.now());
+      return { status: 'accepted' as const, draftId, title, links: urls.length, reportId: recorded.reportId };
+    });
+  }
+
+  /** The Owner's own date, the day a reading recorded now belongs to. */
+  today() { return localDay(this.now(), this.timeZone()); }
+
   signals(when: string): ReadingSignal[] {
     const timeZone = this.timeZone();
     return this.db.prepare(`SELECT sequence,source,action,url,title,text,occurred_at AS occurredAt FROM reading_signals
@@ -831,15 +952,77 @@ export class Operations {
         title: row.title == null ? null : String(row.title), text: row.text == null ? null : String(row.text), occurredAt: Number(row.occurredAt) }));
   }
 
-  // The most recent complete day with signals that this channel has not proposed topics for yet.
-  nextDay(projectId: string): string | undefined {
+  /** The readings this project has not turned into candidates yet, oldest first. A day may be read more than once:
+   * a link the Owner sends after today's round is still unread, so the day alone is never the consumption marker. */
+  unconsumedReadings(projectId: string): (ReadingSignal & { day: string })[] {
     const timeZone = this.timeZone();
-    const today = localDay(this.now(), timeZone);
-    const planned = new Set(this.db.prepare('SELECT day FROM topic_rounds WHERE owner_id=? AND project_id=?')
-      .all(this.ownerId, projectId).map(row => String(row.day)));
-    const days = this.db.prepare('SELECT occurred_at FROM reading_signals WHERE owner_id=?').all(this.ownerId)
-      .map(row => localDay(Number(row.occurred_at), timeZone)).filter(when => when < today && !planned.has(when));
-    return days.sort().at(-1);
+    // Older rounds read the entire day and have no stored input list. Their receipt time bounds which readings
+    // were already available, leaving late arrivals eligible for another round.
+    const legacyRounds = new Map(this.db.prepare(`SELECT r.day,max(r.created_at) AS through FROM topic_rounds r
+      WHERE r.owner_id=? AND r.project_id=? AND NOT EXISTS (SELECT 1 FROM topic_round_inputs i
+        WHERE i.owner_id=r.owner_id AND i.report_id=r.report_id) GROUP BY r.day`).all(this.ownerId, projectId)
+      .map(row => [String(row.day), Number(row.through)]));
+    return (this.db.prepare(`SELECT s.sequence,s.source,s.action,s.url,s.title,s.text,s.occurred_at AS occurredAt,
+        s.received_at AS receivedAt
+      FROM reading_signals s WHERE s.owner_id=? AND NOT EXISTS (SELECT 1 FROM topic_round_inputs i
+        WHERE i.owner_id=s.owner_id AND i.project_id=? AND i.sequence=s.sequence)
+      ORDER BY s.occurred_at,s.sequence`).all(this.ownerId, projectId))
+      .map(row => ({ ref: 's' + row.sequence, source: String(row.source), action: String(row.action), url: String(row.url),
+        title: row.title == null ? null : String(row.title), text: row.text == null ? null : String(row.text),
+        occurredAt: Number(row.occurredAt), day: localDay(Number(row.occurredAt), timeZone), receivedAt: Number(row.receivedAt) }))
+      .filter(row => row.receivedAt > (legacyRounds.get(row.day) ?? -Infinity))
+      .map(({ receivedAt, ...row }) => row);
+  }
+
+  // The most recent day with unconsumed readings, never today: the scheduled round reads
+  // complete days. A round asked for an explicit day, like the Owner's own link, reads that day.
+  nextDay(projectId: string): string | undefined {
+    const today = this.today();
+    return this.unconsumedReadings(projectId).map(item => item.day).filter(day => day < today).sort().at(-1);
+  }
+
+  /** A pending request can include new readings. A running round has already frozen its input. */
+  requestTopicRound(projectId: string, day?: string) {
+    if (!this.db.prepare('SELECT 1 FROM projects WHERE owner_id=? AND id=?').get(this.ownerId, projectId))
+      return { status: 'denied' as const, reason: 'unknown_project' };
+    const owed = this.db.prepare(`SELECT request_id FROM topic_round_requests WHERE owner_id=? AND project_id=?
+      AND state='pending' AND coalesce(day,'')=? ORDER BY created_at,rowid LIMIT 1`)
+      .get(this.ownerId, projectId, day ?? '') as { request_id: string } | undefined;
+    if (owed) return { status: 'accepted' as const, requestId: String(owed.request_id), queued: false as const };
+    const requestId = 'topics-' + randomUUID();
+    this.db.prepare(`INSERT INTO topic_round_requests(owner_id,request_id,project_id,day,state,created_at,updated_at)
+      VALUES (?,?,?,?,'pending',?,?)`).run(this.ownerId, requestId, projectId, day ?? null, this.now(), this.now());
+    return { status: 'accepted' as const, requestId, queued: true as const };
+  }
+
+  /** Runs the rounds the departments still owe, oldest first, one at a time. Unavailable agents stay owed and are
+   * tried again later, so a restart or a busy department never silently drops what the Owner asked for. */
+  async runRequestedRounds(signal?: AbortSignal): Promise<boolean> {
+    if (this.roundBusy) return false;
+    if (this.now() - this.requestsCheckedAt < checkIntervalMs) return false;
+    this.requestsCheckedAt = this.now();
+    // A request the previous process left running is owed again.
+    this.db.prepare("UPDATE topic_round_requests SET state='pending',updated_at=? WHERE owner_id=? AND state='running'")
+      .run(this.now(), this.ownerId);
+    const row = this.db.prepare(`SELECT request_id,project_id,day FROM topic_round_requests WHERE owner_id=?
+      AND state='pending' AND (detail IS NULL OR updated_at<=?) ORDER BY created_at,rowid LIMIT 1`)
+      .get(this.ownerId, this.now() - retryRequestMs) as { request_id: string; project_id: string; day: string | null } | undefined;
+    if (!row) return false;
+    this.db.prepare("UPDATE topic_round_requests SET state='running',detail=NULL,updated_at=? WHERE owner_id=? AND request_id=?")
+      .run(this.now(), this.ownerId, row.request_id);
+    try {
+      const result = await this.topicRound(String(row.project_id), row.day == null ? undefined : String(row.day), signal);
+      // A day with nothing left to read is done. An unavailable department stays owed; a round whose agent gave no
+      // usable candidates already reported blocked, so its request is not retried on its own.
+      const state = ['recorded', 'empty'].includes(result.status) ? 'done' : ['unavailable', 'busy'].includes(result.status) ? 'pending' : 'failed';
+      this.db.prepare('UPDATE topic_round_requests SET state=?,detail=?,updated_at=? WHERE owner_id=? AND request_id=?')
+        .run(state, result.status, this.now(), this.ownerId, row.request_id);
+      return state === 'done';
+    } catch (error) {
+      this.db.prepare("UPDATE topic_round_requests SET state='pending',detail=?,updated_at=? WHERE owner_id=? AND request_id=?")
+        .run(String((error as Error).message ?? error).slice(0, 200), this.now(), this.ownerId, row.request_id);
+      return false;
+    }
   }
 
   setSchedule(projectId: string, time: string | null) {
@@ -1122,15 +1305,19 @@ export class Operations {
     try {
       const when = requested ?? this.nextDay(projectId);
       if (!when) return { status: 'empty' as const };
-      const items = this.signals(when);
+      const items = this.unconsumedReadings(projectId).filter(item => item.day === when);
       if (!items.length) return { status: 'empty' as const, day: when };
-      const factKey = 'wechat-topics-' + when;
+      // A day can be read again: a link the Owner sends after the first round joins a new batch of the same day.
+      const used = Number(this.db.prepare('SELECT count(*) AS n FROM topic_rounds WHERE owner_id=? AND project_id=? AND day=?')
+        .get(this.ownerId, projectId, when)?.n ?? 0);
+      const batch = used ? when + '-' + (used + 1) : when;
+      const factKey = 'wechat-topics-' + batch;
       const reviews = this.followup.reviews(projectId).filter(review => review.state !== 'pending').slice(0, 3);
       const prompt = topicPrompt(when, items) + (reviews.length ? '\n上次同项目文章的实测复盘如下。低于基线时至少一个选题只调整建议的一个因素，并在 angle 说明，未知原因不要补全。\n'
         + JSON.stringify(reviews.map(({ evidence, ...review }) => review)) : '');
       let failure = '';
       let actionId:string|undefined;
-      const operationId = 'operations-topics:' + projectId + ':' + when, taskRef = 'topics:' + projectId + ':' + when;
+      const operationId = 'operations-topics:' + projectId + ':' + batch, taskRef = 'topics:' + projectId + ':' + batch;
       let text: string | undefined;
       try {
         if (needsNativeCall(this.config.workspaces, taskRef, operationId)) await this.config.checkQuota?.(agent.kind);
@@ -1159,10 +1346,13 @@ export class Operations {
           invoke: (turn, record) => (this.config.runAgent ?? runTopicAgent)(agent, fullPrompt, signal, record,
             { ...turn, ...this.desktopLabels(projectId, '选题：' + when) }),
         });
-      } catch (error) { failure = String((error as Error).message ?? error).slice(0, 180); }
+      } catch (error) {
+        if (isDepartmentUnavailable(error)) return { status: 'unavailable' as const };
+        failure = String((error as Error).message ?? error).slice(0, 180);
+      }
       const parsed = text === undefined ? undefined : parseTopics(text, items);
       if (!parsed) {
-        const blocked = this.report(projectId, { factKey, causationId: 'topic-round-' + when, kind: 'blocked', urgency: 'digest',
+        const blocked = this.report(projectId, { factKey, causationId: 'topic-round-' + batch, kind: 'blocked', urgency: 'digest',
           summary: `公众号选题 · ${when}：${failure || '选题 agent 没有给出可用结果'}，这一天的 ${items.length} 条记录还没出选题。`, evidenceRefs: [] });
         return { status: 'unparsed' as const, day: when, taskRef, items: items.length, report: blocked };
       }
@@ -1171,24 +1361,29 @@ export class Operations {
       const label = employee.name+'（'+agentNames[agent.kind]+'）';
       const unread = parsed.unread.length ? `，其中 ${parsed.unread.length} 条没读到正文` : '';
       const now = this.now();
-      const recorded = this.report(projectId, {
-        factKey, causationId: 'topic-round-' + when, kind: 'decision', urgency: 'now',
-        summary: (`公众号选题 · ${when}：${label} 读了你当天收录的 ${items.length} 条${unread}，列了 ${parsed.topics.length} 个候选，推荐`
-          + parsed.topics.filter(topic => topic.recommended).map(topic => `「${topic.title}」`).join('') + '，选一个就开始写稿。'
-          + (parsed.skipped.length ? `没写成候选的 ${parsed.skipped.length} 条：` + parsed.skipped.map(item => `${titles.get(item.ref) ?? item.ref}（${item.reason}）`).join('；') : '')).slice(0, 1000),
-        evidenceRefs: [...new Set([...reviews.map(r => r.draftId), ...parsed.topics.flatMap(topic => topic.basis)])].slice(0, 16),
-        decision: {
-          options: parsed.topics.map((topic, index) => ({ id: `topic-${index + 1}`, label: topic.title.slice(0, 160),
-            cost: (topic.recommended ? '推荐 · ' : '') + `依据 ${topic.basis.length} 条收录`, consequence: topic.angle.slice(0, 1000) })),
-          recommendedOptionId: `topic-${parsed.topics.findIndex(topic => topic.recommended) + 1}`, expiresAt: now + 24 * 3_600_000, safeDefault: 'defer',
-        },
+      return this.governance.departmentTransaction(() => {
+        const recorded = this.report(projectId, {
+          factKey, causationId: 'topic-round-' + batch, kind: 'decision', urgency: 'now',
+          summary: (`公众号选题 · ${when}：${label} 读了你当天收录的 ${items.length} 条${unread}，列了 ${parsed.topics.length} 个候选，推荐`
+            + parsed.topics.filter(topic => topic.recommended).map(topic => `「${topic.title}」`).join('') + '，选一个就开始写稿。'
+            + (parsed.skipped.length ? `没写成候选的 ${parsed.skipped.length} 条：` + parsed.skipped.map(item => `${titles.get(item.ref) ?? item.ref}（${item.reason}）`).join('；') : '')).slice(0, 1000),
+          evidenceRefs: [...new Set([...reviews.map(r => r.draftId), ...parsed.topics.flatMap(topic => topic.basis)])].slice(0, 16),
+          decision: {
+            options: parsed.topics.map((topic, index) => ({ id: `topic-${index + 1}`, label: topic.title.slice(0, 160),
+              cost: (topic.recommended ? '推荐 · ' : '') + `依据 ${topic.basis.length} 条收录`, consequence: topic.angle.slice(0, 1000) })),
+            recommendedOptionId: `topic-${parsed.topics.findIndex(topic => topic.recommended) + 1}`, expiresAt: now + 24 * 3_600_000, safeDefault: 'defer',
+          },
+        });
+        if (recorded.status === 'recorded') {
+          this.db.prepare('INSERT INTO topic_rounds VALUES (?,?,?,?,?,?,?)').run(this.ownerId, projectId, recorded.reportId, when, agent.kind,
+            JSON.stringify(parsed.topics.map(topic => ({ ...topic, urls: topic.basis.map(ref => urls.get(ref)) }))), now);
+          // The batch is what was read, not the day: the readings it used are never offered to this project again.
+          const consumed = this.db.prepare('INSERT OR IGNORE INTO topic_round_inputs(owner_id,project_id,report_id,sequence,created_at) VALUES (?,?,?,?,?)');
+          for (const item of items) consumed.run(this.ownerId, projectId, recorded.reportId, Number(item.ref.slice(1)), now);
+          if (actionId) this.db.prepare('UPDATE operations_channel_actions SET report_id=? WHERE owner_id=? AND action_id=?').run(recorded.reportId,this.ownerId,actionId);
+        }
+        return { status: recorded.status, day: when, taskRef, items: items.length, topics: parsed.topics, skipped: parsed.skipped, unread: parsed.unread, report: recorded };
       });
-      if (recorded.status === 'recorded') {
-        this.db.prepare('INSERT INTO topic_rounds VALUES (?,?,?,?,?,?,?)').run(this.ownerId, projectId, recorded.reportId, when, agent.kind,
-          JSON.stringify(parsed.topics.map(topic => ({ ...topic, urls: topic.basis.map(ref => urls.get(ref)) }))), now);
-        if (actionId) this.db.prepare('UPDATE operations_channel_actions SET report_id=? WHERE owner_id=? AND action_id=?').run(recorded.reportId,this.ownerId,actionId);
-      }
-      return { status: recorded.status, day: when, taskRef, items: items.length, topics: parsed.topics, skipped: parsed.skipped, unread: parsed.unread, report: recorded };
     } finally {
       this.roundBusy = false;
     }
@@ -1205,13 +1400,16 @@ export class Operations {
     const minute = localMinute(now, timeZone);
     const due = this.db.prepare(`SELECT project_id FROM operations_schedules WHERE owner_id=? AND job='wechat_topics'
       AND minute<=? AND (last_run_day IS NULL OR last_run_day<>?)`).all(this.ownerId, minute, today);
+    let ran = false;
     for (const row of due) {
       const projectId = String(row.project_id);
+      const result = await this.topicRound(projectId, undefined, signal);
+      if (result.status === 'busy' || result.status === 'unavailable') continue;
       this.db.prepare("UPDATE operations_schedules SET last_run_day=? WHERE owner_id=? AND project_id=? AND job='wechat_topics'")
         .run(today, this.ownerId, projectId);
-      await this.topicRound(projectId, undefined, signal);
+      ran = true;
     }
-    return due.length > 0;
+    return ran;
   }
 
   private nextChoice(): DraftRow | undefined {
@@ -1365,7 +1563,10 @@ export class Operations {
       watcher = setInterval(() => { if (!this.draftCurrent(guardedJob)) stopped.abort(new Error('稿件授权或来源已变化')); },100);
       const choice = this.choiceFor(job.draft_id);
       const editorial = this.editorial(job.draft_id);
+      const brief = this.ownerBrief(job.draft_id);
+      // His own links and angle are the topic when he asked to write straight from them.
       const topic = editorial ? { title: String(JSON.parse(editorial.material).goal), angle: '工程实践复盘', urls: [] }
+        : brief ? { title: brief.title, angle: brief.angle, urls: brief.urls }
         : choice && this.chosenTopic(choice);
       if (!topic) return this.block(job, '找不到原来选定的选题。');
       if (job.stage === 'review') return await this.reviewDraft(job, topic, signal);
@@ -1390,6 +1591,8 @@ export class Operations {
         await mkdir(job.directory, { recursive: true });
         this.config.workspaces?.registerExecutionDirectory({ projectId: job.project_id, path: job.directory, purpose: 'draft' });
         let prompt = '具名编辑与冻结的适用记忆：' + JSON.stringify(editor) + '\n' + writerPrompt(topic, this.config.skillFor?.('operations.writer'));
+        // He asked for this article himself: his own words about what he wants are part of the brief.
+        if (brief?.note && brief.note !== brief.angle) prompt += '\n老板的原话：' + brief.note;
         if (editorial && editor) {
           const sources = join(job.directory,'sources');
           await mkdir(sources,{ recursive:true });
@@ -1432,6 +1635,8 @@ export class Operations {
             started = true;
             this.db.prepare('UPDATE operations_draft_assignments SET exit_confirmed=0,writer_runtime=? WHERE owner_id=? AND draft_id=?').run(writer.kind,this.ownerId,job!.draft_id);
             this.updateJob(job!, 'running');
+            // What this turn starts from: recovery compares against it instead of an older draft or review.
+            this.recordInputBaseline(job!, operationId, job!.directory);
             if (editorial) this.db.prepare('UPDATE engineering_editorial_handoffs SET writer_runtime=? WHERE owner_id=? AND draft_id=?')
               .run(writer.kind,this.ownerId,job!.draft_id);
             this.db.prepare("UPDATE operations_drafts SET state='writing',finished_at=NULL WHERE owner_id=? AND directive_id=?")
@@ -1450,6 +1655,13 @@ export class Operations {
             .run(this.now(), this.ownerId, job.draft_id);
           return this.block(job, '写稿 agent 结束了，但没有生成非空的 final.md。');
         }
+        const baseline = this.inputBaseline(job.draft_id, job.revision);
+        if (job.revision > 0 && baseline && this.folderSignature(job.directory) === baseline) {
+          // The writer answered but changed nothing: the Owner asked for a revision and got the same article back.
+          this.db.prepare("UPDATE operations_drafts SET state='failed',detail='unchanged_revision',finished_at=? WHERE owner_id=? AND directive_id=?")
+            .run(this.now(), this.ownerId, job.draft_id);
+          return this.block(job, '改稿 agent 结束了，但正文、排版和素材都没有变化，没有改成新版。');
+        }
         const parsed = z.object({ title: z.string().trim().min(1).max(160) }).safeParse(text === undefined ? undefined : jsonObject(text));
         const title = parsed.success ? parsed.data.title : topic.title;
         this.governance.departmentTransaction(() => {
@@ -1457,8 +1669,7 @@ export class Operations {
             .run(title, this.now(), this.ownerId, job!.draft_id);
           // A revision the Owner asked for goes back to him and is never reviewed again. It leaves the writer stage in
           // the same transaction, so a failed or interrupted hand-off is retried without touching the written draft.
-          this.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='pending',retry_at=NULL,reason=?,title=?,updated_at=? WHERE owner_id=? AND draft_id=?")
-            .run(job!.revision ? 'revision_finalization' : null, title, this.now(), this.ownerId, job!.draft_id);
+          this.finishWrite(job!, title);
         });
       } catch (error) {
         try { if (started) await preserveDraftFiles(this.config.workspaces, { operationId, projectId: job.project_id, employeeId: editor.id, taskRef }, job.directory, relativePath); }
