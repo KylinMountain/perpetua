@@ -4,14 +4,15 @@ import { ownerNoteLimit, type Operations } from './operations.js';
 import type { IdeaExploration } from './idea-exploration.js';
 import { SecretaryPresentations, presentationDigest, type Presentation } from './secretary-presentations.js';
 import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { connectDshDesktop } from './dsh-desktop.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionReceipt } from './workspace-registry.js';
 import type { Governance } from './governance.js';
@@ -40,6 +41,10 @@ export type SecretaryAgentConfig = {
   workspace: string;
   discover?: () => Promise<DiscoveredWorkspace[]>;
   turn?: SecretaryTurn;
+  /** Whether a native session is still running a turn; undefined when its backend cannot say. Test seam. */
+  sessionRunning?: (backend: string, nativeSessionId: string) => Promise<boolean | undefined>;
+  /** When the process with this pid started, or undefined when there is none; tests inject it instead of real pids. */
+  processStart?: (pid: number) => string | undefined;
   notify?: Notify;
   notificationsEnabled?: () => boolean;
   now?: () => number;
@@ -52,6 +57,7 @@ export type SecretaryAgentConfig = {
   deliveries?: (projectId?: string) => Array<{ reportId: string; projectId: string; goal: string; state: string; attempts: number; lastAttempt: { agent: string; sessionId: unknown } | null }>;
 };
 
+const maxBatchedMessages = 10;
 const toolScript = fileURLToPath(new URL('../secretary-tool.js', import.meta.url));
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
@@ -106,6 +112,23 @@ function toolIntent(args: string[]) {
 const dayMs = 86_400_000;
 const briefWindowMs = 12 * 3_600_000;
 const turnTimeoutMs = 8 * 60_000;
+// Longer than any secretary turn may run, so a CLI turn of ours still unaccounted for after this has certainly stopped.
+const stuckTurnMs = 10 * 60_000;
+// A pid alone is not an identity: after a reboot or pid reuse it may name another process. Its start time tells them apart.
+function processStart(pid:number):string|undefined {
+  try { return execFileSync('ps',['-o','lstart=','-p',String(pid)],{encoding:'utf8',timeout:5_000}).trim() || undefined; }
+  catch { return undefined; }
+}
+// Asking DSH whether a turn still runs never holds the secretary up: a stalled app counts as "cannot tell".
+const sessionProbeMs = 5_000;
+const dshSessionRunning = async (backend: string, nativeSessionId: string) => {
+  if (backend !== 'dsh') return undefined;
+  const ask = (async () => {
+    const desktop = await connectDshDesktop({}).catch(() => undefined);
+    return desktop?.running(nativeSessionId).catch(() => undefined);
+  })();
+  return Promise.race([ask, new Promise<undefined>(resolve => { (setTimeout(resolve, sessionProbeMs) as unknown as { unref?: () => void }).unref?.(); })]);
+};
 const discoveryFreshMs = 5 * 60_000;
 // A proposal is confirmed against the state it was made in, so it does not stay open for long.
 const proposalTtlMs = dayMs;
@@ -222,8 +245,8 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
 - 停止与取消：confirm-stopped 工单id --attempt 轮次 只在已确认原执行退出后使用；cancel-work 工单id --attempt 轮次 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿结束没被确认时，只有他亲口说写稿已经停了才加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；老板明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
-- 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria、maxUnits、maxAttempts、deadline、reviewAt，必要时mode与prototype。先读idea-detail和实验室授权，不猜新的权限或追加预算。
-- 实验室预算：lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只办理老板明确给出的配置。
+- 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。
+- 实验室额度：可选，lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只在老板主动要求限额时办理。
 - 想法去向：idea-decide 想法id --spec JSON（expectedVersion、action=park/discard/resume/convert、reason，按需reviewAt/condition/evidenceDigest/target）；转化加 --shown 展示id，target必须是已建立并有授权的实际下游项目/目标/工单。暂存与放弃会停止该想法的派发，不影响其他想法。
 - 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明时，他确认原进程已停才用 idea-reconcile 填真实核对证据。
 - 实验室想法和运营部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
@@ -247,6 +270,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   3. 用 work 派出去。--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
   4. 告诉他交给了研发部、在哪个会话里做、在主目录还是独立工作区（work 的输出里有）。做完研发部会汇报，你再转告他。
 - 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
+- 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
 - 运营部汇报公众号稿件「审完了」或「改好了」：用一两句话说审稿报告最要紧的几条（全文在文章页），问他「按意见改一版，还是推到草稿箱？」。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
 - 运营部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
 - 运营部汇报写稿「执行结果无法确认」：不要自己重试。告诉他哪篇卡住了、稿件目录在哪，请他看一眼写稿是不是已经停了；他说停了，再用 retry-draft 稿件id --checked。
@@ -374,7 +398,7 @@ export class SecretaryAgent {
   private discovery: { at: number; workspaces: DiscoveredWorkspace[] } | undefined;
   private readonly notifications: NotificationDeliveries;
   private readonly presentations: SecretaryPresentations;
-  private toolMessage: { id: string; text: string; origin: string } | undefined;
+  private toolMessage: { id: string; text: string; origin: string; texts: string[] } | undefined;
   /** Pictures of the message the current turn answers. */
   private turnImages: SecretaryImage[] = [];
   /** Copies of this turn's pictures in the secretary's folder; removed when the turn ends, the database keeps them. */
@@ -442,8 +466,10 @@ export class SecretaryAgent {
   }
 
   private decisionAmbiguous() {
-    const bare = this.toolMessage?.text.trim().replace(/[。！!，,\s]+$/g, '') ?? '';
-    if (!/^(通过|批准|同意|可以|好|好的|没问题|继续|pass|approve|yes|ok)$/i.test(bare)) return false;
+    // Messages sent in a row are checked one by one: a bare approval among them still names no decision.
+    const bare = (text: string) => /^(通过|批准|同意|可以|好|好的|没问题|继续|pass|approve|yes|ok)$/i
+      .test(text.trim().replace(/[。！!，,\s]+$/g, ''));
+    if (!(this.toolMessage?.texts ?? []).some(bare)) return false;
     const current = this.presentations.pending().filter(item => this.currentPresentation(item)?.digest === item.digest);
     return new Set(current.map(item => item.kind + ':' + item.subjectId)).size > 1;
   }
@@ -586,14 +612,14 @@ export class SecretaryAgent {
   // session is long, or resuming it failed.
   /** Holds the pictures of a message for this turn's prompt, and writes them into the secretary's folder for agents
    * that only open images by path. */
-  private async attachImages(messageId: string): Promise<string[]> {
-    const rows = this.db.prepare('SELECT position,mime,data FROM secretary_message_images WHERE owner_id=? AND message_id=? ORDER BY position')
-      .all(this.ownerId, messageId) as Array<{ position: number; mime: SecretaryImage['mime']; data: Uint8Array }>;
+  private async attachImages(messageIds: string[]): Promise<string[]> {
+    const rows = messageIds.flatMap(messageId => (this.db.prepare('SELECT position,mime,data FROM secretary_message_images WHERE owner_id=? AND message_id=? ORDER BY position')
+      .all(this.ownerId, messageId) as Array<{ position: number; mime: SecretaryImage['mime']; data: Uint8Array }>).map(row => ({ ...row, messageId })));
     this.turnImages = rows.map(row => ({ mime: row.mime, data: Buffer.from(row.data) }));
     if (!rows.length) return [];
     const folder = join(this.workspace(), 'attachments');
     await mkdir(folder, { recursive: true, mode: 0o700 });
-    this.turnImageFiles = rows.map(row => join(folder, `${messageId}-${row.position}.${imageExtensions[row.mime]}`));
+    this.turnImageFiles = rows.map(row => join(folder, `${row.messageId}-${row.position}.${imageExtensions[row.mime]}`));
     await Promise.all(rows.map((row, index) => writeFile(this.turnImageFiles[index]!, row.data, { mode: 0o600 })));
     return this.turnImageFiles;
   }
@@ -612,6 +638,61 @@ export class SecretaryAgent {
       await rm(join(mailbox, 'active-turn.json'), { force: true });
     }
   }
+
+  /**
+   * Records an earlier secretary turn as stopped when its end was never recorded: at once when the backend says the
+   * session is idle or its CLI process is gone, otherwise (no process was ever started) once it is older than any turn
+   * may run. Returns whether anything was settled.
+   */
+  private async settleStuckTurns(registry:WorkspaceRegistry,employeeId:string) {
+    let settled=false;
+    for (const session of registry.sessions().filter(item=>item.scopeKind==='owner' && item.taskRef==='secretary:'+employeeId)) {
+      for (const use of session.uses.filter(item=>item.state==='unknown' || item.state==='launching')) {
+        // A turn we started as a child process (a CLI, or DSH run headless when the app was unreachable) can outlive a
+        // crashed daemon, whose timeout died with it. While that same process runs, nothing else settles the turn.
+        const saved=this.turnPid(use.operationId);
+        let exited=false;
+        if (saved) {
+          const start=(this.config.processStart ?? processStart)(saved.pid);
+          // Still the same process only while its start time matches the one recorded when it was spawned.
+          if (start!==undefined && (saved.start===undefined || start===saved.start)) continue;
+          exited=true;
+        }
+        const running=exited || !session.nativeSessionId ? undefined
+          : await (this.config.sessionRunning ?? dshSessionRunning)(session.backend,session.nativeSessionId).catch(()=>undefined);
+        if (running===true) continue;
+        const idle=running===false && use.state==='unknown';
+        // A DSH turn in the app is not a process of ours: our polling deadline does not stop it. Only the app saying the
+        // session is idle settles it. A turn with no recorded process never started one, so age is enough there.
+        const old=!saved && session.backend!=='dsh' && this.now()-(use.finishedAt ?? use.launchedAt ?? use.createdAt)>=stuckTurnMs;
+        if (!exited && !idle && !old) continue;
+        const result=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
+          evidence:exited?`秘书自动核对：${session.backend} 进程已退出，这一轮没有在运行。`
+            :idle?`秘书自动核对：${session.backend} 会话已空闲，这一轮没有在运行。`
+            :'秘书自动核对：这一轮超过 10 分钟没有启动进程，按未运行处理。'});
+        if (result.status!=='recorded') { console.error(`[secretary] could not settle ${use.operationId}: ${result.reason}`); continue; }
+        // Like a failed turn, the session is not resumed; the next turn starts fresh.
+        registry.retireSession(session.sessionRef,'turn_failed');
+        this.forgetTurnPid(use.operationId);
+        settled=true;
+      }
+    }
+    return settled;
+  }
+
+  // The pid of a running CLI turn is kept on disk so a restarted daemon can tell whether that process still runs.
+  private turnPidFile(operationId:string) { return join(this.workspace(),'.perpetua','turn-pids',presentationDigest(operationId)+'.json'); }
+  private rememberTurnPid(operationId:string,pid:number) {
+    const file=this.turnPidFile(operationId);mkdirSync(join(file,'..'),{recursive:true,mode:0o700});
+    const start=(this.config.processStart ?? processStart)(pid);
+    writeFileSync(file,JSON.stringify({operationId,pid,...(start?{start}:{})}),{mode:0o600});
+  }
+  private turnPid(operationId:string):{pid:number;start?:string}|undefined {
+    try { const saved=JSON.parse(readFileSync(this.turnPidFile(operationId),'utf8')) as {pid?:unknown;start?:unknown};
+      if (!Number.isInteger(saved.pid) || (saved.pid as number)<=0) return undefined;
+      return {pid:saved.pid as number,...(typeof saved.start==='string'?{start:saved.start}:{})}; } catch { return undefined; }
+  }
+  private forgetTurnPid(operationId:string) { try { rmSync(this.turnPidFile(operationId),{force:true}); } catch { /* best effort */ } }
 
   private async trackedAgentTurn(agent:TopicAgent,prompt:string,operationId:string,signal?:AbortSignal):Promise<string|undefined> {
     const registry=this.config.workspaces!;
@@ -653,6 +734,8 @@ export class SecretaryAgent {
         contextDigest:presentationDigest(guard),contextSnapshot:guard})};
     };
     let {result:prepared}=freeze();
+    // An earlier turn whose end was never recorded would hold every later turn; settle it here instead of asking him.
+    if (prepared.status==='waiting' && await this.settleStuckTurns(registry,assigned.employeeId)) ({result:prepared}=freeze());
     if (prepared.status==='waiting' || prepared.status==='denied') throw new Error('秘书会话需要核对：'+prepared.reason);
     if (prepared.status==='replayed') return savedAnswer(prepared.receipt);
     // A caller abandons this operation after a non-busy failure, so an intent that never launched is withdrawn;
@@ -691,9 +774,10 @@ export class SecretaryAgent {
           const native=registry.recordNative(session.sessionRef,{...receipt,operationId});
           if (native.status==='denied') throw new Error(native.reason);
         };
+        const onStarted:AgentSessionTurn['onStarted']=pid=>{ if (pid) this.rememberTurnPid(operationId,pid); };
         const output=await (this.config.turn ?? runSecretaryTurn)({agent,record,workspace:this.workspace(),
           prompt:actualPrompt,images:this.turnImages,
-          sessionId:session.nativeSessionId,signal,turn:{onNative}});
+          sessionId:session.nativeSessionId,signal,turn:{onNative,onStarted}});
         if (output?.sessionId) onNative(output.receipt ?? {backend:agent.kind,cwd:session.cwd,nativeSessionId:output.sessionId,
           capabilities:nativeSessionCapabilities(output.sessionId)});
         const outputRef=output===undefined?undefined:registry.saveArtifact({...materialScope,operationId:operationId+':output',
@@ -704,6 +788,7 @@ export class SecretaryAgent {
           ...(output===undefined?{reason:'no_reply'}:{}),
           evidence:{preview:output?.text.slice(0,1000) ?? null,departmentCallId:record.callId ?? null},checkpoint:{inputRef}});
         if (finished.status==='denied') throw new Error(finished.reason);
+        this.forgetTurnPid(operationId);
         if (output===undefined) registry.retireSession(session.sessionRef,'turn_failed');
         return output;
       },()=>this.now());
@@ -724,6 +809,8 @@ export class SecretaryAgent {
         reason:locked?'native_session_busy':String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
       // Like the earlier fallback, a session whose turn failed is not resumed again; the next turn starts fresh.
       if (ended) registry.retireSession(session.sessionRef,'turn_failed');
+      // An unknown turn keeps its pid so a later check can see whether the process still runs.
+      if (locked || !launched || ended) this.forgetTurnPid(operationId);
       if (locked) {this.busyCheckedAt=this.now();this.busySince ??=this.now();throw new SessionBusy();}
       throw error;
     }
@@ -1297,16 +1384,42 @@ export class SecretaryAgent {
   // Runtime observer: answers the oldest message still waiting for the secretary.
   answerNext(signal?: AbortSignal): Promise<boolean> {
     return this.exclusive(async () => {
-      const row = this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages WHERE owner_id=? AND state='thinking'
-        ORDER BY created_at,rowid LIMIT 1`).get(this.ownerId) as { id: string; text: string; origin: string; presented: string } | undefined;
-      if (!row) return false;
-      this.toolMessage = row;
-      this.pendingPresentations = JSON.parse(row.presented) as Presentation[];
+      type Waiting = { id: string; text: string; origin: string; presented: string };
+      const first = this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages WHERE owner_id=? AND state='thinking'
+        ORDER BY created_at,rowid LIMIT 1`).get(this.ownerId) as Waiting | undefined;
+      if (!first) return false;
+      // He often sends several short messages in a row, faster than a turn takes. Everything he has sent on the same
+      // channel and still waits is read together and answered once, under his latest message.
+      const channel = (id: string) => id.startsWith('feishu-');
+      let batch = first.origin !== 'owner' ? [first] : (this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages
+        WHERE owner_id=? AND state='thinking' AND origin='owner' ORDER BY created_at,rowid LIMIT ?`).all(this.ownerId, maxBatchedMessages) as Waiting[])
+        .filter(item => channel(item.id) === channel(first.id));
+      // A turn already started for these messages keeps the batch it was given: a saved answer covers only what that
+      // turn read, and messages that arrived later wait for the next turn. The operation id records the batch.
+      const single = 'secretary-message:' + first.id, ranged = single + '..';
+      const started = this.config.workspaces ? this.db.prepare(`SELECT operation_id FROM workspace_session_uses WHERE owner_id=?
+        AND (operation_id=? OR substr(operation_id,1,?)=?) ORDER BY created_at DESC,rowid DESC LIMIT 1`)
+        .get(this.ownerId, single, ranged.length, ranged) as { operation_id: string } | undefined : undefined;
+      if (started) {
+        const lastId = started.operation_id === single ? first.id : started.operation_id.slice(ranged.length);
+        const end = batch.findIndex(item => item.id === lastId);
+        batch = batch.slice(0, end < 0 ? 1 : end + 1);
+      }
+      const row = batch.at(-1)!;
+      const operationId = batch.length > 1 ? ranged + row.id : single;
+      const words = batch.length > 1 ? batch.map((item, index) => `${index + 1}. ${item.text}`).join('\n') : row.text;
+      // Tool actions and the turn keep the oldest message's identity, so a turn retried after more messages arrived is
+      // still the same operation.
+      this.toolMessage = { id: first.id, text: words, origin: first.origin, texts: batch.map(item => item.text) };
+      this.pendingPresentations = [...new Map(batch.flatMap(item => JSON.parse(item.presented) as Presentation[])
+        .map(item => [item.digest, item])).values()];
       try {
       const finish = (state: 'answered' | 'failed', reply: string, actions: SecretaryAction[] = []) => {
         this.db.exec('BEGIN IMMEDIATE');
         try {
           const displayed = state === 'answered' ? this.finishPresentations(row.id,reply) : reply;
+          for (const earlier of batch.slice(0, -1)) this.db.prepare('UPDATE secretary_messages SET state=?,reply=NULL,answered_at=? WHERE owner_id=? AND id=?')
+            .run(state, this.now(), this.ownerId, earlier.id);
           this.db.prepare('UPDATE secretary_messages SET state=?,reply=?,actions=?,answered_at=? WHERE owner_id=? AND id=?')
             .run(state, displayed, JSON.stringify(actions), this.now(), this.ownerId, row.id);
           this.db.exec('COMMIT');
@@ -1322,10 +1435,11 @@ export class SecretaryAgent {
       try {
         await this.prepare();
         const local = new Date(this.now()).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false, weekday: 'short' });
-        const pictures = await this.attachImages(row.id);
-        const said = (row.origin === 'department' ? `[部门汇报] ${row.text}` : `[老板说] ${row.text}`)
+        const pictures = await this.attachImages(batch.map(item => item.id));
+        const said = (row.origin === 'department' ? `[部门汇报] ${row.text}`
+          : batch.length > 1 ? `[老板说]（他连发了 ${batch.length} 条，看完一起回一次）\n${words}` : `[老板说] ${row.text}`)
           + (pictures.length ? `\n\n[他附了 ${pictures.length} 张图，先看图再回话。图片文件：]\n${pictures.map(path => '- ' + path).join('\n')}` : '');
-        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。按 AGENTS.md 直接回复他。）`, signal, performed,'secretary-message:'+row.id);
+        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。按 AGENTS.md 直接回复他。）`, signal, performed,operationId);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy) return false; // The message stays waiting and is retried.
         finish('failed', `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));

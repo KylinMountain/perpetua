@@ -1479,6 +1479,7 @@ function renderTeamNow() {
   const jobs = snapshot.team?.jobs ?? [], drafts = snapshot.team?.drafts ?? [];
   // Ordinary articles are content jobs: the author is at work while it is written, the reviewer while it is reviewed.
   const articles = snapshot.operations?.jobs ?? [];
+  const ideas = snapshot.lab?.ideas ?? [];
   const articleFor = person => articles.find(item => draftActive.has(item.state)
     && (item.stage === 'write' ? item.leadEmployeeId : item.reviewerEmployeeId) === person.id);
   const sections = ['engineering', 'operations', 'lab'].map(department => {
@@ -1495,9 +1496,12 @@ function renderTeamNow() {
       const job = jobs.find(item => item.employeeId === person.id && liveJobStates.has(item.state));
       const draft = drafts.find(item => item.employeeId === person.id && item.stage === 'write' && draftActive.has(item.state));
       const article = draft ? undefined : articleFor(person);
+      // Lab research runs as an exploration attempt, not a team job: its researcher is busy while an attempt is live.
+      const research = job || draft || article ? undefined : ideas.find(idea => idea.employeeId === person.id && idea.attemptState);
       const doing = job ? headline(job.goal, 14) + (job.runtime ? ' · ' + agents[job.runtime] : '') : draft ? '写稿' + (draft.runtime ? ' · ' + agents[draft.runtime] : '')
-        : article ? (article.stage === 'write' ? '写稿' : '审稿') + (article.actualRuntime ? ' · ' + agents[article.actualRuntime] : '') : '空闲';
-      const working = Boolean(job || draft || article);
+        : article ? (article.stage === 'write' ? '写稿' : '审稿') + (article.actualRuntime ? ' · ' + agents[article.actualRuntime] : '')
+        : research ? (research.attemptState === 'queued' ? '排队研究 · ' : '研究 · ') + headline(research.text, 12) : '空闲';
+      const working = Boolean(job || draft || article || research);
       if (working) busy++;
       const mate = node('a', undefined, 'team-now-mate' + (working ? ' working' : ''));
       mate.href = '#/employees/' + person.id;
@@ -3861,7 +3865,7 @@ byId('voice-clear').onclick = () => approve('清除 MiMo API Key？朗读会停�
   renderVoice();
 });
 
-const feishuStates = { off: '未绑定', binding: '扫码中', connecting: '连接中', online: '在线', error: '出错' };
+const feishuStates = { off: '未绑定', binding: '扫码中', pairing: '等配对', connecting: '连接中', online: '在线', error: '出错' };
 let feishuPoll;
 function renderFeishu() {
   const feishu = snapshot.imChannels?.feishu;
@@ -3877,9 +3881,13 @@ function renderFeishu() {
     byId('feishu-qr-image').src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(qr.svg);
     byId('feishu-qr-link').href = qr.url;
   }
-  byId('feishu-bind').textContent = feishu.state === 'binding' ? '取消' : bound ? '重新绑定' : '扫码绑定';
-  byId('feishu-unbind').hidden = !bound || feishu.state === 'binding';
-  const waiting = ['binding', 'connecting'].includes(feishu.state);
+  const pairing = feishu.state === 'pairing' && feishu.pairing;
+  byId('feishu-pairing').hidden = !pairing;
+  if (pairing) byId('feishu-pairing-code').textContent = pairing.code;
+  byId('feishu-app-form').hidden = !['off', 'error'].includes(feishu.state);
+  byId('feishu-bind').textContent = ['binding', 'pairing'].includes(feishu.state) ? '取消' : bound ? '重新绑定' : '扫码绑定';
+  byId('feishu-unbind').hidden = !bound || ['binding', 'pairing'].includes(feishu.state);
+  const waiting = ['binding', 'pairing', 'connecting'].includes(feishu.state);
   if (waiting && !feishuPoll) feishuPoll = setInterval(async () => {
     try { snapshot.imChannels = await request('/v1/channels'); } catch { /* the next tick tries again */ }
     renderFeishu();
@@ -3894,7 +3902,13 @@ async function feishuAction(path) {
   finally { for (const id of ['feishu-bind', 'feishu-unbind']) byId(id).disabled = false; }
 }
 
-byId('feishu-bind').onclick = () => void feishuAction(snapshot.imChannels?.feishu.state === 'binding' ? '/v1/channels/feishu/unbind' : '/v1/channels/feishu/bind');
+byId('feishu-bind').onclick = () => void feishuAction(['binding', 'pairing'].includes(snapshot.imChannels?.feishu.state) ? '/v1/channels/feishu/unbind' : '/v1/channels/feishu/bind');
+bindForm('feishu-app-form', async () => {
+  const appSecret = byId('feishu-app-secret').value.trim();
+  byId('feishu-app-secret').value = '';
+  snapshot.imChannels = await post('/v1/channels/feishu/app', { appId: byId('feishu-app-id').value.trim(), appSecret });
+  renderFeishu();
+});
 byId('feishu-unbind').onclick = () => approve('解绑飞书？秘书不再从飞书收发消息。', () => feishuAction('/v1/channels/feishu/unbind'));
 
 byId('wechat-project').onchange = () => {

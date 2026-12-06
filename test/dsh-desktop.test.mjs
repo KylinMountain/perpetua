@@ -32,7 +32,9 @@ function fakeDsh(handlers) {
       const ok = version === 'v1' && signature === createHmac('sha256', SECRET).update(payload).digest('base64url');
       const rpcId = JSON.parse(body).rpcId;
       if (!ok) { res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: false, error: { message: 'unauthenticated' } } })); return; }
-      const value2 = handlers[endpoint]?.(JSON.parse(body).payload.args);
+      let value2;
+      try { value2 = handlers[endpoint]?.(JSON.parse(body).payload.args); }
+      catch (error) { res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: false, error: { message: error.message } } })); return; }
       res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: true, value: value2 ?? {} } }));
     });
   });
@@ -75,6 +77,36 @@ test('desktop API: pictures go into the prompt as DSH image parts', async () => 
   await desktop.prompt('session-x', '看这张', undefined, [{ mime: 'image/png', data: png }]);
   assert.deepEqual(prompts[0].content, [{ type: 'text', text: '看这张' },
     { type: 'image', mediaType: 'image/png', data: png.toString('base64') }]);
+  server.close();
+});
+
+test('desktop API: a prompt DSH refuses ends the turn instead of leaving it unknown', async () => {
+  const home = await fakeHome();
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({ models: [] }),
+    'session/state': () => ({ cursor: 1 }),
+    'session/prompt': () => { throw new Error('Model "group/deepseekv41flash" does not support image input.'); },
+  });
+  const desktop = await connectDshDesktop({ home, totalMs: 5000, discover: async () => [server.address().port] });
+  const { processExited } = await import('../dist/core/agent-session-runner.js');
+  const error = await desktop.prompt('session-x', '看这张', undefined, [{ mime: 'image/png', data: Buffer.from([1]) }]).then(() => undefined, value => value);
+  assert.match(error.message, /does not support image input/);
+  assert.equal(processExited(error), true);
+  server.close();
+});
+
+test('desktop API: running reports a session with a turn in progress or queued', async () => {
+  const home = await fakeHome();
+  // A loaded but idle session is `active` with nothing running or queued, as the app reports a session it has open.
+  const states = { idle: { running: false, active: true, queue: [] }, busy: { running: true }, queued: { running: false, queue: [{}] },
+    unloaded: { running: false, active: false, queue: null } };
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({ models: [] }),
+    'session/state': ({ request }) => states[request.sessionId],
+  });
+  const desktop = await connectDshDesktop({ home, discover: async () => [server.address().port] });
+  assert.deepEqual([await desktop.running('idle'), await desktop.running('busy'), await desktop.running('queued'), await desktop.running('unloaded')],
+    [false, true, true, false]);
   server.close();
 });
 
@@ -213,5 +245,20 @@ test('desktop API: a deadline whose cancel is not confirmed keeps the outcome un
   });
   const desktop = await connectDshDesktop({ home, totalMs: 1, discover: async () => [server.address().port] });
   assert.equal(await desktop.prompt('session-x', '查一下', undefined), undefined);
+  server.close();
+});
+
+test('desktop API: rename titles a workspace or a session', async () => {
+  const home = await fakeHome();
+  const calls = [];
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'workspace/rename': ({ request }) => { calls.push(['workspace', request]); return {}; },
+    'session/rename': ({ request }) => { calls.push(['session', request]); return {}; },
+  });
+  const desktop = await connectDshDesktop({ home, discover: async () => [server.address().port] });
+  await desktop.rename({ workspaceId: 'ws-lab' }, '实验室');
+  await desktop.rename({ sessionId: 's-1' }, '研究：本机部署');
+  assert.deepEqual(calls, [['workspace', { workspaceId: 'ws-lab', title: '实验室' }], ['session', { sessionId: 's-1', title: '研究：本机部署' }]]);
   server.close();
 });

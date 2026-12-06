@@ -35,9 +35,11 @@ export function contentExecutionDirectory(registry: WorkspaceRegistry | undefine
   // An operation that already has a turn keeps the folder it started in, so a saved receipt can be replayed.
   const existing = registry.sessionForOperation(scope.operationId);
   if (existing?.uses.some(use => use.operationId === scope.operationId)) return registry.resolveProjectPath(scope.projectId, existing.cwd);
-  // Every call of a project starts in the project's own folder (an idea in its fixed folder inside the research
-  // folder), so the agent app groups them as one workspace. The call itself is recorded with its material.
-  const cwd = scope.ideaId ? registry.ideaDirectory(scope.projectId, scope.ideaId).path : registry.projectDirectory(scope.projectId).path;
+  // Every call of a project starts in the project's own folder, so the agent app groups them as one workspace.
+  // Research on ideas runs in the lab's folder too: the lab is one workspace, each idea a session in it. The
+  // idea's material stays in its own folder. The call itself is recorded with its material.
+  if (scope.ideaId) registry.ideaDirectory(scope.projectId, scope.ideaId);
+  const cwd = registry.projectDirectory(scope.projectId).path;
   preserveContentMaterial(registry, scope, relativePath + '/call.json',
     { projectId: scope.projectId, ideaId: scope.ideaId ?? null, taskRef: scope.taskRef, operationId: scope.operationId,
       purpose, cwd }, 'call');

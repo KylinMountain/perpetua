@@ -1031,11 +1031,11 @@ test('edits during review and interrupted reviews cannot reuse an old report or 
   run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
   run.storage.db.prepare("UPDATE operations_draft_jobs SET state='running'").run();
   const restored = new Operations(run.storage.db,run.kernel,'owner',run.config);
-  assert.equal(restored.overview().jobs[0].state,'blocked');
+  // A review only reads the frozen draft: the one cut short starts again by itself, and the writer is not repeated.
+  assert.equal(restored.overview().jobs[0].state,'pending');
   assert.equal(restored.overview().contentReviews[0].state,'unknown');
-  assert.equal(await restored.writeChosenDrafts(),false);
-  assert.equal(restored.retryDraft(draftId),true);
   assert.equal(await restored.writeChosenDrafts(),true);
+  assert.equal(restored.overview().drafts.find(item => item.directiveId === draftId) !== undefined,true);
   assert.equal(run.writes.length,1);
   assert.equal(run.reviews.length,2);
 });
@@ -1383,4 +1383,50 @@ test('the article page gets its pictures and a layout written after the text, ne
   await utimes(join(folder, 'final.wx.html'), earlier, earlier);
   assert.equal((await run.operations.draftArticle('article-draft')).layout, null, 'a layout older than the text lays out an earlier version');
   assert.equal(await run.operations.draftArticle('missing'), undefined);
+});
+
+test('a review cut short by a restart starts again by itself and sets the earlier verdict aside', async () => {
+  const storage = await Storage.open(':memory:');
+  const kernel = new Governance(storage);
+  const at = Date.now() - 60_000;
+  kernel.command('owner', { version: 1, projectId: 'wechat', type: 'CreateProject', commandId: 'create-wechat',
+    payload: { title: '公众号', workspace: '/tmp/wechat-restart' } });
+  const draftId = 'draft-restart-review';
+  new Operations(storage.db, kernel, 'owner', { now: () => at });
+  const old = kernel.reportFromDepartment('owner', { projectId: 'wechat', department: 'operations', reportId: 'old-verdict',
+    factKey: 'wechat-draft-' + draftId + '-0', causationId: draftId, createdAt: at, kind: 'result', urgency: 'now',
+    summary: '审完了，等你定', evidenceRefs: [draftId] });
+  assert.equal(old.status, 'recorded');
+  storage.db.prepare(`INSERT INTO operations_drafts(owner_id,project_id,directive_id,report_id,option_id,state,directory,started_at,finished_at,detail)
+    VALUES ('owner','wechat',?,'topics','a','written','drafts/a',?,?,'AI 写完代码之后')`).run(draftId, at, at);
+  storage.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,retry_at,reason,revision,title,updated_at)
+    VALUES ('owner',?,'review','running',NULL,'direct_review',0,'AI 写完代码之后',?)`).run(draftId, at);
+  new Operations(storage.db, kernel, 'owner', { now: () => at + 1000 });
+  const job = storage.db.prepare('SELECT state,reason FROM operations_draft_jobs WHERE draft_id=?').get(draftId);
+  assert.deepEqual({ ...job }, { state: 'pending', reason: 'review_resumed' });
+  const reports = storage.db.prepare("SELECT report_id,superseded_at,body FROM department_reports WHERE department='operations' ORDER BY sequence").all();
+  assert.notEqual(reports[0].superseded_at, null, 'the verdict from before the re-review is no longer current');
+  assert.equal(reports.at(-1).superseded_at, null);
+  assert.match(JSON.parse(reports.at(-1).body).summary, /《AI 写完代码之后》的审稿被服务重启打断，已自动重新开审/);
+  storage.close();
+});
+
+test('with the session registry, a review cut short by a restart is closed and runs again instead of staying blocked', async t => {
+  const run = await setup(t, { workspaceRegistry: true });
+  assert.equal(run.command('ActivateCharter', { purpose: 'Publish reviewed articles', reportIntervalMs: 60000 }).verdict, 'allow');
+  assert.equal(run.command('RecordProjectDirective', { kind: 'handover', payload: { department: 'operations' } }).verdict, 'allow');
+  run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1');
+  await run.operations.writeChosenDrafts();
+  assert.equal(run.reviews.length, 1);
+  // The daemon stopped while the reviewer was running: its turn was launching, and startup marks it unknown.
+  run.storage.db.prepare("UPDATE workspace_session_uses SET state='launching',finished_at=NULL WHERE operation_id LIKE 'operations-review:%'").run();
+  run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
+  run.storage.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='running'").run();
+  run.config.workspaces.recoverLaunching();
+  const restored = new Operations(run.storage.db, run.kernel, 'owner', run.config);
+  assert.equal(restored.overview().jobs[0].state, 'pending');
+  assert.equal(await restored.writeChosenDrafts(), true);
+  assert.equal(run.reviews.length, 2, 'the reviewer is invoked again, not blocked on the unknown turn');
+  assert.equal(run.writes.length, 1);
 });

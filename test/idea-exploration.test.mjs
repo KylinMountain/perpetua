@@ -52,10 +52,10 @@ async function fixture(t, extra = {}) {
     await mkdir(workspace, { recursive: true });
     send(projectId, 'CreateProject', { title: projectId, workspace });
     send(projectId, 'ActivateCharter', { purpose: 'Bounded authorized ' + department + ' work', reportIntervalMs: 60_000 });
-    send(projectId, 'SetBudget', { units: 30 });
+    if (!state.unbounded) send(projectId, 'SetBudget', { units: 30 });
     send(projectId, 'RecordProjectDirective', { kind: 'handover', payload: { department } });
   }
-  assert.equal(opened.lab.configure('owner', { projectId: 'lab', weeklyUnits: 10, maxConcurrent: 2 }).status, 'configured');
+  if (!state.unbounded) assert.equal(opened.lab.configure('owner', { projectId: 'lab', weeklyUnits: 10, maxConcurrent: 2 }).status, 'configured');
   const start = (ideaId, changes = {}) => {
     if (!opened.lab.detail('owner', ideaId)) assert.equal(opened.lab.capture('owner', { ideaId, text: 'Explore ' + ideaId, messageId: ideaId }).status, 'captured');
     return opened.lab.start('owner', { requestId: 'start-' + ideaId, ideaId,
@@ -124,6 +124,19 @@ test('conversion needs the shown report and an existing target; nothing is revie
   assert.deepEqual([lab.detail('owner', 'owner-review').status, lab.detail('owner', 'owner-review').statusNote], ['done', '转成项目']);
   assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM idea_report_reviews').get().n, 0);
   assert.equal(state.calls.length, 1, 'no redundant model or Owner confirmation is introduced');
+});
+
+test('without a lab budget or project budget, research runs with a two-week window and twenty calls', async t => {
+  const { lab, state } = await fixture(t, { unbounded: true });
+  assert.equal(lab.capture('owner', { ideaId: 'open', text: 'Explore open', messageId: 'open' }).status, 'captured');
+  const started = lab.start('owner', { requestId: 'start-open', ideaId: 'open', expectedVersion: lab.detail('owner', 'open').version,
+    projectId: 'lab', question: 'How to deploy it here?', criteria: 'A runnable plan with measured speed.' });
+  assert.equal(started.status, 'accepted', started.reason);
+  const run = lab.detail('owner', 'open').explorations[0];
+  assert.deepEqual([run.max_units, run.deadline - state.at, run.review_at - state.at], [20, 14 * 86_400_000, 14 * 86_400_000]);
+  await lab.tick();
+  assert.equal(state.calls.length, 1, 'no lab or project budget holds it back');
+  assert.equal(lab.detail('owner', 'open').status, 'in_review');
 });
 
 test('research cannot escape project authority, named role, capacity, or weekly budget', async t => {
@@ -671,4 +684,16 @@ test('reports waiting for a review before reviews were removed go straight to th
   }
   assert.equal(await recovered.lab.tick(), false);
   assert.equal(state.calls.length, 2, 'the cancelled review never runs');
+});
+
+test('research runs in the lab folder as one titled DSH workspace, each idea a titled session', async t => {
+  const { lab, state, start } = await fixture(t, { workspaceRegistry: true });
+  const turns = [];
+  state.agent = async (_agent, _prompt, _signal, _record, turn) => { turns.push(turn); return JSON.stringify(report); };
+  start('one-lab', { maxUnits: 4, maxAttempts: 2 }); await lab.tick();
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].cwd, state.registry.projectDirectory('lab').path, 'the idea runs in the lab folder, not its own');
+  assert.equal(turns[0].workspaceTitle, '实验室');
+  assert.match(turns[0].title, /^研究：/);
+  assert.equal(lab.detail('owner', 'one-lab').status, 'in_review');
 });

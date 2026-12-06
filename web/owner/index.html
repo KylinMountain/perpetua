@@ -340,7 +340,13 @@
           <section class="card" data-tab="channels" id="feishu-card" hidden><h2>飞书</h2>
             <p id="feishu-state" class="muted"></p>
             <div id="feishu-qr" class="feishu-qr" hidden><img id="feishu-qr-image" alt="用飞书扫码"><a id="feishu-qr-link" target="_blank" rel="noopener">在飞书中打开</a></div>
+            <p id="feishu-pairing" hidden>在飞书里给机器人发 <strong id="feishu-pairing-code"></strong></p>
             <div class="actions"><button type="button" id="feishu-bind">扫码绑定</button><button type="button" id="feishu-unbind" class="secondary" hidden>解绑</button></div>
+            <form id="feishu-app-form" class="dialog-form" method="post" hidden>
+              <label>App ID <input id="feishu-app-id" autocomplete="off" spellcheck="false" maxlength="200" required></label>
+              <label>App Secret <input id="feishu-app-secret" type="password" autocomplete="off" spellcheck="false" maxlength="500" required></label>
+              <div class="actions"><button>连接已有应用</button></div>
+            </form>
           </section>
           <section class="card" data-tab="channels"><h2>渠道账号</h2>
             <p class="empty" id="wechat-empty">暂无可授权的项目。</p>

@@ -11,6 +11,8 @@ export type AgentSessionMode = 'engineering' | 'writer' | 'topics' | 'review' | 
 export type NativeSessionReceipt = { backend:AgentKind; cwd:string; nativeSessionId:string|null;
   nativeWorkspaceId?:string|null; capabilities:SessionCapabilities; openTarget?:string|null };
 export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDesktop?:boolean;
+  /** Titles shown in the DSH app: the workspace the session is grouped under, and a new session's own title. */
+  workspaceTitle?:string; title?:string;
   onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void };
 export type AgentSessionReply = { text:string; sessionId:string|null; receipt:NativeSessionReceipt };
 export type AgentSessionRequest = { agent:Agent; mode:AgentSessionMode; cwd:string; prompt:string;
@@ -119,9 +121,12 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     const desktop=await (request.connectDesktop ?? (()=>connectDshDesktop({totalMs:timeout})))().catch(()=>undefined);
     if (desktop) {
       const workspaceId=requested ? undefined : await desktop.workspaceFor(cwd).catch(()=>undefined);
+      // Titles are only labels in the app: a refused rename (a title already taken) never stops the turn.
+      if (workspaceId && turn?.workspaceTitle) await desktop.rename?.({workspaceId},turn.workspaceTitle).catch(()=>undefined);
       signal?.throwIfAborted();
       const sid=requested ?? await desktop.create(workspaceId ? {workspaceId} : {cwd});
       if (!validId(sid)) throw new Error('DSH returned an invalid session ID');
+      if (!requested && turn?.title) await desktop.rename?.({sessionId:sid},turn.title).catch(()=>undefined);
       // Commit the real session reference before submitting a prompt. Failures from here never fall back
       // to a second headless invocation: the first prompt may already have been accepted by the backend.
       report(sid,workspaceId ?? null,!!workspaceId);
