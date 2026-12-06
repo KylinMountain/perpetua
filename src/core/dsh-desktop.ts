@@ -44,6 +44,10 @@ export type DshDesktop = {
   running(sessionId: string): Promise<boolean>;
   // Give a workspace or a session the title the Owner sees in the DSH app. Workspace titles are unique there.
   rename?(target: { workspaceId: string } | { sessionId: string }, title: string): Promise<void>;
+  // The session's latest assistant reply, when it has one that can be shown.
+  lastReply?(sessionId: string): Promise<string | undefined>;
+  // Stop the session's active turn, keeping its queued input.
+  cancel?(sessionId: string): Promise<void>;
 };
 
 // Every LISTEN socket whose owning process command mentions DeepSeek; the desktop app's API port is among them.
@@ -159,6 +163,13 @@ export async function connectDshDesktop(
       const value = await call('session/create', target) as { sessionId: string };
       return value.sessionId;
     },
+    async lastReply(sessionId) {
+      const wait = await call('session/wait', { sessionId, timeoutMs: 1000, maxMessages: 1 }) as WaitValue;
+      if (wait.reason !== 'idle') return undefined;
+      const reply = finalReply(wait.output.records);
+      return typeof reply === 'object' ? reply.text : undefined;
+    },
+    async cancel(sessionId) { await call('session/cancel', { sessionId }); },
     async running(sessionId) {
       // `active` only means the app has the session loaded (any session opened since it started); it is not a turn.
       const state = await call('session/state', { sessionId }) as { running?: boolean; queue?: unknown[] | null };
@@ -210,12 +221,45 @@ export async function connectDshDesktop(
   };
 }
 
-/** Whether a DSH desktop session is still working on a turn: true, false, or undefined when the app cannot be
- * reached in time. Asking never holds the caller up for longer than `timeoutMs`. */
-export async function dshSessionRunning(sessionId: string, timeoutMs = 5_000): Promise<boolean | undefined> {
-  const ask = (async () => {
-    const desktop = await connectDshDesktop({}).catch(() => undefined);
-    return desktop?.running(sessionId).catch(() => undefined);
+// Checks of earlier turns run every minute: reuse one connection (or one miss) for a short while instead of
+// scanning listening ports each time.
+const connectionReuseMs = 60_000;
+let shared: { at: number; desktop: Promise<DshDesktop | undefined> } | undefined;
+function sharedDesktop(now = Date.now()): Promise<DshDesktop | undefined> {
+  if (!shared || now - shared.at >= connectionReuseMs) shared = { at: now, desktop: connectDshDesktop({}).catch(() => undefined) };
+  return shared.desktop;
+}
+/** Forget the shared connection, as after the app stopped answering on it. */
+export function resetSharedDshDesktop() { shared = undefined; }
+
+/** Asks the open DSH app something about a session without holding the caller up for longer than `timeoutMs`;
+ * undefined when the app cannot be reached in time. */
+async function askDesktop<T>(ask: (desktop: DshDesktop) => Promise<T> | undefined, timeoutMs: number): Promise<T | undefined> {
+  const answer = (async () => {
+    const desktop = await sharedDesktop();
+    if (!desktop) return undefined;
+    try { return await ask(desktop); } catch { resetSharedDshDesktop(); return undefined; }
   })();
-  return Promise.race([ask, new Promise<undefined>(resolve => { (setTimeout(resolve, timeoutMs) as unknown as { unref?: () => void }).unref?.(); })]);
+  let timer: unknown;
+  const late = new Promise<undefined>(resolve => {
+    timer = setTimeout(resolve, timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+  });
+  try { return await Promise.race([answer, late]); } finally { clearTimeout(timer as Parameters<typeof clearTimeout>[0]); }
+}
+
+/** Whether a DSH desktop session is still working on a turn: true, false, or undefined when the app cannot be
+ * reached in time. */
+export function dshSessionRunning(sessionId: string, timeoutMs = 5_000): Promise<boolean | undefined> {
+  return askDesktop(desktop => desktop.running(sessionId), timeoutMs);
+}
+
+/** The final reply an idle DSH session gave, so a turn that finished after Perpetua stopped waiting is not lost. */
+export function dshSessionLastReply(sessionId: string, timeoutMs = 5_000): Promise<string | undefined> {
+  return askDesktop(desktop => desktop.lastReply?.(sessionId), timeoutMs);
+}
+
+/** Ask DSH to stop a session's turn that ran past any limit. Resolves true once DSH accepted the stop. */
+export async function stopDshSession(sessionId: string, timeoutMs = 5_000): Promise<boolean> {
+  return (await askDesktop(async desktop => { if (!desktop.cancel) return false; await desktop.cancel(sessionId); return true; }, timeoutMs)) === true;
 }

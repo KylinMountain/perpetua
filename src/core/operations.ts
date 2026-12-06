@@ -5,7 +5,7 @@ import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQu
 import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -19,7 +19,7 @@ import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.j
 import type { SessionUse, WorkspaceRegistry } from './workspace-registry.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from './content-session.js';
 import { draftIssueStatus, ownerHoldDetail, type IssueStatusView } from './issue-status.js';
-import { dshSessionRunning } from './dsh-desktop.js';
+import { dshSessionRunning, stopDshSession } from './dsh-desktop.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
 // a daily schedule turns one day of signals into topic options for the Owner, and an Owner's choice starts a
@@ -36,11 +36,34 @@ type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal, record
 type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal?: AbortSignal, record?: RecordUsage, turn?: AgentSessionTurn) => Promise<string | undefined>;
 // Longer than any writer turn (an hour) may run: a turn still unaccounted for after this has stopped.
 const staleDraftTurnMs = 90 * 60_000;
+/** Every file under a folder with its size and modification time, leaving out Perpetua's own records and tool
+ * folders. Taken around a review that runs where read-only cannot be enforced (the DSH app), to see what it touched. */
+async function folderState(root: string): Promise<Map<string, string>> {
+  const state = new Map<string, string>();
+  const skip = new Set(['draft-history', '.git', 'node_modules']);
+  const walk = async (folder: string) => {
+    for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+      if (state.size >= 50_000) return;
+      const path = join(folder, entry.name);
+      if (entry.isDirectory()) { if (!(folder === root && skip.has(entry.name))) await walk(path); continue; }
+      const info = await lstat(path).catch(() => undefined);
+      if (info) state.set(relative(root, path), info.size + ':' + info.mtimeMs);
+    }
+  };
+  await walk(root);
+  return state;
+}
+const changedPaths = (before: Map<string, string>, after: Map<string, string>) =>
+  [...new Set([...before.keys(), ...after.keys()])].filter(path => before.get(path) !== after.get(path)).sort();
+
+/** Evidence recorded when the department itself found the last turn stopped. */
+export const selfCheckedDraft = '运营部自己核对：上一轮的会话已经空闲或早已超时，没有在运行。';
 export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
   runAgent?: AgentRun; runWriter?: WriterRun; runReviewer?: AgentRun; runPublish?: PublishRun;
   defaultWriterRuntime?: () => WriterAgent['kind']; workspaces?: WorkspaceRegistry;
   /** Asks DSH whether a session still works on a turn; undefined when it cannot tell. Injected in tests. */
   dshTurnRunning?: (nativeSessionId: string) => Promise<boolean | undefined>;
+  dshStop?: (nativeSessionId: string) => Promise<boolean>;
   agentFor?: (step: Step, preferred?: WriterAgent['kind']) => { kind: string; bin: string } | undefined; now?: () => number;
   /** The skill the Owner pinned for a step in settings; undefined lets the agent pick from its own list. */
   skillFor?: (step: Step) => string | undefined };
@@ -144,7 +167,7 @@ const runTopicAgent: AgentRun = async (agent, prompt, signal, record, turn) => {
 };
 
 // A fresh, separate invocation receives only the frozen review package. It is never given the writer's session. With
-// DSH it runs in the open DSH app as a new titled session; the draft is checked unchanged after it.
+// DSH it runs in the open DSH app as a new titled session; the project folder is checked unchanged after it.
 export const runReviewAgent: AgentRun = async (agent, prompt, signal, record, turn) => {
   const cwd = turn?.cwd ?? await mkdtemp(join(tmpdir(), 'perpetua-review-'));
   return (await runAgentSession({ agent, mode: 'review', cwd, prompt, signal, record,
@@ -501,20 +524,31 @@ export class Operations {
   }
 
   /** Whether every turn of this draft whose end was missed has really stopped, checked by the department itself:
-   * an idle DSH session has stopped, and so has a turn older than any writer or review turn may run. */
-  async draftTurnsStopped(directiveId: string): Promise<boolean> {
+   * an idle DSH session has stopped, and so has a turn older than any writer or review turn may run. A DSH turn
+   * still running past that is asked to stop. When not every turn has stopped, `why` says what is left, for him. */
+  async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string }> {
     const sessions = (this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? []).filter(session => session.state === 'unknown');
-    if (!sessions.length) return false;
+    if (!sessions.length) return { stopped: false };
+    let waitMs = 0;
     for (const session of sessions) {
       const uses = session.uses.filter(use => use.state === 'unknown' || use.state === 'launching');
+      // A turn never recorded as launched is aged from when it was prepared.
+      const youngest = Math.max(0, ...uses.map(use => use.launchedAt ?? use.createdAt));
+      const left = staleDraftTurnMs - (this.now() - youngest);
       if (session.backend === 'dsh' && session.nativeSessionId) {
-        const running = await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId);
-        if (running === true) return false;
+        const running = await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId).catch(() => undefined);
         if (running === false) continue;
+        if (running === true) {
+          if (left > 0) return { stopped: false, why: '上一轮还在 DSH 里跑，跑完运营部会接着走。' };
+          await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
+          return { stopped: false, why: '上一轮在 DSH 里跑过了时限，已经让它停下；停下后再接着走。' };
+        }
       }
-      if (uses.some(use => use.launchedAt === null || this.now() - use.launchedAt < staleDraftTurnMs)) return false;
+      waitMs = Math.max(waitMs, left);
     }
-    return true;
+    if (waitMs <= 0) return { stopped: true };
+    const minutes = Math.ceil(waitMs / 60_000);
+    return { stopped: false, why: `上一轮开始不久、确认不了停没停，可能还在写；约 ${minutes} 分钟后运营部能自己确认，再接着走。` };
   }
 
   /** `checked`: the Owner looked at the draft folder and says the writer is done. A writer turn whose end Perpetua
@@ -1430,7 +1464,7 @@ export class Operations {
         .run(JSON.stringify({ reason: 'source_evidence_missing' }), this.now(), this.ownerId, reviewId);
       return this.block(job, '没有保存可核查的 sources/ 来源正文；不能把稿件存在当作内容验收通过。补齐来源后可重新审稿。');
     }
-    let started = false;
+    let started = false, touched: string[] = [];
     let result: ContentReview;
     try {
       const operationId = 'operations-review:' + reviewId;
@@ -1467,9 +1501,22 @@ export class Operations {
             .run(reviewer.kind,JSON.stringify(reviewerSnapshot),this.ownerId,reviewId);
         },
         admit: invoke => departmentCall(this.db, this.ownerId, job.project_id, 'operations.reviewer', reviewer.kind, undefined, invoke, () => this.now()),
-        invoke: (turn, record) => (this.config.runReviewer ?? runReviewAgent)(reviewer, prompt, signal, record,
-          { ...turn, ...this.desktopLabels(job.project_id, '审稿：' + frozen.title) }),
+        invoke: async (turn, record) => {
+          // A DSH review may run in the DSH app, which cannot be held to read-only: anything it changes in the
+          // project folder means the review does not count.
+          const before = reviewer.kind === 'dsh' ? await folderState(cwd) : undefined;
+          const reply = await (this.config.runReviewer ?? runReviewAgent)(reviewer, prompt, signal, record,
+            { ...turn, ...this.desktopLabels(job.project_id, '审稿：' + frozen.title) });
+          if (before) touched = changedPaths(before, await folderState(cwd));
+          return reply;
+        },
       });
+      if (touched.length) {
+        this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
+          .run(JSON.stringify({ reason: 'project_changed_during_review', paths: touched.slice(0, 50) }), this.now(), this.ownerId, reviewId);
+        return this.block(job, '审稿期间项目目录里有文件被改动（' + touched.slice(0, 3).join('、') + (touched.length > 3 ? ' 等' : '')
+          + '），这次审稿不算，需要重新审稿。');
+      }
       if (!this.draftCurrent(job) || !await this.currentSource(job.draft_id)) {
         this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?").run(JSON.stringify({reason:'cancelled_or_source_changed'}),this.now(),this.ownerId,reviewId);
         return this.suspend(job);
@@ -1499,7 +1546,7 @@ export class Operations {
       this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
         .run(JSON.stringify({ reason: 'review_failed', detail: String((error as Error).message ?? error).slice(0, 500) }),
           this.now(), this.ownerId, reviewId);
-      return this.block(job, '独立审稿结果未知；稿件已保留，核对后可重新审稿，不会自动重写或上传。');
+      return this.block(job, '独立审稿没有确认结束；稿件已保留。接着走时运营部先自己核对上一轮审稿停没停，再重新审稿，不会重写或上传。');
     }
     // Once the receipt is verified, failures delivering its report must not erase it or invoke an agent again.
     this.governance.departmentTransaction(() => {

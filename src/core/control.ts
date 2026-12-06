@@ -22,7 +22,7 @@ import type { Voice } from './voice.js';
 import type { ImChannels } from './im-channels.js';
 import { scanSkills } from './skills.js';
 import { ownerTitleLimit } from './secretary.js';
-import { localDay, publishHostRequest, scheduleRequest, topicRequest } from './operations.js';
+import { localDay, publishHostRequest, scheduleRequest, selfCheckedDraft, topicRequest } from './operations.js';
 import type { Operations } from './operations.js';
 
 const maxBodyBytes = 128 * 1024;
@@ -448,9 +448,9 @@ export function controlServer(governance: Governance, config: {
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/retry-draft') {
         const { draftId, checked } = z.strictObject({ draftId: id, checked: z.literal(true).optional() }).parse(await body(request));
-        const stopped = checked !== true && await operations().draftTurnsStopped(draftId);
-        const ok = operations().retryDraft(draftId, checked === true || stopped, stopped ? '运营部自己核对：上一轮的会话已经空闲或早已超时，没有在运行。' : undefined);
-        return json(response, ok ? 200 : 409, { ok });
+        const check = checked === true ? { stopped: false } : await operations().draftTurnsStopped(draftId);
+        const ok = operations().retryDraft(draftId, checked === true || check.stopped, check.stopped ? selfCheckedDraft : undefined);
+        return json(response, ok ? 200 : 409, { ok, ...(!ok && check.why ? { why: check.why } : {}) });
       }
       if (url.pathname === '/v1/employees' && (request.method === 'GET' || request.method === 'POST')) {
         if (!config.delivery) throw new RequestError(404, 'not_found');

@@ -117,7 +117,8 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
   // A running DSH desktop app executes the turn itself: it already has the Owner's disk access and owns the
   // session locks, so a headless CLI beside it can neither enter external volumes nor resume a session the app
   // holds. An independent review runs there too, so the Owner can watch it: it always gets a new session (a review
-  // never resumes one), and the draft is checked unchanged afterwards since the app cannot be held to read-only.
+  // never resumes one). The app cannot be held to read-only, so the caller checks that the review changed nothing in
+  // the project folder.
   if (agent.kind==='dsh' && turn?.allowDesktop!==false) {
     const desktop=await (request.connectDesktop ?? (()=>connectDshDesktop({totalMs:timeout})))().catch(()=>undefined);
     if (desktop) {
