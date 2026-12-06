@@ -1,6 +1,6 @@
 # ADR 003 工单：数据权威、会话作用域与自动收尾
 
-状态：提案，2026-12-06。产品行为见 [29 工单](../29-tickets.md)；本文只定实现约束。基线为 docs/tickets-design 分支当时的代码。
+状态：已采纳，2026-12-06 首版按本文实现。产品行为见 [29 工单](../29-tickets.md)；本文只定实现约束。基线为 docs/tickets-design 分支当时的代码。
 
 ## 背景
 
@@ -25,7 +25,9 @@
 | `done` | Done |
 | `cancelled` | Cancelled |
 
-运营映射：写稿或审稿进行中 → In Progress；稿件写好等老板看、或只上传草稿 → In Review；`article_links` 有公开发布记录 → Done；失败或缺材料 → Blocked。实验室映射在实现时按 `idea_explorations` 的实际状态补全，并配测试。
+运营映射（`draftIssueStatus`）：写稿或审稿进行中 → In Progress；稿件写好等老板看、或已进草稿箱等他群发 → In Review；`article_links` 有公开发布记录 → Done；失败或缺材料 → Blocked。实验室：一次研究（`idea_explorations` 一行）一张单，想法页上的状态沿用想法自己的映射（`ideaIssueStatus`）。
+
+运营稿件和实验室研究的单号由守护进程补：`TicketIndex.indexDepartmentRecords()` 每个循环给还没单号的 `operations_drafts` / `idea_explorations` 按开始时间开单（`record_kind` 为 `draft` / `exploration`）。它们的单号链接跳到原来的稿子页、想法页。
 
 ## 决定 2：单号
 
@@ -34,11 +36,14 @@
 
 ## 决定 3：要求队列
 
-- `ticket_requests(owner_id, ticket_key, request_id, message_id, ordinal, text, generation, created_at, consumed_attempt, disposition)`，`UNIQUE(owner_id, message_id, ordinal)`，重复消息和命令重试不重复追加。
-- 一轮启动时，把当时本代次所有未消费的要求写入提示并标记 `consumed_attempt`。
-- 在跑时追加：只插入要求，状态不变。一轮结束时，若本代次还有未消费的要求，直接按 `revise` 的路径排下一轮（同一会话、同一 worktree），不进 `in_review`。
-- 员工交回时留下的下一步，也作为一条要求写入（`message_id` 用交回回执标识），所以“还有后续”是可查询的持久事实，而不是靠解析回复文字。
-- 挂错纠正：未消费的要求改 `ticket_key` 并记录 `disposition`；已消费的不动。
+首版实现（2026-12-06）没有新建 `ticket_requests` 表，要求挂在研发记录上：
+
+- `engineering_delivery.pending_notes`：JSON 数组，按到达顺序存老板还没被某一轮带上的话，最多 20 条；与上一条相同的话不重复追加（同一消息重复投递、命令重试）。
+- 一轮启动时，把当时的 `pending_notes` 写入提示（“老板后来又说：”），并记在这一轮的 `engineering_delivery_attempts.owner_notes` 上。
+- 在跑时追加：只追加 `pending_notes`，状态不变。一轮交回 In Review 后，若还有这一轮没带上的话，直接按 `revise` 的路径排下一轮（同一会话、同一 worktree，`from='running'`），不停在 In Review。交回 Blocked 时话留着，随他下一次 `add` 一起带上。
+- `done`（老板收尾）清空 `pending_notes`；`cancelled` / `backlog` 的单不接受追加。
+
+首版没做：员工交回时留下的“下一步”不写成要求（员工自己判断做完写 `状态：in_review`，缺东西写 `blocked`）；挂错纠正（把要求从一张单挪到另一张）没有命令。需要时再补表。
 
 ## 决定 4：会话作用域与运行锁
 
@@ -48,47 +53,46 @@
 
 ## 决定 5：交付代次与重开
 
-- `tickets.generation` 从 1 开始。对 `done` / `cancelled` 的单追加要求，在一个事务里：`generation + 1`、插入要求、`engineering_delivery` 回到 `queued` 并进入下一轮。
+- `tickets.generation` 从 1 开始。对 `done` 的单追加要求，在一个事务里：`generation + 1`、`engineering_delivery` 回到 `queued` 并进入下一轮（`closed_by` 清空）。`cancelled` 的单不重开，老板要做就开新单。
 - PR 首次关联时记下当时的 `generation`。只有当前代次的 PR 参与自动收尾；旧代次 PR 的迟到或重复合并通知只更新观察记录。
 - `keep_open_generation = generation` 表示老板说过“先别收尾”；重开后自然失效。
 
 ## 决定 6：PR 关联与观察
 
-- `ticket_pull_requests(owner_id, repo, number, ticket_key, generation, head_branch, link_source, observed_state, merged_at, observed_at, excluded_at)`，主键 `(owner_id, repo, number)`：一个 PR 至多属于一张单。
-- 只在项目登记的仓库里查找；分支名以单号开头或标题以单号开头才关联（`link_source` 记 `branch` / `title`）。正文提到不关联。
-- 本机 `gh` 每 5 分钟查询未收尾工单和仍有 open PR 的工单，按项目规则选择 GitHub 账号。查询失败保持原观察，不写 `closed`。
-- `excluded_at` 非空的 PR 不再被自动挂回；被替换或摘除的 PR 保留记录。
+- `ticket_pull_requests(owner_id, repo, number, ticket_key, generation, head_branch, title, url, link_source, observed_state, merged_at, observed_at, excluded_at)`，主键 `(owner_id, repo, number)`：一个 PR 至多属于一张单。`observed_state` 只有 `open` / `merged` / `closed`。
+- 只认项目自己的仓库：在项目目录里跑 `gh pr list --state all --limit 100`，`repo` 取自 PR 链接；单号必须属于这个项目。分支名以单号开头或标题以单号开头（允许 `[PP-00012]`）才关联（`link_source` 记 `branch` / `title`）。正文提到不关联。
+- 守护进程每 5 分钟对“有没收尾研发单或仍有 open PR”的项目各查一次（`src/core/ticket-pull-requests.ts`，`gh` 可注入，便于测试）。用的是本机 `gh` 当前登录的账号，首版没有按项目切换账号。查询失败保持原观察，不写 `closed`。
+- `excluded_at` 非空的 PR 不再被自动挂回；老板用 `unlink-pr 单号 PR号` 摘除。被替换或摘除的 PR 保留记录。
+- PR 关闭未合并、本代次又没有别的 open / merged PR：写一条 `urgency='now'`、`kind='blocked'` 的部门汇报，秘书问老板放弃还是接着改。
 
 ## 决定 7：自动收尾是一次条件更新
 
 在以下时机重新判定：PR 观察变化、一轮结束、`keep-open` 变化。判定在部门事务内用一条条件 UPDATE 完成，SQLite 单写事务保证与追加要求串行：
 
 ```sql
-UPDATE engineering_delivery SET state='done', finished_at=:now
+UPDATE engineering_delivery SET state='done', finished_at=:now, relayed_at=NULL, closed_by='pull_request'
 WHERE owner_id=:owner AND ticket_key=:key AND state='in_review'
-  AND NOT EXISTS (SELECT 1 FROM ticket_requests r JOIN tickets t ON t.owner_id=r.owner_id AND t.key=r.ticket_key
-                  WHERE r.owner_id=:owner AND r.ticket_key=:key AND r.generation=t.generation
-                    AND r.consumed_attempt IS NULL AND r.disposition IS NULL)
+  AND pending_notes IS NULL AND cancel_requested_at IS NULL
   AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.owner_id=:owner AND t.key=:key AND t.keep_open_generation=t.generation)
   AND EXISTS     (SELECT 1 FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
                   WHERE p.owner_id=:owner AND p.ticket_key=:key AND p.generation=t.generation
                     AND p.excluded_at IS NULL AND p.observed_state='merged')
   AND NOT EXISTS (SELECT 1 FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
                   WHERE p.owner_id=:owner AND p.ticket_key=:key AND p.generation=t.generation
-                    AND p.excluded_at IS NULL AND p.observed_state IN ('open','unknown'));
+                    AND p.excluded_at IS NULL AND p.observed_state='open');
 ```
 
-更新成功才写一次收尾汇报（沿用 `reportFromDepartment` 的 `factKey` 幂等）。追加要求先提交，条件不成立，单子继续；收尾先提交，后到的追加按决定 5 重开。外部 `gh` 调用在事务外完成，先写观察再判定。
+判定时机：PR 观察变化、一轮结束（`continueWithPendingNotes` 之后）、`unlink-pr`。这一轮还在跑（有 controller）时不判定。更新成功才写一次收尾汇报（沿用 `reportFromDepartment` 的 `factKey` 幂等）；`closed_by='pull_request'` 加 `relayed_at=NULL` 让秘书的 `relayNext` 转告一句“PR 已合并，自动收尾”，只转一次。追加要求先提交，条件不成立，单子继续；收尾先提交，后到的追加按决定 5 重开。外部 `gh` 调用在事务外完成，先写观察再判定。
 
 ## 决定 8：当前工单
 
-- `ticket_focus(owner_id, project_id, ticket_key, message_id, updated_at)`：老板的工作要求挂到某张单（`open` / `add`）时更新。查询、部门汇报和自动收尾不改它。
+- `ticket_focus(owner_id, project_id, ticket_key, updated_at)`：老板的工作要求挂到某张单（`open` / `add`）时更新。查询、部门汇报和自动收尾不改它。
 - 秘书每轮的上下文带上各项目的当前工单、状态和最近一句要求。
 
 ## 决定 9：迁移
 
 - 已有 `engineering_delivery` 每行生成一张单，按创建顺序分配单号；`done` / `cancelled` 只补单号。`UNIQUE(record_kind, record_id)` 保证重复运行不重复开单。
-- `workspace_sessions.task_ref` 从行标识改为 `ticket:<key>`；有 `prepared` / `launching` / `unknown` 占用的会话等核对完再改。
+- `workspace_sessions.task_ref`、`workspace_artifacts.task_ref` 从 `engineering:<行标识>` 改为 `ticket:<key>`，与开单在同一个部门事务里完成；占用记录挂在会话上，不随 `task_ref` 变化，所以在跑的一轮不丢锁。
 - 不自动合并行，相同原生 session ID 也不合并。老板说两张是一件事时，把一张以“并入 PP-xxxxx”取消，在另一张上续办。
 - `work` / `revise-work` / `close-work` 保留为新命令的别名，直到秘书提示词切换完成。
 
@@ -114,3 +118,5 @@ WHERE owner_id=:owner AND ticket_key=:key AND state='in_review'
 8. 一轮进行中重启：要求不丢，不重复启动（沿用现有核对）。
 9. 迁移运行两次单号不变；同一原生 session ID 的不同行不被合并。
 10. 换工具接手：后继会话在原 worktree 启动前，前一轮退出已核实。
+
+对应测试：1、2、7 在 `test/engineering-delivery.test.mjs`（“words added while an attempt runs…”“closing settles words…”）；3–6 在同文件的 PR 与自动收尾用例（“PRs of another project or of the work before a reopen…”等）和 `test/secretary-agent.test.mjs` 的自动收尾转告；8、10 沿用原有的重启与换工具用例；9 是“work recorded before tickets gets keys…”。
