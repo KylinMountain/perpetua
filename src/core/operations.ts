@@ -18,7 +18,7 @@ import { draftDigest, localImages, runPublication, type PublishRun } from './wec
 import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.js';
 import type { SessionUse, WorkspaceRegistry } from './workspace-registry.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from './content-session.js';
-import { draftIssueStatus, ownerHoldDetail, type IssueStatusView } from './issue-status.js';
+import { draftIssueStatus, ownerHoldDetail } from './issue-status.js';
 import { dshSessionRunning, stopDshSession } from './dsh-desktop.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
@@ -212,7 +212,7 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 }
 
 export type DraftSummary = { projectId: string; directiveId: string; reportId: string; optionId: string; state: string; directory: string | null;
-  startedAt: number; finishedAt: number | null; detail: string | null } & IssueStatusView;
+  startedAt: number; finishedAt: number | null; detail: string | null } & ReturnType<typeof draftIssueStatus>;
 type DraftRow = { directive_id: string; project_id: string; payload: string; report_id: string; day: string; topics: string; workspace: string };
 type DraftAssignment = { author_employee_id:string; reviewer_employee_id:string; author_snapshot:string; reviewer_snapshot:string;
   team_id:string|null; cancellation_state:string; cancel_requested_at:number|null; exit_confirmed:number };
@@ -526,7 +526,7 @@ export class Operations {
   /** Whether every turn of this draft whose end was missed has really stopped, checked by the department itself:
    * an idle DSH session has stopped, and so has a turn older than any writer or review turn may run. A DSH turn
    * still running past that is asked to stop. When not every turn has stopped, `why` says what is left, for him. */
-  async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string }> {
+  async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string; running?: boolean }> {
     const sessions = (this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? []).filter(session => session.state === 'unknown');
     if (!sessions.length) return { stopped: false };
     let waitMs = 0;
@@ -539,9 +539,9 @@ export class Operations {
         const running = await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId).catch(() => undefined);
         if (running === false) continue;
         if (running === true) {
-          if (left > 0) return { stopped: false, why: '上一轮还在 DSH 里跑，跑完运营部会接着走。' };
+          if (left > 0) return { stopped: false, running: true, why: '上一轮还在 DSH 里跑，跑完运营部会接着走。' };
           await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
-          return { stopped: false, why: '上一轮在 DSH 里跑过了时限，已经让它停下；停下后再接着走。' };
+          return { stopped: false, running: true, why: '上一轮在 DSH 里跑过了时限，已经让它停下；停下后再接着走。' };
         }
       }
       waitMs = Math.max(waitMs, left);
@@ -549,6 +549,42 @@ export class Operations {
     if (waitMs <= 0) return { stopped: true };
     const minutes = Math.ceil(waitMs / 60_000);
     return { stopped: false, why: `上一轮开始不久、确认不了停没停，可能还在写；约 ${minutes} 分钟后运营部能自己确认，再接着走。` };
+  }
+
+  private draftChecks = new Map<string, { at: number; running: boolean }>();
+  /** Drafts whose last turn's end was missed (a restart while it ran, or a call that gave up waiting): once a minute
+   * the department checks whether that turn stopped, and when it has, picks the draft back up from what was written,
+   * as retry-draft does. Nobody is asked. */
+  async checkUnknownDrafts(signal?: AbortSignal): Promise<boolean> {
+    const registry = this.config.workspaces;
+    if (!registry) return false;
+    const drafts = new Set(this.db.prepare(`SELECT d.directive_id AS id FROM operations_drafts d
+      LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
+      LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
+      WHERE d.owner_id=? AND coalesce(a.cancellation_state,'none')='none' AND (d.state='failed' OR j.state='blocked')`)
+      .all(this.ownerId).map(row => String(row.id)));
+    for (const id of this.draftChecks.keys()) {
+      if (!drafts.has(id)) this.draftChecks.delete(id);
+    }
+    let changed = false;
+    for (const id of drafts) {
+      if (signal?.aborted) break;
+      if (!registry.sessions({ taskRef: 'draft:' + id }).some(session => session.state === 'unknown')) {
+        this.draftChecks.delete(id);
+        continue;
+      }
+      const last = this.draftChecks.get(id);
+      const now = this.now();
+      if (last && now - last.at < 60_000) continue;
+      const pending = { at: now, running: last?.running ?? false };
+      this.draftChecks.set(id, pending);
+      const check = await this.draftTurnsStopped(id);
+      // An explicit retry can reconcile the draft while the DSH probe is in flight.
+      if (this.draftChecks.get(id) !== pending) continue;
+      pending.running = check.running === true;
+      if (check.stopped && this.retryDraft(id, true, selfCheckedDraft)) changed = true;
+    }
+    return changed;
   }
 
   /** `checked`: the Owner looked at the draft folder and says the writer is done. A writer turn whose end Perpetua
@@ -583,6 +619,7 @@ export class Operations {
       })();
       if (!closed) return false;
     }
+    this.draftChecks.delete(directiveId);
     if (checked && this.finishedArticle(directiveId)) return true;
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare('SELECT stage,state,title FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null } | undefined;
@@ -881,7 +918,7 @@ export class Operations {
         ...draftIssueStatus({ draftState: draftState as string | null, draftDetail: draftDetail as string | null, stage: stage as string | null,
           jobState: jobState as string | null, jobReason: jobReason as string | null, revision: revision as number | null,
           cancellation: cancellation as string | null, publication: publication as string | null, publicationDetail: publicationDetail as string | null,
-          publicArticle: Boolean(publicArticle) }) })) as DraftSummary[];
+          publicArticle: Boolean(publicArticle), turnRunning: this.draftChecks.get(String(row.directiveId))?.running }) })) as DraftSummary[];
   }
 
   setPublishHost(projectId: string, host: string | null): 'ok' | 'project_not_found' | 'host_not_found' {
@@ -1246,6 +1283,7 @@ export class Operations {
 
   async writeChosenDrafts(signal?: AbortSignal): Promise<boolean> {
     if (this.draftBusy) return false;
+    if (await this.checkUnknownDrafts(signal)) return true;
     this.draftBusy = true;
     let activeDraftId:string|undefined;
     let watcher:ReturnType<typeof setInterval>|undefined;

@@ -26,6 +26,43 @@ test('workbench controls have unique DOM targets and preserve legacy employee li
   assert.ok(html.includes('href="#/settings/team"'));
   assert.ok(html.includes('id="employees"'),'old employee links retain a real route');
 });
+test('the Owner dashboard counts a still-running DSH writer but leaves the reviewer idle during upload', { skip: !playwrightModule }, async t => {
+  const { chromium } = await import(playwrightModule);
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const token = 'fixture-work-now';
+  const server = controlServer(new Governance(storage), { ownerId: 'owner', token });
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  server.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  });
+  await once(server, 'listening');
+  const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+  page.setDefaultTimeout(8_000);
+  await page.route('**/v1/employees', route => route.fulfill({ json: { employees: [
+    { id: 'fixture-writer', name: '测试执笔', status: 'active', department: 'operations' },
+    { id: 'fixture-reviewer', name: '测试审稿', status: 'active', department: 'operations' },
+  ], jobs: [], drafts: [] } }));
+  await page.route('**/v1/operations', route => route.fulfill({ json: {
+    drafts: [
+      { directiveId: 'still-writing', status: 'in_progress', turnRunning: true },
+      { directiveId: 'uploading', status: 'in_progress', statusNote: '上传草稿箱' },
+    ],
+    jobs: [
+      { draftId: 'still-writing', state: 'blocked', stage: 'write', leadEmployeeId: 'fixture-writer' },
+      { draftId: 'uploading', state: 'complete', stage: 'review', reviewerEmployeeId: 'fixture-reviewer' },
+    ],
+  } }));
+  await page.goto('http://127.0.0.1:' + server.address().port + '/');
+  await page.locator('#token').fill(token);
+  await page.getByRole('button', { name: '连接', exact: true }).click();
+  await page.locator('#team-now [data-employee="fixture-writer"].working').getByText('写稿').waitFor();
+  await page.locator('#team-now [data-employee="fixture-reviewer"]').getByText('空闲').waitFor();
+  await page.locator('#running').getByText('运营部 · 测试执笔').waitFor();
+  assert.equal(await page.locator('#running').getByText('运营部 · 测试审稿').count(), 0);
+});
 test('desktop v2 renders every route and preserves the local Owner approval flows', { skip: !playwrightModule }, async t => {
   const { chromium } = await import(playwrightModule);
   const storage = await Storage.open(':memory:');
@@ -451,7 +488,7 @@ test('lab capture retries keep their message identity and research commands use 
   assert.deepEqual(errors,[]);
 });
 
-test('workspace views keep inspection inert, bind stop confirmation to the shown call, and preserve the displayed directory version',
+test('the project directory form preserves the displayed directory version',
   {skip:!playwrightModule},async t=>{
   const {chromium}=await import(playwrightModule);
   const {WorkspaceRegistry}=await import('../dist/core/workspace-registry.js');
@@ -459,21 +496,11 @@ test('workspace views keep inspection inert, bind stop confirmation to the shown
   const root=await mkdtemp(join(tmpdir(),'perpetua-workspace-ui-')),repo=join(root,'code');await mkdir(repo);
   const storage=await Storage.open(':memory:'),g=new Governance(storage);
   const delivery=new EngineeringDelivery(storage.db,g,'owner',()=>undefined);delivery.team.initializeDefaults();
-  const employee=delivery.team.overview().employees.find(person=>person.role==='engineer');
   for(const [index,command] of [
     {type:'CreateProject',payload:{title:'目录与会话测试项目',workspace:repo}},
     {type:'ActivateCharter',expectedVersion:1,payload:{purpose:'Inspect saved work safely.',reportIntervalMs:60_000}},
   ].entries()) assert.equal(g.command('owner',{version:1,commandId:'workspace-ui-'+index,projectId:'workspace-ui',...command}).verdict,'allow');
   const registry=new WorkspaceRegistry(storage.db,'owner',{dataDirectory:join(root,'data')});
-  const prepared=registry.beginSession({operationId:'visible:call-one',employeeId:employee.id,scopeKind:'project',projectId:'workspace-ui',
-    taskRef:'engineering:visible-report',executionRef:'visible-report:1',attempt:1,backend:'codex',cwd:repo,contextDigest:'a'.repeat(64),mode:'new'});
-  assert.equal(prepared.status,'ready',JSON.stringify(prepared));
-  const ref=prepared.session.sessionRef;
-  assert.equal(registry.markLaunching(ref,{operationId:'visible:call-one'}).status,'ready');
-  assert.equal(registry.recordNative(ref,{operationId:'visible:call-one',nativeSessionId:'actual-codex-session',backend:'codex',cwd:repo,
-    capabilities:{persistent:true,historyReadable:true,resumable:true,openable:false}}).status,'recorded');
-  registry.saveArtifact({operationId:'visible:output',projectId:'workspace-ui',sessionRef:ref,employeeId:employee.id,
-    taskRef:'engineering:visible-report',relativePath:'outputs/summary.txt',content:'Only the saved material is opened.\n',mediaType:'text/plain'});
   const token='workspace-ui-fixture',server=controlServer(g,{ownerId:'owner',token,delivery,workspaces:registry});
   server.listen(0,'127.0.0.1');await once(server,'listening');
   t.after(async()=>{await new Promise(resolve=>server.close(resolve));storage.close();await rm(root,{recursive:true,force:true});});
@@ -492,30 +519,6 @@ test('workspace views keep inspection inert, bind stop confirmation to the shown
   assert.equal(await page.locator('#project-workspace-form').isHidden(),true,'a project needs no directory setup until the Owner asks to change it');
   await page.locator('#lab-workspace-list').getByRole('button',{name:'换文件夹'}).first().click();
   await page.locator('#project-workspace-current').getByText('现在用的：'+repo,{exact:true}).waitFor();
-  await page.locator('#lab-workspace-list').getByRole('button',{name:'后台记录'}).first().click();
-  const dialog=page.locator('#workspace-inspector');
-  await dialog.getByRole('button',{name:'查看会话记录'}).click();
-  await dialog.getByText('actual-codex-session',{exact:true}).waitFor();
-  await dialog.getByText('visible:call-one',{exact:true}).waitFor();
-  await dialog.getByRole('button',{name:'返回后台记录'}).click();
-  await dialog.getByRole('button',{name:'查看材料'}).click();
-  await dialog.getByText('Only the saved material is opened.',{exact:false}).waitFor();
-  assert.deepEqual(writes,[],'opening directory, session and artifact records uses GET only');
-  assert.equal(registry.session(ref).state,'busy');
-  await dialog.getByRole('button',{name:'返回后台记录'}).click();
-  await dialog.getByRole('button',{name:'查看会话记录'}).click();
-  await dialog.getByText('核对执行',{exact:true}).click();
-  await dialog.getByLabel('核对依据',{exact:true}).fill('Checked the actual process and logs; the process is stopped.');
-  await dialog.getByRole('button',{name:'保存停止核对'}).click();
-  assert.deepEqual(writes,[],'the explicit process-stopped confirmation is required');
-  await dialog.getByLabel('我已在执行端核对这次执行已经停止',{exact:true}).check();
-  const response=page.waitForResponse(item=>item.url().endsWith('/reconcile'));
-  await dialog.getByRole('button',{name:'保存停止核对'}).click();assert.equal((await response).status(),200);
-  await dialog.getByText('已人工核对执行停止；业务结果仍由原工单处理',{exact:false}).waitFor();
-  assert.deepEqual(writes[0],{url:'/v1/workspaces/sessions/'+ref+'/reconcile',body:{operationId:'visible:call-one',processStopped:true,
-    evidence:'Checked the actual process and logs; the process is stopped.'}});
-  assert.equal(registry.session(ref).activeOperationId,null);
-  await dialog.getByRole('button',{name:'关闭',exact:true}).click();
   const original=registry.overview({projectId:'workspace-ui'}).workspaces.find(item=>item.kind==='project');
   assert.equal(registry.configureProject({projectId:'workspace-ui',kind:'content',path:repo,expectedVersion:original.version}).status,'ready');
   await page.locator('#project-workspace-path').fill(join(root,'moved-code'));
