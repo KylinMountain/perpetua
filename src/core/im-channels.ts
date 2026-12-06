@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -8,6 +9,9 @@ import type { SecretaryImage } from './secretary-agent.js';
 export type ImInbound = { id: string; userId: string; text: string; images: () => Promise<SecretaryImage[]> };
 export type ImConnection = { send(text: string): Promise<void>; stop(): Promise<void> };
 export type FeishuCredentials = { appId: string; appSecret: string; domain: 'feishu' | 'lark'; ownerOpenId: string };
+/** An app he created himself in the Feishu developer console. */
+export const feishuAppRequest = z.strictObject({ appId: z.string().trim().min(1).max(200), appSecret: z.string().trim().min(1).max(500),
+  domain: z.enum(['feishu', 'lark']).default('feishu') });
 export type FeishuRegistration = { appId: string; appSecret: string; domain: 'feishu' | 'lark'; ownerOpenId: string | undefined };
 export type ImLog = (level: 'warn' | 'error', message: string) => void;
 
@@ -38,10 +42,11 @@ type Settings = z.infer<typeof settingsFile>;
 type FeishuSettings = z.infer<typeof feishuSettings>;
 
 export type FeishuStatus = {
-  state: 'off' | 'binding' | 'connecting' | 'online' | 'error';
-  boundAt?: number; qr?: { url: string; svg: string; expiresAt: number }; error?: string;
+  state: 'off' | 'binding' | 'pairing' | 'connecting' | 'online' | 'error';
+  boundAt?: number; qr?: { url: string; svg: string; expiresAt: number }; pairing?: { code: string; expiresAt: number }; error?: string;
 };
 
+const pairingMs = 10 * 60_000;
 const retryDelays = [5_000, 30_000, 2 * 60_000, 10 * 60_000];
 const connectRetryDelays = [10_000, 60_000, 5 * 60_000, 15 * 60_000];
 const imageMime = (data: Buffer): SecretaryImage['mime'] | undefined =>
@@ -60,7 +65,8 @@ export function secretaryImage(data: Buffer): SecretaryImage | undefined {
 const stderrLog: ImLog = (level, message) => { process.stderr.write(`[feishu ${level}] ${message}\n`); };
 
 /**
- * Lets the 老板 talk to the secretary from an IM app on his phone. Only the person who scanned the setup code is heard.
+ * Lets the 老板 talk to the secretary from an IM app on his phone. Only the person who scanned the setup code, or who sent
+ * the pairing code to an app he connected himself, is heard.
  * What reaches him there: the secretary's answers to what he said there, what she raises on her own (department
  * reports she relays), and the morning and evening briefs. Delivery resumes from a saved cursor after a restart.
  */
@@ -75,6 +81,7 @@ export class ImChannels {
   private generation = 0;
   private reconnect: ReturnType<typeof setTimeout> | undefined;
   private connectFailures = 0;
+  private pairing: { app: z.infer<typeof feishuAppRequest>; code: string; expiresAt: number; timer: ReturnType<typeof setTimeout> } | undefined;
 
   constructor(private readonly db: DatabaseSync, private readonly ownerId: string, private readonly config: ImChannelsConfig) {}
 
@@ -125,6 +132,8 @@ export class ImChannels {
     this.reconnect = undefined;
     this.binding?.abort();
     this.binding = undefined;
+    clearTimeout(this.pairing?.timer);
+    this.pairing = undefined;
     const connection = this.connection;
     this.connection = undefined;
     await connection?.stop().catch(error => this.log('warn', `stop failed: ${(error as Error).message}`));
@@ -194,6 +203,55 @@ export class ImChannels {
     return this.status();
   }
 
+  /**
+   * Connects an app he created himself. Its credentials do not say who he is, so the desktop shows a code and whoever
+   * sends that code to the bot within ten minutes becomes the only person it listens to.
+   */
+  async pairFeishu(raw: unknown): Promise<{ feishu: FeishuStatus }> {
+    const app = feishuAppRequest.parse(raw);
+    await this.load();
+    await this.stop();
+    const generation = ++this.generation;
+    const code = String(randomInt(0, 1_000_000)).padStart(6, '0'), expiresAt = this.now() + pairingMs;
+    const timer = setTimeout(() => {
+      if (generation !== this.generation || !this.pairing) return;
+      void this.stop().then(() => { this.feishu = { state: 'error', error: '配对码过期了，重新填一次' }; });
+    }, pairingMs);
+    timer.unref?.();
+    this.pairing = { app, code, expiresAt, timer };
+    this.feishu = { state: 'connecting' };
+    try {
+      const connect = this.config.connectFeishu ?? connectFeishu;
+      const connection = await connect({ ...app, ownerOpenId: '' }, message => this.receive(message), (level, message) => this.log(level, message));
+      if (generation !== this.generation) { await connection.stop().catch(() => undefined); return this.status(); }
+      this.connection = connection;
+      this.feishu = { state: 'pairing', pairing: { code, expiresAt } };
+    } catch (error) {
+      if (generation !== this.generation) return this.status();
+      clearTimeout(timer);
+      this.pairing = undefined;
+      this.feishu = { state: 'error', error: `连不上这个应用：${(error as Error).message}`.slice(0, 300) };
+    }
+    return this.status();
+  }
+
+  private async completePairing(userId: string) {
+    const pairing = this.pairing!, generation = this.generation;
+    clearTimeout(pairing.timer);
+    this.pairing = undefined;
+    const settings: FeishuSettings = { ...pairing.app, ownerOpenId: userId, boundAt: this.now(), cursor: this.startingCursor() };
+    this.settings = { ...this.settings, feishu: settings };
+    await this.save();
+    if (generation !== this.generation || this.settings.feishu !== settings) return;
+    // The pairing connection did not know whom to write to; the bound one does.
+    const pairingConnection = this.connection;
+    this.connection = undefined;
+    await this.connect(settings);
+    void pairingConnection?.stop().catch(error => this.log('warn', `stop failed: ${(error as Error).message}`));
+    const bound = this.connection as ImConnection | undefined;
+    await bound?.send('已绑定，之后在这里直接跟秘书说话。').catch((error: Error) => this.log('warn', `send failed: ${error.message}`));
+  }
+
   async unbindFeishu(): Promise<{ feishu: FeishuStatus }> {
     await this.load();
     await this.stop();
@@ -217,6 +275,10 @@ export class ImChannels {
   }
 
   private async receive(message: ImInbound) {
+    if (this.pairing) {
+      if (message.text.trim() === this.pairing.code && this.now() <= this.pairing.expiresAt) await this.completePairing(message.userId);
+      return;
+    }
     const settings = this.settings.feishu;
     if (!settings || message.userId !== settings.ownerOpenId) return;
     const id = `feishu-${message.id.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 100)}`;
@@ -231,7 +293,7 @@ export class ImChannels {
   async deliverNext(): Promise<boolean> {
     try {
       const settings = this.settings.feishu;
-      if (!settings || !this.connection || this.now() < this.retryAt) return false;
+      if (!settings || !this.connection || this.pairing || this.now() < this.retryAt) return false;
       const next = this.nextOutbound(settings);
       if (!next) return false;
       try {
