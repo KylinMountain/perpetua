@@ -1481,7 +1481,7 @@ function workNow() {
   // Ordinary articles are content jobs: the author is at work while it is written, the reviewer while it is reviewed.
   // A draft whose missed turn DSH still runs counts as at work too.
   const articles = snapshot.operations?.jobs ?? [];
-  const stillRunning = new Set((snapshot.operations?.drafts ?? []).filter(item => item.status === 'in_progress').map(item => item.directiveId));
+  const stillRunning = new Set((snapshot.operations?.drafts ?? []).filter(item => item.turnRunning).map(item => item.directiveId));
   const ideas = snapshot.lab?.ideas ?? [];
   const articleFor = person => articles.find(item => (draftActive.has(item.state) || stillRunning.has(item.draftId))
     && (item.stage === 'write' ? item.leadEmployeeId : item.reviewerEmployeeId) === person.id);

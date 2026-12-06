@@ -26,7 +26,7 @@ export type DraftFacts = { draftState: string | null; draftDetail?: string | nul
   turnRunning?: boolean };
 /** The detail an upload decision records when the 老板 answered "先不发". */
 export const ownerHoldDetail = '你选了先不发。';
-export function draftIssueStatus(facts: DraftFacts): IssueStatusView {
+export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRunning?: true } {
   const { draftState, stage, jobState, jobReason, cancellation, publication, publicationDetail } = facts;
   if (cancellation === 'cancelled') return issueView('cancelled');
   if (cancellation === 'draining') return issueView('in_progress', '正在停');
@@ -34,7 +34,10 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView {
   if (publication === 'published') return issueView('done', '已进草稿箱');
   if (publication === 'publishing') return issueView('in_progress', '上传草稿箱');
   const revising = (facts.revision ?? 0) > 0 || jobReason === 'owner_revision' || jobReason === 'revision_finalization';
-  if (facts.turnRunning) return issueView('in_progress', (stage === 'review' && !revising ? '审稿' : revising ? '改稿' : '写稿') + ' · DSH 还在跑');
+  if (facts.turnRunning) return {
+    ...issueView('in_progress', (stage === 'review' && !revising ? '审稿' : revising ? '改稿' : '写稿') + ' · DSH 还在跑'),
+    turnRunning: true,
+  };
   if (jobState && jobState !== 'complete') {
     if (jobState === 'blocked') return issueView('blocked', stage === 'review' ? '审稿卡住'
       : draftState === 'written' ? '写完了，审稿没开始' : '写稿结果不明');
