@@ -48,22 +48,29 @@ export const ghRunner: GhRunner = (cwd, args, signal) => new Promise((resolve, r
     (error, stdout) => error ? reject(error) : resolve(stdout));
 });
 
-type Observer = { observePullRequests(projectId: string, pulls: PullRequest[]): { linked: number; changed: number } };
+type Observer = { observePullRequests(projectId: string, pulls: PullRequest[], reviewsAtStart: ReadonlyMap<string, number>): { linked: number; changed: number } };
 
 /** Daemon observer: every few minutes, and soon after a ticket's work hands back for a look, projects with an open
  * ticket or an open PR are checked once each. The newest PRs are listed to find new ones; linked PRs still open that
  * fell out of that list are asked about one by one, so a long-open PR's merge is still seen. */
 export class TicketPullRequestWatcher {
   private lastRun = -Infinity;
+  private lastReviews = new Map<string, number>();
 
   constructor(private db: DatabaseSync, private owner: string, private delivery: Observer, private gh: GhRunner = ghRunner,
     private now: () => number = Date.now, private intervalMs = 5 * 60_000) {}
 
   async next(signal?: AbortSignal): Promise<boolean> {
-    const due = this.now() - this.lastRun >= this.intervalMs || Boolean(this.db.prepare(`SELECT 1 FROM engineering_delivery
-      WHERE owner_id=? AND ticket_key IS NOT NULL AND state='in_review' AND finished_at>?`).get(this.owner, this.lastRun));
-    if (!due) return false;
-    this.lastRun = this.now();
+    // Capture completed attempts before the first asynchronous GitHub read. Comparing attempt identities
+    // also detects a hand-back that shares the same clock tick as the previous poll.
+    const reviewsAtStart = new Map(this.db.prepare(`SELECT ticket_key,attempt FROM engineering_delivery
+      WHERE owner_id=? AND ticket_key IS NOT NULL AND state='in_review'`).all(this.owner)
+      .map(row => [String(row.ticket_key), Number(row.attempt)]));
+    const now = this.now();
+    if (now - this.lastRun < this.intervalMs
+      && ![...reviewsAtStart].some(([key, attempt]) => this.lastReviews.get(key) !== attempt)) return false;
+    this.lastRun = now;
+    this.lastReviews = reviewsAtStart;
     const projects = this.db.prepare(`SELECT DISTINCT t.project_id,p.workspace FROM tickets t
       JOIN projects p ON p.owner_id=t.owner_id AND p.id=t.project_id AND p.state='active'
       LEFT JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
@@ -90,7 +97,7 @@ export class TicketPullRequestWatcher {
       } catch { continue; }
       // One project's trouble (handed to another department meanwhile, a refused report) does not stop the others.
       try {
-        const result = this.delivery.observePullRequests(project.project_id, pulls);
+        const result = this.delivery.observePullRequests(project.project_id, pulls, reviewsAtStart);
         changed ||= result.linked + result.changed > 0;
       } catch { /* observed again at the next run */ }
     }

@@ -387,9 +387,16 @@ test('the secretary opens tickets, follows up on the current one by key and can 
   storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(repo);
   secretary.say('alpha 开一单，调试 Perpetua');
   let opened;
-  replies.push(async tool => { opened = await tool('open', 'alpha', '--goal', '调试 Perpetua', '--new', 'codex'); return opened.out; });
+  let replayed;
+  replies.push(async tool => {
+    opened = await tool('open', 'alpha', '--goal', '调试 Perpetua', '--new', 'codex');
+    replayed = await tool('work', 'alpha', '--new', 'codex', '--goal', '调试 Perpetua');
+    return opened.out;
+  });
   await secretary.answerNext();
   assert.equal(opened.code, 0, opened.out);
+  assert.deepEqual(replayed, opened);
+  assert.equal(storage.db.prepare("SELECT count(*) AS n FROM tickets WHERE record_kind='engineering'").get().n, 1);
   assert.match(opened.out, /工单 AA-00001/);
   assert.equal(await delivery.next(), true);
 

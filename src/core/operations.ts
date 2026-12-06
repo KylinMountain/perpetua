@@ -1,5 +1,6 @@
 import { engineeringArtifactDigest, engineeringArtifactDigestSync } from './engineering-context.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
+import { TicketIndex } from './tickets.js';
 import { ArticleFollowup } from './article-followup.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
@@ -321,8 +322,9 @@ export class Operations {
   }
 
   handoff(raw: unknown) {
-    const { reportId,projectId,employeeId,teamId,reviewerEmployeeId,expectedArtifactDigest } = z.strictObject({ reportId:id,projectId:id,
+    const { reportId: sourceId,projectId,employeeId,teamId,reviewerEmployeeId,expectedArtifactDigest } = z.strictObject({ reportId:id,projectId:id,
       employeeId:id.optional(),teamId:id.optional(),reviewerEmployeeId:id.optional(),expectedArtifactDigest:z.string().regex(/^[a-f0-9]{64}$/).optional() }).parse(raw);
+    const reportId = new TicketIndex(this.db, this.ownerId).recordId('engineering', sourceId);
     return this.governance.departmentTransaction(() => {
       const existing = this.db.prepare('SELECT * FROM engineering_editorial_handoffs WHERE owner_id=? AND report_id=?').get(this.ownerId,reportId);
       if (existing) return existing.project_id === projectId && (!employeeId || existing.employee_id === employeeId)

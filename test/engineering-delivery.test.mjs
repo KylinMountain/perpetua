@@ -1084,6 +1084,80 @@ test('a PR closed unmerged is put to the 老板 unless another replaced it; an u
   assert.deepEqual(delivery.pullRequests(key).map(item => item.number), [69, 67, 66]);
 });
 
+test('reopening and closing a PR again records one new report, even in the same clock tick', async t => {
+  const { state, delivery, key } = await inReview(t);
+  const closed = pr(66, { headBranch: key + '-a', state: 'closed', closedAt: state.at });
+  const open = { ...closed, state: 'open', closedAt: null };
+  const observe = pull => delivery.observePullRequests('demo', [pull]);
+  observe(open);
+  observe(closed);
+  observe(closed);
+  observe(open);
+  observe(closed);
+  observe(closed);
+  assert.equal(delivery.pullRequests(key)[0].state, 'closed');
+  assert.equal(state.storage.db.prepare("SELECT count(*) AS n FROM department_reports WHERE report_id LIKE 'prclosed-%'").get().n, 2);
+});
+
+test('a GitHub query started before hand-back cannot settle the newly finished attempt', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  assert.equal(delivery.revise({ reportId: key, note: '加一项测试' }).status, 'queued');
+  const listed = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const old = { number: 66, title: key + ' 旧交付', headRefName: key + '-old', state: 'MERGED',
+    mergedAt: new Date(state.at).toISOString(), url: 'https://github.com/kylin/demo/pull/66' };
+  const nextPull = { ...old, number: 67, state: 'OPEN', headRefName: key + '-new', mergedAt: null,
+    url: 'https://github.com/kylin/demo/pull/67' };
+  let queries = 0;
+  const watcher = new TicketPullRequestWatcher(state.storage.db, 'owner', delivery, async () => {
+    if (++queries === 1) { started.resolve(); return listed.promise; }
+    return JSON.stringify([old, nextPull]);
+  }, () => state.at);
+  const polling = watcher.next();
+  await started.promise;
+  state.agent = async () => '测试补好了，另开了一个 PR。';
+  assert.equal(await delivery.next(), true);
+  listed.resolve(JSON.stringify([old]));
+  await polling;
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+  assert.equal(await watcher.next(), true, 'the new attempt triggers another read without waiting for the timer');
+  assert.deepEqual(delivery.pullRequests(key).map(pull => pull.state), ['open', 'merged']);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review');
+});
+
+test('the project overview keeps its oldest open ticket alongside the latest fifty closed records', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  const db = state.storage.db;
+  const insert = db.prepare(`INSERT INTO engineering_delivery(owner_id,report_id,project_id,project_version,goal,state)
+    SELECT owner_id,?,project_id,project_version,goal,'done' FROM engineering_delivery WHERE report_id=?`);
+  for (let n = 1; n <= 52; n++) insert.run('historical-' + n, work.reportId);
+  const overview = delivery.overview('demo');
+  assert.equal(overview.length, 51);
+  assert.equal(overview.at(-1).ticketKey, key);
+  assert.equal(overview[0].reportId, 'historical-52');
+  assert.equal(overview.at(-2).reportId, 'historical-3');
+});
+
+test('the ticket board hides superseded, expired and deferred engineering proposals', async t => {
+  const { state, delivery, g } = await fixture(t);
+  assert.ok(await delivery.setup(scope));
+  const report = g.departmentReports('owner', 0).at(-1);
+  const db = state.storage.db;
+  const originalTime = state.at;
+  assert.equal(delivery.board({}).length, 1);
+  state.at = report.decision.expiresAt;
+  assert.deepEqual(delivery.board({}), []);
+  state.at = originalTime;
+  db.prepare('UPDATE department_reports SET superseded_at=? WHERE report_id=?').run(state.at, report.reportId);
+  assert.deepEqual(delivery.board({}), []);
+  db.prepare('UPDATE department_reports SET superseded_at=NULL WHERE report_id=?').run(report.reportId);
+  assert.equal(g.command('owner', { version: 1, projectId: 'demo', expectedVersion: g.status('owner')[0].version,
+    commandId: 'defer-proposal', type: 'RecordProjectDirective',
+    payload: { kind: 'choose', sourceReportId: report.reportId, payload: { optionId: 'defer' } } }).verdict, 'allow');
+  assert.equal(job(state.storage, report.reportId).state, 'offered');
+  assert.deepEqual(delivery.board({}), []);
+});
+
 test('the watcher asks gh in each project with open tickets every few minutes and keeps observations when gh fails', async t => {
   const { state, delivery, repo, key } = await inReview(t);
   let clock = 0, fail = false;
@@ -1137,8 +1211,9 @@ test('the 工单 board shows every department\'s tickets with the status their o
   const db = state.storage.db;
   await delivery.dispatch({ projectId: 'demo', goal: '先记下', session: { mode: 'new' }, backlog: true });
   db.prepare("INSERT INTO operations_drafts VALUES ('owner','demo','draft-1','report-1','topic-1','written','/tmp/d',?,?,NULL)").run(state.at + 5, state.at + 6);
-  db.prepare("INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,title,updated_at) VALUES ('owner','draft-1','review','complete','稿子一',?)").run(state.at + 7);
+  db.prepare("INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at) VALUES ('owner','draft-1','write','running',?)").run(state.at + 5);
   g.departmentTransaction(() => delivery.tickets.indexDepartmentRecords());
+  db.prepare("UPDATE operations_draft_jobs SET stage='review',state='complete',title='稿子一',updated_at=? WHERE draft_id='draft-1'").run(state.at + 7);
   delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a' })]);
   const cards = delivery.board({ drafts: [{ directiveId: 'draft-1', status: 'in_review', statusLabel: 'In Review', statusNote: '等你定' }] });
   assert.deepEqual(cards.map(card => [card.key, card.department, card.recordKind, card.status]),

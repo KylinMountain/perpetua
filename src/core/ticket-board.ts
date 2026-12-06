@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { engineeringIssueStatus, issueView, type IssueStatusView } from './issue-status.js';
+import { inactiveEngineeringOffer } from './employee-team.js';
 import type { TicketRecordKind } from './tickets.js';
 
 // The 工单 board (docs/29-tickets.md §9): every ticket of every department, each with the status its own
@@ -12,19 +13,20 @@ type Sources = { drafts?: Array<{ directiveId: string } & IssueStatusView>; idea
 
 const closedShown = 40;
 
-export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources): BoardCard[] {
+export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, now: number): BoardCard[] {
   const rows = db.prepare(`SELECT t.key,t.project_id,t.department,t.record_kind,t.record_id,t.title,t.created_at,
       j.state AS engineering_state,j.employee_id AS engineering_lead,
       coalesce(j.finished_at,(SELECT max(a.started_at) FROM engineering_delivery_attempts a WHERE a.owner_id=j.owner_id AND a.report_id=j.report_id)) AS engineering_at,
-      da.author_employee_id AS draft_lead,dj.updated_at AS draft_at,
+      da.author_employee_id AS draft_lead,dj.updated_at AS draft_at,dj.title AS draft_title,
       x.idea_id,x.employee_id AS exploration_lead,x.created_at AS exploration_at,
       (SELECT max(y.created_at) FROM idea_explorations y WHERE y.owner_id=x.owner_id AND y.idea_id=x.idea_id) AS latest_exploration_at
     FROM tickets t
     LEFT JOIN engineering_delivery j ON t.record_kind='engineering' AND j.owner_id=t.owner_id AND j.report_id=t.record_id
+    LEFT JOIN department_reports r ON r.owner_id=j.owner_id AND r.report_id=j.report_id
     LEFT JOIN operations_draft_assignments da ON t.record_kind='draft' AND da.owner_id=t.owner_id AND da.draft_id=t.record_id
     LEFT JOIN operations_draft_jobs dj ON t.record_kind='draft' AND dj.owner_id=t.owner_id AND dj.draft_id=t.record_id
     LEFT JOIN idea_explorations x ON t.record_kind='exploration' AND x.owner_id=t.owner_id AND x.id=t.record_id
-    WHERE t.owner_id=?`).all(owner) as Array<Record<string, string | number | null>>;
+    WHERE t.owner_id=? AND NOT coalesce((${inactiveEngineeringOffer}),0)`).all(owner, now) as Array<Record<string, string | number | null>>;
   const drafts = new Map((sources.drafts ?? []).map(draft => [draft.directiveId, draft]));
   const ideas = new Map((sources.ideas ?? []).map(idea => [idea.id, idea]));
   const pulls = db.prepare(`SELECT p.number,p.observed_state AS state,p.url FROM ticket_pull_requests p JOIN tickets t
@@ -48,7 +50,7 @@ export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources): 
     const { status, statusLabel, statusNote } = view;
     return [{ status, statusLabel, ...(statusNote ? { statusNote } : {}), key: String(row.key), projectId: String(row.project_id),
       department: String(row.department), recordKind: kind, recordId: String(row.record_id),
-      ideaId: row.idea_id === null ? null : String(row.idea_id), title: String(row.title),
+      ideaId: row.idea_id === null ? null : String(row.idea_id), title: String(row.draft_title || row.title),
       leadEmployeeId: lead === null || lead === undefined ? null : String(lead), updatedAt: Number(at ?? row.created_at),
       pullRequests: kind === 'engineering' ? pulls.all(owner, row.key).map(pull => ({ number: Number(pull.number), state: String(pull.state), url: String(pull.url) })) : [] }];
   }).sort((a, b) => b.updatedAt - a.updatedAt || b.key.localeCompare(a.key));

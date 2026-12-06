@@ -84,8 +84,10 @@ function sortedValue(value: unknown): unknown {
 
 // An intent is the parsed command, not its shell spelling. Retrying with flags
 // or JSON keys in another order must not create another job for the same message.
-function toolIntent(args: string[]) {
-  const {name,positional,flags}=parseToolArgs(args);
+function toolIntent(args: string[], canonical = true) {
+  const {name: given,positional,flags}=parseToolArgs(args);
+  // Bare cancel infers the active attempt; cancel-work without --attempt does not.
+  const name = canonical && !(given === 'cancel' && !flags.has('attempt')) ? ticketCommands[given ?? ''] ?? given : given;
   const normalized: Record<string,unknown> = Object.fromEntries(flags);
   for (const key of ['goal','note']) if (typeof normalized[key] === 'string') normalized[key]=normalized[key].trim();
   for (const key of ['attempt','days','version']) if (typeof normalized[key] === 'string'
@@ -896,10 +898,23 @@ export class SecretaryAgent {
     const readOnly = ['projects','sessions','jobs','tickets','team','ideas','idea-detail','publication','notifications','decisions','work-requests'].includes(args[0]!);
     if (readOnly) return this.tool(args, performed);
     if (!this.toolMessage || this.toolMessage.origin !== 'owner') return { ok: false, output: '部门汇报与定时简报没有老板的新指令，只能查询；不会据此批准或派出新工作。' };
+    const messageId = this.toolMessage.id;
     const digest = presentationDigest(toolIntent(args));
-    const operationId = 'secretary-' + presentationDigest([this.toolMessage.id, digest]);
-    const prior = this.db.prepare('SELECT state,response,created_at FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?')
-      .get(this.ownerId,operationId);
+    const canonicalId = 'secretary-' + presentationDigest([messageId, digest]);
+    // An interrupted turn may already have a receipt from before aliases shared an identity.
+    const receipt = this.db.prepare('SELECT state,response,created_at FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?');
+    let operationId = canonicalId;
+    let prior = receipt.get(this.ownerId, operationId);
+    if (!prior) {
+      const canonicalName = ticketCommands[args[0] ?? ''] ?? args[0];
+      const alias = Object.keys(ticketCommands).find(name => ticketCommands[name] === canonicalName);
+      if (alias && presentationDigest(toolIntent([alias, ...args.slice(1)])) === digest) {
+        const legacyDigest = presentationDigest(toolIntent([alias, ...args.slice(1)], false));
+        const legacyId = 'secretary-' + presentationDigest([messageId, legacyDigest]);
+        const legacy = receipt.get(this.ownerId, legacyId);
+        if (legacy) { operationId = legacyId; prior = legacy; }
+      }
+    }
     if (prior?.state === 'completed') return JSON.parse(String(prior.response)) as { ok: boolean; output: string };
     const startedAt=prior ? Number(prior.created_at) : this.now();
     this.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,created_at)

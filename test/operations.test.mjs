@@ -1182,7 +1182,10 @@ test('finished engineering work becomes one named editorial draft with frozen so
   assert.equal(operations.handoff({ ...transfer,employeeId:engineer }),false);
   // Only the durable approved scope connects the departments; the Owner never re-enters the topic.
   assert.ok(await operations.writeChosenDrafts());
-  assert.ok(operations.handoff(transfer));
+  const ticketKey = delivery.overview('product', reportId)[0].ticketKey;
+  assert.ok(ticketKey);
+  assert.ok(operations.handoff({ ...transfer, reportId: ticketKey }));
+  assert.ok(operations.handoff(transfer), 'the original report ID finds the same handoff');
   assert.equal(writes.length,1);
   assert.match(writes[0].prompt,/工程编辑.*写清楚证据/);
   assert.doesNotMatch(writes[0].prompt,/未来的选题/);
