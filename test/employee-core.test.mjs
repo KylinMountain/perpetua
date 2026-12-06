@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,6 +55,17 @@ function tempdir(t) {
   const directory = mkdtempSync(join(tmpdir(), 'perpetua-employee-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   return directory;
+}
+
+/** A port nothing listens on, so a daemon can be told to keep exactly that one. */
+async function freePort() {
+  const probe = createServer(() => {});
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address();
+  probe.close();
+  await once(probe, 'close');
+  return port;
 }
 
 test('portfolio budget serializes project admissions and keeps unknown usage charged until reconciliation', async t => {
@@ -2889,15 +2900,19 @@ test('experience candidates require later scoped evaluation evidence and are wit
   assert.equal(kernel.memories('owner', 0)[0].text, null);
 });
 
-test('the desktop daemon supplies a private startup credential and exits when its launcher closes stdin', { timeout: 20_000 }, async t => {
+test('the desktop daemon keeps one local control address and credential across launches and exits when its launcher closes stdin', { timeout: 20_000 }, async t => {
   const directory = tempdir(t);
   const env = { ...process.env, PERPETUA_DESKTOP_CHILD: '1', PERPETUA_NOTIFY: '0',
     PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite'), PERPETUA_CONTROL_TOKEN: 'external-token' };
   let child;
   t.after(() => child?.kill('SIGKILL'));
+  const tokenFile = join(directory, 'control-token');
   const credentials = [];
+  const address = [];
+  // The desktop launcher passes the one port it will open the window on, so a collector can remember it.
+  const port = await freePort();
   for (let attempt = 0; attempt < 2; attempt++) {
-    child = spawn(process.execPath, ['dist/cli.js', 'employee', 'start', '0'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    child = spawn(process.execPath, ['dist/cli.js', 'employee', 'start', String(port)], { env, stdio: ['pipe', 'pipe', 'pipe'] });
     const closed = once(child, 'close');
     const lines = createInterface({ input: child.stdout });
     let stderr = '';
@@ -2908,8 +2923,12 @@ test('the desktop daemon supplies a private startup credential and exits when it
     ]);
     assert.equal(ready.kind, 'employee.listening');
     assert.equal(ready.address.address, '127.0.0.1');
+    assert.equal(ready.address.port, port);
     assert.match(ready.desktopToken, /^[a-f0-9]{64}$/);
+    assert.equal(readFileSync(tokenFile, 'utf8').trim(), ready.desktopToken);
+    if (process.platform !== 'win32') assert.equal(statSync(tokenFile).mode & 0o777, 0o600);
     credentials.push(ready.desktopToken);
+    address.push(ready.address.port);
     const endpoint = `http://127.0.0.1:${ready.address.port}/v1/status`;
     assert.equal((await fetch(endpoint, { headers: { Authorization: 'Bearer external-token' } })).status, 401);
     const response = await fetch(endpoint, { headers: { Authorization: 'Bearer ' + ready.desktopToken } });
@@ -2919,5 +2938,48 @@ test('the desktop daemon supplies a private startup credential and exits when it
     assert.equal((await closed)[0], 0, stderr);
     child = undefined;
   }
-  assert.notEqual(...credentials);
+  assert.equal(...credentials);
+  assert.equal(...address);
+});
+
+test('the desktop daemon replaces a damaged control token instead of leaving the app unable to start', { timeout: 20_000 }, async t => {
+  const directory = tempdir(t);
+  const tokenFile = join(directory, 'control-token');
+  writeFileSync(tokenFile, 'stale token\n');
+  const env = { ...process.env, PERPETUA_DESKTOP_CHILD: '1', PERPETUA_NOTIFY: '0',
+    PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite') };
+  const child = spawn(process.execPath, ['dist/cli.js', 'employee', 'start', '0'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => child.kill('SIGKILL'));
+  const closed = once(child, 'close');
+  const lines = createInterface({ input: child.stdout });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const ready = await Promise.race([
+    once(lines, 'line').then(([line]) => JSON.parse(line)),
+    closed.then(([code]) => { throw new Error('Desktop daemon exited ' + code + ': ' + stderr); }),
+  ]);
+  assert.match(ready.desktopToken, /^[a-f0-9]{64}$/);
+  assert.equal(readFileSync(tokenFile, 'utf8').trim(), ready.desktopToken);
+  if (process.platform !== 'win32') assert.equal(statSync(tokenFile).mode & 0o777, 0o600);
+  assert.match(stderr, /control-token/);
+  child.stdin.end();
+  assert.equal((await closed)[0], 0, stderr);
+});
+
+test('the desktop daemon names the process holding the control port it needs', { timeout: 20_000 }, async t => {
+  const directory = tempdir(t);
+  const holder = createServer(() => {});
+  holder.listen(0, '127.0.0.1');
+  await once(holder, 'listening');
+  t.after(() => holder.close());
+  const port = holder.address().port;
+  const env = { ...process.env, PERPETUA_DESKTOP_CHILD: '1', PERPETUA_NOTIFY: '0',
+    PERPETUA_EMPLOYEE_DB: join(directory, 'employee.sqlite') };
+  const child = spawn(process.execPath, ['dist/cli.js', 'employee', 'start', String(port)], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => child.kill('SIGKILL'));
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const [code] = await once(child, 'close');
+  assert.equal(code, 1, stderr);
+  assert.match(stderr, new RegExp('127\\.0\\.0\\.1:' + port + ' is already in use'));
 });

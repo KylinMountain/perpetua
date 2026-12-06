@@ -4017,7 +4017,7 @@ setInterval(() => { if (!byId('workspace').hidden) void refresh(); }, 30_000);
 // The native webview injects this value into the loopback document at launch.
 const desktopCredential = globalThis.__PERPETUA_DESKTOP_TOKEN__;
 delete globalThis.__PERPETUA_DESKTOP_TOKEN__;
-if (typeof desktopCredential === 'string' && /^[a-f0-9]{64}$/.test(desktopCredential)) {
+if (typeof desktopCredential === 'string' && /^[\x21-\x7e]+$/.test(desktopCredential)) {
   // The desktop app connects itself; there is nothing to connect or disconnect by hand.
   document.body.classList.add('desktop-app');
   void connect(desktopCredential).then(connected => {

@@ -14,11 +14,12 @@ pub struct BundledDaemon {
 }
 
 impl BundledDaemon {
-    pub fn start(resource_dir: &Path) -> io::Result<Self> {
+    pub fn start(resource_dir: &Path, port: u16) -> io::Result<Self> {
         let root = resource_dir.join("daemon");
         let mut child = Command::new(root.join("node"))
             .arg(root.join("dist/cli.js"))
-            .args(["employee", "start", "0"])
+            .args(["employee", "start"])
+            .arg(port.to_string())
             .env("PERPETUA_DESKTOP_CHILD", "1")
             .env_remove("NODE_OPTIONS")
             .env_remove("NODE_PATH")
@@ -79,7 +80,7 @@ fn parse_ready(line: &str) -> io::Result<(u16, String)> {
         .ok_or_else(invalid)?;
     let token = value["desktopToken"]
         .as_str()
-        .filter(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .filter(|token| !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()))
         .ok_or_else(invalid)?;
     Ok((port, token.to_owned()))
 }

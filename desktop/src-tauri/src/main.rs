@@ -24,7 +24,7 @@ fn main() {
             let port = configured_port()?;
             #[cfg(target_os = "macos")]
             let daemon = if env::var_os(CONTROL_PORT_ENV).is_none() {
-                Some(daemon::BundledDaemon::start(&app.path().resource_dir()?)?)
+                Some(daemon::BundledDaemon::start(&app.path().resource_dir()?, port)?)
             } else {
                 None
             };
@@ -34,11 +34,12 @@ fn main() {
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url));
             #[cfg(target_os = "macos")]
             let builder = if let Some(daemon) = daemon {
+                let token = serde_json::to_string(&daemon.token)?;
                 let bootstrap = format!(r#"
                     if (window.location.origin === 'http://127.0.0.1:{port}' && window.location.pathname === '/') {{
-                        window.__PERPETUA_DESKTOP_TOKEN__ = '{}';
+                        window.__PERPETUA_DESKTOP_TOKEN__ = {token};
                     }}
-                "#, daemon.token);
+                "#);
                 app.manage(daemon);
                 builder.initialization_script(bootstrap)
             } else {
