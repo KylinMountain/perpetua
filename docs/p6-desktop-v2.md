@@ -203,7 +203,8 @@ P6.2 接口约定
 P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己跑完。
 
 - 采集与选题分离：采集端（例如 KnowLeaf）把 Owner 转发、收藏、分享的内容推给 Perpetua，Perpetua 只读自己库里的记录。
-- 老板直接把链接发给秘书（「这篇可以写」）：秘书用 `collect 链接 [--title 标题] [--text 摘录] [--project 项目]` 把它记成当天的收录（`source=owner`），并留下一条持久选题请求，daemon 恢复或部门空闲时接着跑；一天可以出多轮，每轮只读自己还没读过的那几条（`topic_round_inputs` 记录每轮消费的收录）。`topics 项目 --today` 也是按当天出题。秘书只在这条请求被受理后才答复「已安排」。
+- 老板发链接过来直接要写（「这篇可以写」）：`collect 链接1 链接2 … --write [--title 标题] [--angle 角度] [--note 他的原话] [--project 项目]`。几条链接是同一篇的素材，一次性开一张稿单（`operations_owner_briefs` 存标题、角度、链接和原话），写稿员工拿着这些链接直接写，写完照常独立审稿后交老板；中间没有选题、没有候选要挑，也不问提纲。
+- 老板只是分享链接、没说写不写：`collect 链接…`（不加 `--write`）把它记成当天的收录（`source=owner`），并留下一条持久选题请求，daemon 恢复或部门空闲时接着跑；一天可以出多轮，每轮只读自己还没读过的那几条（`topic_round_inputs` 记录每轮消费的收录）。`topics 项目 --today` 也是按当天出题。秘书只在这条请求被受理后才答复「已安排」。
   - `POST /v1/reading-signals`：参数 `{signals:[{source, externalId, action, url, title?, text?, occurredAt}]}`，每批最多 500 条，可以重复推送。同一条记录再次推送时，补上之前缺的标题和正文。
   - `GET /v1/reading-signals?day=`：按 Owner 时区查某一天的记录。
   - KnowLeaf 的适配在采集端，不在 daemon 里：`perpetua employee push-knowleaf KNOWLEAF_DB` 读取 KnowLeaf 收件端的库，再通过上面的接口推入。

@@ -919,6 +919,35 @@ test('a link the Owner sends the secretary joins today\'s readings and a later l
     'the two batches of one day are separate decisions');
 });
 
+test('links the Owner sends with 写这篇 become one draft without a topic round', async t => {
+  const prompts = [];
+  const run = await setup(t, { runWriter: async (_agent, directory, prompt) => {
+    prompts.push(prompt);
+    await writeFile(join(directory, 'final.md'), '按链接写的正文 ' + prompts.length);
+    await writeFile(join(directory, 'final.wx.html'), '<p>按链接写的正文</p>');
+    return '{"title":"三个链接写成的文章"}';
+  } });
+  const started = run.operations.startDraftFromLinks({ projectId: 'wechat',
+    urls: ['https://mp.weixin.qq.com/s/a', 'https://mp.weixin.qq.com/s/b', 'https://mp.weixin.qq.com/s/c'],
+    title: 'AI 之后', angle: '讲验证为什么是瓶颈', note: '写这三个链接，重点讲验证' });
+  assert.equal(started.status, 'accepted');
+  assert.equal(started.links, 3);
+  assert.equal(run.kernel.departmentReports('owner', 0).filter(report => report.factKey.startsWith('wechat-topics-')).length, 0,
+    'he did not ask what to write, so no candidate list is made');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(prompts.length, 1, 'three links are material for one article, not one article each');
+  for (const slug of ['a', 'b', 'c']) assert.match(prompts[0], new RegExp('mp\\.weixin\\.qq\\.com/s/' + slug));
+  assert.match(prompts[0], /选题：AI 之后/);
+  assert.match(prompts[0], /角度：讲验证为什么是瓶颈/);
+  assert.match(prompts[0], /老板的原话：写这三个链接，重点讲验证/);
+  assert.equal(run.operations.overview().drafts[0].directiveId, started.draftId);
+  // A first draft is still reviewed before he sees it; that is the department's check, not a question to him.
+  assert.deepEqual([run.operations.overview().jobs[0].stage, run.operations.overview().jobs[0].state], ['review', 'complete']);
+  // Another request starts its own draft instead of reusing this one.
+  const second = run.operations.startDraftFromLinks({ projectId: 'wechat', urls: ['https://mp.weixin.qq.com/s/d'] });
+  assert.notEqual(second.draftId, started.draftId);
+});
+
 test('several links sent at once are all read by the one owed round', async t => {
   const run = await setup(t);
   const day = run.operations.today();

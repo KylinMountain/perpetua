@@ -185,6 +185,25 @@ test('asking for topics today reads the day the Owner just sent links for', asyn
   assert.deepEqual(requests, [['alpha', '2026-12-03']]);
 });
 
+test('links he wants written are started at once instead of being turned into candidates', async t => {
+  const started = [];
+  const operations = {
+    startDraftFromLinks: input => { started.push(input);
+      return { status: 'accepted', draftId: 'draft-1', title: input.title ?? '按链接写一篇', links: input.urls.length }; },
+  };
+  const { storage, secretary, replies } = await setup(t, { operations });
+  storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','alpha','operations')").run();
+  secretary.say('帮我按这几个链接写一篇，重点讲验证');
+  replies.push(async tool => (await tool('collect', 'https://a.example/1', 'https://a.example/2',
+    '--write', '--title', 'AI 之后', '--note', '重点讲验证')).out);
+  await secretary.answerNext();
+  assert.equal(started.length, 1, 'one brief for one article');
+  assert.deepEqual(started[0], { projectId: 'alpha', urls: ['https://a.example/1', 'https://a.example/2'],
+    title: 'AI 之后', note: '重点讲验证' });
+  assert.match(secretary.messages().at(-1).reply, /开写了/);
+  assert.match(secretary.messages().at(-1).reply, /不再问你提纲或选题/);
+});
+
 test('a link the Owner sends himself is recorded and leaves a durable request the department accepted', async t => {
   const requests = [], collected = [];
   const operations = {
@@ -199,7 +218,7 @@ test('a link the Owner sends himself is recorded and leaves a durable request th
   await secretary.answerNext();
   assert.deepEqual(collected, [{ url: 'https://mp.weixin.qq.com/s/abc', title: '一篇公众号' }]);
   assert.deepEqual(requests, [['alpha', '2026-12-03']], 'the round is asked for the day he sent it, not the previous day');
-  assert.match(secretary.messages().at(-1).reply, /已经接下按 2026-12-03 的收录出选题/);
+  assert.match(secretary.messages().at(-1).reply, /记下了 1 条（2026-12-03）。运营部已经接下按这天的收录出选题/);
   assert.deepEqual(secretary.messages().at(-1).actions.map(action => action.type), ['topics']);
 });
 

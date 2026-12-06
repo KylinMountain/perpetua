@@ -277,7 +277,8 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   3. 开新单要他说。项目里没有没收尾的单，或者看着是另一件事：先问一句「单开一张『…』？」，他说开才开。他的话本身就是开新单（「开一单…」「这是另一件事」「单独做」）就直接开。
   4. 开新单时用 sessions 看这个项目的会话。哪个会话做的就是这件事或紧密相关的事，就 --resume 那个；都不相关就 --new。新开时用他在这个项目上常用的工具，看不出来就不写。然后用 open 开单派出去，--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
   5. 告诉他记在哪张单上：挂上去的说单号 和接着在做；新开的说交给了研发部、在哪个会话里做、在主目录还是独立工作区（open 的输出里有）。做完研发部会汇报，你再转告他。
-- 他直接发来链接、说「这篇可以写」「看看这几个链接」：先用 collect 链接 [--title 标题] [--text 摘录] [--project 运营项目id] 把链接记进当天的收录，运营部会马上按那天（含这条）出题；一次发几条就逐条 collect，只有第一条会起一轮。不要回他「只能从选题里写」。
+- 他发链接过来说要写（「这篇可以写」「帮我写一篇」「按这几个链接写」）：直接用 collect 链接1 链接2 … --write [--title 标题] [--angle 角度] [--note 他的原话] [--project 运营项目id]。一条命令就开稿，写稿员工拿这些链接和他给的角度写，写完直接给他看；中间不要出选题、不要让他挑候选、不要问提纲。几条链接是同一篇的素材，一次全给他。
+- 他发链接但没说写不写（只是分享）：用 collect 链接…（不加 --write）记进当天收录，再让运营部出题；不要回他「只能从选题里写」。
 - 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），只要今天这几条就加 --today。告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
 - 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
 - 运营部汇报公众号稿件「审完了」或「改好了」：只有当前汇报所附的审稿正文才能用来概括这一版的结论。按汇报 ID、审稿 ID 和冻结包核对，以附文为准；没有附文就只报当前状态。「改好了」不代表又审过。结合当前选项问他下一步。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
@@ -1239,10 +1240,10 @@ export class SecretaryAgent {
       return retried ? { ok: true, output: '办好了：' + label + '，马上会再发一次。' } : fail(`没办成：${label}。这条已经发出去或不用发了。`);
     }
     if (name === 'collect') {
-      // He sent a link himself. It joins today's readings, so the department can turn it into topics right away
-      // instead of answering that writing only starts from a topic list.
-      const url = positional[0];
-      if (!url || !/^https?:\/\/\S+$/.test(url)) return fail('给一个 http(s) 链接，例如 collect https://…');
+      // He sent links himself. Without --write they join today's readings for a topic round; with --write the draft
+      // starts from those links at once, so he never has to pick a candidate before writing.
+      const urls = [...new Set(positional.filter(item => /^https?:\/\/\S+$/.test(item)))];
+      if (!urls.length) return fail('给 http(s) 链接，例如 collect https://… [--write]');
       const operations = this.config.operations;
       if (!operations) return fail('运营部还没接上。');
       const named = text('project') ? findProject(text('project')) : undefined;
@@ -1254,14 +1255,28 @@ export class SecretaryAgent {
       if (!project) return fail('用 --project 指明让哪个运营项目出题。');
       const ready = this.ready(project);
       if (ready) return fail(ready);
-      const recorded = operations.collectOwnerLink({ url, ...(text('title') ? { title: text('title')! } : {}), ...(text('text') ? { text: text('text')! } : {}) });
+      if (flags.get('write')) {
+        // Straight to a draft: his links are the material and his own words are the angle. Nothing to choose first.
+        const started = operations.startDraftFromLinks({ projectId: project.id, urls,
+          ...(text('title') ? { title: text('title')! } : {}), ...(text('angle') ? { angle: text('angle')! } : {}),
+          ...(text('note') ? { note: text('note')! } : {}) });
+        if (started.status !== 'accepted') return fail(started.reason === 'no_editor' ? '运营部还没有编辑能接稿。' : '这张稿子没能开出来。');
+        const label = `按他发来的链接直接开写：${started.title}`;
+        performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
+        return { ok: true, output: `开写了：《${started.title}》，用的就是你这 ${started.links} 条链接；写完直接给你看，中间不再问你提纲或选题。稿件 id=${started.draftId}` };
+      }
+      let day;
+      for (const url of urls) {
+        const recorded = operations.collectOwnerLink({ url, ...(text('title') ? { title: text('title')! } : {}), ...(text('text') ? { text: text('text')! } : {}) });
+        day = recorded.day;
+      }
       const label = `记下他发来的链接：${project.title}`;
       // A day is read again, so the link joins the next batch of its day even when a round already ran. The request is
       // durable and accepted here: only after that does the secretary say the department took it on.
-      const request = operations.requestTopicRound(project.id, recorded.day);
+      const request = operations.requestTopicRound(project.id, day);
       if (request.status !== 'accepted') return fail('找不到项目 ' + project.id + '。');
       performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
-      return { ok: true, output: `记下了（${recorded.received ? '新的一条' : '之前就有'}）。运营部已经接下按 ${recorded.day} 的收录出选题（含这条链接），出完会有 [运营部汇报]，你选一个就开始写稿。` };
+      return { ok: true, output: `记下了 ${urls.length} 条（${day}）。运营部已经接下按这天的收录出选题，出完会有 [运营部汇报]。要直接写一篇，用 collect 链接… --write。` };
     }
     if (name === 'topics') {
       const project = findProject(positional[0]);

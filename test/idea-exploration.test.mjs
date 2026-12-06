@@ -12,6 +12,7 @@ import { DepartmentUnavailable } from '../dist/core/resource-budget.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 import { TicketIndex } from '../dist/core/tickets.js';
+import { historicalMigrations } from './helpers/historical-storage.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const report = {
@@ -867,13 +868,16 @@ test('reports waiting for a review before reviews were removed go straight to th
   // Replay the lab migration and all newer migrations on the reopened database.
   // Drop the columns and tables those later migrations added before replaying them.
   db.exec(`ALTER TABLE workspace_session_uses DROP COLUMN dsh_checkpoint;
-    DROP TABLE topic_round_requests; DROP TABLE topic_round_inputs; DROP TABLE operations_draft_inputs;
+    DROP TABLE topic_round_requests; DROP TABLE topic_round_inputs; DROP TABLE operations_draft_inputs; DROP TABLE operations_owner_briefs;
     ALTER TABLE tickets DROP COLUMN generation_started_at; DROP TABLE ticket_pull_requests; ALTER TABLE engineering_delivery DROP COLUMN closed_by;
     ALTER TABLE engineering_delivery DROP COLUMN pending_notes; ALTER TABLE engineering_delivery_attempts DROP COLUMN owner_notes;
     DROP INDEX engineering_delivery_ticket; ALTER TABLE engineering_delivery DROP COLUMN ticket_key;
     DROP TABLE ticket_focus; DROP TABLE tickets; DROP TABLE project_ticket_prefixes;`);
-  // The lab migration sits nine versions back in the array; every newer one replays, so the window grows as migrations are added.
-  db.prepare('DELETE FROM schema_migrations WHERE version>=(SELECT max(version)-10 FROM schema_migrations)').run();
+  // Replay from the lab migration on: it is the one that cancels review attempts, and the window follows the array so a
+  // new migration does not silently shrink it.
+  const labVersion = (await historicalMigrations()).findIndex(sql => sql.includes("wait_reason='owner_review_required'")) + 1;
+  assert.ok(labVersion > 60, 'the lab migration is found in the product migration array');
+  db.prepare('DELETE FROM schema_migrations WHERE version>=?').run(labVersion);
   const recovered = await reopen(), upgraded = state.storage.db;
   assert.equal(upgraded.prepare("SELECT state FROM dispatches WHERE id='legacy-review-dispatch'").get().state, 'cancelled');
   assert.equal(upgraded.prepare("SELECT state FROM tasks WHERE id='legacy-review-task'").get().state, 'cancelled');

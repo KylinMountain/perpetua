@@ -1811,6 +1811,15 @@ const migrations = [
   ) STRICT;
   CREATE INDEX topic_round_requests_pending ON topic_round_requests(owner_id,state,created_at);
   `,
+  // A draft the Owner started by sending links himself: his links and angle are the brief, so no topic round stands
+  // between what he sent and the article he asked for.
+  `
+  CREATE TABLE operations_owner_briefs (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    title TEXT NOT NULL, angle TEXT NOT NULL, urls TEXT NOT NULL CHECK(json_valid(urls)), note TEXT,
+    created_at INTEGER NOT NULL, PRIMARY KEY(owner_id,draft_id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

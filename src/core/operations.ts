@@ -897,6 +897,49 @@ export class Operations {
     return { ...received, day: this.today() };
   }
 
+  /** The links and angle the Owner sent with「写这篇」: the brief the writer works from, with no topic round in between. */
+  private ownerBrief(draftId: string) {
+    const row = this.db.prepare('SELECT title,angle,urls,note FROM operations_owner_briefs WHERE owner_id=? AND draft_id=?')
+      .get(this.ownerId, draftId) as { title: string; angle: string; urls: string; note: string | null } | undefined;
+    return row ? { title: String(row.title), angle: String(row.angle), urls: JSON.parse(String(row.urls)) as string[],
+      note: row.note == null ? undefined : String(row.note) } : undefined;
+  }
+
+  /** He sent links and said 写这篇: one draft from those links, no candidate list and no outline to confirm. Several
+   * links are material for the same article, not one article each. */
+  startDraftFromLinks(raw: unknown) {
+    const input = z.strictObject({ projectId: id,
+      urls: z.array(z.string().url().max(2048).refine(url => /^https?:/.test(url))).min(1).max(20),
+      title: z.string().trim().min(1).max(160).optional(),
+      angle: z.string().trim().min(1).max(400).optional(),
+      note: z.string().trim().min(1).max(ownerNoteLimit).optional() }).parse(raw);
+    if (!this.projectEligible(input.projectId)) return { status: 'denied' as const, reason: 'project_not_available' };
+    const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?')
+      .get(this.ownerId, input.projectId) as { workspace: string } | undefined;
+    if (!project) return { status: 'denied' as const, reason: 'project_not_available' };
+    const editor = this.team.resolveRecipient({ role: 'editor' });
+    if (editor.status !== 'resolved') return { status: 'denied' as const, reason: 'no_editor' };
+    const urls = [...new Set(input.urls)];
+    const title = input.title ?? (urls.length === 1 ? '按你发的这条链接写一篇' : '按你发来的 ' + urls.length + ' 条链接写一篇');
+    const angle = input.angle ?? input.note ?? '按他给的链接写成一篇公众号文章，围绕他提到的重点';
+    const draftId = 'draft-' + randomUUID();
+    const directory = join(this.projectPath(input.projectId, String(project.workspace)), 'drafts', this.today() + '-owner-' + draftId.slice(-8));
+    const recorded = this.report(input.projectId, { kind: 'accepted', factKey: draftId, causationId: draftId, evidenceRefs: [draftId],
+      urgency: 'digest', summary: `${editor.employee.name ?? '编辑'}按你发来的 ${urls.length} 条链接开始写《${title}》，写完直接给你看。`.slice(0, 1000) });
+    if (recorded.status !== 'recorded') return { status: 'denied' as const, reason: 'report_conflict' };
+    this.governance.departmentTransaction(() => {
+      this.db.prepare(`INSERT INTO operations_owner_briefs(owner_id,draft_id,project_id,title,angle,urls,note,created_at)
+        VALUES (?,?,?,?,?,?,?,?)`).run(this.ownerId, draftId, input.projectId, title, angle, JSON.stringify(urls),
+        input.note ?? null, this.now());
+      this.db.prepare(`INSERT INTO operations_drafts(owner_id,project_id,directive_id,report_id,option_id,state,directory,started_at,finished_at,detail)
+        VALUES (?,?,?,?,'owner','failed',?,?,NULL,'pending')`)
+        .run(this.ownerId, input.projectId, draftId, recorded.reportId, directory, this.now());
+      this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at) VALUES (?,?,'write','pending',?)`)
+        .run(this.ownerId, draftId, this.now());
+    });
+    return { status: 'accepted' as const, draftId, title, links: urls.length, reportId: recorded.reportId };
+  }
+
   /** The Owner's own date, the day a reading recorded now belongs to. */
   today() { return localDay(this.now(), this.timeZone()); }
 
@@ -1474,7 +1517,10 @@ export class Operations {
       watcher = setInterval(() => { if (!this.draftCurrent(guardedJob)) stopped.abort(new Error('稿件授权或来源已变化')); },100);
       const choice = this.choiceFor(job.draft_id);
       const editorial = this.editorial(job.draft_id);
+      const brief = this.ownerBrief(job.draft_id);
+      // His own links and angle are the topic when he asked to write straight from them.
       const topic = editorial ? { title: String(JSON.parse(editorial.material).goal), angle: '工程实践复盘', urls: [] }
+        : brief ? { title: brief.title, angle: brief.angle, urls: brief.urls }
         : choice && this.chosenTopic(choice);
       if (!topic) return this.block(job, '找不到原来选定的选题。');
       if (job.stage === 'review') return await this.reviewDraft(job, topic, signal);
@@ -1499,6 +1545,8 @@ export class Operations {
         await mkdir(job.directory, { recursive: true });
         this.config.workspaces?.registerExecutionDirectory({ projectId: job.project_id, path: job.directory, purpose: 'draft' });
         let prompt = '具名编辑与冻结的适用记忆：' + JSON.stringify(editor) + '\n' + writerPrompt(topic, this.config.skillFor?.('operations.writer'));
+        // He asked for this article himself: his own words about what he wants are part of the brief.
+        if (brief?.note && brief.note !== brief.angle) prompt += '\n老板的原话：' + brief.note;
         if (editorial && editor) {
           const sources = join(job.directory,'sources');
           await mkdir(sources,{ recursive:true });
