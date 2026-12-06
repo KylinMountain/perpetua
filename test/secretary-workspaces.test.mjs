@@ -30,14 +30,15 @@ async function setup(t,{legacySession=false}={}) {
   const calls=[],quotaChecks=[];
   let agent={kind:'codex',bin:'unused-real-agent'},registry=new WorkspaceRegistry(storage.db,'owner',{dataDirectory,now});
   let respond=async(_input,call)=>({text:'Saved secretary answer '+calls.length+'.',sessionId:call.nativeSessionId});
-  let quotaHook=async()=>{},running=async()=>undefined;
-  const config={workspace:legacyHome,now,agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),
+  let quotaHook=async()=>{},running=async()=>undefined,pid,alive=()=>true;
+  const config={workspace:legacyHome,now,agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),processAlive:value=>alive(value),
     checkQuota:async kind=>{quotaChecks.push(kind);await quotaHook(kind);},
     turn:async input=>{
       const nativeSessionId=input.sessionId ?? input.agent.kind+'-secretary-native-'+(calls.length+1);
       const call={workspace:input.workspace,sessionId:input.sessionId,nativeSessionId,agent:input.agent.kind,prompt:input.prompt,
         self:await readFile(join(input.workspace,'context','self.md'),'utf8')};
       calls.push(call);
+      if (pid) input.turn?.onStarted?.(pid);
       input.turn?.onNative?.({backend:input.agent.kind,cwd:input.workspace,nativeSessionId,
         capabilities:{persistent:true,historyReadable:false,resumable:true,openable:false}});
       return respond(input,call);
@@ -49,7 +50,7 @@ async function setup(t,{legacySession=false}={}) {
   };
   const secretary=restart();
   return {root,dataDirectory,legacyHome,legacyMemory,storage,clock,governance,team,employeeId,calls,quotaChecks,secretary,restart,
-    get registry(){return registry;},setAgent:value=>{agent=value;},setResponder:value=>{respond=value;},setQuotaHook:value=>{quotaHook=value;},setRunning:value=>{running=value;}};
+    get registry(){return registry;},setAgent:value=>{agent=value;},setResponder:value=>{respond=value;},setQuotaHook:value=>{quotaHook=value;},setRunning:value=>{running=value;},setPid:value=>{pid=value;},setAlive:value=>{alive=value;}};
 }
 
 test('the tracked secretary preserves the legacy home and native conversation across messages and restart',async t=>{
@@ -191,7 +192,27 @@ test('the secretary settles an unknown turn itself: at once when its session is 
   assert.equal(context.calls.at(-1).sessionId,null,'the settled native session is not resumed');
 });
 
-test('an unknown turn whose backend cannot be asked is settled once it is older than any turn may run',async t=>{
+test('an unknown CLI turn settles only once its recorded process is gone, however old',async t=>{
+  const context=await setup(t),{secretary,employeeId}=context;
+  context.setPid(4242);
+  context.setResponder(async()=>{throw new Error('desktop connection lost');});
+  secretary.say('Lost.','lost-pid');assert.equal(await secretary.answerNext(),true);
+  context.setPid(undefined);
+  context.setResponder(async(_input,call)=>({text:'Recovered.',sessionId:call.nativeSessionId}));
+  const checked=[];context.setAlive(value=>{checked.push(value);return true;});
+  context.clock.value+=60*60_000;
+  const restarted=context.restart();
+  restarted.say('Orphan still running?','orphan');assert.equal(await restarted.answerNext(),true);
+  assert.match(restarted.messages(30,'orphan')[0].reply,/核对/,'a surviving CLI child is never settled by age');
+  assert.deepEqual(checked,[4242]);
+  context.setAlive(()=>false);
+  restarted.say('Gone now?','orphan-gone');assert.equal(await restarted.answerNext(),true);
+  assert.equal(restarted.messages(30,'orphan-gone')[0].state,'answered');
+  assert.match(context.registry.sessions({employeeId}).find(item=>item.uses.some(use=>use.operationId==='secretary-message:lost-pid'))
+    .uses[0].receipt.evidence.text,/进程已退出/);
+});
+
+test('an unknown turn that never started a process is settled once it is older than any turn may run',async t=>{
   const context=await setup(t),{secretary,employeeId}=context;
   context.setResponder(async()=>{throw new Error('desktop connection lost');});
   secretary.say('Lost.','lost-cli');assert.equal(await secretary.answerNext(),true);
@@ -203,7 +224,7 @@ test('an unknown turn whose backend cannot be asked is settled once it is older 
   secretary.say('Now?','after-limit');assert.equal(await secretary.answerNext(),true);
   assert.equal(secretary.messages(30,'after-limit')[0].state,'answered');
   assert.match(context.registry.sessions({employeeId}).find(item=>item.uses.some(use=>use.operationId==='secretary-message:lost-cli'))
-    .uses[0].receipt.evidence.text,/超过 10 分钟/);
+    .uses[0].receipt.evidence.text,/超过 10 分钟没有启动进程/);
 });
 
 test('a DSH turn the app cannot be asked about stays unknown however old, and settles once the app says it is idle',async t=>{

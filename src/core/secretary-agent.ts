@@ -6,7 +6,7 @@ import { SecretaryPresentations, presentationDigest, type Presentation } from '.
 import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,6 +43,8 @@ export type SecretaryAgentConfig = {
   turn?: SecretaryTurn;
   /** Whether a native session is still running a turn; undefined when its backend cannot say. Test seam. */
   sessionRunning?: (backend: string, nativeSessionId: string) => Promise<boolean | undefined>;
+  /** Whether a process still exists; tests inject it instead of signalling real pids. */
+  processAlive?: (pid: number) => boolean;
   notify?: Notify;
   notificationsEnabled?: () => boolean;
   now?: () => number;
@@ -111,6 +113,9 @@ const briefWindowMs = 12 * 3_600_000;
 const turnTimeoutMs = 8 * 60_000;
 // Longer than any secretary turn may run, so a CLI turn of ours still unaccounted for after this has certainly stopped.
 const stuckTurnMs = 10 * 60_000;
+function processAlive(pid:number) {
+  try { process.kill(pid,0); return true; } catch (error) { return (error as {code?:string}).code==='EPERM'; }
+}
 // Asking DSH whether a turn still runs never holds the secretary up: a stalled app counts as "cannot tell".
 const sessionProbeMs = 5_000;
 const dshSessionRunning = async (backend: string, nativeSessionId: string) => {
@@ -630,7 +635,8 @@ export class SecretaryAgent {
 
   /**
    * Records an earlier secretary turn as stopped when its end was never recorded: at once when the backend says the
-   * session is idle, otherwise once the turn is older than any turn may run. Returns whether anything was settled.
+   * session is idle or its CLI process is gone, otherwise (no process was ever started) once it is older than any turn
+   * may run. Returns whether anything was settled.
    */
   private async settleStuckTurns(registry:WorkspaceRegistry,employeeId:string) {
     let settled=false;
@@ -642,18 +648,40 @@ export class SecretaryAgent {
         const idle=running===false && use.state==='unknown';
         // A DSH turn runs in the app, not in a process of ours: our polling deadline does not stop it. Only the app
         // saying the session is idle settles it; while the app cannot be asked, the turn stays unknown.
-        const old=session.backend!=='dsh' && this.now()-(use.finishedAt ?? use.launchedAt ?? use.createdAt)>=stuckTurnMs;
-        if (!idle && !old) continue;
+        // A CLI turn is a child process that can outlive a crashed daemon (its timeout dies with us). When its pid was
+        // recorded, only that process being gone settles it; without a pid the CLI never started, so age is enough.
+        let exited=false,old=false;
+        if (!idle && session.backend!=='dsh') {
+          const pid=this.turnPid(use.operationId);
+          if (pid!==undefined) { if ((this.config.processAlive ?? processAlive)(pid)) continue; exited=true; }
+          else old=this.now()-(use.finishedAt ?? use.launchedAt ?? use.createdAt)>=stuckTurnMs;
+        }
+        if (!idle && !exited && !old) continue;
         const result=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
-          evidence:idle?`秘书自动核对：${session.backend} 会话已空闲，这一轮没有在运行。`:'秘书自动核对：这一轮超过 10 分钟没有结果，按已停止处理。'});
+          evidence:idle?`秘书自动核对：${session.backend} 会话已空闲，这一轮没有在运行。`
+            :exited?`秘书自动核对：${session.backend} 进程已退出，这一轮没有在运行。`
+            :'秘书自动核对：这一轮超过 10 分钟没有启动进程，按未运行处理。'});
         if (result.status!=='recorded') { console.error(`[secretary] could not settle ${use.operationId}: ${result.reason}`); continue; }
         // Like a failed turn, the session is not resumed; the next turn starts fresh.
         registry.retireSession(session.sessionRef,'turn_failed');
+        this.forgetTurnPid(use.operationId);
         settled=true;
       }
     }
     return settled;
   }
+
+  // The pid of a running CLI turn is kept on disk so a restarted daemon can tell whether that process still runs.
+  private turnPidFile(operationId:string) { return join(this.workspace(),'.perpetua','turn-pids',presentationDigest(operationId)+'.json'); }
+  private rememberTurnPid(operationId:string,pid:number) {
+    const file=this.turnPidFile(operationId);mkdirSync(join(file,'..'),{recursive:true,mode:0o700});
+    writeFileSync(file,JSON.stringify({operationId,pid}),{mode:0o600});
+  }
+  private turnPid(operationId:string):number|undefined {
+    try { const saved=JSON.parse(readFileSync(this.turnPidFile(operationId),'utf8')) as {pid?:unknown};
+      return Number.isInteger(saved.pid) && (saved.pid as number)>0?saved.pid as number:undefined; } catch { return undefined; }
+  }
+  private forgetTurnPid(operationId:string) { try { rmSync(this.turnPidFile(operationId),{force:true}); } catch { /* best effort */ } }
 
   private async trackedAgentTurn(agent:TopicAgent,prompt:string,operationId:string,signal?:AbortSignal):Promise<string|undefined> {
     const registry=this.config.workspaces!;
@@ -735,9 +763,10 @@ export class SecretaryAgent {
           const native=registry.recordNative(session.sessionRef,{...receipt,operationId});
           if (native.status==='denied') throw new Error(native.reason);
         };
+        const onStarted:AgentSessionTurn['onStarted']=pid=>{ if (pid) this.rememberTurnPid(operationId,pid); };
         const output=await (this.config.turn ?? runSecretaryTurn)({agent,record,workspace:this.workspace(),
           prompt:actualPrompt,images:this.turnImages,
-          sessionId:session.nativeSessionId,signal,turn:{onNative}});
+          sessionId:session.nativeSessionId,signal,turn:{onNative,onStarted}});
         if (output?.sessionId) onNative(output.receipt ?? {backend:agent.kind,cwd:session.cwd,nativeSessionId:output.sessionId,
           capabilities:nativeSessionCapabilities(output.sessionId)});
         const outputRef=output===undefined?undefined:registry.saveArtifact({...materialScope,operationId:operationId+':output',
@@ -748,6 +777,7 @@ export class SecretaryAgent {
           ...(output===undefined?{reason:'no_reply'}:{}),
           evidence:{preview:output?.text.slice(0,1000) ?? null,departmentCallId:record.callId ?? null},checkpoint:{inputRef}});
         if (finished.status==='denied') throw new Error(finished.reason);
+        this.forgetTurnPid(operationId);
         if (output===undefined) registry.retireSession(session.sessionRef,'turn_failed');
         return output;
       },()=>this.now());
@@ -768,6 +798,8 @@ export class SecretaryAgent {
         reason:locked?'native_session_busy':String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
       // Like the earlier fallback, a session whose turn failed is not resumed again; the next turn starts fresh.
       if (ended) registry.retireSession(session.sessionRef,'turn_failed');
+      // An unknown turn keeps its pid so a later check can see whether the process still runs.
+      if (locked || !launched || ended) this.forgetTurnPid(operationId);
       if (locked) {this.busyCheckedAt=this.now();this.busySince ??=this.now();throw new SessionBusy();}
       throw error;
     }
