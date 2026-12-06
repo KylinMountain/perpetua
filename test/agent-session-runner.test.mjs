@@ -198,3 +198,18 @@ test('independent review of a DSH reviewer stays on the CLI, whose read-only fla
   assert.equal(connections,0);
   await stat(join(cwd,'invocation.json'));
 });
+
+test('a new Desktop session is titled and grouped under the titled workspace; a refused title never stops the turn',async t=>{
+  const {cwd,bin}=await desktopFixture(t);const renames=[];
+  const desktop={workspaceFor:async()=> 'lab-workspace',create:async()=> 'lab-session',
+    rename:async(target,title)=>{renames.push([target,title]);if('workspaceId' in target)throw new Error('title_taken');},
+    prompt:async sessionId=>({sessionId,text:'Researched.'})};
+  const result=await runAgentSession({agent:{kind:'dsh',bin},mode:'research',cwd,prompt:'Research.',connectDesktop:async()=>desktop,
+    turn:{workspaceTitle:'实验室',title:'研究：本机部署'}});
+  assert.equal(result.text,'Researched.');
+  assert.deepEqual(renames,[[{workspaceId:'lab-workspace'},'实验室'],[{sessionId:'lab-session'},'研究：本机部署']]);
+  renames.length=0;
+  await runAgentSession({agent:{kind:'dsh',bin},mode:'research',cwd,prompt:'Again.',connectDesktop:async()=>desktop,
+    turn:{sessionId:'lab-session',workspaceTitle:'实验室',title:'研究：本机部署'}});
+  assert.deepEqual(renames,[],'a resumed session keeps its title');
+});

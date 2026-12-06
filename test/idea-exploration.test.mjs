@@ -685,3 +685,15 @@ test('reports waiting for a review before reviews were removed go straight to th
   assert.equal(await recovered.lab.tick(), false);
   assert.equal(state.calls.length, 2, 'the cancelled review never runs');
 });
+
+test('research runs in the lab folder as one titled DSH workspace, each idea a titled session', async t => {
+  const { lab, state, start } = await fixture(t, { workspaceRegistry: true });
+  const turns = [];
+  state.agent = async (_agent, _prompt, _signal, _record, turn) => { turns.push(turn); return JSON.stringify(report); };
+  start('one-lab', { maxUnits: 4, maxAttempts: 2 }); await lab.tick();
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].cwd, state.registry.projectDirectory('lab').path, 'the idea runs in the lab folder, not its own');
+  assert.equal(turns[0].workspaceTitle, '实验室');
+  assert.match(turns[0].title, /^研究：/);
+  assert.equal(lab.detail('owner', 'one-lab').status, 'in_review');
+});
