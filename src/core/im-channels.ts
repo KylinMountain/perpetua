@@ -89,7 +89,54 @@ export function outboundImageMime(data: Buffer): string | undefined {
 }
 
 // A markdown picture in a reply. The angle-bracket form carries paths with spaces; the plain form is the usual case.
-const markdownImage = /!\[([^\]]*)\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+// Destinations are scanned with balanced parentheses so `charts/sales(2026).png` stays whole.
+type MarkdownImage = { start: number; end: number; alt: string; source: string };
+function markdownImages(text: string): MarkdownImage[] {
+  const found: MarkdownImage[] = [];
+  let from = 0;
+  while (from < text.length) {
+    const start = text.indexOf('![', from);
+    if (start < 0) break;
+    const altEnd = text.indexOf(']', start + 2);
+    if (altEnd < 0 || text[altEnd + 1] !== '(') { from = start + 2; continue; }
+    let at = altEnd + 2;
+    while (at < text.length && /\s/.test(text[at]!)) at++;
+    let source = '';
+    if (text[at] === '<') {
+      const close = text.indexOf('>', at + 1);
+      if (close < 0 || text.slice(at + 1, close).includes('\n')) { from = start + 2; continue; }
+      source = text.slice(at + 1, close);
+      at = close + 1;
+    } else {
+      const begin = at;
+      let depth = 0;
+      while (at < text.length) {
+        const char = text[at]!;
+        if (char === '\\') { at += 2; continue; }
+        if (char === '(') depth++;
+        else if (char === ')') {
+          if (!depth) break;
+          depth--;
+        } else if (/\s/.test(char) && !depth) break;
+        at++;
+      }
+      source = text.slice(begin, at);
+    }
+    while (at < text.length && /\s/.test(text[at]!)) at++;
+    if (text[at] === '"' || text[at] === "'" || text[at] === '(') {
+      const end = text[at] === '(' ? ')' : text[at]!;
+      at++;
+      while (at < text.length && text[at] !== end) at += text[at] === '\\' ? 2 : 1;
+      if (at >= text.length) { from = start + 2; continue; }
+      at++;
+      while (at < text.length && /\s/.test(text[at]!)) at++;
+    }
+    if (text[at] !== ')') { from = start + 2; continue; }
+    found.push({ start, end: at + 1, alt: text.slice(start + 2, altEnd), source: source.replace(/\\([\\()])/g, '$1') });
+    from = at + 1;
+  }
+  return found;
+}
 const dataImage = (source: string): Buffer | undefined => {
   const match = /^data:[^;,]*?(;base64)?,(.*)$/s.exec(source);
   if (!match) return undefined;
@@ -356,16 +403,16 @@ export class ImChannels {
    * line the 老板 sees, so a broken path or a file over Feishu's limit never disappears silently.
    */
   private async outbound(text: string): Promise<{ text: string; images: ImOutboundImage[]; problems: string[] }> {
-    const links = [...text.matchAll(markdownImage)];
+    const links = markdownImages(text);
     if (!links.length) return { text, images: [], problems: [] };
     const images: ImOutboundImage[] = [], problems: string[] = [];
     let rest = '', last = 0, seen = 0;
     for (const link of links) {
-      rest += text.slice(last, link.index);
-      last = link.index! + link[0].length;
+      rest += text.slice(last, link.start);
+      last = link.end;
       seen++;
-      const alt = link[1]?.trim() ?? '';
-      const source = (link[2] ?? link[3] ?? '').trim();
+      const alt = link.alt.trim();
+      const source = link.source.trim();
       const name = alt || basename(source) || '图片';
       if (seen > maxOutboundImages) { problems.push(`${name}：一次最多发 ${maxOutboundImages} 张图`); continue; }
       const image = await this.readOutboundImage(source, name);

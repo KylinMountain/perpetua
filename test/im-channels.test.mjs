@@ -251,6 +251,8 @@ test('a reply that names a picture sends it as an image, and a plain reply stays
     t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
     await until(() => channels.status().feishu.state === 'online');
     await writeFile(join(t.folder, 'chart.png'), png);
+    const parenthesized = join(t.folder, 'sales(2026).png');
+    await writeFile(parenthesized, png);
 
     t.message('feishu-om_1', 'owner', 'answered', 2_000, '看图：\n\n![销售图](chart.png)');
     assert.equal(await channels.deliverNext(), true);
@@ -268,10 +270,16 @@ test('a reply that names a picture sends it as an image, and a plain reply stays
     assert.equal(t.sent[2], '');
     assert.equal(t.sentImages[2].length, 1);
 
-    t.message('feishu-om_4', 'owner', 'answered', 5_000, '![远程](https://example.com/chart.png)');
+    t.message('feishu-om_4', 'owner', 'answered', 5_000, '![远程](https://example.com/chart(1).png)');
     assert.equal(await channels.deliverNext(), true);
     assert.equal(t.sent[3], '');
-    assert.equal(t.sentImages[3][0].url, 'https://example.com/chart.png');
+    assert.equal(t.sentImages[3][0].url, 'https://example.com/chart(1).png');
+
+    t.message('feishu-om_5', 'owner', 'answered', 6_000, `![括号](${parenthesized})`);
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(t.sent[4], '', 'no truncated path is left in the text');
+    assert.deepEqual([t.sentImages[4][0].name, t.sentImages[4][0].mime], ['括号', 'image/png']);
+    assert.deepEqual(t.sentImages[4][0].data, png);
   } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
 });
 
