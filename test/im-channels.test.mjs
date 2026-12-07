@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ImChannels, secretaryImage } from '../dist/core/im-channels.js';
+import { ImChannels, secretaryImage, sendFeishuMessage } from '../dist/core/im-channels.js';
 import { Storage } from '../dist/core/storage.js';
 
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
@@ -318,5 +318,62 @@ test('more pictures than one reply may carry are reported past the fourth', asyn
     assert.equal(await channels.deliverNext(), true);
     assert.equal(t.sentImages[0].length, 4);
     assert.match(t.sent[0], /图5：一次最多发 4 张图/);
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('a picture failure is rethrown when its notice cannot be sent', async () => {
+  const posts = [];
+  await assert.rejects(sendFeishuMessage({
+    post: async text => { posts.push(text); if (text.startsWith('图片没发出去：')) throw new Error('notice offline'); },
+    image: async () => { throw new Error('upload denied'); },
+    log: () => undefined,
+  }, '正文', [{ name: 'chart.png', mime: 'image/png', data: png }]), /notice offline/);
+  assert.deepEqual(posts, ['正文', '图片没发出去：\n- chart.png：upload denied']);
+});
+
+test('a picture failure is announced when the notice gets through', async () => {
+  const posts = [];
+  await sendFeishuMessage({
+    post: async text => { posts.push(text); },
+    image: async () => { throw new Error('upload denied'); },
+    log: () => undefined,
+  }, '', [{ name: 'chart.png', mime: 'image/png', data: png }]);
+  assert.deepEqual(posts, ['图片没发出去：\n- chart.png：upload denied']);
+});
+
+test('image syntax in code spans, fenced blocks and escapes is not sent', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make({ imageBase: () => t.folder });
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    await writeFile(join(t.folder, 'chart.png'), png);
+    t.message('feishu-om_1', 'owner', 'answered', 2_000,
+      '行内 `![示例](missing.png)`\n\n\\![转义](missing.png)\n\n```\n![代码块](missing.png)\n```\n\n![真图](chart.png)');
+
+    assert.equal(await channels.deliverNext(), true);
+    assert.deepEqual(t.sentImages[0].map(image => image.name), ['真图']);
+    assert.match(t.sent[0], /`!\[示例\]\(missing\.png\)`/);
+    assert.match(t.sent[0], /\\!\[转义\]\(missing\.png\)/);
+    assert.match(t.sent[0], /```/);
+    assert.doesNotMatch(t.sent[0], /图片没发出去/);
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('a percent-encoded data URL is decoded as bytes', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make({ imageBase: () => t.folder });
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    const encoded = 'data:image/png,' + [...png].map(byte => '%' + byte.toString(16).padStart(2, '0')).join('');
+    t.message('feishu-om_1', 'owner', 'answered', 2_000, `![百分号](${encoded})`);
+
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(t.sent[0], '');
+    assert.equal(t.sentImages[0][0].mime, 'image/png');
+    assert.deepEqual(t.sentImages[0][0].data, png);
   } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
 });

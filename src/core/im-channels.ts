@@ -88,15 +88,58 @@ export function outboundImageMime(data: Buffer): string | undefined {
   return undefined;
 }
 
+// Ranges of inline code and fenced code: image-looking text there is an example, not a picture to send.
+function hiddenCode(text: string): Uint8Array {
+  const hidden = new Uint8Array(text.length);
+  for (let line = 0; line < text.length;) {
+    const lineEnd = text.indexOf('\n', line);
+    const end = lineEnd < 0 ? text.length : lineEnd;
+    const fence = /^ {0,3}(`{3,}|~{3,})/.exec(text.slice(line, end));
+    if (!fence) { line = end + 1; continue; }
+    const marker = fence[1]![0]!, size = fence[1]!.length;
+    const close = new RegExp('^ {0,3}' + (marker === '`' ? '`' : '~') + '{' + size + ',}\\s*$');
+    let at = end + 1, blockEnd = text.length;
+    while (at <= text.length) {
+      const next = text.indexOf('\n', at);
+      const nextEnd = next < 0 ? text.length : next;
+      if (close.test(text.slice(at, nextEnd))) { blockEnd = nextEnd; break; }
+      if (next < 0) break;
+      at = next + 1;
+    }
+    hidden.fill(1, line, blockEnd);
+    line = blockEnd + 1;
+  }
+  for (let at = 0; at < text.length;) {
+    if (hidden[at]) { at++; continue; }
+    if (text[at] !== '`') { at++; continue; }
+    let size = 0;
+    while (text[at + size] === '`') size++;
+    const close = text.indexOf('`'.repeat(size), at + size);
+    if (close < 0) { at += size; continue; }
+    hidden.fill(1, at, close + size);
+    at = close + size;
+  }
+  return hidden;
+}
+
+// A backslash-escaped `![` is an example too, the same way markdown renders it literally.
+function escapedAt(text: string, at: number) {
+  let slashes = 0;
+  for (let index = at - 1; index >= 0 && text[index] === '\\'; index--) slashes++;
+  return slashes % 2 === 1;
+}
+
 // A markdown picture in a reply. The angle-bracket form carries paths with spaces; the plain form is the usual case.
 // Destinations are scanned with balanced parentheses so `charts/sales(2026).png` stays whole.
 type MarkdownImage = { start: number; end: number; alt: string; source: string };
 function markdownImages(text: string): MarkdownImage[] {
   const found: MarkdownImage[] = [];
+  const hidden = hiddenCode(text);
   let from = 0;
   while (from < text.length) {
     const start = text.indexOf('![', from);
     if (start < 0) break;
+    if (hidden[start] || escapedAt(text, start)) { from = start + 2; continue; }
     const altEnd = text.indexOf(']', start + 2);
     if (altEnd < 0 || text[altEnd + 1] !== '(') { from = start + 2; continue; }
     let at = altEnd + 2;
@@ -137,13 +180,26 @@ function markdownImages(text: string): MarkdownImage[] {
   }
   return found;
 }
+// Percent escapes are bytes, not text: decoding through a UTF-8 string would turn %89PNG into the wrong bytes.
+function percentDecode(input: string): Buffer {
+  const bytes: number[] = [];
+  for (let at = 0; at < input.length; at++) {
+    if (input[at] === '%' && /^[0-9a-fA-F]{2}$/.test(input.slice(at + 1, at + 3))) {
+      bytes.push(parseInt(input.slice(at + 1, at + 3), 16));
+      at += 2;
+    } else if (input.charCodeAt(at) < 0x80) bytes.push(input.charCodeAt(at));
+    else bytes.push(...Buffer.from(input[at]!, 'utf8'));
+  }
+  return Buffer.from(bytes);
+}
 const dataImage = (source: string): Buffer | undefined => {
-  const match = /^data:[^;,]*?(;base64)?,(.*)$/s.exec(source);
+  const match = /^data:([^,]*),([\s\S]*)$/.exec(source);
   if (!match) return undefined;
-  try { return match[1] ? Buffer.from(match[2]!, 'base64') : Buffer.from(decodeURIComponent(match[2]!), 'utf8'); } catch { return undefined; }
+  return /;base64(?:;|$)/i.test(match[1]!) ? Buffer.from(match[2]!, 'base64') : percentDecode(match[2]!);
 };
 
 const stderrLog: ImLog = (level, message) => { process.stderr.write(`[feishu ${level}] ${message}\n`); };
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /**
  * Lets the 老板 talk to the secretary from an IM app on his phone. Only the person who scanned the setup code, or who sent
@@ -388,7 +444,7 @@ export class ImChannels {
       }
     } catch (error) {
       const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
-      return `${name}：${missing ? '找不到这张图' : '读不出来（' + (error as Error).message.slice(0, 120) + '）'}`;
+      return `${name}：${missing ? '找不到这张图' : '读不出来（' + errorText(error).slice(0, 120) + '）'}`;
     }
     if (!data) return `${name}：data: 图片内容读不出来`;
     const mime = outboundImageMime(data);
@@ -490,6 +546,30 @@ type DownloadChannel = { downloadResource(messageId: string, fileKey: string, ty
 // The channel uploads the buffer through im/v1/images first and then posts a message with the returned image_key.
 type SendChannel = DownloadChannel & { send(to: string, input: { image: { source: Buffer | string } }): Promise<unknown> };
 
+/**
+ * Sends a reply and its pictures. A picture that fails is announced in words; if that notice cannot be sent either,
+ * the error escapes so the cursor does not advance and the existing retry can deliver it later.
+ */
+export async function sendFeishuMessage(deps: { post: (markdown: string) => Promise<unknown>;
+  image: (image: ImOutboundImage) => Promise<unknown>; log: ImLog }, text: string, images: readonly ImOutboundImage[] = []): Promise<void> {
+  if (text) await deps.post(text);
+  if (!images.length) return;
+  const failed: string[] = [];
+  for (const image of images) {
+    try { await deps.image(image); }
+    catch (error) {
+      failed.push(`${image.name}：${errorText(error).slice(0, 200)}`);
+      deps.log('warn', `image send failed: ${errorText(error)}`);
+    }
+  }
+  if (!failed.length) return;
+  try { await deps.post(`图片没发出去：\n${failed.map(item => '- ' + item).join('\n')}`); }
+  catch (error) {
+    deps.log('warn', `image failure notice not sent: ${errorText(error)}`);
+    throw error;
+  }
+}
+
 /** Feishu through Chat SDK: the official Lark adapter over a long connection, so no public address is needed. */
 export async function connectFeishu(credentials: FeishuCredentials, receive: (message: ImInbound) => Promise<void>, log: ImLog): Promise<ImConnection> {
   const [{ Chat }, { createLarkAdapter }, { createMemoryState }] = await Promise.all([
@@ -523,20 +603,16 @@ export async function connectFeishu(credentials: FeishuCredentials, receive: (me
   return {
     send: async (text, images = []) => {
       const thread = await lark.openDM(credentials.ownerOpenId);
-      if (text) await lark.postMessage(thread, { markdown: text });
-      if (!images.length) return;
-      const channel = lark._getChannel() as unknown as SendChannel | null;
-      if (!channel) throw new Error('飞书连接还没有准备好，图片没有发出去');
-      const to = lark.decodeThreadId(thread).chatId;
-      const failed: string[] = [];
-      for (const image of images) {
-        try { await channel.send(to, { image: { source: 'data' in image ? image.data : image.url } }); }
-        catch (error) { failed.push(`${image.name}：${(error as Error).message.slice(0, 200)}`); log('warn', `image send failed: ${(error as Error).message}`); }
-      }
-      if (!failed.length) return;
-      // A picture that failed is announced in words; if even that cannot be sent, the log is the only place left.
-      await lark.postMessage(thread, { markdown: `图片没发出去：\n${failed.map(item => '- ' + item).join('\n')}` })
-        .catch((error: Error) => log('warn', `image failure notice not sent: ${error.message}`));
+      const channel = images.length ? lark._getChannel() as unknown as SendChannel | null : null;
+      const to = channel ? lark.decodeThreadId(thread).chatId : '';
+      await sendFeishuMessage({
+        post: markdown => lark.postMessage(thread, { markdown }),
+        image: async image => {
+          if (!channel) throw new Error('飞书连接还没有准备好');
+          await channel.send(to, { image: { source: 'data' in image ? image.data : image.url } });
+        },
+        log,
+      }, text, images);
     },
     stop: () => bot.shutdown(),
   };
