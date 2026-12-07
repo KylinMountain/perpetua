@@ -1014,6 +1014,43 @@ test('an observation with nothing new still closes a ticket whose PR merged whil
   assert.equal(job(state.storage, work.reportId).state, 'done');
 });
 
+test('an observed merge can finish a blocked ticket after a confirmed exit without a hand-back', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  const db = state.storage.db;
+  // Persist the same state as an agent that exited without returning its final account.
+  db.prepare("UPDATE engineering_delivery SET state='blocked',exit_confirmed=0 WHERE report_id=?").run(work.reportId);
+  db.prepare("UPDATE engineering_delivery_attempts SET state='unknown' WHERE report_id=?").run(work.reportId);
+  const merge = pr(67, { title: key + ' delivery', state: 'merged', mergedAt: state.at + 1 });
+  delivery.observePullRequests('demo', [merge]);
+  assert.equal(job(state.storage, work.reportId).state, 'blocked', 'the process may still be alive');
+
+  db.prepare("UPDATE engineering_delivery SET exit_confirmed=1,pending_notes=? WHERE report_id=?")
+    .run(JSON.stringify(['等下一轮处理']), work.reportId);
+  delivery.observePullRequests('demo', [merge]);
+  assert.equal(job(state.storage, work.reportId).state, 'blocked', 'pending owner notes still need delivery');
+
+  db.prepare('UPDATE engineering_delivery SET pending_notes=NULL WHERE report_id=?').run(work.reportId);
+  delivery.observePullRequests('demo', [merge], new Map());
+  assert.equal(job(state.storage, work.reportId).state, 'blocked', 'the attempt must be eligible before the poll starts');
+  const watcher = new TicketPullRequestWatcher(db, 'owner', delivery, async () => JSON.stringify([{
+    number: merge.number, title: merge.title, headRefName: merge.headBranch, state: 'MERGED',
+    mergedAt: new Date(merge.mergedAt).toISOString(), url: merge.url,
+  }]), () => state.at);
+  await watcher.next();
+  const row = job(state.storage, work.reportId);
+  assert.deepEqual([row.state, row.closed_by], ['done', 'pull_request']);
+  assert.equal(delivery.board({}).find(card => card.key === key).status, 'done');
+});
+
+test('an earlier merge does not settle a blocked later attempt without a hand-back', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  const db = state.storage.db;
+  db.prepare("UPDATE engineering_delivery SET state='blocked',exit_confirmed=1 WHERE report_id=?").run(work.reportId);
+  db.prepare("UPDATE engineering_delivery_attempts SET state='unknown' WHERE report_id=?").run(work.reportId);
+  delivery.observePullRequests('demo', [pr(66, { title: key + ' delivery', state: 'merged', mergedAt: state.at - 1 })]);
+  assert.equal(job(state.storage, work.reportId).state, 'blocked');
+});
+
 test('a PR first seen after a reopen that ended before it belongs to the earlier round', async t => {
   const { state, delivery, work, key } = await inReview(t);
   assert.ok(delivery.close({ reportId: key }));

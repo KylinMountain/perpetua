@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { dshObserveTurn } from './dsh-desktop.js';
 import { id } from './domain.js';
 import { TicketIndex } from './tickets.js';
-import { linkedKey, type PullRequest } from './ticket-pull-requests.js';
+import { linkedKey, ticketReadyForSettlement, ticketSettlementAttempt, type PullRequest } from './ticket-pull-requests.js';
 import { ticketBoard } from './ticket-board.js';
 import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
@@ -670,9 +670,9 @@ export class EngineeringDelivery {
   }
 
   /** What `gh` listed for a project: PRs naming one of its tickets are linked, linked ones are observed, then the
-   * project's tickets waiting for a look are checked for auto-Done. Settling waits for this observation, so a PR the
+   * project's finished attempts are checked for auto-Done. Settling waits for this observation, so a PR the
    * agent opened just before handing back is seen first. A PR closed unmerged with nothing replacing it is put to the 老板. */
-  observePullRequests(projectId: string, pulls: PullRequest[], reviewsAtStart?: ReadonlyMap<string, number>) {
+  observePullRequests(projectId: string, pulls: PullRequest[], attemptsAtStart?: ReadonlyMap<string, number>) {
     return this.governance.departmentTransaction(() => {
       const closed: Array<{ key: string; generation: number; pull: PullRequest; transition: string }> = [];
       let linked = 0, changed = 0;
@@ -707,11 +707,11 @@ export class EngineeringDelivery {
         if (pull.state === 'closed') closed.push({ key: ticket.key, generation, pull, transition: 'first' });
       }
       for (const { key, generation, pull, transition } of closed) this.reportClosedPullRequest(key, generation, pull, transition);
-      const waiting = this.db.prepare(`SELECT ticket_key,attempt FROM engineering_delivery WHERE owner_id=? AND project_id=? AND state='in_review'
-        AND ticket_key IS NOT NULL`).all(this.owner, projectId);
+      const waiting = this.db.prepare(`SELECT j.ticket_key,j.attempt FROM engineering_delivery j ${ticketSettlementAttempt}
+        WHERE j.owner_id=? AND j.project_id=? AND j.ticket_key IS NOT NULL AND ${ticketReadyForSettlement}`).all(this.owner, projectId);
       for (const row of waiting) {
         const key = String(row.ticket_key);
-        if (!reviewsAtStart || reviewsAtStart.get(key) === Number(row.attempt)) this.settleTicket(key);
+        if (!attemptsAtStart || attemptsAtStart.get(key) === Number(row.attempt)) this.settleTicket(key, true);
       }
       return { linked, changed };
     });
@@ -743,22 +743,25 @@ export class EngineeringDelivery {
         state: row.state as PullRequest['state'], mergedAt: row.mergedAt === null ? null : Number(row.mergedAt), current: Boolean(row.current) }));
   }
 
-  // Auto-Done (docs/adr/003-tickets.md §7): one conditional update. It holds only while the work waits for a look, no
-  // words of his wait for a next attempt, he did not say "先别收尾", every PR of this generation has an outcome and at
-  // least one merged. A revision committed first makes it fail; a revision after it reopens the ticket.
-  private settleTicket(key: string) {
+  // A confirmed exit without a hand-back can use a fresh PR observation as delivery evidence.
+  // An earlier merge cannot establish delivery for that later attempt.
+  private settleTicket(key: string, observed = false) {
     return this.governance.departmentTransaction(() => {
-      const job = this.db.prepare(`SELECT j.* FROM engineering_delivery j JOIN tickets t ON t.owner_id=j.owner_id AND t.key=j.ticket_key
-        WHERE j.owner_id=? AND j.ticket_key=? AND j.state='in_review'`).get(this.owner, key) as Job | undefined;
+      const job = this.db.prepare(`SELECT j.*,a.started_at AS started_at FROM engineering_delivery j ${ticketSettlementAttempt}
+        WHERE j.owner_id=? AND j.ticket_key=? AND (j.state='in_review' OR (? AND ${ticketReadyForSettlement}))`)
+        .get(this.owner, key, Number(observed)) as (Job & { started_at: number | null }) | undefined;
       if (!job || this.controllers.has(job.report_id) || !this.engineeringProject(job.project_id)) return false;
+      const mergedSince = job.state === 'blocked' ? job.started_at : null;
       const done = this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,relayed_at=NULL,
-        closed_by='pull_request' WHERE owner_id=? AND ticket_key=? AND state='in_review' AND pending_notes IS NULL AND cancel_requested_at IS NULL
+        closed_by='pull_request' WHERE owner_id=? AND ticket_key=? AND state=? AND attempt=? AND pending_notes IS NULL AND cancel_requested_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM tickets t WHERE t.owner_id=? AND t.key=? AND t.keep_open_generation=t.generation)
         AND EXISTS (SELECT 1 FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
-          WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation AND p.excluded_at IS NULL AND p.observed_state='merged')
+          WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation AND p.excluded_at IS NULL AND p.observed_state='merged'
+          AND (? IS NULL OR p.merged_at>=?))
         AND NOT EXISTS (SELECT 1 FROM ticket_pull_requests p JOIN tickets t ON t.owner_id=p.owner_id AND t.key=p.ticket_key
           WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation AND p.excluded_at IS NULL AND p.observed_state='open')`)
-        .run(this.now(), this.owner, key, this.owner, key, this.owner, key, this.owner, key).changes > 0;
+        .run(this.now(), this.owner, key, job.state, job.attempt, this.owner, key, this.owner, key, mergedSince, mergedSince,
+          this.owner, key).changes > 0;
       if (!done) return false;
       const merged = this.pullRequests(key).filter(pull => pull.current && pull.state === 'merged').map(pull => '#' + pull.number).join('、');
       const receipt = this.governance.reportFromDepartment(this.owner, { reportId: receiptId('merged', job), projectId: job.project_id,
