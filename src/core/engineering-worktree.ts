@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { lstat, mkdir, realpath } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 
 const exec = promisify(execFile);
 async function git(root: string, args: string[]) {
@@ -28,10 +28,6 @@ export async function defaultBranch(root: string) {
   }
 }
 
-export async function currentBranch(root: string) {
-  return await git(root, ['symbolic-ref','--short','-q','HEAD']).catch(() => '') || undefined;
-}
-
 // The top of the checkout a directory belongs to, when it is a linked worktree of `root` rather than `root` itself.
 export async function linkedCheckout(root: string, path: string) {
   const [top, common] = await Promise.all([git(path, ['rev-parse','--show-toplevel']), git(path, ['rev-parse','--path-format=absolute','--git-common-dir'])])
@@ -40,12 +36,6 @@ export async function linkedCheckout(root: string, path: string) {
   if (!top || !common || common !== rootCommon) return;
   const real = await realpath(top);
   return real === await realpath(root) ? undefined : real;
-}
-
-// Files the Owner (or another agent) has changed in the checkout and not committed yet. undefined: not a Git checkout.
-export async function uncommittedFiles(root: string) {
-  const status = await git(root, ['status','--porcelain','--untracked-files=normal']).catch(() => undefined);
-  return status === undefined ? undefined : status.split('\n').filter(Boolean).length;
 }
 
 // Recover a previously allocated worktree only when Git still associates it with this repository.
@@ -61,6 +51,29 @@ export async function prepareWorktree(root: string, path: string, base: string, 
   const registered = (await git(root,['worktree','list','--porcelain','-z'])).split('\0').includes('worktree ' + canonical);
   if (!registered || resolve(await git(path,['rev-parse','--show-toplevel'])) !== canonical) throw new Error('工作区不属于原项目');
   return canonical;
+}
+
+export async function prepareTicketWorkspace(root: string, key: string, base: string | undefined, allowCreate: boolean, branch?: string) {
+  if (!/^[A-Z]{2,5}-\d{5,}$/.test(key)) throw new Error('工单工作区的编号无效');
+  const parent = join(root, 'worktrees'), path = join(parent, key);
+  if (allowCreate) await mkdir(parent, { recursive: true, mode: 0o700 });
+  if (!(await lstat(parent)).isDirectory() || await realpath(parent) !== parent)
+    throw new Error('工单工作区的父目录已被替换');
+  if (base) {
+    // Keep local worktrees out of the primary checkout's status and commits.
+    // Respect any existing project ignore file and refuse to allocate an unignored worktree.
+    if (allowCreate) {
+      await writeFile(join(parent, '.gitignore'), '*\n', { flag: 'wx', mode: 0o600 })
+        .catch(error => { if (error.code !== 'EEXIST') throw error; });
+      if (!await git(root, ['check-ignore','--',path + '/']).catch(() => ''))
+        throw new Error('项目未忽略工单工作区，请检查 worktrees/ 的 Git 忽略规则');
+    }
+    return prepareWorktree(root, path, base, allowCreate, branch);
+  }
+  if (allowCreate) await mkdir(path, { recursive: true, mode: 0o700 });
+  if (!(await lstat(path)).isDirectory() || await realpath(path) !== path)
+    throw new Error('工单工作区路径已被替换');
+  return path;
 }
 
 export async function engineeringArtifact(root: string, base: string) {

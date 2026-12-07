@@ -32,7 +32,8 @@ async function fixture(t) {
         turn.started?.();
         state.lastRun = { prompt, kind: agent.kind, started: turn.started };
         state.calls++;
-        if (workspace !== repo) assert.ok(workspace.startsWith(realpathSync(path) + '.worktrees/'));
+        if (workspace !== repo) assert.ok(workspace.startsWith(join(realpathSync(repo), 'worktrees') + '/')
+          || workspace.startsWith(realpathSync(path) + '.worktrees/'));
         state.turns.push({ agent, prompt, turn });
         record('{"type":"turn.completed","usage":{"input_tokens":17,"output_tokens":8}}');
         return state.agent(workspace, { agent, prompt, signal, turn });
@@ -503,7 +504,7 @@ test('the engineering patrol leaves projects with a human decision or worker rec
   assert.equal((await patrol.patrol('2026-12-07')).stalled,1);
 });
 
-test('secretary work follows the session it continues, and new work only shares a clean default branch', async t => {
+test('new secretary work uses a ticket checkout and preserves explicit legacy placement', async t => {
   const { repo, state, delivery } = await fixture(t);
   const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' }).trim();
   git('add', '-A');
@@ -517,19 +518,20 @@ test('secretary work follows the session it continues, and new work only shares 
   const summary = id => state.storage.db.prepare('SELECT body FROM department_reports WHERE report_id=?').get(id).body;
   assert.deepEqual(await delivery.dispatch({ projectId: 'missing', goal: 'x', session: { mode: 'new' } }), { status: 'denied', reason: 'project_not_active' });
 
-  // Clean, on the default branch, nobody in it: new work happens in the project itself.
+  // Even a clean default branch gets an independent ticket checkout.
   const first = await delivery.dispatch({ projectId: 'demo', goal: '把登录修完', session: { mode: 'new', tool: 'codex' } });
   assert.equal((await delivery.dispatch({ projectId: 'demo', goal: '把登录修完', session: { mode: 'new' } })).status, 'duplicate');
-  assert.match(summary(first.reportId), new RegExp('主目录干净，在 ' + main + ' 上，没人在用，在项目目录里新开 Codex 会话'));
+  assert.match(summary(first.reportId), new RegExp('从 ' + main + ' 开独立工作区'));
   state.agent = async workspace => {
-    assert.equal(workspace, repo);
-    await writeFile(join(repo, 'value.mjs'), 'export default 1;');
+    assert.equal(workspace, join(realpathSync(repo), 'worktrees', first.ticketKey));
     return '改好了。';
   };
   assert.equal(await delivery.next(), true);
-  assert.equal(job(state.storage, first.reportId).worktree, null);
+  assert.equal(job(state.storage, first.reportId).worktree, join(realpathSync(repo), 'worktrees', first.ticketKey));
+  assert.equal(git('status', '--porcelain'), '', 'local worktrees are ignored by the primary checkout');
 
-  // value.mjs is now uncommitted. Work the secretary ties to the session in the project directory continues there anyway.
+  // An explicitly selected old session in the main checkout can continue there.
+  await writeFile(join(repo, 'value.mjs'), 'export default 1;');
   const related = await delivery.dispatch({ projectId: 'demo', goal: '登录再加个记住我', session: { mode: 'resume', tool: 'codex', sessionId: 'login' } });
   assert.match(summary(related.reportId), /接着会话 login 做，它就在主目录里，在项目目录里续接 Codex 会话 login/);
   state.agent = async workspace => { assert.equal(workspace, repo); return '加好了。'; };
@@ -539,7 +541,7 @@ test('secretary work follows the session it continues, and new work only shares 
   // Unrelated new work does not land on top of those changes: its own worktree, cut from the default branch.
   const isolated = await delivery.dispatch({ projectId: 'demo', goal: 'Write a README', session: { mode: 'new', tool: 'codex' } });
   assert.equal(isolated.branch, isolated.ticketKey + '-write-a-readme', 'the worktree branch starts with the ticket key');
-  assert.match(summary(isolated.reportId), new RegExp('主目录有 1 个文件没提交，是别的事，从 ' + main + ' 开独立工作区，分支 ' + isolated.ticketKey + '-write-a-readme，新开 Codex 会话'));
+  assert.match(summary(isolated.reportId), new RegExp('从 ' + main + ' 开独立工作区，分支 ' + isolated.ticketKey + '-write-a-readme，新开 Codex 会话'));
   let used;
   state.agent = async (workspace, { prompt }) => { used = workspace;
     assert.match(prompt, new RegExp('工单号是 ' + isolated.ticketKey + '。新开的分支名以「' + isolated.ticketKey + '-」开头'));
@@ -553,20 +555,20 @@ test('secretary work follows the session it continues, and new work only shares 
   assert.equal(await readFile(join(repo, 'value.mjs'), 'utf8'), 'export default 1;', "the project's uncommitted change is untouched");
   await assert.rejects(readFile(join(repo, 'README.md')), 'the work stays on its branch');
 
-  // A session that works in that worktree is continued there.
+  // A different ticket may not reuse another ticket's worktree or native session.
   state.workspaces[0].sessions.push({ tool: 'claude', sessionId: 'readme', title: 'README', lastActiveAt: minutes(20), path: used });
   const followUp = await delivery.dispatch({ projectId: 'demo', goal: 'README 加安装说明', session: { mode: 'resume', tool: 'claude', sessionId: 'readme' } });
-  assert.match(summary(followUp.reportId), /它在独立工作区 .* 里，就在那里接着做，续接 Claude Code 会话 readme/);
-  state.agent = async workspace => { assert.equal(workspace, used); return '加好了。'; };
+  assert.match(summary(followUp.reportId), /开独立工作区/);
+  state.agent = async workspace => { assert.equal(workspace, join(realpathSync(repo), 'worktrees', followUp.ticketKey)); return '加好了。'; };
   assert.equal(await delivery.next(), true);
-  assert.deepEqual([state.turns[3].agent.kind, state.turns[3].turn.sessionId], ['claude', 'readme']);
+  assert.deepEqual([state.turns[3].agent.kind, state.turns[3].turn.sessionId], ['claude', null]);
 
   // A clean project directory on another branch is busy with something else too.
   git('add', '-A');
   git('commit', '-qm', 'value');
   git('checkout', '-qb', 'feature');
   const offBranch = await delivery.dispatch({ projectId: 'demo', goal: '改文案', session: { mode: 'new' } });
-  assert.match(summary(offBranch.reportId), new RegExp('主目录在分支 feature 上做别的事，从 ' + main + ' 开独立工作区'));
+  assert.match(summary(offBranch.reportId), new RegExp('从 ' + main + ' 开独立工作区'));
 
   // Asked for explicitly, the project directory is used; a session that has gone starts anew.
   const forced = await delivery.dispatch({ projectId: 'demo', goal: '写测试', session: { mode: 'resume', tool: 'codex', sessionId: 'gone' }, workspace: 'main' });
@@ -580,7 +582,7 @@ test('a session that was active minutes ago keeps secretary work out of the proj
   state.workspaces = [discovered(repo, [{ tool: 'claude', sessionId: 'live', title: '正在改', lastActiveAt: state.at - 3 * 60_000, path: repo }])];
   const queued = await delivery.dispatch({ projectId: 'demo', goal: '加个开关', session: { mode: 'new', tool: 'claude' } });
   assert.match(state.storage.db.prepare('SELECT body FROM department_reports WHERE report_id=?').get(queued.reportId).body,
-    /3 分钟前主目录还有 Claude Code 会话在动，从 \S+ 开独立工作区/);
+    /从 \S+ 开独立工作区/);
   // Two pieces of work in their own worktrees do not wait for each other.
   const second = await delivery.dispatch({ projectId: 'demo', goal: '改文案', session: { mode: 'new' }, workspace: 'worktree' });
   assert.ok(second.branch);
@@ -613,11 +615,11 @@ test('finished work waits for the 老板 to look; a revision continues in its ow
   assert.equal(latest(first.reportId).kind, 'review');
   assert.equal(await delivery.next(), false, 'nothing is retried or checked');
 
-  // Work waiting for a look does not occupy the project: new work still shares the clean main checkout.
+  // Work waiting for a look does not prevent another ticket from getting its own checkout.
   assert.equal(delivery.pending('demo'), false);
   const second = await delivery.dispatch({ projectId: 'demo', goal: '改文案', session: { mode: 'new' } });
-  assert.equal(second.branch, null);
-  assert.match(second.where, /在项目目录里/);
+  assert.ok(second.branch.startsWith(second.ticketKey));
+  assert.match(second.where, /开独立工作区/);
   assert.ok(delivery.cancel({ reportId: second.reportId, attempt: 1 }));
   assert.equal(delivery.close({ reportId: second.reportId }), false, 'a cancelled job cannot be closed');
 
@@ -636,6 +638,9 @@ test('finished work waits for the 老板 to look; a revision continues in its ow
   assert.equal(await delivery.next(), true);
   row = job(state.storage, first.reportId);
   assert.deepEqual([row.state, row.attempt, row.attempt_count, row.pending_notes], ['in_review', 2, 2, null], 'words the attempt had are settled');
+  assert.deepEqual(delivery.ticketDetail(first.ticketKey).sessions, [
+    { backend:'codex',ticketKey:first.ticketKey,nativeSessionId:'sess-login',cwd:row.worktree,state:'done',startedAt:state.at },
+  ], 'older attempt records preserve the original cwd and deduplicate a resumed session without a registry');
   assert.equal(state.storage.db.prepare('SELECT owner_notes FROM engineering_delivery_attempts WHERE report_id=? AND attempt=2').get(first.reportId).owner_notes,
     JSON.stringify(['再来']));
   assert.match(row.detail, /记住我加好了。/);
@@ -823,7 +828,7 @@ test('Backlog never starts an agent or occupies the project; start moves it to T
   assert.equal(await delivery.next(), false, 'Backlog never starts an agent');
   assert.equal(delivery.pending('demo'), false);
   const other = await delivery.dispatch({ projectId: 'demo', goal: '修个错字', session: { mode: 'new' } });
-  assert.equal(other.branch, null, 'Backlog does not push new work out of the main checkout');
+  assert.ok(other.branch.startsWith(other.ticketKey), 'Backlog does not interfere with the new ticket checkout');
   assert.ok(delivery.park({ reportId: other.reportId }), 'work not started yet can be parked');
   assert.equal(delivery.park({ reportId: other.reportId }), false);
   assert.equal(delivery.start({ reportId: 'missing' }), false);
