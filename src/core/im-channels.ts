@@ -1,13 +1,19 @@
 import { randomInt } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { SecretaryImage } from './secretary-agent.js';
 
 /** One message the 老板 sent the bot. Pictures are fetched only for messages from him. */
 export type ImInbound = { id: string; userId: string; text: string; images: () => Promise<SecretaryImage[]> };
-export type ImConnection = { send(text: string): Promise<void>; stop(): Promise<void> };
+/** A picture to send out. The name is what the 老板 sees when it cannot be sent. */
+export type ImOutboundImage =
+  | { name: string; mime: string; data: Buffer }
+  | { name: string; mime: string; url: string };
+/** Implementations must tell the 老板 about a picture they could not send instead of throwing it away. */
+export type ImConnection = { send(text: string, images?: readonly ImOutboundImage[]): Promise<void>; stop(): Promise<void> };
 export type FeishuCredentials = { appId: string; appSecret: string; domain: 'feishu' | 'lark'; ownerOpenId: string };
 /** An app he created himself in the Feishu developer console. */
 export const feishuAppRequest = z.strictObject({ appId: z.string().trim().min(1).max(200), appSecret: z.string().trim().min(1).max(500),
@@ -27,6 +33,8 @@ export type ImChannelsConfig = {
   now?: () => number;
   /** How long to wait before reconnecting after each failed attempt; the last delay repeats. */
   connectRetryMs?: readonly number[];
+  /** Folder that relative picture paths in a reply are resolved from. Defaults to the daemon's working directory. */
+  imageBase?: () => string;
 };
 
 // `notice` is the last brief that existed at binding; `sentNotices` the briefs sent since. A brief can be accepted out
@@ -61,6 +69,32 @@ export function secretaryImage(data: Buffer): SecretaryImage | undefined {
   const mime = imageMime(data);
   return mime && data.length > 0 && data.length <= maxImageBytes ? { mime, data } : undefined;
 }
+
+// Feishu's upload API accepts these formats, at most 10 MB (open.feishu.cn/document/server-docs/im-v1/image/create).
+// TIFF and HEIC are converted to JPG by Feishu; sending them is still allowed.
+const maxOutboundImageBytes = 10 * 1024 * 1024;
+// Feishu sends one picture per message and asks bots to stay under 5 messages/s per person; a reply carries at most
+// four, matching what the inbound path accepts.
+const maxOutboundImages = 4;
+export function outboundImageMime(data: Buffer): string | undefined {
+  const known = imageMime(data);
+  if (known) return known;
+  if (data[0] === 0x42 && data[1] === 0x4d) return 'image/bmp';
+  if ((data[0] === 0x49 && data[1] === 0x49 && data[2] === 0x2a && data[3] === 0x00)
+    || (data[0] === 0x4d && data[1] === 0x4d && data[2] === 0x00 && data[3] === 0x2a)) return 'image/tiff';
+  if (data[0] === 0x00 && data[1] === 0x00 && data[2] === 0x01 && data[3] === 0x00) return 'image/x-icon';
+  if (data.subarray(4, 8).toString('latin1') === 'ftyp'
+    && ['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(data.subarray(8, 12).toString('latin1'))) return 'image/heic';
+  return undefined;
+}
+
+// A markdown picture in a reply. The angle-bracket form carries paths with spaces; the plain form is the usual case.
+const markdownImage = /!\[([^\]]*)\]\(\s*(?:<([^>\n]+)>|([^\s)]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
+const dataImage = (source: string): Buffer | undefined => {
+  const match = /^data:[^;,]*?(;base64)?,(.*)$/s.exec(source);
+  if (!match) return undefined;
+  try { return match[1] ? Buffer.from(match[2]!, 'base64') : Buffer.from(decodeURIComponent(match[2]!), 'utf8'); } catch { return undefined; }
+};
 
 const stderrLog: ImLog = (level, message) => { process.stderr.write(`[feishu ${level}] ${message}\n`); };
 
@@ -289,6 +323,60 @@ export class ImChannels {
     try { this.config.say(text, id, images); } catch (error) { this.log('error', `secretary refused message: ${(error as Error).message}`); }
   }
 
+  private imageBase() {
+    try { return this.config.imageBase?.() ?? process.cwd(); } catch { return process.cwd(); }
+  }
+
+  private async readOutboundImage(source: string, name: string): Promise<ImOutboundImage | string> {
+    if (/^https?:\/\//i.test(source)) {
+      try { return { name, mime: 'image/*', url: new URL(source).toString() }; }
+      catch { return `${name}：图片链接不对`; }
+    }
+    let data: Buffer | undefined;
+    try {
+      if (source.startsWith('data:')) data = dataImage(source);
+      else {
+        const path = source.startsWith('file:') ? fileURLToPath(source) : resolve(this.imageBase(), source);
+        data = await readFile(path);
+      }
+    } catch (error) {
+      const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
+      return `${name}：${missing ? '找不到这张图' : '读不出来（' + (error as Error).message.slice(0, 120) + '）'}`;
+    }
+    if (!data) return `${name}：data: 图片内容读不出来`;
+    const mime = outboundImageMime(data);
+    if (!mime) return `${name}：不是飞书支持的图片格式（支持 JPG、PNG、WEBP、GIF、BMP、ICO、TIFF、HEIC）`;
+    if (!data.length) return `${name}：图片是空文件`;
+    if (data.length > maxOutboundImageBytes) return `${name}：图片 ${(data.length / 1048576).toFixed(1)} MB，超过飞书 10 MB 上限`;
+    return { name, mime, data };
+  }
+
+  /**
+   * Turns pictures a reply names in markdown into uploadable images. A picture that cannot be sent is replaced by a
+   * line the 老板 sees, so a broken path or a file over Feishu's limit never disappears silently.
+   */
+  private async outbound(text: string): Promise<{ text: string; images: ImOutboundImage[]; problems: string[] }> {
+    const links = [...text.matchAll(markdownImage)];
+    if (!links.length) return { text, images: [], problems: [] };
+    const images: ImOutboundImage[] = [], problems: string[] = [];
+    let rest = '', last = 0, seen = 0;
+    for (const link of links) {
+      rest += text.slice(last, link.index);
+      last = link.index! + link[0].length;
+      seen++;
+      const alt = link[1]?.trim() ?? '';
+      const source = (link[2] ?? link[3] ?? '').trim();
+      const name = alt || basename(source) || '图片';
+      if (seen > maxOutboundImages) { problems.push(`${name}：一次最多发 ${maxOutboundImages} 张图`); continue; }
+      const image = await this.readOutboundImage(source, name);
+      if (typeof image === 'string') problems.push(image); else images.push(image);
+    }
+    rest += text.slice(last);
+    const lines = [rest.replace(/\n{3,}/g, '\n\n').trim(),
+      problems.length ? `图片没发出去：\n${problems.map(problem => '- ' + problem).join('\n')}` : ''].filter(Boolean);
+    return { text: lines.join('\n\n'), images, problems };
+  }
+
   /** Runtime observer: sends the next thing the 老板 should see on his phone. Never throws. */
   async deliverNext(): Promise<boolean> {
     try {
@@ -297,7 +385,8 @@ export class ImChannels {
       const next = this.nextOutbound(settings);
       if (!next) return false;
       try {
-        if (next.text) await this.connection.send(next.text);
+        const outbound = await this.outbound(next.text);
+        if (outbound.text || outbound.images.length) await this.connection.send(outbound.text, outbound.images);
       } catch (error) {
         this.retryAt = this.now() + retryDelays[Math.min(this.failures, retryDelays.length - 1)];
         this.failures++;
@@ -351,9 +440,11 @@ async function registerFeishu(input: { onQRCode: (url: string, expiresInSeconds:
 
 type ResourceDescriptor = { type: string; fileKey: string };
 type DownloadChannel = { downloadResource(messageId: string, fileKey: string, type: 'image' | 'file'): Promise<Buffer> };
+// The channel uploads the buffer through im/v1/images first and then posts a message with the returned image_key.
+type SendChannel = DownloadChannel & { send(to: string, input: { image: { source: Buffer | string } }): Promise<unknown> };
 
 /** Feishu through Chat SDK: the official Lark adapter over a long connection, so no public address is needed. */
-async function connectFeishu(credentials: FeishuCredentials, receive: (message: ImInbound) => Promise<void>, log: ImLog): Promise<ImConnection> {
+export async function connectFeishu(credentials: FeishuCredentials, receive: (message: ImInbound) => Promise<void>, log: ImLog): Promise<ImConnection> {
   const [{ Chat }, { createLarkAdapter }, { createMemoryState }] = await Promise.all([
     import('chat'), import('@larksuite/vercel-chat-adapter'), import('@chat-adapter/state-memory')]);
   // Library logs go to stderr: the desktop reads the daemon's stdout as its own protocol.
@@ -366,7 +457,7 @@ async function connectFeishu(credentials: FeishuCredentials, receive: (message: 
   const bot = new Chat({ userName: 'perpetua', adapters: { lark }, state: createMemoryState(), logger: logger('chat'), onLockConflict: 'force' });
   const images = async (raw: unknown): Promise<SecretaryImage[]> => {
     const message = raw as { messageId?: string; resources?: ResourceDescriptor[] } | undefined;
-    const channel = lark._getChannel() as unknown as DownloadChannel | null;
+    const channel = lark._getChannel() as unknown as SendChannel | null;
     if (!channel || !message?.messageId) return [];
     const found: SecretaryImage[] = [];
     for (const resource of (message.resources ?? []).filter(item => item.type === 'image').slice(0, 4)) {
@@ -383,7 +474,23 @@ async function connectFeishu(credentials: FeishuCredentials, receive: (message: 
   bot.onNewMention(handle);
   await bot.initialize();
   return {
-    send: async text => { await lark.postMessage(await lark.openDM(credentials.ownerOpenId), { markdown: text }); },
+    send: async (text, images = []) => {
+      const thread = await lark.openDM(credentials.ownerOpenId);
+      if (text) await lark.postMessage(thread, { markdown: text });
+      if (!images.length) return;
+      const channel = lark._getChannel() as unknown as SendChannel | null;
+      if (!channel) throw new Error('飞书连接还没有准备好，图片没有发出去');
+      const to = lark.decodeThreadId(thread).chatId;
+      const failed: string[] = [];
+      for (const image of images) {
+        try { await channel.send(to, { image: { source: 'data' in image ? image.data : image.url } }); }
+        catch (error) { failed.push(`${image.name}：${(error as Error).message.slice(0, 200)}`); log('warn', `image send failed: ${(error as Error).message}`); }
+      }
+      if (!failed.length) return;
+      // A picture that failed is announced in words; if even that cannot be sent, the log is the only place left.
+      await lark.postMessage(thread, { markdown: `图片没发出去：\n${failed.map(item => '- ' + item).join('\n')}` })
+        .catch((error: Error) => log('warn', `image failure notice not sent: ${error.message}`));
+    },
     stop: () => bot.shutdown(),
   };
 }
