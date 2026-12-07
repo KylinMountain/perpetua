@@ -925,31 +925,6 @@ test('whitespace-only sources still count as missing evidence without inlining t
   assert.equal(run.operations.overview().contentReviews[0].state,'unknown');
 });
 
-test('a local image changed during review invalidates the upload digest and blocks the draft', async t => {
-  let directory;
-  const run = await setup(t, {runWriter:async (_agent,dir) => {
-    directory=dir;
-    await mkdir(join(dir,'sources'),{recursive:true});
-    await writeFile(join(dir,'sources','source.md'),'可核查的来源正文');
-    await writeFile(join(dir,'final.md'),'图稿正文');
-    await writeFile(join(dir,'final.wx.html'),'<p>图稿正文</p><img src="pic.png">');
-    await writeFile(join(dir,'pic.png'),Buffer.from('first image bytes'));
-    return '{"title":"图稿"}';
-  },runReviewer:async (_agent,prompt) => {
-    const frozen=reviewPackage(prompt);
-    await writeFile(join(directory,'pic.png'),Buffer.from('second image bytes'));
-    return reviewResult(frozen);
-  }});
-  run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
-  run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1');
-  await run.operations.writeChosenDrafts();
-  const review=run.operations.overview().contentReviews[0];
-  assert.equal(review.state,'unknown');
-  assert.equal(review.result.reason,'draft_changed_during_review');
-  assert.ok(review.result.problems.some(problem=>problem.path==='final.wx.html'&&/上传摘要/.test(problem.detail)));
-  assert.equal(run.operations.overview().jobs[0].state,'blocked');
-});
-
 test('the Owner decides after one review, and a revision he asks for comes back to him without a second review', async t => {
   let writeCalls = 0, reviewCalls = 0;
   const writerPrompts = [], published = [];

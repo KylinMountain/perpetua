@@ -169,6 +169,7 @@ test('a source package over 1MB is reviewed from paths and completes without cop
   assert.ok(frozen.sources.reduce((sum,source)=>sum+source.size,0)>1_200_000,'the referenced sources alone are over 1MB');
   assert.ok(frozen.sources.every(source=>source.text===undefined),'source bodies stay on disk');
   assert.match(calls.reviews[0],new RegExp(frozen.sources.find(source=>source.path==='sources/page-1.html').absolutePath.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
+  assert.match(calls.reviews[0],/只读，不许改稿，只给意见/);
   assert.ok(Buffer.byteLength(calls.reviews[0])<20_000,'the prompt carries a reference list, not 1.2MB of source text');
 });
 

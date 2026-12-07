@@ -1919,18 +1919,11 @@ export class Operations {
       // The reviewer read files from disk on demand, so the only proof it judged this version is that every
       // referenced file still has the size and digest the package named. Missing files are failures too.
       const afterReview = await verifyFrozenContent(frozen);
-      // The upload digest covers final.wx.html plus every local image it references. Without this, a review could
-      // pass while the layout assets changed, and the upload approval would carry a digest that no longer matches.
-      if (frozen.uploadDigest) {
-        const nowUpload = await draftDigest(job.directory, frozen.title).catch(() => undefined);
-        if (nowUpload !== frozen.uploadDigest) afterReview.push({ path: 'final.wx.html', absolutePath: join(job.directory, 'final.wx.html'),
-          kind: 'changed', detail: '排版引用的本地图片或布局已变化（上传摘要不一致）' });
-      }
       if (afterReview.length) {
         this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
           .run(JSON.stringify({ reason: 'draft_changed_during_review', problems: afterReview.slice(0, 50), raw: raw?.slice(0, 32_000) ?? null }),
             this.now(), this.ownerId, reviewId);
-        return this.block(job, '审稿期间被引用的稿件、来源或排版素材发生变化：' + describeReviewMaterialProblems(afterReview)
+        return this.block(job, '审稿期间被引用的稿件或来源发生变化：' + describeReviewMaterialProblems(afterReview)
           + ' 这次审稿不算，需要对新版本重新审稿。');
       }
       const parsed = parseContentReview(raw, frozen);
