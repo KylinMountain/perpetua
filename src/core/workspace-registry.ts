@@ -827,7 +827,15 @@ export class WorkspaceRegistry {
         const current=this.sessionScope(input),row=this.sessionRow(String(oldUse.session_ref))!;
         const previousGuard=row.context_snapshot?JSON.parse(String(row.context_snapshot)).guardDigest:null;
         const blocked=this.blockingUse(input,input.operationId); if (blocked) return this.waiting(blocked);
-        if (row.context_digest!==input.contextDigest || previousGuard!==current.guardDigest) {
+        if (row.context_digest!==input.contextDigest && this.compatibleSecretaryContext(row,input,current.guardDigest)) {
+          return this.transaction(()=>{
+            this.db.prepare('UPDATE workspace_sessions SET context_digest=?,context_snapshot=? WHERE owner_id=? AND id=?')
+              .run(input.contextDigest,JSON.stringify({guardDigest:current.guardDigest,provided:input.contextSnapshot ?? null}),this.ownerId,row.id as string);
+            this.db.prepare("UPDATE workspace_session_uses SET payload=?,payload_digest=? WHERE owner_id=? AND operation_id=? AND state='prepared'")
+              .run(stable(input),payloadDigest,this.ownerId,input.operationId);
+            return {status:'ready' as const,session:this.session(String(row.id))!,shouldStart:true as const};
+          });
+        } else if (row.context_digest!==input.contextDigest || previousGuard!==current.guardDigest) {
           return this.transaction(()=>{
             const fresh=this.createSession(input,current,String(row.id),'context_changed_before_launch');
             this.db.prepare("UPDATE workspace_sessions SET availability='unavailable',reason='context_replaced',updated_at=? WHERE owner_id=? AND id=?")
@@ -854,6 +862,13 @@ export class WorkspaceRegistry {
         if (legacy && candidate) this.db.prepare('UPDATE workspace_sessions SET context_digest=?,context_snapshot=? WHERE owner_id=? AND id=?')
           .run(input.contextDigest,JSON.stringify({guardDigest:current.guardDigest,provided:input.contextSnapshot ?? null}),this.ownerId,candidate.id as string);
         if (legacy && candidate) candidate=this.sessionRow(String(candidate.id));
+        // Older secretary snapshots included every project's changing version. Preserve the existing native
+        // conversation when only that obsolete part changed; identity, memories and the registry guard still match.
+        if (candidate && candidate.context_digest!==input.contextDigest && this.compatibleSecretaryContext(candidate,input,current.guardDigest)) {
+          this.db.prepare('UPDATE workspace_sessions SET context_digest=?,context_snapshot=? WHERE owner_id=? AND id=?')
+            .run(input.contextDigest,JSON.stringify({guardDigest:current.guardDigest,provided:input.contextSnapshot ?? null}),this.ownerId,candidate.id as string);
+          candidate=this.sessionRow(String(candidate.id));
+        }
         const previousGuard=candidate?.context_snapshot?JSON.parse(String(candidate.context_snapshot)).guardDigest:null;
         const suitable=candidate && candidate.availability==='available' && candidate.backend===input.backend
           && candidate.integration_ref===input.integrationRef && candidate.node_id===input.nodeId && candidate.cwd===current.cwd
@@ -874,6 +889,16 @@ export class WorkspaceRegistry {
         return {status:'ready' as const,session:this.session(sessionRef)!,shouldStart:true as const};
       });
     });
+  }
+
+  private compatibleSecretaryContext(row:Row,input:SessionInput,guardDigest:string):boolean {
+    if (input.scopeKind!=='owner' || input.taskRef!=='secretary:'+input.employeeId || !row.context_snapshot) return false;
+    try {
+      const old=JSON.parse(String(row.context_snapshot)) as {guardDigest?:string;provided?:{profile?:unknown;projects?:unknown}};
+      const next=input.contextSnapshot as {profile?:unknown;projects?:unknown}|undefined;
+      return old.guardDigest===guardDigest && Array.isArray(old.provided?.projects) && next?.projects===undefined
+        && old.provided?.profile!==undefined && next?.profile!==undefined && stable(old.provided.profile)===stable(next.profile);
+    } catch { return false; }
   }
 
   markLaunching(sessionRef:string,input:{operationId:string}):SessionResult {

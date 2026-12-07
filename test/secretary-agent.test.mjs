@@ -529,7 +529,7 @@ test('a reply in the former JSON format keeps only its words', async t => {
   assert.equal(secretary.decide({ messageId: first, index: 0, confirm: true }), undefined);
 });
 
-test('the secretary keeps talking when it cannot follow the format, and starts over when its session is gone', async t => {
+test('the secretary keeps its session after a failed turn and starts a new one when its backend changes', async t => {
   const { secretary, replies, turns, setAgent } = await setup(t, { agent: null });
   secretary.say('在吗');
   await secretary.answerNext();
@@ -545,11 +545,15 @@ test('the secretary keeps talking when it cannot follow the format, and starts o
     'plain words are still the secretary talking');
 
   secretary.say('还记得我吗');
-  replies.push(null, JSON.stringify({ reply: '记得。', actions: [] }));
+  replies.push(null);
   await secretary.answerNext();
-  assert.deepEqual(turns.slice(-2).map(turn => turn.sessionId), ['sess-1', null], 'a session that cannot be resumed is replaced');
-  assert.equal(secretary.messages()[3].reply, '记得。');
-  assert.equal(secretary.session().sessionId, 'sess-2');
+  assert.equal(turns.at(-1).sessionId, 'sess-1');
+  secretary.say('继续');
+  replies.push(JSON.stringify({ reply: '记得。', actions: [] }));
+  await secretary.answerNext();
+  assert.equal(turns.at(-1).sessionId, 'sess-1');
+  assert.equal(secretary.messages()[4].reply, '记得。');
+  assert.equal(secretary.session().sessionId, 'sess-1');
 
   setAgent({ kind: 'claude', bin: '/bin/claude' });
   secretary.say('换人了？');
