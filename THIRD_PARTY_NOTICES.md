@@ -1,6 +1,11 @@
 # Third-party notices
 
-当前无引入的第三方源码。后续按 docs/09-license-review.md 登记。
+第三方材料及依赖按其各自许可证使用。后续引入材料按 docs/09-license-review.md 登记。
+
+- The optional local `integrations/wechat-editorial-review/references/humanizer-zh-patterns.md`
+  contains material from Humanizer-zh, copyright 2026 歸藏, under MIT. When
+  distributing that integration, retain its `HUMANIZER-ZH-LICENSE` and attribution.
+  That local integration is not tracked in this repository at the time of this notice.
 
 - Zod 4.4.3 is used as an npm dependency for task input validation. Its MIT license is provided with the package. [Upstream](https://github.com/colinhacks/zod)
 
