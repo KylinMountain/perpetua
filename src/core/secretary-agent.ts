@@ -141,6 +141,7 @@ const messageLimit = 4000;
 const busyError = /already owned by an active write handle|session.*(is )?(locked|in use)/i;
 const missingSession = /(?:session|thread|conversation).{0,40}(?:not found|does not exist|no longer exists)|(?:no such|unknown) (?:session|thread|conversation)/i;
 class SessionBusy extends Error { constructor() { super('秘书的会话正在另一个窗口里打开着'); } }
+class SessionReconciliationPending extends Error { constructor() { super('秘书正在核对上一轮，会自动重试'); } }
 const projectStates: Record<string, string> = { active: '推进中', draft: '安静', paused: '暂停', stopped: '不再推进' };
 const departments: Record<string, string> = { engineering: '研发部', operations: '运营部', lab: '实验室' };
 // One status as the 老板 sees it on his pages: the Multica label, then the department's own step.
@@ -778,7 +779,10 @@ export class SecretaryAgent {
   private async trackedAgentTurn(agent:TopicAgent,prompt:string,operationId:string,signal?:AbortSignal):Promise<string|undefined> {
     const registry=this.config.workspaces!;
     const savedAnswer=(receipt:SessionReceipt) => {
-      if (receipt.outcome!=='completed') return undefined;
+      if (receipt.outcome!=='completed') {
+        if (receipt.reason==='process_stop_reconciled') throw new Error('上一轮已停止，但结果未能确认。为避免重复操作，请先核对原会话。');
+        return undefined;
+      }
       if (receipt.outputRef) {
         const output=registry.readArtifact(receipt.outputRef);
         if (output.status!=='read' || output.encoding!=='utf8') throw new Error('已完成秘书答复的材料暂不可读取，请核对原会话');
@@ -793,10 +797,18 @@ export class SecretaryAgent {
     // Changes made by that answer, or a later reassignment, must not dispatch it twice.
     const completed=registry.sessions().filter(item=>item.scopeKind==='owner' && item.taskRef==='secretary:'+item.employeeId)
       .flatMap(item=>item.uses).find(use=>use.operationId===operationId && use.state==='finished' && use.receipt?.outcome==='completed');
-    if (completed) return savedAnswer(completed.receipt!);
+    if (completed) { this.reconciliationCheckedAt=null; return savedAnswer(completed.receipt!); }
     const team=new EmployeeTeam(this.db,this.ownerId,()=>this.now());
     const assigned=team.resolveRecipient({role:'secretary'});
     if (assigned.status!=='resolved') throw new Error('秘书员工不可接单');
+    // A restarted message must settle its original operation before binding a possibly changed backend or profile.
+    // Once stopped, its uncertain result is reported instead of sending the same request a second time.
+    let prior=registry.sessionForOperation(operationId)?.uses.find(use=>use.operationId===operationId);
+    if (prior && (prior.state==='unknown' || prior.state==='launching')) {
+      if (!await this.settleStuckTurns(registry,assigned.employeeId)) throw this.waitForReconciliation();
+      prior=registry.sessionForOperation(operationId)?.uses.find(use=>use.operationId===operationId);
+    }
+    if (prior?.state==='finished' && prior.receipt) { this.reconciliationCheckedAt=null; return savedAnswer(prior.receipt); }
     const saved=this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
       {agent:TopicAgent['kind'];session_id:string;turns:number}|undefined;
     if (saved) {
@@ -816,7 +828,9 @@ export class SecretaryAgent {
     let {result:prepared}=freeze();
     // An earlier turn whose end was never recorded would hold every later turn; settle it here instead of asking him.
     if (prepared.status==='waiting' && await this.settleStuckTurns(registry,assigned.employeeId)) ({result:prepared}=freeze());
-    if (prepared.status==='waiting' || prepared.status==='denied') throw new Error('秘书会话需要核对：'+prepared.reason);
+    if (prepared.status==='waiting') throw this.waitForReconciliation();
+    if (prepared.status==='denied') throw new Error('秘书会话需要核对：'+prepared.reason);
+    this.reconciliationCheckedAt=null;
     if (prepared.status==='replayed') return savedAnswer(prepared.receipt);
     // A caller abandons this operation after a non-busy failure, so an intent that never launched is withdrawn;
     // a prepared use left behind would block every later secretary turn. An aborted turn is retried with the
@@ -832,6 +846,7 @@ export class SecretaryAgent {
       // Quota admission may await while memory is withdrawn; freeze again afterwards.
       await this.config.checkQuota?.(agent.kind);
       refreshed=freeze(); prepared=refreshed.result;
+      if (prepared.status==='waiting') throw this.waitForReconciliation();
       if (prepared.status!=='ready') throw new Error('秘书会话暂不可启动：'+(prepared.status==='replayed'?'already_recorded':prepared.reason));
       await replaceFile(join(this.workspace(),'context','self.md'),'# 当前员工档案\n\n'+JSON.stringify(refreshed.profile,null,2)
         +'\n\n个人记忆只作为有来源的参考，不构成项目授权。\n');
@@ -892,12 +907,14 @@ export class SecretaryAgent {
       // An unknown turn keeps its pid so a later check can see whether the process still runs.
       if (locked || !launched || ended) this.forgetTurnPid(operationId);
       if (locked) {this.busyCheckedAt=this.now();this.busySince ??=this.now();throw new SessionBusy();}
+      if (launched && !ended && !signal?.aborted) throw this.waitForReconciliation();
       throw error;
     }
   }
 
   private async agentTurn(agent: TopicAgent, prompt: string, signal?: AbortSignal,operationId='secretary-turn:'+randomUUID()): Promise<string | undefined> {
     if (this.busySince !== null && this.now() - this.busyCheckedAt < busyRetryMs) throw new SessionBusy();
+    if (this.reconciliationCheckedAt !== null && this.now() - this.reconciliationCheckedAt < busyRetryMs) throw new SessionReconciliationPending();
     if (this.config.workspaces) return this.trackedAgentTurn(agent,prompt,operationId,signal);
     const saved = this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
       { agent: string; session_id: string; turns: number } | undefined;
@@ -1388,11 +1405,14 @@ export class SecretaryAgent {
   // Runtime observer: a finished piece of work the secretary handed over comes back to it as a message to relay.
   private busySince: number | null = null;
   private busyCheckedAt = 0;
+  private reconciliationCheckedAt: number | null = null;
+
+  private waitForReconciliation() { this.reconciliationCheckedAt=this.now(); return new SessionReconciliationPending(); }
 
   /** Why the secretary's turns are waiting, if they are. */
   waiting() {
-    return this.busySince === null ? null
-      : '秘书的会话正在 DSH 里打开着，被那个窗口占用。在 DSH 里关掉这个会话，她就接着回你。';
+    if (this.reconciliationCheckedAt !== null) return '秘书正在核对上一轮是否结束，会自动重试。';
+    return this.busySince === null ? null : '秘书的会话正在 DSH 里打开着，被那个窗口占用。在 DSH 里关掉这个会话，她就接着回你。';
   }
 
   /** Work he gave for a ticket makes it the project's current ticket. */
@@ -1675,7 +1695,7 @@ export class SecretaryAgent {
           + (pictures.length ? `\n\n[他附了 ${pictures.length} 张图，先看图再回话。图片文件：]\n${pictures.map(path => '- ' + path).join('\n')}` : '');
         text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。按 AGENTS.md 直接回复他。）`, signal, performed,operationId);
       } catch (error) {
-        if (signal?.aborted || error instanceof SessionBusy) return false; // The message stays waiting and is retried.
+        if (signal?.aborted || error instanceof SessionBusy || error instanceof SessionReconciliationPending) return false;
         finish('failed', `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));
         return true;
       }
@@ -1800,7 +1820,7 @@ export class SecretaryAgent {
         ].join('\n'), signal,[],'secretary-brief:'+row.sequence);
       } catch (error) {
         // The brief keeps its plain list; the daemon keeps running. A busy session is retried later.
-        if (signal?.aborted || error instanceof SessionBusy) { this.pendingPresentations = []; return false; }
+        if (signal?.aborted || error instanceof SessionBusy || error instanceof SessionReconciliationPending) { this.pendingPresentations = []; return false; }
         text = undefined;
       }
       if (signal?.aborted) { this.pendingPresentations = []; return false; }
