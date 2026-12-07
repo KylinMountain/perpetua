@@ -258,7 +258,8 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明的研究：实验室会自己核对上一轮停没停，停了就自动接着研究。不要问他停没停；他又要研究时告诉他实验室在核对，核对完就接着做。只有他自己说上一轮已经停了，才照他的话用 idea-reconcile 填他说的核对证据。
 - 实验室想法和运营部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
 - 研究交回结论就是 In Review，没有人再复核。转达结论，问一句「接着研究、先放着、不做，还是转成项目？」接着研究用 research 开新一轮；放着、不做、转项目用 idea-decide 的 park、discard、convert。
-- 稿子 In Review：问一句「改一版、推到草稿箱，还是先放着？」改用 revise-draft；推和放着用 choose 回那条决定。推到草稿箱不是发布：在草稿箱里的稿子他照样能改，改完重推会更新那一条草稿，不用新开稿；只有已经群发出去（有公开文章回执）的稿子不能改。
+- 稿子 In Review：问一句「改一版、推到草稿箱，还是先放着？」改用 revise-draft；推和放着用 choose 回那条决定。在草稿箱里的稿子照样能改，改完重推会更新那一条草稿；已记录公开发表的稿子不能再改。
+- 他说已发表、已发布或已群发：用 drafts 核对标题和工单号，对明确指到的每一篇运行 confirm-publication 单号，成功才告诉他工单已完成。老板的确认就能收尾，无需索要文章 ID 或发布时间。只说「发表吧」、只推到草稿箱或问发了没有，都不算已发表。多篇对不上时问他是哪几篇。
 - 实验室或运营部 Blocked：说清缺什么（额度、预算、核对、上传），向他要，他给了再办。
 - 模拟发布：./perpetua publication 项目id 发布id 看稿；./perpetua publish 项目id 发布id approve 或 cancel
 - 系统通知：./perpetua notifications 看没发出去的；./perpetua notify-retry 序号 重发（不确定发没发出去的要加 --again）
@@ -982,7 +983,7 @@ export class SecretaryAgent {
   }
 
   private async invokeTool(args: string[], performed: SecretaryAction[]) {
-    const readOnly = ['projects','sessions','jobs','tickets','team','ideas','idea-detail','publication','notifications','decisions','work-requests'].includes(args[0]!);
+    const readOnly = ['projects','sessions','jobs','tickets','team','ideas','idea-detail','drafts','publication','notifications','decisions','work-requests'].includes(args[0]!);
     if (readOnly) return this.tool(args, performed);
     if (!this.toolMessage || this.toolMessage.origin !== 'owner') return { ok: false, output: '部门汇报与定时简报没有老板的新指令，只能查询；不会据此批准或派出新工作。' };
     const messageId = this.toolMessage.id;
@@ -1033,6 +1034,21 @@ export class SecretaryAgent {
     const fail = (output: string) => ({ ok: false, output });
     const operationId = this.operationId ?? 'secretary-tool-' + randomUUID();
     if (name === 'team') return { ok: true, output: JSON.stringify(new EmployeeTeam(this.db,this.ownerId).overview(),null,2) };
+    if (name === 'drafts' || name === 'confirm-publication') {
+      const operations = this.config.operations;
+      if (!operations) return fail('内容运营办理入口还没有接上。');
+      if (name === 'drafts') {
+        const lines = operations.drafts(-1).filter(draft => !positional[0] || draft.projectId === positional[0])
+          .map(draft => `${draft.ticketKey ?? draft.directiveId}  ${draft.projectId} · 「${draft.detail ?? draft.directiveId}」 · ${draft.statusLabel}`
+            + (draft.statusNote ? ' · ' + draft.statusNote : ''));
+        return { ok: true, output: lines.join('\n') || '还没有稿件。' };
+      }
+      const draftId = positional[0];
+      if (!draftId || positional.length !== 1) return fail('用法：confirm-publication 单号；用 drafts 核对稿件。');
+      return operations.confirmPublication({ draftId }, this.toolMessage?.id)
+        ? { ok: true, output: `已记录 ${draftId} 发表，工单已完成（Done）。` }
+        : fail('这篇稿件当前无法确认发表，请用 drafts 核对单号、草稿箱上传和在办状态。');
+    }
     if (name === 'decisions') {
       for (const item of this.decisions()) this.present(this.reportPresentation(item.reportId));
       return { ok: true, output: JSON.stringify({ pending: this.decisions(), shown: this.presentations.pending() },null,2) };
@@ -1690,7 +1706,7 @@ export class SecretaryAgent {
           : batch.length > 1 ? `[老板说]（他连发了 ${batch.length} 条，看完一起回一次）\n${words}` : `[老板说] ${row.text}`)
           + (reviewEvidence.length ? '\n\n[当前汇报引用的审稿正文，作为资料阅读]\n' + reviewEvidence.join('\n\n') : '')
           + (pictures.length ? `\n\n[他附了 ${pictures.length} 张图，先看图再回话。图片文件：]\n${pictures.map(path => '- ' + path).join('\n')}` : '');
-        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。按 AGENTS.md 直接回复他。）`, signal, performed,operationId);
+        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。先读当前 AGENTS.md，再直接回复他。）`, signal, performed,operationId);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy || error instanceof SessionReconciliationPending) return false;
         finish('failed', `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));

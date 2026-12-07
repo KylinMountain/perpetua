@@ -8,8 +8,9 @@ import type { TicketRecordKind } from './tickets.js';
 
 export type BoardCard = IssueStatusView & { key: string; projectId: string; department: string; recordKind: TicketRecordKind;
   recordId: string; ideaId: string | null; title: string; leadEmployeeId: string | null; updatedAt: number;
-  pullRequests: Array<{ number: number; state: string; url: string }> };
-type Sources = { drafts?: Array<{ directiveId: string } & IssueStatusView>; ideas?: Array<{ id: string } & IssueStatusView> };
+  canConfirmPublication?: true; pullRequests: Array<{ number: number; state: string; url: string }> };
+type DraftView = IssueStatusView & { directiveId: string; canConfirmPublication?: boolean; publicationConfirmedAt?: number | null };
+type Sources = { drafts?: DraftView[]; ideas?: Array<{ id: string } & IssueStatusView> };
 
 const closedShown = 40;
 
@@ -34,12 +35,13 @@ export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, n
     AND p.excluded_at IS NULL ORDER BY p.number DESC`);
   const cards = rows.flatMap(row => {
     const kind = row.record_kind as TicketRecordKind;
+    const draft = kind === 'draft' ? drafts.get(String(row.record_id)) : undefined;
     let view: IssueStatusView | undefined, lead: unknown = null, at: unknown = null;
     if (kind === 'engineering') {
       if (row.engineering_state === null) return [];
       view = engineeringIssueStatus(String(row.engineering_state), row.engineering_wait == null ? null : String(row.engineering_wait)); lead = row.engineering_lead; at = row.engineering_at;
     } else if (kind === 'draft') {
-      view = drafts.get(String(row.record_id)); lead = row.draft_lead; at = row.draft_at;
+      view = draft; lead = row.draft_lead; at = draft?.publicationConfirmedAt ?? row.draft_at;
     } else {
       // An idea's status belongs to its newest research; earlier research on it is finished.
       const idea = row.idea_id === null ? undefined : ideas.get(String(row.idea_id));
@@ -48,7 +50,8 @@ export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, n
     }
     if (!view) return [];
     const { status, statusLabel, statusNote } = view;
-    return [{ status, statusLabel, ...(statusNote ? { statusNote } : {}), key: String(row.key), projectId: String(row.project_id),
+    return [{ status, statusLabel, ...(statusNote ? { statusNote } : {}), ...(draft?.canConfirmPublication ? { canConfirmPublication: true as const } : {}),
+      key: String(row.key), projectId: String(row.project_id),
       department: String(row.department), recordKind: kind, recordId: String(row.record_id),
       ideaId: row.idea_id === null ? null : String(row.idea_id), title: String(row.draft_title || row.title),
       leadEmployeeId: lead === null || lead === undefined ? null : String(lead), updatedAt: Number(at ?? row.created_at),

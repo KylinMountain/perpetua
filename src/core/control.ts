@@ -451,6 +451,10 @@ export function controlServer(governance: Governance, config: {
         const ok = operations().followup.link(await body(request));
         return json(response, ok ? 200 : 409, { ok });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/confirm-publication') {
+        const ok = operations().confirmPublication(await body(request));
+        return json(response, ok ? 200 : 409, ok ? { ok } : { error: 'draft_not_confirmable_for_publication' });
+      }
       if (request.method === 'POST' && url.pathname === '/v1/operations/window') {
         const ok = operations().followup.record(await body(request));
         return json(response, ok ? 200 : 409, { ok });

@@ -221,7 +221,10 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 }
 
 export type DraftSummary = { projectId: string; directiveId: string; reportId: string; optionId: string; state: string; directory: string | null;
-  startedAt: number; finishedAt: number | null; detail: string | null } & ReturnType<typeof draftIssueStatus>;
+  startedAt: number; finishedAt: number | null; detail: string | null; ticketKey: string | null;
+  publicationConfirmedAt: number | null; canConfirmPublication: boolean } & ReturnType<typeof draftIssueStatus>;
+const confirmablePublication = `p.media_id IS NOT NULL AND p.state!='publishing' AND d.state='written'
+  AND coalesce(j.state,'complete')='complete' AND coalesce(a.cancellation_state,'none')='none'`;
 type DraftRow = { directive_id: string; project_id: string; payload: string; report_id: string; day: string; topics: string; workspace: string };
 type DraftAssignment = { author_employee_id:string; reviewer_employee_id:string; author_snapshot:string; reviewer_snapshot:string;
   team_id:string|null; cancellation_state:string; cancel_requested_at:number|null; exit_confirmed:number };
@@ -432,7 +435,7 @@ export class Operations {
   cancelDraft(raw:unknown) {
     const { draftId,note } = z.strictObject({ draftId:id,note:z.string().trim().max(500).optional() }).parse(raw);
     const job = this.job(draftId);
-    if (!job) return false;
+    if (!job || this.isPublicDraft(draftId)) return false;
     const assignment = this.ensureAssignment(job);
     if (!assignment) return false;
     if (assignment.cancellation_state !== 'none') return true;
@@ -477,7 +480,8 @@ export class Operations {
     const job = this.job(input.draftId);
     if (this.config.workspaces?.sessions({ taskRef: 'draft:' + input.draftId }).some(session => session.state === 'busy' || session.state === 'unknown'))
       return { status: 'denied' as const, reason: 'draft_execution_requires_reconciliation' };
-    if (!job || !this.draftEligible(job) || !await this.currentSource(input.draftId) || this.activeDrafts.has(input.draftId) || job.state === 'running') return { status:'denied' as const,reason:'draft_not_reviewable' };
+    if (!job || this.isPublicDraft(input.draftId) || !this.draftEligible(job) || !await this.currentSource(input.draftId)
+      || this.activeDrafts.has(input.draftId) || job.state === 'running') return { status:'denied' as const,reason:'draft_not_reviewable' };
     const assignment = this.ensureAssignment(job);
     if (!assignment) return { status:'denied' as const,reason:'author_missing' };
     const assigned = this.team.resolveRecipient({ employeeId:input.employeeId,teamId:input.teamId,role:'reviewer',excludeEmployeeIds:[assignment.author_employee_id] });
@@ -499,7 +503,8 @@ export class Operations {
         if (old) return old.request_digest === requestDigest ? {status:'queued' as const,reviewId:String(old.review_id),reviewerEmployeeId:String(old.reviewer_employee_id),duplicate:true}
           : {status:'denied' as const,reason:'operation_payload_conflict'};
       }
-      if (!this.draftEligible(job) || this.activeDrafts.has(job.draft_id) || this.job(job.draft_id)?.state === 'running') return {status:'denied' as const,reason:'draft_not_reviewable'};
+      if (!this.draftEligible(job) || this.isPublicDraft(job.draft_id) || this.activeDrafts.has(job.draft_id)
+        || this.job(job.draft_id)?.state === 'running') return {status:'denied' as const,reason:'draft_not_reviewable'};
       this.cancelPreparedDraftSessions(input.draftId, 'Owner replaced unstarted work with this explicit independent review');
       const current=this.team.resolveRecipient({employeeId:assigned.employeeId,teamId:assigned.teamId,role:'reviewer',excludeEmployeeIds:[assignment.author_employee_id]});
       if (current.status !== 'resolved') return current;
@@ -601,7 +606,7 @@ export class Operations {
   /** `checked`: the Owner looked at the draft folder and says the writer is done. A writer turn whose end Perpetua
    * could not confirm is then closed as stopped, and a finished article already in the folder goes on to review. */
   retryDraft(directiveId: string, checked = false, evidence = '老板核对了稿件目录，确认写稿已经结束。') {
-    if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || !this.currentMaterial(directiveId)) return false;
+    if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || this.isPublicDraft(directiveId) || !this.currentMaterial(directiveId)) return false;
     const registry = this.config.workspaces;
     const sessions = registry?.sessions({ taskRef: 'draft:' + directiveId }) ?? [];
     if (sessions.some(session => session.state === 'busy')) return false;
@@ -1094,7 +1099,7 @@ export class Operations {
         created_at AS createdAt,finished_at AS finishedAt,detail FROM operations_publications WHERE owner_id=?
         ORDER BY created_at DESC,rowid DESC LIMIT 20`).all(this.ownerId).map(row => {
           const publicArticle = this.followup.publication(String(row.draftId));
-          const phase = row.state === 'published' ? (publicArticle?.evidenceAssurance ? 'public_published' : 'draft_uploaded')
+          const phase = publicArticle?.evidenceAssurance || this.publicationConfirmation(String(row.draftId)) ? 'public_published' : row.state === 'published' ? 'draft_uploaded'
             : row.detail === 'waiting_review' ? 'waiting_review' : row.detail === 'revising' ? 'revising' : row.state === 'publishing' ? 'uploading_draft'
               : row.state === 'waiting' ? 'awaiting_upload_approval' : String(row.state);
           return { ...row, phase, publicArticle,...this.channelActor('upload',String(row.draftId)) };
@@ -1112,16 +1117,53 @@ export class Operations {
       d.state AS draftState,d.detail AS draftDetail,j.stage,j.state AS jobState,j.reason AS jobReason,j.revision,
       a.cancellation_state AS cancellation,p.state AS publication,p.detail AS publicationDetail,
       EXISTS (SELECT 1 FROM article_links l WHERE l.owner_id=d.owner_id AND l.draft_id=d.directive_id) AS publicArticle,
+      c.confirmed_at AS publicationConfirmedAt, (${confirmablePublication}) AS canConfirmPublication,
       (SELECT t.key FROM tickets t WHERE t.owner_id=d.owner_id AND t.record_kind='draft' AND t.record_id=d.directive_id) AS ticketKey
       FROM operations_drafts d LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
       LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
       LEFT JOIN operations_publications p ON p.owner_id=d.owner_id AND p.draft_id=d.directive_id
+      LEFT JOIN operations_publication_confirmations c ON c.owner_id=d.owner_id AND c.draft_id=d.directive_id
       WHERE d.owner_id=? ORDER BY d.started_at DESC LIMIT ?`).all(this.ownerId, limit)
-      .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, cancellation, publication, publicationDetail, publicArticle, ...row }) => ({ ...row,
+      .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, cancellation, publication, publicationDetail, publicArticle, canConfirmPublication, ...row }) => ({ ...row,
+        canConfirmPublication: Boolean(canConfirmPublication && !publicArticle && row.publicationConfirmedAt === null),
         ...draftIssueStatus({ draftState: draftState as string | null, draftDetail: draftDetail as string | null, stage: stage as string | null,
           jobState: jobState as string | null, jobReason: jobReason as string | null, revision: revision as number | null,
           cancellation: cancellation as string | null, publication: publication as string | null, publicationDetail: publicationDetail as string | null,
-          publicArticle: Boolean(publicArticle), turnRunning: this.draftChecks.get(String(row.directiveId))?.running }) })) as DraftSummary[];
+          publicArticle: Boolean(publicArticle), ownerConfirmedPublication: row.publicationConfirmedAt !== null,
+          turnRunning: this.draftChecks.get(String(row.directiveId))?.running }) })) as DraftSummary[];
+  }
+
+  private publicationConfirmation(draftId: string) {
+    return this.db.prepare('SELECT confirmed_at FROM operations_publication_confirmations WHERE owner_id=? AND draft_id=?')
+      .get(this.ownerId, draftId);
+  }
+
+  private isPublicDraft(draftId: string) {
+    return Boolean(this.publicationConfirmation(draftId) || this.followup.publication(draftId));
+  }
+
+  confirmPublication(raw: unknown, secretaryMessageId?: string) {
+    const input = z.strictObject({ draftId: id }).parse(raw);
+    const draftId = new TicketIndex(this.db, this.ownerId).recordId('draft', input.draftId);
+    return this.governance.departmentTransaction(() => {
+      if (this.isPublicDraft(draftId)) return true;
+      const upload = this.db.prepare(`SELECT p.report_id,p.state FROM operations_publications p
+        JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
+        LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
+        LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
+        WHERE p.owner_id=? AND p.draft_id=? AND ${confirmablePublication}`).get(this.ownerId, draftId);
+      if (!upload) return false;
+      const now = this.now();
+      this.db.prepare('INSERT INTO operations_publication_confirmations VALUES (?,?,?,?)')
+        .run(this.ownerId, draftId, now, secretaryMessageId ?? null);
+      if (upload.state === 'waiting') {
+        this.db.prepare("UPDATE operations_publications SET state='held',detail='owner_confirmed_publication' WHERE owner_id=? AND draft_id=?")
+          .run(this.ownerId, draftId);
+        this.db.prepare('UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND report_id=? AND superseded_at IS NULL')
+          .run(now, this.ownerId, upload.report_id!);
+      }
+      return true;
+    });
   }
 
   setPublishHost(projectId: string, host: string | null): 'ok' | 'project_not_found' | 'host_not_found' {
@@ -1175,7 +1217,7 @@ export class Operations {
     const version = Number(row.job_revision ?? 0);
     const replacedVersion = row.uploaded_revision == null ? null : Number(row.uploaded_revision);
     const option = String(JSON.parse(row.payload).optionId);
-    if (this.followup.publication(row.draft_id)) {
+    if (this.isPublicDraft(row.draft_id)) {
       hold('已登记公开文章回执。');
       return true;
     }
@@ -1207,7 +1249,7 @@ export class Operations {
     catch (error) { return fail(String(error), host.alias); }
     if (approval?.digest !== digest || approval.host !== host.alias) return fail('稿件版本或发布主机已变化，请核对新版 ' + digest.slice(0, 12), host.alias, digest);
     const stillAuthorized = () => this.channelCurrent(operator.id) && (this.assignment(row.draft_id)?.cancellation_state ?? 'none') === 'none'
-      && this.currentMaterial(row.draft_id) && !this.followup.publication(row.draft_id)
+      && this.currentMaterial(row.draft_id) && !this.isPublicDraft(row.draft_id)
       && this.publishHost(row.project_id)?.alias === host.alias && Boolean(this.db.prepare(`SELECT 1
       FROM projects p JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
       WHERE p.owner_id=? AND p.id=? AND p.state!='paused' AND d.department='operations' AND d.stopped_at IS NULL`).get(this.ownerId,row.project_id));
@@ -1962,7 +2004,7 @@ export class Operations {
     // Being in the 草稿箱 is not being published: the article can still be rewritten and pushed over that draft.
     // An upload in flight cannot be revised, and neither can an article that already went out to readers.
     if (this.db.prepare("SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=? AND state='publishing'").get(this.ownerId, draftId)) return false;
-    if (this.followup.publication(draftId)) return false;
+    if (this.isPublicDraft(draftId)) return false;
     const draft = this.db.prepare('SELECT state FROM operations_drafts WHERE owner_id=? AND directive_id=?').get(this.ownerId, draftId);
     if (draft?.state !== 'written' || (!note && !this.hasReview(draftId))) return false;
     return this.governance.departmentTransaction(() => {
@@ -1987,6 +2029,7 @@ export class Operations {
 
   private requireReview(draftId: string, projectId: string, title: string) {
     this.governance.departmentTransaction(() => {
+      if (this.isPublicDraft(draftId)) return;
       this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,retry_at,reason,revision,title,updated_at)
         VALUES (?,?,'review','pending',NULL,'review_required',0,?,?) ON CONFLICT(owner_id,draft_id) DO UPDATE SET
         stage='review',state='pending',retry_at=NULL,reason='review_required',title=excluded.title,updated_at=excluded.updated_at`)

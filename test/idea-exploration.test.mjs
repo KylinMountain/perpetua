@@ -874,7 +874,8 @@ test('reports waiting for a review before reviews were removed go straight to th
     DROP INDEX engineering_delivery_ticket; ALTER TABLE engineering_delivery DROP COLUMN ticket_key;
     DROP TABLE ticket_focus; DROP TABLE tickets; DROP TABLE project_ticket_prefixes;
     ALTER TABLE operations_publications DROP COLUMN uploaded_revision; ALTER TABLE operations_publications DROP COLUMN replaced_revision;
-    ALTER TABLE operations_publications DROP COLUMN uploaded_report_id; ALTER TABLE operations_publications DROP COLUMN uploaded_at;`);
+    ALTER TABLE operations_publications DROP COLUMN uploaded_report_id; ALTER TABLE operations_publications DROP COLUMN uploaded_at;
+    DROP TABLE operations_publication_confirmations;`);
   // Replay from the lab migration on: it is the one that cancels review attempts, and the window follows the array so a
   // new migration does not silently shrink it.
   const labVersion = (await historicalMigrations()).findIndex(sql => sql.includes("wait_reason='owner_review_required'")) + 1;
