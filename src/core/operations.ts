@@ -4,7 +4,7 @@ import { TicketIndex } from './tickets.js';
 import { ArticleFollowup } from './article-followup.js';
 import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
-import { contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
+import { ReviewMaterialError, contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -492,7 +492,12 @@ export class Operations {
     if (!topic) return { status:'denied' as const,reason:'draft_source_missing' };
     let frozen:FrozenContent;
     try { frozen = await freezeContent(job.directory,job.title ?? topic.title,topic); }
-    catch { return { status:'denied' as const,reason:'draft_not_written' }; }
+    catch (error) {
+      // A missing draft and an over-limit material are different problems with different next steps.
+      if (error instanceof ReviewMaterialError)
+        return { status:'denied' as const, reason:'review_material_rejected', detail:error.message };
+      return { status:'denied' as const, reason:'draft_not_written' };
+    }
     if (input.expectedPackageDigest && input.expectedPackageDigest !== frozen.packageDigest) return { status:'denied' as const,reason:'draft_version_changed' };
     const snapshot = this.team.snapshot(assigned.employeeId,this.agent('operations.reviewer')?.kind,job.project_id)!;
     const reviewId = 'review-' + randomUUID();

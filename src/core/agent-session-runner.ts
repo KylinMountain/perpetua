@@ -19,6 +19,8 @@ export type AgentSessionRequest = { agent:Agent; mode:AgentSessionMode; cwd:stri
   /** Pictures sent with the prompt where the backend takes them (the DSH desktop); others get the paths in the prompt. */
   images?:readonly PromptImage[];
   signal?:AbortSignal; record?:RecordUsage; turn?:AgentSessionTurn; timeoutMs?:number;
+  /** Test seam for the output bound; runtime uses `defaultOutputBytes`. */
+  maxOutputBytes?:number;
   /** Test seam. Runtime callers use the existing authenticated desktop adapter. */
   connectDesktop?:()=>Promise<DshDesktop|undefined> };
 
@@ -33,6 +35,17 @@ function markProcessExited(error:unknown) {
 }
 
 const validId = (value:unknown):value is string => typeof value==='string' && /^[\w][\w.:-]{0,255}$/.test(value);
+
+// A long coding turn streams every tool event as JSON. 16 MiB was a bootstrap constant that a busy session can
+// pass, and execFile then failed the whole turn with a bare "stdout maxBuffer length exceeded" (PP-00011).
+const defaultOutputBytes = 64 * 1024 * 1024;
+const humanBytes = (bytes:number) => bytes >= 1024*1024 ? Math.round(bytes/1024/1024)+'MB' : Math.round(bytes/1024)+'KB';
+
+/** execFile keeps no partial result when stdout passes its buffer; name the bound and the next step instead. */
+export function agentOutputLimitError(error:unknown, limit:number, cwd:string):Error|undefined {
+  if ((error as {code?:unknown}|null)?.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return;
+  return new Error(`agent 输出超过 ${humanBytes(limit)} 上限，本轮结果没有完整取回。先看会话记录（${cwd}）做到哪一步，再决定重跑，还是让下一轮分段说明。`);
+}
 
 export function nativeSessionCapabilities(nativeSessionId:string|null, desktopGrouped=false):SessionCapabilities {
   return { persistent:true,historyReadable:false,resumable:nativeSessionId!==null,openable:false,desktopGrouped,
@@ -165,11 +178,12 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
           reported=parsed.nativeSessionId;
         }
       };
-      const child=execFile(agent.bin,args,{cwd,encoding:'utf8',signal,timeout,maxBuffer:16*1024*1024},(error,output)=>{
+      const outputLimit=request.maxOutputBytes ?? defaultOutputBytes;
+      const child=execFile(agent.bin,args,{cwd,encoding:'utf8',signal,timeout,maxBuffer:outputLimit},(error,output)=>{
         try { record?.(output);notify(output); } catch (e) { callbackError ??=e; }
         // execFile calls back only after the child closed, so the invocation is over even when it failed.
         if (callbackError) reject(markProcessExited(callbackError));
-        else if (error) reject(markProcessExited(error));
+        else if (error) reject(markProcessExited(agentOutputLimitError(error,outputLimit,cwd) ?? error));
         else resolve(output);
       });
       child.once('spawn',()=>{try{turn?.onStarted?.(child.pid);}catch(error){callbackError=error;child.kill();}});

@@ -108,6 +108,17 @@ function headline(text: string) {
 /** Words he can add to one piece of work before it next runs. */
 const maxPendingNotes = 20;
 
+// The runner admits up to 64 MiB of stdout, while managed artifacts default to 32 MiB. Keep a bounded prefix as
+// evidence: a large but successful turn must still record its reply, not fail into an unknown outcome (PP-00011).
+const maxRetainedTurnBytes = 16 * 1024 * 1024;
+function retainBounded(text: string, label: string) {
+  const bytes = Buffer.byteLength(text);
+  if (bytes <= maxRetainedTurnBytes) return text;
+  const cap = Math.round(maxRetainedTurnBytes / 1024 / 1024);
+  return Buffer.from(text).subarray(0, maxRetainedTurnBytes).toString('utf8')
+    + `\n\n[${label}共 ${Math.round(bytes / 1024 / 1024)}MB，超过 ${cap}MB 的留存上限；这里只保留前 ${cap}MB。本轮回复仍以解析出的结果为准。]\n`;
+}
+
 function receiptId(kind: string, job: Job) {
   return kind + '-' + job.report_id + (job.attempt === 1 ? '' : '-' + job.attempt);
 }
@@ -1017,7 +1028,7 @@ export class EngineeringDelivery {
     let launched=false,inputRef:string|undefined,raw='',native:NativeSessionReceipt|undefined;
     const retainNative=()=>{
       if (raw) registry.saveArtifact({...scope,operationId:operationId+':native-output',
-        relativePath:prefix+'/native-output.txt',content:raw,mediaType:'text/plain'});
+        relativePath:prefix+'/native-output.txt',content:retainBounded(raw,'agent 原始输出'),mediaType:'text/plain'});
       if (native) registry.saveArtifact({...scope,operationId:operationId+':native-receipt',
         relativePath:prefix+'/native-receipt.json',content:JSON.stringify(native,null,2)+'\n',mediaType:'application/json'});
     };
@@ -1042,7 +1053,7 @@ export class EngineeringDelivery {
       const text=typeof result==='string'?result:result?.text;
       retainNative();
       const output=text===undefined?undefined:registry.saveArtifact({...scope,operationId:operationId+':output',
-        relativePath:prefix+'/output.txt',content:text,mediaType:'text/plain'});
+        relativePath:prefix+'/output.txt',content:retainBounded(text,'本轮回复'),mediaType:'text/plain'});
       const finished=registry.finishSession(session.sessionRef,{operationId,outcome:text===undefined?'unknown':'completed',outputRef:output?.id,
         checkpoint:{inputRef},evidence:{departmentCallId:record.callId ?? null,reportId:job.report_id,attempt:job.attempt_count}});
       if (finished.status==='denied') throw new Error(finished.reason);
@@ -1290,7 +1301,7 @@ export class EngineeringDelivery {
               const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'accepted-' + job.report_id,
                 projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'accepted-' + job.report_id,
                 causationId: job.report_id, evidenceRefs: [job.report_id], createdAt: this.now(), urgency: 'digest',
-                summary: employee.name + '已接单「' + scope.goal + '」，开始做。' });
+                summary: headline(employee.name + '已接单「' + scope.goal + '」，开始做。') });
               if (receipt.status === 'denied') throw new Error(receipt.reason);
               this.db.prepare('UPDATE engineering_delivery SET accepted_at=? WHERE owner_id=? AND report_id=?')
                 .run(this.now(), this.owner, job.report_id);
