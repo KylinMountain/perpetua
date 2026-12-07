@@ -10,4 +10,4 @@
 | Orca | MIT，Lovecast Inc.，2026。[许可证](https://github.com/stablyai/orca/blob/88fe7610f3add0ed253cbc30a3c80f03c50fb19e/LICENSE) | 只参考 Dispatch、工作区和核对机制。当前无源码引入 |
 | Octop | MIT，Octop，2026。[许可证](https://github.com/TencentCloud/Octop/blob/3935f8438b3d9c0e7eb5c690516e52e3d97cd1fe/LICENSE) | 只参考后台服务、渠道、ACP 和知识检索。底层 `octop-harness` 与相关后端作为独立依赖审查 |
 
-引入代码前登记仓库 URL、SHA、路径、版权、原许可证、修改、依赖及结论。检查所选文件、包、资产及依赖树中的单独条款，保留必要声明和通知。Perpetua 自身 MIT 仍是待 Owner 确认的建议。这些选型记录仅引用第三方源码。实际引入范围以依赖清单及代码变更为准。
+引入代码前登记仓库 URL、SHA、路径、版权、原许可证、修改、依赖及结论。检查所选文件、包、资产及依赖树中的单独条款，保留必要声明和通知。Perpetua 采用混合许可：核心及其他文件适用 [MIT](../LICENSE)，内容创作相关的指定文件适用[商业许可](../LICENSE-COMMERCIAL.md)。这些选型记录仅引用第三方源码。实际引入范围以依赖清单及代码变更为准。

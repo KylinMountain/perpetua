@@ -69,3 +69,17 @@ With the daemon running, open [the local workbench](http://127.0.0.1:7431/) in y
 | Run the desktop app or configure an execution backend | [Desktop setup](docs/p5-desktop.md) · [Agent adapters](docs/07-agent-adapters.md) |
 | Understand the secretary, approvals, and recovery | [Secretary and departments](docs/24-secretary-departments.md) · [Execution and recovery](docs/25-responsibility-loops.md) |
 | Explore the design or see what's next | [Documentation index](docs/README.md) · [Roadmap](docs/08-roadmap.md) |
+
+## License
+
+Perpetua uses a mixed-license model. The core and other files are available under
+the [MIT License](LICENSE), except for the content-creation files listed in
+[LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md), which require a separate
+commercial license. These components include topic selection, writing, review,
+WeChat publishing, and publication analytics. Third-party material retains its
+own license; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+The current application imports the commercial components, so the complete
+application and its builds are not an MIT-only distribution. The MIT-licensed
+files are not yet a separately runnable core. For commercial licensing,
+contact [KylinMountain](https://github.com/KylinMountain).

@@ -2,6 +2,7 @@
   "name": "perpetua",
   "version": "0.1.0",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "packageManager": "pnpm@11.25.0",
   "engines": {
@@ -28,6 +29,7 @@
     "deploy",
     "integrations",
     "README.md",
+    "LICENSE-COMMERCIAL.md",
     "THIRD_PARTY_NOTICES.md"
   ],
   "dependencies": {
