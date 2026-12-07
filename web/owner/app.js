@@ -2228,7 +2228,13 @@ function loadTicket(key) {
   return entry;
 }
 
-const ticketEventLabels = { request: '老板说', start: '开始', handback: '交回', reopen: '重开', pull_request: 'PR', closed: '收尾' };
+const ticketEventLabels = { request: '老板说', start: '开始', handback: '交回', reopen: '重开', pull_request: 'PR',
+  closed: '收尾', status: '状态', note: '老板追加', keep_open: '先别收尾', backfill: '历史回填' };
+const ticketStatusLabels = { backlog: 'Backlog', todo: 'Todo', in_progress: 'In Progress', in_review: 'In Review',
+  done: 'Done', blocked: 'Blocked', cancelled: 'Cancelled' };
+const ticketActorLabels = { owner: '老板', secretary: '秘书', employee: '员工', system: '系统自动' };
+const ticketTransition = (from, to) => (from ? ticketStatusLabels[from] ?? from : '起始') + ' → ' +
+  (to ? ticketStatusLabels[to] ?? to : '未知');
 const ticketPrefix = (key, title) => '关于工单 ' + key + '「' + headline(title, 30) + '」：';
 
 function renderTicket(key) {
@@ -2288,12 +2294,14 @@ function renderTicket(key) {
   const fresh = timeline.dataset.ticket !== key || timeline.childElementCount !== detail.events.length;
   timeline.dataset.ticket = key;
   timeline.replaceChildren(...detail.events.map(event => {
-    const item = node('li', undefined, 'ticket-event ' + event.kind);
+    const item = node('li', undefined, 'ticket-event ' + event.kind + (event.to ? ' to-' + event.to : ''));
     const head = node('p', undefined, 'ticket-event-head');
     const label = event.kind === 'start' || event.kind === 'handback'
       ? ticketEventLabels[event.kind] + ' · 第 ' + event.attempt + ' 轮' + (event.agent ? ' · ' + (agents[event.agent] || event.agent) : '')
-      : ticketEventLabels[event.kind];
+      : event.kind === 'status' ? '状态 · ' + ticketTransition(event.from, event.to) : ticketEventLabels[event.kind] ?? event.kind;
     head.append(node('strong', label), node('span', date(event.at), 'muted'));
+    if ((event.kind === 'start' || event.kind === 'handback') && event.from) head.append(node('span', ticketTransition(event.from, event.to), 'ticket-transition'));
+    if (event.actor) head.append(node('span', ticketActorLabels[event.actor] ?? event.actor, 'muted'));
     if (event.kind === 'start' && event.finishedAt) head.append(node('span', '用时 ' + duration(event.finishedAt - event.at), 'muted'));
     item.append(head);
     if (event.kind === 'handback') {
@@ -2303,7 +2311,16 @@ function renderTicket(key) {
       const own = marker >= 0 ? text.slice(marker + '下面是 agent 的说明。'.length) : text;
       const first = own.split('\n').find(row => row.trim()) ?? text.split('\n').find(row => row.trim()) ?? '';
       item.append(node('p', headline(first, 120)));
+      if (event.to === 'blocked' && event.reason) item.append(node('p', '为什么：' + headline(humanize(event.reason), 400), 'project-stuck'));
       if (text.trim() !== first.trim()) { const more = node('details'); more.append(node('summary', '完整说明'), node('pre', text, 'evidence-text')); item.append(more); }
+    } else if (event.kind === 'status') {
+      if (event.historyMissing) item.append(node('p', '历史缺失：这张单早期的状态没有留下完整记录。', 'muted'));
+      if (event.text) item.append(node('p', (event.to === 'blocked' ? '为什么：' : '') + headline(humanize(event.text), 600),
+        event.to === 'blocked' ? 'project-stuck' : undefined));
+    } else if (event.kind === 'backfill') {
+      item.append(node('p', event.historyMissing ? headline(humanize(event.text), 400) : '按现有记录回填。', 'muted'));
+    } else if (event.kind === 'note' || event.kind === 'keep_open') {
+      item.append(event.kind === 'note' ? node('blockquote', event.text) : node('p', event.text || ''));
     } else if (event.text) item.append(event.kind === 'request' ? node('blockquote', event.text) : node('p', event.text));
     return item;
   }));

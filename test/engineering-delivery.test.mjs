@@ -960,7 +960,7 @@ test('the ticket closes once every PR of this round has an outcome and one merge
   // The ticket page: what was asked, the round and its hand-back, the merges and the automatic close, in order.
   const detail = delivery.ticketDetail(key);
   assert.deepEqual([detail.key, detail.title, detail.closedBy, detail.taskRef], [key, '修飞书配对', 'pull_request', 'ticket:' + key]);
-  assert.deepEqual(detail.events.map(event => event.kind), ['request', 'start', 'handback', 'pull_request', 'pull_request', 'closed']);
+  assert.deepEqual(detail.events.map(event => event.kind), ['request', 'status', 'start', 'handback', 'status', 'pull_request', 'pull_request']);
   assert.deepEqual(detail.pullRequests.map(item => item.number), [67, 66]);
   assert.equal(delivery.ticketDetail('DD-09999'), undefined);
 });
@@ -1290,4 +1290,117 @@ test('the 工单 board shows every department\'s tickets with the status their o
   assert.equal(cards[0].title, '稿子一');
   assert.equal(delivery.board({}).some(card => card.recordKind === 'draft'), false, 'a draft without its status is left out');
   assert.equal(job(state.storage, work.reportId).ticket_key, key);
+});
+
+test('every ticket status move leaves one timestamped event with from/to, actor and reason', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  state.at += 1_000;
+  assert.ok(delivery.park({ reportId: work.reportId }));
+  state.at += 1_000;
+  assert.deepEqual(delivery.start({ reportId: work.reportId }), { status: 'queued', reportId: work.reportId, attempt: 2 });
+  state.at += 1_000;
+  assert.equal(await delivery.next(), true);
+  state.at += 1_000;
+  assert.ok(delivery.close({ reportId: work.reportId }));
+
+  const detail = delivery.ticketDetail(key);
+  const timeline = detail.statusTimeline;
+  assert.deepEqual(timeline.map(event => event.to),
+    ['todo', 'in_progress', 'in_review', 'backlog', 'todo', 'in_progress', 'in_review', 'done']);
+  assert.deepEqual(timeline.map(event => event.from),
+    [null, 'todo', 'in_progress', 'in_review', 'backlog', 'todo', 'in_progress', 'in_review']);
+  assert.equal(timeline[0].actor, 'secretary');
+  assert.equal(timeline[1].actor, 'employee');
+  assert.equal(timeline[3].actor, 'owner');
+  assert.equal(timeline[3].reason, '先放着');
+  assert.equal(timeline[7].actor, 'owner');
+  assert.match(timeline[7].reason, /老板看过，完成/);
+  assert.ok(timeline.every(event => event.at > 0));
+  assert.deepEqual(timeline.map(event => event.id), [...timeline.map(event => event.id)].sort((a, b) => a - b),
+    'the event ids preserve the order');
+  assert.match(detail.detail, /做完了/, 'lastReport and its detail are still there');
+
+  const statusAtClose = detail.events.filter(event => event.to === 'done');
+  assert.equal(statusAtClose.length, 1, 'the closing appears once, not as a second account');
+  assert.equal(statusAtClose[0].kind, 'status');
+  assert.equal(detail.events.some(event => event.kind === 'closed'), false, 'the old computed closing is not repeated');
+});
+
+test('a blocked hand-back carries the reason onto the timeline', async t => {
+  const { state, delivery } = await fixture(t);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: '修同步', session: { mode: 'new' } });
+  state.agent = async () => '缺数据库权限，没法继续。\n\n状态：blocked';
+  state.at += 1_000;
+  assert.equal(await delivery.next(), true);
+  const detail = delivery.ticketDetail(work.ticketKey);
+  const blocked = detail.statusTimeline.filter(event => event.to === 'blocked').at(-1);
+  assert.equal(blocked.from, 'in_progress');
+  assert.match(blocked.reason, /缺数据库权限/);
+  const handback = detail.events.find(event => event.kind === 'handback' && event.to === 'blocked');
+  assert.ok(handback, 'the hand-back itself shows the transition');
+  assert.match(handback.reason, /缺数据库权限/);
+  assert.equal(detail.events.some(event => event.to === 'blocked' && event.kind === 'status'), false,
+    'the blocked status is attached to the hand-back instead of repeated beside it');
+});
+
+test('a merged PR writes the automatic close onto the timeline with the PR number', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  state.at += 5_000;
+  delivery.observePullRequests('demo', [pr(66, { headBranch: key + '-a', state: 'merged', mergedAt: state.at })]);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+  const detail = delivery.ticketDetail(key);
+  const closed = detail.statusTimeline.filter(event => event.to === 'done').at(-1);
+  assert.equal(closed.actor, 'system');
+  assert.equal(closed.prNumber, 66);
+  assert.match(closed.reason, /PR #66 已合并，自动收尾/);
+  const shown = detail.events.filter(event => event.to === 'done');
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0].kind, 'status');
+  assert.equal(detail.events.some(event => event.kind === 'closed'), false, 'no second wording for the same close');
+});
+
+test('keep-open and a later add are on the same timeline', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  assert.ok(delivery.keepOpen({ reportId: work.reportId }));
+  state.at += 1_000;
+  assert.deepEqual(delivery.revise({ reportId: work.reportId, note: '再补一条测试' }),
+    { status: 'queued', reportId: work.reportId, attempt: 2 });
+  const timeline = delivery.ticketDetail(key).statusTimeline;
+  assert.ok(timeline.some(event => event.kind === 'keep_open' && event.reason === '先别收尾'));
+  const reopened = timeline.find(event => event.to === 'todo' && event.reason.includes('再补一条测试'));
+  assert.equal(reopened.actor, 'owner');
+  assert.equal(reopened.attempt, 2);
+});
+
+test('history backfill reconstructs the known moves once, in order, without inventing a reason', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  state.at += 1_000;
+  assert.ok(delivery.close({ reportId: work.reportId }));
+  const db = state.storage.db;
+  const before = db.prepare('SELECT count(*) AS n FROM ticket_status_events WHERE ticket_key=?').get(key).n;
+  db.prepare('DELETE FROM ticket_status_events WHERE ticket_key=?').run(key);
+  state.at += 10_000;
+  const reopened = await state.reopen();
+  const first = reopened.delivery.ticketDetail(key).statusTimeline;
+  assert.ok(first.length >= 4, 'attempts, hand-back and close are reconstructed');
+  assert.deepEqual(first.map(event => event.to), ['todo', 'in_progress', 'in_review', 'done']);
+  assert.ok(first.every(event => event.backfilled), 'reconstructed rows are marked as backfilled');
+  assert.deepEqual(first.map(event => event.at), [...first.map(event => event.at)].sort((a, b) => a - b));
+  const keys = first.map(event => [event.from, event.to, event.at, event.attempt].join('|'));
+  assert.equal(new Set(keys).size, keys.length, 'the same move is not written twice');
+  const again = await state.reopen();
+  assert.equal(again.delivery.ticketDetail(key).statusTimeline.length, first.length, 'a restart does not duplicate the backfill');
+  assert.notEqual(before, 0);
+});
+
+test('history that cannot be dated is marked 历史缺失 instead of invented', async t => {
+  const { state, delivery } = await fixture(t);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: '旧单没有过程记录', session: { mode: 'new' }, backlog: true });
+  state.storage.db.prepare("UPDATE engineering_delivery SET state='done',finished_at=NULL WHERE report_id=?").run(work.reportId);
+  state.storage.db.prepare('DELETE FROM ticket_status_events WHERE ticket_key=?').run(work.ticketKey);
+  const reopened = await state.reopen();
+  const timeline = reopened.delivery.ticketDetail(work.ticketKey).statusTimeline;
+  const missing = timeline.filter(event => event.historyMissing);
+  assert.ok(missing.length > 0, 'a gap is shown, not silently filled');
+  assert.ok(missing.some(event => event.reason.includes('历史缺失')));
 });

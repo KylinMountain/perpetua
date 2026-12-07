@@ -20,6 +20,7 @@ import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace
 import { continuation, type Continuation, type DiscoveredWorkspace } from './project-discovery.js';
 import { engineeringContext, engineeringArtifactDigest, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
 import { engineeringIssueStatus } from './issue-status.js';
+import { TicketTimeline, ticketStatusOf, type TicketActor } from './ticket-timeline.js';
 
 // 研发部 hands a goal to the Owner's chosen agent, which works in the project itself and manages its own branches and
 // commits. Work moves through a status, not a check: queued → running → in_review (the agent's own account is back
@@ -241,6 +242,7 @@ export const runDeliveryAgent: AgentRun = async (agent, workspace, prompt, signa
 export class EngineeringDelivery {
   readonly team: EmployeeTeam;
   readonly tickets: TicketIndex;
+  readonly timeline: TicketTimeline;
   private active = new Map<string, Job>();
   private controllers = new Map<string, AbortController>();
 
@@ -251,7 +253,8 @@ export class EngineeringDelivery {
     this.team = new EmployeeTeam(db, owner, this.now);
     this.team.initializeDefaults();
     this.tickets = new TicketIndex(db, owner, this.now);
-    this.governance.departmentTransaction(() => this.backfillTickets());
+    this.timeline = new TicketTimeline(db, owner, this.now);
+    this.governance.departmentTransaction(() => { this.backfillTickets(); this.timeline.backfill(); });
     db.prepare("UPDATE engineering_delivery SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
     db.prepare("UPDATE engineering_delivery_attempts SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
   }
@@ -338,6 +341,8 @@ export class EngineeringDelivery {
           JSON.stringify(requested),requested.tool ?? null,assignee.employeeId,JSON.stringify(this.employeeSnapshot(assignee.employeeId,input.projectId)),
           JSON.stringify(this.editorSnapshot(scope)),assignee.teamId ?? null,input.operationId ?? null,requestDigest,input.correlationId ?? reportId,input.parentRequestId ?? null);
       const ticketKey = this.openTicket(reportId, input.projectId, input.goal);
+      this.timeline.record({ ticketKey, kind:'status', from:null, to:input.backlog ? 'backlog' : 'todo', actor:'secretary',
+        reason:'开单：' + input.goal, reportId, dedupeKey:'open:' + reportId });
       return { status:'queued' as const,state:input.backlog ? 'backlog' as const : 'queued' as const,reportId,ticketKey,where,branch:branch ?? null,leadEmployeeId:assignee.employeeId,
         teamId:assignee.teamId ?? null };
     });
@@ -490,7 +495,9 @@ export class EngineeringDelivery {
       VALUES (?,?,?,0,?,'offered',?,?,?,?,?,?)`).run(this.owner,report,project,JSON.stringify(spec),engineer.employeeId,
         JSON.stringify(this.employeeSnapshot(engineer.employeeId,project)),JSON.stringify(this.editorSnapshot(spec)),
         engineer.teamId ?? null,spec.correlationId ?? report,spec.parentRequestId ?? null);
-    this.openTicket(report, project, spec.goal);
+    const key = this.openTicket(report, project, spec.goal);
+    this.timeline.record({ ticketKey:key, kind:'status', from:null, to:'backlog', actor:'secretary',
+      reason:'等你批准：' + spec.goal, reportId:report, dedupeKey:'offer:' + report });
   }
 
   /** Every piece of engineering work is one ticket; its key replaces the record id in sessions and replies. */
@@ -550,7 +557,7 @@ export class EngineeringDelivery {
         ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
         AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
       if (!current || !this.compatibleVersion(job,version,Number(current.version))) {
-        this.finish(job, 'blocked', '研发批准尚未开始执行，但项目版本或部门已变化；请重新确认。');
+        this.finish(job, 'blocked', '研发批准尚未开始执行，但项目版本或部门已变化；请重新确认。', 'system');
         return false;
       }
       if (!scope.baseCommit) this.db.prepare('INSERT INTO engineering_scopes VALUES (?,?,?) ON CONFLICT(owner_id,project_id) DO UPDATE SET spec=excluded.spec')
@@ -587,18 +594,23 @@ export class EngineeringDelivery {
 
   // A lab prototype reports straight back to the laboratory: its success is done, and anything else is a failure the
   // laboratory can see (blocked), never "waiting for the 老板".
-  private finish(job: Job, state: 'in_review' | 'done' | 'blocked' | 'unknown_start', detail: string) {
+  private finish(job: Job, state: 'in_review' | 'done' | 'blocked' | 'unknown_start', detail: string,
+    actor: TicketActor = 'employee') {
     const employee = job.employee_id && this.team.employee(job.employee_id);
     const summary = employee ? employee.name + ' · ' + detail : detail;
     this.governance.departmentTransaction(() => {
       if (!this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?
         AND state IN ('offered','queued','running','interrupted','awaiting_worker','awaiting_resource')`).get(this.owner, job.report_id, job.attempt)) return;
+      const before = this.db.prepare('SELECT state FROM engineering_delivery WHERE owner_id=? AND report_id=?')
+        .get(this.owner, job.report_id) as { state: string } | undefined;
       this.governance.reportFromDepartment(this.owner, { reportId: receiptId(state === 'unknown_start' ? 'unknown-start' : 'delivery', job), projectId: job.project_id,
         department: 'engineering', kind: state === 'in_review' ? 'review' : state === 'done' ? 'result' : 'blocked', factKey: 'delivery-' + job.report_id,
         causationId: job.report_id, urgency: 'digest', evidenceRefs: [job.report_id], summary: headline(summary), createdAt: this.now() });
       this.db.prepare('UPDATE engineering_delivery SET retry_at=NULL,wait_reason=NULL,state=?,finished_at=?,detail=? WHERE owner_id=? AND report_id=?')
         .run(state, this.now(), summary, this.owner, job.report_id);
       if (!job.attempt_count && state !== 'unknown_start') this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1 WHERE owner_id=? AND report_id=?').run(this.owner,job.report_id);
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: before?.state ?? job.state, to: state, actor,
+        reason: summary, reportId: job.report_id, attempt: job.attempt });
     });
   }
 
@@ -612,6 +624,8 @@ export class EngineeringDelivery {
     if (confirmed) {
       const job=this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?')
         .get(this.owner,reportId,attempt) as Job|undefined;
+      if (job?.ticket_key && job.state === 'cancelled') this.timeline.record({ ticketKey: job.ticket_key, from: 'draining',
+        to: 'cancelled', actor: 'owner', reason: '取消完成', reportId: job.report_id, attempt: job.attempt });
       if (job) this.reconcileStoppedSessions(job,true);
     }
     return confirmed;
@@ -634,6 +648,8 @@ export class EngineeringDelivery {
       // He says it is fine, so words still waiting for a next attempt are settled too.
       this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,pending_notes=NULL,
         relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=?`).run(this.now(), this.now(), this.owner, reportId);
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'done', actor: 'owner',
+        reason: '老板看过，完成。', reportId: job.report_id, attempt: job.attempt });
       return true;
     });
   }
@@ -662,7 +678,11 @@ export class EngineeringDelivery {
       }
       if (finished || ['offered','queued','running','interrupted','awaiting_worker','awaiting_resource'].includes(job.state)) {
         if (pending.length >= maxPendingNotes) return false;
-        if (pending.at(-1) !== note) this.setPendingNotes(reportId, [...pending, note]);
+        if (pending.at(-1) !== note) {
+          this.setPendingNotes(reportId, [...pending, note]);
+          if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, kind: 'note', from: job.state, to: job.state,
+            actor: 'owner', reason: note, reportId, attempt: job.attempt });
+        }
         return { status: 'pending' as const, reportId, attempt: job.attempt };
       }
       return false;
@@ -763,11 +783,15 @@ export class EngineeringDelivery {
         .run(this.now(), this.owner, key, job.state, job.attempt, this.owner, key, this.owner, key, mergedSince, mergedSince,
           this.owner, key).changes > 0;
       if (!done) return false;
-      const merged = this.pullRequests(key).filter(pull => pull.current && pull.state === 'merged').map(pull => '#' + pull.number).join('、');
+      const mergedPulls = this.pullRequests(key).filter(pull => pull.current && pull.state === 'merged');
+      const merged = mergedPulls.map(pull => '#' + pull.number).join('、');
       const receipt = this.governance.reportFromDepartment(this.owner, { reportId: receiptId('merged', job), projectId: job.project_id,
         department: 'engineering', kind: 'result', factKey: 'delivery-' + job.report_id, causationId: job.report_id, urgency: 'digest',
         evidenceRefs: [job.report_id], summary: headline(`「${parseScope(job.goal).goal}」PR ${merged} 已合并，工单 ${key} 自动收尾。`), createdAt: this.now() });
       if (receipt.status === 'denied') throw new Error(receipt.reason);
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: 'in_review', to: 'done', actor: 'system',
+        reason: 'PR ' + merged + ' 已合并，自动收尾', reportId: job.report_id, attempt: job.attempt,
+        prNumber: mergedPulls[0]?.number ?? null, prRepo: mergedPulls[0]?.repo ?? null });
       return true;
     });
   }
@@ -802,9 +826,12 @@ export class EngineeringDelivery {
     const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
     const reportId = this.recordId(given);
     return this.governance.departmentTransaction(() => {
-      const job = this.db.prepare(`SELECT ticket_key FROM engineering_delivery WHERE owner_id=? AND report_id=?
-        AND state NOT IN ('done','cancelled') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Pick<Job, 'ticket_key'> | undefined;
-      return Boolean(job?.ticket_key && this.tickets.keepOpen(job.ticket_key));
+      const job = this.db.prepare(`SELECT ticket_key,state,attempt FROM engineering_delivery WHERE owner_id=? AND report_id=?
+        AND state NOT IN ('done','cancelled') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Pick<Job, 'ticket_key'|'state'|'attempt'> | undefined;
+      if (!job?.ticket_key || !this.tickets.keepOpen(job.ticket_key)) return false;
+      this.timeline.record({ ticketKey: job.ticket_key, kind: 'keep_open', from: job.state, to: job.state, actor: 'owner',
+        reason: '先别收尾', reportId, attempt: job.attempt });
+      return true;
     });
   }
 
@@ -847,10 +874,18 @@ export class EngineeringDelivery {
     const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
     const reportId = this.recordId(given);
     if (this.controllers.has(reportId)) return false;
-    return this.governance.departmentTransaction(() => Boolean(this.db.prepare(`UPDATE engineering_delivery SET state='backlog',
-      retry_at=NULL,wait_reason=NULL,relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NULL
-      AND (state IN ('in_review','blocked') OR (state IN ('queued','awaiting_resource') AND attempt_count<attempt))`)
-      .run(this.now(), this.owner, reportId).changes));
+    return this.governance.departmentTransaction(() => {
+      const job = this.db.prepare('SELECT ticket_key,state,attempt FROM engineering_delivery WHERE owner_id=? AND report_id=?')
+        .get(this.owner, reportId) as Pick<Job, 'ticket_key'|'state'|'attempt'> | undefined;
+      const changed = this.db.prepare(`UPDATE engineering_delivery SET state='backlog',
+        retry_at=NULL,wait_reason=NULL,relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NULL
+        AND (state IN ('in_review','blocked') OR (state IN ('queued','awaiting_resource') AND attempt_count<attempt))`)
+        .run(this.now(), this.owner, reportId).changes;
+      if (!changed) return false;
+      if (job?.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'backlog', actor: 'owner',
+        reason: '先放着', reportId, attempt: job.attempt });
+      return true;
+    });
   }
 
   // Moving parked work to Todo starts the agent. If this attempt already ran, it continues as the next attempt in the
@@ -868,6 +903,8 @@ export class EngineeringDelivery {
         // Parked before it ran: it runs under the project version he is looking at now, not the one it was parked under.
         this.db.prepare("UPDATE engineering_delivery SET state='queued',project_version=? WHERE owner_id=? AND report_id=?")
           .run(current, this.owner, reportId);
+        if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: 'backlog', to: 'todo', actor: 'owner',
+          reason: '开始', reportId, attempt: job.attempt });
         return { status: 'queued' as const, reportId, attempt: job.attempt };
       }
       if (!job.employee_id) return false;
@@ -897,6 +934,8 @@ export class EngineeringDelivery {
       projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'delivery-' + job.report_id,
       causationId: job.report_id, evidenceRefs: [job.report_id], createdAt: this.now(), urgency: 'digest', summary: headline(summary) });
     if (receipt.status === 'denied') throw new Error(receipt.reason);
+    if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from, to: 'todo', actor: 'owner',
+      reason: summary + (note ? '\n' + note : ''), reportId: job.report_id, attempt: job.attempt + 1 });
     return { status: 'queued' as const, reportId: job.report_id, attempt: job.attempt + 1 };
   }
 
@@ -945,8 +984,12 @@ export class EngineeringDelivery {
     if (job.cancel_requested_at != null) return true;
     const inFlight = this.controllers.has(job.report_id) || ['running','interrupted','unknown_start','awaiting_worker','draining'].includes(job.state);
     this.governance.departmentTransaction(() => {
+      const next = inFlight ? 'draining' : 'cancelled';
       this.db.prepare('UPDATE engineering_delivery SET cancel_requested_at=?,state=?,exit_confirmed=?,retry_at=NULL,wait_reason=?,detail=? WHERE owner_id=? AND report_id=?')
-        .run(this.now(),inFlight ? 'draining' : 'cancelled',inFlight ? 0 : 1,'cancelled',input.note ?? '老板取消本委托',this.owner,job.report_id);
+        .run(this.now(),next,inFlight ? 0 : 1,'cancelled',input.note ?? '老板取消本委托',this.owner,job.report_id);
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key,
+        kind: ticketStatusOf(job.state) === ticketStatusOf(next) ? 'note' : 'status', from: job.state, to: next,
+        actor: 'owner', reason: input.note ?? '老板取消本委托', reportId: job.report_id, attempt: job.attempt });
     });
     for (const session of this.config.workspaces?.sessions({taskRef:this.taskRef(job)}) ?? []) {
       for (const use of session.uses.filter(item=>item.state==='prepared'))
@@ -957,8 +1000,10 @@ export class EngineeringDelivery {
   }
 
   private confirmLocalCancellation(job:Job) {
-    this.db.prepare("UPDATE engineering_delivery SET state='cancelled',exit_confirmed=1,finished_at=? WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NOT NULL AND state='draining'")
-      .run(this.now(),this.owner,job.report_id);
+    const changed = this.db.prepare("UPDATE engineering_delivery SET state='cancelled',exit_confirmed=1,finished_at=? WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NOT NULL AND state='draining'")
+      .run(this.now(),this.owner,job.report_id).changes;
+    if (changed && job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: 'draining', to: 'cancelled',
+      actor: 'owner', reason: '取消完成', reportId: job.report_id, attempt: job.attempt });
   }
 
   private async recordArtifact(job: Job, scope: Scope, workspace: string) {
@@ -976,7 +1021,7 @@ export class EngineeringDelivery {
   private async accept(job: Job, scope: Scope, workspace: string, said: string | undefined) {
     this.eligible(job, 'execution');
     const artifact = await this.recordArtifact(job,scope,workspace);
-    if (said === undefined) return this.finish(job, 'blocked', `「${scope.goal}」agent 没有回话就结束了，不知道做到哪一步，没有自动重试。先看一眼项目现状。`);
+    if (said === undefined) return this.finish(job, 'blocked', `「${scope.goal}」agent 没有回话就结束了，不知道做到哪一步，没有自动重试。先看一眼项目现状。`, 'system');
     const { status, account } = agentStatus(said);
     const files = changedFiles(artifact);
     const where = `改动在 ${workspace}${scope.branch ? ' 的分支 ' + scope.branch : ''}${scope.baseCommit ? '，还没合进主目录' : ''}。`
@@ -1196,7 +1241,7 @@ export class EngineeringDelivery {
       if (recovering && await this.recoverTaskSession(job, scope, workspace, signal)) return true;
       if (recovering && !job.exit_confirmed && (scope.baseCommit || this.config.workspaces)) {
         if (!job.worker_pid) {
-          this.finish(job,'unknown_start','启动回执缺失。请在执行主机确认 worker 已停止，再核对原工作区。');
+          this.finish(job,'unknown_start','启动回执缺失。请在执行主机确认 worker 已停止，再核对原工作区。', 'system');
           return true;
         }
         let alive = true;
@@ -1300,6 +1345,9 @@ export class EngineeringDelivery {
             // Words he added while this attempt waited go into it. They stay listed until it hands back for a look.
             added = this.pendingNotes(this.db.prepare('SELECT pending_notes FROM engineering_delivery WHERE owner_id=? AND report_id=?')
               .get(this.owner, job.report_id) as Pick<Job, 'pending_notes'>);
+            if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'in_progress',
+              actor: 'employee', reason: '第 ' + attempt + ' 轮开始' + (added.length ? '；老板追加：' + added.join('；') : ''),
+              reportId: job.report_id, attempt });
             if (employee && job.accepted_at === null) {
               const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'accepted-' + job.report_id,
                 projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'accepted-' + job.report_id,
@@ -1364,12 +1412,12 @@ export class EngineeringDelivery {
           this.eligible(job);
           this.db.prepare("UPDATE engineering_delivery SET state='awaiting_resource',retry_at=?,wait_reason=? WHERE owner_id=? AND report_id=?")
             .run(Math.max(this.now() + 1000, error.retryAt), error.reason, this.owner, job.report_id);
-        } catch (changed) { this.finish(job, 'blocked', String((changed as Error).message ?? changed).slice(0, 650)); }
+        } catch (changed) { this.finish(job, 'blocked', String((changed as Error).message ?? changed).slice(0, 650), 'system'); }
       } else {
         if (invoked) this.db.prepare(`UPDATE engineering_delivery_attempts SET state='unknown',finished_at=?
           WHERE owner_id=? AND report_id=? AND attempt=? AND state='running'`)
           .run(this.now(), this.owner, job.report_id, job.attempt_count);
-        this.finish(job, 'blocked', String((error as Error).message ?? error).slice(0, 650));
+        this.finish(job, 'blocked', String((error as Error).message ?? error).slice(0, 650), 'system');
       }
     } finally {
       this.active.delete(job.report_id);
@@ -1403,8 +1451,10 @@ export class EngineeringDelivery {
     if (!job) return undefined;
     const item = this.overview(job.project_id, job.report_id)[0]!;
     const scope = parseScope(job.goal);
-    type Event = { at: number; kind: 'request' | 'start' | 'handback' | 'reopen' | 'pull_request' | 'closed'; text: string;
-      attempt?: number; agent?: string | null; finishedAt?: number | null; state?: string };
+    type Event = { at: number; kind: string; text: string;
+      attempt?: number; agent?: string | null; finishedAt?: number | null; state?: string;
+      from?: string | null; to?: string | null; actor?: string; reason?: string; prNumber?: number | null;
+      historyMissing?: boolean; statusEventId?: number };
     const events: Event[] = [{ at: ticket.createdAt, kind: 'request', text: scope.goal }];
     const history = this.db.prepare(`SELECT attempt,runtime,detail,evidence,finished_at FROM engineering_attempt_history
       WHERE owner_id=? AND report_id=? ORDER BY attempt`).all(this.owner, job.report_id);
@@ -1416,12 +1466,8 @@ export class EngineeringDelivery {
         attempt: Number(start.attempt), agent: String(start.agent), finishedAt: start.finished_at === null ? null : Number(start.finished_at), state: String(start.state) });
     }
     for (const prior of history) {
-      const at = Number(prior.finished_at ?? 0);
-      let saved: { revisionNote?: string; from?: string } = {};
-      try { saved = JSON.parse(String(prior.evidence ?? '{}')); } catch { /* older row */ }
-      if (prior.detail) events.push({ at, kind: 'handback', text: String(prior.detail), attempt: Number(prior.attempt), agent: prior.runtime as string | null });
-      if (saved.from === 'done') events.push({ at: at + 1, kind: 'reopen', text: '重开' });
-      if (saved.revisionNote) events.push({ at: at + 2, kind: 'request', text: saved.revisionNote });
+      if (prior.detail) events.push({ at: Number(prior.finished_at ?? 0), kind: 'handback', text: String(prior.detail),
+        attempt: Number(prior.attempt), agent: prior.runtime as string | null });
     }
     if (job.detail && ['in_review', 'blocked', 'done', 'unknown_start'].includes(job.state))
       events.push({ at: Number(job.finished_at ?? this.now()), kind: 'handback', text: job.detail, attempt: job.attempt, agent: job.requested_runtime });
@@ -1431,13 +1477,46 @@ export class EngineeringDelivery {
       if (pull.observed_state === 'merged') events.push({ at: Number(pull.merged_at ?? pull.observed_at), kind: 'pull_request', text: `PR #${pull.number} 已合并` });
       if (pull.observed_state === 'closed') events.push({ at: Number(pull.observed_at), kind: 'pull_request', text: `PR #${pull.number} 关了没合并` });
     }
-    if (job.state === 'done') events.push({ at: Number(job.finished_at ?? this.now()) + 3, kind: 'closed',
+
+    // The stored status stream is the account of how the ticket moved. A start or a hand-back is already the event
+    // that made the change, so the status is attached to it instead of appearing as a second line for the same moment.
+    const statusTimeline = this.timeline.list(key);
+    const used = new Set<number>();
+    const findStatus = (attempt: number | undefined, targets: string[], at: number, window = 5_000) => statusTimeline.find(status =>
+      !used.has(status.id) && status.kind === 'status' && status.to !== null && targets.includes(status.to)
+      && (attempt === undefined || status.attempt === null || status.attempt === attempt) && Math.abs(status.at - at) <= window);
+    for (const event of events.filter(item => item.kind === 'start')) {
+      const status = findStatus(event.attempt, ['in_progress'], event.at);
+      if (!status) continue;
+      used.add(status.id);
+      Object.assign(event, { from: status.from, to: status.to, actor: status.actor, reason: status.reason, statusEventId: status.id });
+    }
+    for (const event of events.filter(item => item.kind === 'handback')) {
+      const status = findStatus(event.attempt, ['in_review', 'blocked'], event.at)
+        ?? (job.closed_by === 'pull_request' ? undefined : findStatus(event.attempt, ['done'], event.at));
+      if (!status) continue;
+      used.add(status.id);
+      Object.assign(event, { from: status.from, to: status.to, actor: status.actor, reason: status.reason, statusEventId: status.id });
+    }
+    // Older rows have their closing in the job; show it only when the timeline has no recorded closing.
+    const hasClosing = statusTimeline.some(status => !used.has(status.id) && (status.to === 'done' || status.to === 'cancelled'));
+    if (job.state === 'done' && !hasClosing) events.push({ at: Number(job.finished_at ?? this.now()) + 3, kind: 'closed',
       text: job.closed_by === 'pull_request' ? 'PR 合并，自动收尾' : '老板说可以了，收尾' });
-    if (job.state === 'cancelled') events.push({ at: Number(job.finished_at ?? job.cancel_requested_at ?? this.now()) + 3, kind: 'closed', text: '不做了' });
-    events.sort((a, b) => a.at - b.at);
+    if (job.state === 'cancelled' && !hasClosing) events.push({ at: Number(job.finished_at ?? job.cancel_requested_at ?? this.now()) + 3, kind: 'closed', text: '不做了' });
+    for (const status of statusTimeline) {
+      if (used.has(status.id)) continue;
+      events.push({ at: status.at, kind: status.kind, text: status.reason ?? '', attempt: status.attempt ?? undefined,
+        from: status.from, to: status.to, actor: status.actor, reason: status.reason ?? undefined,
+        prNumber: status.prNumber, historyMissing: status.historyMissing, statusEventId: status.id });
+    }
+    // Stored events have an id; a computed start/hand-back uses the id of the status it carries, so events at the
+    // same clock tick still read in the order they happened. The first request stays first, PR rows follow.
+    const sequence = (event: Event) => event.statusEventId ?? (event.kind === 'request' ? -1
+      : event.kind === 'pull_request' ? 1_000_000_000 : 900_000_000);
+    events.sort((a, b) => a.at - b.at || sequence(a) - sequence(b));
     return { ...item, key, title: ticket.title, generation: ticket.generation, keepOpen: ticket.keepOpen, createdAt: ticket.createdAt,
       branch: scope.branch ?? null, worktree: job.worktree, pendingNoteTexts: this.pendingNotes(job), taskRef: this.taskRef(job),
-      closedBy: job.closed_by ?? null, finishedAt: job.finished_at ?? null, events };
+      closedBy: job.closed_by ?? null, finishedAt: job.finished_at ?? null, events, statusTimeline };
   }
 
   overview(projectId?: string, reportId?: string) {
