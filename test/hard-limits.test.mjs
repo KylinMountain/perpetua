@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { departmentReportSchema } from '../dist/core/domain.js';
 import { Governance } from '../dist/core/governance.js';
 import { Storage } from '../dist/core/storage.js';
-import { ReviewMaterialError, freezeContent } from '../dist/core/content-review.js';
+import { ReviewMaterialError, freezeContent, verifyFrozenContent } from '../dist/core/content-review.js';
 import { runAgentSession } from '../dist/core/agent-session-runner.js';
 
 const report = overrides => ({
@@ -55,7 +55,7 @@ async function draft(t, files) {
   return root;
 }
 
-test('review freezing starts on a 14KB draft with 850KB of sources, keeping oversized sources as excerpts', async t => {
+test('review freezing references a 14KB draft with 850KB of sources instead of copying them', async t => {
   const body = 'x'.repeat(14_000);
   const root = await draft(t, {
     'final.md': body,
@@ -65,38 +65,67 @@ test('review freezing starts on a 14KB draft with 850KB of sources, keeping over
     'sources/page-4.html': 'd'.repeat(150_000),
   });
   const frozen = await freezeContent(root, '标题', { title: '标题', angle: '角度', urls: [] });
-  assert.equal(frozen.markdown.text, body);
+  assert.equal(frozen.version, 2);
+  assert.equal(frozen.markdown.text, undefined, 'the draft body is not copied into the package');
+  assert.equal(frozen.markdown.size, body.length);
+  assert.equal(frozen.markdown.digest, createHash('sha256').update(body).digest('hex'));
+  assert.equal(frozen.markdown.absolutePath, join(frozen.access.root, 'final.md'));
   assert.equal(frozen.sources.length, 4);
   assert.match(frozen.packageDigest, /^[a-f0-9]{64}$/);
   const big = frozen.sources.find(source => source.path === 'sources/page-1.html');
-  assert.equal(big.truncated, true);
-  assert.match(big.text, /\[来源没有全部放入本次材料：原文 293KB/);
-  assert.match(big.text, /sources\/page-1\.html/);
+  assert.equal(big.text, undefined, 'source text is not copied into the package');
+  assert.equal(big.size, 300_000);
+  assert.equal(big.absolutePath, join(frozen.access.root, 'sources/page-1.html'));
   assert.equal(big.digest, createHash('sha256').update('a'.repeat(300_000)).digest('hex'),
     'the streamed digest still covers the whole file');
-  assert.deepEqual(Object.keys(frozen.markdown).sort(), ['digest', 'text'], 'read-time sizes stay out of the package');
-  assert.equal(frozen.sources.find(source => source.path === 'sources/page-4.html').truncated, undefined);
+  assert.equal(frozen.access.mode, 'read_only');
+  assert.equal(frozen.access.root, frozen.markdown.absolutePath.slice(0, -'/final.md'.length));
+  assert.ok(Buffer.byteLength(JSON.stringify(frozen)) < 20_000, 'a reference package stays small');
 });
 
-test('the whole package no longer fails at 768KB', async t => {
+test('the whole package no longer has a total size limit: over 1MB of sources still freezes and verifies', async t => {
   const root = await draft(t, {
     'final.md': '正文',
-    ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => ['sources/page-' + i + '.html', 'x'.repeat(200_000)])),
+    ...Object.fromEntries(Array.from({ length: 6 }, (_, i) => ['sources/page-' + i + '.html', 'x'.repeat(200_000)])),
   });
   const frozen = await freezeContent(root, '标题', { title: '标题', angle: '角度', urls: [] });
-  assert.equal(frozen.sources.length, 8);
-  const inline = frozen.sources.reduce((sum, source) => sum + Buffer.byteLength(source.text), 0);
-  assert.ok(inline <= 2 * 1024 * 1024 + 8 * 200, 'the prompt stays inside the inline budget');
+  assert.equal(frozen.sources.length, 6);
+  assert.equal(frozen.sources.reduce((sum, source) => sum + source.size, 0), 1_200_000);
+  assert.ok(Buffer.byteLength(JSON.stringify(frozen)) < 20_000, '1.2MB of sources becomes a small reference list');
+  assert.deepEqual(await verifyFrozenContent(frozen), []);
 });
 
-test('an oversized draft file gives the file name and the next step instead of a bare refusal', async t => {
-  const root = await draft(t, { 'final.md': 'x'.repeat(2 * 1024 * 1024 + 1) });
+test('a draft larger than the old 2MB limit is referenced, not rejected', async t => {
+  const body = 'x'.repeat(2 * 1024 * 1024 + 1);
+  const root = await draft(t, { 'final.md': body });
+  const frozen = await freezeContent(root, '标题', { title: '标题', angle: '角度', urls: [] });
+  assert.equal(frozen.markdown.size, body.length);
+  assert.equal(frozen.markdown.digest, createHash('sha256').update(body).digest('hex'));
+  assert.equal(frozen.markdown.text, undefined);
+});
+
+test('a changed or missing referenced file is reported instead of being read as the frozen version', async t => {
+  const root = await draft(t, { 'final.md': '正文', 'sources/page.html': '原始来源' });
+  const frozen = await freezeContent(root, '标题', { title: '标题', angle: '角度', urls: [] });
+  await writeFile(join(root, 'sources/page.html'), '审稿期间被替换的来源');
+  const changed = await verifyFrozenContent(frozen);
+  assert.equal(changed.length, 1);
+  assert.equal(changed[0].path, 'sources/page.html');
+  assert.equal(changed[0].kind, 'changed');
+
+  const missingRoot = await draft(t, { 'final.md': '正文', 'sources/page.html': '会被删掉的来源' });
+  const missing = await freezeContent(missingRoot, '标题', { title: '标题', angle: '角度', urls: [] });
+  await rm(join(missingRoot, 'sources/page.html'));
+  const problems = await verifyFrozenContent(missing);
+  assert.deepEqual(problems.map(problem => [problem.path, problem.kind]), [['sources/page.html', 'missing']]);
+});
+
+test('an empty draft is still refused with a reason the Owner can act on', async t => {
+  const root = await draft(t, { 'final.md': '   \n' });
   await assert.rejects(() => freezeContent(root, '标题', { title: '标题', angle: '角度', urls: [] }), error => {
     assert.ok(error instanceof ReviewMaterialError);
-    assert.equal(error.code, 'final_too_large');
+    assert.equal(error.code, 'empty_draft');
     assert.match(error.message, /final\.md/);
-    assert.match(error.message, /2MB/);
-    assert.match(error.message, /再发起审稿/);
     return true;
   });
 });

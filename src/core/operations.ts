@@ -4,7 +4,7 @@ import { TicketIndex } from './tickets.js';
 import { ArticleFollowup } from './article-followup.js';
 import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
 import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
-import { ReviewMaterialError, contentReviewPrompt, freezeContent, parseContentReview, type ContentReview, type FrozenContent } from './content-review.js';
+import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, parseContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -783,14 +783,18 @@ export class Operations {
       .run(Number(job.revision) > 0 ? 'revision_finalization' : null, title, this.now(), this.ownerId, job.draft_id);
   }
 
-  /** Whether the article in the draft folder is still the exact text the last review read. */
+  /** Whether the article in the draft folder is still the exact text the last review read. Legacy packages
+   * carry the text; reference packages carry its digest, so both old records and current ones can answer this. */
   private unchangedSinceReview(directiveId: string, article: string) {
     const row = this.db.prepare(`SELECT snapshot_json FROM content_reviews WHERE owner_id=? AND draft_id=?
       ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, directiveId) as { snapshot_json: string } | undefined;
     if (!row) return false;
     try {
-      const frozen = JSON.parse(row.snapshot_json) as { markdown?: { text?: string } };
-      return frozen.markdown?.text === article;
+      const frozen = JSON.parse(row.snapshot_json) as { markdown?: { text?: string; digest?: string } };
+      if (typeof frozen.markdown?.text === 'string') return frozen.markdown.text === article;
+      if (typeof frozen.markdown?.digest === 'string')
+        return createHash('sha256').update(article).digest('hex') === frozen.markdown.digest;
+      return false;
     } catch { return false; }
   }
 
@@ -1810,7 +1814,8 @@ export class Operations {
     try { frozen = await freezeContent(job.directory, job.title ?? topic.title, topic); }
     catch (error) { return this.block(job, '无法冻结稿件及来源供独立审稿：' + String((error as Error).message ?? error).slice(0, 300)); }
     const editorial = this.editorial(job.draft_id);
-    if (editorial && !frozen.sources.some(source => source.path === 'sources/engineering.json' && source.text === editorial.material))
+    const editorialDigest = editorial && createHash('sha256').update(editorial.material).digest('hex');
+    if (editorial && !frozen.sources.some(source => source.path === 'sources/engineering.json' && source.digest === editorialDigest))
       return this.block(job, '稿件中的研发来源与交接记录不符。');
     const old = this.db.prepare(`SELECT review_id,state,package_digest,result_json,reviewer_employee_id,operation_id FROM content_reviews WHERE owner_id=? AND draft_id=?
       ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id);
@@ -1840,10 +1845,18 @@ export class Operations {
       VALUES (?,?,?,'prepared',?,?,?,?,NULL,?,NULL,?,?,?,?)`).run(this.ownerId,job.draft_id,reviewId,reviewer.kind,frozen.packageDigest,
         frozen.uploadDigest,JSON.stringify(frozen),this.now(),assignment.author_employee_id,assignment.reviewer_employee_id,
         JSON.stringify(reviewerSnapshot),JSON.stringify(executionContext));
-    if (!frozen.sources.some(source => source.text.trim())) {
+    if (!frozen.sources.some(source => source.size > 0)) {
       this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
         .run(JSON.stringify({ reason: 'source_evidence_missing' }), this.now(), this.ownerId, reviewId);
       return this.block(job, '没有保存可核查的 sources/ 来源正文；不能把稿件存在当作内容验收通过。补齐来源后可重新审稿。');
+    }
+    // Freezing happened before quota checks and session setup. Recheck the referenced files now, so the reviewer
+    // never starts against a version that already changed between those steps.
+    const beforeReview = await verifyFrozenContent(frozen);
+    if (beforeReview.length) {
+      this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
+        .run(JSON.stringify({ reason: 'frozen_material_changed_before_review', problems: beforeReview.slice(0, 50) }), this.now(), this.ownerId, reviewId);
+      return this.block(job, '审稿开始前，被引用的材料已经变化：' + describeReviewMaterialProblems(beforeReview) + ' 本次审稿没有启动，请对新版本重新发起审稿。');
     }
     let started = false, touched: string[] = [];
     let result: ContentReview;
@@ -1903,13 +1916,21 @@ export class Operations {
         return this.suspend(job);
       }
       signal?.throwIfAborted();
-      const parsed = parseContentReview(raw, frozen);
-      const unchanged = (await freezeContent(job.directory, frozen.title, topic)).packageDigest === frozen.packageDigest;
-      if (!parsed || !unchanged) {
+      // The reviewer read files from disk on demand, so the only proof it judged this version is that every
+      // referenced file still has the size and digest the package named. Missing files are failures too.
+      const afterReview = await verifyFrozenContent(frozen);
+      if (afterReview.length) {
         this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
-          .run(JSON.stringify({ reason: unchanged ? 'invalid_review_evidence' : 'draft_changed_during_review', raw: raw?.slice(0, 32_000) ?? null }),
+          .run(JSON.stringify({ reason: 'draft_changed_during_review', problems: afterReview.slice(0, 50), raw: raw?.slice(0, 32_000) ?? null }),
             this.now(), this.ownerId, reviewId);
-        return this.block(job, unchanged ? '审稿没有交回报告，可以让秘书重新审一遍。' : '审稿期间稿件或来源发生变化，需要对新版本重新审稿。');
+        return this.block(job, '审稿期间被引用的稿件或来源发生变化：' + describeReviewMaterialProblems(afterReview)
+          + ' 这次审稿不算，需要对新版本重新审稿。');
+      }
+      const parsed = parseContentReview(raw, frozen);
+      if (!parsed) {
+        this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
+          .run(JSON.stringify({ reason: 'invalid_review_evidence', raw: raw?.slice(0, 32_000) ?? null }), this.now(), this.ownerId, reviewId);
+        return this.block(job, '审稿没有交回报告，可以让秘书重新审一遍。');
       }
       result = parsed;
     } catch (error) {
