@@ -478,7 +478,7 @@ export class SecretaryAgent {
     const excerpt = body && body.length > 12_000 ? body.slice(0, 12_000) + '\n（节选，全文见文章页）' : body;
     return {
       current: Boolean(row.current),
-      text: excerpt ? `汇报 ${reportId}｜稿件 ${row.draft_id}｜审稿 ${row.review_id}｜冻结包 ${row.package_digest}\n${excerpt}` : undefined,
+      text: excerpt ? `汇报 ${reportId}｜稿件 ${row.draft_id}｜审稿 ${row.review_id}｜审稿材料版本 ${row.package_digest}（按路径引用）\n${excerpt}` : undefined,
     };
   }
 

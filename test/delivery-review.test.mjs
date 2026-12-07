@@ -8,7 +8,7 @@ import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
 import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { Operations } from '../dist/core/operations.js';
-import { freezeContent } from '../dist/core/content-review.js';
+import { freezeContent, parseContentReview } from '../dist/core/content-review.js';
 import { IdeaExploration, PrototypeNotStarted } from '../dist/core/idea-exploration.js';
 
 const result = frozen => '## 审稿报告\n\n核对了来源 ' + frozen.sources[0].id + ' 与冻结稿件 ' + frozen.packageDigest.slice(0,12) + '。'
@@ -33,10 +33,16 @@ async function fixture(t,options={}) {
     async (_agent,workspace,_prompt,_signal,_record,turn)=>{ calls.engineer++; turn.started(); await writeFile(join(workspace,'value.mjs'),'export default 1;'); return '已修复'; },
     undefined,{discover:options.discover});
   const config={writer:{kind:'codex',bin:'fixture'},reviewer:{kind:'codex',bin:'fixture'},
+    checkQuota:options.checkQuota,
     runWriter:async (_agent,directory,prompt,signal)=>{calls.writes.push({directory,prompt,signal});
       if(options.writeBarrier) await options.writeBarrier(signal);
-      await writeFile(join(directory,'final.md'),'# 复盘\n\n研发已做完'); return '{"title":"工程复盘"}';},
-    runReviewer:async (_agent,prompt)=>{calls.reviews.push(prompt);return result(JSON.parse(prompt.split('\n冻结材料：\n').at(-1)));}};
+      await writeFile(join(directory,'final.md'),'# 复盘\n\n研发已做完');
+      if(options.extraSources) { await mkdir(join(directory,'sources'),{recursive:true});
+        for (const [name,text] of Object.entries(options.extraSources)) await writeFile(join(directory,'sources',name),text); }
+      return '{"title":"工程复盘"}';},
+    runReviewer:async (_agent,prompt)=>{calls.reviews.push(prompt);const frozen=JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
+      if(options.duringReview) await options.duringReview(frozen);
+      return result(frozen);}};
   const operations=new Operations(storage.db,governance,'owner',config);
   const input={projectId:'eng',goal:'修复value',session:{mode:'new',tool:'codex'},workspace:'main',
     editorial:{projectId:'ops'},operationId:'owner-request-1',correlationId:'commission-1'};
@@ -148,6 +154,66 @@ test('direct content review keeps original editor and binds the requested versio
   assert.equal(calls.writes.length,1); assert.equal(calls.reviews.length,2);
   assert.equal(drafts()[0].leadEmployeeId,draft.leadEmployeeId); assert.equal(drafts()[0].reviewerEmployeeId,fresh);
   assert.match(calls.reviews.at(-1),/第二审稿人/);
+});
+
+test('a source package over 1MB is reviewed from paths and completes without copying its content',async t=>{
+  const page='x'.repeat(300*1024);
+  const {delivery,operations,input,calls,drafts,storage}=await fixture(t,{extraSources:{
+    'page-1.html':page,'page-2.html':'y'.repeat(300*1024),'page-3.html':'z'.repeat(300*1024),'page-4.html':'w'.repeat(300*1024)}});
+  const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
+  assert.equal(await operations.writeChosenDrafts(),true);
+  assert.equal(drafts()[0].state,'complete');
+  assert.equal(calls.reviews.length,1);
+  const frozen=JSON.parse(storage.db.prepare('SELECT snapshot_json FROM content_reviews ORDER BY created_at DESC,rowid DESC LIMIT 1').get().snapshot_json);
+  assert.equal(frozen.version,2);
+  assert.ok(frozen.sources.reduce((sum,source)=>sum+source.size,0)>1_200_000,'the referenced sources alone are over 1MB');
+  assert.ok(frozen.sources.every(source=>source.text===undefined),'source bodies stay on disk');
+  assert.match(calls.reviews[0],new RegExp(frozen.sources.find(source=>source.path==='sources/page-1.html').absolutePath.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
+  assert.match(calls.reviews[0],/只读，不许改稿，只给意见/);
+  assert.ok(Buffer.byteLength(calls.reviews[0])<20_000,'the prompt carries a reference list, not 1.2MB of source text');
+});
+
+test('a referenced source changed during review invalidates the review and says which file changed',async t=>{
+  let changed;
+  const {delivery,operations,input,drafts,calls,storage}=await fixture(t,{extraSources:{'page.html':'原始来源'},
+    duringReview:async frozen=>{changed=frozen.sources.find(source=>source.path==='sources/page.html').absolutePath;
+      await writeFile(changed,'审稿期间被替换的来源');}});
+  const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
+  await operations.writeChosenDrafts();
+  const review=operations.overview().contentReviews[0];
+  assert.equal(review.state,'unknown');
+  assert.equal(review.result.reason,'draft_changed_during_review');
+  assert.equal(review.result.problems[0].path,'sources/page.html');
+  assert.match(review.result.problems[0].detail,/内容已变化/);
+  assert.equal(drafts()[0].state,'blocked');
+  assert.equal(storage.db.prepare("SELECT count(*) AS n FROM content_reviews WHERE state='passed'").get().n,0);
+  assert.equal(calls.reviews.length,1);
+});
+
+test('a legacy inline review record stays readable and re-reviewing the draft freezes a new reference version',async t=>{
+  const {delivery,operations,input,drafts,calls,storage}=await fixture(t);
+  const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
+  await operations.writeChosenDrafts();
+  const draft=drafts()[0];
+  const current=JSON.parse(storage.db.prepare('SELECT snapshot_json FROM content_reviews WHERE draft_id=? ORDER BY rowid DESC LIMIT 1').get(draft.draftId).snapshot_json);
+  const legacyDigest='a'.repeat(64);
+  const legacy={version:1,title:'旧稿',topic:current.topic,standards:current.standards,standardsDigest:current.standardsDigest,
+    markdown:{digest:current.markdown.digest,text:'旧正文'},html:null,
+    sources:[{id:'source-1',path:'sources/engineering.json',digest:current.sources[0].digest,text:'旧来源'}],uploadDigest:null,packageDigest:legacyDigest};
+  const legacyReport={version:2,packageDigest:legacyDigest,report:'## 旧审稿报告\n\n这是历史版本的审稿报告，逐条核对了当时的来源与正文，结论仍可回看。'};
+  storage.db.prepare(`INSERT INTO content_reviews(owner_id,draft_id,review_id,state,agent,package_digest,upload_digest,snapshot_json,result_json,created_at,finished_at)
+    VALUES ('owner',?,'review-legacy','passed','codex',?,NULL,?,?,0,0)`).run(draft.draftId,legacyDigest,JSON.stringify(legacy),JSON.stringify(legacyReport));
+  const saved=operations.overview().contentReviews.find(review=>review.reviewId==='review-legacy');
+  assert.equal(saved.state,'passed'); assert.match(saved.result.report,/历史版本/);
+  assert.equal(parseContentReview(JSON.stringify(legacyReport),legacy)?.packageDigest,legacyDigest,
+    'a report saved against the legacy inline package still parses');
+  const requested=await operations.requestReview({draftId:draft.draftId});
+  assert.equal(requested.status,'queued'); assert.notEqual(requested.packageDigest,legacyDigest);
+  assert.equal(await operations.writeChosenDrafts(),true);
+  assert.ok(operations.overview().contentReviews.some(review=>review.reviewId==='review-legacy'),'the old record is still readable');
+  assert.equal(operations.overview().contentReviews.find(review=>review.reviewId===requested.reviewId).state,'passed');
+  assert.equal(calls.reviews.length,2);
+  assert.equal(JSON.parse(storage.db.prepare('SELECT snapshot_json FROM content_reviews WHERE review_id=?').get(requested.reviewId).snapshot_json).version,2);
 });
 
 test('source edits after the work is done cannot enter a new handoff or pass another article review',async t=>{

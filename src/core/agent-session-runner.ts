@@ -67,8 +67,10 @@ export function agentSessionArguments(kind:'claude'|'codex',mode:AgentSessionMod
     if (mode==='secretary') return [...constrained,'--permission-mode','dontAsk','--setting-sources','','--disable-slash-commands',
       '--tools','Read,Glob,Grep,Edit,Write,Bash','--allowedTools','Read,Glob,Grep,Edit(./memory.md),Write(./memory.md),Bash(./perpetua:*)',
       '--max-turns','40',...resume];
-    if (mode==='review') return [...constrained,'--setting-sources','','--disable-slash-commands','--tools','',
-      '--permission-mode','dontAsk','--max-turns','1'];
+    // A review now reads the frozen material from absolute paths, so Claude needs the read-only file tools and
+    // enough turns to open the draft and its sources. No write, shell or network tools are exposed.
+    if (mode==='review') return [...constrained,'--setting-sources','','--disable-slash-commands','--tools','Read,Glob,Grep',
+      '--allowedTools','Read,Glob,Grep','--permission-mode','dontAsk','--max-turns','20'];
     return [...constrained,'--no-chrome','--tools','WebSearch,WebFetch','--allowedTools','WebSearch,WebFetch',
       '--permission-mode','dontAsk','--max-turns','20',...resume];
   }

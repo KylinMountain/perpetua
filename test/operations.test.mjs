@@ -909,6 +909,22 @@ test('a draft without saved sources is not sent to review or offered for upload'
   assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/没有保存可核查的 sources/);
 });
 
+test('whitespace-only sources still count as missing evidence without inlining them', async t => {
+  const run = await setup(t, {runWriter:async (_agent,directory) => {
+    await mkdir(join(directory,'sources'),{recursive:true});
+    await writeFile(join(directory,'sources','source.md'),'  \n\t\n');
+    await writeFile(join(directory,'final.md'),'正文');
+    return '{"title":"空白来源"}';
+  }});
+  run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
+  run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1');
+  await run.operations.writeChosenDrafts();
+  assert.equal(run.reviews.length,0);
+  assert.equal(run.operations.overview().jobs[0].state,'blocked');
+  assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/没有保存可核查的 sources/);
+  assert.equal(run.operations.overview().contentReviews[0].state,'unknown');
+});
+
 test('the Owner decides after one review, and a revision he asks for comes back to him without a second review', async t => {
   let writeCalls = 0, reviewCalls = 0;
   const writerPrompts = [], published = [];
@@ -1869,14 +1885,14 @@ test('formatted HTML with large inline images can still be frozen for review', a
   await writeFile(join(dir, 'final.wx.html'), html);
   const frozen = await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] });
   assert.equal(frozen.html.digest, createHash('sha256').update(html).digest('hex'), 'the digest still binds the whole file');
-  assert.ok(frozen.html.text.length < 1000);
-  assert.match(frozen.html.text, /data:image\/png;base64,\[内联图片 1，300KB，sha256 [a-f0-9]{16}\]/);
-  assert.match(frozen.html.text, /\[内联图片 2，300KB/);
-  // A long draft still freezes; only the 2MB hard bound on the file under review refuses, and says what to do.
+  assert.equal(frozen.html.size, Buffer.byteLength(html));
+  assert.equal(frozen.html.text, undefined, 'the formatted HTML is referenced, never copied into the prompt');
+  assert.equal(frozen.html.absolutePath, join(frozen.access.root, 'final.wx.html'));
+  // Neither a long draft nor a large HTML file is refused for its byte count; both are referenced by path.
   await writeFile(join(dir, 'final.md'), 'x'.repeat(300 * 1024));
-  assert.equal((await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] })).markdown.text.length, 300 * 1024);
+  assert.equal((await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] })).markdown.size, 300 * 1024);
   await writeFile(join(dir, 'final.md'), 'x'.repeat(2 * 1024 * 1024 + 1));
-  await assert.rejects(freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] }), /超过单文件上限（2MB）：final\.md/);
+  assert.equal((await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] })).markdown.size, 2 * 1024 * 1024 + 1);
 });
 
 test('content sessions preserve project materials and separate writer and reviewer native context on the same backend', async t => {
