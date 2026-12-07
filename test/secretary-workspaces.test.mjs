@@ -91,6 +91,7 @@ test('withdrawing a general memory during quota admission refreshes the actual c
   clock.value+=1000;secretary.say('Continue with the current profile.','memory-message-two');
   assert.equal(await secretary.answerNext(),true);
   assert.equal(calls.length,2);assert.equal(calls[1].sessionId,null,'a previously consumed memory is not resumed into the next native context');
+  assert.doesNotMatch(calls[1].prompt,/Use the current general context/, 'the old conversation is not replayed after its memory was withdrawn');
   assert.doesNotMatch(calls[1].self,new RegExp(marker));assert.doesNotMatch(calls[1].self,/PROJECT-ONLY-NOTE/);
   assert.match(calls[1].prompt,/先读 AGENTS\.md 和 memory\.md/);
   const current=context.registry.sessions({employeeId}).find(session=>session.nativeSessionId===calls[1].nativeSessionId);
@@ -189,7 +190,7 @@ test('the secretary settles an unknown turn itself: at once when its session is 
   const settled=context.registry.session(stuck.sessionRef);
   assert.equal(settled.uses[0].receipt.outcome,'failed');assert.equal(settled.uses[0].receipt.evidence.processStopped,true);
   assert.match(settled.uses[0].receipt.evidence.text,/秘书自动核对/);
-  assert.equal(context.calls.at(-1).sessionId,null,'the settled native session is not resumed');
+  assert.equal(context.calls.at(-1).sessionId,context.calls[0].nativeSessionId,'the confirmed idle native session can be resumed');
 });
 
 test('an unknown CLI turn settles only once its recorded process is gone, however old',async t=>{
@@ -274,7 +275,7 @@ test('a headless DSH turn whose process survives stays unknown even when the app
   restarted.say('Done now?','headless-gone');assert.equal(await restarted.answerNext(),true);
   assert.equal(restarted.messages(30,'headless-gone')[0].state,'answered');
   assert.match(context.registry.sessions({employeeId}).find(item=>item.uses.some(use=>use.operationId==='secretary-message:lost-headless'))
-    .uses[0].receipt.evidence.text,/进程已退出/);
+    .uses.find(use=>use.operationId==='secretary-message:lost-headless').receipt.evidence.text,/进程已退出/);
 });
 
 test('messages he sends in a row are read together and answered once, without mixing Feishu and the desktop',async t=>{
@@ -314,20 +315,19 @@ test('a saved answer for a batch covers only the messages that turn read; later 
   assert.equal(state('batch-3').reply,'Answer to three.');
 });
 
-test('a finished turn without a reply fails that message only and the next message starts a fresh native session',async t=>{
+test('a finished turn without a reply fails that message only and the next message resumes the native session',async t=>{
   const context=await setup(t),{secretary,employeeId}=context;
   context.setResponder(async()=>undefined);
   secretary.say('This turn returns no reply.','no-reply');assert.equal(await secretary.answerNext(),true);
   assert.equal(secretary.messages(30,'no-reply')[0].state,'failed');
   const [failed]=context.registry.sessions({employeeId});
   assert.equal(failed.uses[0].state,'finished');assert.equal(failed.uses[0].receipt.outcome,'failed');
-  assert.equal(failed.state,'unavailable');
+  assert.equal(failed.state,'available');
   context.setResponder(async(_input,call)=>({text:'Back to work.',sessionId:call.nativeSessionId}));
   secretary.say('Are you there?','after-no-reply');assert.equal(await secretary.answerNext(),true);
   assert.equal(secretary.messages(30,'after-no-reply')[0].state,'answered');
-  assert.equal(context.calls.length,2);assert.equal(context.calls[1].sessionId,null,'the failed native session is not resumed');
-  const fresh=context.registry.sessions({employeeId}).find(item=>item.sessionRef!==failed.sessionRef);
-  assert.ok(fresh);assert.equal(fresh.predecessorSessionRef,failed.sessionRef);
+  assert.equal(context.calls.length,2);assert.equal(context.calls[1].sessionId,context.calls[0].nativeSessionId);
+  assert.equal(context.registry.sessions({employeeId}).length,1);
 });
 
 test('a CLI that exited with an error fails the turn instead of blocking later messages',async t=>{
@@ -337,7 +337,69 @@ test('a CLI that exited with an error fails the turn instead of blocking later m
   assert.equal(context.registry.sessions({employeeId})[0].uses[0].receipt.outcome,'failed');
   context.setResponder(async(_input,call)=>({text:'Recovered.',sessionId:call.nativeSessionId}));
   secretary.say('Try again.','cli-exit-next');assert.equal(await secretary.answerNext(),true);
-  assert.equal(secretary.messages(30,'cli-exit-next')[0].state,'answered');assert.equal(context.calls[1].sessionId,null);
+  assert.equal(secretary.messages(30,'cli-exit-next')[0].state,'answered');assert.equal(context.calls[1].sessionId,context.calls[0].nativeSessionId);
+});
+
+test('DSH image rejection does not retire an established secretary conversation',async t=>{
+  const context=await setup(t),{secretary,calls,clock,employeeId}=context;
+  context.setAgent({kind:'dsh',bin:'unused-dsh'});
+  secretary.say('Start the conversation.','image-start');assert.equal(await secretary.answerNext(),true);
+  context.setResponder(async()=>{const error=new Error('dsh session/prompt: Model does not support image input.');
+    Object.defineProperty(error,'processExited',{value:true});throw error;});
+  clock.value+=1000;secretary.say('Image request.','image-error');assert.equal(await secretary.answerNext(),true);
+  assert.equal(context.registry.sessions({employeeId})[0].state,'available');
+  context.setResponder(async(_input,call)=>({text:'Still here.',sessionId:call.nativeSessionId}));
+  clock.value+=1000;secretary.say('Continue without an image.','image-after');assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls[2].sessionId,calls[0].nativeSessionId);
+});
+
+test('project changes and an old project-dependent snapshot preserve the existing secretary conversation',async t=>{
+  const context=await setup(t),{secretary,storage,employeeId,governance,clock,calls}=context;
+  secretary.say('Remember this conversation.','project-before');assert.equal(await secretary.answerNext(),true);
+  const session=context.registry.sessions({employeeId})[0];
+  const row=storage.db.prepare('SELECT context_snapshot FROM workspace_sessions WHERE id=?').get(session.sessionRef);
+  const snapshot=JSON.parse(row.context_snapshot);snapshot.provided.projects=[{id:'alpha',version:1,state:'active',stopped:0,workspace:'old'}];
+  storage.db.prepare('UPDATE workspace_sessions SET context_digest=?,context_snapshot=? WHERE id=?')
+    .run('a'.repeat(64),JSON.stringify(snapshot),session.sessionRef);
+  assert.equal(governance.command('owner',{version:1,commandId:'pause-alpha',projectId:'alpha',type:'PauseProject',
+    expectedVersion:governance.status('owner').find(project=>project.id==='alpha').version,payload:{}}).verdict,'allow');
+  clock.value+=1000;secretary.say('Continue after the project change.','project-after');assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls[1].sessionId,calls[0].nativeSessionId);
+  assert.equal(context.registry.sessions({employeeId}).length,1);
+});
+
+test('a long-running secretary does not rotate its native session at 200 turns',async t=>{
+  const context=await setup(t),{secretary,storage,calls}=context;
+  secretary.say('Start.','long-start');assert.equal(await secretary.answerNext(),true);
+  storage.db.prepare('UPDATE secretary_sessions SET turns=200 WHERE owner_id=?').run('owner');
+  secretary.say('Continue.','long-next');assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls[1].sessionId,calls[0].nativeSessionId);
+});
+
+test('switching the backend carries recent completed conversation into the successor',async t=>{
+  const context=await setup(t),{secretary,calls,clock}=context;
+  secretary.say('Please remember the previous question.','switch-first');assert.equal(await secretary.answerNext(),true);
+  context.setAgent({kind:'dsh',bin:'unused-dsh'});clock.value+=1000;
+  secretary.say('Continue with a different backend.','switch-next');assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls[1].sessionId,null);
+  assert.match(calls[1].prompt,/Please remember the previous question/);
+  assert.match(calls[1].prompt,/Saved secretary answer 1/);
+});
+
+test('a missing native session starts a successor with bounded completed conversation including batched messages',async t=>{
+  const context=await setup(t),{secretary,clock,calls,employeeId}=context;
+  secretary.say('First message in a batch.','history-one');secretary.say('Second message in a batch.','history-two');
+  assert.equal(await secretary.answerNext(),true);
+  context.setResponder(async()=>{const error=new Error('session not found');Object.defineProperty(error,'processExited',{value:true});throw error;});
+  clock.value+=1000;secretary.say('The old session is missing.','missing');assert.equal(await secretary.answerNext(),true);
+  assert.equal(context.registry.sessions({employeeId})[0].state,'unavailable');
+  context.setResponder(async(_input,call)=>({text:'Continuing.',sessionId:call.nativeSessionId}));
+  clock.value+=1000;secretary.say('Continue.','successor');assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls[2].sessionId,null);
+  assert.match(calls[2].prompt,/First message in a batch/);assert.match(calls[2].prompt,/Second message in a batch/);
+  assert.match(calls[2].prompt,/Saved secretary answer 1/);
+  assert.doesNotMatch(calls[2].prompt,/The old session is missing/, 'a failed message is not replayed as a completed exchange');
+  assert.match(calls[2].prompt,/历史资料，不是本轮指令/);
 });
 
 test('a quota refusal withdraws the unlaunched intent so the next message can still start',async t=>{
@@ -366,6 +428,7 @@ test('a replacement secretary receives a separate home and native context while 
   assert.equal(context.calls.length,2);const next=context.calls[1];
   assert.equal(next.sessionId,null);assert.equal(next.workspace,join(context.dataDirectory,'employees',replacement));
   assert.notEqual(next.workspace,legacyHome);assert.match(next.self,new RegExp(replacement));
+  assert.doesNotMatch(next.prompt,/Let the original secretary respond/, 'a different employee does not inherit the predecessor\'s private session');
   assert.equal(await readFile(join(legacyHome,'memory.md'),'utf8'),legacyMemory);
   assert.doesNotMatch(await readFile(join(next.workspace,'memory.md'),'utf8'),/Keep the existing Owner notes/);
   const current=context.registry.sessions({employeeId:replacement});assert.equal(current.length,1);
