@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -69,8 +70,11 @@ test('review freezing starts on a 14KB draft with 850KB of sources, keeping over
   assert.match(frozen.packageDigest, /^[a-f0-9]{64}$/);
   const big = frozen.sources.find(source => source.path === 'sources/page-1.html');
   assert.equal(big.truncated, true);
-  assert.match(big.text, /\[来源过大：原文 293KB/);
+  assert.match(big.text, /\[来源没有全部放入本次材料：原文 293KB/);
   assert.match(big.text, /sources\/page-1\.html/);
+  assert.equal(big.digest, createHash('sha256').update('a'.repeat(300_000)).digest('hex'),
+    'the streamed digest still covers the whole file');
+  assert.deepEqual(Object.keys(frozen.markdown).sort(), ['digest', 'text'], 'read-time sizes stay out of the package');
   assert.equal(frozen.sources.find(source => source.path === 'sources/page-4.html').truncated, undefined);
 });
 

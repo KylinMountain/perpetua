@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { z } from 'zod';
@@ -13,6 +14,7 @@ const digestSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const inlineSourceBytes = 256 * 1024;
 const inlineBudgetBytes = 2 * 1024 * 1024;
 const finalMarkdownBytes = 2 * 1024 * 1024;
+const htmlFileBytes = 16 * 1024 * 1024;
 const maxSources = 32;
 const maxSourceDepth = 4;
 
@@ -24,9 +26,8 @@ export class ReviewMaterialError extends Error {
 const kb = (bytes: number) => Math.max(1, Math.round(bytes / 1024)) + 'KB';
 
 /** Keeps the opening of an oversized source and names what was left out, so the reviewer still knows the file. */
-function sourceExcerpt(text: string, path: string, bytes: number, digestValue: string, allowance: number) {
-  const cut = Buffer.from(text).subarray(0, allowance).toString('utf8');
-  return cut + `\n\n[来源过大：原文 ${kb(bytes)}，这里只保留开头 ${kb(allowance)}，未逐字核对。完整文件在稿件目录 ${path}，sha256 ${digestValue.slice(0, 16)}。]`;
+function sourceExcerpt(head: string, path: string, bytes: number, digestValue: string, allowance: number) {
+  return head + `\n\n[来源没有全部放入本次材料：原文 ${kb(bytes)}，这里只保留开头 ${kb(allowance)}，未逐字核对。完整文件在稿件目录 ${path}，sha256 ${digestValue.slice(0, 16)}。]`;
 }
 
 // These standards are persisted with each review, rather than read again after the agent has answered.
@@ -54,27 +55,50 @@ export function withoutInlineImages(html: string) {
   });
 }
 
+type FileMetadata = Awaited<ReturnType<typeof lstat>>;
+
+async function regularFile(root: string, name: string): Promise<{ path: string; metadata: FileMetadata }> {
+  const path = join(root, name);
+  const metadata = await lstat(path);
+  if (!metadata.isFile() || metadata.isSymbolicLink())
+    throw new ReviewMaterialError('not_a_file', '审稿材料必须是普通文件：' + name);
+  if (!(await realpath(path)).startsWith(root + sep))
+    throw new ReviewMaterialError('outside_directory', '审稿材料超出稿件目录：' + name);
+  return { path, metadata };
+}
+
+/** Reads a source once: every byte is hashed, only the opening is kept, so a huge file never becomes a huge string. */
+function readSourceHead(path: string, allowance: number) {
+  return new Promise<{ digest: string; head: string }>((resolve, reject) => {
+    const hash = createHash('sha256');
+    const parts: Buffer[] = [];
+    let kept = 0;
+    const stream = createReadStream(path);
+    stream.on('data', (chunk: Buffer | string) => {
+      const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      hash.update(buffer);
+      if (kept < allowance) {
+        const part = buffer.subarray(0, Math.min(buffer.length, allowance - kept));
+        parts.push(part);
+        kept += part.length;
+      }
+    });
+    stream.on('end', () => resolve({ digest: hash.digest('hex'), head: Buffer.concat(parts).toString('utf8') }));
+    stream.on('error', reject);
+  });
+}
+
 export async function freezeContent(directory: string, title: string, topic: FrozenContent['topic']): Promise<FrozenContent> {
   const root = await realpath(directory);
-  // The digest always covers the whole file. The reviewer gets `shown` instead of the raw text when one is given:
-  // formatted HTML embeds its images as base64, which a reviewer cannot read and which would blow the size budget.
-  const read = async (name: string, shown?: (text: string) => string) => {
-    const path = join(root, name);
-    const metadata = await lstat(path);
-    if (!metadata.isFile() || metadata.isSymbolicLink())
-      throw new ReviewMaterialError('not_a_file', '审稿材料必须是普通文件：' + name);
-    if (!(await realpath(path)).startsWith(root + sep))
-      throw new ReviewMaterialError('outside_directory', '审稿材料超出稿件目录：' + name);
-    const raw = await readFile(path, 'utf8');
-    const text = shown ? shown(raw) : raw;
-    return { digest: digest(raw), text, size: Buffer.byteLength(text) };
-  };
-  const markdown = await read('final.md');
-  if (!markdown.text.trim()) throw new ReviewMaterialError('empty_draft', '稿件为空：final.md 里没有可审的内容，先让写稿会话把正文写进去。');
-  if (markdown.size > finalMarkdownBytes) {
+  const markdownFile = await regularFile(root, 'final.md');
+  const markdownBytes = Number(markdownFile.metadata.size);
+  if (markdownBytes > finalMarkdownBytes) {
     throw new ReviewMaterialError('final_too_large',
-      `审稿材料超过单文件上限（2MB）：final.md 有 ${kb(markdown.size)}。把正文压到 2MB 以内再发起审稿；内嵌图片可以让写稿会话放进 final.wx.html，不要塞进 final.md。`);
+      `审稿材料超过单文件上限（2MB）：final.md 有 ${kb(markdownBytes)}。把正文压到 2MB 以内再发起审稿；内嵌图片可以让写稿会话放进 final.wx.html，不要塞进 final.md。`);
   }
+  const markdownRaw = await readFile(markdownFile.path, 'utf8');
+  if (!markdownRaw.trim()) throw new ReviewMaterialError('empty_draft', '稿件为空：final.md 里没有可审的内容，先让写稿会话把正文写进去。');
+  const markdown = { digest: digest(markdownRaw), text: markdownRaw };
   const files: string[] = [];
   const walk = async (name: string, depth: number) => {
     if (depth > maxSourceDepth) throw new ReviewMaterialError('sources_too_deep',
@@ -101,31 +125,44 @@ export async function freezeContent(directory: string, title: string, topic: Fro
   const sources: Source[] = [];
   let inlineBytes = 0;
   for (const [index, path] of files.entries()) {
-    const entry = await read(path);
-    if (entry.size <= inlineSourceBytes && inlineBytes + entry.size <= inlineBudgetBytes) {
-      inlineBytes += entry.size;
-      sources.push({ id: 'source-' + (index + 1), path, digest: entry.digest, text: entry.text });
+    const file = await regularFile(root, path);
+    const size = Number(file.metadata.size);
+    if (size <= inlineSourceBytes && inlineBytes + size <= inlineBudgetBytes) {
+      const raw = await readFile(file.path, 'utf8');
+      inlineBytes += size;
+      sources.push({ id: 'source-' + (index + 1), path, digest: digest(raw), text: raw });
     } else {
       // The first oversized source may still use most of a file's budget; later ones get a small opening only.
       const allowance = Math.min(inlineSourceBytes, Math.max(8 * 1024, inlineBudgetBytes - inlineBytes));
       inlineBytes += allowance;
-      sources.push({ id: 'source-' + (index + 1), path, digest: entry.digest, truncated: true, bytes: entry.size,
-        text: sourceExcerpt(entry.text, path, entry.size, entry.digest, allowance) });
+      const kept = await readSourceHead(file.path, allowance);
+      sources.push({ id: 'source-' + (index + 1), path, digest: kept.digest, truncated: true, bytes: size,
+        text: sourceExcerpt(kept.head, path, size, kept.digest, allowance) });
     }
   }
   const hasHtml = await lstat(join(root, 'final.wx.html')).catch(error => {
     if (error.code === 'ENOENT') return undefined;
     throw error;
   });
-  const html = hasHtml ? await read('final.wx.html', withoutInlineImages) : null;
-  if (html && html.size > finalMarkdownBytes) {
+  const htmlBytes = hasHtml ? Number(hasHtml.size) : 0;
+  if (htmlBytes > htmlFileBytes) {
     throw new ReviewMaterialError('final_too_large',
-      `审稿材料超过单文件上限（2MB）：final.wx.html 处理后仍有 ${kb(html.size)}。内嵌图片已经换成标记，剩下的多半是正文或其他内嵌资源，先精简再发起审稿。`);
+      `审稿材料超过单文件读取上限（16MB）：final.wx.html 有 ${kb(htmlBytes)}。通常是内嵌图片太多，让写稿会话把图片拆到 images/ 再发起审稿。`);
   }
+  const htmlRaw = hasHtml ? await readFile(join(root, 'final.wx.html'), 'utf8') : null;
+  const html = htmlRaw === null ? null : { digest: digest(htmlRaw), text: withoutInlineImages(htmlRaw) };
+  if (html && Buffer.byteLength(html.text) > finalMarkdownBytes) {
+    throw new ReviewMaterialError('final_too_large',
+      `审稿材料超过单文件上限（2MB）：final.wx.html 处理后仍有 ${kb(Buffer.byteLength(html.text))}。内嵌图片已经换成标记，剩下的多半是正文或其他内嵌资源，先精简再发起审稿。`);
+  }
+  // Read-time bookkeeping such as byte counts stays out of the hashed package: existing persisted packages
+  // must keep their digest when no file changed (PP-00011 review).
   const body = { version: 1 as const, title,
     topic: { title: topic.title, angle: topic.angle, urls: [...topic.urls] },
-    standards: contentStandards, standardsDigest: digest(JSON.stringify(contentStandards)), markdown, html, sources,
-    uploadDigest: html ? await draftDigest(directory, title) : null };
+    standards: contentStandards, standardsDigest: digest(JSON.stringify(contentStandards)),
+    markdown: { digest: markdown.digest, text: markdown.text },
+    html: html ? { digest: html.digest, text: html.text } : null,
+    sources, uploadDigest: html ? await draftDigest(directory, title) : null };
   return { ...body, packageDigest: digest(JSON.stringify(body)) };
 }
 
