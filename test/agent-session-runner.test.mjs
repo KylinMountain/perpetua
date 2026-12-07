@@ -112,7 +112,11 @@ test('independent review rejects resume before invoking either a CLI or the Desk
   assert.equal(desktopConnections,0);await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
   const codex=agentSessionArguments('codex','review',null),claude=agentSessionArguments('claude','review',null);
   assert.ok(codex.includes('sandbox_mode="read-only"'));assert.ok(codex.includes('--ignore-user-config'));
-  assert.equal(claude[claude.indexOf('--tools')+1],'');assert.ok(claude.includes('--strict-mcp-config'));
+  assert.deepEqual(claude[claude.indexOf('--tools')+1].split(','),['Read','Glob','Grep']);
+  assert.deepEqual(claude[claude.indexOf('--allowedTools')+1].split(','),['Read','Glob','Grep']);
+  assert.ok(Number(claude[claude.indexOf('--max-turns')+1])>1,'reading several source files needs more than one turn');
+  assert.ok(!/Write|Edit|Bash|WebSearch|WebFetch/.test(claude[claude.indexOf('--tools')+1]),'review cannot write or go online');
+  assert.ok(claude.includes('--strict-mcp-config'));
 });
 
 async function desktopFixture(t) {

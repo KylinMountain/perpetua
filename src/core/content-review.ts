@@ -34,7 +34,7 @@ export type ReferencedFile = {
   size: number;
   mtimeMs: number;
 };
-export type FrozenSource = ReferencedFile & { id: string };
+export type FrozenSource = ReferencedFile & { id: string; hasText: boolean };
 export type FrozenContent = {
   version: 2; title: string; topic: { title: string; angle: string; urls: string[] };
   standards: typeof contentStandards; standardsDigest: string;
@@ -141,10 +141,10 @@ export async function freezeContent(directory: string, title: string, topic: Fro
     topic: { title: topic.title, angle: topic.angle, urls: [...topic.urls] },
     standards: contentStandards, standardsDigest: digest(JSON.stringify(contentStandards)), access,
     markdown: identity(markdown), html: html && identity(html),
-    sources: sources.map(source => ({ id: source.id, ...identity(source) })),
+    sources: sources.map(source => ({ id: source.id, hasText: source.hasText, ...identity(source) })),
     uploadDigest: html ? await draftDigest(directory, title) : null };
   const frozen = { ...body, markdown: withoutReadState(markdown), html: html && withoutReadState(html),
-    sources: sources.map(source => ({ id: source.id, ...withoutReadState(source) })) };
+    sources: sources.map(source => ({ id: source.id, hasText: source.hasText, ...withoutReadState(source) })) };
   return { ...frozen, packageDigest: digest(JSON.stringify(body)) };
 }
 
