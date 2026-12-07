@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ImChannels, secretaryImage } from '../dist/core/im-channels.js';
+import { ImChannels, secretaryImage, sendFeishuMessage } from '../dist/core/im-channels.js';
 import { Storage } from '../dist/core/storage.js';
 
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
@@ -15,15 +15,15 @@ async function setup() {
   const folder = await mkdtemp(join(tmpdir(), 'perpetua-im-'));
   const path = join(folder, 'channels.json');
   let time = 1_000;
-  const said = [], sent = [], connections = [];
+  const said = [], sent = [], sentImages = [], connections = [];
   let failSend = false, failConnect = 0, attempts = 0, receive, finishRegistration;
   const message = (id, origin, state, answeredAt, reply = `回复 ${id}`) => storage.db.prepare(`INSERT INTO secretary_messages
     (owner_id,id,created_at,text,state,reply,answered_at,origin) VALUES ('owner',?,?,?,?,?,?,?)`).run(id, answeredAt - 1, '问', state, reply, answeredAt, origin);
   const brief = (sequence, kind, state) => storage.db.prepare(`INSERT INTO secretary_notification_deliveries
     (owner_id,feed_sequence,kind,feed_created_at,state,title,body,created_at,updated_at) VALUES ('owner',?,?,0,?,?,?,0,0)`)
     .run(sequence, kind, state, kind === 'morning' ? '秘书早报' : '急事', `第 ${sequence} 条`);
-  const make = () => new ImChannels(storage.db, 'owner', {
-    path, now: () => time, log: () => undefined, connectRetryMs: [10],
+  const make = (overrides = {}) => new ImChannels(storage.db, 'owner', {
+    path, now: () => time, log: () => undefined, connectRetryMs: [10], ...overrides,
     say: (text, id, images) => { said.push({ text, id, images }); return id; },
     qrSvg: async url => `<svg>${url}</svg>`,
     registerFeishu: ({ onQRCode }) => new Promise((resolve, reject) => {
@@ -35,13 +35,13 @@ async function setup() {
       if (failConnect > 0) { failConnect--; throw new Error('network down'); }
       receive = onMessage;
       const connection = { credentials, stopped: false,
-        send: async text => { if (failSend) throw new Error('offline'); sent.push(text); },
+        send: async (text, images = []) => { if (failSend) throw new Error('offline'); sent.push(text); sentImages.push(images); },
         stop: async () => { connection.stopped = true; } };
       connections.push(connection);
       return connection;
     },
   });
-  return { storage, folder, path, said, sent, connections, make, message, brief,
+  return { storage, folder, path, said, sent, sentImages, connections, make, message, brief,
     receive: input => receive(input), finish: result => finishRegistration(result),
     setFail: value => { failSend = value; }, failConnects: count => { failConnect = count; }, attempts: () => attempts, advance: ms => { time += ms; } };
 }
@@ -241,4 +241,139 @@ test('only known picture types within the size limit are passed on', () => {
   assert.equal(secretaryImage(Buffer.from([0xff, 0xd8, 0xff, 0xe0])).mime, 'image/jpeg');
   assert.equal(secretaryImage(Buffer.from('<svg/>')), undefined);
   assert.equal(secretaryImage(Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024)])), undefined);
+});
+
+test('a reply that names a picture sends it as an image, and a plain reply stays text', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make({ imageBase: () => t.folder });
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    await writeFile(join(t.folder, 'chart.png'), png);
+    const parenthesized = join(t.folder, 'sales(2026).png');
+    await writeFile(parenthesized, png);
+
+    t.message('feishu-om_1', 'owner', 'answered', 2_000, '看图：\n\n![销售图](chart.png)');
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(t.sent[0], '看图：');
+    assert.equal(t.sentImages[0].length, 1);
+    assert.deepEqual([t.sentImages[0][0].name, t.sentImages[0][0].mime], ['销售图', 'image/png']);
+    assert.deepEqual(t.sentImages[0][0].data, png);
+
+    t.message('feishu-om_2', 'owner', 'answered', 3_000, '纯文本');
+    assert.equal(await channels.deliverNext(), true);
+    assert.deepEqual([t.sent[1], t.sentImages[1].length], ['纯文本', 0]);
+
+    t.message('feishu-om_3', 'owner', 'answered', 4_000, '![只有图](chart.png)');
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(t.sent[2], '');
+    assert.equal(t.sentImages[2].length, 1);
+
+    t.message('feishu-om_4', 'owner', 'answered', 5_000, '![远程](https://example.com/chart(1).png)');
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(t.sent[3], '');
+    assert.equal(t.sentImages[3][0].url, 'https://example.com/chart(1).png');
+
+    t.message('feishu-om_5', 'owner', 'answered', 6_000, `![括号](${parenthesized})`);
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(t.sent[4], '', 'no truncated path is left in the text');
+    assert.deepEqual([t.sentImages[4][0].name, t.sentImages[4][0].mime], ['括号', 'image/png']);
+    assert.deepEqual(t.sentImages[4][0].data, png);
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('a picture that cannot be sent is reported with its reason, not dropped', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make({ imageBase: () => t.folder });
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    await writeFile(join(t.folder, 'big.png'), Buffer.concat([png, Buffer.alloc(10 * 1024 * 1024)]));
+    await writeFile(join(t.folder, 'drawing.svg'), '<svg/>');
+    t.message('feishu-om_1', 'owner', 'answered', 2_000,
+      `![失踪](missing.png)\n![大图](big.png)\n![矢量](drawing.svg)`);
+
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(t.sentImages[0].length, 0);
+    assert.match(t.sent[0], /图片没发出去：/);
+    assert.match(t.sent[0], /失踪：找不到这张图/);
+    assert.match(t.sent[0], /大图：图片 10\.0 MB，超过飞书 10 MB 上限/);
+    assert.match(t.sent[0], /矢量：不是飞书支持的图片格式/);
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('more pictures than one reply may carry are reported past the fourth', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make({ imageBase: () => t.folder });
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    await writeFile(join(t.folder, 'chart.png'), png);
+    t.message('feishu-om_1', 'owner', 'answered', 2_000,
+      [1, 2, 3, 4, 5].map(index => `![图${index}](chart.png)`).join('\n'));
+
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(t.sentImages[0].length, 4);
+    assert.match(t.sent[0], /图5：一次最多发 4 张图/);
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('a picture failure is rethrown when its notice cannot be sent', async () => {
+  const posts = [];
+  await assert.rejects(sendFeishuMessage({
+    post: async text => { posts.push(text); if (text.startsWith('图片没发出去：')) throw new Error('notice offline'); },
+    image: async () => { throw new Error('upload denied'); },
+    log: () => undefined,
+  }, '正文', [{ name: 'chart.png', mime: 'image/png', data: png }]), /notice offline/);
+  assert.deepEqual(posts, ['正文', '图片没发出去：\n- chart.png：upload denied']);
+});
+
+test('a picture failure is announced when the notice gets through', async () => {
+  const posts = [];
+  await sendFeishuMessage({
+    post: async text => { posts.push(text); },
+    image: async () => { throw new Error('upload denied'); },
+    log: () => undefined,
+  }, '', [{ name: 'chart.png', mime: 'image/png', data: png }]);
+  assert.deepEqual(posts, ['图片没发出去：\n- chart.png：upload denied']);
+});
+
+test('image syntax in code spans, fenced blocks and escapes is not sent', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make({ imageBase: () => t.folder });
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    await writeFile(join(t.folder, 'chart.png'), png);
+    t.message('feishu-om_1', 'owner', 'answered', 2_000,
+      '行内 `![示例](missing.png)`\n\n\\![转义](missing.png)\n\n```\n![代码块](missing.png)\n```\n\n![真图](chart.png)');
+
+    assert.equal(await channels.deliverNext(), true);
+    assert.deepEqual(t.sentImages[0].map(image => image.name), ['真图']);
+    assert.match(t.sent[0], /`!\[示例\]\(missing\.png\)`/);
+    assert.match(t.sent[0], /\\!\[转义\]\(missing\.png\)/);
+    assert.match(t.sent[0], /```/);
+    assert.doesNotMatch(t.sent[0], /图片没发出去/);
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('a percent-encoded data URL is decoded as bytes', async () => {
+  const t = await setup();
+  try {
+    const channels = t.make({ imageBase: () => t.folder });
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    const encoded = 'data:image/png,' + [...png].map(byte => '%' + byte.toString(16).padStart(2, '0')).join('');
+    t.message('feishu-om_1', 'owner', 'answered', 2_000, `![百分号](${encoded})`);
+
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(t.sent[0], '');
+    assert.equal(t.sentImages[0][0].mime, 'image/png');
+    assert.deepEqual(t.sentImages[0][0].data, png);
+  } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
 });

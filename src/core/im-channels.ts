@@ -1,13 +1,19 @@
 import { randomInt } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { SecretaryImage } from './secretary-agent.js';
 
 /** One message the 老板 sent the bot. Pictures are fetched only for messages from him. */
 export type ImInbound = { id: string; userId: string; text: string; images: () => Promise<SecretaryImage[]> };
-export type ImConnection = { send(text: string): Promise<void>; stop(): Promise<void> };
+/** A picture to send out. The name is what the 老板 sees when it cannot be sent. */
+export type ImOutboundImage =
+  | { name: string; mime: string; data: Buffer }
+  | { name: string; mime: string; url: string };
+/** Implementations must tell the 老板 about a picture they could not send instead of throwing it away. */
+export type ImConnection = { send(text: string, images?: readonly ImOutboundImage[]): Promise<void>; stop(): Promise<void> };
 export type FeishuCredentials = { appId: string; appSecret: string; domain: 'feishu' | 'lark'; ownerOpenId: string };
 /** An app he created himself in the Feishu developer console. */
 export const feishuAppRequest = z.strictObject({ appId: z.string().trim().min(1).max(200), appSecret: z.string().trim().min(1).max(500),
@@ -27,6 +33,8 @@ export type ImChannelsConfig = {
   now?: () => number;
   /** How long to wait before reconnecting after each failed attempt; the last delay repeats. */
   connectRetryMs?: readonly number[];
+  /** Folder that relative picture paths in a reply are resolved from. Defaults to the daemon's working directory. */
+  imageBase?: () => string;
 };
 
 // `notice` is the last brief that existed at binding; `sentNotices` the briefs sent since. A brief can be accepted out
@@ -62,7 +70,136 @@ export function secretaryImage(data: Buffer): SecretaryImage | undefined {
   return mime && data.length > 0 && data.length <= maxImageBytes ? { mime, data } : undefined;
 }
 
+// Feishu's upload API accepts these formats, at most 10 MB (open.feishu.cn/document/server-docs/im-v1/image/create).
+// TIFF and HEIC are converted to JPG by Feishu; sending them is still allowed.
+const maxOutboundImageBytes = 10 * 1024 * 1024;
+// Feishu sends one picture per message and asks bots to stay under 5 messages/s per person; a reply carries at most
+// four, matching what the inbound path accepts.
+const maxOutboundImages = 4;
+export function outboundImageMime(data: Buffer): string | undefined {
+  const known = imageMime(data);
+  if (known) return known;
+  if (data[0] === 0x42 && data[1] === 0x4d) return 'image/bmp';
+  if ((data[0] === 0x49 && data[1] === 0x49 && data[2] === 0x2a && data[3] === 0x00)
+    || (data[0] === 0x4d && data[1] === 0x4d && data[2] === 0x00 && data[3] === 0x2a)) return 'image/tiff';
+  if (data[0] === 0x00 && data[1] === 0x00 && data[2] === 0x01 && data[3] === 0x00) return 'image/x-icon';
+  if (data.subarray(4, 8).toString('latin1') === 'ftyp'
+    && ['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(data.subarray(8, 12).toString('latin1'))) return 'image/heic';
+  return undefined;
+}
+
+// Ranges of inline code and fenced code: image-looking text there is an example, not a picture to send.
+function hiddenCode(text: string): Uint8Array {
+  const hidden = new Uint8Array(text.length);
+  for (let line = 0; line < text.length;) {
+    const lineEnd = text.indexOf('\n', line);
+    const end = lineEnd < 0 ? text.length : lineEnd;
+    const fence = /^ {0,3}(`{3,}|~{3,})/.exec(text.slice(line, end));
+    if (!fence) { line = end + 1; continue; }
+    const marker = fence[1]![0]!, size = fence[1]!.length;
+    const close = new RegExp('^ {0,3}' + (marker === '`' ? '`' : '~') + '{' + size + ',}\\s*$');
+    let at = end + 1, blockEnd = text.length;
+    while (at <= text.length) {
+      const next = text.indexOf('\n', at);
+      const nextEnd = next < 0 ? text.length : next;
+      if (close.test(text.slice(at, nextEnd))) { blockEnd = nextEnd; break; }
+      if (next < 0) break;
+      at = next + 1;
+    }
+    hidden.fill(1, line, blockEnd);
+    line = blockEnd + 1;
+  }
+  for (let at = 0; at < text.length;) {
+    if (hidden[at]) { at++; continue; }
+    if (text[at] !== '`') { at++; continue; }
+    let size = 0;
+    while (text[at + size] === '`') size++;
+    const close = text.indexOf('`'.repeat(size), at + size);
+    if (close < 0) { at += size; continue; }
+    hidden.fill(1, at, close + size);
+    at = close + size;
+  }
+  return hidden;
+}
+
+// A backslash-escaped `![` is an example too, the same way markdown renders it literally.
+function escapedAt(text: string, at: number) {
+  let slashes = 0;
+  for (let index = at - 1; index >= 0 && text[index] === '\\'; index--) slashes++;
+  return slashes % 2 === 1;
+}
+
+// A markdown picture in a reply. The angle-bracket form carries paths with spaces; the plain form is the usual case.
+// Destinations are scanned with balanced parentheses so `charts/sales(2026).png` stays whole.
+type MarkdownImage = { start: number; end: number; alt: string; source: string };
+function markdownImages(text: string): MarkdownImage[] {
+  const found: MarkdownImage[] = [];
+  const hidden = hiddenCode(text);
+  let from = 0;
+  while (from < text.length) {
+    const start = text.indexOf('![', from);
+    if (start < 0) break;
+    if (hidden[start] || escapedAt(text, start)) { from = start + 2; continue; }
+    const altEnd = text.indexOf(']', start + 2);
+    if (altEnd < 0 || text[altEnd + 1] !== '(') { from = start + 2; continue; }
+    let at = altEnd + 2;
+    while (at < text.length && /\s/.test(text[at]!)) at++;
+    let source = '';
+    if (text[at] === '<') {
+      const close = text.indexOf('>', at + 1);
+      if (close < 0 || text.slice(at + 1, close).includes('\n')) { from = start + 2; continue; }
+      source = text.slice(at + 1, close);
+      at = close + 1;
+    } else {
+      const begin = at;
+      let depth = 0;
+      while (at < text.length) {
+        const char = text[at]!;
+        if (char === '\\') { at += 2; continue; }
+        if (char === '(') depth++;
+        else if (char === ')') {
+          if (!depth) break;
+          depth--;
+        } else if (/\s/.test(char) && !depth) break;
+        at++;
+      }
+      source = text.slice(begin, at);
+    }
+    while (at < text.length && /\s/.test(text[at]!)) at++;
+    if (text[at] === '"' || text[at] === "'" || text[at] === '(') {
+      const end = text[at] === '(' ? ')' : text[at]!;
+      at++;
+      while (at < text.length && text[at] !== end) at += text[at] === '\\' ? 2 : 1;
+      if (at >= text.length) { from = start + 2; continue; }
+      at++;
+      while (at < text.length && /\s/.test(text[at]!)) at++;
+    }
+    if (text[at] !== ')') { from = start + 2; continue; }
+    found.push({ start, end: at + 1, alt: text.slice(start + 2, altEnd), source: source.replace(/\\([\\()])/g, '$1') });
+    from = at + 1;
+  }
+  return found;
+}
+// Percent escapes are bytes, not text: decoding through a UTF-8 string would turn %89PNG into the wrong bytes.
+function percentDecode(input: string): Buffer {
+  const bytes: number[] = [];
+  for (let at = 0; at < input.length; at++) {
+    if (input[at] === '%' && /^[0-9a-fA-F]{2}$/.test(input.slice(at + 1, at + 3))) {
+      bytes.push(parseInt(input.slice(at + 1, at + 3), 16));
+      at += 2;
+    } else if (input.charCodeAt(at) < 0x80) bytes.push(input.charCodeAt(at));
+    else bytes.push(...Buffer.from(input[at]!, 'utf8'));
+  }
+  return Buffer.from(bytes);
+}
+const dataImage = (source: string): Buffer | undefined => {
+  const match = /^data:([^,]*),([\s\S]*)$/.exec(source);
+  if (!match) return undefined;
+  return /;base64(?:;|$)/i.test(match[1]!) ? Buffer.from(match[2]!, 'base64') : percentDecode(match[2]!);
+};
+
 const stderrLog: ImLog = (level, message) => { process.stderr.write(`[feishu ${level}] ${message}\n`); };
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /**
  * Lets the 老板 talk to the secretary from an IM app on his phone. Only the person who scanned the setup code, or who sent
@@ -289,6 +426,60 @@ export class ImChannels {
     try { this.config.say(text, id, images); } catch (error) { this.log('error', `secretary refused message: ${(error as Error).message}`); }
   }
 
+  private imageBase() {
+    try { return this.config.imageBase?.() ?? process.cwd(); } catch { return process.cwd(); }
+  }
+
+  private async readOutboundImage(source: string, name: string): Promise<ImOutboundImage | string> {
+    if (/^https?:\/\//i.test(source)) {
+      try { return { name, mime: 'image/*', url: new URL(source).toString() }; }
+      catch { return `${name}：图片链接不对`; }
+    }
+    let data: Buffer | undefined;
+    try {
+      if (source.startsWith('data:')) data = dataImage(source);
+      else {
+        const path = source.startsWith('file:') ? fileURLToPath(source) : resolve(this.imageBase(), source);
+        data = await readFile(path);
+      }
+    } catch (error) {
+      const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
+      return `${name}：${missing ? '找不到这张图' : '读不出来（' + errorText(error).slice(0, 120) + '）'}`;
+    }
+    if (!data) return `${name}：data: 图片内容读不出来`;
+    const mime = outboundImageMime(data);
+    if (!mime) return `${name}：不是飞书支持的图片格式（支持 JPG、PNG、WEBP、GIF、BMP、ICO、TIFF、HEIC）`;
+    if (!data.length) return `${name}：图片是空文件`;
+    if (data.length > maxOutboundImageBytes) return `${name}：图片 ${(data.length / 1048576).toFixed(1)} MB，超过飞书 10 MB 上限`;
+    return { name, mime, data };
+  }
+
+  /**
+   * Turns pictures a reply names in markdown into uploadable images. A picture that cannot be sent is replaced by a
+   * line the 老板 sees, so a broken path or a file over Feishu's limit never disappears silently.
+   */
+  private async outbound(text: string): Promise<{ text: string; images: ImOutboundImage[]; problems: string[] }> {
+    const links = markdownImages(text);
+    if (!links.length) return { text, images: [], problems: [] };
+    const images: ImOutboundImage[] = [], problems: string[] = [];
+    let rest = '', last = 0, seen = 0;
+    for (const link of links) {
+      rest += text.slice(last, link.start);
+      last = link.end;
+      seen++;
+      const alt = link.alt.trim();
+      const source = link.source.trim();
+      const name = alt || basename(source) || '图片';
+      if (seen > maxOutboundImages) { problems.push(`${name}：一次最多发 ${maxOutboundImages} 张图`); continue; }
+      const image = await this.readOutboundImage(source, name);
+      if (typeof image === 'string') problems.push(image); else images.push(image);
+    }
+    rest += text.slice(last);
+    const lines = [rest.replace(/\n{3,}/g, '\n\n').trim(),
+      problems.length ? `图片没发出去：\n${problems.map(problem => '- ' + problem).join('\n')}` : ''].filter(Boolean);
+    return { text: lines.join('\n\n'), images, problems };
+  }
+
   /** Runtime observer: sends the next thing the 老板 should see on his phone. Never throws. */
   async deliverNext(): Promise<boolean> {
     try {
@@ -297,7 +488,8 @@ export class ImChannels {
       const next = this.nextOutbound(settings);
       if (!next) return false;
       try {
-        if (next.text) await this.connection.send(next.text);
+        const outbound = await this.outbound(next.text);
+        if (outbound.text || outbound.images.length) await this.connection.send(outbound.text, outbound.images);
       } catch (error) {
         this.retryAt = this.now() + retryDelays[Math.min(this.failures, retryDelays.length - 1)];
         this.failures++;
@@ -351,9 +543,35 @@ async function registerFeishu(input: { onQRCode: (url: string, expiresInSeconds:
 
 type ResourceDescriptor = { type: string; fileKey: string };
 type DownloadChannel = { downloadResource(messageId: string, fileKey: string, type: 'image' | 'file'): Promise<Buffer> };
+// The channel uploads the buffer through im/v1/images first and then posts a message with the returned image_key.
+type SendChannel = DownloadChannel & { send(to: string, input: { image: { source: Buffer | string } }): Promise<unknown> };
+
+/**
+ * Sends a reply and its pictures. A picture that fails is announced in words; if that notice cannot be sent either,
+ * the error escapes so the cursor does not advance and the existing retry can deliver it later.
+ */
+export async function sendFeishuMessage(deps: { post: (markdown: string) => Promise<unknown>;
+  image: (image: ImOutboundImage) => Promise<unknown>; log: ImLog }, text: string, images: readonly ImOutboundImage[] = []): Promise<void> {
+  if (text) await deps.post(text);
+  if (!images.length) return;
+  const failed: string[] = [];
+  for (const image of images) {
+    try { await deps.image(image); }
+    catch (error) {
+      failed.push(`${image.name}：${errorText(error).slice(0, 200)}`);
+      deps.log('warn', `image send failed: ${errorText(error)}`);
+    }
+  }
+  if (!failed.length) return;
+  try { await deps.post(`图片没发出去：\n${failed.map(item => '- ' + item).join('\n')}`); }
+  catch (error) {
+    deps.log('warn', `image failure notice not sent: ${errorText(error)}`);
+    throw error;
+  }
+}
 
 /** Feishu through Chat SDK: the official Lark adapter over a long connection, so no public address is needed. */
-async function connectFeishu(credentials: FeishuCredentials, receive: (message: ImInbound) => Promise<void>, log: ImLog): Promise<ImConnection> {
+export async function connectFeishu(credentials: FeishuCredentials, receive: (message: ImInbound) => Promise<void>, log: ImLog): Promise<ImConnection> {
   const [{ Chat }, { createLarkAdapter }, { createMemoryState }] = await Promise.all([
     import('chat'), import('@larksuite/vercel-chat-adapter'), import('@chat-adapter/state-memory')]);
   // Library logs go to stderr: the desktop reads the daemon's stdout as its own protocol.
@@ -366,7 +584,7 @@ async function connectFeishu(credentials: FeishuCredentials, receive: (message: 
   const bot = new Chat({ userName: 'perpetua', adapters: { lark }, state: createMemoryState(), logger: logger('chat'), onLockConflict: 'force' });
   const images = async (raw: unknown): Promise<SecretaryImage[]> => {
     const message = raw as { messageId?: string; resources?: ResourceDescriptor[] } | undefined;
-    const channel = lark._getChannel() as unknown as DownloadChannel | null;
+    const channel = lark._getChannel() as unknown as SendChannel | null;
     if (!channel || !message?.messageId) return [];
     const found: SecretaryImage[] = [];
     for (const resource of (message.resources ?? []).filter(item => item.type === 'image').slice(0, 4)) {
@@ -383,7 +601,19 @@ async function connectFeishu(credentials: FeishuCredentials, receive: (message: 
   bot.onNewMention(handle);
   await bot.initialize();
   return {
-    send: async text => { await lark.postMessage(await lark.openDM(credentials.ownerOpenId), { markdown: text }); },
+    send: async (text, images = []) => {
+      const thread = await lark.openDM(credentials.ownerOpenId);
+      const channel = images.length ? lark._getChannel() as unknown as SendChannel | null : null;
+      const to = channel ? lark.decodeThreadId(thread).chatId : '';
+      await sendFeishuMessage({
+        post: markdown => lark.postMessage(thread, { markdown }),
+        image: async image => {
+          if (!channel) throw new Error('飞书连接还没有准备好');
+          await channel.send(to, { image: { source: 'data' in image ? image.data : image.url } });
+        },
+        log,
+      }, text, images);
+    },
     stop: () => bot.shutdown(),
   };
 }

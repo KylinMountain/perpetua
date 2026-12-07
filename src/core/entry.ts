@@ -317,6 +317,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     const voice = new Voice({ path: join(dirname(path), 'voice.json') });
     // The app secret lives beside the database, not in it, so backups do not carry it.
     channels = new ImChannels(storage.db, ownerId, { path: join(dirname(path), 'channels.json'),
+      imageBase: () => secretary.workspacePath(),
       say: (text, messageId, images) => secretary.say(text, messageId, images) });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, voice, channels, delivery, rootProjects, exploration,
       ...(process.platform === 'darwin' ? { pickFolder } : {}),

@@ -296,6 +296,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 
 直接用中文跟他说话，口语，简短，像当面说话。不要输出 JSON。
 id 只用 ./perpetua 或 context/ 里出现的，不要编造。
+要给他看图，就在回复里单独写一行 ![说明](图片路径)，路径相对你的工作目录（也可以用绝对路径）。飞书会先上传再当作图片消息发出去；发不出去会在回复里说明原因。
 
 # 你排轻重，他拍板
 
@@ -435,6 +436,9 @@ export class SecretaryAgent {
     if (secretary.status!=='resolved') throw new Error('秘书员工不可接单');
     return this.config.workspaces.employeeHome(secretary.employeeId).path;
   }
+
+  /** The folder a relative picture path in a reply belongs to. */
+  workspacePath() { return this.workspace(); }
 
   private present(item: Presentation | undefined) {
     if (item && !this.pendingPresentations.some(saved => saved.kind === item.kind && saved.subjectId === item.subjectId && saved.digest === item.digest))
