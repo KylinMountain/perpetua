@@ -828,8 +828,13 @@ export class WorkspaceRegistry {
         const previousGuard=row.context_snapshot?JSON.parse(String(row.context_snapshot)).guardDigest:null;
         const blocked=this.blockingUse(input,input.operationId); if (blocked) return this.waiting(blocked);
         if (row.context_digest!==input.contextDigest && this.compatibleSecretaryContext(row,input,current.guardDigest)) {
-          this.db.prepare('UPDATE workspace_sessions SET context_digest=?,context_snapshot=? WHERE owner_id=? AND id=?')
-            .run(input.contextDigest,JSON.stringify({guardDigest:current.guardDigest,provided:input.contextSnapshot ?? null}),this.ownerId,row.id as string);
+          return this.transaction(()=>{
+            this.db.prepare('UPDATE workspace_sessions SET context_digest=?,context_snapshot=? WHERE owner_id=? AND id=?')
+              .run(input.contextDigest,JSON.stringify({guardDigest:current.guardDigest,provided:input.contextSnapshot ?? null}),this.ownerId,row.id as string);
+            this.db.prepare("UPDATE workspace_session_uses SET payload=?,payload_digest=? WHERE owner_id=? AND operation_id=? AND state='prepared'")
+              .run(stable(input),payloadDigest,this.ownerId,input.operationId);
+            return {status:'ready' as const,session:this.session(String(row.id))!,shouldStart:true as const};
+          });
         } else if (row.context_digest!==input.contextDigest || previousGuard!==current.guardDigest) {
           return this.transaction(()=>{
             const fresh=this.createSession(input,current,String(row.id),'context_changed_before_launch');

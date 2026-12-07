@@ -177,6 +177,32 @@ test('an unknown invocation waits without repeating and reports an uncertain res
   assert.equal(restarted.messages(30,'unknown-next')[0].state,'answered');
 });
 
+test('reassignment reconciles the original secretary and checks its own process record',async t=>{
+  const context=await setup(t),{secretary,team,employeeId,clock,calls}=context;
+  context.setPid(4242);context.setResponder(async()=>{throw new Error('desktop connection lost');});
+  secretary.say('The original secretary started this.','reassigned-unknown');
+  assert.equal(await secretary.answerNext(),false);
+  const old=context.registry.sessions({employeeId})[0];assert.equal(old.state,'unknown');
+  const replacement=team.save({name:'Replacement',department:'secretary',role:'secretary',runtime:'codex',instructions:'Coordinate.'});
+  const role=team.overview().defaults.find(item=>item.role==='secretary');
+  assert.equal(team.setRoleDefault({role:'secretary',employeeId:replacement,enabled:true,expectedVersion:role.version}),true);
+  context.setPid(undefined);context.setRunning(async()=>false);
+  context.setResponder(async(_input,call)=>({text:'New secretary available.',sessionId:call.nativeSessionId}));
+  const restarted=context.restart();restarted.say('Next question.','reassigned-next');
+  clock.value+=20_000;
+  assert.equal(await restarted.answerNext(),false,'the old process is still alive even if the desktop is idle');
+  assert.equal(restarted.messages(30,'reassigned-unknown')[0].state,'thinking');
+  assert.equal(context.registry.session(old.sessionRef).state,'unknown');assert.equal(calls.length,1);
+  context.setStarted(()=>undefined);clock.value+=20_000;
+  assert.equal(await restarted.answerNext(),true,'the old operation is reconciled when its process has exited');
+  assert.match(restarted.messages(30,'reassigned-unknown')[0].reply,/结果未能确认/);
+  assert.equal(context.registry.session(old.sessionRef).uses[0].receipt.outcome,'failed');
+  assert.equal(calls.length,1,'the original operation is not repeated');
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(restarted.messages(30,'reassigned-next')[0].state,'answered');
+  assert.equal(calls[1].sessionId,null);assert.notEqual(calls[1].workspace,old.cwd);
+});
+
 // A message marked failed by an older installation may still have an unknown native turn.
 async function oldUnknown(context,id) {
   context.setResponder(async()=>{throw new Error('desktop connection lost');});
@@ -353,6 +379,30 @@ test('project changes and an old project-dependent snapshot preserve the existin
   clock.value+=1000;secretary.say('Continue after the project change.','project-after');assert.equal(await secretary.answerNext(),true);
   assert.equal(calls[1].sessionId,calls[0].nativeSessionId);
   assert.equal(context.registry.sessions({employeeId}).length,1);
+});
+
+test('a prepared secretary operation migrates its old context and launches in the same session',async t=>{
+  const context=await setup(t),{secretary,storage,employeeId,clock,calls}=context;
+  secretary.say('Start the conversation.','prepared-start');assert.equal(await secretary.answerNext(),true);
+  const session=context.registry.sessions({employeeId})[0];
+  const row=storage.db.prepare('SELECT context_snapshot FROM workspace_sessions WHERE id=?').get(session.sessionRef);
+  const snapshot=JSON.parse(row.context_snapshot);snapshot.provided.projects=[{id:'alpha',version:1}];
+  const oldDigest='a'.repeat(64),operationId='secretary-message:prepared-upgrade';
+  storage.db.prepare('UPDATE workspace_sessions SET context_digest=?,context_snapshot=? WHERE id=?')
+    .run(oldDigest,JSON.stringify(snapshot),session.sessionRef);
+  const prepared=context.registry.beginSession({operationId,employeeId,scopeKind:'owner',taskRef:'secretary:'+employeeId,
+    executionRef:operationId,backend:'codex',cwd:session.cwd,mode:'auto',contextDigest:oldDigest,contextSnapshot:snapshot.provided});
+  assert.equal(prepared.status,'ready');assert.equal(prepared.session.sessionRef,session.sessionRef);
+  assert.equal(context.registry.markLaunching(session.sessionRef,{operationId}).status,'ready');
+  assert.equal(context.registry.finishSession(session.sessionRef,{operationId,outcome:'not_started',reason:'native_session_busy'}).status,'recorded');
+  clock.value+=1000;secretary.say('Continue after upgrading.','prepared-upgrade');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(30,'prepared-upgrade')[0].state,'answered');
+  assert.equal(calls[1].sessionId,calls[0].nativeSessionId);
+  const use=storage.db.prepare('SELECT payload,state FROM workspace_session_uses WHERE operation_id=?').get(operationId);
+  const current=storage.db.prepare('SELECT context_digest FROM workspace_sessions WHERE id=?').get(session.sessionRef);
+  assert.equal(JSON.parse(use.payload).contextDigest,current.context_digest);
+  assert.notEqual(current.context_digest,oldDigest);assert.equal(use.state,'finished');
 });
 
 test('a long-running secretary does not rotate its native session at 200 turns',async t=>{

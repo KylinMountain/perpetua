@@ -693,7 +693,7 @@ export class SecretaryAgent {
       for (const use of session.uses.filter(item=>item.state==='unknown' || item.state==='launching')) {
         // A turn we started as a child process (a CLI, or DSH run headless when the app was unreachable) can outlive a
         // crashed daemon, whose timeout died with it. While that same process runs, nothing else settles the turn.
-        const saved=this.turnPid(use.operationId);
+        const saved=this.turnPid(use.operationId,session.cwd);
         let exited=false;
         if (saved) {
           const start=(this.config.processStart ?? processStart)(saved.pid);
@@ -714,7 +714,7 @@ export class SecretaryAgent {
             :idle?`秘书自动核对：${session.backend} 会话已空闲，这一轮没有在运行。`
             :'秘书自动核对：这一轮超过 10 分钟没有启动进程，按未运行处理。'});
         if (result.status!=='recorded') { console.error(`[secretary] could not settle ${use.operationId}: ${result.reason}`); continue; }
-        this.forgetTurnPid(use.operationId);
+        this.forgetTurnPid(use.operationId,session.cwd);
         settled=true;
       }
     }
@@ -722,18 +722,18 @@ export class SecretaryAgent {
   }
 
   // The pid of a running CLI turn is kept on disk so a restarted daemon can tell whether that process still runs.
-  private turnPidFile(operationId:string) { return join(this.workspace(),'.perpetua','turn-pids',presentationDigest(operationId)+'.json'); }
+  private turnPidFile(operationId:string,workspace=this.workspace()) { return join(workspace,'.perpetua','turn-pids',presentationDigest(operationId)+'.json'); }
   private rememberTurnPid(operationId:string,pid:number) {
     const file=this.turnPidFile(operationId);mkdirSync(join(file,'..'),{recursive:true,mode:0o700});
     const start=(this.config.processStart ?? processStart)(pid);
     writeFileSync(file,JSON.stringify({operationId,pid,...(start?{start}:{})}),{mode:0o600});
   }
-  private turnPid(operationId:string):{pid:number;start?:string}|undefined {
-    try { const saved=JSON.parse(readFileSync(this.turnPidFile(operationId),'utf8')) as {pid?:unknown;start?:unknown};
+  private turnPid(operationId:string,workspace?:string):{pid:number;start?:string}|undefined {
+    try { const saved=JSON.parse(readFileSync(this.turnPidFile(operationId,workspace),'utf8')) as {pid?:unknown;start?:unknown};
       if (!Number.isInteger(saved.pid) || (saved.pid as number)<=0) return undefined;
       return {pid:saved.pid as number,...(typeof saved.start==='string'?{start:saved.start}:{})}; } catch { return undefined; }
   }
-  private forgetTurnPid(operationId:string) { try { rmSync(this.turnPidFile(operationId),{force:true}); } catch { /* best effort */ } }
+  private forgetTurnPid(operationId:string,workspace?:string) { try { rmSync(this.turnPidFile(operationId,workspace),{force:true}); } catch { /* best effort */ } }
 
   // Carry a bounded, clearly labelled transcript into a successor. Only completed messages belonging to this
   // employee and sessions with the same effective memories are eligible: withdrawn memories must not be restored.
@@ -803,10 +803,14 @@ export class SecretaryAgent {
     if (assigned.status!=='resolved') throw new Error('秘书员工不可接单');
     // A restarted message must settle its original operation before binding a possibly changed backend or profile.
     // Once stopped, its uncertain result is reported instead of sending the same request a second time.
-    let prior=registry.sessionForOperation(operationId)?.uses.find(use=>use.operationId===operationId);
+    const priorSession=registry.sessionForOperation(operationId);
+    let prior=priorSession?.uses.find(use=>use.operationId===operationId);
     if (prior && (prior.state==='unknown' || prior.state==='launching')) {
-      if (!await this.settleStuckTurns(registry,assigned.employeeId)) throw this.waitForReconciliation();
+      if (priorSession?.scopeKind!=='owner' || !priorSession.employeeId || priorSession.taskRef!=='secretary:'+priorSession.employeeId)
+        throw new Error('秘书会话归属需要核对');
+      if (!await this.settleStuckTurns(registry,priorSession.employeeId)) throw this.waitForReconciliation();
       prior=registry.sessionForOperation(operationId)?.uses.find(use=>use.operationId===operationId);
+      if (prior?.state==='unknown' || prior?.state==='launching') throw this.waitForReconciliation();
     }
     if (prior?.state==='finished' && prior.receipt) { this.reconciliationCheckedAt=null; return savedAnswer(prior.receipt); }
     const saved=this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
