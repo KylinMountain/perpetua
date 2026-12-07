@@ -279,7 +279,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   5. 告诉他记在哪张单上：挂上去的说单号 和接着在做；新开的说交给了研发部、在哪个会话里做、在主目录还是独立工作区（open 的输出里有）。做完研发部会汇报，你再转告他。
 - 他发链接过来说要写（「这篇可以写」「帮我写一篇」「按这几个链接写」）：直接用 collect 链接1 链接2 … --write [--title 标题] [--angle 角度] [--note 他的原话] [--project 运营项目id]。一条命令就开稿，写稿员工拿这些链接和他给的角度写，写完直接给他看；中间不要出选题、不要让他挑候选、不要问提纲。几条链接是同一篇的素材，一次全给他。
 - 他发链接但没说写不写（只是分享）：用 collect 链接…（不加 --write）记进当天收录，再让运营部出题；不要回他「只能从选题里写」。
-- 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部马上出题（会读完那天全部收录），只要今天这几条就加 --today。告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
+- 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部读过去 24 小时尚未用于选题的收录。告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
 - 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
 - 运营部汇报公众号稿件「审完了」或「改好了」：只有当前汇报所附的审稿正文才能用来概括这一版的结论。按汇报 ID、审稿 ID 和冻结包核对，以附文为准；没有附文就只报当前状态。「改好了」不代表又审过。结合当前选项问他下一步。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
 - 运营部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
@@ -1265,18 +1265,14 @@ export class SecretaryAgent {
         performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
         return { ok: true, output: `开写了：《${started.title}》，用的就是你这 ${started.links} 条链接；写完直接给你看，中间不再问你提纲或选题。稿件 id=${started.draftId}` };
       }
-      let day;
       for (const url of urls) {
-        const recorded = operations.collectOwnerLink({ url, ...(text('title') ? { title: text('title')! } : {}), ...(text('text') ? { text: text('text')! } : {}) });
-        day = recorded.day;
+        operations.collectOwnerLink({ url, ...(text('title') ? { title: text('title')! } : {}), ...(text('text') ? { text: text('text')! } : {}) });
       }
       const label = `记下他发来的链接：${project.title}`;
-      // A day is read again, so the link joins the next batch of its day even when a round already ran. The request is
-      // durable and accepted here: only after that does the secretary say the department took it on.
-      const request = operations.requestTopicRound(project.id, day);
+      const request = operations.requestTopicRound(project.id);
       if (request.status !== 'accepted') return fail('找不到项目 ' + project.id + '。');
       performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
-      return { ok: true, output: `记下了 ${urls.length} 条（${day}）。运营部已经接下按这天的收录出选题，出完会有 [运营部汇报]。要直接写一篇，用 collect 链接… --write。` };
+      return { ok: true, output: `记下了 ${urls.length} 条链接。运营部已经接下选题，会读开跑前 24 小时尚未用于选题的收录。要直接写一篇，用 collect 链接… --write。` };
     }
     if (name === 'topics') {
       const project = findProject(positional[0]);
@@ -1285,10 +1281,8 @@ export class SecretaryAgent {
       if (project.stopped) return fail(`「${project.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
       const operations = this.config.operations;
       if (!operations) return fail('运营部还没接上。');
-      const explicitDay = text('day');
-      if (explicitDay !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(explicitDay)) return fail('--day 要写成 2026-12-03 这样的日期。');
-      const day = explicitDay ?? (flags.get('today') ? operations.today() : undefined);
-      const label = `交给运营部出选题：${project.title}${day ? '（' + day + ' 的收录）' : ''}`;
+      if (flags.has('day') || flags.has('today')) return fail('选题只读取过去 24 小时，请直接用 topics ' + project.id + '。');
+      const label = `交给运营部出选题：${project.title}`;
       const ready = this.ready(project);
       if (ready) {
         performed.push({ type: 'topics', projectId: project.id, label, status: 'denied', reason: ready });
@@ -1296,11 +1290,10 @@ export class SecretaryAgent {
       }
       // The request is durable: it survives a restart and a busy department, and the reply says what the department
       // actually took on, not that a model call is already running.
-      const request = operations.requestTopicRound(project.id, day);
+      const request = operations.requestTopicRound(project.id);
       if (request.status !== 'accepted') return fail('找不到项目 ' + project.id + '。');
       performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
-      return { ok: true, output: '运营部已经接下出选题' + (day ? '（' + day + ' 的收录）' : '')
-        + '：会读完那天还没读过的收录，列出所有候选并标出推荐。出完会有 [运营部汇报]。' };
+      return { ok: true, output: '运营部已经接下出选题，会读开跑前 24 小时尚未用于选题的收录，列出所有候选并标出推荐。出完会有 [运营部汇报]。' };
     }
     // Asking a project that was never started to move on starts it, the same way handing it work does.
     if (name === 'continue') {

@@ -567,7 +567,9 @@ export function controlServer(governance: Governance, config: {
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/wechat-topics') {
         const data = topicRequest.parse(await body(request));
-        const round = await operations().topicRound(data.projectId, data.day);
+        if (data.day !== undefined) return json(response, 400, { error: 'topic_date_not_supported',
+          message: '选题只读取过去 24 小时，请省略 day。' });
+        const round = await operations().topicRound(data.projectId);
         const status = { recorded: 200, duplicate: 200, denied: 409, busy: 409, unavailable: 404, empty: 404, unparsed: 502 }[round.status];
         return json(response, status, round);
       }

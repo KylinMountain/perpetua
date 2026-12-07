@@ -160,19 +160,20 @@ test('asking for topics starts a quiet 运营 project and leaves a request the d
   const outputs = [];
   secretary.say('有什么题可写，我打算写一篇公众号');
   replies.push(async tool => {
-    for (const args of [['topics', 'alpha'], ['topics', 'gamma', '--day', '12-03'], ['topics', 'gamma']]) outputs.push(await tool(...args));
+    for (const args of [['topics', 'alpha'], ['topics', 'gamma', '--day', '2026-12-03'], ['topics', 'gamma']]) outputs.push(await tool(...args));
     return '交给运营部出题了，出完给你看全部候选。';
   });
   await secretary.answerNext();
   assert.deepEqual(outputs.map(item => item.code), [1, 1, 0]);
   assert.match(outputs[0].out, /不归运营部/);
+  assert.match(outputs[1].out, /只读取过去 24 小时/);
   assert.match(outputs[2].out, /列出所有候选并标出推荐/);
   assert.deepEqual(requests, [['gamma', undefined]], 'the request is durable, so the reply can be immediate');
   assert.equal(storage.db.prepare("SELECT state FROM projects WHERE id='gamma'").get().state, 'active', 'a quiet project is started first');
   assert.deepEqual(secretary.messages().at(-1).actions.map(action => [action.label, action.status]), [['交给运营部出选题：GAMMA', 'done']]);
 });
 
-test('asking for topics today reads the day the Owner just sent links for', async t => {
+test('topics --today tells the Owner how to request the rolling window', async t => {
   const requests = [];
   const operations = { today: () => '2026-12-03',
     requestTopicRound: (projectId, day) => { requests.push([projectId, day]);
@@ -182,7 +183,8 @@ test('asking for topics today reads the day the Owner just sent links for', asyn
   secretary.say('看今天的题');
   replies.push(async tool => (await tool('topics', 'alpha', '--today')).out);
   await secretary.answerNext();
-  assert.deepEqual(requests, [['alpha', '2026-12-03']]);
+  assert.deepEqual(requests, []);
+  assert.match(secretary.messages().at(-1).reply, /选题只读取过去 24 小时，请直接用 topics alpha/);
 });
 
 test('links he wants written are started at once instead of being turned into candidates', async t => {
@@ -217,8 +219,8 @@ test('a link the Owner sends himself is recorded and leaves a durable request th
   replies.push(async tool => (await tool('collect', 'https://mp.weixin.qq.com/s/abc', '--title', '一篇公众号')).out);
   await secretary.answerNext();
   assert.deepEqual(collected, [{ url: 'https://mp.weixin.qq.com/s/abc', title: '一篇公众号' }]);
-  assert.deepEqual(requests, [['alpha', '2026-12-03']], 'the round is asked for the day he sent it, not the previous day');
-  assert.match(secretary.messages().at(-1).reply, /记下了 1 条（2026-12-03）。运营部已经接下按这天的收录出选题/);
+  assert.deepEqual(requests, [['alpha', undefined]], 'sharing queues the same rolling window as the topics command');
+  assert.match(secretary.messages().at(-1).reply, /记下了 1 条链接。运营部已经接下选题，会读开跑前 24 小时/);
   assert.deepEqual(secretary.messages().at(-1).actions.map(action => action.type), ['topics']);
 });
 

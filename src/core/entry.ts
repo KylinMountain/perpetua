@@ -81,7 +81,7 @@ perpetua employee retry-notification FEED_SEQUENCE
 perpetua employee engineering-setup|article-published|article-window JSON_FILE
 perpetua employee retry-draft DRAFT_ID
 perpetua employee schedule-topics PROJECT_ID HH:MM|off
-perpetua employee wechat-topics PROJECT_ID [YYYY-MM-DD]
+perpetua employee wechat-topics PROJECT_ID
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
@@ -527,9 +527,10 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
       break;
     case 'wechat-topics':
       if (!argument) throw new Error('Specify the WeChat channel project ID');
+      if (eventPath) throw new Error('Topic rounds read the past 24 hours. Run wechat-topics PROJECT_ID without a date.');
       route = 'operations/wechat-topics';
       request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectId: argument, ...(eventPath ? { day: eventPath } : {}) }) };
+        body: JSON.stringify({ projectId: argument }) };
       break;
     case 'discover-projects':
       route = 'project-discovery';

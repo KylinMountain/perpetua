@@ -171,14 +171,14 @@ test('the operations department runs whichever agent the Owner picked for each s
   const withDsh = new AgentRoster(storage.db, 'owner', { bins: { claude: '/fixture/claude', dsh: '/fixture/dsh' } });
   withDsh.assign({ role: 'operations.topics', agent: 'dsh' });
   operations.pushSignals({ signals: [{ source: 'x', externalId: '2', action: 'repost', url: 'https://x.com/a/status/2',
-    occurredAt: Date.parse('2026-11-24T01:00:00Z') }] });
+    occurredAt: clock.value }] });
   const viaDsh = new Operations(storage.db, kernel, 'owner', { agentFor: step => withDsh.agentFor(step), now: () => clock.value,
     runAgent: async (agent, prompt) => {
       used.push(['topics', agent.kind]);
       const ref = /"ref":"(s\d+)"/.exec(prompt)[1];
       return JSON.stringify({ topics: [{ title: '丙', angle: '丙角度', basis: [ref] }, { title: '丁', angle: '丁角度', basis: [ref] }] });
     } });
-  const dshRound = await viaDsh.topicRound('wechat', '2026-11-24');
+  const dshRound = await viaDsh.topicRound('wechat');
   assert.equal(dshRound.status, 'recorded');
   assert.match(kernel.departmentReports('owner', 0).at(-1).summary, /渠道运营（DSH） 读了/);
   assert.deepEqual(used.at(-1), ['topics', 'dsh']);
@@ -186,7 +186,7 @@ test('the operations department runs whichever agent the Owner picked for each s
 
   const missing = new AgentRoster(storage.db, 'owner', { bins: { claude: '/fixture/claude' } });
   const offline = new Operations(storage.db, kernel, 'owner', { agentFor: step => missing.agentFor(step) });
-  assert.equal((await offline.topicRound('wechat', '2026-11-25')).status, 'unavailable', 'Codex was chosen but is not installed');
+  assert.equal((await offline.topicRound('wechat')).status, 'unavailable', 'Codex was chosen but is not installed');
 });
 
 test('agent settings are read and changed over the control API', async t => {
