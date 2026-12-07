@@ -322,7 +322,7 @@ test('the secretary hands work to 研发部 in the session it picks and relays t
   assert.match(outputs[5].out, /ALPHA · 「把登录修完」 · 排队中/);
   const jobs = storage.db.prepare('SELECT project_id,goal,state,requested_session FROM engineering_delivery ORDER BY rowid').all()
     .map(row => [row.project_id, JSON.parse(row.goal).goal, row.state, JSON.parse(row.requested_session)]);
-  assert.deepEqual(jobs, [['alpha', '把登录修完', 'queued', { mode: 'resume', tool: 'codex', sessionId: 's1' }],
+  assert.deepEqual(jobs, [['alpha', '把登录修完', 'queued', { mode: 'new', tool: 'codex' }],
     ['gamma', '做个首页', 'queued', { mode: 'new', tool: 'claude' }]]);
   assert.equal(storage.db.prepare("SELECT state FROM projects WHERE id='gamma'").get().state, 'active', 'a quiet project is brought in to work on');
   assert.deepEqual(secretary.messages()[0].actions.map(action => [action.label, action.status]),

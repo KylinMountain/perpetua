@@ -240,7 +240,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 在你的目录里运行 ./perpetua，可以查 Perpetua 的实时状态，也可以直接办事。./perpetua help 列出全部命令。
 - 查：./perpetua projects、./perpetua sessions 项目id、./perpetua tickets
 - 找人：./perpetua team。秘书协调；研发工程师写代码；运营编辑写稿、审稿人独立核查、渠道运营选题与复盘；实验室研究员调查未知。
-- 开新单：./perpetua open 项目id --goal "要做的事" --resume 工具:会话id，或者 --new [工具]。--resume 就在那个会话所在的目录接着做（主目录或它的独立工作区）；--new 时研发部看主目录：干净、在主分支上、没人在用就在主目录做，否则从主分支开独立工作区（worktree）。他明确要求时才加 --worktree 或 --main
+- 开新单：./perpetua open 项目id --goal "要做的事" --new [工具]，默认在项目的 worktrees/工单号 里开会话，Git 项目从默认分支开 worktree。同一工单的后续要求用 add。老板明确指定旧会话时用 --resume 工具:会话id，接着在旧目录做；旧会话属于另一张工单的工作区时，新单仍使用自己的工作区。老板明确指定主目录时才加 --main
 - 派给人用 --employee 员工id，整队接单用 --team 团队id。
 - 研发部工单状态：Backlog（先放着，不开工）→ Todo（排队，进来就开工）→ In Progress（在做）→ In Review（做完了，等他看）→ Done；另有 Blocked（缺东西做不下去）、Cancelled。Done 只由他定。
 - In Review：转达说明，问一句「没问题就算完成，还是接着改？」他说没问题用 done 单号；要改用 add 单号 --note "他的原话"，同一工单在原会话、原工作区接着做，做完再给他看。

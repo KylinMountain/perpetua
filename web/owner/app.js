@@ -2229,6 +2229,8 @@ function loadTicket(key) {
 }
 
 const ticketEventLabels = { request: '老板说', start: '开始', handback: '交回', reopen: '重开', pull_request: 'PR', closed: '收尾' };
+const ticketSessionLabels = { prepared: '待启动', busy: '运行中', running: '运行中', available: '空闲',
+  done: '已结束', unknown: '待核对', interrupted: '已中断', failed: '失败', closed: '已关闭', unavailable: '不可用' };
 const ticketPrefix = (key, title) => '关于工单 ' + key + '「' + headline(title, 30) + '」：';
 
 function renderTicket(key) {
@@ -2310,13 +2312,16 @@ function renderTicket(key) {
   if (fresh) requestAnimationFrame(() => timeline.lastElementChild?.scrollIntoView({ block: 'nearest' }));
 
   const sessions = byId('ticket-sessions');
-  const records = (snapshot.workspaces?.sessions ?? []).filter(session => session.taskRef === detail.taskRef);
-  const last = detail.lastAttempt;
-  const sessionId = last?.resultingSessionId || last?.sessionId;
-  sessions.replaceChildren(...(records.length ? records.map(session => entry(
-    agents[session.backend] || session.backend,
-    [session.nativeSessionId, session.cwd].filter(Boolean).join(' · '),
-  )) : [node('p', sessionId ? (agents[last.agent] || last.agent) + ' 会话 ' + sessionId : '还没有会话', 'muted')]));
+  const records = detail.sessions ?? [];
+  sessions.replaceChildren(...(records.length ? records.map(session => {
+    const item = entry(
+      (agents[session.backend] || session.backend) + ' · ' + (ticketSessionLabels[session.state] || session.state),
+      '工单 ' + session.ticketKey + ' · 开始时间 ' + (session.startedAt == null ? '未记录' : date(session.startedAt)),
+    );
+    item.append(node('p', session.cwd ? 'cwd ' + session.cwd : 'cwd 未记录', 'muted'));
+    if (session.nativeSessionId) item.append(node('p', '会话 ID ' + session.nativeSessionId, 'muted'));
+    return item;
+  }) : [node('p', '还没有会话', 'muted')]));
 
   const prefix = ticketPrefix(key, detail.title);
   const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith('关于工单 ' + key)).slice(-3);
