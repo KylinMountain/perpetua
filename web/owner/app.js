@@ -39,6 +39,7 @@ const reasons = {
   select_one_project: '请指定一个项目', project_unavailable: '项目不可用', action_unspecified: '动作待明确',
   publication_not_approvable: '这条发布申请已失效，请刷新后查看。',
   invalid_command: '输入不符合要求。', version_conflict: '资料已更新，请刷新后重试。',
+  review_material_rejected: '审稿材料超过大小上限，详情里有具体文件和下一步。',
   source_report_not_current: '汇报已更新或已有决定，请刷新后查看。',
   workspace_version_conflict:'项目目录设置已变化，请读取当前设置后再操作。',
   workspace_in_use:'项目仍有在途或待核对的执行，处理完成后才能切换目录。',

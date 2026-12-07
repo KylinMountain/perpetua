@@ -1290,7 +1290,7 @@ export class EngineeringDelivery {
               const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'accepted-' + job.report_id,
                 projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'accepted-' + job.report_id,
                 causationId: job.report_id, evidenceRefs: [job.report_id], createdAt: this.now(), urgency: 'digest',
-                summary: employee.name + '已接单「' + scope.goal + '」，开始做。' });
+                summary: headline(employee.name + '已接单「' + scope.goal + '」，开始做。') });
               if (receipt.status === 'denied') throw new Error(receipt.reason);
               this.db.prepare('UPDATE engineering_delivery SET accepted_at=? WHERE owner_id=? AND report_id=?')
                 .run(this.now(), this.owner, job.report_id);

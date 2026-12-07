@@ -158,6 +158,7 @@ const reasons: Record<string, string> = {
   report_decision_expired: '这个决定已经过期', unknown_report_option: '没有这个选项', idea_identity_in_use: '这个想法已经记过了', idea_source_payload_conflict: '同一条消息已记过一个内容不同的想法',
   related_idea_unavailable: '关联的想法不存在',
   project_not_found: '找不到这个项目',
+  review_material_rejected: '审稿材料超过大小上限；具体是哪个文件、下一步怎么办，写在工具输出里。',
 };
 
 const ref = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/);
