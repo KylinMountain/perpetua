@@ -153,5 +153,6 @@
 - `pnpm build`（tsc）+ `pnpm test`（node --test）。本项目没有 pytest 和独立 lint 脚本，类型检查即静态门禁。
 - 新增 `test/hard-limits.test.mjs`：
   - 1001/4000 字摘要被截到 1000 并带 “…”；17 条证据保留 16 条；汇报仍能入库。
+  - 用真实部门路径（`Governance.reportFromDepartment`）写一条 4000 字汇报，确认返回 `recorded`、读回摘要 1000 字，不再出现 PP-00010 式的整份拒绝。
   - 正文 14KiB + 来源 850KiB 的目录可以冻结；单份 300KiB 来源变成节选 + 路径；`final.md` 超 2MiB 抛带文件名的错误。
   - 假 CLI 输出超过缓冲上限时，错误信息包含“输出超过”和“结果未完整取回”。

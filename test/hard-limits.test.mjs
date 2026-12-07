@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { departmentReportSchema } from '../dist/core/domain.js';
+import { Governance } from '../dist/core/governance.js';
+import { Storage } from '../dist/core/storage.js';
 import { ReviewMaterialError, freezeContent } from '../dist/core/content-review.js';
 import { runAgentSession } from '../dist/core/agent-session-runner.js';
 
@@ -19,6 +21,23 @@ test('an over-long department summary is clipped to the card line instead of rej
   assert.ok(parsed.summary.endsWith('…'));
   const short = departmentReportSchema.parse(report({ summary: '一句正常的汇报' }));
   assert.equal(short.summary, '一句正常的汇报');
+});
+
+test('a 4000-character report still comes back through the real department path (PP-00010 shape)', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perpetua-long-report-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const storage = await Storage.open(join(root, 'state.sqlite'));
+  t.after(() => storage.close());
+  const governance = new Governance(storage);
+  assert.equal(governance.command('owner', { version: 1, commandId: 'create-long-report-project', type: 'CreateProject',
+    projectId: 'long-report', payload: { title: '长汇报', workspace: root } }).verdict, 'allow');
+  const recorded = governance.reportFromDepartment('owner', report({
+    reportId: 'long-report-1', projectId: 'long-report', summary: '这次交付的说明'.repeat(500),
+  }));
+  assert.equal(recorded.status, 'recorded');
+  const [saved] = governance.departmentReports('owner', 0);
+  assert.equal(saved.summary.length, 1_000);
+  assert.ok(saved.summary.endsWith('…'));
 });
 
 test('more evidence refs than the card shows keep the first 16 and still record the report', () => {
