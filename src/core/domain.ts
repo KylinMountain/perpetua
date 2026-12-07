@@ -3,6 +3,14 @@ import { z } from 'zod';
 export const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/);
 const title = z.string().min(1).max(160).regex(/\S/).trim();
 const description = z.string().min(1).max(8_000).regex(/\S/).trim();
+// A department report is the only durable record that a piece of work came back. Its summary is a card line,
+// so an over-long one is cut at the boundary (with an ellipsis) instead of rejecting the whole report; the same
+// applies to evidence refs, where only the first 16 are shown. PP-00010: a 1000-char schema limit turned a
+// format problem into a Blocked ticket and a question back to the Owner.
+export const departmentReportSummaryLimit = 1000;
+export const clipDepartmentReportSummary = (text: string) =>
+  text.length <= departmentReportSummaryLimit ? text : text.slice(0, departmentReportSummaryLimit - 1) + '…';
+const reportSummary = z.string().min(1).max(64_000).regex(/\S/).trim().transform(clipDepartmentReportSummary);
 const nat = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const positive = nat.min(1);
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
@@ -57,8 +65,8 @@ const reportDecision = z.strictObject({
 export const departmentReportSchema = z.strictObject({
   reportId: id, department, projectId: id, factKey: id, causationId: id, createdAt: nat,
   kind: z.enum(['result', 'decision', 'blocked', 'stalled', 'risk', 'accepted', 'review']),
-  urgency: z.enum(['now', 'digest']), summary: description.max(1000),
-  evidenceRefs: z.array(id).max(16), decision: reportDecision.optional(),
+  urgency: z.enum(['now', 'digest']), summary: reportSummary,
+  evidenceRefs: z.array(id).max(128).transform(refs => refs.slice(0, 16)), decision: reportDecision.optional(),
 }).refine(report => report.kind === 'decision' ? !!report.decision : !report.decision || report.kind === 'stalled', 'invalid_report_decision');
 export type DepartmentReport = z.infer<typeof departmentReportSchema>;
 
