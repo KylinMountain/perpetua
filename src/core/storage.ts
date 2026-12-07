@@ -1832,6 +1832,13 @@ const migrations = [
       WHERE j.owner_id=p.owner_id AND j.draft_id=p.draft_id),0)
     WHERE state='published' AND media_id IS NOT NULL;
   `,
+  `
+  CREATE TABLE operations_publication_confirmations (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL, confirmed_at INTEGER NOT NULL, secretary_message_id TEXT,
+    PRIMARY KEY(owner_id,draft_id),
+    FOREIGN KEY(owner_id,draft_id) REFERENCES operations_drafts(owner_id,directive_id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

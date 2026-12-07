@@ -43,6 +43,8 @@ const usage = `./perpetua 命令
   cancel-draft 稿件id --note "原因"   取消文章及其在途工作
   retry-draft 稿件id [--checked]     卡住的稿子接着走：用已经写好的去审稿，不重写；--checked 只在老板说写稿已停时用
   confirm-draft-stopped 稿件id       核实取消的写稿进程已退出
+  drafts [项目id]                   查稿件标题、工单号和发表状态
+  confirm-publication 单号          老板明确说这篇已经公开发表时使用，登记确认并完成工单
   publication 项目id 发布id          看一条等他审批的模拟发布的稿子
   publish 项目id 发布id approve|cancel  他说批准或打回这条模拟发布
   notifications                    没发出去或不确定发没发出去的系统通知，每行开头是序号

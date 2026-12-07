@@ -26,6 +26,7 @@ export type DraftFacts = { draftState: string | null; draftDetail?: string | nul
   jobReason?: string | null; revision?: number | null; cancellation?: string | null; publication?: string | null; publicationDetail?: string | null;
   /** article_links has the public article: it went out, which is Done (docs/29-tickets.md §8). */
   publicArticle?: boolean;
+  ownerConfirmedPublication?: boolean;
   /** Its last turn's end was missed, but DSH reports that turn still running. */
   turnRunning?: boolean };
 /** The detail an upload decision records when the 老板 answered "先不发". */
@@ -36,6 +37,7 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
   if (cancellation === 'draining') return issueView('in_progress', '正在停');
   if (cancellation === 'unknown') return issueView('blocked', '取消后不确定是否已停');
   if (facts.publicArticle) return issueView('done', '已发布');
+  if (facts.ownerConfirmedPublication) return issueView('done', '你已确认发表');
   // In the 草稿箱 it still waits for him to send it out; it is not published, so it can still be rewritten.
   if (publication === 'published') return issueView('in_review', '在草稿箱，等你群发（要改就说）');
   if (publication === 'publishing') return issueView('in_progress', '上传草稿箱');

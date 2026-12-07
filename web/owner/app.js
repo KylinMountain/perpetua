@@ -16,6 +16,7 @@ const reportKinds = { accepted: '员工已接单', review: '待你评审', decis
 const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const actions = { PauseProject: '暂停项目', ResumeProject: '恢复项目', SetBudget: '设置项目预算', UpdatePriority: '调整项目优先级' };
 const reasons = {
+  draft_not_confirmable_for_publication: '目前无法确认这篇稿件已发表。请检查是否已进草稿箱，以及是否还有改稿或上传正在处理。',
   active_secretary_required_for_charter: '秘书不在岗，先在团队设置里恢复秘书，再选一次文件夹。',
   employee_inactive: '该成员已停用，请选择在岗成员。', employee_version_conflict: '成员档案已变化，请重新打开后再操作。',
   employee_suspended: '该成员已停用，请选择在岗成员。', employee_retired: '该成员已经离职。',
@@ -1541,10 +1542,11 @@ function articleFacts(draftId) {
   return { draft, job, review, publication, title: draft?.detail || job?.title || '稿件' };
 }
 
-// Where the article is in 选题 → 发表, from the recorded job, review and upload only; a stuck step says why.
-function articleProgress({ job, review, publication }, laidOut) {
+// Where the article is in 选题 → 发表; a stuck step says why.
+function articleProgress({ draft, job, review, publication }, laidOut) {
+  if (draft?.publicationConfirmedAt || publication?.phase === 'public_published') return { at: 7, stuck: '' };
   if (publication && !(job?.stage === 'write' && job.state !== 'complete')) {
-    const at = { waiting_review: 3, awaiting_upload_approval: 4, uploading_draft: 5, draft_uploaded: 6, public_published: 7 }[publication.phase] ?? 5;
+    const at = { waiting_review: 3, awaiting_upload_approval: 4, uploading_draft: 5, draft_uploaded: 6 }[publication.phase] ?? 5;
     return { at, stuck: ['failed', 'held'].includes(publication.phase) ? (publication.phase === 'held' ? '暂缓上传' : '上传失败') : '' };
   }
   if (job?.stage === 'write') return { at: laidOut ? 2 : 1, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
@@ -1600,6 +1602,14 @@ function loadArticle(draftId, version, retry = false) {
 }
 
 const articlePrefix = title => '关于稿件《' + title + '》：';
+function confirmArticlePublication(draftId, title) {
+  approve('确认《' + title + '》已在公众号公开发表，并将工单移到 Done？', async () => {
+    const session = generation;
+    await post('/v1/operations/confirm-publication', { draftId });
+    if (session === generation) boardState.at = 0;
+  });
+}
+
 function renderArticle(draftId) {
   const facts = articleFacts(draftId), { draft, job, review, title } = facts;
   const version = [draft?.state, draft?.finishedAt, job?.stage, job?.state, job?.revision, review?.reviewId].join('|');
@@ -1627,6 +1637,13 @@ function renderArticle(draftId) {
     if (index === progress.at && progress.stuck) item.append(node('small', progress.stuck));
     return item;
   }));
+  const publicationAction = byId('article-publication-action');
+  publicationAction.replaceChildren();
+  if (draft?.canConfirmPublication) {
+    publicationAction.append(button('确认已发表', () => confirmArticlePublication(draftId, title), 'secondary small'));
+  } else if (draft?.publicationConfirmedAt && !facts.publication?.publicArticle) {
+    publicationAction.append(node('p', '你已确认发表 · 待关联文章 ID 以统计阅读数据', 'muted'));
+  }
 
   // The text is redrawn only when a new version arrives, so a refresh keeps the selection and the reading position.
   const textBox = byId('article-text'), phone = byId('article-phone');
@@ -1710,10 +1727,12 @@ function renderArticleTalk({ title, review, job }, progress) {
     return turn;
   }));
   const chips = [];
-  if (progress.at === 4) chips.push('可以，传到草稿箱');
-  if (review?.result?.report || review?.result?.issues?.length || review?.result?.styleFindings?.length) chips.push('按审稿意见改一版');
-  if (job?.state === 'blocked' && job.stage === 'review') chips.push('重新审一遍');
-  chips.push('这篇先放着');
+  if (progress.at < articleSteps.length) {
+    if (progress.at === 4) chips.push('可以，传到草稿箱');
+    if (review?.result?.report || review?.result?.issues?.length || review?.result?.styleFindings?.length) chips.push('按审稿意见改一版');
+    if (job?.state === 'blocked' && job.stage === 'review') chips.push('重新审一遍');
+    chips.push('这篇先放着');
+  }
   byId('article-chips').replaceChildren(...chips.map(words => button(words, () => {
     const say = byId('article-say');
     say.value = say.value.trim() ? say.value.trim() + '；' + words : words;
@@ -2348,7 +2367,12 @@ function boardCard(card) {
   add(new Date(card.updatedAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }));
   item.append(facts);
   if (card.pullRequests?.length) item.append(node('p', card.pullRequests.map(pull => '#' + pull.number + ' ' + (pullStates[pull.state] ?? pull.state)).join('、'), 'board-card-pulls'));
-  return item;
+  if (!card.canConfirmPublication) return item;
+  const group = node('div', undefined, 'board-card-with-action');
+  const confirm = button('确认已发表', () => confirmArticlePublication(card.recordId, card.title), 'secondary small');
+  confirm.setAttribute('aria-label', '确认 ' + card.key + ' 已发表');
+  group.append(item, confirm);
+  return group;
 }
 function renderBoard() {
   loadBoard();

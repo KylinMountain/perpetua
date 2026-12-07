@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,6 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
+import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
 import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
@@ -211,6 +213,96 @@ test('draft upload and existing followup retain named channel ownership while le
   storage.db.prepare('INSERT INTO article_links VALUES (?,?,?,?,?,?,?,?)').run('owner','wechat','legacy-channel','legacy-digest','legacy-account','322_1',clock.value-86_400_000,'news');
   storage.db.prepare("INSERT INTO article_windows VALUES (?,?,6,?,'observed',?,'legacy-source',?,NULL)").run('owner','legacy-channel',clock.value-1000,15,clock.value);
   assert.equal(operations.overview().reviews.find(row=>row.draftId==='legacy-channel').operatorEmployeeId,null);
+});
+
+test('the Owner can finish uploaded draft tickets from the workbench or by telling the secretary they went out', async t => {
+  const { root, operations, storage, kernel, clock } = await setup(t);
+  const tickets = new TicketIndex(storage.db, 'owner');
+  const insertDraft = storage.db.prepare("INSERT INTO operations_drafts VALUES ('owner','wechat',?,'topic','option','written',?,?,?,?)");
+  const insertUpload = storage.db.prepare(`INSERT INTO operations_publications
+    (owner_id,draft_id,project_id,report_id,state,media_id,created_at,finished_at)
+    VALUES ('owner',?,'wechat',?,?,?,?,?)`);
+  for (const [draftId, title, state, mediaId] of [
+    ['draft-workbench', '看板稿件', 'published', 'box-workbench'],
+    ['draft-secretary', '秘书稿件', 'published', 'box-secretary'],
+    ['draft-never-uploaded', '未上传稿件', 'waiting', null],
+    ['draft-uploading', '上传中稿件', 'publishing', 'box-previous'],
+  ]) {
+    insertDraft.run(draftId, root, clock.value, clock.value, title);
+    insertUpload.run(draftId, 'upload-' + draftId, state, mediaId, clock.value, clock.value);
+    tickets.open({ projectId: 'wechat', department: 'operations', title, recordKind: 'draft', recordId: draftId });
+  }
+  storage.db.prepare("INSERT INTO draft_approvals VALUES ('owner','upload-draft-workbench','draft-digest',NULL)").run();
+  const delivery = new EngineeringDelivery(storage.db, kernel, 'owner', () => undefined, undefined, undefined, () => clock.value);
+  const config = { ownerId: 'owner', token: 'test-confirm-publication', operations, delivery };
+  const server = controlServer(kernel, config);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + server.address().port + '/v1';
+  const headers = { Authorization: 'Bearer ' + config.token, 'Content-Type': 'application/json' };
+  const confirm = (draftId, auth = headers) => fetch(base + '/operations/confirm-publication', {
+    method: 'POST', headers: auth, body: JSON.stringify({ draftId }),
+  });
+  assert.equal((await confirm('draft-workbench', {})).status, 401);
+  assert.equal((await confirm('draft-never-uploaded')).status, 409);
+  assert.equal((await confirm('draft-uploading')).status, 409);
+  assert.deepEqual(delivery.board({ drafts: operations.drafts(-1) }).filter(card => card.canConfirmPublication)
+    .map(card => card.key).sort(), ['WW-00001', 'WW-00002']);
+  clock.value += 10_000;
+  if (process.env.PERPETUA_PLAYWRIGHT_MODULE) {
+    const { chromium } = await import(process.env.PERPETUA_PLAYWRIGHT_MODULE);
+    const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+    try {
+      const page = await browser.newPage();
+      page.setDefaultTimeout(8_000);
+      await page.goto(new URL('/#/tickets', base).href);
+      await page.locator('#token').fill(config.token);
+      await page.getByRole('button', { name: '连接', exact: true }).click();
+      await page.locator('.board-column.in_review').getByRole('link', { name: /看板稿件/ }).click();
+      await page.getByRole('button', { name: '确认已发表', exact: true }).waitFor();
+      await page.locator('.sidebar').getByRole('link', { name: /工单/ }).click();
+      await page.getByRole('button', { name: '确认 WW-00001 已发表', exact: true }).click();
+      await page.locator('#approval button[value="apply"]').click();
+      await page.locator('.board-column.done').getByRole('link', { name: /看板稿件/ }).waitFor();
+    } finally { await browser.close(); }
+  } else {
+    assert.equal((await confirm('draft-workbench')).status, 200);
+  }
+  const firstConfirmation = clock.value;
+  clock.value += 10_000;
+  assert.equal((await confirm('WW-00001')).status, 200);
+  const getCard = async key => (await (await fetch(base + '/tickets', { headers })).json()).cards.find(card => card.key === key);
+  const first = await getCard('WW-00001');
+  assert.deepEqual([first.status, first.statusNote, first.updatedAt, first.canConfirmPublication], ['done', '你已确认发表', firstConfirmation, undefined]);
+
+  const workspace = join(root, 'secretary');
+  const secretary = new SecretaryAgent(storage.db, kernel, 'owner', {
+    workspace, operations, now: () => clock.value, agent: () => ({ kind: 'codex', bin: '/fixture/secretary' }),
+    turn: async () => {
+      const tool = (...args) => new Promise((resolve, reject) => execFile(join(workspace, 'perpetua'), args, (error, stdout) => {
+        if (error) reject(error); else resolve(stdout);
+      }));
+      assert.match(await tool('drafts'), /WW-00002.*秘书稿件.*In Review/);
+      return { text: await tool('confirm-publication', 'WW-00002'), sessionId: 'fixture-secretary' };
+    },
+  });
+  const messageId = secretary.say('WW-00002 已经发表了');
+  assert.equal(await secretary.answerNext(), true);
+  assert.match(secretary.messages(1)[0].reply, /工单已完成（Done）/);
+  assert.equal((await getCard('WW-00002')).status, 'done');
+  assert.equal(storage.db.prepare('SELECT secretary_message_id FROM operations_publication_confirmations WHERE draft_id=?')
+    .get('draft-secretary').secretary_message_id, messageId);
+  assert.equal(operations.overview().publications.find(item => item.draftId === 'draft-workbench').phase, 'public_published');
+  assert.equal(operations.followup.publication('draft-workbench'), null);
+  assert.deepEqual(operations.followup.reviews(), []);
+  assert.equal(operations.retryDraft('draft-workbench'), false);
+
+  const subject = { projectId: 'wechat', draftId: 'draft-workbench', accountId: 'demo', articleId: '123_1' };
+  assert.equal(operations.followup.link({ ...subject, publishedAt: clock.value, cohort: 'news',
+    evidence: manualEvidence(subject, clock.value, 'box-workbench') }), true);
+  assert.equal((await getCard('WW-00001')).statusNote, '已发布');
+  assert.deepEqual(operations.followup.reviews().map(row => row.hours), [168, 72, 24]);
 });
 
 test('a topic round shows every candidate, which ones are recommended, and why the rest of the day was left out', async t => {
