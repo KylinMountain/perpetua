@@ -1501,6 +1501,34 @@ test('add after Done but before the aborted run settles reopens the ticket', asy
   assert.deepEqual([row.state, row.attempt], ['in_review', 2]);
   assert.match(state.turns.at(-1).prompt, /再补一条日志/);
 });
+test('add after closing an unconfirmed interrupted ticket waits for confirm and then reopens', async t => {
+  const { state, delivery } = await fixture(t);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: '重启后完成再追加', session: { mode: 'new' } });
+  state.storage.db.prepare(`UPDATE engineering_delivery SET state='interrupted',attempt_count=1,exit_confirmed=0,
+    worker_pid=? WHERE report_id=?`).run(process.pid, work.reportId);
+  state.storage.db.prepare(`INSERT INTO engineering_delivery_attempts
+    (owner_id,report_id,attempt,agent,session_id,context,state,started_at) VALUES ('owner',?,1,'codex','sess-old','{}','interrupted',?)`)
+    .run(work.reportId, state.at);
+  assert.equal(delivery.close({ reportId: work.reportId }), true);
+  const added = delivery.revise({ reportId: work.reportId, note: '再补一条' });
+  assert.equal(added.status, 'pending', 'the add waits while the old execution is unconfirmed');
+  let row = job(state.storage, work.reportId);
+  assert.deepEqual([row.state, row.attempt, row.worker_pid], ['done', 1, process.pid], 'the unconfirmed execution keeps its identity');
+  assert.match(row.pending_notes, /再补一条/);
+  assert.equal(delivery.ticketDetail(work.ticketKey).generation, 1);
+
+  assert.equal(delivery.confirmStopped({ reportId: work.reportId, attempt: 1 }), true);
+  row = job(state.storage, work.reportId);
+  assert.deepEqual([row.state, row.exit_confirmed, row.attempt], ['queued', 0, 2], 'confirming reopens the deferred add');
+  assert.equal(row.pending_notes, null);
+  assert.equal(delivery.ticketDetail(work.ticketKey).generation, 2);
+
+  state.agent = async () => '按追加要求改好了。';
+  assert.equal(await delivery.next(), true);
+  row = job(state.storage, work.reportId);
+  assert.deepEqual([row.state, row.attempt], ['in_review', 2]);
+  assert.match(state.turns.at(-1).prompt, /再补一条/);
+});
 test('a manual done from Backlog is not overwritten when its PR merges later', async t => {
   const { state, delivery } = await fixture(t);
   const work = await delivery.dispatch({ projectId: 'demo', goal: '系统外完成再补 PR', session: { mode: 'new' }, backlog: true });

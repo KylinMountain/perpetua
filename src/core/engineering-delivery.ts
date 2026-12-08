@@ -631,6 +631,7 @@ export class EngineeringDelivery {
       if (job?.ticket_key && job.state === 'cancelled') this.timeline.record({ ticketKey: job.ticket_key, from: 'draining',
         to: 'cancelled', actor: 'owner', reason: '取消完成', reportId: job.report_id, attempt: job.attempt });
       if (job) this.reconcileStoppedSessions(job,true);
+      try { this.continueWithPendingNotes(reportId); } catch { /* the words stay pending */ }
     }
     return confirmed;
   }
@@ -686,11 +687,20 @@ export class EngineeringDelivery {
       if (pending.length) hints.push(`还有 ${pending.length} 条追加要求没处理：${pending.at(-1)}`);
       if (this.tickets.get(job.ticket_key)?.keepOpen) hints.push('你说过先别收尾；这次的 Done 会收掉它');
     }
-    if (this.controllers.has(reportId)) hints.push('这一轮还在跑，标 Done 会停掉它');
+    if (this.controllers.has(reportId)) hints.push(this.dshExecutionPending(job)
+      ? 'DSH 桌面回合可能还在跑；Done 只取消等待，需用 confirm-stopped ' + (job.ticket_key ?? job.report_id)
+        + ' --attempt ' + job.attempt + ' 核对退出'
+      : '这一轮还在跑，标 Done 会停掉它');
     else if (['interrupted','awaiting_worker','unknown_start'].includes(job.state) && job.attempt_count > 0 && !job.exit_confirmed)
       hints.push('重启后没登记的执行可能还在跑；Done 后用 confirm-stopped ' + (job.ticket_key ?? job.report_id)
         + ' --attempt ' + job.attempt + ' 核对退出，确认前不清理工作区');
     return hints;
+  }
+
+  /** A DSH Desktop turn whose native session is registered but whose backend stop is not confirmed. */
+  private dshExecutionPending(job: Job) {
+    const session = this.config.workspaces?.sessionForOperation(`engineering:${job.report_id}:${job.attempt_count}`);
+    return session?.backend === 'dsh' && Boolean(session.nativeSessionId);
   }
 
   /** Whether a recorded worker PID still exists; null when no PID was recorded. EPERM counts as alive. */
@@ -720,6 +730,7 @@ export class EngineeringDelivery {
       });
       if (settled) {
         try { this.reconcileStoppedSessions(job,true); } catch { /* retry on the next check */ }
+        try { this.continueWithPendingNotes(job.report_id); } catch { /* the words stay pending */ }
       }
     }
   }
@@ -731,6 +742,9 @@ export class EngineeringDelivery {
     const row = this.db.prepare('SELECT state,attempt_count FROM engineering_delivery WHERE owner_id=? AND report_id=?')
       .get(this.owner,job.report_id) as { state: string; attempt_count: number } | undefined;
     if (!row || !['done','queued'].includes(String(row.state))) return;
+    // Aborting the HTTP request of a DSH Desktop turn does not stop the desktop worker. Keep its unknown session
+    // and exit_confirmed=0 until confirmStopped (or a later observation) proves the backend has stopped.
+    if (this.dshExecutionPending(job)) return;
     this.governance.departmentTransaction(() => {
       this.db.prepare(`UPDATE engineering_delivery_attempts SET state='unknown',finished_at=coalesce(finished_at,?)
         WHERE owner_id=? AND report_id=? AND attempt=? AND state IN ('running','interrupted')`)
@@ -759,8 +773,11 @@ export class EngineeringDelivery {
       const finished = job.state === 'in_review' || job.state === 'blocked' || (job.state === 'done' && !scope.parentExplorationId);
       // Done can arrive while the aborted run is still winding down. His next add must reopen now, not wait in
       // pending_notes that only In Review / Blocked would ever consume. next() starts it once the old run is gone.
-      const closingRun = job.state === 'done' && this.controllers.has(reportId);
-      if (finished && (!this.controllers.has(reportId) || closingRun)) {
+      // A Done ticket whose old worker is still unconfirmed (for example interrupted across a restart) keeps its
+      // execution identity instead: his words wait for confirmStopped, which then reopens it.
+      const closingRun = job.state === 'done' && this.controllers.has(reportId) && !this.dshExecutionPending(job);
+      const unconfirmedDone = job.state === 'done' && job.attempt_count > 0 && !job.exit_confirmed;
+      if (finished && (!this.controllers.has(reportId) || closingRun) && !(unconfirmedDone && !closingRun)) {
         const name = this.team.employee(job.employee_id!)?.name ?? '研发部';
         const result = this.requeue(job, [...pending, note].join('\n\n'),
           `${name}按老板的话${job.state === 'done' ? '重开' : '接着做'}「${scope.goal}」。`);
@@ -946,12 +963,24 @@ export class EngineeringDelivery {
   // Words the attempt already had in its prompt are settled; a blocked end keeps only the ones it never saw for his next say.
   private continueWithPendingNotes(reportId: string) {
     this.governance.departmentTransaction(() => {
-      const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state IN ('in_review','blocked')
+      const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
+        AND (state IN ('in_review','blocked') OR (state='done' AND exit_confirmed=1))
         AND pending_notes IS NOT NULL AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
       if (!job) return;
       const used = this.db.prepare('SELECT owner_notes,state FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=? AND attempt=?')
         .get(this.owner, reportId, job.attempt_count);
       const remaining = this.pendingNotes(job).slice(this.pendingNotes({ pending_notes: (used?.owner_notes as string | null) ?? null }).length);
+      if (job.state === 'done') {
+        // Words sent after Done while its old execution was still unconfirmed: reopen only after that exit is
+        // confirmed, advancing the delivery generation exactly like an ordinary add after Done.
+        if (!remaining.length || parseScope(job.goal).parentExplorationId || this.controllers.has(reportId)) return;
+        const name = job.employee_id ? this.team.employee(job.employee_id)?.name ?? '研发部' : '研发部';
+        if (this.requeue(job, remaining.join('\n\n'), `${name}按老板的话重开「${parseScope(job.goal).goal}」。`, 'done')) {
+          this.setPendingNotes(reportId, []);
+          if (job.ticket_key) this.tickets.nextGeneration(job.ticket_key);
+        }
+        return;
+      }
       // Blocked after the agent had his words: they are not sent again with his next say; ones it never saw stay.
       if (job.state === 'blocked') {
         if (used && ['done', 'unknown'].includes(String(used.state))) this.setPendingNotes(reportId, remaining);
@@ -1345,7 +1374,8 @@ export class EngineeringDelivery {
     if (this.controllers.size >= 2 || signal?.aborted) return false;
     // A crash can commit hand-back before the next attempt is queued. The pending words
     // are durable and must be consumed before this work can settle.
-    const handedBack = this.db.prepare(`SELECT report_id FROM engineering_delivery WHERE owner_id=? AND state='in_review'
+    const handedBack = this.db.prepare(`SELECT report_id FROM engineering_delivery WHERE owner_id=?
+      AND (state='in_review' OR (state='done' AND exit_confirmed=1))
       AND pending_notes IS NOT NULL AND cancel_requested_at IS NULL`).all(this.owner);
     for (const row of handedBack) {
       const reportId = String(row.report_id);
