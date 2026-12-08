@@ -178,6 +178,9 @@ function readBounded(root:string,path:string,limit:number) {
   } finally { if (handle!==undefined) closeSync(handle); }
 }
 
+/** Files of one agent call that only replay how it ran: the conclusion and receipts are kept apart from these. */
+const processFile=/\/sessions\/[^/]+\/(prompt\.txt|input\.json|sources\.json|native-output\.txt)$/;
+
 /** Never replace an existing file. An unindexed file after a crash is reusable
  * only when its actual bytes match the same immutable artifact. */
 function immutableFile(root:string,path:string,bytes:Uint8Array,limit:number) {
@@ -555,7 +558,6 @@ export class WorkspaceRegistry {
         const artifacts=this.db.prepare('SELECT * FROM workspace_artifacts WHERE owner_id=? AND project_id=?').all(this.ownerId,input.projectId) as Row[];
         for (const row of artifacts) if (inside(String(row.path),source)) this.db.prepare('UPDATE workspace_artifacts SET path=? WHERE owner_id=? AND id=?')
           .run(join(destination,relative(source,String(row.path))),this.ownerId,row.id as string);
-        for (const row of children) this.recordManifest(String(row.id));
         // Native histories continue to point to their original cwd. They are
         // never silently retargeted to a new directory.
         this.db.prepare(`UPDATE workspace_sessions SET availability='unavailable',reason='workspace_migrated',updated_at=?
@@ -1165,6 +1167,7 @@ export class WorkspaceRegistry {
     const row=this.artifactRow(artifactId); if (!row) return;
     let unavailableReason:string|null=null;
     try {
+      if (row.pruned_at!==null && row.pruned_at!==undefined) fail('artifact_pruned');
       this.local(String(row.node_id));
       const workspace=this.location(String(row.workspace_id)) ?? fail('artifact_workspace_missing');
       const isRegistryEvidence=workspace.kind==='execution' && workspace.purpose==='evidence';
@@ -1172,7 +1175,8 @@ export class WorkspaceRegistry {
         fail('artifact_scope_conflict');
       if (row.project_id===null && (workspace.kind!=='employee' || workspace.employee_id!==row.employee_id)) fail('artifact_scope_conflict');
       const expected=join(String(workspace.path),relativePath(String(row.relative_path)));
-      if (row.path!==expected) fail('artifact_path_escape');
+      // Repeated evidence points at the first saved copy of the same content in the same evidence directory.
+      if (row.path!==expected && !(isRegistryEvidence && this.sharedCopy(row))) fail('artifact_path_escape');
       if (verifyContent) {
         const bytes=readBounded(String(workspace.path),String(row.path),this.maxArtifactBytes);
         if (bytes.length!==Number(row.size) || hash(bytes)!==row.digest) fail('artifact_digest_mismatch');
@@ -1262,32 +1266,24 @@ export class WorkspaceRegistry {
         || (input.employeeId && session.employee_id!==input.employeeId) || (input.taskRef && session.task_ref!==input.taskRef)) fail('artifact_session_scope_conflict');
     }
     const path=join(workspace.path,input.relativePath),contentDigest=hash(content);
-    const previous=this.db.prepare('SELECT digest FROM workspace_artifacts WHERE node_id=? AND path=?').all(this.nodeId,path);
+    const previous=this.db.prepare('SELECT digest FROM workspace_artifacts WHERE node_id=? AND (path=? OR (workspace_id=? AND relative_path=?))')
+      .all(this.nodeId,path,workspace.id,input.relativePath);
     if (previous.some(item=>item.digest!==contentDigest)) fail('artifact_path_conflict');
-    immutableFile(workspace.path,path,content,this.maxArtifactBytes);
+    // Evidence repeats the same material across reviews and turns: one copy on disk is enough.
+    const shared=workspace.kind==='execution' && workspace.purpose==='evidence' && !existsSync(path)
+      ? this.firstCopy(workspace.id,workspace.path,contentDigest) : undefined;
+    if (!shared) immutableFile(workspace.path,path,content,this.maxArtifactBytes);
+    const stored=shared ?? path;
     const artifactId='artifact-'+hash(this.ownerId+'\n'+input.operationId);
     this.transaction(()=>{
       this.db.prepare(`INSERT INTO workspace_artifacts
         (id,owner_id,operation_id,payload_digest,workspace_id,project_id,idea_id,employee_id,session_ref,task_ref,relative_path,path,node_id,
          digest,size,media_type,source_ref,source_digest,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(artifactId,this.ownerId,input.operationId,requestDigest,workspace.id,input.projectId ?? null,input.ideaId ?? null,input.employeeId ?? null,
-          input.sessionRef ?? null,input.taskRef ?? null,input.relativePath,path,this.nodeId,contentDigest,content.length,mediaType,
+          input.sessionRef ?? null,input.taskRef ?? null,input.relativePath,stored,this.nodeId,contentDigest,content.length,mediaType,
           input.sourceRef ?? null,input.sourceDigest ?? null,this.now());
-      this.recordManifest(workspace.id);
     });
     return this.artifact(artifactId)!;
-  }
-
-  private recordManifest(workspaceId:string) {
-    const workspace=this.location(workspaceId)!;
-    const files=this.db.prepare(`SELECT id,relative_path AS relativePath,digest,size,media_type AS mediaType,source_ref AS sourceRef,source_digest AS sourceDigest
-      FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? ORDER BY relative_path,id`).all(this.ownerId,workspaceId);
-    const body=JSON.stringify({workspaceId,nodeId:workspace.node_id,root:workspace.path,files}),digest=hash(body);
-    const last=this.db.prepare('SELECT revision,digest FROM workspace_artifact_manifests WHERE owner_id=? AND workspace_id=? ORDER BY revision DESC LIMIT 1')
-      .get(this.ownerId,workspaceId);
-    if (last?.digest===digest) return;
-    this.db.prepare('INSERT INTO workspace_artifact_manifests(owner_id,workspace_id,revision,digest,body,created_at) VALUES (?,?,?,?,?,?)')
-      .run(this.ownerId,workspaceId,Number(last?.revision ?? 0)+1,digest,body,this.now());
   }
 
   private evidenceDirectory(projectId:string):WorkspaceRecord {
@@ -1299,10 +1295,79 @@ export class WorkspaceRegistry {
     return this.insertLocation({id:ref,kind:'execution',projectId,parentId:project.id,path,purpose:'evidence',managed:true});
   }
 
+  /** The file of the first saved artifact with this content in an evidence directory, if it still holds that content. */
+  private firstCopy(workspaceId:string,root:string,digest:string) {
+    for (const row of this.db.prepare('SELECT path,relative_path FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? AND digest=? ORDER BY created_at,id')
+      .all(this.ownerId,workspaceId,digest) as Row[]) {
+      const path=String(row.path);
+      if (path!==join(root,relativePath(String(row.relative_path)))) continue;
+      try { if (hash(readBounded(root,path,this.maxArtifactBytes))===digest) return path; } catch { /* try the next copy */ }
+    }
+    return undefined;
+  }
+
+  /** A row pointing away from its own location is valid only when another artifact of the same content owns that file. */
+  private sharedCopy(row:Row) {
+    const workspace=this.location(String(row.workspace_id))!;
+    return (this.db.prepare('SELECT relative_path FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? AND digest=? AND path=? AND id<>?')
+      .all(this.ownerId,row.workspace_id as string,row.digest as string,row.path as string,row.id as string) as Row[])
+      .some(owner=>join(String(workspace.path),relativePath(String(owner.relative_path)))===row.path);
+  }
+
+  /** Evidence saved before copies were shared: point repeats at the first copy and remove the extra files.
+   * A file that no longer matches its recorded digest is left alone. */
+  shareDuplicateEvidence() {
+    const groups=this.db.prepare(`SELECT a.workspace_id,a.digest FROM workspace_artifacts a JOIN workspace_locations l
+      ON l.owner_id=a.owner_id AND l.id=a.workspace_id WHERE a.owner_id=? AND l.kind='execution' AND l.purpose='evidence'
+      AND a.pruned_at IS NULL GROUP BY a.workspace_id,a.digest HAVING count(DISTINCT a.path)>1`).all(this.ownerId) as Row[];
+    let shared=0,bytes=0;
+    for (const group of groups) {
+      const workspace=this.location(String(group.workspace_id))!,root=String(workspace.path),digest=String(group.digest);
+      const first=this.firstCopy(String(group.workspace_id),root,digest);
+      if (!first) continue;
+      const extra=(this.db.prepare('SELECT id,path,size FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? AND digest=? AND path<>? AND pruned_at IS NULL')
+        .all(this.ownerId,group.workspace_id as string,digest,first) as Row[]).filter(row=>{
+          try { return hash(readBounded(root,String(row.path),this.maxArtifactBytes))===digest; } catch { return false; }
+        });
+      if (!extra.length) continue;
+      this.transaction(()=>{ for (const row of extra) this.db.prepare('UPDATE workspace_artifacts SET path=? WHERE owner_id=? AND id=?').run(first,this.ownerId,row.id as string); });
+      for (const row of extra) {
+        try { unlinkSync(String(row.path)); shared++; bytes+=Number(row.size); } catch { /* the row already reads the first copy */ }
+      }
+    }
+    return {shared,bytes};
+  }
+
+  /** A week after a draft's ticket closes: remove its call process files (prompt, input, sources, raw output) and
+   * keep the review conclusion, frozen package, draft files and receipts. Returns how many files were removed. */
+  pruneDraftProcess(projectId:string,draftId:string) {
+    const prefix='draft-history/'+encodeURIComponent(draftId)+'/';
+    const rows=(this.db.prepare(`SELECT a.id,a.path,a.relative_path FROM workspace_artifacts a JOIN workspace_locations l ON l.owner_id=a.owner_id AND l.id=a.workspace_id
+      WHERE a.owner_id=? AND a.project_id=? AND l.kind='execution' AND l.purpose='evidence' AND a.pruned_at IS NULL
+      AND substr(a.relative_path,1,length(?))=? AND a.relative_path LIKE '%/sessions/%'`).all(this.ownerId,projectId,prefix,prefix) as Row[])
+      // Judge each artifact by its own name: a shared row's path may be another artifact's file.
+      .filter(row=>processFile.test(String(row.relative_path)));
+    if (!rows.length) return 0;
+    this.transaction(()=>{ for (const row of rows) this.db.prepare('UPDATE workspace_artifacts SET pruned_at=? WHERE owner_id=? AND id=?').run(this.now(),this.ownerId,row.id as string); });
+    let removed=0;
+    for (const path of new Set(rows.map(row=>String(row.path)))) {
+      // A shared copy still read by a kept artifact stays.
+      if (this.db.prepare('SELECT 1 FROM workspace_artifacts WHERE owner_id=? AND path=? AND pruned_at IS NULL').get(this.ownerId,path)) continue;
+      try { unlinkSync(path); removed++; } catch { /* already gone */ }
+    }
+    return removed;
+  }
+
+  /** The workspace's artifact list as of now, read from the artifacts themselves. */
   manifest(workspaceId:string) {
-    const row=this.db.prepare('SELECT revision,digest,body,created_at FROM workspace_artifact_manifests WHERE owner_id=? AND workspace_id=? ORDER BY revision DESC LIMIT 1')
-      .get(this.ownerId,workspaceId);
-    return row?{revision:Number(row.revision),digest:String(row.digest),body:JSON.parse(String(row.body)),createdAt:Number(row.created_at)}:undefined;
+    const workspace=this.location(workspaceId);
+    if (!workspace) return undefined;
+    const files=this.db.prepare(`SELECT id,relative_path AS relativePath,digest,size,media_type AS mediaType,source_ref AS sourceRef,source_digest AS sourceDigest,
+      created_at AS createdAt FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? AND pruned_at IS NULL ORDER BY relative_path,id`).all(this.ownerId,workspaceId) as Row[];
+    if (!files.length) return undefined;
+    const createdAt=files.reduce((latest,file)=>Math.max(latest,Number(file.createdAt)),0);
+    const body={workspaceId,nodeId:workspace.node_id,root:workspace.path,files:files.map(({createdAt:_at,...file})=>file)};
+    return {revision:files.length,digest:hash(JSON.stringify(body)),body,createdAt};
   }
 
   overview(filters:RegistryFilter={}) {

@@ -61,6 +61,9 @@ Owner 用 `AuthorizeFixtureExperiment` 冻结模拟发布实验，提交 `experi
 
 有托管清单的备份采用 v2 清单，包含 `managedTargets`。每项区分已验证文件、已落地待核对文件、应存在但缺失的文件和从未部署的服务。`verify-backup` 核对文件、操作证据及 SQLite 记录的关系。`restore-backup` 将已记录的文件恢复到新目录，`recovery-status` 显示所属 Owner 的托管清单证据和最近已验证部署。v1 备份仍可恢复，已有服务的托管文件覆盖状态显示 `legacy_unpacked`。
 
+
+有保留的工作区索引时，备份采用 v3 清单。它在数据库之外核对并保存 Perpetua 已登记的文件：私有会话证据、员工空间中的会话材料、Perpetua 保留目录中的已登记项目和想法产物。恢复把这些文件和登记路径一并还原到新目录；缺失或摘要不符的未清理文件会使备份失败，明确清理过的记录不要求仍有文件。v1/v2 清单仍可校验和恢复，但不能补回其未收录的工作区文件。任何版本都不会遍历项目工作区、复制未登记的工作文件、外部项目目录、未登记的凭据或后端原生会话历史；需要单独备份这些数据。恢复仍需核对外部依赖，不能据此直接解除冻结。
+
 `perpetua employee recovery-check DIRECTORY` 在恢复目录锁下复核本 Owner 的文件和进程健康，列出待核对派发、预算状态及未知财务回执。使用与注册服务匹配的 `PERPETUA_LOCAL_SERVICE_PROBE_PORT` 进行回环健康查询。结果记录为绑定恢复世代的不可变检查报告，`recovery-status` 提供最近一次检查的标识和摘要。原部署指针、派发、预算和冻结标识保持原样，切换前仍需取得旧控制端隔离与外部账本核对证据。
 
 Owner 用 `BeginResponsibilityTransfer` 发起本地转交。参数包含 `transferId`、接收方 `targetEmployeeId`、`expiresAt` 和 `acceptanceDigest`。凭据为 32 个随机字节编码成小写十六进制，摘要为该凭据字符串的 SHA-256。接收方在本机请求 `POST /v1/responsibility-transfers/{transferId}/accept`，将凭据作为 Bearer token。它仅授权该次接任。待确认期间停止领取新计划和派发，已经启动的工作须完成验收或核对后才能接任。过期的转交保持冻结，Owner 可用 `CancelResponsibilityTransfer` 取消并恢复原责任人的调度。

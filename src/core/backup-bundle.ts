@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, link, lstat, mkdir, mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -9,6 +9,8 @@ import { freezeRestoredDatabase, latestRecoveryCheck, recoveryState } from './re
 import { captureManagedTargets, hasManagedServices, managedTargetDirectory, managedTargetFile,
   managedTargetSchema, restoredManagedTargets } from './backup-managed-targets.js';
 import type { ManagedTarget } from './backup-managed-targets.js';
+import { copyWorkspaceBackup, rebaseWorkspaceBackup, recordedWorkspaceBackup, workspaceBackupDirectory,
+  workspaceBackupSchema } from './backup-workspace-artifacts.js';
 
 const databaseName = 'employee.sqlite';
 const artifactsName = 'employee-artifacts';
@@ -21,7 +23,8 @@ const bundleFields = z.strictObject({
 });
 const targetsSchema = z.array(managedTargetSchema);
 const manifestSchema = z.discriminatedUnion('version', [bundleFields.extend({ version: z.literal(1) }),
-  bundleFields.extend({ version: z.literal(2), managedTargets: targetsSchema })]);
+  bundleFields.extend({ version: z.literal(2), managedTargets: targetsSchema }),
+  bundleFields.extend({ version: z.literal(3), managedTargets: targetsSchema, workspace: workspaceBackupSchema })]);
 type Manifest = z.infer<typeof manifestSchema>;
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
@@ -106,14 +109,24 @@ export async function verifyBackupBundle(directory: string): Promise<Manifest> {
   try {
     if (readSchemaVersion(db) !== manifest.schemaVersion) throw new Error('Backup schema version mismatch');
     verifyReferences(db, manifest);
-    if (manifest.version === 2) {
+    if (manifest.version !== 1) {
       const observed = targetsSchema.parse(await captureManagedTargets(db, artifacts));
       if (JSON.stringify(observed) !== JSON.stringify(manifest.managedTargets)) throw new Error('Backup managed target inventory mismatch');
+    }
+    if (manifest.version === 3) {
+      if (JSON.stringify(recordedWorkspaceBackup(db, manifest.workspace.sourceDataDirectory)) !== JSON.stringify(manifest.workspace)) {
+        throw new Error('Backup workspace artifact inventory mismatch');
+      }
     }
   } finally {
     db.close();
   }
   for (const artifact of manifest.artifacts) await check(join(artifacts, artifact.ref), artifact);
+  if (manifest.version === 3) {
+    const workspaceRoot = join(await realpath(directory), workspaceBackupDirectory);
+    if (!(await lstat(workspaceRoot)).isDirectory()) throw new Error('Expected backup workspace artifact directory');
+    await copyWorkspaceBackup(manifest.workspace, workspaceRoot);
+  }
   return manifest;
 }
 
@@ -143,12 +156,14 @@ export async function createBackupBundle(source: string, destination: string): P
       let schemaVersion: number;
       let references: ReturnType<typeof artifactReferences>;
       let managedTargets: ManagedTarget[];
+      let workspace: ReturnType<typeof recordedWorkspaceBackup>;
       const sourceArtifacts = join(dirname(source), artifactsName);
       try {
         snapshot.exec('PRAGMA journal_mode=DELETE');
         schemaVersion = readSchemaVersion(snapshot);
         references = artifactReferences(snapshot);
         managedTargets = await captureManagedTargets(snapshot, sourceArtifacts);
+        workspace = recordedWorkspaceBackup(snapshot, await realpath(dirname(source)));
       } finally {
         snapshot.close();
       }
@@ -165,7 +180,13 @@ export async function createBackupBundle(source: string, destination: string): P
         if (!await copyArtifact(join(sourceArtifacts, managedTargetDirectory, target.key),
           join(targetArtifacts, managedTargetDirectory, target.key))) throw new Error('Managed target disappeared during backup');
       }
-      const extended = managedTargets.length ? { version: 2, managedTargets } : { version: 1 };
+      if (workspace.locations.length) {
+        const workspaceRoot = join(destination, workspaceBackupDirectory);
+        await mkdir(workspaceRoot, { mode: 0o700 });
+        await copyWorkspaceBackup(workspace, workspace.sourceDataDirectory, workspaceRoot);
+      }
+      const extended = workspace.locations.length ? { version: 3, managedTargets, workspace }
+        : managedTargets.length ? { version: 2, managedTargets } : { version: 1 };
       const manifest = manifestSchema.parse({ ...extended, schemaVersion, database: await fingerprint(database), artifacts });
       await writeFile(join(destination, manifestName), JSON.stringify(manifest) + '\n', { mode: 0o600, flag: 'wx' });
       return await verifyBackupBundle(destination);
@@ -180,15 +201,21 @@ export async function createBackupBundle(source: string, destination: string): P
 
 export async function stageBackupRestore(source: string, destination: string) {
   const manifest = await verifyBackupBundle(source);
-  const stage = await mkdtemp(join(dirname(destination), '.employee-restore-'));
+  const stage = await mkdtemp(join(await realpath(dirname(destination)), '.employee-restore-'));
+  let created = false, published = false;
   try {
     await mkdir(join(stage, artifactsName), { mode: 0o700 });
-    const targets = manifest.version === 2 ? manifest.managedTargets : undefined;
+    const targets = manifest.version === 1 ? undefined : manifest.managedTargets;
     const targetFiles = (targets ?? []).filter(managedTargetFile);
     if (targetFiles.length) await mkdir(join(stage, artifactsName, managedTargetDirectory), { mode: 0o700 });
     for (const name of [databaseName, manifestName, ...manifest.artifacts.map(item => join(artifactsName, item.ref)),
       ...targetFiles.map(item => join(artifactsName, managedTargetDirectory, item.key))]) {
       await copyFile(join(source, name), join(stage, name), constants.COPYFILE_EXCL);
+    }
+    if (manifest.version === 3) {
+      const workspaceRoot = join(stage, workspaceBackupDirectory);
+      await mkdir(workspaceRoot, { mode: 0o700 });
+      await copyWorkspaceBackup(manifest.workspace, join(await realpath(source), workspaceBackupDirectory), workspaceRoot);
     }
     const copied = await verifyBackupBundle(stage);
     if (JSON.stringify(copied) !== JSON.stringify(manifest)) throw new Error('Backup changed during restore');
@@ -196,16 +223,25 @@ export async function stageBackupRestore(source: string, destination: string) {
     const db = new DatabaseSync(file);
     let state;
     try {
+      const restoreRoot = join(await realpath(dirname(destination)), basename(destination));
+      if (manifest.version === 3) rebaseWorkspaceBackup(db, manifest.workspace, restoreRoot);
       state = freezeRestoredDatabase(db, manifest.database.sha256, targets);
     } finally {
       db.close();
     }
     await mkdir(destination, { mode: 0o700 });
+    created = true;
     await rename(join(stage, artifactsName), join(destination, artifactsName));
+    if (manifest.version === 3) for (const root of new Set(manifest.workspace.locations.map(location => location.path.split('/')[0]!))) {
+      await rename(join(stage, workspaceBackupDirectory, root), join(destination, root));
+    }
     // Publish the database only after its freeze marker is committed and artifacts are available.
     await link(file, join(destination, databaseName));
-    return { ...state, mode: 'frozen', artifactCount: manifest.artifacts.length, ...(targets ? { managedTargetCount: targetFiles.length } : {}) };
+    published = true;
+    return { ...state, mode: 'frozen', artifactCount: manifest.artifacts.length, ...(targets ? { managedTargetCount: targetFiles.length } : {}),
+      ...(manifest.version === 3 ? { workspaceArtifactFileCount: manifest.workspace.files.length } : {}) };
   } finally {
+    if (created && !published) await rm(destination, { force: true, recursive: true });
     await rm(stage, { force: true, recursive: true });
   }
 }
