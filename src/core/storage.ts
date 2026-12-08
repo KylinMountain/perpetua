@@ -1877,6 +1877,7 @@ const migrations = [
   ALTER TABLE engineering_delivery ADD COLUMN worktree_kept TEXT;
   ALTER TABLE engineering_delivery ADD COLUMN worktree_checked_at INTEGER;
   ALTER TABLE engineering_delivery ADD COLUMN worktree_branch TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN worktree_head TEXT;
   `,
 ];
 

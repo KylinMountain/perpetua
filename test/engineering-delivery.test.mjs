@@ -1658,3 +1658,48 @@ test('a reopened ticket comes back on the branch its agent actually delivered on
   assert.equal(await delivery.next(), true);
   assert.deepEqual(seen, { branch: 'actual-work', notes: 'delivered' });
 });
+
+test('work pushed only to another remote comes back when the ticket is reopened', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  const git = committedRepo(repo);
+  const fork = join(repo, '..', 'fork.git');
+  execFileSync('git', ['init', '-q', '--bare', fork]);
+  git(repo, 'remote', 'add', 'fork', fork);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  const tree = join(realpathSync(repo), '.worktrees', work.ticketKey);
+  state.agent = async workspace => {
+    await writeFile(join(workspace, 'notes.md'), 'on the fork');
+    git(workspace, 'add', '-A');
+    git(workspace, 'commit', '-qm', 'notes');
+    git(workspace, 'push', '-q', 'fork', 'HEAD');
+    return '推到 fork 了。';
+  };
+  assert.equal(await delivery.next(), true);
+  assert.ok(delivery.close({ reportId: work.reportId }));
+  state.at += 61_000;
+  assert.equal(await delivery.cleanupWorktrees(), true);
+  assert.equal(existsSync(tree), false);
+
+  delivery.revise({ reportId: work.reportId, note: '再改一点' });
+  let seen;
+  state.agent = async workspace => { seen = await readFile(join(workspace, 'notes.md'), 'utf8').catch(() => 'missing'); return '改好了。'; };
+  assert.equal(await delivery.next(), true);
+  assert.equal(seen, 'on the fork');
+});
+
+test('kept worktrees take turns with newly closed tickets instead of filling every cleanup pass', async t => {
+  const { state, delivery } = await fixture(t);
+  const db = state.storage.db;
+  const tickets = [];
+  for (let n = 0; n < 21; n++) tickets.push(await delivery.dispatch({ projectId: 'demo', goal: '单 ' + n, session: { mode: 'new' }, backlog: true }));
+  // The 20 oldest are kept for 编辑部 and were looked at long ago; the newest has never been looked at.
+  for (const [n, work] of tickets.entries()) {
+    const goal = JSON.parse(db.prepare('SELECT goal FROM engineering_delivery WHERE report_id=?').get(work.reportId).goal);
+    db.prepare(`UPDATE engineering_delivery SET state='done',worktree=?,goal=?,worktree_checked_at=? WHERE report_id=?`)
+      .run(join(tmpdir(), 'gone-' + work.reportId), JSON.stringify(n < 20 ? { ...goal, editorial: { projectId: 'demo' } } : goal),
+        n < 20 ? state.at - 3_600_000 : null, work.reportId);
+  }
+  state.at += 61_000;
+  assert.equal(await delivery.cleanupWorktrees(), true);
+  assert.ok(job(state.storage, tickets[20].reportId).worktree_removed_at, 'the never-checked ticket goes first');
+});

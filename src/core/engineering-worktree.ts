@@ -82,20 +82,20 @@ async function ticketBranchSource(root: string, branch: string) {
 }
 
 // A missing worktree is created at its fixed path: the first time, or again for a ticket reopened after its worktree
-// was removed. The ticket's branch comes back when it holds work the default branch does not; a branch whose work was
-// already merged restarts from `base`, so a follow-up PR does not carry the merged changes again.
-async function addWorktree(root: string, path: string, base: string, branch?: string) {
-  if (!branch) return git(root, ['worktree','add','--detach',path,base]);
-  // A checkout left detached is recorded by its commit; it comes back detached there unless that work was merged.
-  if (/^[0-9a-f]{40,64}$/.test(branch)) return git(root, ['worktree','add','--detach',path,
-    await hasRef(root, branch) && !await holds(root, base, branch) ? branch : base]);
+// was removed. The work comes back from the ticket's branch (local, or origin when the remote still has it), else from
+// the commit recorded when the worktree was removed (it may have been pushed to another remote only). Work the default
+// branch already holds restarts from `base`, so a follow-up PR does not carry the merged changes again.
+async function addWorktree(root: string, path: string, base: string, branch?: string, head?: string) {
+  const unmerged = async (ref: string | undefined) => Boolean(ref) && await hasRef(root, ref!) && !await holds(root, base, ref!);
+  if (!branch) return git(root, ['worktree','add','--detach',path,await unmerged(head) ? head! : base]);
   const source = await ticketBranchSource(root, branch);
-  if (source === branch && !await holds(root, base, branch)) return git(root, ['worktree','add',path,branch]);
-  if (source && source !== branch && !await holds(root, base, source)) return git(root, ['worktree','add','-b',branch,path,source]);
-  return git(root, ['worktree','add','-B',branch,path,base]);
+  if (source === branch && await unmerged(branch)) return git(root, ['worktree','add',path,branch]);
+  if (source && source !== branch && await unmerged(source)) return git(root, ['worktree','add','-b',branch,path,source]);
+  return git(root, ['worktree','add','-B',branch,path,await unmerged(head) ? head! : base]);
 }
 
-export async function prepareTicketWorkspace(root: string, key: string, base: string, allowCreate: boolean, branch?: string) {
+export async function prepareTicketWorkspace(root: string, key: string, base: string, allowCreate: boolean, branch?: string,
+  head?: string) {
   if (!/^[A-Z]{2,5}-\d{5,}$/.test(key)) throw new Error('工单工作区的编号无效');
   const parent = join(root, ticketWorktreeDirectory), path = join(parent, key);
   if (allowCreate) await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -112,7 +112,7 @@ export async function prepareTicketWorkspace(root: string, key: string, base: st
   if (!info) {
     if (!allowCreate) throw new Error('执行工作区缺失，请先核对已有交付。');
     await git(root, ['worktree','prune']).catch(() => undefined);
-    await addWorktree(root, path, base, branch);
+    await addWorktree(root, path, base, branch, head);
   }
   return prepareWorktree(root, path, base, false, branch);
 }
@@ -138,7 +138,7 @@ async function containedInDefault(root: string, checkout: string) {
  * commit either on a remote or already in the default branch (a squash-merged PR). Its local branch goes with it under
  * the same rule. Anything else keeps the worktree and says why. */
 export async function removeTicketWorktree(root: string, path: string, stillClosed: () => boolean = () => true):
-  Promise<{ removed: true; branch?: string } | { removed: false; reason: string }> {
+  Promise<{ removed: true; branch?: string; head?: string } | { removed: false; reason: string }> {
   const info = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
   if (!info) {
     await git(root, ['worktree','prune']).catch(() => undefined);
@@ -158,12 +158,12 @@ export async function removeTicketWorktree(root: string, path: string, stillClos
   if (unpushed && !await containedInDefault(root, canonical)) return { removed: false, reason: unpushed + ' 个提交还没推送' };
   // The checks above took a while; the ticket may have been reopened meanwhile.
   if (!stillClosed()) return { removed: false, reason: '工单已重开' };
-  // The branch the agent actually ended on (it may have switched), or the commit of a detached checkout: a reopened
-  // ticket comes back there, not on the branch it was first given.
-  const head = branch || await git(canonical, ['rev-parse','HEAD']).catch(() => '');
+  // The branch the agent actually ended on (it may have switched) and its commit: a reopened ticket comes back there,
+  // not on the branch it was first given, even when that commit was pushed only to another remote.
+  const head = await git(canonical, ['rev-parse','HEAD']).catch(() => '');
   await git(root, ['worktree','remove',canonical]);
   if (branch) await git(root, ['branch','-D',branch]).catch(() => undefined);
-  return { removed: true, ...(head ? { branch: head } : {}) };
+  return { removed: true, ...(branch ? { branch } : {}), ...(head ? { head } : {}) };
 }
 
 export async function engineeringArtifact(root: string, base: string) {
