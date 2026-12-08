@@ -200,7 +200,9 @@ test('links he wants written are started at once instead of being turned into ca
     '--write', '--title', 'AI 之后', '--note', '重点讲验证')).out);
   await secretary.answerNext();
   assert.equal(started.length, 1, 'one brief for one article');
-  assert.deepEqual(started[0], { projectId: 'alpha', urls: ['https://a.example/1', 'https://a.example/2'],
+  const { operationId, ...brief } = started[0];
+  assert.match(operationId, /^secretary-[a-f0-9]+$/);
+  assert.deepEqual(brief, { projectId: 'alpha', urls: ['https://a.example/1', 'https://a.example/2'],
     title: 'AI 之后', note: '重点讲验证' });
   assert.match(secretary.messages().at(-1).reply, /开写了/);
   assert.match(secretary.messages().at(-1).reply, /不再问你提纲或选题/);
@@ -218,7 +220,9 @@ test('research he wants written goes to the writer as its research tickets', asy
   secretary.say('把我们研究的 qwen4 部署写成文章');
   replies.push(async tool => (await tool('collect', '--write', '--research', 'll-00001, LL-00002，LL-00001', '--note', '写成实测')).out);
   await secretary.answerNext();
-  assert.deepEqual(started[0], { projectId: 'alpha', urls: [], research: ['LL-00001', 'LL-00002'], note: '写成实测' });
+  const { operationId, ...brief } = started[0];
+  assert.match(operationId, /^secretary-[a-f0-9]+$/);
+  assert.deepEqual(brief, { projectId: 'alpha', urls: [], research: ['LL-00001', 'LL-00002'], note: '写成实测' });
   assert.match(secretary.messages().at(-1).reply, /实验室研究 LL-00001、LL-00002 的会话原文/);
   secretary.say('再写一篇');
   replies.push(async tool => (await tool('collect', '--write', '--research', 'LL-00009')).out);

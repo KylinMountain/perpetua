@@ -1274,6 +1274,49 @@ test('links the Owner sends with 写这篇 become one draft without a topic roun
   assert.notEqual(second.draftId, started.draftId);
 });
 
+test('a committed direct draft survives a crash before the secretary receipt without duplicating work', async t => {
+  const run = await setup(t, { disk: true });
+  assert.equal(run.command('ActivateCharter', { purpose: 'Draft receipt recovery', reportIntervalMs: 60000 }).verdict, 'allow');
+  run.storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','wechat','operations')").run();
+  const args = ['collect', 'https://example.com/article', '--write', '--title', 'Fixture draft'];
+  const message = { id: 'owner-draft-replay', origin: 'owner', text: '请写这篇', texts: ['请写这篇'] };
+  const secretary = (storage, kernel, operations) => {
+    const instance = new SecretaryAgent(storage.db, kernel, 'owner', { workspace: run.root, operations, now: run.config.now });
+    instance.toolMessage = message;
+    return instance;
+  };
+  const first = secretary(run.storage, run.kernel, run.operations);
+  first.say(message.text, message.id);
+  // Fail exactly after the draft, acceptance report and queue commit, before the outer tool receipt completes.
+  run.storage.db.exec(`CREATE TEMP TRIGGER interrupt_tool_receipt BEFORE UPDATE ON secretary_tool_receipts
+    WHEN NEW.state = 'completed' BEGIN SELECT RAISE(ABORT, 'fixture interrupted receipt'); END`);
+  await assert.rejects(first.invokeTool(args, []), /fixture interrupted receipt/);
+  const rows = run.storage.db.prepare('SELECT draft_id, operation_id FROM operations_owner_briefs').all();
+  assert.equal(rows.length, 1);
+  const { draft_id: draftId, operation_id: operationId } = rows[0];
+  assert.match(operationId, /^secretary-[a-f0-9]+$/);
+  assert.equal(run.storage.db.prepare('SELECT state FROM secretary_tool_receipts WHERE operation_id=?').get(operationId).state, 'started');
+  // A replay is a receipt lookup, not authorization to reactivate the project.
+  run.storage.db.prepare("UPDATE projects SET state='paused' WHERE owner_id='owner' AND id='wechat'").run();
+  run.storage.close();
+
+  const reopened = await Storage.open(run.storagePath);
+  t.after(() => reopened.close());
+  const kernel = new Governance(reopened, { now: run.config.now });
+  const operations = new Operations(reopened.db, kernel, 'owner', run.config);
+  const resumed = secretary(reopened, kernel, operations);
+  const result = await resumed.invokeTool(args, []);
+  assert.equal(result.ok, true);
+  assert.ok(result.output.endsWith('稿件 id=' + draftId));
+  assert.deepEqual(await resumed.invokeTool(args, []), result);
+  assert.equal(reopened.db.prepare("SELECT state FROM projects WHERE owner_id='owner' AND id='wechat'").get().state, 'paused');
+  assert.equal(reopened.db.prepare("SELECT count(*) AS n FROM operations_owner_briefs").get().n, 1);
+  assert.equal(reopened.db.prepare("SELECT count(*) AS n FROM operations_draft_jobs").get().n, 1);
+  assert.equal(reopened.db.prepare("SELECT count(*) AS n FROM department_reports WHERE fact_key=?").get(draftId).n, 1);
+  assert.deepEqual(operations.startDraftFromLinks({ projectId: 'wechat', operationId,
+    urls: ['https://example.com/article'], title: 'Different title' }), { status: 'denied', reason: 'operation_payload_conflict' });
+});
+
 test('an article about lab research hands the writer the research tickets, not a summary of them', async t => {
   const prompts = [], sources = [];
   const run = await setup(t, { runWriter: async (_agent, directory, prompt) => {
