@@ -12,7 +12,7 @@ import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
 import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
 import { ContentSessionBlocked } from '../dist/core/content-session.js';
-import { callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
+import { acquireDepartmentQuota, callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
@@ -485,6 +485,28 @@ test('malformed scheduled attempts have a daily cap shared with manual catch-up'
   assert.equal(calls, 3);
   assert.equal(run.operations.overview().schedules[0].lastRunDay, null);
   assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM topic_round_inputs').get().n, 0);
+});
+
+test('a scheduled input that ages out in the Codex queue is not dispatched', async t => {
+  const run = await setup(t, { checkQuota: async () => {} });
+  run.config.topicAgent = { kind: 'codex', bin: '/fixture/codex' };
+  run.operations.pushSignals({ signals: [signal('exact-edge', '2026-11-25T00:30:00Z')] });
+  assert.equal(run.operations.setSchedule('wechat', '08:00'), true);
+  const release = await acquireDepartmentQuota('owner', 'codex', run.config.checkQuota);
+  const pending = run.operations.catchUpScheduledRound('wechat');
+  try {
+    await new Promise(setImmediate);
+    run.clock.value += 1;
+  } finally { release(); }
+  const stale = await pending;
+  assert.equal(stale.status, 'unavailable');
+  assert.equal(stale.reason, 'topic_window_changed');
+  assert.equal(run.prompts.length, 0);
+  assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM department_calls').get().n, 0);
+  assert.equal((await run.operations.catchUpScheduledRound('wechat')).status, 'empty');
+  run.operations.pushSignals({ signals: [signal('fresh-input', '2026-11-26T00:00:00Z')] });
+  assert.equal((await run.operations.catchUpScheduledRound('wechat')).status, 'recorded');
+  assert.equal(run.prompts.length, 1);
 });
 
 test('an administrator can catch up a skipped scheduled day once', async t => {
@@ -1297,6 +1319,49 @@ test('links the Owner sends with 写这篇 become one draft without a topic roun
   // Another request starts its own draft instead of reusing this one.
   const second = run.operations.startDraftFromLinks({ projectId: 'wechat', urls: ['https://mp.weixin.qq.com/s/d'] });
   assert.notEqual(second.draftId, started.draftId);
+});
+
+test('a committed direct draft survives a crash before the secretary receipt without duplicating work', async t => {
+  const run = await setup(t, { disk: true });
+  assert.equal(run.command('ActivateCharter', { purpose: 'Draft receipt recovery', reportIntervalMs: 60000 }).verdict, 'allow');
+  run.storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','wechat','operations')").run();
+  const args = ['collect', 'https://example.com/article', '--write', '--title', 'Fixture draft'];
+  const message = { id: 'owner-draft-replay', origin: 'owner', text: '请写这篇', texts: ['请写这篇'] };
+  const secretary = (storage, kernel, operations) => {
+    const instance = new SecretaryAgent(storage.db, kernel, 'owner', { workspace: run.root, operations, now: run.config.now });
+    instance.toolMessage = message;
+    return instance;
+  };
+  const first = secretary(run.storage, run.kernel, run.operations);
+  first.say(message.text, message.id);
+  // Fail exactly after the draft, acceptance report and queue commit, before the outer tool receipt completes.
+  run.storage.db.exec(`CREATE TEMP TRIGGER interrupt_tool_receipt BEFORE UPDATE ON secretary_tool_receipts
+    WHEN NEW.state = 'completed' BEGIN SELECT RAISE(ABORT, 'fixture interrupted receipt'); END`);
+  await assert.rejects(first.invokeTool(args, []), /fixture interrupted receipt/);
+  const rows = run.storage.db.prepare('SELECT draft_id, operation_id FROM operations_owner_briefs').all();
+  assert.equal(rows.length, 1);
+  const { draft_id: draftId, operation_id: operationId } = rows[0];
+  assert.match(operationId, /^secretary-[a-f0-9]+$/);
+  assert.equal(run.storage.db.prepare('SELECT state FROM secretary_tool_receipts WHERE operation_id=?').get(operationId).state, 'started');
+  // A replay is a receipt lookup, not authorization to reactivate the project.
+  run.storage.db.prepare("UPDATE projects SET state='paused' WHERE owner_id='owner' AND id='wechat'").run();
+  run.storage.close();
+
+  const reopened = await Storage.open(run.storagePath);
+  t.after(() => reopened.close());
+  const kernel = new Governance(reopened, { now: run.config.now });
+  const operations = new Operations(reopened.db, kernel, 'owner', run.config);
+  const resumed = secretary(reopened, kernel, operations);
+  const result = await resumed.invokeTool(args, []);
+  assert.equal(result.ok, true);
+  assert.ok(result.output.endsWith('稿件 id=' + draftId));
+  assert.deepEqual(await resumed.invokeTool(args, []), result);
+  assert.equal(reopened.db.prepare("SELECT state FROM projects WHERE owner_id='owner' AND id='wechat'").get().state, 'paused');
+  assert.equal(reopened.db.prepare("SELECT count(*) AS n FROM operations_owner_briefs").get().n, 1);
+  assert.equal(reopened.db.prepare("SELECT count(*) AS n FROM operations_draft_jobs").get().n, 1);
+  assert.equal(reopened.db.prepare("SELECT count(*) AS n FROM department_reports WHERE fact_key=?").get(draftId).n, 1);
+  assert.deepEqual(operations.startDraftFromLinks({ projectId: 'wechat', operationId,
+    urls: ['https://example.com/article'], title: 'Different title' }), { status: 'denied', reason: 'operation_payload_conflict' });
 });
 
 test('an article about lab research hands the writer the research tickets, not a summary of them', async t => {
@@ -2268,6 +2333,67 @@ for (const retry of ['automatic', 'manual']) {
   });
 }
 
+for (const complete of [true, false]) {
+  test(`an unavailable DSH probe does not close a stale writer (${complete ? 'retained article' : 'partial article'})`, async t => {
+    let observed = 'unavailable', writes = 0, stopRequests = 0;
+    const { operations, storage, config, command, choose, clock, kernel, reviews } = await setup(t, {
+      workspaceRegistry: true, writer: { kind: 'dsh', bin: '/fixture/dsh' },
+      dshTurnRunning: async () => {
+        if (observed === 'unavailable') throw new Error('cannot contact DSH');
+        return observed === 'running';
+      },
+      dshStop: async () => { stopRequests++; return false; },
+      runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
+        writes++; nativeReceipt(agent, turn, 'unobservable-dsh-writer-' + writes);
+        await writeFile(join(directory, 'final.md'), '# Retained article');
+        if (complete) await writeFile(join(directory, 'final.wx.html'), '<p>Complete layout</p>');
+        return undefined;
+      },
+    });
+    assert.equal(command('ActivateCharter', { purpose: 'Do not infer DSH exit', reportIntervalMs: 60000 }).verdict, 'allow');
+    operations.pushSignals({ signals: [signal('unobservable-1', '2026-11-25T01:00:00Z')] });
+    const round = await operations.topicRound('wechat');
+    assert.equal(round.status, 'recorded');
+    choose(round.report.reportId, 'topic-1');
+    await operations.writeChosenDrafts();
+    const draft = () => operations.overview().drafts[0];
+    const initial = draft();
+    const taskRef = 'draft:' + initial.directiveId;
+    const job = () => storage.db.prepare('SELECT stage,state,reason FROM operations_draft_jobs WHERE draft_id=?').get(initial.directiveId);
+    const session = () => config.workspaces.sessions({ taskRef })[0];
+    clock.value += 91 * 60_000;
+    assert.equal(await operations.writeChosenDrafts(), false);
+    assert.equal(draft().statusNote, '运营部仍在核对 DSH 会话是否已停');
+    assert.equal(session().state, 'unknown');
+    assert.equal(job().state, 'blocked');
+    assert.equal(draft().directory, initial.directory);
+    assert.deepEqual([writes, reviews.length, stopRequests], [1, 0, 0]);
+
+    observed = 'running';
+    assert.match((await operations.draftTurnsStopped(initial.directiveId)).why, /没能发出停止请求/);
+    assert.equal(session().state, 'unknown');
+    assert.equal(stopRequests, 1);
+    observed = 'idle';
+    clock.value += 61_000;
+    assert.equal(await operations.checkUnknownDrafts(), true);
+    assert.equal(await operations.checkUnknownDrafts(), false, 'repeated observation cannot queue recovery twice');
+    assert.notEqual(session().state, 'unknown');
+    if (complete) {
+      assert.equal(job().stage, 'review');
+      await operations.writeChosenDrafts();
+      assert.deepEqual([writes, reviews.length], [1, 1]);
+    } else {
+      assert.equal(job().reason, 'automatic_write_recovery');
+      assert.notEqual(draft().directory, initial.directory);
+      const reports = kernel.departmentReports('owner', 0).filter(report => report.factKey.startsWith('wechat-draft-retry-'));
+      assert.equal(reports.length, 1);
+      assert.match(reports[0].summary, /运营部确认上一轮结束后/);
+      assert.doesNotMatch(reports[0].summary, /按老板要求/);
+      assert.deepEqual([writes, reviews.length], [1, 0]);
+    }
+  });
+}
+
 test('a DSH review that changes anything in the project folder does not count', async t => {
   let stray = true;
   const { operations, storage, command, choose } = await setup(t, { workspaceRegistry: true,
@@ -2431,4 +2557,39 @@ test('with the session registry, a review cut short by a restart is closed and r
   assert.equal(await restored.writeChosenDrafts(), true);
   assert.equal(run.reviews.length, 2, 'the reviewer is invoked again, not blocked on the unknown turn');
   assert.equal(run.writes.length, 1);
+});
+
+
+test('restart does not relaunch a native DSH review whose exit remains unknown', async t => {
+  let running, reviewCalls = 0;
+  const run = await setup(t, { workspaceRegistry: true, reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
+    dshTurnRunning: async () => running,
+    runReviewer: async (agent, prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'restart-dsh-review-' + ++reviewCalls);
+      return reviewResult(reviewPackage(prompt));
+    },
+  });
+  assert.equal(run.command('ActivateCharter', { purpose: 'Verify native review exit', reportIntervalMs: 60000 }).verdict, 'allow');
+  run.operations.pushSignals({ signals: [signal('native-review', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  await run.operations.writeChosenDrafts();
+  assert.equal(reviewCalls, 1);
+  // Simulate a daemon restart after Desktop accepted the review but before the local exit receipt.
+  run.storage.db.prepare("UPDATE workspace_session_uses SET state='launching',finished_at=NULL WHERE operation_id LIKE 'operations-review:%'").run();
+  run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
+  run.storage.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='running'").run();
+  run.config.workspaces.recoverLaunching();
+  run.clock.value += 91 * 60_000;
+  const restored = new Operations(run.storage.db, run.kernel, 'owner', run.config);
+  assert.equal(restored.overview().jobs[0].state, 'blocked');
+  assert.equal(await restored.writeChosenDrafts(), false);
+  assert.equal(reviewCalls, 1);
+  const draft = restored.overview().drafts[0];
+  assert.equal(draft.statusNote, '运营部仍在核对 DSH 会话是否已停');
+  running = false;
+  run.clock.value += 61_000;
+  assert.equal(await restored.writeChosenDrafts(), true);
+  assert.equal(await restored.writeChosenDrafts(), true);
+  assert.equal(await restored.writeChosenDrafts(), false);
+  assert.deepEqual([reviewCalls, run.writes.length], [2, 1]);
 });

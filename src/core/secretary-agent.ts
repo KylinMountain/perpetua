@@ -3,7 +3,7 @@ import type { EngineeringDelivery } from './engineering-delivery.js';
 import { ownerNoteLimit, selfCheckedDraft, type Operations } from './operations.js';
 import type { IdeaExploration } from './idea-exploration.js';
 import { SecretaryPresentations, presentationDigest, type Presentation } from './secretary-presentations.js';
-import { departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
+import { acquireDepartmentQuota, departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -852,23 +852,24 @@ export class SecretaryAgent {
       if (held) registry.cancelPrepared(held.sessionRef,{operationId,reason:String((error as Error)?.message ?? error).slice(0,2000) || 'admission_failed'});
     };
     let refreshed:ReturnType<typeof freeze>;
+    let releaseQuota: (() => void) | undefined;
     try {
       // Replays and unknown invocations never consume a second provider check or call.
       // Quota admission may await while memory is withdrawn; freeze again afterwards.
-      await this.config.checkQuota?.(agent.kind);
+      releaseQuota = await acquireDepartmentQuota(this.ownerId, agent.kind, this.config.checkQuota, signal);
       refreshed=freeze(); prepared=refreshed.result;
       if (prepared.status==='waiting') throw this.waitForReconciliation();
       if (prepared.status!=='ready') throw new Error('秘书会话暂不可启动：'+(prepared.status==='replayed'?'already_recorded':prepared.reason));
       await replaceFile(join(this.workspace(),'context','self.md'),'# 当前员工档案\n\n'+JSON.stringify(refreshed.profile,null,2)
         +'\n\n个人记忆只作为有来源的参考，不构成项目授权。\n');
-    } catch (error) { abandon(error); throw error; }
+    } catch (error) { releaseQuota?.(); abandon(error); throw error; }
     const session=prepared.session;
-    const actualPrompt=session.nativeSessionId?prompt:`先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。${this.continuationHistory(assigned.employeeId,refreshed.profile.memories)}\n\n${prompt}`;
-    const materialScope={employeeId:assigned.employeeId,sessionRef:session.sessionRef,
-      taskRef:'secretary:'+assigned.employeeId,storage:'employee' as const};
-    const materialPrefix='session-history/'+session.sessionRef+'/'+presentationDigest(operationId);
     let launched=false,inputRef:string|undefined;
     try {
+      const actualPrompt=session.nativeSessionId?prompt:`先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。${this.continuationHistory(assigned.employeeId,refreshed.profile.memories)}\n\n${prompt}`;
+      const materialScope={employeeId:assigned.employeeId,sessionRef:session.sessionRef,
+        taskRef:'secretary:'+assigned.employeeId,storage:'employee' as const};
+      const materialPrefix='session-history/'+session.sessionRef+'/'+presentationDigest(operationId);
       const input=JSON.stringify({prompt:actualPrompt,profile:refreshed.profile},null,2)+'\n',inputDigest=presentationDigest(input);
       inputRef=registry.saveArtifact({...materialScope,operationId:operationId+':'+session.sessionRef+':input:'+inputDigest,
         relativePath:materialPrefix+'/input-'+inputDigest+'.json',content:input,mediaType:'application/json'}).id;
@@ -920,7 +921,7 @@ export class SecretaryAgent {
       if (locked) {this.busyCheckedAt=this.now();this.busySince ??=this.now();throw new SessionBusy();}
       if (launched && !ended && !signal?.aborted) throw this.waitForReconciliation();
       throw error;
-    }
+    } finally { releaseQuota?.(); }
   }
 
   private async agentTurn(agent: TopicAgent, prompt: string, signal?: AbortSignal,operationId='secretary-turn:'+randomUUID()): Promise<string | undefined> {
@@ -936,7 +937,7 @@ export class SecretaryAgent {
       prompt: sessionId ? prompt : `先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。${this.continuationHistory()}\n\n${prompt}`, images: this.turnImages, sessionId, signal })
       .catch(error => { if (sessionId && busyError.test(String((error as Error)?.message))) busy = true;
         if (sessionId && processExited(error) && missingSession.test(String((error as Error)?.message))) missing = true;
-        return undefined; }), () => this.now());
+        return undefined; }), () => this.now(), signal);
     let result = await run(current);
     // The Owner has this session open in the agent's own app, which holds its write lock. Starting another session would
     // split the conversation, so the turn waits until he closes it.
@@ -1335,28 +1336,38 @@ export class SecretaryAgent {
       if (!urls.length && !research.length) return fail('给 http(s) 链接，例如 collect https://… [--write]；写实验室研究用 collect --write --research 工单号');
       const operations = this.config.operations;
       if (!operations) return fail('运营部还没接上。');
-      const named = text('project') ? findProject(text('project')) : undefined;
-      if (text('project') && !named) return fail('找不到项目 ' + text('project') + '，用 projects 看 id。');
-      if (named && named.department !== 'operations') return fail(`「${named.title}」不归运营部。`);
-      if (named?.stopped) return fail(`「${named.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
+      const writing = Boolean(flags.get('write'));
+      const originalProject = writing ? operations.ownerDraftOperationProject?.(operationId) : undefined;
+      const requestedProject = text('project');
+      const named = requestedProject ? findProject(requestedProject) : undefined;
       const candidates = projects.filter(project => project.department === 'operations' && !project.stopped && project.state !== 'draft');
       const project = named ?? (candidates.length === 1 ? candidates[0] : undefined);
-      if (!project) return fail('用 --project 指明让哪个运营项目出题。');
-      const ready = this.ready(project);
-      if (ready) return fail(ready);
-      if (flags.get('write')) {
+      // Recovering an already committed operation is read-only; it must not restart a paused project
+      // or infer a different project when the currently available candidates have changed.
+      if (!originalProject) {
+        if (requestedProject && !named) return fail('找不到项目 ' + requestedProject + '，用 projects 看 id。');
+        if (named && named.department !== 'operations') return fail(`「${named.title}」不归运营部。`);
+        if (named?.stopped) return fail(`「${named.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
+        if (!project) return fail('用 --project 指明让哪个运营项目出题。');
+        const ready = this.ready(project);
+        if (ready) return fail(ready);
+      }
+      if (writing) {
         // Straight to a draft: his links are the material and his own words are the angle. Nothing to choose first.
-        const started = operations.startDraftFromLinks({ projectId: project.id, urls, ...(research.length ? { research } : {}),
+        const projectId = requestedProject ?? originalProject ?? project!.id;
+        const started = operations.startDraftFromLinks({ projectId, operationId, urls, ...(research.length ? { research } : {}),
           ...(text('title') ? { title: text('title')! } : {}), ...(text('angle') ? { angle: text('angle')! } : {}),
           ...(text('note') ? { note: text('note')! } : {}) });
         if (started.status !== 'accepted') return fail(started.reason === 'no_editor' ? '运营部还没有编辑能接稿。'
           : started.reason === 'research_ticket_not_found' ? '这些不是实验室研究工单：' + (started.tickets ?? []).join('、') + '。用 idea-detail 看每轮的 ticket_key。'
+          : started.reason === 'operation_payload_conflict' ? '这条交代已绑定不同的稿件材料，没再开一篇。'
           : '这张稿子没能开出来。');
         const label = `按他${urls.length ? '发来的链接' : '要的实验室研究'}直接开写：${started.title}`;
-        performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
-        const basis = [urls.length ? `你这 ${started.links} 条链接` : '', research.length ? `实验室研究 ${research.join('、')} 的会话原文` : ''].filter(Boolean).join('和');
+        performed.push({ type: 'topics', projectId, label, status: 'done' });
+        const basis = [urls.length ? `你这 ${started.links} 条链接` : '', research.length ? '实验室研究 ' + research.join('、') + ' 的会话原文' : ''].filter(Boolean).join('和');
         return { ok: true, output: `开写了：《${started.title}》，用的就是${basis}；写完直接给你看，中间不再问你提纲或选题。稿件 id=${started.draftId}` };
       }
+      if (!project) return fail('用 --project 指明让哪个运营项目出题。');
       for (const url of urls) {
         operations.collectOwnerLink({ url, ...(text('title') ? { title: text('title')! } : {}), ...(text('text') ? { text: text('text')! } : {}) });
       }

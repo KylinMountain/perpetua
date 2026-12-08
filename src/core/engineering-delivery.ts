@@ -1775,7 +1775,7 @@ export class EngineeringDelivery {
               if (validSessionId(actual)) this.db.prepare(`UPDATE engineering_delivery_attempts SET resulting_session_id=?
                 WHERE owner_id=? AND report_id=? AND attempt=?`).run(actual, this.owner, job.report_id, attempt);
             } },tracked);
-        }, this.now);
+        }, this.now, executionSignal);
       } finally { if (watcher) clearInterval(watcher); }
       this.eligible(job, 'execution');
       signal?.throwIfAborted();
@@ -1842,8 +1842,8 @@ export class EngineeringDelivery {
   }
 
   /** Every department's tickets for the 工单 board; drafts and ideas bring the statuses their own flows give them. */
-  board(sources: Parameters<typeof ticketBoard>[2]) {
-    return ticketBoard(this.db, this.owner, sources, this.now());
+  board(sources: Parameters<typeof ticketBoard>[2], allClosed = false) {
+    return ticketBoard(this.db, this.owner, sources, this.now(), allClosed);
   }
 
   /** One ticket for its page: the work's current record, its PRs and a timeline of what was asked, each round and how it closed. */

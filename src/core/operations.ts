@@ -3,7 +3,7 @@ import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { TicketIndex } from './tickets.js';
 import { ArticleFollowup } from './article-followup.js';
 import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
-import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
+import { acquireDepartmentQuota, departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, parseContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
@@ -63,7 +63,7 @@ const changedPaths = (before: Map<string, string>, after: Map<string, string>) =
   [...new Set([...before.keys(), ...after.keys()])].filter(path => before.get(path) !== after.get(path)).sort();
 
 /** Evidence recorded when the department itself found the last turn stopped. */
-export const selfCheckedDraft = '运营部自己核对：上一轮的会话已经空闲或早已超时，没有在运行。';
+export const selfCheckedDraft = '运营部自己核对了上一轮：有原生会话的 DSH 已确认空闲；其他回合按执行时限判断。';
 export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
   runAgent?: AgentRun; runWriter?: WriterRun; runReviewer?: AgentRun; runPublish?: PublishRun;
   defaultWriterRuntime?: () => WriterAgent['kind']; workspaces?: WorkspaceRegistry;
@@ -296,9 +296,8 @@ export class Operations {
       JOIN operations_drafts d ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id
       WHERE j.owner_id=? AND j.stage='review' AND j.state='running'`).all(ownerId) as Array<{ draft_id: string; project_id: string; title: string | null }>;
     for (const row of cutShort) {
-      // The daemon marks a turn that was launching as unknown before this runs, and a review never starts beside an
-      // unknown turn. A review turn of this draft is closed here: it only read the frozen draft. Any other unknown
-      // turn (a writer) still needs checking, so that draft stays stuck rather than promising a restart.
+      // Known native DSH turns can outlive this daemon, even when the job was reviewing a frozen draft.
+      // Leave those (and unresolved writers) blocked for the normal exit check before promising a new review.
       if (!this.closeInterruptedReviewTurns(row.draft_id)) continue;
       db.prepare(`UPDATE operations_draft_jobs SET state='pending',reason='review_resumed',retry_at=NULL,updated_at=?
         WHERE owner_id=? AND draft_id=?`).run(this.now(), ownerId, row.draft_id);
@@ -554,13 +553,14 @@ export class Operations {
     return { workspaceTitle: '运营部·' + (project?.title || projectId), title: text.length > 34 ? text.slice(0, 34) + '…' : text };
   }
 
-  /** Whether every turn of this draft whose end was missed has really stopped, checked by the department itself:
-   * an idle DSH session has stopped, and so has a turn older than any writer or review turn may run. A DSH turn
-   * still running past that is asked to stop. When not every turn has stopped, `why` says what is left, for him. */
-  async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string; running?: boolean }> {
+  /** A known DSH session must be observed idle. The local execution deadline alone does not stop a
+   * detached desktop turn; it only tells us when to request a stop. */
+  async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string; running?: boolean; checkingDsh?: boolean }> {
     const sessions = (this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? []).filter(session => session.state === 'unknown');
     if (!sessions.length) return { stopped: false };
     let waitMs = 0;
+    let checkingDsh = false;
+    let runningWhy: string | undefined;
     for (const session of sessions) {
       const uses = session.uses.filter(use => use.state === 'unknown' || use.state === 'launching');
       // A turn never recorded as launched is aged from when it was prepared.
@@ -569,20 +569,30 @@ export class Operations {
       if (session.backend === 'dsh' && session.nativeSessionId) {
         const running = await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId).catch(() => undefined);
         if (running === false) continue;
-        if (running === true) {
-          if (left > 0) return { stopped: false, running: true, why: '上一轮还在 DSH 里跑，跑完运营部会接着走。' };
-          await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
-          return { stopped: false, running: true, why: '上一轮在 DSH 里跑过了时限，已经让它停下；停下后再接着走。' };
+        if (running === undefined) {
+          checkingDsh = true;
+          continue;
         }
+        if (left > 0) {
+          runningWhy ??= '上一轮还在 DSH 里跑，跑完运营部会接着走。';
+        } else {
+          const requested = await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
+          runningWhy = requested
+            ? '上一轮在 DSH 里跑过了时限，已经让它停下；确认空闲后再接着走。'
+            : '上一轮在 DSH 里跑过了时限，但没能发出停止请求；确认空闲前不会重试。';
+        }
+        continue;
       }
       waitMs = Math.max(waitMs, left);
     }
+    if (runningWhy) return { stopped: false, running: true, why: runningWhy };
+    if (checkingDsh) return { stopped: false, checkingDsh: true, why: '暂时查不到 DSH 的会话状态，运营部仍在核对；确认空闲前不会重试。' };
     if (waitMs <= 0) return { stopped: true };
     const minutes = Math.ceil(waitMs / 60_000);
     return { stopped: false, why: `上一轮开始不久、确认不了停没停，可能还在写；约 ${minutes} 分钟后运营部能自己确认，再接着走。` };
   }
 
-  private draftChecks = new Map<string, { at: number; running: boolean }>();
+  private draftChecks = new Map<string, { at: number; running: boolean; checkingDsh: boolean }>();
   /** Drafts whose last turn's end was missed (a restart while it ran, or a call that gave up waiting): once a minute
    * the department checks whether that turn stopped, and when it has, picks the draft back up from what was written,
    * as retry-draft does. Nobody is asked. */
@@ -607,20 +617,22 @@ export class Operations {
       const last = this.draftChecks.get(id);
       const now = this.now();
       if (last && now - last.at < 60_000) continue;
-      const pending = { at: now, running: last?.running ?? false };
+      const pending = { at: now, running: last?.running ?? false, checkingDsh: last?.checkingDsh ?? false };
       this.draftChecks.set(id, pending);
       const check = await this.draftTurnsStopped(id);
       // An explicit retry can reconcile the draft while the DSH probe is in flight.
       if (this.draftChecks.get(id) !== pending) continue;
       pending.running = check.running === true;
-      if (check.stopped && this.retryDraft(id, true, selfCheckedDraft)) changed = true;
+      pending.checkingDsh = check.checkingDsh === true;
+      if (check.stopped && this.retryDraft(id, true, selfCheckedDraft, 'department')) changed = true;
     }
     return changed;
   }
 
-  /** `checked`: the Owner looked at the draft folder and says the writer is done. A writer turn whose end Perpetua
-   * could not confirm is then closed as stopped, and a finished article already in the folder goes on to review. */
-  retryDraft(directiveId: string, checked = false, evidence = '老板核对了稿件目录，确认写稿已经结束。') {
+  /** A checked retry records exit evidence, supplied by the owner or verified by the department. The
+   * initiator is separate: the owner may request recovery without claiming to have checked the exit. */
+  retryDraft(directiveId: string, checked = false, evidence = '老板核对了稿件目录，确认写稿已经结束。',
+    initiator: 'owner' | 'department' = 'owner') {
     if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || this.isPublicDraft(directiveId) || !this.currentMaterial(directiveId)) return false;
     const registry = this.config.workspaces;
     const sessions = registry?.sessions({ taskRef: 'draft:' + directiveId }) ?? [];
@@ -658,7 +670,7 @@ export class Operations {
         // A revision whose hand-off was blocked goes back to the Owner; it is not reviewed a second time.
         const handOff = Number(this.job(directiveId)?.revision ?? 0) > 0 && this.hasReview(directiveId);
         this.db.prepare("UPDATE operations_draft_jobs SET state='pending',retry_at=NULL,reason=?,updated_at=? WHERE owner_id=? AND draft_id=?")
-          .run(handOff ? 'revision_finalization' : 'explicit_review_retry', this.now(), this.ownerId, directiveId);
+          .run(handOff ? 'revision_finalization' : initiator === 'department' ? 'automatic_review_recovery' : 'explicit_review_retry', this.now(), this.ownerId, directiveId);
         if (!handOff) this.supersedeDraftReports(directiveId);
         return true;
       }
@@ -690,19 +702,20 @@ export class Operations {
           .run(this.now(), this.ownerId, directiveId);
         return true;
       }
-      // The Owner explicitly requests another attempt after checking the unknown/failed result. Keep the old
-      // directory and an immutable report linking it to this draft; never clear the blocked job in the observer.
+      // Recovery found no finished result. Keep the old directory and report who initiated the rewrite.
+      const reason = initiator === 'department' ? 'automatic_write_recovery' : 'explicit_write_retry';
+      const provenance = initiator === 'department' ? '运营部确认上一轮结束后，已另起目录重写' : '已按老板要求另起目录重写';
       const directory = join(dirname(currentDirectory), `${choice?.day ?? directiveId}-${draft.option_id}-${randomUUID()}`);
       const recorded = this.report(String(draft.project_id), { factKey: 'wechat-draft-retry-' + randomUUID(),
         causationId: directiveId, evidenceRefs: [directiveId], kind: 'result', urgency: 'digest',
-        summary: `已按老板要求另起目录重写。上次状态：${draft.detail}；上次目录完整保留：${draft.directory}` });
+        summary: `${provenance}。上次状态：${draft.detail}；上次目录完整保留：${draft.directory}` });
       if (recorded.status !== 'recorded' && recorded.status !== 'duplicate') return false;
       this.db.prepare("UPDATE operations_drafts SET state='failed',directory=?,started_at=?,finished_at=NULL,detail='pending' WHERE owner_id=? AND directive_id=?")
         .run(directory,this.now(),this.ownerId,directiveId);
       this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,retry_at,reason,revision,title,updated_at)
-        VALUES (?,?,'write','pending',NULL,'explicit_write_retry',0,NULL,?) ON CONFLICT(owner_id,draft_id) DO UPDATE SET
-        state='pending',retry_at=NULL,reason='explicit_write_retry',title=NULL,updated_at=excluded.updated_at`)
-        .run(this.ownerId,directiveId,this.now());
+        VALUES (?,?,'write','pending',NULL,?,0,NULL,?) ON CONFLICT(owner_id,draft_id) DO UPDATE SET
+        state='pending',retry_at=NULL,reason=excluded.reason,title=NULL,updated_at=excluded.updated_at`)
+        .run(this.ownerId,directiveId,reason,this.now());
       return true;
     });
   }
@@ -944,42 +957,60 @@ export class Operations {
       research: JSON.parse(String(row.research)) as string[], note: row.note == null ? undefined : String(row.note) } : undefined;
   }
 
-  /** He sent links and said 写这篇: one draft from those links, no candidate list and no outline to confirm. Several
-   * links are material for the same article, not one article each. An article about research the lab already did names
-   * its research tickets instead of (or besides) links: the writer reads those research sessions, not a summary of them. */
+  /** The project of an already committed tool call, even if its owner-facing response was not saved. */
+  ownerDraftOperationProject(operationId: string): string | undefined {
+    const row = this.db.prepare('SELECT project_id FROM operations_owner_briefs WHERE owner_id=? AND operation_id=?')
+      .get(this.ownerId, operationId) as { project_id: string } | undefined;
+    return row?.project_id;
+  }
+
+  /** Links and research tickets become one draft, with no intermediate topic round. A secretary request carries
+   * its stable operation ID so a crash after committing the draft can recover the exact same response. */
   startDraftFromLinks(raw: unknown) {
-    const input = z.strictObject({ projectId: id,
+    const input = z.strictObject({ projectId: id, operationId: id.optional(),
       urls: z.array(z.string().url().max(2048).refine(url => /^https?:/.test(url))).max(20).default([]),
       research: z.array(z.string().trim().regex(/^[A-Z][A-Z0-9]*-\d+$/)).max(20).default([]),
       title: z.string().trim().min(1).max(160).optional(),
       angle: z.string().trim().min(1).max(400).optional(),
       note: z.string().trim().min(1).max(ownerNoteLimit).optional() })
       .refine(input => input.urls.length || input.research.length, 'urls or research required').parse(raw);
-    if (!this.projectEligible(input.projectId)) return { status: 'denied' as const, reason: 'project_not_available' };
     const research = [...new Set(input.research)];
-    const unknown = research.filter(key => !this.db.prepare("SELECT 1 FROM tickets WHERE owner_id=? AND key=? AND record_kind='exploration'")
-      .get(this.ownerId, key));
-    if (unknown.length) return { status: 'denied' as const, reason: 'research_ticket_not_found', tickets: unknown };
-    const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?')
-      .get(this.ownerId, input.projectId) as { workspace: string } | undefined;
-    if (!project) return { status: 'denied' as const, reason: 'project_not_available' };
-    const editor = this.team.resolveRecipient({ role: 'editor' });
-    if (editor.status !== 'resolved') return { status: 'denied' as const, reason: 'no_editor' };
     const urls = [...new Set(input.urls)];
-    const title = input.title ?? (!urls.length ? '按实验室研究 ' + research.join('、') + ' 写一篇'
-      : urls.length === 1 ? '按你发的这条链接写一篇' : '按你发来的 ' + urls.length + ' 条链接写一篇');
-    const angle = input.angle ?? input.note ?? (urls.length ? '按他给的链接写成一篇公众号文章，围绕他提到的重点'
-      : '把实验室做过的这项研究写成一篇公众号文章');
-    const material = [urls.length ? urls.length + ' 条链接' : '', research.length ? '实验室研究 ' + research.join('、') : ''].filter(Boolean).join('和');
-    const draftId = 'draft-' + randomUUID();
-    const directory = join(this.projectPath(input.projectId, String(project.workspace)), 'drafts', this.today() + '-owner-' + draftId.slice(-8));
+    const digest = contentDigest({ projectId: input.projectId, urls, research,
+      title: input.title ?? null, angle: input.angle ?? null, note: input.note ?? null });
+
     return this.governance.departmentTransaction(() => {
+      if (input.operationId) {
+        const prior = this.db.prepare(`SELECT b.draft_id,b.title,b.request_digest,d.report_id FROM operations_owner_briefs b
+          JOIN operations_drafts d ON d.owner_id=b.owner_id AND d.directive_id=b.draft_id
+          WHERE b.owner_id=? AND b.operation_id=?`).get(this.ownerId, input.operationId) as
+          { draft_id: string; title: string; request_digest: string; report_id: string } | undefined;
+        if (prior) return prior.request_digest === digest
+          ? { status: 'accepted' as const, draftId: prior.draft_id, title: prior.title, links: urls.length, research, reportId: prior.report_id }
+          : { status: 'denied' as const, reason: 'operation_payload_conflict' };
+      }
+      if (!this.projectEligible(input.projectId)) return { status: 'denied' as const, reason: 'project_not_available' };
+      const unknown = research.filter(key => !this.db.prepare("SELECT 1 FROM tickets WHERE owner_id=? AND key=? AND record_kind='exploration'")
+        .get(this.ownerId, key));
+      if (unknown.length) return { status: 'denied' as const, reason: 'research_ticket_not_found', tickets: unknown };
+      const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?')
+        .get(this.ownerId, input.projectId) as { workspace: string } | undefined;
+      if (!project) return { status: 'denied' as const, reason: 'project_not_available' };
+      const editor = this.team.resolveRecipient({ role: 'editor' });
+      if (editor.status !== 'resolved') return { status: 'denied' as const, reason: 'no_editor' };
+      const title = input.title ?? (!urls.length ? '按实验室研究 ' + research.join('、') + ' 写一篇'
+        : urls.length === 1 ? '按你发的这条链接写一篇' : '按你发来的 ' + urls.length + ' 条链接写一篇');
+      const angle = input.angle ?? input.note ?? (urls.length ? '按他给的链接写成一篇公众号文章，围绕他提到的重点'
+        : '把实验室做过的这项研究写成一篇公众号文章');
+      const material = [urls.length ? urls.length + ' 条链接' : '', research.length ? '实验室研究 ' + research.join('、') : ''].filter(Boolean).join('和');
+      const draftId = 'draft-' + randomUUID();
+      const directory = join(this.projectPath(input.projectId, String(project.workspace)), 'drafts', this.today() + '-owner-' + draftId.slice(-8));
       const recorded = this.report(input.projectId, { kind: 'accepted', factKey: draftId, causationId: draftId, evidenceRefs: [draftId],
         urgency: 'digest', summary: `${editor.employee.name ?? '编辑'}接下了${urls.length ? '你发来的 ' : ''}${material}，写完《${title}》给你看。`.slice(0, 1000) });
       if (recorded.status !== 'recorded') return { status: 'denied' as const, reason: 'report_conflict' };
-      this.db.prepare(`INSERT INTO operations_owner_briefs(owner_id,draft_id,project_id,title,angle,urls,note,research,created_at)
-        VALUES (?,?,?,?,?,?,?,?,?)`).run(this.ownerId, draftId, input.projectId, title, angle, JSON.stringify(urls),
-        input.note ?? null, JSON.stringify(research), this.now());
+      this.db.prepare(`INSERT INTO operations_owner_briefs(owner_id,draft_id,project_id,title,angle,urls,note,research,created_at,operation_id,request_digest)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(this.ownerId, draftId, input.projectId, title, angle, JSON.stringify(urls),
+        input.note ?? null, JSON.stringify(research), this.now(), input.operationId ?? null, input.operationId ? digest : null);
       this.db.prepare(`INSERT INTO operations_drafts(owner_id,project_id,directive_id,report_id,option_id,state,directory,started_at,finished_at,detail)
         VALUES (?,?,?,?,'owner','failed',?,?,NULL,'pending')`)
         .run(this.ownerId, input.projectId, draftId, recorded.reportId, directory, this.now());
@@ -1159,7 +1190,8 @@ export class Operations {
           jobState: jobState as string | null, jobReason: jobReason as string | null, revision: revision as number | null,
           cancellation: cancellation as string | null, publication: publication as string | null, publicationDetail: publicationDetail as string | null,
           publicArticle: Boolean(publicArticle), ownerConfirmedPublication: row.publicationConfirmedAt !== null,
-          turnRunning: this.draftChecks.get(String(row.directiveId))?.running }) })) as DraftSummary[];
+          turnRunning: this.draftChecks.get(String(row.directiveId))?.running,
+          checkingDsh: this.draftChecks.get(String(row.directiveId))?.checkingDsh }) })) as DraftSummary[];
   }
 
   private publicationConfirmation(draftId: string) {
@@ -1365,13 +1397,15 @@ export class Operations {
   private closeInterruptedReviewTurns(draftId: string) {
     const registry = this.config.workspaces;
     if (!registry) return true;
-    for (const session of registry.sessions({ taskRef: 'draft:' + draftId })) {
-      for (const use of session.uses.filter(item => item.state === 'unknown' || item.state === 'launching')) {
-        if (!use.operationId.startsWith('operations-review:')) return false;
-        const result = registry.reconcileSession(session.sessionRef, { operationId: use.operationId, processStopped: true,
-          evidence: '服务重启打断了这一轮审稿；审稿只读冻结的稿件，按已停止处理，重新审稿。' }) as { status?: string };
-        if (result.status !== 'recorded') return false;
-      }
+    const turns = registry.sessions({ taskRef: 'draft:' + draftId })
+      .flatMap(session => session.uses.filter(item => item.state === 'unknown' || item.state === 'launching')
+        .map(use => ({ session, use })));
+    if (turns.some(({ session, use }) => !use.operationId.startsWith('operations-review:')
+      || (session.backend === 'dsh' && session.nativeSessionId))) return false;
+    for (const { session, use } of turns) {
+      const result = registry.reconcileSession(session.sessionRef, { operationId: use.operationId, processStopped: true,
+        evidence: '服务重启打断了这一轮审稿；审稿只读冻结的稿件，按已停止处理，重新审稿。' }) as { status?: string };
+      if (result.status !== 'recorded') return false;
     }
     return !registry.sessions({ taskRef: 'draft:' + draftId }).some(session => session.state === 'busy' || session.state === 'unknown');
   }
@@ -1426,6 +1460,7 @@ export class Operations {
       let actionId:string|undefined;
       const taskRef = 'topics:' + projectId + ':' + batch;
       let text: string | undefined;
+      let releaseQuota: (() => void) | undefined;
       let attempted: { inputKey: string; attempt: number } | undefined;
       const parseFailures = scheduledBatch ? this.db.prepare(`SELECT count(*) AS n,max(failed_at) AS last
         FROM scheduled_topic_parse_failures WHERE owner_id=? AND project_id=? AND day=?`)
@@ -1456,7 +1491,14 @@ export class Operations {
         }
         const operationId = operationKey(attempt);
         attempted = { inputKey, attempt };
-        if (needsNativeCall(this.config.workspaces, taskRef, operationId)) await this.config.checkQuota?.(agent.kind);
+        if (needsNativeCall(this.config.workspaces, taskRef, operationId)) {
+          releaseQuota = await acquireDepartmentQuota(this.ownerId, agent.kind, this.config.checkQuota, signal);
+          // A queued Codex slot can outlast the sealed source window or the local reporting day.
+          // Release without a model call; the next look rebuilds the round from the current window.
+          const launchAt = this.now();
+          if (localDay(launchAt, this.timeZone()) !== when || items.some(item => item.occurredAt < launchAt - topicWindowMs))
+            return { status: 'unavailable' as const, day: when, taskRef, reason: 'topic_window_changed' };
+        }
         const scope = { operationId, projectId, employeeId: current.id, taskRef };
         const relativePath = 'topics/' + batch + '/' + inputKey + '-' + attempt;
         const fullPrompt = '具名渠道运营与本次适用记忆：' + JSON.stringify(current) + '\n' + prompt;
@@ -1482,7 +1524,7 @@ export class Operations {
         if (isDepartmentUnavailable(error) || (error instanceof ContentSessionBlocked &&
           ['session_result_unknown', 'session_busy', 'session_intent_pending'].includes(error.reason))) return { status: 'unavailable' as const };
         failure = String((error as Error).message ?? error).slice(0, 180);
-      }
+      } finally { releaseQuota?.(); }
       signal?.throwIfAborted();
       const parsed = text === undefined ? undefined : parseTopics(text, items);
       if (!parsed) {
@@ -1764,8 +1806,10 @@ export class Operations {
       const operationId = 'operations-writer:' + job.draft_id + ':' + job.revision + ':' + contentDigest(directoryIdentity).slice(0, 16);
       const taskRef = 'draft:' + job.draft_id;
       const relativePath = 'draft-history/' + contentSegment(job.draft_id) + '/writer-' + job.revision + '-' + contentDigest(directoryIdentity).slice(0, 16);
+      let releaseQuota: (() => void) | undefined;
       try {
-        if (needsNativeCall(this.config.workspaces, taskRef, operationId)) await this.config.checkQuota?.(writer.kind);
+        if (needsNativeCall(this.config.workspaces, taskRef, operationId))
+          releaseQuota = await acquireDepartmentQuota(this.ownerId, writer.kind, this.config.checkQuota, signal);
         editor = { ...savedEditor, memories: this.team.memories.recall(savedEditor.id, job.project_id) };
         await mkdir(job.directory, { recursive: true });
         this.config.workspaces?.registerExecutionDirectory({ projectId: job.project_id, path: job.directory, purpose: 'draft' });
@@ -1861,7 +1905,7 @@ export class Operations {
         this.db.prepare("UPDATE operations_drafts SET state='failed',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
           .run('writer_result_unknown', this.now(), this.ownerId, job.draft_id);
         return this.block(job, '写稿执行结果无法确认，请先核对已有文件：' + String((error as Error).message ?? error).slice(0, 300));
-      }
+      } finally { releaseQuota?.(); }
       // The writer's saved result is independent of the next stage and its local reporting.
       return await this.reviewDraft(this.job(job.draft_id)!, topic, signal);
     } finally {
@@ -1939,9 +1983,11 @@ export class Operations {
     }
     let started = false, touched: string[] = [];
     let result: ContentReview;
+    let releaseQuota: (() => void) | undefined;
     try {
       const operationId = 'operations-review:' + reviewId;
-      if (needsNativeCall(this.config.workspaces, taskRef, operationId)) await this.config.checkQuota?.(reviewer.kind);
+      if (needsNativeCall(this.config.workspaces, taskRef, operationId))
+        releaseQuota = await acquireDepartmentQuota(this.ownerId, reviewer.kind, this.config.checkQuota, signal);
       reviewerSnapshot = { ...savedReviewer, memories: this.team.memories.recall(savedReviewer.id, job.project_id) };
       const scope = { operationId, projectId: job.project_id, employeeId: reviewerSnapshot.id, taskRef };
       const relativePath = 'draft-history/' + contentSegment(job.draft_id) + '/reviews/' + contentSegment(reviewId);
@@ -2028,7 +2074,7 @@ export class Operations {
         .run(JSON.stringify({ reason: 'review_failed', detail: String((error as Error).message ?? error).slice(0, 500) }),
           this.now(), this.ownerId, reviewId);
       return this.block(job, '独立审稿没有确认结束；稿件已保留。接着走时运营部先自己核对上一轮审稿停没停，再重新审稿，不会重写或上传。');
-    }
+    } finally { releaseQuota?.(); }
     // Once the receipt is verified, failures delivering its report must not erase it or invoke an agent again.
     this.governance.departmentTransaction(() => {
       // 'passed' records that the review finished and its report is on record; it is not a verdict on the draft.

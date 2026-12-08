@@ -12,7 +12,7 @@ import { type Agent, type AgentKind } from './agents.js';
 import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.js';
 import type { WorkspaceRegistry } from './workspace-registry.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preservedAgentCall } from './content-session.js';
-import { budgetExposure, departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
+import { acquireDepartmentQuota, budgetExposure, departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import { secretarySchedule } from './secretary.js';
 import { setLocalPlacementState } from './local-placement.js';
 import { ideaIssueStatus, type IssueStatusView } from './issue-status.js';
@@ -584,11 +584,13 @@ export class IdeaExploration {
     }, 1000);
     watch.unref();
     let launched = false;
+    let releaseQuota: (() => void) | undefined;
     try {
       const observations = this.db.prepare('SELECT digest,body FROM idea_evidence_events WHERE owner_id=? AND idea_id=? ORDER BY created_at').all(run.owner_id, run.idea_id);
       const prototype = this.attempts(run).find(item => item.stage === 'prototype' && item.output !== null)?.output;
       const spec = JSON.parse(run.spec) as ExplorationStart;
-      if (needsNativeCall(this.config.workspaces, 'exploration:' + run.id, attempt.operation_id)) await this.config.checkQuota?.(agent.kind);
+      if (needsNativeCall(this.config.workspaces, 'exploration:' + run.id, attempt.operation_id))
+        releaseQuota = await acquireDepartmentQuota(run.owner_id, agent.kind, this.config.checkQuota, signal);
       const currentEmployee = new EmployeeTeam(this.db, run.owner_id, this.now).snapshot(attempt.employee_id, agent.kind, run.project_id);
       const original = this.db.prepare('SELECT text,source,created_at FROM ideas WHERE owner_id=? AND id=?').get(run.owner_id, run.idea_id)!;
       const prompt = researchPrompt(String(original.text), spec, currentEmployee, observations, prototype ? JSON.parse(prototype) : undefined);
@@ -635,7 +637,7 @@ export class IdeaExploration {
           } else this.cancelQueued(run, attempt);
         } else this.unknown(run, attempt, error instanceof Error ? error.message : 'research_execution_unknown');
       });
-    } finally { clearInterval(watch); this.controllers.delete(attempt.dispatch_id); }
+    } finally { releaseQuota?.(); clearInterval(watch); this.controllers.delete(attempt.dispatch_id); }
   }
   private renewLease(run: Run, attempt: Attempt) {
     this.db.prepare(`UPDATE dispatches SET lease_expires_at=? WHERE id=? AND state IN('claimed','running') AND lease_owner=?`)

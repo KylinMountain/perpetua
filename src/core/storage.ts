@@ -1892,6 +1892,23 @@ const migrations = [
   `
   ALTER TABLE engineering_settings ADD COLUMN max_running INTEGER NOT NULL DEFAULT 2 CHECK(max_running BETWEEN 1 AND 8);
   `,
+  // Artifact manifests were a full copy of a workspace's artifact list, written again on every new artifact. The list
+  // is workspace_artifacts itself, so it is now read from there; the copies grew the database by hundreds of MB.
+  `
+  DROP TABLE IF EXISTS workspace_artifact_manifests;
+  `,
+  // A week after a draft's ticket closes, its call process files (prompt, input, sources, raw output) are removed;
+  // the record stays and says so.
+  `
+  ALTER TABLE workspace_artifacts ADD COLUMN pruned_at INTEGER;
+  `,
+  // Direct draft creation keeps its receipt in the same commit as the brief and queued writer.
+  `
+  ALTER TABLE operations_owner_briefs ADD COLUMN operation_id TEXT;
+  ALTER TABLE operations_owner_briefs ADD COLUMN request_digest TEXT;
+  CREATE UNIQUE INDEX operations_owner_briefs_operation ON operations_owner_briefs(owner_id,operation_id)
+    WHERE operation_id IS NOT NULL;
+  `,
   // A provider can finish successfully while returning text the scheduled topic round cannot use.
   `
   CREATE TABLE scheduled_topic_parse_failures (
@@ -1975,6 +1992,12 @@ export class Storage {
           });
         } finally {
           db.exec('PRAGMA foreign_keys=ON');
+        }
+        // A migration that dropped bulk data leaves its pages free inside the file. Give them back to the disk; if that
+        // cannot happen now (a reader holds the file, too little disk), the database still opens as it is.
+        const pages = Number(db.prepare('PRAGMA page_count').get()!.page_count);
+        if (Number(db.prepare('PRAGMA freelist_count').get()!.freelist_count) * 2 > pages && pages > 4096) {
+          try { db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* space only */ }
         }
       }
       return storage;
