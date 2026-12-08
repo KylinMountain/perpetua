@@ -113,6 +113,13 @@ test('Idea evidence survives scratch cleanup, parking and restart and belongs on
   const artifact=f.registry.saveArtifact({operationId:'saved-report',projectId:'lab',ideaId:'idea',employeeId:researcher,
     sessionRef:call.session.id,taskRef:input.taskRef,relativePath:'explorations/one/v1/report.json',content:'{"facts":["source"]}',mediaType:'application/json',sourceRef:'https://example.test/source'});
   const manifest=f.registry.manifest(root.id);assert.equal(manifest.body.files[0].digest,artifact.digest);
+  const second=f.registry.saveArtifact({operationId:'saved-notes',projectId:'lab',ideaId:'idea',employeeId:researcher,
+    sessionRef:call.session.id,taskRef:input.taskRef,relativePath:'explorations/one/v1/notes.md',content:'notes',mediaType:'text/markdown'});
+  const grown=f.registry.manifest(root.id);
+  assert.deepEqual(grown.body.files.map(file=>file.id).sort(),[artifact.id,second.id].sort(),'the list follows the artifacts');
+  assert.notEqual(grown.digest,manifest.digest);
+  assert.equal(f.storage.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='workspace_artifact_manifests'").get(),undefined,
+    'no copy of the list is stored');
   const scratch=join(f.directory,'scratch');await mkdir(scratch);await writeFile(join(scratch,'temporary'),'temporary');await rm(scratch,{recursive:true});
   f.storage.db.prepare("UPDATE ideas SET state='parked',version=version+1 WHERE id='idea'").run();
   await f.reopen();assert.equal(f.registry.readArtifact(artifact.id).content,'{"facts":["source"]}');
@@ -492,4 +499,26 @@ test('saving a draft keeps the article and skips tool state such as a deep brows
   await mkdir(deep,{recursive:true});await writeFile(join(deep,'state'),'browser');
   const files=await preserveDraftFiles(f.registry,{operationId:'draft-op',projectId:'newsletter',employeeId:f.person('editor'),taskRef:'draft:one'},draft,'drafts/one');
   assert.deepEqual(files.map(file=>file.name),['final.md','shots/one.png']);
+});
+
+test('upgrading drops the stored artifact manifest copies and gives their space back', async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'perpetua-manifest-drop-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const path=join(directory,'employee.sqlite');
+  let storage=await Storage.open(path);
+  const last=Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v);
+  // A database from before the drop: the table holds a full list copy per artifact.
+  storage.db.exec(`DELETE FROM schema_migrations WHERE version=${last};
+    CREATE TABLE workspace_artifact_manifests (owner_id TEXT NOT NULL,workspace_id TEXT NOT NULL,revision INTEGER NOT NULL,
+      digest TEXT NOT NULL,body TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(owner_id,workspace_id,revision)) STRICT;`);
+  const insert=storage.db.prepare('INSERT INTO workspace_artifact_manifests VALUES (?,?,?,?,?,?)');
+  const body=JSON.stringify({files:'x'.repeat(200_000)});
+  for (let revision=1;revision<=200;revision++) insert.run('owner','w',revision,'d',body,revision);
+  storage.close();
+  const before=(await stat(path)).size;
+  storage=await Storage.open(path);
+  t.after(()=>storage.close());
+  assert.equal(storage.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='workspace_artifact_manifests'").get(),undefined);
+  assert.equal(Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v),last);
+  assert.ok((await stat(path)).size<before/4,'the freed pages are returned to the disk');
 });

@@ -555,7 +555,6 @@ export class WorkspaceRegistry {
         const artifacts=this.db.prepare('SELECT * FROM workspace_artifacts WHERE owner_id=? AND project_id=?').all(this.ownerId,input.projectId) as Row[];
         for (const row of artifacts) if (inside(String(row.path),source)) this.db.prepare('UPDATE workspace_artifacts SET path=? WHERE owner_id=? AND id=?')
           .run(join(destination,relative(source,String(row.path))),this.ownerId,row.id as string);
-        for (const row of children) this.recordManifest(String(row.id));
         // Native histories continue to point to their original cwd. They are
         // never silently retargeted to a new directory.
         this.db.prepare(`UPDATE workspace_sessions SET availability='unavailable',reason='workspace_migrated',updated_at=?
@@ -1273,21 +1272,8 @@ export class WorkspaceRegistry {
         .run(artifactId,this.ownerId,input.operationId,requestDigest,workspace.id,input.projectId ?? null,input.ideaId ?? null,input.employeeId ?? null,
           input.sessionRef ?? null,input.taskRef ?? null,input.relativePath,path,this.nodeId,contentDigest,content.length,mediaType,
           input.sourceRef ?? null,input.sourceDigest ?? null,this.now());
-      this.recordManifest(workspace.id);
     });
     return this.artifact(artifactId)!;
-  }
-
-  private recordManifest(workspaceId:string) {
-    const workspace=this.location(workspaceId)!;
-    const files=this.db.prepare(`SELECT id,relative_path AS relativePath,digest,size,media_type AS mediaType,source_ref AS sourceRef,source_digest AS sourceDigest
-      FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? ORDER BY relative_path,id`).all(this.ownerId,workspaceId);
-    const body=JSON.stringify({workspaceId,nodeId:workspace.node_id,root:workspace.path,files}),digest=hash(body);
-    const last=this.db.prepare('SELECT revision,digest FROM workspace_artifact_manifests WHERE owner_id=? AND workspace_id=? ORDER BY revision DESC LIMIT 1')
-      .get(this.ownerId,workspaceId);
-    if (last?.digest===digest) return;
-    this.db.prepare('INSERT INTO workspace_artifact_manifests(owner_id,workspace_id,revision,digest,body,created_at) VALUES (?,?,?,?,?,?)')
-      .run(this.ownerId,workspaceId,Number(last?.revision ?? 0)+1,digest,body,this.now());
   }
 
   private evidenceDirectory(projectId:string):WorkspaceRecord {
@@ -1299,10 +1285,16 @@ export class WorkspaceRegistry {
     return this.insertLocation({id:ref,kind:'execution',projectId,parentId:project.id,path,purpose:'evidence',managed:true});
   }
 
+  /** The workspace's artifact list as of now, read from the artifacts themselves. */
   manifest(workspaceId:string) {
-    const row=this.db.prepare('SELECT revision,digest,body,created_at FROM workspace_artifact_manifests WHERE owner_id=? AND workspace_id=? ORDER BY revision DESC LIMIT 1')
-      .get(this.ownerId,workspaceId);
-    return row?{revision:Number(row.revision),digest:String(row.digest),body:JSON.parse(String(row.body)),createdAt:Number(row.created_at)}:undefined;
+    const workspace=this.location(workspaceId);
+    if (!workspace) return undefined;
+    const files=this.db.prepare(`SELECT id,relative_path AS relativePath,digest,size,media_type AS mediaType,source_ref AS sourceRef,source_digest AS sourceDigest,
+      created_at AS createdAt FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? ORDER BY relative_path,id`).all(this.ownerId,workspaceId) as Row[];
+    if (!files.length) return undefined;
+    const createdAt=files.reduce((latest,file)=>Math.max(latest,Number(file.createdAt)),0);
+    const body={workspaceId,nodeId:workspace.node_id,root:workspace.path,files:files.map(({createdAt:_at,...file})=>file)};
+    return {revision:files.length,digest:hash(JSON.stringify(body)),body,createdAt};
   }
 
   overview(filters:RegistryFilter={}) {

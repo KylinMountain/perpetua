@@ -1892,6 +1892,11 @@ const migrations = [
   `
   ALTER TABLE engineering_settings ADD COLUMN max_running INTEGER NOT NULL DEFAULT 2 CHECK(max_running BETWEEN 1 AND 8);
   `,
+  // Artifact manifests were a full copy of a workspace's artifact list, written again on every new artifact. The list
+  // is workspace_artifacts itself, so it is now read from there; the copies grew the database by hundreds of MB.
+  `
+  DROP TABLE IF EXISTS workspace_artifact_manifests;
+  `,
 ];
 
 export class Storage {
@@ -1967,6 +1972,9 @@ export class Storage {
         } finally {
           db.exec('PRAGMA foreign_keys=ON');
         }
+        // A migration that dropped bulk data leaves its pages free inside the file. Give them back to the disk.
+        const pages = Number(db.prepare('PRAGMA page_count').get()!.page_count);
+        if (Number(db.prepare('PRAGMA freelist_count').get()!.freelist_count) * 2 > pages && pages > 4096) db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE)');
       }
       return storage;
     } catch (error) {
