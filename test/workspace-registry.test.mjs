@@ -522,3 +522,41 @@ test('upgrading drops the stored artifact manifest copies and gives their space 
   assert.equal(Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v),last);
   assert.ok((await stat(path)).size<before/4,'the freed pages are returned to the disk');
 });
+
+test('identical saved evidence is stored once, and older repeats are folded into the first copy', async t=>{
+  const f=await fixture(t);await f.project('project');
+  const save=(operationId,relativePath,content,storage='registry')=>f.registry.saveArtifact({operationId,projectId:'project',storage,relativePath,content});
+  const first=save('review-1','draft/reviews/1/frozen.json','same material');
+  const second=save('review-2','draft/reviews/2/frozen.json','same material');
+  const other=save('review-3','draft/reviews/3/frozen.json','other material');
+  assert.equal(second.path,first.path,'a repeat reads the first copy');
+  assert.equal(second.relativePath,'draft/reviews/2/frozen.json','and keeps its own place in the record');
+  assert.equal(existsSync(join(dirname(dirname(first.path)),'2','frozen.json')),false,'no second file is written');
+  assert.notEqual(other.path,first.path);
+  assert.equal(f.registry.readArtifact(second.id).content,'same material');
+  assert.equal(f.registry.artifact(second.id).available,true);
+  assert.throws(()=>save('review-4','draft/reviews/2/frozen.json','changed'),/artifact_path_conflict/,'its place cannot be reused for other content');
+  const code=save('code-1','notes/a.txt','same material','project');
+  assert.notEqual(code.path,first.path,'files in the project checkout are always their own');
+
+  // A row pointing at a file that is not a copy of its content is refused.
+  f.storage.db.prepare('UPDATE workspace_artifacts SET path=? WHERE id=?').run(other.path,second.id);
+  assert.equal(f.registry.artifact(second.id).available,false);
+  f.storage.db.prepare('UPDATE workspace_artifacts SET path=? WHERE id=?').run(first.path,second.id);
+
+  // Repeats saved before sharing: separate files with the same content.
+  const later=save('review-5','draft/reviews/5/notes.md','old notes');
+  const repeat=join(dirname(dirname(later.path)),'6','notes.md'),changed=join(dirname(dirname(later.path)),'7','notes.md');
+  await mkdir(dirname(repeat),{recursive:true});await writeFile(repeat,'old notes');
+  await mkdir(dirname(changed),{recursive:true});await writeFile(changed,'edited by hand');
+  for (const [id,path,relative] of [['old-6',repeat,'draft/reviews/6/notes.md'],['old-7',changed,'draft/reviews/7/notes.md']])
+    f.storage.db.prepare(`INSERT INTO workspace_artifacts
+      (id,owner_id,operation_id,payload_digest,workspace_id,project_id,relative_path,path,node_id,digest,size,media_type,created_at)
+      SELECT ?,owner_id,?,payload_digest,workspace_id,project_id,?,?,node_id,digest,size,media_type,created_at+1 FROM workspace_artifacts WHERE id=?`)
+      .run(id,id,relative,path,later.id);
+  assert.deepEqual(f.registry.shareDuplicateEvidence(),{shared:1,bytes:9});
+  assert.equal(existsSync(repeat),false);
+  assert.equal(f.registry.readArtifact('old-6').content,'old notes');
+  assert.equal(await readFile(changed,'utf8'),'edited by hand','a file that no longer matches is left alone');
+  assert.deepEqual(f.registry.shareDuplicateEvidence(),{shared:0,bytes:0},'running it again changes nothing');
+});

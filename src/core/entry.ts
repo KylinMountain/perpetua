@@ -236,6 +236,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     new EmployeeTeam(storage.db,ownerId).initializeDefaults();
     const workspaceRegistry = new WorkspaceRegistry(storage.db,ownerId,{dataDirectory:directory});
     workspaceRegistry.recoverLaunching();
+    try { workspaceRegistry.shareDuplicateEvidence(); } catch { /* Disk space only: the evidence is intact either way. */ }
     for (const employee of new EmployeeTeam(storage.db,ownerId).overview().employees) {
       if (employee.status !== 'retired') workspaceRegistry.employeeHome(employee.id);
     }

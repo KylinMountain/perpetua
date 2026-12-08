@@ -1171,7 +1171,8 @@ export class WorkspaceRegistry {
         fail('artifact_scope_conflict');
       if (row.project_id===null && (workspace.kind!=='employee' || workspace.employee_id!==row.employee_id)) fail('artifact_scope_conflict');
       const expected=join(String(workspace.path),relativePath(String(row.relative_path)));
-      if (row.path!==expected) fail('artifact_path_escape');
+      // Repeated evidence points at the first saved copy of the same content in the same evidence directory.
+      if (row.path!==expected && !(isRegistryEvidence && this.sharedCopy(row))) fail('artifact_path_escape');
       if (verifyContent) {
         const bytes=readBounded(String(workspace.path),String(row.path),this.maxArtifactBytes);
         if (bytes.length!==Number(row.size) || hash(bytes)!==row.digest) fail('artifact_digest_mismatch');
@@ -1261,16 +1262,21 @@ export class WorkspaceRegistry {
         || (input.employeeId && session.employee_id!==input.employeeId) || (input.taskRef && session.task_ref!==input.taskRef)) fail('artifact_session_scope_conflict');
     }
     const path=join(workspace.path,input.relativePath),contentDigest=hash(content);
-    const previous=this.db.prepare('SELECT digest FROM workspace_artifacts WHERE node_id=? AND path=?').all(this.nodeId,path);
+    const previous=this.db.prepare('SELECT digest FROM workspace_artifacts WHERE node_id=? AND (path=? OR (workspace_id=? AND relative_path=?))')
+      .all(this.nodeId,path,workspace.id,input.relativePath);
     if (previous.some(item=>item.digest!==contentDigest)) fail('artifact_path_conflict');
-    immutableFile(workspace.path,path,content,this.maxArtifactBytes);
+    // Evidence repeats the same material across reviews and turns: one copy on disk is enough.
+    const shared=workspace.kind==='execution' && workspace.purpose==='evidence' && !existsSync(path)
+      ? this.firstCopy(workspace.id,workspace.path,contentDigest) : undefined;
+    if (!shared) immutableFile(workspace.path,path,content,this.maxArtifactBytes);
+    const stored=shared ?? path;
     const artifactId='artifact-'+hash(this.ownerId+'\n'+input.operationId);
     this.transaction(()=>{
       this.db.prepare(`INSERT INTO workspace_artifacts
         (id,owner_id,operation_id,payload_digest,workspace_id,project_id,idea_id,employee_id,session_ref,task_ref,relative_path,path,node_id,
          digest,size,media_type,source_ref,source_digest,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(artifactId,this.ownerId,input.operationId,requestDigest,workspace.id,input.projectId ?? null,input.ideaId ?? null,input.employeeId ?? null,
-          input.sessionRef ?? null,input.taskRef ?? null,input.relativePath,path,this.nodeId,contentDigest,content.length,mediaType,
+          input.sessionRef ?? null,input.taskRef ?? null,input.relativePath,stored,this.nodeId,contentDigest,content.length,mediaType,
           input.sourceRef ?? null,input.sourceDigest ?? null,this.now());
     });
     return this.artifact(artifactId)!;
@@ -1283,6 +1289,49 @@ export class WorkspaceRegistry {
     this.ensureDataDirectory(); const path=join(this.dataDirectory,'workspace-evidence',projectId);
     this.ownership(path,projectId,null); safeDirectory(this.dataDirectory,path,true);
     return this.insertLocation({id:ref,kind:'execution',projectId,parentId:project.id,path,purpose:'evidence',managed:true});
+  }
+
+  /** The file of the first saved artifact with this content in an evidence directory, if it still holds that content. */
+  private firstCopy(workspaceId:string,root:string,digest:string) {
+    for (const row of this.db.prepare('SELECT path,relative_path FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? AND digest=? ORDER BY created_at,id')
+      .all(this.ownerId,workspaceId,digest) as Row[]) {
+      const path=String(row.path);
+      if (path!==join(root,relativePath(String(row.relative_path)))) continue;
+      try { if (hash(readBounded(root,path,this.maxArtifactBytes))===digest) return path; } catch { /* try the next copy */ }
+    }
+    return undefined;
+  }
+
+  /** A row pointing away from its own location is valid only when another artifact of the same content owns that file. */
+  private sharedCopy(row:Row) {
+    const workspace=this.location(String(row.workspace_id))!;
+    return (this.db.prepare('SELECT relative_path FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? AND digest=? AND path=? AND id<>?')
+      .all(this.ownerId,row.workspace_id as string,row.digest as string,row.path as string,row.id as string) as Row[])
+      .some(owner=>join(String(workspace.path),relativePath(String(owner.relative_path)))===row.path);
+  }
+
+  /** Evidence saved before copies were shared: point repeats at the first copy and remove the extra files.
+   * A file that no longer matches its recorded digest is left alone. */
+  shareDuplicateEvidence() {
+    const groups=this.db.prepare(`SELECT a.workspace_id,a.digest FROM workspace_artifacts a JOIN workspace_locations l
+      ON l.owner_id=a.owner_id AND l.id=a.workspace_id WHERE a.owner_id=? AND l.kind='execution' AND l.purpose='evidence'
+      GROUP BY a.workspace_id,a.digest HAVING count(DISTINCT a.path)>1`).all(this.ownerId) as Row[];
+    let shared=0,bytes=0;
+    for (const group of groups) {
+      const workspace=this.location(String(group.workspace_id))!,root=String(workspace.path),digest=String(group.digest);
+      const first=this.firstCopy(String(group.workspace_id),root,digest);
+      if (!first) continue;
+      const extra=(this.db.prepare('SELECT id,path,size FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? AND digest=? AND path<>?')
+        .all(this.ownerId,group.workspace_id as string,digest,first) as Row[]).filter(row=>{
+          try { return hash(readBounded(root,String(row.path),this.maxArtifactBytes))===digest; } catch { return false; }
+        });
+      if (!extra.length) continue;
+      this.transaction(()=>{ for (const row of extra) this.db.prepare('UPDATE workspace_artifacts SET path=? WHERE owner_id=? AND id=?').run(first,this.ownerId,row.id as string); });
+      for (const row of extra) {
+        try { unlinkSync(String(row.path)); shared++; bytes+=Number(row.size); } catch { /* the row already reads the first copy */ }
+      }
+    }
+    return {shared,bytes};
   }
 
   /** The workspace's artifact list as of now, read from the artifacts themselves. */
