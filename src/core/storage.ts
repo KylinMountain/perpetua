@@ -1839,6 +1839,32 @@ const migrations = [
     FOREIGN KEY(owner_id,draft_id) REFERENCES operations_drafts(owner_id,directive_id)
   ) STRICT;
   `,
+  // The 工单 status timeline (docs/adr/005-ticket-status-timeline.md): one row per status change or status action
+  // (a note he added, "先别收尾"). Existing work is backfilled once when the department starts; backfilled rows carry
+  // the evidence they were derived from, and gaps are marked instead of invented.
+  `
+  CREATE TABLE ticket_status_events (
+    id INTEGER PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    ticket_key TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('status','note','keep_open','backfill')),
+    from_status TEXT CHECK(from_status IS NULL OR from_status IN ('backlog','todo','in_progress','in_review','done','blocked','cancelled')),
+    to_status TEXT CHECK(to_status IS NULL OR to_status IN ('backlog','todo','in_progress','in_review','done','blocked','cancelled')),
+    actor TEXT NOT NULL CHECK(actor IN ('owner','secretary','employee','system')),
+    reason TEXT,
+    report_id TEXT,
+    attempt INTEGER CHECK(attempt IS NULL OR attempt>0),
+    pr_number INTEGER CHECK(pr_number IS NULL OR pr_number>0),
+    pr_repo TEXT,
+    created_at INTEGER NOT NULL,
+    backfilled INTEGER NOT NULL DEFAULT 0 CHECK(backfilled IN (0,1)),
+    history_missing INTEGER NOT NULL DEFAULT 0 CHECK(history_missing IN (0,1)),
+    dedupe_key TEXT,
+    UNIQUE(owner_id,ticket_key,dedupe_key),
+    FOREIGN KEY(owner_id,ticket_key) REFERENCES tickets(owner_id,key) ON DELETE CASCADE
+  ) STRICT;
+  CREATE INDEX ticket_status_events_ticket ON ticket_status_events(owner_id,ticket_key,created_at,id);
+  `,
 ];
 
 export class Storage {
