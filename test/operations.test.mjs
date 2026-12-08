@@ -440,6 +440,53 @@ test('a scheduled round whose report is denied backs off instead of calling the 
   assert.equal(calls, 1, 'no agent call on every tick after a denied report');
 });
 
+test('a malformed saved scheduled result gets a new attempt after durable cooldown', async t => {
+  let calls = 0;
+  const run = await setup(t, { disk: true, workspaceRegistry: true,
+    runAgent: async (_agent, prompt) => ++calls === 1 ? 'not topics' : topics(promptRefs(prompt)) });
+  assert.equal(run.command('ActivateCharter', { purpose: 'Read new topics after a restart', reportIntervalMs: 60000 }).verdict, 'allow');
+  run.operations.pushSignals({ signals: [signal('retry-1', '2026-11-26T00:00:00Z')] });
+  assert.equal(run.operations.setSchedule('wechat', '08:00'), true);
+  assert.equal(await run.operations.runDueRounds(), true);
+  assert.equal(calls, 1);
+  run.storage.close();
+  const reopened = await Storage.open(run.storagePath);
+  t.after(() => reopened.close());
+  const now = () => run.clock.value;
+  const registry = new WorkspaceRegistry(reopened.db, 'owner', { dataDirectory: join(run.root, 'data'), now });
+  const operations = new Operations(reopened.db, new Governance(reopened, { now }), 'owner', { ...run.config, workspaces: registry });
+  const deferred = await operations.catchUpScheduledRound('wechat');
+  assert.equal(deferred.reason, 'scheduled_retry_cooldown');
+  assert.equal(calls, 1);
+  assert.equal(operations.overview().schedules[0].lastRunDay, null);
+  run.clock.value += 10 * 60_000;
+  assert.equal((await operations.catchUpScheduledRound('wechat')).status, 'recorded');
+  assert.equal((await operations.catchUpScheduledRound('wechat')).status, 'duplicate');
+  assert.equal(operations.overview().schedules[0].lastRunDay, '2026-11-26');
+  const uses = registry.sessions({ taskRef: 'topics:wechat:2026-11-26-auto' }).flatMap(item => item.uses);
+  assert.deepEqual(uses.map(use => use.attempt).sort(), [1, 2]);
+  assert.ok(uses.every(use => use.receipt?.outputRef && use.receipt?.outcome === 'completed'));
+  assert.equal(reopened.db.prepare('SELECT count(*) AS n FROM topic_round_inputs').get().n, 1);
+  assert.equal(calls, 2);
+});
+
+test('malformed scheduled attempts have a daily cap shared with manual catch-up', async t => {
+  let calls = 0;
+  const run = await setup(t, { runAgent: async () => { calls++; return 'not topics'; } });
+  run.operations.pushSignals({ signals: [signal('retry-1', '2026-11-26T00:00:00Z')] });
+  assert.equal(run.operations.setSchedule('wechat', '08:00'), true);
+  for (let n = 1; n <= 3; n++) {
+    const result = n % 2 ? await run.operations.runDueRounds() : (await run.operations.catchUpScheduledRound('wechat')).status === 'unparsed';
+    assert.equal(result, true);
+    run.clock.value += 10 * 60_000;
+  }
+  run.operations.pushSignals({ signals: [signal('new', '2026-11-26T00:01:00Z')] });
+  assert.equal((await run.operations.catchUpScheduledRound('wechat')).reason, 'scheduled_attempt_limit');
+  assert.equal(calls, 3);
+  assert.equal(run.operations.overview().schedules[0].lastRunDay, null);
+  assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM topic_round_inputs').get().n, 0);
+});
+
 test('a scheduled input that ages out in the Codex queue is not dispatched', async t => {
   const run = await setup(t, { checkQuota: async () => {} });
   run.config.topicAgent = { kind: 'codex', bin: '/fixture/codex' };
