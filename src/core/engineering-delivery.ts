@@ -666,8 +666,10 @@ export class EngineeringDelivery {
       const pulls = this.pullRequests(job.ticket_key).filter(pull => pull.current);
       const merged = pulls.filter(pull => pull.state === 'merged').map(pull => '#' + pull.number);
       const open = pulls.filter(pull => pull.state === 'open').map(pull => '#' + pull.number);
+      const closed = pulls.filter(pull => pull.state === 'closed').map(pull => '#' + pull.number);
       if (merged.length) hints.push('关联 PR ' + merged.join('、') + ' 已合并');
       if (open.length) hints.push('关联 PR ' + open.join('、') + ' 还没合并');
+      if (closed.length) hints.push('关联 PR ' + closed.join('、') + ' 关了没合并');
       if (!pulls.length) hints.push('还没关联 PR');
       const pending = this.pendingNotes(job);
       if (pending.length) hints.push(`还有 ${pending.length} 条追加要求没处理：${pending.at(-1)}`);
