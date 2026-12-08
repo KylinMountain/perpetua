@@ -1219,6 +1219,31 @@ test('the watcher asks gh in each project with open tickets every few minutes an
   assert.deepEqual(delivery.pullRequests(key).map(item => item.state), ['open'], 'a failed query marks nothing closed');
 });
 
+test('a failed lookup for an older PR does not erase successful observations', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  delivery.observePullRequests('demo', [pr(50, { headBranch: key + '-old', url: 'https://github.com/kylin/demo/pull/50' })]);
+  const calls = [];
+  let olderAvailable = false;
+  const gh = async (_cwd, args) => {
+    const number = args[1] === 'list' ? 51 : Number(args[2]);
+    calls.push(number);
+    if (number === 50 && !olderAvailable) throw new Error('fixture: cannot inspect older PR');
+    const result = { number, title: key + ' fix', headRefName: key + '-fix', state: 'MERGED',
+      mergedAt: new Date(state.at).toISOString(), url: 'https://github.com/kylin/demo/pull/' + number };
+    return JSON.stringify(number === 51 ? [result] : result);
+  };
+  const watcher = new TicketPullRequestWatcher(state.storage.db, 'owner', delivery, gh, () => state.at, 1);
+  assert.equal(await watcher.next(), true, 'the recent merge is observed despite the older lookup failure');
+  assert.deepEqual(delivery.pullRequests(key).map(item => [item.number, item.state]), [[51, 'merged'], [50, 'open']]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'the unverified older PR still holds the ticket open');
+  olderAvailable = true; state.at += 1;
+  assert.equal(await watcher.next(), true);
+  assert.deepEqual(calls, [51, 50, 51, 50]);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+  state.at += 1;
+  assert.equal(await watcher.next(), false, 'the merged PRs do not deliver twice');
+});
+
 test('the watcher asks about a linked PR that fell out of the newest list, and looks soon after a hand-back', async t => {
   const { state, delivery, work, key } = await inReview(t);
   delivery.observePullRequests('demo', [pr(50, { headBranch: key + '-old', url: 'https://github.com/kylin/demo/pull/50' })]);
@@ -1649,12 +1674,11 @@ test('backfill of a reopened ticket uses the revision time and the current attem
   assert.deepEqual([last.to, last.at], ['done', closedAt], 'the ticket ends Done at the second close');
 });
 
-function committedRepo(repo) {
+function committedRepo(repo, origin = join(repo, '..', 'origin.git')) {
   const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args],
     { encoding: 'utf8' }).trim();
   git(repo, 'add', '-A');
   git(repo, 'commit', '-qm', 'init');
-  const origin = join(repo, '..', 'origin.git');
   execFileSync('git', ['init', '-q', '--bare', origin]);
   git(repo, 'remote', 'add', 'origin', origin);
   git(repo, 'push', '-q', 'origin', 'HEAD');
@@ -1957,8 +1981,8 @@ test('tickets of different projects run side by side', async t => {
   const other = join(repo, '..', 'other');
   await mkdir(other);
   execFileSync('git', ['-C', other, 'init', '-q']);
-  await writeFile(join(other, 'value.mjs'), 'export default 0;');
-  committedRepo(other);
+  await writeFile(join(other, 'value.mjs'), 'export default 1;');
+  committedRepo(other, join(other, '..', 'other-origin.git'));
   g.command('owner', { version: 1, projectId: 'other', type: 'CreateProject', commandId: 'create-other', payload: { title: 'other', workspace: other } });
   state.storage.db.prepare("UPDATE projects SET state='active' WHERE id='other'").run();
   assert.equal((await delivery.dispatch({ projectId: 'demo', goal: '改 demo', session: { mode: 'new' } })).status, 'queued');
