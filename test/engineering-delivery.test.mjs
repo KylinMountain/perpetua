@@ -12,7 +12,7 @@ import { linkedKey, parsePullRequests, TicketPullRequestWatcher } from '../dist/
 import { EngineeringDelivery, engineeringScope, runDeliveryAgent, agentStatus, issueStatus } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
 import { departmentCall, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
-import { setParallelWorktrees } from '../dist/core/engineering-settings.js';
+import { engineeringSettings, setEngineeringSettings } from '../dist/core/engineering-settings.js';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'perpetua-delivery-'));
@@ -1974,7 +1974,7 @@ test('tickets of one project wait for each other unless same-project parallel wo
 
   const on = await fixture(t);
   committedRepo(on.repo);
-  setParallelWorktrees(on.state.storage.db, 'owner', true);
+  setEngineeringSettings(on.state.storage.db, 'owner', { parallelWorktrees: true });
   const works = [];
   for (const goal of ['第一件', '第二件']) works.push(await on.delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } }));
   for (const work of works) {
@@ -1987,13 +1987,50 @@ test('tickets of one project wait for each other unless same-project parallel wo
 test('same-project parallel work leaves the project checkout and resumed sessions alone', async t => {
   const { repo, state, delivery } = await fixture(t);
   committedRepo(repo);
-  setParallelWorktrees(state.storage.db, 'owner', true);
+  setEngineeringSettings(state.storage.db, 'owner', { parallelWorktrees: true });
   const main = await delivery.dispatch({ projectId: 'demo', goal: '在主目录改', workspace: 'main', session: { mode: 'new' } });
   assert.equal(JSON.parse(job(state.storage, main.reportId).goal).agentCheckout, 'main');
   state.workspaces = [discovered(repo, [{ tool: 'codex', sessionId: 'old-session', path: repo }])];
   const resumed = await delivery.dispatch({ projectId: 'demo', goal: '接着旧会话', session: { mode: 'resume', tool: 'codex', sessionId: 'old-session' } });
   assert.equal(JSON.parse(job(state.storage, resumed.reportId).goal).agentCheckout, 'optional');
-  setParallelWorktrees(state.storage.db, 'owner', false);
+  setEngineeringSettings(state.storage.db, 'owner', { parallelWorktrees: false });
   const off = await delivery.dispatch({ projectId: 'demo', goal: '关掉之后', session: { mode: 'new' } });
   assert.equal(JSON.parse(job(state.storage, off.reportId).goal).agentCheckout, 'optional');
+});
+
+// Starts queued tickets one by one with every agent held open, and returns how many ran at once.
+async function runningAtOnce(state, delivery, tries) {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const before = state.calls;
+  state.agent = async () => { await held; return '做完了。'; };
+  const runs = [];
+  for (let n = 0; n < tries; n++) {
+    let ended = false;
+    const run = delivery.next().finally(() => { ended = true; });
+    runs.push(run);
+    // Either this call started an agent, or it returned without starting one.
+    while (state.calls < before + n + 1 && !ended) await new Promise(resolve => setImmediate(resolve));
+  }
+  const count = state.calls - before;
+  release();
+  await Promise.all(runs);
+  return count;
+}
+
+test('the Owner sets how many tickets run at once across projects', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  assert.deepEqual(engineeringSettings(state.storage.db, 'owner'), { parallelWorktrees: false, maxRunning: 2, maxRunningLimit: 8 });
+  setEngineeringSettings(state.storage.db, 'owner', { parallelWorktrees: true, maxRunning: 3 });
+  for (const goal of ['一', '二', '三', '四']) await delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } });
+  assert.equal(await runningAtOnce(state, delivery, 4), 3, 'three run, the fourth waits');
+
+  setEngineeringSettings(state.storage.db, 'owner', { maxRunning: 1 });
+  assert.deepEqual(engineeringSettings(state.storage.db, 'owner'), { parallelWorktrees: true, maxRunning: 1, maxRunningLimit: 8 },
+    'changing one setting keeps the other');
+  for (const goal of ['五', '六']) await delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } });
+  assert.equal(await runningAtOnce(state, delivery, 3), 1, 'one at a time');
+  assert.throws(() => setEngineeringSettings(state.storage.db, 'owner', { maxRunning: 9 }), /max_running_out_of_range/);
+  assert.throws(() => setEngineeringSettings(state.storage.db, 'owner', { maxRunning: 0 }), /max_running_out_of_range/);
 });

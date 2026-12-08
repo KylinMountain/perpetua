@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { codexEnvironment, codexQuotaCeiling } from './codex-quota.js';
 import { callDepartments, agentKinds, type AgentKind } from './agent-definitions.js';
 import { callLimits, DepartmentUnavailable, setCallLimit } from './resource-budget.js';
-import { parallelWorktrees, setParallelWorktrees } from './engineering-settings.js';
+import { engineeringSettings, maxRunningLimit, setEngineeringSettings } from './engineering-settings.js';
 import { scanSkills } from './skills.js';
 export { agentKinds, type AgentKind } from './agent-definitions.js';
 
@@ -246,7 +246,7 @@ export type AgentRosterConfig = { bins: Partial<Record<AgentKind, string>>; defa
   readQuota?: QuotaReader; now?: () => number; skills?: string };
 
 const callLimitRequest = z.strictObject({ department: z.enum(callDepartments), dailyLimit: z.number().int().min(0).max(10_000).nullable() });
-const parallelRequest = z.strictObject({ enabled: z.boolean() });
+const engineeringRequest = z.strictObject({ parallelWorktrees: z.boolean().optional(), maxRunning: z.number().int().min(1).max(maxRunningLimit).optional() });
 
 export class AgentRoster {
   private readonly quotas = new Map<AgentKind, AgentQuota>();
@@ -300,8 +300,8 @@ export class AgentRoster {
     setCallLimit(this.db, this.ownerId, department, dailyLimit);
   }
 
-  setParallelWorktrees(raw: unknown) {
-    setParallelWorktrees(this.db, this.ownerId, parallelRequest.parse(raw).enabled, this.now());
+  setEngineering(raw: unknown) {
+    setEngineeringSettings(this.db, this.ownerId, engineeringRequest.parse(raw), this.now());
   }
 
   assign(raw: unknown) {
@@ -364,7 +364,7 @@ export class AgentRoster {
         skillPick: (skillRoles as readonly string[]).includes(role), skill: this.skill(role) ?? null,
       })),
       callLimits: callLimits(this.db, this.ownerId, this.now()),
-      parallelWorktrees: parallelWorktrees(this.db, this.ownerId),
+      engineering: engineeringSettings(this.db, this.ownerId),
     };
   }
 }

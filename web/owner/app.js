@@ -3449,8 +3449,37 @@ function renderCallLimits(roster) {
 }
 
 function renderEngineeringParallel(roster) {
-  if (!roster || typeof roster.parallelWorktrees !== 'boolean') return fill('engineering-parallel', [], '尚未接入。');
-  const row = node('label', undefined, 'role');
+  const settings = roster?.engineering;
+  if (!settings) return fill('engineering-parallel', [], '尚未接入。');
+  const save = async (patch, control, restore, done) => {
+    const session = generation;
+    control.disabled = true;
+    try {
+      snapshot.agents = await post('/v1/agents/engineering', patch);
+      if (session === generation) { notice(done); renderSettings(); }
+    } catch (error) {
+      if (session === generation) { restore(); notice(error.message, true); }
+    } finally { control.disabled = false; }
+  };
+
+  const running = node('label', undefined, 'role');
+  const runningLabel = node('span', '同时运行');
+  runningLabel.append(node('span', '1–' + settings.maxRunningLimit + ' 张，跨项目', 'role-note'));
+  const input = document.createElement('input');
+  input.type = 'number'; input.min = '1'; input.max = String(settings.maxRunningLimit); input.step = '1';
+  input.value = settings.maxRunning;
+  input.onchange = () => {
+    const value = input.value.trim();
+    const count = Number(value);
+    if (!/^\d+$/.test(value) || count < 1 || count > settings.maxRunningLimit) {
+      input.value = settings.maxRunning;
+      return notice('同时运行要填 1 到 ' + settings.maxRunningLimit + '。', true);
+    }
+    save({ maxRunning: count }, input, () => { input.value = settings.maxRunning; }, '研发部最多同时跑 ' + count + ' 张。');
+  };
+  running.append(runningLabel, input);
+
+  const parallel = node('label', undefined, 'role');
   const label = node('span', '同项目并行');
   label.append(node('span', '新单各开 worktree', 'role-note'));
   const select = document.createElement('select');
@@ -3459,23 +3488,14 @@ function renderEngineeringParallel(roster) {
     option.value = value;
     select.append(option);
   }
-  select.value = roster.parallelWorktrees ? 'on' : 'off';
-  select.onchange = async () => {
-    const session = generation;
+  select.value = settings.parallelWorktrees ? 'on' : 'off';
+  select.onchange = () => {
     const enabled = select.value === 'on';
-    select.disabled = true;
-    try {
-      snapshot.agents = await post('/v1/agents/parallel-worktrees', { enabled });
-      if (session === generation) {
-        notice(enabled ? '同项目并行已开。' : '同项目并行已关。');
-        renderSettings();
-      }
-    } catch (error) {
-      if (session === generation) { select.value = roster.parallelWorktrees ? 'on' : 'off'; notice(error.message, true); }
-    } finally { select.disabled = false; }
+    save({ parallelWorktrees: enabled }, select, () => { select.value = settings.parallelWorktrees ? 'on' : 'off'; },
+      enabled ? '同项目并行已开。' : '同项目并行已关。');
   };
-  row.append(label, select);
-  fill('engineering-parallel', [row], '');
+  parallel.append(label, select);
+  fill('engineering-parallel', [running, parallel], '');
 }
 
 function renderSkills() {

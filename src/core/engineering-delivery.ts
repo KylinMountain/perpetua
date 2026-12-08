@@ -21,7 +21,7 @@ import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace
 import { continuation, type Continuation, type DiscoveredWorkspace } from './project-discovery.js';
 import { engineeringContext, engineeringArtifactDigest, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
 import { engineeringIssueStatus } from './issue-status.js';
-import { parallelWorktrees } from './engineering-settings.js';
+import { engineeringSettings } from './engineering-settings.js';
 import { TicketTimeline, ticketStatusOf, type TicketActor } from './ticket-timeline.js';
 
 // 研发部 hands a goal to the Owner's chosen agent, which works in the project itself and manages its own branches and
@@ -423,7 +423,7 @@ export class EngineeringDelivery {
     if (!top) return { why: '项目目录不是 Git 仓库根目录，在主目录排队做' };
     const start = await defaultBranch(root);
     // Same-project parallel work is on: a new session gets its own worktree, so it never shares the project checkout.
-    if (input.workspace === 'auto' && input.session.mode === 'new' && parallelWorktrees(this.db, this.owner))
+    if (input.workspace === 'auto' && input.session.mode === 'new' && engineeringSettings(this.db, this.owner).parallelWorktrees)
       return { base:start?.commit ?? top, isolate:true, why:'同项目并行，由 Agent 在独立工作树里执行' };
     return { base:start?.commit ?? top, why:input.workspace==='worktree' ? '由 Agent 在独立工作树里执行' : '由 Agent 判断是否需要工作树' };
   }
@@ -1456,7 +1456,8 @@ export class EngineeringDelivery {
   }
 
   async next(signal?: AbortSignal) {
-    if (this.controllers.size >= 2 || signal?.aborted) return false;
+    // The Owner sets how many tickets run at once. From here to executeJob nothing awaits, so workers cannot overshoot.
+    if (this.controllers.size >= engineeringSettings(this.db, this.owner).maxRunning || signal?.aborted) return false;
     // A crash can commit hand-back before the next attempt is queued. The pending words
     // are durable and must be consumed before this work can settle.
     const handedBack = this.db.prepare(`SELECT report_id FROM engineering_delivery WHERE owner_id=?
