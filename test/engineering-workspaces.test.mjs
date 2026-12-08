@@ -533,3 +533,23 @@ test('Done on an aborted DSH Desktop turn stays unconfirmed until confirmStopped
   assert.deepEqual([current.state, current.exit_confirmed, current.attempt], ['queued', 0, 2]);
   assert.equal(delivery.ticketDetail(assigned.ticketKey).generation, 2);
 });
+
+test('a new DSH ticket waits for DSH Desktop before falling back to a Perpetua worktree', async t => {
+  const {state,delivery,input,row}=await fixture(t);
+  state.dshWorktreeDesktop=undefined;
+  const seen=[];
+  state.run=async cwd=>{seen.push(cwd);return 'Done.';};
+  const job=await delivery.dispatch({...input,workspace:'worktree',session:{mode:'new',tool:'dsh'}});
+  assert.equal(await delivery.next(),true);
+  let saved=row(job.reportId);
+  assert.equal(saved.state,'awaiting_resource',saved.detail);
+  assert.equal(saved.wait_reason,'dsh_desktop_unavailable');
+  assert.equal(JSON.parse(saved.goal).agentCheckout,'required','DSH may still own the checkout');
+  assert.deepEqual(seen,[]);
+  state.at+=3*60_000;
+  assert.equal(await delivery.next(),true);
+  saved=row(job.reportId);
+  assert.equal(saved.state,'in_review',saved.detail);
+  assert.equal(JSON.parse(saved.goal).ticketWorkspace,true,'after the wait it runs in a Perpetua worktree');
+  assert.equal(seen.length,1);
+});

@@ -2100,3 +2100,55 @@ test('an agent that creates its own worktree without reporting it is named in th
   assert.equal(await delivery.next(), true);
   assert.doesNotMatch(job(state.storage, quiet.reportId).detail, /没写执行目录/, 'no note when nothing new appeared');
 });
+
+test('an isolated ticket already running is not proposed again once its worktree is recorded', async t => {
+  const { repo, state, delivery, g, patrol } = await fixture(t);
+  committedRepo(repo);
+  setEngineeringSettings(state.storage.db, 'owner', { parallelWorktrees: true });
+  const employeeId = delivery.team.save({ name: '小林', department: 'engineering', runtime: 'codex', instructions: '先复现再修改' });
+  const approved = await approve(g, patrol, { ...scope, employeeId }, delivery);
+  let release, started;
+  const gate = new Promise(resolve => { release = resolve; });
+  const running = new Promise(resolve => { started = resolve; });
+  state.agent = async () => { started(); await gate; return '做完了。'; };
+  const turn = delivery.next();
+  await running;
+  try {
+    assert.equal(JSON.parse(job(state.storage, approved).goal).agentCheckout, undefined, 'dispatch recorded where it runs');
+    const before = g.departmentReports('owner', 0).length;
+    assert.ok(await delivery.setup({ ...scope, employeeId }));
+    assert.equal(g.departmentReports('owner', 0).length, before, 'the same work is not proposed twice');
+  } finally {
+    release();
+    await turn;
+  }
+});
+
+test('a worktree that appears while another ticket of the project runs is not blamed on this one', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  const git = committedRepo(repo);
+  const other = await delivery.dispatch({ projectId: 'demo', goal: '另一张', session: { mode: 'new' } });
+  state.storage.db.prepare("UPDATE engineering_delivery SET state='running' WHERE report_id=?").run(other.reportId);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: '自己开树', session: { mode: 'new' } });
+  const own = join(repo, '..', 'sibling-tree');
+  state.agent = async () => { git(repo, 'worktree', 'add', '-q', '-b', 'sibling', own); return '改好了。'; };
+  assert.equal(await delivery.next(), true);
+  assert.doesNotMatch(job(state.storage, work.reportId).detail, /没写执行目录/);
+});
+
+test('a database whose engineering settings already have max_running still opens', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perpetua-settings-migration-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'employee.sqlite');
+  let storage = await Storage.open(path);
+  const last = Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v);
+  // An early preview created the table with the column in place and never ran the separate ALTER.
+  storage.db.exec(`DELETE FROM schema_migrations WHERE version=${last}; DROP TABLE engineering_settings;
+    CREATE TABLE engineering_settings (owner_id TEXT PRIMARY KEY, parallel_worktrees INTEGER NOT NULL CHECK(parallel_worktrees IN (0,1)),
+      max_running INTEGER NOT NULL DEFAULT 2 CHECK(max_running BETWEEN 1 AND 8), updated_at INTEGER NOT NULL) STRICT;`);
+  storage.close();
+  storage = await Storage.open(path);
+  t.after(() => storage.close());
+  assert.equal(Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v), last);
+  setEngineeringSettings(storage.db, 'owner', { maxRunning: 3 });
+});

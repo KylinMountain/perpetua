@@ -231,7 +231,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     codex ? signal => readCodexQuota(codex, signal) : undefined);
     const discover = (roots: string[], projects: string[]) => discoverWorkspaces({
       home: homedir(), dshHome: process.env.DSH_HOME || undefined, roots, projects, dataDirectory: directory });
-    const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins, skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() });
+    const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins, skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory(),
+      ...(process.env.PERPETUA_LOCAL_SLOTS ? { engineeringRunningCap: slots } : {}) });
     new EmployeeTeam(storage.db,ownerId).initializeDefaults();
     const workspaceRegistry = new WorkspaceRegistry(storage.db,ownerId,{dataDirectory:directory});
     workspaceRegistry.recoverLaunching();

@@ -1949,7 +1949,10 @@ export class Storage {
             }
             for (const [index, sql] of migrations.entries()) {
               if (applied.has(index + 1)) continue;
-              db.exec(sql);
+              // An early same-project-parallel preview created engineering_settings with max_running already in it.
+              const presetColumn = sql.includes('ADD COLUMN max_running')
+                && db.prepare("SELECT 1 FROM pragma_table_info('engineering_settings') WHERE name='max_running'").get();
+              if (!presetColumn) db.exec(sql);
               db.prepare('INSERT INTO schema_migrations VALUES (?, ?)').run(index + 1, Date.now());
             }
             // Main's v53 corrects automated completions without a passing check. A preview Owner

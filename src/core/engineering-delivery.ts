@@ -10,7 +10,7 @@ import { id } from './domain.js';
 import { TicketIndex } from './tickets.js';
 import { linkedKey, ticketReadyForSettlement, ticketSettlementAttempt, type PullRequest } from './ticket-pull-requests.js';
 import { ticketBoard } from './ticket-board.js';
-import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
+import { DepartmentUnavailable, departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
 import { worktreeBase, prepareWorktree, prepareTicketWorkspace, removeTicketWorktree, ticketWorktreeDirectory, ticketWorktreePath, freshDefaultBranch,
@@ -45,6 +45,12 @@ export const engineeringScope = z.object({ projectId: id, goal: z.string().trim(
 });
 type Scope = z.infer<typeof engineeringScope>;
 const parseScope = (goal: string) => engineeringScope.parse(JSON.parse(goal));
+/** What was asked, without where it runs: dispatch records the worktree mode and branch in the stored scope, so
+ * duplicate checks compare this instead of the stored JSON. */
+export const requestKey = (scope: Scope) => {
+  const { agentCheckout:_mode, ticketWorkspace:_ticket, dshOwnsWorktree:_dsh, branch:_branch, ...request } = scope;
+  return JSON.stringify(request);
+};
 type Job = { owner_id: string; project_id: string; report_id: string; project_version: number; goal: string; state: string;
   exit_confirmed: number; worktree: string | null; worker_pid: number | null; attempt: number; requested_runtime: AgentKind | null; employee_id: string | null; accepted_at: number | null; requested_session: string | null;
   employee_snapshot: string | null; editor_snapshot: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null;
@@ -89,6 +95,8 @@ export type EngineeringConfig = {
   workspaces?: WorkspaceRegistry;
   observeDshTurn?: typeof dshObserveTurn;
   connectDshWorktree?: () => Promise<DshDesktop|undefined>;
+  /** How long a new DSH ticket waits for DSH Desktop before using a Perpetua worktree. */
+  dshDesktopWaitMs?: number;
   readDshWorktree?: typeof dshReadWorktree;
   /** Upper bound on tickets running at once, below the Owner's setting (PERPETUA_LOCAL_SLOTS). */
   maxRunningCap?: number;
@@ -269,6 +277,8 @@ export class EngineeringDelivery {
   readonly tickets: TicketIndex;
   readonly timeline: TicketTimeline;
   private active = new Map<string, Job>();
+  /** First time each new DSH ticket found DSH Desktop not running; in memory, so a restart starts the wait over. */
+  private dshDesktopMissing = new Map<string, number>();
   private controllers = new Map<string, AbortController>();
 
   constructor(private db: DatabaseSync, private governance: Governance, private owner: string,
@@ -460,13 +470,15 @@ export class EngineeringDelivery {
 
   private configure(scope: Scope) {
     const goal = JSON.stringify(scope);
-    const active = this.db.prepare(`SELECT j.state FROM engineering_delivery j JOIN department_reports r
-      ON r.owner_id=j.owner_id AND r.report_id=j.report_id WHERE j.owner_id=? AND j.project_id=? AND j.goal=?
+    const key = requestKey(scope);
+    const active = (this.db.prepare(`SELECT j.state,j.goal FROM engineering_delivery j JOIN department_reports r
+      ON r.owner_id=j.owner_id AND r.report_id=j.report_id WHERE j.owner_id=? AND j.project_id=?
       AND (j.state IN ('queued','running','interrupted','awaiting_resource') OR (j.state='offered' AND r.superseded_at IS NULL
       AND json_extract(r.body,'$.decision.expiresAt')>? AND NOT EXISTS (SELECT 1 FROM project_directives x
         WHERE x.owner_id=j.owner_id AND x.source_report_id=j.report_id AND json_extract(x.payload,'$.optionId')!='continue')))
-      ORDER BY j.rowid DESC LIMIT 1`)
-      .get(this.owner, scope.projectId, goal, this.now());
+      ORDER BY j.rowid DESC`)
+      .all(this.owner, scope.projectId, this.now()) as {state:string;goal:string}[])
+      .find(row => { const stored = engineeringScope.safeParse(JSON.parse(row.goal)); return stored.success && requestKey(stored.data) === key; });
     if (active && (scope.baseCommit || active.state === 'offered' || JSON.stringify(this.spec(scope.projectId)) === goal)) return true;
     // Preparing a proposal does not replace the approved scope. Its immutable proposed scope lives in
     // engineering_delivery until the matching Owner choice is applied by authorize().
@@ -1291,9 +1303,12 @@ export class EngineeringDelivery {
     if (!path && scope.agentCheckout!=='required') {
       // Without a receipt the work is recorded where the session ran. If a worktree appeared during this turn that no
       // ticket owns, the agent probably worked there: say so instead of silently pointing at the project checkout.
+      // While another ticket of the project runs, a new worktree may be that ticket's, not yet recorded: say nothing.
+      const sibling=this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND project_id=? AND report_id<>?
+        AND state IN ('running','awaiting_worker')`).get(this.owner,job.project_id,job.report_id);
       const owned=new Set((this.db.prepare(`SELECT worktree FROM engineering_delivery WHERE owner_id=? AND worktree IS NOT NULL`)
         .all(this.owner) as {worktree:string}[]).map(row=>row.worktree));
-      const fresh=treesBefore ? [...await linkedWorktrees(root)].filter(tree=>!treesBefore.has(tree) && !owned.has(tree)) : [];
+      const fresh=treesBefore && !sibling ? [...await linkedWorktrees(root)].filter(tree=>!treesBefore.has(tree) && !owned.has(tree)) : [];
       return {workspace,text:fresh.length ? account+'\n\n（Agent 新建了 worktree '+fresh.join('、')+'，但没写执行目录，按 '+workspace+' 记录。）' : account};
     }
     const canonicalRoot=realpathSync(root);
@@ -1533,6 +1548,15 @@ export class EngineeringDelivery {
         && (this.run===runDeliveryAgent || this.config.connectDshWorktree)) {
         nativeDesktop=await (this.config.connectDshWorktree ?? (()=>connectDshDesktop({totalMs:agentTimeoutMs})))().catch(()=>undefined);
         signal?.throwIfAborted();
+        if (!nativeDesktop) {
+          // DSH Desktop may just be starting. Wait a few minutes so the session can still be grouped under the project;
+          // only then fall back to a Perpetua worktree, which DSH Desktop shows outside the project group.
+          const since=this.dshDesktopMissing.get(job.report_id) ?? this.now();
+          this.dshDesktopMissing.set(job.report_id,since);
+          if (this.now()-since<(this.config.dshDesktopWaitMs ?? 3*60_000))
+            throw new DepartmentUnavailable('dsh_desktop_unavailable',this.now()+15_000,'等待 DSH 桌面版启动');
+        }
+        this.dshDesktopMissing.delete(job.report_id);
         if (nativeDesktop) {
           scope.dshOwnsWorktree=true;
           this.db.prepare('UPDATE engineering_delivery SET goal=? WHERE owner_id=? AND report_id=?')

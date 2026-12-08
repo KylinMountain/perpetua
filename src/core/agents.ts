@@ -243,7 +243,9 @@ const readQuota: QuotaReader = (agent, signal) => agent.kind === 'claude' ? clau
   : agent.kind === 'codex' ? codexQuota(agent, signal) : Promise.resolve(undefined);
 
 export type AgentRosterConfig = { bins: Partial<Record<AgentKind, string>>; defaults?: Partial<Record<AgentRole, AgentKind>>;
-  readQuota?: QuotaReader; now?: () => number; skills?: string };
+  readQuota?: QuotaReader; now?: () => number; skills?: string;
+  /** PERPETUA_LOCAL_SLOTS: runs at once never exceed this, whatever the Owner sets. */
+  engineeringRunningCap?: number };
 
 const callLimitRequest = z.strictObject({ department: z.enum(callDepartments), dailyLimit: z.number().int().min(0).max(10_000).nullable() });
 const engineeringRequest = z.strictObject({ parallelWorktrees: z.boolean().optional(), maxRunning: z.number().int().min(1).max(maxRunningLimit).optional() });
@@ -364,7 +366,7 @@ export class AgentRoster {
         skillPick: (skillRoles as readonly string[]).includes(role), skill: this.skill(role) ?? null,
       })),
       callLimits: callLimits(this.db, this.ownerId, this.now()),
-      engineering: engineeringSettings(this.db, this.ownerId),
+      engineering: { ...engineeringSettings(this.db, this.ownerId), runningCap: this.config.engineeringRunningCap ?? null },
     };
   }
 }

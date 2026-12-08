@@ -3464,7 +3464,9 @@ function renderEngineeringParallel(roster) {
 
   const running = node('label', undefined, 'role');
   const runningLabel = node('span', '同时运行');
-  runningLabel.append(node('span', '1–' + settings.maxRunningLimit + ' 张，跨项目', 'role-note'));
+  const capped = settings.runningCap != null && settings.runningCap < settings.maxRunning;
+  runningLabel.append(node('span', capped ? 'PERPETUA_LOCAL_SLOTS 限 ' + settings.runningCap + ' 张'
+    : '1–' + settings.maxRunningLimit + ' 张，跨项目', 'role-note'));
   const input = document.createElement('input');
   input.type = 'number'; input.min = '1'; input.max = String(settings.maxRunningLimit); input.step = '1';
   input.value = settings.maxRunning;
