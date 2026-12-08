@@ -12,6 +12,7 @@ import { linkedKey, parsePullRequests, TicketPullRequestWatcher } from '../dist/
 import { EngineeringDelivery, engineeringScope, runDeliveryAgent, agentStatus, issueStatus } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
 import { departmentCall, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
+import { engineeringSettings, setEngineeringSettings } from '../dist/core/engineering-settings.js';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'perpetua-delivery-'));
@@ -59,6 +60,21 @@ async function approve(g, patrol, scope, delivery) {
 
 const scope = { projectId: 'demo', goal: 'value must be 1' };
 const job = (storage, id) => storage.db.prepare('SELECT * FROM engineering_delivery WHERE report_id=?').get(id);
+// The checkout cleanup/reopen contract lives on for work already allocated by an older daemon.
+function asLegacyCheckout(state, work) {
+  const id=typeof work==='string'?work:work.reportId;
+  const record=job(state.storage,id);
+  const goal=JSON.parse(record.goal);
+  delete goal.agentCheckout;
+  goal.ticketWorkspace=true;
+  goal.branch=record.ticket_key+'-legacy';
+  state.storage.db.prepare('UPDATE engineering_delivery SET goal=? WHERE report_id=?').run(JSON.stringify(goal),id);
+  return typeof work==='string'?work:{...work,branch:goal.branch};
+}
+async function legacyDispatch(state,delivery,input) {
+  return asLegacyCheckout(state,await delivery.dispatch(input));
+}
+
 const discovered = (repo, sessions) => ({ workspace: repo, title: 'demo', lastActiveAt: null, sources: [], git: null, sessions });
 
 test('a stored scope keeps the goal and placement; acceptance keys from older rows are dropped', () => {
@@ -103,12 +119,12 @@ test('preparing another scope leaves the approved job intact until the new Owner
   const nextScope = { ...scope, goal: 'another goal awaiting approval' };
   await delivery.setup(nextScope);
   const offered = g.departmentReports('owner', 0).at(-1).reportId;
-  assert.deepEqual(delivery.spec('demo'), scope);
+  assert.deepEqual(delivery.spec('demo'), {...scope,agentCheckout:'optional'});
   assert.equal(job(state.storage, approved).state, 'queued');
   assert.equal(job(state.storage, offered).state, 'offered');
 
   const reopened = await state.reopen();
-  assert.deepEqual(reopened.delivery.spec('demo'), scope, 'proposal and approved scope remain separate across restart');
+  assert.deepEqual(reopened.delivery.spec('demo'), {...scope,agentCheckout:'optional'}, 'proposal and approved scope remain separate across restart');
   await reopened.delivery.next();
   assert.equal(job(state.storage, approved).state, 'in_review');
   assert.equal(job(state.storage, offered).state, 'offered');
@@ -119,7 +135,7 @@ test('preparing another scope leaves the approved job intact until the new Owner
     commandId: 'approve-replacement', type: 'RecordProjectDirective',
     payload: { kind: 'choose', sourceReportId: offered, payload: { optionId: 'continue' } } }).verdict, 'allow');
   assert.ok(reopened.patrol.applyAnswers());
-  assert.deepEqual(reopened.delivery.spec('demo'), nextScope);
+  assert.deepEqual(reopened.delivery.spec('demo'), {...nextScope,agentCheckout:'optional'});
   assert.equal(job(state.storage, offered).state, 'queued');
 });
 
@@ -135,7 +151,7 @@ test('a stale approved proposal cannot replace the installed scope after the pro
     commandId, type: 'RecordProjectDirective', payload }).verdict, 'allow');
   assert.ok(patrol.applyAnswers());
   assert.equal(job(state.storage, offered).state, 'blocked');
-  assert.deepEqual(delivery.spec('demo'), scope);
+  assert.deepEqual(delivery.spec('demo'), {...scope,agentCheckout:'optional'});
   assert.equal(state.calls, 0);
 });
 
@@ -441,7 +457,7 @@ test('a named employee works with the runtime and instructions frozen at approva
   assert.equal(state.calls, 1);
 });
 
-test('two accepted employees edit the same path in separate worktrees; recovery reports the interruption without re-sending', async t => {
+test('two historical tickets edit the same path in separate worktrees; recovery reports the interruption without re-sending', async t => {
   const { repo, state, delivery, g, patrol } = await fixture(t);
   execFileSync('git',['-C',repo,'add','.']);
   execFileSync('git',['-C',repo,'-c','user.name=fixture','-c','user.email=fixture@example.org','commit','-qm','base']);
@@ -449,8 +465,8 @@ test('two accepted employees edit the same path in separate worktrees; recovery 
     const employeeId = delivery.team.save({ name, department:'engineering', runtime:'codex', instructions:'' });
     return approve(g,patrol,{ ...scope,employeeId,goal:'修复 ' + name },delivery);
   };
-  const first = await assign('A');
-  const second = await assign('B');
+  const first = asLegacyCheckout(state,await assign('A'));
+  const second = asLegacyCheckout(state,await assign('B'));
   const workspaces = new Set();
   let release;
   const barrier = new Promise(resolve => { release = resolve; });
@@ -504,99 +520,50 @@ test('the engineering patrol leaves projects with a human decision or worker rec
   assert.equal((await patrol.patrol('2026-12-07')).stalled,1);
 });
 
-test('new secretary work uses a ticket checkout and preserves explicit legacy placement', async t => {
+test('default secretary dispatch lets the agent decide while explicit main and worktree choices are respected', async t => {
   const { repo, state, delivery } = await fixture(t);
-  const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' }).trim();
-  git('add', '-A');
-  git('commit', '-qm', 'init');
-  const main = git('symbolic-ref', '--short', 'HEAD');
-  const minutes = n => state.at - n * 60_000;
-  state.workspaces = [discovered(repo, [
-    { tool: 'claude', sessionId: 'older', title: '别的事', lastActiveAt: minutes(30), path: repo },
-    { tool: 'codex', sessionId: 'login', title: '修登录', lastActiveAt: minutes(60), path: repo },
-  ])];
-  const summary = id => state.storage.db.prepare('SELECT body FROM department_reports WHERE report_id=?').get(id).body;
-  assert.deepEqual(await delivery.dispatch({ projectId: 'missing', goal: 'x', session: { mode: 'new' } }), { status: 'denied', reason: 'project_not_active' });
-
-  // Even a clean default branch gets an independent ticket checkout.
-  const first = await delivery.dispatch({ projectId: 'demo', goal: '把登录修完', session: { mode: 'new', tool: 'codex' } });
-  assert.equal((await delivery.dispatch({ projectId: 'demo', goal: '把登录修完', session: { mode: 'new' } })).status, 'duplicate');
-  assert.match(summary(first.reportId), new RegExp('从 ' + main + ' 开独立工作区'));
-  state.agent = async workspace => {
-    assert.equal(workspace, join(realpathSync(repo), '.worktrees', first.ticketKey));
-    return '改好了。';
+  const git=(...args)=>execFileSync('git',['-C',repo,'-c','user.name=T','-c','user.email=t@example.invalid',...args],{encoding:'utf8'}).trim();
+  git('add','.'); git('commit','-qm','initial');
+  const make=(goal,workspace)=>delivery.dispatch({projectId:'demo',goal,workspace,session:{mode:'new',tool:'codex'}});
+  const auto=await make('只读调查','auto');
+  state.agent=async (path,{prompt})=>{
+    assert.equal(path,repo);
+    assert.match(prompt,/是否创建 worktree 由你/);
+    assert.deepEqual(git('worktree','list','--porcelain').split('\n').filter(line=>line.startsWith('worktree ')),['worktree '+realpathSync(repo)]);
+    return '调查完成。\n执行目录：'+realpathSync(repo);
   };
-  assert.equal(await delivery.next(), true);
-  assert.equal(job(state.storage, first.reportId).worktree, join(realpathSync(repo), '.worktrees', first.ticketKey));
-  assert.equal(git('status', '--porcelain'), '', 'local worktrees are ignored by the primary checkout');
-
-  // An explicitly selected old session in the main checkout can continue there.
-  await writeFile(join(repo, 'value.mjs'), 'export default 1;');
-  const related = await delivery.dispatch({ projectId: 'demo', goal: '登录再加个记住我', session: { mode: 'resume', tool: 'codex', sessionId: 'login' } });
-  assert.match(summary(related.reportId), /接着会话 login 做，它就在主目录里，在项目目录里续接 Codex 会话 login/);
-  state.agent = async workspace => { assert.equal(workspace, repo); return '加好了。'; };
-  assert.equal(await delivery.next(), true);
-  assert.deepEqual([state.turns[1].agent.kind, state.turns[1].turn.sessionId], ['codex', 'login']);
-
-  // Unrelated new work does not land on top of those changes: its own worktree, cut from the default branch.
-  const isolated = await delivery.dispatch({ projectId: 'demo', goal: 'Write a README', session: { mode: 'new', tool: 'codex' } });
-  assert.equal(isolated.branch, isolated.ticketKey + '-write-a-readme', 'the worktree branch starts with the ticket key');
-  assert.match(summary(isolated.reportId), new RegExp('从 ' + main + ' 开独立工作区，分支 ' + isolated.ticketKey + '-write-a-readme，新开 Codex 会话'));
-  let used;
-  state.agent = async (workspace, { prompt }) => { used = workspace;
-    assert.match(prompt, new RegExp('工单号是 ' + isolated.ticketKey + '。新开的分支名以「' + isolated.ticketKey + '-」开头'));
-    assert.match(prompt, new RegExp('推送分支并开 PR，PR 标题以 ' + isolated.ticketKey + ' 开头'));
-    assert.match(prompt, /合不合并由老板决定：老板的话里明确说可以合并（合哪个 PR）才合并/);
-    assert.doesNotMatch(prompt, /不要推送/); await writeFile(join(workspace, 'README.md'), '# demo'); return '写好了。'; };
-  assert.equal(await delivery.next(), true);
-  assert.notEqual(used, repo);
-  assert.equal(execFileSync('git', ['-C', used, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim(), isolated.branch);
-  assert.equal(await readFile(join(used, 'value.mjs'), 'utf8'), 'export default 0;', 'the worktree starts from the default branch');
-  assert.equal(await readFile(join(repo, 'value.mjs'), 'utf8'), 'export default 1;', "the project's uncommitted change is untouched");
-  await assert.rejects(readFile(join(repo, 'README.md')), 'the work stays on its branch');
-
-  // A different ticket may not reuse another ticket's worktree or native session.
-  state.workspaces[0].sessions.push({ tool: 'claude', sessionId: 'readme', title: 'README', lastActiveAt: minutes(20), path: used });
-  const followUp = await delivery.dispatch({ projectId: 'demo', goal: 'README 加安装说明', session: { mode: 'resume', tool: 'claude', sessionId: 'readme' } });
-  assert.match(summary(followUp.reportId), /开独立工作区/);
-  state.agent = async workspace => { assert.equal(workspace, join(realpathSync(repo), '.worktrees', followUp.ticketKey)); return '加好了。'; };
-  assert.equal(await delivery.next(), true);
-  assert.deepEqual([state.turns[3].agent.kind, state.turns[3].turn.sessionId], ['claude', null]);
-
-  // A clean project directory on another branch is busy with something else too.
-  git('add', '-A');
-  git('commit', '-qm', 'value');
-  git('checkout', '-qb', 'feature');
-  const offBranch = await delivery.dispatch({ projectId: 'demo', goal: '改文案', session: { mode: 'new' } });
-  assert.match(summary(offBranch.reportId), new RegExp('从 ' + main + ' 开独立工作区'));
-
-  // Asked for explicitly, the project directory is used; a session that has gone starts anew.
-  const forced = await delivery.dispatch({ projectId: 'demo', goal: '写测试', session: { mode: 'resume', tool: 'codex', sessionId: 'gone' }, workspace: 'main' });
-  assert.match(summary(forced.reportId), /按要求用主目录/);
+  await delivery.next();
+  assert.equal(job(state.storage,auto.reportId).worktree,null);
+  const main=await make('主目录检查','main');
+  state.agent=async (path,{prompt})=>{
+    assert.equal(path,repo);
+    assert.match(prompt,/按老板要求在项目主目录工作/);
+    return '确认完成。\n执行目录：'+realpathSync(repo);
+  };
+  await delivery.next();
+  assert.equal(job(state.storage,main.reportId).state,'in_review');
+  const required=await make('隔离修改','worktree');
+  state.agent=async (path,{prompt})=>{
+    assert.equal(path,repo);
+    assert.match(prompt,/先自行创建并进入独立 Git worktree/);
+    return '没有选择工作树。\n执行目录：'+realpathSync(repo);
+  };
+  await delivery.next();
+  assert.equal(job(state.storage,required.reportId).state,'blocked');
+  assert.equal(job(state.storage,required.reportId).artifact_digest,null);
 });
 
-test('a session that was active minutes ago keeps secretary work out of the project directory', async t => {
-  const { repo, state, delivery } = await fixture(t);
-  execFileSync('git', ['-C', repo, 'add', '-A']);
-  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'init']);
-  state.workspaces = [discovered(repo, [{ tool: 'claude', sessionId: 'live', title: '正在改', lastActiveAt: state.at - 3 * 60_000, path: repo }])];
-  const queued = await delivery.dispatch({ projectId: 'demo', goal: '加个开关', session: { mode: 'new', tool: 'claude' } });
-  assert.match(state.storage.db.prepare('SELECT body FROM department_reports WHERE report_id=?').get(queued.reportId).body,
-    /从 \S+ 开独立工作区/);
-  // Two pieces of work in their own worktrees do not wait for each other.
-  const second = await delivery.dispatch({ projectId: 'demo', goal: '改文案', session: { mode: 'new' }, workspace: 'worktree' });
-  assert.ok(second.branch);
-  const seen = [];
-  let release;
-  const gate = new Promise(resolve => { release = resolve; });
-  state.agent = async workspace => { seen.push(workspace); if (seen.length === 1) await gate; return 'ok'; };
-  const first = delivery.next();
-  await new Promise(resolve => setTimeout(resolve, 200));
-  assert.equal(await delivery.next(), true);
-  release();
-  await first;
-  assert.equal(new Set(seen).size, 2);
-  assert.ok(seen.every(workspace => workspace !== repo));
+test('two default tickets wait while the first agent might still use the project root', async t => {
+  const { repo,state,delivery }=await fixture(t);
+  const git=(...args)=>execFileSync('git',['-C',repo,'-c','user.name=T','-c','user.email=t@example.invalid',...args]);
+  git('add','.');git('commit','-qm','initial');
+  for(const goal of ['First','Second']) await delivery.dispatch({projectId:'demo',goal,session:{mode:'new'}});
+  const began=Promise.withResolvers(),finish=Promise.withResolvers();
+  state.agent=async ()=>{began.resolve();await finish.promise;return '完成。';};
+  const run=delivery.next();
+  await began.promise;
+  assert.equal(await delivery.next(),false);
+  finish.resolve();await run;
 });
 
 test('finished work waits for the 老板 to look; a revision continues in its own session and close completes it', async t => {
@@ -618,8 +585,8 @@ test('finished work waits for the 老板 to look; a revision continues in its ow
   // Work waiting for a look does not prevent another ticket from getting its own checkout.
   assert.equal(delivery.pending('demo'), false);
   const second = await delivery.dispatch({ projectId: 'demo', goal: '改文案', session: { mode: 'new' } });
-  assert.ok(second.branch.startsWith(second.ticketKey));
-  assert.match(second.where, /开独立工作区/);
+  assert.equal(second.branch,null);
+  assert.match(second.where, /由 Agent 判断是否需要工作树/);
   assert.ok(delivery.cancel({ reportId: second.reportId, attempt: 1 }));
   assert.equal(delivery.close({ reportId: second.reportId }), false, 'a cancelled job cannot be closed');
 
@@ -639,7 +606,7 @@ test('finished work waits for the 老板 to look; a revision continues in its ow
   row = job(state.storage, first.reportId);
   assert.deepEqual([row.state, row.attempt, row.attempt_count, row.pending_notes], ['in_review', 2, 2, null], 'words the attempt had are settled');
   assert.deepEqual(delivery.ticketDetail(first.ticketKey).sessions, [
-    { backend:'codex',ticketKey:first.ticketKey,nativeSessionId:'sess-login',cwd:row.worktree,state:'done',startedAt:state.at },
+    { backend:'codex',ticketKey:first.ticketKey,nativeSessionId:'sess-login',cwd:repo,state:'done',startedAt:state.at },
   ], 'older attempt records preserve the original cwd and deduplicate a resumed session without a registry');
   assert.equal(state.storage.db.prepare('SELECT owner_notes FROM engineering_delivery_attempts WHERE report_id=? AND attempt=2').get(first.reportId).owner_notes,
     JSON.stringify(['再来']));
@@ -828,7 +795,7 @@ test('Backlog never starts an agent or occupies the project; start moves it to T
   assert.equal(await delivery.next(), false, 'Backlog never starts an agent');
   assert.equal(delivery.pending('demo'), false);
   const other = await delivery.dispatch({ projectId: 'demo', goal: '修个错字', session: { mode: 'new' } });
-  assert.ok(other.branch.startsWith(other.ticketKey), 'Backlog does not interfere with the new ticket checkout');
+  assert.equal(other.branch,null,'the ticket branch is chosen by the agent');
   assert.ok(delivery.park({ reportId: other.reportId }), 'work not started yet can be parked');
   assert.equal(delivery.park({ reportId: other.reportId }), false);
   assert.equal(delivery.start({ reportId: 'missing' }), false);
@@ -1435,7 +1402,8 @@ test('closing a running ticket settles the aborted attempt as exited', async t =
 test('closing an interrupted ticket keeps its unregistered worker reconcilable', async t => {
   const opened = await fixture(t);
   const { state, repo } = opened;
-  const work = await opened.delivery.dispatch({ projectId: 'demo', goal: '重启后完成', session: { mode: 'new' } });
+  // A Perpetua-managed worktree: an agent-owned checkout is never cleaned by Perpetua, so it would not reach this guard.
+  const work = await legacyDispatch(state, opened.delivery, { projectId: 'demo', goal: '重启后完成', session: { mode: 'new' } });
   // A worker that was running when the daemon stopped: the restart turns it into interrupted, with no controller.
   state.storage.db.prepare(`UPDATE engineering_delivery SET state='running',attempt_count=1,exit_confirmed=0,
     worker_pid=?,worktree=? WHERE report_id=?`).run(process.pid, repo, work.reportId);
@@ -1696,7 +1664,7 @@ function committedRepo(repo) {
 test('a closed ticket gives its worktree back once nothing in it would be lost, and gets it again when reopened', async t => {
   const { repo, state, delivery } = await fixture(t);
   const git = committedRepo(repo);
-  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  const work = await legacyDispatch(state,delivery,{ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
   const tree = join(realpathSync(repo), '.worktrees', work.ticketKey);
   state.agent = async workspace => { await writeFile(join(workspace, 'notes.md'), 'draft'); return '写了一半。'; };
   assert.equal(await delivery.next(), true);
@@ -1757,7 +1725,7 @@ function squashOnOrigin(repo, git, tree) {
 test('a squash-merged ticket gives its worktree back; a commit made after the PR keeps it', async t => {
   const { repo, state, delivery } = await fixture(t);
   const git = committedRepo(repo);
-  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  const work = await legacyDispatch(state,delivery,{ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
   const tree = join(realpathSync(repo), '.worktrees', work.ticketKey);
   state.agent = async workspace => {
     await writeFile(join(workspace, 'notes.md'), 'done');
@@ -1801,7 +1769,7 @@ test('a squash-merged ticket gives its worktree back; a commit made after the PR
 test('a ticket reopened while its worktree is being checked keeps the worktree', async t => {
   const { repo, state, delivery } = await fixture(t);
   committedRepo(repo);
-  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  const work = await legacyDispatch(state,delivery,{ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
   const tree = join(realpathSync(repo), '.worktrees', work.ticketKey);
   state.agent = async () => '看过了，没改东西。';
   assert.equal(await delivery.next(), true);
@@ -1821,7 +1789,7 @@ test('a ticket reopened while its worktree is being checked keeps the worktree',
 test('a worktree an editorial handoff still reads is kept', async t => {
   const { repo, state, delivery } = await fixture(t);
   committedRepo(repo);
-  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  const work = await legacyDispatch(state,delivery,{ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
   state.agent = async () => '做好了。';
   assert.equal(await delivery.next(), true);
   const goal = JSON.parse(job(state.storage, work.reportId).goal);
@@ -1834,7 +1802,7 @@ test('a worktree an editorial handoff still reads is kept', async t => {
 
 test('a project that is not a Git repository runs its tickets in the project directory, one at a time', async t => {
   const { repo, state, delivery } = await fixture(t);
-  const work = await delivery.dispatch({ projectId: 'demo', goal: '整理笔记', session: { mode: 'new' } });
+  const work = await legacyDispatch(state,delivery,{ projectId: 'demo', goal: '整理笔记', session: { mode: 'new' } });
   assert.match(state.storage.db.prepare('SELECT body FROM department_reports WHERE report_id=?').get(work.reportId).body,
     /不是 Git 仓库根目录，在主目录排队做/);
   state.agent = async workspace => { assert.equal(workspace, repo); return '整理好了。'; };
@@ -1846,7 +1814,7 @@ test('a project that is not a Git repository runs its tickets in the project dir
 test('a reopened ticket comes back on the branch its agent actually delivered on', async t => {
   const { repo, state, delivery } = await fixture(t);
   const git = committedRepo(repo);
-  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  const work = await legacyDispatch(state,delivery,{ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
   const tree = join(realpathSync(repo), '.worktrees', work.ticketKey);
   state.agent = async workspace => {
     git(workspace, 'checkout', '-qb', 'actual-work');
@@ -1879,7 +1847,7 @@ test('work pushed only to another remote comes back when the ticket is reopened'
   const fork = join(repo, '..', 'fork.git');
   execFileSync('git', ['init', '-q', '--bare', fork]);
   git(repo, 'remote', 'add', 'fork', fork);
-  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  const work = await legacyDispatch(state,delivery,{ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
   const tree = join(realpathSync(repo), '.worktrees', work.ticketKey);
   state.agent = async workspace => {
     await writeFile(join(workspace, 'notes.md'), 'on the fork');
@@ -1905,7 +1873,7 @@ test('kept worktrees take turns with newly closed tickets instead of filling eve
   const { state, delivery } = await fixture(t);
   const db = state.storage.db;
   const tickets = [];
-  for (let n = 0; n < 21; n++) tickets.push(await delivery.dispatch({ projectId: 'demo', goal: '单 ' + n, session: { mode: 'new' }, backlog: true }));
+  for (let n = 0; n < 21; n++) tickets.push(await legacyDispatch(state,delivery,{ projectId: 'demo', goal: '单 ' + n, session: { mode: 'new' }, backlog: true }));
   // The 20 oldest are kept for 编辑部 and were looked at long ago; the newest has never been looked at.
   for (const [n, work] of tickets.entries()) {
     const goal = JSON.parse(db.prepare('SELECT goal FROM engineering_delivery WHERE report_id=?').get(work.reportId).goal);
@@ -1924,7 +1892,7 @@ test('a reopen restores the delivered commit when origin only has an older copy 
   const fork = join(repo, '..', 'fork.git');
   execFileSync('git', ['init', '-q', '--bare', fork]);
   git(repo, 'remote', 'add', 'fork', fork);
-  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  const work = await legacyDispatch(state,delivery,{ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
   state.agent = async workspace => {
     await writeFile(join(workspace, 'notes.md'), 'first');
     git(workspace, 'add', '-A');
@@ -1951,11 +1919,11 @@ test('a reopen restores the delivered commit when origin only has an older copy 
 test('a worktree another ticket resumed in is kept even after both tickets close', async t => {
   const { repo, state, delivery } = await fixture(t);
   committedRepo(repo);
-  const first = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  const first = await legacyDispatch(state,delivery,{ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
   state.agent = async () => '做好了。';
   assert.equal(await delivery.next(), true);
   const tree = job(state.storage, first.reportId).worktree;
-  const second = await delivery.dispatch({ projectId: 'demo', goal: '接着改', session: { mode: 'new' }, backlog: true });
+  const second = await legacyDispatch(state,delivery,{ projectId: 'demo', goal: '接着改', session: { mode: 'new' }, backlog: true });
   const db = state.storage.db;
   const goal = JSON.parse(job(state.storage, second.reportId).goal);
   db.prepare("UPDATE engineering_delivery SET goal=?,state='done' WHERE report_id=?")
@@ -1965,4 +1933,222 @@ test('a worktree another ticket resumed in is kept even after both tickets close
   assert.equal(await delivery.cleanupWorktrees(), true);
   assert.equal(job(state.storage, first.reportId).worktree_kept, '另一张单也在用');
   assert.ok(existsSync(tree));
+});
+
+// Starts the first queued ticket and holds its agent open, then reports whether a second ticket starts beside it.
+async function runsBeside(state, delivery) {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const before = state.calls;
+  state.agent = async () => { if (state.calls === before + 1) await held; return '做完了。'; };
+  const first = delivery.next();
+  while (state.calls < before + 1) await new Promise(resolve => setImmediate(resolve));
+  // A second invocation while the first is still held means both tickets ran at once.
+  const second = await delivery.next();
+  const beside = second && state.calls === before + 2;
+  release();
+  await first;
+  return beside;
+}
+
+test('tickets of different projects run side by side', async t => {
+  const { repo, state, g, delivery } = await fixture(t);
+  committedRepo(repo);
+  const other = join(repo, '..', 'other');
+  await mkdir(other);
+  execFileSync('git', ['-C', other, 'init', '-q']);
+  await writeFile(join(other, 'value.mjs'), 'export default 0;');
+  committedRepo(other);
+  g.command('owner', { version: 1, projectId: 'other', type: 'CreateProject', commandId: 'create-other', payload: { title: 'other', workspace: other } });
+  state.storage.db.prepare("UPDATE projects SET state='active' WHERE id='other'").run();
+  assert.equal((await delivery.dispatch({ projectId: 'demo', goal: '改 demo', session: { mode: 'new' } })).status, 'queued');
+  assert.equal((await delivery.dispatch({ projectId: 'other', goal: '改 other', session: { mode: 'new' } })).status, 'queued');
+  assert.equal(await runsBeside(state, delivery), true);
+});
+
+test('tickets of one project wait for each other unless same-project parallel work is on', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  for (const goal of ['第一件', '第二件']) await delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } });
+  assert.equal(await runsBeside(state, delivery), false, 'both may use the project checkout');
+
+  const on = await fixture(t);
+  committedRepo(on.repo);
+  setEngineeringSettings(on.state.storage.db, 'owner', { parallelWorktrees: true });
+  const works = [];
+  for (const goal of ['第一件', '第二件']) works.push(await on.delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } }));
+  for (const work of works) {
+    assert.equal(JSON.parse(job(on.state.storage, work.reportId).goal).agentCheckout, 'required');
+    assert.match(on.state.storage.db.prepare('SELECT body FROM department_reports WHERE report_id=?').get(work.reportId).body, /同项目并行/);
+  }
+  assert.equal(await runsBeside(on.state, on.delivery), true, 'each ticket has its own worktree');
+});
+
+test('same-project parallel work leaves the project checkout and resumed sessions alone', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  setEngineeringSettings(state.storage.db, 'owner', { parallelWorktrees: true });
+  const main = await delivery.dispatch({ projectId: 'demo', goal: '在主目录改', workspace: 'main', session: { mode: 'new' } });
+  assert.equal(JSON.parse(job(state.storage, main.reportId).goal).agentCheckout, 'main');
+  state.workspaces = [discovered(repo, [{ tool: 'codex', sessionId: 'old-session', path: repo }])];
+  const resumed = await delivery.dispatch({ projectId: 'demo', goal: '接着旧会话', session: { mode: 'resume', tool: 'codex', sessionId: 'old-session' } });
+  assert.equal(JSON.parse(job(state.storage, resumed.reportId).goal).agentCheckout, 'optional');
+  setEngineeringSettings(state.storage.db, 'owner', { parallelWorktrees: false });
+  const off = await delivery.dispatch({ projectId: 'demo', goal: '关掉之后', session: { mode: 'new' } });
+  assert.equal(JSON.parse(job(state.storage, off.reportId).goal).agentCheckout, 'optional');
+});
+
+// Starts queued tickets one by one with every agent held open, and returns how many ran at once.
+async function runningAtOnce(state, delivery, tries) {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const before = state.calls;
+  state.agent = async () => { await held; return '做完了。'; };
+  const runs = [];
+  for (let n = 0; n < tries; n++) {
+    let ended = false;
+    const run = delivery.next().finally(() => { ended = true; });
+    runs.push(run);
+    // Either this call started an agent, or it returned without starting one.
+    while (state.calls < before + n + 1 && !ended) await new Promise(resolve => setImmediate(resolve));
+  }
+  const count = state.calls - before;
+  release();
+  await Promise.all(runs);
+  return count;
+}
+
+test('the Owner sets how many tickets run at once across projects', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  assert.deepEqual(engineeringSettings(state.storage.db, 'owner'), { parallelWorktrees: false, maxRunning: 2, maxRunningLimit: 8 });
+  setEngineeringSettings(state.storage.db, 'owner', { parallelWorktrees: true, maxRunning: 3 });
+  for (const goal of ['一', '二', '三', '四']) await delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } });
+  assert.equal(await runningAtOnce(state, delivery, 4), 3, 'three run, the fourth waits');
+
+  setEngineeringSettings(state.storage.db, 'owner', { maxRunning: 1 });
+  assert.deepEqual(engineeringSettings(state.storage.db, 'owner'), { parallelWorktrees: true, maxRunning: 1, maxRunningLimit: 8 },
+    'changing one setting keeps the other');
+  for (const goal of ['五', '六']) await delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } });
+  assert.equal(await runningAtOnce(state, delivery, 3), 1, 'one at a time');
+  assert.throws(() => setEngineeringSettings(state.storage.db, 'owner', { maxRunning: 9 }), /max_running_out_of_range/);
+  assert.throws(() => setEngineeringSettings(state.storage.db, 'owner', { maxRunning: 0 }), /max_running_out_of_range/);
+});
+
+test('required isolation without DSH Desktop runs in the ticket worktree Perpetua allocates, and resumes there', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', workspace: 'worktree', session: { mode: 'new', tool: 'codex' } });
+  const tree = join(realpathSync(repo), '.worktrees', work.ticketKey);
+  const seen = [];
+  state.agent = async workspace => { seen.push(workspace); return '做完了。'; };
+  assert.equal(await delivery.next(), true);
+  let saved = job(state.storage, work.reportId);
+  assert.equal(saved.state, 'in_review', saved.detail);
+  const goal = JSON.parse(saved.goal);
+  assert.equal(goal.agentCheckout, undefined, 'it becomes an ordinary ticket worktree');
+  assert.equal(goal.ticketWorkspace, true);
+  assert.match(goal.branch, new RegExp('^' + work.ticketKey + '-'));
+  assert.equal(saved.worktree, tree);
+  assert.deepEqual(seen, [tree], 'the agent starts inside the worktree');
+  assert.doesNotMatch(state.lastRun.prompt, /执行目录/, 'no receipt is needed for a worktree Perpetua made');
+
+  assert.equal(delivery.revise({ reportId: work.reportId, note: '再改一点' }).status, 'queued');
+  assert.equal(await delivery.next(), true);
+  assert.deepEqual(seen, [tree, tree], 'the next turn runs in the same worktree');
+});
+
+test('a worker beyond the current limit stays idle, and an explicit local slot count caps the setting', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  await delivery.dispatch({ projectId: 'demo', goal: '一', session: { mode: 'new' } });
+  let calls = 0;
+  state.agent = async () => { calls++; return '做完了。'; };
+  assert.equal(await delivery.next(undefined, 2), false, 'slot 2 is beyond the default of two');
+  assert.equal(calls, 0);
+  assert.equal(await delivery.next(undefined, 1), true);
+  assert.equal(calls, 1);
+
+  const capped = await fixture(t);
+  setEngineeringSettings(capped.state.storage.db, 'owner', { maxRunning: 5 });
+  const limited = new EngineeringDelivery(capped.state.storage.db, capped.g, 'owner', kind => ({ kind, bin: 'fixture-' + kind }),
+    async () => {}, async () => '', () => capped.state.at, { maxRunningCap: 1 });
+  assert.equal(limited.maxRunning(), 1);
+  assert.equal(capped.delivery.maxRunning(), 5);
+});
+
+test('same-project parallel work also isolates approved project work', async t => {
+  const { repo, state, delivery, g, patrol } = await fixture(t);
+  committedRepo(repo);
+  setEngineeringSettings(state.storage.db, 'owner', { parallelWorktrees: true });
+  const employeeId = delivery.team.save({ name: '小林', department: 'engineering', runtime: 'codex', instructions: '先复现再修改' });
+  const approved = await approve(g, patrol, { ...scope, employeeId }, delivery);
+  assert.equal(JSON.parse(job(state.storage, approved).goal).agentCheckout, 'required');
+});
+
+test('an agent that creates its own worktree without reporting it is named in the account', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  const git = committedRepo(repo);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: '自己开树', session: { mode: 'new' } });
+  const own = join(repo, '..', 'own-tree');
+  state.agent = async () => { git(repo, 'worktree', 'add', '-q', '-b', 'own', own); return '在自己的 worktree 里改好了。'; };
+  assert.equal(await delivery.next(), true);
+  assert.match(job(state.storage, work.reportId).detail, /Agent 新建了 worktree .*own-tree，但没写执行目录/);
+
+  const quiet = await delivery.dispatch({ projectId: 'demo', goal: '主目录小改', session: { mode: 'new' } });
+  state.agent = async () => '改好了。';
+  assert.equal(await delivery.next(), true);
+  assert.doesNotMatch(job(state.storage, quiet.reportId).detail, /没写执行目录/, 'no note when nothing new appeared');
+});
+
+test('an isolated ticket already running is not proposed again once its worktree is recorded', async t => {
+  const { repo, state, delivery, g, patrol } = await fixture(t);
+  committedRepo(repo);
+  setEngineeringSettings(state.storage.db, 'owner', { parallelWorktrees: true });
+  const employeeId = delivery.team.save({ name: '小林', department: 'engineering', runtime: 'codex', instructions: '先复现再修改' });
+  const approved = await approve(g, patrol, { ...scope, employeeId }, delivery);
+  let release, started;
+  const gate = new Promise(resolve => { release = resolve; });
+  const running = new Promise(resolve => { started = resolve; });
+  state.agent = async () => { started(); await gate; return '做完了。'; };
+  const turn = delivery.next();
+  await running;
+  try {
+    assert.equal(JSON.parse(job(state.storage, approved).goal).agentCheckout, undefined, 'dispatch recorded where it runs');
+    const before = g.departmentReports('owner', 0).length;
+    assert.ok(await delivery.setup({ ...scope, employeeId }));
+    assert.equal(g.departmentReports('owner', 0).length, before, 'the same work is not proposed twice');
+  } finally {
+    release();
+    await turn;
+  }
+});
+
+test('a worktree that appears while another ticket of the project runs is not blamed on this one', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  const git = committedRepo(repo);
+  const other = await delivery.dispatch({ projectId: 'demo', goal: '另一张', session: { mode: 'new' } });
+  state.storage.db.prepare("UPDATE engineering_delivery SET state='running' WHERE report_id=?").run(other.reportId);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: '自己开树', session: { mode: 'new' } });
+  const own = join(repo, '..', 'sibling-tree');
+  state.agent = async () => { git(repo, 'worktree', 'add', '-q', '-b', 'sibling', own); return '改好了。'; };
+  assert.equal(await delivery.next(), true);
+  assert.doesNotMatch(job(state.storage, work.reportId).detail, /没写执行目录/);
+});
+
+test('a database whose engineering settings already have max_running still opens', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perpetua-settings-migration-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'employee.sqlite');
+  let storage = await Storage.open(path);
+  const last = Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v);
+  // An early preview created the table with the column in place and never ran the separate ALTER.
+  storage.db.exec(`DELETE FROM schema_migrations WHERE version=${last}; DROP TABLE engineering_settings;
+    CREATE TABLE engineering_settings (owner_id TEXT PRIMARY KEY, parallel_worktrees INTEGER NOT NULL CHECK(parallel_worktrees IN (0,1)),
+      max_running INTEGER NOT NULL DEFAULT 2 CHECK(max_running BETWEEN 1 AND 8), updated_at INTEGER NOT NULL) STRICT;`);
+  storage.close();
+  storage = await Storage.open(path);
+  t.after(() => storage.close());
+  assert.equal(Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v), last);
+  setEngineeringSettings(storage.db, 'owner', { maxRunning: 3 });
 });

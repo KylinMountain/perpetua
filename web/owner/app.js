@@ -3077,6 +3077,7 @@ function renderSettings() {
   byId('quota-refresh').hidden = !roster;
   renderRoles(roster);
   renderCallLimits(roster);
+  renderEngineeringParallel(roster);
   renderSkills();
   if (document.activeElement !== byId('owner-title')) byId('owner-title').value = ownerTitle();
   renderHosts(local);
@@ -3445,6 +3446,58 @@ function renderCallLimits(roster) {
     row.append(label, input);
     return row;
   }), '暂无部门。');
+}
+
+function renderEngineeringParallel(roster) {
+  const settings = roster?.engineering;
+  if (!settings) return fill('engineering-parallel', [], '尚未接入。');
+  const save = async (patch, control, restore, done) => {
+    const session = generation;
+    control.disabled = true;
+    try {
+      snapshot.agents = await post('/v1/agents/engineering', patch);
+      if (session === generation) { notice(done); renderSettings(); }
+    } catch (error) {
+      if (session === generation) { restore(); notice(error.message, true); }
+    } finally { control.disabled = false; }
+  };
+
+  const running = node('label', undefined, 'role');
+  const runningLabel = node('span', '同时运行');
+  const capped = settings.runningCap != null && settings.runningCap < settings.maxRunning;
+  runningLabel.append(node('span', capped ? 'PERPETUA_LOCAL_SLOTS 限 ' + settings.runningCap + ' 张'
+    : '1–' + settings.maxRunningLimit + ' 张，跨项目', 'role-note'));
+  const input = document.createElement('input');
+  input.type = 'number'; input.min = '1'; input.max = String(settings.maxRunningLimit); input.step = '1';
+  input.value = settings.maxRunning;
+  input.onchange = () => {
+    const value = input.value.trim();
+    const count = Number(value);
+    if (!/^\d+$/.test(value) || count < 1 || count > settings.maxRunningLimit) {
+      input.value = settings.maxRunning;
+      return notice('同时运行要填 1 到 ' + settings.maxRunningLimit + '。', true);
+    }
+    save({ maxRunning: count }, input, () => { input.value = settings.maxRunning; }, '研发部最多同时跑 ' + count + ' 张。');
+  };
+  running.append(runningLabel, input);
+
+  const parallel = node('label', undefined, 'role');
+  const label = node('span', '同项目并行');
+  label.append(node('span', '新单各开 worktree', 'role-note'));
+  const select = document.createElement('select');
+  for (const [value, text] of [['off', '关'], ['on', '开']]) {
+    const option = node('option', text);
+    option.value = value;
+    select.append(option);
+  }
+  select.value = settings.parallelWorktrees ? 'on' : 'off';
+  select.onchange = () => {
+    const enabled = select.value === 'on';
+    save({ parallelWorktrees: enabled }, select, () => { select.value = settings.parallelWorktrees ? 'on' : 'off'; },
+      enabled ? '同项目并行已开。' : '同项目并行已关。');
+  };
+  parallel.append(label, select);
+  fill('engineering-parallel', [running, parallel], '');
 }
 
 function renderSkills() {

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
+import { runAgentSession } from '../dist/core/agent-session-runner.js';
 import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
 import { engineeringArtifactDigest, engineeringArtifactDigestSync } from '../dist/core/engineering-context.js';
@@ -41,7 +42,8 @@ async function fixture(t) {
         record('{"type":"turn.completed","usage":{"input_tokens":9,"output_tokens":4}}');
         return state.run(workspace, { agent, prompt, signal, turn });
       }, now, { workspaces: registry, discover: async () => state.discovered,
-        agentFor: kind => ({ kind, bin: 'fixture-' + kind }), observeDshTurn: async (...args) => state.observeDsh?.(...args) });
+        agentFor: kind => ({ kind, bin: 'fixture-' + kind }), observeDshTurn: async (...args) => state.observeDsh?.(...args),
+        connectDshWorktree: async () => state.dshWorktreeDesktop });
     const patrol = new EngineeringPatrol(state.storage.db, g, 'owner', { discover: async () => [], delivery, now });
     return { g, registry, delivery, patrol };
   };
@@ -110,38 +112,49 @@ test('an unknown native engineering result retains its input and cannot be redis
   assert.equal(recovered.registry.sessions({ taskRef }).find(item => item.backend === 'codex').state, 'unknown');
 });
 
-test('ticket details list DSH, Claude Code and Codex with stable cwd and start time across revisions', async t => {
-  const { repo, state, delivery, input, reopen, row } = await fixture(t);
-  state.run = async (cwd, { agent, turn }) => {
-    const nativeSessionId = 'native-' + agent.kind;
-    turn.onNative({ backend: agent.kind, cwd, nativeSessionId, capabilities });
-    return { text: 'Finished.', sessionId: nativeSessionId };
-  };
-  for (const tool of ['dsh', 'claude', 'codex']) {
-    const work = await delivery.dispatch({ ...input, workspace: 'auto', operationId: tool, goal: 'Work with ' + tool, session: { mode: 'new', tool } });
-    const cwd = join(repo, '.worktrees', work.ticketKey);
+test('DSH, Claude Code and Codex choose their own checkout and retain the original identity across revisions', async t => {
+  const {root,repo,state,delivery,input,reopen,row}=await fixture(t);
+  for(const tool of ['dsh','claude','codex']) {
+    const nativeId='native-'+tool,cwd=join(root,tool+'-selected-worktree');
+    let calls=0;
+    state.run=async (workspace,{agent,turn,prompt})=>{
+      assert.equal(agent.kind,tool);
+      if(calls++===0){
+        assert.equal(workspace,repo);
+        assert.equal(turn.sessionId,null);
+        assert.match(prompt,/是否创建 worktree 由你/);
+        execFileSync('git',['-C',repo,'worktree','add','-qb','chosen-'+tool,cwd]);
+      }else{
+        assert.equal(turn.sessionId,nativeId);
+        assert.equal(workspace,cwd);
+      }
+      assert.equal(turn.cwd,repo,'native resume still keys on the startup directory');
+      turn.onNative({backend:tool,cwd:turn.cwd,nativeSessionId:nativeId,capabilities});
+      return {text:'Finished.\n执行目录：'+cwd,sessionId:nativeId};
+    };
+    const work=await delivery.dispatch({...input,workspace:'auto',operationId:tool,goal:'Work with '+tool,session:{mode:'new',tool}});
+    const expected={backend:tool,ticketKey:work.ticketKey,nativeSessionId:nativeId,state:'available',cwd,startedAt:state.at};
     await delivery.next();
-    const expected = { backend: tool, ticketKey: work.ticketKey, nativeSessionId: 'native-' + tool, state: 'available', cwd, startedAt: state.at };
-    assert.equal(row(work.reportId).worktree, cwd);
-    assert.deepEqual(delivery.ticketDetail(work.ticketKey).sessions, [expected]);
-    assert.equal(state.turns.at(-1).turn.cwd, cwd);
-
-    state.at += 1000;
-    assert.equal(delivery.revise({ reportId: work.ticketKey, note: 'Continue in the same workspace.' }).status, 'queued');
+    assert.equal(row(work.reportId).worktree,cwd);
+    assert.deepEqual(delivery.ticketDetail(work.ticketKey).sessions,[expected]);
+    state.at+=1000;
+    assert.equal(delivery.revise({reportId:work.ticketKey,note:'Continue in the same workspace.'}).status,'queued');
     await delivery.next();
-    assert.equal(state.turns.at(-1).turn.cwd, cwd);
-    assert.equal(state.turns.at(-1).turn.sessionId, 'native-' + tool);
-    assert.deepEqual(delivery.ticketDetail(work.ticketKey).sessions, [expected]);
+    assert.equal(calls,2);
+    assert.equal(row(work.reportId).worktree,cwd);
+    assert.ok(delivery.close({reportId:work.reportId}));
+    assert.equal(await delivery.cleanupWorktrees(),false,'Perpetua never removes the agent-owned workspace');
+    assert.equal(await realpath(cwd),cwd);
   }
-  const last = delivery.overview('eng')[0];
-  const beforeRestart = delivery.ticketDetail(last.ticketKey).sessions;
-  assert.deepEqual((await reopen()).delivery.ticketDetail(last.ticketKey).sessions, beforeRestart);
+  const last=delivery.overview('eng')[0];
+  const beforeRestart=delivery.ticketDetail(last.ticketKey).sessions;
+  assert.deepEqual((await reopen()).delivery.ticketDetail(last.ticketKey).sessions,beforeRestart);
 });
 
 test('reopening an old Git ticket keeps its database-side worktree and native session', async t => {
   const { root, state, delivery, input, row, reopen } = await fixture(t);
   const work = await delivery.dispatch({ ...input, workspace: 'worktree' });
-  state.storage.db.prepare("UPDATE engineering_delivery SET goal=json_remove(goal,'$.ticketWorkspace') WHERE report_id=?").run(work.reportId);
+  state.storage.db.prepare("UPDATE engineering_delivery SET goal=json_remove(goal,'$.ticketWorkspace','$.agentCheckout') WHERE report_id=?").run(work.reportId);
   const cwd = join(root, 'state.sqlite.worktrees', work.reportId);
   state.run = async (workspace, { turn }) => {
     assert.equal(workspace, cwd);
@@ -384,6 +397,110 @@ test('a restarted engineering DSH turn polls by session and finishes its origina
   assert.equal(await restarted.delivery.next(), false);
 });
 
+
+test('a new desktop DSH ticket joins the project and DSH owns the checkout', async t => {
+  const {repo,state,delivery,input,row}=await fixture(t);
+  const calls=[];
+  const checkout=join(repo,'.agents','worktrees','dsh-fixture');
+  let observedWorktree;
+  state.dshWorktreeDesktop={
+    async workspaceFor(path){assert.equal(path,repo);return 'project-workspace';},
+    async create(target){assert.deepEqual(target,{workspaceId:'project-workspace'});return 'desktop-session';},
+    async requestWorktree(sessionId,base){
+      calls.push('request');assert.equal(sessionId,'desktop-session');
+      assert.equal(base,execFileSync('git',['-C',repo,'rev-parse','HEAD'],{encoding:'utf8'}).trim());
+      observedWorktree={path:checkout,branch:'dsh-fixture',baseCommit:base,repositoryRoot:repo};
+    },
+    async worktree(){return observedWorktree;},
+    async prompt(sessionId,text){
+      calls.push('prompt');assert.match(text,/DSH 会在首条消息执行前进入自己的工作树/);
+      assert.equal((await readdir(repo)).includes('.worktrees'),false);
+      if (calls.filter(item=>item==='prompt').length===1) {
+        await mkdir(join(repo,'.agents','worktrees'),{recursive:true});
+        execFileSync('git',['-C',repo,'worktree','add','-b','dsh-fixture',checkout,observedWorktree.baseCommit]);
+      }
+      await writeFile(join(checkout,'value.mjs'),'export default 1;');
+      return {text:'Implemented in the DSH checkout.',sessionId};
+    },
+  };
+  state.run=(cwd,{agent,prompt,signal,turn})=>runAgentSession({agent,cwd,prompt,signal,mode:'engineering',turn,connectDesktop:async()=>state.dshWorktreeDesktop});
+  const job=await delivery.dispatch({...input,workspace:'worktree',session:{mode:'new',tool:'dsh'}});
+  assert.equal(job.status,'queued');
+  assert.ok(await delivery.next());
+  const saved=row(job.reportId);
+  assert.equal(saved.state,'in_review',saved.detail);
+  assert.equal(saved.worktree,checkout);
+  // DSH allocated dsh-fixture; the ticket's planned branch was never created, so the record names the real one.
+  assert.equal(JSON.parse(saved.goal).branch,'dsh-fixture');
+  assert.match(saved.detail,/分支 dsh-fixture/);
+  assert.equal(delivery.ticketDetail(job.ticketKey).branch,'dsh-fixture');
+  assert.equal(await readFile(join(repo,'value.mjs'),'utf8'),'export default 0;');
+  assert.deepEqual(calls,['request','prompt']);
+  const session=delivery.projectSessions('eng').sessions.find(item=>item.nativeSessionId==='desktop-session');
+  assert.equal(session.cwd,checkout);
+  assert.equal(delivery.revise({reportId:job.reportId,note:'Continue on the same branch.'}).status,'queued');
+  assert.ok(await delivery.next());
+  assert.equal(row(job.reportId).state,'in_review',row(job.reportId).detail);
+  assert.deepEqual(calls,['request','prompt','prompt']);
+  assert.equal(row(job.reportId).worktree,checkout);
+  assert.equal(delivery.ticketDetail(job.ticketKey).branch,'dsh-fixture');
+});
+
+test('a blocked DSH ticket rebinds the checkout its retained session restored', async t => {
+  const {repo,state,delivery,input,row}=await fixture(t);
+  const checkout=join(repo,'.agents','worktrees','dsh-recovered');
+  const base=execFileSync('git',['-C',repo,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
+  const calls=[];
+  let restored;
+  const desktop={
+    async workspaceFor(){return 'project-workspace';},
+    async create(){return 'desktop-session';},
+    async requestWorktree(){calls.push('request');throw new Error('forge unavailable');},
+    async worktree(){calls.push('worktree');return restored;},
+    async prompt(sessionId){calls.push('prompt');assert.equal(sessionId,'desktop-session');
+      return {text:'Implemented after restoring the worktree.',sessionId};},
+  };
+  state.dshWorktreeDesktop=desktop;
+  state.run=(cwd,{agent,prompt,signal,turn})=>runAgentSession({agent,cwd,prompt,signal,mode:'engineering',turn,connectDesktop:async()=>desktop});
+  const job=await delivery.dispatch({...input,workspace:'worktree',session:{mode:'new',tool:'dsh'}});
+  assert.equal(await delivery.next(),true);
+  // The first worktree request failed after DSH retained the session: the ticket is blocked and no checkout is saved.
+  assert.equal(row(job.reportId).state,'blocked',row(job.reportId).detail);
+  assert.equal(row(job.reportId).worktree,null);
+
+  // The Owner restores the worktree in DSH, then asks for the change; the retained session is resumed without an expected path.
+  await mkdir(join(repo,'.agents','worktrees'),{recursive:true});
+  execFileSync('git',['-C',repo,'worktree','add','-b','dsh-recovered',checkout,base]);
+  restored={path:checkout,branch:'dsh-recovered',baseCommit:base,repositoryRoot:repo};
+  assert.equal(delivery.revise({reportId:job.reportId,note:'Continue after restoring the worktree.'}).status,'queued');
+  assert.equal(await delivery.next(),true);
+  const saved=row(job.reportId);
+  assert.equal(saved.state,'in_review',saved.detail);
+  assert.equal(saved.worktree,checkout);
+  assert.equal(JSON.parse(saved.goal).branch,'dsh-recovered');
+  assert.match(saved.detail,/分支 dsh-recovered/);
+  assert.equal(delivery.ticketDetail(job.ticketKey).branch,'dsh-recovered');
+  assert.deepEqual(calls,['request','worktree','prompt','worktree']);
+});
+
+test('Desktop DSH capability refusal keeps the ticket prompt out of the primary checkout', async t => {
+  const {repo,state,delivery,input,row}=await fixture(t);
+  state.dshWorktreeDesktop={
+    workspaceFor:async()=> 'project-workspace',
+    create:async()=> 'desktop-session',
+    requestWorktree:async()=>{throw new Error('forge unavailable');},
+    worktree:async()=>undefined,
+    prompt:async()=>assert.fail('A task was submitted after the native worktree request was refused'),
+  };
+  state.run=(cwd,{agent,prompt,signal,turn})=>runAgentSession({agent,cwd,prompt,signal,mode:'engineering',turn,connectDesktop:async()=>state.dshWorktreeDesktop});
+  const job=await delivery.dispatch({...input,workspace:'worktree',session:{mode:'new',tool:'dsh'}});
+  assert.equal(job.status,'queued');
+  assert.ok(await delivery.next());
+  assert.equal(row(job.reportId).state,'blocked');
+  assert.equal(row(job.reportId).worktree,null);
+  assert.equal((await readdir(repo)).includes('.worktrees'),false);
+});
+
 test('Done on an aborted DSH Desktop turn stays unconfirmed until confirmStopped', async t => {
   const { state, registry, delivery, input, row } = await fixture(t);
   let nativeReady;
@@ -415,4 +532,24 @@ test('Done on an aborted DSH Desktop turn stays unconfirmed until confirmStopped
   current = row(assigned.reportId);
   assert.deepEqual([current.state, current.exit_confirmed, current.attempt], ['queued', 0, 2]);
   assert.equal(delivery.ticketDetail(assigned.ticketKey).generation, 2);
+});
+
+test('a new DSH ticket waits for DSH Desktop before falling back to a Perpetua worktree', async t => {
+  const {state,delivery,input,row}=await fixture(t);
+  state.dshWorktreeDesktop=undefined;
+  const seen=[];
+  state.run=async cwd=>{seen.push(cwd);return 'Done.';};
+  const job=await delivery.dispatch({...input,workspace:'worktree',session:{mode:'new',tool:'dsh'}});
+  assert.equal(await delivery.next(),true);
+  let saved=row(job.reportId);
+  assert.equal(saved.state,'awaiting_resource',saved.detail);
+  assert.equal(saved.wait_reason,'dsh_desktop_unavailable');
+  assert.equal(JSON.parse(saved.goal).agentCheckout,'required','DSH may still own the checkout');
+  assert.deepEqual(seen,[]);
+  state.at+=3*60_000;
+  assert.equal(await delivery.next(),true);
+  saved=row(job.reportId);
+  assert.equal(saved.state,'in_review',saved.detail);
+  assert.equal(JSON.parse(saved.goal).ticketWorkspace,true,'after the wait it runs in a Perpetua worktree');
+  assert.equal(seen.length,1);
 });

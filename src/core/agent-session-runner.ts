@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dshHeadlessArgs, dshPatch, type Agent, type AgentKind } from './agents.js';
-import { connectDshDesktop, unsupportedDshWorktreeGrouping, type DshDesktop, type DshTurnCheckpoint, type PromptImage } from './dsh-desktop.js';
+import { connectDshDesktop, unsupportedDshWorktreeGrouping, type DshDesktop, type DshWorktree, type DshTurnCheckpoint, type PromptImage } from './dsh-desktop.js';
 import { groupCodexThread } from './codex-project.js';
 import type { RecordUsage } from './resource-budget.js';
 import type { SessionCapabilities } from './workspace-registry.js';
@@ -16,6 +16,7 @@ export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDeskt
   workspaceTitle?:string; title?:string;
   /** Project directory used to group a native session independently of its execution cwd. */
   projectDirectory?:string;
+  nativeDshWorktree?: { base:string; expectedPath?:string; desktop?:DshDesktop; record(worktree:DshWorktree):Promise<void> };
   onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void; onDshTurn?(checkpoint:DshTurnCheckpoint):void };
 export type AgentSessionReply = { text:string; sessionId:string|null; receipt:NativeSessionReceipt };
 export type AgentSessionRequest = { agent:Agent; mode:AgentSessionMode; cwd:string; prompt:string;
@@ -138,7 +139,14 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
   // never resumes one). The app cannot be held to read-only, so the caller checks that the review changed nothing in
   // the project folder.
   if (agent.kind==='dsh' && turn?.allowDesktop!==false) {
-    const desktop=await (request.connectDesktop ?? (()=>connectDshDesktop({totalMs:timeout})))().catch(()=>undefined);
+    const managed=turn?.nativeDshWorktree;
+    const desktop=managed?.desktop ?? await (request.connectDesktop ?? (()=>connectDshDesktop({totalMs:timeout})))().catch(()=>undefined);
+    if (managed?.expectedPath && !requested) {
+      throw markProcessExited(new Error('工单已有 DSH 工作树，需续接原会话；未创建新会话'));
+    }
+    if (managed && (!desktop?.requestWorktree || !desktop.worktree)) {
+      throw markProcessExited(new Error('DSH 桌面原生工作树不可用，工单未发送'));
+    }
     if (desktop) {
       let workspaceId: string | undefined;
       let sid = requested;
@@ -166,6 +174,22 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       // Commit the real session reference before submitting a prompt. Failures from here never fall back
       // to a second headless invocation: the first prompt may already have been accepted by the backend.
       report(sid,workspaceId ?? null,!!workspaceId);
+      if (managed) {
+        try {
+          if (!requested) await desktop.requestWorktree!(sid,managed.base,signal);
+          else {
+            const current=await desktop.worktree!(sid,signal);
+            if (!current) throw new Error('DSH 原工作树未就绪，请先在 DSH 恢复工作树；工单未发送');
+            // A first attempt that failed before record() left the ticket without a checkout. The retained
+            // session's own worktree is the one the Owner restored: validate and bind it rather than compare
+            // its path with a value that was never recorded.
+            if (!managed.expectedPath) await managed.record(current);
+            else if (current.path!==managed.expectedPath) {
+              throw new Error('DSH 原工作树未就绪，请先在 DSH 恢复工作树；工单未发送');
+            }
+          }
+        } catch (error) { throw markProcessExited(error); }
+      }
       turn?.onStarted?.();
       const result=await desktop.prompt(sid,prompt,signal,request.images,turn?.onDshTurn);
       record?.('');
@@ -173,6 +197,11 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       // working, so the caller must keep the outcome unknown rather than treat the turn as failed.
       if (!result) throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
       if (result.sessionId!==sid) throw new Error('DSH returned a different session');
+      if (managed) {
+        const tree=await desktop.worktree!(sid,signal);
+        if (!tree) throw new Error('没有核实到 DSH 的原生工作树，工程交付需要核对');
+        await managed.record(tree);
+      }
       // The session went idle without a usable reply: the turn is over, so it is a missing reply, not an unknown outcome.
       if ('noReply' in result) return;
       return {text:result.text,sessionId:sid,receipt};

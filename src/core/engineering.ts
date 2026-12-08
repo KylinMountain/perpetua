@@ -1,4 +1,4 @@
-import type { EngineeringDelivery } from './engineering-delivery.js';
+import { engineeringScope, requestKey, type EngineeringDelivery } from './engineering-delivery.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
@@ -215,7 +215,8 @@ export class EngineeringPatrol {
           .get(this.ownerId,project.id,factKey)?.at as number|null;
         if (raised && now-raised<stallDays*dayMs) continue;
         const configured=this.config.delivery?.spec(project.id);
-        const exhausted=configured && jobs.some(job=>JSON.stringify(JSON.parse(job.goal)) === JSON.stringify(configured) && job.attempt_count>0);
+        const exhausted=configured && jobs.some(job=>{ const stored=engineeringScope.safeParse(JSON.parse(job.goal));
+          return stored.success && requestKey(stored.data) === requestKey(configured) && job.attempt_count>0; });
         const previousDone=configured && jobs.some(job=>job.state === 'done' && JSON.parse(job.goal).goal === configured.goal);
         const usable=configured && !exhausted && !previousDone ? configured : null;
         const next=open[0]?.deliverable ?? goal?.target;

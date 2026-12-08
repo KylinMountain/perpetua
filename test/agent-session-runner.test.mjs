@@ -9,6 +9,10 @@ import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { Storage } from '../dist/core/storage.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 
+test('engineering CLI sessions never pass a native worktree flag: Perpetua allocates the ticket worktree', () => {
+  for (const backend of ['codex','claude']) assert(!agentSessionArguments(backend,'engineering',null).includes('--worktree'));
+});
+
 async function fixture(t,name) {
   const root=await mkdtemp(join(tmpdir(),'perpetua-agent-session-'+name+'-'));
   t.after(()=>rm(root,{recursive:true,force:true}));

@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { codexEnvironment, codexQuotaCeiling } from './codex-quota.js';
 import { callDepartments, agentKinds, type AgentKind } from './agent-definitions.js';
 import { callLimits, DepartmentUnavailable, setCallLimit } from './resource-budget.js';
+import { engineeringSettings, maxRunningLimit, setEngineeringSettings } from './engineering-settings.js';
 import { scanSkills } from './skills.js';
 export { agentKinds, type AgentKind } from './agent-definitions.js';
 
@@ -242,9 +243,12 @@ const readQuota: QuotaReader = (agent, signal) => agent.kind === 'claude' ? clau
   : agent.kind === 'codex' ? codexQuota(agent, signal) : Promise.resolve(undefined);
 
 export type AgentRosterConfig = { bins: Partial<Record<AgentKind, string>>; defaults?: Partial<Record<AgentRole, AgentKind>>;
-  readQuota?: QuotaReader; now?: () => number; skills?: string };
+  readQuota?: QuotaReader; now?: () => number; skills?: string;
+  /** PERPETUA_LOCAL_SLOTS: runs at once never exceed this, whatever the Owner sets. */
+  engineeringRunningCap?: number };
 
 const callLimitRequest = z.strictObject({ department: z.enum(callDepartments), dailyLimit: z.number().int().min(0).max(10_000).nullable() });
+const engineeringRequest = z.strictObject({ parallelWorktrees: z.boolean().optional(), maxRunning: z.number().int().min(1).max(maxRunningLimit).optional() });
 
 export class AgentRoster {
   private readonly quotas = new Map<AgentKind, AgentQuota>();
@@ -296,6 +300,10 @@ export class AgentRoster {
   setCallLimit(raw: unknown) {
     const { department, dailyLimit } = callLimitRequest.parse(raw);
     setCallLimit(this.db, this.ownerId, department, dailyLimit);
+  }
+
+  setEngineering(raw: unknown) {
+    setEngineeringSettings(this.db, this.ownerId, engineeringRequest.parse(raw), this.now());
   }
 
   assign(raw: unknown) {
@@ -358,6 +366,7 @@ export class AgentRoster {
         skillPick: (skillRoles as readonly string[]).includes(role), skill: this.skill(role) ?? null,
       })),
       callLimits: callLimits(this.db, this.ownerId, this.now()),
+      engineering: { ...engineeringSettings(this.db, this.ownerId), runningCap: this.config.engineeringRunningCap ?? null },
     };
   }
 }
