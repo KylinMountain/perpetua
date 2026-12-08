@@ -94,10 +94,30 @@ export async function prepareTicketWorkspace(root: string, key: string, base: st
   return prepareWorktree(root, path, base, false, branch);
 }
 
+/** The default branch as the remote has it now: a PR merged on GitHub is there even when the local branch is behind.
+ * Falls back to the local branch when there is no remote or it cannot be reached. */
+export async function freshDefaultBranch(root: string) {
+  const local = await defaultBranch(root);
+  if (!local) return;
+  await git(root, ['fetch','-q','origin',local.name]).catch(() => undefined);
+  const remote = await git(root, ['rev-parse','--verify','-q','refs/remotes/origin/' + local.name + '^{commit}']).catch(() => '');
+  return remote ? { name: 'origin/' + local.name, commit: remote } : local;
+}
+
+// Whether the default branch already holds everything this checkout changed: merging it in changes nothing. This is how
+// a squash-merged PR is recognised after its head branch was deleted; a commit made after the PR still shows up.
+async function containedInDefault(root: string, checkout: string) {
+  const target = await freshDefaultBranch(root);
+  if (!target) return false;
+  const merged = await git(checkout, ['merge-tree','--write-tree',target.commit,'HEAD']).catch(() => '');
+  const tree = await git(root, ['rev-parse',target.commit + '^{tree}']).catch(() => '');
+  return Boolean(tree) && merged.split('\n')[0] === tree;
+}
+
 /** Removes a closed ticket's worktree when nothing in it would be lost: no uncommitted or untracked files, and every
- * commit already on a remote (or the ticket's PR was merged, which carries the work even after a squash). Its local
- * branch goes with it under the same rule. Anything else keeps the worktree and says why. */
-export async function removeTicketWorktree(root: string, path: string, merged: boolean):
+ * commit either on a remote or already in the default branch (a squash-merged PR). Its local branch goes with it under
+ * the same rule. Anything else keeps the worktree and says why. */
+export async function removeTicketWorktree(root: string, path: string, stillClosed: () => boolean = () => true):
   Promise<{ removed: true } | { removed: false; reason: string }> {
   const info = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
   if (!info) {
@@ -113,11 +133,11 @@ export async function removeTicketWorktree(root: string, path: string, merged: b
   const dirty = status.split('\n').filter(Boolean).length;
   if (dirty) return { removed: false, reason: dirty + ' 个文件没提交' };
   const branch = await git(canonical, ['symbolic-ref','--short','-q','HEAD']).catch(() => '');
-  if (!merged) {
-    const unpushed = Number(await git(canonical, ['rev-list','--count','HEAD','--not','--remotes']).catch(() => 'NaN'));
-    if (!Number.isFinite(unpushed)) return { removed: false, reason: '读不到提交记录' };
-    if (unpushed) return { removed: false, reason: unpushed + ' 个提交还没推送' };
-  }
+  const unpushed = Number(await git(canonical, ['rev-list','--count','HEAD','--not','--remotes']).catch(() => 'NaN'));
+  if (!Number.isFinite(unpushed)) return { removed: false, reason: '读不到提交记录' };
+  if (unpushed && !await containedInDefault(root, canonical)) return { removed: false, reason: unpushed + ' 个提交还没推送' };
+  // The checks above took a while; the ticket may have been reopened meanwhile.
+  if (!stillClosed()) return { removed: false, reason: '工单已重开' };
   await git(root, ['worktree','remove',canonical]);
   if (branch) await git(root, ['branch','-D',branch]).catch(() => undefined);
   return { removed: true };

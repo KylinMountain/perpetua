@@ -1526,7 +1526,20 @@ test('a closed ticket gives its worktree back once nothing in it would be lost, 
   assert.equal(git(tree, 'rev-parse', '--abbrev-ref', 'HEAD'), work.branch);
 });
 
-test('a ticket closed by its merged PR gives back a worktree whose branch is gone from origin', async t => {
+// The PR is squash-merged on the remote and its head branch deleted; the owner's local main stays behind.
+function squashOnOrigin(repo, git, tree) {
+  const origin = join(repo, '..', 'origin.git');
+  const merge = join(repo, '..', 'merge');
+  const branch = git(tree, 'rev-parse', '--abbrev-ref', 'HEAD');
+  git(tree, 'push', '-q', 'origin', 'HEAD');
+  execFileSync('git', ['clone', '-q', origin, merge]);
+  git(merge, 'merge', '--squash', '-q', 'origin/' + branch);
+  git(merge, 'commit', '-qm', 'squash');
+  git(merge, 'push', '-q', 'origin', 'HEAD', ':' + branch);
+  git(repo, 'fetch', '-q', '--prune', 'origin');
+}
+
+test('a squash-merged ticket gives its worktree back; a commit made after the PR keeps it', async t => {
   const { repo, state, delivery } = await fixture(t);
   const git = committedRepo(repo);
   const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
@@ -1538,12 +1551,65 @@ test('a ticket closed by its merged PR gives back a worktree whose branch is gon
     return '开了 PR。';
   };
   assert.equal(await delivery.next(), true);
-  // Squash-merged and the head branch deleted: the commit is on no remote, but the merge carries the work.
+  squashOnOrigin(repo, git, tree);
+  // One more local commit the PR never carried.
+  await writeFile(join(tree, 'later.md'), 'not in the PR');
+  git(tree, 'add', '-A');
+  git(tree, 'commit', '-qm', 'later');
   state.storage.db.prepare("UPDATE engineering_delivery SET state='done',closed_by='pull_request' WHERE report_id=?").run(work.reportId);
   state.at += 61_000;
   assert.equal(await delivery.cleanupWorktrees(), true);
-  assert.ok(job(state.storage, work.reportId).worktree_removed_at);
+  assert.equal(job(state.storage, work.reportId).worktree_kept, '2 个提交还没推送', 'the later commit is not in the merged PR');
+  assert.ok(existsSync(tree));
+
+  git(tree, 'reset', '-q', '--hard', 'HEAD~1');
+  state.at += 11 * 60_000;
+  assert.equal(await delivery.cleanupWorktrees(), true);
+  assert.ok(job(state.storage, work.reportId).worktree_removed_at, 'everything left is already on origin/main');
   assert.equal(existsSync(tree), false);
+
+  // Reopened, it starts from origin's main, which has the merged work, not the stale local main.
+  assert.equal(git(repo, 'branch', '--list', work.branch), '');
+  delivery.revise({ reportId: work.reportId, note: '再改一点' });
+  state.agent = async workspace => {
+    assert.equal(workspace, tree);
+    assert.equal(await readFile(join(workspace, 'notes.md'), 'utf8'), 'done');
+    return '改好了。';
+  };
+  assert.equal(await delivery.next(), true);
+});
+
+test('a ticket reopened while its worktree is being checked keeps the worktree', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  const tree = join(realpathSync(repo), '.worktrees', work.ticketKey);
+  state.agent = async () => '看过了，没改东西。';
+  assert.equal(await delivery.next(), true);
+  assert.ok(delivery.close({ reportId: work.reportId }));
+  state.at += 61_000;
+  const cleaning = delivery.cleanupWorktrees();
+  assert.equal(delivery.revise({ reportId: work.reportId, note: '还要改' }).attempt, 2);
+  assert.equal(await delivery.next(), false, 'the reopened ticket waits while its worktree is being looked at');
+  await cleaning;
+  assert.ok(existsSync(tree));
+  assert.equal(job(state.storage, work.reportId).worktree_removed_at, null);
+  state.agent = async workspace => { assert.equal(workspace, tree); return '改好了。'; };
+  assert.equal(await delivery.next(), true);
+});
+
+test('a worktree an editorial handoff still reads is kept', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  state.agent = async () => '做好了。';
+  assert.equal(await delivery.next(), true);
+  const goal = JSON.parse(job(state.storage, work.reportId).goal);
+  state.storage.db.prepare("UPDATE engineering_delivery SET state='done',goal=? WHERE report_id=?")
+    .run(JSON.stringify({ ...goal, editorial: { projectId: 'demo' } }), work.reportId);
+  state.at += 61_000;
+  assert.equal(await delivery.cleanupWorktrees(), true);
+  assert.equal(job(state.storage, work.reportId).worktree_kept, '编辑部写稿还要用这份改动');
 });
 
 test('a project that is not a Git repository runs its tickets in the project directory, one at a time', async t => {

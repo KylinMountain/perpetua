@@ -13,7 +13,7 @@ import { ticketBoard } from './ticket-board.js';
 import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
-import { worktreeBase, prepareWorktree, prepareTicketWorkspace, removeTicketWorktree, ticketWorktreeDirectory, ticketWorktreePath,
+import { worktreeBase, prepareWorktree, prepareTicketWorkspace, removeTicketWorktree, ticketWorktreeDirectory, ticketWorktreePath, freshDefaultBranch,
   engineeringArtifact, defaultBranch, linkedCheckout } from './engineering-worktree.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
@@ -1178,6 +1178,8 @@ export class EngineeringDelivery {
   }
 
   private worktreesCheckedAt = Number.NEGATIVE_INFINITY;
+  /** Tickets whose worktree is being removed right now. next() does not start them until the removal is recorded. */
+  private removing = new Set<string>();
 
   /** A closed ticket gives its worktree back, like Claude Code's own worktrees: Done (his word or a merged PR) or
    * Cancelled, and nothing in it would be lost. A worktree with uncommitted or unpushed work is kept, says why on the
@@ -1195,24 +1197,36 @@ export class EngineeringDelivery {
     for (const job of rows) {
       signal?.throwIfAborted();
       if (this.active.has(job.report_id) || this.controllers.has(job.report_id)) continue;
-      // Another open ticket may have resumed a session in this worktree.
-      const shared = this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id<>?
-        AND state NOT IN ('done','cancelled') AND (worktree=? OR json_extract(goal,'$.checkout')=?)`)
-        .get(this.owner, job.report_id, job.worktree, job.worktree);
-      let result: { removed: boolean; reason?: string };
-      if (shared) result = { removed: false, reason: '另一张单还在用' };
-      else {
-        try {
-          const path = this.config.workspaces?.resolveProjectPath(job.project_id, job.worktree!) ?? job.worktree!;
-          result = await removeTicketWorktree(realpathSync(job.root), path, job.closed_by === 'pull_request');
-        } catch (error) { result = { removed: false, reason: String((error as Error).message ?? error).slice(0, 200) }; }
-      }
-      changed = this.db.prepare(`UPDATE engineering_delivery SET worktree_checked_at=?,worktree_removed_at=?,worktree_kept=?
-        WHERE owner_id=? AND report_id=? AND state IN ('done','cancelled') AND worktree_removed_at IS NULL`)
-        .run(this.now(), result.removed ? this.now() : null, result.removed ? null : result.reason ?? null, this.owner, job.report_id)
-        .changes > 0 || changed;
+      this.removing.add(job.report_id);
+      try { changed = await this.cleanupWorktree(job) || changed; } finally { this.removing.delete(job.report_id); }
     }
     return changed;
+  }
+
+  private async cleanupWorktree(job: Job & { root: string }) {
+    // Another open ticket may have resumed a session in this worktree.
+    const shared = this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id<>?
+      AND state NOT IN ('done','cancelled') AND (worktree=? OR json_extract(goal,'$.checkout')=?)`)
+      .get(this.owner, job.report_id, job.worktree, job.worktree);
+    // 编辑部 hashes the delivered files again before writing, reviewing and publishing an article about them.
+    const editorial = Boolean(parseScope(job.goal).editorial) || Boolean(this.db.prepare(
+      'SELECT 1 FROM engineering_editorial_handoffs WHERE owner_id=? AND report_id=?').get(this.owner, job.report_id));
+    const closed = () => Boolean(this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=?
+      AND state IN ('done','cancelled')`).get(this.owner, job.report_id));
+    let result: { removed: boolean; reason?: string };
+    if (shared) result = { removed: false, reason: '另一张单还在用' };
+    else if (editorial) result = { removed: false, reason: '编辑部写稿还要用这份改动' };
+    else {
+      try {
+        const path = this.config.workspaces?.resolveProjectPath(job.project_id, job.worktree!) ?? job.worktree!;
+        result = await removeTicketWorktree(realpathSync(job.root), path, closed);
+      } catch (error) { result = { removed: false, reason: String((error as Error).message ?? error).slice(0, 200) }; }
+    }
+    // A removed worktree is recorded whatever the ticket's state is now, so a reopen recreates it.
+    return this.db.prepare(`UPDATE engineering_delivery SET worktree_checked_at=?,worktree_removed_at=?,worktree_kept=?
+      WHERE owner_id=? AND report_id=? AND worktree_removed_at IS NULL`)
+      .run(this.now(), result.removed ? this.now() : null, result.removed ? null : result.reason ?? null, this.owner, job.report_id)
+      .changes > 0;
   }
 
   async next(signal?: AbortSignal) {
@@ -1237,7 +1251,7 @@ export class EngineeringDelivery {
     const placed = (item: Job) => { const goal = parseScope(item.goal); return goal.baseCommit || goal.ticketWorkspace ? 'worktree' : goal.checkout ?? ''; };
     for (const row of candidates) {
       const candidate = row as Job;
-      if (!this.active.has(candidate.report_id) && inFlight.every(other => (other.employee_id !== candidate.employee_id
+      if (!this.active.has(candidate.report_id) && !this.removing.has(candidate.report_id) && inFlight.every(other => (other.employee_id !== candidate.employee_id
         && JSON.parse(other.goal).baseCommit && JSON.parse(candidate.goal).baseCommit)
         || (other.requested_session && candidate.requested_session && (other.project_id !== candidate.project_id
           || placed(other) !== placed(candidate) || (placed(other) && placed(other) === 'worktree'))))) { job = candidate; break; }
@@ -1270,7 +1284,7 @@ export class EngineeringDelivery {
         }
         // A worktree removed after the ticket closed comes back for a reopened ticket, from its branch or today's default branch.
         const removed = Boolean(job.worktree_removed_at);
-        const base = removed ? (await defaultBranch(canonicalRoot))?.commit ?? scope.baseCommit : scope.baseCommit;
+        const base = removed ? (await freshDefaultBranch(canonicalRoot))?.commit ?? scope.baseCommit : scope.baseCommit;
         workspace = await prepareTicketWorkspace(canonicalRoot, job.ticket_key, base,
           (job.attempt_count === 0 && !recovering) || removed, scope.branch);
         if (job.worktree !== workspace || removed) {
