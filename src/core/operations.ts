@@ -63,7 +63,7 @@ const changedPaths = (before: Map<string, string>, after: Map<string, string>) =
   [...new Set([...before.keys(), ...after.keys()])].filter(path => before.get(path) !== after.get(path)).sort();
 
 /** Evidence recorded when the department itself found the last turn stopped. */
-export const selfCheckedDraft = '运营部自己核对：上一轮的会话已经空闲或早已超时，没有在运行。';
+export const selfCheckedDraft = '运营部核对了上一轮：有原生会话的 DSH 已确认空闲；其他回合按执行时限判断。';
 export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
   runAgent?: AgentRun; runWriter?: WriterRun; runReviewer?: AgentRun; runPublish?: PublishRun;
   defaultWriterRuntime?: () => WriterAgent['kind']; workspaces?: WorkspaceRegistry;
@@ -553,13 +553,14 @@ export class Operations {
     return { workspaceTitle: '运营部·' + (project?.title || projectId), title: text.length > 34 ? text.slice(0, 34) + '…' : text };
   }
 
-  /** Whether every turn of this draft whose end was missed has really stopped, checked by the department itself:
-   * an idle DSH session has stopped, and so has a turn older than any writer or review turn may run. A DSH turn
-   * still running past that is asked to stop. When not every turn has stopped, `why` says what is left, for him. */
-  async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string; running?: boolean }> {
+  /** A known DSH session must be observed idle. The local execution deadline alone does not stop a
+   * detached desktop turn; it only tells us when to request a stop. */
+  async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string; running?: boolean; checkingDsh?: boolean }> {
     const sessions = (this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? []).filter(session => session.state === 'unknown');
     if (!sessions.length) return { stopped: false };
     let waitMs = 0;
+    let checkingDsh = false;
+    let runningWhy: string | undefined;
     for (const session of sessions) {
       const uses = session.uses.filter(use => use.state === 'unknown' || use.state === 'launching');
       // A turn never recorded as launched is aged from when it was prepared.
@@ -568,20 +569,30 @@ export class Operations {
       if (session.backend === 'dsh' && session.nativeSessionId) {
         const running = await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId).catch(() => undefined);
         if (running === false) continue;
-        if (running === true) {
-          if (left > 0) return { stopped: false, running: true, why: '上一轮还在 DSH 里跑，跑完运营部会接着走。' };
-          await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
-          return { stopped: false, running: true, why: '上一轮在 DSH 里跑过了时限，已经让它停下；停下后再接着走。' };
+        if (running === undefined) {
+          checkingDsh = true;
+          continue;
         }
+        if (left > 0) {
+          runningWhy ??= '上一轮还在 DSH 里跑，跑完运营部会接着走。';
+        } else {
+          const requested = await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
+          runningWhy = requested
+            ? '上一轮在 DSH 里跑过了时限，已经让它停下；确认空闲后再接着走。'
+            : '上一轮在 DSH 里跑过了时限，但没能发出停止请求；确认空闲前不会重试。';
+        }
+        continue;
       }
       waitMs = Math.max(waitMs, left);
     }
+    if (runningWhy) return { stopped: false, running: true, why: runningWhy };
+    if (checkingDsh) return { stopped: false, checkingDsh: true, why: '暂时查不到 DSH 的会话状态，运营部仍在核对；确认空闲前不会重试。' };
     if (waitMs <= 0) return { stopped: true };
     const minutes = Math.ceil(waitMs / 60_000);
     return { stopped: false, why: `上一轮开始不久、确认不了停没停，可能还在写；约 ${minutes} 分钟后运营部能自己确认，再接着走。` };
   }
 
-  private draftChecks = new Map<string, { at: number; running: boolean }>();
+  private draftChecks = new Map<string, { at: number; running: boolean; checkingDsh: boolean }>();
   /** Drafts whose last turn's end was missed (a restart while it ran, or a call that gave up waiting): once a minute
    * the department checks whether that turn stopped, and when it has, picks the draft back up from what was written,
    * as retry-draft does. Nobody is asked. */
@@ -606,20 +617,22 @@ export class Operations {
       const last = this.draftChecks.get(id);
       const now = this.now();
       if (last && now - last.at < 60_000) continue;
-      const pending = { at: now, running: last?.running ?? false };
+      const pending = { at: now, running: last?.running ?? false, checkingDsh: last?.checkingDsh ?? false };
       this.draftChecks.set(id, pending);
       const check = await this.draftTurnsStopped(id);
       // An explicit retry can reconcile the draft while the DSH probe is in flight.
       if (this.draftChecks.get(id) !== pending) continue;
       pending.running = check.running === true;
-      if (check.stopped && this.retryDraft(id, true, selfCheckedDraft)) changed = true;
+      pending.checkingDsh = check.checkingDsh === true;
+      if (check.stopped && this.retryDraft(id, true, selfCheckedDraft, 'department')) changed = true;
     }
     return changed;
   }
 
-  /** `checked`: the Owner looked at the draft folder and says the writer is done. A writer turn whose end Perpetua
-   * could not confirm is then closed as stopped, and a finished article already in the folder goes on to review. */
-  retryDraft(directiveId: string, checked = false, evidence = '老板核对了稿件目录，确认写稿已经结束。') {
+  /** A checked retry records exit evidence, supplied by the owner or verified by the department. The
+   * initiator is separate: the owner may request recovery without claiming to have checked the exit. */
+  retryDraft(directiveId: string, checked = false, evidence = '老板核对了稿件目录，确认写稿已经结束。',
+    initiator: 'owner' | 'department' = 'owner') {
     if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || this.isPublicDraft(directiveId) || !this.currentMaterial(directiveId)) return false;
     const registry = this.config.workspaces;
     const sessions = registry?.sessions({ taskRef: 'draft:' + directiveId }) ?? [];
@@ -657,7 +670,7 @@ export class Operations {
         // A revision whose hand-off was blocked goes back to the Owner; it is not reviewed a second time.
         const handOff = Number(this.job(directiveId)?.revision ?? 0) > 0 && this.hasReview(directiveId);
         this.db.prepare("UPDATE operations_draft_jobs SET state='pending',retry_at=NULL,reason=?,updated_at=? WHERE owner_id=? AND draft_id=?")
-          .run(handOff ? 'revision_finalization' : 'explicit_review_retry', this.now(), this.ownerId, directiveId);
+          .run(handOff ? 'revision_finalization' : initiator === 'department' ? 'automatic_review_recovery' : 'explicit_review_retry', this.now(), this.ownerId, directiveId);
         if (!handOff) this.supersedeDraftReports(directiveId);
         return true;
       }
@@ -689,19 +702,20 @@ export class Operations {
           .run(this.now(), this.ownerId, directiveId);
         return true;
       }
-      // The Owner explicitly requests another attempt after checking the unknown/failed result. Keep the old
-      // directory and an immutable report linking it to this draft; never clear the blocked job in the observer.
+      // Recovery found no finished result. Keep the old directory and report who initiated the rewrite.
+      const reason = initiator === 'department' ? 'automatic_write_recovery' : 'explicit_write_retry';
+      const provenance = initiator === 'department' ? '运营部确认上一轮结束后，已另起目录重写' : '已按老板要求另起目录重写';
       const directory = join(dirname(currentDirectory), `${choice?.day ?? directiveId}-${draft.option_id}-${randomUUID()}`);
       const recorded = this.report(String(draft.project_id), { factKey: 'wechat-draft-retry-' + randomUUID(),
         causationId: directiveId, evidenceRefs: [directiveId], kind: 'result', urgency: 'digest',
-        summary: `已按老板要求另起目录重写。上次状态：${draft.detail}；上次目录完整保留：${draft.directory}` });
+        summary: `${provenance}。上次状态：${draft.detail}；上次目录完整保留：${draft.directory}` });
       if (recorded.status !== 'recorded' && recorded.status !== 'duplicate') return false;
       this.db.prepare("UPDATE operations_drafts SET state='failed',directory=?,started_at=?,finished_at=NULL,detail='pending' WHERE owner_id=? AND directive_id=?")
         .run(directory,this.now(),this.ownerId,directiveId);
       this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,retry_at,reason,revision,title,updated_at)
-        VALUES (?,?,'write','pending',NULL,'explicit_write_retry',0,NULL,?) ON CONFLICT(owner_id,draft_id) DO UPDATE SET
-        state='pending',retry_at=NULL,reason='explicit_write_retry',title=NULL,updated_at=excluded.updated_at`)
-        .run(this.ownerId,directiveId,this.now());
+        VALUES (?,?,'write','pending',NULL,?,0,NULL,?) ON CONFLICT(owner_id,draft_id) DO UPDATE SET
+        state='pending',retry_at=NULL,reason=excluded.reason,title=NULL,updated_at=excluded.updated_at`)
+        .run(this.ownerId,directiveId,reason,this.now());
       return true;
     });
   }
@@ -1158,7 +1172,8 @@ export class Operations {
           jobState: jobState as string | null, jobReason: jobReason as string | null, revision: revision as number | null,
           cancellation: cancellation as string | null, publication: publication as string | null, publicationDetail: publicationDetail as string | null,
           publicArticle: Boolean(publicArticle), ownerConfirmedPublication: row.publicationConfirmedAt !== null,
-          turnRunning: this.draftChecks.get(String(row.directiveId))?.running }) })) as DraftSummary[];
+          turnRunning: this.draftChecks.get(String(row.directiveId))?.running,
+          checkingDsh: this.draftChecks.get(String(row.directiveId))?.checkingDsh }) })) as DraftSummary[];
   }
 
   private publicationConfirmation(draftId: string) {

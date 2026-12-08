@@ -28,7 +28,8 @@ export type DraftFacts = { draftState: string | null; draftDetail?: string | nul
   publicArticle?: boolean;
   ownerConfirmedPublication?: boolean;
   /** Its last turn's end was missed, but DSH reports that turn still running. */
-  turnRunning?: boolean };
+  turnRunning?: boolean;
+  checkingDsh?: boolean };
 /** The detail an upload decision records when the 老板 answered "先不发". */
 export const ownerHoldDetail = '你选了先不发。';
 export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRunning?: true } {
@@ -46,6 +47,7 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
     ...issueView('in_progress', (stage === 'review' && !revising ? '审稿' : revising ? '改稿' : '写稿') + ' · DSH 还在跑'),
     turnRunning: true,
   };
+  if (facts.checkingDsh) return issueView('blocked', '运营部仍在核对 DSH 会话是否已停');
   if (jobState && jobState !== 'complete') {
     if (jobState === 'blocked') return issueView('blocked', stage === 'review' ? '审稿卡住'
       : draftState === 'written' ? '写完了，审稿没开始' : '写稿结果不明');
