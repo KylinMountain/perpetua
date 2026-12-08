@@ -2136,12 +2136,14 @@ const projectDeliveriesMs = 30_000;
 function loadProjectDeliveries(projectId) {
   const cached = projectDeliveries.get(projectId);
   if (cached && (cached.loading || Date.now() - cached.at < projectDeliveriesMs)) return;
-  const entry = { at: Date.now(), list: cached?.list ?? [], loading: true };
+  const entry = { at: Date.now(), list: cached?.list ?? [], work: cached?.work, loading: true };
   projectDeliveries.set(projectId, entry);
   const session = generation;
-  request('/v1/engineering?projectId=' + encodeURIComponent(projectId))
-    .then(result => { entry.list = result.deliveries ?? []; })
-    .catch(() => { /* the overview still shows what it has; the next visit retries */ })
+  // The overview still shows what it has when either read fails; the next visit retries.
+  Promise.allSettled([
+    request('/v1/engineering?projectId=' + encodeURIComponent(projectId)).then(result => { entry.list = result.deliveries ?? []; }),
+    request('/v1/projects/' + encodeURIComponent(projectId) + '/sessions').then(result => { entry.work = result; }),
+  ])
     .finally(() => { entry.loading = false; entry.at = Date.now(); if (session === generation && selectRoute().projectId === projectId) render(); });
 }
 function projectFacts(projectId) {
@@ -2235,6 +2237,18 @@ const ticketStatusLabels = { backlog: 'Backlog', todo: 'Todo', in_progress: 'In 
 const ticketActorLabels = { owner: '老板', secretary: '秘书', employee: '员工', system: '系统自动' };
 const ticketTransition = (from, to) => (from ? ticketStatusLabels[from] ?? from : '起始') + ' → ' +
   (to ? ticketStatusLabels[to] ?? to : '未知');
+const ticketSessionLabels = { prepared: '待启动', busy: '运行中', running: '运行中', available: '空闲',
+  done: '已结束', unknown: '待核对', interrupted: '已中断', failed: '失败', closed: '已关闭', unavailable: '不可用' };
+function sessionEntry(session) {
+  const item = entry(
+    (agents[session.backend] || session.backend) + ' · ' + (ticketSessionLabels[session.state] || session.state),
+    [session.ticketKey && '工单 ' + session.ticketKey,
+      '开始 ' + (session.startedAt == null ? '未记录' : date(session.startedAt))].filter(Boolean).join(' · '),
+  );
+  item.append(node('p', session.cwd ? 'cwd ' + session.cwd : 'cwd 未记录', 'muted'));
+  if (session.nativeSessionId) item.append(node('p', '会话 ID ' + session.nativeSessionId, 'muted'));
+  return item;
+}
 const ticketPrefix = (key, title) => '关于工单 ' + key + '「' + headline(title, 30) + '」：';
 
 function renderTicket(key) {
@@ -2274,7 +2288,7 @@ function renderTicket(key) {
   const facts = node('p', undefined, 'article-meta');
   const line = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), value); facts.append(item); };
   line('分支', detail.branch ?? '');
-  line('工作区', detail.worktree ?? '');
+  line('工作区', detail.worktree ? detail.worktree + (detail.worktreeRemovedAt ? '（已清理）' : detail.worktreeKept ? '（保留：' + detail.worktreeKept + '）' : '') : '');
   line('PR', detail.pullRequests?.length ? pullLinks(detail.pullRequests) : '');
   const tool = detail.lastAttempt?.agent;
   line('工具', tool ? agents[tool] || tool : '');
@@ -2330,13 +2344,8 @@ function renderTicket(key) {
   if (fresh) requestAnimationFrame(() => timeline.lastElementChild?.scrollIntoView({ block: 'nearest' }));
 
   const sessions = byId('ticket-sessions');
-  const records = (snapshot.workspaces?.sessions ?? []).filter(session => session.taskRef === detail.taskRef);
-  const last = detail.lastAttempt;
-  const sessionId = last?.resultingSessionId || last?.sessionId;
-  sessions.replaceChildren(...(records.length ? records.map(session => entry(
-    agents[session.backend] || session.backend,
-    [session.nativeSessionId, session.cwd].filter(Boolean).join(' · '),
-  )) : [node('p', sessionId ? (agents[last.agent] || last.agent) + ' 会话 ' + sessionId : '还没有会话', 'muted')]));
+  const records = detail.sessions ?? [];
+  sessions.replaceChildren(...(records.length ? records.map(sessionEntry) : [node('p', '还没有会话', 'muted')]));
 
   const prefix = ticketPrefix(key, detail.title);
   const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith('关于工单 ' + key)).slice(-3);
@@ -2473,7 +2482,9 @@ function renderProject(projectId) {
   }
 
   const sessions = byId('project-sessions');
-  const wasOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('details[open]'));
+  const wasOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('.project-other-sessions[open]'));
+  const ticketsOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('.project-ticket-sessions[open]'));
+  const worktreesOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('.project-worktrees[open]'));
   sessions.dataset.project = projectId;
   const next = continuationButton(found);
   const items = [node('p', found ? continuationText(found.continuation) : '还没有会话', 'muted')];
@@ -2491,6 +2502,27 @@ function renderProject(projectId) {
       const open = continuationButton(found, session);
       if (open) { open.classList.add('small'); open.textContent = '续接'; row.append(open); }
       more.append(row);
+    }
+    items.push(more);
+  }
+  // Sessions the tickets ran, each in its ticket's worktree, and the worktrees still on disk.
+  const work = projectDeliveries.get(projectId)?.work;
+  if (work?.sessions?.length) {
+    const more = node('details', undefined, 'project-ticket-sessions');
+    more.open = ticketsOpen;
+    more.append(node('summary', '工单会话（' + work.sessions.length + '）'));
+    for (const session of work.sessions.slice(0, 50)) more.append(sessionEntry(session));
+    items.push(more);
+  }
+  if (work?.worktrees?.length) {
+    const more = node('details', undefined, 'project-worktrees');
+    more.open = worktreesOpen;
+    more.append(node('summary', '工单 worktree（' + work.worktrees.length + '）'));
+    for (const tree of work.worktrees) {
+      const state = tree.status === 'in_use' ? '在用' : '保留' + (tree.reason ? ' · ' + tree.reason : '');
+      const item = entry((tree.ticketKey ?? '旧单') + ' · ' + state, '');
+      item.append(node('p', tree.path, 'muted'));
+      more.append(item);
     }
     items.push(more);
   }

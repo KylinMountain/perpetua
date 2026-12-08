@@ -69,7 +69,10 @@ async function prototypeFixture(t,options={}) {
   let submitted;
   const lab=new IdeaExploration(storage.db,governance,{prototype:{
     submit:async request=>{
-      submitted={...input,editorial:undefined,workspace:options.discover ? 'auto' : 'main',operationId:request.operationId,
+      const placement=options.discover
+        ? {workspace:'auto',session:{mode:'resume',tool:'codex',sessionId:'prior-prototype'}}
+        : {workspace:'main'};
+      submitted={...input,editorial:undefined,...placement,operationId:request.operationId,
         correlationId:request.explorationId,parentExplorationId:request.explorationId};
       const reply=await delivery.dispatch(submitted);
       if(reply.status==='denied') throw new PrototypeNotStarted(reply.reason);

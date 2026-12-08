@@ -356,7 +356,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     observers.push(signal => governance.synchronizeWechat(ownerId, statsReader, signal));
     observers.push(signal => exploration.tick(signal), signal => operations.runDueRounds(signal),
       signal => operations.runRequestedRounds(signal), signal => operations.writeChosenDrafts(signal),
-      signal => operations.publishApproved(signal), signal => operations.followup.due(statsReader, signal), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
+      signal => operations.publishApproved(signal), signal => operations.followup.due(statsReader, signal), ...Array.from({ length: Math.min(slots, 2) }, () => (signal: AbortSignal) => delivery.next(signal)), signal => delivery.cleanupWorktrees(signal), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
       signal => secretary.answerNext(signal), () => secretary.relayNext(), () => secretary.speakNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext(), () => channels!.deliverNext());
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {

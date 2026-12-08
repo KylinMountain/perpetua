@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { lstat, mkdir, realpath } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 
 const exec = promisify(execFile);
 async function git(root: string, args: string[]) {
@@ -28,10 +28,6 @@ export async function defaultBranch(root: string) {
   }
 }
 
-export async function currentBranch(root: string) {
-  return await git(root, ['symbolic-ref','--short','-q','HEAD']).catch(() => '') || undefined;
-}
-
 // The top of the checkout a directory belongs to, when it is a linked worktree of `root` rather than `root` itself.
 export async function linkedCheckout(root: string, path: string) {
   const [top, common] = await Promise.all([git(path, ['rev-parse','--show-toplevel']), git(path, ['rev-parse','--path-format=absolute','--git-common-dir'])])
@@ -40,12 +36,6 @@ export async function linkedCheckout(root: string, path: string) {
   if (!top || !common || common !== rootCommon) return;
   const real = await realpath(top);
   return real === await realpath(root) ? undefined : real;
-}
-
-// Files the Owner (or another agent) has changed in the checkout and not committed yet. undefined: not a Git checkout.
-export async function uncommittedFiles(root: string) {
-  const status = await git(root, ['status','--porcelain','--untracked-files=normal']).catch(() => undefined);
-  return status === undefined ? undefined : status.split('\n').filter(Boolean).length;
 }
 
 // Recover a previously allocated worktree only when Git still associates it with this repository.
@@ -61,6 +51,124 @@ export async function prepareWorktree(root: string, path: string, base: string, 
   const registered = (await git(root,['worktree','list','--porcelain','-z'])).split('\0').includes('worktree ' + canonical);
   if (!registered || resolve(await git(path,['rev-parse','--show-toplevel'])) !== canonical) throw new Error('工作区不属于原项目');
   return canonical;
+}
+
+/** Where a ticket's worktree lives: inside the project, like Claude Code's own worktrees, so every agent's session for
+ * the ticket belongs to the project. The directory ignores itself, so the project's status never shows it. */
+export const ticketWorktreeDirectory = '.worktrees';
+export function ticketWorktreePath(root: string, key: string) { return join(root, ticketWorktreeDirectory, key); }
+
+async function hasRef(root: string, ref: string) {
+  return Boolean(await git(root, ['rev-parse','--verify','-q',ref + '^{commit}']).catch(() => ''));
+}
+
+// Whether `ref` adds nothing to `target`: merging it in leaves target's tree as it is. This recognises a squash-merged
+// branch, whose commits are not ancestors of the default branch; a commit made after the PR still shows up.
+async function holds(root: string, target: string, ref: string) {
+  const merged = await git(root, ['merge-tree','--write-tree',target,ref]).catch(() => '');
+  const tree = await git(root, ['rev-parse',target + '^{tree}']).catch(() => '');
+  return Boolean(tree) && merged.split('\n')[0] === tree;
+}
+
+// Where the ticket's branch still is: local first, else origin as it is now. A cached origin ref is trusted only when
+// the remote still has the branch (GitHub deletes it after a merge) or the remote cannot be reached.
+async function ticketBranchSource(root: string, branch: string) {
+  if (await hasRef(root, 'refs/heads/' + branch)) return branch;
+  const listed = await git(root, ['ls-remote','--exit-code','--heads','origin',branch]).then(() => true)
+    .catch(error => (error as { code?: unknown }).code === 2 ? false : undefined);
+  if (listed === false) return undefined;
+  if (listed) await git(root, ['fetch','-q','origin','+refs/heads/' + branch + ':refs/remotes/origin/' + branch]).catch(() => undefined);
+  return await hasRef(root, 'refs/remotes/origin/' + branch) ? 'origin/' + branch : undefined;
+}
+
+// A missing worktree is created at its fixed path: the first time, or again for a ticket reopened after its worktree
+// was removed. The work comes back from the ticket's branch (local, or origin when the remote still has it), else from
+// the commit recorded when the worktree was removed (it may have been pushed to another remote only). Work the default
+// branch already holds restarts from `base`, so a follow-up PR does not carry the merged changes again.
+async function addWorktree(root: string, path: string, base: string, branch?: string, head?: string) {
+  const unmerged = async (ref: string | undefined) => Boolean(ref) && await hasRef(root, ref!) && !await holds(root, base, ref!);
+  if (!branch) return git(root, ['worktree','add','--detach',path,await unmerged(head) ? head! : base]);
+  const source = await ticketBranchSource(root, branch);
+  const delivered = await unmerged(head);
+  // A branch is the place to continue only when it has what was delivered; an older copy of it (pushed before the
+  // later commits went elsewhere) gives way to the recorded commit.
+  const usable = source && await unmerged(source) && (!delivered
+    || await git(root, ['merge-base','--is-ancestor',head!,source]).then(() => true, () => false));
+  if (usable && source === branch) return git(root, ['worktree','add',path,branch]);
+  if (usable) return git(root, ['worktree','add','-b',branch,path,source!]);
+  return git(root, ['worktree','add','-B',branch,path,delivered ? head! : base]);
+}
+
+export async function prepareTicketWorkspace(root: string, key: string, base: string, allowCreate: boolean, branch?: string,
+  head?: string) {
+  if (!/^[A-Z]{2,5}-\d{5,}$/.test(key)) throw new Error('工单工作区的编号无效');
+  const parent = join(root, ticketWorktreeDirectory), path = join(parent, key);
+  if (allowCreate) await mkdir(parent, { recursive: true, mode: 0o700 });
+  const folder = await lstat(parent).catch(() => null);
+  if (!folder?.isDirectory() || await realpath(parent) !== parent) throw new Error('工单工作区的父目录缺失或已被替换');
+  if (allowCreate) {
+    // Keep ticket worktrees out of the project's status and commits, and refuse to create one Git would not ignore.
+    await writeFile(join(parent, '.gitignore'), '*\n', { flag: 'wx', mode: 0o600 })
+      .catch(error => { if (error.code !== 'EEXIST') throw error; });
+    if (!await git(root, ['check-ignore','--',path + '/']).catch(() => ''))
+      throw new Error('项目未忽略工单工作区，请检查 ' + ticketWorktreeDirectory + '/ 的 Git 忽略规则');
+  }
+  const info = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
+  if (!info) {
+    if (!allowCreate) throw new Error('执行工作区缺失，请先核对已有交付。');
+    await git(root, ['worktree','prune']).catch(() => undefined);
+    await addWorktree(root, path, base, branch, head);
+  }
+  return prepareWorktree(root, path, base, false, branch);
+}
+
+/** The default branch as the remote has it now: a PR merged on GitHub is there even when the local branch is behind.
+ * Falls back to the local branch when there is no remote or it cannot be reached. */
+export async function freshDefaultBranch(root: string) {
+  const local = await defaultBranch(root);
+  if (!local) return;
+  await git(root, ['fetch','-q','origin',local.name]).catch(() => undefined);
+  const remote = await git(root, ['rev-parse','--verify','-q','refs/remotes/origin/' + local.name + '^{commit}']).catch(() => '');
+  return remote ? { name: 'origin/' + local.name, commit: remote } : local;
+}
+
+// Whether the default branch already holds everything this checkout changed (a squash-merged PR).
+async function containedInDefault(root: string, checkout: string) {
+  const target = await freshDefaultBranch(root);
+  const head = await git(checkout, ['rev-parse','HEAD']).catch(() => '');
+  return Boolean(target && head) && holds(root, target!.commit, head);
+}
+
+/** Removes a closed ticket's worktree when nothing in it would be lost: no uncommitted or untracked files, and every
+ * commit either on a remote or already in the default branch (a squash-merged PR). Its local branch goes with it under
+ * the same rule. Anything else keeps the worktree and says why. */
+export async function removeTicketWorktree(root: string, path: string, stillClosed: () => boolean = () => true):
+  Promise<{ removed: true; branch?: string; head?: string } | { removed: false; reason: string }> {
+  const info = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
+  if (!info) {
+    await git(root, ['worktree','prune']).catch(() => undefined);
+    return { removed: true };
+  }
+  const canonical = info.isDirectory() && !info.isSymbolicLink() ? await realpath(path) : '';
+  const linked = canonical && (await git(root, ['worktree','list','--porcelain','-z']).catch(() => ''))
+    .split('\0').includes('worktree ' + canonical);
+  if (!linked || canonical === await realpath(root)) return { removed: false, reason: '不是这个项目登记的 worktree' };
+  const status = await git(canonical, ['status','--porcelain','--untracked-files=normal']).catch(() => undefined);
+  if (status === undefined) return { removed: false, reason: '读不到 Git 状态' };
+  const dirty = status.split('\n').filter(Boolean).length;
+  if (dirty) return { removed: false, reason: dirty + ' 个文件没提交' };
+  const branch = await git(canonical, ['symbolic-ref','--short','-q','HEAD']).catch(() => '');
+  const unpushed = Number(await git(canonical, ['rev-list','--count','HEAD','--not','--remotes']).catch(() => 'NaN'));
+  if (!Number.isFinite(unpushed)) return { removed: false, reason: '读不到提交记录' };
+  if (unpushed && !await containedInDefault(root, canonical)) return { removed: false, reason: unpushed + ' 个提交还没推送' };
+  // The checks above took a while; the ticket may have been reopened meanwhile.
+  if (!stillClosed()) return { removed: false, reason: '工单已重开' };
+  // The branch the agent actually ended on (it may have switched) and its commit: a reopened ticket comes back there,
+  // not on the branch it was first given, even when that commit was pushed only to another remote.
+  const head = await git(canonical, ['rev-parse','HEAD']).catch(() => '');
+  await git(root, ['worktree','remove',canonical]);
+  if (branch) await git(root, ['branch','-D',branch]).catch(() => undefined);
+  return { removed: true, ...(branch ? { branch } : {}), ...(head ? { head } : {}) };
 }
 
 export async function engineeringArtifact(root: string, base: string) {

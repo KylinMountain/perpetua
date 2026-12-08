@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
@@ -20,7 +20,7 @@ const scanned = (repo, id, at) => ({ workspace: repo, title: 'Engineering', last
   sessions: [{ tool: 'codex', sessionId: id, title: 'Owner conversation', lastActiveAt: at, path: repo }] });
 
 async function fixture(t) {
-  const root = await mkdtemp(join(tmpdir(), 'perpetua-engineering-workspaces-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'perpetua-engineering-workspaces-')));
   const repo = join(root, 'repo'), database = join(root, 'state.sqlite');
   await mkdir(repo);
   execFileSync('git', ['-C', repo, 'init', '-q']);
@@ -108,6 +108,54 @@ test('an unknown native engineering result retains its input and cannot be redis
   assert.equal(duplicate.status, 'duplicate'); assert.equal(duplicate.reportId, assigned.reportId);
   assert.equal(await recovered.delivery.next(), false); assert.equal(state.turns.length, 1);
   assert.equal(recovered.registry.sessions({ taskRef }).find(item => item.backend === 'codex').state, 'unknown');
+});
+
+test('ticket details list DSH, Claude Code and Codex with stable cwd and start time across revisions', async t => {
+  const { repo, state, delivery, input, reopen, row } = await fixture(t);
+  state.run = async (cwd, { agent, turn }) => {
+    const nativeSessionId = 'native-' + agent.kind;
+    turn.onNative({ backend: agent.kind, cwd, nativeSessionId, capabilities });
+    return { text: 'Finished.', sessionId: nativeSessionId };
+  };
+  for (const tool of ['dsh', 'claude', 'codex']) {
+    const work = await delivery.dispatch({ ...input, workspace: 'auto', operationId: tool, goal: 'Work with ' + tool, session: { mode: 'new', tool } });
+    const cwd = join(repo, '.worktrees', work.ticketKey);
+    await delivery.next();
+    const expected = { backend: tool, ticketKey: work.ticketKey, nativeSessionId: 'native-' + tool, state: 'available', cwd, startedAt: state.at };
+    assert.equal(row(work.reportId).worktree, cwd);
+    assert.deepEqual(delivery.ticketDetail(work.ticketKey).sessions, [expected]);
+    assert.equal(state.turns.at(-1).turn.cwd, cwd);
+
+    state.at += 1000;
+    assert.equal(delivery.revise({ reportId: work.ticketKey, note: 'Continue in the same workspace.' }).status, 'queued');
+    await delivery.next();
+    assert.equal(state.turns.at(-1).turn.cwd, cwd);
+    assert.equal(state.turns.at(-1).turn.sessionId, 'native-' + tool);
+    assert.deepEqual(delivery.ticketDetail(work.ticketKey).sessions, [expected]);
+  }
+  const last = delivery.overview('eng')[0];
+  const beforeRestart = delivery.ticketDetail(last.ticketKey).sessions;
+  assert.deepEqual((await reopen()).delivery.ticketDetail(last.ticketKey).sessions, beforeRestart);
+});
+
+test('reopening an old Git ticket keeps its database-side worktree and native session', async t => {
+  const { root, state, delivery, input, row, reopen } = await fixture(t);
+  const work = await delivery.dispatch({ ...input, workspace: 'worktree' });
+  state.storage.db.prepare("UPDATE engineering_delivery SET goal=json_remove(goal,'$.ticketWorkspace') WHERE report_id=?").run(work.reportId);
+  const cwd = join(root, 'state.sqlite.worktrees', work.reportId);
+  state.run = async (workspace, { turn }) => {
+    assert.equal(workspace, cwd);
+    native(turn, 'legacy-codex');
+    return { text:'Finished.',sessionId:'legacy-codex' };
+  };
+  await delivery.next();
+  assert.equal(row(work.reportId).worktree, cwd);
+  const restarted = (await reopen()).delivery;
+  assert.equal(restarted.revise({ reportId: work.ticketKey, note:'Keep the existing work.' }).status, 'queued');
+  await restarted.next();
+  assert.equal(row(work.reportId).state, 'in_review');
+  assert.equal(state.turns.at(-1).turn.sessionId, 'legacy-codex');
+  assert.deepEqual(restarted.ticketDetail(work.ticketKey).sessions.map(session => session.cwd), [cwd]);
 });
 
 test('work after a verified directory-only migration runs in the new directory while history keeps the old paths', async t => {

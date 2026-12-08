@@ -334,6 +334,11 @@ export function controlServer(governance: Governance, config: {
         const filters=workspaceFilters.parse(Object.fromEntries(url.searchParams));
         return json(response,200,workspaces().overview(filters));
       }
+      const projectSessions = /^\/v1\/projects\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/sessions$/.exec(url.pathname);
+      if (projectSessions && request.method === 'GET') {
+        const result = delivery().projectSessions(projectSessions[1]!);
+        return result ? json(response,200,result) : json(response,404,{ error:'project_not_found' });
+      }
       const sessionRecord = /^\/v1\/workspaces\/sessions\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(\/reconcile)?$/.exec(url.pathname);
       if (sessionRecord?.[2] && request.method === 'POST') {
         const result=workspaces().reconcileSession(sessionRecord[1],sessionReconciliationRequest.parse(await body(request)));

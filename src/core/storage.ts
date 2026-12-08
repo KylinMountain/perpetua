@@ -1870,6 +1870,15 @@ const migrations = [
   `
   ALTER TABLE operations_owner_briefs ADD COLUMN research TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(research));
   `,
+  // A ticket's worktree is removed after the ticket is closed, once nothing in it would be lost. A worktree that still
+  // holds uncommitted or unpushed work is kept and says why; a reopened ticket creates its worktree again.
+  `
+  ALTER TABLE engineering_delivery ADD COLUMN worktree_removed_at INTEGER;
+  ALTER TABLE engineering_delivery ADD COLUMN worktree_kept TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN worktree_checked_at INTEGER;
+  ALTER TABLE engineering_delivery ADD COLUMN worktree_branch TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN worktree_head TEXT;
+  `,
 ];
 
 export class Storage {
