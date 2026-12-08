@@ -638,7 +638,12 @@ select option { background:var(--surface-2); color:var(--ink) }
 .ticket-event.handback::before { background:var(--accent) }
 .ticket-event.pull_request::before, .ticket-event.closed::before { background:var(--green) }
 .ticket-event.reopen::before { background:var(--blue) }
-.ticket-event-head { display:flex; gap:10px; align-items:baseline; margin:0 0 4px; font-size:13px }
+.ticket-event.status::before, .ticket-event.note::before, .ticket-event.keep_open::before { background:var(--blue) }
+.ticket-event.status.to-blocked::before { background:var(--attn) }
+.ticket-event.status.to-done::before { background:var(--green) }
+.ticket-event.backfill::before { background:var(--line-strong) }
+.ticket-transition { font-size:12px; color:var(--muted); border:1px solid var(--line-strong); border-radius:999px; padding:1px 7px }
+.ticket-event-head { display:flex; gap:10px; align-items:baseline; margin:0 0 4px; font-size:13px; flex-wrap:wrap }
 .ticket-event p, .ticket-event blockquote { margin:0; font-size:14px; line-height:1.6 }
 .ticket-event blockquote { padding-left:10px; border-left:2px solid var(--attn-line) }
 .ticket-event details { margin-top:4px; font-size:12px }
