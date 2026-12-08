@@ -290,3 +290,22 @@ test('desktop API: rename titles a workspace or a session', async () => {
   assert.deepEqual(calls, [['workspace', { workspaceId: 'ws-lab', title: '实验室' }], ['session', { sessionId: 's-1', title: '研究：本机部署' }]]);
   server.close();
 });
+
+test('desktop API: asks Forge to create the worktree and only reports its effective checkout', async () => {
+  const home=await fakeHome();
+  const worktree={path:'/repo/.agents/worktrees/dsh-01',branch:'dsh-01',baseCommit:'a'.repeat(40),repositoryRoot:'/repo'};
+  let cwd='/repo', requestArgs;
+  const server=await fakeDsh({
+    'session/modelCatalog':()=>({models:[]}),
+    'forgePanel/requestWorktree':args=>{requestArgs=args;},
+    'session/projections':()=>({kind:'sequenced',values:{forgeWorktree:worktree,workingDirectory:cwd}}),
+  });
+  try {
+    const desktop=await connectDshDesktop({home,discover:async()=>[server.address().port]});
+    await desktop.requestWorktree('session-ticket',worktree.baseCommit);
+    assert.deepEqual(requestArgs,{sessionId:'session-ticket',from:worktree.baseCommit});
+    assert.equal(await desktop.worktree('session-ticket'),undefined);
+    cwd=worktree.path;
+    assert.deepEqual(await desktop.worktree('session-ticket'),worktree);
+  } finally {server.close();}
+});

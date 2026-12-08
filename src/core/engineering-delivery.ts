@@ -5,7 +5,7 @@ import { join, relative as relativePath, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { dshObserveTurn } from './dsh-desktop.js';
+import { connectDshDesktop, dshObserveTurn, dshReadWorktree, type DshDesktop, type DshWorktree } from './dsh-desktop.js';
 import { id } from './domain.js';
 import { TicketIndex } from './tickets.js';
 import { linkedKey, ticketReadyForSettlement, ticketSettlementAttempt, type PullRequest } from './ticket-pull-requests.js';
@@ -36,6 +36,7 @@ export const engineeringScope = z.object({ projectId: id, goal: z.string().trim(
   branch: z.string().regex(/^(?:perpetua\/[a-z0-9-]{1,80}|[A-Z]{2,5}-\d{5,}(?:-[a-z0-9-]{1,40})?)$/).optional(),
   checkout: z.string().startsWith('/').max(4096).optional(),
   ticketWorkspace: z.literal(true).optional(),
+  dshOwnsWorktree: z.literal(true).optional(),
   editorial: editorialInput.optional(),
 });
 type Scope = z.infer<typeof engineeringScope>;
@@ -83,6 +84,8 @@ export type AgentRun = (agent: Agent, workspace: string, prompt: string, signal:
 export type EngineeringConfig = {
   workspaces?: WorkspaceRegistry;
   observeDshTurn?: typeof dshObserveTurn;
+  connectDshWorktree?: () => Promise<DshDesktop|undefined>;
+  readDshWorktree?: typeof dshReadWorktree;
   discover?: () => Promise<DiscoveredWorkspace[]>;
   defaultRuntime?: () => AgentKind;
   defaultWriterRuntime?: () => AgentKind;
@@ -144,7 +147,9 @@ const revisionOpening: Record<string, string> = {
 export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revision?: DeliveryRevision, added: string[] = [], ticketKey?: string) {
   const later = added.length ? '\n老板后来又说：\n' + added.map(note => '- ' + note).join('\n') + '\n' : '';
   // The key in branch names and commit messages is how a PR finds its ticket (docs/29-tickets.md §6).
-  const keyRule = ticketKey ? `\n- 这件事的工单号是 ${ticketKey}。新开的分支名以「${ticketKey}-」开头，提交说明也以 ${ticketKey} 开头。` : '';
+  const keyRule = ticketKey ? `\n- 这件事的工单号是 ${ticketKey}。${scope.dshOwnsWorktree
+    ? 'DSH 会在首条消息执行前进入自己的工作树。保持当前工作树和分支，在那里完成工作。'
+    : `新开的分支名以「${ticketKey}-」开头。`}提交说明以 ${ticketKey} 开头。` : '';
   // With a ticket, the agent pushes its branch and opens the PR. Whether a PR is merged is the 老板's decision: the
   // agent merges only when his words say so, and the merge closes the ticket. A lab prototype and work without a key stay local.
   const opensPr = Boolean(ticketKey) && !scope.parentExplorationId;
@@ -1128,6 +1133,18 @@ export class EngineeringDelivery {
     }
   }
 
+  /** Record the checkout DSH reports, after Git confirms that this is a linked checkout of the project. */
+  private async recordDshCheckout(job: Job, scope: Scope, root: string, tree: DshWorktree) {
+    if (realpathSync(tree.repositoryRoot)!==realpathSync(root) || tree.baseCommit!==scope.baseCommit
+      || (job.worktree && job.worktree!==tree.path) || await linkedCheckout(root,tree.path)!==tree.path) {
+      throw new Error('DSH 返回的工作树与工单不一致，需要核对原会话');
+    }
+    this.db.prepare('UPDATE engineering_delivery SET worktree=? WHERE owner_id=? AND report_id=?')
+      .run(tree.path,this.owner,job.report_id);
+    job.worktree=tree.path;
+    return tree.path;
+  }
+
   private async recoverTaskSession(job: Job, scope: Scope, workspace: string, signal: AbortSignal) {
     const registry = this.config.workspaces;
     const operationId = `engineering:${job.report_id}:${job.attempt_count}`;
@@ -1164,6 +1181,15 @@ export class EngineeringDelivery {
       if (reconciled.status === 'denied') throw new Error(reconciled.reason);
     }
 
+    if (scope.dshOwnsWorktree && session.backend==='dsh') {
+      const tree=session.nativeSessionId && await (this.config.readDshWorktree ?? dshReadWorktree)(session.nativeSessionId);
+      if (tree) workspace=await this.recordDshCheckout(job,scope,realpathSync(this.eligible(job,'execution')),tree);
+      else if (reply!==undefined) throw new Error('无法核实 DSH 的原工作树，交付尚未确认');
+      else {
+        this.finish(job,'blocked','DSH 尚未交回可核实的工作树和结果，请在原会话核对。','system');
+        return true;
+      }
+    }
     const checkout = await checkoutReference(workspace);
     signal.throwIfAborted();
     this.eligible(job, 'execution');
@@ -1192,6 +1218,7 @@ export class EngineeringDelivery {
     const rows = this.db.prepare(`SELECT j.*,p.workspace AS root FROM engineering_delivery j
       JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id
       WHERE j.owner_id=? AND j.state IN ('done','cancelled') AND j.worktree IS NOT NULL AND j.worktree_removed_at IS NULL
+        AND coalesce(json_extract(j.goal,'$.dshOwnsWorktree'),0)=0
         AND (j.worktree_checked_at IS NULL OR j.worktree_checked_at<=?)
       ORDER BY j.worktree_checked_at IS NOT NULL,j.worktree_checked_at,j.rowid LIMIT 20`)
       .all(this.owner, now - worktreeRecheckMs) as unknown as Array<Job & { root: string }>;
@@ -1276,10 +1303,33 @@ export class EngineeringDelivery {
       let workspace = this.eligible(job, recovering ? 'execution' : 'dispatch');
       const scope = parseScope(job.goal);
       const root = workspace;
+      const requested = job.requested_session ? sessionRequest.parse(JSON.parse(job.requested_session)) : null;
+      const savedEmployee:EmployeeSnapshot|null = job.employee_snapshot ? JSON.parse(job.employee_snapshot) : this.employeeSnapshot(job.employee_id,job.project_id);
+      const preferred=job.requested_runtime ?? savedEmployee?.runtime ?? undefined;
+      const fallback=this.agent(preferred ?? savedEmployee?.defaultRuntime ?? undefined);
+      let nativeDesktop:DshDesktop|undefined;
+      // Only a new desktop DSH ticket delegates allocation. Older tickets and explicit checkouts keep their saved path.
+      if (!recovering && !job.worktree && job.attempt_count===0 && scope.ticketWorkspace && scope.baseCommit
+        && requested?.mode!=='resume' && fallback?.kind==='dsh' && this.config.workspaces
+        && (this.run===runDeliveryAgent || this.config.connectDshWorktree)) {
+        nativeDesktop=await (this.config.connectDshWorktree ?? (()=>connectDshDesktop({totalMs:agentTimeoutMs})))().catch(()=>undefined);
+        signal?.throwIfAborted();
+        if (nativeDesktop) {
+          scope.dshOwnsWorktree=true;
+          this.db.prepare('UPDATE engineering_delivery SET goal=? WHERE owner_id=? AND report_id=?')
+            .run(JSON.stringify(scope),this.owner,job.report_id);
+          job.goal=JSON.stringify(scope);
+        }
+      }
       if (scope.checkout) workspace = await prepareWorktree(root,
         this.config.workspaces?.resolveProjectPath(job.project_id,scope.checkout) ?? scope.checkout, '', false);
       // An older ticket whose worktree beside the database was removed comes back in the project's own worktree folder.
-      if (scope.ticketWorkspace || (scope.baseCommit && job.worktree_removed_at && job.ticket_key)) {
+      if (scope.dshOwnsWorktree) {
+        if (job.worktree) {
+          // The original DSH session owns restoration. A missing worktree is never silently replaced with a new one.
+          workspace=await prepareWorktree(root,job.worktree,'',false);
+        }
+      } else if (scope.ticketWorkspace || (scope.baseCommit && job.worktree_removed_at && job.ticket_key)) {
         if (!job.ticket_key) throw new Error('工单工作区缺少编号');
         const canonicalRoot = realpathSync(root);
         if (!scope.baseCommit) throw new Error('工单工作区缺少起点提交');
@@ -1330,6 +1380,10 @@ export class EngineeringDelivery {
           .run(await checkoutReference(workspace),this.owner,job.report_id);
       }
       if (recovering) {
+        if (scope.dshOwnsWorktree && !job.worktree) {
+          this.finish(job,'blocked','未核实到 DSH 工作树，未检查项目主目录。','system');
+          return true;
+        }
         // The agent may or may not have finished; check what is there instead of asking it again.
         this.reconcileStoppedSessions(job);
         await this.recordArtifact(job,scope,workspace);
@@ -1337,7 +1391,6 @@ export class EngineeringDelivery {
       }
       // One agent call per delivery. Continuing the work is a new delivery that resumes the session.
       if (job.attempt_count >= job.attempt) throw new Error('这份工单已经调用过 agent，不再重复调用');
-      const savedEmployee:EmployeeSnapshot|null = job.employee_snapshot ? JSON.parse(job.employee_snapshot) : this.employeeSnapshot(job.employee_id,job.project_id);
       const employee = savedEmployee ? { ...savedEmployee,memories:this.team.memories.recall(savedEmployee.id,job.project_id) } : null;
       if (employee && !job.employee_snapshot) {
         this.db.prepare('UPDATE engineering_delivery SET employee_snapshot=? WHERE owner_id=? AND report_id=?')
@@ -1347,7 +1400,6 @@ export class EngineeringDelivery {
       signal?.throwIfAborted();
       this.eligible(job);
       const sessions = workspaces.find(item => resolve(item.workspace) === resolve(scope.checkout ? root : workspace))?.sessions ?? [];
-      const requested = job.requested_session ? sessionRequest.parse(JSON.parse(job.requested_session)) : null;
       // A revision continues in the session the last attempt ended in, so the agent keeps its own context.
       const revision = this.revision(job);
       const revisionSession = revision?.sessionId && revision.tool ? { tool: revision.tool, sessionId: revision.sessionId } : null;
@@ -1362,7 +1414,6 @@ export class EngineeringDelivery {
         selection={mode:'new',reason:'employee_task_context',lastActiveAt:null};
       }
       let sessionCwd: string | undefined;
-      const preferred = job.requested_runtime ?? employee?.runtime ?? undefined;
       if (!requested && !revisionSession && selection.mode === 'resume' && (job.requested_runtime || (preferred && preferred !== selection.tool))) {
         selection = { mode: 'new', reason: 'employee_runtime_selected', lastActiveAt: selection.lastActiveAt };
       }
@@ -1378,12 +1429,18 @@ export class EngineeringDelivery {
         if (!sessionCwd && !revisionSession) selection = { mode: 'new', reason: 'session_outside_workspace', lastActiveAt: chosen.lastActiveAt,
           ...(chosen.missingPin ? { missingPin: chosen.missingPin } : {}) };
       }
-      const fallback = this.agent(preferred ?? employee?.defaultRuntime ?? undefined);
       const agent = selection.mode === 'resume'
         ? this.config.agentFor?.(selection.tool) ?? (fallback?.kind === selection.tool ? fallback : undefined) : fallback;
       if (!agent || (selection.mode === 'resume' && agent.kind !== selection.tool))
         throw new Error('所选工程会话的 Agent 在本机不可用；未改用其他工具或启动替代调用');
       const sessionId = selection.mode === 'resume' ? selection.sessionId : null;
+      const nativeDsh=scope.dshOwnsWorktree && agent.kind==='dsh';
+      if (scope.dshOwnsWorktree && !job.worktree && !nativeDsh) {
+        throw new Error('原 DSH 工作树还未核实，暂不能在主目录启动另一个 Agent');
+      }
+      if (nativeDsh && job.worktree && sessionId===null) {
+        throw new Error('请续接拥有工作树的原 DSH 会话，未另开工作树');
+      }
       if (sessionId !== null && !validSessionId(sessionId)) throw new Error('工程会话 ID 无效');
       const stopped = new AbortController();
       const executionSignal = signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal;
@@ -1401,7 +1458,7 @@ export class EngineeringDelivery {
           this.eligible(job);
           if (employee) employee.memories=this.team.memories.recall(employee.id,job.project_id);
           context.employee=employee;
-          const tracked=this.prepareTaskSession(job,scope,agent,sessionCwd ?? workspace,context,sessionId,attempt,Boolean(revisionSession));
+          const tracked=this.prepareTaskSession(job,scope,agent,nativeDsh ? root : sessionCwd ?? workspace,context,sessionId,attempt,Boolean(revisionSession));
           if (tracked?.replayed!==undefined) return {text:tracked.replayed,sessionId:tracked.session.nativeSessionId};
           const actualSessionId=tracked?tracked.session.nativeSessionId:sessionId;
           if (tracked) {
@@ -1448,6 +1505,8 @@ export class EngineeringDelivery {
             added, job.ticket_key ?? undefined);
           return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             projectDirectory: root, title: job.ticket_key ?? undefined,
+            ...(nativeDsh ? {cwd:root, nativeDshWorktree:{base:scope.baseCommit!,expectedPath:job.worktree ?? undefined,
+              desktop:nativeDesktop,record:async tree=>{workspace=await this.recordDshCheckout(job,scope,root,tree);}}} : {}),
             started: pid => {
               this.db.prepare(`UPDATE engineering_delivery SET actual_runtime=?,worker_pid=? WHERE owner_id=? AND report_id=?
                 AND attempt=? AND attempt_count=? AND state='running'`).run(agent.kind, pid ?? null, this.owner, job.report_id, job.attempt, attempt);
@@ -1618,20 +1677,22 @@ export class EngineeringDelivery {
     const taskRef = job && this.taskRef(job);
     const indexed = this.config.workspaces?.sessions({ ...(taskRef ? { taskRef } : {}), projectId }) ?? [];
     const starts = this.db.prepare(`SELECT a.attempt,a.report_id,a.agent,a.started_at,a.state,a.session_id,a.resulting_session_id,a.context,
-        j.ticket_key FROM engineering_delivery_attempts a JOIN engineering_delivery j ON j.owner_id=a.owner_id AND j.report_id=a.report_id
+        j.ticket_key,j.worktree,json_extract(j.goal,'$.dshOwnsWorktree') AS native_worktree FROM engineering_delivery_attempts a JOIN engineering_delivery j ON j.owner_id=a.owner_id AND j.report_id=a.report_id
       WHERE a.owner_id=? AND j.project_id=?${job ? ' AND a.report_id=?' : ''} ORDER BY a.started_at,a.attempt`)
       .all(this.owner, projectId, ...(job ? [job.report_id] : []));
     type Summary = { backend: string; ticketKey: string | null; nativeSessionId: string | null; cwd: string | null;
       state: string; startedAt: number | null };
     const sessions = new Map<string, Summary>();
     const indexedAttempts = new Set<string>(), indexedSessions = new Set<string>();
+    const nativeCheckouts=new Map(starts.flatMap(start=>start.native_worktree && start.agent==='dsh' && start.worktree
+      ? [[JSON.stringify([start.ticket_key,start.agent,start.resulting_session_id ?? start.session_id]),String(start.worktree)] as const] : []));
     for (const session of indexed) {
       if (session.backend === 'tool') continue;
       for (const use of session.uses) indexedAttempts.add(use.operationId);
       const ticketKey = session.taskRef?.startsWith('ticket:') ? session.taskRef.slice(7) : null;
       const ref = session.nativeSessionId ? JSON.stringify([ticketKey, session.backend, session.nativeSessionId]) : 'registry:' + session.sessionRef;
       indexedSessions.add(ref);
-      sessions.set(ref, { backend: session.backend, ticketKey, nativeSessionId: session.nativeSessionId, cwd: session.cwd,
+      sessions.set(ref, { backend: session.backend, ticketKey, nativeSessionId: session.nativeSessionId, cwd: nativeCheckouts.get(ref) ?? session.cwd,
         state: session.state, startedAt: session.uses.find(use => use.launchedAt !== null)?.launchedAt ?? null });
     }
     // Old executions keep their own session IDs and times even without a registry entry.

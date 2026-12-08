@@ -19,6 +19,7 @@ const base64url = (data: Buffer | string) => Buffer.from(data).toString('base64u
 // One pending RPC must not outlive the whole turn; `wait` is polled with a shorter server-side timeout.
 const waitPollMs = 25_000;
 
+export type DshWorktree = { path: string; branch: string; baseCommit: string; repositoryRoot: string };
 export type PromptImage = { readonly mime: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; readonly data: Uint8Array };
 type PromptText = { readonly text: string; readonly sessionId: string };
 // The turn finished (the session went idle) without a reply that can be shown. Unlike a poll deadline or an
@@ -37,6 +38,8 @@ type WaitValue = {
 export type DshDesktop = {
   // Resolve (idempotently create) the workspace registered over a directory, returning its id.
   workspaceFor(path: string): Promise<string>;
+  requestWorktree?(sessionId: string, base: string, signal?: AbortSignal): Promise<void>;
+  worktree?(sessionId: string, signal?: AbortSignal): Promise<DshWorktree | undefined>;
   // Create a session owned by a DSH workspace (so it shows under that group) or a plain directory.
   create(target: { workspaceId?: string; cwd?: string }): Promise<string>;
   moveWorktreeSession?(target: { sessionId: string; fromWorkspaceId?: string; workspaceId: string }): Promise<boolean>;
@@ -109,13 +112,13 @@ const refusedTurnEnded = (error: unknown) => {
   return error;
 };
 
-async function unary(port: number, secret: Buffer, endpoint: string, request?: unknown, signal?: AbortSignal): Promise<unknown> {
+async function unary(port: number, secret: Buffer, endpoint: string, args: object, signal?: AbortSignal): Promise<unknown> {
   const authority = `127.0.0.1:${port}`;
   const response = await fetch(`http://${authority}/api/${endpoint}`, {
     method: 'POST', signal,
     headers: { cookie: cookie(authority, secret), 'content-type': 'application/json', host: authority },
     body: JSON.stringify({ type: 'client-request', rpcId: randomUUID(), method: endpoint,
-      payload: { args: request === undefined ? {} : { request } } }),
+      payload: { args } }),
   });
   const envelope = await response.json() as { result?: { ok?: boolean; value?: unknown; error?: { message?: string } } };
   if (envelope.result?.ok !== true) throw new DshRejection(`dsh ${endpoint}: ${envelope.result?.error?.message ?? response.status}`);
@@ -170,11 +173,11 @@ export async function connectDshDesktop(
   let port: number | undefined;
   for (const candidate of await (options.discover ?? listenPorts)()) {
     // modelCatalog is a cheap no-arg read that also proves the forged cookie authenticates on this port.
-    try { await unary(candidate, secret, 'session/modelCatalog'); port = candidate; break; } catch { /* not the app */ }
+    try { await unary(candidate, secret, 'session/modelCatalog', {}); port = candidate; break; } catch { /* not the app */ }
   }
   if (port === undefined) return undefined;
 
-  const call = (endpoint: string, request?: unknown, signal?: AbortSignal) => unary(port, secret, endpoint, request, signal);
+  const call = (endpoint: string, request?: unknown, signal?: AbortSignal) => unary(port, secret, endpoint, request === undefined ? {} : { request }, signal);
   return {
     async workspaceFor(path) {
       const value = await call('workspace/create', { path }) as { workspace: { workspaceId: string } };
@@ -191,6 +194,20 @@ export async function connectDshDesktop(
     async moveWorktreeSession(target) {
       const value = await call('workspace/moveWorktreeSession', target) as { moved: boolean };
       return value.moved;
+    },
+    async requestWorktree(sessionId, base, signal) {
+      await unary(port, secret, 'forgePanel/requestWorktree', { sessionId, from: base }, signal)
+        .catch(error => { throw refusedTurnEnded(error); });
+    },
+    async worktree(sessionId, signal) {
+      const projected = await call('session/projections', { sessionId }, signal) as
+        { values?: { forgeWorktree?: Partial<DshWorktree> | null; workingDirectory?: unknown } } | null;
+      const tree=projected?.values?.forgeWorktree;
+      const cwd=projected?.values?.workingDirectory;
+      if (typeof tree?.path !== 'string' || typeof cwd !== 'string' || cwd !== tree.path
+        || typeof tree.branch !== 'string' || typeof tree.repositoryRoot !== 'string'
+        || typeof tree.baseCommit !== 'string' || !/^[a-f0-9]{40,64}$/.test(tree.baseCommit)) return;
+      return {path:tree.path,branch:tree.branch,baseCommit:tree.baseCommit,repositoryRoot:tree.repositoryRoot};
     },
     async lastReply(sessionId) {
       const wait = await call('session/wait', { sessionId, timeoutMs: 1000, maxMessages: 1 }) as WaitValue;
@@ -312,4 +329,9 @@ export async function stopDshSession(sessionId: string, timeoutMs = 5_000): Prom
 /** Inspect one engineering turn without sending or repeating a prompt. */
 export function dshObserveTurn(sessionId: string, checkpoint?: DshTurnCheckpoint): Promise<DshTurnObservation | undefined> {
   return askDesktop(desktop => desktop.observeTurn?.(sessionId, checkpoint), 5_000);
+}
+
+/** Read the original Desktop session's recorded checkout without resuming it. */
+export function dshReadWorktree(sessionId: string): Promise<DshWorktree | undefined> {
+  return askDesktop(desktop => desktop.worktree?.(sessionId), 5_000);
 }
