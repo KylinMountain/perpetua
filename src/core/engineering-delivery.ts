@@ -33,7 +33,9 @@ const editorialInput = z.strictObject({ projectId:id, employeeId:id.optional(), 
 // A plain object, not a strict one: rows stored before acceptance was removed may still carry check, qaEmployeeId,
 // continuation or requireOwnerReview. Those keys are dropped when read and never acted on.
 export const engineeringScope = z.object({ projectId: id, goal: z.string().trim().min(1).max(4000), employeeId: id.optional(), teamId:id.optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional(), baseCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
-  branch: z.string().regex(/^(?:perpetua\/[a-z0-9-]{1,80}|[A-Z]{2,5}-\d{5,}(?:-[a-z0-9-]{1,40})?)$/).optional(),
+  // DSH allocates its own branch, which need not follow Perpetua's ticket naming. Keep it to an ordinary
+  // branch name: it is recorded after DSH reports the checkout, shown to the Owner, and never used to create it.
+  branch: z.string().trim().min(1).max(120).regex(/^[A-Za-z0-9][A-Za-z0-9._\/-]*$/).optional(),
   checkout: z.string().startsWith('/').max(4096).optional(),
   ticketWorkspace: z.literal(true).optional(),
   dshOwnsWorktree: z.literal(true).optional(),
@@ -1170,14 +1172,20 @@ export class EngineeringDelivery {
     return {workspace,text:account,reason:'未收到符合工单要求、可核实的执行目录。'};
   }
 
-  /** Record the checkout DSH reports, after Git confirms that this is a linked checkout of the project. */
+  /** Record the checkout DSH reports, after Git confirms that this is a linked checkout of the project. DSH also
+   * allocates the branch; the ticket's planned branch was never created, so keep the one that really holds the work. */
   private async recordDshCheckout(job: Job, scope: Scope, root: string, tree: DshWorktree) {
     if (realpathSync(tree.repositoryRoot)!==realpathSync(root) || tree.baseCommit!==scope.baseCommit
       || (job.worktree && job.worktree!==tree.path) || await linkedCheckout(root,tree.path)!==tree.path) {
       throw new Error('DSH 返回的工作树与工单不一致，需要核对原会话');
     }
-    this.db.prepare('UPDATE engineering_delivery SET worktree=? WHERE owner_id=? AND report_id=?')
-      .run(tree.path,this.owner,job.report_id);
+    // Delivery reports and the ticket page read scope.branch, so persist the branch DSH actually checked out.
+    if (scope.branch!==tree.branch) {
+      scope.branch=tree.branch;
+      job.goal=JSON.stringify(scope);
+    }
+    this.db.prepare('UPDATE engineering_delivery SET worktree=?,goal=? WHERE owner_id=? AND report_id=?')
+      .run(tree.path,job.goal,this.owner,job.report_id);
     job.worktree=tree.path;
     return tree.path;
   }

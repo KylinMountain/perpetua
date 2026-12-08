@@ -182,7 +182,12 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
           if (!requested) await desktop.requestWorktree!(sid,managed.base,signal);
           else {
             const current=await desktop.worktree!(sid,signal);
-            if (!current || current.path!==managed.expectedPath) {
+            if (!current) throw new Error('DSH 原工作树未就绪，请先在 DSH 恢复工作树；工单未发送');
+            // A first attempt that failed before record() left the ticket without a checkout. The retained
+            // session's own worktree is the one the Owner restored: validate and bind it rather than compare
+            // its path with a value that was never recorded.
+            if (!managed.expectedPath) await managed.record(current);
+            else if (current.path!==managed.expectedPath) {
               throw new Error('DSH 原工作树未就绪，请先在 DSH 恢复工作树；工单未发送');
             }
           }
