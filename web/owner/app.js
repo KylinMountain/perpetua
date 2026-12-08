@@ -2311,12 +2311,15 @@ function renderTicket(key) {
       const own = marker >= 0 ? text.slice(marker + '下面是 agent 的说明。'.length) : text;
       const first = own.split('\n').find(row => row.trim()) ?? text.split('\n').find(row => row.trim()) ?? '';
       item.append(node('p', headline(first, 120)));
-      if (event.to === 'blocked' && event.reason) item.append(node('p', '为什么：' + headline(humanize(event.reason), 400), 'project-stuck'));
+      if (event.to === 'blocked' && event.reason) item.append(node('p', '为什么：' + humanize(event.reason), 'project-stuck'));
       if (text.trim() !== first.trim()) { const more = node('details'); more.append(node('summary', '完整说明'), node('pre', text, 'evidence-text')); item.append(more); }
     } else if (event.kind === 'status') {
       if (event.historyMissing) item.append(node('p', '历史缺失：这张单早期的状态没有留下完整记录。', 'muted'));
-      if (event.text) item.append(node('p', (event.to === 'blocked' ? '为什么：' : '') + headline(humanize(event.text), 600),
+      // The first line says what happened; anything after it is his own words (a revision note) and is shown in full.
+      const [summary, ...words] = String(event.text || '').split('\n');
+      if (summary.trim()) item.append(node('p', (event.to === 'blocked' ? '为什么：' : '') + humanize(summary),
         event.to === 'blocked' ? 'project-stuck' : undefined));
+      if (words.join('\n').trim()) item.append(node('blockquote', words.join('\n').trim()));
     } else if (event.kind === 'backfill') {
       item.append(node('p', event.historyMissing ? headline(humanize(event.text), 400) : '按现有记录回填。', 'muted'));
     } else if (event.kind === 'note' || event.kind === 'keep_open') {

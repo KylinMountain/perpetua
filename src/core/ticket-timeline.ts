@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { engineeringIssueStatus, issueStatusLabels, type IssueStatus } from './issue-status.js';
 
-// 工单状态时间线 (docs/adr/004-ticket-status-timeline.md). A ticket keeps its current state in the department record;
+// 工单状态时间线 (docs/adr/005-ticket-status-timeline.md). A ticket keeps its current state in the department record;
 // this table is the append-only account of how it got there. Status actions (a note he added, "先别收尾") use the
 // same stream so the ticket page has one story, not a second one beside the reports.
 
@@ -102,11 +102,14 @@ export class TicketTimeline {
       WHERE owner_id=? AND report_id=? ORDER BY attempt`).all(this.owner, reportId) as unknown as Array<{
         attempt: number; evidence: string | null; finished_at: number | null }>;
     const reports = this.db.prepare(`SELECT report_id,received_at,json_extract(body,'$.kind') AS kind,json_extract(body,'$.summary') AS summary
-      FROM department_reports WHERE owner_id=? AND (json_extract(body,'$.causationId')=? OR report_id LIKE ? OR report_id LIKE ? OR report_id LIKE ?)
-      ORDER BY received_at,sequence`).all(this.owner, reportId, 'delivery-' + reportId + '%', 'closed-' + reportId + '%', 'merged-' + reportId + '%') as unknown as Array<{
+      FROM department_reports WHERE owner_id=? AND (json_extract(body,'$.causationId')=? OR report_id LIKE ? OR report_id LIKE ? OR report_id LIKE ?
+        OR report_id LIKE ?)
+      ORDER BY received_at,sequence`).all(this.owner, reportId, 'delivery-' + reportId + '%', 'closed-' + reportId + '%', 'merged-' + reportId + '%',
+        'revise-' + reportId + '-%') as unknown as Array<{
         report_id: string; received_at: number; kind: string | null; summary: string | null }>;
-    const reportFor = (attempt: number) => reports.find(report =>
-      report.report_id === 'delivery-' + reportId + (attempt === 1 ? '' : '-' + attempt));
+    // Receipt ids carry the attempt they belong to; the first attempt's has no suffix.
+    const receipt = (kind: string, attempt: number) => kind + '-' + reportId + (attempt === 1 ? '' : '-' + attempt);
+    const reportFor = (attempt: number) => reports.find(report => report.report_id === receipt('delivery', attempt));
     const outcomeOf = (kind: string | null) => kind === 'blocked' ? 'blocked' as const : kind === 'result' ? 'done' as const
       : kind === 'review' ? 'in_review' as const : null;
 
@@ -146,11 +149,15 @@ export class TicketTimeline {
       try { saved = JSON.parse(String(prior.evidence ?? '{}')); } catch { /* older row */ }
       const before = ticketStatusOf(String(saved.from ?? ''));
       if (!before) continue;
-      const at = prior.finished_at !== null ? Number(prior.finished_at)
-        : startOf.get(Number(prior.attempt) + 1) ?? createdAt;
+      // The revise receipt was written when he asked for the next attempt. The history row's finished_at is the
+      // previous hand-back, which can be days earlier, so it is not used as the time of the request.
+      const next = Number(prior.attempt) + 1;
+      const revised = reports.find(report => report.report_id === 'revise-' + reportId + '-' + next);
+      const startedNext = startOf.get(next);
+      const at = revised ? Number(revised.received_at) : startedNext ?? (prior.finished_at !== null ? Number(prior.finished_at) : createdAt);
       add({ at, kind: 'status', from: before, to: 'todo', actor: 'owner',
         reason: String(saved.revisionNote ?? '') || (before === 'done' ? '重开' : '接着做'), reportId,
-        attempt: Number(prior.attempt) + 1, prNumber: null, prRepo: null, historyMissing: false });
+        attempt: next, prNumber: null, prRepo: null, historyMissing: !revised });
     }
 
     const ordered = candidate.map((event, index) => ({ event, index })).sort((a, b) => a.event.at - b.event.at || a.index - b.index);
@@ -164,8 +171,8 @@ export class TicketTimeline {
 
     if (current === 'done') {
       const mergedAt = merged.length ? merged.map(pull => Number(pull.merged_at ?? pull.observed_at)).sort((a, b) => a - b).at(-1)! : null;
-      const closeReport = reports.find(report => report.report_id === 'closed-' + reportId
-        || report.report_id === 'closed-' + reportId + '-' + Number(ticket.attempt));
+      // Only the current attempt's closing: an earlier close before a reopen is a different event.
+      const closeReport = reports.find(report => report.report_id === receipt('closed', Number(ticket.attempt)));
       if (ticket.closed_by === 'pull_request' && merged.length) {
         const first = merged[0]!;
         add({ at: mergedAt!, kind: 'status', from: previous === 'done' ? 'in_review' : previous ?? 'in_review', to: 'done', actor: 'system',

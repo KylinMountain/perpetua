@@ -1839,7 +1839,7 @@ const migrations = [
     FOREIGN KEY(owner_id,draft_id) REFERENCES operations_drafts(owner_id,directive_id)
   ) STRICT;
   `,
-  // The 工单 status timeline (docs/adr/004-ticket-status-timeline.md): one row per status change or status action
+  // The 工单 status timeline (docs/adr/005-ticket-status-timeline.md): one row per status change or status action
   // (a note he added, "先别收尾"). Existing work is backfilled once when the department starts; backfilled rows carry
   // the evidence they were derived from, and gaps are marked instead of invented.
   `

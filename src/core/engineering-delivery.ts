@@ -566,6 +566,8 @@ export class EngineeringDelivery {
       const editor = job.editor_snapshot ?? JSON.stringify(this.editorSnapshot(scope));
       this.db.prepare(`UPDATE engineering_delivery SET state='queued',project_version=?,employee_snapshot=?,editor_snapshot=?
         WHERE owner_id=? AND report_id=? AND state='offered'`).run(version,employee,editor,this.owner,report);
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'queued', actor: 'owner',
+        reason: '批准开工', reportId: job.report_id, attempt: job.attempt, dedupeKey: 'authorize:' + job.report_id });
       return true;
     });
   }
@@ -789,7 +791,7 @@ export class EngineeringDelivery {
         department: 'engineering', kind: 'result', factKey: 'delivery-' + job.report_id, causationId: job.report_id, urgency: 'digest',
         evidenceRefs: [job.report_id], summary: headline(`「${parseScope(job.goal).goal}」PR ${merged} 已合并，工单 ${key} 自动收尾。`), createdAt: this.now() });
       if (receipt.status === 'denied') throw new Error(receipt.reason);
-      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: 'in_review', to: 'done', actor: 'system',
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'done', actor: 'system',
         reason: 'PR ' + merged + ' 已合并，自动收尾', reportId: job.report_id, attempt: job.attempt,
         prNumber: mergedPulls[0]?.number ?? null, prRepo: mergedPulls[0]?.repo ?? null });
       return true;
@@ -826,11 +828,14 @@ export class EngineeringDelivery {
     const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
     const reportId = this.recordId(given);
     return this.governance.departmentTransaction(() => {
-      const job = this.db.prepare(`SELECT ticket_key,state,attempt FROM engineering_delivery WHERE owner_id=? AND report_id=?
-        AND state NOT IN ('done','cancelled') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Pick<Job, 'ticket_key'|'state'|'attempt'> | undefined;
+      const job = this.db.prepare(`SELECT j.ticket_key,j.state,j.attempt,t.generation FROM engineering_delivery j
+        JOIN tickets t ON t.owner_id=j.owner_id AND t.key=j.ticket_key WHERE j.owner_id=? AND j.report_id=?
+        AND j.state NOT IN ('done','cancelled') AND j.cancel_requested_at IS NULL`).get(this.owner, reportId) as
+        (Pick<Job, 'ticket_key'|'state'|'attempt'> & { generation: number }) | undefined;
       if (!job?.ticket_key || !this.tickets.keepOpen(job.ticket_key)) return false;
+      // Saying it twice for the same generation is one decision, not two events.
       this.timeline.record({ ticketKey: job.ticket_key, kind: 'keep_open', from: job.state, to: job.state, actor: 'owner',
-        reason: '先别收尾', reportId, attempt: job.attempt });
+        reason: '先别收尾', reportId, attempt: job.attempt, dedupeKey: 'keep-open:' + job.ticket_key + ':' + job.generation });
       return true;
     });
   }
@@ -1482,9 +1487,13 @@ export class EngineeringDelivery {
     // that made the change, so the status is attached to it instead of appearing as a second line for the same moment.
     const statusTimeline = this.timeline.list(key);
     const used = new Set<number>();
+    // A start or hand-back of a known attempt pairs with that attempt's own status event, whatever its clock says: closing
+    // a ticket rewrites finished_at, so a time window would pair the hand-back with the wrong row. Only the employee's or
+    // the system's own transition can be a hand-back; his closing stays its own line.
     const findStatus = (attempt: number | undefined, targets: string[], at: number, window = 5_000) => statusTimeline.find(status =>
-      !used.has(status.id) && status.kind === 'status' && status.to !== null && targets.includes(status.to)
-      && (attempt === undefined || status.attempt === null || status.attempt === attempt) && Math.abs(status.at - at) <= window);
+      !used.has(status.id) && status.kind === 'status' && status.to !== null && targets.includes(status.to) && status.actor !== 'owner'
+      && (attempt !== undefined && status.attempt === attempt ? true
+        : (attempt === undefined || status.attempt === null) && Math.abs(status.at - at) <= window));
     for (const event of events.filter(item => item.kind === 'start')) {
       const status = findStatus(event.attempt, ['in_progress'], event.at);
       if (!status) continue;
@@ -1496,7 +1505,7 @@ export class EngineeringDelivery {
         ?? (job.closed_by === 'pull_request' ? undefined : findStatus(event.attempt, ['done'], event.at));
       if (!status) continue;
       used.add(status.id);
-      Object.assign(event, { from: status.from, to: status.to, actor: status.actor, reason: status.reason, statusEventId: status.id });
+      Object.assign(event, { at: status.at, from: status.from, to: status.to, actor: status.actor, reason: status.reason, statusEventId: status.id });
     }
     // Older rows have their closing in the job; show it only when the timeline has no recorded closing.
     const hasClosing = statusTimeline.some(status => !used.has(status.id) && (status.to === 'done' || status.to === 'cancelled'));

@@ -1040,6 +1040,8 @@ test('an observed merge can finish a blocked ticket after a confirmed exit witho
   const row = job(state.storage, work.reportId);
   assert.deepEqual([row.state, row.closed_by], ['done', 'pull_request']);
   assert.equal(delivery.board({}).find(card => card.key === key).status, 'done');
+  const closed = delivery.ticketDetail(key).statusTimeline.at(-1);
+  assert.deepEqual([closed.from, closed.to, closed.actor], ['blocked', 'done', 'system'], 'the close records the state it left');
 });
 
 test('an earlier merge does not settle a blocked later attempt without a hand-back', async t => {
@@ -1403,4 +1405,59 @@ test('history that cannot be dated is marked 历史缺失 instead of invented', 
   const missing = timeline.filter(event => event.historyMissing);
   assert.ok(missing.length > 0, 'a gap is shown, not silently filled');
   assert.ok(missing.some(event => event.reason.includes('历史缺失')));
+});
+
+test('approving an offered ticket records Backlog → Todo', async t => {
+  const { state, delivery } = await fixture(t);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: '等批准的单', session: { mode: 'new' }, backlog: true });
+  const db = state.storage.db;
+  db.prepare('DELETE FROM ticket_status_events WHERE ticket_key=?').run(work.ticketKey);
+  db.prepare("UPDATE engineering_delivery SET state='offered' WHERE report_id=?").run(work.reportId);
+  const version = Number(db.prepare("SELECT version FROM projects WHERE id='demo'").get().version);
+  db.prepare('UPDATE engineering_delivery SET project_version=? WHERE report_id=?').run(version, work.reportId);
+  assert.equal(delivery.authorize(work.reportId, version), true);
+  const timeline = delivery.ticketDetail(work.ticketKey).statusTimeline;
+  assert.deepEqual(timeline.map(event => [event.from, event.to, event.actor]), [['backlog', 'todo', 'owner']]);
+});
+
+test('saying 先别收尾 twice for one generation is one event', async t => {
+  const { delivery, work, key } = await inReview(t);
+  assert.ok(delivery.keepOpen({ reportId: work.reportId }));
+  assert.ok(delivery.keepOpen({ reportId: work.reportId }));
+  assert.equal(delivery.ticketDetail(key).statusTimeline.filter(event => event.kind === 'keep_open').length, 1);
+});
+
+test('a close long after the hand-back keeps the hand-back and his close as separate lines', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  state.at += 3_600_000;
+  assert.ok(delivery.close({ reportId: work.reportId }));
+  const events = delivery.ticketDetail(key).events;
+  const handback = events.find(event => event.kind === 'handback');
+  assert.deepEqual([handback.from, handback.to, handback.actor], ['in_progress', 'in_review', 'employee']);
+  const closing = events.filter(event => event.to === 'done' || event.kind === 'closed');
+  assert.equal(closing.length, 1, 'the close is shown once');
+  assert.deepEqual([closing[0].kind, closing[0].actor], ['status', 'owner']);
+  assert.ok(handback.at < closing[0].at, 'the hand-back keeps its own time');
+  assert.equal(events.filter(event => event.to === 'in_review').length, 1, 'the review status is not repeated');
+});
+
+test('backfill of a reopened ticket uses the revision time and the current attempt\'s close', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  state.at += 1_000;
+  assert.ok(delivery.close({ reportId: work.reportId }));
+  state.at += 3_600_000;
+  const revisedAt = state.at;
+  assert.equal(delivery.revise({ reportId: work.reportId, note: '再补一条测试' }).attempt, 2);
+  state.at += 1_000;
+  assert.equal(await delivery.next(), true);
+  state.at += 1_000;
+  assert.ok(delivery.close({ reportId: work.reportId }));
+  const closedAt = state.at;
+  state.storage.db.prepare('DELETE FROM ticket_status_events WHERE ticket_key=?').run(key);
+  const reopened = await state.reopen();
+  const timeline = reopened.delivery.ticketDetail(key).statusTimeline;
+  const requeued = timeline.find(event => event.from === 'done' && event.to === 'todo');
+  assert.equal(requeued.at, revisedAt, 'the reopen is dated by his request, not the earlier hand-back');
+  const last = timeline.at(-1);
+  assert.deepEqual([last.to, last.at], ['done', closedAt], 'the ticket ends Done at the second close');
 });
