@@ -11,7 +11,7 @@ import {Governance} from '../dist/core/governance.js';
 import {EmployeeTeam} from '../dist/core/employee-team.js';
 import {WorkspaceRegistry,WorkspaceRegistryError} from '../dist/core/workspace-registry.js';
 import {preservedAgentCall,preserveDraftFiles} from '../dist/core/content-session.js';
-import {historicalDatabase,currentSchemaVersion} from './helpers/historical-storage.mjs';
+import {historicalDatabase,currentSchemaVersion,historicalMigrations} from './helpers/historical-storage.mjs';
 
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const capabilities={persistent:true,historyReadable:true,resumable:true,openable:false};
@@ -501,22 +501,27 @@ test('saving a draft keeps the article and skips tool state such as a deep brows
   assert.deepEqual(files.map(file=>file.name),['final.md','shots/one.png']);
 });
 
+async function databaseBeforeManifestDrop(path) {
+  const index=(await historicalMigrations()).findIndex(sql=>sql.includes('DROP TABLE IF EXISTS workspace_artifact_manifests'));
+  assert.ok(index>0,'the manifest drop is a historical migration');
+  const db=await historicalDatabase(path,index);
+  db.prepare(`INSERT INTO workspace_locations (id,owner_id,kind,node_id,path,purpose,managed,version,created_at,updated_at)
+    VALUES ('w','owner','execution','local','/historical/workspace','fixture',0,1,0,0)`).run();
+  return db;
+}
+
 test('upgrading drops the stored artifact manifest copies and gives their space back', async t=>{
   const directory=await mkdtemp(join(tmpdir(),'perpetua-manifest-drop-'));
   t.after(()=>rm(directory,{recursive:true,force:true}));
   const path=join(directory,'employee.sqlite');
-  let storage=await Storage.open(path);
-  const last=Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v);
-  // A database from before the drop: the table holds a full list copy per artifact.
-  storage.db.exec(`DELETE FROM schema_migrations WHERE version>=${last-1}; ALTER TABLE workspace_artifacts DROP COLUMN pruned_at;
-    CREATE TABLE workspace_artifact_manifests (owner_id TEXT NOT NULL,workspace_id TEXT NOT NULL,revision INTEGER NOT NULL,
-      digest TEXT NOT NULL,body TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(owner_id,workspace_id,revision)) STRICT;`);
-  const insert=storage.db.prepare('INSERT INTO workspace_artifact_manifests VALUES (?,?,?,?,?,?)');
+  const last=await currentSchemaVersion();
+  const preview=await databaseBeforeManifestDrop(path);
+  const insert=preview.prepare('INSERT INTO workspace_artifact_manifests VALUES (?,?,?,?,?,?)');
   const body=JSON.stringify({files:'x'.repeat(200_000)});
   for (let revision=1;revision<=200;revision++) insert.run('owner','w',revision,'d',body,revision);
-  storage.close();
+  preview.close();
   const before=(await stat(path)).size;
-  storage=await Storage.open(path);
+  const storage=await Storage.open(path);
   t.after(()=>storage.close());
   assert.equal(storage.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='workspace_artifact_manifests'").get(),undefined);
   assert.equal(Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v),last);
@@ -614,13 +619,12 @@ test('a database still opens when the space cannot be given back yet', async t=>
   const directory=await mkdtemp(join(tmpdir(),'perpetua-vacuum-busy-'));
   t.after(()=>rm(directory,{recursive:true,force:true}));
   const path=join(directory,'employee.sqlite');
-  let storage=await Storage.open(path);
-  const last=Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v);
-  storage.db.exec(`DELETE FROM schema_migrations WHERE version>=${last-1}; ALTER TABLE workspace_artifacts DROP COLUMN pruned_at;
-    CREATE TABLE workspace_artifact_manifests (owner_id TEXT NOT NULL,body TEXT NOT NULL) STRICT;`);
-  const insert=storage.db.prepare('INSERT INTO workspace_artifact_manifests VALUES (?,?)');
-  for (let i=0;i<200;i++) insert.run('owner','x'.repeat(200_000));
-  storage.close();
+  const preview=await databaseBeforeManifestDrop(path);
+  const insert=preview.prepare('INSERT INTO workspace_artifact_manifests VALUES (?,?,?,?,?,?)');
+  const body=JSON.stringify({files:'x'.repeat(200_000)});
+  for (let i=0;i<200;i++) insert.run('owner','w',i,'d',body,i);
+  preview.close();
+  let storage;
   // VACUUM fails when another writer takes the lock right after the migrations, or the disk lacks room for its copy.
   const exec=DatabaseSync.prototype.exec;
   DatabaseSync.prototype.exec=function(sql){ if (/VACUUM/.test(sql)) throw new Error('database is locked'); return exec.call(this,sql); };
