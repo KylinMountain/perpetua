@@ -1522,6 +1522,7 @@ test('a closed ticket gives its worktree back once nothing in it would be lost, 
     return '补完了。';
   };
   assert.equal(await delivery.next(), true);
+  assert.equal(row().state, 'in_review', 'the checks inside the agent passed');
   assert.equal(row().worktree_removed_at, null);
   assert.equal(git(tree, 'rev-parse', '--abbrev-ref', 'HEAD'), work.branch);
 });
@@ -1535,8 +1536,8 @@ function squashOnOrigin(repo, git, tree) {
   execFileSync('git', ['clone', '-q', origin, merge]);
   git(merge, 'merge', '--squash', '-q', 'origin/' + branch);
   git(merge, 'commit', '-qm', 'squash');
+  // The project's cached origin/<branch> is not pruned: the reopen has to notice the branch is gone.
   git(merge, 'push', '-q', 'origin', 'HEAD', ':' + branch);
-  git(repo, 'fetch', '-q', '--prune', 'origin');
 }
 
 test('a squash-merged ticket gives its worktree back; a commit made after the PR keeps it', async t => {
@@ -1559,7 +1560,7 @@ test('a squash-merged ticket gives its worktree back; a commit made after the PR
   state.storage.db.prepare("UPDATE engineering_delivery SET state='done',closed_by='pull_request' WHERE report_id=?").run(work.reportId);
   state.at += 61_000;
   assert.equal(await delivery.cleanupWorktrees(), true);
-  assert.equal(job(state.storage, work.reportId).worktree_kept, '2 个提交还没推送', 'the later commit is not in the merged PR');
+  assert.equal(job(state.storage, work.reportId).worktree_kept, '1 个提交还没推送', 'the later commit is not in the merged PR');
   assert.ok(existsSync(tree));
 
   git(tree, 'reset', '-q', '--hard', 'HEAD~1');
@@ -1568,15 +1569,19 @@ test('a squash-merged ticket gives its worktree back; a commit made after the PR
   assert.ok(job(state.storage, work.reportId).worktree_removed_at, 'everything left is already on origin/main');
   assert.equal(existsSync(tree), false);
 
-  // Reopened, it starts from origin's main, which has the merged work, not the stale local main.
+  // Reopened, it starts from origin's main, which has the merged work, not the stale local main nor the cached
+  // pre-merge branch.
   assert.equal(git(repo, 'branch', '--list', work.branch), '');
+  assert.ok(git(repo, 'rev-parse', '--verify', '-q', 'refs/remotes/origin/' + work.branch), 'the stale ref is still cached');
   delivery.revise({ reportId: work.reportId, note: '再改一点' });
+  let seen;
   state.agent = async workspace => {
-    assert.equal(workspace, tree);
-    assert.equal(await readFile(join(workspace, 'notes.md'), 'utf8'), 'done');
+    seen = { workspace, notes: await readFile(join(workspace, 'notes.md'), 'utf8'), head: git(workspace, 'rev-parse', 'HEAD') };
     return '改好了。';
   };
   assert.equal(await delivery.next(), true);
+  assert.deepEqual(seen, { workspace: tree, notes: 'done',
+    head: git(repo, 'rev-parse', 'origin/' + git(repo, 'symbolic-ref', '--short', 'HEAD')) }, 'the new round starts on origin\'s default branch');
 });
 
 test('a ticket reopened while its worktree is being checked keeps the worktree', async t => {
@@ -1596,6 +1601,7 @@ test('a ticket reopened while its worktree is being checked keeps the worktree',
   assert.equal(job(state.storage, work.reportId).worktree_removed_at, null);
   state.agent = async workspace => { assert.equal(workspace, tree); return '改好了。'; };
   assert.equal(await delivery.next(), true);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'the round ran in the kept worktree');
 });
 
 test('a worktree an editorial handoff still reads is kept', async t => {

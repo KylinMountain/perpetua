@@ -62,14 +62,34 @@ async function hasRef(root: string, ref: string) {
   return Boolean(await git(root, ['rev-parse','--verify','-q',ref + '^{commit}']).catch(() => ''));
 }
 
+// Whether `ref` adds nothing to `target`: merging it in leaves target's tree as it is. This recognises a squash-merged
+// branch, whose commits are not ancestors of the default branch; a commit made after the PR still shows up.
+async function holds(root: string, target: string, ref: string) {
+  const merged = await git(root, ['merge-tree','--write-tree',target,ref]).catch(() => '');
+  const tree = await git(root, ['rev-parse',target + '^{tree}']).catch(() => '');
+  return Boolean(tree) && merged.split('\n')[0] === tree;
+}
+
+// Where the ticket's branch still is: local first, else origin as it is now. A cached origin ref is trusted only when
+// the remote still has the branch (GitHub deletes it after a merge) or the remote cannot be reached.
+async function ticketBranchSource(root: string, branch: string) {
+  if (await hasRef(root, 'refs/heads/' + branch)) return branch;
+  const listed = await git(root, ['ls-remote','--exit-code','--heads','origin',branch]).then(() => true)
+    .catch(error => (error as { code?: unknown }).code === 2 ? false : undefined);
+  if (listed === false) return undefined;
+  if (listed) await git(root, ['fetch','-q','origin','+refs/heads/' + branch + ':refs/remotes/origin/' + branch]).catch(() => undefined);
+  return await hasRef(root, 'refs/remotes/origin/' + branch) ? 'origin/' + branch : undefined;
+}
+
 // A missing worktree is created at its fixed path: the first time, or again for a ticket reopened after its worktree
-// was removed. The ticket's branch comes back from where it still exists (local, then origin); otherwise the work starts
-// fresh from the default branch, which by then holds what was merged.
+// was removed. The ticket's branch comes back when it holds work the default branch does not; a branch whose work was
+// already merged restarts from `base`, so a follow-up PR does not carry the merged changes again.
 async function addWorktree(root: string, path: string, base: string, branch?: string) {
   if (!branch) return git(root, ['worktree','add','--detach',path,base]);
-  if (await hasRef(root, 'refs/heads/' + branch)) return git(root, ['worktree','add',path,branch]);
-  if (await hasRef(root, 'refs/remotes/origin/' + branch)) return git(root, ['worktree','add','-b',branch,path,'origin/' + branch]);
-  return git(root, ['worktree','add','-b',branch,path,base]);
+  const source = await ticketBranchSource(root, branch);
+  if (source === branch && !await holds(root, base, branch)) return git(root, ['worktree','add',path,branch]);
+  if (source && source !== branch && !await holds(root, base, source)) return git(root, ['worktree','add','-b',branch,path,source]);
+  return git(root, ['worktree','add','-B',branch,path,base]);
 }
 
 export async function prepareTicketWorkspace(root: string, key: string, base: string, allowCreate: boolean, branch?: string) {
@@ -104,14 +124,11 @@ export async function freshDefaultBranch(root: string) {
   return remote ? { name: 'origin/' + local.name, commit: remote } : local;
 }
 
-// Whether the default branch already holds everything this checkout changed: merging it in changes nothing. This is how
-// a squash-merged PR is recognised after its head branch was deleted; a commit made after the PR still shows up.
+// Whether the default branch already holds everything this checkout changed (a squash-merged PR).
 async function containedInDefault(root: string, checkout: string) {
   const target = await freshDefaultBranch(root);
-  if (!target) return false;
-  const merged = await git(checkout, ['merge-tree','--write-tree',target.commit,'HEAD']).catch(() => '');
-  const tree = await git(root, ['rev-parse',target.commit + '^{tree}']).catch(() => '');
-  return Boolean(tree) && merged.split('\n')[0] === tree;
+  const head = await git(checkout, ['rev-parse','HEAD']).catch(() => '');
+  return Boolean(target && head) && holds(root, target!.commit, head);
 }
 
 /** Removes a closed ticket's worktree when nothing in it would be lost: no uncommitted or untracked files, and every
