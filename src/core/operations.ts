@@ -943,42 +943,60 @@ export class Operations {
       research: JSON.parse(String(row.research)) as string[], note: row.note == null ? undefined : String(row.note) } : undefined;
   }
 
-  /** He sent links and said 写这篇: one draft from those links, no candidate list and no outline to confirm. Several
-   * links are material for the same article, not one article each. An article about research the lab already did names
-   * its research tickets instead of (or besides) links: the writer reads those research sessions, not a summary of them. */
+  /** The project of an already committed tool call, even if its owner-facing response was not saved. */
+  ownerDraftOperationProject(operationId: string): string | undefined {
+    const row = this.db.prepare('SELECT project_id FROM operations_owner_briefs WHERE owner_id=? AND operation_id=?')
+      .get(this.ownerId, operationId) as { project_id: string } | undefined;
+    return row?.project_id;
+  }
+
+  /** Links and research tickets become one draft, with no intermediate topic round. A secretary request carries
+   * its stable operation ID so a crash after committing the draft can recover the exact same response. */
   startDraftFromLinks(raw: unknown) {
-    const input = z.strictObject({ projectId: id,
+    const input = z.strictObject({ projectId: id, operationId: id.optional(),
       urls: z.array(z.string().url().max(2048).refine(url => /^https?:/.test(url))).max(20).default([]),
       research: z.array(z.string().trim().regex(/^[A-Z][A-Z0-9]*-\d+$/)).max(20).default([]),
       title: z.string().trim().min(1).max(160).optional(),
       angle: z.string().trim().min(1).max(400).optional(),
       note: z.string().trim().min(1).max(ownerNoteLimit).optional() })
       .refine(input => input.urls.length || input.research.length, 'urls or research required').parse(raw);
-    if (!this.projectEligible(input.projectId)) return { status: 'denied' as const, reason: 'project_not_available' };
     const research = [...new Set(input.research)];
-    const unknown = research.filter(key => !this.db.prepare("SELECT 1 FROM tickets WHERE owner_id=? AND key=? AND record_kind='exploration'")
-      .get(this.ownerId, key));
-    if (unknown.length) return { status: 'denied' as const, reason: 'research_ticket_not_found', tickets: unknown };
-    const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?')
-      .get(this.ownerId, input.projectId) as { workspace: string } | undefined;
-    if (!project) return { status: 'denied' as const, reason: 'project_not_available' };
-    const editor = this.team.resolveRecipient({ role: 'editor' });
-    if (editor.status !== 'resolved') return { status: 'denied' as const, reason: 'no_editor' };
     const urls = [...new Set(input.urls)];
-    const title = input.title ?? (!urls.length ? '按实验室研究 ' + research.join('、') + ' 写一篇'
-      : urls.length === 1 ? '按你发的这条链接写一篇' : '按你发来的 ' + urls.length + ' 条链接写一篇');
-    const angle = input.angle ?? input.note ?? (urls.length ? '按他给的链接写成一篇公众号文章，围绕他提到的重点'
-      : '把实验室做过的这项研究写成一篇公众号文章');
-    const material = [urls.length ? urls.length + ' 条链接' : '', research.length ? '实验室研究 ' + research.join('、') : ''].filter(Boolean).join('和');
-    const draftId = 'draft-' + randomUUID();
-    const directory = join(this.projectPath(input.projectId, String(project.workspace)), 'drafts', this.today() + '-owner-' + draftId.slice(-8));
+    const digest = contentDigest({ projectId: input.projectId, urls, research,
+      title: input.title ?? null, angle: input.angle ?? null, note: input.note ?? null });
+
     return this.governance.departmentTransaction(() => {
+      if (input.operationId) {
+        const prior = this.db.prepare(`SELECT b.draft_id,b.title,b.request_digest,d.report_id FROM operations_owner_briefs b
+          JOIN operations_drafts d ON d.owner_id=b.owner_id AND d.directive_id=b.draft_id
+          WHERE b.owner_id=? AND b.operation_id=?`).get(this.ownerId, input.operationId) as
+          { draft_id: string; title: string; request_digest: string; report_id: string } | undefined;
+        if (prior) return prior.request_digest === digest
+          ? { status: 'accepted' as const, draftId: prior.draft_id, title: prior.title, links: urls.length, research, reportId: prior.report_id }
+          : { status: 'denied' as const, reason: 'operation_payload_conflict' };
+      }
+      if (!this.projectEligible(input.projectId)) return { status: 'denied' as const, reason: 'project_not_available' };
+      const unknown = research.filter(key => !this.db.prepare("SELECT 1 FROM tickets WHERE owner_id=? AND key=? AND record_kind='exploration'")
+        .get(this.ownerId, key));
+      if (unknown.length) return { status: 'denied' as const, reason: 'research_ticket_not_found', tickets: unknown };
+      const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?')
+        .get(this.ownerId, input.projectId) as { workspace: string } | undefined;
+      if (!project) return { status: 'denied' as const, reason: 'project_not_available' };
+      const editor = this.team.resolveRecipient({ role: 'editor' });
+      if (editor.status !== 'resolved') return { status: 'denied' as const, reason: 'no_editor' };
+      const title = input.title ?? (!urls.length ? '按实验室研究 ' + research.join('、') + ' 写一篇'
+        : urls.length === 1 ? '按你发的这条链接写一篇' : '按你发来的 ' + urls.length + ' 条链接写一篇');
+      const angle = input.angle ?? input.note ?? (urls.length ? '按他给的链接写成一篇公众号文章，围绕他提到的重点'
+        : '把实验室做过的这项研究写成一篇公众号文章');
+      const material = [urls.length ? urls.length + ' 条链接' : '', research.length ? '实验室研究 ' + research.join('、') : ''].filter(Boolean).join('和');
+      const draftId = 'draft-' + randomUUID();
+      const directory = join(this.projectPath(input.projectId, String(project.workspace)), 'drafts', this.today() + '-owner-' + draftId.slice(-8));
       const recorded = this.report(input.projectId, { kind: 'accepted', factKey: draftId, causationId: draftId, evidenceRefs: [draftId],
         urgency: 'digest', summary: `${editor.employee.name ?? '编辑'}接下了${urls.length ? '你发来的 ' : ''}${material}，写完《${title}》给你看。`.slice(0, 1000) });
       if (recorded.status !== 'recorded') return { status: 'denied' as const, reason: 'report_conflict' };
-      this.db.prepare(`INSERT INTO operations_owner_briefs(owner_id,draft_id,project_id,title,angle,urls,note,research,created_at)
-        VALUES (?,?,?,?,?,?,?,?,?)`).run(this.ownerId, draftId, input.projectId, title, angle, JSON.stringify(urls),
-        input.note ?? null, JSON.stringify(research), this.now());
+      this.db.prepare(`INSERT INTO operations_owner_briefs(owner_id,draft_id,project_id,title,angle,urls,note,research,created_at,operation_id,request_digest)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(this.ownerId, draftId, input.projectId, title, angle, JSON.stringify(urls),
+        input.note ?? null, JSON.stringify(research), this.now(), input.operationId ?? null, input.operationId ? digest : null);
       this.db.prepare(`INSERT INTO operations_drafts(owner_id,project_id,directive_id,report_id,option_id,state,directory,started_at,finished_at,detail)
         VALUES (?,?,?,?,'owner','failed',?,?,NULL,'pending')`)
         .run(this.ownerId, input.projectId, draftId, recorded.reportId, directory, this.now());

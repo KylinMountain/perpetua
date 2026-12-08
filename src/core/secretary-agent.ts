@@ -1335,28 +1335,38 @@ export class SecretaryAgent {
       if (!urls.length && !research.length) return fail('给 http(s) 链接，例如 collect https://… [--write]；写实验室研究用 collect --write --research 工单号');
       const operations = this.config.operations;
       if (!operations) return fail('运营部还没接上。');
-      const named = text('project') ? findProject(text('project')) : undefined;
-      if (text('project') && !named) return fail('找不到项目 ' + text('project') + '，用 projects 看 id。');
-      if (named && named.department !== 'operations') return fail(`「${named.title}」不归运营部。`);
-      if (named?.stopped) return fail(`「${named.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
+      const writing = Boolean(flags.get('write'));
+      const originalProject = writing ? operations.ownerDraftOperationProject?.(operationId) : undefined;
+      const requestedProject = text('project');
+      const named = requestedProject ? findProject(requestedProject) : undefined;
       const candidates = projects.filter(project => project.department === 'operations' && !project.stopped && project.state !== 'draft');
       const project = named ?? (candidates.length === 1 ? candidates[0] : undefined);
-      if (!project) return fail('用 --project 指明让哪个运营项目出题。');
-      const ready = this.ready(project);
-      if (ready) return fail(ready);
-      if (flags.get('write')) {
+      // Recovering an already committed operation is read-only; it must not restart a paused project
+      // or infer a different project when the currently available candidates have changed.
+      if (!originalProject) {
+        if (requestedProject && !named) return fail('找不到项目 ' + requestedProject + '，用 projects 看 id。');
+        if (named && named.department !== 'operations') return fail(`「${named.title}」不归运营部。`);
+        if (named?.stopped) return fail(`「${named.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
+        if (!project) return fail('用 --project 指明让哪个运营项目出题。');
+        const ready = this.ready(project);
+        if (ready) return fail(ready);
+      }
+      if (writing) {
         // Straight to a draft: his links are the material and his own words are the angle. Nothing to choose first.
-        const started = operations.startDraftFromLinks({ projectId: project.id, urls, ...(research.length ? { research } : {}),
+        const projectId = requestedProject ?? originalProject ?? project!.id;
+        const started = operations.startDraftFromLinks({ projectId, operationId, urls, ...(research.length ? { research } : {}),
           ...(text('title') ? { title: text('title')! } : {}), ...(text('angle') ? { angle: text('angle')! } : {}),
           ...(text('note') ? { note: text('note')! } : {}) });
         if (started.status !== 'accepted') return fail(started.reason === 'no_editor' ? '运营部还没有编辑能接稿。'
           : started.reason === 'research_ticket_not_found' ? '这些不是实验室研究工单：' + (started.tickets ?? []).join('、') + '。用 idea-detail 看每轮的 ticket_key。'
+          : started.reason === 'operation_payload_conflict' ? '这条交代已绑定不同的稿件材料，没再开一篇。'
           : '这张稿子没能开出来。');
         const label = `按他${urls.length ? '发来的链接' : '要的实验室研究'}直接开写：${started.title}`;
-        performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
-        const basis = [urls.length ? `你这 ${started.links} 条链接` : '', research.length ? `实验室研究 ${research.join('、')} 的会话原文` : ''].filter(Boolean).join('和');
+        performed.push({ type: 'topics', projectId, label, status: 'done' });
+        const basis = [urls.length ? `你这 ${started.links} 条链接` : '', research.length ? '实验室研究 ' + research.join('、') + ' 的会话原文' : ''].filter(Boolean).join('和');
         return { ok: true, output: `开写了：《${started.title}》，用的就是${basis}；写完直接给你看，中间不再问你提纲或选题。稿件 id=${started.draftId}` };
       }
+      if (!project) return fail('用 --project 指明让哪个运营项目出题。');
       for (const url of urls) {
         operations.collectOwnerLink({ url, ...(text('title') ? { title: text('title')! } : {}), ...(text('text') ? { text: text('text')! } : {}) });
       }
