@@ -46,7 +46,7 @@ type Job = { owner_id: string; project_id: string; report_id: string; project_ve
   team_id:string|null; artifact_digest:string|null; artifact_exclusions:string|null; artifact_summary:string|null;
   cancel_requested_at:number|null; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null; detail:string|null;
   pending_notes:string|null; ticket_key:string|null; closed_by?:string|null; finished_at?:number|null;
-  worktree_removed_at?:number|null; worktree_kept?:string|null; worktree_checked_at?:number|null };
+  worktree_removed_at?:number|null; worktree_kept?:string|null; worktree_checked_at?:number|null; worktree_branch?:string|null };
 type TrackedEngineeringTurn = { session:SessionRecord; operationId:string; replayed?:string };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 const sessionRequest = z.discriminatedUnion('mode', [
@@ -1213,7 +1213,7 @@ export class EngineeringDelivery {
       'SELECT 1 FROM engineering_editorial_handoffs WHERE owner_id=? AND report_id=?').get(this.owner, job.report_id));
     const closed = () => Boolean(this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=?
       AND state IN ('done','cancelled')`).get(this.owner, job.report_id));
-    let result: { removed: boolean; reason?: string };
+    let result: { removed: boolean; reason?: string; branch?: string };
     if (shared) result = { removed: false, reason: '另一张单还在用' };
     else if (editorial) result = { removed: false, reason: '编辑部写稿还要用这份改动' };
     else {
@@ -1223,9 +1223,10 @@ export class EngineeringDelivery {
       } catch (error) { result = { removed: false, reason: String((error as Error).message ?? error).slice(0, 200) }; }
     }
     // A removed worktree is recorded whatever the ticket's state is now, so a reopen recreates it.
-    return this.db.prepare(`UPDATE engineering_delivery SET worktree_checked_at=?,worktree_removed_at=?,worktree_kept=?
-      WHERE owner_id=? AND report_id=? AND worktree_removed_at IS NULL`)
-      .run(this.now(), result.removed ? this.now() : null, result.removed ? null : result.reason ?? null, this.owner, job.report_id)
+    return this.db.prepare(`UPDATE engineering_delivery SET worktree_checked_at=?,worktree_removed_at=?,worktree_kept=?,
+      worktree_branch=coalesce(?,worktree_branch) WHERE owner_id=? AND report_id=? AND worktree_removed_at IS NULL`)
+      .run(this.now(), result.removed ? this.now() : null, result.removed ? null : result.reason ?? null,
+        result.removed ? result.branch ?? null : null, this.owner, job.report_id)
       .changes > 0;
   }
 
@@ -1286,7 +1287,7 @@ export class EngineeringDelivery {
         const removed = Boolean(job.worktree_removed_at);
         const base = removed ? (await freshDefaultBranch(canonicalRoot))?.commit ?? scope.baseCommit : scope.baseCommit;
         workspace = await prepareTicketWorkspace(canonicalRoot, job.ticket_key, base,
-          (job.attempt_count === 0 && !recovering) || removed, scope.branch);
+          (job.attempt_count === 0 && !recovering) || removed, (removed ? job.worktree_branch : null) ?? scope.branch);
         if (job.worktree !== workspace || removed) {
           this.db.prepare('UPDATE engineering_delivery SET worktree=?,worktree_removed_at=NULL,worktree_kept=NULL WHERE owner_id=? AND report_id=?')
             .run(workspace,this.owner,job.report_id);

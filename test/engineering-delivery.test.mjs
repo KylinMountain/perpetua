@@ -1628,3 +1628,33 @@ test('a project that is not a Git repository runs its tickets in the project dir
   assert.equal(job(state.storage, work.reportId).worktree, null);
   assert.equal(existsSync(join(repo, '.worktrees')), false);
 });
+
+test('a reopened ticket comes back on the branch its agent actually delivered on', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  const git = committedRepo(repo);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  const tree = join(realpathSync(repo), '.worktrees', work.ticketKey);
+  state.agent = async workspace => {
+    git(workspace, 'checkout', '-qb', 'actual-work');
+    await writeFile(join(workspace, 'notes.md'), 'delivered');
+    git(workspace, 'add', '-A');
+    git(workspace, 'commit', '-qm', 'notes');
+    git(workspace, 'push', '-q', 'origin', 'actual-work');
+    return '在 actual-work 分支上开了 PR。';
+  };
+  assert.equal(await delivery.next(), true);
+  assert.ok(delivery.close({ reportId: work.reportId }));
+  state.at += 61_000;
+  assert.equal(await delivery.cleanupWorktrees(), true);
+  assert.equal(existsSync(tree), false);
+  assert.equal(job(state.storage, work.reportId).worktree_branch, 'actual-work');
+
+  delivery.revise({ reportId: work.reportId, note: '再改一点' });
+  let seen;
+  state.agent = async workspace => {
+    seen = { branch: git(workspace, 'rev-parse', '--abbrev-ref', 'HEAD'), notes: await readFile(join(workspace, 'notes.md'), 'utf8') };
+    return '改好了。';
+  };
+  assert.equal(await delivery.next(), true);
+  assert.deepEqual(seen, { branch: 'actual-work', notes: 'delivered' });
+});
