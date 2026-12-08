@@ -22,7 +22,7 @@ import type { Voice } from './voice.js';
 import type { ImChannels } from './im-channels.js';
 import { scanSkills } from './skills.js';
 import { ownerTitleLimit } from './secretary.js';
-import { localDay, publishHostRequest, scheduleRequest, selfCheckedDraft, topicRequest } from './operations.js';
+import { catchUpTopicRequest, localDay, publishHostRequest, scheduleRequest, selfCheckedDraft, topicRequest } from './operations.js';
 import type { Operations } from './operations.js';
 
 const maxBodyBytes = 128 * 1024;
@@ -579,6 +579,12 @@ export function controlServer(governance: Governance, config: {
         if (data.day !== undefined) return json(response, 400, { error: 'topic_date_not_supported',
           message: '选题只读取过去 24 小时，请省略 day。' });
         const round = await operations().topicRound(data.projectId);
+        const status = { recorded: 200, duplicate: 200, denied: 409, busy: 409, unavailable: 404, empty: 404, unparsed: 502 }[round.status];
+        return json(response, status, round);
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/wechat-topics/catch-up') {
+        const data = catchUpTopicRequest.parse(await body(request));
+        const round = await operations().catchUpScheduledRound(data.projectId);
         const status = { recorded: 200, duplicate: 200, denied: 409, busy: 409, unavailable: 404, empty: 404, unparsed: 502 }[round.status];
         return json(response, status, round);
       }

@@ -2136,13 +2136,13 @@ const projectDeliveriesMs = 30_000;
 function loadProjectDeliveries(projectId) {
   const cached = projectDeliveries.get(projectId);
   if (cached && (cached.loading || Date.now() - cached.at < projectDeliveriesMs)) return;
-  const entry = { at: Date.now(), list: cached?.list ?? [], loading: true };
+  const entry = { at: Date.now(), list: cached?.list ?? [], work: cached?.work, loading: true };
   projectDeliveries.set(projectId, entry);
   const session = generation;
-  entry.sessions = cached?.sessions;
+  // The overview still shows what it has when either read fails; the next visit retries.
   Promise.allSettled([
     request('/v1/engineering?projectId=' + encodeURIComponent(projectId)).then(result => { entry.list = result.deliveries ?? []; }),
-    request('/v1/projects/' + encodeURIComponent(projectId) + '/sessions').then(result => { entry.sessions = result; }),
+    request('/v1/projects/' + encodeURIComponent(projectId) + '/sessions').then(result => { entry.work = result; }),
   ])
     .finally(() => { entry.loading = false; entry.at = Date.now(); if (session === generation && selectRoute().projectId === projectId) render(); });
 }
@@ -2230,17 +2230,22 @@ function loadTicket(key) {
   return entry;
 }
 
-const ticketEventLabels = { request: '老板说', start: '开始', handback: '交回', reopen: '重开', pull_request: 'PR', closed: '收尾' };
+const ticketEventLabels = { request: '老板说', start: '开始', handback: '交回', reopen: '重开', pull_request: 'PR',
+  closed: '收尾', status: '状态', note: '老板追加', keep_open: '先别收尾', backfill: '历史回填' };
+const ticketStatusLabels = { backlog: 'Backlog', todo: 'Todo', in_progress: 'In Progress', in_review: 'In Review',
+  done: 'Done', blocked: 'Blocked', cancelled: 'Cancelled' };
+const ticketActorLabels = { owner: '老板', secretary: '秘书', employee: '员工', system: '系统自动' };
+const ticketTransition = (from, to) => (from ? ticketStatusLabels[from] ?? from : '起始') + ' → ' +
+  (to ? ticketStatusLabels[to] ?? to : '未知');
 const ticketSessionLabels = { prepared: '待启动', busy: '运行中', running: '运行中', available: '空闲',
   done: '已结束', unknown: '待核对', interrupted: '已中断', failed: '失败', closed: '已关闭', unavailable: '不可用' };
-function sessionEntry(session, workspace) {
+function sessionEntry(session) {
   const item = entry(
     (agents[session.backend] || session.backend) + ' · ' + (ticketSessionLabels[session.state] || session.state),
     [session.ticketKey && '工单 ' + session.ticketKey,
-      '开始时间 ' + (session.startedAt == null ? '未记录' : date(session.startedAt))].filter(Boolean).join(' · '),
+      '开始 ' + (session.startedAt == null ? '未记录' : date(session.startedAt))].filter(Boolean).join(' · '),
   );
   item.append(node('p', session.cwd ? 'cwd ' + session.cwd : 'cwd 未记录', 'muted'));
-  if (workspace && session.cwd && workspace !== session.cwd) item.append(node('p', '原会话目录', 'muted'));
   if (session.nativeSessionId) item.append(node('p', '会话 ID ' + session.nativeSessionId, 'muted'));
   return item;
 }
@@ -2283,7 +2288,7 @@ function renderTicket(key) {
   const facts = node('p', undefined, 'article-meta');
   const line = (label, value) => { if (!value) return; const item = node('span'); item.append(node('small', label), value); facts.append(item); };
   line('分支', detail.branch ?? '');
-  line('工作区', detail.worktree ?? '');
+  line('工作区', detail.worktree ? detail.worktree + (detail.worktreeRemovedAt ? '（已清理）' : detail.worktreeKept ? '（保留：' + detail.worktreeKept + '）' : '') : '');
   line('PR', detail.pullRequests?.length ? pullLinks(detail.pullRequests) : '');
   const tool = detail.lastAttempt?.agent;
   line('工具', tool ? agents[tool] || tool : '');
@@ -2303,12 +2308,14 @@ function renderTicket(key) {
   const fresh = timeline.dataset.ticket !== key || timeline.childElementCount !== detail.events.length;
   timeline.dataset.ticket = key;
   timeline.replaceChildren(...detail.events.map(event => {
-    const item = node('li', undefined, 'ticket-event ' + event.kind);
+    const item = node('li', undefined, 'ticket-event ' + event.kind + (event.to ? ' to-' + event.to : ''));
     const head = node('p', undefined, 'ticket-event-head');
     const label = event.kind === 'start' || event.kind === 'handback'
       ? ticketEventLabels[event.kind] + ' · 第 ' + event.attempt + ' 轮' + (event.agent ? ' · ' + (agents[event.agent] || event.agent) : '')
-      : ticketEventLabels[event.kind];
+      : event.kind === 'status' ? '状态 · ' + ticketTransition(event.from, event.to) : ticketEventLabels[event.kind] ?? event.kind;
     head.append(node('strong', label), node('span', date(event.at), 'muted'));
+    if ((event.kind === 'start' || event.kind === 'handback') && event.from) head.append(node('span', ticketTransition(event.from, event.to), 'ticket-transition'));
+    if (event.actor) head.append(node('span', ticketActorLabels[event.actor] ?? event.actor, 'muted'));
     if (event.kind === 'start' && event.finishedAt) head.append(node('span', '用时 ' + duration(event.finishedAt - event.at), 'muted'));
     item.append(head);
     if (event.kind === 'handback') {
@@ -2318,7 +2325,19 @@ function renderTicket(key) {
       const own = marker >= 0 ? text.slice(marker + '下面是 agent 的说明。'.length) : text;
       const first = own.split('\n').find(row => row.trim()) ?? text.split('\n').find(row => row.trim()) ?? '';
       item.append(node('p', headline(first, 120)));
+      if (event.to === 'blocked' && event.reason) item.append(node('p', '为什么：' + humanize(event.reason), 'project-stuck'));
       if (text.trim() !== first.trim()) { const more = node('details'); more.append(node('summary', '完整说明'), node('pre', text, 'evidence-text')); item.append(more); }
+    } else if (event.kind === 'status') {
+      if (event.historyMissing) item.append(node('p', '历史缺失：这张单早期的状态没有留下完整记录。', 'muted'));
+      // The first line says what happened; anything after it is his own words (a revision note) and is shown in full.
+      const [summary, ...words] = String(event.text || '').split('\n');
+      if (summary.trim()) item.append(node('p', (event.to === 'blocked' ? '为什么：' : '') + humanize(summary),
+        event.to === 'blocked' ? 'project-stuck' : undefined));
+      if (words.join('\n').trim()) item.append(node('blockquote', words.join('\n').trim()));
+    } else if (event.kind === 'backfill') {
+      item.append(node('p', event.historyMissing ? headline(humanize(event.text), 400) : '按现有记录回填。', 'muted'));
+    } else if (event.kind === 'note' || event.kind === 'keep_open') {
+      item.append(event.kind === 'note' ? node('blockquote', event.text) : node('p', event.text || ''));
     } else if (event.text) item.append(event.kind === 'request' ? node('blockquote', event.text) : node('p', event.text));
     return item;
   }));
@@ -2326,7 +2345,7 @@ function renderTicket(key) {
 
   const sessions = byId('ticket-sessions');
   const records = detail.sessions ?? [];
-  sessions.replaceChildren(...(records.length ? records.map(session => sessionEntry(session)) : [node('p', '还没有会话', 'muted')]));
+  sessions.replaceChildren(...(records.length ? records.map(sessionEntry) : [node('p', '还没有会话', 'muted')]));
 
   const prefix = ticketPrefix(key, detail.title);
   const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith('关于工单 ' + key)).slice(-3);
@@ -2450,8 +2469,7 @@ function renderProject(projectId) {
   byId('project-talk').hidden = false;
   const sessionAt = lastSessionAt(found), tier = projectTier(project, delivery, sessionAt, Date.now());
   fact('状态', project.departmentStatus?.stoppedAt != null ? '已停止' : tier ? tierLabels[tier] : '安静');
-  const sessionIndex = projectDeliveries.get(projectId)?.sessions;
-  fact('统一工作区', sessionIndex?.workspace ?? project.workspace ?? '');
+  fact('目录', found?.workspace ?? project.workspace ?? '');
   fact('上次会话', sessionAt != null ? date(sessionAt) : '');
   renderProjectTickets(facts);
 
@@ -2465,34 +2483,49 @@ function renderProject(projectId) {
 
   const sessions = byId('project-sessions');
   const wasOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('.project-other-sessions[open]'));
-  const oldPathsOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('.project-legacy-folders[open]'));
+  const ticketsOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('.project-ticket-sessions[open]'));
+  const worktreesOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('.project-worktrees[open]'));
   sessions.dataset.project = projectId;
-  const indexed = sessionIndex?.sessions ?? [];
-  const items = indexed.map(session => sessionEntry(session, sessionIndex.workspace));
-  const indexedIds = new Set(indexed.map(session => session.backend + ':' + session.nativeSessionId));
-  const discovered = (found?.sessions ?? []).filter(session => !indexedIds.has(session.tool + ':' + session.sessionId));
-  if (discovered.length) {
+  const next = continuationButton(found);
+  const items = [node('p', found ? continuationText(found.continuation) : '还没有会话', 'muted')];
+  if (next) items.push(next);
+  // The session to continue is above; the others fold away, newest first.
+  const current = found?.continuation?.mode === 'resume' ? found.continuation.sessionId : null;
+  const others = (found?.sessions ?? []).filter(session => session.sessionId !== current);
+  if (others.length) {
     const more = node('details', undefined, 'project-other-sessions');
     more.open = wasOpen;
-    more.append(node('summary', '扫描发现的会话（' + discovered.length + '）'));
-    for (const session of discovered) {
-      const row = entry((session.title || '未命名') + ' · ' + agents[session.tool],
-        '状态未记录 · 最近活动 ' + date(session.lastActiveAt));
-      if (session.path) row.append(node('p', 'cwd ' + session.path, 'muted'));
-      const open = session.path === sessionIndex?.workspace && continuationButton(found, session);
+    more.append(node('summary', '其他会话（' + others.length + '）'));
+    for (const session of others.slice(0, 20)) {
+      const row = node('div', undefined, 'session-row');
+      row.append(node('span', (session.title || '未命名') + ' · ' + agents[session.tool] + ' · ' + date(session.lastActiveAt)));
+      const open = continuationButton(found, session);
       if (open) { open.classList.add('small'); open.textContent = '续接'; row.append(open); }
       more.append(row);
     }
     items.push(more);
   }
-  if (sessionIndex?.legacyDirectories?.length) {
-    const more = node('details', undefined, 'project-legacy-folders');
-    more.open = oldPathsOpen;
-    more.append(node('summary', '保留的目录（' + sessionIndex.legacyDirectories.length + '）'));
-    for (const path of sessionIndex.legacyDirectories) more.append(node('p', path));
+  // Sessions the tickets ran, each in its ticket's worktree, and the worktrees still on disk.
+  const work = projectDeliveries.get(projectId)?.work;
+  if (work?.sessions?.length) {
+    const more = node('details', undefined, 'project-ticket-sessions');
+    more.open = ticketsOpen;
+    more.append(node('summary', '工单会话（' + work.sessions.length + '）'));
+    for (const session of work.sessions.slice(0, 50)) more.append(sessionEntry(session));
     items.push(more);
   }
-  if (!items.length) items.push(node('p', projectDeliveries.get(projectId)?.loading ? '正在读取会话…' : '还没有会话', 'muted'));
+  if (work?.worktrees?.length) {
+    const more = node('details', undefined, 'project-worktrees');
+    more.open = worktreesOpen;
+    more.append(node('summary', '工单 worktree（' + work.worktrees.length + '）'));
+    for (const tree of work.worktrees) {
+      const state = tree.status === 'in_use' ? '在用' : '保留' + (tree.reason ? ' · ' + tree.reason : '');
+      const item = entry((tree.ticketKey ?? '旧单') + ' · ' + state, '');
+      item.append(node('p', tree.path, 'muted'));
+      more.append(item);
+    }
+    items.push(more);
+  }
   sessions.replaceChildren(...items);
 
   const prefix = projectPrefix(title, projectId);

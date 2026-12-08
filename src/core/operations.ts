@@ -82,6 +82,7 @@ const topicWindowMs = 24 * 60 * 60_000;
 // A careful review reads the draft, its sources and notes, then checks every paragraph; a slow model run can take well over ten minutes.
 const reviewTimeoutMs = 30 * 60_000;
 const writerTimeoutMs = 60 * 60_000;
+const scheduledRetryMs = 10 * 60_000;
 const checkIntervalMs = 5_000;
 // How long a topic round that could not run (no agent, department busy) waits before the daemon tries it again.
 const retryRequestMs = 60_000;
@@ -94,6 +95,7 @@ export const signalBatch = z.strictObject({ signals: z.array(signalInput).min(1)
 export const scheduleRequest = z.strictObject({ projectId: id, time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable() });
 export const publishHostRequest = z.strictObject({ projectId: id, host: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/).nullable() });
 export const topicRequest = z.strictObject({ projectId: id, day: day.optional() });
+export const catchUpTopicRequest = z.strictObject({ projectId: id });
 
 export function localDay(timestamp: number, timeZone: string) {
   return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(timestamp));
@@ -239,6 +241,8 @@ export class Operations {
   readonly followup: ArticleFollowup;
   private roundBusy = false;
   private checkedAt = 0;
+  /** When a scheduled round ran but produced no usable result, wait before asking the agent again. */
+  private scheduledRetryAt = new Map<string, number>();
   private requestsCheckedAt = 0;
   private retryReceiptReportAt = 0;
   private draftBusy = false;
@@ -353,7 +357,7 @@ export class Operations {
       const sourceProject=this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?').get(this.ownerId,source.project_id);
       if (!sourceProject || !source.artifact_digest) return false;
       const sourceScope=JSON.parse(String(source.goal));
-      try { if (engineeringArtifactDigestSync(this.projectPath(String(source.project_id), String(JSON.parse(String(source.checkout ?? 'null'))?.workspace ?? source.worktree ?? sourceScope.checkout ?? sourceProject.workspace)),JSON.parse(String(source.artifact_exclusions ?? '[]'))) !== source.artifact_digest) return false; }
+      try { if (engineeringArtifactDigestSync(this.projectPath(String(source.project_id), String(source.worktree ?? sourceScope.checkout ?? sourceProject.workspace)),JSON.parse(String(source.artifact_exclusions ?? '[]'))) !== source.artifact_digest) return false; }
       catch { return false; }
       const scope = JSON.parse(String(source.goal));
       const planned = scope.editorial?.projectId === projectId && scope.editorial.employeeId === editor.employeeId;
@@ -413,12 +417,12 @@ export class Operations {
 
   private async currentSource(draftId:string) {
     if (!this.currentMaterial(draftId)) return false;
-    const row=this.db.prepare(`SELECT h.source_digest,j.project_id AS source_project_id,j.worktree,j.checkout,j.goal,j.artifact_exclusions,p.workspace FROM engineering_editorial_handoffs h
+    const row=this.db.prepare(`SELECT h.source_digest,j.project_id AS source_project_id,j.worktree,j.goal,j.artifact_exclusions,p.workspace FROM engineering_editorial_handoffs h
       JOIN engineering_delivery j ON j.owner_id=h.owner_id AND j.report_id=h.report_id
       JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE h.owner_id=? AND h.draft_id=?`).get(this.ownerId,draftId);
     if (!row) return true;
     let workspace: string;
-    try { workspace=this.projectPath(String(row.source_project_id), String(JSON.parse(String(row.checkout ?? 'null'))?.workspace ?? row.worktree ?? JSON.parse(String(row.goal)).checkout ?? row.workspace)); }
+    try { workspace=this.projectPath(String(row.source_project_id), String(row.worktree ?? JSON.parse(String(row.goal)).checkout ?? row.workspace)); }
     catch { return false; }
     const actual=await engineeringArtifactDigest(workspace,undefined,JSON.parse(String(row.artifact_exclusions ?? '[]'))).catch(()=>null);
     if (actual === row.source_digest) return true;
@@ -1490,6 +1494,29 @@ export class Operations {
     }
   }
 
+  /** Runs today's scheduled round on demand. The Owner uses it after a day's round was missed or
+   * wrongly skipped; it keeps the scheduled batch identity, so the normal timer cannot add a second
+   * copy of the same day. */
+  async catchUpScheduledRound(projectId: string, signal?: AbortSignal) {
+    const scheduled = this.db.prepare(`SELECT 1 FROM operations_schedules
+      WHERE owner_id=? AND project_id=? AND job='wechat_topics'`).get(this.ownerId, projectId);
+    if (!scheduled) return { status: 'denied' as const, reason: 'schedule_not_found' };
+    if (!this.projectEligible(projectId)) return { status: 'denied' as const, reason: 'project_not_eligible' };
+    const today = localDay(this.now(), this.timeZone());
+    const result = await this.runTopicRound(projectId, signal, today);
+    this.markScheduledRun(projectId, today, result.status);
+    return result;
+  }
+
+  /** A local day is marked as run only after its scheduled round was recorded for that day (or was already
+   * recorded before a restart). An empty window, a busy or unavailable department, and a failed agent all
+   * leave the day owed, so no restart or later reading can be mistaken for "today already ran". */
+  private markScheduledRun(projectId: string, day: string, status: string) {
+    if (status !== 'recorded' && status !== 'duplicate') return;
+    this.db.prepare("UPDATE operations_schedules SET last_run_day=? WHERE owner_id=? AND project_id=? AND job='wechat_topics'")
+      .run(day, this.ownerId, projectId);
+  }
+
   async runDueRounds(signal?: AbortSignal): Promise<boolean> {
     const now = this.now();
     if (now - this.checkedAt < checkIntervalMs) return false;
@@ -1499,16 +1526,29 @@ export class Operations {
     const timeZone = this.timeZone();
     const today = localDay(now, timeZone);
     const minute = localMinute(now, timeZone);
+    // A restart before the scheduled minute must not run today's round: the configured minute is the
+    // earliest local time it may start. After that minute a service that was down catches the day up.
+    // Both sides use the Owner's local time zone, and last_run_day is the local day of the last completed
+    // scheduled round, not of a request that happened to run earlier.
     const due = this.db.prepare(`SELECT project_id FROM operations_schedules WHERE owner_id=? AND job='wechat_topics'
       AND minute<=? AND (last_run_day IS NULL OR last_run_day<>?)`).all(this.ownerId, minute, today);
     let ran = false;
     for (const row of due) {
       const projectId = String(row.project_id);
+      if (now < (this.scheduledRetryAt.get(projectId) ?? 0)) continue;
       const result = await this.runTopicRound(projectId, signal, today);
+      // Busy or unavailable: nothing ran, try again on the next tick.
       if (result.status === 'busy' || result.status === 'unavailable') continue;
-      this.db.prepare("UPDATE operations_schedules SET last_run_day=? WHERE owner_id=? AND project_id=? AND job='wechat_topics'")
-        .run(today, this.ownerId, projectId);
       ran = true;
+      if (result.status === 'recorded' || result.status === 'duplicate' || result.status === 'empty') {
+        // An empty window cost no agent call; a reading that arrives later today can still fill the round.
+        this.scheduledRetryAt.delete(projectId);
+        this.markScheduledRun(projectId, today, result.status);
+        continue;
+      }
+      // Anything else (no usable result, a report that was denied) may have cost an agent call and left
+      // the day owed. Ask again later instead of every five seconds or marking the day as done.
+      this.scheduledRetryAt.set(projectId, now + scheduledRetryMs);
     }
     return ran;
   }
@@ -1713,11 +1753,11 @@ export class Operations {
         const material = { projectId: job.project_id, draftId: job.draft_id, revision: job.revision, employee: editor,
           topic, source: editorial ? JSON.parse(editorial.material) : null, priorReview: previous?.result_json ?? null };
         // The writer starts in the project folder, like every call of the project; its article lives in its own subfolder.
-        const root = this.config.workspaces?.projectDirectory(job.project_id).path;
+        const root = this.config.workspaces?.projectFolder(job.project_id)?.path;
         // A writer turn already started keeps its own folder, so its saved receipt can be replayed.
         const earlier = this.config.workspaces?.sessionForOperation(operationId);
-        const cwd = earlier?.uses.some(use => use.operationId === operationId && use.state !== 'prepared') ? this.projectPath(job.project_id, earlier.cwd)
-          : root ?? job.directory;
+        const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
+          : root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
         const place = cwd === job.directory ? '' : '本篇的工作目录是 ' + relative(cwd, job.directory) + '/（绝对路径 ' + job.directory
           + '）。下文说的“当前目录”都指这个目录，所有产物只写在里面。\n\n';
         const text = await preservedAgentCall({ registry: this.config.workspaces,

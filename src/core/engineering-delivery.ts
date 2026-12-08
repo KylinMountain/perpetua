@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { relative as relativePath, resolve, sep } from 'node:path';
+import { join, relative as relativePath, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -13,13 +13,15 @@ import { ticketBoard } from './ticket-board.js';
 import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
-import { worktreeBase, verifyWorktree, engineeringArtifact } from './engineering-worktree.js';
+import { worktreeBase, prepareWorktree, prepareTicketWorkspace, removeTicketWorktree, ticketWorktreeDirectory, ticketWorktreePath,
+  engineeringArtifact, defaultBranch, linkedCheckout } from './engineering-worktree.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace-registry.js';
 import { continuation, type Continuation, type DiscoveredWorkspace } from './project-discovery.js';
 import { engineeringContext, engineeringArtifactDigest, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
 import { engineeringIssueStatus } from './issue-status.js';
+import { TicketTimeline, ticketStatusOf, type TicketActor } from './ticket-timeline.js';
 
 // 研发部 hands a goal to the Owner's chosen agent, which works in the project itself and manages its own branches and
 // commits. Work moves through a status, not a check: queued → running → in_review (the agent's own account is back
@@ -33,6 +35,7 @@ const editorialInput = z.strictObject({ projectId:id, employeeId:id.optional(), 
 export const engineeringScope = z.object({ projectId: id, goal: z.string().trim().min(1).max(4000), employeeId: id.optional(), teamId:id.optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional(), baseCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
   branch: z.string().regex(/^(?:perpetua\/[a-z0-9-]{1,80}|[A-Z]{2,5}-\d{5,}(?:-[a-z0-9-]{1,40})?)$/).optional(),
   checkout: z.string().startsWith('/').max(4096).optional(),
+  ticketWorkspace: z.literal(true).optional(),
   editorial: editorialInput.optional(),
 });
 type Scope = z.infer<typeof engineeringScope>;
@@ -42,7 +45,8 @@ type Job = { owner_id: string; project_id: string; report_id: string; project_ve
   employee_snapshot: string | null; editor_snapshot: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null;
   team_id:string|null; artifact_digest:string|null; artifact_exclusions:string|null; artifact_summary:string|null;
   cancel_requested_at:number|null; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null; detail:string|null;
-  pending_notes:string|null; ticket_key:string|null; closed_by?:string|null; finished_at?:number|null };
+  pending_notes:string|null; ticket_key:string|null; closed_by?:string|null; finished_at?:number|null;
+  worktree_removed_at?:number|null; worktree_kept?:string|null; worktree_checked_at?:number|null };
 type TrackedEngineeringTurn = { session:SessionRecord; operationId:string; replayed?:string };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 const sessionRequest = z.discriminatedUnion('mode', [
@@ -55,7 +59,12 @@ export const dispatchInput = z.strictObject({ projectId: id, goal: z.string().tr
   /** Backlog: record the work without starting an agent; start() moves it to Todo later. */
   backlog:z.boolean().optional() });
 export type EngineeringDispatchInput = z.input<typeof dispatchInput>;
+/** A kept worktree is looked at again after this long: the work may have been committed and pushed since. */
+const worktreeRecheckMs = 10 * 60_000;
 const agentNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
+const slug = (text: string) => { const ascii = text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  return ascii ? '-' + ascii : ''; };
+
 // The secretary names a session it saw in its context. If that session has since gone, a new one starts with the
 // project context instead of silently continuing somewhere else.
 function requestedSelection(request: z.infer<typeof sessionRequest>, sessions: DiscoveredWorkspace['sessions']): Continuation {
@@ -143,17 +152,13 @@ export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revis
 - 合不合并由老板决定：老板的话里明确说可以合并（合哪个 PR）才合并，只合他说的；没说就不要合并。不要发布。`
     : '- 不要推送，不要发布，不要开 PR。';
   const prReport = opensPr ? '、开了哪些 PR（链接）' : '';
-  const previousDirectory = context?.previousAttempt?.cwd;
-  const resumeWhere = previousDirectory && previousDirectory !== context?.project.workspace
-    ? '在项目统一工作区继续。上一轮目录保留在 ' + previousDirectory + '。先核对原分支和交付，保留旧目录的未提交改动。'
-    : '在项目统一工作区继续。先核对原分支，保留其他工单和老板的未提交改动。';
   if (revision) return `你是研发部。${revisionOpening[revision.from ?? ''] ?? '老板看了你上一轮交回的结果，要接着改。'}
 
 原来的目标：${scope.goal}
 
 老板的话：${revision.note}
 ${later}
-- ${resumeWhere}${keyRule}
+- 在原来的工作区和分支上接着改，不要从头再来。${keyRule}
 ${pushRule}
 - 最后说清楚：这次改了什么、改了哪些地方、改动在哪个分支或提交上${prReport}、怎么看效果，以及没做完或拿不准的地方。
 ${statusRule}
@@ -162,7 +167,7 @@ ${revision.previous ? '\n## 你上一轮交回的说明\n' + revision.previous +
 
 目标：${scope.goal}
 ${later}
-- 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。先核对当前分支与未提交改动，保留其他工单和老板留下的文件。${keyRule}
+- 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。${keyRule}
 ${pushRule}
 - 最后说清楚：做了什么、改了哪些地方、改动在哪个分支或提交上${prReport}、怎么跑起来看效果，以及没做完或拿不准的地方。
 ${statusRule}
@@ -240,6 +245,7 @@ export const runDeliveryAgent: AgentRun = async (agent, workspace, prompt, signa
 export class EngineeringDelivery {
   readonly team: EmployeeTeam;
   readonly tickets: TicketIndex;
+  readonly timeline: TicketTimeline;
   private active = new Map<string, Job>();
   private controllers = new Map<string, AbortController>();
 
@@ -250,13 +256,14 @@ export class EngineeringDelivery {
     this.team = new EmployeeTeam(db, owner, this.now);
     this.team.initializeDefaults();
     this.tickets = new TicketIndex(db, owner, this.now);
-    this.governance.departmentTransaction(() => this.backfillTickets());
+    this.timeline = new TicketTimeline(db, owner, this.now);
+    this.governance.departmentTransaction(() => { this.backfillTickets(); this.timeline.backfill(); });
     db.prepare("UPDATE engineering_delivery SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
     db.prepare("UPDATE engineering_delivery_attempts SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
   }
 
   // The secretary hands over work it understood from the Owner's words. It starts at once, in the session the secretary
-  // explicitly picked or in a new session in the project directory. The result comes back as a department report.
+  // explicitly picked or in an isolated ticket workspace. The result comes back as a department report.
   async dispatch(raw: unknown) {
     const input = dispatchInput.parse(raw);
     const requestDigest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
@@ -286,7 +293,7 @@ export class EngineeringDelivery {
       if (reviewer.status !== 'resolved') return reviewer;
       editorial = { ...editorial,employeeId:editor.employeeId,teamId:editor.teamId,reviewerEmployeeId:reviewer.employeeId };
     }
-    const requested = await this.projectSessionRequest(input.session, String(project.workspace));
+    const place = await this.placement(input,String(project.workspace));
     return this.governance.departmentTransaction(() => {
       const repeated = duplicate();
       if (repeated) return repeated;
@@ -307,12 +314,21 @@ export class EngineeringDelivery {
           leadEmployeeId:String(existing.employee_id),teamId:existing.team_id as string|null };
       }
       const reportId = 'work-' + randomUUID();
+      // The worktree branch starts with the ticket key, so the PR made from it links back to the ticket.
+      const branch = place.base ? this.tickets.nextKey(input.projectId) + slug(input.goal) : undefined;
       const scope:Scope = { projectId:input.projectId,goal:input.goal,employeeId:assignee.employeeId,teamId:assignee.teamId,
         editorial,correlationId:input.correlationId,parentRequestId:input.parentRequestId,
-        parentExplorationId:input.parentExplorationId };
-      const tool = requested.tool ? agentNames[requested.tool] : '默认 Agent';
-      const where = '在项目工作区' + (requested.mode === 'resume'
-        ? '续接 ' + tool + ' 会话 ' + requested.sessionId : '新开 ' + tool + ' 会话');
+        parentExplorationId:input.parentExplorationId,
+        ...(place.base ? { baseCommit:place.base,branch } : {}),...(place.checkout ? { checkout:place.checkout } : {}),
+        ...(place.ticketWorkspace ? { ticketWorkspace:true } : {}) };
+      const requested = place.ticketWorkspace && input.session.mode === 'resume' ? { mode:'new' as const,tool:input.session.tool } : input.session;
+      const tool = (kind?:string) => kind ? agentNames[kind] ?? kind : '默认 Agent';
+      const where = place.checkout
+        ? place.why + '，续接 ' + tool(requested.tool) + ' 会话 ' + (requested.mode === 'resume' ? requested.sessionId : '')
+        : place.base
+        ? place.why + '，从 ' + place.from + ' 开独立工作区，分支 ' + branch + '，新开 ' + tool(requested.tool) + ' 会话'
+        : place.why + (place.ticketWorkspace ? '，在工单工作区里' : '，在项目目录里') + (requested.mode === 'resume'
+          ? '续接 ' + tool(requested.tool) + ' 会话 ' + requested.sessionId : '新开 ' + tool(requested.tool) + ' 会话');
       const recorded = this.governance.reportFromDepartment(this.owner,{ reportId,projectId:input.projectId,department:'engineering',kind:'accepted',
         factKey:reportId,causationId:input.correlationId ?? reportId,evidenceRefs:[reportId],createdAt:this.now(),urgency:'digest',
         summary:(input.backlog ? '记下「' + input.goal + '」，先放着，不开工。' : assignee.employee.name + '接单「' + input.goal + '」。' + where + '。').slice(0,1000) });
@@ -324,7 +340,9 @@ export class EngineeringDelivery {
           JSON.stringify(requested),requested.tool ?? null,assignee.employeeId,JSON.stringify(this.employeeSnapshot(assignee.employeeId,input.projectId)),
           JSON.stringify(this.editorSnapshot(scope)),assignee.teamId ?? null,input.operationId ?? null,requestDigest,input.correlationId ?? reportId,input.parentRequestId ?? null);
       const ticketKey = this.openTicket(reportId, input.projectId, input.goal);
-      return { status:'queued' as const,state:input.backlog ? 'backlog' as const : 'queued' as const,reportId,ticketKey,where,branch:null,leadEmployeeId:assignee.employeeId,
+      this.timeline.record({ ticketKey, kind:'status', from:null, to:input.backlog ? 'backlog' : 'todo', actor:'secretary',
+        reason:'开单：' + input.goal, reportId, dedupeKey:'open:' + reportId });
+      return { status:'queued' as const,state:input.backlog ? 'backlog' as const : 'queued' as const,reportId,ticketKey,where,branch:branch ?? null,leadEmployeeId:assignee.employeeId,
         teamId:assignee.teamId ?? null };
     });
   }
@@ -366,20 +384,36 @@ export class EngineeringDelivery {
       && Number(run.amount)>=prototype.maxUnits);
   }
 
-  private async projectSessionRequest(request: z.infer<typeof sessionRequest>, root: string): Promise<z.infer<typeof sessionRequest>> {
-    if (request.mode === 'new') return request;
-    const sessions = (await this.config.discover?.() ?? []).find(item => isProjectDirectory(item.workspace,root))?.sessions ?? [];
-    const picked = sessions.find(item => item.tool === request.tool && item.sessionId === request.sessionId);
-    return isProjectDirectory(picked?.path, root) ? request : { mode:'new',tool:request.tool };
+  private async placement(input: z.infer<typeof dispatchInput>, root: string):
+    Promise<{ base?: string; from?: string; checkout?: string; ticketWorkspace?: true; why: string }> {
+    if (input.workspace === 'main') return { why: '按要求用主目录' };
+    const top = await worktreeBase(root);
+    if (input.workspace === 'auto' && input.session.mode === 'resume') {
+      const { tool, sessionId } = input.session;
+      const sessions = (await this.config.discover?.() ?? []).find(item => resolve(item.workspace) === resolve(root))?.sessions ?? [];
+      const picked = sessions.find(item => item.tool === tool && item.sessionId === sessionId);
+      if (picked) {
+        const checkout = top ? await linkedCheckout(root, picked.path) : undefined;
+        const managed = sessionDirectory(picked.path, join(root, ticketWorktreeDirectory));
+        if (checkout && !managed) return { checkout, why: '这件事接着会话 ' + sessionId + ' 做，它在独立工作区 ' + checkout + ' 里，就在那里接着做' };
+        if (!checkout && !managed && sessionDirectory(picked.path, root)) return { why: '这件事接着会话 ' + sessionId + ' 做，它就在主目录里' };
+      }
+    }
+    // Without Git there is nothing to branch from: the work runs in the project directory, one ticket at a time.
+    if (!top) return { why: '项目目录不是 Git 仓库根目录，在主目录排队做' };
+    const start = await defaultBranch(root);
+    return { ticketWorkspace:true, base:start?.commit ?? top, from:start?.name ?? '当前提交', why:'按工单在项目的 ' + ticketWorktreeDirectory + '/ 下开 worktree' };
   }
 
   async setup(raw: unknown) {
     const scope = engineeringScope.parse(raw);
     delete scope.baseCommit;
+    delete scope.ticketWorkspace;
     if (scope.employeeId) {
       const project = this.db.prepare("SELECT workspace FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner,scope.projectId);
       if (!project) return false;
       scope.baseCommit = await worktreeBase(String(project.workspace));
+      if (scope.baseCommit) scope.ticketWorkspace = true;
     }
     return this.governance.departmentTransaction(() => {
       if (!this.db.prepare("SELECT 1 FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner, scope.projectId)) return false;
@@ -451,7 +485,9 @@ export class EngineeringDelivery {
       VALUES (?,?,?,0,?,'offered',?,?,?,?,?,?)`).run(this.owner,report,project,JSON.stringify(spec),engineer.employeeId,
         JSON.stringify(this.employeeSnapshot(engineer.employeeId,project)),JSON.stringify(this.editorSnapshot(spec)),
         engineer.teamId ?? null,spec.correlationId ?? report,spec.parentRequestId ?? null);
-    this.openTicket(report, project, spec.goal);
+    const key = this.openTicket(report, project, spec.goal);
+    this.timeline.record({ ticketKey:key, kind:'status', from:null, to:'backlog', actor:'secretary',
+      reason:'等你批准：' + spec.goal, reportId:report, dedupeKey:'offer:' + report });
   }
 
   /** Every piece of engineering work is one ticket; its key replaces the record id in sessions and replies. */
@@ -511,7 +547,7 @@ export class EngineeringDelivery {
         ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
         AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner, job.project_id);
       if (!current || !this.compatibleVersion(job,version,Number(current.version))) {
-        this.finish(job, 'blocked', '研发批准尚未开始执行，但项目版本或部门已变化；请重新确认。');
+        this.finish(job, 'blocked', '研发批准尚未开始执行，但项目版本或部门已变化；请重新确认。', 'system');
         return false;
       }
       if (!scope.baseCommit) this.db.prepare('INSERT INTO engineering_scopes VALUES (?,?,?) ON CONFLICT(owner_id,project_id) DO UPDATE SET spec=excluded.spec')
@@ -520,6 +556,8 @@ export class EngineeringDelivery {
       const editor = job.editor_snapshot ?? JSON.stringify(this.editorSnapshot(scope));
       this.db.prepare(`UPDATE engineering_delivery SET state='queued',project_version=?,employee_snapshot=?,editor_snapshot=?
         WHERE owner_id=? AND report_id=? AND state='offered'`).run(version,employee,editor,this.owner,report);
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'queued', actor: 'owner',
+        reason: '批准开工', reportId: job.report_id, attempt: job.attempt, dedupeKey: 'authorize:' + job.report_id });
       return true;
     });
   }
@@ -548,18 +586,23 @@ export class EngineeringDelivery {
 
   // A lab prototype reports straight back to the laboratory: its success is done, and anything else is a failure the
   // laboratory can see (blocked), never "waiting for the 老板".
-  private finish(job: Job, state: 'in_review' | 'done' | 'blocked' | 'unknown_start', detail: string) {
+  private finish(job: Job, state: 'in_review' | 'done' | 'blocked' | 'unknown_start', detail: string,
+    actor: TicketActor = 'employee') {
     const employee = job.employee_id && this.team.employee(job.employee_id);
     const summary = employee ? employee.name + ' · ' + detail : detail;
     this.governance.departmentTransaction(() => {
       if (!this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?
         AND state IN ('offered','queued','running','interrupted','awaiting_worker','awaiting_resource')`).get(this.owner, job.report_id, job.attempt)) return;
+      const before = this.db.prepare('SELECT state FROM engineering_delivery WHERE owner_id=? AND report_id=?')
+        .get(this.owner, job.report_id) as { state: string } | undefined;
       this.governance.reportFromDepartment(this.owner, { reportId: receiptId(state === 'unknown_start' ? 'unknown-start' : 'delivery', job), projectId: job.project_id,
         department: 'engineering', kind: state === 'in_review' ? 'review' : state === 'done' ? 'result' : 'blocked', factKey: 'delivery-' + job.report_id,
         causationId: job.report_id, urgency: 'digest', evidenceRefs: [job.report_id], summary: headline(summary), createdAt: this.now() });
       this.db.prepare('UPDATE engineering_delivery SET retry_at=NULL,wait_reason=NULL,state=?,finished_at=?,detail=? WHERE owner_id=? AND report_id=?')
         .run(state, this.now(), summary, this.owner, job.report_id);
       if (!job.attempt_count && state !== 'unknown_start') this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1 WHERE owner_id=? AND report_id=?').run(this.owner,job.report_id);
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: before?.state ?? job.state, to: state, actor,
+        reason: summary, reportId: job.report_id, attempt: job.attempt });
     });
   }
 
@@ -573,6 +616,8 @@ export class EngineeringDelivery {
     if (confirmed) {
       const job=this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?')
         .get(this.owner,reportId,attempt) as Job|undefined;
+      if (job?.ticket_key && job.state === 'cancelled') this.timeline.record({ ticketKey: job.ticket_key, from: 'draining',
+        to: 'cancelled', actor: 'owner', reason: '取消完成', reportId: job.report_id, attempt: job.attempt });
       if (job) this.reconcileStoppedSessions(job,true);
     }
     return confirmed;
@@ -595,17 +640,18 @@ export class EngineeringDelivery {
       // He says it is fine, so words still waiting for a next attempt are settled too.
       this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,pending_notes=NULL,
         relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=?`).run(this.now(), this.now(), this.owner, reportId);
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'done', actor: 'owner',
+        reason: '老板看过，完成。', reportId: job.report_id, attempt: job.attempt });
       return true;
     });
   }
 
   // The Owner wants changes or adds to the work. Finished work (waiting for a look, blocked, or done and reopened) runs
-  // again in the project workspace, with his words in the prompt. Work that
+  // again as its next attempt, in the same workspace, branch and agent session, with his words in the prompt. Work that
   // is queued or still running keeps his words: a queued attempt takes them when it starts, and a running one goes on
   // with them as soon as it hands back. There is no limit and nothing happens without his asking.
   revise(raw: unknown) {
-    const { reportId: given, note, tool } = z.strictObject({ reportId: id, note: z.string().trim().min(1).max(4000),
-      tool:z.enum(agentKinds).optional() }).parse(raw);
+    const { reportId: given, note } = z.strictObject({ reportId: id, note: z.string().trim().min(1).max(4000) }).parse(raw);
     const reportId = this.recordId(given);
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
@@ -617,14 +663,18 @@ export class EngineeringDelivery {
       if (finished && !this.controllers.has(reportId)) {
         const name = this.team.employee(job.employee_id!)?.name ?? '研发部';
         const result = this.requeue(job, [...pending, note].join('\n\n'),
-          `${name}按老板的话${job.state === 'done' ? '重开' : '接着做'}「${scope.goal}」。`,job.state,tool);
+          `${name}按老板的话${job.state === 'done' ? '重开' : '接着做'}「${scope.goal}」。`);
         if (result) this.setPendingNotes(reportId, []);
         if (result && job.state === 'done' && job.ticket_key) this.tickets.nextGeneration(job.ticket_key);
         return result;
       }
-      if (!tool && (finished || ['offered','queued','running','interrupted','awaiting_worker','awaiting_resource'].includes(job.state))) {
+      if (finished || ['offered','queued','running','interrupted','awaiting_worker','awaiting_resource'].includes(job.state)) {
         if (pending.length >= maxPendingNotes) return false;
-        if (pending.at(-1) !== note) this.setPendingNotes(reportId, [...pending, note]);
+        if (pending.at(-1) !== note) {
+          this.setPendingNotes(reportId, [...pending, note]);
+          if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, kind: 'note', from: job.state, to: job.state,
+            actor: 'owner', reason: note, reportId, attempt: job.attempt });
+        }
         return { status: 'pending' as const, reportId, attempt: job.attempt };
       }
       return false;
@@ -725,11 +775,15 @@ export class EngineeringDelivery {
         .run(this.now(), this.owner, key, job.state, job.attempt, this.owner, key, this.owner, key, mergedSince, mergedSince,
           this.owner, key).changes > 0;
       if (!done) return false;
-      const merged = this.pullRequests(key).filter(pull => pull.current && pull.state === 'merged').map(pull => '#' + pull.number).join('、');
+      const mergedPulls = this.pullRequests(key).filter(pull => pull.current && pull.state === 'merged');
+      const merged = mergedPulls.map(pull => '#' + pull.number).join('、');
       const receipt = this.governance.reportFromDepartment(this.owner, { reportId: receiptId('merged', job), projectId: job.project_id,
         department: 'engineering', kind: 'result', factKey: 'delivery-' + job.report_id, causationId: job.report_id, urgency: 'digest',
         evidenceRefs: [job.report_id], summary: headline(`「${parseScope(job.goal).goal}」PR ${merged} 已合并，工单 ${key} 自动收尾。`), createdAt: this.now() });
       if (receipt.status === 'denied') throw new Error(receipt.reason);
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'done', actor: 'system',
+        reason: 'PR ' + merged + ' 已合并，自动收尾', reportId: job.report_id, attempt: job.attempt,
+        prNumber: mergedPulls[0]?.number ?? null, prRepo: mergedPulls[0]?.repo ?? null });
       return true;
     });
   }
@@ -764,9 +818,15 @@ export class EngineeringDelivery {
     const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
     const reportId = this.recordId(given);
     return this.governance.departmentTransaction(() => {
-      const job = this.db.prepare(`SELECT ticket_key FROM engineering_delivery WHERE owner_id=? AND report_id=?
-        AND state NOT IN ('done','cancelled') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Pick<Job, 'ticket_key'> | undefined;
-      return Boolean(job?.ticket_key && this.tickets.keepOpen(job.ticket_key));
+      const job = this.db.prepare(`SELECT j.ticket_key,j.state,j.attempt,t.generation FROM engineering_delivery j
+        JOIN tickets t ON t.owner_id=j.owner_id AND t.key=j.ticket_key WHERE j.owner_id=? AND j.report_id=?
+        AND j.state NOT IN ('done','cancelled') AND j.cancel_requested_at IS NULL`).get(this.owner, reportId) as
+        (Pick<Job, 'ticket_key'|'state'|'attempt'> & { generation: number }) | undefined;
+      if (!job?.ticket_key || !this.tickets.keepOpen(job.ticket_key)) return false;
+      // Saying it twice for the same generation is one decision, not two events.
+      this.timeline.record({ ticketKey: job.ticket_key, kind: 'keep_open', from: job.state, to: job.state, actor: 'owner',
+        reason: '先别收尾', reportId, attempt: job.attempt, dedupeKey: 'keep-open:' + job.ticket_key + ':' + job.generation });
+      return true;
     });
   }
 
@@ -809,10 +869,18 @@ export class EngineeringDelivery {
     const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
     const reportId = this.recordId(given);
     if (this.controllers.has(reportId)) return false;
-    return this.governance.departmentTransaction(() => Boolean(this.db.prepare(`UPDATE engineering_delivery SET state='backlog',
-      retry_at=NULL,wait_reason=NULL,relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NULL
-      AND (state IN ('in_review','blocked') OR (state IN ('queued','awaiting_resource') AND attempt_count<attempt))`)
-      .run(this.now(), this.owner, reportId).changes));
+    return this.governance.departmentTransaction(() => {
+      const job = this.db.prepare('SELECT ticket_key,state,attempt FROM engineering_delivery WHERE owner_id=? AND report_id=?')
+        .get(this.owner, reportId) as Pick<Job, 'ticket_key'|'state'|'attempt'> | undefined;
+      const changed = this.db.prepare(`UPDATE engineering_delivery SET state='backlog',
+        retry_at=NULL,wait_reason=NULL,relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NULL
+        AND (state IN ('in_review','blocked') OR (state IN ('queued','awaiting_resource') AND attempt_count<attempt))`)
+        .run(this.now(), this.owner, reportId).changes;
+      if (!changed) return false;
+      if (job?.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'backlog', actor: 'owner',
+        reason: '先放着', reportId, attempt: job.attempt });
+      return true;
+    });
   }
 
   // Moving parked work to Todo starts the agent. If this attempt already ran, it continues as the next attempt in the
@@ -830,6 +898,8 @@ export class EngineeringDelivery {
         // Parked before it ran: it runs under the project version he is looking at now, not the one it was parked under.
         this.db.prepare("UPDATE engineering_delivery SET state='queued',project_version=? WHERE owner_id=? AND report_id=?")
           .run(current, this.owner, reportId);
+        if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: 'backlog', to: 'todo', actor: 'owner',
+          reason: '开始', reportId, attempt: job.attempt });
         return { status: 'queued' as const, reportId, attempt: job.attempt };
       }
       if (!job.employee_id) return false;
@@ -845,12 +915,12 @@ export class EngineeringDelivery {
     return row ? Number(row.version) : undefined;
   }
 
-  private requeue(job: Job, note: string | null, summary: string, from = job.state, preferredTool?:AgentKind) {
+  private requeue(job: Job, note: string | null, summary: string, from = job.state) {
     const current = this.currentVersion(job.project_id);
     if (current === undefined) return false;
     this.db.prepare(`INSERT INTO engineering_attempt_history
       SELECT owner_id,report_id,attempt,actual_runtime,coalesce(detail,''),?,checkout,finished_at FROM engineering_delivery
-      WHERE owner_id=? AND report_id=?`).run(JSON.stringify({ ...(note ? { revisionNote: note } : {}), from, preferredTool }), this.owner, job.report_id);
+      WHERE owner_id=? AND report_id=?`).run(JSON.stringify({ ...(note ? { revisionNote: note } : {}), from }), this.owner, job.report_id);
     // He asked for this himself, so the project version he is looking at now is the one the next attempt runs under.
     this.db.prepare(`UPDATE engineering_delivery SET state='queued',attempt=attempt+1,project_version=?,exit_confirmed=0,
       actual_runtime=NULL,worker_pid=NULL,checkout=NULL,finished_at=NULL,relayed_at=NULL,retry_at=NULL,wait_reason=NULL,detail=NULL,
@@ -859,6 +929,8 @@ export class EngineeringDelivery {
       projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'delivery-' + job.report_id,
       causationId: job.report_id, evidenceRefs: [job.report_id], createdAt: this.now(), urgency: 'digest', summary: headline(summary) });
     if (receipt.status === 'denied') throw new Error(receipt.reason);
+    if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from, to: 'todo', actor: 'owner',
+      reason: summary + (note ? '\n' + note : ''), reportId: job.report_id, attempt: job.attempt + 1 });
     return { status: 'queued' as const, reportId: job.report_id, attempt: job.attempt + 1 };
   }
 
@@ -867,25 +939,24 @@ export class EngineeringDelivery {
     if (job.attempt <= 1) return null;
     const prior = this.db.prepare(`SELECT detail,evidence FROM engineering_attempt_history WHERE owner_id=? AND report_id=? AND attempt=?`)
       .get(this.owner, job.report_id, job.attempt - 1);
-    let note = '', from = '', preferredTool: AgentKind | undefined;
+    let note = '', from = '';
     try {
-      const saved = JSON.parse(String(prior?.evidence ?? '{}')) as { revisionNote?: unknown; from?: unknown; preferredTool?: unknown };
+      const saved = JSON.parse(String(prior?.evidence ?? '{}')) as { revisionNote?: unknown; from?: unknown };
       note = String(saved.revisionNote ?? ''); from = String(saved.from ?? '');
-      if ((agentKinds as readonly unknown[]).includes(saved.preferredTool)) preferredTool = saved.preferredTool as AgentKind;
     } catch { /* older history row */ }
     const last = this.db.prepare(`SELECT agent,coalesce(resulting_session_id,session_id) AS session FROM engineering_delivery_attempts
       WHERE owner_id=? AND report_id=? ORDER BY attempt DESC LIMIT 1`).get(this.owner, job.report_id);
     const sessionId = last && validSessionId(last.session) ? String(last.session) : null;
     const tool = last && (agentKinds as readonly string[]).includes(String(last.agent)) ? String(last.agent) as AgentKind : null;
-    return { note: note || '按原目标接着做。', from, previous: prior ? String(prior.detail) : '', tool, sessionId, preferredTool };
+    return { note: note || '按原目标接着做。', from, previous: prior ? String(prior.detail) : '', tool, sessionId };
   }
 
   private previous(job: Job): PreviousEngineeringAttempt | null {
-    const row = this.db.prepare(`SELECT attempt,agent,session_id,resulting_session_id,state,context FROM engineering_delivery_attempts
+    const row = this.db.prepare(`SELECT attempt,agent,session_id,resulting_session_id,state FROM engineering_delivery_attempts
       WHERE owner_id=? AND report_id=? ORDER BY attempt DESC LIMIT 1`).get(this.owner, job.report_id);
     return row ? { sourceRef: `engineering-delivery:${job.report_id}:attempt:${row.attempt}`,
       attempt: Number(row.attempt), agent: String(row.agent), sessionId: row.session_id as string | null,
-      resultingSessionId: row.resulting_session_id as string | null, state: String(row.state), cwd:attemptDirectory(row.context) } : null;
+      resultingSessionId: row.resulting_session_id as string | null, state: String(row.state) } : null;
   }
 
   private artifactExclusions(job:Job,workspace:string) {
@@ -908,8 +979,12 @@ export class EngineeringDelivery {
     if (job.cancel_requested_at != null) return true;
     const inFlight = this.controllers.has(job.report_id) || ['running','interrupted','unknown_start','awaiting_worker','draining'].includes(job.state);
     this.governance.departmentTransaction(() => {
+      const next = inFlight ? 'draining' : 'cancelled';
       this.db.prepare('UPDATE engineering_delivery SET cancel_requested_at=?,state=?,exit_confirmed=?,retry_at=NULL,wait_reason=?,detail=? WHERE owner_id=? AND report_id=?')
-        .run(this.now(),inFlight ? 'draining' : 'cancelled',inFlight ? 0 : 1,'cancelled',input.note ?? '老板取消本委托',this.owner,job.report_id);
+        .run(this.now(),next,inFlight ? 0 : 1,'cancelled',input.note ?? '老板取消本委托',this.owner,job.report_id);
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key,
+        kind: ticketStatusOf(job.state) === ticketStatusOf(next) ? 'note' : 'status', from: job.state, to: next,
+        actor: 'owner', reason: input.note ?? '老板取消本委托', reportId: job.report_id, attempt: job.attempt });
     });
     for (const session of this.config.workspaces?.sessions({taskRef:this.taskRef(job)}) ?? []) {
       for (const use of session.uses.filter(item=>item.state==='prepared'))
@@ -920,8 +995,10 @@ export class EngineeringDelivery {
   }
 
   private confirmLocalCancellation(job:Job) {
-    this.db.prepare("UPDATE engineering_delivery SET state='cancelled',exit_confirmed=1,finished_at=? WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NOT NULL AND state='draining'")
-      .run(this.now(),this.owner,job.report_id);
+    const changed = this.db.prepare("UPDATE engineering_delivery SET state='cancelled',exit_confirmed=1,finished_at=? WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NOT NULL AND state='draining'")
+      .run(this.now(),this.owner,job.report_id).changes;
+    if (changed && job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: 'draining', to: 'cancelled',
+      actor: 'owner', reason: '取消完成', reportId: job.report_id, attempt: job.attempt });
   }
 
   private async recordArtifact(job: Job, scope: Scope, workspace: string) {
@@ -939,10 +1016,10 @@ export class EngineeringDelivery {
   private async accept(job: Job, scope: Scope, workspace: string, said: string | undefined) {
     this.eligible(job, 'execution');
     const artifact = await this.recordArtifact(job,scope,workspace);
-    if (said === undefined) return this.finish(job, 'blocked', `「${scope.goal}」agent 没有回话就结束了，不知道做到哪一步，没有自动重试。先看一眼项目现状。`);
+    if (said === undefined) return this.finish(job, 'blocked', `「${scope.goal}」agent 没有回话就结束了，不知道做到哪一步，没有自动重试。先看一眼项目现状。`, 'system');
     const { status, account } = agentStatus(said);
     const files = changedFiles(artifact);
-    const where = `改动在 ${workspace}${scope.branch ? ' 的分支 ' + scope.branch : ''}${scope.branch && workspace === job.worktree ? '，还没合进主目录' : ''}。`
+    const where = `改动在 ${workspace}${scope.branch ? ' 的分支 ' + scope.branch : ''}${scope.baseCommit ? '，还没合进主目录' : ''}。`
       + (files.length ? `改了 ${files.length} 个文件：${files.slice(0, 12).join('、')}${files.length > 12 ? ' 等' : ''}。` : '');
     const outcome = status === 'blocked' ? 'blocked' : scope.parentExplorationId ? 'done' : 'in_review';
     return this.finish(job, outcome, `「${scope.goal}」${outcome === 'blocked' ? '卡住了，缺的东西在 agent 的说明里' : '做完了'}，下面是 agent 的说明。`
@@ -972,7 +1049,7 @@ export class EngineeringDelivery {
     const requested=job.requested_session ? sessionRequest.parse(JSON.parse(job.requested_session)) : null;
     const prepared=selectedSessionId && requested?.mode==='resume' && !known
       ? registry.adoptProjectSession(input,{nativeSessionId:selectedSessionId,sourceRef:job.report_id,
-        capabilities:nativeSessionCapabilities(selectedSessionId)}) : registry.beginSession(input,{ useProjectDirectory:true });
+        capabilities:nativeSessionCapabilities(selectedSessionId)}) : registry.beginSession(input);
     if (prepared.status==='denied' || prepared.status==='waiting') throw new Error('工程会话暂不可执行：'+prepared.reason);
     if (prepared.status==='replayed') {
       if (prepared.receipt.outcome!=='completed' || !prepared.receipt.outputRef) throw new Error('原工程执行需要核对，未重复调用');
@@ -1013,7 +1090,6 @@ export class EngineeringDelivery {
       };
       const observed=Object.assign((stdout:string)=>{raw=stdout;record(stdout);},{callId:record.callId});
       const result=await this.run(agent,workspace,prompt,signal,observed,{...turn,sessionId:session.nativeSessionId,cwd:session.cwd,onNative,
-        desktopWorkspaceId:session.capabilities.desktopGrouped ? session.nativeWorkspaceId ?? undefined : undefined,
         onDshTurn: checkpoint => registry.recordDshCheckpoint(session.sessionRef, operationId, checkpoint) });
       if (typeof result==='object' && result.sessionId && result.sessionId!==native?.nativeSessionId) onNative({backend:agent.kind,cwd:session.cwd,nativeSessionId:result.sessionId,
         capabilities:nativeSessionCapabilities(result.sessionId)});
@@ -1101,6 +1177,44 @@ export class EngineeringDelivery {
     return true;
   }
 
+  private worktreesCheckedAt = Number.NEGATIVE_INFINITY;
+
+  /** A closed ticket gives its worktree back, like Claude Code's own worktrees: Done (his word or a merged PR) or
+   * Cancelled, and nothing in it would be lost. A worktree with uncommitted or unpushed work is kept, says why on the
+   * project page, and is looked at again later. A reopened ticket creates it again at the same path. */
+  async cleanupWorktrees(signal?: AbortSignal) {
+    const now = this.now();
+    if (now - this.worktreesCheckedAt < 60_000) return false;
+    this.worktreesCheckedAt = now;
+    const rows = this.db.prepare(`SELECT j.*,p.workspace AS root FROM engineering_delivery j
+      JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id
+      WHERE j.owner_id=? AND j.state IN ('done','cancelled') AND j.worktree IS NOT NULL AND j.worktree_removed_at IS NULL
+        AND (j.worktree_checked_at IS NULL OR j.worktree_checked_at<=?) ORDER BY j.rowid LIMIT 20`)
+      .all(this.owner, now - worktreeRecheckMs) as unknown as Array<Job & { root: string }>;
+    let changed = false;
+    for (const job of rows) {
+      signal?.throwIfAborted();
+      if (this.active.has(job.report_id) || this.controllers.has(job.report_id)) continue;
+      // Another open ticket may have resumed a session in this worktree.
+      const shared = this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id<>?
+        AND state NOT IN ('done','cancelled') AND (worktree=? OR json_extract(goal,'$.checkout')=?)`)
+        .get(this.owner, job.report_id, job.worktree, job.worktree);
+      let result: { removed: boolean; reason?: string };
+      if (shared) result = { removed: false, reason: '另一张单还在用' };
+      else {
+        try {
+          const path = this.config.workspaces?.resolveProjectPath(job.project_id, job.worktree!) ?? job.worktree!;
+          result = await removeTicketWorktree(realpathSync(job.root), path, job.closed_by === 'pull_request');
+        } catch (error) { result = { removed: false, reason: String((error as Error).message ?? error).slice(0, 200) }; }
+      }
+      changed = this.db.prepare(`UPDATE engineering_delivery SET worktree_checked_at=?,worktree_removed_at=?,worktree_kept=?
+        WHERE owner_id=? AND report_id=? AND state IN ('done','cancelled') AND worktree_removed_at IS NULL`)
+        .run(this.now(), result.removed ? this.now() : null, result.removed ? null : result.reason ?? null, this.owner, job.report_id)
+        .changes > 0 || changed;
+    }
+    return changed;
+  }
+
   async next(signal?: AbortSignal) {
     if (this.controllers.size >= 2 || signal?.aborted) return false;
     // A crash can commit hand-back before the next attempt is queued. The pending words
@@ -1119,25 +1233,14 @@ export class EngineeringDelivery {
     const args = [this.owner, this.now()];
     const candidates = this.db.prepare(query + ' ORDER BY rowid').iterate(...args);
     let job: Job | undefined;
-    // A project checkout is shared by every new turn. Recover the previous writer before handing it to another ticket.
-    const writer = this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND project_id=? AND report_id!=?
-      AND exit_confirmed=0 AND state IN ('running','interrupted','awaiting_worker','unknown_start','draining') LIMIT 1`);
-    const uncertainWriter = this.db.prepare(`SELECT 1 FROM workspace_session_uses u JOIN workspace_sessions s
-      ON s.id=u.session_ref AND s.owner_id=u.owner_id JOIN engineering_delivery j
-      ON j.owner_id=s.owner_id AND s.task_ref = 'ticket:' || j.ticket_key
-      WHERE j.owner_id=? AND j.project_id=? AND j.report_id!=? AND j.exit_confirmed=0
-      AND s.cwd=coalesce(
-        (SELECT path FROM workspace_locations WHERE owner_id=j.owner_id AND project_id=j.project_id AND kind='project'),
-        (SELECT workspace FROM projects WHERE owner_id=j.owner_id AND id=j.project_id))
-      AND u.state IN ('launching','unknown') LIMIT 1`);
+    // Secretary work in the same project may run side by side when it is in different checkouts.
+    const placed = (item: Job) => { const goal = parseScope(item.goal); return goal.baseCommit || goal.ticketWorkspace ? 'worktree' : goal.checkout ?? ''; };
     for (const row of candidates) {
       const candidate = row as Job;
-      if (this.active.has(candidate.report_id) || inFlight.some(other => other.project_id === candidate.project_id)) continue;
-      const recovering = candidate.state === 'interrupted' || candidate.state === 'awaiting_worker';
-      if (!recovering && (writer.get(this.owner,candidate.project_id,candidate.report_id)
-        || uncertainWriter.get(this.owner,candidate.project_id,candidate.report_id))) continue;
-      job = candidate;
-      break;
+      if (!this.active.has(candidate.report_id) && inFlight.every(other => (other.employee_id !== candidate.employee_id
+        && JSON.parse(other.goal).baseCommit && JSON.parse(candidate.goal).baseCommit)
+        || (other.requested_session && candidate.requested_session && (other.project_id !== candidate.project_id
+          || placed(other) !== placed(candidate) || (placed(other) && placed(other) === 'worktree'))))) { job = candidate; break; }
     }
     if (!job) return false;
     return this.executeJob(job, signal);
@@ -1151,25 +1254,47 @@ export class EngineeringDelivery {
     let invoked = false;
     try {
       const recovering = ['interrupted','awaiting_worker'].includes(job.state);
-      const root = this.eligible(job, recovering ? 'execution' : 'dispatch');
+      let workspace = this.eligible(job, recovering ? 'execution' : 'dispatch');
       const scope = parseScope(job.goal);
-      const project = this.config.workspaces?.projectDirectory(job.project_id);
-      if (project && !project.available) throw new Error(project.unavailableReason ?? '项目工作区不可用');
-      let workspace = realpathSync(project?.path ?? root);
-      if (recovering) {
-        // Reconcile the original attempt where it actually ran, including checkouts created by older versions.
-        const tracked = this.config.workspaces?.sessionForOperation(`engineering:${job.report_id}:${job.attempt_count}`);
-        const prior = this.previous(job);
-        const original = tracked?.cwd ?? prior?.cwd ?? job.worktree ?? scope.checkout;
-        if (original && !isProjectDirectory(original, workspace)) {
-          const path = this.config.workspaces?.resolveProjectPath(job.project_id,original) ?? original;
-          workspace = scope.baseCommit || scope.checkout ? await verifyWorktree(workspace,path) : realpathSync(path);
+      const root = workspace;
+      if (scope.checkout) workspace = await prepareWorktree(root,
+        this.config.workspaces?.resolveProjectPath(job.project_id,scope.checkout) ?? scope.checkout, '', false);
+      // An older ticket whose worktree beside the database was removed comes back in the project's own worktree folder.
+      if (scope.ticketWorkspace || (scope.baseCommit && job.worktree_removed_at && job.ticket_key)) {
+        if (!job.ticket_key) throw new Error('工单工作区缺少编号');
+        const canonicalRoot = realpathSync(root);
+        if (!scope.baseCommit) throw new Error('工单工作区缺少起点提交');
+        if (job.worktree && !job.worktree_removed_at) {
+          const recorded = this.config.workspaces?.resolveProjectPath(job.project_id,job.worktree) ?? job.worktree;
+          if (recorded !== ticketWorktreePath(canonicalRoot,job.ticket_key)) throw new Error('工单工作区与项目登记路径不一致');
         }
+        // A worktree removed after the ticket closed comes back for a reopened ticket, from its branch or today's default branch.
+        const removed = Boolean(job.worktree_removed_at);
+        const base = removed ? (await defaultBranch(canonicalRoot))?.commit ?? scope.baseCommit : scope.baseCommit;
+        workspace = await prepareTicketWorkspace(canonicalRoot, job.ticket_key, base,
+          (job.attempt_count === 0 && !recovering) || removed, scope.branch);
+        if (job.worktree !== workspace || removed) {
+          this.db.prepare('UPDATE engineering_delivery SET worktree=?,worktree_removed_at=NULL,worktree_kept=NULL WHERE owner_id=? AND report_id=?')
+            .run(workspace,this.owner,job.report_id);
+          job.worktree = workspace;
+          job.worktree_removed_at = null;
+        }
+      } else if (scope.baseCommit) {
+        const existingWorktree=job.worktree;
+        if (!job.worktree) {
+          const database = String(this.db.prepare('PRAGMA database_list').get()?.file || '');
+          if (!database) throw new Error('独立工作区需要持久数据库');
+          job.worktree = join(database + '.worktrees',job.report_id);
+          this.db.prepare('UPDATE engineering_delivery SET worktree=? WHERE owner_id=? AND report_id=?').run(job.worktree,this.owner,job.report_id);
+        }
+        const worktree=existingWorktree && this.config.workspaces
+          ? this.config.workspaces.resolveProjectPath(job.project_id,existingWorktree) : job.worktree;
+        workspace = await prepareWorktree(workspace,worktree,scope.baseCommit,job.attempt_count === 0,scope.branch);
       }
       if (recovering && await this.recoverTaskSession(job, scope, workspace, signal)) return true;
-      if (recovering && !job.exit_confirmed && (job.worktree || scope.baseCommit || this.config.workspaces)) {
+      if (recovering && !job.exit_confirmed && (job.worktree || this.config.workspaces)) {
         if (!job.worker_pid) {
-          this.finish(job,'unknown_start','启动回执缺失。请在执行主机确认 worker 已停止，再核对原工作区。');
+          this.finish(job,'unknown_start','启动回执缺失。请在执行主机确认 worker 已停止，再核对原工作区。', 'system');
           return true;
         }
         let alive = true;
@@ -1180,7 +1305,7 @@ export class EngineeringDelivery {
           return true;
         }
       }
-      if (recovering && (job.worktree || scope.baseCommit || this.config.workspaces)) {
+      if (recovering && (job.worktree || this.config.workspaces)) {
         this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1,checkout=? WHERE owner_id=? AND report_id=?')
           .run(await checkoutReference(workspace),this.owner,job.report_id);
       }
@@ -1201,25 +1326,38 @@ export class EngineeringDelivery {
       const workspaces = await this.config.discover?.() ?? [];
       signal?.throwIfAborted();
       this.eligible(job);
-      const sessions = (workspaces.find(item => isProjectDirectory(item.workspace, workspace))?.sessions ?? [])
-        .filter(item => isProjectDirectory(item.path, workspace));
+      const sessions = workspaces.find(item => resolve(item.workspace) === resolve(scope.checkout ? root : workspace))?.sessions ?? [];
       const requested = job.requested_session ? sessionRequest.parse(JSON.parse(job.requested_session)) : null;
+      // A revision continues in the session the last attempt ended in, so the agent keeps its own context.
       const revision = this.revision(job);
-      const prior = this.previous(job);
-      const preferred = revision?.preferredTool ?? revision?.tool ?? job.requested_runtime ?? employee?.runtime ?? undefined;
-      const owned = this.config.workspaces?.sessions({ taskRef:this.taskRef(job) })
-        .find(item => item.backend === revision?.tool && item.nativeSessionId === revision?.sessionId);
-      const revisionSession = revision?.sessionId && revision.tool && preferred === revision.tool
-        && isProjectDirectory(owned?.cwd ?? prior?.cwd ?? (job.worktree || scope.checkout ? undefined : workspace), workspace)
-        ? { tool:revision.tool,sessionId:revision.sessionId } : null;
+      const revisionSession = revision?.sessionId && revision.tool ? { tool: revision.tool, sessionId: revision.sessionId } : null;
       let selection: Continuation = revisionSession
-        ? { mode:'resume',tool:revisionSession.tool,sessionId:revisionSession.sessionId,lastActiveAt:null,reason:'employee_task_session' }
-        : revision ? { mode:'new',reason:'employee_task_context',lastActiveAt:null }
-        : requested ? requestedSelection(requested,sessions)
-        : continuation(sessions,this.governance.sessionPins(this.owner).find(pin => pin.projectId === job.project_id),
-          this.governance.workspaceSettings(this.owner).sessionReuseMaxAgeMs,this.now());
-      if (!revision && selection.mode === 'resume' && requested?.mode !== 'resume' && (this.config.workspaces || (preferred && preferred !== selection.tool)))
-        selection = { mode:'new',reason:'employee_task_context',lastActiveAt:null };
+        ? { mode: 'resume', tool: revisionSession.tool, sessionId: revisionSession.sessionId, lastActiveAt: null, reason: 'employee_task_session' }
+        : requested
+        ? requestedSelection(requested, sessions)
+        : continuation(sessions, this.governance.sessionPins(this.owner).find(pin => pin.projectId === job.project_id),
+          this.governance.workspaceSettings(this.owner).sessionReuseMaxAgeMs, this.now());
+      if (this.config.workspaces && requested?.mode!=='resume' && !revisionSession) {
+        // Directory discovery is not an employee/task ownership claim. The registry may resume this task below.
+        selection={mode:'new',reason:'employee_task_context',lastActiveAt:null};
+      }
+      let sessionCwd: string | undefined;
+      const preferred = job.requested_runtime ?? employee?.runtime ?? undefined;
+      if (!requested && !revisionSession && selection.mode === 'resume' && (job.requested_runtime || (preferred && preferred !== selection.tool))) {
+        selection = { mode: 'new', reason: 'employee_runtime_selected', lastActiveAt: selection.lastActiveAt };
+      }
+      if (selection.mode === 'resume') {
+        const chosen = selection;
+        sessionCwd = sessionDirectory(sessions.find(item => item.tool === chosen.tool && item.sessionId === chosen.sessionId)?.path, workspace);
+        if (!revisionSession && !scope.ticketWorkspace && sessionDirectory(sessionCwd, join(root, ticketWorktreeDirectory))) sessionCwd = undefined;
+        // The job's own session keeps the directory it ran in; without a record of one it ran in the workspace.
+        if (!sessionCwd && revisionSession) sessionCwd = sessionDirectory(this.config.workspaces?.sessions({ taskRef: this.taskRef(job) })
+          .find(item => item.nativeSessionId === chosen.sessionId && item.backend === chosen.tool)?.cwd, workspace);
+        // A session from a linked worktree or another checkout would edit files outside this workspace; a new
+        // session in the workspace receives the project context instead.
+        if (!sessionCwd && !revisionSession) selection = { mode: 'new', reason: 'session_outside_workspace', lastActiveAt: chosen.lastActiveAt,
+          ...(chosen.missingPin ? { missingPin: chosen.missingPin } : {}) };
+      }
       const fallback = this.agent(preferred ?? employee?.defaultRuntime ?? undefined);
       const agent = selection.mode === 'resume'
         ? this.config.agentFor?.(selection.tool) ?? (fallback?.kind === selection.tool ? fallback : undefined) : fallback;
@@ -1243,7 +1381,7 @@ export class EngineeringDelivery {
           this.eligible(job);
           if (employee) employee.memories=this.team.memories.recall(employee.id,job.project_id);
           context.employee=employee;
-          const tracked=this.prepareTaskSession(job,scope,agent,workspace,context,sessionId,attempt,Boolean(revisionSession));
+          const tracked=this.prepareTaskSession(job,scope,agent,sessionCwd ?? workspace,context,sessionId,attempt,Boolean(revisionSession));
           if (tracked?.replayed!==undefined) return {text:tracked.replayed,sessionId:tracked.session.nativeSessionId};
           const actualSessionId=tracked?tracked.session.nativeSessionId:sessionId;
           if (tracked) {
@@ -1261,6 +1399,9 @@ export class EngineeringDelivery {
             // Words he added while this attempt waited go into it. They stay listed until it hands back for a look.
             added = this.pendingNotes(this.db.prepare('SELECT pending_notes FROM engineering_delivery WHERE owner_id=? AND report_id=?')
               .get(this.owner, job.report_id) as Pick<Job, 'pending_notes'>);
+            if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'in_progress',
+              actor: 'employee', reason: '第 ' + attempt + ' 轮开始' + (added.length ? '；老板追加：' + added.join('；') : ''),
+              reportId: job.report_id, attempt });
             if (employee && job.accepted_at === null) {
               const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'accepted-' + job.report_id,
                 projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'accepted-' + job.report_id,
@@ -1285,7 +1426,7 @@ export class EngineeringDelivery {
           const prompt = deliveryPrompt(scope, { ...context, employee: employee ?? context.employee },
             revision ? { note: revision.note, from: revision.from, ...(resumedOwnSession || !revision.previous ? {} : { previous: revision.previous }) } : undefined,
             added, job.ticket_key ?? undefined);
-          return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:workspace,context,requireDesktopWorkspace:true,workspaceTitle:context.project.title,
+          return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             started: pid => {
               this.db.prepare(`UPDATE engineering_delivery SET actual_runtime=?,worker_pid=? WHERE owner_id=? AND report_id=?
                 AND attempt=? AND attempt_count=? AND state='running'`).run(agent.kind, pid ?? null, this.owner, job.report_id, job.attempt, attempt);
@@ -1302,7 +1443,7 @@ export class EngineeringDelivery {
       const resultingSessionId = typeof reply === 'object' && validSessionId(reply.sessionId) ? reply.sessionId : null;
       this.db.prepare(`UPDATE engineering_delivery_attempts SET resulting_session_id=coalesce(?,resulting_session_id),state=?,finished_at=?
         WHERE owner_id=? AND report_id=? AND attempt=?`).run(resultingSessionId, reply === undefined ? 'unknown' : 'done', this.now(), this.owner, job.report_id, job.attempt_count);
-      if (reply !== undefined) {
+      if (employee && reply !== undefined) {
         const checkout = await checkoutReference(workspace);
         this.db.prepare("UPDATE engineering_delivery SET exit_confirmed=1,checkout=? WHERE owner_id=? AND report_id=? AND attempt=?")
           .run(checkout, this.owner, job.report_id, job.attempt);
@@ -1325,15 +1466,12 @@ export class EngineeringDelivery {
           this.eligible(job);
           this.db.prepare("UPDATE engineering_delivery SET state='awaiting_resource',retry_at=?,wait_reason=? WHERE owner_id=? AND report_id=?")
             .run(Math.max(this.now() + 1000, error.retryAt), error.reason, this.owner, job.report_id);
-        } catch (changed) { this.finish(job, 'blocked', String((changed as Error).message ?? changed).slice(0, 650)); }
+        } catch (changed) { this.finish(job, 'blocked', String((changed as Error).message ?? changed).slice(0, 650), 'system'); }
       } else {
-        if (invoked && processExited(error))
-          this.db.prepare("UPDATE engineering_delivery SET exit_confirmed=1 WHERE owner_id=? AND report_id=? AND attempt=?")
-            .run(this.owner,job.report_id,job.attempt);
         if (invoked) this.db.prepare(`UPDATE engineering_delivery_attempts SET state='unknown',finished_at=?
           WHERE owner_id=? AND report_id=? AND attempt=? AND state='running'`)
           .run(this.now(), this.owner, job.report_id, job.attempt_count);
-        this.finish(job, 'blocked', String((error as Error).message ?? error).slice(0, 650));
+        this.finish(job, 'blocked', String((error as Error).message ?? error).slice(0, 650), 'system');
       }
     } finally {
       this.active.delete(job.report_id);
@@ -1367,8 +1505,10 @@ export class EngineeringDelivery {
     if (!job) return undefined;
     const item = this.overview(job.project_id, job.report_id)[0]!;
     const scope = parseScope(job.goal);
-    type Event = { at: number; kind: 'request' | 'start' | 'handback' | 'reopen' | 'pull_request' | 'closed'; text: string;
-      attempt?: number; agent?: string | null; finishedAt?: number | null; state?: string };
+    type Event = { at: number; kind: string; text: string;
+      attempt?: number; agent?: string | null; finishedAt?: number | null; state?: string;
+      from?: string | null; to?: string | null; actor?: string; reason?: string; prNumber?: number | null;
+      historyMissing?: boolean; statusEventId?: number };
     const events: Event[] = [{ at: ticket.createdAt, kind: 'request', text: scope.goal }];
     const history = this.db.prepare(`SELECT attempt,runtime,detail,evidence,finished_at FROM engineering_attempt_history
       WHERE owner_id=? AND report_id=? ORDER BY attempt`).all(this.owner, job.report_id);
@@ -1380,12 +1520,8 @@ export class EngineeringDelivery {
         attempt: Number(start.attempt), agent: String(start.agent), finishedAt: start.finished_at === null ? null : Number(start.finished_at), state: String(start.state) });
     }
     for (const prior of history) {
-      const at = Number(prior.finished_at ?? 0);
-      let saved: { revisionNote?: string; from?: string } = {};
-      try { saved = JSON.parse(String(prior.evidence ?? '{}')); } catch { /* older row */ }
-      if (prior.detail) events.push({ at, kind: 'handback', text: String(prior.detail), attempt: Number(prior.attempt), agent: prior.runtime as string | null });
-      if (saved.from === 'done') events.push({ at: at + 1, kind: 'reopen', text: '重开' });
-      if (saved.revisionNote) events.push({ at: at + 2, kind: 'request', text: saved.revisionNote });
+      if (prior.detail) events.push({ at: Number(prior.finished_at ?? 0), kind: 'handback', text: String(prior.detail),
+        attempt: Number(prior.attempt), agent: prior.runtime as string | null });
     }
     if (job.detail && ['in_review', 'blocked', 'done', 'unknown_start'].includes(job.state))
       events.push({ at: Number(job.finished_at ?? this.now()), kind: 'handback', text: job.detail, attempt: job.attempt, agent: job.requested_runtime });
@@ -1395,78 +1531,106 @@ export class EngineeringDelivery {
       if (pull.observed_state === 'merged') events.push({ at: Number(pull.merged_at ?? pull.observed_at), kind: 'pull_request', text: `PR #${pull.number} 已合并` });
       if (pull.observed_state === 'closed') events.push({ at: Number(pull.observed_at), kind: 'pull_request', text: `PR #${pull.number} 关了没合并` });
     }
-    if (job.state === 'done') events.push({ at: Number(job.finished_at ?? this.now()) + 3, kind: 'closed',
+
+    // The stored status stream is the account of how the ticket moved. A start or a hand-back is already the event
+    // that made the change, so the status is attached to it instead of appearing as a second line for the same moment.
+    const statusTimeline = this.timeline.list(key);
+    const used = new Set<number>();
+    // A start or hand-back of a known attempt pairs with that attempt's own status event, whatever its clock says: closing
+    // a ticket rewrites finished_at, so a time window would pair the hand-back with the wrong row. Only the employee's or
+    // the system's own transition can be a hand-back; his closing stays its own line.
+    const findStatus = (attempt: number | undefined, targets: string[], at: number, window = 5_000) => statusTimeline.find(status =>
+      !used.has(status.id) && status.kind === 'status' && status.to !== null && targets.includes(status.to) && status.actor !== 'owner'
+      && (attempt !== undefined && status.attempt === attempt ? true
+        : (attempt === undefined || status.attempt === null) && Math.abs(status.at - at) <= window));
+    for (const event of events.filter(item => item.kind === 'start')) {
+      const status = findStatus(event.attempt, ['in_progress'], event.at);
+      if (!status) continue;
+      used.add(status.id);
+      Object.assign(event, { from: status.from, to: status.to, actor: status.actor, reason: status.reason, statusEventId: status.id });
+    }
+    for (const event of events.filter(item => item.kind === 'handback')) {
+      const status = findStatus(event.attempt, ['in_review', 'blocked'], event.at)
+        ?? (job.closed_by === 'pull_request' ? undefined : findStatus(event.attempt, ['done'], event.at));
+      if (!status) continue;
+      used.add(status.id);
+      Object.assign(event, { at: status.at, from: status.from, to: status.to, actor: status.actor, reason: status.reason, statusEventId: status.id });
+    }
+    // Older rows have their closing in the job; show it only when the timeline has no recorded closing.
+    const hasClosing = statusTimeline.some(status => !used.has(status.id) && (status.to === 'done' || status.to === 'cancelled'));
+    if (job.state === 'done' && !hasClosing) events.push({ at: Number(job.finished_at ?? this.now()) + 3, kind: 'closed',
       text: job.closed_by === 'pull_request' ? 'PR 合并，自动收尾' : '老板说可以了，收尾' });
-    if (job.state === 'cancelled') events.push({ at: Number(job.finished_at ?? job.cancel_requested_at ?? this.now()) + 3, kind: 'closed', text: '不做了' });
-    events.sort((a, b) => a.at - b.at);
+    if (job.state === 'cancelled' && !hasClosing) events.push({ at: Number(job.finished_at ?? job.cancel_requested_at ?? this.now()) + 3, kind: 'closed', text: '不做了' });
+    for (const status of statusTimeline) {
+      if (used.has(status.id)) continue;
+      events.push({ at: status.at, kind: status.kind, text: status.reason ?? '', attempt: status.attempt ?? undefined,
+        from: status.from, to: status.to, actor: status.actor, reason: status.reason ?? undefined,
+        prNumber: status.prNumber, historyMissing: status.historyMissing, statusEventId: status.id });
+    }
+    // Stored events have an id; a computed start/hand-back uses the id of the status it carries, so events at the
+    // same clock tick still read in the order they happened. The first request stays first, PR rows follow.
+    const sequence = (event: Event) => event.statusEventId ?? (event.kind === 'request' ? -1
+      : event.kind === 'pull_request' ? 1_000_000_000 : 900_000_000);
+    events.sort((a, b) => a.at - b.at || sequence(a) - sequence(b));
     const taskRef = this.taskRef(job);
+    const sessions = this.sessionSummaries(job.project_id, job);
     return { ...item, key, title: ticket.title, generation: ticket.generation, keepOpen: ticket.keepOpen, createdAt: ticket.createdAt,
       branch: scope.branch ?? null, worktree: job.worktree, pendingNoteTexts: this.pendingNotes(job), taskRef,
-      sessions: this.sessionSummaries(job.project_id,job),
-      closedBy: job.closed_by ?? null, finishedAt: job.finished_at ?? null, events };
+      sessions, worktreeRemovedAt: job.worktree_removed_at ?? null, worktreeKept: job.worktree_kept ?? null,
+      closedBy: job.closed_by ?? null, finishedAt: job.finished_at ?? null, events, statusTimeline };
   }
 
+  /** The project page's account of its engineering work: every agent session the tickets ran, wherever it ran, and the
+   * ticket worktrees still on disk with why each one is there. Native conversations stay with each tool. */
   projectSessions(projectId: string) {
-    const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?').get(this.owner,projectId);
+    const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?').get(this.owner, projectId);
     if (!project) return;
-    const path = this.config.workspaces?.projectFolder(projectId)?.path ?? String(project.workspace);
-    let workspace = path;
-    try { workspace = realpathSync(path); } catch { /* Show the registered path even when it is offline. */ }
-    const sessions = this.sessionSummaries(projectId);
-    const legacyDirectories = new Set(sessions.flatMap(session => session.cwd && session.cwd !== workspace ? [session.cwd] : []));
-    const checkouts = this.db.prepare(`SELECT worktree,json_extract(goal,'$.checkout') AS checkout FROM engineering_delivery
-      WHERE owner_id=? AND project_id=?`).all(this.owner,projectId);
-    for (const item of checkouts)
-      for (const path of [item.worktree,item.checkout]) if (typeof path === 'string' && path !== workspace) legacyDirectories.add(path);
-    const locations = this.db.prepare(`SELECT path FROM workspace_locations WHERE owner_id=? AND project_id=?
-      AND kind='execution' AND id LIKE 'execution-%'`).all(this.owner,projectId);
-    for (const { path } of locations) if (typeof path === 'string' && path !== workspace) legacyDirectories.add(path);
-    return { workspace,sessions,legacyDirectories:[...legacyDirectories].sort() };
+    const worktrees = this.db.prepare(`SELECT ticket_key,worktree,state,worktree_kept FROM engineering_delivery
+      WHERE owner_id=? AND project_id=? AND worktree IS NOT NULL AND worktree_removed_at IS NULL ORDER BY rowid DESC`)
+      .all(this.owner, projectId).map(row => ({ ticketKey: row.ticket_key === null ? null : String(row.ticket_key),
+        path: String(row.worktree), status: ['done', 'cancelled'].includes(String(row.state)) ? 'kept' as const : 'in_use' as const,
+        reason: row.worktree_kept === null ? null : String(row.worktree_kept) }));
+    return { workspace: String(project.workspace), sessions: this.sessionSummaries(projectId), worktrees };
   }
 
   private sessionSummaries(projectId: string, job?: Job) {
     const taskRef = job && this.taskRef(job);
-    const indexed = this.config.workspaces?.sessions({ taskRef,projectId }) ?? [];
-    const starts = this.db.prepare(`SELECT a.*,j.ticket_key FROM engineering_delivery_attempts a JOIN engineering_delivery j
-      ON j.owner_id=a.owner_id AND j.report_id=a.report_id
+    const indexed = this.config.workspaces?.sessions({ ...(taskRef ? { taskRef } : {}), projectId }) ?? [];
+    const starts = this.db.prepare(`SELECT a.attempt,a.report_id,a.agent,a.started_at,a.state,a.session_id,a.resulting_session_id,a.context,
+        j.ticket_key FROM engineering_delivery_attempts a JOIN engineering_delivery j ON j.owner_id=a.owner_id AND j.report_id=a.report_id
       WHERE a.owner_id=? AND j.project_id=?${job ? ' AND a.report_id=?' : ''} ORDER BY a.started_at,a.attempt`)
-      .all(this.owner,projectId,...(job ? [job.report_id] : []));
-    type Summary = { backend:string; ticketKey:string|null; nativeSessionId:string|null; cwd:string|null;
-      state:string; startedAt:number|null };
-    const sessions: Summary[] = [];
-    const indexedAttempts = new Set<string>(), seen = new Map<string,Summary>();
+      .all(this.owner, projectId, ...(job ? [job.report_id] : []));
+    type Summary = { backend: string; ticketKey: string | null; nativeSessionId: string | null; cwd: string | null;
+      state: string; startedAt: number | null };
+    const sessions = new Map<string, Summary>();
+    const indexedAttempts = new Set<string>(), indexedSessions = new Set<string>();
     for (const session of indexed) {
       if (session.backend === 'tool') continue;
       for (const use of session.uses) indexedAttempts.add(use.operationId);
-      const startedAt = session.uses.find(use => use.launchedAt !== null)?.launchedAt ?? null;
       const ticketKey = session.taskRef?.startsWith('ticket:') ? session.taskRef.slice(7) : null;
-      const row = { backend:session.backend,ticketKey,nativeSessionId:session.nativeSessionId,cwd:session.cwd,
-        state:session.state,startedAt };
-      sessions.push(row);
-      if (session.nativeSessionId) seen.set(JSON.stringify([ticketKey,session.backend,session.nativeSessionId]),row);
+      const ref = session.nativeSessionId ? JSON.stringify([ticketKey, session.backend, session.nativeSessionId]) : 'registry:' + session.sessionRef;
+      indexedSessions.add(ref);
+      sessions.set(ref, { backend: session.backend, ticketKey, nativeSessionId: session.nativeSessionId, cwd: session.cwd,
+        state: session.state, startedAt: session.uses.find(use => use.launchedAt !== null)?.launchedAt ?? null });
     }
-    // Older executions can have usable attempt records without a registry entry.
-    const legacy = new Map<string,Summary>();
+    // Old executions keep their own session IDs and times even without a registry entry.
     for (const start of starts) {
       if (indexedAttempts.has(`engineering:${start.report_id}:${start.attempt}`)) continue;
       const backend = String(start.agent), nativeSessionId = (start.resulting_session_id ?? start.session_id) as string | null;
-      const ticketKey = start.ticket_key as string | null, startedAt = Number(start.started_at);
-      const ref = JSON.stringify(nativeSessionId ? [ticketKey,backend,nativeSessionId] : [start.report_id,start.attempt]);
-      const indexed = seen.get(ref);
-      if (indexed) {
-        indexed.startedAt = Math.min(indexed.startedAt ?? startedAt,startedAt);
-        continue;
-      }
+      const ticketKey = start.ticket_key === null ? null : String(start.ticket_key), startedAt = Number(start.started_at);
+      const ref = nativeSessionId ? JSON.stringify([ticketKey, backend, nativeSessionId]) : 'attempt:' + start.report_id + ':' + start.attempt;
+      const known = sessions.get(ref);
+      if (known && indexedSessions.has(ref)) { known.startedAt = Math.min(known.startedAt ?? startedAt, startedAt); continue; }
       let cwd: string | null = null;
       try {
-        // In the old attempt format a resumed session could start below the recorded checkout.
-        if (JSON.parse(String(start.context))?.session?.mode === 'new') cwd = attemptDirectory(start.context) ?? null;
-      } catch { /* Leave unrecorded cwd unknown. */ }
-      const previous = legacy.get(ref);
-      legacy.set(ref,{ backend,ticketKey,nativeSessionId,cwd:previous?.cwd ?? cwd,state:String(start.state),
-        startedAt:previous?.startedAt ?? startedAt });
+        const context = JSON.parse(String(start.context));
+        // An older resume could start in a subdirectory the attempt did not record.
+        if (context?.session?.mode === 'new' && typeof context.project?.workspace === 'string') cwd = context.project.workspace;
+      } catch { /* An unrecorded cwd stays unknown. */ }
+      sessions.set(ref, { backend, ticketKey, nativeSessionId, cwd: known?.cwd ?? cwd, state: String(start.state),
+        startedAt: known?.startedAt ?? startedAt });
     }
-    return [...sessions,...legacy.values()].sort((a,b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+    return [...sessions.values()].sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
   }
 
   overview(projectId?: string, reportId?: string) {
@@ -1507,22 +1671,19 @@ export class EngineeringDelivery {
   }
 }
 
-function isProjectDirectory(path: string | null | undefined, workspace: string) {
-  if (!path) return false;
-  try { return realpathSync(path) === realpathSync(workspace); } catch { return false; }
-}
-
-function attemptDirectory(context: unknown): string | undefined {
+/** The directory to resume a session in: where it was started, if that is the workspace or inside it. */
+function sessionDirectory(path: string | undefined, workspace: string) {
+  if (!path) return;
   try {
-    const path = JSON.parse(String(context))?.project?.workspace;
-    return typeof path === 'string' && path ? path : undefined;
-  } catch { return undefined; }
+    const real = realpathSync(path), root = realpathSync(workspace);
+    return real === root || real.startsWith(root.endsWith(sep) ? root : root + sep) ? real : undefined;
+  } catch { return; }
 }
 
 function cost(_scope: Scope) { return '一次 agent 调用'; }
 
 function plan(scope: Scope) {
-  return (scope.baseCommit ? '从提交 ' + scope.baseCommit.slice(0,12) + ' 作为交付对比基线，在项目工作区执行，'
-    : '在项目工作区执行，')
+  return (scope.baseCommit ? '从提交 ' + scope.baseCommit.slice(0,12) + ' 创建独立 Git 工作区，'
+    : scope.ticketWorkspace ? '在项目内的工单工作区执行，' : '在项目目录里执行，')
     + '续接所选会话或携带项目上下文新开会话，分支和提交由 Agent 处理，做完汇报。';
 }

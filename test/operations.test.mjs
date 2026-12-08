@@ -11,6 +11,7 @@ import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
 import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
+import { ContentSessionBlocked } from '../dist/core/content-session.js';
 import { callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
@@ -351,6 +352,132 @@ test('the channel schedule reads the rolling window once per local day', async t
   assert.deepEqual(operations.overview().schedules, []);
 });
 
+test('a restart before the scheduled local minute does not run today\'s round early', async t => {
+  const { operations, storage, clock, prompts } = await setup(t);
+  operations.pushSignals({ signals: [signal('1', '2026-12-07T16:00:00Z')] });
+  assert.equal(operations.setSchedule('wechat', '07:30'), true);
+  // The last completed round was the previous local day; the daemon restarts at 01:35 local.
+  storage.db.prepare("UPDATE operations_schedules SET last_run_day='2026-12-07'").run();
+  clock.value = at('2026-12-07T17:35:00Z');
+  assert.equal(await operations.runDueRounds(), false);
+  assert.equal(operations.overview().schedules[0].lastRunDay, '2026-12-07');
+  assert.equal(prompts.length, 0);
+  assert.equal(operations.overview().topicRounds.length, 0);
+  // The real 07:30 local round still runs, once.
+  clock.value = at('2026-12-07T23:30:00Z');
+  assert.equal(await operations.runDueRounds(), true);
+  assert.equal(operations.overview().schedules[0].lastRunDay, '2026-12-08');
+  assert.deepEqual(operations.overview().topicRounds.map(round => round.taskRef), ['topics:wechat:2026-12-08-auto']);
+  clock.value += 60_000;
+  assert.equal(await operations.runDueRounds(), false);
+  assert.equal(prompts.length, 1);
+});
+
+test('a service that starts after the scheduled minute catches today\'s round up', async t => {
+  const { operations, storage, clock, prompts } = await setup(t);
+  operations.pushSignals({ signals: [signal('1', '2026-12-07T23:00:00Z')] });
+  assert.equal(operations.setSchedule('wechat', '07:30'), true);
+  storage.db.prepare("UPDATE operations_schedules SET last_run_day='2026-12-07'").run();
+  clock.value = at('2026-12-08T01:00:00Z');
+  assert.equal(await operations.runDueRounds(), true);
+  assert.equal(operations.overview().schedules[0].lastRunDay, '2026-12-08');
+  assert.deepEqual(operations.overview().topicRounds.map(round => round.taskRef), ['topics:wechat:2026-12-08-auto']);
+  assert.equal(prompts.length, 1);
+});
+
+test('an unavailable department leaves the scheduled day owed instead of marked as run', async t => {
+  const run = await setup(t, { runAgent: async () => {
+    throw new ContentSessionBlocked('session_busy');
+  } });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-26T00:00:00Z')] });
+  assert.equal(run.operations.setSchedule('wechat', '08:00'), true);
+  assert.equal(await run.operations.runDueRounds(), false);
+  assert.equal(run.operations.overview().schedules[0].lastRunDay, null);
+  run.clock.value += 6_000;
+  assert.equal(await run.operations.runDueRounds(), false);
+  assert.equal(run.operations.overview().schedules[0].lastRunDay, null);
+});
+
+test('a scheduled round that produced no usable result stays owed and is retried later', async t => {
+  let calls = 0;
+  const run = await setup(t, { runAgent: async () => { calls++; return 'not json'; } });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-26T00:00:00Z')] });
+  assert.equal(run.operations.setSchedule('wechat', '08:00'), true);
+  assert.equal(await run.operations.runDueRounds(), true);
+  assert.equal(run.operations.overview().schedules[0].lastRunDay, null);
+  run.clock.value += 6_000;
+  assert.equal(await run.operations.runDueRounds(), false, 'the retry is throttled');
+  assert.equal(calls, 1);
+  run.clock.value += 10 * 60_000;
+  assert.equal(await run.operations.runDueRounds(), true);
+  assert.equal(calls, 2);
+  assert.equal(run.operations.overview().schedules[0].lastRunDay, null);
+});
+
+test('a scheduled round whose report is denied backs off instead of calling the agent every tick', async t => {
+  let calls = 0;
+  let moved = false;
+  const run = await setup(t, { runAgent: async (_agent, prompt) => {
+    calls++;
+    // The project moves to another department while the agent is reading, so the round's report is denied
+    // and nothing before the agent call refuses the next attempt.
+    if (!moved) {
+      moved = true;
+      run.storage.db.prepare(`INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','wechat','engineering')
+        ON CONFLICT DO UPDATE SET department=excluded.department`).run();
+    }
+    return topics(promptRefs(prompt));
+  } });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-26T00:00:00Z')] });
+  assert.equal(run.operations.setSchedule('wechat', '08:00'), true);
+  await run.operations.runDueRounds();
+  assert.equal(calls, 1);
+  assert.equal(run.operations.overview().schedules[0].lastRunDay, null);
+  for (let tick = 0; tick < 5; tick++) {
+    run.clock.value += 6_000;
+    await run.operations.runDueRounds();
+  }
+  assert.equal(calls, 1, 'no agent call on every tick after a denied report');
+});
+
+test('an administrator can catch up a skipped scheduled day once', async t => {
+  const { operations, storage, clock, prompts } = await setup(t);
+  operations.pushSignals({ signals: [signal('1', '2026-12-07T23:00:00Z')] });
+  assert.equal((await operations.catchUpScheduledRound('wechat')).status, 'denied');
+  assert.equal(operations.setSchedule('wechat', '07:30'), true);
+  // The day was wrongly marked as already run, as in the production incident.
+  storage.db.prepare("UPDATE operations_schedules SET last_run_day='2026-12-08'").run();
+  clock.value = at('2026-12-08T00:30:00Z');
+  assert.equal(await operations.runDueRounds(), false);
+  const round = await operations.catchUpScheduledRound('wechat');
+  assert.equal(round.status, 'recorded');
+  assert.equal(round.day, '2026-12-08');
+  assert.deepEqual(operations.overview().topicRounds.map(item => item.taskRef), ['topics:wechat:2026-12-08-auto']);
+  assert.equal(operations.overview().schedules[0].lastRunDay, '2026-12-08');
+  assert.equal((await operations.catchUpScheduledRound('wechat')).status, 'duplicate');
+  assert.equal(await operations.runDueRounds(), false);
+  assert.equal(prompts.length, 1);
+});
+
+test('an empty scheduled window leaves the day owed instead of marking it run', async t => {
+  const { operations, storage, clock, prompts } = await setup(t);
+  operations.pushSignals({ signals: [signal('1', '2026-11-26T00:00:00Z')] });
+  assert.equal((await operations.topicRound('wechat')).status, 'recorded');
+  assert.equal(operations.setSchedule('wechat', '08:00'), true);
+  storage.db.prepare("UPDATE operations_schedules SET last_run_day='2026-11-25'").run();
+  clock.value = at('2026-11-26T00:30:00Z');
+  assert.equal(await operations.runDueRounds(), true);
+  assert.equal(operations.overview().schedules[0].lastRunDay, '2026-11-25', 'an empty window is not the day run');
+  // A reading that arrives after the scheduled minute can still fill the day's scheduled round.
+  operations.pushSignals({ signals: [signal('2', '2026-11-26T00:29:00Z')] });
+  clock.value += 6_000;
+  assert.equal(await operations.runDueRounds(), true);
+  assert.equal(operations.overview().schedules[0].lastRunDay, '2026-11-26');
+  assert.deepEqual(operations.overview().topicRounds.map(round => round.taskRef),
+    ['topics:wechat:2026-11-26-auto', 'topics:wechat:2026-11-26']);
+  assert.equal(prompts.length, 2);
+});
+
 test('an expired-only window reports the backlog without starting an agent', async t => {
   const { operations, prompts, kernel } = await setup(t);
   operations.pushSignals({ signals: [signal('expired', '2026-11-25T00:29:59.999Z')] });
@@ -599,6 +726,14 @@ test('collectors push through the control API, and topics come back over it', as
   assert.equal(round.status, 200);
   assert.equal((await round.json()).status, 'recorded');
   assert.equal((await post('/operations/wechat-topics', { projectId: 'wechat' })).status, 404);
+  // A manual catch-up runs the day's scheduled batch and does not let a later timer duplicate it.
+  await post('/reading-signals', { signals: [signal('2', '2026-11-26T00:29:00Z')] });
+  const caughtUp = await post('/operations/wechat-topics/catch-up', { projectId: 'wechat' });
+  assert.equal(caughtUp.status, 200);
+  assert.equal((await caughtUp.json()).status, 'recorded');
+  const repeated = await post('/operations/wechat-topics/catch-up', { projectId: 'wechat' });
+  assert.equal(repeated.status, 200);
+  assert.equal((await repeated.json()).status, 'duplicate');
 
   const storage = await Storage.open(':memory:');
   t.after(() => storage.close());

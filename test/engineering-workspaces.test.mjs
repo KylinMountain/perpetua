@@ -119,10 +119,10 @@ test('ticket details list DSH, Claude Code and Codex with stable cwd and start t
   };
   for (const tool of ['dsh', 'claude', 'codex']) {
     const work = await delivery.dispatch({ ...input, workspace: 'auto', operationId: tool, goal: 'Work with ' + tool, session: { mode: 'new', tool } });
-    const cwd = repo;
+    const cwd = join(repo, '.worktrees', work.ticketKey);
     await delivery.next();
     const expected = { backend: tool, ticketKey: work.ticketKey, nativeSessionId: 'native-' + tool, state: 'available', cwd, startedAt: state.at };
-    assert.equal(row(work.reportId).worktree, null);
+    assert.equal(row(work.reportId).worktree, cwd);
     assert.deepEqual(delivery.ticketDetail(work.ticketKey).sessions, [expected]);
     assert.equal(state.turns.at(-1).turn.cwd, cwd);
 
@@ -134,76 +134,28 @@ test('ticket details list DSH, Claude Code and Codex with stable cwd and start t
     assert.deepEqual(delivery.ticketDetail(work.ticketKey).sessions, [expected]);
   }
   const last = delivery.overview('eng')[0];
-  assert.equal(delivery.revise({ reportId:last.ticketKey,note:'Use DSH now.',tool:'dsh' }).status,'queued');
-  state.run = async (cwd,{ agent,turn }) => {
-    assert.equal(cwd,repo);
-    assert.equal(agent.kind,'dsh');
-    assert.equal(turn.sessionId,null);
-    turn.onNative({ backend:agent.kind,cwd,nativeSessionId:'native-dsh-after-codex',capabilities });
-    return { text:'Finished.',sessionId:'native-dsh-after-codex' };
+  const beforeRestart = delivery.ticketDetail(last.ticketKey).sessions;
+  assert.deepEqual((await reopen()).delivery.ticketDetail(last.ticketKey).sessions, beforeRestart);
+});
+
+test('reopening an old Git ticket keeps its database-side worktree and native session', async t => {
+  const { root, state, delivery, input, row, reopen } = await fixture(t);
+  const work = await delivery.dispatch({ ...input, workspace: 'worktree' });
+  state.storage.db.prepare("UPDATE engineering_delivery SET goal=json_remove(goal,'$.ticketWorkspace') WHERE report_id=?").run(work.reportId);
+  const cwd = join(root, 'state.sqlite.worktrees', work.reportId);
+  state.run = async (workspace, { turn }) => {
+    assert.equal(workspace, cwd);
+    native(turn, 'legacy-codex');
+    return { text:'Finished.',sessionId:'legacy-codex' };
   };
   await delivery.next();
-  const project = delivery.projectSessions('eng');
-  assert.equal(project.workspace,repo);
-  assert.deepEqual(project.sessions.map(session => session.backend).sort(),['claude','codex','dsh','dsh']);
-  assert.ok(project.sessions.every(session => session.cwd === repo && session.startedAt !== null));
-  assert.deepEqual((await reopen()).delivery.projectSessions('eng'),project);
-});
-
-test('reopening an old Git ticket creates a successor in the project root and retains the old checkout', async t => {
-  const { root, repo, state, registry, delivery, input, row, reopen } = await fixture(t);
-  const work = await delivery.dispatch({ ...input,workspace:'worktree' });
-  const oldCwd = join(root,'execution-legacy');
-  execFileSync('git',['-C',repo,'worktree','add','--detach',oldCwd]);
-  await writeFile(join(oldCwd,'legacy.txt'),'Old uncommitted work');
-  state.storage.db.prepare("UPDATE engineering_delivery SET worktree=?,state='in_review',attempt_count=1,exit_confirmed=1 WHERE report_id=?")
-    .run(oldCwd,work.reportId);
-  const operationId = 'engineering:' + work.reportId + ':1';
-  const prepared = registry.beginSession({ operationId,employeeId:row(work.reportId).employee_id,projectId:'eng',
-    scopeKind:'project',taskRef:'ticket:' + work.ticketKey,cwd:oldCwd,backend:'codex',contextDigest:hash('legacy') });
-  assert.equal(prepared.status,'ready');
-  const ref = prepared.session.sessionRef;
-  assert.equal(registry.markLaunching(ref,{ operationId }).status,'ready');
-  registry.recordNative(ref,{ operationId,nativeSessionId:'legacy-codex',capabilities });
-  registry.finishSession(ref,{ operationId,outcome:'failed' });
-  state.storage.db.prepare(`INSERT INTO engineering_delivery_attempts(owner_id,report_id,attempt,agent,resulting_session_id,context,state,started_at)
-    VALUES ('owner',?,1,'codex','legacy-codex',?,'done',?)`).run(work.reportId,JSON.stringify({project:{workspace:oldCwd}}),state.at);
-  state.at += 1000;
-  state.run = async (cwd,{ turn }) => {
-    assert.equal(cwd,repo);
-    assert.equal(turn.sessionId,null);
-    native(turn,'successor-codex');
-    return { text:'Finished.',sessionId:'successor-codex' };
-  };
-  const restarted = await reopen();
-  assert.equal(restarted.delivery.revise({ reportId:work.ticketKey,note:'Continue.' }).status,'queued');
-  await restarted.delivery.next();
-  assert.equal(row(work.reportId).state,'in_review');
-  assert.equal(row(work.reportId).worktree,oldCwd);
-  assert.equal(await readFile(join(oldCwd,'legacy.txt'),'utf8'),'Old uncommitted work');
-  const project = restarted.delivery.projectSessions('eng');
-  assert.deepEqual(project.legacyDirectories,[oldCwd]);
-  assert.deepEqual(project.sessions.map(session => [session.nativeSessionId,session.cwd]),
-    [['successor-codex',repo],['legacy-codex',oldCwd]]);
-  assert.equal(restarted.registry.sessions({ taskRef:'ticket:' + work.ticketKey })[0].predecessorSessionRef,ref);
-});
-
-test('an unlaunched legacy intent moves to the registered root without changing an old native session', async t => {
-  const { repo, registry, row, delivery, input } = await fixture(t);
-  const work = await delivery.dispatch(input);
-  const oldCwd = join(repo,'execution-prepared');
-  await mkdir(oldCwd);
-  const intent = { operationId:'engineering:' + work.reportId + ':1',employeeId:row(work.reportId).employee_id,
-    projectId:'eng',scopeKind:'project',taskRef:'ticket:' + work.ticketKey,backend:'claude',contextDigest:hash('prepared') };
-  const previous = registry.beginSession({ ...intent,cwd:oldCwd });
-  assert.equal(previous.status,'ready');
-  const moved = registry.beginSession({ ...intent,cwd:repo },{ useProjectDirectory:true });
-  assert.equal(moved.status,'ready');
-  assert.equal(moved.session.cwd,repo);
-  assert.equal(moved.session.predecessorSessionRef,previous.session.sessionRef);
-  assert.equal(registry.session(previous.session.sessionRef).cwd,oldCwd);
-  assert.equal(registry.markLaunching(moved.session.sessionRef,{ operationId:intent.operationId }).status,'ready');
-  assert.equal(registry.beginSession({ ...intent,cwd:oldCwd },{ useProjectDirectory:true }).reason,'operation_payload_conflict');
+  assert.equal(row(work.reportId).worktree, cwd);
+  const restarted = (await reopen()).delivery;
+  assert.equal(restarted.revise({ reportId: work.ticketKey, note:'Keep the existing work.' }).status, 'queued');
+  await restarted.next();
+  assert.equal(row(work.reportId).state, 'in_review');
+  assert.equal(state.turns.at(-1).turn.sessionId, 'legacy-codex');
+  assert.deepEqual(restarted.ticketDetail(work.ticketKey).sessions.map(session => session.cwd), [cwd]);
 });
 
 test('work after a verified directory-only migration runs in the new directory while history keeps the old paths', async t => {
