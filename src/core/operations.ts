@@ -3,7 +3,7 @@ import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { TicketIndex } from './tickets.js';
 import { ArticleFollowup } from './article-followup.js';
 import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
-import { departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
+import { acquireDepartmentQuota, departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, parseContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
@@ -1425,6 +1425,7 @@ export class Operations {
       let actionId:string|undefined;
       const taskRef = 'topics:' + projectId + ':' + batch;
       let text: string | undefined;
+      let releaseQuota: (() => void) | undefined;
       try {
         const current = this.channelOperator(projectId, employee.id, agent.kind);
         if (!current || (current.runtime && current.runtime !== agent.kind)) throw new ContentSessionBlocked('channel_operator_unavailable');
@@ -1442,7 +1443,8 @@ export class Operations {
           attempt++;
         }
         const operationId = operationKey(attempt);
-        if (needsNativeCall(this.config.workspaces, taskRef, operationId)) await this.config.checkQuota?.(agent.kind);
+        if (needsNativeCall(this.config.workspaces, taskRef, operationId))
+          releaseQuota = await acquireDepartmentQuota(this.ownerId, agent.kind, this.config.checkQuota, signal);
         const scope = { operationId, projectId, employeeId: current.id, taskRef };
         const relativePath = 'topics/' + batch + '/' + inputKey + '-' + attempt;
         const fullPrompt = '具名渠道运营与本次适用记忆：' + JSON.stringify(current) + '\n' + prompt;
@@ -1468,7 +1470,7 @@ export class Operations {
         if (isDepartmentUnavailable(error) || (error instanceof ContentSessionBlocked &&
           ['session_result_unknown', 'session_busy', 'session_intent_pending'].includes(error.reason))) return { status: 'unavailable' as const };
         failure = String((error as Error).message ?? error).slice(0, 180);
-      }
+      } finally { releaseQuota?.(); }
       signal?.throwIfAborted();
       const parsed = text === undefined ? undefined : parseTopics(text, items);
       if (!parsed) {
@@ -1741,8 +1743,10 @@ export class Operations {
       const operationId = 'operations-writer:' + job.draft_id + ':' + job.revision + ':' + contentDigest(directoryIdentity).slice(0, 16);
       const taskRef = 'draft:' + job.draft_id;
       const relativePath = 'draft-history/' + contentSegment(job.draft_id) + '/writer-' + job.revision + '-' + contentDigest(directoryIdentity).slice(0, 16);
+      let releaseQuota: (() => void) | undefined;
       try {
-        if (needsNativeCall(this.config.workspaces, taskRef, operationId)) await this.config.checkQuota?.(writer.kind);
+        if (needsNativeCall(this.config.workspaces, taskRef, operationId))
+          releaseQuota = await acquireDepartmentQuota(this.ownerId, writer.kind, this.config.checkQuota, signal);
         editor = { ...savedEditor, memories: this.team.memories.recall(savedEditor.id, job.project_id) };
         await mkdir(job.directory, { recursive: true });
         this.config.workspaces?.registerExecutionDirectory({ projectId: job.project_id, path: job.directory, purpose: 'draft' });
@@ -1838,7 +1842,7 @@ export class Operations {
         this.db.prepare("UPDATE operations_drafts SET state='failed',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
           .run('writer_result_unknown', this.now(), this.ownerId, job.draft_id);
         return this.block(job, '写稿执行结果无法确认，请先核对已有文件：' + String((error as Error).message ?? error).slice(0, 300));
-      }
+      } finally { releaseQuota?.(); }
       // The writer's saved result is independent of the next stage and its local reporting.
       return await this.reviewDraft(this.job(job.draft_id)!, topic, signal);
     } finally {
@@ -1916,9 +1920,11 @@ export class Operations {
     }
     let started = false, touched: string[] = [];
     let result: ContentReview;
+    let releaseQuota: (() => void) | undefined;
     try {
       const operationId = 'operations-review:' + reviewId;
-      if (needsNativeCall(this.config.workspaces, taskRef, operationId)) await this.config.checkQuota?.(reviewer.kind);
+      if (needsNativeCall(this.config.workspaces, taskRef, operationId))
+        releaseQuota = await acquireDepartmentQuota(this.ownerId, reviewer.kind, this.config.checkQuota, signal);
       reviewerSnapshot = { ...savedReviewer, memories: this.team.memories.recall(savedReviewer.id, job.project_id) };
       const scope = { operationId, projectId: job.project_id, employeeId: reviewerSnapshot.id, taskRef };
       const relativePath = 'draft-history/' + contentSegment(job.draft_id) + '/reviews/' + contentSegment(reviewId);
@@ -2005,7 +2011,7 @@ export class Operations {
         .run(JSON.stringify({ reason: 'review_failed', detail: String((error as Error).message ?? error).slice(0, 500) }),
           this.now(), this.ownerId, reviewId);
       return this.block(job, '独立审稿没有确认结束；稿件已保留。接着走时运营部先自己核对上一轮审稿停没停，再重新审稿，不会重写或上传。');
-    }
+    } finally { releaseQuota?.(); }
     // Once the receipt is verified, failures delivering its report must not erase it or invoke an agent again.
     this.governance.departmentTransaction(() => {
       // 'passed' records that the review finished and its report is on record; it is not a verdict on the draft.

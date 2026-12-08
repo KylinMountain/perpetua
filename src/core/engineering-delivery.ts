@@ -1775,7 +1775,7 @@ export class EngineeringDelivery {
               if (validSessionId(actual)) this.db.prepare(`UPDATE engineering_delivery_attempts SET resulting_session_id=?
                 WHERE owner_id=? AND report_id=? AND attempt=?`).run(actual, this.owner, job.report_id, attempt);
             } },tracked);
-        }, this.now);
+        }, this.now, executionSignal);
       } finally { if (watcher) clearInterval(watcher); }
       this.eligible(job, 'execution');
       signal?.throwIfAborted();

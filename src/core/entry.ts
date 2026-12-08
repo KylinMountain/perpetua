@@ -240,7 +240,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       if (employee.status !== 'retired') workspaceRegistry.employeeHome(employee.id);
     }
     storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
-    const checkQuota = (kind: string) => agents.checkQuota(kind);
+    const checkQuota = (kind: string, signal?: AbortSignal) => agents.checkQuota(kind, signal);
     const operations = new Operations(storage.db, governance, ownerId, { workspaces:workspaceRegistry, checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred), skillFor: step => agents.skill(step),
       defaultWriterRuntime: () => agents.chosen('operations.writer') });
     const ownWorkspaces = async () => {
