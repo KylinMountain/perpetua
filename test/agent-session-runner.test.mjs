@@ -135,6 +135,18 @@ async function desktopFixture(t) {
   return {root,cwd,registry,bin,operationId,sessionRef:prepared.session.sessionRef};
 }
 
+test('a managed DSH turn refuses an ungrouped Desktop session when the project workspace cannot be registered',async t=>{
+  const {cwd,bin}=await desktopFixture(t);
+  await assert.rejects(runAgentSession({agent:{kind:'dsh',bin},mode:'engineering',cwd,prompt:'Owner request.',
+    connectDesktop:async()=>({
+      workspaceFor:async path=>{assert.equal(path,cwd);throw new Error('fixture workspace unavailable');},
+      create:async()=>assert.fail('no session should be created outside the project workspace'),
+      prompt:async()=>assert.fail('no prompt should be submitted'),
+    }),
+    turn:{requireDesktopWorkspace:true},
+  }),error=>/无法登记项目工作区/.test(error.message) && error.processExited===true);
+});
+
 test('Desktop creation commits native identity before prompt submission and retains that identity when submission is uncertain',async t=>{
   for(const outcome of ['completed','no_receipt','no_reply','rpc_lost']) await t.test(outcome,async t=>{
     const {cwd,registry,bin,operationId,sessionRef}=await desktopFixture(t),order=[];

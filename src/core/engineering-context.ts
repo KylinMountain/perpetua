@@ -15,7 +15,7 @@ const exec = promisify(execFile);
 export type PreviousEngineeringAttempt = {
   sourceRef: string;
   attempt: number; agent: string; sessionId: string | null; resultingSessionId: string | null;
-  state: string;
+  state: string; cwd?: string;
 };
 
 async function git(workspace: string, args: string[], signal?: AbortSignal) {

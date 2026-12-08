@@ -2139,9 +2139,11 @@ function loadProjectDeliveries(projectId) {
   const entry = { at: Date.now(), list: cached?.list ?? [], loading: true };
   projectDeliveries.set(projectId, entry);
   const session = generation;
-  request('/v1/engineering?projectId=' + encodeURIComponent(projectId))
-    .then(result => { entry.list = result.deliveries ?? []; })
-    .catch(() => { /* the overview still shows what it has; the next visit retries */ })
+  entry.sessions = cached?.sessions;
+  Promise.allSettled([
+    request('/v1/engineering?projectId=' + encodeURIComponent(projectId)).then(result => { entry.list = result.deliveries ?? []; }),
+    request('/v1/projects/' + encodeURIComponent(projectId) + '/sessions').then(result => { entry.sessions = result; }),
+  ])
     .finally(() => { entry.loading = false; entry.at = Date.now(); if (session === generation && selectRoute().projectId === projectId) render(); });
 }
 function projectFacts(projectId) {
@@ -2231,6 +2233,17 @@ function loadTicket(key) {
 const ticketEventLabels = { request: '老板说', start: '开始', handback: '交回', reopen: '重开', pull_request: 'PR', closed: '收尾' };
 const ticketSessionLabels = { prepared: '待启动', busy: '运行中', running: '运行中', available: '空闲',
   done: '已结束', unknown: '待核对', interrupted: '已中断', failed: '失败', closed: '已关闭', unavailable: '不可用' };
+function sessionEntry(session, workspace) {
+  const item = entry(
+    (agents[session.backend] || session.backend) + ' · ' + (ticketSessionLabels[session.state] || session.state),
+    [session.ticketKey && '工单 ' + session.ticketKey,
+      '开始时间 ' + (session.startedAt == null ? '未记录' : date(session.startedAt))].filter(Boolean).join(' · '),
+  );
+  item.append(node('p', session.cwd ? 'cwd ' + session.cwd : 'cwd 未记录', 'muted'));
+  if (workspace && session.cwd && workspace !== session.cwd) item.append(node('p', '原会话目录', 'muted'));
+  if (session.nativeSessionId) item.append(node('p', '会话 ID ' + session.nativeSessionId, 'muted'));
+  return item;
+}
 const ticketPrefix = (key, title) => '关于工单 ' + key + '「' + headline(title, 30) + '」：';
 
 function renderTicket(key) {
@@ -2313,15 +2326,7 @@ function renderTicket(key) {
 
   const sessions = byId('ticket-sessions');
   const records = detail.sessions ?? [];
-  sessions.replaceChildren(...(records.length ? records.map(session => {
-    const item = entry(
-      (agents[session.backend] || session.backend) + ' · ' + (ticketSessionLabels[session.state] || session.state),
-      '工单 ' + session.ticketKey + ' · 开始时间 ' + (session.startedAt == null ? '未记录' : date(session.startedAt)),
-    );
-    item.append(node('p', session.cwd ? 'cwd ' + session.cwd : 'cwd 未记录', 'muted'));
-    if (session.nativeSessionId) item.append(node('p', '会话 ID ' + session.nativeSessionId, 'muted'));
-    return item;
-  }) : [node('p', '还没有会话', 'muted')]));
+  sessions.replaceChildren(...(records.length ? records.map(session => sessionEntry(session)) : [node('p', '还没有会话', 'muted')]));
 
   const prefix = ticketPrefix(key, detail.title);
   const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.startsWith('关于工单 ' + key)).slice(-3);
@@ -2445,7 +2450,8 @@ function renderProject(projectId) {
   byId('project-talk').hidden = false;
   const sessionAt = lastSessionAt(found), tier = projectTier(project, delivery, sessionAt, Date.now());
   fact('状态', project.departmentStatus?.stoppedAt != null ? '已停止' : tier ? tierLabels[tier] : '安静');
-  fact('目录', found?.workspace ?? project.workspace ?? '');
+  const sessionIndex = projectDeliveries.get(projectId)?.sessions;
+  fact('统一工作区', sessionIndex?.workspace ?? project.workspace ?? '');
   fact('上次会话', sessionAt != null ? date(sessionAt) : '');
   renderProjectTickets(facts);
 
@@ -2458,27 +2464,35 @@ function renderProject(projectId) {
   }
 
   const sessions = byId('project-sessions');
-  const wasOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('details[open]'));
+  const wasOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('.project-other-sessions[open]'));
+  const oldPathsOpen = sessions.dataset.project === projectId && Boolean(sessions.querySelector('.project-legacy-folders[open]'));
   sessions.dataset.project = projectId;
-  const next = continuationButton(found);
-  const items = [node('p', found ? continuationText(found.continuation) : '还没有会话', 'muted')];
-  if (next) items.push(next);
-  // The session to continue is above; the others fold away, newest first.
-  const current = found?.continuation?.mode === 'resume' ? found.continuation.sessionId : null;
-  const others = (found?.sessions ?? []).filter(session => session.sessionId !== current);
-  if (others.length) {
+  const indexed = sessionIndex?.sessions ?? [];
+  const items = indexed.map(session => sessionEntry(session, sessionIndex.workspace));
+  const indexedIds = new Set(indexed.map(session => session.backend + ':' + session.nativeSessionId));
+  const discovered = (found?.sessions ?? []).filter(session => !indexedIds.has(session.tool + ':' + session.sessionId));
+  if (discovered.length) {
     const more = node('details', undefined, 'project-other-sessions');
     more.open = wasOpen;
-    more.append(node('summary', '其他会话（' + others.length + '）'));
-    for (const session of others.slice(0, 20)) {
-      const row = node('div', undefined, 'session-row');
-      row.append(node('span', (session.title || '未命名') + ' · ' + agents[session.tool] + ' · ' + date(session.lastActiveAt)));
-      const open = continuationButton(found, session);
+    more.append(node('summary', '扫描发现的会话（' + discovered.length + '）'));
+    for (const session of discovered) {
+      const row = entry((session.title || '未命名') + ' · ' + agents[session.tool],
+        '状态未记录 · 最近活动 ' + date(session.lastActiveAt));
+      if (session.path) row.append(node('p', 'cwd ' + session.path, 'muted'));
+      const open = session.path === sessionIndex?.workspace && continuationButton(found, session);
       if (open) { open.classList.add('small'); open.textContent = '续接'; row.append(open); }
       more.append(row);
     }
     items.push(more);
   }
+  if (sessionIndex?.legacyDirectories?.length) {
+    const more = node('details', undefined, 'project-legacy-folders');
+    more.open = oldPathsOpen;
+    more.append(node('summary', '保留的目录（' + sessionIndex.legacyDirectories.length + '）'));
+    for (const path of sessionIndex.legacyDirectories) more.append(node('p', path));
+    items.push(more);
+  }
+  if (!items.length) items.push(node('p', projectDeliveries.get(projectId)?.loading ? '正在读取会话…' : '还没有会话', 'muted'));
   sessions.replaceChildren(...items);
 
   const prefix = projectPrefix(title, projectId);

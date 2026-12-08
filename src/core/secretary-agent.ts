@@ -240,10 +240,10 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 在你的目录里运行 ./perpetua，可以查 Perpetua 的实时状态，也可以直接办事。./perpetua help 列出全部命令。
 - 查：./perpetua projects、./perpetua sessions 项目id、./perpetua tickets
 - 找人：./perpetua team。秘书协调；研发工程师写代码；运营编辑写稿、审稿人独立核查、渠道运营选题与复盘；实验室研究员调查未知。
-- 开新单：./perpetua open 项目id --goal "要做的事" --new [工具]，默认在项目的 worktrees/工单号 里开会话，Git 项目从默认分支开 worktree。同一工单的后续要求用 add。老板明确指定旧会话时用 --resume 工具:会话id，接着在旧目录做；旧会话属于另一张工单的工作区时，新单仍使用自己的工作区。老板明确指定主目录时才加 --main
+- 开新单：./perpetua open 项目id --goal "要做的事" --new [工具]。DSH、Claude Code、Codex 都用项目登记的统一目录。老板明确指定旧会话时可用 --resume 工具:会话id；只有会话原本就在统一目录才能续接。其他目录里的旧记录可在项目页查找。
 - 派给人用 --employee 员工id，整队接单用 --team 团队id。
 - 研发部工单状态：Backlog（先放着，不开工）→ Todo（排队，进来就开工）→ In Progress（在做）→ In Review（做完了，等他看）→ Done；另有 Blocked（缺东西做不下去）、Cancelled。Done 只由他定。
-- In Review：转达说明，问一句「没问题就算完成，还是接着改？」他说没问题用 done 单号；要改用 add 单号 --note "他的原话"，同一工单在原会话、原工作区接着做，做完再给他看。
+- In Review：转达说明，问一句「没问题就算完成，还是接着改？」他说没问题用 done 单号；要改用 add 单号 --note "他的原话"，在项目统一工作区接着做。老板要求换工具时加 --tool dsh、claude 或 codex，等当前一轮结束后再办理。
 - Blocked：说清缺什么，向他要。他给了用 add 单号 --note "他给的"；他说算了用 done 或 cancel。
 - 追加：这张单还在做或排着时他又说了要求，或者已经 Done 他说还有问题，也用 add 单号 --note "他的原话"。在做的这一轮交回后在同一会话接着做；已 Done 的会重开。
 - 他说先记下、不急：open 另加 --backlog，只记不开工。他说先放一放：park 单号。他说开始做：start 单号。他说先别收尾：keep-open 单号，PR 合并了也开着。他说某个 PR 不算这张单的：unlink-pr 单号 PR号。他说某个 PR 可以合并（“合了吧”“#66 可以合”）：add 单号 --note "他的原话"，员工照他的话去合；他没说过可以合，员工不合。
@@ -1169,11 +1169,13 @@ export class SecretaryAgent {
       const note = text('note');
       if (!note) return fail('要接着做，--note 写上他的原话（卡住的就写他补上的东西）。');
       if (note.length > 4000) return fail('--note 超过 4000 字。');
-      const result = this.config.delivery.revise({ reportId, note });
+      const tool = text('tool');
+      if (tool && tool !== 'dsh' && tool !== 'claude' && tool !== 'codex') return fail('--tool 只接受 dsh、claude 或 codex。');
+      const result = this.config.delivery.revise({ reportId, note,...(tool ? { tool } : {}) });
       if (result) this.focusTicket(reportId);
-      if (result && result.status === 'pending') return { ok: true, output: `记在工单 ${reportId} 上了：这张单正在做或排着，这一轮交回后在同一会话接着做这条。` };
-      return result ? { ok: true, output: `交回研发部接着做了：工单 ${reportId} 第 ${result.attempt} 轮，在原会话、原工作区接着做（已收尾的就重开），做完再给他看。` }
-        : fail('这张工单现在不能接着做：先放着的用 start-work，已取消或结果不明的先用 tickets 看状态；追加太多条的等这一轮交回再说。');
+      if (result && result.status === 'pending') return { ok: true, output: `记在工单 ${reportId} 上了：这张单正在做或排着，这一轮交回后在项目工作区接着做这条。` };
+      return result ? { ok: true, output: `交回研发部接着做了：工单 ${reportId} 第 ${result.attempt} 轮，在项目工作区接着做（已收尾的就重开），做完再给他看。` }
+        : fail('这张工单现在不能接着做：先放着的用 start-work，运行中的工单等这一轮交回再换工具；已取消或结果不明的先用 tickets 看状态。');
     }
     if (['confirm-stopped','cancel-work','handoff','review-draft','cancel-draft','confirm-draft-stopped'].includes(name!)) {
       const reportId = positional[0];

@@ -353,7 +353,7 @@ export class Operations {
       const sourceProject=this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?').get(this.ownerId,source.project_id);
       if (!sourceProject || !source.artifact_digest) return false;
       const sourceScope=JSON.parse(String(source.goal));
-      try { if (engineeringArtifactDigestSync(this.projectPath(String(source.project_id), String(source.worktree ?? sourceScope.checkout ?? sourceProject.workspace)),JSON.parse(String(source.artifact_exclusions ?? '[]'))) !== source.artifact_digest) return false; }
+      try { if (engineeringArtifactDigestSync(this.projectPath(String(source.project_id), String(JSON.parse(String(source.checkout ?? 'null'))?.workspace ?? source.worktree ?? sourceScope.checkout ?? sourceProject.workspace)),JSON.parse(String(source.artifact_exclusions ?? '[]'))) !== source.artifact_digest) return false; }
       catch { return false; }
       const scope = JSON.parse(String(source.goal));
       const planned = scope.editorial?.projectId === projectId && scope.editorial.employeeId === editor.employeeId;
@@ -413,12 +413,12 @@ export class Operations {
 
   private async currentSource(draftId:string) {
     if (!this.currentMaterial(draftId)) return false;
-    const row=this.db.prepare(`SELECT h.source_digest,j.project_id AS source_project_id,j.worktree,j.goal,j.artifact_exclusions,p.workspace FROM engineering_editorial_handoffs h
+    const row=this.db.prepare(`SELECT h.source_digest,j.project_id AS source_project_id,j.worktree,j.checkout,j.goal,j.artifact_exclusions,p.workspace FROM engineering_editorial_handoffs h
       JOIN engineering_delivery j ON j.owner_id=h.owner_id AND j.report_id=h.report_id
       JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE h.owner_id=? AND h.draft_id=?`).get(this.ownerId,draftId);
     if (!row) return true;
     let workspace: string;
-    try { workspace=this.projectPath(String(row.source_project_id), String(row.worktree ?? JSON.parse(String(row.goal)).checkout ?? row.workspace)); }
+    try { workspace=this.projectPath(String(row.source_project_id), String(JSON.parse(String(row.checkout ?? 'null'))?.workspace ?? row.worktree ?? JSON.parse(String(row.goal)).checkout ?? row.workspace)); }
     catch { return false; }
     const actual=await engineeringArtifactDigest(workspace,undefined,JSON.parse(String(row.artifact_exclusions ?? '[]'))).catch(()=>null);
     if (actual === row.source_digest) return true;
@@ -1713,11 +1713,11 @@ export class Operations {
         const material = { projectId: job.project_id, draftId: job.draft_id, revision: job.revision, employee: editor,
           topic, source: editorial ? JSON.parse(editorial.material) : null, priorReview: previous?.result_json ?? null };
         // The writer starts in the project folder, like every call of the project; its article lives in its own subfolder.
-        const root = this.config.workspaces?.projectFolder(job.project_id)?.path;
+        const root = this.config.workspaces?.projectDirectory(job.project_id).path;
         // A writer turn already started keeps its own folder, so its saved receipt can be replayed.
         const earlier = this.config.workspaces?.sessionForOperation(operationId);
-        const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
-          : root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
+        const cwd = earlier?.uses.some(use => use.operationId === operationId && use.state !== 'prepared') ? this.projectPath(job.project_id, earlier.cwd)
+          : root ?? job.directory;
         const place = cwd === job.directory ? '' : '本篇的工作目录是 ' + relative(cwd, job.directory) + '/（绝对路径 ' + job.directory
           + '）。下文说的“当前目录”都指这个目录，所有产物只写在里面。\n\n';
         const text = await preservedAgentCall({ registry: this.config.workspaces,

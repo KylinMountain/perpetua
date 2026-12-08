@@ -264,7 +264,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
           result = await delivery.dispatch({ projectId: request.scope.projectId, goal: request.scope.goal,
             ...(request.scope.employeeId ? { employeeId: request.scope.employeeId } : {}),
             operationId: request.operationId, correlationId: request.explorationId,parentExplorationId:request.explorationId,
-            session: { mode: 'new' }, workspace: 'worktree' });
+            session: { mode: 'new' } });
         } catch (error) {
           // Input validation rejects the request before any engineering work exists.
           if (error instanceof ZodError) throw new PrototypeNotStarted('prototype_scope_invalid');

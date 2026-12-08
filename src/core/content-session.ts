@@ -34,7 +34,8 @@ export function contentExecutionDirectory(registry: WorkspaceRegistry | undefine
   if (!registry) return undefined;
   // An operation that already has a turn keeps the folder it started in, so a saved receipt can be replayed.
   const existing = registry.sessionForOperation(scope.operationId);
-  if (existing?.uses.some(use => use.operationId === scope.operationId)) return registry.resolveProjectPath(scope.projectId, existing.cwd);
+  if (existing?.uses.some(use => use.operationId === scope.operationId && use.state !== 'prepared'))
+    return registry.resolveProjectPath(scope.projectId, existing.cwd);
   // Every call of a project starts in the project's own folder, so the agent app groups them as one workspace.
   // Research on ideas runs in the lab's folder too: the lab is one workspace, each idea a session in it. The
   // idea's material stays in its own folder. The call itself is recorded with its material.
@@ -111,7 +112,7 @@ export async function preservedAgentCall(options: {
     options.onSession?.(prior);
     return saved.content;
   }
-  const prepared = registry.beginSession(input);
+  const prepared = registry.beginSession(input,{ useProjectDirectory:true });
   if (prepared.status === 'denied' || prepared.status === 'waiting') throw new ContentSessionBlocked(prepared.reason);
   if (prepared.status === 'replayed') {
     if (prepared.receipt.outcome !== 'completed' || !prepared.receipt.outputRef) throw new ContentSessionBlocked('prior_execution_requires_reconciliation');
@@ -140,6 +141,8 @@ export async function preservedAgentCall(options: {
       options.beforeStart?.();
       const turn: AgentSessionTurn = { cwd: input.cwd,
         sessionId: input.independentReview ? null : session.nativeSessionId,
+        requireDesktopWorkspace: true,
+        desktopWorkspaceId: session.capabilities.desktopGrouped ? session.nativeWorkspaceId ?? undefined : undefined,
         ...(input.scopeKind === 'idea' ? {
           onDshTurn: checkpoint => registry.recordDshCheckpoint(session.sessionRef, input.operationId, checkpoint),
         } : {}),

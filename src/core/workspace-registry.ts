@@ -790,7 +790,7 @@ export class WorkspaceRegistry {
     return hash(stable(intent));
   }
   private createSession(input:SessionInput,current:ReturnType<WorkspaceRegistry['sessionScope']>,predecessor?:string,reason?:string) {
-    const sessionRef='session-'+hash(this.ownerId+'\n'+input.operationId+'\n'+input.contextDigest+'\n'+current.guardDigest);
+    const sessionRef='session-'+hash(this.ownerId+'\n'+input.operationId+'\n'+input.contextDigest+'\n'+current.guardDigest+'\n'+current.cwd);
     if (this.sessionRow(sessionRef)) return sessionRef;
     this.db.prepare(`INSERT INTO workspace_sessions
       (id,owner_id,employee_id,scope_kind,project_id,idea_id,task_ref,work_request_id,task_id,dispatch_id,execution_ref,attempt,
@@ -804,21 +804,25 @@ export class WorkspaceRegistry {
     return sessionRef;
   }
 
-  beginSession(raw:SessionInput):SessionResult {
+  beginSession(raw:SessionInput, options?:{ useProjectDirectory?:boolean }):SessionResult {
     return this.guard(()=>{
       const input=this.normalizedInput(raw),payloadDigest=this.sessionIntentDigest(input);
       const oldUse=this.use(input.operationId);
       if (oldUse) {
+        let newDirectory=false;
         if (oldUse.payload_digest!==payloadDigest) {
           // Older engineering operations were prepared under the report ID. The ticket index
           // proves that the new name belongs to the same work, and all other intent fields must match.
           const legacy = JSON.parse(String(oldUse.payload)) as SessionInput;
+          newDirectory=Boolean(options?.useProjectDirectory && input.projectId && oldUse.state==='prepared'
+            && input.cwd!==legacy.cwd && input.cwd===this.projectDirectory(input.projectId).path
+            && oldUse.payload_digest===this.sessionIntentDigest({...input,cwd:legacy.cwd,sessionRef:legacy.sessionRef}));
           const ticket = input.taskRef.startsWith('ticket:') && this.db.prepare(`SELECT 1 FROM tickets
             WHERE owner_id=? AND key=? AND project_id=? AND record_kind='engineering' AND ('engineering:' || record_id)=?`)
             .get(this.ownerId,input.taskRef.slice(7),input.projectId ?? null,legacy.taskRef);
-          if (!ticket || oldUse.payload_digest!==this.sessionIntentDigest({...input,taskRef:legacy.taskRef}))
+          if (!newDirectory && (!ticket || oldUse.payload_digest!==this.sessionIntentDigest({...input,taskRef:legacy.taskRef})))
             fail('operation_payload_conflict');
-          this.db.prepare('UPDATE workspace_session_uses SET payload=?,payload_digest=? WHERE owner_id=? AND operation_id=?')
+          if (!newDirectory) this.db.prepare('UPDATE workspace_session_uses SET payload=?,payload_digest=? WHERE owner_id=? AND operation_id=?')
             .run(stable({...legacy,taskRef:input.taskRef}),payloadDigest,this.ownerId,input.operationId);
         }
         if (oldUse.state==='finished') return {status:'replayed' as const,session:this.session(String(oldUse.session_ref))!,
@@ -835,11 +839,12 @@ export class WorkspaceRegistry {
               .run(stable(input),payloadDigest,this.ownerId,input.operationId);
             return {status:'ready' as const,session:this.session(String(row.id))!,shouldStart:true as const};
           });
-        } else if (row.context_digest!==input.contextDigest || previousGuard!==current.guardDigest) {
+        } else if (newDirectory || row.context_digest!==input.contextDigest || previousGuard!==current.guardDigest) {
           return this.transaction(()=>{
             const fresh=this.createSession(input,current,String(row.id),'context_changed_before_launch');
-            this.db.prepare("UPDATE workspace_sessions SET availability='unavailable',reason='context_replaced',updated_at=? WHERE owner_id=? AND id=?")
-              .run(this.now(),this.ownerId,row.id as string);
+            if (!newDirectory || !row.native_session_id)
+              this.db.prepare("UPDATE workspace_sessions SET availability='unavailable',reason='context_replaced',updated_at=? WHERE owner_id=? AND id=?")
+                .run(this.now(),this.ownerId,row.id as string);
             this.db.prepare("UPDATE workspace_session_uses SET session_ref=?,payload=?,payload_digest=?,receipt=NULL WHERE owner_id=? AND operation_id=? AND state='prepared'")
               .run(fresh,stable(input),payloadDigest,this.ownerId,input.operationId);
             return {status:'ready' as const,session:this.session(fresh)!,shouldStart:true as const};
