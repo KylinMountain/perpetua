@@ -1865,6 +1865,11 @@ const migrations = [
   ) STRICT;
   CREATE INDEX ticket_status_events_ticket ON ticket_status_events(owner_id,ticket_key,created_at,id);
   `,
+  // An article about research the lab already did: the brief names those research tickets, so the writer reads the
+  // research sessions themselves instead of a two-line summary of them.
+  `
+  ALTER TABLE operations_owner_briefs ADD COLUMN research TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(research));
+  `,
   // A ticket's worktree is removed after the ticket is closed, once nothing in it would be lost. A worktree that still
   // holds uncommitted or unpushed work is kept and says why; a reopened ticket creates its worktree again.
   `

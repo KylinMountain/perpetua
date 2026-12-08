@@ -280,6 +280,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   4. 开新单时用 sessions 看这个项目的会话。哪个会话做的就是这件事或紧密相关的事，就 --resume 那个；都不相关就 --new。新开时用他在这个项目上常用的工具，看不出来就不写。然后用 open 开单派出去，--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
   5. 告诉他记在哪张单上：挂上去的说单号 和接着在做；新开的说交给了研发部、在哪个会话里做、在主目录还是独立工作区（open 的输出里有）。做完研发部会汇报，你再转告他。
 - 他发链接过来说要写（「这篇可以写」「帮我写一篇」「按这几个链接写」）：直接用 collect 链接1 链接2 … --write [--title 标题] [--angle 角度] [--note 他的原话] [--project 运营项目id]。一条命令就开稿，写稿员工拿这些链接和他给的角度写，写完直接给他看；中间不要出选题、不要让他挑候选、不要问提纲。几条链接是同一篇的素材，一次全给他。
+- 他要把实验室做过的研究写成文章（「把我们研究的 X 写成文章」「实验室那个跑通了，写一篇」）：先用 ideas、idea-detail 找到那个想法，每一轮研究的 ticket_key 就是研究工单号（如 LL-00005）；用 collect --write --research 工单号1,工单号2 … [链接…] [--title 标题] [--angle 角度] [--note 他的原话] 开稿，把这个想法所有轮次的工单都带上，有链接就一起给。写稿员工会去读这些研究会话的原文；不要把研究结论概括成角度代替工单。
 - 他发链接但没说写不写（只是分享）：用 collect 链接…（不加 --write）记进当天收录，再让运营部出题；不要回他「只能从选题里写」。
 - 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部读过去 24 小时尚未用于选题的收录。告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
 - 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
@@ -1323,7 +1324,9 @@ export class SecretaryAgent {
       // He sent links himself. Without --write they join today's readings for a topic round; with --write the draft
       // starts from those links at once, so he never has to pick a candidate before writing.
       const urls = [...new Set(positional.filter(item => /^https?:\/\/\S+$/.test(item)))];
-      if (!urls.length) return fail('给 http(s) 链接，例如 collect https://… [--write]');
+      const research = [...new Set((text('research') ?? '').split(/[\s,，、]+/).map(key => key.trim().toUpperCase()).filter(Boolean))];
+      if (research.length && !flags.get('write')) return fail('--research 只用于开稿：collect --write --research LL-00005 …');
+      if (!urls.length && !research.length) return fail('给 http(s) 链接，例如 collect https://… [--write]；写实验室研究用 collect --write --research 工单号');
       const operations = this.config.operations;
       if (!operations) return fail('运营部还没接上。');
       const named = text('project') ? findProject(text('project')) : undefined;
@@ -1337,13 +1340,16 @@ export class SecretaryAgent {
       if (ready) return fail(ready);
       if (flags.get('write')) {
         // Straight to a draft: his links are the material and his own words are the angle. Nothing to choose first.
-        const started = operations.startDraftFromLinks({ projectId: project.id, urls,
+        const started = operations.startDraftFromLinks({ projectId: project.id, urls, ...(research.length ? { research } : {}),
           ...(text('title') ? { title: text('title')! } : {}), ...(text('angle') ? { angle: text('angle')! } : {}),
           ...(text('note') ? { note: text('note')! } : {}) });
-        if (started.status !== 'accepted') return fail(started.reason === 'no_editor' ? '运营部还没有编辑能接稿。' : '这张稿子没能开出来。');
-        const label = `按他发来的链接直接开写：${started.title}`;
+        if (started.status !== 'accepted') return fail(started.reason === 'no_editor' ? '运营部还没有编辑能接稿。'
+          : started.reason === 'research_ticket_not_found' ? '这些不是实验室研究工单：' + (started.tickets ?? []).join('、') + '。用 idea-detail 看每轮的 ticket_key。'
+          : '这张稿子没能开出来。');
+        const label = `按他${urls.length ? '发来的链接' : '要的实验室研究'}直接开写：${started.title}`;
         performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
-        return { ok: true, output: `开写了：《${started.title}》，用的就是你这 ${started.links} 条链接；写完直接给你看，中间不再问你提纲或选题。稿件 id=${started.draftId}` };
+        const basis = [urls.length ? `你这 ${started.links} 条链接` : '', research.length ? `实验室研究 ${research.join('、')} 的会话原文` : ''].filter(Boolean).join('和');
+        return { ok: true, output: `开写了：《${started.title}》，用的就是${basis}；写完直接给你看，中间不再问你提纲或选题。稿件 id=${started.draftId}` };
       }
       for (const url of urls) {
         operations.collectOwnerLink({ url, ...(text('title') ? { title: text('title')! } : {}), ...(text('text') ? { text: text('text')! } : {}) });

@@ -204,14 +204,19 @@ function reviewReport(saved: string) {
   return saved;
 }
 
-export function writerPrompt(topic: { title: string; angle: string; urls: string[] }, skill?: string) {
+export function writerPrompt(topic: { title: string; angle: string; urls: string[]; research?: string[] }, skill?: string) {
+  const research = topic.research ?? [];
   return `你是运营部公众号渠道的「写稿」步骤。老板已经选定下面的选题，${skill ? `请用 ${skill} skill` : '请用你认为合适的写作 skill'} 写一篇公众号文章。
 
 选题：${topic.title}
 角度：${topic.angle}
-依据（老板转发或收藏的原始内容）：
+${topic.urls.length ? `依据（老板转发或收藏的原始内容）：
 ${topic.urls.map(url => '- ' + url).join('\n')}
-
+` : ''}${research.length ? `实验室研究工单：${research.join('、')}
+这篇写的是实验室已经做过的研究，料在这些工单背后的研究会话里：派活原话、跑过的命令、报错原文、测出来的数字、报告之后的追问和复测。
+先读这些会话的原文，不要只看研究结论；hands-on-writer skill 的 read_research 脚本可以按工单号读出会话。公开资料只用来补参数和链接。
+用到的会话片段存进 sources/，标明工单号和会话 id。
+` : ''}
 要求：
 - 当前目录就是本篇的工作区，所有产物都写在这里（sources/、shots/、notes.md、draft.md、final.md）。
 - sources/ 必须保存实际读到的文本来源快照（.md/.txt/.json/.html），标明原始 URL 和读取时间；链接列表不能代替来源正文。独立审稿会核对正文与这些快照。
@@ -932,44 +937,54 @@ export class Operations {
 
   /** The links and angle the Owner sent with「写这篇」: the brief the writer works from, with no topic round in between. */
   private ownerBrief(draftId: string) {
-    const row = this.db.prepare('SELECT title,angle,urls,note FROM operations_owner_briefs WHERE owner_id=? AND draft_id=?')
-      .get(this.ownerId, draftId) as { title: string; angle: string; urls: string; note: string | null } | undefined;
+    const row = this.db.prepare('SELECT title,angle,urls,note,research FROM operations_owner_briefs WHERE owner_id=? AND draft_id=?')
+      .get(this.ownerId, draftId) as { title: string; angle: string; urls: string; note: string | null; research: string } | undefined;
     return row ? { title: String(row.title), angle: String(row.angle), urls: JSON.parse(String(row.urls)) as string[],
-      note: row.note == null ? undefined : String(row.note) } : undefined;
+      research: JSON.parse(String(row.research)) as string[], note: row.note == null ? undefined : String(row.note) } : undefined;
   }
 
   /** He sent links and said 写这篇: one draft from those links, no candidate list and no outline to confirm. Several
-   * links are material for the same article, not one article each. */
+   * links are material for the same article, not one article each. An article about research the lab already did names
+   * its research tickets instead of (or besides) links: the writer reads those research sessions, not a summary of them. */
   startDraftFromLinks(raw: unknown) {
     const input = z.strictObject({ projectId: id,
-      urls: z.array(z.string().url().max(2048).refine(url => /^https?:/.test(url))).min(1).max(20),
+      urls: z.array(z.string().url().max(2048).refine(url => /^https?:/.test(url))).max(20).default([]),
+      research: z.array(z.string().trim().regex(/^[A-Z][A-Z0-9]*-\d+$/)).max(20).default([]),
       title: z.string().trim().min(1).max(160).optional(),
       angle: z.string().trim().min(1).max(400).optional(),
-      note: z.string().trim().min(1).max(ownerNoteLimit).optional() }).parse(raw);
+      note: z.string().trim().min(1).max(ownerNoteLimit).optional() })
+      .refine(input => input.urls.length || input.research.length, 'urls or research required').parse(raw);
     if (!this.projectEligible(input.projectId)) return { status: 'denied' as const, reason: 'project_not_available' };
+    const research = [...new Set(input.research)];
+    const unknown = research.filter(key => !this.db.prepare("SELECT 1 FROM tickets WHERE owner_id=? AND key=? AND record_kind='exploration'")
+      .get(this.ownerId, key));
+    if (unknown.length) return { status: 'denied' as const, reason: 'research_ticket_not_found', tickets: unknown };
     const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?')
       .get(this.ownerId, input.projectId) as { workspace: string } | undefined;
     if (!project) return { status: 'denied' as const, reason: 'project_not_available' };
     const editor = this.team.resolveRecipient({ role: 'editor' });
     if (editor.status !== 'resolved') return { status: 'denied' as const, reason: 'no_editor' };
     const urls = [...new Set(input.urls)];
-    const title = input.title ?? (urls.length === 1 ? '按你发的这条链接写一篇' : '按你发来的 ' + urls.length + ' 条链接写一篇');
-    const angle = input.angle ?? input.note ?? '按他给的链接写成一篇公众号文章，围绕他提到的重点';
+    const title = input.title ?? (!urls.length ? '按实验室研究 ' + research.join('、') + ' 写一篇'
+      : urls.length === 1 ? '按你发的这条链接写一篇' : '按你发来的 ' + urls.length + ' 条链接写一篇');
+    const angle = input.angle ?? input.note ?? (urls.length ? '按他给的链接写成一篇公众号文章，围绕他提到的重点'
+      : '把实验室做过的这项研究写成一篇公众号文章');
+    const material = [urls.length ? urls.length + ' 条链接' : '', research.length ? '实验室研究 ' + research.join('、') : ''].filter(Boolean).join('和');
     const draftId = 'draft-' + randomUUID();
     const directory = join(this.projectPath(input.projectId, String(project.workspace)), 'drafts', this.today() + '-owner-' + draftId.slice(-8));
     return this.governance.departmentTransaction(() => {
       const recorded = this.report(input.projectId, { kind: 'accepted', factKey: draftId, causationId: draftId, evidenceRefs: [draftId],
-        urgency: 'digest', summary: `${editor.employee.name ?? '编辑'}接下了你发来的 ${urls.length} 条链接，写完《${title}》给你看。`.slice(0, 1000) });
+        urgency: 'digest', summary: `${editor.employee.name ?? '编辑'}接下了${urls.length ? '你发来的 ' : ''}${material}，写完《${title}》给你看。`.slice(0, 1000) });
       if (recorded.status !== 'recorded') return { status: 'denied' as const, reason: 'report_conflict' };
-      this.db.prepare(`INSERT INTO operations_owner_briefs(owner_id,draft_id,project_id,title,angle,urls,note,created_at)
-        VALUES (?,?,?,?,?,?,?,?)`).run(this.ownerId, draftId, input.projectId, title, angle, JSON.stringify(urls),
-        input.note ?? null, this.now());
+      this.db.prepare(`INSERT INTO operations_owner_briefs(owner_id,draft_id,project_id,title,angle,urls,note,research,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(this.ownerId, draftId, input.projectId, title, angle, JSON.stringify(urls),
+        input.note ?? null, JSON.stringify(research), this.now());
       this.db.prepare(`INSERT INTO operations_drafts(owner_id,project_id,directive_id,report_id,option_id,state,directory,started_at,finished_at,detail)
         VALUES (?,?,?,?,'owner','failed',?,?,NULL,'pending')`)
         .run(this.ownerId, input.projectId, draftId, recorded.reportId, directory, this.now());
       this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at) VALUES (?,?,'write','pending',?)`)
         .run(this.ownerId, draftId, this.now());
-      return { status: 'accepted' as const, draftId, title, links: urls.length, reportId: recorded.reportId };
+      return { status: 'accepted' as const, draftId, title, links: urls.length, research, reportId: recorded.reportId };
     });
   }
 
@@ -1707,7 +1722,7 @@ export class Operations {
       const brief = this.ownerBrief(job.draft_id);
       // His own links and angle are the topic when he asked to write straight from them.
       const topic = editorial ? { title: String(JSON.parse(editorial.material).goal), angle: '工程实践复盘', urls: [] }
-        : brief ? { title: brief.title, angle: brief.angle, urls: brief.urls }
+        : brief ? { title: brief.title, angle: brief.angle, urls: brief.urls, ...(brief.research.length ? { research: brief.research } : {}) }
         : choice && this.chosenTopic(choice);
       if (!topic) return this.block(job, '找不到原来选定的选题。');
       if (job.stage === 'review') return await this.reviewDraft(job, topic, signal);
@@ -1766,7 +1781,8 @@ export class Operations {
             contextDigest: contentDigest(material), contextSnapshot: material, mode: 'auto' },
           relativePath, prompt: place + prompt + revision, input: material,
           sources: editorial ? [{ kind: 'managed_artifact', value: JSON.parse(editorial.material) }]
-            : topic.urls.map(ref => ({ kind: 'external_reference', ref })),
+            : [...topic.urls.map(ref => ({ kind: 'external_reference', ref })),
+              ...('research' in topic ? topic.research ?? [] : []).map(ticket => ({ kind: 'research_ticket', ref: ticket }))],
           beforeStart: () => {
             signal?.throwIfAborted();
             if (!this.draftEligible(job!)) throw new Error('稿件已取消或来源过期');
