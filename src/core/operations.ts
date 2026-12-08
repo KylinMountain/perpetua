@@ -94,6 +94,7 @@ export const signalBatch = z.strictObject({ signals: z.array(signalInput).min(1)
 export const scheduleRequest = z.strictObject({ projectId: id, time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable() });
 export const publishHostRequest = z.strictObject({ projectId: id, host: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/).nullable() });
 export const topicRequest = z.strictObject({ projectId: id, day: day.optional() });
+export const catchUpTopicRequest = z.strictObject({ projectId: id });
 
 export function localDay(timestamp: number, timeZone: string) {
   return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(timestamp));
@@ -239,6 +240,8 @@ export class Operations {
   readonly followup: ArticleFollowup;
   private roundBusy = false;
   private checkedAt = 0;
+  /** When a scheduled round ran but produced no usable result, wait before asking the agent again. */
+  private scheduledRetryAt = new Map<string, number>();
   private requestsCheckedAt = 0;
   private retryReceiptReportAt = 0;
   private draftBusy = false;
@@ -1490,6 +1493,29 @@ export class Operations {
     }
   }
 
+  /** Runs today's scheduled round on demand. The Owner uses it after a day's round was missed or
+   * wrongly skipped; it keeps the scheduled batch identity, so the normal timer cannot add a second
+   * copy of the same day. */
+  async catchUpScheduledRound(projectId: string, signal?: AbortSignal) {
+    const scheduled = this.db.prepare(`SELECT 1 FROM operations_schedules
+      WHERE owner_id=? AND project_id=? AND job='wechat_topics'`).get(this.ownerId, projectId);
+    if (!scheduled) return { status: 'denied' as const, reason: 'schedule_not_found' };
+    if (!this.projectEligible(projectId)) return { status: 'denied' as const, reason: 'project_not_eligible' };
+    const today = localDay(this.now(), this.timeZone());
+    const result = await this.runTopicRound(projectId, signal, today);
+    this.markScheduledRun(projectId, today, result.status);
+    return result;
+  }
+
+  /** A local day is marked as run only after its scheduled round was recorded for that day (or was already
+   * recorded before a restart). An empty window, a busy or unavailable department, and a failed agent all
+   * leave the day owed, so no restart or later reading can be mistaken for "today already ran". */
+  private markScheduledRun(projectId: string, day: string, status: string) {
+    if (status !== 'recorded' && status !== 'duplicate') return;
+    this.db.prepare("UPDATE operations_schedules SET last_run_day=? WHERE owner_id=? AND project_id=? AND job='wechat_topics'")
+      .run(day, this.ownerId, projectId);
+  }
+
   async runDueRounds(signal?: AbortSignal): Promise<boolean> {
     const now = this.now();
     if (now - this.checkedAt < checkIntervalMs) return false;
@@ -1499,15 +1525,27 @@ export class Operations {
     const timeZone = this.timeZone();
     const today = localDay(now, timeZone);
     const minute = localMinute(now, timeZone);
+    // A restart before the scheduled minute must not run today's round: the configured minute is the
+    // earliest local time it may start. After that minute a service that was down catches the day up.
+    // Both sides use the Owner's local time zone, and last_run_day is the local day of the last completed
+    // scheduled round, not of a request that happened to run earlier.
     const due = this.db.prepare(`SELECT project_id FROM operations_schedules WHERE owner_id=? AND job='wechat_topics'
       AND minute<=? AND (last_run_day IS NULL OR last_run_day<>?)`).all(this.ownerId, minute, today);
     let ran = false;
     for (const row of due) {
       const projectId = String(row.project_id);
+      if (now < (this.scheduledRetryAt.get(projectId) ?? 0)) continue;
       const result = await this.runTopicRound(projectId, signal, today);
       if (result.status === 'busy' || result.status === 'unavailable') continue;
-      this.db.prepare("UPDATE operations_schedules SET last_run_day=? WHERE owner_id=? AND project_id=? AND job='wechat_topics'")
-        .run(today, this.ownerId, projectId);
+      if (result.status === 'unparsed') {
+        // The agent ran but gave no usable result. The day is still owed; ask again later instead of
+        // every five seconds or marking the day as done.
+        this.scheduledRetryAt.set(projectId, now + 10 * 60_000);
+        ran = true;
+        continue;
+      }
+      this.scheduledRetryAt.delete(projectId);
+      this.markScheduledRun(projectId, today, result.status);
       ran = true;
     }
     return ran;

@@ -82,6 +82,7 @@ perpetua employee engineering-setup|article-published|article-window JSON_FILE
 perpetua employee retry-draft DRAFT_ID
 perpetua employee schedule-topics PROJECT_ID HH:MM|off
 perpetua employee wechat-topics PROJECT_ID
+perpetua employee catch-up-topics PROJECT_ID
 
 Environment: PERPETUA_EMPLOYEE_DB, PERPETUA_OWNER_ID, PERPETUA_CONTROL_TOKEN, PERPETUA_CONTROL_PORT,
 PERPETUA_LOCAL_SLOTS, PERPETUA_LOCAL_PROJECTS, PERPETUA_REQUIRE_LOCAL_NODE_GRANTS,
@@ -533,6 +534,13 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
       request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({ projectId: argument }) };
       break;
+    case 'catch-up-topics':
+      if (!argument) throw new Error('Specify the WeChat channel project ID');
+      if (eventPath) throw new Error('Catch-up runs today\'s scheduled round. Run catch-up-topics PROJECT_ID without a date.');
+      route = 'operations/wechat-topics/catch-up';
+      request = { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId: argument }) };
+      break;
     case 'discover-projects':
       route = 'project-discovery';
       break;
@@ -616,7 +624,7 @@ export async function employee([action, argument, eventPath, ...rest]: string[])
       throw new Error('Unknown employee command. Run perpetua employee --help.');
   }
   const response = await fetch(`http://127.0.0.1:${port}/v1/${route}`, { ...request,
-    signal: AbortSignal.timeout(action === 'wechat-topics' ? 11 * 60_000 : action === 'wechat-read' ? 50_000 : action.endsWith('-projects') ? 30_000 : 10_000) });
+    signal: AbortSignal.timeout(action === 'wechat-topics' || action === 'catch-up-topics' ? 11 * 60_000 : action === 'wechat-read' ? 50_000 : action.endsWith('-projects') ? 30_000 : 10_000) });
   const result = await response.json();
   print(result);
   if (!response.ok || result.verdict === 'deny' || result.decision?.verdict === 'deny') process.exitCode = 1;
