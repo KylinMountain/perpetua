@@ -206,6 +206,30 @@ test('links he wants written are started at once instead of being turned into ca
   assert.match(secretary.messages().at(-1).reply, /不再问你提纲或选题/);
 });
 
+test('research he wants written goes to the writer as its research tickets', async t => {
+  const started = [];
+  const operations = {
+    startDraftFromLinks: input => { started.push(input);
+      return input.research.includes('LL-00009') ? { status: 'denied', reason: 'research_ticket_not_found', tickets: ['LL-00009'] }
+        : { status: 'accepted', draftId: 'draft-1', title: input.title ?? '按实验室研究写一篇', links: input.urls.length, research: input.research }; },
+  };
+  const { storage, secretary, replies } = await setup(t, { operations });
+  storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','alpha','operations')").run();
+  secretary.say('把我们研究的 qwen4 部署写成文章');
+  replies.push(async tool => (await tool('collect', '--write', '--research', 'll-00001, LL-00002，LL-00001', '--note', '写成实测')).out);
+  await secretary.answerNext();
+  assert.deepEqual(started[0], { projectId: 'alpha', urls: [], research: ['LL-00001', 'LL-00002'], note: '写成实测' });
+  assert.match(secretary.messages().at(-1).reply, /实验室研究 LL-00001、LL-00002 的会话原文/);
+  secretary.say('再写一篇');
+  replies.push(async tool => (await tool('collect', '--write', '--research', 'LL-00009')).out);
+  await secretary.answerNext();
+  assert.match(secretary.messages().at(-1).reply, /这些不是实验室研究工单：LL-00009/);
+  secretary.say('记一下');
+  replies.push(async tool => (await tool('collect', '--research', 'LL-00001')).out);
+  await secretary.answerNext();
+  assert.equal(started.length, 2, '--research without --write starts nothing');
+});
+
 test('a link the Owner sends himself is recorded and leaves a durable request the department accepted', async t => {
   const requests = [], collected = [];
   const operations = {
