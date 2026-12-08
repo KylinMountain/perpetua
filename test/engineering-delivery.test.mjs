@@ -1219,6 +1219,31 @@ test('the watcher asks gh in each project with open tickets every few minutes an
   assert.deepEqual(delivery.pullRequests(key).map(item => item.state), ['open'], 'a failed query marks nothing closed');
 });
 
+test('a failed lookup for an older PR does not erase successful observations', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  delivery.observePullRequests('demo', [pr(50, { headBranch: key + '-old', url: 'https://github.com/kylin/demo/pull/50' })]);
+  const calls = [];
+  let olderAvailable = false;
+  const gh = async (_cwd, args) => {
+    const number = args[1] === 'list' ? 51 : Number(args[2]);
+    calls.push(number);
+    if (number === 50 && !olderAvailable) throw new Error('fixture: cannot inspect older PR');
+    const result = { number, title: key + ' fix', headRefName: key + '-fix', state: 'MERGED',
+      mergedAt: new Date(state.at).toISOString(), url: 'https://github.com/kylin/demo/pull/' + number };
+    return JSON.stringify(number === 51 ? [result] : result);
+  };
+  const watcher = new TicketPullRequestWatcher(state.storage.db, 'owner', delivery, gh, () => state.at, 1);
+  assert.equal(await watcher.next(), true, 'the recent merge is observed despite the older lookup failure');
+  assert.deepEqual(delivery.pullRequests(key).map(item => [item.number, item.state]), [[51, 'merged'], [50, 'open']]);
+  assert.equal(job(state.storage, work.reportId).state, 'in_review', 'the unverified older PR still holds the ticket open');
+  olderAvailable = true; state.at += 1;
+  assert.equal(await watcher.next(), true);
+  assert.deepEqual(calls, [51, 50, 51, 50]);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+  state.at += 1;
+  assert.equal(await watcher.next(), false, 'the merged PRs do not deliver twice');
+});
+
 test('the watcher asks about a linked PR that fell out of the newest list, and looks soon after a hand-back', async t => {
   const { state, delivery, work, key } = await inReview(t);
   delivery.observePullRequests('demo', [pr(50, { headBranch: key + '-old', url: 'https://github.com/kylin/demo/pull/50' })]);

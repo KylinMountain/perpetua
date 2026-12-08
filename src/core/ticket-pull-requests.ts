@@ -91,16 +91,22 @@ export class TicketPullRequestWatcher {
     for (const project of projects) {
       if (signal?.aborted) break;
       let pulls: PullRequest[];
-      // A failed query keeps what was observed before; nothing is marked closed for lack of an answer.
+      // Without the discovery list we cannot tell whether a new PR appeared. Keep the previous project view.
       try {
         pulls = parsePullRequests(await this.gh(project.workspace, ['pr', 'list', '--state', 'all', '--limit', '100', '--json', fields], signal));
-        const listed = new Set(pulls.map(pull => pull.repo + '#' + pull.number));
-        for (const row of tracked.all(this.owner, project.project_id) as Array<{ repo: string; number: number }>) {
-          if (listed.has(row.repo + '#' + row.number)) continue;
+      } catch { continue; }
+      const listed = new Set(pulls.map(pull => pull.repo + '#' + pull.number));
+      for (const row of tracked.all(this.owner, project.project_id) as Array<{ repo: string; number: number }>) {
+        if (signal?.aborted) break;
+        if (listed.has(row.repo + '#' + row.number)) continue;
+        try {
           pulls.push(...parsePullRequests('[' + await this.gh(project.workspace,
             ['pr', 'view', String(row.number), '--repo', row.repo, '--json', fields], signal) + ']'));
+        } catch {
+          // Keep this PR's last-known open state. It still prevents its ticket from auto-closing and is checked next poll.
         }
-      } catch { continue; }
+      }
+      if (signal?.aborted) break;
       // One project's trouble (handed to another department meanwhile, a refused report) does not stop the others.
       try {
         const result = this.delivery.observePullRequests(project.project_id, pulls, attemptsAtStart);
