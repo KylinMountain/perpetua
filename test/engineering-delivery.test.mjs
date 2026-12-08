@@ -1401,7 +1401,8 @@ test('closing a running ticket settles the aborted attempt as exited', async t =
 test('closing an interrupted ticket keeps its unregistered worker reconcilable', async t => {
   const opened = await fixture(t);
   const { state, repo } = opened;
-  const work = await opened.delivery.dispatch({ projectId: 'demo', goal: '重启后完成', session: { mode: 'new' } });
+  // A Perpetua-managed worktree: an agent-owned checkout is never cleaned by Perpetua, so it would not reach this guard.
+  const work = await legacyDispatch(state, opened.delivery, { projectId: 'demo', goal: '重启后完成', session: { mode: 'new' } });
   // A worker that was running when the daemon stopped: the restart turns it into interrupted, with no controller.
   state.storage.db.prepare(`UPDATE engineering_delivery SET state='running',attempt_count=1,exit_confirmed=0,
     worker_pid=?,worktree=? WHERE report_id=?`).run(process.pid, repo, work.reportId);
