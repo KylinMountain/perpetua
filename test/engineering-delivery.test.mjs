@@ -12,6 +12,7 @@ import { linkedKey, parsePullRequests, TicketPullRequestWatcher } from '../dist/
 import { EngineeringDelivery, engineeringScope, runDeliveryAgent, agentStatus, issueStatus } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
 import { departmentCall, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
+import { setParallelWorktrees } from '../dist/core/engineering-settings.js';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'perpetua-delivery-'));
@@ -1932,4 +1933,67 @@ test('a worktree another ticket resumed in is kept even after both tickets close
   assert.equal(await delivery.cleanupWorktrees(), true);
   assert.equal(job(state.storage, first.reportId).worktree_kept, '另一张单也在用');
   assert.ok(existsSync(tree));
+});
+
+// Starts the first queued ticket and holds its agent open, then reports whether a second ticket starts beside it.
+async function runsBeside(state, delivery) {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const before = state.calls;
+  state.agent = async () => { if (state.calls === before + 1) await held; return '做完了。'; };
+  const first = delivery.next();
+  while (state.calls < before + 1) await new Promise(resolve => setImmediate(resolve));
+  // A second invocation while the first is still held means both tickets ran at once.
+  const second = await delivery.next();
+  const beside = second && state.calls === before + 2;
+  release();
+  await first;
+  return beside;
+}
+
+test('tickets of different projects run side by side', async t => {
+  const { repo, state, g, delivery } = await fixture(t);
+  committedRepo(repo);
+  const other = join(repo, '..', 'other');
+  await mkdir(other);
+  execFileSync('git', ['-C', other, 'init', '-q']);
+  await writeFile(join(other, 'value.mjs'), 'export default 0;');
+  committedRepo(other);
+  g.command('owner', { version: 1, projectId: 'other', type: 'CreateProject', commandId: 'create-other', payload: { title: 'other', workspace: other } });
+  state.storage.db.prepare("UPDATE projects SET state='active' WHERE id='other'").run();
+  assert.equal((await delivery.dispatch({ projectId: 'demo', goal: '改 demo', session: { mode: 'new' } })).status, 'queued');
+  assert.equal((await delivery.dispatch({ projectId: 'other', goal: '改 other', session: { mode: 'new' } })).status, 'queued');
+  assert.equal(await runsBeside(state, delivery), true);
+});
+
+test('tickets of one project wait for each other unless same-project parallel work is on', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  for (const goal of ['第一件', '第二件']) await delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } });
+  assert.equal(await runsBeside(state, delivery), false, 'both may use the project checkout');
+
+  const on = await fixture(t);
+  committedRepo(on.repo);
+  setParallelWorktrees(on.state.storage.db, 'owner', true);
+  const works = [];
+  for (const goal of ['第一件', '第二件']) works.push(await on.delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } }));
+  for (const work of works) {
+    assert.equal(JSON.parse(job(on.state.storage, work.reportId).goal).agentCheckout, 'required');
+    assert.match(on.state.storage.db.prepare('SELECT body FROM department_reports WHERE report_id=?').get(work.reportId).body, /同项目并行/);
+  }
+  assert.equal(await runsBeside(on.state, on.delivery), true, 'each ticket has its own worktree');
+});
+
+test('same-project parallel work leaves the project checkout and resumed sessions alone', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  setParallelWorktrees(state.storage.db, 'owner', true);
+  const main = await delivery.dispatch({ projectId: 'demo', goal: '在主目录改', workspace: 'main', session: { mode: 'new' } });
+  assert.equal(JSON.parse(job(state.storage, main.reportId).goal).agentCheckout, 'main');
+  state.workspaces = [discovered(repo, [{ tool: 'codex', sessionId: 'old-session', path: repo }])];
+  const resumed = await delivery.dispatch({ projectId: 'demo', goal: '接着旧会话', session: { mode: 'resume', tool: 'codex', sessionId: 'old-session' } });
+  assert.equal(JSON.parse(job(state.storage, resumed.reportId).goal).agentCheckout, 'optional');
+  setParallelWorktrees(state.storage.db, 'owner', false);
+  const off = await delivery.dispatch({ projectId: 'demo', goal: '关掉之后', session: { mode: 'new' } });
+  assert.equal(JSON.parse(job(state.storage, off.reportId).goal).agentCheckout, 'optional');
 });

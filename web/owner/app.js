@@ -3077,6 +3077,7 @@ function renderSettings() {
   byId('quota-refresh').hidden = !roster;
   renderRoles(roster);
   renderCallLimits(roster);
+  renderEngineeringParallel(roster);
   renderSkills();
   if (document.activeElement !== byId('owner-title')) byId('owner-title').value = ownerTitle();
   renderHosts(local);
@@ -3445,6 +3446,36 @@ function renderCallLimits(roster) {
     row.append(label, input);
     return row;
   }), '暂无部门。');
+}
+
+function renderEngineeringParallel(roster) {
+  if (!roster || typeof roster.parallelWorktrees !== 'boolean') return fill('engineering-parallel', [], '尚未接入。');
+  const row = node('label', undefined, 'role');
+  const label = node('span', '同项目并行');
+  label.append(node('span', '新单各开 worktree', 'role-note'));
+  const select = document.createElement('select');
+  for (const [value, text] of [['off', '关'], ['on', '开']]) {
+    const option = node('option', text);
+    option.value = value;
+    select.append(option);
+  }
+  select.value = roster.parallelWorktrees ? 'on' : 'off';
+  select.onchange = async () => {
+    const session = generation;
+    const enabled = select.value === 'on';
+    select.disabled = true;
+    try {
+      snapshot.agents = await post('/v1/agents/parallel-worktrees', { enabled });
+      if (session === generation) {
+        notice(enabled ? '同项目并行已开。' : '同项目并行已关。');
+        renderSettings();
+      }
+    } catch (error) {
+      if (session === generation) { select.value = roster.parallelWorktrees ? 'on' : 'off'; notice(error.message, true); }
+    } finally { select.disabled = false; }
+  };
+  row.append(label, select);
+  fill('engineering-parallel', [row], '');
 }
 
 function renderSkills() {

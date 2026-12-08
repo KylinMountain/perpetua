@@ -1879,6 +1879,15 @@ const migrations = [
   ALTER TABLE engineering_delivery ADD COLUMN worktree_branch TEXT;
   ALTER TABLE engineering_delivery ADD COLUMN worktree_head TEXT;
   `,
+  // Same-project parallel work: when on, new engineering tickets each get their own worktree, so tickets of one
+  // project may run side by side. Off (no row) keeps one ticket at a time per project checkout.
+  `
+  CREATE TABLE engineering_settings (
+    owner_id TEXT PRIMARY KEY,
+    parallel_worktrees INTEGER NOT NULL CHECK(parallel_worktrees IN (0,1)),
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

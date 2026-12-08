@@ -390,6 +390,10 @@ export function controlServer(governance: Governance, config: {
       if (request.method === 'POST' && url.pathname === '/v1/reading-signals') {
         return json(response, 200, operations().pushSignals(await body(request)));
       }
+      if (request.method === 'POST' && url.pathname === '/v1/agents/parallel-worktrees') {
+        agents().setParallelWorktrees(await body(request));
+        return json(response, 200, agents().overview());
+      }
       if (request.method === 'POST' && url.pathname === '/v1/agents/call-limits') {
         agents().setCallLimit(await body(request));
         return json(response, 200, agents().overview());

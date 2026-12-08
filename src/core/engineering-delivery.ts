@@ -21,6 +21,7 @@ import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace
 import { continuation, type Continuation, type DiscoveredWorkspace } from './project-discovery.js';
 import { engineeringContext, engineeringArtifactDigest, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
 import { engineeringIssueStatus } from './issue-status.js';
+import { parallelWorktrees } from './engineering-settings.js';
 import { TicketTimeline, ticketStatusOf, type TicketActor } from './ticket-timeline.js';
 
 // 研发部 hands a goal to the Owner's chosen agent, which works in the project itself and manages its own branches and
@@ -333,7 +334,7 @@ export class EngineeringDelivery {
           leadEmployeeId:String(existing.employee_id),teamId:existing.team_id as string|null };
       }
       const reportId = 'work-' + randomUUID();
-      const agentCheckout=input.workspace==='main'?'main':input.workspace==='worktree'?'required':'optional';
+      const agentCheckout=input.workspace==='main'?'main':input.workspace==='worktree' || place.isolate?'required':'optional';
       if (agentCheckout==='required' && !place.base) return {status:'denied' as const,reason:'worktree_requires_git'};
       const scope:Scope = { projectId:input.projectId,goal:input.goal,employeeId:assignee.employeeId,teamId:assignee.teamId,
         editorial,correlationId:input.correlationId,parentRequestId:input.parentRequestId,
@@ -402,7 +403,7 @@ export class EngineeringDelivery {
   }
 
   private async placement(input: z.infer<typeof dispatchInput>, root: string):
-    Promise<{ base?: string; checkout?: string; forbidResume?: true; why: string }> {
+    Promise<{ base?: string; checkout?: string; forbidResume?: true; isolate?: true; why: string }> {
     if (input.workspace === 'main') return { why: '按要求用主目录' };
     const top = await worktreeBase(root);
     if (input.workspace === 'auto' && input.session.mode === 'resume') {
@@ -421,6 +422,9 @@ export class EngineeringDelivery {
     // Without Git there is nothing to branch from: the work runs in the project directory, one ticket at a time.
     if (!top) return { why: '项目目录不是 Git 仓库根目录，在主目录排队做' };
     const start = await defaultBranch(root);
+    // Same-project parallel work is on: a new session gets its own worktree, so it never shares the project checkout.
+    if (input.workspace === 'auto' && input.session.mode === 'new' && parallelWorktrees(this.db, this.owner))
+      return { base:start?.commit ?? top, isolate:true, why:'同项目并行，由 Agent 在独立工作树里执行' };
     return { base:start?.commit ?? top, why:input.workspace==='worktree' ? '由 Agent 在独立工作树里执行' : '由 Agent 判断是否需要工作树' };
   }
 
@@ -1473,9 +1477,10 @@ export class EngineeringDelivery {
     const args = [this.owner, this.now()];
     const candidates = this.db.prepare(query + ' ORDER BY rowid').iterate(...args);
     let job: Job | undefined;
-    // Secretary work in the same project may run side by side when it is in different checkouts.
-    const placed = (item: Job) => { const goal = parseScope(item.goal); return goal.agentCheckout
-      ? item.worktree ?? goal.checkout ?? '' : goal.baseCommit || goal.ticketWorkspace ? 'worktree' : goal.checkout ?? ''; };
+    // Secretary work in the same project may run side by side when it is in different checkouts. A ticket that must use
+    // its own worktree never works in the project checkout, even before its agent reports the path.
+    const placed = (item: Job) => { const goal = parseScope(item.goal); return goal.agentCheckout === 'required' ? 'worktree'
+      : goal.agentCheckout ? item.worktree ?? goal.checkout ?? '' : goal.baseCommit || goal.ticketWorkspace ? 'worktree' : goal.checkout ?? ''; };
     for (const row of candidates) {
       const candidate = row as Job;
       if (!this.active.has(candidate.report_id) && !this.removing.has(candidate.report_id) && inFlight.every(other => (other.employee_id !== candidate.employee_id
