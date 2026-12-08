@@ -1865,6 +1865,13 @@ const migrations = [
   ) STRICT;
   CREATE INDEX ticket_status_events_ticket ON ticket_status_events(owner_id,ticket_key,created_at,id);
   `,
+  // A ticket's worktree is removed after the ticket is closed, once nothing in it would be lost. A worktree that still
+  // holds uncommitted or unpushed work is kept and says why; a reopened ticket creates its worktree again.
+  `
+  ALTER TABLE engineering_delivery ADD COLUMN worktree_removed_at INTEGER;
+  ALTER TABLE engineering_delivery ADD COLUMN worktree_kept TEXT;
+  ALTER TABLE engineering_delivery ADD COLUMN worktree_checked_at INTEGER;
+  `,
 ];
 
 export class Storage {

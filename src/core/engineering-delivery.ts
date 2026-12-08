@@ -13,7 +13,8 @@ import { ticketBoard } from './ticket-board.js';
 import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
-import { worktreeBase, prepareWorktree, prepareTicketWorkspace, engineeringArtifact, defaultBranch, linkedCheckout } from './engineering-worktree.js';
+import { worktreeBase, prepareWorktree, prepareTicketWorkspace, removeTicketWorktree, ticketWorktreeDirectory, ticketWorktreePath,
+  engineeringArtifact, defaultBranch, linkedCheckout } from './engineering-worktree.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace-registry.js';
@@ -44,7 +45,8 @@ type Job = { owner_id: string; project_id: string; report_id: string; project_ve
   employee_snapshot: string | null; editor_snapshot: string | null; attempt_count: number; retry_at: number | null; wait_reason: string | null;
   team_id:string|null; artifact_digest:string|null; artifact_exclusions:string|null; artifact_summary:string|null;
   cancel_requested_at:number|null; correlation_id:string|null; parent_request_id:string|null; operation_id:string|null; detail:string|null;
-  pending_notes:string|null; ticket_key:string|null; closed_by?:string|null; finished_at?:number|null };
+  pending_notes:string|null; ticket_key:string|null; closed_by?:string|null; finished_at?:number|null;
+  worktree_removed_at?:number|null; worktree_kept?:string|null; worktree_checked_at?:number|null };
 type TrackedEngineeringTurn = { session:SessionRecord; operationId:string; replayed?:string };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 const sessionRequest = z.discriminatedUnion('mode', [
@@ -57,6 +59,8 @@ export const dispatchInput = z.strictObject({ projectId: id, goal: z.string().tr
   /** Backlog: record the work without starting an agent; start() moves it to Todo later. */
   backlog:z.boolean().optional() });
 export type EngineeringDispatchInput = z.input<typeof dispatchInput>;
+/** A kept worktree is looked at again after this long: the work may have been committed and pushed since. */
+const worktreeRecheckMs = 10 * 60_000;
 const agentNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const slug = (text: string) => { const ascii = text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
   return ascii ? '-' + ascii : ''; };
@@ -390,13 +394,15 @@ export class EngineeringDelivery {
       const picked = sessions.find(item => item.tool === tool && item.sessionId === sessionId);
       if (picked) {
         const checkout = top ? await linkedCheckout(root, picked.path) : undefined;
-        const managed = sessionDirectory(picked.path, join(root, 'worktrees'));
+        const managed = sessionDirectory(picked.path, join(root, ticketWorktreeDirectory));
         if (checkout && !managed) return { checkout, why: '这件事接着会话 ' + sessionId + ' 做，它在独立工作区 ' + checkout + ' 里，就在那里接着做' };
         if (!checkout && !managed && sessionDirectory(picked.path, root)) return { why: '这件事接着会话 ' + sessionId + ' 做，它就在主目录里' };
       }
     }
-    const start = top ? await defaultBranch(root) : undefined;
-    return { ticketWorkspace:true, base:start?.commit ?? top, from:start?.name ?? '当前提交', why:'按工单分配项目内的工作区' };
+    // Without Git there is nothing to branch from: the work runs in the project directory, one ticket at a time.
+    if (!top) return { why: '项目目录不是 Git 仓库根目录，在主目录排队做' };
+    const start = await defaultBranch(root);
+    return { ticketWorkspace:true, base:start?.commit ?? top, from:start?.name ?? '当前提交', why:'按工单在项目的 ' + ticketWorktreeDirectory + '/ 下开 worktree' };
   }
 
   async setup(raw: unknown) {
@@ -407,7 +413,7 @@ export class EngineeringDelivery {
       const project = this.db.prepare("SELECT workspace FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner,scope.projectId);
       if (!project) return false;
       scope.baseCommit = await worktreeBase(String(project.workspace));
-      scope.ticketWorkspace = true;
+      if (scope.baseCommit) scope.ticketWorkspace = true;
     }
     return this.governance.departmentTransaction(() => {
       if (!this.db.prepare("SELECT 1 FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner, scope.projectId)) return false;
@@ -1171,6 +1177,44 @@ export class EngineeringDelivery {
     return true;
   }
 
+  private worktreesCheckedAt = Number.NEGATIVE_INFINITY;
+
+  /** A closed ticket gives its worktree back, like Claude Code's own worktrees: Done (his word or a merged PR) or
+   * Cancelled, and nothing in it would be lost. A worktree with uncommitted or unpushed work is kept, says why on the
+   * project page, and is looked at again later. A reopened ticket creates it again at the same path. */
+  async cleanupWorktrees(signal?: AbortSignal) {
+    const now = this.now();
+    if (now - this.worktreesCheckedAt < 60_000) return false;
+    this.worktreesCheckedAt = now;
+    const rows = this.db.prepare(`SELECT j.*,p.workspace AS root FROM engineering_delivery j
+      JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id
+      WHERE j.owner_id=? AND j.state IN ('done','cancelled') AND j.worktree IS NOT NULL AND j.worktree_removed_at IS NULL
+        AND (j.worktree_checked_at IS NULL OR j.worktree_checked_at<=?) ORDER BY j.rowid LIMIT 20`)
+      .all(this.owner, now - worktreeRecheckMs) as unknown as Array<Job & { root: string }>;
+    let changed = false;
+    for (const job of rows) {
+      signal?.throwIfAborted();
+      if (this.active.has(job.report_id) || this.controllers.has(job.report_id)) continue;
+      // Another open ticket may have resumed a session in this worktree.
+      const shared = this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id<>?
+        AND state NOT IN ('done','cancelled') AND (worktree=? OR json_extract(goal,'$.checkout')=?)`)
+        .get(this.owner, job.report_id, job.worktree, job.worktree);
+      let result: { removed: boolean; reason?: string };
+      if (shared) result = { removed: false, reason: '另一张单还在用' };
+      else {
+        try {
+          const path = this.config.workspaces?.resolveProjectPath(job.project_id, job.worktree!) ?? job.worktree!;
+          result = await removeTicketWorktree(realpathSync(job.root), path, job.closed_by === 'pull_request');
+        } catch (error) { result = { removed: false, reason: String((error as Error).message ?? error).slice(0, 200) }; }
+      }
+      changed = this.db.prepare(`UPDATE engineering_delivery SET worktree_checked_at=?,worktree_removed_at=?,worktree_kept=?
+        WHERE owner_id=? AND report_id=? AND state IN ('done','cancelled') AND worktree_removed_at IS NULL`)
+        .run(this.now(), result.removed ? this.now() : null, result.removed ? null : result.reason ?? null, this.owner, job.report_id)
+        .changes > 0 || changed;
+    }
+    return changed;
+  }
+
   async next(signal?: AbortSignal) {
     if (this.controllers.size >= 2 || signal?.aborted) return false;
     // A crash can commit hand-back before the next attempt is queued. The pending words
@@ -1215,19 +1259,25 @@ export class EngineeringDelivery {
       const root = workspace;
       if (scope.checkout) workspace = await prepareWorktree(root,
         this.config.workspaces?.resolveProjectPath(job.project_id,scope.checkout) ?? scope.checkout, '', false);
-      if (scope.ticketWorkspace) {
+      // An older ticket whose worktree beside the database was removed comes back in the project's own worktree folder.
+      if (scope.ticketWorkspace || (scope.baseCommit && job.worktree_removed_at && job.ticket_key)) {
         if (!job.ticket_key) throw new Error('工单工作区缺少编号');
         const canonicalRoot = realpathSync(root);
-        if (job.worktree) {
+        if (!scope.baseCommit) throw new Error('工单工作区缺少起点提交');
+        if (job.worktree && !job.worktree_removed_at) {
           const recorded = this.config.workspaces?.resolveProjectPath(job.project_id,job.worktree) ?? job.worktree;
-          if (recorded !== join(canonicalRoot,'worktrees',job.ticket_key)) throw new Error('工单工作区与项目登记路径不一致');
+          if (recorded !== ticketWorktreePath(canonicalRoot,job.ticket_key)) throw new Error('工单工作区与项目登记路径不一致');
         }
-        workspace = await prepareTicketWorkspace(canonicalRoot, job.ticket_key, scope.baseCommit,
-          job.attempt_count === 0 && !recovering, scope.branch);
-        if (job.worktree !== workspace) {
-          this.db.prepare('UPDATE engineering_delivery SET worktree=? WHERE owner_id=? AND report_id=?')
+        // A worktree removed after the ticket closed comes back for a reopened ticket, from its branch or today's default branch.
+        const removed = Boolean(job.worktree_removed_at);
+        const base = removed ? (await defaultBranch(canonicalRoot))?.commit ?? scope.baseCommit : scope.baseCommit;
+        workspace = await prepareTicketWorkspace(canonicalRoot, job.ticket_key, base,
+          (job.attempt_count === 0 && !recovering) || removed, scope.branch);
+        if (job.worktree !== workspace || removed) {
+          this.db.prepare('UPDATE engineering_delivery SET worktree=?,worktree_removed_at=NULL,worktree_kept=NULL WHERE owner_id=? AND report_id=?')
             .run(workspace,this.owner,job.report_id);
           job.worktree = workspace;
+          job.worktree_removed_at = null;
         }
       } else if (scope.baseCommit) {
         const existingWorktree=job.worktree;
@@ -1299,7 +1349,7 @@ export class EngineeringDelivery {
       if (selection.mode === 'resume') {
         const chosen = selection;
         sessionCwd = sessionDirectory(sessions.find(item => item.tool === chosen.tool && item.sessionId === chosen.sessionId)?.path, workspace);
-        if (!revisionSession && !scope.ticketWorkspace && sessionDirectory(sessionCwd, join(root, 'worktrees'))) sessionCwd = undefined;
+        if (!revisionSession && !scope.ticketWorkspace && sessionDirectory(sessionCwd, join(root, ticketWorktreeDirectory))) sessionCwd = undefined;
         // The job's own session keeps the directory it ran in; without a record of one it ran in the workspace.
         if (!sessionCwd && revisionSession) sessionCwd = sessionDirectory(this.config.workspaces?.sessions({ taskRef: this.taskRef(job) })
           .find(item => item.nativeSessionId === chosen.sessionId && item.backend === chosen.tool)?.cwd, workspace);
@@ -1523,45 +1573,64 @@ export class EngineeringDelivery {
       : event.kind === 'pull_request' ? 1_000_000_000 : 900_000_000);
     events.sort((a, b) => a.at - b.at || sequence(a) - sequence(b));
     const taskRef = this.taskRef(job);
-    const indexed = this.config.workspaces?.sessions({ taskRef, projectId:job.project_id }) ?? [];
-    type TicketSession = { backend: string; ticketKey: string; nativeSessionId: string | null; cwd: string | null;
+    const sessions = this.sessionSummaries(job.project_id, job);
+    return { ...item, key, title: ticket.title, generation: ticket.generation, keepOpen: ticket.keepOpen, createdAt: ticket.createdAt,
+      branch: scope.branch ?? null, worktree: job.worktree, pendingNoteTexts: this.pendingNotes(job), taskRef,
+      sessions, worktreeRemovedAt: job.worktree_removed_at ?? null, worktreeKept: job.worktree_kept ?? null,
+      closedBy: job.closed_by ?? null, finishedAt: job.finished_at ?? null, events, statusTimeline };
+  }
+
+  /** The project page's account of its engineering work: every agent session the tickets ran, wherever it ran, and the
+   * ticket worktrees still on disk with why each one is there. Native conversations stay with each tool. */
+  projectSessions(projectId: string) {
+    const project = this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?').get(this.owner, projectId);
+    if (!project) return;
+    const worktrees = this.db.prepare(`SELECT ticket_key,worktree,state,worktree_kept FROM engineering_delivery
+      WHERE owner_id=? AND project_id=? AND worktree IS NOT NULL AND worktree_removed_at IS NULL ORDER BY rowid DESC`)
+      .all(this.owner, projectId).map(row => ({ ticketKey: row.ticket_key === null ? null : String(row.ticket_key),
+        path: String(row.worktree), status: ['done', 'cancelled'].includes(String(row.state)) ? 'kept' as const : 'in_use' as const,
+        reason: row.worktree_kept === null ? null : String(row.worktree_kept) }));
+    return { workspace: String(project.workspace), sessions: this.sessionSummaries(projectId), worktrees };
+  }
+
+  private sessionSummaries(projectId: string, job?: Job) {
+    const taskRef = job && this.taskRef(job);
+    const indexed = this.config.workspaces?.sessions({ ...(taskRef ? { taskRef } : {}), projectId }) ?? [];
+    const starts = this.db.prepare(`SELECT a.attempt,a.report_id,a.agent,a.started_at,a.state,a.session_id,a.resulting_session_id,a.context,
+        j.ticket_key FROM engineering_delivery_attempts a JOIN engineering_delivery j ON j.owner_id=a.owner_id AND j.report_id=a.report_id
+      WHERE a.owner_id=? AND j.project_id=?${job ? ' AND a.report_id=?' : ''} ORDER BY a.started_at,a.attempt`)
+      .all(this.owner, projectId, ...(job ? [job.report_id] : []));
+    type Summary = { backend: string; ticketKey: string | null; nativeSessionId: string | null; cwd: string | null;
       state: string; startedAt: number | null };
-    const sessions = new Map<string, TicketSession>();
-    const indexedAttempts = new Set<string>();
-    const indexedSessions = new Set<string>();
-    // Old executions retain their own session IDs and timestamps even without a registry entry.
+    const sessions = new Map<string, Summary>();
+    const indexedAttempts = new Set<string>(), indexedSessions = new Set<string>();
     for (const session of indexed) {
+      if (session.backend === 'tool') continue;
       for (const use of session.uses) indexedAttempts.add(use.operationId);
-      const firstLaunch = session.uses.find(use => use.launchedAt !== null)?.launchedAt ?? null;
-      const ref = session.nativeSessionId ? session.backend + ':' + session.nativeSessionId : 'registry:' + session.sessionRef;
+      const ticketKey = session.taskRef?.startsWith('ticket:') ? session.taskRef.slice(7) : null;
+      const ref = session.nativeSessionId ? JSON.stringify([ticketKey, session.backend, session.nativeSessionId]) : 'registry:' + session.sessionRef;
       indexedSessions.add(ref);
-      sessions.set(ref, {
-        backend:session.backend,ticketKey:key,nativeSessionId:session.nativeSessionId,cwd:session.cwd,
-        state:session.state,startedAt:firstLaunch });
+      sessions.set(ref, { backend: session.backend, ticketKey, nativeSessionId: session.nativeSessionId, cwd: session.cwd,
+        state: session.state, startedAt: session.uses.find(use => use.launchedAt !== null)?.launchedAt ?? null });
     }
+    // Old executions keep their own session IDs and times even without a registry entry.
     for (const start of starts) {
+      if (indexedAttempts.has(`engineering:${start.report_id}:${start.attempt}`)) continue;
       const backend = String(start.agent), nativeSessionId = (start.resulting_session_id ?? start.session_id) as string | null;
-      const ref = nativeSessionId ? backend + ':' + nativeSessionId : 'attempt:' + start.attempt;
-      if (indexedAttempts.has(`engineering:${job.report_id}:${start.attempt}`)) continue;
+      const ticketKey = start.ticket_key === null ? null : String(start.ticket_key), startedAt = Number(start.started_at);
+      const ref = nativeSessionId ? JSON.stringify([ticketKey, backend, nativeSessionId]) : 'attempt:' + start.report_id + ':' + start.attempt;
       const known = sessions.get(ref);
-      const startedAt = Number(start.started_at);
-      if (known && indexedSessions.has(ref)) {
-        known.startedAt = Math.min(known.startedAt ?? startedAt, startedAt);
-        continue;
-      }
+      if (known && indexedSessions.has(ref)) { known.startedAt = Math.min(known.startedAt ?? startedAt, startedAt); continue; }
       let cwd: string | null = null;
       try {
         const context = JSON.parse(String(start.context));
-        // Legacy resume could start in a subdirectory that was not recorded in the attempt.
+        // An older resume could start in a subdirectory the attempt did not record.
         if (context?.session?.mode === 'new' && typeof context.project?.workspace === 'string') cwd = context.project.workspace;
-      } catch { /* Unrecorded cwd should stay unknown. */ }
-      sessions.set(ref, { backend,ticketKey:key,nativeSessionId,cwd:known?.cwd ?? cwd,
-        state:String(start.state),startedAt:known?.startedAt ?? startedAt });
+      } catch { /* An unrecorded cwd stays unknown. */ }
+      sessions.set(ref, { backend, ticketKey, nativeSessionId, cwd: known?.cwd ?? cwd, state: String(start.state),
+        startedAt: known?.startedAt ?? startedAt });
     }
-    return { ...item, key, title: ticket.title, generation: ticket.generation, keepOpen: ticket.keepOpen, createdAt: ticket.createdAt,
-      branch: scope.branch ?? null, worktree: job.worktree, pendingNoteTexts: this.pendingNotes(job), taskRef,
-      sessions: [...sessions.values()].sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0)),
-      closedBy: job.closed_by ?? null, finishedAt: job.finished_at ?? null, events, statusTimeline };
+    return [...sessions.values()].sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
   }
 
   overview(projectId?: string, reportId?: string) {

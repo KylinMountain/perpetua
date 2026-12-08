@@ -869,6 +869,8 @@ test('reports waiting for a review before reviews were removed go straight to th
   // Drop the columns and tables those later migrations added before replaying them.
   db.exec(`ALTER TABLE workspace_session_uses DROP COLUMN dsh_checkpoint;
     DROP TABLE topic_round_requests; DROP TABLE topic_round_inputs; DROP TABLE operations_draft_inputs; DROP TABLE operations_owner_briefs;
+    ALTER TABLE engineering_delivery DROP COLUMN worktree_removed_at; ALTER TABLE engineering_delivery DROP COLUMN worktree_kept;
+    ALTER TABLE engineering_delivery DROP COLUMN worktree_checked_at;
     ALTER TABLE tickets DROP COLUMN generation_started_at; DROP TABLE ticket_pull_requests; ALTER TABLE engineering_delivery DROP COLUMN closed_by;
     ALTER TABLE engineering_delivery DROP COLUMN pending_notes; ALTER TABLE engineering_delivery_attempts DROP COLUMN owner_notes;
     DROP INDEX engineering_delivery_ticket; ALTER TABLE engineering_delivery DROP COLUMN ticket_key;

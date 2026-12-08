@@ -119,7 +119,7 @@ test('ticket details list DSH, Claude Code and Codex with stable cwd and start t
   };
   for (const tool of ['dsh', 'claude', 'codex']) {
     const work = await delivery.dispatch({ ...input, workspace: 'auto', operationId: tool, goal: 'Work with ' + tool, session: { mode: 'new', tool } });
-    const cwd = join(repo, 'worktrees', work.ticketKey);
+    const cwd = join(repo, '.worktrees', work.ticketKey);
     await delivery.next();
     const expected = { backend: tool, ticketKey: work.ticketKey, nativeSessionId: 'native-' + tool, state: 'available', cwd, startedAt: state.at };
     assert.equal(row(work.reportId).worktree, cwd);
