@@ -82,6 +82,7 @@ const topicWindowMs = 24 * 60 * 60_000;
 // A careful review reads the draft, its sources and notes, then checks every paragraph; a slow model run can take well over ten minutes.
 const reviewTimeoutMs = 30 * 60_000;
 const writerTimeoutMs = 60 * 60_000;
+const scheduledRetryMs = 10 * 60_000;
 const checkIntervalMs = 5_000;
 // How long a topic round that could not run (no agent, department busy) waits before the daemon tries it again.
 const retryRequestMs = 60_000;
@@ -1536,17 +1537,18 @@ export class Operations {
       const projectId = String(row.project_id);
       if (now < (this.scheduledRetryAt.get(projectId) ?? 0)) continue;
       const result = await this.runTopicRound(projectId, signal, today);
+      // Busy or unavailable: nothing ran, try again on the next tick.
       if (result.status === 'busy' || result.status === 'unavailable') continue;
-      if (result.status === 'unparsed') {
-        // The agent ran but gave no usable result. The day is still owed; ask again later instead of
-        // every five seconds or marking the day as done.
-        this.scheduledRetryAt.set(projectId, now + 10 * 60_000);
-        ran = true;
+      ran = true;
+      if (result.status === 'recorded' || result.status === 'duplicate' || result.status === 'empty') {
+        // An empty window cost no agent call; a reading that arrives later today can still fill the round.
+        this.scheduledRetryAt.delete(projectId);
+        this.markScheduledRun(projectId, today, result.status);
         continue;
       }
-      this.scheduledRetryAt.delete(projectId);
-      this.markScheduledRun(projectId, today, result.status);
-      ran = true;
+      // Anything else (no usable result, a report that was denied) may have cost an agent call and left
+      // the day owed. Ask again later instead of every five seconds or marking the day as done.
+      this.scheduledRetryAt.set(projectId, now + scheduledRetryMs);
     }
     return ran;
   }

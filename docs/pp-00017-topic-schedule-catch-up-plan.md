@@ -54,7 +54,9 @@ UTC 混用；01:35 不是时区算错造成的。
 
 1. **只有真正产出选题才占用当天**：`last_run_day` 只在定时轮 `recorded`（或重启后发现已提交的
    `duplicate`）后写；`empty`、`busy`、`unavailable`、agent 没有可用结果的 `unparsed` 都让当天保持欠着。
-   空窗口之后有新收录时，当天的定时轮还能补上；`unparsed` 隔 10 分钟再问一次 agent，避免每 5 秒重试。
+   空窗口之后有新收录时，当天的定时轮还能补上：到点后窗口为空，第一条新收录会在下一次检查（约 5 秒内）
+   触发当天的定时轮，这一轮可能只读到这一条。除 `recorded`、`duplicate`、`empty`、`busy`、`unavailable`
+   之外的结果（`unparsed`，或 agent 已跑完但汇报被拒的 `denied`）都隔 10 分钟再试，避免每 5 秒调一次 agent。
 2. **重启语义保持不变并写清楚**：定时分钟是“最早可跑时间”，重启在它之前不跑，在它之后补跑当天；同一轮继续用
    `wechat-topics-YYYY-MM-DD-auto` 去重，提交后调度标记没写也会在重启后补标记而不再出一轮。
 3. **手动补跑入口**：新增 `catch-up-topics PROJECT_ID`（CLI）和

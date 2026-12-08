@@ -414,6 +414,32 @@ test('a scheduled round that produced no usable result stays owed and is retried
   assert.equal(run.operations.overview().schedules[0].lastRunDay, null);
 });
 
+test('a scheduled round whose report is denied backs off instead of calling the agent every tick', async t => {
+  let calls = 0;
+  let moved = false;
+  const run = await setup(t, { runAgent: async (_agent, prompt) => {
+    calls++;
+    // The project moves to another department while the agent is reading, so the round's report is denied
+    // and nothing before the agent call refuses the next attempt.
+    if (!moved) {
+      moved = true;
+      run.storage.db.prepare(`INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','wechat','engineering')
+        ON CONFLICT DO UPDATE SET department=excluded.department`).run();
+    }
+    return topics(promptRefs(prompt));
+  } });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-26T00:00:00Z')] });
+  assert.equal(run.operations.setSchedule('wechat', '08:00'), true);
+  await run.operations.runDueRounds();
+  assert.equal(calls, 1);
+  assert.equal(run.operations.overview().schedules[0].lastRunDay, null);
+  for (let tick = 0; tick < 5; tick++) {
+    run.clock.value += 6_000;
+    await run.operations.runDueRounds();
+  }
+  assert.equal(calls, 1, 'no agent call on every tick after a denied report');
+});
+
 test('an administrator can catch up a skipped scheduled day once', async t => {
   const { operations, storage, clock, prompts } = await setup(t);
   operations.pushSignals({ signals: [signal('1', '2026-12-07T23:00:00Z')] });
