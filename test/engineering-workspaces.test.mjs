@@ -500,3 +500,36 @@ test('Desktop DSH capability refusal keeps the ticket prompt out of the primary 
   assert.equal(row(job.reportId).worktree,null);
   assert.equal((await readdir(repo)).includes('.worktrees'),false);
 });
+
+test('Done on an aborted DSH Desktop turn stays unconfirmed until confirmStopped', async t => {
+  const { state, registry, delivery, input, row } = await fixture(t);
+  let nativeReady;
+  const native = new Promise(resolve => { nativeReady = resolve; });
+  state.run = async (_workspace, { turn, signal }) => {
+    turn.onNative({ backend: 'dsh', cwd: turn.cwd, nativeSessionId: 'native-done', capabilities });
+    nativeReady();
+    return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  };
+  const assigned = await delivery.dispatch({ ...input, session: { mode: 'new', tool: 'dsh' } });
+  const running = delivery.next();
+  await native;
+  assert.equal(delivery.close({ reportId: assigned.reportId }), true);
+  assert.equal(await running, true);
+  let current = row(assigned.reportId);
+  assert.deepEqual([current.state, current.exit_confirmed], ['done', 0],
+    'an aborted HTTP wait is not proof that the desktop worker stopped');
+  const use = registry.sessionForOperation('engineering:' + assigned.reportId + ':1').uses[0];
+  assert.notEqual(use.state, 'finished', 'the unknown desktop session is not released');
+  assert.notEqual(use.receipt?.outcome, 'completed');
+
+  const added = delivery.revise({ reportId: assigned.reportId, note: '桌面停了再改' });
+  assert.equal(added.status, 'pending', 'the add waits for the backend stop to be confirmed');
+  current = row(assigned.reportId);
+  assert.deepEqual([current.state, current.attempt], ['done', 1]);
+  assert.match(current.pending_notes, /桌面停了再改/);
+
+  assert.equal(delivery.confirmStopped({ reportId: assigned.reportId, attempt: 1 }), true);
+  current = row(assigned.reportId);
+  assert.deepEqual([current.state, current.exit_confirmed, current.attempt], ['queued', 0, 2]);
+  assert.equal(delivery.ticketDetail(assigned.ticketKey).generation, 2);
+});

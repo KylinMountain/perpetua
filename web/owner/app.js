@@ -48,6 +48,9 @@ const reasons = {
   workspace_has_pending_execution:'项目仍有在途或待核对的执行，确认停止后才能切换目录。',
   workspace_migration_required:'已经有文件夹了，用「换文件夹」搬过去。',
   workspace_migration_evidence_mismatch:'新目录的材料与原目录不一致，请先核对迁移结果。',
+  workspace_migration_destination_conflict:'目标文件夹有同名但内容或类型不同的项目，请先核对冲突文件。',
+  workspace_migration_unsafe_entry:'原文件夹包含链接或特殊文件，暂时无法安全复制。',
+
   workspace_migration_overlap:'新旧目录不能互相包含，请选择独立的目标目录。',
   workspace_ownership_conflict:'这个文件夹已经被别的项目用了，换一个。',
   unsafe_workspace_root:'这个文件夹把 Perpetua 自己的数据也包进去了，换一个。',

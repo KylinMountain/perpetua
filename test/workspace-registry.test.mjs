@@ -345,6 +345,43 @@ test('a populated project cannot silently switch to managed storage on first reg
   assert.equal(f.registry.resolveProjectPath('existing-content',original),target);
 });
 
+test('copy merges into a populated directory and retains unrelated entries and modes',async t=>{
+  const f=await fixture(t),source=await f.project('content','content');
+  const target=join(f.directory,'published-archive');
+  await mkdir(join(source,'drafts'));
+  await mkdir(join(target,'drafts'),{recursive:true});
+  await chmod(join(target,'drafts'),0o750);
+  await writeFile(join(target,'drafts','shared.md'),'shared',{mode:0o640});
+  await writeFile(join(source,'drafts','shared.md'),'shared',{mode:0o600});
+  await writeFile(join(source,'drafts','new.md'),'new draft',{mode:0o640});
+  await writeFile(join(target,'published.md'),'archived draft');
+  await symlink('published.md',join(target,'archive-link'));
+  const old=ready(f.registry.configureProject({projectId:'content',kind:'content',path:source,expectedVersion:0})).workspace;
+  const result=ready(f.registry.migrateProject({projectId:'content',expectedVersion:old.version,
+    operationId:'merge-archive',destination:target,mode:'copy'}));
+  assert.equal(result.workspace.path,target);
+  assert.equal(await readFile(join(target,'drafts','new.md'),'utf8'),'new draft');
+  assert.equal(await readFile(join(target,'archive-link'),'utf8'),'archived draft');
+  assert.equal((await stat(join(target,'drafts'))).mode&0o777,0o750);
+  assert.equal((await stat(join(target,'drafts','shared.md'))).mode&0o777,0o640);
+  assert.equal((await stat(join(target,'drafts','new.md'))).mode&0o777,0o640);
+  assert.equal(await readFile(join(source,'drafts','new.md'),'utf8'),'new draft');
+});
+
+test('copy detects a destination conflict before publishing other files',async t=>{
+  const f=await fixture(t),source=await f.project('content','content');
+  const target=join(f.directory,'published-archive');await mkdir(target);
+  await writeFile(join(source,'a-new.md'),'new draft');
+  await writeFile(join(source,'z-conflict.md'),'source draft');
+  await writeFile(join(target,'z-conflict.md'),'archived draft');
+  const old=ready(f.registry.configureProject({projectId:'content',kind:'content',path:source,expectedVersion:0})).workspace;
+  denied(f.registry.migrateProject({projectId:'content',expectedVersion:old.version,
+    operationId:'merge-conflicting-archive',destination:target,mode:'copy'}),'workspace_migration_destination_conflict');
+  assert.deepEqual(await readdir(target),['z-conflict.md']);
+  assert.equal(await readFile(join(target,'z-conflict.md'),'utf8'),'archived draft');
+  assert.equal(f.registry.projectDirectory('content').path,source);
+});
+
 test('a Git-backed content project stores private prompts and inputs outside its checkout',async t=>{
   const f=await fixture(t),root=await f.project('git-content','content'),editor=f.person('editor');
   execFileSync('git',['init','--quiet',root]);

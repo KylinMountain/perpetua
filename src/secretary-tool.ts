@@ -27,7 +27,7 @@ const usage = `./perpetua 命令
   work-requests [项目id]            通用工单、牵头人、分配版本及可移交状态
   transfer-work-request 工单id --project 项目id --version N (--employee 员工id | --team 团队id) --note "原因"
                                    老板明确指定接手人后移交；在途或未知执行先核对，不扩大原授权
-  done 单号                        In Review 或 Blocked 的工单，他说没问题：Done
+  done 单号 [--note "老板原话"]    他说完成了：任意没收尾的工单都直接 Done；会提示当前状态、PR 和追加要求，但不拦着
   add 单号 --note "他的原话"         他要改、补上缺的或追加要求：同一工单在原会话、原工作区接着做（Todo）；
                                    正在做或排着的，这一轮交回后接着做；已 Done 的重开
   park 单号                        先放着（Backlog）：还没开工的、In Review 或 Blocked 的
