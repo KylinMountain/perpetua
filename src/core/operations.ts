@@ -1443,8 +1443,14 @@ export class Operations {
           attempt++;
         }
         const operationId = operationKey(attempt);
-        if (needsNativeCall(this.config.workspaces, taskRef, operationId))
+        if (needsNativeCall(this.config.workspaces, taskRef, operationId)) {
           releaseQuota = await acquireDepartmentQuota(this.ownerId, agent.kind, this.config.checkQuota, signal);
+          // A queued Codex slot can outlast the sealed source window or the local reporting day.
+          // Release without a model call; the next look rebuilds the round from the current window.
+          const launchAt = this.now();
+          if (localDay(launchAt, this.timeZone()) !== when || items.some(item => item.occurredAt < launchAt - topicWindowMs))
+            return { status: 'unavailable' as const, day: when, taskRef, reason: 'topic_window_changed' };
+        }
         const scope = { operationId, projectId, employeeId: current.id, taskRef };
         const relativePath = 'topics/' + batch + '/' + inputKey + '-' + attempt;
         const fullPrompt = '具名渠道运营与本次适用记忆：' + JSON.stringify(current) + '\n' + prompt;
