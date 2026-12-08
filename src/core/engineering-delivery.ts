@@ -1842,8 +1842,8 @@ export class EngineeringDelivery {
   }
 
   /** Every department's tickets for the 工单 board; drafts and ideas bring the statuses their own flows give them. */
-  board(sources: Parameters<typeof ticketBoard>[2]) {
-    return ticketBoard(this.db, this.owner, sources, this.now());
+  board(sources: Parameters<typeof ticketBoard>[2], allClosed = false) {
+    return ticketBoard(this.db, this.owner, sources, this.now(), allClosed);
   }
 
   /** One ticket for its page: the work's current record, its PRs and a timeline of what was asked, each round and how it closed. */
