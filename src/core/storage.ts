@@ -1879,16 +1879,18 @@ const migrations = [
   ALTER TABLE engineering_delivery ADD COLUMN worktree_branch TEXT;
   ALTER TABLE engineering_delivery ADD COLUMN worktree_head TEXT;
   `,
-  // Engineering scheduling the Owner sets. parallel_worktrees: new tickets each get their own worktree, so tickets of
-  // one project may run side by side. max_running: how many tickets run at once across all projects. No row keeps
-  // the defaults: off, two at once.
+  // Same-project parallel work: when on, new engineering tickets each get their own worktree, so tickets of one
+  // project may run side by side. Off (no row) keeps one ticket at a time per project checkout.
   `
   CREATE TABLE engineering_settings (
     owner_id TEXT PRIMARY KEY,
     parallel_worktrees INTEGER NOT NULL CHECK(parallel_worktrees IN (0,1)),
-    max_running INTEGER NOT NULL DEFAULT 2 CHECK(max_running BETWEEN 1 AND 8),
     updated_at INTEGER NOT NULL
   ) STRICT;
+  `,
+  // How many engineering tickets run at once across all projects; two unless the Owner changes it.
+  `
+  ALTER TABLE engineering_settings ADD COLUMN max_running INTEGER NOT NULL DEFAULT 2 CHECK(max_running BETWEEN 1 AND 8);
   `,
 ];
 

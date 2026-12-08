@@ -249,6 +249,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     const rootProjects = new RootProjects(governance, ownerId, discover);
     const delivery = new EngineeringDelivery(storage.db, governance, ownerId, kind => agents.agentFor('engineering', kind), checkQuota,
       undefined, undefined, { workspaces:workspaceRegistry, discover: ownWorkspaces, defaultRuntime: () => agents.chosen('engineering'),
+        // An explicit PERPETUA_LOCAL_SLOTS still caps engineering below the Owner's setting.
+        ...(process.env.PERPETUA_LOCAL_SLOTS ? { maxRunningCap: slots } : {}),
         defaultWriterRuntime: () => agents.chosen('operations.writer'), agentFor: kind => {
         const bin = agentBins[kind];
         return bin ? { kind, bin } : undefined;
@@ -357,7 +359,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     observers.push(signal => governance.synchronizeWechat(ownerId, statsReader, signal));
     observers.push(signal => exploration.tick(signal), signal => operations.runDueRounds(signal),
       signal => operations.runRequestedRounds(signal), signal => operations.writeChosenDrafts(signal),
-      signal => operations.publishApproved(signal), signal => operations.followup.due(statsReader, signal), ...Array.from({ length: maxRunningLimit }, () => (signal: AbortSignal) => delivery.next(signal)), signal => delivery.cleanupWorktrees(signal), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
+      signal => operations.publishApproved(signal), signal => operations.followup.due(statsReader, signal), ...Array.from({ length: maxRunningLimit }, (_, slot) => (signal: AbortSignal) => delivery.next(signal, slot)), signal => delivery.cleanupWorktrees(signal), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
       signal => secretary.answerNext(signal), () => secretary.relayNext(), () => secretary.speakNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext(), () => channels!.deliverNext());
     const run = runtime.run(controller.signal, observers);
     const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {

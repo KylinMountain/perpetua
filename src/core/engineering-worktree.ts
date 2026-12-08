@@ -38,6 +38,13 @@ export async function linkedCheckout(root: string, path: string) {
   return real === await realpath(root) ? undefined : real;
 }
 
+/** The project's linked worktrees (not the main checkout), as real paths; empty when Git cannot list them. */
+export async function linkedWorktrees(root: string) {
+  const listed = await git(root, ['worktree','list','--porcelain']).catch(() => '');
+  const paths = listed.split('\n').filter(line => line.startsWith('worktree ')).map(line => line.slice(9)).slice(1);
+  return new Set(await Promise.all(paths.map(path => realpath(path).catch(() => path))));
+}
+
 // Recover a previously allocated worktree only when Git still associates it with this repository.
 export async function prepareWorktree(root: string, path: string, base: string, allowCreate: boolean, branch?: string) {
   const info = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });

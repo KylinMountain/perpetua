@@ -2034,3 +2034,69 @@ test('the Owner sets how many tickets run at once across projects', async t => {
   assert.throws(() => setEngineeringSettings(state.storage.db, 'owner', { maxRunning: 9 }), /max_running_out_of_range/);
   assert.throws(() => setEngineeringSettings(state.storage.db, 'owner', { maxRunning: 0 }), /max_running_out_of_range/);
 });
+
+test('required isolation without DSH Desktop runs in the ticket worktree Perpetua allocates, and resumes there', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', workspace: 'worktree', session: { mode: 'new', tool: 'codex' } });
+  const tree = join(realpathSync(repo), '.worktrees', work.ticketKey);
+  const seen = [];
+  state.agent = async workspace => { seen.push(workspace); return '做完了。'; };
+  assert.equal(await delivery.next(), true);
+  let saved = job(state.storage, work.reportId);
+  assert.equal(saved.state, 'in_review', saved.detail);
+  const goal = JSON.parse(saved.goal);
+  assert.equal(goal.agentCheckout, undefined, 'it becomes an ordinary ticket worktree');
+  assert.equal(goal.ticketWorkspace, true);
+  assert.match(goal.branch, new RegExp('^' + work.ticketKey + '-'));
+  assert.equal(saved.worktree, tree);
+  assert.deepEqual(seen, [tree], 'the agent starts inside the worktree');
+  assert.doesNotMatch(state.lastRun.prompt, /执行目录/, 'no receipt is needed for a worktree Perpetua made');
+
+  assert.equal(delivery.revise({ reportId: work.reportId, note: '再改一点' }).status, 'queued');
+  assert.equal(await delivery.next(), true);
+  assert.deepEqual(seen, [tree, tree], 'the next turn runs in the same worktree');
+});
+
+test('a worker beyond the current limit stays idle, and an explicit local slot count caps the setting', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  await delivery.dispatch({ projectId: 'demo', goal: '一', session: { mode: 'new' } });
+  let calls = 0;
+  state.agent = async () => { calls++; return '做完了。'; };
+  assert.equal(await delivery.next(undefined, 2), false, 'slot 2 is beyond the default of two');
+  assert.equal(calls, 0);
+  assert.equal(await delivery.next(undefined, 1), true);
+  assert.equal(calls, 1);
+
+  const capped = await fixture(t);
+  setEngineeringSettings(capped.state.storage.db, 'owner', { maxRunning: 5 });
+  const limited = new EngineeringDelivery(capped.state.storage.db, capped.g, 'owner', kind => ({ kind, bin: 'fixture-' + kind }),
+    async () => {}, async () => '', () => capped.state.at, { maxRunningCap: 1 });
+  assert.equal(limited.maxRunning(), 1);
+  assert.equal(capped.delivery.maxRunning(), 5);
+});
+
+test('same-project parallel work also isolates approved project work', async t => {
+  const { repo, state, delivery, g, patrol } = await fixture(t);
+  committedRepo(repo);
+  setEngineeringSettings(state.storage.db, 'owner', { parallelWorktrees: true });
+  const employeeId = delivery.team.save({ name: '小林', department: 'engineering', runtime: 'codex', instructions: '先复现再修改' });
+  const approved = await approve(g, patrol, { ...scope, employeeId }, delivery);
+  assert.equal(JSON.parse(job(state.storage, approved).goal).agentCheckout, 'required');
+});
+
+test('an agent that creates its own worktree without reporting it is named in the account', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  const git = committedRepo(repo);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: '自己开树', session: { mode: 'new' } });
+  const own = join(repo, '..', 'own-tree');
+  state.agent = async () => { git(repo, 'worktree', 'add', '-q', '-b', 'own', own); return '在自己的 worktree 里改好了。'; };
+  assert.equal(await delivery.next(), true);
+  assert.match(job(state.storage, work.reportId).detail, /Agent 新建了 worktree .*own-tree，但没写执行目录/);
+
+  const quiet = await delivery.dispatch({ projectId: 'demo', goal: '主目录小改', session: { mode: 'new' } });
+  state.agent = async () => '改好了。';
+  assert.equal(await delivery.next(), true);
+  assert.doesNotMatch(job(state.storage, quiet.reportId).detail, /没写执行目录/, 'no note when nothing new appeared');
+});

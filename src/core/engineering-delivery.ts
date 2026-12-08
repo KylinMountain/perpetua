@@ -14,7 +14,7 @@ import { departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUs
 import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
 import { worktreeBase, prepareWorktree, prepareTicketWorkspace, removeTicketWorktree, ticketWorktreeDirectory, ticketWorktreePath, freshDefaultBranch,
-  engineeringArtifact, defaultBranch, linkedCheckout } from './engineering-worktree.js';
+  engineeringArtifact, defaultBranch, linkedCheckout, linkedWorktrees } from './engineering-worktree.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace-registry.js';
@@ -90,6 +90,8 @@ export type EngineeringConfig = {
   observeDshTurn?: typeof dshObserveTurn;
   connectDshWorktree?: () => Promise<DshDesktop|undefined>;
   readDshWorktree?: typeof dshReadWorktree;
+  /** Upper bound on tickets running at once, below the Owner's setting (PERPETUA_LOCAL_SLOTS). */
+  maxRunningCap?: number;
   discover?: () => Promise<DiscoveredWorkspace[]>;
   defaultRuntime?: () => AgentKind;
   defaultWriterRuntime?: () => AgentKind;
@@ -437,6 +439,8 @@ export class EngineeringDelivery {
       const project = this.db.prepare("SELECT workspace FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner,scope.projectId);
       if (!project) return false;
       scope.baseCommit = await worktreeBase(String(project.workspace));
+      // Same-project parallel work covers approved project work too: it gets its own worktree like a secretary ticket.
+      if (scope.baseCommit && engineeringSettings(this.db, this.owner).parallelWorktrees) scope.agentCheckout='required';
     }
     return this.governance.departmentTransaction(() => {
       if (!this.db.prepare("SELECT 1 FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner, scope.projectId)) return false;
@@ -1278,13 +1282,20 @@ export class EngineeringDelivery {
     }
   }
 
-  private async readAgentCheckout(job:Job,scope:Scope,root:string,workspace:string,text:string) {
+  private async readAgentCheckout(job:Job,scope:Scope,root:string,workspace:string,text:string,treesBefore?:Set<string>) {
     const lines=text.split('\n');
     const prefix=/^\s*执行目录[：:]\s*/;
     const receipt=lines.findLastIndex(line=>prefix.test(line));
     const path=receipt===-1 ? undefined : lines.splice(receipt,1)[0]!.replace(prefix,'').trim().replace(/^`([^`]+)`$/,'$1');
     const account=lines.join('\n');
-    if (!path && scope.agentCheckout!=='required') return {workspace,text:account};
+    if (!path && scope.agentCheckout!=='required') {
+      // Without a receipt the work is recorded where the session ran. If a worktree appeared during this turn that no
+      // ticket owns, the agent probably worked there: say so instead of silently pointing at the project checkout.
+      const owned=new Set((this.db.prepare(`SELECT worktree FROM engineering_delivery WHERE owner_id=? AND worktree IS NOT NULL`)
+        .all(this.owner) as {worktree:string}[]).map(row=>row.worktree));
+      const fresh=treesBefore ? [...await linkedWorktrees(root)].filter(tree=>!treesBefore.has(tree) && !owned.has(tree)) : [];
+      return {workspace,text:fresh.length ? account+'\n\n（Agent 新建了 worktree '+fresh.join('、')+'，但没写执行目录，按 '+workspace+' 记录。）' : account};
+    }
     const canonicalRoot=realpathSync(root);
     const checkout=path?.startsWith('/') ? await linkedCheckout(canonicalRoot,path) : undefined;
     if (checkout) {
@@ -1455,9 +1466,16 @@ export class EngineeringDelivery {
       .changes > 0;
   }
 
-  async next(signal?: AbortSignal) {
-    // The Owner sets how many tickets run at once. From here to executeJob nothing awaits, so workers cannot overshoot.
-    if (this.controllers.size >= engineeringSettings(this.db, this.owner).maxRunning || signal?.aborted) return false;
+  /** How many tickets may run at once: the Owner's setting, capped by an explicit local slot count. */
+  maxRunning() {
+    return Math.min(engineeringSettings(this.db, this.owner).maxRunning, this.config.maxRunningCap ?? Infinity);
+  }
+
+  // slot: the daemon keeps one worker per possible run; a worker beyond the current limit stays idle without scanning.
+  async next(signal?: AbortSignal, slot?: number) {
+    // From here to executeJob nothing awaits, so workers cannot overshoot the limit.
+    const limit = this.maxRunning();
+    if ((slot !== undefined && slot >= limit) || this.controllers.size >= limit || signal?.aborted) return false;
     // A crash can commit hand-back before the next attempt is queued. The pending words
     // are durable and must be consumed before this work can settle.
     const handedBack = this.db.prepare(`SELECT report_id FROM engineering_delivery WHERE owner_id=?
@@ -1521,6 +1539,19 @@ export class EngineeringDelivery {
             .run(JSON.stringify(scope),this.owner,job.report_id);
           job.goal=JSON.stringify(scope);
         }
+      }
+      // Isolation not owned by DSH Desktop: Perpetua allocates the ticket worktree before the agent starts, so the session
+      // runs inside it from its first turn, resumes there, never touches the project checkout, and the worktree is
+      // cleaned after close like any ticket worktree.
+      if (!recovering && !job.worktree && job.attempt_count===0 && scope.agentCheckout==='required' && !scope.dshOwnsWorktree
+        && scope.baseCommit) {
+        delete scope.agentCheckout;
+        if (job.ticket_key) {
+          scope.ticketWorkspace=true;
+          scope.branch=job.ticket_key+slug(scope.goal);
+        }
+        job.goal=JSON.stringify(scope);
+        this.db.prepare('UPDATE engineering_delivery SET goal=? WHERE owner_id=? AND report_id=?').run(job.goal,this.owner,job.report_id);
       }
       if (scope.checkout) workspace = await prepareWorktree(root,
         this.config.workspaces?.resolveProjectPath(job.project_id,scope.checkout) ?? scope.checkout, '', false);
@@ -1645,6 +1676,8 @@ export class EngineeringDelivery {
         throw new Error('请续接拥有工作树的原 DSH 会话，未另开工作树');
       }
       if (sessionId !== null && !validSessionId(sessionId)) throw new Error('工程会话 ID 无效');
+      // Worktrees present before the turn, to tell one the agent created without reporting it.
+      const treesBefore = scope.agentCheckout==='optional' && !nativeDsh ? await linkedWorktrees(root) : undefined;
       const stopped = new AbortController();
       const executionSignal = signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal;
       let watcher: ReturnType<typeof setInterval> | undefined;
@@ -1708,7 +1741,6 @@ export class EngineeringDelivery {
             added, job.ticket_key ?? undefined);
           return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             projectDirectory: root, title: job.ticket_key ?? undefined,
-            nativeCliWorktree: scope.agentCheckout==='required' && !job.worktree && (agent.kind==='codex' || agent.kind==='claude'),
             ...(nativeDsh ? {cwd:root, nativeDshWorktree:{base:scope.baseCommit!,expectedPath:job.worktree ?? undefined,
               desktop:nativeDesktop,record:async tree=>{workspace=await this.recordDshCheckout(job,scope,root,tree);}}} : {}),
             started: pid => {
@@ -1726,7 +1758,7 @@ export class EngineeringDelivery {
       let said = typeof reply === 'string' ? reply : reply?.text;
       let unverifiedCheckout: string | undefined;
       if (scope.agentCheckout && !nativeDsh && said!==undefined) {
-        const reported=await this.readAgentCheckout(job,scope,root,workspace,said);
+        const reported=await this.readAgentCheckout(job,scope,root,workspace,said,treesBefore);
         workspace=reported.workspace;
         said=reported.text;
         unverifiedCheckout=reported.reason;
@@ -1986,7 +2018,7 @@ function cost(_scope: Scope) { return '一次 agent 调用'; }
 
 function plan(scope: Scope) {
   return (scope.agentCheckout==='optional' ? '由 Agent 判断是否开工作树，'
-    : scope.agentCheckout==='required' ? '由 Agent 使用独立工作树，'
+    : scope.agentCheckout==='required' ? '使用独立工作树，'
     : scope.agentCheckout==='main' ? '使用项目主目录，'
     : scope.baseCommit ? '从提交 ' + scope.baseCommit.slice(0,12) + ' 创建独立 Git 工作区，'
     : scope.ticketWorkspace ? '在项目内的工单工作区执行，' : '在项目目录里执行，')

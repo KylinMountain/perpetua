@@ -16,7 +16,7 @@ export function setEngineeringSettings(db: DatabaseSync, ownerId: string,
   if (patch.maxRunning !== undefined && (!Number.isInteger(patch.maxRunning) || patch.maxRunning < 1 || patch.maxRunning > maxRunningLimit))
     throw new Error('max_running_out_of_range');
   const current = engineeringSettings(db, ownerId);
-  db.prepare(`INSERT INTO engineering_settings VALUES (?,?,?,?)
+  db.prepare(`INSERT INTO engineering_settings (owner_id,parallel_worktrees,max_running,updated_at) VALUES (?,?,?,?)
     ON CONFLICT(owner_id) DO UPDATE SET parallel_worktrees=excluded.parallel_worktrees,max_running=excluded.max_running,
     updated_at=excluded.updated_at`)
     .run(ownerId, (patch.parallelWorktrees ?? current.parallelWorktrees) ? 1 : 0, patch.maxRunning ?? current.maxRunning, now);
