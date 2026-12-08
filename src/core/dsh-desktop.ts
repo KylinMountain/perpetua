@@ -39,6 +39,7 @@ export type DshDesktop = {
   workspaceFor(path: string): Promise<string>;
   // Create a session owned by a DSH workspace (so it shows under that group) or a plain directory.
   create(target: { workspaceId?: string; cwd?: string }): Promise<string>;
+  moveWorktreeSession?(target: { sessionId: string; fromWorkspaceId?: string; workspaceId: string }): Promise<boolean>;
   // Queue one prompt on an existing session and return the assistant's final text, as the CLI's `final.text`.
   // Images ride in the first prompt as DSH image parts, so an image-capable model sees them directly.
   prompt(sessionId: string, text: string, signal?: AbortSignal, images?: readonly PromptImage[],
@@ -92,6 +93,12 @@ function cookie(authority: string, secret: Buffer): string {
 // One unary `/api/<endpoint>` call. Methods with a single `request` argument pass it; no-arg methods pass `{}`.
 /** DSH answered and refused the request, as opposed to a request whose fate is not known. */
 class DshRejection extends Error {}
+
+/** Older desktops explicitly refuse a workspace and cwd together before creating a session. */
+export function unsupportedDshWorktreeGrouping(error: unknown): boolean {
+  return error instanceof DshRejection
+    && error.message === 'dsh session/create: session.create accepts workspaceId or cwd, not both';
+}
 
 /**
  * A refused prompt never started a turn, so the turn's end is known. Marked the way a finished CLI turn is, so the
@@ -180,6 +187,10 @@ export async function connectDshDesktop(
     async create(target) {
       const value = await call('session/create', target) as { sessionId: string };
       return value.sessionId;
+    },
+    async moveWorktreeSession(target) {
+      const value = await call('workspace/moveWorktreeSession', target) as { moved: boolean };
+      return value.moved;
     },
     async lastReply(sessionId) {
       const wait = await call('session/wait', { sessionId, timeoutMs: 1000, maxMessages: 1 }) as WaitValue;
