@@ -93,6 +93,12 @@ function cookie(authority: string, secret: Buffer): string {
 /** DSH answered and refused the request, as opposed to a request whose fate is not known. */
 class DshRejection extends Error {}
 
+/** Older desktops explicitly refuse a workspace and cwd together before creating a session. */
+export function unsupportedDshWorktreeGrouping(error: unknown): boolean {
+  return error instanceof DshRejection
+    && error.message === 'dsh session/create: session.create accepts workspaceId or cwd, not both';
+}
+
 /**
  * A refused prompt never started a turn, so the turn's end is known. Marked the way a finished CLI turn is, so the
  * caller records a failed turn instead of an unknown one that would block every later turn of the session.
