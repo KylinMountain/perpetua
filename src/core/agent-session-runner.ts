@@ -16,6 +16,8 @@ export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDeskt
   workspaceTitle?:string; title?:string;
   /** Project directory used to group a native session independently of its execution cwd. */
   projectDirectory?:string;
+  /** Only an explicit request for isolation uses the CLI's own worktree flag. */
+  nativeCliWorktree?:boolean;
   nativeDshWorktree?: { base:string; expectedPath?:string; desktop?:DshDesktop; record(worktree:DshWorktree):Promise<void> };
   onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void; onDshTurn?(checkpoint:DshTurnCheckpoint):void };
 export type AgentSessionReply = { text:string; sessionId:string|null; receipt:NativeSessionReceipt };
@@ -57,14 +59,15 @@ export function nativeSessionCapabilities(nativeSessionId:string|null, desktopGr
 }
 
 /** Modes preserve the existing tool restrictions; persistence does not grant more tools. */
-export function agentSessionArguments(kind:'claude'|'codex',mode:AgentSessionMode,sessionId:string|null):string[] {
+export function agentSessionArguments(kind:'claude'|'codex',mode:AgentSessionMode,sessionId:string|null,nativeWorktree=false):string[] {
   if (sessionId && !validId(sessionId)) throw new Error('Invalid native session ID');
   if (mode==='review' && sessionId) throw new Error('Independent review cannot resume an author or previous review session');
   const resume=sessionId ? ['--resume',sessionId] : [];
+  const worktree=nativeWorktree && mode==='engineering' && !sessionId ? ['--worktree'] : [];
   if (kind==='claude') {
     const prefix=['-p','--output-format','json'];
     if (mode==='engineering') return [...prefix,'--permission-mode','dontAsk','--allowedTools',
-      'Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch','--max-turns','200',...resume];
+      'Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch','--max-turns','200',...resume,...worktree];
     if (mode==='writer') return [...prefix,'--permission-mode','dontAsk','--allowedTools',
       'Skill,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash,mcp__chrome-devtools','--max-turns','200',...resume];
     const constrained=[...prefix,'--strict-mcp-config','--mcp-config','{"mcpServers":{}}'];
@@ -86,7 +89,7 @@ export function agentSessionArguments(kind:'claude'|'codex',mode:AgentSessionMod
     ...(mode==='writer' ? ['-c','sandbox_workspace_write.network_access=true'] : []),
     ...(mode==='secretary' ? ['-c','sandbox_workspace_write.network_access=false'] : []),
     ...(mode==='review' || mode==='secretary' ? ['-c','web_search="disabled"'] : [])];
-  return [...prefix,...isolation,...config,...(sessionId ? ['resume',sessionId] : []),'--json','-'];
+  return [...prefix,...isolation,...config,...worktree,...(sessionId ? ['resume',sessionId] : []),'--json','-'];
 }
 
 function frames(stdout:string):Record<string,unknown>[] {
@@ -213,7 +216,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       await writeFile(patch,dshPatch(),{mode:0o600});
       // An independent review runs in the project folder beside the draft, so it may read but never write.
       args=dshHeadlessArgs(patch,requested ?? undefined,mode==='review' ? 'read-only' : 'workspace-write');
-    } else args=agentSessionArguments(agent.kind,mode,requested);
+    } else args=agentSessionArguments(agent.kind,mode,requested,turn?.nativeCliWorktree);
     signal?.throwIfAborted();
     const stdout=await new Promise<string>((resolve,reject)=>{
       let pending='',callbackError:unknown,reported:string|null=null;

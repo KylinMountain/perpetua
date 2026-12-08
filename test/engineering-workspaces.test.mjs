@@ -112,38 +112,49 @@ test('an unknown native engineering result retains its input and cannot be redis
   assert.equal(recovered.registry.sessions({ taskRef }).find(item => item.backend === 'codex').state, 'unknown');
 });
 
-test('ticket details list DSH, Claude Code and Codex with stable cwd and start time across revisions', async t => {
-  const { repo, state, delivery, input, reopen, row } = await fixture(t);
-  state.run = async (cwd, { agent, turn }) => {
-    const nativeSessionId = 'native-' + agent.kind;
-    turn.onNative({ backend: agent.kind, cwd, nativeSessionId, capabilities });
-    return { text: 'Finished.', sessionId: nativeSessionId };
-  };
-  for (const tool of ['dsh', 'claude', 'codex']) {
-    const work = await delivery.dispatch({ ...input, workspace: 'auto', operationId: tool, goal: 'Work with ' + tool, session: { mode: 'new', tool } });
-    const cwd = join(repo, '.worktrees', work.ticketKey);
+test('DSH, Claude Code and Codex choose their own checkout and retain the original identity across revisions', async t => {
+  const {root,repo,state,delivery,input,reopen,row}=await fixture(t);
+  for(const tool of ['dsh','claude','codex']) {
+    const nativeId='native-'+tool,cwd=join(root,tool+'-selected-worktree');
+    let calls=0;
+    state.run=async (workspace,{agent,turn,prompt})=>{
+      assert.equal(agent.kind,tool);
+      if(calls++===0){
+        assert.equal(workspace,repo);
+        assert.equal(turn.sessionId,null);
+        assert.match(prompt,/是否创建 worktree 由你/);
+        execFileSync('git',['-C',repo,'worktree','add','-qb','chosen-'+tool,cwd]);
+      }else{
+        assert.equal(turn.sessionId,nativeId);
+        assert.equal(workspace,cwd);
+      }
+      assert.equal(turn.cwd,repo,'native resume still keys on the startup directory');
+      turn.onNative({backend:tool,cwd:turn.cwd,nativeSessionId:nativeId,capabilities});
+      return {text:'Finished.\n执行目录：'+cwd,sessionId:nativeId};
+    };
+    const work=await delivery.dispatch({...input,workspace:'auto',operationId:tool,goal:'Work with '+tool,session:{mode:'new',tool}});
+    const expected={backend:tool,ticketKey:work.ticketKey,nativeSessionId:nativeId,state:'available',cwd,startedAt:state.at};
     await delivery.next();
-    const expected = { backend: tool, ticketKey: work.ticketKey, nativeSessionId: 'native-' + tool, state: 'available', cwd, startedAt: state.at };
-    assert.equal(row(work.reportId).worktree, cwd);
-    assert.deepEqual(delivery.ticketDetail(work.ticketKey).sessions, [expected]);
-    assert.equal(state.turns.at(-1).turn.cwd, cwd);
-
-    state.at += 1000;
-    assert.equal(delivery.revise({ reportId: work.ticketKey, note: 'Continue in the same workspace.' }).status, 'queued');
+    assert.equal(row(work.reportId).worktree,cwd);
+    assert.deepEqual(delivery.ticketDetail(work.ticketKey).sessions,[expected]);
+    state.at+=1000;
+    assert.equal(delivery.revise({reportId:work.ticketKey,note:'Continue in the same workspace.'}).status,'queued');
     await delivery.next();
-    assert.equal(state.turns.at(-1).turn.cwd, cwd);
-    assert.equal(state.turns.at(-1).turn.sessionId, 'native-' + tool);
-    assert.deepEqual(delivery.ticketDetail(work.ticketKey).sessions, [expected]);
+    assert.equal(calls,2);
+    assert.equal(row(work.reportId).worktree,cwd);
+    assert.ok(delivery.close({reportId:work.reportId}));
+    assert.equal(await delivery.cleanupWorktrees(),false,'Perpetua never removes the agent-owned workspace');
+    assert.equal(await realpath(cwd),cwd);
   }
-  const last = delivery.overview('eng')[0];
-  const beforeRestart = delivery.ticketDetail(last.ticketKey).sessions;
-  assert.deepEqual((await reopen()).delivery.ticketDetail(last.ticketKey).sessions, beforeRestart);
+  const last=delivery.overview('eng')[0];
+  const beforeRestart=delivery.ticketDetail(last.ticketKey).sessions;
+  assert.deepEqual((await reopen()).delivery.ticketDetail(last.ticketKey).sessions,beforeRestart);
 });
 
 test('reopening an old Git ticket keeps its database-side worktree and native session', async t => {
   const { root, state, delivery, input, row, reopen } = await fixture(t);
   const work = await delivery.dispatch({ ...input, workspace: 'worktree' });
-  state.storage.db.prepare("UPDATE engineering_delivery SET goal=json_remove(goal,'$.ticketWorkspace') WHERE report_id=?").run(work.reportId);
+  state.storage.db.prepare("UPDATE engineering_delivery SET goal=json_remove(goal,'$.ticketWorkspace','$.agentCheckout') WHERE report_id=?").run(work.reportId);
   const cwd = join(root, 'state.sqlite.worktrees', work.reportId);
   state.run = async (workspace, { turn }) => {
     assert.equal(workspace, cwd);

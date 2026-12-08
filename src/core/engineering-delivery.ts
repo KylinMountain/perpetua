@@ -37,6 +37,7 @@ export const engineeringScope = z.object({ projectId: id, goal: z.string().trim(
   checkout: z.string().startsWith('/').max(4096).optional(),
   ticketWorkspace: z.literal(true).optional(),
   dshOwnsWorktree: z.literal(true).optional(),
+  agentCheckout: z.enum(['optional','required','main']).optional(),
   editorial: editorialInput.optional(),
 });
 type Scope = z.infer<typeof engineeringScope>;
@@ -158,13 +159,22 @@ export function deliveryPrompt(scope: Scope, context?: EngineeringContext, revis
 - 合不合并由老板决定：老板的话里明确说可以合并（合哪个 PR）才合并，只合他说的；没说就不要合并。不要发布。`
     : '- 不要推送，不要发布，不要开 PR。';
   const prReport = opensPr ? '、开了哪些 PR（链接）' : '';
+  const checkoutRule = scope.agentCheckout === 'main'
+    ? '\n- 按老板要求在项目主目录工作。'
+    : scope.agentCheckout === 'required' && !scope.dshOwnsWorktree
+      ? '\n- 按老板要求先自行创建并进入独立 Git worktree，然后才可修改文件。'
+      : scope.agentCheckout === 'optional'
+        ? '\n- 是否创建 worktree 由你根据并行开发、现有改动和项目约定决定。自行管理你创建的 worktree，尊重目录里的现有改动。'
+        : '';
+  const checkoutReceipt=scope.agentCheckout
+    ? '\n- 在结尾单独写一行「执行目录：<实际执行目录的绝对路径>」，用于核对交付和下一轮续办。' : '';
   if (revision) return `你是研发部。${revisionOpening[revision.from ?? ''] ?? '老板看了你上一轮交回的结果，要接着改。'}
 
 原来的目标：${scope.goal}
 
 老板的话：${revision.note}
 ${later}
-- 在原来的工作区和分支上接着改，不要从头再来。${keyRule}
+- 在原来的工作区和分支上接着改，不要从头再来。${keyRule}${checkoutReceipt}
 ${pushRule}
 - 最后说清楚：这次改了什么、改了哪些地方、改动在哪个分支或提交上${prReport}、怎么看效果，以及没做完或拿不准的地方。
 ${statusRule}
@@ -173,7 +183,7 @@ ${revision.previous ? '\n## 你上一轮交回的说明\n' + revision.previous +
 
 目标：${scope.goal}
 ${later}
-- 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。${keyRule}
+- 怎么改、要不要开分支、何时提交，按这个项目平时的做法自己决定。${keyRule}${checkoutRule}${checkoutReceipt}
 ${pushRule}
 - 最后说清楚：做了什么、改了哪些地方、改动在哪个分支或提交上${prReport}、怎么跑起来看效果，以及没做完或拿不准的地方。
 ${statusRule}
@@ -216,6 +226,7 @@ function contextNotes(scope: Scope, context: EngineeringContext) {
     resumed ? '你在原来的会话里接着做，之前的上下文仍然有效；下面只是最新情况。'
       : '先读项目自己的 AGENTS.md 和约定。这是新会话，下面是恢复上下文用的事实。',
     line('项目', context.project.title + (context.project.purpose ? `（${short(context.project.purpose, 80)}）` : '')),
+    scope.agentCheckout && resumed ? line('工单已登记的执行目录',context.project.workspace) : '',
     line('Git', [context.git.branch && `分支 ${context.git.branch}`, context.git.head && `HEAD ${context.git.head.slice(0, 7)}`,
       context.git.status ? `未提交改动 ${context.git.status.split('\n').filter(Boolean).length} 处` : '工作区干净'].filter(Boolean).join('，')),
     context.git.recent ? '- 最近提交：' + context.git.recent.split('\n').filter(Boolean).join('；') : '',
@@ -320,20 +331,18 @@ export class EngineeringDelivery {
           leadEmployeeId:String(existing.employee_id),teamId:existing.team_id as string|null };
       }
       const reportId = 'work-' + randomUUID();
-      // The worktree branch starts with the ticket key, so the PR made from it links back to the ticket.
-      const branch = place.base ? this.tickets.nextKey(input.projectId) + slug(input.goal) : undefined;
+      const agentCheckout=input.workspace==='main'?'main':input.workspace==='worktree'?'required':'optional';
+      if (agentCheckout==='required' && !place.base) return {status:'denied' as const,reason:'worktree_requires_git'};
       const scope:Scope = { projectId:input.projectId,goal:input.goal,employeeId:assignee.employeeId,teamId:assignee.teamId,
         editorial,correlationId:input.correlationId,parentRequestId:input.parentRequestId,
         parentExplorationId:input.parentExplorationId,
-        ...(place.base ? { baseCommit:place.base,branch } : {}),...(place.checkout ? { checkout:place.checkout } : {}),
-        ...(place.ticketWorkspace ? { ticketWorkspace:true } : {}) };
-      const requested = place.ticketWorkspace && input.session.mode === 'resume' ? { mode:'new' as const,tool:input.session.tool } : input.session;
+        agentCheckout, ...(place.base ? { baseCommit:place.base } : {}),...(place.checkout ? { checkout:place.checkout } : {}) };
+      const requested = input.session.mode==='resume' && (input.workspace==='worktree' || place.forbidResume)
+        ? { mode:'new' as const,tool:input.session.tool } : input.session;
       const tool = (kind?:string) => kind ? agentNames[kind] ?? kind : '默认 Agent';
       const where = place.checkout
         ? place.why + '，续接 ' + tool(requested.tool) + ' 会话 ' + (requested.mode === 'resume' ? requested.sessionId : '')
-        : place.base
-        ? place.why + '，从 ' + place.from + ' 开独立工作区，分支 ' + branch + '，新开 ' + tool(requested.tool) + ' 会话'
-        : place.why + (place.ticketWorkspace ? '，在工单工作区里' : '，在项目目录里') + (requested.mode === 'resume'
+        : place.why + '，' + (requested.mode === 'resume'
           ? '续接 ' + tool(requested.tool) + ' 会话 ' + requested.sessionId : '新开 ' + tool(requested.tool) + ' 会话');
       const recorded = this.governance.reportFromDepartment(this.owner,{ reportId,projectId:input.projectId,department:'engineering',kind:'accepted',
         factKey:reportId,causationId:input.correlationId ?? reportId,evidenceRefs:[reportId],createdAt:this.now(),urgency:'digest',
@@ -348,7 +357,7 @@ export class EngineeringDelivery {
       const ticketKey = this.openTicket(reportId, input.projectId, input.goal);
       this.timeline.record({ ticketKey, kind:'status', from:null, to:input.backlog ? 'backlog' : 'todo', actor:'secretary',
         reason:'开单：' + input.goal, reportId, dedupeKey:'open:' + reportId });
-      return { status:'queued' as const,state:input.backlog ? 'backlog' as const : 'queued' as const,reportId,ticketKey,where,branch:branch ?? null,leadEmployeeId:assignee.employeeId,
+      return { status:'queued' as const,state:input.backlog ? 'backlog' as const : 'queued' as const,reportId,ticketKey,where,branch:null,leadEmployeeId:assignee.employeeId,
         teamId:assignee.teamId ?? null };
     });
   }
@@ -391,7 +400,7 @@ export class EngineeringDelivery {
   }
 
   private async placement(input: z.infer<typeof dispatchInput>, root: string):
-    Promise<{ base?: string; from?: string; checkout?: string; ticketWorkspace?: true; why: string }> {
+    Promise<{ base?: string; checkout?: string; forbidResume?: true; why: string }> {
     if (input.workspace === 'main') return { why: '按要求用主目录' };
     const top = await worktreeBase(root);
     if (input.workspace === 'auto' && input.session.mode === 'resume') {
@@ -401,25 +410,27 @@ export class EngineeringDelivery {
       if (picked) {
         const checkout = top ? await linkedCheckout(root, picked.path) : undefined;
         const managed = sessionDirectory(picked.path, join(root, ticketWorktreeDirectory));
-        if (checkout && !managed) return { checkout, why: '这件事接着会话 ' + sessionId + ' 做，它在独立工作区 ' + checkout + ' 里，就在那里接着做' };
-        if (!checkout && !managed && sessionDirectory(picked.path, root)) return { why: '这件事接着会话 ' + sessionId + ' 做，它就在主目录里' };
+        const alreadyAssigned=checkout && this.db.prepare('SELECT 1 FROM engineering_delivery WHERE owner_id=? AND worktree=?').get(this.owner,checkout);
+        if (checkout && !managed && !alreadyAssigned) return { checkout, why: '这件事接着会话 ' + sessionId + ' 做，它在独立工作区 ' + checkout + ' 里，就在那里接着做' };
+        if (managed || alreadyAssigned) return {forbidResume:true,why:'Agent 判断是否开工作树，原会话目录属于其他工单'};
+        if (!checkout && sessionDirectory(picked.path, root)) return { why: '这件事接着会话 ' + sessionId + ' 做，它就在主目录里' };
       }
     }
     // Without Git there is nothing to branch from: the work runs in the project directory, one ticket at a time.
     if (!top) return { why: '项目目录不是 Git 仓库根目录，在主目录排队做' };
     const start = await defaultBranch(root);
-    return { ticketWorkspace:true, base:start?.commit ?? top, from:start?.name ?? '当前提交', why:'按工单在项目的 ' + ticketWorktreeDirectory + '/ 下开 worktree' };
+    return { base:start?.commit ?? top, why:input.workspace==='worktree' ? '由 Agent 在独立工作树里执行' : '由 Agent 判断是否需要工作树' };
   }
 
   async setup(raw: unknown) {
     const scope = engineeringScope.parse(raw);
     delete scope.baseCommit;
     delete scope.ticketWorkspace;
+    scope.agentCheckout='optional';
     if (scope.employeeId) {
       const project = this.db.prepare("SELECT workspace FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner,scope.projectId);
       if (!project) return false;
       scope.baseCommit = await worktreeBase(String(project.workspace));
-      if (scope.baseCommit) scope.ticketWorkspace = true;
     }
     return this.governance.departmentTransaction(() => {
       if (!this.db.prepare("SELECT 1 FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner, scope.projectId)) return false;
@@ -1025,7 +1036,7 @@ export class EngineeringDelivery {
     if (said === undefined) return this.finish(job, 'blocked', `「${scope.goal}」agent 没有回话就结束了，不知道做到哪一步，没有自动重试。先看一眼项目现状。`, 'system');
     const { status, account } = agentStatus(said);
     const files = changedFiles(artifact);
-    const where = `改动在 ${workspace}${scope.branch ? ' 的分支 ' + scope.branch : ''}${scope.baseCommit ? '，还没合进主目录' : ''}。`
+    const where = `改动在 ${workspace}${scope.branch ? ' 的分支 ' + scope.branch : ''}${job.worktree ? (scope.agentCheckout ? '，位于独立工作树' : '，还没合进主目录') : ''}。`
       + (files.length ? `改了 ${files.length} 个文件：${files.slice(0, 12).join('、')}${files.length > 12 ? ' 等' : ''}。` : '');
     const outcome = status === 'blocked' ? 'blocked' : scope.parentExplorationId ? 'done' : 'in_review';
     return this.finish(job, outcome, `「${scope.goal}」${outcome === 'blocked' ? '卡住了，缺的东西在 agent 的说明里' : '做完了'}，下面是 agent 的说明。`
@@ -1133,6 +1144,32 @@ export class EngineeringDelivery {
     }
   }
 
+  private async readAgentCheckout(job:Job,scope:Scope,root:string,workspace:string,text:string) {
+    const lines=text.split('\n');
+    const prefix=/^\s*执行目录[：:]\s*/;
+    const receipt=lines.findLastIndex(line=>prefix.test(line));
+    const path=receipt===-1 ? undefined : lines.splice(receipt,1)[0]!.replace(prefix,'').trim().replace(/^`([^`]+)`$/,'$1');
+    const account=lines.join('\n');
+    if (!path && scope.agentCheckout!=='required') return {workspace,text:account};
+    const canonicalRoot=realpathSync(root);
+    const checkout=path?.startsWith('/') ? await linkedCheckout(canonicalRoot,path) : undefined;
+    if (checkout) {
+      const other=this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id<>? AND worktree=?
+        AND state NOT IN ('done','cancelled')`).get(this.owner,job.report_id,checkout);
+      if (scope.agentCheckout==='main' || other || (job.worktree && checkout!==job.worktree)) {
+        return {workspace,text:account,reason:'Agent 报告的工作树与工单要求或已有执行目录冲突。'};
+      }
+      this.db.prepare('UPDATE engineering_delivery SET worktree=? WHERE owner_id=? AND report_id=?')
+        .run(checkout,this.owner,job.report_id);
+      job.worktree=checkout;
+      return {workspace:checkout,text:account};
+    }
+    if (path?.startsWith('/') && sessionDirectory(path,canonicalRoot) && !job.worktree && scope.agentCheckout!=='required') {
+      return {workspace:canonicalRoot,text:account};
+    }
+    return {workspace,text:account,reason:'未收到符合工单要求、可核实的执行目录。'};
+  }
+
   /** Record the checkout DSH reports, after Git confirms that this is a linked checkout of the project. */
   private async recordDshCheckout(job: Job, scope: Scope, root: string, tree: DshWorktree) {
     if (realpathSync(tree.repositoryRoot)!==realpathSync(root) || tree.baseCommit!==scope.baseCommit
@@ -1190,6 +1227,15 @@ export class EngineeringDelivery {
         return true;
       }
     }
+    if (scope.agentCheckout && !scope.dshOwnsWorktree && reply!==undefined) {
+      const reported=await this.readAgentCheckout(job,scope,this.eligible(job,'execution'),workspace,reply);
+      if (reported.reason) {
+        this.finish(job,'blocked',reported.reason+'\n'+reported.text,'system');
+        return true;
+      }
+      workspace=reported.workspace;
+      reply=reported.text;
+    }
     const checkout = await checkoutReference(workspace);
     signal.throwIfAborted();
     this.eligible(job, 'execution');
@@ -1218,7 +1264,7 @@ export class EngineeringDelivery {
     const rows = this.db.prepare(`SELECT j.*,p.workspace AS root FROM engineering_delivery j
       JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id
       WHERE j.owner_id=? AND j.state IN ('done','cancelled') AND j.worktree IS NOT NULL AND j.worktree_removed_at IS NULL
-        AND coalesce(json_extract(j.goal,'$.dshOwnsWorktree'),0)=0
+        AND coalesce(json_extract(j.goal,'$.dshOwnsWorktree'),0)=0 AND json_extract(j.goal,'$.agentCheckout') IS NULL
         AND (j.worktree_checked_at IS NULL OR j.worktree_checked_at<=?)
       ORDER BY j.worktree_checked_at IS NOT NULL,j.worktree_checked_at,j.rowid LIMIT 20`)
       .all(this.owner, now - worktreeRecheckMs) as unknown as Array<Job & { root: string }>;
@@ -1280,11 +1326,12 @@ export class EngineeringDelivery {
     const candidates = this.db.prepare(query + ' ORDER BY rowid').iterate(...args);
     let job: Job | undefined;
     // Secretary work in the same project may run side by side when it is in different checkouts.
-    const placed = (item: Job) => { const goal = parseScope(item.goal); return goal.baseCommit || goal.ticketWorkspace ? 'worktree' : goal.checkout ?? ''; };
+    const placed = (item: Job) => { const goal = parseScope(item.goal); return goal.agentCheckout
+      ? item.worktree ?? goal.checkout ?? '' : goal.baseCommit || goal.ticketWorkspace ? 'worktree' : goal.checkout ?? ''; };
     for (const row of candidates) {
       const candidate = row as Job;
       if (!this.active.has(candidate.report_id) && !this.removing.has(candidate.report_id) && inFlight.every(other => (other.employee_id !== candidate.employee_id
-        && JSON.parse(other.goal).baseCommit && JSON.parse(candidate.goal).baseCommit)
+        && placed(other)==='worktree' && placed(candidate)==='worktree')
         || (other.requested_session && candidate.requested_session && (other.project_id !== candidate.project_id
           || placed(other) !== placed(candidate) || (placed(other) && placed(other) === 'worktree'))))) { job = candidate; break; }
     }
@@ -1309,7 +1356,7 @@ export class EngineeringDelivery {
       const fallback=this.agent(preferred ?? savedEmployee?.defaultRuntime ?? undefined);
       let nativeDesktop:DshDesktop|undefined;
       // Only a new desktop DSH ticket delegates allocation. Older tickets and explicit checkouts keep their saved path.
-      if (!recovering && !job.worktree && job.attempt_count===0 && scope.ticketWorkspace && scope.baseCommit
+      if (!recovering && !job.worktree && job.attempt_count===0 && scope.agentCheckout==='required' && scope.baseCommit
         && requested?.mode!=='resume' && fallback?.kind==='dsh' && this.config.workspaces
         && (this.run===runDeliveryAgent || this.config.connectDshWorktree)) {
         nativeDesktop=await (this.config.connectDshWorktree ?? (()=>connectDshDesktop({totalMs:agentTimeoutMs})))().catch(()=>undefined);
@@ -1329,6 +1376,8 @@ export class EngineeringDelivery {
           // The original DSH session owns restoration. A missing worktree is never silently replaced with a new one.
           workspace=await prepareWorktree(root,job.worktree,'',false);
         }
+      } else if (scope.agentCheckout) {
+        if (job.worktree) workspace=await prepareWorktree(root,job.worktree,'',false);
       } else if (scope.ticketWorkspace || (scope.baseCommit && job.worktree_removed_at && job.ticket_key)) {
         if (!job.ticket_key) throw new Error('工单工作区缺少编号');
         const canonicalRoot = realpathSync(root);
@@ -1423,7 +1472,7 @@ export class EngineeringDelivery {
         if (!revisionSession && !scope.ticketWorkspace && sessionDirectory(sessionCwd, join(root, ticketWorktreeDirectory))) sessionCwd = undefined;
         // The job's own session keeps the directory it ran in; without a record of one it ran in the workspace.
         if (!sessionCwd && revisionSession) sessionCwd = sessionDirectory(this.config.workspaces?.sessions({ taskRef: this.taskRef(job) })
-          .find(item => item.nativeSessionId === chosen.sessionId && item.backend === chosen.tool)?.cwd, workspace);
+          .find(item => item.nativeSessionId === chosen.sessionId && item.backend === chosen.tool)?.cwd, scope.agentCheckout ? root : workspace);
         // A session from a linked worktree or another checkout would edit files outside this workspace; a new
         // session in the workspace receives the project context instead.
         if (!sessionCwd && !revisionSession) selection = { mode: 'new', reason: 'session_outside_workspace', lastActiveAt: chosen.lastActiveAt,
@@ -1505,6 +1554,7 @@ export class EngineeringDelivery {
             added, job.ticket_key ?? undefined);
           return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             projectDirectory: root, title: job.ticket_key ?? undefined,
+            nativeCliWorktree: scope.agentCheckout==='required' && !job.worktree && (agent.kind==='codex' || agent.kind==='claude'),
             ...(nativeDsh ? {cwd:root, nativeDshWorktree:{base:scope.baseCommit!,expectedPath:job.worktree ?? undefined,
               desktop:nativeDesktop,record:async tree=>{workspace=await this.recordDshCheckout(job,scope,root,tree);}}} : {}),
             started: pid => {
@@ -1519,10 +1569,23 @@ export class EngineeringDelivery {
       } finally { if (watcher) clearInterval(watcher); }
       this.eligible(job, 'execution');
       signal?.throwIfAborted();
-      const said = typeof reply === 'string' ? reply : reply?.text;
+      let said = typeof reply === 'string' ? reply : reply?.text;
+      let unverifiedCheckout: string | undefined;
+      if (scope.agentCheckout && !nativeDsh && said!==undefined) {
+        const reported=await this.readAgentCheckout(job,scope,root,workspace,said);
+        workspace=reported.workspace;
+        said=reported.text;
+        unverifiedCheckout=reported.reason;
+      }
       const resultingSessionId = typeof reply === 'object' && validSessionId(reply.sessionId) ? reply.sessionId : null;
       this.db.prepare(`UPDATE engineering_delivery_attempts SET resulting_session_id=coalesce(?,resulting_session_id),state=?,finished_at=?
         WHERE owner_id=? AND report_id=? AND attempt=?`).run(resultingSessionId, reply === undefined ? 'unknown' : 'done', this.now(), this.owner, job.report_id, job.attempt_count);
+      if (unverifiedCheckout) {
+        this.db.prepare('UPDATE engineering_delivery SET exit_confirmed=1 WHERE owner_id=? AND report_id=?')
+          .run(this.owner,job.report_id);
+        this.finish(job,'blocked',unverifiedCheckout+'\n'+(said ?? ''),'system');
+        return true;
+      }
       if (employee && reply !== undefined) {
         const checkout = await checkoutReference(workspace);
         this.db.prepare("UPDATE engineering_delivery SET exit_confirmed=1,checkout=? WHERE owner_id=? AND report_id=? AND attempt=?")
@@ -1677,14 +1740,14 @@ export class EngineeringDelivery {
     const taskRef = job && this.taskRef(job);
     const indexed = this.config.workspaces?.sessions({ ...(taskRef ? { taskRef } : {}), projectId }) ?? [];
     const starts = this.db.prepare(`SELECT a.attempt,a.report_id,a.agent,a.started_at,a.state,a.session_id,a.resulting_session_id,a.context,
-        j.ticket_key,j.worktree,json_extract(j.goal,'$.dshOwnsWorktree') AS native_worktree FROM engineering_delivery_attempts a JOIN engineering_delivery j ON j.owner_id=a.owner_id AND j.report_id=a.report_id
+        j.ticket_key,j.worktree,(coalesce(json_extract(j.goal,'$.dshOwnsWorktree'),0) OR json_extract(j.goal,'$.agentCheckout') IS NOT NULL) AS agent_worktree FROM engineering_delivery_attempts a JOIN engineering_delivery j ON j.owner_id=a.owner_id AND j.report_id=a.report_id
       WHERE a.owner_id=? AND j.project_id=?${job ? ' AND a.report_id=?' : ''} ORDER BY a.started_at,a.attempt`)
       .all(this.owner, projectId, ...(job ? [job.report_id] : []));
     type Summary = { backend: string; ticketKey: string | null; nativeSessionId: string | null; cwd: string | null;
       state: string; startedAt: number | null };
     const sessions = new Map<string, Summary>();
     const indexedAttempts = new Set<string>(), indexedSessions = new Set<string>();
-    const nativeCheckouts=new Map(starts.flatMap(start=>start.native_worktree && start.agent==='dsh' && start.worktree
+    const agentCheckouts=new Map(starts.flatMap(start=>start.agent_worktree && start.worktree
       ? [[JSON.stringify([start.ticket_key,start.agent,start.resulting_session_id ?? start.session_id]),String(start.worktree)] as const] : []));
     for (const session of indexed) {
       if (session.backend === 'tool') continue;
@@ -1692,7 +1755,7 @@ export class EngineeringDelivery {
       const ticketKey = session.taskRef?.startsWith('ticket:') ? session.taskRef.slice(7) : null;
       const ref = session.nativeSessionId ? JSON.stringify([ticketKey, session.backend, session.nativeSessionId]) : 'registry:' + session.sessionRef;
       indexedSessions.add(ref);
-      sessions.set(ref, { backend: session.backend, ticketKey, nativeSessionId: session.nativeSessionId, cwd: nativeCheckouts.get(ref) ?? session.cwd,
+      sessions.set(ref, { backend: session.backend, ticketKey, nativeSessionId: session.nativeSessionId, cwd: agentCheckouts.get(ref) ?? session.cwd,
         state: session.state, startedAt: session.uses.find(use => use.launchedAt !== null)?.launchedAt ?? null });
     }
     // Old executions keep their own session IDs and times even without a registry entry.
@@ -1709,7 +1772,7 @@ export class EngineeringDelivery {
         // An older resume could start in a subdirectory the attempt did not record.
         if (context?.session?.mode === 'new' && typeof context.project?.workspace === 'string') cwd = context.project.workspace;
       } catch { /* An unrecorded cwd stays unknown. */ }
-      sessions.set(ref, { backend, ticketKey, nativeSessionId, cwd: known?.cwd ?? cwd, state: String(start.state),
+      sessions.set(ref, { backend, ticketKey, nativeSessionId, cwd: agentCheckouts.get(ref) ?? known?.cwd ?? cwd, state: String(start.state),
         startedAt: known?.startedAt ?? startedAt });
     }
     return [...sessions.values()].sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
@@ -1765,7 +1828,10 @@ function sessionDirectory(path: string | undefined, workspace: string) {
 function cost(_scope: Scope) { return '一次 agent 调用'; }
 
 function plan(scope: Scope) {
-  return (scope.baseCommit ? '从提交 ' + scope.baseCommit.slice(0,12) + ' 创建独立 Git 工作区，'
+  return (scope.agentCheckout==='optional' ? '由 Agent 判断是否开工作树，'
+    : scope.agentCheckout==='required' ? '由 Agent 使用独立工作树，'
+    : scope.agentCheckout==='main' ? '使用项目主目录，'
+    : scope.baseCommit ? '从提交 ' + scope.baseCommit.slice(0,12) + ' 创建独立 Git 工作区，'
     : scope.ticketWorkspace ? '在项目内的工单工作区执行，' : '在项目目录里执行，')
     + '续接所选会话或携带项目上下文新开会话，分支和提交由 Agent 处理，做完汇报。';
 }

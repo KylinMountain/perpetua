@@ -9,6 +9,14 @@ import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { Storage } from '../dist/core/storage.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 
+test('Codex and Claude use their own worktree flags only when isolation is required', () => {
+  for (const backend of ['codex','claude']) {
+    assert(!agentSessionArguments(backend,'engineering',null).includes('--worktree'));
+    assert(agentSessionArguments(backend,'engineering',null,true).includes('--worktree'));
+    assert(!agentSessionArguments(backend,'engineering','existing-session',true).includes('--worktree'));
+  }
+});
+
 async function fixture(t,name) {
   const root=await mkdtemp(join(tmpdir(),'perpetua-agent-session-'+name+'-'));
   t.after(()=>rm(root,{recursive:true,force:true}));

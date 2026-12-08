@@ -16,9 +16,8 @@ const usage = `./perpetua 命令
   open 项目id --goal "要做的事" (--resume 工具:会话id | --new [工具]) [--worktree | --main]
                                    开新单交给研发部，立刻开干。他说开新单才用；项目里有没收尾的单就用 add 挂上去。
                                    工具是 claude、codex 或 dsh。
-                                   --resume 在那个会话所在的目录接着做；--new 时主目录干净、在主分支、
-                                   没人在用就在主目录做，否则从主分支开独立工作区和分支。
-                                   --worktree / --main 强制其中一种
+                                   --resume 在原会话继续；--new 默认让研发 Agent 判断是否需要工作树。
+                                   --worktree 要求 Agent 使用独立工作树；--main 指定主目录。
                                    可加 --employee 员工id 或 --team 团队id
                                    --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]
                                    加 --backlog 只记下不开工（Backlog）
