@@ -63,7 +63,7 @@ const changedPaths = (before: Map<string, string>, after: Map<string, string>) =
   [...new Set([...before.keys(), ...after.keys()])].filter(path => before.get(path) !== after.get(path)).sort();
 
 /** Evidence recorded when the department itself found the last turn stopped. */
-export const selfCheckedDraft = '运营部核对了上一轮：有原生会话的 DSH 已确认空闲；其他回合按执行时限判断。';
+export const selfCheckedDraft = '运营部自己核对了上一轮：有原生会话的 DSH 已确认空闲；其他回合按执行时限判断。';
 export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
   runAgent?: AgentRun; runWriter?: WriterRun; runReviewer?: AgentRun; runPublish?: PublishRun;
   defaultWriterRuntime?: () => WriterAgent['kind']; workspaces?: WorkspaceRegistry;
