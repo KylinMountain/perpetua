@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dshHeadlessArgs, dshPatch, type Agent, type AgentKind } from './agents.js';
 import { connectDshDesktop, unsupportedDshWorktreeGrouping, type DshDesktop, type DshTurnCheckpoint, type PromptImage } from './dsh-desktop.js';
+import { groupCodexThread } from './codex-project.js';
 import type { RecordUsage } from './resource-budget.js';
 import type { SessionCapabilities } from './workspace-registry.js';
 
@@ -13,8 +14,8 @@ export type NativeSessionReceipt = { backend:AgentKind; cwd:string; nativeSessio
 export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDesktop?:boolean;
   /** Titles shown in the DSH app: the workspace the session is grouped under, and a new session's own title. */
   workspaceTitle?:string; title?:string;
-  /** Project directory used to group a DSH session whose cwd is a linked worktree. */
-  desktopProjectDirectory?:string;
+  /** Project directory used to group a native session independently of its execution cwd. */
+  projectDirectory?:string;
   onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void; onDshTurn?(checkpoint:DshTurnCheckpoint):void };
 export type AgentSessionReply = { text:string; sessionId:string|null; receipt:NativeSessionReceipt };
 export type AgentSessionRequest = { agent:Agent; mode:AgentSessionMode; cwd:string; prompt:string;
@@ -141,8 +142,8 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     if (desktop) {
       let workspaceId: string | undefined;
       let sid = requested;
-      if (!sid && turn?.desktopProjectDirectory) {
-        const project = await realpath(turn.desktopProjectDirectory);
+      if (!sid && turn?.projectDirectory) {
+        const project = await realpath(turn.projectDirectory);
         if (project !== cwd) {
           workspaceId = await desktop.workspaceFor(project);
           signal?.throwIfAborted();
@@ -179,6 +180,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
   }
 
   let scratch:string|undefined;
+  let codexGrouping: Promise<void> | undefined;
   try {
     let args:string[];
     if (agent.kind==='dsh') {
@@ -196,6 +198,10 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
         if (parsed.nativeSessionId && parsed.nativeSessionId!==reported) {
           report(parsed.nativeSessionId,parsed.nativeWorkspaceId,false);
           reported=parsed.nativeSessionId;
+          const projectDirectory = turn?.projectDirectory;
+          if (agent.kind==='codex' && !requested && projectDirectory && !codexGrouping) {
+            codexGrouping=groupCodexThread(agent.bin,projectDirectory,reported).catch(()=>undefined);
+          }
         }
       };
       const outputLimit=request.maxOutputBytes ?? defaultOutputBytes;
@@ -227,5 +233,6 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
   } finally {
     // This directory contains only the runner's credential patch, never task artifacts or history.
     if (scratch) await rm(scratch,{recursive:true,force:true});
+    await codexGrouping;
   }
 }

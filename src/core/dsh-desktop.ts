@@ -39,6 +39,7 @@ export type DshDesktop = {
   workspaceFor(path: string): Promise<string>;
   // Create a session owned by a DSH workspace (so it shows under that group) or a plain directory.
   create(target: { workspaceId?: string; cwd?: string }): Promise<string>;
+  moveWorktreeSession?(target: { sessionId: string; fromWorkspaceId?: string; workspaceId: string }): Promise<boolean>;
   // Queue one prompt on an existing session and return the assistant's final text, as the CLI's `final.text`.
   // Images ride in the first prompt as DSH image parts, so an image-capable model sees them directly.
   prompt(sessionId: string, text: string, signal?: AbortSignal, images?: readonly PromptImage[],
@@ -186,6 +187,10 @@ export async function connectDshDesktop(
     async create(target) {
       const value = await call('session/create', target) as { sessionId: string };
       return value.sessionId;
+    },
+    async moveWorktreeSession(target) {
+      const value = await call('workspace/moveWorktreeSession', target) as { moved: boolean };
+      return value.moved;
     },
     async lastReply(sessionId) {
       const wait = await call('session/wait', { sessionId, timeoutMs: 1000, maxMessages: 1 }) as WaitValue;

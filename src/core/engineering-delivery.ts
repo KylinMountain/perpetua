@@ -1447,7 +1447,7 @@ export class EngineeringDelivery {
             revision ? { note: revision.note, from: revision.from, ...(resumedOwnSession || !revision.previous ? {} : { previous: revision.previous }) } : undefined,
             added, job.ticket_key ?? undefined);
           return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
-            desktopProjectDirectory: job.worktree || scope.checkout ? root : undefined, title: job.ticket_key ?? undefined,
+            projectDirectory: root, title: job.ticket_key ?? undefined,
             started: pid => {
               this.db.prepare(`UPDATE engineering_delivery SET actual_runtime=?,worker_pid=? WHERE owner_id=? AND report_id=?
                 AND attempt=? AND attempt_count=? AND state='running'`).run(agent.kind, pid ?? null, this.owner, job.report_id, job.attempt, attempt);
