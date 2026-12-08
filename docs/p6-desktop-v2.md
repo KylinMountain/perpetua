@@ -224,7 +224,7 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
   - 可执行文件：先看 `PERPETUA_AGENT_CLAUDE_BIN`、`PERPETUA_AGENT_CODEX_BIN`、`PERPETUA_AGENT_DSH_BIN`，没有就在 `PATH` 里找，再找已安装应用包里自带的 CLI：DeepSeek Harness 的 `Contents/Resources/runtime/cli/bin/dsh`，ChatGPT 的 `Contents/Resources/codex-cli/bin/codex`。选中的 agent 本机找不到时，选题返回 `unavailable`，写稿报 `blocked`。
   - DSH 会话由 DeepSeek Harness 桌面应用管理：它的 `desktop` profile 只能由应用启动，应用也只支持 `dsh://open` 这一个深链（把窗口调到前台）。所以研发部页面对 DSH 会话不生成 `dsh tui --resume` 命令，而是给出 `open 'dsh://open'`，并提示项目目录和会话 ID，由 Owner 在应用里继续。
   - DSH 自动执行用 `dsh --profile headless --patch <补丁> --json -`，任务从 stdin 读入，最后一行 `{type:"final", reason:{kind:"completed"}, text}` 就是结果；加 `--session-id` 可以续接已有会话。DSH 自带的 `headless` profile 关掉了本地凭据插件（`credentials: disabled: true`），默认只认环境变量 `DEEPSEEK_API_KEY`。Perpetua 每次运行都带一个补丁把它重新打开，这样直接用 Owner 在桌面应用里存的凭据，Perpetua 不接触 key。已在本机验证：单次任务、续接会话，以及用 DSH 对 11 月 25 日的 15 条收录出选题，都能跑通。
-  - 额度：Claude Code 读 `claude -p /usage`，Codex 读 `app-server` 的 `account/rateLimits/read`，都显示 5 小时和本周两个窗口。这两种读取都不消耗模型调用。后台最多两分钟读一次。Codex 账号不能用时（例如工作区额度用完）单独标出。DSH 不显示额度。
+  - 额度：Claude Code 读 `claude -p /usage`，Codex 读 `app-server` 的 `account/rateLimits/read`，都显示 5 小时和本周两个窗口。这两种读取都不消耗模型调用。看板的额度读数最多每两分钟刷新一次；每次实际后台 Codex 调用另做新读取，不复用看板缓存。Codex 账号不能用时（例如工作区额度用完）单独标出。DSH 不显示额度。
 - 基础设施：`GET /v1/hosts`、`POST /v1/hosts {alias, label?, note?}`、`POST /v1/hosts/check {alias}`、`POST /v1/hosts/remove {alias}`。
   - 主机是 Perpetua 自己的资产，不属于某个部门。列表第一行固定是本机（Perpetua 所在的机器），其余是 Owner 按 `~/.ssh/config` 里的别名加入的主机（例如 `aliyun`）。设置页每台机器一张卡片（在线状态、地址、系统、用途），点「添加主机」弹窗，从 ssh 配置里列出还没加入的别名供选择（`User git` 或 GitHub/GitLab/Bitbucket 这类 git 远端不列），也可以填配置里没有的主机名。
   - Perpetua 只保存别名、名称和用途说明。地址、用户和密钥仍由 ssh 按 Owner 的配置解析；接口返回的地址只有 `用户@HostName`，不含密钥路径。`PERPETUA_SSH_CONFIG` 可改读取的配置文件。
@@ -317,7 +317,7 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
 
 ## 已接入的研发交付、调用预算与公众号复盘
 
-秘书和各部门调用 agent 的次数单独记录，不占项目任务的组合预算和项目预算。每个部门（秘书、研发部、运营部）可以在设置的 Agents 页设一个每天调用上限，按 Owner 时区零点重置；不设就不限。每次开始的调用都算当天一次，失败的也算（包括续接失败后的新会话）。项目暂停或停止后，它的选题、写稿和研发调用不再发起。供应商返回的 token 计数另存，缺少回执时保留未知。Codex 在 95% 用量处停止新调用，Claude 在额度耗尽时停止，两者需要新鲜的额度读数；DSH 没有额度接口，只受每天上限约束。用 `perpetua employee operations` 查看近期调用与回执。
+秘书和各部门调用 agent 的次数单独记录，不占项目任务的组合预算和项目预算。每个部门（秘书、研发部、运营部）可以在设置的 Agents 页设一个每天调用上限，按 Owner 时区零点重置；不设就不限。每次开始的调用都算当天一次，失败的也算（包括续接失败后的新会话）。项目暂停或停止后，它的选题、写稿和研发调用不再发起。供应商返回的 token 计数另存，缺少回执时保留未知。同一 daemon 内，同一 Owner 的秘书及各部门共享一个后台 Codex 执行位。上一次退出后，下一次调用先重新读取额度；任一窗口达 95% 或无法确认时，不启动、不计一次调用。这个部门执行位不包括独立的治理任务派发，也不约束其他 daemon、外部客户端、手动会话或一次执行内的消耗。Claude 在额度耗尽或读数不新鲜时停止，DSH 没有额度接口，只受每天上限约束。用 `perpetua employee operations` 查看近期调用与回执。
 
 ### 授权研发交付
 

@@ -137,6 +137,68 @@ test('only the 老板 is heard, with his pictures, and he gets what he should se
   } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
 });
 
+test('Feishu retains every delivered brief across a burst and restart, including a late older brief', async () => {
+  const t = await setup();
+  const channels = t.make();
+  const restarted = t.make();
+  try {
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    t.brief(1, 'morning', 'pending');
+    // More than both the old 20-receipt eviction and the old 50-entry parse limit.
+    for (let sequence = 2; sequence <= 52; sequence++) t.brief(sequence, 'morning', 'accepted');
+    for (let sequence = 2; sequence <= 52; sequence++) {
+      assert.equal(await channels.deliverNext(), true);
+      assert.match(t.sent.at(-1), new RegExp('第 ' + sequence + ' 条$'));
+    }
+    assert.equal(await channels.deliverNext(), false, 'the next poll cannot cycle to a sent brief');
+    await channels.stop();
+    await restarted.start();
+    await until(() => restarted.status().feishu.state === 'online');
+    assert.equal(await restarted.deliverNext(), false, 'all delivery receipts survived restart');
+    t.storage.db.prepare("UPDATE secretary_notification_deliveries SET state='accepted' WHERE feed_sequence=1").run();
+    assert.equal(await restarted.deliverNext(), true);
+    assert.match(t.sent.at(-1), /第 1 条$/);
+    assert.equal(await restarted.deliverNext(), false);
+    assert.equal(t.sent.length, 52);
+  } finally {
+    await channels.stop(); await restarted.stop();
+    t.storage.close(); await rm(t.folder, { recursive: true, force: true });
+  }
+});
+
+test('Feishu retries saving an accepted send receipt before attempting another delivery', async () => {
+  const t = await setup();
+  const channels = t.make();
+  const restarted = t.make();
+  try {
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    t.brief(1, 'morning', 'accepted');
+    t.brief(2, 'evening', 'accepted');
+    const save = channels.save.bind(channels);
+    channels.save = async () => { throw new Error('fixture: write refused'); };
+    assert.deepEqual(await Promise.all([channels.deliverNext(), channels.deliverNext()]), [false, false]);
+    assert.deepEqual(t.sent, ['秘书早报\n第 1 条'], 'overlapping calls send only once');
+    t.advance(10 * 60_000);
+    assert.equal(await channels.deliverNext(), false);
+    assert.deepEqual(t.sent, ['秘书早报\n第 1 条'], 'do not start the second send while the first receipt still cannot be saved');
+    channels.save = save;
+    t.advance(10 * 60_000);
+    assert.equal(await channels.deliverNext(), true);
+    assert.deepEqual(t.sent, ['秘书早报\n第 1 条', '急事\n第 2 条']);
+    await channels.stop();
+    await restarted.start();
+    await until(() => restarted.status().feishu.state === 'online');
+    assert.equal(await restarted.deliverNext(), false);
+  } finally {
+    await channels.stop(); await restarted.stop();
+    t.storage.close(); await rm(t.folder, { recursive: true, force: true });
+  }
+});
+
 test('a connection that fails at start-up is retried until it comes up', async () => {
   const t = await setup();
   try {

@@ -4,6 +4,7 @@ import { TicketPullRequestWatcher } from './ticket-pull-requests.js';
 import { TicketIndex } from './tickets.js';
 import { EmployeeTeam } from './employee-team.js';
 import { WorkspaceRegistry } from './workspace-registry.js';
+import { pruneClosedDraftEvidence } from './ticket-board.js';
 import { IdeaExploration, PrototypeNotStarted, type PrototypeBridge } from './idea-exploration.js';
 import { RootProjects } from './project-roots.js';
 import { ZodError } from 'zod';
@@ -236,11 +237,12 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     new EmployeeTeam(storage.db,ownerId).initializeDefaults();
     const workspaceRegistry = new WorkspaceRegistry(storage.db,ownerId,{dataDirectory:directory});
     workspaceRegistry.recoverLaunching();
+    try { workspaceRegistry.shareDuplicateEvidence(); } catch { /* Disk space only: the evidence is intact either way. */ }
     for (const employee of new EmployeeTeam(storage.db,ownerId).overview().employees) {
       if (employee.status !== 'retired') workspaceRegistry.employeeHome(employee.id);
     }
     storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
-    const checkQuota = (kind: string) => agents.checkQuota(kind);
+    const checkQuota = (kind: string, signal?: AbortSignal) => agents.checkQuota(kind, signal);
     const operations = new Operations(storage.db, governance, ownerId, { workspaces:workspaceRegistry, checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred), skillFor: step => agents.skill(step),
       defaultWriterRuntime: () => agents.chosen('operations.writer') });
     const ownWorkspaces = async () => {
@@ -257,6 +259,14 @@ async function start(path: string, port: number, ownerId: string, configuredToke
         return bin ? { kind, bin } : undefined;
       } });
     const patrol = new EngineeringPatrol(storage.db, governance, ownerId, { discover: ownWorkspaces, delivery });
+    // A week after a draft's ticket is Done or Cancelled, its call process files go; the conclusion and frozen material stay.
+    const pruneDraftEvidence = () => {
+      try {
+        pruneClosedDraftEvidence(delivery.board({ drafts: operations.drafts(-1) }, true), workspaceRegistry, Date.now());
+      } catch { /* Disk space only: retried on the next pass. */ }
+    };
+    pruneDraftEvidence();
+    setInterval(pruneDraftEvidence, 6 * 3_600_000).unref();
     const prototype: PrototypeBridge = {
       submit: async request => {
         if (request.ownerId !== ownerId) throw new PrototypeNotStarted('prototype_owner_mismatch');

@@ -113,6 +113,13 @@ test('Idea evidence survives scratch cleanup, parking and restart and belongs on
   const artifact=f.registry.saveArtifact({operationId:'saved-report',projectId:'lab',ideaId:'idea',employeeId:researcher,
     sessionRef:call.session.id,taskRef:input.taskRef,relativePath:'explorations/one/v1/report.json',content:'{"facts":["source"]}',mediaType:'application/json',sourceRef:'https://example.test/source'});
   const manifest=f.registry.manifest(root.id);assert.equal(manifest.body.files[0].digest,artifact.digest);
+  const second=f.registry.saveArtifact({operationId:'saved-notes',projectId:'lab',ideaId:'idea',employeeId:researcher,
+    sessionRef:call.session.id,taskRef:input.taskRef,relativePath:'explorations/one/v1/notes.md',content:'notes',mediaType:'text/markdown'});
+  const grown=f.registry.manifest(root.id);
+  assert.deepEqual(grown.body.files.map(file=>file.id).sort(),[artifact.id,second.id].sort(),'the list follows the artifacts');
+  assert.notEqual(grown.digest,manifest.digest);
+  assert.equal(f.storage.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='workspace_artifact_manifests'").get(),undefined,
+    'no copy of the list is stored');
   const scratch=join(f.directory,'scratch');await mkdir(scratch);await writeFile(join(scratch,'temporary'),'temporary');await rm(scratch,{recursive:true});
   f.storage.db.prepare("UPDATE ideas SET state='parked',version=version+1 WHERE id='idea'").run();
   await f.reopen();assert.equal(f.registry.readArtifact(artifact.id).content,'{"facts":["source"]}');
@@ -492,4 +499,132 @@ test('saving a draft keeps the article and skips tool state such as a deep brows
   await mkdir(deep,{recursive:true});await writeFile(join(deep,'state'),'browser');
   const files=await preserveDraftFiles(f.registry,{operationId:'draft-op',projectId:'newsletter',employeeId:f.person('editor'),taskRef:'draft:one'},draft,'drafts/one');
   assert.deepEqual(files.map(file=>file.name),['final.md','shots/one.png']);
+});
+
+test('upgrading drops the stored artifact manifest copies and gives their space back', async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'perpetua-manifest-drop-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const path=join(directory,'employee.sqlite');
+  let storage=await Storage.open(path);
+  const last=Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v);
+  // A database from before the drop: the table holds a full list copy per artifact.
+  storage.db.exec(`DELETE FROM schema_migrations WHERE version>=${last-1}; ALTER TABLE workspace_artifacts DROP COLUMN pruned_at;
+    CREATE TABLE workspace_artifact_manifests (owner_id TEXT NOT NULL,workspace_id TEXT NOT NULL,revision INTEGER NOT NULL,
+      digest TEXT NOT NULL,body TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(owner_id,workspace_id,revision)) STRICT;`);
+  const insert=storage.db.prepare('INSERT INTO workspace_artifact_manifests VALUES (?,?,?,?,?,?)');
+  const body=JSON.stringify({files:'x'.repeat(200_000)});
+  for (let revision=1;revision<=200;revision++) insert.run('owner','w',revision,'d',body,revision);
+  storage.close();
+  const before=(await stat(path)).size;
+  storage=await Storage.open(path);
+  t.after(()=>storage.close());
+  assert.equal(storage.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='workspace_artifact_manifests'").get(),undefined);
+  assert.equal(Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v),last);
+  assert.ok((await stat(path)).size<before/4,'the freed pages are returned to the disk');
+});
+
+test('identical saved evidence is stored once, and older repeats are folded into the first copy', async t=>{
+  const f=await fixture(t);await f.project('project');
+  const save=(operationId,relativePath,content,storage='registry')=>f.registry.saveArtifact({operationId,projectId:'project',storage,relativePath,content});
+  const first=save('review-1','draft/reviews/1/frozen.json','same material');
+  const second=save('review-2','draft/reviews/2/frozen.json','same material');
+  const other=save('review-3','draft/reviews/3/frozen.json','other material');
+  assert.equal(second.path,first.path,'a repeat reads the first copy');
+  assert.equal(second.relativePath,'draft/reviews/2/frozen.json','and keeps its own place in the record');
+  assert.equal(existsSync(join(dirname(dirname(first.path)),'2','frozen.json')),false,'no second file is written');
+  assert.notEqual(other.path,first.path);
+  assert.equal(f.registry.readArtifact(second.id).content,'same material');
+  assert.equal(f.registry.artifact(second.id).available,true);
+  assert.throws(()=>save('review-4','draft/reviews/2/frozen.json','changed'),/artifact_path_conflict/,'its place cannot be reused for other content');
+  const code=save('code-1','notes/a.txt','same material','project');
+  assert.notEqual(code.path,first.path,'files in the project checkout are always their own');
+
+  // A row pointing at a file that is not a copy of its content is refused.
+  f.storage.db.prepare('UPDATE workspace_artifacts SET path=? WHERE id=?').run(other.path,second.id);
+  assert.equal(f.registry.artifact(second.id).available,false);
+  f.storage.db.prepare('UPDATE workspace_artifacts SET path=? WHERE id=?').run(first.path,second.id);
+
+  // Repeats saved before sharing: separate files with the same content.
+  const later=save('review-5','draft/reviews/5/notes.md','old notes');
+  const repeat=join(dirname(dirname(later.path)),'6','notes.md'),changed=join(dirname(dirname(later.path)),'7','notes.md');
+  await mkdir(dirname(repeat),{recursive:true});await writeFile(repeat,'old notes');
+  await mkdir(dirname(changed),{recursive:true});await writeFile(changed,'edited by hand');
+  for (const [id,path,relative] of [['old-6',repeat,'draft/reviews/6/notes.md'],['old-7',changed,'draft/reviews/7/notes.md']])
+    f.storage.db.prepare(`INSERT INTO workspace_artifacts
+      (id,owner_id,operation_id,payload_digest,workspace_id,project_id,relative_path,path,node_id,digest,size,media_type,created_at)
+      SELECT ?,owner_id,?,payload_digest,workspace_id,project_id,?,?,node_id,digest,size,media_type,created_at+1 FROM workspace_artifacts WHERE id=?`)
+      .run(id,id,relative,path,later.id);
+  assert.deepEqual(f.registry.shareDuplicateEvidence(),{shared:1,bytes:9});
+  assert.equal(existsSync(repeat),false);
+  assert.equal(f.registry.readArtifact('old-6').content,'old notes');
+  assert.equal(await readFile(changed,'utf8'),'edited by hand','a file that no longer matches is left alone');
+  assert.deepEqual(f.registry.shareDuplicateEvidence(),{shared:0,bytes:0},'running it again changes nothing');
+});
+
+test('a week after a draft closes its call process files go, and the conclusion stays', async t=>{
+  const {pruneClosedDraftEvidence,draftEvidenceKeptMs}=await import('../dist/core/ticket-board.js');
+  const f=await fixture(t);await f.project('project');
+  const save=(name,content,draft='draft-1')=>f.registry.saveArtifact({operationId:draft+':'+name,projectId:'project',storage:'registry',
+    relativePath:'draft-history/'+draft+'/reviews/r1/sessions/s1/'+name,content});
+  const prompt=save('prompt.txt','long prompt'),input=save('input.json','{"material":1}'),sources=save('sources.json','shared sources');
+  const raw=save('native-output.txt','结论：可以发'),output=save('output.txt','结论：可以发'),receipt=save('native-receipt.json','{}');
+  assert.equal(output.path,raw.path,'the conclusion shares the identical raw output');
+  const frozen=f.registry.saveArtifact({operationId:'draft-1:frozen',projectId:'project',storage:'registry',
+    relativePath:'draft-history/draft-1/reviews/r1/frozen-package.json',content:'frozen'});
+  const open=save('sources.json','shared sources','draft-2');
+  assert.equal(open.path,sources.path,'the open draft reads the same copy');
+
+  const now=Date.now();
+  const card=(recordId,status,age)=>({recordKind:'draft',projectId:'project',recordId,status,updatedAt:now-age});
+  assert.equal(pruneClosedDraftEvidence([card('draft-1','done',draftEvidenceKeptMs-60_000),card('draft-2','in_review',draftEvidenceKeptMs*2)],f.registry,now),0,
+    'less than a week, or still open: nothing goes');
+  assert.equal(pruneClosedDraftEvidence([card('draft-1','cancelled',draftEvidenceKeptMs)],f.registry,now),2,
+    'prompt and input go; sources and the raw output are still read by kept artifacts');
+  assert.equal(f.registry.artifact(raw.id).unavailableReason,'artifact_pruned');
+  assert.equal(f.registry.readArtifact(output.id).content,'结论：可以发','the conclusion is judged by its own name and stays');
+  const listed=f.registry.manifest(f.registry.artifact(output.id).workspaceId).body.files.map(file=>file.id);
+  assert.ok(listed.includes(output.id) && !listed.includes(prompt.id) && !listed.includes(raw.id),'pruned artifacts leave the list');
+  assert.deepEqual(f.registry.shareDuplicateEvidence(),{shared:0,bytes:0},'pruned rows are not folded again');
+  for (const gone of [prompt,input]) {
+    assert.equal(existsSync(gone.path),false);
+    assert.equal(f.registry.artifact(gone.id).unavailableReason,'artifact_pruned');
+  }
+  assert.equal(existsSync(sources.path),true,'a copy the open draft still reads stays');
+  assert.equal(f.registry.readArtifact(open.id).content,'shared sources');
+  assert.equal(f.registry.artifact(sources.id).unavailableReason,'artifact_pruned');
+  for (const kept of [output,receipt,frozen]) assert.equal(f.registry.artifact(kept.id).available,true);
+  assert.equal(pruneClosedDraftEvidence([card('draft-1','cancelled',draftEvidenceKeptMs)],f.registry,now),0,'once only');
+});
+
+test('a draft published long after its last job update counts as closed from its publication', async t=>{
+  const {ticketBoard}=await import('../dist/core/ticket-board.js');
+  const f=await fixture(t);await f.project('project');
+  const now=Date.now(),day=86_400_000;
+  f.storage.db.prepare(`INSERT INTO tickets(owner_id,key,project_id,seq,department,title,record_kind,record_id,created_at)
+    VALUES ('owner','WW-00001','project',1,'operations','稿子','draft','draft-1',?)`).run(now-12*day);
+  f.storage.db.exec('PRAGMA foreign_keys=OFF');
+  f.storage.db.prepare(`INSERT INTO article_links VALUES ('owner','project','draft-1','d','account','article',?,'c')`).run(now-2*day);
+  f.storage.db.exec('PRAGMA foreign_keys=ON');
+  const [card]=ticketBoard(f.storage.db,'owner',{drafts:[{directiveId:'draft-1',status:'done',statusLabel:'Done'}]},now,true);
+  assert.equal(card.updatedAt,now-2*day);
+});
+
+test('a database still opens when the space cannot be given back yet', async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const directory=await mkdtemp(join(tmpdir(),'perpetua-vacuum-busy-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const path=join(directory,'employee.sqlite');
+  let storage=await Storage.open(path);
+  const last=Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v);
+  storage.db.exec(`DELETE FROM schema_migrations WHERE version>=${last-1}; ALTER TABLE workspace_artifacts DROP COLUMN pruned_at;
+    CREATE TABLE workspace_artifact_manifests (owner_id TEXT NOT NULL,body TEXT NOT NULL) STRICT;`);
+  const insert=storage.db.prepare('INSERT INTO workspace_artifact_manifests VALUES (?,?)');
+  for (let i=0;i<200;i++) insert.run('owner','x'.repeat(200_000));
+  storage.close();
+  // VACUUM fails when another writer takes the lock right after the migrations, or the disk lacks room for its copy.
+  const exec=DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec=function(sql){ if (/VACUUM/.test(sql)) throw new Error('database is locked'); return exec.call(this,sql); };
+  try { storage=await Storage.open(path); } finally { DatabaseSync.prototype.exec=exec; }
+  t.after(()=>storage.close());
+  assert.equal(storage.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='workspace_artifact_manifests'").get(),undefined);
 });
