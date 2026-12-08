@@ -1117,6 +1117,38 @@ test('links the Owner sends with 写这篇 become one draft without a topic roun
   assert.notEqual(second.draftId, started.draftId);
 });
 
+test('an article about lab research hands the writer the research tickets, not a summary of them', async t => {
+  const prompts = [], sources = [];
+  const run = await setup(t, { runWriter: async (_agent, directory, prompt) => {
+    prompts.push(prompt);
+    await writeFile(join(directory, 'final.md'), '实测正文');
+    await writeFile(join(directory, 'final.wx.html'), '<p>实测正文</p>');
+    return '{"title":"32G 跑 35B"}';
+  } });
+  const db = run.storage.db;
+  for (const [seq, key] of [[1, 'LL-00001'], [2, 'LL-00002']]) db.prepare(`INSERT INTO tickets(owner_id,key,project_id,seq,department,title,record_kind,record_id,created_at)
+    VALUES ('owner',?,'lab',?,'lab','部署 qwen4','exploration',?,0)`).run(key, seq, 'exploration-' + seq);
+  db.prepare(`INSERT INTO tickets(owner_id,key,project_id,seq,department,title,record_kind,record_id,created_at)
+    VALUES ('owner','PP-00001','perpetua',1,'engineering','别的活','engineering','work-1',0)`).run();
+  assert.deepEqual(run.operations.startDraftFromLinks({ projectId: 'wechat', research: ['LL-00001', 'PP-00001', 'LL-00009'] }),
+    { status: 'denied', reason: 'research_ticket_not_found', tickets: ['PP-00001', 'LL-00009'] });
+  assert.throws(() => run.operations.startDraftFromLinks({ projectId: 'wechat' }), /urls or research required/);
+  const started = run.operations.startDraftFromLinks({ projectId: 'wechat', research: ['LL-00001', 'LL-00002', 'LL-00001'],
+    note: '把我们研究的 qwen4 部署写成实测' });
+  assert.equal(started.status, 'accepted');
+  assert.deepEqual(started.research, ['LL-00001', 'LL-00002']);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.match(prompts[0], /实验室研究工单：LL-00001、LL-00002/);
+  assert.match(prompts[0], /先读这些会话的原文/);
+  assert.doesNotMatch(prompts[0], /依据（老板转发或收藏的原始内容）/, 'no links were given, so no empty link list');
+  assert.match(prompts[0], /角度：把我们研究的 qwen4 部署写成实测/);
+  // A revision is written from the same brief, so the writer still has the research tickets.
+  assert.equal(run.operations.reviseDraft({ draftId: started.draftId, note: '开头再短一点' }), true);
+  await run.operations.writeChosenDrafts();
+  assert.match(prompts.at(-1), /实验室研究工单：LL-00001、LL-00002/);
+  assert.match(prompts.at(-1), /老板的话：开头再短一点/);
+});
+
 test('several links sent at once are all read by the one owed round', async t => {
   const run = await setup(t);
   for (const slug of ['a', 'b', 'c']) run.operations.collectOwnerLink({ url: 'https://mp.weixin.qq.com/s/' + slug, title: slug });

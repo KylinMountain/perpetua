@@ -1839,6 +1839,11 @@ const migrations = [
     FOREIGN KEY(owner_id,draft_id) REFERENCES operations_drafts(owner_id,directive_id)
   ) STRICT;
   `,
+  // An article about research the lab already did: the brief names those research tickets, so the writer reads the
+  // research sessions themselves instead of a two-line summary of them.
+  `
+  ALTER TABLE operations_owner_briefs ADD COLUMN research TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(research));
+  `,
 ];
 
 export class Storage {
