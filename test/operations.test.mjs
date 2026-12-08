@@ -2446,3 +2446,38 @@ test('with the session registry, a review cut short by a restart is closed and r
   assert.equal(run.reviews.length, 2, 'the reviewer is invoked again, not blocked on the unknown turn');
   assert.equal(run.writes.length, 1);
 });
+
+
+test('restart does not relaunch a native DSH review whose exit remains unknown', async t => {
+  let running, reviewCalls = 0;
+  const run = await setup(t, { workspaceRegistry: true, reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
+    dshTurnRunning: async () => running,
+    runReviewer: async (agent, prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'restart-dsh-review-' + ++reviewCalls);
+      return reviewResult(reviewPackage(prompt));
+    },
+  });
+  assert.equal(run.command('ActivateCharter', { purpose: 'Verify native review exit', reportIntervalMs: 60000 }).verdict, 'allow');
+  run.operations.pushSignals({ signals: [signal('native-review', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  await run.operations.writeChosenDrafts();
+  assert.equal(reviewCalls, 1);
+  // Simulate a daemon restart after Desktop accepted the review but before the local exit receipt.
+  run.storage.db.prepare("UPDATE workspace_session_uses SET state='launching',finished_at=NULL WHERE operation_id LIKE 'operations-review:%'").run();
+  run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
+  run.storage.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='running'").run();
+  run.config.workspaces.recoverLaunching();
+  run.clock.value += 91 * 60_000;
+  const restored = new Operations(run.storage.db, run.kernel, 'owner', run.config);
+  assert.equal(restored.overview().jobs[0].state, 'blocked');
+  assert.equal(await restored.writeChosenDrafts(), false);
+  assert.equal(reviewCalls, 1);
+  const draft = restored.overview().drafts[0];
+  assert.equal(draft.statusNote, '运营部仍在核对 DSH 会话是否已停');
+  running = false;
+  run.clock.value += 61_000;
+  assert.equal(await restored.writeChosenDrafts(), true);
+  assert.equal(await restored.writeChosenDrafts(), true);
+  assert.equal(await restored.writeChosenDrafts(), false);
+  assert.deepEqual([reviewCalls, run.writes.length], [2, 1]);
+});

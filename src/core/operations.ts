@@ -295,9 +295,8 @@ export class Operations {
       JOIN operations_drafts d ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id
       WHERE j.owner_id=? AND j.stage='review' AND j.state='running'`).all(ownerId) as Array<{ draft_id: string; project_id: string; title: string | null }>;
     for (const row of cutShort) {
-      // The daemon marks a turn that was launching as unknown before this runs, and a review never starts beside an
-      // unknown turn. A review turn of this draft is closed here: it only read the frozen draft. Any other unknown
-      // turn (a writer) still needs checking, so that draft stays stuck rather than promising a restart.
+      // Known native DSH turns can outlive this daemon, even when the job was reviewing a frozen draft.
+      // Leave those (and unresolved writers) blocked for the normal exit check before promising a new review.
       if (!this.closeInterruptedReviewTurns(row.draft_id)) continue;
       db.prepare(`UPDATE operations_draft_jobs SET state='pending',reason='review_resumed',retry_at=NULL,updated_at=?
         WHERE owner_id=? AND draft_id=?`).run(this.now(), ownerId, row.draft_id);
@@ -1379,13 +1378,15 @@ export class Operations {
   private closeInterruptedReviewTurns(draftId: string) {
     const registry = this.config.workspaces;
     if (!registry) return true;
-    for (const session of registry.sessions({ taskRef: 'draft:' + draftId })) {
-      for (const use of session.uses.filter(item => item.state === 'unknown' || item.state === 'launching')) {
-        if (!use.operationId.startsWith('operations-review:')) return false;
-        const result = registry.reconcileSession(session.sessionRef, { operationId: use.operationId, processStopped: true,
-          evidence: '服务重启打断了这一轮审稿；审稿只读冻结的稿件，按已停止处理，重新审稿。' }) as { status?: string };
-        if (result.status !== 'recorded') return false;
-      }
+    const turns = registry.sessions({ taskRef: 'draft:' + draftId })
+      .flatMap(session => session.uses.filter(item => item.state === 'unknown' || item.state === 'launching')
+        .map(use => ({ session, use })));
+    if (turns.some(({ session, use }) => !use.operationId.startsWith('operations-review:')
+      || (session.backend === 'dsh' && session.nativeSessionId))) return false;
+    for (const { session, use } of turns) {
+      const result = registry.reconcileSession(session.sessionRef, { operationId: use.operationId, processStopped: true,
+        evidence: '服务重启打断了这一轮审稿；审稿只读冻结的稿件，按已停止处理，重新审稿。' }) as { status?: string };
+      if (result.status !== 'recorded') return false;
     }
     return !registry.sessions({ taskRef: 'draft:' + draftId }).some(session => session.state === 'busy' || session.state === 'unknown');
   }
