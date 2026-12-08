@@ -186,7 +186,7 @@ function immutableFile(root:string,path:string,bytes:Uint8Array,limit:number) {
     if (existsSync(path) || lstatSync(path)) {
       const previous=readBounded(root,path,limit);
       if (hash(previous)!==hash(bytes)) fail('artifact_path_conflict');
-      return;
+      return false;
     }
   } catch (error) {
     if (error instanceof WorkspaceRegistryError) throw error;
@@ -199,9 +199,14 @@ function immutableFile(root:string,path:string,bytes:Uint8Array,limit:number) {
     writeFileSync(handle,bytes); fsyncSync(handle); closeSync(handle); handle=undefined;
     safeDirectory(root,dirname(path));
     // link is an atomic no-replace publication on the same filesystem.
-    try { linkSync(temporary,path); } catch (error) { if ((error as NodeJS.ErrnoException).code!=='EEXIST') throw error; }
+    let created=true;
+    try { linkSync(temporary,path); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code!=='EEXIST') throw error;
+      created=false;
+    }
     unlinkSync(temporary);
     if (hash(readBounded(root,path,limit))!==hash(bytes)) fail('artifact_path_conflict');
+    return created;
   } catch (error) {
     if (error instanceof WorkspaceRegistryError) throw error;
     fail('artifact_persistence_failed');
@@ -521,19 +526,16 @@ export class WorkspaceRegistry {
       const entries=this.scanDirectory(source);
       if (input.mode==='copy') {
         this.ensureAbsoluteDirectory(destination);
-        for (const entry of entries) {
-          const path=join(destination,entry.relativePath);
-          if (entry.kind==='directory') safeDirectory(destination,path,true);
-          else {
-            immutableFile(destination,path,readBounded(source,join(source,entry.relativePath),Math.max(this.maxArtifactBytes,entry.size)),
-              Math.max(this.maxArtifactBytes,entry.size));
-            this.copyMode(destination,path,entry.mode,false);
-          }
+        this.copyMigrationEntries(source,destination,entries);
+        if (existsSync(join(source,'.git')) || existsSync(join(destination,'.git'))) {
+          if (stable(this.scanDirectory(destination))!==stable(entries)) fail('workspace_migration_evidence_mismatch');
+        } else {
+          for (const entry of entries) this.verifyMigrationEntry(destination,entry,false);
         }
-        for (const entry of [...entries].reverse()) if (entry.kind==='directory')
-          this.copyMode(destination,join(destination,entry.relativePath),entry.mode,true);
-      } else safeDirectory(destination,destination);
-      if (stable(this.scanDirectory(destination))!==stable(entries)) fail('workspace_migration_evidence_mismatch');
+      } else {
+        safeDirectory(destination,destination);
+        if (stable(this.scanDirectory(destination))!==stable(entries)) fail('workspace_migration_evidence_mismatch');
+      }
       this.gitMigrationRoot(destination);
       const after=this.scanDirectory(source);
       if (stable(after)!==stable(entries)) fail('workspace_changed_during_migration');
@@ -640,6 +642,43 @@ export class WorkspaceRegistry {
       const after=lstatSync(path);
       if (after.isSymbolicLink() || after.dev!==before.dev || after.ino!==before.ino) fail('workspace_changed_during_migration');
     } finally { closeSync(handle); }
+  }
+
+  private copyMigrationEntries(source:string,destination:string,entries:FileEntry[]) {
+    // Check conflicts before publishing any entries. The copy still uses no-replace writes for concurrent changes.
+    for (const entry of entries) this.verifyMigrationEntry(destination,entry,true);
+    const createdDirectories:FileEntry[]=[];
+    for (const entry of entries) {
+      const path=join(destination,entry.relativePath);
+      if (entry.kind==='directory') {
+        safeDirectory(destination,dirname(path));
+        try { mkdirSync(path,{mode:0o700}); createdDirectories.push(entry); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code!=='EEXIST') throw error; }
+        safeDirectory(destination,path);
+      } else {
+        const limit=Math.max(this.maxArtifactBytes,entry.size);
+        const bytes=readBounded(source,join(source,entry.relativePath),limit);
+        if (immutableFile(destination,path,bytes,limit)) this.copyMode(destination,path,entry.mode,false);
+      }
+    }
+    for (const entry of createdDirectories.reverse()) this.copyMode(destination,join(destination,entry.relativePath),entry.mode,true);
+  }
+
+  private verifyMigrationEntry(root:string,entry:FileEntry,allowMissing:boolean) {
+    const path=join(root,entry.relativePath);
+    let info;
+    try { info=lstatSync(path); }
+    catch (error) {
+      if (allowMissing && (error as NodeJS.ErrnoException).code==='ENOENT') return;
+      fail(allowMissing?'workspace_migration_destination_conflict':'workspace_migration_evidence_mismatch');
+    }
+    const reason=allowMissing?'workspace_migration_destination_conflict':'workspace_migration_evidence_mismatch';
+    if (info.isSymbolicLink()) fail(reason);
+    if (entry.kind==='directory') {
+      if (!info.isDirectory()) fail(reason);
+      safeDirectory(root,path);
+    } else if (!info.isFile() || info.nlink!==1 || info.size!==entry.size
+      || hash(readBounded(root,path,Math.max(this.maxArtifactBytes,entry.size)))!==entry.digest) fail(reason);
   }
 
   private scanDirectory(root:string):FileEntry[] {
