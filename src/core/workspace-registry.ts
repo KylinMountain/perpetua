@@ -180,6 +180,9 @@ function readBounded(root:string,path:string,limit:number) {
 
 /** Never replace an existing file. An unindexed file after a crash is reusable
  * only when its actual bytes match the same immutable artifact. */
+/** Files of one agent call that only replay how it ran: the conclusion and receipts are kept apart from these. */
+const processFile=/\/sessions\/[^/]+\/(prompt\.txt|input\.json|sources\.json|native-output\.txt)$/;
+
 function immutableFile(root:string,path:string,bytes:Uint8Array,limit:number) {
   safeDirectory(root,dirname(path),true);
   try {
@@ -1164,6 +1167,7 @@ export class WorkspaceRegistry {
     const row=this.artifactRow(artifactId); if (!row) return;
     let unavailableReason:string|null=null;
     try {
+      if (row.pruned_at!==null && row.pruned_at!==undefined) fail('artifact_pruned');
       this.local(String(row.node_id));
       const workspace=this.location(String(row.workspace_id)) ?? fail('artifact_workspace_missing');
       const isRegistryEvidence=workspace.kind==='execution' && workspace.purpose==='evidence';
@@ -1332,6 +1336,25 @@ export class WorkspaceRegistry {
       }
     }
     return {shared,bytes};
+  }
+
+  /** A week after a draft's ticket closes: remove its call process files (prompt, input, sources, raw output) and
+   * keep the review conclusion, frozen package, draft files and receipts. Returns how many files were removed. */
+  pruneDraftProcess(projectId:string,draftId:string) {
+    const prefix='draft-history/'+encodeURIComponent(draftId)+'/';
+    const rows=(this.db.prepare(`SELECT a.id,a.path FROM workspace_artifacts a JOIN workspace_locations l ON l.owner_id=a.owner_id AND l.id=a.workspace_id
+      WHERE a.owner_id=? AND a.project_id=? AND l.kind='execution' AND l.purpose='evidence' AND a.pruned_at IS NULL
+      AND substr(a.relative_path,1,length(?))=? AND a.relative_path LIKE '%/sessions/%'`).all(this.ownerId,projectId,prefix,prefix) as Row[])
+      .filter(row=>processFile.test(String(row.path)));
+    if (!rows.length) return 0;
+    this.transaction(()=>{ for (const row of rows) this.db.prepare('UPDATE workspace_artifacts SET pruned_at=? WHERE owner_id=? AND id=?').run(this.now(),this.ownerId,row.id as string); });
+    let removed=0;
+    for (const path of new Set(rows.map(row=>String(row.path)))) {
+      // A shared copy still read by a kept artifact stays.
+      if (this.db.prepare('SELECT 1 FROM workspace_artifacts WHERE owner_id=? AND path=? AND pruned_at IS NULL').get(this.ownerId,path)) continue;
+      try { unlinkSync(path); removed++; } catch { /* already gone */ }
+    }
+    return removed;
   }
 
   /** The workspace's artifact list as of now, read from the artifacts themselves. */

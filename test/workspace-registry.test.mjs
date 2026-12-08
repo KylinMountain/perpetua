@@ -508,7 +508,7 @@ test('upgrading drops the stored artifact manifest copies and gives their space 
   let storage=await Storage.open(path);
   const last=Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v);
   // A database from before the drop: the table holds a full list copy per artifact.
-  storage.db.exec(`DELETE FROM schema_migrations WHERE version=${last};
+  storage.db.exec(`DELETE FROM schema_migrations WHERE version>=${last-1}; ALTER TABLE workspace_artifacts DROP COLUMN pruned_at;
     CREATE TABLE workspace_artifact_manifests (owner_id TEXT NOT NULL,workspace_id TEXT NOT NULL,revision INTEGER NOT NULL,
       digest TEXT NOT NULL,body TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(owner_id,workspace_id,revision)) STRICT;`);
   const insert=storage.db.prepare('INSERT INTO workspace_artifact_manifests VALUES (?,?,?,?,?,?)');
@@ -559,4 +559,32 @@ test('identical saved evidence is stored once, and older repeats are folded into
   assert.equal(f.registry.readArtifact('old-6').content,'old notes');
   assert.equal(await readFile(changed,'utf8'),'edited by hand','a file that no longer matches is left alone');
   assert.deepEqual(f.registry.shareDuplicateEvidence(),{shared:0,bytes:0},'running it again changes nothing');
+});
+
+test('a week after a draft closes its call process files go, and the conclusion stays', async t=>{
+  const {pruneClosedDraftEvidence,draftEvidenceKeptMs}=await import('../dist/core/ticket-board.js');
+  const f=await fixture(t);await f.project('project');
+  const save=(name,content,draft='draft-1')=>f.registry.saveArtifact({operationId:draft+':'+name,projectId:'project',storage:'registry',
+    relativePath:'draft-history/'+draft+'/reviews/r1/sessions/s1/'+name,content});
+  const prompt=save('prompt.txt','long prompt'),input=save('input.json','{"material":1}'),sources=save('sources.json','shared sources');
+  const output=save('output.txt','结论：可以发'),receipt=save('native-receipt.json','{}');
+  const frozen=f.registry.saveArtifact({operationId:'draft-1:frozen',projectId:'project',storage:'registry',
+    relativePath:'draft-history/draft-1/reviews/r1/frozen-package.json',content:'frozen'});
+  const open=save('sources.json','shared sources','draft-2');
+  assert.equal(open.path,sources.path,'the open draft reads the same copy');
+
+  const now=Date.now();
+  const card=(recordId,status,age)=>({recordKind:'draft',projectId:'project',recordId,status,updatedAt:now-age});
+  assert.equal(pruneClosedDraftEvidence([card('draft-1','done',draftEvidenceKeptMs-60_000),card('draft-2','in_review',draftEvidenceKeptMs*2)],f.registry,now),0,
+    'less than a week, or still open: nothing goes');
+  assert.equal(pruneClosedDraftEvidence([card('draft-1','cancelled',draftEvidenceKeptMs)],f.registry,now),2);
+  for (const gone of [prompt,input]) {
+    assert.equal(existsSync(gone.path),false);
+    assert.equal(f.registry.artifact(gone.id).unavailableReason,'artifact_pruned');
+  }
+  assert.equal(existsSync(sources.path),true,'a copy the open draft still reads stays');
+  assert.equal(f.registry.readArtifact(open.id).content,'shared sources');
+  assert.equal(f.registry.artifact(sources.id).unavailableReason,'artifact_pruned');
+  for (const kept of [output,receipt,frozen]) assert.equal(f.registry.artifact(kept.id).available,true);
+  assert.equal(pruneClosedDraftEvidence([card('draft-1','cancelled',draftEvidenceKeptMs)],f.registry,now),0,'once only');
 });

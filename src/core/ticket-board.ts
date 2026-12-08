@@ -14,7 +14,7 @@ type Sources = { drafts?: DraftView[]; ideas?: Array<{ id: string } & IssueStatu
 
 const closedShown = 40;
 
-export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, now: number): BoardCard[] {
+export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, now: number, allClosed = false): BoardCard[] {
   const rows = db.prepare(`SELECT t.key,t.project_id,t.department,t.record_kind,t.record_id,t.title,t.created_at,
       j.state AS engineering_state,j.wait_reason AS engineering_wait,j.employee_id AS engineering_lead,
       coalesce(j.finished_at,(SELECT max(a.started_at) FROM engineering_delivery_attempts a WHERE a.owner_id=j.owner_id AND a.report_id=j.report_id)) AS engineering_at,
@@ -58,6 +58,17 @@ export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, n
       pullRequests: kind === 'engineering' ? pulls.all(owner, row.key).map(pull => ({ number: Number(pull.number), state: String(pull.state), url: String(pull.url) })) : [] }];
   }).sort((a, b) => b.updatedAt - a.updatedAt || b.key.localeCompare(a.key));
   // Done and Cancelled: only the most recent ones; the open ones are all shown.
-  const closed = cards.filter(card => card.status === 'done' || card.status === 'cancelled').slice(0, closedShown);
+  const closed = cards.filter(card => card.status === 'done' || card.status === 'cancelled').slice(0, allClosed ? undefined : closedShown);
   return [...cards.filter(card => card.status !== 'done' && card.status !== 'cancelled'), ...closed];
+}
+
+export const draftEvidenceKeptMs = 7 * 86_400_000;
+
+/** Drafts whose ticket has been Done or Cancelled for a week lose their call process files. */
+export function pruneClosedDraftEvidence(cards: BoardCard[], registry: { pruneDraftProcess(projectId: string, draftId: string): number }, now: number) {
+  let removed = 0;
+  for (const card of cards)
+    if (card.recordKind === 'draft' && (card.status === 'done' || card.status === 'cancelled') && card.updatedAt <= now - draftEvidenceKeptMs)
+      removed += registry.pruneDraftProcess(card.projectId, card.recordId);
+  return removed;
 }

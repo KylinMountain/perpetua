@@ -2143,7 +2143,8 @@ test('a database whose engineering settings already have max_running still opens
   let storage = await Storage.open(path);
   const last = Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v);
   // An early preview created the table with the column in place and never ran the separate ALTER.
-  storage.db.exec(`DELETE FROM schema_migrations WHERE version=${last}; DROP TABLE engineering_settings;
+  // Roll back to just before the max_running migration: the two after it drop manifests and add pruned_at.
+  storage.db.exec(`DELETE FROM schema_migrations WHERE version>=${last - 2}; ALTER TABLE workspace_artifacts DROP COLUMN pruned_at; DROP TABLE engineering_settings;
     CREATE TABLE engineering_settings (owner_id TEXT PRIMARY KEY, parallel_worktrees INTEGER NOT NULL CHECK(parallel_worktrees IN (0,1)),
       max_running INTEGER NOT NULL DEFAULT 2 CHECK(max_running BETWEEN 1 AND 8), updated_at INTEGER NOT NULL) STRICT;`);
   storage.close();

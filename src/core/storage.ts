@@ -1897,6 +1897,11 @@ const migrations = [
   `
   DROP TABLE IF EXISTS workspace_artifact_manifests;
   `,
+  // A week after a draft's ticket closes, its call process files (prompt, input, sources, raw output) are removed;
+  // the record stays and says so.
+  `
+  ALTER TABLE workspace_artifacts ADD COLUMN pruned_at INTEGER;
+  `,
 ];
 
 export class Storage {

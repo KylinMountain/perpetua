@@ -4,6 +4,7 @@ import { TicketPullRequestWatcher } from './ticket-pull-requests.js';
 import { TicketIndex } from './tickets.js';
 import { EmployeeTeam } from './employee-team.js';
 import { WorkspaceRegistry } from './workspace-registry.js';
+import { pruneClosedDraftEvidence } from './ticket-board.js';
 import { IdeaExploration, PrototypeNotStarted, type PrototypeBridge } from './idea-exploration.js';
 import { RootProjects } from './project-roots.js';
 import { ZodError } from 'zod';
@@ -258,6 +259,14 @@ async function start(path: string, port: number, ownerId: string, configuredToke
         return bin ? { kind, bin } : undefined;
       } });
     const patrol = new EngineeringPatrol(storage.db, governance, ownerId, { discover: ownWorkspaces, delivery });
+    // A week after a draft's ticket is Done or Cancelled, its call process files go; the conclusion and frozen material stay.
+    const pruneDraftEvidence = () => {
+      try {
+        pruneClosedDraftEvidence(delivery.board({ drafts: operations.drafts(-1) }, true), workspaceRegistry, Date.now());
+      } catch { /* Disk space only: retried on the next pass. */ }
+    };
+    pruneDraftEvidence();
+    setInterval(pruneDraftEvidence, 6 * 3_600_000).unref();
     const prototype: PrototypeBridge = {
       submit: async request => {
         if (request.ownerId !== ownerId) throw new PrototypeNotStarted('prototype_owner_mismatch');
