@@ -3,7 +3,8 @@ import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dshHeadlessArgs, dshPatch, type Agent, type AgentKind } from './agents.js';
-import { connectDshDesktop, type DshDesktop, type DshTurnCheckpoint, type PromptImage } from './dsh-desktop.js';
+import { connectDshDesktop, unsupportedDshWorktreeGrouping, type DshDesktop, type DshTurnCheckpoint, type PromptImage } from './dsh-desktop.js';
+import { groupCodexThread } from './codex-project.js';
 import type { RecordUsage } from './resource-budget.js';
 import type { SessionCapabilities } from './workspace-registry.js';
 
@@ -13,6 +14,8 @@ export type NativeSessionReceipt = { backend:AgentKind; cwd:string; nativeSessio
 export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDesktop?:boolean;
   /** Titles shown in the DSH app: the workspace the session is grouped under, and a new session's own title. */
   workspaceTitle?:string; title?:string;
+  /** Project directory used to group a native session independently of its execution cwd. */
+  projectDirectory?:string;
   onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void; onDshTurn?(checkpoint:DshTurnCheckpoint):void };
 export type AgentSessionReply = { text:string; sessionId:string|null; receipt:NativeSessionReceipt };
 export type AgentSessionRequest = { agent:Agent; mode:AgentSessionMode; cwd:string; prompt:string;
@@ -137,11 +140,27 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
   if (agent.kind==='dsh' && turn?.allowDesktop!==false) {
     const desktop=await (request.connectDesktop ?? (()=>connectDshDesktop({totalMs:timeout})))().catch(()=>undefined);
     if (desktop) {
-      const workspaceId=requested ? undefined : await desktop.workspaceFor(cwd).catch(()=>undefined);
-      // Titles are only labels in the app: a refused rename (a title already taken) never stops the turn.
-      if (workspaceId && turn?.workspaceTitle) await desktop.rename?.({workspaceId},turn.workspaceTitle).catch(()=>undefined);
-      signal?.throwIfAborted();
-      const sid=requested ?? await desktop.create(workspaceId ? {workspaceId} : {cwd});
+      let workspaceId: string | undefined;
+      let sid = requested;
+      if (!sid && turn?.projectDirectory) {
+        const project = await realpath(turn.projectDirectory);
+        if (project !== cwd) {
+          workspaceId = await desktop.workspaceFor(project);
+          signal?.throwIfAborted();
+          try {
+            sid = await desktop.create({workspaceId,cwd});
+          } catch (error) {
+            if (!unsupportedDshWorktreeGrouping(error)) throw error;
+          }
+        }
+      }
+      if (!sid) {
+        workspaceId = await desktop.workspaceFor(cwd).catch(()=>undefined);
+        // Titles are only labels in the app: a refused rename never stops the turn.
+        if (workspaceId && turn?.workspaceTitle) await desktop.rename?.({workspaceId},turn.workspaceTitle).catch(()=>undefined);
+        signal?.throwIfAborted();
+        sid = await desktop.create(workspaceId ? {workspaceId} : {cwd});
+      }
       if (!validId(sid)) throw new Error('DSH returned an invalid session ID');
       if (!requested && turn?.title) await desktop.rename?.({sessionId:sid},turn.title).catch(()=>undefined);
       // Commit the real session reference before submitting a prompt. Failures from here never fall back
@@ -161,6 +180,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
   }
 
   let scratch:string|undefined;
+  let codexGrouping: Promise<void> | undefined;
   try {
     let args:string[];
     if (agent.kind==='dsh') {
@@ -178,6 +198,10 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
         if (parsed.nativeSessionId && parsed.nativeSessionId!==reported) {
           report(parsed.nativeSessionId,parsed.nativeWorkspaceId,false);
           reported=parsed.nativeSessionId;
+          const projectDirectory = turn?.projectDirectory;
+          if (agent.kind==='codex' && !requested && projectDirectory && !codexGrouping) {
+            codexGrouping=groupCodexThread(agent.bin,projectDirectory,reported).catch(()=>undefined);
+          }
         }
       };
       const outputLimit=request.maxOutputBytes ?? defaultOutputBytes;
@@ -209,5 +233,6 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
   } finally {
     // This directory contains only the runner's credential patch, never task artifacts or history.
     if (scratch) await rm(scratch,{recursive:true,force:true});
+    await codexGrouping;
   }
 }

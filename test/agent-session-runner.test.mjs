@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -223,4 +223,50 @@ test('a new Desktop session is titled and grouped under the titled workspace; a 
   await runAgentSession({agent:{kind:'dsh',bin},mode:'research',cwd,prompt:'Again.',connectDesktop:async()=>desktop,
     turn:{sessionId:'lab-session',workspaceTitle:'实验室',title:'研究：本机部署'}});
   assert.deepEqual(renames,[],'a resumed session keeps its title');
+});
+
+test('engineering opens a DSH session in its project workspace with the ticket checkout as cwd', async () => {
+  const project = await realpath(tmpdir());
+  const cwd = await mkdtemp(join(project, 'perpetua-grouped-worktree-'));
+  try {
+    const calls = [];
+    const result = await runAgentSession({agent:{kind:'dsh',bin:'unused'},mode:'engineering',cwd,prompt:'ticket',
+      turn:{projectDirectory:project},
+      connectDesktop:async()=>({
+        workspaceFor:async path=>{calls.push(path);return 'project-group';},
+        create:async target=>{calls.push(target);return 'ticket-session';},
+        prompt:async sessionId=>({sessionId,text:'done'}),
+      })});
+    assert.deepEqual(calls,[project,{workspaceId:'project-group',cwd}]);
+    assert.equal(result.receipt.cwd,cwd);
+    assert.equal(result.receipt.nativeWorkspaceId,'project-group');
+  } finally {
+    await rm(cwd,{recursive:true,force:true});
+  }
+});
+
+test('Codex engineering assigns its native thread to the registered project without changing cwd', async t => {
+  const {root,cwd}=await fixture(t,'codex-project');
+  const bin=join(root,'codex.mjs');
+  const mutation=join(root,'mutation.json');
+  await writeFile(bin, `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+import { writeFileSync } from 'node:fs';
+if (process.argv[2] === 'app-server') {
+  for await (const line of createInterface({input:process.stdin})) {
+    const {id,method,params}=JSON.parse(line);
+    if (id===undefined) continue;
+    const result=method==='project/list' ? {data:[{id:'parent',roots:[{path:${JSON.stringify(root)}}]}]} : {};
+    if (method==='thread/metadata/update') writeFileSync(${JSON.stringify(mutation)},JSON.stringify(params));
+    console.log(JSON.stringify({id,result}));
+  }
+} else {
+  console.log(JSON.stringify({type:'thread.started', thread_id:'linked-ticket'}));
+  console.log(JSON.stringify({type:'item.completed', item:{type:'agent_message',text:process.cwd()}}));
+}
+`,{mode:0o700});
+  const result=await runAgentSession({agent:{kind:'codex',bin},mode:'engineering',cwd,prompt:'ticket',
+    turn:{projectDirectory:root}});
+  assert.equal(result.text,await realpath(cwd));
+  assert.deepEqual(JSON.parse(await readFile(mutation,'utf8')),{threadId:'linked-ticket',projectId:'parent'});
 });
