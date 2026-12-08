@@ -117,14 +117,11 @@ test('backup does not follow a directory redirect out of the registered workspac
 
 test('retained rows sharing a physical copy survive while intentionally pruned files are not required', async t => {
   const f = await setup(t);
-  // Exercise the retention schema independently of its originating change.
-  f.storage.db.exec('ALTER TABLE workspace_artifacts ADD COLUMN pruned_at INTEGER');
   const save = (operationId, content) => f.registry.saveArtifact({ operationId, projectId: 'article', storage: 'registry',
     relativePath: operationId + '/contents.txt', content });
   const canonical = save('canonical', 'shared data'), alias = save('alias', 'shared data'), pruned = save('pruned', 'retired data');
   f.storage.db.prepare('UPDATE workspace_artifacts SET pruned_at=100 WHERE id IN (?,?)').run(canonical.id, pruned.id);
-  f.storage.db.prepare('UPDATE workspace_artifacts SET path=? WHERE id=?').run(canonical.path, alias.id);
-  await unlink(alias.path);
+  assert.equal(alias.path, canonical.path, 'retention shares the existing physical file');
   await unlink(pruned.path);
   f.close();
   const bundle = join(f.dir, 'bundle'), restore = join(f.dir, 'restore');

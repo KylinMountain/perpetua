@@ -7,6 +7,10 @@ name: Release
   push:
     tags:
       - 'v*'
+  # Verify the bundle and asset handoff before tagging; PRs must never create releases.
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
 permissions:
   contents: read
 jobs:
@@ -16,6 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check the tag against the committed versions
+        if: github.ref_type == 'tag'
         run: |
           version="${GITHUB_REF_NAME#v}"
           # Windows installers only accept numeric versions, so pre-release suffixes are refused.
@@ -40,6 +45,7 @@ jobs:
   adapters:
     needs: version
     uses: ./.github/workflows/p3.yml
+  # Desktop P5 builds, mounts and smoke-tests the universal DMG, then uploads packages-macos-15.
   desktop:
     needs: version
     uses: ./.github/workflows/p5.yml
@@ -78,7 +84,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/packages"
-          find desktop/src-tauri/target -path '*/release/bundle/*' -type f \( -name '*.dmg' -o -name '*.msi' \
+          find desktop/src-tauri/target -path '*/release/bundle/*' -type f \( -name '*.msi' \
             -o -name '*-setup.exe' -o -name '*.deb' -o -name '*.AppImage' \) -exec cp {} "$RUNNER_TEMP/packages/" \;
           ls -l "$RUNNER_TEMP/packages"
           test -n "$(ls -A "$RUNNER_TEMP/packages")"
@@ -87,8 +93,39 @@ jobs:
           name: packages-${{ matrix.platform }}
           path: ${{ runner.temp }}/packages/*
           if-no-files-found: error
+  assets:
+    needs: [desktop, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          pattern: packages-*
+      - name: Require the smoke-tested macOS, Windows and Linux installers
+        shell: bash
+        run: |
+          require_package() {
+            local artifact="$1"
+            shift
+            test -d "packages/$artifact" && test -n "$(find "packages/$artifact" -maxdepth 1 -type f -size +0c \( "$@" \) -print -quit)" || {
+              echo "::error::Missing installer from $artifact ($*)"
+              return 1
+            }
+          }
+          require_package packages-macos-15 -name '*.dmg'
+          require_package packages-windows-latest -name '*.msi' -o -name '*-setup.exe'
+          require_package packages-ubuntu-24.04 -name '*.deb'
+          require_package packages-ubuntu-24.04 -name '*.AppImage'
+          find packages -type f -print
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-installers
+          path: packages/*/*
+          if-no-files-found: error
   release:
-    needs: package
+    if: github.ref_type == 'tag'
+    needs: assets
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -97,12 +134,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: packages
-          pattern: packages-*
-          merge-multiple: true
-      - name: Create a draft release with the packages
+          name: release-installers
+      - name: Attach installers to the existing tag's draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ls -l packages
-          gh release create "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+          shopt -s globstar nullglob
+          files=(packages/**/*.dmg packages/**/*.msi packages/**/*-setup.exe packages/**/*.deb packages/**/*.AppImage)
+          test "${#files[@]}" -ge 4
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Perpetua $GITHUB_REF_NAME" --generate-notes
