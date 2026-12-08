@@ -39,8 +39,10 @@ export type ImChannelsConfig = {
 
 // `notice` is the last brief that existed at binding; `sentNotices` the briefs sent since. A brief can be accepted out
 // of order (an older one retried after a newer one went out), so sent briefs are tracked one by one, not as a watermark.
+// Keep those receipts for the life of the binding. The scan is time-bounded, but dropping receipts by count can make
+// an already sent brief eligible again; nor should a later wall-clock correction resurrect an expired receipt.
 const cursor = z.strictObject({ messageAt: z.number().int().min(0), messageRowid: z.number().int().min(0), notice: z.number().int().min(0),
-  sentNotices: z.array(z.number().int().positive()).max(50).default([]) });
+  sentNotices: z.array(z.number().int().positive()).default([]) });
 const feishuSettings = z.strictObject({
   appId: z.string().min(1).max(200), appSecret: z.string().min(1).max(500), domain: z.enum(['feishu', 'lark']),
   ownerOpenId: z.string().min(1).max(200), boundAt: z.number().int().positive(), cursor,
@@ -215,6 +217,8 @@ export class ImChannels {
   private binding: AbortController | undefined;
   private failures = 0;
   private retryAt = 0;
+  private delivering = false;
+  private unsavedCursor?: FeishuSettings['cursor'];
   private generation = 0;
   private reconnect: ReturnType<typeof setTimeout> | undefined;
   private connectFailures = 0;
@@ -482,14 +486,23 @@ export class ImChannels {
 
   /** Runtime observer: sends the next thing the 老板 should see on his phone. Never throws. */
   async deliverNext(): Promise<boolean> {
+    if (this.delivering) return false;
+    this.delivering = true;
     try {
-      const settings = this.settings.feishu;
-      if (!settings || !this.connection || this.pairing || this.now() < this.retryAt) return false;
+      const settings = this.settings.feishu, connection = this.connection;
+      if (!settings || !connection || this.pairing || this.now() < this.retryAt) return false;
+      if (this.unsavedCursor) {
+        // The previous send succeeded. Retry saving its receipt before sending anything else, not the message again.
+        if (this.unsavedCursor === settings.cursor) await this.save();
+        this.unsavedCursor = undefined;
+        if (this.settings.feishu !== settings || this.connection !== connection) return false;
+      }
       const next = this.nextOutbound(settings);
       if (!next) return false;
       try {
         const outbound = await this.outbound(next.text);
-        if (outbound.text || outbound.images.length) await this.connection.send(outbound.text, outbound.images);
+        if (this.settings.feishu !== settings || this.connection !== connection) return false;
+        if (outbound.text || outbound.images.length) await connection.send(outbound.text, outbound.images);
       } catch (error) {
         this.retryAt = this.now() + retryDelays[Math.min(this.failures, retryDelays.length - 1)];
         this.failures++;
@@ -499,13 +512,17 @@ export class ImChannels {
       this.failures = 0;
       if (this.settings.feishu !== settings) return true;
       settings.cursor = { ...settings.cursor, ...next.cursor,
-        ...(next.notice ? { sentNotices: [...settings.cursor.sentNotices, next.notice].slice(-20) } : {}) };
+        ...(next.notice ? { sentNotices: [...settings.cursor.sentNotices, next.notice] } : {}) };
+      this.unsavedCursor = settings.cursor;
       await this.save();
+      this.unsavedCursor = undefined;
       return true;
     } catch (error) {
       this.log('error', `delivery failed: ${(error as Error).message}`);
       this.retryAt = this.now() + retryDelays[retryDelays.length - 1];
       return false;
+    } finally {
+      this.delivering = false;
     }
   }
 
