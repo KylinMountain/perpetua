@@ -625,13 +625,15 @@ export class EngineeringDelivery {
   }
 
   // The Owner looked at the work and says it is fine. Only his own words reach this (the secretary's close-work).
+  // He may have finished it outside Perpetua, so any open state may be closed, including Backlog, Todo and a run
+  // still in progress. A run still in flight is stopped; its finish() sees the ticket is already Done and leaves it.
   close(raw: unknown) {
-    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const { reportId: given, note } = z.strictObject({ reportId: id, note: z.string().trim().max(4000).optional() }).parse(raw);
     const reportId = this.recordId(given);
-    if (this.controllers.has(reportId)) return false;
-    return this.governance.departmentTransaction(() => {
+    const running = this.controllers.has(reportId);
+    const closed = this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
-        AND state IN ('in_review','blocked') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
+        AND state NOT IN ('done','cancelled') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
       if (!job) return false;
       const receipt = this.governance.reportFromDepartment(this.owner, { reportId: receiptId('closed', job), projectId: job.project_id,
         department: 'engineering', kind: 'result', factKey: 'delivery-' + job.report_id, causationId: job.report_id, urgency: 'digest',
@@ -640,11 +642,39 @@ export class EngineeringDelivery {
       // The account he looked at stays as the detail; the closing itself is not relayed back to him.
       // He says it is fine, so words still waiting for a next attempt are settled too.
       this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,pending_notes=NULL,
-        relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=?`).run(this.now(), this.now(), this.owner, reportId);
+        closed_by=NULL,relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=?`).run(this.now(), this.now(), this.owner, reportId);
       if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'done', actor: 'owner',
-        reason: '老板看过，完成。', reportId: job.report_id, attempt: job.attempt });
+        reason: note ? `老板说「${note}」，收尾。` : '老板看过，完成。', reportId: job.report_id, attempt: job.attempt });
       return true;
     });
+    // Its closing is committed first, so the attempt's own hand-back cannot put the ticket back into review.
+    if (closed && running) this.controllers.get(reportId)?.abort(new Error('老板已把工单标为完成'));
+    return closed;
+  }
+
+  /** What he may want to know before saying done: today's state, linked PRs and words still waiting. None of it
+   * blocks the closing; the secretary shows these as information, never as a reason to refuse. */
+  closeHints(raw: unknown) {
+    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const reportId = this.recordId(given);
+    const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
+      AND state NOT IN ('done','cancelled') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
+    if (!job) return [];
+    const view = engineeringIssueStatus(job.state, job.wait_reason);
+    const hints = ['当前状态：' + view.statusLabel + (view.statusNote ? '（' + view.statusNote + '）' : '')];
+    if (job.ticket_key) {
+      const pulls = this.pullRequests(job.ticket_key).filter(pull => pull.current);
+      const merged = pulls.filter(pull => pull.state === 'merged').map(pull => '#' + pull.number);
+      const open = pulls.filter(pull => pull.state === 'open').map(pull => '#' + pull.number);
+      if (merged.length) hints.push('关联 PR ' + merged.join('、') + ' 已合并');
+      if (open.length) hints.push('关联 PR ' + open.join('、') + ' 还没合并');
+      if (!pulls.length) hints.push('还没关联 PR');
+      const pending = this.pendingNotes(job);
+      if (pending.length) hints.push(`还有 ${pending.length} 条追加要求没处理：${pending.at(-1)}`);
+      if (this.tickets.get(job.ticket_key)?.keepOpen) hints.push('你说过先别收尾；这次的 Done 会收掉它');
+    }
+    if (this.controllers.has(reportId)) hints.push('这一轮还在跑，标 Done 会停掉它');
+    return hints;
   }
 
   // The Owner wants changes or adds to the work. Finished work (waiting for a look, blocked, or done and reopened) runs

@@ -1333,6 +1333,102 @@ test('every ticket status move leaves one timestamped event with from/to, actor 
   assert.equal(detail.events.some(event => event.kind === 'closed'), false, 'the old computed closing is not repeated');
 });
 
+test('done closes a ticket from Backlog, Todo and In Progress, and stops a run still in flight', async t => {
+  const { state, delivery } = await fixture(t);
+  const bossWords = '有时候就是完成了，可能不在系统里完成了';
+  // Backlog
+  const parked = await delivery.dispatch({ projectId: 'demo', goal: '系统外做完了', session: { mode: 'new' }, backlog: true });
+  assert.equal(job(state.storage, parked.reportId).state, 'backlog');
+  assert.deepEqual(delivery.closeHints({ reportId: parked.ticketKey }), ['当前状态：Backlog', '还没关联 PR']);
+  assert.equal(delivery.close({ reportId: parked.ticketKey, note: bossWords }), true);
+  assert.equal(job(state.storage, parked.reportId).state, 'done');
+  const parkedClose = delivery.ticketDetail(parked.ticketKey).statusTimeline.find(event => event.to === 'done');
+  assert.equal(parkedClose.from, 'backlog');
+  assert.equal(parkedClose.actor, 'owner');
+  assert.match(parkedClose.reason, new RegExp(bossWords));
+
+  // Todo (queued, before an attempt runs)
+  const queued = await delivery.dispatch({ projectId: 'demo', goal: '排队时就说完成了', session: { mode: 'new' } });
+  assert.equal(job(state.storage, queued.reportId).state, 'queued');
+  assert.equal(delivery.close({ reportId: queued.ticketKey }), true);
+  assert.equal(job(state.storage, queued.reportId).state, 'done');
+  assert.equal(delivery.ticketDetail(queued.ticketKey).statusTimeline.find(event => event.to === 'done').from, 'todo');
+
+  // In Progress: the agent is still working when he says it is done.
+  const runningWork = await delivery.dispatch({ projectId: 'demo', goal: '跑着的时候完成了', session: { mode: 'new' } });
+  let started;
+  const startedAt = new Promise(resolve => { started = resolve; });
+  let aborted = false;
+  state.agent = (_workspace, input) => new Promise((_resolve, reject) => {
+    started();
+    input.signal.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); });
+  });
+  state.at += 1_000;
+  const running = delivery.next();
+  await startedAt;
+  assert.equal(job(state.storage, runningWork.reportId).state, 'running');
+  const hints = delivery.closeHints({ reportId: runningWork.ticketKey });
+  assert.match(hints.join('；'), /当前状态：In Progress/);
+  assert.match(hints.join('；'), /还在跑/);
+  state.at += 1_000;
+  assert.equal(delivery.close({ reportId: runningWork.ticketKey, note: bossWords }), true);
+  assert.equal(job(state.storage, runningWork.reportId).state, 'done');
+  assert.equal(await running, true);
+  assert.equal(aborted, true, 'the in-flight run is stopped, not left to hand back later');
+  const runningClose = delivery.ticketDetail(runningWork.ticketKey).statusTimeline.find(event => event.to === 'done');
+  assert.equal(runningClose.from, 'in_progress');
+  assert.equal(runningClose.actor, 'owner');
+  assert.match(runningClose.reason, new RegExp(bossWords));
+});
+
+test('done shows pending words and an open PR as information but still closes', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  state.storage.db.prepare('UPDATE engineering_delivery SET pending_notes=? WHERE report_id=?')
+    .run(JSON.stringify(['再加一条日志']), work.reportId);
+  delivery.observePullRequests('demo', [pr(90, { headBranch: key + '-a' })]);
+  assert.deepEqual(delivery.closeHints({ reportId: work.reportId }),
+    ['当前状态：In Review', '关联 PR #90 还没合并', '还有 1 条追加要求没处理：再加一条日志']);
+  assert.equal(delivery.close({ reportId: work.reportId }), true);
+  assert.equal(job(state.storage, work.reportId).state, 'done');
+  assert.equal(job(state.storage, work.reportId).pending_notes, null);
+  assert.match(delivery.ticketDetail(key).events.find(event => event.to === 'done').reason, /老板看过，完成/);
+});
+
+test('a merged PR closes once and a later done does not overwrite the owner decision', async t => {
+  const { state, delivery, work, key } = await inReview(t);
+  delivery.observePullRequests('demo', [pr(90, { headBranch: key + '-a', state: 'merged', mergedAt: state.at })]);
+  const row = job(state.storage, work.reportId);
+  assert.deepEqual([row.state, row.closed_by], ['done', 'pull_request']);
+  const before = delivery.ticketDetail(key).statusTimeline.filter(event => event.to === 'done');
+  assert.equal(before.length, 1);
+  assert.equal(before[0].actor, 'system');
+  assert.match(before[0].reason, /PR #90 已合并，自动收尾/);
+
+  assert.equal(delivery.close({ reportId: work.reportId, note: '我再点一次完成' }), false);
+  const after = delivery.ticketDetail(key).statusTimeline.filter(event => event.to === 'done');
+  assert.equal(after.length, 1, 'the automatic closing is not written twice');
+  assert.equal(after[0].id, before[0].id);
+  assert.match(after[0].reason, /PR #90 已合并，自动收尾/);
+});
+
+test('a manual done from Backlog is not overwritten when its PR merges later', async t => {
+  const { state, delivery } = await fixture(t);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: '系统外完成再补 PR', session: { mode: 'new' }, backlog: true });
+  assert.equal(delivery.close({ reportId: work.reportId, note: '这件事早就做完了' }), true);
+  const before = delivery.ticketDetail(work.ticketKey).statusTimeline.filter(event => event.to === 'done');
+  assert.equal(before.length, 1);
+  assert.equal(before[0].actor, 'owner');
+
+  delivery.observePullRequests('demo', [pr(91, { headBranch: work.ticketKey + '-a', state: 'merged', mergedAt: state.at })]);
+  const row = job(state.storage, work.reportId);
+  assert.equal(row.state, 'done');
+  assert.equal(row.closed_by, null, 'the merged PR does not claim the closing he made');
+  const after = delivery.ticketDetail(work.ticketKey).statusTimeline.filter(event => event.to === 'done');
+  assert.equal(after.length, 1, 'the timeline keeps one closing');
+  assert.equal(after[0].id, before[0].id);
+  assert.match(after[0].reason, /这件事早就做完了/);
+});
+
 test('a blocked hand-back carries the reason onto the timeline', async t => {
   const { state, delivery } = await fixture(t);
   const work = await delivery.dispatch({ projectId: 'demo', goal: '修同步', session: { mode: 'new' } });

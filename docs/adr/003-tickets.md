@@ -41,7 +41,8 @@
 - `engineering_delivery.pending_notes`：JSON 数组，按到达顺序存老板还没被某一轮带上的话，最多 20 条；与上一条相同的话不重复追加（同一消息重复投递、命令重试）。
 - 一轮启动时，把当时的 `pending_notes` 写入提示（“老板后来又说：”），并记在这一轮的 `engineering_delivery_attempts.owner_notes` 上。
 - 在跑时追加：只追加 `pending_notes`，状态不变。一轮交回 In Review 后，若还有这一轮没带上的话，直接按 `revise` 的路径排下一轮（同一会话、同一 worktree，`from='running'`），不停在 In Review。交回 Blocked 时，这一轮已经带上的话清掉（不再当新要求重发），没带上的留着，随他下一次 `add` 一起带上。
-- `done`（老板收尾）清空 `pending_notes`；`cancelled` / `backlog` 的单不接受追加。
+- `done`（老板收尾）清空 `pending_notes`，且不限当前状态：Backlog、Todo、In Progress、In Review、Blocked 都能直接收尾，正在跑的一轮会停掉。收尾前的状态、PR 和追加要求只作提示，不作拒绝条件。时间线记 `actor='owner'`；带了老板原话时一并写入 reason。
+- `cancelled` / `backlog` 的单不接受追加。
 
 首版没做：员工交回时留下的“下一步”不写成要求（员工自己判断做完写 `状态：in_review`，缺东西写 `blocked`）；挂错纠正（把要求从一张单挪到另一张）没有命令。需要时再补表。
 
