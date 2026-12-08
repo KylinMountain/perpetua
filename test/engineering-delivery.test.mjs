@@ -461,12 +461,13 @@ test('two historical tickets edit the same path in separate worktrees; recovery 
   const { repo, state, delivery, g, patrol } = await fixture(t);
   execFileSync('git',['-C',repo,'add','.']);
   execFileSync('git',['-C',repo,'-c','user.name=fixture','-c','user.email=fixture@example.org','commit','-qm','base']);
-  const assign = async name => {
-    const employeeId = delivery.team.save({ name, department:'engineering', runtime:'codex', instructions:'' });
+  // Distinct providers can still run in parallel. Codex calls now share one local provider admission slot.
+  const assign = async (name, runtime) => {
+    const employeeId = delivery.team.save({ name, department:'engineering', runtime, instructions:'' });
     return approve(g,patrol,{ ...scope,employeeId,goal:'修复 ' + name },delivery);
   };
-  const first = asLegacyCheckout(state,await assign('A'));
-  const second = asLegacyCheckout(state,await assign('B'));
+  const first = asLegacyCheckout(state,await assign('A', 'codex'));
+  const second = asLegacyCheckout(state,await assign('B', 'claude'));
   const workspaces = new Set();
   let release;
   const barrier = new Promise(resolve => { release = resolve; });
@@ -1985,22 +1986,24 @@ test('tickets of different projects run side by side', async t => {
   committedRepo(other, join(other, '..', 'other-origin.git'));
   g.command('owner', { version: 1, projectId: 'other', type: 'CreateProject', commandId: 'create-other', payload: { title: 'other', workspace: other } });
   state.storage.db.prepare("UPDATE projects SET state='active' WHERE id='other'").run();
-  assert.equal((await delivery.dispatch({ projectId: 'demo', goal: '改 demo', session: { mode: 'new' } })).status, 'queued');
-  assert.equal((await delivery.dispatch({ projectId: 'other', goal: '改 other', session: { mode: 'new' } })).status, 'queued');
+  assert.equal((await delivery.dispatch({ projectId: 'demo', goal: '改 demo', session: { mode: 'new', tool: 'codex' } })).status, 'queued');
+  assert.equal((await delivery.dispatch({ projectId: 'other', goal: '改 other', session: { mode: 'new', tool: 'claude' } })).status, 'queued');
   assert.equal(await runsBeside(state, delivery), true);
 });
 
 test('tickets of one project wait for each other unless same-project parallel work is on', async t => {
   const { repo, state, delivery } = await fixture(t);
   committedRepo(repo);
-  for (const goal of ['第一件', '第二件']) await delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } });
+  for (const [goal, tool] of [['第一件', 'codex'], ['第二件', 'claude']])
+    await delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new', tool } });
   assert.equal(await runsBeside(state, delivery), false, 'both may use the project checkout');
 
   const on = await fixture(t);
   committedRepo(on.repo);
   setEngineeringSettings(on.state.storage.db, 'owner', { parallelWorktrees: true });
   const works = [];
-  for (const goal of ['第一件', '第二件']) works.push(await on.delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } }));
+  for (const [goal, tool] of [['第一件', 'codex'], ['第二件', 'claude']])
+    works.push(await on.delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new', tool } }));
   for (const work of works) {
     assert.equal(JSON.parse(job(on.state.storage, work.reportId).goal).agentCheckout, 'required');
     assert.match(on.state.storage.db.prepare('SELECT body FROM department_reports WHERE report_id=?').get(work.reportId).body, /同项目并行/);
@@ -2047,7 +2050,9 @@ test('the Owner sets how many tickets run at once across projects', async t => {
   committedRepo(repo);
   assert.deepEqual(engineeringSettings(state.storage.db, 'owner'), { parallelWorktrees: false, maxRunning: 2, maxRunningLimit: 8 });
   setEngineeringSettings(state.storage.db, 'owner', { parallelWorktrees: true, maxRunning: 3 });
-  for (const goal of ['一', '二', '三', '四']) await delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new' } });
+  // Count engineering slots independently of the shared Codex provider slot.
+  for (const [goal, tool] of [['一', 'codex'], ['二', 'claude'], ['三', 'dsh'], ['四', 'codex']])
+    await delivery.dispatch({ projectId: 'demo', goal, session: { mode: 'new', tool } });
   assert.equal(await runningAtOnce(state, delivery, 4), 3, 'three run, the fourth waits');
 
   setEngineeringSettings(state.storage.db, 'owner', { maxRunning: 1 });

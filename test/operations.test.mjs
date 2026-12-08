@@ -12,7 +12,7 @@ import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
 import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
 import { ContentSessionBlocked } from '../dist/core/content-session.js';
-import { callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
+import { acquireDepartmentQuota, callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
@@ -438,6 +438,28 @@ test('a scheduled round whose report is denied backs off instead of calling the 
     await run.operations.runDueRounds();
   }
   assert.equal(calls, 1, 'no agent call on every tick after a denied report');
+});
+
+test('a scheduled input that ages out in the Codex queue is not dispatched', async t => {
+  const run = await setup(t, { checkQuota: async () => {} });
+  run.config.topicAgent = { kind: 'codex', bin: '/fixture/codex' };
+  run.operations.pushSignals({ signals: [signal('exact-edge', '2026-11-25T00:30:00Z')] });
+  assert.equal(run.operations.setSchedule('wechat', '08:00'), true);
+  const release = await acquireDepartmentQuota('owner', 'codex', run.config.checkQuota);
+  const pending = run.operations.catchUpScheduledRound('wechat');
+  try {
+    await new Promise(setImmediate);
+    run.clock.value += 1;
+  } finally { release(); }
+  const stale = await pending;
+  assert.equal(stale.status, 'unavailable');
+  assert.equal(stale.reason, 'topic_window_changed');
+  assert.equal(run.prompts.length, 0);
+  assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM department_calls').get().n, 0);
+  assert.equal((await run.operations.catchUpScheduledRound('wechat')).status, 'empty');
+  run.operations.pushSignals({ signals: [signal('fresh-input', '2026-11-26T00:00:00Z')] });
+  assert.equal((await run.operations.catchUpScheduledRound('wechat')).status, 'recorded');
+  assert.equal(run.prompts.length, 1);
 });
 
 test('an administrator can catch up a skipped scheduled day once', async t => {

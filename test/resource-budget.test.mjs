@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AgentRoster } from '../dist/core/agents.js';
 import { Governance } from '../dist/core/governance.js';
-import { callLimits, departmentCall, DepartmentUnavailable, isDepartmentUnavailable, nextDepartmentDay, setCallLimit } from '../dist/core/resource-budget.js';
+import { acquireDepartmentQuota, callLimits, departmentCall, DepartmentUnavailable, isDepartmentUnavailable, nextDepartmentDay, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
 
 async function fixture(t, timeZone = 'Asia/Shanghai') {
@@ -72,6 +72,65 @@ test('provider quota gates fail before reserving a call and recover using fresh 
   assert.equal(await call(), 'finished');
   assert.deepEqual([modelCalls, reads, calls().length], [1, 2, 1]);
   assert.equal(calls()[0].state, 'settled');
+});
+
+test('the background Codex slot spans preflight and execution across departments and forces a fresh next check', async t => {
+  const { storage, clock, now, calls } = await fixture(t);
+  let reads = 0, usage = 94, otherStarted = 0;
+  const roster = new AgentRoster(storage.db, 'owner', { bins: { codex: '/fixture/codex' }, now,
+    readQuota: async () => { reads++; return { observedAt: now(), windows: [{ label: '5 hours', usedPercent: usage, resetsAt: null }] }; } });
+  const check = (kind, signal) => roster.checkQuota(kind, signal);
+  const release = await acquireDepartmentQuota('owner', 'codex', check);
+  const entered = Promise.withResolvers(), exit = Promise.withResolvers();
+  const writing = departmentCall(storage.db, 'owner', 'project', 'operations.writer', 'codex', undefined,
+    async () => { usage = 97; entered.resolve(); await exit.promise; return 'written'; }, now).finally(release);
+  await entered.promise;
+  const engineering = () => departmentCall(storage.db, 'owner', 'project', 'engineering', 'codex', check,
+    async () => { otherStarted++; return 'done'; }, now);
+  const rejection = assert.rejects(engineering(), error => isDepartmentUnavailable(error) && error.reason === 'provider_quota');
+  try {
+    await new Promise(setImmediate);
+    assert.deepEqual([reads, otherStarted, calls().length], [1, 0, 1], 'the second department is waiting, not reading or reserving');
+  } finally { exit.resolve(); }
+  assert.equal(await writing, 'written');
+  await rejection;
+  assert.deepEqual([reads, otherStarted, calls().length], [2, 0, 1], 'a fresh 97% reading blocks the second launch');
+  usage = 80; clock.value += 120_000;
+  assert.equal(await engineering(), 'done');
+  assert.equal(await engineering(), 'done');
+  assert.deepEqual([reads, otherStarted, calls().length], [4, 2, 3], 'permitted readings are never reused, even at the same timestamp');
+});
+
+test('an unavailable fresh Codex probe cannot use a cached dashboard reading for admission', async t => {
+  const { storage, now, calls } = await fixture(t);
+  let reads = 0;
+  const roster = new AgentRoster(storage.db, 'owner', { bins: { codex: '/fixture/codex' }, now,
+    readQuota: async () => ++reads === 1
+      ? { observedAt: now(), windows: [{ label: '5 hours', usedPercent: 10, resetsAt: null }] } : undefined });
+  await roster.refreshQuotas(true, ['codex']);
+  await assert.rejects(departmentCall(storage.db, 'owner', 'project', 'engineering', 'codex', kind => roster.checkQuota(kind),
+    async () => assert.fail('a cached dashboard reading must not admit a call'), now),
+  error => isDepartmentUnavailable(error) && error.reason === 'provider_quota');
+  assert.deepEqual([reads, calls().length], [2, 0]);
+});
+
+test('cancelling a queued Codex caller skips the check, frees its place and never reserves a call', async t => {
+  const { storage, now, calls } = await fixture(t);
+  let checks = 0;
+  const check = async () => { checks++; };
+  const release = await acquireDepartmentQuota('owner', 'codex', check);
+  const stop = new AbortController();
+  const call = signal => departmentCall(storage.db, 'owner', 'project', 'engineering', 'codex', check,
+    async () => 'done', now, signal);
+  const pending = assert.rejects(call(stop.signal), { name: 'AbortError' });
+  const next = call();
+  stop.abort();
+  try {
+    await pending;
+    assert.deepEqual([checks, calls().length], [1, 0]);
+  } finally { release(); }
+  assert.equal(await next, 'done');
+  assert.deepEqual([checks, calls().length], [2, 1]);
 });
 
 for (const change of ['pause', 'limit']) test(`admission rechecks a ${change} change made while provider quota is awaited`, async t => {

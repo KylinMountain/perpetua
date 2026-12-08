@@ -254,6 +254,7 @@ export class AgentRoster {
   private readonly quotas = new Map<AgentKind, AgentQuota>();
   private readonly refreshing = new Map<AgentKind, Promise<void>>();
   private readonly checkedAt = new Map<AgentKind, number>();
+  private codexBlockedUntil = 0;
 
   constructor(private readonly db: DatabaseSync, private readonly ownerId: string, private readonly config: AgentRosterConfig) {}
 
@@ -331,7 +332,7 @@ export class AgentRoster {
       if (!force && now - (this.checkedAt.get(kind) ?? 0) < quotaFreshMs) continue;
       this.checkedAt.set(kind, now);
       const task = (this.config.readQuota ?? readQuota)({ kind, bin }).then(reading => {
-        if (reading) this.quotas.set(kind, reading);
+        if (reading && reading.observedAt >= (this.quotas.get(kind)?.observedAt ?? 0)) this.quotas.set(kind, reading);
       }, () => {}).finally(() => this.refreshing.delete(kind));
       this.refreshing.set(kind, task);
       pending.push(task);
@@ -339,16 +340,35 @@ export class AgentRoster {
     return Promise.all(pending).then(() => {});
   }
 
-  async checkQuota(kind: string) {
+  async checkQuota(kind: string, signal?: AbortSignal) {
     if (kind === 'dsh') return; // No provider quota API. The finite call budget still applies.
     if (kind !== 'codex' && kind !== 'claude') throw new Error('未知执行工具');
-    await this.refreshQuotas(false, [kind]);
-    const reading = this.quotas.get(kind);
+    let reading: AgentQuota | undefined;
+    if (kind === 'codex') {
+      if (this.now() < this.codexBlockedUntil)
+        throw new DepartmentUnavailable('provider_quota', this.codexBlockedUntil, '供应商额度未知或已耗尽');
+      // The background call holds the daemon's shared slot. Neither an old dashboard reading
+      // nor an in-flight dashboard probe may authorize the next call.
+      const bin = this.config.bins.codex;
+      if (bin) {
+        this.checkedAt.set(kind, this.now());
+        try { reading = await (this.config.readQuota ?? readQuota)({ kind, bin }, signal); }
+        catch { /* Unavailable evidence never authorizes a launch. */ }
+        signal?.throwIfAborted();
+        if (reading && reading.observedAt >= (this.quotas.get(kind)?.observedAt ?? 0)) this.quotas.set(kind, reading);
+      }
+    } else {
+      await this.refreshQuotas(false, [kind]);
+      reading = this.quotas.get(kind);
+    }
     if (!reading || this.now() - reading.observedAt >= quotaFreshMs || !reading.windows.length ||
-        reading.blocked || reading.windows.some(window => window.usedPercent >= (kind === 'codex' ? codexQuotaCeiling : 100))) {
-      // The CLI's displayed reset label is not a reliable timestamp. Recheck its read-only quota at
-      // the cache boundary; no model call is made while the allowance remains unknown or exhausted.
-      throw new DepartmentUnavailable('provider_quota', this.now() + quotaFreshMs, '供应商额度未知或已耗尽');
+        reading.blocked || reading.windows.some(window => !Number.isFinite(window.usedPercent)
+          || window.usedPercent < 0 || window.usedPercent >= (kind === 'codex' ? codexQuotaCeiling : 100))) {
+      // Cache a negative result only: the displayed reset label is not a reliable timestamp, and
+      // polling a known-blocked provider on every daemon tick would waste CLI processes.
+      const retryAt = this.now() + quotaFreshMs;
+      if (kind === 'codex') this.codexBlockedUntil = retryAt;
+      throw new DepartmentUnavailable('provider_quota', retryAt, '供应商额度未知或已耗尽');
     }
   }
 
