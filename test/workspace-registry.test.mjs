@@ -567,7 +567,8 @@ test('a week after a draft closes its call process files go, and the conclusion 
   const save=(name,content,draft='draft-1')=>f.registry.saveArtifact({operationId:draft+':'+name,projectId:'project',storage:'registry',
     relativePath:'draft-history/'+draft+'/reviews/r1/sessions/s1/'+name,content});
   const prompt=save('prompt.txt','long prompt'),input=save('input.json','{"material":1}'),sources=save('sources.json','shared sources');
-  const output=save('output.txt','结论：可以发'),receipt=save('native-receipt.json','{}');
+  const raw=save('native-output.txt','结论：可以发'),output=save('output.txt','结论：可以发'),receipt=save('native-receipt.json','{}');
+  assert.equal(output.path,raw.path,'the conclusion shares the identical raw output');
   const frozen=f.registry.saveArtifact({operationId:'draft-1:frozen',projectId:'project',storage:'registry',
     relativePath:'draft-history/draft-1/reviews/r1/frozen-package.json',content:'frozen'});
   const open=save('sources.json','shared sources','draft-2');
@@ -577,7 +578,13 @@ test('a week after a draft closes its call process files go, and the conclusion 
   const card=(recordId,status,age)=>({recordKind:'draft',projectId:'project',recordId,status,updatedAt:now-age});
   assert.equal(pruneClosedDraftEvidence([card('draft-1','done',draftEvidenceKeptMs-60_000),card('draft-2','in_review',draftEvidenceKeptMs*2)],f.registry,now),0,
     'less than a week, or still open: nothing goes');
-  assert.equal(pruneClosedDraftEvidence([card('draft-1','cancelled',draftEvidenceKeptMs)],f.registry,now),2);
+  assert.equal(pruneClosedDraftEvidence([card('draft-1','cancelled',draftEvidenceKeptMs)],f.registry,now),2,
+    'prompt and input go; sources and the raw output are still read by kept artifacts');
+  assert.equal(f.registry.artifact(raw.id).unavailableReason,'artifact_pruned');
+  assert.equal(f.registry.readArtifact(output.id).content,'结论：可以发','the conclusion is judged by its own name and stays');
+  const listed=f.registry.manifest(f.registry.artifact(output.id).workspaceId).body.files.map(file=>file.id);
+  assert.ok(listed.includes(output.id) && !listed.includes(prompt.id) && !listed.includes(raw.id),'pruned artifacts leave the list');
+  assert.deepEqual(f.registry.shareDuplicateEvidence(),{shared:0,bytes:0},'pruned rows are not folded again');
   for (const gone of [prompt,input]) {
     assert.equal(existsSync(gone.path),false);
     assert.equal(f.registry.artifact(gone.id).unavailableReason,'artifact_pruned');
@@ -587,4 +594,37 @@ test('a week after a draft closes its call process files go, and the conclusion 
   assert.equal(f.registry.artifact(sources.id).unavailableReason,'artifact_pruned');
   for (const kept of [output,receipt,frozen]) assert.equal(f.registry.artifact(kept.id).available,true);
   assert.equal(pruneClosedDraftEvidence([card('draft-1','cancelled',draftEvidenceKeptMs)],f.registry,now),0,'once only');
+});
+
+test('a draft published long after its last job update counts as closed from its publication', async t=>{
+  const {ticketBoard}=await import('../dist/core/ticket-board.js');
+  const f=await fixture(t);await f.project('project');
+  const now=Date.now(),day=86_400_000;
+  f.storage.db.prepare(`INSERT INTO tickets(owner_id,key,project_id,seq,department,title,record_kind,record_id,created_at)
+    VALUES ('owner','WW-00001','project',1,'operations','稿子','draft','draft-1',?)`).run(now-12*day);
+  f.storage.db.exec('PRAGMA foreign_keys=OFF');
+  f.storage.db.prepare(`INSERT INTO article_links VALUES ('owner','project','draft-1','d','account','article',?,'c')`).run(now-2*day);
+  f.storage.db.exec('PRAGMA foreign_keys=ON');
+  const [card]=ticketBoard(f.storage.db,'owner',{drafts:[{directiveId:'draft-1',status:'done',statusLabel:'Done'}]},now,true);
+  assert.equal(card.updatedAt,now-2*day);
+});
+
+test('a database still opens when the space cannot be given back yet', async t=>{
+  const {DatabaseSync}=await import('node:sqlite');
+  const directory=await mkdtemp(join(tmpdir(),'perpetua-vacuum-busy-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const path=join(directory,'employee.sqlite');
+  let storage=await Storage.open(path);
+  const last=Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v);
+  storage.db.exec(`DELETE FROM schema_migrations WHERE version>=${last-1}; ALTER TABLE workspace_artifacts DROP COLUMN pruned_at;
+    CREATE TABLE workspace_artifact_manifests (owner_id TEXT NOT NULL,body TEXT NOT NULL) STRICT;`);
+  const insert=storage.db.prepare('INSERT INTO workspace_artifact_manifests VALUES (?,?)');
+  for (let i=0;i<200;i++) insert.run('owner','x'.repeat(200_000));
+  storage.close();
+  // VACUUM fails when another writer takes the lock right after the migrations, or the disk lacks room for its copy.
+  const exec=DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec=function(sql){ if (/VACUUM/.test(sql)) throw new Error('database is locked'); return exec.call(this,sql); };
+  try { storage=await Storage.open(path); } finally { DatabaseSync.prototype.exec=exec; }
+  t.after(()=>storage.close());
+  assert.equal(storage.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='workspace_artifact_manifests'").get(),undefined);
 });

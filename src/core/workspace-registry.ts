@@ -178,11 +178,11 @@ function readBounded(root:string,path:string,limit:number) {
   } finally { if (handle!==undefined) closeSync(handle); }
 }
 
-/** Never replace an existing file. An unindexed file after a crash is reusable
- * only when its actual bytes match the same immutable artifact. */
 /** Files of one agent call that only replay how it ran: the conclusion and receipts are kept apart from these. */
 const processFile=/\/sessions\/[^/]+\/(prompt\.txt|input\.json|sources\.json|native-output\.txt)$/;
 
+/** Never replace an existing file. An unindexed file after a crash is reusable
+ * only when its actual bytes match the same immutable artifact. */
 function immutableFile(root:string,path:string,bytes:Uint8Array,limit:number) {
   safeDirectory(root,dirname(path),true);
   try {
@@ -1319,13 +1319,13 @@ export class WorkspaceRegistry {
   shareDuplicateEvidence() {
     const groups=this.db.prepare(`SELECT a.workspace_id,a.digest FROM workspace_artifacts a JOIN workspace_locations l
       ON l.owner_id=a.owner_id AND l.id=a.workspace_id WHERE a.owner_id=? AND l.kind='execution' AND l.purpose='evidence'
-      GROUP BY a.workspace_id,a.digest HAVING count(DISTINCT a.path)>1`).all(this.ownerId) as Row[];
+      AND a.pruned_at IS NULL GROUP BY a.workspace_id,a.digest HAVING count(DISTINCT a.path)>1`).all(this.ownerId) as Row[];
     let shared=0,bytes=0;
     for (const group of groups) {
       const workspace=this.location(String(group.workspace_id))!,root=String(workspace.path),digest=String(group.digest);
       const first=this.firstCopy(String(group.workspace_id),root,digest);
       if (!first) continue;
-      const extra=(this.db.prepare('SELECT id,path,size FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? AND digest=? AND path<>?')
+      const extra=(this.db.prepare('SELECT id,path,size FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? AND digest=? AND path<>? AND pruned_at IS NULL')
         .all(this.ownerId,group.workspace_id as string,digest,first) as Row[]).filter(row=>{
           try { return hash(readBounded(root,String(row.path),this.maxArtifactBytes))===digest; } catch { return false; }
         });
@@ -1342,10 +1342,11 @@ export class WorkspaceRegistry {
    * keep the review conclusion, frozen package, draft files and receipts. Returns how many files were removed. */
   pruneDraftProcess(projectId:string,draftId:string) {
     const prefix='draft-history/'+encodeURIComponent(draftId)+'/';
-    const rows=(this.db.prepare(`SELECT a.id,a.path FROM workspace_artifacts a JOIN workspace_locations l ON l.owner_id=a.owner_id AND l.id=a.workspace_id
+    const rows=(this.db.prepare(`SELECT a.id,a.path,a.relative_path FROM workspace_artifacts a JOIN workspace_locations l ON l.owner_id=a.owner_id AND l.id=a.workspace_id
       WHERE a.owner_id=? AND a.project_id=? AND l.kind='execution' AND l.purpose='evidence' AND a.pruned_at IS NULL
       AND substr(a.relative_path,1,length(?))=? AND a.relative_path LIKE '%/sessions/%'`).all(this.ownerId,projectId,prefix,prefix) as Row[])
-      .filter(row=>processFile.test(String(row.path)));
+      // Judge each artifact by its own name: a shared row's path may be another artifact's file.
+      .filter(row=>processFile.test(String(row.relative_path)));
     if (!rows.length) return 0;
     this.transaction(()=>{ for (const row of rows) this.db.prepare('UPDATE workspace_artifacts SET pruned_at=? WHERE owner_id=? AND id=?').run(this.now(),this.ownerId,row.id as string); });
     let removed=0;
@@ -1362,7 +1363,7 @@ export class WorkspaceRegistry {
     const workspace=this.location(workspaceId);
     if (!workspace) return undefined;
     const files=this.db.prepare(`SELECT id,relative_path AS relativePath,digest,size,media_type AS mediaType,source_ref AS sourceRef,source_digest AS sourceDigest,
-      created_at AS createdAt FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? ORDER BY relative_path,id`).all(this.ownerId,workspaceId) as Row[];
+      created_at AS createdAt FROM workspace_artifacts WHERE owner_id=? AND workspace_id=? AND pruned_at IS NULL ORDER BY relative_path,id`).all(this.ownerId,workspaceId) as Row[];
     if (!files.length) return undefined;
     const createdAt=files.reduce((latest,file)=>Math.max(latest,Number(file.createdAt)),0);
     const body={workspaceId,nodeId:workspace.node_id,root:workspace.path,files:files.map(({createdAt:_at,...file})=>file)};

@@ -1977,9 +1977,12 @@ export class Storage {
         } finally {
           db.exec('PRAGMA foreign_keys=ON');
         }
-        // A migration that dropped bulk data leaves its pages free inside the file. Give them back to the disk.
+        // A migration that dropped bulk data leaves its pages free inside the file. Give them back to the disk; if that
+        // cannot happen now (a reader holds the file, too little disk), the database still opens as it is.
         const pages = Number(db.prepare('PRAGMA page_count').get()!.page_count);
-        if (Number(db.prepare('PRAGMA freelist_count').get()!.freelist_count) * 2 > pages && pages > 4096) db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE)');
+        if (Number(db.prepare('PRAGMA freelist_count').get()!.freelist_count) * 2 > pages && pages > 4096) {
+          try { db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE)'); } catch { /* space only */ }
+        }
       }
       return storage;
     } catch (error) {

@@ -19,6 +19,7 @@ export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, n
       j.state AS engineering_state,j.wait_reason AS engineering_wait,j.employee_id AS engineering_lead,
       coalesce(j.finished_at,(SELECT max(a.started_at) FROM engineering_delivery_attempts a WHERE a.owner_id=j.owner_id AND a.report_id=j.report_id)) AS engineering_at,
       da.author_employee_id AS draft_lead,dj.updated_at AS draft_at,dj.title AS draft_title,
+      (SELECT max(l.published_at) FROM article_links l WHERE l.owner_id=t.owner_id AND l.draft_id=t.record_id) AS article_at,
       x.idea_id,x.employee_id AS exploration_lead,x.created_at AS exploration_at,
       (SELECT max(y.created_at) FROM idea_explorations y WHERE y.owner_id=x.owner_id AND y.idea_id=x.idea_id) AS latest_exploration_at
     FROM tickets t
@@ -41,7 +42,9 @@ export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, n
       if (row.engineering_state === null) return [];
       view = engineeringIssueStatus(String(row.engineering_state), row.engineering_wait == null ? null : String(row.engineering_wait)); lead = row.engineering_lead; at = row.engineering_at;
     } else if (kind === 'draft') {
-      view = draft; lead = row.draft_lead; at = draft?.publicationConfirmedAt ?? row.draft_at;
+      // A draft that went out is Done from when it was published or confirmed, which can be long after its last job update.
+      view = draft; lead = row.draft_lead;
+      at = Math.max(Number(draft?.publicationConfirmedAt ?? 0), Number(row.draft_at ?? 0), Number(row.article_at ?? 0)) || null;
     } else {
       // An idea's status belongs to its newest research; earlier research on it is finished.
       const idea = row.idea_id === null ? undefined : ideas.get(String(row.idea_id));
