@@ -446,6 +446,8 @@ test('finished work waits for the 老板 to look; only his own words close it or
   replies.push(async tool => { closed = await tool('close-work', id); return closed.out; });
   await secretary.answerNext();
   assert.equal(closed.code, 0, closed.out);
+  assert.match(closed.out, /工单 AA-00001 完成了（Done）/);
+  assert.match(closed.out, /提示：当前状态：In Review/);
   assert.equal(job().state, 'done');
   assert.equal(await secretary.relayNext(), false, 'closing is not relayed back to him');
 });

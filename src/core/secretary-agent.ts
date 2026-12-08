@@ -242,7 +242,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 找人：./perpetua team。秘书协调；研发工程师写代码；运营编辑写稿、审稿人独立核查、渠道运营选题与复盘；实验室研究员调查未知。
 - 开新单：./perpetua open 项目id --goal "要做的事" --new [工具]，默认在项目的 .worktrees/工单号 里开 worktree 和会话（从默认分支切分支），不是 Git 仓库的项目在主目录里排队做；收尾后没有未提交、未推送的改动就自动清理。同一工单的后续要求用 add。老板明确指定旧会话时用 --resume 工具:会话id，接着在旧目录做；旧会话属于另一张工单的工作区时，新单仍使用自己的工作区。老板明确指定主目录时才加 --main
 - 派给人用 --employee 员工id，整队接单用 --team 团队id。
-- 研发部工单状态：Backlog（先放着，不开工）→ Todo（排队，进来就开工）→ In Progress（在做）→ In Review（做完了，等他看）→ Done；另有 Blocked（缺东西做不下去）、Cancelled。Done 只由他定。
+- 研发部工单状态：Backlog（先放着，不开工）→ Todo（排队，进来就开工）→ In Progress（在做）→ In Review（做完了，等他看）→ Done；另有 Blocked（缺东西做不下去）、Cancelled。Done 只由他定；他说完成了，任何没收尾的状态都能直接 done 单号，不用先 start，也不要先劝他。
 - In Review：转达说明，问一句「没问题就算完成，还是接着改？」他说没问题用 done 单号；要改用 add 单号 --note "他的原话"，同一工单在原会话、原工作区接着做，做完再给他看。
 - Blocked：说清缺什么，向他要。他给了用 add 单号 --note "他给的"；他说算了用 done 或 cancel。
 - 追加：这张单还在做或排着时他又说了要求，或者已经 Done 他说还有问题，也用 add 单号 --note "他的原话"。在做的这一轮交回后在同一会话接着做；已 Done 的会重开。
@@ -1165,8 +1165,14 @@ export class SecretaryAgent {
         return started ? { ok: true, output: `工单 ${reportId} 开工了（Todo），第 ${started.attempt} 轮。` }
           : fail('这张工单现在不能开工：只有先放着（Backlog）的才行，用 tickets 看状态。');
       }
-      if (name === 'close-work') return this.config.delivery.close({ reportId }) ? { ok: true, output: '工单 ' + reportId + ' 完成了。' }
-        : fail('这张工单现在不能算完成：只有等他看或卡住的才行，用 tickets 看状态。');
+      if (name === 'close-work') {
+        // Information only: his word closes the ticket whatever state it is in.
+        const hints = this.config.delivery.closeHints({ reportId });
+        const note = text('note');
+        const closed = this.config.delivery.close({ reportId, ...(note ? { note } : {}) });
+        return closed ? { ok: true, output: `工单 ${reportId} 完成了（Done）。` + (hints.length ? '\n提示：' + hints.join('；') + '。' : '') }
+          : fail('这张工单现在不能算完成：可能已经收尾或取消了，用 tickets 看状态。');
+      }
       const note = text('note');
       if (!note) return fail('要接着做，--note 写上他的原话（卡住的就写他补上的东西）。');
       if (note.length > 4000) return fail('--note 超过 4000 字。');

@@ -611,27 +611,41 @@ export class EngineeringDelivery {
     const { reportId: given,attempt } = z.strictObject({ reportId:id,attempt:z.number().int().positive() }).parse(raw);
     const reportId = this.recordId(given);
     if (this.controllers.has(reportId)) return false;
-    const confirmed=this.governance.departmentTransaction(() => Boolean(this.db.prepare(`UPDATE engineering_delivery SET exit_confirmed=1,
+    const confirmed=this.governance.departmentTransaction(() => {
+      // Done may keep an execution whose worker was not registered (for example after a daemon restart).
+      // Confirming it settles the execution only; the ticket stays Done.
+      if (this.db.prepare(`UPDATE engineering_delivery SET exit_confirmed=1,retry_at=NULL,wait_reason=NULL
+        WHERE owner_id=? AND report_id=? AND attempt=? AND state='done' AND exit_confirmed=0`)
+        .run(this.owner,reportId,attempt).changes) {
+        this.db.prepare(`UPDATE engineering_delivery_attempts SET state='unknown',finished_at=coalesce(finished_at,?)
+          WHERE owner_id=? AND report_id=? AND attempt=? AND state IN ('running','interrupted')`).run(this.now(),this.owner,reportId,attempt);
+        return true;
+      }
+      return Boolean(this.db.prepare(`UPDATE engineering_delivery SET exit_confirmed=1,
         state=CASE WHEN cancel_requested_at IS NULL THEN 'interrupted' ELSE 'cancelled' END
-        WHERE owner_id=? AND report_id=? AND attempt=? AND state IN ('unknown_start','draining')`).run(this.owner,reportId,attempt).changes));
+        WHERE owner_id=? AND report_id=? AND attempt=? AND state IN ('unknown_start','draining')`).run(this.owner,reportId,attempt).changes);
+    });
     if (confirmed) {
       const job=this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?')
         .get(this.owner,reportId,attempt) as Job|undefined;
       if (job?.ticket_key && job.state === 'cancelled') this.timeline.record({ ticketKey: job.ticket_key, from: 'draining',
         to: 'cancelled', actor: 'owner', reason: '取消完成', reportId: job.report_id, attempt: job.attempt });
       if (job) this.reconcileStoppedSessions(job,true);
+      try { this.continueWithPendingNotes(reportId); } catch { /* the words stay pending */ }
     }
     return confirmed;
   }
 
   // The Owner looked at the work and says it is fine. Only his own words reach this (the secretary's close-work).
+  // He may have finished it outside Perpetua, so any open state may be closed, including Backlog, Todo and a run
+  // still in progress. A run still in flight is stopped; its finish() sees the ticket is already Done and leaves it.
   close(raw: unknown) {
-    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const { reportId: given, note } = z.strictObject({ reportId: id, note: z.string().trim().max(4000).optional() }).parse(raw);
     const reportId = this.recordId(given);
-    if (this.controllers.has(reportId)) return false;
-    return this.governance.departmentTransaction(() => {
+    const running = this.controllers.has(reportId);
+    const closed = this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
-        AND state IN ('in_review','blocked') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
+        AND state NOT IN ('done','cancelled') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
       if (!job) return false;
       const receipt = this.governance.reportFromDepartment(this.owner, { reportId: receiptId('closed', job), projectId: job.project_id,
         department: 'engineering', kind: 'result', factKey: 'delivery-' + job.report_id, causationId: job.report_id, urgency: 'digest',
@@ -640,11 +654,107 @@ export class EngineeringDelivery {
       // The account he looked at stays as the detail; the closing itself is not relayed back to him.
       // He says it is fine, so words still waiting for a next attempt are settled too.
       this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,pending_notes=NULL,
-        relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=?`).run(this.now(), this.now(), this.owner, reportId);
+        closed_by=NULL,relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=?`).run(this.now(), this.now(), this.owner, reportId);
       if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'done', actor: 'owner',
-        reason: '老板看过，完成。', reportId: job.report_id, attempt: job.attempt });
+        reason: note ? `老板说「${note}」，收尾。` : '老板看过，完成。', reportId: job.report_id, attempt: job.attempt });
       return true;
     });
+    // Its closing is committed first, so the attempt's own hand-back cannot put the ticket back into review.
+    if (closed && running) this.controllers.get(reportId)?.abort(new Error('老板已把工单标为完成'));
+    return closed;
+  }
+
+  /** What he may want to know before saying done: today's state, linked PRs and words still waiting. None of it
+   * blocks the closing; the secretary shows these as information, never as a reason to refuse. */
+  closeHints(raw: unknown) {
+    const { reportId: given } = z.strictObject({ reportId: id }).parse(raw);
+    const reportId = this.recordId(given);
+    const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
+      AND state NOT IN ('done','cancelled') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
+    if (!job) return [];
+    const view = engineeringIssueStatus(job.state, job.wait_reason);
+    const hints = ['当前状态：' + view.statusLabel + (view.statusNote ? '（' + view.statusNote + '）' : '')];
+    if (job.ticket_key) {
+      const pulls = this.pullRequests(job.ticket_key).filter(pull => pull.current);
+      const merged = pulls.filter(pull => pull.state === 'merged').map(pull => '#' + pull.number);
+      const open = pulls.filter(pull => pull.state === 'open').map(pull => '#' + pull.number);
+      const closed = pulls.filter(pull => pull.state === 'closed').map(pull => '#' + pull.number);
+      if (merged.length) hints.push('关联 PR ' + merged.join('、') + ' 已合并');
+      if (open.length) hints.push('关联 PR ' + open.join('、') + ' 还没合并');
+      if (closed.length) hints.push('关联 PR ' + closed.join('、') + ' 关了没合并');
+      if (!pulls.length) hints.push('还没关联 PR');
+      const pending = this.pendingNotes(job);
+      if (pending.length) hints.push(`还有 ${pending.length} 条追加要求没处理：${pending.at(-1)}`);
+      if (this.tickets.get(job.ticket_key)?.keepOpen) hints.push('你说过先别收尾；这次的 Done 会收掉它');
+    }
+    if (this.controllers.has(reportId)) hints.push(this.dshExecutionPending(job)
+      ? 'DSH 桌面回合可能还在跑；Done 只取消等待，需用 confirm-stopped ' + (job.ticket_key ?? job.report_id)
+        + ' --attempt ' + job.attempt + ' 核对退出'
+      : '这一轮还在跑，标 Done 会停掉它');
+    else if (['interrupted','awaiting_worker','unknown_start'].includes(job.state) && job.attempt_count > 0 && !job.exit_confirmed)
+      hints.push('重启后没登记的执行可能还在跑；Done 后用 confirm-stopped ' + (job.ticket_key ?? job.report_id)
+        + ' --attempt ' + job.attempt + ' 核对退出，确认前不清理工作区');
+    return hints;
+  }
+
+  /** A DSH Desktop turn whose native session is registered but whose backend stop is not confirmed. */
+  private dshExecutionPending(job: Job) {
+    const session = this.config.workspaces?.sessionForOperation(`engineering:${job.report_id}:${job.attempt_count}`);
+    return session?.backend === 'dsh' && Boolean(session.nativeSessionId);
+  }
+
+  /** Whether a recorded worker PID still exists; null when no PID was recorded. EPERM counts as alive. */
+  private workerAlive(pid: number | null) {
+    if (!pid) return null;
+    try { process.kill(pid, 0); return true; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? false : true; }
+  }
+
+  /** Done tickets whose execution was not registered in this process keep exit_confirmed=0. Once the recorded
+   * worker is demonstrably gone, settle the attempt and release its sessions; without a PID, confirmStopped stays
+   * the explicit way to reconcile it. */
+  private reconcileClosedExecutions() {
+    const rows = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND state='done'
+      AND attempt_count>0 AND exit_confirmed=0 AND cancel_requested_at IS NULL`).all(this.owner) as unknown as Job[];
+    for (const job of rows) {
+      if (this.controllers.has(job.report_id) || this.workerAlive(job.worker_pid) !== false) continue;
+      const settled = this.governance.departmentTransaction(() => {
+        const changed = this.db.prepare(`UPDATE engineering_delivery SET exit_confirmed=1,retry_at=NULL,wait_reason=NULL
+          WHERE owner_id=? AND report_id=? AND state='done' AND attempt_count=? AND exit_confirmed=0`)
+          .run(this.owner,job.report_id,job.attempt_count).changes;
+        if (!changed) return false;
+        this.db.prepare(`UPDATE engineering_delivery_attempts SET state='unknown',finished_at=coalesce(finished_at,?)
+          WHERE owner_id=? AND report_id=? AND attempt=? AND state IN ('running','interrupted')`)
+          .run(this.now(),this.owner,job.report_id,job.attempt_count);
+        return true;
+      });
+      if (settled) {
+        try { this.reconcileStoppedSessions(job,true); } catch { /* retry on the next check */ }
+        try { this.continueWithPendingNotes(job.report_id); } catch { /* the words stay pending */ }
+      }
+    }
+  }
+
+  /** An aborted invocation (Done, or Done followed by add) still ends its attempt: mark the attempt finished and,
+   * if the ticket is still the same Done attempt, confirm its exit so workspace migration and cleanup can go on.
+   * A ticket already requeued by a later add keeps exit_confirmed=0 for its next attempt. */
+  private settleAbortedExecution(job: Job) {
+    const row = this.db.prepare('SELECT state,attempt_count FROM engineering_delivery WHERE owner_id=? AND report_id=?')
+      .get(this.owner,job.report_id) as { state: string; attempt_count: number } | undefined;
+    if (!row || !['done','queued'].includes(String(row.state))) return;
+    // Aborting the HTTP request of a DSH Desktop turn does not stop the desktop worker. Keep its unknown session
+    // and exit_confirmed=0 until confirmStopped (or a later observation) proves the backend has stopped.
+    if (this.dshExecutionPending(job)) return;
+    this.governance.departmentTransaction(() => {
+      this.db.prepare(`UPDATE engineering_delivery_attempts SET state='unknown',finished_at=coalesce(finished_at,?)
+        WHERE owner_id=? AND report_id=? AND attempt=? AND state IN ('running','interrupted')`)
+        .run(this.now(),this.owner,job.report_id,job.attempt_count);
+      if (row.state === 'done' && Number(row.attempt_count) === job.attempt_count)
+        this.db.prepare(`UPDATE engineering_delivery SET exit_confirmed=1,retry_at=NULL,wait_reason=NULL
+          WHERE owner_id=? AND report_id=? AND attempt=? AND state='done' AND exit_confirmed=0`)
+          .run(this.owner,job.report_id,job.attempt_count);
+    });
+    try { this.reconcileStoppedSessions(job,true); } catch { /* keep the attempt settled; the registry is retried later */ }
   }
 
   // The Owner wants changes or adds to the work. Finished work (waiting for a look, blocked, or done and reopened) runs
@@ -661,7 +771,13 @@ export class EngineeringDelivery {
       const scope = parseScope(job.goal);
       const pending = this.pendingNotes(job);
       const finished = job.state === 'in_review' || job.state === 'blocked' || (job.state === 'done' && !scope.parentExplorationId);
-      if (finished && !this.controllers.has(reportId)) {
+      // Done can arrive while the aborted run is still winding down. His next add must reopen now, not wait in
+      // pending_notes that only In Review / Blocked would ever consume. next() starts it once the old run is gone.
+      // A Done ticket whose old worker is still unconfirmed (for example interrupted across a restart) keeps its
+      // execution identity instead: his words wait for confirmStopped, which then reopens it.
+      const closingRun = job.state === 'done' && this.controllers.has(reportId) && !this.dshExecutionPending(job);
+      const unconfirmedDone = job.state === 'done' && job.attempt_count > 0 && !job.exit_confirmed;
+      if (finished && (!this.controllers.has(reportId) || closingRun) && !(unconfirmedDone && !closingRun)) {
         const name = this.team.employee(job.employee_id!)?.name ?? '研发部';
         const result = this.requeue(job, [...pending, note].join('\n\n'),
           `${name}按老板的话${job.state === 'done' ? '重开' : '接着做'}「${scope.goal}」。`);
@@ -847,12 +963,24 @@ export class EngineeringDelivery {
   // Words the attempt already had in its prompt are settled; a blocked end keeps only the ones it never saw for his next say.
   private continueWithPendingNotes(reportId: string) {
     this.governance.departmentTransaction(() => {
-      const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND state IN ('in_review','blocked')
+      const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
+        AND (state IN ('in_review','blocked') OR (state='done' AND exit_confirmed=1))
         AND pending_notes IS NOT NULL AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
       if (!job) return;
       const used = this.db.prepare('SELECT owner_notes,state FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=? AND attempt=?')
         .get(this.owner, reportId, job.attempt_count);
       const remaining = this.pendingNotes(job).slice(this.pendingNotes({ pending_notes: (used?.owner_notes as string | null) ?? null }).length);
+      if (job.state === 'done') {
+        // Words sent after Done while its old execution was still unconfirmed: reopen only after that exit is
+        // confirmed, advancing the delivery generation exactly like an ordinary add after Done.
+        if (!remaining.length || parseScope(job.goal).parentExplorationId || this.controllers.has(reportId)) return;
+        const name = job.employee_id ? this.team.employee(job.employee_id)?.name ?? '研发部' : '研发部';
+        if (this.requeue(job, remaining.join('\n\n'), `${name}按老板的话重开「${parseScope(job.goal).goal}」。`, 'done')) {
+          this.setPendingNotes(reportId, []);
+          if (job.ticket_key) this.tickets.nextGeneration(job.ticket_key);
+        }
+        return;
+      }
       // Blocked after the agent had his words: they are not sent again with his next say; ones it never saw stay.
       if (job.state === 'blocked') {
         if (used && ['done', 'unknown'].includes(String(used.state))) this.setPendingNotes(reportId, remaining);
@@ -1187,6 +1315,8 @@ export class EngineeringDelivery {
    * project page, and is looked at again later. A reopened ticket creates it again at the same path. */
   async cleanupWorktrees(signal?: AbortSignal) {
     const now = this.now();
+    // A Done ticket may still hold the worker it could not stop; check before deciding its worktree is free.
+    this.reconcileClosedExecutions();
     if (now - this.worktreesCheckedAt < 60_000) return false;
     this.worktreesCheckedAt = now;
     const rows = this.db.prepare(`SELECT j.*,p.workspace AS root FROM engineering_delivery j
@@ -1206,6 +1336,12 @@ export class EngineeringDelivery {
   }
 
   private async cleanupWorktree(job: Job & { root: string }) {
+    // Done may keep a worker that was never registered in this process. Its worktree stays until that exit is
+    // confirmed by observation or by confirmStopped; removing it now could pull the directory out from under it.
+    if (job.state === 'done' && job.attempt_count > 0 && !job.exit_confirmed)
+      return this.db.prepare(`UPDATE engineering_delivery SET worktree_checked_at=?,worktree_kept=?
+        WHERE owner_id=? AND report_id=? AND worktree_removed_at IS NULL`)
+        .run(this.now(),'原 worker 还没确认退出',this.owner,job.report_id).changes > 0;
     // Another ticket resumed a session in this worktree, open or closed: it would come back to this very directory, and
     // only this ticket knows how to restore it.
     const shared = this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id<>?
@@ -1238,7 +1374,8 @@ export class EngineeringDelivery {
     if (this.controllers.size >= 2 || signal?.aborted) return false;
     // A crash can commit hand-back before the next attempt is queued. The pending words
     // are durable and must be consumed before this work can settle.
-    const handedBack = this.db.prepare(`SELECT report_id FROM engineering_delivery WHERE owner_id=? AND state='in_review'
+    const handedBack = this.db.prepare(`SELECT report_id FROM engineering_delivery WHERE owner_id=?
+      AND (state='in_review' OR (state='done' AND exit_confirmed=1))
       AND pending_notes IS NOT NULL AND cancel_requested_at IS NULL`).all(this.owner);
     for (const row of handedBack) {
       const reportId = String(row.report_id);
@@ -1246,6 +1383,9 @@ export class EngineeringDelivery {
         try { this.continueWithPendingNotes(reportId); } catch { /* Preserve the pending words for a later check. */ }
       }
     }
+    // A Done ticket closed from an unregistered worker had no controller to stop. Settle it as soon as the
+    // recorded worker is gone; until then confirmStopped stays its reconciliation entry.
+    this.reconcileClosedExecutions();
     const inFlight = [...this.active.values()];
     const query = `SELECT * FROM engineering_delivery WHERE owner_id=? AND (state IN ('queued','interrupted')
       OR (state IN ('awaiting_worker','awaiting_resource') AND retry_at<=?))`;
@@ -1471,7 +1611,10 @@ export class EngineeringDelivery {
       }
       await this.accept(job, scope, workspace, reply === undefined ? undefined : said ?? '');
     } catch (error) {
-      if (signal?.aborted) return true;
+      if (signal?.aborted) {
+        this.settleAbortedExecution(job);
+        return true;
+      }
       if (invoked && !processExited(error)) {
         const session = this.config.workspaces?.sessionForOperation(`engineering:${job.report_id}:${job.attempt_count}`);
         const running = this.db.prepare("SELECT worker_pid FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=? AND state='running'")
