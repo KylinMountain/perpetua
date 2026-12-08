@@ -1674,12 +1674,11 @@ test('backfill of a reopened ticket uses the revision time and the current attem
   assert.deepEqual([last.to, last.at], ['done', closedAt], 'the ticket ends Done at the second close');
 });
 
-function committedRepo(repo) {
+function committedRepo(repo, origin = join(repo, '..', 'origin.git')) {
   const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args],
     { encoding: 'utf8' }).trim();
   git(repo, 'add', '-A');
   git(repo, 'commit', '-qm', 'init');
-  const origin = join(repo, '..', 'origin.git');
   execFileSync('git', ['init', '-q', '--bare', origin]);
   git(repo, 'remote', 'add', 'origin', origin);
   git(repo, 'push', '-q', 'origin', 'HEAD');
@@ -1982,8 +1981,8 @@ test('tickets of different projects run side by side', async t => {
   const other = join(repo, '..', 'other');
   await mkdir(other);
   execFileSync('git', ['-C', other, 'init', '-q']);
-  await writeFile(join(other, 'value.mjs'), 'export default 0;');
-  committedRepo(other);
+  await writeFile(join(other, 'value.mjs'), 'export default 1;');
+  committedRepo(other, join(other, '..', 'other-origin.git'));
   g.command('owner', { version: 1, projectId: 'other', type: 'CreateProject', commandId: 'create-other', payload: { title: 'other', workspace: other } });
   state.storage.db.prepare("UPDATE projects SET state='active' WHERE id='other'").run();
   assert.equal((await delivery.dispatch({ projectId: 'demo', goal: '改 demo', session: { mode: 'new' } })).status, 'queued');
