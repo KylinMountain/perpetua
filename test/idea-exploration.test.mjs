@@ -868,7 +868,7 @@ test('reports waiting for a review before reviews were removed go straight to th
   // Replay the lab migration and all newer migrations on the reopened database.
   // Drop the columns and tables those later migrations added before replaying them.
   db.exec(`DROP TABLE engineering_settings; ALTER TABLE workspace_session_uses DROP COLUMN dsh_checkpoint;
-    DROP TABLE topic_round_requests; DROP TABLE topic_round_inputs; DROP TABLE operations_draft_inputs; DROP TABLE operations_owner_briefs;
+    DROP TABLE scheduled_topic_parse_failures; DROP TABLE topic_round_requests; DROP TABLE topic_round_inputs; DROP TABLE operations_draft_inputs; DROP TABLE operations_owner_briefs;
     ALTER TABLE engineering_delivery DROP COLUMN worktree_removed_at; ALTER TABLE engineering_delivery DROP COLUMN worktree_kept;
     ALTER TABLE engineering_delivery DROP COLUMN worktree_checked_at; ALTER TABLE engineering_delivery DROP COLUMN worktree_branch; ALTER TABLE engineering_delivery DROP COLUMN worktree_head;
     ALTER TABLE tickets DROP COLUMN generation_started_at; DROP TABLE ticket_pull_requests; ALTER TABLE engineering_delivery DROP COLUMN closed_by;
