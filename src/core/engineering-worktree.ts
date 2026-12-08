@@ -89,9 +89,14 @@ async function addWorktree(root: string, path: string, base: string, branch?: st
   const unmerged = async (ref: string | undefined) => Boolean(ref) && await hasRef(root, ref!) && !await holds(root, base, ref!);
   if (!branch) return git(root, ['worktree','add','--detach',path,await unmerged(head) ? head! : base]);
   const source = await ticketBranchSource(root, branch);
-  if (source === branch && await unmerged(branch)) return git(root, ['worktree','add',path,branch]);
-  if (source && source !== branch && await unmerged(source)) return git(root, ['worktree','add','-b',branch,path,source]);
-  return git(root, ['worktree','add','-B',branch,path,await unmerged(head) ? head! : base]);
+  const delivered = await unmerged(head);
+  // A branch is the place to continue only when it has what was delivered; an older copy of it (pushed before the
+  // later commits went elsewhere) gives way to the recorded commit.
+  const usable = source && await unmerged(source) && (!delivered
+    || await git(root, ['merge-base','--is-ancestor',head!,source]).then(() => true, () => false));
+  if (usable && source === branch) return git(root, ['worktree','add',path,branch]);
+  if (usable) return git(root, ['worktree','add','-b',branch,path,source!]);
+  return git(root, ['worktree','add','-B',branch,path,delivered ? head! : base]);
 }
 
 export async function prepareTicketWorkspace(root: string, key: string, base: string, allowCreate: boolean, branch?: string,

@@ -1206,9 +1206,10 @@ export class EngineeringDelivery {
   }
 
   private async cleanupWorktree(job: Job & { root: string }) {
-    // Another open ticket may have resumed a session in this worktree.
+    // Another ticket resumed a session in this worktree, open or closed: it would come back to this very directory, and
+    // only this ticket knows how to restore it.
     const shared = this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id<>?
-      AND state NOT IN ('done','cancelled') AND (worktree=? OR json_extract(goal,'$.checkout')=?)`)
+      AND (json_extract(goal,'$.checkout')=? OR (worktree=? AND state NOT IN ('done','cancelled')))`)
       .get(this.owner, job.report_id, job.worktree, job.worktree);
     // 编辑部 hashes the delivered files again before writing, reviewing and publishing an article about them.
     const editorial = Boolean(parseScope(job.goal).editorial) || Boolean(this.db.prepare(
@@ -1216,7 +1217,7 @@ export class EngineeringDelivery {
     const closed = () => Boolean(this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=?
       AND state IN ('done','cancelled')`).get(this.owner, job.report_id));
     let result: { removed: boolean; reason?: string; branch?: string; head?: string };
-    if (shared) result = { removed: false, reason: '另一张单还在用' };
+    if (shared) result = { removed: false, reason: '另一张单也在用' };
     else if (editorial) result = { removed: false, reason: '编辑部写稿还要用这份改动' };
     else {
       try {

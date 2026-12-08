@@ -1703,3 +1703,52 @@ test('kept worktrees take turns with newly closed tickets instead of filling eve
   assert.equal(await delivery.cleanupWorktrees(), true);
   assert.ok(job(state.storage, tickets[20].reportId).worktree_removed_at, 'the never-checked ticket goes first');
 });
+
+test('a reopen restores the delivered commit when origin only has an older copy of the branch', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  const git = committedRepo(repo);
+  const fork = join(repo, '..', 'fork.git');
+  execFileSync('git', ['init', '-q', '--bare', fork]);
+  git(repo, 'remote', 'add', 'fork', fork);
+  const work = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  state.agent = async workspace => {
+    await writeFile(join(workspace, 'notes.md'), 'first');
+    git(workspace, 'add', '-A');
+    git(workspace, 'commit', '-qm', 'first');
+    git(workspace, 'push', '-q', 'origin', 'HEAD');
+    await writeFile(join(workspace, 'notes.md'), 'latest');
+    git(workspace, 'commit', '-qam', 'latest');
+    git(workspace, 'push', '-q', 'fork', 'HEAD');
+    return '最新的在 fork。';
+  };
+  assert.equal(await delivery.next(), true);
+  assert.ok(delivery.close({ reportId: work.reportId }));
+  state.at += 61_000;
+  assert.equal(await delivery.cleanupWorktrees(), true);
+  assert.ok(job(state.storage, work.reportId).worktree_removed_at);
+
+  delivery.revise({ reportId: work.reportId, note: '再改一点' });
+  let seen;
+  state.agent = async workspace => { seen = await readFile(join(workspace, 'notes.md'), 'utf8').catch(() => 'missing'); return '改好了。'; };
+  assert.equal(await delivery.next(), true);
+  assert.equal(seen, 'latest');
+});
+
+test('a worktree another ticket resumed in is kept even after both tickets close', async t => {
+  const { repo, state, delivery } = await fixture(t);
+  committedRepo(repo);
+  const first = await delivery.dispatch({ projectId: 'demo', goal: 'Add notes', session: { mode: 'new', tool: 'codex' } });
+  state.agent = async () => '做好了。';
+  assert.equal(await delivery.next(), true);
+  const tree = job(state.storage, first.reportId).worktree;
+  const second = await delivery.dispatch({ projectId: 'demo', goal: '接着改', session: { mode: 'new' }, backlog: true });
+  const db = state.storage.db;
+  const goal = JSON.parse(job(state.storage, second.reportId).goal);
+  db.prepare("UPDATE engineering_delivery SET goal=?,state='done' WHERE report_id=?")
+    .run(JSON.stringify({ ...goal, checkout: tree }), second.reportId);
+  db.prepare("UPDATE engineering_delivery SET state='done' WHERE report_id=?").run(first.reportId);
+  state.at += 61_000;
+  assert.equal(await delivery.cleanupWorktrees(), true);
+  assert.equal(job(state.storage, first.reportId).worktree_kept, '另一张单也在用');
+  assert.ok(existsSync(tree));
+});
