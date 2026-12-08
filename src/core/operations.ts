@@ -83,6 +83,7 @@ const topicWindowMs = 24 * 60 * 60_000;
 const reviewTimeoutMs = 30 * 60_000;
 const writerTimeoutMs = 60 * 60_000;
 const scheduledRetryMs = 10 * 60_000;
+const scheduledParseAttemptLimit = 3;
 const checkIntervalMs = 5_000;
 // How long a topic round that could not run (no agent, department busy) waits before the daemon tries it again.
 const retryRequestMs = 60_000;
@@ -1425,6 +1426,15 @@ export class Operations {
       let actionId:string|undefined;
       const taskRef = 'topics:' + projectId + ':' + batch;
       let text: string | undefined;
+      let attempted: { inputKey: string; attempt: number } | undefined;
+      const parseFailures = scheduledBatch ? this.db.prepare(`SELECT count(*) AS n,max(failed_at) AS last
+        FROM scheduled_topic_parse_failures WHERE owner_id=? AND project_id=? AND day=?`)
+        .get(this.ownerId, projectId, when) : undefined;
+      if (Number(parseFailures?.n ?? 0) >= scheduledParseAttemptLimit)
+        return { status: 'unparsed' as const, day: when, taskRef, items: items.length, reason: 'scheduled_attempt_limit' };
+      if (parseFailures?.last != null && startedAt < Number(parseFailures.last) + scheduledRetryMs)
+        return { status: 'unavailable' as const, day: when, taskRef, reason: 'scheduled_retry_cooldown',
+          retryAt: Number(parseFailures.last) + scheduledRetryMs };
       try {
         const current = this.channelOperator(projectId, employee.id, agent.kind);
         if (!current || (current.runtime && current.runtime !== agent.kind)) throw new ContentSessionBlocked('channel_operator_unavailable');
@@ -1432,7 +1442,10 @@ export class Operations {
         const material = { projectId, day: when, employee: current, sources: items.map(item => ({ ...item,
           kind: item.text ? 'provided_excerpt' : 'external_reference', collectedAt: item.occurredAt })), reviews };
         const inputKey = contentDigest(material).slice(0, 16);
-        let attempt = 1;
+        const lastInvalid = scheduledBatch ? this.db.prepare(`SELECT max(attempt) AS attempt
+          FROM scheduled_topic_parse_failures WHERE owner_id=? AND project_id=? AND day=? AND input_key=?`)
+          .get(this.ownerId, projectId, when, inputKey) : undefined;
+        let attempt = Number(lastInvalid?.attempt ?? 0) + 1;
         const operationKey = (n: number) => 'operations-topics:' + projectId + ':' + batch + ':' + inputKey + ':' + n;
         // A cancelled turn can leave a terminal receipt. It cannot be replayed as a successful read.
         for (;;) {
@@ -1442,6 +1455,7 @@ export class Operations {
           attempt++;
         }
         const operationId = operationKey(attempt);
+        attempted = { inputKey, attempt };
         if (needsNativeCall(this.config.workspaces, taskRef, operationId)) await this.config.checkQuota?.(agent.kind);
         const scope = { operationId, projectId, employeeId: current.id, taskRef };
         const relativePath = 'topics/' + batch + '/' + inputKey + '-' + attempt;
@@ -1472,9 +1486,18 @@ export class Operations {
       signal?.throwIfAborted();
       const parsed = text === undefined ? undefined : parseTopics(text, items);
       if (!parsed) {
-        const blocked = this.report(projectId, { factKey, causationId: 'topic-round-' + batch, kind: 'blocked', urgency: 'digest',
-          summary: `公众号选题 · ${when}：${failure || '选题 agent 没有给出可用结果'}，本轮的 ${items.length} 条记录还没出选题。`, evidenceRefs: [] });
-        return { status: 'unparsed' as const, day: when, taskRef, items: items.length, report: blocked };
+        return this.governance.departmentTransaction(() => {
+          // A returned string was saved as a completed receipt; never misclassify an unknown execution
+          // as a validation failure or bypass its normal reconciliation.
+          const knownInvalid = scheduledBatch && text !== undefined && attempted;
+          if (knownInvalid) this.db.prepare(`INSERT OR IGNORE INTO scheduled_topic_parse_failures
+            (owner_id,project_id,day,input_key,attempt,failed_at) VALUES (?,?,?,?,?,?)`)
+            .run(this.ownerId, projectId, when, knownInvalid.inputKey, knownInvalid.attempt, this.now());
+          const exhausted = Boolean(knownInvalid) && Number(parseFailures?.n ?? 0) + 1 >= scheduledParseAttemptLimit;
+          const blocked = this.report(projectId, { factKey, causationId: 'topic-round-' + batch, kind: 'blocked', urgency: 'digest',
+            summary: `公众号选题 · ${when}：${failure || '选题 agent 没有给出可用结果'}，本轮的 ${items.length} 条记录还没出选题。${exhausted ? '今日定时轮已达重试上限，原收录仍在，可另开手动选题。' : ''}`, evidenceRefs: [] });
+          return { status: 'unparsed' as const, day: when, taskRef, items: items.length, report: blocked };
+        });
       }
       const urls = new Map(items.map(item => [item.ref, item.url]));
       const titles = new Map(items.map(item => [item.ref, (item.title || item.url).slice(0, 40)]));

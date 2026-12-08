@@ -1892,6 +1892,15 @@ const migrations = [
   `
   ALTER TABLE engineering_settings ADD COLUMN max_running INTEGER NOT NULL DEFAULT 2 CHECK(max_running BETWEEN 1 AND 8);
   `,
+  // A provider can finish successfully while returning text the scheduled topic round cannot use.
+  `
+  CREATE TABLE scheduled_topic_parse_failures (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, day TEXT NOT NULL,
+    input_key TEXT NOT NULL, attempt INTEGER NOT NULL CHECK(attempt > 0), failed_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,project_id,day,input_key,attempt),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {
