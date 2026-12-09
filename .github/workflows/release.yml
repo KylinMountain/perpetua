@@ -84,8 +84,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/packages"
-          find desktop/src-tauri/target -path '*/release/bundle/*' -type f \( -name '*.msi' \
-            -o -name '*-setup.exe' -o -name '*.deb' -o -name '*.AppImage' \) -exec cp {} "$RUNNER_TEMP/packages/" \;
+          # Tauri stages linuxdeploy's own AppImages beside the output. Only collect Perpetua installers.
+          find desktop/src-tauri/target -path '*/release/bundle/*' -type f \( -name 'Perpetua_*.msi' \
+            -o -name 'Perpetua_*-setup.exe' -o -name 'Perpetua_*.deb' -o -name 'Perpetua_*.AppImage' \) -exec cp {} "$RUNNER_TEMP/packages/" \;
           ls -l "$RUNNER_TEMP/packages"
           test -n "$(ls -A "$RUNNER_TEMP/packages")"
       - uses: actions/upload-artifact@v4
@@ -113,10 +114,10 @@ jobs:
               return 1
             }
           }
-          require_package packages-macos-15 -name '*.dmg'
-          require_package packages-windows-latest -name '*.msi' -o -name '*-setup.exe'
-          require_package packages-ubuntu-24.04 -name '*.deb'
-          require_package packages-ubuntu-24.04 -name '*.AppImage'
+          require_package packages-macos-15 -name 'Perpetua_*.dmg'
+          require_package packages-windows-latest -name 'Perpetua_*.msi' -o -name 'Perpetua_*-setup.exe'
+          require_package packages-ubuntu-24.04 -name 'Perpetua_*.deb'
+          require_package packages-ubuntu-24.04 -name 'Perpetua_*.AppImage'
           find packages -type f -print
       - uses: actions/upload-artifact@v4
         with:
@@ -140,7 +141,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s globstar nullglob
-          files=(packages/**/*.dmg packages/**/*.msi packages/**/*-setup.exe packages/**/*.deb packages/**/*.AppImage)
+          files=(packages/**/Perpetua_*.dmg packages/**/Perpetua_*.msi packages/**/Perpetua_*-setup.exe packages/**/Perpetua_*.deb packages/**/Perpetua_*.AppImage)
           test "${#files[@]}" -ge 4
           gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Perpetua $GITHUB_REF_NAME" --generate-notes

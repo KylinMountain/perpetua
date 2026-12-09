@@ -13,6 +13,7 @@ import { EngineeringDelivery, engineeringScope, runDeliveryAgent, agentStatus, i
 import { EngineeringPatrol } from '../dist/core/engineering.js';
 import { departmentCall, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { engineeringSettings, setEngineeringSettings } from '../dist/core/engineering-settings.js';
+import { historicalDatabase, historicalMigrations } from './helpers/historical-storage.mjs';
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'perpetua-delivery-'));
@@ -2169,15 +2170,15 @@ test('a database whose engineering settings already have max_running still opens
   const root = await mkdtemp(join(tmpdir(), 'perpetua-settings-migration-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const path = join(root, 'employee.sqlite');
-  let storage = await Storage.open(path);
-  const last = Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v);
-  // An early preview created the table with the column in place and never ran the separate ALTER.
-  // Roll back to just before the max_running migration: the two after it drop manifests and add pruned_at.
-  storage.db.exec(`DELETE FROM schema_migrations WHERE version>=${last - 2}; ALTER TABLE workspace_artifacts DROP COLUMN pruned_at; DROP TABLE engineering_settings;
-    CREATE TABLE engineering_settings (owner_id TEXT PRIMARY KEY, parallel_worktrees INTEGER NOT NULL CHECK(parallel_worktrees IN (0,1)),
-      max_running INTEGER NOT NULL DEFAULT 2 CHECK(max_running BETWEEN 1 AND 8), updated_at INTEGER NOT NULL) STRICT;`);
-  storage.close();
-  storage = await Storage.open(path);
+  const migrations = await historicalMigrations();
+  const last = migrations.length;
+  const columnVersion = migrations.findIndex(sql => sql.includes('ADD COLUMN max_running')) + 1;
+  assert.ok(columnVersion > 1);
+  // Build the actual historical prefix, not the current schema with only its last ledger row deleted.
+  const preview = await historicalDatabase(path, columnVersion - 1);
+  preview.exec('ALTER TABLE engineering_settings ADD COLUMN max_running INTEGER NOT NULL DEFAULT 2 CHECK(max_running BETWEEN 1 AND 8)');
+  preview.close();
+  const storage = await Storage.open(path);
   t.after(() => storage.close());
   assert.equal(Number(storage.db.prepare('SELECT max(version) AS v FROM schema_migrations').get().v), last);
   setEngineeringSettings(storage.db, 'owner', { maxRunning: 3 });

@@ -1902,6 +1902,22 @@ const migrations = [
   `
   ALTER TABLE workspace_artifacts ADD COLUMN pruned_at INTEGER;
   `,
+  // Direct draft creation keeps its receipt in the same commit as the brief and queued writer.
+  `
+  ALTER TABLE operations_owner_briefs ADD COLUMN operation_id TEXT;
+  ALTER TABLE operations_owner_briefs ADD COLUMN request_digest TEXT;
+  CREATE UNIQUE INDEX operations_owner_briefs_operation ON operations_owner_briefs(owner_id,operation_id)
+    WHERE operation_id IS NOT NULL;
+  `,
+  // A provider can finish successfully while returning text the scheduled topic round cannot use.
+  `
+  CREATE TABLE scheduled_topic_parse_failures (
+    owner_id TEXT NOT NULL, project_id TEXT NOT NULL, day TEXT NOT NULL,
+    input_key TEXT NOT NULL, attempt INTEGER NOT NULL CHECK(attempt > 0), failed_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,project_id,day,input_key,attempt),
+    FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {
