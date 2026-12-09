@@ -2435,9 +2435,12 @@ function renderBoard() {
     && (!boardState.department || card.department === boardState.department));
   board.replaceChildren(...boardColumns.map(([status, label]) => {
     const column = node('section', undefined, 'board-column ' + status);
-    const inColumn = shown.filter(card => status === 'done' ? card.status === 'done' || card.status === 'cancelled' : card.status === status);
-    const head = node('h2'); head.append(label, node('span', String(inColumn.length), 'board-column-count'));
-    column.append(head, ...(inColumn.length ? inColumn.map(card => boardCard(card)) : [node('p', '—', 'board-empty')]));
+    const donePreview = status === 'done';
+    const inColumn = shown.filter(card => donePreview ? closedTicket(card) : card.status === status);
+    const head = node('h2');
+    head.append(label, node('span', (donePreview ? '全局近期预览 · ' : '') + inColumn.length, 'board-column-count'));
+    const empty = donePreview ? '全局近期预览中没有匹配项，可在「查看历史」查询全部记录。' : '—';
+    column.append(head, ...(inColumn.length ? inColumn.map(card => boardCard(card)) : [node('p', empty, 'board-empty')]));
     return column;
   }));
 }
@@ -2500,7 +2503,17 @@ function renderTicketHistory() {
   const summary = byId('history-summary');
   summary.textContent = state.loading ? '正在读取历史…' : state.error ? '读取历史失败，请重试筛选或翻页。'
     : state.cards?.length ? '第 ' + (state.page + 1) + ' 页 · ' + state.cards.length + ' 条' : '没有符合条件的工单。';
-  byId('history-cards').replaceChildren(...(state.cards ?? []).map(card => boardCard(card, choices.get(card.projectId) ?? card.projectId)));
+  const historyCards = byId('history-cards');
+  const cards = state.cards ?? [];
+  const projectTitle = card => choices.get(card.projectId) ?? card.projectId;
+  const employeeNames = new Map((snapshot.team?.employees ?? []).map(person => [person.id, person.name]));
+  // A timer/focus refresh can redraw the shell without changing this page. Keep the focused link in
+  // the DOM unless the cards, their order, or displayed project/employee names actually changed.
+  const contentKey = JSON.stringify(cards.map(card => [card, projectTitle(card), employeeNames.get(card.leadEmployeeId)]));
+  if (historyCards.contentKey !== contentKey) {
+    historyCards.replaceChildren(...cards.map(card => boardCard(card, projectTitle(card))));
+    historyCards.contentKey = contentKey;
+  }
   byId('history-prev').disabled = state.loading || state.page === 0;
   byId('history-next').disabled = state.loading || !state.cursors[state.page + 1];
   if (!state.loading && state.cards === null && !state.error) void loadTicketHistory(state, 0);
