@@ -231,19 +231,25 @@ test('a stopped secretary reply reports exact committed Lab decisions after rest
   const version=governance.status('owner').find(p=>p.id==='alpha').version;
   assert.equal(governance.command('owner',{version:1,commandId:'lab-handover',projectId:'alpha',expectedVersion:version,
     type:'RecordProjectDirective',payload:{kind:'handover',payload:{department:'lab'}}}).verdict,'allow');
-  const start=(id)=>{
+  for(const [index,command] of [
+    {type:'CreateProject',payload:{title:'Beta project',workspace:context.root}},
+    {type:'ActivateCharter',expectedVersion:1,payload:{purpose:'Scoped Lab integration.',reportIntervalMs:60_000}},
+    {type:'RecordProjectDirective',expectedVersion:2,payload:{kind:'handover',payload:{department:'lab'}}},
+  ].entries()) assert.equal(governance.command('owner',{version:1,commandId:'beta-fixture-'+index,projectId:'beta',...command}).verdict,'allow');
+  const start=(id,projectId='alpha')=>{
     const capture=lab.capture('owner',{ideaId:id,text:'Fixture '+id,messageId:id});
     assert.equal(capture.status,'captured');
-    const result=lab.start('owner',{requestId:'start-'+id,ideaId:id,expectedVersion:capture.version,projectId:'alpha',
+    const result=lab.start('owner',{requestId:'start-'+id,ideaId:id,expectedVersion:capture.version,projectId,
       question:'Question '+id,criteria:'Check one fixture.'});
     assert.equal(result.status,'accepted',result.reason);
     assert.match(result.ticketKey,/^[A-Z]+-\d{5}$/);
     return result.ticketKey;
   };
-  const prior=start('earlier'),a=start('first'),b=start('second'),pending=start('unconfirmed');
+  const prior=start('earlier'),a=start('first'),b=start('second'),pending=start('unconfirmed','beta');
+  const pendingPrefix=pending.split('-')[0];
   const run=promisify(execFile);
-  const close=(workspace,id)=>run(join(workspace,'perpetua'),['idea-decide',id,'--spec',
-    JSON.stringify({expectedVersion:lab.detail('owner',id).version,action:'discard',reason:'Owner asked to close the fixture.'})],
+  const close=(workspace,id,action='discard')=>run(join(workspace,'perpetua'),['idea-decide',id,'--spec',
+    JSON.stringify({expectedVersion:lab.detail('owner',id).version,action,...(action==='park'?{reviewAt:clock.value+1}:{}),reason:'Owner asked to close the fixture.'})],
     {cwd:workspace,encoding:'utf8'});
   context.setAgent({kind:'dsh',bin:'unused-dsh'});
   secretary.say('关闭 '+prior,'earlier-message');
@@ -257,7 +263,7 @@ test('a stopped secretary reply reports exact committed Lab decisions after rest
       AND json_extract(json_extract(NEW.response,'$.output'),'$.ideaId')='second'
     BEGIN SELECT RAISE(ABORT,'fixture lost acknowledgement'); END`);
   secretary.say('关闭 '+a+' 和 '+b,'two-closings');
-  secretary.say('另外关闭 '+pending,'remaining-closing');
+  secretary.say('另外关闭 '+pendingPrefix,'remaining-closing');
   context.setResponder(async ({workspace})=>{
     await close(workspace,'first');
     await assert.rejects(close(workspace,'second'),/fixture lost acknowledgement/);
@@ -293,6 +299,31 @@ test('a stopped secretary reply reports exact committed Lab decisions after rest
   assert.match(fallback.reply,new RegExp(pending+' 的操作，结果未能确认'));
   assert.doesNotMatch(fallback.reply,/不能复述|核对原会话|已关闭/);
   assert.equal(calls.length,3,'an empty recovery also does not start another invocation');
+  const paused=start('later-resumed'), exact=start('still-closed');
+  const other=start('ambiguous-prefix','beta');
+  assert.notEqual(pending,other);
+  resumed.say('先暂放 '+paused+'，另关闭 '+exact+' 和 '+pendingPrefix,'changed-after-commit');
+  context.setResponder(async ({workspace})=>{
+    await close(workspace,'later-resumed','park');
+    await close(workspace,'still-closed');
+    throw new Error('no final response after park');
+  });
+  assert.equal(await resumed.answerNext(),false);
+  assert.equal(lab.detail('owner','later-resumed').state,'parked');
+  clock.value+=20_000;
+  const parked=lab.detail('owner','later-resumed');
+  const later=lab.decide('owner',{ideaId:parked.id,expectedVersion:parked.version,action:'resume',
+    decisionId:'independent-later-resume',reason:'The owner resumed the work separately.'});
+  assert.equal(later.status,'decided');
+  assert.equal(lab.detail('owner','later-resumed').state,'triaged');
+  assert.equal(await resumed.answerNext(),true);
+  const changed=resumed.messages(1,'changed-after-commit')[0].reply;
+  assert.match(changed,/想法「Fixture later-resumed」 本轮曾暂放，现在已恢复/);
+  assert.match(changed,new RegExp(exact+' 已关闭'));
+  assert.match(changed,new RegExp('没确认 '+pendingPrefix+' 具体指哪张工单'));
+  assert.doesNotMatch(changed,new RegExp(pending+'|'+other));
+  assert.equal(calls.length,4,'no additional model turn during either recovery');
+
   const finalA=start('final-first'),finalB=start('final-second');
   resumed.say('关闭 '+finalA+' 和 '+finalB,'all-confirmed');
   context.setResponder(async ({workspace})=>{
@@ -305,7 +336,7 @@ test('a stopped secretary reply reports exact committed Lab decisions after rest
   assert.equal(await resumed.answerNext(),true);
   assert.equal(resumed.messages(1,'all-confirmed')[0].reply,
     '已核实：'+finalA+' 已关闭；'+finalB+' 已关闭。这轮没有重跑。');
-  assert.equal(calls.length,4);
+  assert.equal(calls.length,5);
 });
 
 test('reassignment reconciles the original secretary and checks its own process record',async t=>{

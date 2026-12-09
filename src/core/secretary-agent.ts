@@ -2207,7 +2207,8 @@ export class SecretaryAgent {
     if (batch[0]?.origin !== 'owner') return '这次部门汇报没能生成完整答复，没有自动重跑。';
     // The recovered roster is authoritative. A durable domain decision and the matching tool operation
     // can both survive loss of the assistant reply (and even loss of the tool's response).
-    const receipts = this.db.prepare(`SELECT r.operation_id,d.action,json_extract(d.result,'$.state') AS idea_state,i.text AS idea_title,
+    const receipts = this.db.prepare(`SELECT r.operation_id,d.action,json_extract(d.result,'$.state') AS idea_state,i.state AS current_idea_state,
+      current_decision.action AS current_idea_action,i.text AS idea_title,
       (SELECT CASE WHEN count(*)=1 THEN min(t.key) END
         FROM idea_explorations x JOIN tickets t
           ON t.owner_id=x.owner_id AND t.project_id=x.project_id AND t.record_id=x.id AND t.record_kind='exploration'
@@ -2217,6 +2218,8 @@ export class SecretaryAgent {
       LEFT JOIN idea_decisions d ON d.owner_id=r.owner_id AND d.id=r.operation_id
         AND json_extract(d.result,'$.status')='decided'
       LEFT JOIN ideas i ON i.owner_id=d.owner_id AND i.id=d.idea_id
+      LEFT JOIN idea_decisions current_decision
+        ON current_decision.owner_id=i.owner_id AND current_decision.idea_id=i.id AND current_decision.id=i.decision_id
       WHERE m.owner_id=? AND m.operation_id=? AND m.origin='owner'
       ORDER BY r.created_at,r.rowid`).all(this.ownerId,operationId);
     const tickets=new TicketIndex(this.db,this.ownerId);
@@ -2225,11 +2228,17 @@ export class SecretaryAgent {
     const labels: Record<string,[string,string]> = {
       discard:['discarded','已关闭'],park:['parked','已暂放'],resume:['triaged','已恢复'],convert:['converted','已转成项目'],
     };
+    const currentLabels: Record<string,string> = { captured:'已记录',triaged:'待研究',proposed:'已有结论，等你定',
+      parked:'已暂放',discarded:'已关闭',converted:'已转成项目' };
     for (const row of receipts) {
       const label = Object.hasOwn(labels,String(row.action)) ? labels[String(row.action)] : undefined;
       if (label && row.idea_state===label[0] && typeof row.idea_title==='string') {
         const title=row.idea_title.replace(/\s+/g,' ').trim().slice(0,72);
-        confirmed.push((row.ticket_key ?? `想法「${title}」`)+' '+label[1]);
+        const current = String(row.current_idea_state);
+        const currentLabel = current==='triaged' && row.current_idea_action==='resume' ? '已恢复'
+          : Object.hasOwn(currentLabels,current) ? currentLabels[current] : '状态已变，以工作台为准';
+        const status = row.idea_state===row.current_idea_state ? label[1] : '本轮曾'+label[1].slice(1)+'，现在'+currentLabel;
+        confirmed.push((row.ticket_key ?? `想法「${title}」`)+' '+status);
         if (typeof row.ticket_key==='string') confirmedTickets.add(row.ticket_key);
         continue;
       }
@@ -2240,17 +2249,33 @@ export class SecretaryAgent {
         confirmedTickets.add(fact.ticketKey);
       }
     }
-    // Only echo known ticket references, not the message text (which may contain private material).
-    const mentioned=[...new Set(batch.flatMap(item=>item.text.match(/\b[A-Z]{2,5}-\d{5,}\b/gi) ?? [])
-      .map(key=>key.toUpperCase()))].slice(0,8).filter(key=>tickets.get(key));
+    // Resolve identifier mentions only for explaining uncertainty. These reads never authorize an action.
+    const byPrefix=this.db.prepare(`SELECT t.key FROM project_ticket_prefixes p JOIN tickets t
+      ON t.owner_id=p.owner_id AND t.project_id=p.project_id
+      WHERE p.owner_id=? AND p.prefix=? ORDER BY t.seq LIMIT 2`);
+    const mentioned=new Set<string>(), ambiguous=new Set<string>();
+    const tokens=new Set(batch.flatMap(item=>item.text.match(/\b[A-Z]{2,5}-\d{5,}\b|\b[A-Z]{2,5}\b(?!-)/gi) ?? []));
+    for (const token of tokens) {
+      if (mentioned.size+ambiguous.size>=8) break;
+      const key=token.toUpperCase();
+      if (key.includes('-')) {
+        if (tickets.get(key)) mentioned.add(key);
+      } else if (token===key) { // Bare aliases must look like the actual ticket prefix, not ordinary prose.
+        const rows=byPrefix.all(this.ownerId,key);
+        if (rows.length===1) mentioned.add(String(rows[0]!.key));
+        else if (rows.length>1) ambiguous.add(key);
+      }
+    }
+    const refs=[...mentioned,...ambiguous];
     if (confirmed.length) {
       const extra=confirmed.length>8 ? `，另有 ${confirmed.length-8} 项已确认` : '';
-      const unresolved=mentioned.filter(key=>!confirmedTickets.has(key));
-      const uncertainty=unresolved.length ? unresolved.join('、')+' 的操作未确认。'
-        : confirmed.length<receipts.length ? '另有操作的结果未确认。' : '';
+      const unresolved=[...mentioned].filter(key=>!confirmedTickets.has(key));
+      const unspecified=ambiguous.size ? '没确认 '+[...ambiguous].join('、')+' 具体指哪张工单。' : '';
+      const uncertainty=(unresolved.length ? unresolved.join('、')+' 的操作未确认。'
+        : !ambiguous.size && confirmed.length<receipts.length ? '另有操作的结果未确认。' : '')+unspecified;
       return '已核实：'+confirmed.slice(0,8).join('；')+extra+'。'+uncertainty+'这轮没有重跑。';
     }
-    const what=mentioned.length ? mentioned.join('、')+' 的操作' : batch.length>1 ? `你刚才那 ${batch.length} 条消息` : '你刚才这条消息';
+    const what=refs.length ? refs.join('、')+' 的操作' : batch.length>1 ? `你刚才那 ${batch.length} 条消息` : '你刚才这条消息';
     return what+'，结果未能确认。这轮没有重跑，以免重复办事。';
   }
 
