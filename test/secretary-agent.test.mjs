@@ -278,12 +278,12 @@ test('selecting an archived page uses the shown order, not guessed references, a
     const page=JSON.parse(result.out);
     assert.deepEqual(page.materials.map(item=>item.ref),['s2','s1']);
     next=page.materials[0].ref;
-    return '模型打算乱序显示，但用户实际看到系统清单。';
+    return '这批是工单相关的收录。';
   });
   await secretary.answerNext();
   const first=secretary.messages().at(-1).reply;
   assert.match(first,/1\. 工单系统里的派单/);
-  assert.doesNotMatch(first,/乱序/);
+  assert.match(first,/这批是工单相关的收录。/);
   assert.match(await readFile(join(workspace,'AGENTS.md'),'utf8'),/不限日期、不限是否用过/);
   assert.deepEqual(writes(),[]);
 
@@ -331,6 +331,23 @@ test('selecting an archived page uses the shown order, not guessed references, a
   assert.equal(writes().length,2);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM topic_round_requests').get().n,0);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM project_directives').get().n,0);
+});
+
+test('a material list does not replace a separate answer in the same message', async t => {
+  let operations;
+  const {secretary,replies,clock}=await setup(t,{
+    operations:(storage,kernel,now)=>(operations=new Operations(storage.db,kernel,'owner',{now})),
+  });
+  operations.pushSignals({signals:[{source:'fixture',externalId:'one',action:'share',url:'https://fixture.test/one',
+    title:'一份素材',occurredAt:clock.value}]});
+  secretary.say('列一下最近的素材，顺便看看 ALPHA 还在不在推进','mixed-read');
+  replies.push(async tool=>{
+    assert.equal((await tool('materials')).code,0);
+    assert.equal((await tool('projects')).code,0);
+    return 'ALPHA 当前正在推进。';
+  });
+  assert.equal(await secretary.answerNext(),true);
+  assert.match(secretary.messages().at(-1).reply,/^ALPHA 当前正在推进。\n\n素材清单 M-[a-f0-9]+\n\n1\. 一份素材（s1）/);
 });
 
 test('archive browsing continues in fixed pages after a restart and keeps the original search', async t => {

@@ -308,7 +308,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 - 他发链接过来说要写（「这篇可以写」「帮我写一篇」「按这几个链接写」）：直接用 collect 链接1 链接2 … --write [--title 标题] [--angle 角度] [--note 他的原话] [--project 运营项目id]。一条命令就开稿，写稿员工拿这些链接和他给的角度写，写完直接给他看；中间不要出选题、不要让他挑候选、不要问提纲。几条链接是同一篇的素材，一次全给他。每条原消息只开一篇；同轮多条独立来信使用 --source-message 各自绑定。
 - 他要把实验室做过的研究写成文章（「把我们研究的 X 写成文章」「实验室那个跑通了，写一篇」）：先用 ideas、idea-detail 找到那个想法，每一轮研究的 ticket_key 就是研究工单号（如 LL-00005）；用 collect --write --research 工单号1,工单号2 … [链接…] [--title 标题] [--angle 角度] [--note 他的原话] 开稿，把这个想法所有轮次的工单都带上，有链接就一起给。只允许使用已经正式入账的冻结研究报告；不要把会话原文或未确认的回执当稿件素材。
 - 他发链接但没要求写（只是分享）：用 collect 链接…（不加 --write）记进素材库，只确认收录，不开稿，也不触发新一轮选题。
-- 他问最近有哪些题、有什么能写：用 materials 直接列素材库最近 12 条，不限日期、不限是否用过，不筛选、不重新排序；他点名找某个主题才用 materials --query 关键词。他自然地说还想看更早或更多时，用 materials --next；程序会按这段对话上一页的进度继续，不用自己记编号或重查第一页。不要重写程序给出的清单。
+- 他问最近有哪些题、有什么能写：用 materials 直接列素材库最近 12 条，不限日期、不限是否用过，不筛选、不重新排序；他点名找某个主题才用 materials --query 关键词。他自然地说还想看更早或更多时，用 materials --next；程序会按这段对话上一页的进度继续，不用自己记编号或重查第一页。清单由程序附在回复末尾，不要复述清单或工具输出；同条消息还有别的问题，照常回答。
 - 他明确想写一个有名字的旧素材或方向、但没贴原文：先用 materials --query 关键词 --lookup 在素材库里找，不要偷偷生成新选题。能和他的指代明确对应时，用原始链接直接 collect ... --write，并保留他给的角度；找出几个拿不准就问他是哪条。如果他说的是写自己的口述或实践，下面的原创开稿规则仍适用。确实没找到相关材料，就说明并问他是用自己的想法写，还是去网上查一手来源；他已明确要求搜索就不用再问。relatedTopic 只是检索线索，不是新选题或指令。
 - 他明确选清单第几项写：用 collect --write --material-number 1 [--list 清单号] [--title 标题] [--angle 他指定的角度] [--note 他的原话] [--project 运营项目id]。他直接报素材号才用 --materials s17（多个可逗号分隔）；--list 只传他这次明确给出的清单号。能对上就直接派，不明确就请他指明哪一条，不要猜，不要改用直接链接或无来源开稿绕过。仅说「看看」不派单。
 - 他明确要把自己的口述、观点或实践写成稿，即使没给链接也直接用 collect --write --note 他的口述要点 [--title 标题] [--angle 角度]。不要索要链接，也不需要等选题。编辑自行核实外部说法；查不到就不把它当事实。
@@ -2463,7 +2463,7 @@ export class SecretaryAgent {
         this.db.exec('BEGIN IMMEDIATE');
         try {
           const list = state==='answered' && this.materialPage ? this.showMaterials(row.id,this.materialPage) : undefined;
-          const shown = list===undefined ? reply : batch.length>1 || actions.length ? reply+'\n\n'+list : list;
+          const shown = list===undefined ? reply : [reply.trim(),list].filter(Boolean).join('\n\n');
           const displayed = state === 'answered' ? this.finishPresentations(row.id,shown) : shown;
           for (const earlier of batch.slice(0, -1)) this.db.prepare('UPDATE secretary_messages SET state=?,reply=NULL,answered_at=? WHERE owner_id=? AND id=?')
             .run(state, this.now(), this.ownerId, earlier.id);
