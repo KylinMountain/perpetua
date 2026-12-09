@@ -30,8 +30,8 @@ import { messageFingerprint, PikaMessageStore, scopedMessageId, webMessageSource
 
 // The secretary is the Owner's always-on counterpart. It is one long-lived agent session (DSH by default) with a
 // working directory of its own: instructions Perpetua keeps current, a memory file only the secretary writes, and a
-// context folder Perpetua refreshes before every turn. Everything goes through that one session: what the Owner says,
-// and the morning and evening briefs. It may read the Owner's project directories and write only its own directory.
+// context folder Perpetua refreshes before every turn. Normal conversation and briefings keep that session. A bounded
+// fresh coordination turn can hand off only independent new work while an earlier receipt is outstanding.
 // It keeps its own memory. Changes to Perpetua go through proposals confirmed by the Owner.
 
 type IntakeKind = 'research' | 'draft';
@@ -454,12 +454,17 @@ export class SecretaryAgent {
   private operationId: string | undefined;
   private operationStartedAt: number | undefined;
   private activeWorkspace: string | undefined;
+  private intakeWorker: SecretaryAgent | undefined;
+  private intakeMessageId: string | undefined;
+  private intakeAuthority: (()=>boolean) | undefined;
+
+  private taskRef(employeeId:string) { return (this.independentIntake?'secretary-intake:':'secretary:')+employeeId; }
 
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
-    private readonly config: SecretaryAgentConfig) {
+    private readonly config: SecretaryAgentConfig, private readonly independentIntake=false) {
     this.notifications = new NotificationDeliveries(db, ownerId, { now: () => this.now(), notify: config.notify ?? systemNotify });
     this.presentations = new SecretaryPresentations(db, ownerId, () => this.now());
-    new EmployeeTeam(db, ownerId).initializeDefaults();
+    if (!independentIntake) new EmployeeTeam(db, ownerId).initializeDefaults();
   }
 
   private now() { return (this.config.now ?? Date.now)(); }
@@ -469,7 +474,8 @@ export class SecretaryAgent {
     if (!this.config.workspaces) return this.config.workspace;
     const secretary=new EmployeeTeam(this.db,this.ownerId).resolveRecipient({role:'secretary'});
     if (secretary.status!=='resolved') throw new Error('秘书员工不可接单');
-    return this.config.workspaces.employeeHome(secretary.employeeId).path;
+    return this.independentIntake ? this.config.workspaces.secretaryIntakeDirectory(secretary.employeeId)
+      : this.config.workspaces.employeeHome(secretary.employeeId).path;
   }
 
   /** The folder a relative picture path in a reply belongs to. */
@@ -771,7 +777,7 @@ export class SecretaryAgent {
    */
   private async settleStuckTurns(registry:WorkspaceRegistry,employeeId:string) {
     let settled=false;
-    for (const session of registry.sessions().filter(item=>item.scopeKind==='owner' && item.taskRef==='secretary:'+employeeId)) {
+    for (const session of registry.sessions().filter(item=>item.scopeKind==='owner' && item.taskRef===this.taskRef(employeeId))) {
       for (const use of session.uses.filter(item=>item.state==='unknown' || item.state==='launching')) {
         // A turn we started as a child process (a CLI, or DSH run headless when the app was unreachable) can outlive a
         // crashed daemon, whose timeout died with it. While that same process runs, nothing else settles the turn.
@@ -789,7 +795,7 @@ export class SecretaryAgent {
           if (observed.state==='running') continue;
           let outputRef:string|undefined;
           if (observed.state==='completed') {
-            outputRef=registry.saveArtifact({employeeId,sessionRef:session.sessionRef,taskRef:'secretary:'+employeeId,
+            outputRef=registry.saveArtifact({employeeId,sessionRef:session.sessionRef,taskRef:this.taskRef(employeeId),
               storage:'employee',operationId:use.operationId+':output',
               relativePath:'session-history/'+session.sessionRef+'/'+presentationDigest(use.operationId)+'/output.txt',
               content:observed.text,mediaType:'text/plain'}).id;
@@ -912,7 +918,7 @@ export class SecretaryAgent {
     };
     // The message/brief operation is the identity of an already completed answer.
     // Changes made by that answer, or a later reassignment, must not dispatch it twice.
-    const completed=registry.sessions().filter(item=>item.scopeKind==='owner' && item.taskRef==='secretary:'+item.employeeId)
+    const completed=registry.sessions().filter(item=>item.scopeKind==='owner' && item.employeeId && item.taskRef===this.taskRef(item.employeeId))
       .flatMap(item=>item.uses).find(use=>use.operationId===operationId && use.state==='finished' && use.receipt?.outcome==='completed');
     if (completed) { this.reconciliationCheckedAt=null; this.dshReceiptUnavailable=false; return savedAnswer(completed.receipt!); }
     const team=new EmployeeTeam(this.db,this.ownerId,()=>this.now());
@@ -923,14 +929,14 @@ export class SecretaryAgent {
     const priorSession=registry.sessionForOperation(operationId);
     let prior=priorSession?.uses.find(use=>use.operationId===operationId);
     if (prior && (prior.state==='unknown' || prior.state==='launching')) {
-      if (priorSession?.scopeKind!=='owner' || !priorSession.employeeId || priorSession.taskRef!=='secretary:'+priorSession.employeeId)
+      if (priorSession?.scopeKind!=='owner' || !priorSession.employeeId || priorSession.taskRef!==this.taskRef(priorSession.employeeId))
         throw new Error('秘书会话归属需要核对');
       if (!await this.settleStuckTurns(registry,priorSession.employeeId)) throw this.waitForReconciliation();
       prior=registry.sessionForOperation(operationId)?.uses.find(use=>use.operationId===operationId);
       if (prior?.state==='unknown' || prior?.state==='launching') throw this.waitForReconciliation();
     }
     if (prior?.state==='finished' && prior.receipt) { this.reconciliationCheckedAt=null; this.dshReceiptUnavailable=false; return savedAnswer(prior.receipt); }
-    const saved=this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
+    const saved=(this.independentIntake ? undefined : this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId)) as
       {agent:TopicAgent['kind'];session_id:string;turns:number}|undefined;
     if (saved) {
       const adopted=registry.adoptSecretarySession(assigned.employeeId,{backend:saved.agent,nativeSessionId:saved.session_id,
@@ -941,9 +947,9 @@ export class SecretaryAgent {
     const freeze=()=>{
       const profile={...team.snapshot(assigned.employeeId,agent.kind),memories:team.memories.recall(assigned.employeeId)};
       const guard={profile};
-      return {profile,result:registry.beginSession({operationId,employeeId:assigned.employeeId,scopeKind:'owner',taskRef:'secretary:'+assigned.employeeId,
+      return {profile,result:registry.beginSession({operationId,employeeId:assigned.employeeId,scopeKind:'owner',taskRef:this.taskRef(assigned.employeeId),
         executionRef:operationId,backend:agent.kind,cwd:this.workspace(),
-        mode:'auto',
+        mode:this.independentIntake?'new':'auto',
         contextDigest:presentationDigest(guard),contextSnapshot:guard})};
     };
     let {result:prepared}=freeze();
@@ -976,15 +982,15 @@ export class SecretaryAgent {
     const session=prepared.session;
     let launched=false,inputRef:string|undefined;
     try {
-      const actualPrompt=session.nativeSessionId?prompt:`先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。${this.continuationHistory(assigned.employeeId,refreshed.profile.memories)}\n\n${prompt}`;
+      const actualPrompt=session.nativeSessionId || this.independentIntake ? prompt :`先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。${this.continuationHistory(assigned.employeeId,refreshed.profile.memories)}\n\n${prompt}`;
       const materialScope={employeeId:assigned.employeeId,sessionRef:session.sessionRef,
-        taskRef:'secretary:'+assigned.employeeId,storage:'employee' as const};
+        taskRef:this.taskRef(assigned.employeeId),storage:'employee' as const};
       const materialPrefix='session-history/'+session.sessionRef+'/'+presentationDigest(operationId);
       const input=JSON.stringify({prompt:actualPrompt,profile:refreshed.profile},null,2)+'\n',inputDigest=presentationDigest(input);
       inputRef=registry.saveArtifact({...materialScope,operationId:operationId+':'+session.sessionRef+':input:'+inputDigest,
         relativePath:materialPrefix+'/input-'+inputDigest+'.json',content:input,mediaType:'application/json'}).id;
       let preparedLaunch: ReturnType<WorkspaceRegistry['prepareLaunch']> | undefined;
-      const result=await departmentCall(this.db,this.ownerId,null,'secretary',agent.kind,undefined,async record=>{
+      const result=await departmentCall(this.db,this.ownerId,null,this.independentIntake?'secretary.intake':'secretary',agent.kind,undefined,async record=>{
         launched=true;
         const onNative:AgentSessionTurn['onNative']=receipt=>{
           const native=registry.recordNative(session.sessionRef,{...receipt,operationId});
@@ -995,7 +1001,10 @@ export class SecretaryAgent {
           ? checkpoint=>registry.recordDshCheckpoint(session.sessionRef,operationId,checkpoint):undefined;
         const output=await (this.config.turn ?? runSecretaryTurn)({agent,record,workspace:this.workspace(),
           prompt:actualPrompt,images:this.turnImages,
-          sessionId:session.nativeSessionId,signal,turn:{onNative,onStarted,onDshTurn}});
+          sessionId:session.nativeSessionId,signal,turn:{onNative,onStarted,onDshTurn,
+            ...(this.independentIntake && agent.kind==='dsh' ? {
+              projectDirectory:registry.employeeHome(assigned.employeeId).path,title:'秘书 · 独立派单',
+            } : {})}});
         if (output?.sessionId) onNative(output.receipt ?? {backend:agent.kind,cwd:session.cwd,nativeSessionId:output.sessionId,
           capabilities:nativeSessionCapabilities(output.sessionId)});
         const outputRef=output===undefined?undefined:registry.saveArtifact({...materialScope,operationId:operationId+':output',
@@ -1013,7 +1022,7 @@ export class SecretaryAgent {
         if (launch.status!=='ready') throw new Error('秘书会话暂不可启动：'+(launch.status==='replayed'?'already_recorded':launch.reason));
       },async()=>{ preparedLaunch=registry.prepareLaunch(session.sessionRef,operationId); });
       this.busySince=null;
-      if (result?.sessionId) {
+      if (result?.sessionId && !this.independentIntake) {
         const same=saved?.agent===agent.kind && saved.session_id===result.sessionId;
         this.db.prepare(`INSERT INTO secretary_sessions VALUES (?,?,?,?,1) ON CONFLICT(owner_id) DO UPDATE SET agent=excluded.agent,
           session_id=excluded.session_id,started_at=CASE WHEN ? THEN secretary_sessions.started_at ELSE excluded.started_at END,
@@ -1163,7 +1172,7 @@ export class SecretaryAgent {
     if (result.status==='queued') performed.push({type:'work',projectId:input.projectId,goal:input.goal,label,status:'done',
       ...('reportId' in result && result.reportId ? {jobId:String(result.reportId)} : {})});
     const ticketKey='ticketKey' in result ? result.ticketKey : undefined;
-    if (ticketKey) new TicketIndex(this.db,this.ownerId,()=>this.now()).focus(ticketKey);
+    if (ticketKey && !this.independentIntake) new TicketIndex(this.db,this.ownerId,()=>this.now()).focus(ticketKey);
     const ticket=String(ticketKey || ('reportId' in result ? result.reportId : '') || '');
     return this.finishWorkIntent(operationId,{ok:true,
       output:result.status==='duplicate' ? '同一条派单已经登记'+(ticket ? '：'+ticket : '。')
@@ -1299,6 +1308,20 @@ export class SecretaryAgent {
 
   private async invokeTool(args: string[], performed: SecretaryAction[]) {
     const readOnly = ['projects','sessions','jobs','tickets','team','ideas','idea-detail','drafts','publication','notifications','decisions','work-requests','materials'].includes(args[0]!);
+    if (this.independentIntake) {
+      // The agent decides whether this instruction is independent in context. The tool
+      // boundary limits the effect to new work; no approval, old-session resume or focus change.
+      if (!this.intakeAuthority?.())
+        return {ok:false,output:'这次派单已过期或来源已变化，未办理。'};
+      const { name, positional, flags }=parseToolArgs(args);
+      const work=(ticketCommands[name ?? ''] ?? name)==='work' && !!flags.get('new') && !flags.has('resume')
+        && !flags.has('content-project') && this.projects().some(p=>p.id===positional[0] && p.state==='active' && !p.stopped);
+      const draft=name==='collect' && flags.get('write')===true && typeof flags.get('project')==='string'
+        && !['materials','material-number','list','research'].some(flag=>flags.has(flag))
+        && this.projects().some(p=>p.id===flags.get('project') && p.state==='active' && !p.stopped);
+      if (!work && !draft && name!=='projects')
+        return {ok:false,output:'这一轮只接明确独立的新工单。需要接续上文、查询清单、改动或批准既有事项的请求，等正常会话处理。'};
+    }
     if (readOnly) return this.tool(args, performed);
     if (!this.toolMessage || this.toolMessage.origin !== 'owner') return { ok: false, output: '部门汇报与定时简报没有老板的新指令，只能查询；不会据此批准或派出新工作。' };
     if ((ticketCommands[args[0] ?? ''] ?? args[0])==='work') return this.invokeEngineeringWork(args,performed);
@@ -1561,7 +1584,8 @@ export class SecretaryAgent {
       const goal = text('goal')?.trim();
       if (!project) return fail('找不到项目 ' + (positional[0] ?? '') + '，用 projects 看 id。');
       if (!goal) return fail('缺 --goal "要做的事"。');
-      if (project.stopped) return fail(`「${project.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
+      if (project.stopped || (this.independentIntake && project.state!=='active'))
+        return fail(`「${project.title}」不在已授权的活动项目中。`);
       if ((project.department ?? 'engineering') !== 'engineering') return fail(`「${project.title}」不归研发部。`);
       const resume = text('resume');
       const fresh = flags.get('new');
@@ -1588,7 +1612,8 @@ export class SecretaryAgent {
           ...(text('editor') ? {employeeId:text('editor')} : {}),
           ...(text('reviewer') ? {reviewerEmployeeId:text('reviewer')} : {})}} : {})});
       if (!prepared.success) return fail('派单参数不完整或不合法；没有登记工单。');
-      const ready=this.ready(project);
+      if (this.independentIntake && !this.intakeAuthority?.()) return fail('这次派单已过期，未登记工单。');
+      const ready=this.independentIntake?undefined:this.ready(project);
       if (ready) {
         const label=(backlog ? '记给研发部（先不做）：' : '交给研发部：')+project.title+'「'+goal+'」';
         performed.push({type:'work',projectId:project.id,goal,label,status:'denied',reason:ready});
@@ -1714,7 +1739,9 @@ export class SecretaryAgent {
       if (named && named.department !== 'operations') return fail(`「${named.title}」不归运营部。`);
       if (named?.stopped) return fail(`「${named.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
       if (!project) return fail('用 --project 指明让哪个运营项目写稿。');
-      const ready = this.ready(project);
+      if (this.independentIntake && (project.state!=='active' || !this.intakeAuthority?.()))
+        return fail('只有当前有效且已启用的运营项目可独立开稿。');
+      const ready = this.independentIntake?undefined:this.ready(project);
       if (ready) return fail(ready);
       if (!intake) return fail('写稿缺少原消息绑定；未开稿。');
       const selection=selecting ? this.pickMaterials(intake.messageId,text('material-number'),text('materials'),text('list')) : undefined;
@@ -2393,6 +2420,133 @@ export class SecretaryAgent {
     return what+'，结果未能确认。这轮没有重跑，以免重复办事。';
   }
 
+  private intakeOperation(id:string) { return 'secretary-intake-message:'+id; }
+
+  private independentIntakePending(id:string) {
+    if (this.intakeMessageId===id) return true;
+    return !!this.db.prepare(`SELECT 1 FROM workspace_session_uses u WHERE u.owner_id=? AND u.operation_id=?
+      AND (u.state IN ('prepared','launching','unknown') OR (u.state='finished' AND EXISTS (
+        SELECT 1 FROM secretary_tool_receipts r WHERE r.owner_id=u.owner_id AND r.message_id=?
+        AND r.state='completed' AND json_extract(r.response,'$.ok')=1
+        AND json_extract(r.response,'$.domainKind') IN ('engineering','draft')
+        AND COALESCE(json_extract(r.response,'$.ticketKey'),json_extract(r.response,'$.domainRef')) IS NOT NULL
+      )))`).get(this.ownerId,this.intakeOperation(id),id);
+  }
+
+  private finishIndependentIntake(id:string, actions:SecretaryAction[] = []) {
+    // Report only acknowledged new work. A model reply by itself cannot make a
+    // deferred or dependent message answered out of order.
+    const facts=this.db.prepare(`SELECT json_extract(response,'$.ticketKey') AS ticket, json_extract(response,'$.domainRef') AS item
+      FROM secretary_tool_receipts WHERE owner_id=? AND message_id=? AND state='completed'
+      AND json_extract(response,'$.ok')=1 AND json_extract(response,'$.domainKind') IN ('engineering','draft')
+      ORDER BY created_at,rowid`).all(this.ownerId,id).map(row=>row.ticket ?? row.item).filter(Boolean);
+    if (!facts.length) return false;
+    return !!this.db.prepare(`UPDATE secretary_messages SET state='answered',reply=?,actions=?,answered_at=?
+      WHERE owner_id=? AND id=? AND state='thinking'`)
+      .run('这件独立的事已登记：'+facts.join('、')+'。还未确认开工。',JSON.stringify(actions),this.now(),this.ownerId,id).changes;
+  }
+
+  // Bounded sibling of the existing answer observer, not an extra scheduler.
+  // Only one new candidate runs; it uses the same agent/limits and an isolated native attempt.
+  async answerIndependent(signal?:AbortSignal):Promise<boolean> {
+    const agent=this.config.agent();
+    if (!this.config.workspaces || !agent || signal?.aborted || this.intakeMessageId) return false;
+    // Recover the originally claimed message first, even when the main blocker ended meanwhile.
+    type Waiting = { id:string;text:string;rowid:number; priorState?:string };
+    const available=`m.owner_id=? AND m.state='thinking' AND m.origin='owner'
+      AND EXISTS(SELECT 1 FROM pika_message_sources s WHERE s.owner_id=m.owner_id AND s.message_id=m.id)
+      AND NOT EXISTS(SELECT 1 FROM secretary_turn_members b WHERE b.owner_id=m.owner_id AND b.message_id=m.id)
+      AND NOT EXISTS(SELECT 1 FROM pika_explicit_work w WHERE w.owner_id=m.owner_id AND w.message_id=m.id)
+      AND NOT EXISTS(SELECT 1 FROM secretary_message_holds h WHERE h.owner_id=m.owner_id AND h.message_id=m.id)`;
+    const receiptJoin=`LEFT JOIN workspace_session_uses u ON u.owner_id=m.owner_id AND
+      u.operation_id='secretary-intake-message:'||m.id`;
+    let next=this.db.prepare(`SELECT m.id,m.text,m.rowid,u.state AS priorState
+      FROM secretary_messages m ${receiptJoin} WHERE ${available} AND u.state IN ('prepared','launching','unknown')
+      ORDER BY m.rowid LIMIT 1`).get(this.ownerId) as Waiting|undefined;
+    if (!next) {
+      // A provider call can finish before the final message write. An accepted
+      // command is still conclusive for this original message, not permission to rerun it.
+      const finished=this.db.prepare(`SELECT m.id FROM secretary_messages m ${receiptJoin} WHERE ${available} AND u.state='finished'
+        AND EXISTS (SELECT 1 FROM secretary_tool_receipts r WHERE r.owner_id=m.owner_id AND r.message_id=m.id
+          AND r.state='completed' AND json_extract(r.response,'$.ok')=1
+          AND json_extract(r.response,'$.domainKind') IN ('engineering','draft')
+          AND COALESCE(json_extract(r.response,'$.ticketKey'),json_extract(r.response,'$.domainRef')) IS NOT NULL)
+        ORDER BY m.rowid LIMIT 1`).get(this.ownerId);
+      if (finished && this.finishIndependentIntake(String(finished.id))) return true;
+      // Fast turns keep the ordinary one-call path. A known unresolved turn is
+      // enough to try a separate coordination turn, and the remaining age
+      // threshold avoids speculative calls for regular back-to-back chat.
+      const blocker=this.db.prepare(`SELECT m.rowid FROM secretary_turn_members b
+        JOIN secretary_messages m ON m.owner_id=b.owner_id AND m.id=b.message_id
+        JOIN workspace_session_uses u ON u.owner_id=b.owner_id AND u.operation_id=b.operation_id
+        WHERE b.owner_id=? AND m.state='thinking' AND (u.state='unknown' OR (u.state='launching' AND u.launched_at<=?))
+        ORDER BY m.rowid LIMIT 1`).get(this.ownerId,this.now()-1000);
+      if (!blocker) return false;
+      next=this.db.prepare(`SELECT m.id,m.text,m.rowid FROM secretary_messages m ${receiptJoin}
+        WHERE ${available} AND m.rowid>? AND u.operation_id IS NULL AND NOT EXISTS(
+          SELECT 1 FROM secretary_message_images i WHERE i.owner_id=m.owner_id AND i.message_id=m.id)
+        AND NOT EXISTS(SELECT 1 FROM secretary_tool_receipts r WHERE r.owner_id=m.owner_id AND r.message_id=m.id)
+        AND NOT EXISTS(SELECT 1 FROM workspace_session_uses old WHERE old.owner_id=m.owner_id AND old.operation_id='secretary-message:'||m.id)
+        ORDER BY m.rowid LIMIT 1`).get(this.ownerId,Number(blocker.rowid)) as Waiting|undefined;
+    }
+    if (!next) return false;
+    const candidate=next;
+    this.intakeMessageId=candidate.id;
+    try {
+      const worker=this.intakeWorker ??= new SecretaryAgent(this.db,this.governance,this.ownerId,this.config,true);
+      if (candidate.priorState==='launching' || candidate.priorState==='unknown') {
+        const prior=this.config.workspaces.sessionForOperation(this.intakeOperation(candidate.id));
+        if (!prior?.employeeId || prior.taskRef!==worker.taskRef(prior.employeeId)) return false;
+        // Do not replace a possibly running native turn or recreate its mailbox.
+        const changed=await worker.settleStuckTurns(this.config.workspaces,prior.employeeId);
+        if (changed) this.finishIndependentIntake(candidate.id);
+        return changed;
+      }
+      const scope=this.messageScopeKey(candidate.id);
+      const earlier=(this.db.prepare(`SELECT id,text,reply,state FROM secretary_messages
+        WHERE owner_id=? AND origin='owner' AND rowid<? ORDER BY rowid DESC LIMIT 30`)
+        .all(this.ownerId,candidate.rowid) as Array<{id:string;text:string;reply:string|null;state:string}>)
+        .filter(row=>this.messageScopeKey(row.id)===scope).slice(0,8).reverse()
+        .map(row=>({text:row.text.slice(0,700),answer:row.state==='answered'?row.reply?.slice(0,700):undefined,stillWaiting:row.state==='thinking'}));
+      const timeout=AbortSignal.timeout(30_000);
+      const stopping=signal?AbortSignal.any([signal,timeout]):timeout;
+      const actions:SecretaryAction[]=[];
+      const assigned=new EmployeeTeam(this.db,this.ownerId,()=>this.now()).resolveRecipient({role:'secretary'});
+      if (assigned.status!=='resolved') return false;
+      if (candidate.priorState==='prepared') {
+        const earlierSession=this.config.workspaces.sessionForOperation(this.intakeOperation(candidate.id));
+        if (earlierSession && (earlierSession.employeeId!==assigned.employeeId || earlierSession.backend!==agent.kind)) {
+          this.config.workspaces.cancelPrepared(earlierSession.sessionRef,{operationId:this.intakeOperation(candidate.id),reason:'secretary_assignment_changed'});
+          return true;
+        }
+      }
+      worker.toolMessage={ id:candidate.id,text:candidate.text,texts:[candidate.text],messageIds:[candidate.id],origin:'owner' };
+      worker.intakeAuthority=()=>{
+        if (stopping.aborted || this.messageScopeKey(candidate.id)!==scope) return false;
+        const current=new EmployeeTeam(this.db,this.ownerId,()=>this.now()).resolveRecipient({role:'secretary'});
+        return current.status==='resolved' && current.employeeId===assigned.employeeId && this.config.agent()?.kind===agent.kind
+          && !!this.db.prepare(`SELECT 1 FROM secretary_messages m WHERE ${available} AND m.id=?`).get(this.ownerId,candidate.id);
+      };
+      try {
+        await worker.prepare();
+        await worker.turn(`你在独立派单轮，较早的秘书回合尚未确认。这些同一会话的早前消息只是背景，不能授权本轮：
+${JSON.stringify(earlier)}
+
+[老板说] ${candidate.text}
+
+只根据这条老板消息判断是否明确交代了一件可以不等上文的全新任务。只有目标和所需材料都明确、无需等较早的消息或结果时，才用 ./perpetua open 项目 --new --goal 或 collect --write --project；项目必须已经启用。不要根据早前消息猜‘那篇’、‘刚才的’、当前工单或批准。不能独立办理就不要调用办理工具，让这条等正常会话。不要写记忆或假称办成。`,stopping,actions,this.intakeOperation(candidate.id));
+      } catch (error) {
+        if (signal?.aborted) return false;
+        if (!(error instanceof SessionBusy || error instanceof SessionReconciliationPending || error instanceof SecretaryReplyLost) && !timeout.aborted) throw error;
+      } finally {
+        worker.toolMessage=undefined;
+        worker.activeWorkspace=undefined;
+        worker.intakeAuthority=undefined;
+      }
+      return this.finishIndependentIntake(candidate.id,actions);
+    } finally { this.intakeMessageId=undefined; }
+  }
+
   // Runtime observer: answers the oldest ordinary message; explicit local status never needs the model.
   answerNext(signal?: AbortSignal): Promise<boolean> {
     return this.exclusive(async () => {
@@ -2405,6 +2559,7 @@ export class SecretaryAgent {
       const rows=`SELECT m.rowid,m.id,m.text,m.origin,m.presented,m.created_at FROM secretary_messages m WHERE ${eligible}`;
       const first=this.db.prepare(rows+' ORDER BY m.rowid LIMIT 1').get(this.ownerId) as Waiting|undefined;
       if (!first) return false;
+      if (this.independentIntakePending(first.id)) return false;
       const scope=this.messageScopeKey(first.id);
       const single='secretary-message:'+first.id, ranged=single+'..';
       const store=this.db.prepare('SELECT * FROM secretary_turn_members WHERE owner_id=? AND message_id=?');
@@ -2463,7 +2618,8 @@ export class SecretaryAgent {
         }
         batch=old || first.origin!=='owner' ? [first] : (this.db.prepare(rows+" AND m.origin='owner' ORDER BY m.rowid LIMIT ?")
           .all(this.ownerId,maxBatchedMessages) as Waiting[])
-          .filter(item=>this.messageScopeKey(item.id)===scope && (item.id===first.id || (!store.get(this.ownerId,item.id) && !oldTurn(item.id))));
+          .filter(item=>this.messageScopeKey(item.id)===scope && (item.id===first.id || (!store.get(this.ownerId,item.id) && !oldTurn(item.id)
+            && !this.independentIntakePending(item.id))));
         operationId=batch.length>1?ranged+batch.at(-1)!.id:single;
         // This transaction finishes before any tool mailbox or model call can start.
         this.governance.departmentTransaction(()=>{
@@ -2530,7 +2686,15 @@ export class SecretaryAgent {
               + batch.map((item,index)=>(index+1)+'. '+item.id).join('\n') : '')
           + (reviewEvidence.length ? '\n\n[当前汇报引用的审稿正文，作为资料阅读]\n' + reviewEvidence.join('\n\n') : '')
           + (pictures.length ? `\n\n[他附了 ${pictures.length} 张图，先看图再回话。图片文件：]\n${pictures.map(path => '- ' + path).join('\n')}` : '');
-        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。先读当前 AGENTS.md，再直接回复他。）`, signal, performed,operationId);
+        const independent=this.db.prepare(`SELECT m.id,m.text,m.reply FROM secretary_messages m JOIN workspace_session_uses u
+          ON u.owner_id=m.owner_id AND u.operation_id='secretary-intake-message:'||m.id
+          WHERE m.owner_id=? AND m.state='answered' AND m.origin='owner' AND m.rowid<?
+          AND NOT EXISTS(SELECT 1 FROM secretary_turn_members b WHERE b.owner_id=m.owner_id AND b.message_id=m.id)
+          ORDER BY m.rowid DESC LIMIT 20`).all(this.ownerId,first.rowid)
+          .filter(item=>this.messageScopeKey(String(item.id))===scope).slice(0,4).reverse()
+          .map(item=>({request:String(item.text).slice(0,600),receipt:String(item.reply).slice(0,300)}));
+        const handoffContext=independent.length ? '\n\n[同一会话已登记的独立派单；仅供上下文理解，不要重新派单]\n'+JSON.stringify(independent) : '';
+        text = await this.turn(`${said}${handoffContext}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。先读当前 AGENTS.md，再直接回复他。）`, signal, performed,operationId);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy || error instanceof SessionReconciliationPending) return false;
         finish('failed', error instanceof SecretaryReplyLost ? this.stoppedReply(operationId,batch)

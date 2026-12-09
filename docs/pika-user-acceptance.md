@@ -37,3 +37,8 @@ The next system cases are **not covered by this suite yet**. Keep the current na
 - **#124:** extend the Lab case through the current research report's transfer to editorial and reject a stale report. Extend Engineering through an actual revision and the explicit Owner-acceptance step.
 
 Track these and the real-client runs in [#134](https://github.com/KylinMountain/perpetua/issues/134). A scripted model is not evidence that a real model interprets arbitrary language the same way, and an HTTP test is not a browser or native-app UI test.
+
+
+### Blocked secretary / independent Web intake (#131)
+
+From the same Web chat, hold A at its native reply, then ask in plain language to open a clearly separate engineering ticket B. Verify B's exact source message and one accepted ticket before A returns. While A is still held, send C that depends on A; C remains queued, cannot change an existing ticket or use past approvals, and continues after A settles. Restart after B's ticket is committed but before its reply: the original B receipt must be reused, with no extra dispatch or guessed reply destination. The system regression uses a scripted local provider and an isolated auth token/database; it does not establish live DSH or Feishu behavior. An attached or context-dependent request, missing project authority, or provider limit can still require waiting.

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -32,13 +32,28 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
     reply('A 已释放。');
   } else if (prompt.includes('[老板说] QA独立B')) {
     await trace('b-enter');
-    await tool('open', 'qa-eng', '--goal', 'QA研发标记：隔离 B 工单', '--new', 'claude', '--main');
+    const result = await tool('open', 'qa-eng', '--goal', 'QA研发标记：隔离 B 工单', '--new', 'claude', '--main');
+    const ticket = /工单 ([A-Z0-9]+-\d+)/.exec(result)?.[1];
+    if (!ticket) throw new Error('B did not get an exact ticket: ' + result);
+    await writeFile(process.env.QA_TRACE + '.b-ticket', ticket);
+    if (prompt.includes('QA持住B答复')) {
+      await trace('b-awaiting-reply');
+      await delay(15_000);
+    }
     reply('B 已登记。');
   } else if (prompt.includes('[老板说] QA依赖C')) {
-    // This scripted model reports from the dependency once the coordinator runs it;
-    // it does not decide whether the product may process the request early.
-    await trace('c-answered');
-    reply('接着 A 的回复继续。');
+    if (prompt.includes('你在独立派单轮')) {
+      const ticket=await readFile(process.env.QA_TRACE + '.b-ticket', 'utf8');
+      await tool('done',ticket).then(() => { throw new Error('Independent intake allowed closing a ticket'); }, error => {
+        if (!error.stderr.includes('这一轮只接明确独立的新工单')) throw error;
+      });
+      await trace('c-deferred');
+      reply('要等 A 的答复后才能继续。');
+    } else {
+      if (!prompt.includes('同一会话已登记的独立派单')) throw new Error('Lost the independent handoff in ordinary context');
+      await trace('c-answered');
+      reply('接着 A 的回复继续。');
+    }
   } else if (prompt.includes('[老板说] QA浏览素材')) {
     await tool('materials');
     reply('这是素材库。');

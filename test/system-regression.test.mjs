@@ -244,9 +244,9 @@ test('#131: independent natural-language work can dispatch while a related turn 
     assert.match(ticketKey, /^[A-Z0-9]+-\d+$/);
     assert.equal((await deliveries()).length, 1);
     await s.chat('qa-c', dependent);
-    // Give the secretary observer more than one pass while A is still held. C
-    // should not complete or acquire a domain receipt from stale context.
-    await delay(750);
+    // The speculative model deliberately requests an existing-ticket mutation.
+    // This lane must refuse it and leave C queued for the original conversation.
+    await s.poll('C gets a no-effect deferral from the restricted mailbox', async () => (await trace()).includes('c-deferred'));
     assert.equal((await s.receipt('qa-a')).replyState, 'queued');
     const waiting = await s.receipt('qa-c');
     assert.equal(waiting.replyState, 'queued');
@@ -262,6 +262,7 @@ test('#131: independent natural-language work can dispatch while a related turn 
   await s.poll('B delivers the scripted work before restart', async () => (await deliveries())[0]?.state === 'in_review');
   const order = await trace();
   assert.equal(order.filter(event => event === 'b-enter').length, 1);
+  assert.equal(order.filter(event => event === 'c-deferred').length, 1);
   assert.equal(order.filter(event => event === 'c-answered').length, 1);
   assert.ok(order.indexOf('b-enter') < order.indexOf('a-release'), order.join(', '));
   assert.ok(order.indexOf('c-answered') > order.indexOf('a-release'), order.join(', '));
@@ -273,4 +274,32 @@ test('#131: independent natural-language work can dispatch while a related turn 
   assert.deepEqual((await s.receipt('qa-c')).domainCommands, []);
   assert.equal((await deliveries()).length, 1);
   assert.deepEqual(await trace(), order);
+});
+
+test('#131: restart adopts an accepted independent ticket even when the model reply did not return', { timeout: 45_000 }, async t => {
+  const s = await system(t);
+  await createProject(s, 'qa-eng', 'engineering');
+  for (const role of ['secretary', 'engineering']) {
+    await s.request('/v1/agents/assignments', { role, agent: 'claude' });
+  }
+  await writeFile(s.trace, '');
+  const events = async () => (await readFile(s.trace, 'utf8')).trim().split('\n');
+  const independent = 'QA独立B：另起一张研发工单记录标记文件。和上一条不是一件事。QA持住B答复';
+  await s.chat('qa-a-restart', 'QA阻塞A：我在准备上一条的补充。');
+  await s.poll('A has not returned', async () => (await events()).includes('a-enter'));
+  await s.chat('qa-b-restart', independent);
+  const original = await s.poll('B has admitted work but not answered', async () => {
+    const receipt=await s.receipt('qa-b-restart');
+    if ((await events()).includes('b-awaiting-reply') && receipt.domainCommands[0]?.commandAccepted === 1) {
+      assert.equal(receipt.replyState, 'queued');
+      return receipt.domainCommands;
+    }
+  });
+  await s.stop();
+  await s.start();
+  await s.chat('qa-b-restart', independent);
+  const after=await s.reply('qa-b-restart');
+  assert.deepEqual(after.domainCommands, original);
+  assert.equal((await s.request('/v1/engineering?projectId=qa-eng')).deliveries.length, 1);
+  assert.equal((await events()).filter(event => event === 'b-enter').length, 1);
 });

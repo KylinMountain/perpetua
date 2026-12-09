@@ -1,0 +1,19 @@
+# ADR 007: Keep independent owner intake out of the blocked conversation
+
+**Status:** Accepted for the limited path in [#131](https://github.com/KylinMountain/perpetua/issues/131).
+
+## Context
+
+Web and Feishu durably admit messages without waiting for the secretary to answer. One unresolved native secretary turn can nevertheless block unrelated instructions in the same Web conversation. Removing the in-process lock would make concurrent turns share the same native session, context and tool mailbox. Splitting only by channel would not address this case.
+
+## Decision
+
+Keep the ordered conversation and its native session. While a prior operation is running or awaiting reconciliation, the existing daemon can activate **one** fresh coordinator. It gets one bound owner message and limited history from that exact conversation. The same configured agent interprets natural language; there is no phrase matching or alternate model. The coordinator has a different workspace, native session and tool mailbox. Its call uses the ordinary secretary budget and provider gate.
+
+Only authorized new engineering work or a direct-material editorial brief can advance in this lane. Commands that change or continue existing work, use conversational selections, or approve an action are not available. The original owner message and existing typed domain checks still control idempotency, project version and authorization. The coordinator finishes a message only on a durable matching domain acceptance; otherwise it stays in conversation order. Timeout is not proof of a native exit. Restart first reconciles the original operation; it must neither replay an uncertain turn nor replace a known department receipt.
+
+This does not add a scheduler, infer independence from channel alone, switch providers, or promise parallelism when the same provider already enforces a limit. It does not enable speculative approvals, attachment-based intake, or same-directory business execution.
+
+## Verification
+
+See [the #131 acceptance steps](../pika-user-acceptance.md#blocked-secretary--independent-web-intake-131). The local system regression uses the actual daemon and authenticated Web route with a scripted provider. Live DSH and Feishu results have separate acceptance.
