@@ -45,12 +45,16 @@ export class ArticleFollowup {
     const old = this.db.prepare('SELECT * FROM article_links WHERE owner_id=? AND draft_id=?').get(this.owner,data.draftId);
     if (old && (old.project_id !== data.projectId || old.account_id !== data.accountId || old.article_id !== data.articleId
       || old.published_at !== data.publishedAt || old.cohort !== data.cohort)) return false;
-    const draft = this.db.prepare(`SELECT a.digest,p.media_id FROM operations_publications p JOIN draft_approvals a
+    const draft = this.db.prepare(`SELECT a.digest,p.media_id,p.uploaded_account_id FROM operations_publications p JOIN draft_approvals a
       ON a.owner_id=p.owner_id AND a.report_id=coalesce(p.uploaded_report_id,CASE WHEN p.state='published' THEN p.report_id END)
+      LEFT JOIN operations_draft_jobs j ON j.owner_id=p.owner_id AND j.draft_id=p.draft_id
       WHERE p.owner_id=? AND p.project_id=? AND p.draft_id=? AND p.media_id IS NOT NULL
+      AND (j.draft_id IS NULL OR p.uploaded_revision=j.revision)
+      AND coalesce(p.detail,'') NOT IN ('upload_outcome_unknown','cancelled_upload_outcome_unknown')
       AND coalesce(p.uploaded_at,CASE WHEN p.state='published' THEN p.finished_at END)<=?`)
       .get(this.owner,data.projectId,data.draftId,data.publishedAt);
-    if (!draft || proof.receipt.mediaId !== draft.media_id) return false;
+    if (!draft || proof.receipt.mediaId !== draft.media_id
+      || (draft.uploaded_account_id !== null && draft.uploaded_account_id !== data.accountId)) return false;
     let sourceDigest: string | null = null;
     if (proof.kind === 'manual') {
       if (!proof.receipt.note) return false;

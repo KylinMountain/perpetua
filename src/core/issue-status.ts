@@ -59,7 +59,8 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
     if (!started) return issueView('todo', jobState === 'waiting' ? '等额度' : '等写稿');
     return issueView('in_progress', revising ? '改稿' : '写稿');
   }
-  if (publication === 'failed') return issueView('blocked', '上传失败');
+  if (publication === 'failed') return issueView('blocked', publicationDetail === 'upload_outcome_unknown'
+    ? '草稿箱上传结果待核对，不会重推' : '上传失败');
   if (publication === 'waiting') return issueView('in_review', revising ? '改完了，等你定' : '审完了，等你定');
   if (publication === 'held') return publicationDetail === ownerHoldDetail ? issueView('backlog', '先放着')
     : issueView('blocked', publicationDetail === 'upstream_material_changed' || publicationDetail === 'cancelled_or_source_changed'
