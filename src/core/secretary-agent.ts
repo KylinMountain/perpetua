@@ -161,6 +161,7 @@ const busyError = /already owned by an active write handle|session.*(is )?(locke
 const missingSession = /(?:session|thread|conversation).{0,40}(?:not found|does not exist|no longer exists)|(?:no such|unknown) (?:session|thread|conversation)/i;
 class SessionBusy extends Error { constructor() { super('秘书的会话正在另一个窗口里打开着'); } }
 class SessionReconciliationPending extends Error { constructor() { super('秘书正在核对上一轮，会自动重试'); } }
+class SecretaryReplyLost extends Error {}
 const projectStates: Record<string, string> = { active: '推进中', draft: '安静', paused: '暂停', stopped: '不再推进' };
 const departments: Record<string, string> = { engineering: '研发部', operations: '运营部', lab: '实验室' };
 // One status as the 老板 sees it on his pages: the Multica label, then the department's own step.
@@ -837,7 +838,7 @@ export class SecretaryAgent {
       if (receipt.outcome!=='completed') {
         if (receipt.reason==='image_unscreenable') throw new DshImageInputRejected();
         if (receipt.reason==='rate_limited') throw new DshRateLimited();
-        if (receipt.reason==='process_stop_reconciled') throw new Error('上一轮已停止，但结果未能确认。为避免重复操作，请先核对原会话。');
+        if (receipt.reason==='process_stop_reconciled') throw new SecretaryReplyLost();
         return undefined;
       }
       if (receipt.outputRef) {
@@ -2202,6 +2203,57 @@ export class SecretaryAgent {
       WHERE owner_id=? AND id=? AND state='thinking'`).run(reply, this.now(), this.ownerId, newMessageId);
   }
 
+  private stoppedReply(operationId: string, batch: readonly { text: string; origin: string }[]) {
+    if (batch[0]?.origin !== 'owner') return '这次部门汇报没能生成完整答复，没有自动重跑。';
+    // The recovered roster is authoritative. A durable domain decision and the matching tool operation
+    // can both survive loss of the assistant reply (and even loss of the tool's response).
+    const receipts = this.db.prepare(`SELECT r.operation_id,d.action,json_extract(d.result,'$.state') AS idea_state,i.text AS idea_title,
+      (SELECT CASE WHEN count(*)=1 THEN min(t.key) END
+        FROM idea_explorations x JOIN tickets t
+          ON t.owner_id=x.owner_id AND t.project_id=x.project_id AND t.record_id=x.id AND t.record_kind='exploration'
+        WHERE x.owner_id=d.owner_id AND x.idea_id=d.idea_id AND x.idea_version=d.idea_version) AS ticket_key
+      FROM secretary_turn_members m JOIN secretary_tool_receipts r
+        ON r.owner_id=m.owner_id AND r.message_id=m.message_id
+      LEFT JOIN idea_decisions d ON d.owner_id=r.owner_id AND d.id=r.operation_id
+        AND json_extract(d.result,'$.status')='decided'
+      LEFT JOIN ideas i ON i.owner_id=d.owner_id AND i.id=d.idea_id
+      WHERE m.owner_id=? AND m.operation_id=? AND m.origin='owner'
+      ORDER BY r.created_at,r.rowid`).all(this.ownerId,operationId);
+    const tickets=new TicketIndex(this.db,this.ownerId);
+    const confirmed: string[] = [];
+    const confirmedTickets = new Set<string>();
+    const labels: Record<string,[string,string]> = {
+      discard:['discarded','已关闭'],park:['parked','已暂放'],resume:['triaged','已恢复'],convert:['converted','已转成项目'],
+    };
+    for (const row of receipts) {
+      const label = Object.hasOwn(labels,String(row.action)) ? labels[String(row.action)] : undefined;
+      if (label && row.idea_state===label[0] && typeof row.idea_title==='string') {
+        const title=row.idea_title.replace(/\s+/g,' ').trim().slice(0,72);
+        confirmed.push((row.ticket_key ?? `想法「${title}」`)+' '+label[1]);
+        if (typeof row.ticket_key==='string') confirmedTickets.add(row.ticket_key);
+        continue;
+      }
+      const toolId=String(row.operation_id);
+      const fact=this.existingWork(toolId) ?? this.recoveredIntake('research',toolId) ?? this.recoveredIntake('draft',toolId);
+      if (fact?.ticketKey && tickets.get(fact.ticketKey)) {
+        confirmed.push(`工单 ${fact.ticketKey} 已登记`);
+        confirmedTickets.add(fact.ticketKey);
+      }
+    }
+    // Only echo known ticket references, not the message text (which may contain private material).
+    const mentioned=[...new Set(batch.flatMap(item=>item.text.match(/\b[A-Z]{2,5}-\d{5,}\b/gi) ?? [])
+      .map(key=>key.toUpperCase()))].slice(0,8).filter(key=>tickets.get(key));
+    if (confirmed.length) {
+      const extra=confirmed.length>8 ? `，另有 ${confirmed.length-8} 项已确认` : '';
+      const unresolved=mentioned.filter(key=>!confirmedTickets.has(key));
+      const uncertainty=unresolved.length ? unresolved.join('、')+' 的操作未确认。'
+        : confirmed.length<receipts.length ? '另有操作的结果未确认。' : '';
+      return '已核实：'+confirmed.slice(0,8).join('；')+extra+'。'+uncertainty+'这轮没有重跑。';
+    }
+    const what=mentioned.length ? mentioned.join('、')+' 的操作' : batch.length>1 ? `你刚才那 ${batch.length} 条消息` : '你刚才这条消息';
+    return what+'，结果未能确认。这轮没有重跑，以免重复办事。';
+  }
+
   // Runtime observer: answers the oldest ordinary message; explicit local status never needs the model.
   answerNext(signal?: AbortSignal): Promise<boolean> {
     return this.exclusive(async () => {
@@ -2340,7 +2392,8 @@ export class SecretaryAgent {
         text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。先读当前 AGENTS.md，再直接回复他。）`, signal, performed,operationId);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy || error instanceof SessionReconciliationPending) return false;
-        finish('failed', `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));
+        finish('failed', error instanceof SecretaryReplyLost ? this.stoppedReply(operationId,batch)
+          : `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));
         return true;
       }
       if (signal?.aborted) return false;
@@ -2350,7 +2403,8 @@ export class SecretaryAgent {
         return true;
       }
       if (text === undefined || workingNotes(text)) {
-        finish('failed', '秘书这次没有回应，可能是 agent 出错或超时。再说一次试试。', performed);
+        finish('failed', this.config.workspaces ? this.stoppedReply(operationId,batch)
+          : '秘书这次没有回应，可能是 agent 出错或超时。再说一次试试。', performed);
         return true;
       }
       // Older sessions may still answer with the former {"reply":…} object; only its words are kept.

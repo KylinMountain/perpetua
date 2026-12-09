@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
+import { IdeaExploration } from '../dist/business/lab/index.js';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { Governance } from '../dist/core/governance.js';
 import { scopedMessageId } from '../dist/core/pika-message-store.js';
@@ -32,7 +33,8 @@ async function setup(t,{legacySession=false}={}) {
   let agent={kind:'codex',bin:'unused-real-agent'},registry=new WorkspaceRegistry(storage.db,'owner',{dataDirectory,now});
   let respond=async(_input,call)=>({text:'Saved secretary answer '+calls.length+'.',sessionId:call.nativeSessionId});
   let quotaHook=async()=>{},running=async()=>undefined,observe=async()=>undefined,pid,started=()=>'Sun Dec  6 06:00:00 2026';
-  const config={workspace:legacyHome,now,agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),processStart:value=>started(value),
+  const lab=new IdeaExploration(storage.db,governance,{now});
+  const config={workspace:legacyHome,now,exploration:lab,agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),processStart:value=>started(value),
     observeDshTurn:(...args)=>observe(...args),
     checkQuota:async kind=>{quotaChecks.push(kind);await quotaHook(kind);},
     turn:async input=>{
@@ -51,7 +53,7 @@ async function setup(t,{legacySession=false}={}) {
     return new SecretaryAgent(storage.db,governance,'owner',{...config,workspaces:registry});
   };
   const secretary=restart();
-  return {root,dataDirectory,legacyHome,legacyMemory,storage,clock,governance,team,employeeId,calls,quotaChecks,secretary,restart,
+  return {root,dataDirectory,legacyHome,legacyMemory,storage,clock,governance,team,employeeId,calls,quotaChecks,secretary,restart,lab,
     get registry(){return registry;},setAgent:value=>{agent=value;},setResponder:value=>{respond=value;},setQuotaHook:value=>{quotaHook=value;},setRunning:value=>{running=value;},setObserve:value=>{observe=value;},setPid:value=>{pid=value;},setStarted:value=>{started=value;}};
 }
 
@@ -217,10 +219,93 @@ test('an unknown invocation waits without repeating and reports an uncertain res
   clock.value+=20_000;context.setRunning(async()=>false);
   assert.equal(await restarted.answerNext(),true);
   assert.match(restarted.messages(30,'unknown-first')[0].reply,/结果未能确认/);
+  assert.doesNotMatch(restarted.messages(30,'unknown-first')[0].reply,/核对原会话|再说一次|秘书暂时无法处理/);
   assert.equal(calls.length,1,'an uncertain operation is not repeated after it stops');
   context.setResponder(async(_input,call)=>({text:'Recovered.',sessionId:call.nativeSessionId}));
   assert.equal(await restarted.answerNext(),true);
   assert.equal(restarted.messages(30,'unknown-next')[0].state,'answered');
+});
+
+test('a stopped secretary reply reports exact committed Lab decisions after restart without replay',async t=>{
+  const context=await setup(t),{secretary,lab,governance,storage,clock,calls}=context;
+  const version=governance.status('owner').find(p=>p.id==='alpha').version;
+  assert.equal(governance.command('owner',{version:1,commandId:'lab-handover',projectId:'alpha',expectedVersion:version,
+    type:'RecordProjectDirective',payload:{kind:'handover',payload:{department:'lab'}}}).verdict,'allow');
+  const start=(id)=>{
+    const capture=lab.capture('owner',{ideaId:id,text:'Fixture '+id,messageId:id});
+    assert.equal(capture.status,'captured');
+    const result=lab.start('owner',{requestId:'start-'+id,ideaId:id,expectedVersion:capture.version,projectId:'alpha',
+      question:'Question '+id,criteria:'Check one fixture.'});
+    assert.equal(result.status,'accepted',result.reason);
+    assert.match(result.ticketKey,/^[A-Z]+-\d{5}$/);
+    return result.ticketKey;
+  };
+  const prior=start('earlier'),a=start('first'),b=start('second'),pending=start('unconfirmed');
+  const run=promisify(execFile);
+  const close=(workspace,id)=>run(join(workspace,'perpetua'),['idea-decide',id,'--spec',
+    JSON.stringify({expectedVersion:lab.detail('owner',id).version,action:'discard',reason:'Owner asked to close the fixture.'})],
+    {cwd:workspace,encoding:'utf8'});
+  context.setAgent({kind:'dsh',bin:'unused-dsh'});
+  secretary.say('关闭 '+prior,'earlier-message');
+  context.setResponder(async ({workspace},call)=>{
+    await close(workspace,'earlier');
+    return {text:'Earlier one closed.',sessionId:call.nativeSessionId};
+  });
+  assert.equal(await secretary.answerNext(),true);
+  storage.db.exec(`CREATE TEMP TRIGGER fixture_stop_before_tool_reply BEFORE UPDATE ON secretary_tool_receipts
+    WHEN NEW.state='completed' AND json_valid(json_extract(NEW.response,'$.output'))
+      AND json_extract(json_extract(NEW.response,'$.output'),'$.ideaId')='second'
+    BEGIN SELECT RAISE(ABORT,'fixture lost acknowledgement'); END`);
+  secretary.say('关闭 '+a+' 和 '+b,'two-closings');
+  secretary.say('另外关闭 '+pending,'remaining-closing');
+  context.setResponder(async ({workspace})=>{
+    await close(workspace,'first');
+    await assert.rejects(close(workspace,'second'),/fixture lost acknowledgement/);
+    throw new Error('fixture desktop connection lost before final reply');
+  });
+  assert.equal(await secretary.answerNext(),false);
+  assert.equal(lab.detail('owner','first').state,'discarded');
+  assert.equal(lab.detail('owner','second').state,'discarded');
+  assert.notEqual(lab.detail('owner','unconfirmed').state,'discarded');
+  const actions=storage.db.prepare("SELECT state FROM secretary_tool_receipts WHERE message_id='two-closings' ORDER BY rowid").all();
+  assert.deepEqual(actions.map(row=>row.state),['completed','started']);
+  storage.db.exec('DROP TRIGGER fixture_stop_before_tool_reply');
+  context.setRunning(async()=>false);
+  clock.value+=20_000;
+  const resumed=context.restart();
+  assert.equal(await resumed.answerNext(),true);
+  assert.equal(calls.length,2,'the interrupted secretary turn did not run twice');
+  assert.equal(resumed.messages(1,'two-closings')[0].reply,null,'the reply belongs to the end of the same stored batch');
+  const recovered=resumed.messages(1,'remaining-closing')[0];
+  assert.equal(recovered.state,'failed','domain success does not rewrite the native turn state');
+  assert.deepEqual(recovered.presented,[],'the fallback presents no new decision');
+  assert.match(recovered.reply,new RegExp(a+' 已关闭'));
+  assert.match(recovered.reply,new RegExp(b+' 已关闭'));
+  assert.match(recovered.reply,new RegExp(pending+' 的操作未确认'));
+  assert.doesNotMatch(recovered.reply,new RegExp(prior+'|核对原会话|再说一次'));
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM idea_decisions').get().n,3);
+  resumed.say('核对 '+pending+'（不能复述的内容）','no-effect');
+  context.setResponder(async()=>{throw new Error('no effects recorded');});
+  assert.equal(await resumed.answerNext(),false);
+  clock.value+=20_000;
+  assert.equal(await resumed.answerNext(),true);
+  const fallback=resumed.messages(1,'no-effect')[0];
+  assert.match(fallback.reply,new RegExp(pending+' 的操作，结果未能确认'));
+  assert.doesNotMatch(fallback.reply,/不能复述|核对原会话|已关闭/);
+  assert.equal(calls.length,3,'an empty recovery also does not start another invocation');
+  const finalA=start('final-first'),finalB=start('final-second');
+  resumed.say('关闭 '+finalA+' 和 '+finalB,'all-confirmed');
+  context.setResponder(async ({workspace})=>{
+    await close(workspace,'final-first');
+    await close(workspace,'final-second');
+    throw new Error('no final response');
+  });
+  assert.equal(await resumed.answerNext(),false);
+  clock.value+=20_000;
+  assert.equal(await resumed.answerNext(),true);
+  assert.equal(resumed.messages(1,'all-confirmed')[0].reply,
+    '已核实：'+finalA+' 已关闭；'+finalB+' 已关闭。这轮没有重跑。');
+  assert.equal(calls.length,4);
 });
 
 test('reassignment reconciles the original secretary and checks its own process record',async t=>{
