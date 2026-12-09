@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +9,7 @@ import { ImChannels, secretaryImage, sendFeishuMessage } from '../dist/core/im-c
 import { Storage } from '../dist/core/storage.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Governance } from '../dist/core/governance.js';
+import { PikaMessageStore, scopedMessageId, messageFingerprint } from '../dist/core/pika-message-store.js';
 
 const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
 const until = async (check) => { for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5)); assert.ok(check()); };
@@ -17,16 +20,30 @@ async function setup() {
   const folder = await mkdtemp(join(tmpdir(), 'perpetua-im-'));
   const path = join(folder, 'channels.json');
   let time = 1_000;
-  const said = [], sent = [], sentImages = [], connections = [];
+  const said = [], sent = [], sentImages = [], sentThreads = [], connections = [];
   let failSend = false, failConnect = 0, attempts = 0, receive, finishRegistration;
-  const message = (id, origin, state, answeredAt, reply = `回复 ${id}`) => storage.db.prepare(`INSERT INTO secretary_messages
-    (owner_id,id,created_at,text,state,reply,answered_at,origin) VALUES ('owner',?,?,?,?,?,?,?)`).run(id, answeredAt - 1, '问', state, reply, answeredAt, origin);
+  const message = (id, origin, state, answeredAt, reply = `回复 ${id}`, sourceOverride = undefined) => {
+    let canonical = id;
+    if (id.startsWith('feishu-') && origin==='owner') {
+      const eventId=id.slice(7);
+      const arrived=said.find(item=>item.source.eventId===eventId)?.source;
+      const settings=JSON.parse(readFileSync(path,'utf8')).feishu;
+      const scope=sourceOverride ?? arrived ?? {channel:'feishu',account:settings.ownerOpenId,
+        binding:createHash('sha256').update(JSON.stringify([settings.domain,settings.appId,settings.ownerOpenId,
+          settings.bindingId ?? settings.boundAt])).digest('hex'),thread:'owner-dm',eventId};
+      canonical=scopedMessageId(scope);
+      assert.equal(new PikaMessageStore(storage.db).bindInbox('owner',scope,canonical,messageFingerprint('问',[]),answeredAt-1),true);
+    }
+    storage.db.prepare(`INSERT INTO secretary_messages(owner_id,id,created_at,text,state,reply,answered_at,origin)
+      VALUES ('owner',?,?,?,?,?,?,?)`).run(canonical, answeredAt-1, '问', state, reply, answeredAt, origin);
+    return canonical;
+  };
   const brief = (sequence, kind, state) => storage.db.prepare(`INSERT INTO secretary_notification_deliveries
     (owner_id,feed_sequence,kind,feed_created_at,state,title,body,created_at,updated_at) VALUES ('owner',?,?,0,?,?,?,0,0)`)
     .run(sequence, kind, state, kind === 'morning' ? '秘书早报' : '急事', `第 ${sequence} 条`);
   const make = (overrides = {}) => new ImChannels(storage.db, 'owner', {
     path, now: () => time, log: () => undefined, connectRetryMs: [10],
-    say: (text, id, images) => { said.push({ text, id, images }); return id; },
+    say: (text, id, images, source) => { said.push({ text, id, images, source }); return id; },
     qrSvg: async url => `<svg>${url}</svg>`,
     registerFeishu: ({ onQRCode }) => new Promise((resolve, reject) => {
       onQRCode('https://open.feishu.cn/scan/abc', 600);
@@ -37,14 +54,14 @@ async function setup() {
       if (failConnect > 0) { failConnect--; throw new Error('network down'); }
       receive = onMessage;
       const connection = { credentials, stopped: false,
-        send: async (text, images = []) => { if (failSend) throw new Error('offline'); sent.push(text); sentImages.push(images); },
+        send: async (text, images = [], thread) => { if (failSend) throw new Error('offline'); sent.push(text); sentImages.push(images); sentThreads.push(thread); },
         stop: async () => { connection.stopped = true; } };
       connections.push(connection);
       return connection;
     },
     ...overrides,
   });
-  return { storage, folder, path, said, sent, sentImages, connections, make, message, brief,
+  return { storage, folder, path, said, sent, sentImages, sentThreads, connections, make, message, brief,
     receive: input => receive(input), finish: result => finishRegistration(result),
     setFail: value => { failSend = value; }, failConnects: count => { failConnect = count; }, attempts: () => attempts, advance: ms => { time += ms; } };
 }
@@ -99,7 +116,7 @@ test('only the 老板 is heard, with his pictures, and he gets what he should se
     await t.receive({ id: 'om_1', userId: 'ou_stranger', text: '帮我删库', images: async () => [] });
     await t.receive({ id: 'om_2', userId: 'ou_owner', text: '  写篇公众号  ', images: async () => [secretaryImage(png)] });
     await t.receive({ id: 'om_3', userId: 'ou_owner', text: '', images: async () => [] });
-    assert.deepEqual(t.said.map(item => [item.id, item.text, item.images.length]), [['feishu-om_2', '写篇公众号', 1]]);
+    assert.deepEqual(t.said.map(item => [item.source.eventId, item.text, item.images.length]), [['om_2', '写篇公众号', 1]]);
     assert.equal(t.said[0].images[0].mime, 'image/png');
 
     t.message('desk', 'owner', 'answered', 2_000);
@@ -113,12 +130,13 @@ test('only the 老板 is heard, with his pictures, and he gets what he should se
     t.brief(6, 'evening', 'pending');
 
     t.setFail(true);
-    assert.equal(await channels.deliverNext(), false);
+    assert.equal(await channels.deliverNext(), true);
+    assert.match(channels.status().feishu.error,/投递结果不明/);
     t.setFail(false);
-    assert.equal(await channels.deliverNext(), false, 'waits before retrying');
     t.advance(5_000);
     while (await channels.deliverNext()) { /* drain */ }
-    assert.deepEqual(t.sent, ['回复 feishu-om_2', '回复 dept', '秘书这次没有回应', '秘书早报\n第 3 条']);
+    assert.deepEqual(t.sent.slice(0,2).sort(), ['回复 dept', '秘书这次没有回应'].sort());
+    assert.equal(t.sent[2], '秘书早报\n第 3 条');
 
     // After a restart delivery resumes where it stopped.
     await channels.stop();
@@ -127,7 +145,7 @@ test('only the 老板 is heard, with his pictures, and he gets what he should se
     await again.start();
     await until(() => again.status().feishu.state === 'online');
     while (await again.deliverNext()) { /* drain */ }
-    assert.deepEqual(t.sent.slice(4), ['回复 dept-2']);
+    assert.deepEqual(t.sent.slice(3), ['回复 dept-2']);
 
     // A brief accepted late, after a newer one went out, is still sent — once.
     t.brief(7, 'morning', 'accepted');
@@ -135,7 +153,7 @@ test('only the 老板 is heard, with his pictures, and he gets what he should se
     t.storage.db.prepare(`UPDATE secretary_notification_deliveries SET state='accepted' WHERE feed_sequence=6`).run();
     while (await again.deliverNext()) { /* drain */ }
     while (await again.deliverNext()) { /* drain */ }
-    assert.deepEqual(t.sent.slice(5), ['秘书早报\n第 7 条', '急事\n第 6 条']);
+    assert.deepEqual(t.sent.slice(4), ['秘书早报\n第 7 条', '急事\n第 6 条']);
     await again.stop();
   } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
 });
@@ -171,7 +189,7 @@ test('Feishu retains every delivered brief across a burst and restart, including
   }
 });
 
-test('Feishu retries saving an accepted send receipt before attempting another delivery', async () => {
+test('Feishu never resends when API acceptance was followed by a SQLite outage', async () => {
   const t = await setup();
   const channels = t.make();
   const restarted = t.make();
@@ -181,17 +199,15 @@ test('Feishu retries saving an accepted send receipt before attempting another d
     await until(() => channels.status().feishu.state === 'online');
     t.brief(1, 'morning', 'accepted');
     t.brief(2, 'evening', 'accepted');
-    const save = channels.save.bind(channels);
-    channels.save = async () => { throw new Error('fixture: write refused'); };
+    t.storage.db.exec(`CREATE TEMP TRIGGER fail_accept BEFORE UPDATE ON pika_channel_deliveries WHEN NEW.state='accepted'
+      BEGIN SELECT RAISE(ABORT,'fixture: acknowledgement not written'); END`);
     assert.deepEqual(await Promise.all([channels.deliverNext(), channels.deliverNext()]), [false, false]);
     assert.deepEqual(t.sent, ['秘书早报\n第 1 条'], 'overlapping calls send only once');
+    t.storage.db.exec('DROP TRIGGER fail_accept');
     t.advance(10 * 60_000);
-    assert.equal(await channels.deliverNext(), false);
-    assert.deepEqual(t.sent, ['秘书早报\n第 1 条'], 'do not start the second send while the first receipt still cannot be saved');
-    channels.save = save;
-    t.advance(10 * 60_000);
-    assert.equal(await channels.deliverNext(), true);
+    assert.equal(await channels.deliverNext(), true, 'another fact proceeds without replaying an unsettled fact');
     assert.deepEqual(t.sent, ['秘书早报\n第 1 条', '急事\n第 2 条']);
+    assert.deepEqual(t.storage.db.prepare("SELECT state FROM pika_channel_deliveries ORDER BY fact_id").all().map(x=>x.state),['unknown','accepted']);
     await channels.stop();
     await restarted.start();
     await until(() => restarted.status().feishu.state === 'online');
@@ -463,9 +479,9 @@ test('Feishu archives an incoming event before image I/O and recovers attachment
     await channels.start();
     const event = { id: 'evt_2', text: '按两张图做', userId: 'ou_owner', attachments: descriptors };
     await receive({ ...event, images: async () => {
-      const row = t.storage.db.prepare("SELECT state,attachments FROM im_feishu_inbound WHERE event_id='evt_2'").get();
+      const row = t.storage.db.prepare("SELECT state,attachments FROM im_feishu_inbound WHERE json_extract(attachments,'$.eventId')='evt_2'").get();
       assert.equal(row.state, 'waiting');
-      assert.deepEqual(JSON.parse(row.attachments), descriptors);
+      assert.deepEqual(JSON.parse(row.attachments).resources, descriptors);
       return [secretaryImage(png)]; // The second attachment is missing; do not dispatch with just this one.
     } });
     assert.deepEqual(t.said, []);
@@ -474,9 +490,9 @@ test('Feishu archives an incoming event before image I/O and recovers attachment
     t.advance(5_001);
     channels = t.make({ connectFeishu });
     await channels.start();
-    assert.equal(await channels.deliverNext(), true, 'poller resumes from persisted descriptors');
+    assert.equal(await channels.admitNext(), true, 'poller resumes from persisted descriptors');
     assert.equal(pulls, 1);
-    assert.deepEqual(t.said.map(row => [row.id, row.text, row.images.length]), [['feishu-evt_2','按两张图做',2]]);
+    assert.deepEqual(t.said.map(row => [row.source.eventId, row.text, row.images.length]), [['evt_2','按两张图做',2]]);
     await receive({ ...event, images: async () => { throw new Error('accepted duplicates must not download again'); } });
     assert.equal(t.said.length, 1);
     assert.equal(t.storage.db.prepare('SELECT count(*) AS n FROM im_feishu_inbound_images').get().n, 0, 'temporary copies freed after acceptance');
@@ -514,7 +530,7 @@ test('Feishu urgent feed bypasses a blocked secretary, and an ambiguous phone po
     assert.equal(await channels.deliverNext(), true);
     assert.match(seen[0], /需要收到的原始事实/);
     assert.equal(db.prepare('SELECT state FROM secretary_messages WHERE id=?').get('stuck').state, 'thinking');
-    assert.deepEqual(db.prepare('SELECT feed_sequence,state FROM im_feishu_urgent ORDER BY feed_sequence').all().map(r => [r.feed_sequence,r.state]),
+    assert.deepEqual(db.prepare("SELECT fact_id,state FROM pika_channel_deliveries WHERE kind='urgent' ORDER BY fact_id").all().map(r => [Number(r.fact_id),r.state]),
       [[a,'accepted'],[b,'unknown']]);
     await channels.stop();
     channels = t.make({ connectFeishu });
@@ -541,11 +557,11 @@ for (const fault of ['admission unavailable', 'receipt write after admission', '
       const secretary = new SecretaryAgent(storage.db, new Governance(storage, { now }), 'owner',
         { agent: () => undefined, workspace:folder, now });
       channels = new ImChannels(storage.db, 'owner', { path, now, log: () => undefined,
-        say: (text, id, images) => {
-          calls.push({ text, id, images });
+        say: (text, id, images, source) => {
+          calls.push({ text, id, images, source });
           if (fail && fault === 'admission unavailable') throw Object.assign(new Error('SQLite is busy'), { code: 'SQLITE_BUSY' });
           if (fault === 'explicit denial') return undefined;
-          return secretary.say(text, id, images);
+          return secretary.say(text, id, images, source);
         },
         connectFeishu: async (_credentials, callback) => {
           receive = callback;
@@ -554,7 +570,7 @@ for (const fault of ['admission unavailable', 'receipt write after admission', '
         } });
       await channels.start();
     }
-    const state = () => storage.db.prepare("SELECT state FROM im_feishu_inbound WHERE event_id='evt_retry'").get().state;
+    const state = () => storage.db.prepare("SELECT state FROM im_feishu_inbound WHERE json_extract(attachments,'$.eventId')='evt_retry'").get().state;
     const count = table => storage.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
     try {
       await start();
@@ -572,9 +588,9 @@ for (const fault of ['admission unavailable', 'receipt write after admission', '
       await channels.stop(); storage.close(); channels = undefined; storage = undefined;
       fail = false;
       await start();
-      assert.equal(await channels.deliverNext(), false, 'durable retry time is honored after reopen');
+      assert.equal(await channels.admitNext(), false, 'durable retry time is honored after reopen');
       time += 5_001;
-      assert.equal(await channels.deliverNext(), !denied);
+      assert.equal(await channels.admitNext(), !denied);
       assert.equal(state(), denied ? 'blocked' : 'dispatched');
       assert.equal(pulls, 1);
       assert.equal(calls.length, denied ? 1 : 2);
@@ -589,3 +605,90 @@ for (const fault of ['admission unavailable', 'receipt write after admission', '
     }
   });
 }
+
+test('reply delivery is tied to the original binding and direct thread, even on same-clock rebinding', async () => {
+  const t = await setup();
+  const channels = t.make();
+  try {
+    await channels.bindFeishu();
+    t.finish({appId:'same-app',appSecret:'old',domain:'feishu',ownerOpenId:'ou_owner'});
+    await until(()=>channels.status().feishu.state==='online');
+    await t.receive({id:'same-event',userId:'ou_owner',text:'旧会话',threadId:'lark:old-dm',attachments:{messageId:'one',fileKeys:[]}});
+    const oldSource=t.said.at(-1).source;
+    await channels.unbindFeishu();
+    await channels.bindFeishu();
+    t.finish({appId:'same-app',appSecret:'new',domain:'feishu',ownerOpenId:'ou_owner'});
+    await until(()=>channels.status().feishu.state==='online');
+    await t.receive({id:'same-event',userId:'ou_owner',text:'新会话',threadId:'lark:new-dm',attachments:{messageId:'two',fileKeys:[]}});
+    const newSource=t.said.at(-1).source;
+    assert.notEqual(oldSource.binding,newSource.binding);
+    assert.notEqual(t.said[0].id,t.said[1].id);
+    t.message('feishu-same-event','owner','answered',2_000,'旧答复',oldSource);
+    t.message('feishu-same-event','owner','answered',2_100,'新答复',newSource);
+    t.advance(1_200);
+    assert.equal(await channels.deliverNext(),true);
+    assert.equal(await channels.deliverNext(),false);
+    assert.deepEqual(t.sent,['新答复']);
+    assert.deepEqual(t.sentThreads,['lark:new-dm']);
+  } finally { await channels.stop();t.storage.close();await rm(t.folder,{recursive:true,force:true}); }
+});
+
+test('the same provider event ID in two direct threads stages and admits two independent messages',async()=>{
+  const t=await setup(),channels=t.make();
+  try {
+    await channels.bindFeishu();
+    t.finish({appId:'same-app',appSecret:'fixture-only',domain:'feishu',ownerOpenId:'ou_owner'});
+    await until(()=>channels.status().feishu.state==='online');
+    const base={id:'fixture-shared-id',userId:'ou_owner',attachments:{messageId:'fixture-shared-id',fileKeys:[]}};
+    await t.receive({...base,text:'第一线程',threadId:'lark:first-dm'});
+    await t.receive({...base,text:'第二线程',threadId:'lark:second-dm'});
+    await t.receive({...base,text:'第一线程',threadId:'lark:first-dm'});
+    assert.equal(t.said.length,2);
+    assert.equal(t.said[0].source.eventId,t.said[1].source.eventId);
+    assert.notEqual(t.said[0].id,t.said[1].id);
+    assert.deepEqual(t.said.map(x=>x.source.thread),['lark:first-dm','lark:second-dm']);
+  } finally { await channels.stop();t.storage.close();await rm(t.folder,{recursive:true,force:true}); }
+});
+
+test('a stalled inbound image does not block a ready outgoing reply', async () => {
+  const t = await setup();
+  const channels=t.make();
+  let finish;
+  try {
+    await channels.bindFeishu();
+    t.finish({appId:'fixture',appSecret:'fake',domain:'feishu',ownerOpenId:'ou_owner'});
+    await until(()=>channels.status().feishu.state==='online');
+    const gated=t.receive({id:'slow',userId:'ou_owner',text:'先等附件',images:()=>new Promise(resolve=>{finish=resolve;})});
+    await until(()=>Boolean(finish));
+    t.message('feishu-fast','owner','answered',2_000,'独立的状态回复');
+    assert.equal(await channels.deliverNext(),true);
+    assert.deepEqual(t.sent,['独立的状态回复']);
+    assert.equal(t.said.length,0);
+    finish([secretaryImage(png)]);
+    await gated;
+    assert.equal(t.said.length,1);
+  } finally { finish?.([]); await channels.stop();t.storage.close();await rm(t.folder,{recursive:true,force:true}); }
+});
+
+test('two observer instances cannot both hand the same outbound fact to Feishu', async () => {
+  const t=await setup();
+  const attempted=[];
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const connectFeishu=async()=>({stop:async()=>{},send:async text=>{attempted.push(text);await gate;}});
+  await writeFile(t.path,JSON.stringify({feishu:{appId:'fixture',appSecret:'fake',domain:'feishu',ownerOpenId:'owner-dm-id',
+    boundAt:1_000,cursor:{messageAt:0,messageRowid:0,notice:0,sentNotices:[]}}}));
+  const first=t.make({connectFeishu}),second=t.make({connectFeishu});
+  try {
+    await first.start();await second.start();
+    t.message('dept-new','department','answered',2_000,'同一事实一条送达');
+    const send=first.deliverNext();
+    await until(()=>attempted.length===1);
+    assert.equal(await second.deliverNext(),false);
+    assert.equal(t.storage.db.prepare("SELECT state FROM pika_channel_deliveries WHERE fact_id='dept-new'").get().state,'sending');
+    release();
+    assert.equal(await send,true);
+    assert.equal(t.storage.db.prepare("SELECT state FROM pika_channel_deliveries WHERE fact_id='dept-new'").get().state,'accepted');
+    assert.deepEqual(attempted,['同一事实一条送达']);
+  } finally {release();await first.stop();await second.stop();t.storage.close();await rm(t.folder,{recursive:true,force:true});}
+});

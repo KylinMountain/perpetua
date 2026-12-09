@@ -5,7 +5,9 @@ import { join, relative as relativePath, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { connectDshDesktop, dshObserveTurn, dshReadWorktree, type DshDesktop, type DshWorktree } from './dsh-desktop.js';
+import { connectDshDesktop, dshReadWorktree, type DshDesktop, type DshWorktree } from './dsh-desktop.js';
+import { readDshJournalTurn } from './dsh-journal-receipt.js';
+import { executionAdmissionWaits, executionAttempt, revokeExecution } from './execution-protocol.js';
 import { id } from './domain.js';
 import { TicketIndex } from './tickets.js';
 import { linkedKey, ticketReadyForSettlement, ticketSettlementAttempt, type PullRequest } from './ticket-pull-requests.js';
@@ -14,7 +16,7 @@ import { DepartmentUnavailable, departmentCall, isDepartmentUnavailable, type Ch
 import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
 import { worktreeBase, prepareWorktree, prepareTicketWorkspace, removeTicketWorktree, ticketWorktreeDirectory, ticketWorktreePath, freshDefaultBranch,
-  engineeringArtifact, defaultBranch, linkedCheckout, linkedWorktrees } from './engineering-worktree.js';
+  engineeringArtifact, engineeringWorktreeBaseline, defaultBranch, linkedCheckout, linkedWorktrees, type EngineeringWorktreeBaseline } from './engineering-worktree.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace-registry.js';
@@ -60,6 +62,7 @@ type Job = { owner_id: string; project_id: string; report_id: string; project_ve
   worktree_removed_at?:number|null; worktree_kept?:string|null; worktree_checked_at?:number|null; worktree_branch?:string|null;
   worktree_head?:string|null };
 type TrackedEngineeringTurn = { session:SessionRecord; operationId:string; replayed?:string };
+type AttemptContext = EngineeringContext & { worktreeBaseline?: EngineeringWorktreeBaseline };
 /** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
 const sessionRequest = z.discriminatedUnion('mode', [
   z.strictObject({ mode: z.literal('resume'), tool: z.enum(agentKinds), sessionId: z.string().trim().min(1).max(200) }),
@@ -69,7 +72,7 @@ export const dispatchInput = z.strictObject({ projectId: id, goal: z.string().tr
   workspace: z.enum(['auto','main','worktree']).default('auto'), employeeId:id.optional(), teamId:id.optional(),
   editorial:editorialInput.optional(), operationId:id.optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional(),
   /** Backlog: record the work without starting an agent; start() moves it to Todo later. */
-  backlog:z.boolean().optional() });
+  backlog:z.boolean().optional(), expectedProjectVersion:z.number().int().positive().optional() });
 export type EngineeringDispatchInput = z.input<typeof dispatchInput>;
 /** A kept worktree is looked at again after this long: the work may have been committed and pushed since. */
 const worktreeRecheckMs = 10 * 60_000;
@@ -93,7 +96,7 @@ export type AgentRun = (agent: Agent, workspace: string, prompt: string, signal:
   turn?: EngineeringTurn) => Promise<EngineeringReply | undefined>;
 export type EngineeringConfig = {
   workspaces?: WorkspaceRegistry;
-  observeDshTurn?: typeof dshObserveTurn;
+  observeDshTurn?: typeof readDshJournalTurn;
   connectDshWorktree?: () => Promise<DshDesktop|undefined>;
   /** How long a new DSH ticket waits for DSH Desktop before using a Perpetua worktree. */
   dshDesktopWaitMs?: number;
@@ -257,8 +260,9 @@ function contextNotes(scope: Scope, context: EngineeringContext) {
 /** Where the change is, from the recorded artifact summary: the changed files against the base commit. */
 function changedFiles(artifact: string | null) {
   if (!artifact) return [];
-  let saved: { changes?: unknown; files?: unknown };
+  let saved: { changes?: unknown; files?: unknown; changedPaths?: unknown };
   try { saved = JSON.parse(artifact); } catch { return []; }
+  if (Array.isArray(saved.changedPaths) && saved.changedPaths.every(path => typeof path === 'string')) return saved.changedPaths as string[];
   const stat = typeof saved.changes === 'string' ? saved.changes.split('\n').filter(line => line.includes('|')) : [];
   const status = typeof saved.files === 'string' ? saved.files.split('\n').filter(Boolean) : [];
   return [...new Set([...stat.map(line => line.split('|')[0]!.trim()), ...status.map(line => line.slice(3).trim())].filter(Boolean))];
@@ -292,6 +296,13 @@ export class EngineeringDelivery {
     this.governance.departmentTransaction(() => { this.backfillTickets(); this.timeline.backfill(); });
     db.prepare("UPDATE engineering_delivery SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
     db.prepare("UPDATE engineering_delivery_attempts SET state='interrupted' WHERE owner_id=? AND state='running'").run(owner);
+    // Older builds could mark the ticket Cancelled without a terminal attempt. Restore the truthful
+    // unknown/quiescing state and keep resources until the exact exit can independently be proved.
+    db.prepare(`UPDATE engineering_delivery SET state='draining',exit_confirmed=0,finished_at=NULL
+      WHERE owner_id=? AND state='cancelled' AND cancel_requested_at IS NOT NULL AND EXISTS (
+        SELECT 1 FROM engineering_delivery_attempts a WHERE a.owner_id=engineering_delivery.owner_id
+        AND a.report_id=engineering_delivery.report_id AND a.attempt=engineering_delivery.attempt_count
+        AND a.state IN ('running','interrupted','unknown') AND a.finished_at IS NULL)`).run(owner);
   }
 
   // The secretary hands over work it understood from the Owner's words. It starts at once, in the session the secretary
@@ -312,8 +323,10 @@ export class EngineeringDelivery {
     const replay = duplicate();
     if (replay) return replay;
     if (!this.prototypeParent(input,input.operationId)) return {status:'denied' as const,reason:'parent_exploration_not_current'};
-    const project = this.db.prepare("SELECT workspace FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner,input.projectId);
+    const project = this.db.prepare("SELECT workspace,version FROM projects WHERE owner_id=? AND id=? AND state='active'").get(this.owner,input.projectId);
     if (!project) return { status:'denied' as const, reason:'project_not_active' };
+    if (input.expectedProjectVersion!==undefined && Number(project.version)!==input.expectedProjectVersion)
+      return {status:'denied' as const,reason:'project_version_conflict'};
     const assignee = this.team.resolveRecipient({ employeeId:input.employeeId, teamId:input.teamId, role:'engineer' });
     if (assignee.status !== 'resolved') return assignee;
     let editorial = input.editorial;
@@ -334,6 +347,8 @@ export class EngineeringDelivery {
         ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'
         AND d.stopped_at IS NULL AND coalesce(d.department,'engineering')='engineering'`).get(this.owner,input.projectId);
       if (!current) return { status:'denied' as const, reason:'project_not_active' };
+      if (input.expectedProjectVersion!==undefined && Number(current.version)!==input.expectedProjectVersion)
+        return {status:'denied' as const,reason:'project_version_conflict'};
       const currentEngineer = this.team.resolveRecipient({employeeId:assignee.employeeId,teamId:assignee.teamId,role:'engineer'});
       if (currentEngineer.status !== 'resolved') return currentEngineer;
       if (editorial && !this.editorialProject(editorial.projectId)) return {status:'denied' as const,reason:'editorial_project_not_active'};
@@ -649,6 +664,9 @@ export class EngineeringDelivery {
     const { reportId: given,attempt } = z.strictObject({ reportId:id,attempt:z.number().int().positive() }).parse(raw);
     const reportId = this.recordId(given);
     if (this.controllers.has(reportId)) return false;
+    const draining = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?
+      AND state='draining' AND cancel_requested_at IS NOT NULL`).get(this.owner,reportId,attempt) as Job | undefined;
+    if (draining) return this.confirmLocalCancellation(draining,'老板核对了这一轮执行已停止', 'owner');
     const confirmed=this.governance.departmentTransaction(() => {
       // Done may keep an execution whose worker was not registered (for example after a daemon restart).
       // Confirming it settles the execution only; the ticket stays Done.
@@ -674,13 +692,23 @@ export class EngineeringDelivery {
     return confirmed;
   }
 
+  private stopAfterCommit(job:Job,state:'done'|'draining'|'cancelled',reason:string) {
+    const controller=this.controllers.get(job.report_id);
+    if (!controller) return;
+    this.governance.afterDepartmentCommit(
+      () => controller.abort(new Error(reason)),
+      () => this.controllers.get(job.report_id)===controller && Boolean(this.db.prepare(
+        'SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=? AND attempt_count=? AND state=?'
+      ).get(this.owner,job.report_id,job.attempt,job.attempt_count,state)),
+    );
+  }
+
   // The Owner looked at the work and says it is fine. Only his own words reach this (the secretary's close-work).
   // He may have finished it outside Perpetua, so any open state may be closed, including Backlog, Todo and a run
   // still in progress. A run still in flight is stopped; its finish() sees the ticket is already Done and leaves it.
   close(raw: unknown) {
     const { reportId: given, note } = z.strictObject({ reportId: id, note: z.string().trim().max(4000).optional() }).parse(raw);
     const reportId = this.recordId(given);
-    const running = this.controllers.has(reportId);
     const closed = this.governance.departmentTransaction(() => {
       const job = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
         AND state NOT IN ('done','cancelled') AND cancel_requested_at IS NULL`).get(this.owner, reportId) as Job | undefined;
@@ -689,17 +717,18 @@ export class EngineeringDelivery {
         department: 'engineering', kind: 'result', factKey: 'delivery-' + job.report_id, causationId: job.report_id, urgency: 'digest',
         evidenceRefs: [job.report_id], summary: headline(`「${parseScope(job.goal).goal}」老板看过，完成。`), createdAt: this.now() });
       if (receipt.status === 'denied') throw new Error(receipt.reason);
+      revokeExecution(this.db,this.owner,`engineering:${job.report_id}:${job.attempt_count}`,this.now());
       // The account he looked at stays as the detail; the closing itself is not relayed back to him.
       // He says it is fine, so words still waiting for a next attempt are settled too.
       this.db.prepare(`UPDATE engineering_delivery SET state='done',finished_at=?,retry_at=NULL,wait_reason=NULL,pending_notes=NULL,
         closed_by=NULL,relayed_at=coalesce(relayed_at,?) WHERE owner_id=? AND report_id=?`).run(this.now(), this.now(), this.owner, reportId);
       if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'done', actor: 'owner',
         reason: note ? `老板说「${note}」，收尾。` : '老板看过，完成。', reportId: job.report_id, attempt: job.attempt });
-      return true;
+      return job;
     });
-    // Its closing is committed first, so the attempt's own hand-back cannot put the ticket back into review.
-    if (closed && running) this.controllers.get(reportId)?.abort(new Error('老板已把工单标为完成'));
-    return closed;
+    // An enclosing secretary transaction may still roll the ticket and command receipt back.
+    if (closed) this.stopAfterCommit(closed,'done','老板已把工单标为完成');
+    return Boolean(closed);
   }
 
   /** What he may want to know before saying done: today's state, linked PRs and words still waiting. None of it
@@ -776,7 +805,8 @@ export class EngineeringDelivery {
   /** An aborted invocation (Done, or Done followed by add) still ends its attempt: mark the attempt finished and,
    * if the ticket is still the same Done attempt, confirm its exit so workspace migration and cleanup can go on.
    * A ticket already requeued by a later add keeps exit_confirmed=0 for its next attempt. */
-  private settleAbortedExecution(job: Job) {
+  private settleAbortedExecution(job: Job, processStopped: boolean) {
+    if (!processStopped) return;
     const row = this.db.prepare('SELECT state,attempt_count FROM engineering_delivery WHERE owner_id=? AND report_id=?')
       .get(this.owner,job.report_id) as { state: string; attempt_count: number } | undefined;
     if (!row || !['done','queued'].includes(String(row.state))) return;
@@ -1141,41 +1171,119 @@ export class EngineeringDelivery {
   cancel(raw:unknown) {
     const input = z.strictObject({ reportId:id,attempt:z.number().int().positive(),note:z.string().trim().max(4000).optional() }).parse(raw);
     input.reportId = this.recordId(input.reportId);
-    const job = this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?').get(this.owner,input.reportId,input.attempt) as Job|undefined;
-    if (!job) return false;
-    if (job.cancel_requested_at != null) return true;
-    const inFlight = this.controllers.has(job.report_id) || ['running','interrupted','unknown_start','awaiting_worker','draining'].includes(job.state);
-    this.governance.departmentTransaction(() => {
+    const result = this.governance.departmentTransaction(() => {
+      const job = this.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?')
+        .get(this.owner,input.reportId,input.attempt) as Job|undefined;
+      if (!job) return;
+      if (job.cancel_requested_at != null) return { job, replayed:true };
+      const operationId=`engineering:${job.report_id}:${job.attempt_count}`;
+      const use=this.config.workspaces?.sessionForOperation(operationId)?.uses.find(item=>item.operationId===operationId);
+      const execution=executionAttempt(this.db,this.owner,operationId);
+      const inFlight = this.controllers.has(job.report_id) || ['running','interrupted','unknown_start','awaiting_worker','draining'].includes(job.state)
+        || use?.state==='unknown' || use?.state==='launching' || ['launch_committed','running','unknown'].includes(execution?.state ?? '');
       const next = inFlight ? 'draining' : 'cancelled';
-      this.db.prepare('UPDATE engineering_delivery SET cancel_requested_at=?,state=?,exit_confirmed=?,retry_at=NULL,wait_reason=?,detail=? WHERE owner_id=? AND report_id=?')
-        .run(this.now(),next,inFlight ? 0 : 1,'cancelled',input.note ?? '老板取消本委托',this.owner,job.report_id);
+      const now = this.now();
+      revokeExecution(this.db,this.owner,operationId,now);
+      this.db.prepare(`UPDATE engineering_delivery SET cancel_requested_at=?,state=?,exit_confirmed=?,retry_at=NULL,
+        wait_reason=?,detail=?,finished_at=? WHERE owner_id=? AND report_id=?`)
+        .run(now,next,inFlight ? 0 : 1,inFlight ? 'cancellation_pending' : 'cancelled',
+          input.note ?? '老板取消本委托',inFlight ? null : now,this.owner,job.report_id);
       if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key,
         kind: ticketStatusOf(job.state) === ticketStatusOf(next) ? 'note' : 'status', from: job.state, to: next,
         actor: 'owner', reason: input.note ?? '老板取消本委托', reportId: job.report_id, attempt: job.attempt });
+      return { job, replayed:false };
     });
+    if (!result) return false;
+    if (result.replayed) return true;
+    const {job}=result;
     for (const session of this.config.workspaces?.sessions({taskRef:this.taskRef(job)}) ?? []) {
       for (const use of session.uses.filter(item=>item.state==='prepared'))
         this.config.workspaces!.cancelPrepared(session.sessionRef,{operationId:use.operationId,reason:'engineering_work_cancelled'});
     }
-    this.controllers.get(job.report_id)?.abort(new Error('老板取消本委托'));
+    this.stopAfterCommit(job,'draining','老板取消本委托');
     return true;
   }
 
-  private confirmLocalCancellation(job:Job) {
-    const changed = this.db.prepare("UPDATE engineering_delivery SET state='cancelled',exit_confirmed=1,finished_at=? WHERE owner_id=? AND report_id=? AND cancel_requested_at IS NOT NULL AND state='draining'")
-      .run(this.now(),this.owner,job.report_id).changes;
-    if (changed && job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: 'draining', to: 'cancelled',
-      actor: 'owner', reason: '取消完成', reportId: job.report_id, attempt: job.attempt });
+  private confirmLocalCancellation(job:Job,evidence:string,actor:TicketActor='system') {
+    return this.governance.departmentTransaction(() => {
+      const current = this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?
+        AND attempt_count=? AND cancel_requested_at IS NOT NULL AND state='draining'`)
+        .get(this.owner,job.report_id,job.attempt,job.attempt_count) as Job|undefined;
+      if (!current) return false;
+      const registry=this.config.workspaces, operationId=`engineering:${job.report_id}:${job.attempt_count}`;
+      const session=registry?.sessionForOperation(operationId), use=session?.uses.find(item=>item.operationId===operationId);
+      if (session && use && ['launching','unknown'].includes(use.state)) {
+        const result=registry!.reconcileSession(session.sessionRef,{operationId,processStopped:true,evidence});
+        if (result.status==='denied') return false;
+      } else if (session && use?.state==='prepared') {
+        const result=registry!.cancelPrepared(session.sessionRef,{operationId,reason:'engineering_work_cancelled'});
+        if (result.status==='denied') return false;
+      }
+      this.db.prepare(`UPDATE engineering_delivery_attempts SET state='cancelled',finished_at=coalesce(finished_at,?)
+        WHERE owner_id=? AND report_id=? AND attempt=? AND state IN ('running','interrupted','unknown')`)
+        .run(this.now(),this.owner,job.report_id,job.attempt_count);
+      this.db.prepare(`UPDATE engineering_delivery SET state='cancelled',exit_confirmed=1,finished_at=?,retry_at=NULL,wait_reason='cancelled'
+        WHERE owner_id=? AND report_id=?`).run(this.now(),this.owner,job.report_id);
+      if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: 'draining', to: 'cancelled',
+        actor, reason: '已核实停止：' + evidence, reportId: job.report_id, attempt: job.attempt });
+      return true;
+    });
+  }
+
+  private readonly stopObservedAt = new Map<string,number>();
+
+  /** A cancelled ticket still owns its exact native execution. Reconcile from proven exit after restart, not
+   * transport abort or file presence, and never apply a late business result to the cancelled ticket. */
+  private async reconcileCancelledExecutions(signal?:AbortSignal) {
+    const rows=this.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND state='draining'
+      AND cancel_requested_at IS NOT NULL AND exit_confirmed=0 ORDER BY cancel_requested_at`).all(this.owner) as unknown as Job[];
+    const live = new Set(rows.map(job => job.report_id));
+    for (const reportId of this.stopObservedAt.keys()) if (!live.has(reportId)) this.stopObservedAt.delete(reportId);
+    let changed=false;
+    let probes=0;
+    for (const job of rows) {
+      if (signal?.aborted) break;
+      if (this.controllers.has(job.report_id) || this.now()-(this.stopObservedAt.get(job.report_id) ?? -Infinity)<5_000) continue;
+      if (probes++>=4) break;
+      this.stopObservedAt.set(job.report_id,this.now());
+      const operationId=`engineering:${job.report_id}:${job.attempt_count}`;
+      const session=this.config.workspaces?.sessionForOperation(operationId);
+      const use=session?.uses.find(item=>item.operationId===operationId);
+      let evidence:string|undefined;
+      if (!job.attempt_count) evidence='派单已取消，尚未登记启动';
+      else if (use?.state==='finished' && ['completed','failed'].includes(use.receipt?.outcome ?? ''))
+        evidence='已留存原执行的终止回执';
+      else if (session?.backend==='dsh' && session.nativeSessionId && use?.dshCheckpoint) {
+        const observation=await (this.config.observeDshTurn ?? readDshJournalTurn)(session.nativeSessionId,use.dshCheckpoint).catch(()=>undefined);
+        if (observation && ['completed','idle','failed'].includes(observation.state)) evidence='原 DSH 回合有可核对的结束记录';
+      } else if (session?.backend!=='dsh' && this.workerAlive(job.worker_pid)===false) evidence='登记的本地 worker 已退出';
+      if (signal?.aborted) break;
+      if (evidence) changed=this.confirmLocalCancellation(job,evidence)||changed;
+    }
+    return changed;
   }
 
   private async recordArtifact(job: Job, scope: Scope, workspace: string) {
-    const artifactDigest = await engineeringArtifactDigest(workspace,undefined,this.artifactExclusions(job,workspace));
-    const artifact = scope.baseCommit ? await engineeringArtifact(workspace,scope.baseCommit) : null;
-    this.db.prepare('UPDATE engineering_delivery SET artifact_summary=?,artifact_digest=? WHERE owner_id=? AND report_id=? AND attempt=?')
-      .run(artifact,artifactDigest,this.owner,job.report_id,job.attempt);
-    this.db.prepare("UPDATE engineering_editorial_handoffs SET material_state='stale' WHERE owner_id=? AND report_id=? AND (source_attempt!=? OR source_digest IS NOT ?)")
-      .run(this.owner,job.report_id,job.attempt,artifactDigest);
-    return artifact;
+    const row=this.db.prepare(`SELECT context FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=? AND attempt=?`)
+      .get(this.owner,job.report_id,job.attempt_count);
+    const baseline=row ? (JSON.parse(String(row.context)) as AttemptContext).worktreeBaseline : undefined;
+    const inSameCheckout=baseline?.workspace===realpathSync(workspace);
+    const [artifactDigest,artifact] = await Promise.all([
+      engineeringArtifactDigest(workspace,undefined,this.artifactExclusions(job,workspace)),
+      inSameCheckout ? engineeringArtifact(workspace,scope.baseCommit ?? baseline!.head,baseline)
+        : scope.baseCommit ? engineeringArtifact(workspace,scope.baseCommit) : null,
+    ]);
+    return this.governance.departmentTransaction(() => {
+      this.eligible(job,'execution');
+      const current=this.db.prepare(`UPDATE engineering_delivery SET artifact_summary=?,artifact_digest=? WHERE owner_id=?
+        AND report_id=? AND attempt=? AND attempt_count=? AND cancel_requested_at IS NULL
+        AND state IN ('running','interrupted','awaiting_worker')`)
+        .run(artifact,artifactDigest,this.owner,job.report_id,job.attempt,job.attempt_count).changes;
+      if (!current) throw new Error('工程交付已经不是当前尝试');
+      this.db.prepare("UPDATE engineering_editorial_handoffs SET material_state='stale' WHERE owner_id=? AND report_id=? AND (source_attempt!=? OR source_digest IS NOT ?)")
+        .run(this.owner,job.report_id,job.attempt,artifactDigest);
+      return artifact;
+    });
   }
 
   // The agent's whole account is the result: the secretary reads it and asks the Owner whether it is done or needs
@@ -1217,7 +1325,8 @@ export class EngineeringDelivery {
     const prepared=selectedSessionId && requested?.mode==='resume' && !known
       ? registry.adoptProjectSession(input,{nativeSessionId:selectedSessionId,sourceRef:job.report_id,
         capabilities:nativeSessionCapabilities(selectedSessionId)}) : registry.beginSession(input);
-    if (prepared.status==='denied' || prepared.status==='waiting') throw new Error('工程会话暂不可执行：'+prepared.reason);
+    if (prepared.status==='waiting') throw new DepartmentUnavailable(prepared.reason,this.now()+5_000);
+    if (prepared.status==='denied') throw new Error('工程会话暂不可执行：'+prepared.reason);
     if (prepared.status==='replayed') {
       if (prepared.receipt.outcome!=='completed' || !prepared.receipt.outputRef) throw new Error('原工程执行需要核对，未重复调用');
       const output=registry.readArtifact(prepared.receipt.outputRef);
@@ -1247,15 +1356,14 @@ export class EngineeringDelivery {
       const inputDigest=createHash('sha256').update(input).digest('hex');
       inputRef=registry.saveArtifact({...scope,operationId:operationId+':input:'+inputDigest,
         relativePath:prefix+'/input-'+inputDigest+'.json',content:input,mediaType:'application/json'}).id;
-      const launch=registry.markLaunching(session.sessionRef,{operationId});
-      if (launch.status!=='ready') throw new Error('工程执行尚不能启动：'+(launch.status==='replayed'?'already_recorded':launch.reason));
-      launched=true;
       const onNative:AgentSessionTurn['onNative']=receipt=>{
         const result=registry.recordNative(session.sessionRef,{...receipt,operationId});
         if (result.status==='denied') throw new Error(result.reason);
         native=receipt;
       };
       const observed=Object.assign((stdout:string)=>{raw=stdout;record(stdout);},{callId:record.callId});
+      signal.throwIfAborted();
+      launched=true;
       const result=await this.run(agent,workspace,prompt,signal,observed,{...turn,sessionId:session.nativeSessionId,cwd:session.cwd,onNative,
         onDshTurn: checkpoint => registry.recordDshCheckpoint(session.sessionRef, operationId, checkpoint) });
       if (typeof result==='object' && result.sessionId && result.sessionId!==native?.nativeSessionId) onNative({backend:agent.kind,cwd:session.cwd,nativeSessionId:result.sessionId,
@@ -1267,6 +1375,7 @@ export class EngineeringDelivery {
       const finished=registry.finishSession(session.sessionRef,{operationId,outcome:text===undefined?'unknown':'completed',outputRef:output?.id,
         checkpoint:{inputRef},evidence:{departmentCallId:record.callId ?? null,reportId:job.report_id,attempt:job.attempt_count}});
       if (finished.status==='denied') throw new Error(finished.reason);
+      if (finished.receipt.reason==='execution_revoked') return undefined;
       return result;
     } catch(error) {
       try { retainNative(); } catch { /* Preserve the original uncertainty even if evidence cannot be written. */ }
@@ -1364,7 +1473,8 @@ export class EngineeringDelivery {
     } else if (use.state !== 'finished' || use.receipt?.outcome !== 'failed') {
       if (job.worker_pid || session.backend !== 'dsh' || !session.nativeSessionId
         || !['launching', 'unknown'].includes(use.state)) return false;
-      const observed = await (this.config.observeDshTurn ?? dshObserveTurn)(session.nativeSessionId, use.dshCheckpoint).catch(() => undefined);
+      const observed = use.dshCheckpoint
+        ? await (this.config.observeDshTurn ?? readDshJournalTurn)(session.nativeSessionId, use.dshCheckpoint).catch(() => undefined) : undefined;
       signal.throwIfAborted();
       this.eligible(job, 'execution');
       if (!observed || observed.state === 'running') {
@@ -1382,6 +1492,10 @@ export class EngineeringDelivery {
         evidence:outputRef ? 'DSH 已空闲，并取回本轮提交之后对应的回复。' : 'DSH 已空闲，没有核实到属于本轮的回复。',
         outcome:outputRef ? 'completed' : 'failed', ...(outputRef ? { outputRef } : {}) });
       if (reconciled.status === 'denied') throw new Error(reconciled.reason);
+      if (reconciled.receipt.reason==='execution_revoked') {
+        this.finish(job,'blocked','旧执行已撤销，收回的回执只用于确认停止，不采纳交付。','system');
+        return true;
+      }
     }
 
     if (scope.dshOwnsWorktree && session.backend==='dsh') {
@@ -1443,13 +1557,13 @@ export class EngineeringDelivery {
       this.removing.add(job.report_id);
       try { changed = await this.cleanupWorktree(job) || changed; } finally { this.removing.delete(job.report_id); }
     }
-    return changed;
+    return await this.reconcileCancelledExecutions(signal)||changed;
   }
 
   private async cleanupWorktree(job: Job & { root: string }) {
     // Done may keep a worker that was never registered in this process. Its worktree stays until that exit is
     // confirmed by observation or by confirmStopped; removing it now could pull the directory out from under it.
-    if (job.state === 'done' && job.attempt_count > 0 && !job.exit_confirmed)
+    if (job.attempt_count > 0 && !job.exit_confirmed)
       return this.db.prepare(`UPDATE engineering_delivery SET worktree_checked_at=?,worktree_kept=?
         WHERE owner_id=? AND report_id=? AND worktree_removed_at IS NULL`)
         .run(this.now(),'原 worker 还没确认退出',this.owner,job.report_id).changes > 0;
@@ -1522,7 +1636,9 @@ export class EngineeringDelivery {
         || (other.requested_session && candidate.requested_session && (other.project_id !== candidate.project_id
           || placed(other) !== placed(candidate) || (placed(other) && placed(other) === 'worktree'))))) { job = candidate; break; }
     }
-    if (!job) return false;
+    // Recovery is deliberately lower priority than independent eligible work. The maintenance observer also
+    // reconciles old cancellations, so a busy dispatch queue cannot indefinitely starve exit observation.
+    if (!job) return this.reconcileCancelledExecutions(signal);
     return this.executeJob(job, signal);
   }
 
@@ -1532,6 +1648,8 @@ export class EngineeringDelivery {
     this.controllers.set(job.report_id,cancelled);
     signal = signal ? AbortSignal.any([signal,cancelled.signal]) : cancelled.signal;
     let invoked = false;
+    let declaredAgent: AgentKind | undefined, localExited=false;
+    const priorExitUnconfirmed=['interrupted','awaiting_worker'].includes(job.state)&&!job.exit_confirmed;
     try {
       const recovering = ['interrupted','awaiting_worker'].includes(job.state);
       let workspace = this.eligible(job, recovering ? 'execution' : 'dispatch');
@@ -1691,6 +1809,7 @@ export class EngineeringDelivery {
         ? this.config.agentFor?.(selection.tool) ?? (fallback?.kind === selection.tool ? fallback : undefined) : fallback;
       if (!agent || (selection.mode === 'resume' && agent.kind !== selection.tool))
         throw new Error('所选工程会话的 Agent 在本机不可用；未改用其他工具或启动替代调用');
+      declaredAgent=agent.kind;
       const sessionId = selection.mode === 'resume' ? selection.sessionId : null;
       const nativeDsh=scope.dshOwnsWorktree && agent.kind==='dsh';
       if (scope.dshOwnsWorktree && !job.worktree && !nativeDsh) {
@@ -1706,53 +1825,80 @@ export class EngineeringDelivery {
       const executionSignal = signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal;
       let watcher: ReturnType<typeof setInterval> | undefined;
       let reply: EngineeringReply | undefined;
+      const replayed = Symbol('engineering result replayed');
+      const attempt = job.attempt_count + 1;
+      let context!: AttemptContext;
+      let tracked: TrackedEngineeringTurn | undefined;
+      let claim: ReturnType<WorkspaceRegistry['prepareLaunch']> | undefined;
+      let actualSessionId: string | null = null;
+      let added: string[] = [];
+      const prepareLaunch = async () => {
+        executionSignal.throwIfAborted();
+        this.eligible(job);
+        // Quota admission may have awaited a provider while the Owner withdrew memory. Preserve the
+        // accepted role/instructions, but refresh advisory memory at the actual execution boundary.
+        context=await engineeringContext(this.db,this.owner,job.project_id,workspace,selection,agent.kind,
+          this.previous(job),this.now(),executionSignal,employee);
+        // Explicit main checkout has no scope.baseCommit (that field selects worktree placement).
+        // Pin the actual checkout separately in the attempt context before calling the runtime.
+        const baseline=!nativeDsh ? await engineeringWorktreeBaseline(sessionCwd ?? workspace).catch(()=>undefined) : undefined;
+        if (baseline) context.worktreeBaseline=baseline;
+        executionSignal.throwIfAborted();
+        this.eligible(job);
+        if (employee) employee.memories=this.team.memories.recall(employee.id,job.project_id);
+        context.employee=employee;
+        tracked=this.prepareTaskSession(job,scope,agent,nativeDsh ? root : sessionCwd ?? workspace,context,sessionId,attempt,Boolean(revisionSession));
+        if (tracked?.replayed!==undefined) {
+          reply={text:tracked.replayed,sessionId:tracked.session.nativeSessionId};
+          throw replayed; // Do not allocate a second cost receipt for an already finished call.
+        }
+        actualSessionId=tracked?tracked.session.nativeSessionId:sessionId;
+        if (tracked) {
+          claim=this.config.workspaces!.prepareLaunch(tracked.session.sessionRef,tracked.operationId);
+          context.session=actualSessionId ? {mode:'resume',tool:agent.kind,sessionId:actualSessionId,lastActiveAt:tracked.session.updatedAt,
+            reason:'employee_task_session',agent:agent.kind} : {mode:'new',reason:'employee_task_context',lastActiveAt:null,agent:agent.kind};
+          const {digest:_old,...snapshot}=context;
+          context.digest=createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+        }
+      };
+      const commitLaunch = (callId: string) => {
+        executionSignal.throwIfAborted();
+        this.eligible(job);
+        const updateDomain = () => {
+          const changed = this.db.prepare(`UPDATE engineering_delivery SET state='running',attempt_count=?,retry_at=NULL,wait_reason=NULL,exit_confirmed=0,worker_pid=NULL,actual_runtime=NULL,checkout=NULL
+            WHERE owner_id=? AND report_id=? AND attempt_count=? AND state IN ('queued','awaiting_resource')`)
+            .run(attempt, this.owner, job.report_id, job.attempt_count);
+          if (!changed.changes) throw new Error('本次工程交付已被其他执行占用');
+          // Words he added while this attempt waited go into it. They stay listed until it hands back for a look.
+          added = this.pendingNotes(this.db.prepare('SELECT pending_notes FROM engineering_delivery WHERE owner_id=? AND report_id=?')
+            .get(this.owner, job.report_id) as Pick<Job, 'pending_notes'>);
+          if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'in_progress',
+            actor: 'employee', reason: '第 ' + attempt + ' 轮开始' + (added.length ? '；老板追加：' + added.join('；') : ''),
+            reportId: job.report_id, attempt });
+          if (employee && job.accepted_at === null) {
+            const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'accepted-' + job.report_id,
+              projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'accepted-' + job.report_id,
+              causationId: job.report_id, evidenceRefs: [job.report_id], createdAt: this.now(), urgency: 'digest',
+              summary: headline(employee.name + '已接单「' + scope.goal + '」，开始做。') });
+            if (receipt.status === 'denied') throw new Error(receipt.reason);
+            this.db.prepare('UPDATE engineering_delivery SET accepted_at=? WHERE owner_id=? AND report_id=?')
+              .run(this.now(), this.owner, job.report_id);
+          }
+          this.db.prepare(`INSERT INTO engineering_delivery_attempts
+            (owner_id,report_id,attempt,agent,session_id,context,state,started_at,employee_snapshot,owner_notes) VALUES (?,?,?,?,?,?,'running',?,?,?)`)
+            .run(this.owner, job.report_id, attempt, agent.kind, actualSessionId, JSON.stringify(context), this.now(), employee && JSON.stringify(employee),
+              added.length ? JSON.stringify(added) : null);
+        };
+        if (claim) {
+          const launch=claim(callId,updateDomain);
+          if (launch.status==='waiting' || launch.status==='denied' && executionAdmissionWaits(launch.reason)) {
+            throw new DepartmentUnavailable(launch.reason,this.now()+5_000);
+          }
+          if (launch.status!=='ready') throw new Error('工程执行尚不能启动：'+(launch.status==='replayed'?'already_recorded':launch.reason));
+        } else updateDomain();
+      };
       try {
         reply = await departmentCall(this.db, this.owner, job.project_id, 'engineering', agent.kind, this.checkQuota, async record => {
-          executionSignal.throwIfAborted();
-          this.eligible(job);
-          const attempt = job.attempt_count + 1;
-          // Quota admission may have awaited a provider while the Owner withdrew memory. Preserve the
-          // accepted role/instructions, but refresh advisory memory at the actual execution boundary.
-          const context=await engineeringContext(this.db,this.owner,job.project_id,workspace,selection,agent.kind,
-            this.previous(job),this.now(),executionSignal,employee);
-          this.eligible(job);
-          if (employee) employee.memories=this.team.memories.recall(employee.id,job.project_id);
-          context.employee=employee;
-          const tracked=this.prepareTaskSession(job,scope,agent,nativeDsh ? root : sessionCwd ?? workspace,context,sessionId,attempt,Boolean(revisionSession));
-          if (tracked?.replayed!==undefined) return {text:tracked.replayed,sessionId:tracked.session.nativeSessionId};
-          const actualSessionId=tracked?tracked.session.nativeSessionId:sessionId;
-          if (tracked) {
-            context.session=actualSessionId ? {mode:'resume',tool:agent.kind,sessionId:actualSessionId,lastActiveAt:tracked.session.updatedAt,
-              reason:'employee_task_session',agent:agent.kind} : {mode:'new',reason:'employee_task_context',lastActiveAt:null,agent:agent.kind};
-            const {digest:_old,...snapshot}=context;
-            context.digest=createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
-          }
-          let added: string[] = [];
-          this.governance.departmentTransaction(() => {
-            const changed = this.db.prepare(`UPDATE engineering_delivery SET state='running',attempt_count=?,retry_at=NULL,wait_reason=NULL,exit_confirmed=0,worker_pid=NULL,actual_runtime=NULL,checkout=NULL
-              WHERE owner_id=? AND report_id=? AND attempt_count=? AND state IN ('queued','awaiting_resource')`)
-              .run(attempt, this.owner, job.report_id, job.attempt_count);
-            if (!changed.changes) throw new Error('本次工程交付已被其他执行占用');
-            // Words he added while this attempt waited go into it. They stay listed until it hands back for a look.
-            added = this.pendingNotes(this.db.prepare('SELECT pending_notes FROM engineering_delivery WHERE owner_id=? AND report_id=?')
-              .get(this.owner, job.report_id) as Pick<Job, 'pending_notes'>);
-            if (job.ticket_key) this.timeline.record({ ticketKey: job.ticket_key, from: job.state, to: 'in_progress',
-              actor: 'employee', reason: '第 ' + attempt + ' 轮开始' + (added.length ? '；老板追加：' + added.join('；') : ''),
-              reportId: job.report_id, attempt });
-            if (employee && job.accepted_at === null) {
-              const receipt = this.governance.reportFromDepartment(this.owner, { reportId: 'accepted-' + job.report_id,
-                projectId: job.project_id, department: 'engineering', kind: 'accepted', factKey: 'accepted-' + job.report_id,
-                causationId: job.report_id, evidenceRefs: [job.report_id], createdAt: this.now(), urgency: 'digest',
-                summary: headline(employee.name + '已接单「' + scope.goal + '」，开始做。') });
-              if (receipt.status === 'denied') throw new Error(receipt.reason);
-              this.db.prepare('UPDATE engineering_delivery SET accepted_at=? WHERE owner_id=? AND report_id=?')
-                .run(this.now(), this.owner, job.report_id);
-            }
-            this.db.prepare(`INSERT INTO engineering_delivery_attempts
-              (owner_id,report_id,attempt,agent,session_id,context,state,started_at,employee_snapshot,owner_notes) VALUES (?,?,?,?,?,?,'running',?,?,?)`)
-              .run(this.owner, job.report_id, attempt, agent.kind, actualSessionId, JSON.stringify(context), this.now(), employee && JSON.stringify(employee),
-                added.length ? JSON.stringify(added) : null);
-          });
           job.attempt_count = attempt;
           invoked = true;
           watcher = setInterval(() => {
@@ -1763,7 +1909,7 @@ export class EngineeringDelivery {
           const prompt = deliveryPrompt(scope, { ...context, employee: employee ?? context.employee },
             revision ? { note: revision.note, from: revision.from, ...(resumedOwnSession || !revision.previous ? {} : { previous: revision.previous }) } : undefined,
             added, job.ticket_key ?? undefined);
-          return this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
+          const result=await this.invokeTaskSession(job,agent,workspace,prompt,executionSignal,record,{sessionId:actualSessionId,cwd:sessionCwd,context,
             projectDirectory: root, title: job.ticket_key ?? undefined,
             ...(nativeDsh ? {cwd:root, nativeDshWorktree:{base:scope.baseCommit!,expectedPath:job.worktree ?? undefined,
               desktop:nativeDesktop,record:async tree=>{workspace=await this.recordDshCheckout(job,scope,root,tree);}}} : {}),
@@ -1775,10 +1921,18 @@ export class EngineeringDelivery {
               if (validSessionId(actual)) this.db.prepare(`UPDATE engineering_delivery_attempts SET resulting_session_id=?
                 WHERE owner_id=? AND report_id=? AND attempt=?`).run(actual, this.owner, job.report_id, attempt);
             } },tracked);
-        }, this.now, executionSignal);
+          if (agent.kind!=='dsh') localExited=true;
+          return result;
+        }, this.now, executionSignal, commitLaunch, prepareLaunch);
+      } catch (error) {
+        if (error!==replayed) throw error;
       } finally { if (watcher) clearInterval(watcher); }
       this.eligible(job, 'execution');
       signal?.throwIfAborted();
+      if (executionAttempt(this.db,this.owner,`engineering:${job.report_id}:${job.attempt_count}`)?.revoked_at!=null) {
+        this.finish(job,'blocked','旧执行已撤销，收回的回执只用于确认停止，不采纳交付。','system');
+        return true;
+      }
       let said = typeof reply === 'string' ? reply : reply?.text;
       let unverifiedCheckout: string | undefined;
       if (scope.agentCheckout && !nativeDsh && said!==undefined) {
@@ -1804,7 +1958,10 @@ export class EngineeringDelivery {
       await this.accept(job, scope, workspace, reply === undefined ? undefined : said ?? '');
     } catch (error) {
       if (signal?.aborted) {
-        this.settleAbortedExecution(job);
+        const neverInvoked=!invoked&&!priorExitUnconfirmed&&(job.attempt_count===0||job.attempt_count<job.attempt);
+        const exited=localExited||(declaredAgent!=='dsh'&&processExited(error));
+        if (neverInvoked || exited) this.confirmLocalCancellation(job,neverInvoked?'派单已取消，尚未登记启动':'本地 worker 已确认退出');
+        this.settleAbortedExecution(job,neverInvoked||exited);
         return true;
       }
       if (invoked && !processExited(error)) {
@@ -1832,7 +1989,6 @@ export class EngineeringDelivery {
     } finally {
       this.active.delete(job.report_id);
       this.controllers.delete(job.report_id);
-      this.confirmLocalCancellation(job);
       // If this cannot go on now, the job stays In Review with his words listed; his next revise takes them along.
       try { this.continueWithPendingNotes(job.report_id); } catch { /* relayed as In Review */ }
       // Its PRs may all have merged while it ran. Whether the ticket closes is decided at the next PR observation, which

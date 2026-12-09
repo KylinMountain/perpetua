@@ -1,3 +1,4 @@
+import { beginExecution, executionAttempt, recordExecution, recoverExecutions, type ExecutionDomain } from './execution-protocol.js';
 import type { DshTurnCheckpoint } from './dsh-desktop.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -57,7 +58,7 @@ export type ConfigureProjectInput = { projectId:string; kind:WorkspacePurpose; p
   expectedVersion:number; operationId?:string };
 export type MigrateProjectInput = { projectId:string; expectedVersion:number; operationId:string; destination:string;
   mode:'copy'|'relink'; nodeId?:string };
-export type WorkspaceRegistryOptions = { dataDirectory:string; nodeId?:string; now?:()=>number; maxArtifactBytes?:number };
+export type WorkspaceRegistryOptions = { dataDirectory:string; nodeId?:string; now?:()=>number; maxArtifactBytes?:number; executionSlots?:number };
 
 /** The reason is safe to expose; filesystem error messages and private paths are not. */
 export class WorkspaceRegistryError extends Error {
@@ -226,6 +227,7 @@ export class WorkspaceRegistry {
   readonly managedRoot:string;
   private readonly now:()=>number;
   private readonly maxArtifactBytes:number;
+  private readonly executionSlots:number;
 
   constructor(private db:DatabaseSync,ownerId:string,options:WorkspaceRegistryOptions) {
     this.ownerId=id.parse(ownerId); this.nodeId=id.parse(options.nodeId ?? 'local');
@@ -234,7 +236,10 @@ export class WorkspaceRegistry {
     this.managedRoot=join(this.dataDirectory,'projects');
     this.now=options.now ?? Date.now;
     this.maxArtifactBytes=options.maxArtifactBytes ?? 32*1024*1024;
+    this.executionSlots=options.executionSlots??2;
   }
+
+  nowForAdmission():number { return this.now(); }
 
   private transaction<T>(body:()=>T):T {
     const name='workspace_'+randomUUID().replaceAll('-',''); this.db.exec('SAVEPOINT '+name);
@@ -757,7 +762,7 @@ export class WorkspaceRegistry {
     return use ? this.session(String(use.session_ref)) : undefined;
   }
 
-  private sessionScope(input:SessionInput) {
+  private sessionScope(input:SessionInput, preflight?:{cwd:string;workspace:WorkspaceRecord}) {
     this.local(input.nodeId); const employee=this.employee(input.employeeId,true);
     if (input.independentReview && (!input.authorEmployeeId || input.authorEmployeeId===input.employeeId)) fail('independent_reviewer_required');
     if (input.authorEmployeeId) this.employee(input.authorEmployeeId);
@@ -766,22 +771,22 @@ export class WorkspaceRegistry {
       if (input.projectId || input.ideaId || input.workRequestId || input.taskId || input.dispatchId
         || input.taskRef!=='secretary:'+input.employeeId || this.currentSecretary()!==input.employeeId || !employee.roles.includes('secretary'))
         fail('invalid_owner_coordination_scope');
-      workspace=this.employeeHome(input.employeeId);
-      if (canonical(input.cwd)!==workspace.path) fail('session_cwd_outside_scope');
+      workspace=preflight?.workspace??this.employeeHome(input.employeeId);
+      if ((preflight?.cwd??canonical(input.cwd))!==workspace.path) fail('session_cwd_outside_scope');
     } else {
       if (!input.projectId) fail('session_project_required');
       project=this.project(input.projectId);
       if (project.state!=='active' || !this.db.prepare('SELECT 1 FROM responsibilities WHERE owner_id=? AND project_id=?').get(this.ownerId,input.projectId))
         fail('project_not_active');
-      workspace=this.projectDirectory(input.projectId);
-      this.allowedCwd(input.projectId,canonical(input.cwd),workspace);
+      workspace=preflight?.workspace??this.projectDirectory(input.projectId);
+      if (!preflight) this.allowedCwd(input.projectId,canonical(input.cwd),workspace);
       if (input.ideaId && !this.db.prepare('SELECT 1 FROM ideas WHERE owner_id=? AND id=?').get(this.ownerId,input.ideaId)) fail('idea_not_found');
       if (input.scopeKind==='idea') {
         if (!input.ideaId) fail('session_idea_required');
         const idea=this.db.prepare('SELECT state FROM ideas WHERE owner_id=? AND id=?').get(this.ownerId,input.ideaId)!;
         if (['parked','discarded','converted'].includes(String(idea.state))) fail('idea_not_executable');
         // An idea's research runs in the lab's own folder (already checked above) or its idea folder inside it.
-        workspace=this.ideaDirectory(input.projectId,input.ideaId);
+        if (!preflight) workspace=this.ideaDirectory(input.projectId,input.ideaId);
       }
       if (input.workRequestId) {
         const request=this.db.prepare('SELECT response,cancelled_at,expired_at,deadline,evaluation_id FROM work_requests WHERE owner_id=? AND project_id=? AND id=?')
@@ -804,7 +809,7 @@ export class WorkspaceRegistry {
     const guardDigest=hash(stable({employeeVersion:employee.version,roles:employee.roles,
       memories:team.memories.recall(input.employeeId,input.projectId).map(item=>[item.memoryId,item.version,item.text]),
       projectVersion:project?.version ?? null,responsibility:responsibility ?? null}));
-    return {workspace,guardDigest,cwd:canonical(input.cwd)};
+    return {workspace,guardDigest,cwd:preflight?.cwd??canonical(input.cwd)};
   }
 
   private sameScope(row:Row,input:SessionInput) {
@@ -942,19 +947,57 @@ export class WorkspaceRegistry {
     } catch { return false; }
   }
 
-  markLaunching(sessionRef:string,input:{operationId:string}):SessionResult {
+  private launchScopeFacts(input:SessionInput,cwd:string,workspaceId:string) {
+    const location=this.location(workspaceId);
+    const project=input.projectId ? this.project(input.projectId) : undefined;
+    const linked=input.projectId ? this.db.prepare(`SELECT report_id,worktree,json_extract(goal,'$.checkout') AS checkout FROM engineering_delivery
+      WHERE owner_id=? AND project_id=? AND (worktree=? OR json_extract(goal,'$.checkout')=?) ORDER BY report_id`)
+        .all(this.ownerId,input.projectId,cwd,cwd) : [];
+    return hash(stable({location,projectPath:project?.workspace??null,linked}));
+  }
+
+  /** Resolve physical workspace before the database budget/launch transaction,
+   * then fence any intervening domain, route, context or location DB changes. */
+  prepareLaunch(sessionRef:string,operationId:string) {
+    const use=this.use(operationId);
+    if (!use||use.session_ref!==sessionRef) fail('session_operation_mismatch');
+    const original=JSON.parse(String(use.payload)) as SessionInput;
+    const scope=this.sessionScope(original), facts=this.launchScopeFacts(original,scope.cwd,scope.workspace.id);
+    const preflight={...scope,facts,payloadDigest:String(use.payload_digest)};
+    return (costRef?:string,beforeLaunch?:()=>void)=>this.markLaunching(sessionRef,{operationId,costRef},beforeLaunch,preflight);
+  }
+
+  markLaunching(sessionRef:string,input:{operationId:string;costRef?:string},beforeLaunch?:()=>void,
+    preflight?:{cwd:string;workspace:WorkspaceRecord;facts:string;payloadDigest:string}):SessionResult {
     return this.guard(()=>this.transaction(()=>{
       const use=this.use(input.operationId);
       if (!use || use.session_ref!==sessionRef) fail('session_operation_mismatch');
       if (use.state==='finished') return {status:'replayed' as const,session:this.session(sessionRef)!,receipt:JSON.parse(String(use.receipt)) as SessionReceipt};
       if (use.state!=='prepared') return this.waiting(use);
-      const original=JSON.parse(String(use.payload)) as SessionInput,current=this.sessionScope(original),session=this.sessionRow(sessionRef)!;
+      const original=JSON.parse(String(use.payload)) as SessionInput;
+      if (preflight&&(preflight.payloadDigest!==use.payload_digest
+        || preflight.facts!==this.launchScopeFacts(original,preflight.cwd,preflight.workspace.id))) fail('session_context_changed');
+      const current=this.sessionScope(original,preflight),session=this.sessionRow(sessionRef)!;
       if (session.availability!=='available' || session.cwd!==current.cwd || session.context_digest!==original.contextDigest
         || JSON.parse(String(session.context_snapshot)).guardDigest!==current.guardDigest) fail('session_context_changed');
       const blocked=this.blockingUse(original,input.operationId); if (blocked) return this.waiting(blocked);
       const writer=this.db.prepare("SELECT * FROM workspace_session_uses WHERE session_ref=? AND state IN ('launching','unknown')")
         .get(sessionRef) as Row|undefined;
       if (writer) return this.waiting(writer);
+      const domain:ExecutionDomain=original.scopeKind==='owner'?'secretary':original.scopeKind==='idea'?'lab'
+        :(original.taskRef.startsWith('draft:')||original.operationId.startsWith('operations-topic'))?'editorial':'engineering';
+      const taskId=domain==='editorial'&&original.taskRef.startsWith('draft:')
+        ? original.taskRef.slice('draft:'.length)+(original.independentReview?':review':':write') : original.taskRef;
+      const admitted=beginExecution(this.db,{ownerId:this.ownerId,domain,taskId,operationId:input.operationId,
+        lane:'legacy',inputVersion:String(original.attempt??1)+':'+original.contextDigest,now:this.now(),
+        resources:[{kind:'session',key:sessionRef},{kind:'write_path',key:current.cwd}],
+        ...(domain==='secretary'?{}:{parallelLimit:this.executionSlots,provider:{key:original.backend,limit:2}}),
+        replacePrepared:true, ...(input.costRef?{costRef:input.costRef}:{})});
+      if (admitted.status==='blocked') fail(admitted.reason);
+      if (admitted.status!=='committed') return this.waiting(use);
+      // Domain authorization/version checks and their own reservation commit with the intent.
+      // The actual native invocation is outside this transaction.
+      beforeLaunch?.();
       this.db.prepare("UPDATE workspace_session_uses SET state='launching',launched_at=?,receipt=NULL,dsh_checkpoint=NULL WHERE owner_id=? AND operation_id=? AND state='prepared'")
         .run(this.now(),this.ownerId,input.operationId);
       this.db.prepare('UPDATE workspace_sessions SET updated_at=?,execution_ref=?,attempt=?,dispatch_id=?,task_id=? WHERE owner_id=? AND id=?')
@@ -976,6 +1019,10 @@ export class WorkspaceRegistry {
         const other=this.db.prepare('SELECT id,owner_id FROM workspace_sessions WHERE node_id=? AND backend=? AND integration_ref=? AND native_session_id=?')
           .get(session.node_id as string,session.backend as string,session.integration_ref as string,nativeId);
         if (other && other.id!==sessionRef) fail('native_session_scope_conflict');
+      }
+      if (nativeId && use.state==='launching' && executionAttempt(this.db,this.ownerId,receipt.operationId)) {
+        const observed=recordExecution(this.db,this.ownerId,receipt.operationId,{kind:'running',evidenceRef:sessionRef+':'+nativeId,now:this.now()});
+        if (observed.status==='blocked') fail(observed.reason);
       }
       const caps=capabilitiesSchema.parse(receipt.capabilities ?? JSON.parse(String(session.capabilities)));
       if (!nativeId) { caps.resumable=false;caps.historyReadable=false;caps.openable=false; }
@@ -1008,8 +1055,11 @@ export class WorkspaceRegistry {
       const use=this.use(receipt.operationId),session=this.sessionRow(sessionRef);
       if (!use || !session || use.session_ref!==sessionRef) fail('session_operation_mismatch');
       if (use.state==='finished') {
-        if (stable(JSON.parse(String(use.receipt)))!==stable(receipt)) fail('session_receipt_conflict');
-        return {status:'recorded' as const,session:this.session(sessionRef)!,receipt};
+        const prior=JSON.parse(String(use.receipt)) as SessionReceipt;
+        const fenced=prior.reason==='execution_revoked' && receipt.outcome!=='failed'
+          && stable(prior)===stable({...receipt,outcome:'failed',reason:'execution_revoked'});
+        if (!fenced && stable(prior)!==stable(receipt)) fail('session_receipt_conflict');
+        return {status:'recorded' as const,session:this.session(sessionRef)!,receipt:prior};
       }
       if (use.state==='unknown' && receipt.outcome!=='unknown') fail('session_reconciliation_required');
       if (receipt.outputRef) {
@@ -1018,6 +1068,14 @@ export class WorkspaceRegistry {
         if (!artifact.available) fail('session_output_unavailable');
       }
       if (receipt.outcome==='completed' && use.state!=='launching') fail('session_not_launching');
+      if (executionAttempt(this.db,this.ownerId,receipt.operationId)) {
+        const observed=recordExecution(this.db,this.ownerId,receipt.operationId,{
+          kind:receipt.outcome==='failed'?'stopped':receipt.outcome,
+          evidenceRef:receipt.outputRef??hash(stable(receipt)),now:this.now()});
+        if (observed.status==='blocked') fail(observed.reason);
+        if (observed.state==='stopped' && receipt.outcome!=='failed')
+          receipt={...receipt,outcome:'failed',reason:'execution_revoked'};
+      }
       const state=receipt.outcome==='not_started'?'prepared':receipt.outcome==='unknown'?'unknown':'finished';
       this.db.prepare('UPDATE workspace_session_uses SET state=?,receipt=?,finished_at=? WHERE owner_id=? AND operation_id=?')
         .run(state,JSON.stringify(receipt),state==='prepared'?null:this.now(),this.ownerId,receipt.operationId);
@@ -1054,8 +1112,11 @@ export class WorkspaceRegistry {
   /** Called once by the daemon after acquiring its normal exclusive lock. It
    * records uncertainty, never asserts that the old worker has stopped. */
   recoverLaunching() {
-    const changed=this.db.prepare("UPDATE workspace_session_uses SET state='unknown' WHERE owner_id=? AND state='launching'").run(this.ownerId);
-    return {recovered:Number(changed.changes)};
+    return this.transaction(()=>{
+      recoverExecutions(this.db,this.ownerId,this.now());
+      const changed=this.db.prepare("UPDATE workspace_session_uses SET state='unknown' WHERE owner_id=? AND state='launching'").run(this.ownerId);
+      return {recovered:Number(changed.changes)};
+    });
   }
 
   cancelPrepared(sessionRef:string,input:{operationId:string;reason:string}):{status:'recorded';session:SessionRecord;receipt:SessionReceipt}|RegistryDenial {
@@ -1086,8 +1147,11 @@ export class WorkspaceRegistry {
         evidence:{processStopped:true,text:input.evidence},reason:input.failureCode ?? 'process_stop_reconciled',
         ...(input.outputRef?{outputRef:input.outputRef}:{}),...(input.checkpoint===undefined?{}:{checkpoint:input.checkpoint})};
       if (use.state==='finished') {
-        if (stable(JSON.parse(String(use.receipt)))!==stable(receipt)) fail('session_receipt_conflict');
-        return {status:'recorded' as const,session:this.session(sessionRef)!,receipt};
+        const prior=JSON.parse(String(use.receipt)) as SessionReceipt;
+        const fenced=prior.reason==='execution_revoked' && receipt.outcome!=='failed'
+          && stable(prior)===stable({...receipt,outcome:'failed',reason:'execution_revoked'});
+        if (!fenced && stable(prior)!==stable(receipt)) fail('session_receipt_conflict');
+        return {status:'recorded' as const,session:this.session(sessionRef)!,receipt:prior};
       }
       if (!['unknown','launching'].includes(String(use.state))) fail('session_not_pending_reconciliation');
       if (input.outputRef) {
@@ -1095,6 +1159,15 @@ export class WorkspaceRegistry {
         if (!artifact || artifact.sessionRef!==sessionRef || !artifact.available) fail('session_output_scope_conflict');
       }
       if (receipt.outcome==='completed' && !receipt.outputRef) fail('reconciled_output_required');
+      if (executionAttempt(this.db,this.ownerId,input.operationId)) {
+        const observed=recordExecution(this.db,this.ownerId,input.operationId,{
+          kind:outcome==='failed'?'stopped':outcome,evidenceRef:input.outputRef??hash(stable(receipt)),now:this.now()});
+        if(observed.status==='blocked') fail(observed.reason);
+        if (observed.state==='stopped' && outcome!=='failed') {
+          receipt.outcome='failed';
+          receipt.reason='execution_revoked';
+        }
+      }
       // This is only the native writer's reconciliation. No domain execution,
       // budget, evaluation or publication row is changed here.
       this.db.prepare('UPDATE workspace_session_uses SET state=?,receipt=?,finished_at=? WHERE owner_id=? AND operation_id=?')

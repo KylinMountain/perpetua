@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { backup, DatabaseSync } from 'node:sqlite';
+import { executionProtocolMigration } from './execution-protocol.js';
+import { pikaMessageMigration } from './pika-message-store.js';
+import { operationsResearchHandoffMigration } from './operations-source-schema.js';
 import { recoveryState } from './recovery-state.js';
 import { employeeTeamMigration } from './employee-team-schema.js';
 import { deliveryReviewMigration } from './delivery-review-schema.js';
@@ -1938,6 +1941,9 @@ const migrations = [
   ) STRICT;
   CREATE INDEX operations_draft_jobs_lane ON operations_draft_jobs(owner_id,execution_lane,state,updated_at);
   `,
+  executionProtocolMigration,
+  pikaMessageMigration,
+  operationsResearchHandoffMigration,
 ];
 
 export class Storage {

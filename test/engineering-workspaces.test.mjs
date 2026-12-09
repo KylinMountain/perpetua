@@ -2,15 +2,16 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
-import { runAgentSession } from '../dist/core/agent-session-runner.js';
+import { processExited, runAgentSession } from '../dist/core/agent-session-runner.js';
 import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { EngineeringPatrol } from '../dist/core/engineering.js';
 import { engineeringArtifactDigest, engineeringArtifactDigestSync } from '../dist/core/engineering-context.js';
+import { beginExecution, executionAttempt, recordExecution, revokeExecution } from '../dist/core/execution-protocol.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -532,6 +533,185 @@ test('Done on an aborted DSH Desktop turn stays unconfirmed until confirmStopped
   current = row(assigned.reportId);
   assert.deepEqual([current.state, current.exit_confirmed, current.attempt], ['queued', 0, 2]);
   assert.equal(delivery.ticketDetail(assigned.ticketKey).generation, 2);
+});
+
+test('a rolled-back owner command cannot stop the native engineering attempt', async t => {
+  for (const action of ['cancel','close']) await t.test(action, async t => {
+    const { g, state, delivery, input, row } = await fixture(t);
+    let ready;
+    const started = new Promise(resolve => { ready = resolve; });
+    let runtimeSignal;
+    state.run = async (_workspace, { turn, signal }) => {
+      native(turn, 'native-rollback-' + action);
+      runtimeSignal = signal;
+      ready();
+      return new Promise((_resolve, reject) => signal.addEventListener('abort', () => {
+        reject(Object.assign(new Error('fixture worker exited'), {processExited:true}));
+      }, {once:true}));
+    };
+    const work = await delivery.dispatch(input);
+    const running = delivery.next();
+    await started;
+    const command = () => action==='cancel'
+      ? delivery.cancel({reportId:work.reportId,attempt:1})
+      : delivery.close({reportId:work.reportId});
+    assert.throws(() => g.departmentTransaction(() => {
+      assert.equal(command(), true);
+      assert.equal(runtimeSignal.aborted, false, 'the native signal cannot precede commit');
+      throw new Error('rollback owner command receipt');
+    }), /rollback owner command receipt/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(row(work.reportId).state, 'running');
+    assert.equal(executionAttempt(state.storage.db, 'owner', 'engineering:' + work.reportId + ':1').revoked_at, null);
+    assert.equal(runtimeSignal.aborted, false, 'the aborted database transaction must not kill a running attempt');
+    assert.equal(g.departmentTransaction(command), true);
+    assert.equal(await running, true);
+    assert.equal(runtimeSignal.aborted, true);
+    assert.deepEqual([row(work.reportId).state,row(work.reportId).exit_confirmed], [action==='cancel'?'cancelled':'done',1]);
+  });
+});
+
+test('a cancelled desktop turn holds its work across restart until an exact stop is observed, without promoting the late result', async t => {
+  const { state, registry, delivery, input, row, reopen } = await fixture(t);
+  let observed;
+  let started;
+  const checkpoint = { afterSeq: 12, promptDigest: hash('cancelled turn') };
+  const ready = new Promise(resolve => { started = resolve; });
+  state.observeDsh = async (id, anchor) => {
+    assert.equal(id, 'native-cancel');
+    assert.deepEqual(anchor, checkpoint);
+    return observed;
+  };
+  state.run = async (_workspace, { turn, signal }) => {
+    turn.onNative({ backend: 'dsh', cwd: turn.cwd, nativeSessionId: 'native-cancel', capabilities });
+    turn.onDshTurn(checkpoint);
+    started();
+    return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  };
+  const work = await delivery.dispatch({ ...input, session: { mode: 'new', tool: 'dsh' } });
+  const running = delivery.next();
+  await ready;
+  assert.equal(delivery.cancel({ reportId: work.reportId, attempt: 2 }), false);
+  assert.equal(delivery.cancel({ reportId: work.reportId, attempt: 1 }), true);
+  await running;
+  const attempt = () => state.storage.db.prepare('SELECT state,finished_at FROM engineering_delivery_attempts WHERE report_id=?').get(work.reportId);
+  const use = (source=registry) => source.sessionForOperation('engineering:' + work.reportId + ':1').uses[0];
+  assert.deepEqual([row(work.reportId).state, row(work.reportId).exit_confirmed], ['draining', 0]);
+  assert.equal(attempt().finished_at, null);
+  assert.equal(use().state, 'unknown');
+  assert.equal(await delivery.next(), false, 'a missing observation is not an exit');
+  const restarted=await reopen();
+  assert.deepEqual([row(work.reportId).state,row(work.reportId).exit_confirmed],['draining',0]);
+  assert.equal(use(restarted.registry).state,'unknown');
+  observed = { state: 'completed', text: 'Late reply must not be accepted' };
+  state.at += 6_000;
+  await restarted.delivery.next();
+  assert.deepEqual([row(work.reportId).state, row(work.reportId).exit_confirmed], ['cancelled', 1]);
+  assert.equal(attempt().state, 'cancelled');
+  assert.equal(attempt().finished_at, state.at);
+  assert.equal(use(restarted.registry).state, 'finished');
+  assert.notEqual(use(restarted.registry).receipt?.outcome, 'completed');
+  assert.equal(row(work.reportId).artifact_digest, null);
+  assert.equal(state.turns.length, 1);
+  assert.equal(await restarted.delivery.next(), false);
+});
+
+test('a recovered journal reply only releases a revoked engineering operation; it never becomes the handback', async t => {
+  const { state, delivery, input, row, reopen } = await fixture(t);
+  const controller = new AbortController();
+  const checkpoint = { afterSeq: 22, promptDigest: hash('revoked original turn') };
+  state.run = async (_workspace, { turn }) => {
+    turn.onNative({ backend: 'dsh', cwd: turn.cwd, nativeSessionId: 'revoked-engineering', capabilities });
+    turn.onDshTurn(checkpoint);
+    controller.abort();
+    throw controller.signal.reason;
+  };
+  const work = await delivery.dispatch({ ...input, session: { mode: 'new', tool: 'dsh' } });
+  assert.equal(await delivery.next(controller.signal), true);
+  const operation = 'engineering:' + work.reportId + ':1';
+  assert.equal(revokeExecution(state.storage.db, 'owner', operation, state.at), true);
+  state.observeDsh = async (_native, saved) => {
+    assert.deepEqual(saved, checkpoint);
+    return { state: 'completed', text: 'fenced reply not admitted' };
+  };
+  const restarted = await reopen();
+  assert.equal(await restarted.delivery.next(), true);
+  assert.equal(row(work.reportId).state, 'blocked');
+  assert.doesNotMatch(row(work.reportId).detail, /fenced reply not admitted/);
+  assert.equal(row(work.reportId).artifact_digest, null);
+  assert.equal(executionAttempt(state.storage.db, 'owner', operation).state, 'stopped');
+  assert.equal(restarted.registry.sessionForOperation(operation).uses[0].receipt.reason, 'execution_revoked');
+  assert.equal(state.turns.length, 1);
+});
+
+test('the local runner does not claim exit before a SIGTERM-handling child actually closes', { skip: process.platform==='win32' }, async t => {
+  const root=await mkdtemp(join(tmpdir(),'perpetua-terminal-fixture-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const bin=join(root,'fake-codex'), evidence=join(root,'closed.txt');
+  await writeFile(bin,`#!/usr/bin/env node\nconst fs=require('node:fs');\nprocess.on('SIGTERM',()=>setTimeout(()=>{fs.writeFileSync(${JSON.stringify(evidence)},'closed');process.exit(0);},100));\nconsole.log(JSON.stringify({type:'thread.started',thread_id:'cancellation-proof'}));\nsetInterval(()=>{},1000);\n`);
+  await chmod(bin,0o700);
+  const controller=new AbortController();
+  const returned=runAgentSession({agent:{kind:'codex',bin},mode:'engineering',cwd:root,prompt:'fixture only',signal:controller.signal,
+    timeoutMs:3_000,turn:{sessionId:null,onNative:()=>controller.abort()}}).catch(error=>error);
+  const error=await returned;
+  assert.equal(processExited(error),true);
+  assert.equal(await readFile(evidence,'utf8'),'closed','exit evidence is recorded after a verified close');
+});
+
+test('explicit main checkout records new nested and modified files, without blaming pre-existing dirty files', async t => {
+  const { repo, state, delivery, input } = await fixture(t);
+  await writeFile(join(repo, 'unrelated-local.txt'), 'already existed');
+  state.run = async (workspace, { turn }) => {
+    native(turn, 'native-main-artifact');
+    await mkdir(join(workspace, 'new folder'));
+    await writeFile(join(workspace, 'new folder', 'new note.txt'), 'new');
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return 'Implemented.';
+  };
+  const work = await delivery.dispatch(input);
+  assert.equal(await delivery.next(), true);
+  assert.deepEqual(delivery.ticketDetail(work.ticketKey).changedFiles, ['new folder/new note.txt', 'value.mjs']);
+});
+
+test('a held checkout does not spend quota or start an engineering attempt; admission binds one cost receipt before native execution', async t => {
+  const { repo, state, delivery, input, row, reopen } = await fixture(t);
+  const held = beginExecution(state.storage.db, { ownerId: 'owner', domain: 'lab', taskId: 'lab-holding-checkout',
+    operationId: 'prior-native-run', lane: 'legacy', inputVersion: '1', now: state.at,
+    resources: [{ kind: 'write_path', key: repo }] });
+  assert.equal(held.status, 'committed');
+  const work = await delivery.dispatch(input);
+  const operation = 'engineering:' + work.reportId + ':1';
+  const costs = () => state.storage.db.prepare("SELECT id,state FROM department_calls WHERE role='engineering'").all();
+  assert.equal(await delivery.next(), true);
+  const waiting = row(work.reportId);
+  assert.deepEqual([waiting.state, waiting.attempt_count, waiting.wait_reason], ['awaiting_resource', 0, 'execution_resource_busy']);
+  assert.deepEqual(costs(), []);
+  assert.equal(executionAttempt(state.storage.db, 'owner', operation), undefined);
+  assert.equal(state.turns.length, 0);
+
+  const reopened = await reopen();
+  assert.equal(recordExecution(state.storage.db, 'owner', 'prior-native-run', { kind: 'stopped', now: state.at,
+    evidenceRef: 'fixture-workspace-holder-exited' }).status, 'recorded');
+  state.at += 6_000;
+  state.run = async (workspace, { turn }) => {
+    const attempt = executionAttempt(state.storage.db, 'owner', operation);
+    const domain = state.storage.db.prepare('SELECT attempt,state FROM engineering_delivery_attempts WHERE report_id=?').get(work.reportId);
+    assert.equal(attempt.state, 'launch_committed');
+    assert.equal(costs().length, 1);
+    assert.equal(attempt.cost_ref, costs()[0].id);
+    assert.equal(costs()[0].state, 'held');
+    assert.equal(domain.state, 'running');
+    assert.equal(domain.attempt, 1);
+    native(turn, 'one-admitted-operation');
+    await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
+    return 'Done.';
+  };
+  assert.equal(await reopened.delivery.next(), true);
+  assert.equal(row(work.reportId).state, 'in_review', row(work.reportId).detail);
+  assert.equal(executionAttempt(state.storage.db, 'owner', operation).state, 'completed');
+  assert.equal(costs().length, 1);
+  assert.equal(costs()[0].state, 'settled');
+  assert.equal(state.turns.length, 1);
 });
 
 test('a new DSH ticket waits for DSH Desktop before falling back to a Perpetua worktree', async t => {

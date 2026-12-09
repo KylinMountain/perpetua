@@ -7,6 +7,9 @@ import {deliveryReviewMigration} from '../../dist/core/delivery-review-schema.js
 import {ideaExplorationMigration} from '../../dist/core/idea-exploration-schema.js';
 import {secretaryTeamMigration} from '../../dist/core/secretary-team-schema.js';
 import {workRequestAssignmentMigration} from '../../dist/core/work-request-assignment-schema.js';
+import {executionProtocolMigration} from '../../dist/core/execution-protocol.js';
+import {pikaMessageMigration} from '../../dist/core/pika-message-store.js';
+import {operationsResearchHandoffMigration} from '../../dist/core/operations-source-schema.js';
 import {workspaceRegistryMigration} from '../../dist/core/workspace-registry-schema.js';
 import {cancelledPublicationDecisionsMigration,operationsPublicationMigration,uploadReconciliationMigration} from '../../dist/core/operations-publication-schema.js';
 
@@ -18,7 +21,8 @@ export async function historicalMigrations() {
     assert.ok(expression,'the product migration array is available');
     const values=runInNewContext(expression,{employeeTeamMigration,deliveryReviewMigration,ideaExplorationMigration,
       secretaryTeamMigration,workRequestAssignmentMigration,workspaceRegistryMigration,
-      cancelledPublicationDecisionsMigration,operationsPublicationMigration,uploadReconciliationMigration},{timeout:1000});
+      cancelledPublicationDecisionsMigration,operationsPublicationMigration,uploadReconciliationMigration,
+      executionProtocolMigration,pikaMessageMigration,operationsResearchHandoffMigration},{timeout:1000});
     assert.ok(Array.isArray(values) && values.every(value=>typeof value==='string'));
     return Object.freeze(Array.from(values));
   });

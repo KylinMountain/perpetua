@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { test } from 'node:test';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { Governance } from '../dist/core/governance.js';
+import { scopedMessageId } from '../dist/core/pika-message-store.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Storage } from '../dist/core/storage.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
@@ -75,6 +76,27 @@ test('chat exposes the admitted batch without showing later arrivals as running'
   } finally { release.resolve(); await running; }
   assert.deepEqual(secretary.chatState().activeMessageIds, []);
   assert.deepEqual(secretary.chatState().messages.filter(row => row.state === 'thinking').map(row => row.id), ['three']);
+});
+
+test('the secretary calls its adapter only after the same operation durably owns its cost and launch',async t=>{
+  const context=await setup(t),{secretary,storage}=context;
+  context.setResponder(async(input,call)=>{
+    const saved=storage.db.prepare(`SELECT a.state,a.cost_ref,b.state AS cost_state,u.state AS use_state
+      FROM execution_attempts a JOIN department_calls b ON b.id=a.cost_ref
+      JOIN workspace_session_uses u ON u.owner_id=a.owner_id AND u.operation_id=a.operation_id
+      WHERE a.owner_id=? AND a.operation_id=?`).get('owner','secretary-message:cost-linked');
+    assert.equal(saved.state,'running','native-session proof has been recorded by the injected adapter');
+    assert.equal(saved.cost_ref,input.record.callId);
+    assert.equal(saved.cost_state,'held');
+    assert.equal(saved.use_state,'launching');
+    return {text:'Exact call acknowledged.',sessionId:call.nativeSessionId};
+  });
+  secretary.say('Check the cost identity.','cost-linked');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(1,'cost-linked')[0].reply,'Exact call acknowledged.');
+  const row=storage.db.prepare(`SELECT a.state,b.state AS cost_state FROM execution_attempts a JOIN department_calls b
+    ON b.id=a.cost_ref WHERE a.owner_id=? AND a.operation_id=?`).get('owner','secretary-message:cost-linked');
+  assert.deepEqual({...row},{state:'completed',cost_state:'settled'});
 });
 
 test('the tracked secretary preserves the legacy home and native conversation across messages and restart',async t=>{
@@ -357,7 +379,9 @@ for (const outcome of ['failed','completed']) {
 test('messages he sends in a row are read together and answered once, without mixing Feishu and the desktop',async t=>{
   const context=await setup(t),{secretary,calls}=context;
   secretary.say('先看下公众号那篇','desk-1');secretary.say('再看看 alphaagents 卡在哪','desk-2');
-  secretary.say('手机上问一句','feishu-om_1');secretary.say('还有一句','desk-3');
+  const source={channel:'feishu',account:'fixture-app',binding:'fixture-binding',thread:'fixture-owner-thread',eventId:'om_1'};
+  const externalId=scopedMessageId(source);
+  secretary.say('手机上问一句',externalId,[],source);secretary.say('还有一句','desk-3');
   assert.equal(await secretary.answerNext(),true);
   assert.equal(calls.length,1);
   assert.match(calls[0].prompt,/\[老板说\]（他连发了 3 条/,'the batch keeps the marker that lets the secretary act on his words');
@@ -366,10 +390,40 @@ test('messages he sends in a row are read together and answered once, without mi
   const state=id=>secretary.messages(30,id)[0];
   assert.deepEqual(['desk-1','desk-2'].map(id=>[state(id).state,state(id).reply]),[['answered',null],['answered',null]]);
   assert.equal(state('desk-3').reply,'Saved secretary answer 1.');
-  assert.equal(state('feishu-om_1').state,'thinking');
+  assert.equal(state(externalId).state,'thinking');
   assert.equal(await secretary.answerNext(),true);
   assert.equal(calls.length,2);assert.match(calls[1].prompt,/\[老板说\] 手机上问一句/);
-  assert.equal(state('feishu-om_1').state,'answered');
+  assert.equal(state(externalId).state,'answered');
+});
+
+test('different Feishu bindings never share a live or recovered owner-message batch',async t=>{
+  const context=await setup(t),{secretary,calls,clock}=context;
+  const send=(binding,thread,eventId,content)=>{
+    const source={channel:'feishu',account:'fixture-app',binding,thread,eventId};
+    return secretary.say(content,scopedMessageId(source),[],source);
+  };
+  const first=send('first-binding','original-thread','event-a','旧绑定一');
+  const other=send('replacement-binding','replacement-thread','event-b','新绑定');
+  const last=send('first-binding','original-thread','event-c','旧绑定二');
+  const abort=new AbortController();
+  context.setResponder(async(_input,call)=>{abort.abort();return {text:'旧绑定回复',sessionId:call.nativeSessionId};});
+  assert.equal(await secretary.answerNext(abort.signal),false);
+  assert.match(calls[0].prompt,/1\. 旧绑定一\n2\. 旧绑定二/);
+  assert.doesNotMatch(calls[0].prompt,/新绑定/);
+  clock.value-=60_000;
+  const late=send('first-binding','original-thread','event-d','更晚接收的消息');
+  context.setResponder(async(_input,call)=>({text:'随后回复',sessionId:call.nativeSessionId}));
+  const restarted=context.restart();
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(calls.length,1,'a backward wall-clock step neither replays nor changes the claimed range');
+  const state=id=>restarted.messages(1,id)[0];
+  assert.equal(state(first).state,'answered');
+  assert.equal(state(last).reply,'旧绑定回复');
+  assert.equal(state(other).state,'thinking');
+  assert.equal(state(late).state,'thinking');
+  assert.equal(await restarted.answerNext(),true);
+  assert.match(calls[1].prompt,/\[老板说\] 新绑定/);
+  assert.doesNotMatch(calls[1].prompt,/更晚接收的消息/);
 });
 
 test('a saved answer for a batch covers only the messages that turn read; later ones wait for the next turn',async t=>{
@@ -574,7 +628,9 @@ test('a newly queued explicit status is served locally after restart; uncertain 
   assert.match(status.reply,/1 轮尚未核对/);
   assert.deepEqual(status.actions,[]);
   assert.equal(restarted.messages(30,'unknown-owner-work')[0].state,'thinking');
-  assert.equal(restarted.messages(30,'status-with-image')[0].state,'thinking');
+  const withImage=restarted.messages(30,'status-with-image')[0];
+  assert.equal(withImage.state,'answered');
+  assert.match(withImage.reply,/不带附件重发/,'a malformed explicit command is handled without entering the old model lane');
   assert.equal(calls.length,1);
   assert.equal(await restarted.answerNext(),false,'ordinary work remains fenced');
   assert.equal(calls.length,1);

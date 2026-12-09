@@ -143,7 +143,7 @@ export function usageReceipt(kind: string, stdout: string) {
 
 export async function departmentCall<T>(db: DatabaseSync, ownerId: string, projectId: string | null, role: string,
   agent: string, check: CheckQuota | undefined, run: (record: RecordUsage) => Promise<T>, now: () => number = Date.now, signal?: AbortSignal,
-  commitLaunch?: (callId: string) => void) {
+  commitLaunch?: (callId: string) => void, prepareLaunch?: () => Promise<void>) {
   const department = callDepartment(role);
   if (!(callDepartments as readonly string[]).includes(department)) throw new Error('Unknown call department');
   const checkLimit = () => {
@@ -159,6 +159,9 @@ export async function departmentCall<T>(db: DatabaseSync, ownerId: string, proje
   checkLimit();
   const release = await acquireDepartmentQuota(ownerId, agent, check, signal);
   try {
+    // Snapshot inputs only after the asynchronous provider admission; do filesystem preparation outside SQLite.
+    if (prepareLaunch) await prepareLaunch();
+    signal?.throwIfAborted();
     const id = randomUUID();
     db.exec('BEGIN IMMEDIATE');
     try {

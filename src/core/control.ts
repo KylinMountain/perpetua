@@ -27,6 +27,7 @@ import { catchUpTopicRequest, localDay, publishHostRequest, scheduleRequest, top
 import type { Operations } from './operations.js';
 import { decodeTicketHistoryCursor } from './ticket-board.js';
 import { employeeDepartments } from './employee-team.js';
+import type { executionCapacity } from './execution-protocol.js';
 
 const maxBodyBytes = 128 * 1024;
 // A message to the secretary may carry up to four pictures (screenshots), each at most 5 MiB.
@@ -125,6 +126,7 @@ export function controlServer(governance: Governance, config: {
   skills?: string;
   now?: () => number;
   runtimeHealth?: () => RuntimeHealth;
+  executionCapacity?: () => ReturnType<typeof executionCapacity>;
 }) {
   const agents = () => {
     if (!config.agents) throw new RequestError(404, 'agents_unavailable');
@@ -435,7 +437,7 @@ export function controlServer(governance: Governance, config: {
         const data = z.strictObject({ text: z.string().max(4000), messageId: id.optional(),
           images: z.array(secretaryImage).max(4).default([]) }).parse(await body(request, maxSecretaryMessageBytes));
         const messageId = secretary().say(data.text,data.messageId,data.images);
-        return messageId ? json(response, 200, { id: messageId, ...secretary().chatState() })
+        return messageId ? json(response, 200, { id: messageId, receipt: secretary().admissionReceipt(messageId), ...secretary().chatState() })
           : data.text.trim() || data.images.length ? json(response,409,{ error: 'message_id_conflict' }) : json(response,400,{ error: 'empty_message' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/voice') {
@@ -478,8 +480,8 @@ export function controlServer(governance: Governance, config: {
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/publish-host') {
         const data = publishHostRequest.parse(await body(request));
-        const result = operations().setPublishHost(data.projectId, data.host);
-        return result === 'ok' ? json(response, 200, operations().overview()) : json(response, 404, { error: result });
+        const result = operations().setPublishHost(data.projectId, data.host, data.accountId);
+        return result === 'ok' ? json(response, 200, operations().overview()) : json(response, result==='invalid_publish_account' ? 400 : 404, { error: result });
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/article') {
         const ok = operations().followup.link(await body(request));
@@ -609,6 +611,13 @@ export function controlServer(governance: Governance, config: {
         const result=operations().startDraftFromLinks({ ...input,executionLane:'pika' });
         return json(response,result.status === 'accepted' ? 202 : result.reason === 'pika_isolation_unavailable' ? 503 : 409,result);
       }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/pika/lane') {
+        const input=z.strictObject({draftId:id,expectedRevision:z.number().int().nonnegative(),
+          expectedRouteEpoch:z.number().int().positive(),lane:z.enum(['legacy','pika'])}).parse(await body(request));
+        const result=operations().switchDraftExecutionLane(input);
+        return json(response,result.status!=='denied' ? 200
+          : result.reason==='draft_not_found' ? 404 : result.reason==='pika_isolation_unavailable' ? 503 : 409,result);
+      }
       if (request.method === 'POST' && url.pathname === '/v1/operations/schedule') {
         const data = scheduleRequest.parse(await body(request));
         return operations().setSchedule(data.projectId, data.time)
@@ -696,6 +705,11 @@ export function controlServer(governance: Governance, config: {
         if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
         if (url.pathname === '/v1/channels') return json(response, 200, channels().status());
         if (url.pathname === '/v1/secretary/messages') return json(response, 200, secretary().chatState());
+        const messageReceipt=/^\/v1\/secretary\/messages\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/receipt$/.exec(url.pathname);
+        if (messageReceipt) {
+          const receipt=secretary().messageReceipt(messageReceipt[1]!);
+          return receipt ? json(response,200,receipt) : json(response,404,{error:'message_not_found'});
+        }
         const messageImage = /^\/v1\/secretary\/messages\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/images\/([1-4])$/.exec(url.pathname);
         if (messageImage) {
           const image = secretary().image(messageImage[1], Number(messageImage[2]));
@@ -753,6 +767,7 @@ export function controlServer(governance: Governance, config: {
               projects: governance.status(config.ownerId), localNode: governance.localCapacity(),
               portfolioBudget: governance.portfolioBudget(config.ownerId),
               planningAllowance: governance.planningAllowance(config.ownerId),
+              ...(config.executionCapacity ? { executionCapacity:config.executionCapacity() } : {}),
               ...(config.runtimeHealth ? { runtime: config.runtimeHealth() } : {}),
             });
           case '/v1/workspace-settings':

@@ -1,3 +1,5 @@
+import { executionAdmissionWaits } from './execution-protocol.js';
+import { DepartmentUnavailable } from './resource-budget.js';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
@@ -96,12 +98,14 @@ export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined
  * A replay reads the saved output before entering departmentCall again. */
 export async function preservedAgentCall(options: {
   registry?: WorkspaceRegistry; session: SessionInput; relativePath: string; prompt: string; input: unknown; sources?: unknown;
-  beforeStart?: () => void; onSession?: (session: SessionRecord) => void;
-  admit: (invoke: (record: RecordUsage) => Promise<string | undefined>) => Promise<string | undefined>;
+  beforeStart?: () => void; prepareLaunch?:()=>Promise<void>; onSession?: (session: SessionRecord) => void;
+  admit: (invoke: (record: RecordUsage) => Promise<string | undefined>, commitLaunch?: (callId:string)=>void,
+    prepareLaunch?: ()=>Promise<void>) => Promise<string | undefined>;
   invoke: (turn: AgentSessionTurn, record: RecordUsage) => Promise<string | undefined>;
 }): Promise<string | undefined> {
   const registry = options.registry, input = options.session;
-  if (!registry) return options.admit(record => {
+  if (!registry) return options.admit(async record => {
+    await options.prepareLaunch?.();
     options.beforeStart?.();
     return options.invoke({ cwd: input.cwd, sessionId: null }, record);
   });
@@ -121,7 +125,10 @@ export async function preservedAgentCall(options: {
     return saved.content;
   }
   const prepared = registry.beginSession(input);
-  if (prepared.status === 'denied' || prepared.status === 'waiting') throw new ContentSessionBlocked(prepared.reason);
+  if (prepared.status === 'denied' || prepared.status === 'waiting') {
+    if (executionAdmissionWaits(prepared.reason)) throw new DepartmentUnavailable(prepared.reason,registry.nowForAdmission()+5_000);
+    throw new ContentSessionBlocked(prepared.reason);
+  }
   if (prepared.status === 'replayed') {
     if (prepared.receipt.outcome !== 'completed' || !prepared.receipt.outputRef) throw new ContentSessionBlocked('prior_execution_requires_reconciliation');
     const saved = registry.readArtifact(prepared.receipt.outputRef);
@@ -137,6 +144,16 @@ export async function preservedAgentCall(options: {
   const save = (name: string, value: unknown, text = false) => preserveContentMaterial(registry, scope,
     materialPath + '/' + name + (text ? '.txt' : '.json'), value, name, { text, storage:'registry' })!;
   let invoked = false, returned = false, finished = false, raw = '', callId: string | undefined, native: NativeSessionReceipt | undefined;
+  let launchCommitted=false, preparedLaunch:ReturnType<WorkspaceRegistry['prepareLaunch']>|undefined;
+  const commitLaunch=(budgetId?:string)=>{
+    const launch=(preparedLaunch??registry.prepareLaunch(session.sessionRef,input.operationId))(budgetId,options.beforeStart);
+    if (launch.status !== 'ready') {
+      const reason=launch.status==='replayed'?'execution_already_recorded':launch.reason;
+      if(executionAdmissionWaits(reason)) throw new DepartmentUnavailable(reason,registry.nowForAdmission()+5_000);
+      throw new ContentSessionBlocked(reason);
+    }
+    launchCommitted=true;
+  };
   try {
     save('input', options.input);
     save('prompt', options.prompt, true);
@@ -144,9 +161,8 @@ export async function preservedAgentCall(options: {
     options.onSession?.(session);
     const output = await options.admit(async record => {
       callId = (record as RecordUsage & { callId?: string }).callId;
-      const launch = registry.markLaunching(session.sessionRef, { operationId: input.operationId });
-      if (launch.status !== 'ready') throw new ContentSessionBlocked(launch.status === 'replayed' ? 'execution_already_recorded' : launch.reason);
-      options.beforeStart?.();
+      // Test/local adapters that do not use the department budget hook still must register a launch.
+      if (!launchCommitted) commitLaunch(callId);
       const turn: AgentSessionTurn = { cwd: input.cwd,
         sessionId: input.independentReview ? null : session.nativeSessionId,
         ...(input.backend === 'dsh' ? {
@@ -161,7 +177,7 @@ export async function preservedAgentCall(options: {
       // Once the agent's process has returned or is known to have exited, whatever fails afterwards has a known end.
       return Promise.resolve(options.invoke(turn, stdout => { raw = stdout; record(stdout); }))
         .then(value => { returned = true; return value; }, error => { if (processExited(error)) returned = true; throw error; });
-    });
+    },commitLaunch,async()=>{await options.prepareLaunch?.();preparedLaunch=registry.prepareLaunch(session.sessionRef,input.operationId);});
     if (raw) save('native-output', raw, true);
     if (native) save('native-receipt', native);
     const outputArtifact = output === undefined ? undefined : save('output', output, true);
@@ -171,6 +187,7 @@ export async function preservedAgentCall(options: {
         nativeSessionId: native?.nativeSessionId ?? null } });
     if (result.status === 'denied') throw new ContentSessionBlocked(result.reason);
     finished = true;
+    if (result.receipt.reason==='execution_revoked') throw new ContentSessionBlocked('execution_revoked');
     return output;
   } catch (error) {
     if (!finished) {

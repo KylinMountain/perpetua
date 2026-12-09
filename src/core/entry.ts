@@ -1,3 +1,5 @@
+import { configuredPikaEditorial } from './pika-editorial-transport.js';
+import { executionCapacity } from './execution-protocol.js';
 import { EngineeringDelivery } from './engineering-delivery.js';
 import { maxRunningLimit } from './engineering-settings.js';
 import { TicketPullRequestWatcher } from './ticket-pull-requests.js';
@@ -92,7 +94,8 @@ PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJE
 PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT,
 PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN, PERPETUA_WORKSPACE_ROOT, PERPETUA_CODEX_BIN,
 PERPETUA_CLAUDE_BIN, ANTHROPIC_API_KEY,
-PERPETUA_AGENT_CLAUDE_BIN, PERPETUA_AGENT_CODEX_BIN, PERPETUA_AGENT_DSH_BIN, DSH_HOME, PERPETUA_SSH_CONFIG`;
+PERPETUA_AGENT_CLAUDE_BIN, PERPETUA_AGENT_CODEX_BIN, PERPETUA_AGENT_DSH_BIN, DSH_HOME, PERPETUA_SSH_CONFIG,
+PERPETUA_PIKA_EDITOR_TRUSTED_LOOPBACK, PERPETUA_PIKA_EDITOR_PORT, PERPETUA_PIKA_EDITOR_PROJECTS`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -245,7 +248,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins, skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory(),
       ...(process.env.PERPETUA_LOCAL_SLOTS ? { engineeringRunningCap: slots } : {}) });
     new EmployeeTeam(storage.db,ownerId).initializeDefaults();
-    const workspaceRegistry = new WorkspaceRegistry(storage.db,ownerId,{dataDirectory:directory});
+    const workspaceRegistry = new WorkspaceRegistry(storage.db,ownerId,{dataDirectory:directory,executionSlots:slots});
     workspaceRegistry.recoverLaunching();
     try { workspaceRegistry.shareDuplicateEvidence(); } catch { /* Disk space only: the evidence is intact either way. */ }
     for (const employee of new EmployeeTeam(storage.db,ownerId).overview().employees) {
@@ -253,7 +256,9 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     }
     storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
     const checkQuota = (kind: string, signal?: AbortSignal) => agents.checkQuota(kind, signal);
-    const operations = new Operations(storage.db, governance, ownerId, { workspaces:workspaceRegistry, checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred), skillFor: step => agents.skill(step),
+    const pikaEditorial = configuredPikaEditorial(process.env);
+    const operations = new Operations(storage.db, governance, ownerId, {
+      ...(pikaEditorial ?? {}), exclusivePikaRecovery:true, sharedExecutionLimit:slots, workspaces:workspaceRegistry, checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred), skillFor: step => agents.skill(step),
       defaultWriterRuntime: () => agents.chosen('operations.writer') });
     const ownWorkspaces = async () => {
       const settings = governance.workspaceSettings(ownerId);
@@ -278,6 +283,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     pruneDraftEvidence();
     setInterval(pruneDraftEvidence, 6 * 3_600_000).unref();
     const prototype: PrototypeBridge = {
+      submitIdempotent: true,
       submit: async request => {
         if (request.ownerId !== ownerId) throw new PrototypeNotStarted('prototype_owner_mismatch');
         const parentCurrent=() => !request.signal?.aborted && !!storage!.db.prepare(`SELECT 1 FROM idea_explorations
@@ -311,11 +317,17 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       },
       inspect: (owner,reportId) => {
         if (owner !== ownerId) return { state: 'unknown', reason: 'prototype_owner_mismatch' };
-        const job = storage!.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(ownerId,reportId);
+        const job = storage!.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
+          AND json_extract(goal,'$.parentExplorationId') IS NOT NULL`).get(ownerId,reportId);
         if (!job) return { state: 'unknown', reason: 'prototype_receipt_missing' };
-        const state = String(job.state);
-        const completed = state === 'done', cancelled = state === 'cancelled';
-        return { state: completed ? 'completed' : cancelled ? 'cancelled' : ['unknown_start','interrupted','draining'].includes(state) ? 'unknown'
+        const state = String(job.state), stopped=Boolean(job.exit_confirmed);
+        const attempt=storage!.db.prepare(`SELECT state,finished_at FROM engineering_delivery_attempts
+          WHERE owner_id=? AND report_id=? AND attempt=?`).get(ownerId,reportId,Number(job.attempt_count));
+        const completed = state === 'done' && stopped && attempt?.state==='done' && attempt.finished_at!=null
+          && typeof job.artifact_digest==='string' && /^[a-f0-9]{64}$/.test(job.artifact_digest);
+        const cancelled = state === 'cancelled' && stopped;
+        return { state: completed ? 'completed' : cancelled ? 'cancelled' : ['unknown_start','interrupted','draining'].includes(state)
+            || ((state==='done'||state==='cancelled')&&!stopped) ? 'unknown'
           : ['running','awaiting_worker'].includes(state) ? 'running' : ['queued','awaiting_resource'].includes(state) ? 'queued' : 'failed',
           usedUnits: Number(job.attempt_count), reason: job.detail == null ? undefined : String(job.detail),
           processStopped: Boolean(job.exit_confirmed),
@@ -343,14 +355,14 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     // The app secret lives beside the database, not in it, so backups do not carry it.
     channels = new ImChannels(storage.db, ownerId, { path: join(dirname(path), 'channels.json'),
       imageBase: () => secretary.workspacePath(),
-      say: (text, messageId, images) => {
+      say: (text, messageId, images, origin) => {
         const state = runtime.health().state;
         if (state !== 'ready' && state !== 'degraded') throw new Error('runtime_not_ready');
-        return secretary.say(text, messageId, images);
+        return secretary.say(text, messageId, images, origin);
       } });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, voice, channels, delivery, rootProjects, exploration,
       ...(process.platform === 'darwin' ? { pickFolder } : {}),
-      workspaces:workspaceRegistry, runtimeHealth: () => runtime.health(),
+      workspaces:workspaceRegistry, runtimeHealth: () => runtime.health(), executionCapacity:()=>({...executionCapacity(storage!.db,ownerId),limit:slots,providerLimit:2}),
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     const statsReader = (projectId: string, accountId: string) => operations.wechatStatsReader(projectId, accountId)
       ?? (control.wechat?.accountId === accountId ? control.wechat : undefined);
@@ -400,6 +412,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       { id: 'secretary-voice', step: () => secretary.speakNext() },
       { id: 'secretary-brief', step: signal => secretary.writeBrief(signal) },
       { id: 'desktop-notifications', step: () => secretary.notifyNext() },
+      { id: 'owner-dispatch', step: signal => secretary.dispatchNextExplicitWork(signal) },
+      { id: 'im-intake', step: () => channels!.admitNext() },
       { id: 'im-delivery', step: () => channels!.deliverNext() },
     ];
     const run = runtime.run(controller.signal, observers, armDrainDeadline);

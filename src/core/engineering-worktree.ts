@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
-import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, readlink, realpath, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const exec = promisify(execFile);
 async function git(root: string, args: string[]) {
@@ -178,11 +180,87 @@ export async function removeTicketWorktree(root: string, path: string, stillClos
   return { removed: true, ...(branch ? { branch } : {}), ...(head ? { head } : {}) };
 }
 
-export async function engineeringArtifact(root: string, base: string) {
+export type EngineeringWorktreeBaseline = { workspace: string; head: string; files: Array<[string, string]> };
+
+async function worktreePaths(root: string, base: string) {
+  const lists = await Promise.all([
+    git(root, ['diff','--name-only','--no-renames','--no-ext-diff','--no-textconv','-z',base,'--']),
+    git(root, ['ls-files','--others','--exclude-standard','-z','--']),
+  ]);
+  const paths = [...new Set(lists.flatMap(list => list.split('\0').filter(Boolean)))].sort();
+  if (paths.length > 20_000) throw new Error('交付文件过多，无法列出改动');
+  return paths;
+}
+
+async function fileFingerprints(root: string, names: string[]) {
+  let bytes = 0;
+  const fingerprints = new Map<string, string>();
+  for (const name of names) {
+    const path = resolve(root,name), rel = relative(root,path);
+    if (!rel || rel === '..' || rel.startsWith('..'+sep) || isAbsolute(rel) || isAbsolute(name))
+      throw new Error('Git 交付文件路径超出工作区');
+    // Do not follow a worktree entry into a different directory. A symlink's own target string is evidence,
+    // not permission to read the target. Check the canonical parent even for a symlink.
+    const parent = dirname(path);
+    const actualParent = await realpath(parent).catch(error => {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      return null;
+    });
+    if (!actualParent) { fingerprints.set(name,'missing'); continue; }
+    if (actualParent !== parent) throw new Error('Git 交付文件的父目录被替换');
+    const info = await lstat(path).catch(error => {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      return null;
+    });
+    if (!info) { fingerprints.set(name,'missing'); continue; }
+    if (info.isSymbolicLink()) fingerprints.set(name, 'symlink:' + createHash('sha256').update(await readlink(path)).digest('hex'));
+    else if (info.isDirectory()) fingerprints.set(name, 'tree:' + await git(path,['rev-parse','--verify','HEAD']).catch(()=>'directory'));
+    else if (info.isFile()) {
+      bytes += info.size;
+      if (info.size > 64 * 1024 * 1024 || bytes > 256 * 1024 * 1024) throw new Error('Git 交付文件超过改动清单大小限制');
+      const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      try {
+        const same = async () => {
+          const stat = await handle.stat();
+          return stat.isFile() && stat.dev===info.dev && stat.ino===info.ino && stat.size===info.size && stat.mtimeMs===info.mtimeMs;
+        };
+        if (!await same()) throw new Error('Git 交付文件在读取时被替换');
+        const content = Buffer.alloc(info.size);
+        let offset = 0;
+        while (offset < content.length) {
+          const { bytesRead } = await handle.read(content,offset,content.length-offset,offset);
+          if (!bytesRead) throw new Error('Git 交付文件在读取时被改动');
+          offset += bytesRead;
+        }
+        if (!await same()) throw new Error('Git 交付文件在读取时被改动');
+        fingerprints.set(name, 'file:' + info.mode + ':' + createHash('sha256').update(content).digest('hex'));
+      } finally { await handle.close(); }
+    } else throw new Error('Git 交付包含无法验证的特殊文件');
+  }
+  return fingerprints;
+}
+
+/** Pin the main checkout's HEAD and real content of already-dirty paths before dispatch. A reused main checkout
+ * must not report an unrelated untracked/modified file as the new attempt's work. */
+export async function engineeringWorktreeBaseline(path: string): Promise<EngineeringWorktreeBaseline | undefined> {
+  const workspace = await realpath(path), head = await worktreeBase(workspace);
+  if (!head) return;
+  const files = await fileFingerprints(workspace,await worktreePaths(workspace,head));
+  return { workspace,head,files:[...files] };
+}
+
+export async function engineeringArtifact(root: string, base: string, baseline?: EngineeringWorktreeBaseline) {
   const [commit, changes, files] = await Promise.all([
     git(root, ['rev-parse','--verify','HEAD']),
-    git(root, ['diff','--stat',base,'--']),
+    git(root, ['diff','--stat','--no-ext-diff','--no-textconv',base,'--']),
     git(root, ['status','--short','--untracked-files=normal']),
   ]);
-  return JSON.stringify({ workspace: root, base, commit, changes: changes.slice(0,4000), files: files.slice(0,4000) });
+  let changedPaths: string[];
+  if (baseline?.workspace === await realpath(root)) {
+    const before = new Map(baseline.files);
+    const after = await worktreePaths(baseline.workspace,baseline.head);
+    const now = await fileFingerprints(baseline.workspace,[...new Set([...before.keys(),...after])]);
+    changedPaths = [...new Set([...before.keys(),...after])].filter(path => now.get(path) !== before.get(path)).sort();
+  } else changedPaths = await worktreePaths(root,base);
+  return JSON.stringify({ workspace: root, base, commit, changes: changes.slice(0,4000), files: files.slice(0,4000), changedPaths });
 }

@@ -1414,7 +1414,7 @@ test('closing a running ticket settles the aborted attempt as exited', async t =
   const startedAt = new Promise(resolve => { started = resolve; });
   state.agent = (_workspace, input) => new Promise((_resolve, reject) => {
     started();
-    input.signal.addEventListener('abort', () => reject(new Error('aborted')));
+    input.signal.addEventListener('abort', () => reject(Object.assign(new Error('fixture local process closed'), { processExited:true })));
   });
   const running = delivery.next();
   await startedAt;

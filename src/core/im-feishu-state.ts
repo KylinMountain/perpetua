@@ -5,7 +5,6 @@ import type { SecretaryImage } from './secretary-agent.js';
 export type FeishuAttachments = { messageId: string; fileKeys: string[] };
 export type InboundState = 'waiting' | 'ready' | 'dispatched' | 'blocked';
 export type InboundRow = { eventId: string; text: string; attachments: string | null; state: InboundState; attempts: number; nextAttemptAt: number };
-export type UrgentState = 'sending' | 'accepted' | 'unknown' | 'suppressed';
 type Scope = { ownerId: string; binding: string };
 
 export class FeishuState {
@@ -41,9 +40,13 @@ export class FeishuState {
     this.db.prepare(`INSERT INTO im_feishu_inbound(owner_id,binding,event_id,text,attachments,state,next_attempt_at,updated_at)
       VALUES (?,?,?,?,?,'waiting',?,?) ON CONFLICT(owner_id,binding,event_id) DO NOTHING`)
       .run(scope.ownerId, scope.binding, eventId, text, attachments, now, now);
-    const row = this.db.prepare(`SELECT event_id AS eventId,text,attachments,state,attempts,next_attempt_at AS nextAttemptAt FROM im_feishu_inbound
-      WHERE owner_id=? AND binding=? AND event_id=?`).get(scope.ownerId, scope.binding, eventId) as InboundRow | undefined;
+    const row = this.inbound(scope,eventId);
     return row?.text === text && row.attachments === attachments ? row : undefined;
+  }
+
+  inbound(scope: Scope,eventId: string): InboundRow|undefined {
+    return this.db.prepare(`SELECT event_id AS eventId,text,attachments,state,attempts,next_attempt_at AS nextAttemptAt FROM im_feishu_inbound
+      WHERE owner_id=? AND binding=? AND event_id=?`).get(scope.ownerId,scope.binding,eventId) as InboundRow|undefined;
   }
 
   due(scope: Scope, now: number): InboundRow | undefined {
@@ -95,19 +98,10 @@ export class FeishuState {
     const row = this.db.prepare(`SELECT f.sequence FROM secretary_feed f WHERE f.owner_id=? AND f.kind='immediate'
       AND f.sequence>? AND f.created_at>? AND NOT EXISTS (SELECT 1 FROM im_feishu_urgent u WHERE u.owner_id=f.owner_id
         AND u.binding=? AND u.feed_sequence=f.sequence)
+      AND NOT EXISTS(SELECT 1 FROM pika_channel_deliveries a WHERE a.owner_id=f.owner_id AND a.channel='feishu'
+        AND a.kind='urgent' AND a.fact_id=CAST(f.sequence AS TEXT))
       ORDER BY f.sequence LIMIT 1`).get(scope.ownerId, after, recentSince, scope.binding);
     return row ? Number(row.sequence) : undefined;
-  }
-
-  claimUrgent(scope: Scope, sequence: number, now: number, state: 'sending' | 'suppressed') {
-    return Boolean(this.db.prepare(`INSERT INTO im_feishu_urgent VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING`)
-      .run(scope.ownerId, scope.binding, sequence, state, now).changes);
-  }
-
-  completeUrgent(scope: Scope, sequence: number, now: number, state: 'accepted' | 'unknown') {
-    this.db.prepare(`UPDATE im_feishu_urgent SET state=?,updated_at=?
-      WHERE owner_id=? AND binding=? AND feed_sequence=? AND state='sending'`)
-      .run(state, now, scope.ownerId, scope.binding, sequence);
   }
 
   recoverUrgent(scope: Scope, now: number) {
