@@ -240,7 +240,7 @@ test('research he wants written goes to the writer as its research tickets', asy
   assert.equal(started.length, 1, 'unknown research and --research without --write start nothing');
 });
 
-test('a link the Owner sends himself is recorded and leaves a durable request the department accepted', async t => {
+test('a link the Owner shares without a write request is only collected', async t => {
   const requests = [], collected = [];
   const operations = {
     collectOwnerLink: input => { collected.push(input); return { received: 1, updated: 0, day: '2026-12-03' }; },
@@ -249,13 +249,59 @@ test('a link the Owner sends himself is recorded and leaves a durable request th
   };
   const { storage, secretary, replies } = await setup(t, { operations });
   storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','alpha','operations')").run();
-  secretary.say('这篇可以写 https://mp.weixin.qq.com/s/abc');
+  secretary.say('收藏这篇 https://mp.weixin.qq.com/s/abc');
   replies.push(async tool => (await tool('collect', 'https://mp.weixin.qq.com/s/abc', '--title', '一篇公众号')).out);
   await secretary.answerNext();
   assert.deepEqual(collected, [{ url: 'https://mp.weixin.qq.com/s/abc', title: '一篇公众号' }]);
-  assert.deepEqual(requests, [['alpha', undefined]], 'sharing queues the same rolling window as the topics command');
-  assert.match(secretary.messages().at(-1).reply, /记下了 1 条链接。运营部已经接下选题，会读开跑前 24 小时/);
-  assert.deepEqual(secretary.messages().at(-1).actions.map(action => action.type), ['topics']);
+  assert.deepEqual(requests, [], 'sharing does not trigger another topic round');
+  assert.match(secretary.messages().at(-1).reply, /已收进素材库：1 条链接。没有开稿，也没有触发选题/);
+  assert.deepEqual(secretary.messages().at(-1).actions, []);
+});
+
+test('the owner can browse older archived materials and write the selected source without a topic decision', async t => {
+  let operations;
+  const {storage,secretary,replies,clock,workspace}=await setup(t, {
+    operations: (storage,kernel,now)=>(operations=new Operations(storage.db,kernel,'owner',{now})),
+  });
+  storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','alpha','operations')").run();
+  operations.pushSignals({signals:[
+    {source:'fixture',externalId:'old',action:'share',url:'https://fixture.test/archive',title:'工单系统里的回执',
+     text:'选中时的素材正文',occurredAt:clock.value-10*day},
+    {source:'fixture',externalId:'new',action:'share',url:'https://fixture.test/new',title:'不相关的今天素材',
+     occurredAt:clock.value-2000},
+  ]});
+  const writes=()=>storage.db.prepare('SELECT draft_id,title,urls,materials FROM operations_owner_briefs').all();
+  let chosen;
+  secretary.say('有啥关于工单的题材？','browse-materials');
+  replies.push(async tool=>{
+    const result=await tool('materials','--query','工单');
+    assert.equal(result.code,0,result.out);
+    const page=JSON.parse(result.out);
+    assert.equal(page.materials.length,1);
+    chosen=page.materials[0];
+    assert.equal(chosen.url,'https://fixture.test/archive');
+    return '1. '+chosen.title+'（'+chosen.ref+'）';
+  });
+  await secretary.answerNext();
+  assert.match(await readFile(join(workspace,'AGENTS.md'),'utf8'),/不限日期、不限是否用过/);
+  assert.deepEqual(writes(),[]);
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM topic_round_requests').get().n,0);
+  secretary.say('写第一个','write-archived');
+  replies.push(async tool=>{
+    const result=await tool('collect','--write','--materials',chosen.ref,'--project','alpha');
+    assert.equal(result.code,0,result.out);
+    const replay=await tool('collect','--write','--materials',chosen.ref,'--project','alpha','--title','改个标题');
+    assert.equal(replay.out,result.out,'a second tool call reuses this message’s exact draft');
+    return result.out;
+  });
+  await secretary.answerNext();
+  const [draft]=writes();
+  assert.equal(writes().length,1);
+  assert.equal(draft.title,'工单系统里的回执');
+  assert.deepEqual(JSON.parse(draft.urls),['https://fixture.test/archive']);
+  assert.equal(JSON.parse(draft.materials)[0].text,'选中时的素材正文');
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM topic_round_requests').get().n,0);
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM project_directives').get().n,0);
 });
 
 test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven statuses and asks about a conclusion in one sentence', async t => {

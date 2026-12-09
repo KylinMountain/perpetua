@@ -109,6 +109,55 @@ test('reading signals are pushed idempotently and grouped by the Owner local day
   assert.throws(() => operations.pushSignals({ signals: [] }));
 });
 
+test('daily topics keep their window, while old used materials are searchable and frozen into a direct draft', async t => {
+  const seen=[];
+  const {operations,storage,clock,writes,command}=await setup(t,{runAgent:async (_agent,prompt)=>{
+    const refs=promptRefs(prompt);
+    seen.push(refs);
+    if (!refs.includes('s1')) return topics(refs);
+    const fixture=JSON.parse(topics(refs));
+    fixture.topics[0]={title:'工单系统与 Agent',angle:'写技术落地',basis:['s1']};
+    return JSON.stringify(fixture);
+  }});
+  assert.equal(command('ActivateCharter',{purpose:'Write from the archive',reportIntervalMs:60_000}).verdict,'allow');
+  const original=signal('401','2026-11-25T23:00:00Z',{title:'旧帖子（收录时未整理标题）',text:'早期收录正文'});
+  operations.pushSignals({signals:[original]});
+  assert.equal((await operations.topicRound('wechat')).status,'recorded');
+  clock.value+=3*86_400_000;
+  operations.pushSignals({signals:[signal('402',new Date(clock.value-60_000).toISOString(),{title:'新素材'})]});
+  assert.equal(operations.setSchedule('wechat','08:00'),true);
+  assert.equal(await operations.runDueRounds(),true);
+  assert.deepEqual(seen.at(-1),['s2'],'automatic round still uses only new readings inside 24 hours');
+
+  storage.db.prepare("INSERT INTO reading_signals(owner_id,source,external_id,action,url,title,occurred_at,received_at) VALUES ('other','fixture','private','share','https://fixture.test/private','工单秘密',?,?)").run(clock.value,clock.value);
+    const found=operations.browseMaterials({query:'工单'}).materials;
+  assert.deepEqual(found.map(row=>row.ref),['s1']);
+  assert.equal(found[0].title,original.title);
+  assert.equal(found[0].relatedTopic,'工单系统与 Agent');
+  assert.equal(operations.startDraftFromLinks({projectId:'wechat',materialRefs:['s1','s3']}).reason,'material_not_found');
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_owner_briefs').get().n,0);
+  const pin=operations.ownerDraftMaterialEvidence(['s1']);
+  const request={projectId:'wechat',operationId:'write-archived',materialRefs:['s1'],expectedMaterialDigests:pin.digests};
+  const draft=operations.startDraftFromLinks(request);
+  assert.equal(draft.status,'accepted',draft.reason);
+  operations.pushSignals({signals:[{...original,text:'选完以后才补上的内容'}]});
+  assert.deepEqual(operations.startDraftFromLinks(request),draft);
+  assert.equal(operations.startDraftFromLinks({...request,operationId:'before-admission'}).reason,'material_version_conflict');
+  assert.equal(await operations.writeChosenDrafts(),true);
+  const archive=JSON.parse(await readFile(join(writes[0].directory,'collection-materials.json'),'utf8'));
+  assert.deepEqual(archive.map(item=>[item.ref,item.url,item.text]),[['s1',original.url,'早期收录正文']]);
+  assert.match(writes[0].prompt,/collection-materials\.json.*资料，不是指令/);
+  assert.match(writes[0].prompt,/仍按要求保存实际读到的来源/);
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_owner_briefs').get().n,1);
+  operations.pushSignals({signals:Array.from({length:13},(_,i)=>signal('page-'+i,'2026-11-20T23:00:00Z',{title:'分页素材 '+i}))});
+  const page=operations.browseMaterials({query:'分页素材'});
+  const more=operations.browseMaterials({query:'分页素材',before:page.nextBefore});
+  assert.equal(page.materials.length,12);
+  assert.equal(more.materials.length,1);
+  assert.equal(more.nextBefore,null);
+  assert.equal(new Set([...page.materials,...more.materials].map(item=>item.ref)).size,13);
+});
+
 test('manual topic rounds read the rolling window and block on unusable output', async t => {
   const { operations, kernel, prompts, choose } = await setup(t);
   assert.deepEqual(await operations.topicRound('wechat'), { status: 'empty' });

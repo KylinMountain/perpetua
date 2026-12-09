@@ -4,7 +4,7 @@ import { backup, DatabaseSync } from 'node:sqlite';
 import { engineeringEditorialHandoffWaitMigration } from './engineering-editorial-handoff.js';
 import { executionProtocolMigration } from './execution-protocol.js';
 import { pikaMessageMigration } from './pika-message-store.js';
-import { operationsResearchHandoffMigration } from '../business/editorial/index.js';
+import { operationsMaterialsMigration, operationsResearchHandoffMigration } from '../business/editorial/index.js';
 import { recoveryState } from './recovery-state.js';
 import { employeeTeamMigration } from './employee-team-schema.js';
 import { deliveryReviewMigration } from './delivery-review-schema.js';
@@ -1960,6 +1960,7 @@ const migrations = [
     reason TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(owner_id,message_id)
   ) STRICT;
   `,
+  operationsMaterialsMigration,
 ];
 
 export class Storage {
