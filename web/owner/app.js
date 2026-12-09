@@ -1,5 +1,5 @@
 const byId = id => document.getElementById(id);
-const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单', board: '工单' };
+const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单', board: '工单', history: '工单历史' };
 const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'voice', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
@@ -8,6 +8,7 @@ const channels = {
 const departments = { secretary: '秘书', engineering: '研发部', operations: '运营部', lab: '实验室' };
 // The 工单 board's cards and filters; render() reads it on every page, for the sidebar count.
 const boardState = { at: 0, cards: null, loading: false, project: '', department: '' };
+let ticketHistoryState;
 const memberRoles = { secretary: ['秘书', 'secretary'], engineer: ['研发工程师', 'engineering'], qa: ['QA', 'engineering'],
   editor: ['内容编辑', 'operations'], reviewer: ['内容审稿人', 'operations'], channel_operator: ['渠道运营', 'operations'], researcher: ['研究／探索员', 'lab'] };
 const memberStatuses = { active: '在岗', suspended: '已停用', retired: '已离职' };
@@ -392,6 +393,7 @@ function refresh() {
           : loadEndpoint(key, path, collection, inboxTask, session)));
       if (session !== generation) return;
       const errors = [];
+      articleLifecycleRevision++;
       results.forEach((result, i) => {
         const [key, label] = endpoints[i];
         if (result.status === 'fulfilled') snapshot[key] = result.value;
@@ -430,6 +432,7 @@ function selectRoute() {
   const [prefix, root, rawChild, ...rest] = location.hash.split('/');
   // #/tickets is the board of every ticket; #/tickets/KEY is one engineering ticket.
   if (prefix === '#' && root === 'tickets' && !rawChild && !rest.length) return { page: 'board', channel: 'wechat', tab: settingsTabs[0] };
+  if (prefix === '#' && root === 'tickets' && rawChild === 'history' && !rest.length) return { page: 'history', channel: 'wechat', tab: settingsTabs[0] };
   // The project sources and project directories pages were merged; old links still land on the merged page.
   const child = root === 'settings' && ['sources', 'workspaces'].includes(rawChild) ? 'projects'
     : root === 'settings' && rawChild === 'departments' ? 'content' : rawChild;
@@ -456,11 +459,11 @@ function render() {
   byId('page-title').dataset.page = page;
   byId('page-subtitle').textContent = {
     employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
-    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '', board: '',
+    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '', board: '', history: '',
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
   for (const link of document.querySelectorAll('.sidebar a')) {
-    if (link.hash === '#/' + ({ article: 'ops', project: 'dev', tickets: 'tickets', board: 'tickets' }[page] ?? page)) link.setAttribute('aria-current', 'page');
+    if (link.hash === '#/' + ({ article: 'ops', project: 'dev', tickets: 'tickets', board: 'tickets', history: 'tickets' }[page] ?? page)) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
   count('secretary', (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
@@ -484,10 +487,12 @@ function render() {
   if (page === 'lab') renderLab(ideas ?? []);
   count('topics', (snapshot.topicRounds?.rounds ?? []).filter(round => round.state === 'open').length || null);
   if (page === 'article') renderArticle(selectRoute().draftId);
+  else articleLifecycle = null;
   if (page === 'topics') renderTopics(selectRoute().topicReportId);
   if (page === 'project') renderProject(selectRoute().projectId);
   if (page === 'tickets') renderTicket(selectRoute().ticketKey);
   if (page === 'board') renderBoard(); else loadBoard();
+  if (page === 'history') renderTicketHistory();
   boardBadge();
   if (page === 'settings') {
     for (const section of document.querySelectorAll('#settings [data-tab]')) section.hidden = section.dataset.tab !== tab;
@@ -1423,7 +1428,10 @@ function topicStatus(report) {
   if (report.state === 'expired') return ['过期', 'expired'];
   const draft = (snapshot.operations?.drafts ?? []).find(item => item.reportId === report.reportId && (!report.chosenOptionId || item.optionId === report.chosenOptionId));
   if (!draft) return [report.state === 'answered' ? '已选' : '只是汇报', 'answered'];
-  const progress = articleProgress(articleFacts(draft.directiveId), draft.state === 'written');
+  const facts = articleFacts(draft.directiveId);
+  const cancellation = articleCancellation(facts);
+  if (cancellation) return [cancellation, 'answered'];
+  const progress = articleProgress(facts, draft.state === 'written');
   return progress.stuck ? ['卡在' + articleSteps[progress.at], 'stuck'] : progress.at >= 7 ? ['已发表', 'answered'] : [articleSteps[progress.at] + '中', 'answered'];
 }
 // The round's summary is the only record of the readings left out; each is "name（reason）" separated by "；".
@@ -1499,14 +1507,17 @@ function renderTopics(reportId) {
     if (draft) {
       // The chosen topic carries its article's progress, and the whole strip opens the article.
       const facts = articleFacts(draft.directiveId), progress = articleProgress(facts, draft.state === 'written');
-      const strip = node('a', undefined, 'topic-draft' + (progress.stuck ? ' stuck' : ''));
+      const cancellation = articleCancellation(facts);
+      const strip = node('a', undefined, 'topic-draft' + (!cancellation && progress.stuck ? ' stuck' : ''));
       strip.href = '#/article/' + encodeURIComponent(draft.directiveId);
       const bar = node('span', undefined, 'draft-steps');
       articleSteps.forEach((step, at) => bar.append(node('i', '', at < progress.at ? 'done' : at === progress.at ? 'current' : '')));
       const where = progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : progress.at >= 7 ? '已发表' : articleSteps[progress.at] + '中';
       const top = node('span', undefined, 'topic-draft-top');
       top.append(node('strong', facts.title), node('span', '看稿 →'));
-      strip.append(top, bar, node('small', where));
+      strip.append(top);
+      if (!cancellation) strip.append(bar);
+      strip.append(node('small', cancellation || where));
       card.append(strip);
     } else if (picked) {
       card.append(node('small', '已选，还没开始写。', 'muted'));
@@ -1540,6 +1551,19 @@ const reviewCriteria = { factual_support: '事实有据', scope: '不越出选�
 const reviewVerdicts = { pass: ['通过', 'pass'], revise: ['要改', 'revise'], unknown: ['没有结论', 'unknown'] };
 const articleCache = new Map();
 let articleMode = 'read', articleShown = null, articleQuote = '';
+let articleLifecycle = null, articleLifecycleRevision = 0;
+
+function cancelledDraft(draft, job) {
+  return draft?.status === 'cancelled' || job?.cancellationState === 'cancelled' || job?.reason === 'cancelled';
+}
+
+function draftExitPending(job) {
+  return ['draining', 'unknown'].includes(job?.cancellationState) || job?.reason === 'cancellation_pending';
+}
+
+function articleCancellation({draft, job}) {
+  return cancelledDraft(draft, job) ? '已取消' : draftExitPending(job) ? '取消中 · 等待确认已停止' : '';
+}
 
 function articleFacts(draftId) {
   const operations = snapshot.operations ?? {};
@@ -1609,6 +1633,27 @@ function loadArticle(draftId, version, retry = false) {
   return entry;
 }
 
+// The dashboard is a bounded recent view. Only an authenticated per-ID response can enable article actions.
+function loadArticleLifecycle(draftId) {
+  if (articleLifecycle?.draftId === draftId && articleLifecycle.revision === articleLifecycleRevision
+    && articleLifecycle.session === generation) return articleLifecycle;
+  const entry = { draftId, revision: articleLifecycleRevision, session: generation, data: null, error: false };
+  articleLifecycle = entry;
+  request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/lifecycle')
+    .then(data => { if (data.draft?.directiveId === draftId) entry.data = data; else entry.error = true; })
+    .catch(() => { entry.error = true; })
+    .finally(() => {
+      if (articleLifecycle === entry && entry.session === generation && selectRoute().draftId === draftId) render();
+    });
+  return entry;
+}
+
+function activeArticleLifecycle(draftId) {
+  return articleLifecycle?.draftId === draftId && articleLifecycle.session === generation
+    && articleLifecycle.revision === articleLifecycleRevision && articleLifecycle.data && !articleCancellation(articleLifecycle.data)
+    ? articleLifecycle.data : null;
+}
+
 const articlePrefix = title => '关于稿件《' + title + '》：';
 function confirmArticlePublication(draftId, title) {
   approve('确认《' + title + '》已在公众号公开发表，并将工单移到 Done？', async () => {
@@ -1619,7 +1664,10 @@ function confirmArticlePublication(draftId, title) {
 }
 
 function renderArticle(draftId) {
-  const facts = articleFacts(draftId), { draft, job, review, title } = facts;
+  const lifecycle = loadArticleLifecycle(draftId);
+  const summary = articleFacts(draftId);
+  const facts = lifecycle.data ? { ...lifecycle.data, title: lifecycle.data.draft.detail || lifecycle.data.job?.title || '稿件' } : summary;
+  const { draft, job, review, title } = facts;
   const version = [draft?.state, draft?.finishedAt, job?.stage, job?.state, job?.revision, review?.reviewId].join('|');
   const loaded = loadArticle(draftId, version, articleShown?.draftId !== draftId), data = loaded.data;
   byId('article-title').textContent = title;
@@ -1638,18 +1686,21 @@ function renderArticle(draftId) {
   if (job?.actualRuntime) fact('工具', agents[job.actualRuntime] ?? job.actualRuntime);
   fact('更新', draft?.finishedAt ? date(draft.finishedAt) : '');
 
+  const cancellation = articleCancellation(facts);
+  const unavailable = !lifecycle.data;
+  const status = unavailable ? (lifecycle.error ? '未能核实稿件状态' : '正在核实稿件状态…') : cancellation;
   const progress = articleProgress(facts, Boolean(data?.layout));
-  byId('article-pipeline').replaceChildren(...articleSteps.map((step, index) => {
+  byId('article-pipeline').replaceChildren(...(status ? [node('li', status, 'muted')] : articleSteps.map((step, index) => {
     const item = node('li', undefined, index < progress.at ? 'done' : index === progress.at ? (progress.stuck ? 'current stuck' : 'current') : '');
     item.append(node('i'), node('span', step));
     if (index === progress.at && progress.stuck) item.append(node('small', progress.stuck));
     return item;
-  }));
+  })));
   const publicationAction = byId('article-publication-action');
   publicationAction.replaceChildren();
-  if (draft?.canConfirmPublication) {
+  if (!status && draft?.canConfirmPublication) {
     publicationAction.append(button('确认已发表', () => confirmArticlePublication(draftId, title), 'secondary small'));
-  } else if (draft?.publicationConfirmedAt && !facts.publication?.publicArticle) {
+  } else if (!status && draft?.publicationConfirmedAt && !facts.publication?.publicArticle) {
     publicationAction.append(node('p', '你已确认发表 · 待关联文章 ID 以统计阅读数据', 'muted'));
   }
 
@@ -1672,13 +1723,15 @@ function renderArticle(draftId) {
   textBox.hidden = articleMode !== 'read';
   phone.hidden = articleMode !== 'layout';
 
-  renderArticleReview(facts);
-  renderArticleTalk(facts, progress);
+  renderArticleReview(facts, status);
+  byId('article-form').hidden = Boolean(status);
+  if (status) byId('article-quote').hidden = true;
+  renderArticleTalk(facts, progress, status);
 }
 
-function renderArticleReview({ job, review }) {
+function renderArticleReview({ job, review }, cancellation) {
   const box = byId('article-review');
-  if (!review) { box.replaceChildren(node('p', job?.stage === 'write' ? '写完后交给独立审稿人。' : '还没审稿。', 'muted')); return; }
+  if (!review) { box.replaceChildren(node('p', cancellation ? '没有审稿记录。' : job?.stage === 'write' ? '写完后交给独立审稿人。' : '还没审稿。', 'muted')); return; }
   const result = review.result;
   // Since 2026-12 a review is one report for the Owner (version 2); older reviews kept their verdict and checks.
   const report = result?.version === 2 ? result.report : null;
@@ -1689,7 +1742,7 @@ function renderArticleReview({ job, review }) {
   head.append(who);
   const parts = [head];
   if (!result) {
-    parts.push(node('p', job?.stage === 'review' && job.reason ? humanize(job.reason) : '这次审稿没有留下报告，需要重新审。', 'muted'));
+    parts.push(node('p', cancellation ? '这次审稿没有留下报告。' : job?.stage === 'review' && job.reason ? humanize(job.reason) : '这次审稿没有留下报告，需要重新审。', 'muted'));
   } else if (report) {
     parts.push(markdown(report, 'article-report', {}, true));
   } else {
@@ -1724,7 +1777,7 @@ function renderArticleReview({ job, review }) {
   box.replaceChildren(...parts);
 }
 
-function renderArticleTalk({ title, review, job }, progress) {
+function renderArticleTalk({ title, review, job }, progress, cancellation) {
   const prefix = articlePrefix(title);
   const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.includes('《' + title + '》')).slice(-3);
   byId('article-thread').replaceChildren(...said.map(message => {
@@ -1735,7 +1788,7 @@ function renderArticleTalk({ title, review, job }, progress) {
     return turn;
   }));
   const chips = [];
-  if (progress.at < articleSteps.length) {
+  if (!cancellation && progress.at < articleSteps.length) {
     if (progress.at === 4) chips.push('可以，传到草稿箱');
     if (review?.result?.report || review?.result?.issues?.length || review?.result?.styleFindings?.length) chips.push('按审稿意见改一版');
     if (job?.state === 'blocked' && job.stage === 'review') chips.push('重新审一遍');
@@ -1758,7 +1811,7 @@ byId('article-quoted').querySelector('button').onclick = () => { articleQuote = 
 byId('article-text').addEventListener('mouseup', () => {
   const selection = getSelection(), words = selection?.toString().trim() ?? '';
   const quote = byId('article-quote');
-  if (words.length < 2 || words.length > 800 || !byId('article-text').contains(selection.anchorNode)) { quote.hidden = true; return; }
+  if (!activeArticleLifecycle(selectRoute().draftId) || words.length < 2 || words.length > 800 || !byId('article-text').contains(selection.anchorNode)) { quote.hidden = true; return; }
   const box = selection.getRangeAt(0).getBoundingClientRect();
   quote.style.left = Math.max(12, box.left + box.width / 2 - 44) + 'px';
   quote.style.top = Math.max(12, box.top - 42) + 'px';
@@ -2389,16 +2442,17 @@ function boardHref(card) {
   if (card.recordKind === 'exploration') return card.ideaId ? '#/lab/' + encodeURIComponent(card.ideaId) : '#/lab';
   return '#/tickets/' + card.key;
 }
-function boardCard(card) {
+function boardCard(card, projectTitle = projectName(card.projectId)) {
   const item = node('a', undefined, 'board-card ' + statusTier(card));
   item.href = boardHref(card);
   const head = node('p', undefined, 'board-card-head');
   head.append(node('span', card.key, 'ticket-key'), node('span', departments[card.department] ?? card.department, 'board-department ' + card.department));
+  if (closedTicket(card)) head.append(node('span', card.status === 'cancelled' ? '已取消' : '已完成', 'board-closed-state'));
   item.append(head, node('p', card.title, 'board-card-title'));
   if (card.statusNote) item.append(node('p', card.statusNote, 'board-card-note'));
   const facts = node('p', undefined, 'board-card-facts');
   const add = text => { if (!text) return; if (facts.childNodes.length) facts.append(' · '); facts.append(text); };
-  add(projectName(card.projectId));
+  add(projectTitle);
   const person = card.leadEmployeeId && snapshot.team?.employees?.find(person => person.id === card.leadEmployeeId);
   add(person ? person.name : '');
   add(new Date(card.updatedAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }));
@@ -2415,7 +2469,7 @@ function renderBoard() {
   loadBoard();
   const cards = boardState.cards;
   const select = byId('board-project');
-  const projectIds = [...new Set((cards ?? []).map(card => card.projectId))];
+  const projectIds = [...new Set([...projects().map(project => project.id), ...(cards ?? []).map(card => card.projectId)])];
   if (boardState.project && !projectIds.includes(boardState.project)) boardState.project = '';
   select.replaceChildren(new Option('全部项目', ''), ...projectIds.map(id => new Option(projectName(id), id)));
   select.value = boardState.project;
@@ -2431,12 +2485,99 @@ function renderBoard() {
     && (!boardState.department || card.department === boardState.department));
   board.replaceChildren(...boardColumns.map(([status, label]) => {
     const column = node('section', undefined, 'board-column ' + status);
-    const inColumn = shown.filter(card => status === 'done' ? card.status === 'done' || card.status === 'cancelled' : card.status === status);
-    const head = node('h2'); head.append(label, node('span', String(inColumn.length), 'board-column-count'));
-    column.append(head, ...(inColumn.length ? inColumn.map(boardCard) : [node('p', '—', 'board-empty')]));
+    const donePreview = status === 'done';
+    const inColumn = shown.filter(card => donePreview ? closedTicket(card) : card.status === status);
+    const head = node('h2');
+    head.append(label, node('span', (donePreview ? '全局近期预览 · ' : '') + inColumn.length, 'board-column-count'));
+    const empty = donePreview ? '全局近期预览中没有匹配项，可在「查看历史」查询全部记录。' : '—';
+    column.append(head, ...(inColumn.length ? inColumn.map(card => boardCard(card)) : [node('p', empty, 'board-empty')]));
     return column;
   }));
 }
+
+function newTicketHistory(projectId = '', department = '') {
+  return { generation, filters: { projectId, department, status: '', q: '' }, projects: [], cards: null,
+    page: 0, cursors: [null], loading: false, error: false };
+}
+
+byId('board-history-link').onclick = event => {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  ticketHistoryState = newTicketHistory(boardState.project, boardState.department);
+};
+
+async function loadTicketHistory(state, page) {
+  if (state.loading) return;
+  state.loading = true;
+  state.error = false;
+  renderTicketHistory();
+  try {
+    const query = new URLSearchParams(Object.entries(state.filters).filter(([, value]) => value));
+    if (state.cursors[page]) query.set('after', state.cursors[page]);
+    const result = await request('/v1/tickets/history?' + query);
+    if (state !== ticketHistoryState || state.generation !== generation) return;
+    state.page = page;
+    state.cards = result.cards;
+    state.projects = result.projects;
+    state.cursors.length = page + 1;
+    if (result.nextCursor) state.cursors.push(result.nextCursor);
+  } catch {
+    state.error = true;
+  } finally {
+    state.loading = false;
+    if (state === ticketHistoryState && state.generation === generation && selectRoute().page === 'history') renderTicketHistory();
+  }
+}
+
+function renderTicketHistory() {
+  if (!ticketHistoryState || ticketHistoryState.generation !== generation) ticketHistoryState = newTicketHistory();
+  const state = ticketHistoryState;
+  const form = byId('ticket-history-filters');
+  const project = byId('history-project');
+  if (form.historyState !== state) {
+    form.historyState = state;
+    byId('history-department').value = state.filters.department;
+    byId('history-status').value = state.filters.status;
+    byId('history-query').value = state.filters.q;
+  }
+  const selected = form.projectState === state ? project.value : state.filters.projectId;
+  const choices = new Map([...projects(), ...state.projects].map(item => [item.id, item.title]));
+  if (selected && !choices.has(selected)) choices.set(selected, selected);
+  const optionKey = JSON.stringify([...choices]);
+  // Background refreshes must not rebuild an open selector or erase an unapplied filter.
+  if (form.projectState !== state || form.historyProjects !== optionKey) {
+    form.projectState = state;
+    form.historyProjects = optionKey;
+    project.replaceChildren(new Option('全部项目', ''), ...[...choices].map(([id, title]) => new Option(title, id)));
+    project.value = selected;
+  }
+  const summary = byId('history-summary');
+  summary.textContent = state.loading ? '正在读取历史…' : state.error ? '读取历史失败，请重试筛选或翻页。'
+    : state.cards?.length ? '第 ' + (state.page + 1) + ' 页 · ' + state.cards.length + ' 条' : '没有符合条件的工单。';
+  const historyCards = byId('history-cards');
+  const cards = state.cards ?? [];
+  const projectTitle = card => choices.get(card.projectId) ?? card.projectId;
+  const employeeNames = new Map((snapshot.team?.employees ?? []).map(person => [person.id, person.name]));
+  // A timer/focus refresh can redraw the shell without changing this page. Keep the focused link in
+  // the DOM unless the cards, their order, or displayed project/employee names actually changed.
+  const contentKey = JSON.stringify(cards.map(card => [card, projectTitle(card), employeeNames.get(card.leadEmployeeId)]));
+  if (historyCards.contentKey !== contentKey) {
+    historyCards.replaceChildren(...cards.map(card => boardCard(card, projectTitle(card))));
+    historyCards.contentKey = contentKey;
+  }
+  byId('history-prev').disabled = state.loading || state.page === 0;
+  byId('history-next').disabled = state.loading || !state.cursors[state.page + 1];
+  if (!state.loading && state.cards === null && !state.error) void loadTicketHistory(state, 0);
+}
+
+byId('ticket-history-filters').onsubmit = event => {
+  event.preventDefault();
+  const filters = { projectId: byId('history-project').value, department: byId('history-department').value,
+    status: byId('history-status').value, q: byId('history-query').value.trim() };
+  ticketHistoryState = { ...newTicketHistory(), filters, projects: ticketHistoryState?.projects ?? [] };
+  void loadTicketHistory(ticketHistoryState, 0);
+};
+byId('history-prev').onclick = () => void loadTicketHistory(ticketHistoryState, ticketHistoryState.page - 1);
+byId('history-next').onclick = () => void loadTicketHistory(ticketHistoryState, ticketHistoryState.page + 1);
 
 function duration(ms) {
   const minutes = Math.max(1, Math.round(ms / 60_000));
@@ -2601,21 +2742,26 @@ function renderOperations(channel) {
   }), '暂无选题。');
   const operations = channel === 'wechat' ? snapshot.operations : null;
   const jobStates = { pending: '等待处理', running: '进行中', waiting: '等待额度恢复', blocked: '需要处理', complete: '已完成审稿' };
-  fill('ops-work', (operations?.jobs ?? []).filter(item => item.state !== 'complete').map(item => {
+  const cancelled = new Set([
+    ...(operations?.drafts ?? []).filter(draft => cancelledDraft(draft)).map(draft => draft.directiveId),
+    ...(operations?.jobs ?? []).filter(job => cancelledDraft(undefined, job)).map(job => job.draftId),
+  ]);
+  fill('ops-work', (operations?.jobs ?? []).filter(item => item.state !== 'complete' && !cancelled.has(item.draftId)).map(item => {
+    const exitPending = draftExitPending(item);
     const finalizing = item.reason === 'review_finalization';
-    const reason = finalizing ? '审稿结论已保留'
+    const reason = exitPending ? '正在核对当前执行是否已停止' : finalizing ? '审稿结论已保留'
       : item.reason === 'project_suspended' ? '等待项目恢复推进' : item.reason;
     // The title opens the article page, which holds the text, the review and the records; the row says only where it is.
-    const row = node('div', undefined, 'entry ops-work-row' + (item.state === 'blocked' ? ' stuck' : ''));
+    const row = node('div', undefined, 'entry ops-work-row' + (item.state === 'blocked' && !exitPending ? ' stuck' : ''));
     const title = node('a', item.title || projectName(item.projectId), 'ops-work-title');
     title.href = '#/article/' + encodeURIComponent(item.draftId);
     row.append(title, node('p', (item.stage === 'review' ? '审稿' : '写稿') + ' · '
-      + (finalizing ? '等待完成审稿后续处理' : jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
+      + (exitPending ? '取消中' : finalizing ? '等待完成审稿后续处理' : jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
       + (item.retryAt ? ' · 下次 ' + date(item.retryAt) : ''), 'muted'));
     if (reason) row.append(node('p', humanize(reason), 'ops-work-reason'));
     const assigned = item.stage === 'review' ? item.reviewerEmployeeId : item.leadEmployeeId;
     if (assigned) { const member = node('p',item.stage === 'review' ? '审稿 · ' : '执笔 · ','muted'); member.append(employeeLink(assigned)); row.append(member); }
-    if (item.state === 'blocked') row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
+    if (item.state === 'blocked' && !exitPending) row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
       + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId, checked: true }))));
     return row;
   }), '暂无进行中的内容。');
@@ -2624,8 +2770,13 @@ function renderOperations(channel) {
   const draftOrder = ['needs', 'working', 'parked', 'done'];
   fill('ops-drafts', [...(operations?.drafts ?? [])].sort((a, b) => draftOrder.indexOf(statusTier(a)) - draftOrder.indexOf(statusTier(b))).map(item => {
     const facts = articleFacts(item.directiveId), progress = articleProgress(facts, item.state === 'written');
-    const card = node('a', undefined, 'draft-tile' + (progress.stuck ? ' stuck' : ''));
+    const isCancelled = cancelled.has(item.directiveId);
+    const card = node('a', undefined, 'draft-tile' + (!isCancelled && progress.stuck ? ' stuck' : ''));
     card.href = '#/article/' + encodeURIComponent(item.directiveId);
+    if (isCancelled) {
+      card.append(node('strong', facts.title), node('small', '已取消'));
+      return card;
+    }
     const bar = node('span', undefined, 'draft-steps');
     articleSteps.forEach((step, index) => bar.append(node('i', '', index < progress.at ? 'done' : index === progress.at ? 'current' : '')));
     const chip = statusChip(item);
@@ -3680,7 +3831,9 @@ bindForm('secretary-form', async (form, session) => {
 bindForm('article-form', async (form, session) => {
   const say = byId('article-say').value.trim();
   if (!say && !articleQuote) return;
-  const { title } = articleFacts(selectRoute().draftId);
+  const lifecycle = activeArticleLifecycle(selectRoute().draftId);
+  if (!lifecycle) return;
+  const title = lifecycle.draft.detail || lifecycle.job?.title || '稿件';
   const text = articlePrefix(title) + (articleQuote ? '「' + articleQuote + '」' : '') + say;
   const messageId = stableRequestId(form, { text }, 'message');
   const result = await post('/v1/secretary/messages', { text, messageId });
@@ -4087,6 +4240,7 @@ byId('approval').addEventListener('close', async event => {
 byId('disconnect').onclick = () => {
   generation++;
   token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; failed = false;
+  articleLifecycle = null; articleCache.clear(); articleShown = null; articleQuote = '';
   workspaceFormSnapshot=undefined;
   teamProfileId = undefined; teamRenderKey = undefined; labDetail = undefined; labDetailTask = undefined;
   labDetailKey = undefined; labRequestedId = undefined; labCapture = undefined; employeeMemoryKey = undefined; employeeMemories.clear(); employeeMemoryRequests.clear(); projectDeliveries.clear();

@@ -12,10 +12,17 @@ export type BoardCard = IssueStatusView & { key: string; projectId: string; depa
 type DraftView = IssueStatusView & { directiveId: string; canConfirmPublication?: boolean; publicationConfirmedAt?: number | null };
 type Sources = { drafts?: DraftView[]; ideas?: Array<{ id: string } & IssueStatusView> };
 
-const closedShown = 40;
+const closedShown = 10;
+const historyPageSize = 20;
+type ProjectedCard = Omit<BoardCard, 'pullRequests'> & { projectTitle: string };
+type TicketHistoryCursor = Pick<BoardCard, 'updatedAt' | 'key'>;
+type TicketHistoryFilters = { projectId?: string; department?: string; status?: 'done' | 'cancelled'; q?: string };
 
-export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, now: number, allClosed = false): BoardCard[] {
-  const rows = db.prepare(`SELECT t.key,t.project_id,t.department,t.record_kind,t.record_id,t.title,t.created_at,
+const isClosed = (card: IssueStatusView) => card.status === 'done' || card.status === 'cancelled';
+const newestFirst = (a: TicketHistoryCursor, b: TicketHistoryCursor) => b.updatedAt - a.updatedAt || (a.key === b.key ? 0 : a.key > b.key ? -1 : 1);
+
+function projectCards(db: DatabaseSync, owner: string, sources: Sources, now: number): ProjectedCard[] {
+  const rows = db.prepare(`SELECT t.key,t.project_id,t.department,t.record_kind,t.record_id,t.title,t.created_at,p.title AS project_title,
       j.state AS engineering_state,j.wait_reason AS engineering_wait,j.employee_id AS engineering_lead,
       coalesce(j.finished_at,(SELECT max(a.started_at) FROM engineering_delivery_attempts a WHERE a.owner_id=j.owner_id AND a.report_id=j.report_id)) AS engineering_at,
       da.author_employee_id AS draft_lead,dj.updated_at AS draft_at,dj.title AS draft_title,
@@ -23,6 +30,7 @@ export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, n
       x.idea_id,x.employee_id AS exploration_lead,x.created_at AS exploration_at,
       (SELECT max(y.created_at) FROM idea_explorations y WHERE y.owner_id=x.owner_id AND y.idea_id=x.idea_id) AS latest_exploration_at
     FROM tickets t
+    LEFT JOIN projects p ON p.owner_id=t.owner_id AND p.id=t.project_id
     LEFT JOIN engineering_delivery j ON t.record_kind='engineering' AND j.owner_id=t.owner_id AND j.report_id=t.record_id
     LEFT JOIN department_reports r ON r.owner_id=j.owner_id AND r.report_id=j.report_id
     LEFT JOIN operations_draft_assignments da ON t.record_kind='draft' AND da.owner_id=t.owner_id AND da.draft_id=t.record_id
@@ -31,10 +39,7 @@ export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, n
     WHERE t.owner_id=? AND NOT coalesce((${inactiveEngineeringOffer}),0)`).all(owner, now) as Array<Record<string, string | number | null>>;
   const drafts = new Map((sources.drafts ?? []).map(draft => [draft.directiveId, draft]));
   const ideas = new Map((sources.ideas ?? []).map(idea => [idea.id, idea]));
-  const pulls = db.prepare(`SELECT p.number,p.observed_state AS state,p.url FROM ticket_pull_requests p JOIN tickets t
-    ON t.owner_id=p.owner_id AND t.key=p.ticket_key WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation
-    AND p.excluded_at IS NULL ORDER BY p.number DESC`);
-  const cards = rows.flatMap(row => {
+  return rows.flatMap(row => {
     const kind = row.record_kind as TicketRecordKind;
     const draft = kind === 'draft' ? drafts.get(String(row.record_id)) : undefined;
     let view: IssueStatusView | undefined, lead: unknown = null, at: unknown = null;
@@ -55,14 +60,57 @@ export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, n
     const { status, statusLabel, statusNote } = view;
     return [{ status, statusLabel, ...(statusNote ? { statusNote } : {}), ...(draft?.canConfirmPublication ? { canConfirmPublication: true as const } : {}),
       key: String(row.key), projectId: String(row.project_id),
-      department: String(row.department), recordKind: kind, recordId: String(row.record_id),
+      projectTitle: String(row.project_title ?? row.project_id), department: String(row.department), recordKind: kind, recordId: String(row.record_id),
       ideaId: row.idea_id === null ? null : String(row.idea_id), title: String(row.draft_title || row.title),
-      leadEmployeeId: lead === null || lead === undefined ? null : String(lead), updatedAt: Number(at ?? row.created_at),
-      pullRequests: kind === 'engineering' ? pulls.all(owner, row.key).map(pull => ({ number: Number(pull.number), state: String(pull.state), url: String(pull.url) })) : [] }];
-  }).sort((a, b) => b.updatedAt - a.updatedAt || b.key.localeCompare(a.key));
-  // Done and Cancelled: only the most recent ones; the open ones are all shown.
-  const closed = cards.filter(card => card.status === 'done' || card.status === 'cancelled').slice(0, allClosed ? undefined : closedShown);
-  return [...cards.filter(card => card.status !== 'done' && card.status !== 'cancelled'), ...closed];
+      leadEmployeeId: lead == null ? null : String(lead), updatedAt: Number(at ?? row.created_at) }];
+  }).sort(newestFirst);
+}
+
+function addPullRequests(db: DatabaseSync, owner: string, cards: ProjectedCard[]): BoardCard[] {
+  const pulls = db.prepare(`SELECT p.number,p.observed_state AS state,p.url FROM ticket_pull_requests p JOIN tickets t
+    ON t.owner_id=p.owner_id AND t.key=p.ticket_key WHERE p.owner_id=? AND p.ticket_key=? AND p.generation=t.generation
+    AND p.excluded_at IS NULL ORDER BY p.number DESC`);
+  return cards.map(({ projectTitle: _, ...card }) => ({ ...card, pullRequests: card.recordKind === 'engineering'
+    ? pulls.all(owner, card.key).map(pull => ({ number: Number(pull.number), state: String(pull.state), url: String(pull.url) })) : [] }));
+}
+
+export function ticketBoard(db: DatabaseSync, owner: string, sources: Sources, now: number, allClosed = false): BoardCard[] {
+  const cards = projectCards(db, owner, sources, now);
+  const closed = cards.filter(isClosed).slice(0, allClosed ? undefined : closedShown);
+  return addPullRequests(db, owner, [...cards.filter(card => !isClosed(card)), ...closed]);
+}
+
+export function decodeTicketHistoryCursor(value: string): TicketHistoryCursor | null {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(value)) return null;
+  try {
+    const decoded = Buffer.from(value, 'base64url');
+    if (decoded.toString('base64url') !== value) return null;
+    const cursor: unknown = JSON.parse(decoded.toString('utf8'));
+    if (!Array.isArray(cursor) || cursor.length !== 2 || !Number.isSafeInteger(cursor[0])
+      || cursor[0] < 0 || typeof cursor[1] !== 'string' || !/^[A-Z]{2,5}-\d{5,}$/.test(cursor[1])) return null;
+    return { updatedAt: cursor[0], key: cursor[1] };
+  } catch {
+    return null;
+  }
+}
+
+export function ticketHistory(db: DatabaseSync, owner: string, sources: Sources, now: number,
+  filters: TicketHistoryFilters, after?: TicketHistoryCursor) {
+  const closed = projectCards(db, owner, sources, now).filter(isClosed);
+  const projects = [...new Map(closed.map(card => [card.projectId, { id: card.projectId, title: card.projectTitle }])).values()]
+    .sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+  const q = filters.q?.trim().toLowerCase();
+  // Statuses are canonical projections of each department's records, so filter the projection before pagination.
+  const window = closed.filter(card => (!filters.projectId || card.projectId === filters.projectId)
+    && (!filters.department || card.department === filters.department)
+    && (!filters.status || card.status === filters.status)
+    && (!q || card.title.toLowerCase().includes(q) || card.key.toLowerCase().includes(q))
+    && (!after || newestFirst(card, after) > 0)).slice(0, historyPageSize + 1);
+  const cards = window.slice(0, historyPageSize);
+  const last = cards.at(-1);
+  const nextCursor = window.length > historyPageSize && last
+    ? Buffer.from(JSON.stringify([last.updatedAt, last.key])).toString('base64url') : null;
+  return { cards: addPullRequests(db, owner, cards), nextCursor, projects };
 }
 
 export const draftEvidenceKeptMs = 7 * 86_400_000;

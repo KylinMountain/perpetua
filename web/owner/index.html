@@ -111,8 +111,27 @@
           <label class="sr-only" for="board-project">项目</label>
           <select id="board-project"></select>
           <nav id="board-departments" class="board-departments" aria-label="部门"></nav>
+          <a id="board-history-link" class="board-history-link" href="#/tickets/history">查看历史 →</a>
         </div>
         <div id="ticket-board" class="ticket-board"></div>
+      </div>
+      <div class="route" id="history" hidden>
+        <a class="article-back" href="#/tickets">← 工单看板</a>
+        <section class="card ticket-history" aria-label="工单历史">
+          <form id="ticket-history-filters" class="board-filters">
+            <div class="history-field"><label for="history-project">项目</label><select id="history-project"><option value="">全部项目</option></select></div>
+            <div class="history-field"><label for="history-department">部门</label><select id="history-department"><option value="">全部部门</option><option value="engineering">研发部</option><option value="operations">运营部</option><option value="lab">实验室</option><option value="secretary">秘书</option></select></div>
+            <div class="history-field"><label for="history-status">状态</label><select id="history-status"><option value="">全部已收尾</option><option value="done">已完成</option><option value="cancelled">已取消</option></select></div>
+            <div class="history-field history-query"><label for="history-query">搜索</label><input id="history-query" type="search" maxlength="128" placeholder="工单号或标题"></div>
+            <button>筛选</button>
+          </form>
+          <p id="history-summary" class="muted" role="status"></p>
+          <div id="history-cards" class="history-cards" aria-label="历史结果"></div>
+          <nav class="history-pages" aria-label="工单历史分页">
+            <button type="button" id="history-prev" class="secondary small" disabled>上一页</button>
+            <button type="button" id="history-next" class="secondary small" disabled>下一页</button>
+          </nav>
+        </section>
       </div>
       <div class="route article-page project-page ticket-page" id="tickets" hidden>
         <div class="article-main">
