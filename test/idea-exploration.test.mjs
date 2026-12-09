@@ -12,7 +12,7 @@ import { DepartmentUnavailable } from '../dist/core/resource-budget.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 import { TicketIndex } from '../dist/core/tickets.js';
-import { historicalMigrations } from './helpers/historical-storage.mjs';
+import { captureDatabase, historicalMigrations, rebuildHistoricalDatabase } from './helpers/historical-storage.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const report = {
@@ -68,7 +68,15 @@ async function fixture(t, extra = {}) {
       criteria: 'Check one source, identify a counterexample, and state remaining uncertainty.',
       maxUnits: 4, maxAttempts: 4, deadline: state.at + 60_000, reviewAt: state.at + 30_000, ...changes });
   };
-  const reopen = async () => { state.storage.close(); state.storage = await Storage.open(path); const result = open(); result.g.recover(); return result; };
+  const reopen = async (historicalVersion) => {
+    const snapshot = historicalVersion === undefined ? null : captureDatabase(state.storage.db);
+    state.storage.close();
+    if (snapshot) (await rebuildHistoricalDatabase(path,historicalVersion,snapshot)).close();
+    state.storage = await Storage.open(path);
+    const result = open();
+    result.g.recover();
+    return result;
+  };
   return { ...opened, state, directory, start, send, reopen };
 }
 
@@ -865,25 +873,11 @@ test('reports waiting for a review before reviews were removed go straight to th
   db.prepare(`INSERT INTO idea_exploration_attempts(id,owner_id,idea_id,exploration_id,task_id,dispatch_id,employee_id,stage,generation,attempt,report_id)
     VALUES(?,?,?,?,?,?,?,'review',?,2,?)`).run('legacy-review-attempt', 'owner', 'legacy-review', run.id, 'legacy-review-task',
     'legacy-review-dispatch', reviewer, run.version, pending.latestReportId);
-  // Replay the lab migration and all newer migrations on the reopened database.
-  // Drop the columns and tables those later migrations added before replaying them.
-  db.exec(`ALTER TABLE workspace_artifacts DROP COLUMN pruned_at; DROP TABLE engineering_settings; ALTER TABLE workspace_session_uses DROP COLUMN dsh_checkpoint;
-    DROP TABLE scheduled_topic_parse_failures; DROP TABLE topic_round_requests; DROP TABLE topic_round_inputs; DROP TABLE operations_draft_inputs; DROP TABLE operations_owner_briefs;
-    ALTER TABLE engineering_delivery DROP COLUMN worktree_removed_at; ALTER TABLE engineering_delivery DROP COLUMN worktree_kept;
-    ALTER TABLE engineering_delivery DROP COLUMN worktree_checked_at; ALTER TABLE engineering_delivery DROP COLUMN worktree_branch; ALTER TABLE engineering_delivery DROP COLUMN worktree_head;
-    ALTER TABLE tickets DROP COLUMN generation_started_at; DROP TABLE ticket_pull_requests; ALTER TABLE engineering_delivery DROP COLUMN closed_by;
-    ALTER TABLE engineering_delivery DROP COLUMN pending_notes; ALTER TABLE engineering_delivery_attempts DROP COLUMN owner_notes;
-    DROP INDEX engineering_delivery_ticket; ALTER TABLE engineering_delivery DROP COLUMN ticket_key;
-    DROP TABLE ticket_status_events; DROP TABLE ticket_focus; DROP TABLE tickets; DROP TABLE project_ticket_prefixes;
-    ALTER TABLE operations_publications DROP COLUMN uploaded_revision; ALTER TABLE operations_publications DROP COLUMN replaced_revision;
-    ALTER TABLE operations_publications DROP COLUMN uploaded_report_id; ALTER TABLE operations_publications DROP COLUMN uploaded_at;
-    DROP TABLE operations_publication_confirmations;`);
-  // Replay from the lab migration on: it is the one that cancels review attempts, and the window follows the array so a
-  // new migration does not silently shrink it.
+  // Rebuild the actual pre-migration schema instead of hand-removing newer columns. New unrelated migrations
+  // must not break this fixture, while the old queued review and its linked rows must survive the rebuild.
   const labVersion = (await historicalMigrations()).findIndex(sql => sql.includes("wait_reason='owner_review_required'")) + 1;
   assert.ok(labVersion > 60, 'the lab migration is found in the product migration array');
-  db.prepare('DELETE FROM schema_migrations WHERE version>=?').run(labVersion);
-  const recovered = await reopen(), upgraded = state.storage.db;
+  const recovered = await reopen(labVersion - 1), upgraded = state.storage.db;
   assert.equal(upgraded.prepare("SELECT state FROM dispatches WHERE id='legacy-review-dispatch'").get().state, 'cancelled');
   assert.equal(upgraded.prepare("SELECT state FROM tasks WHERE id='legacy-review-task'").get().state, 'cancelled');
   assert.equal(upgraded.prepare('SELECT wait_reason FROM idea_explorations WHERE id=?').get(owner.id).wait_reason, null);

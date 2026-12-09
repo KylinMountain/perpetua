@@ -462,6 +462,10 @@ export function controlServer(governance: Governance, config: {
         const ok = operations().followup.link(await body(request));
         return json(response, ok ? 200 : 409, { ok });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/reconcile-upload') {
+        const receipt = operations().reconcileUpload(await body(request));
+        return json(response, receipt.status === 'recorded' ? 200 : 409, receipt);
+      }
       if (request.method === 'POST' && url.pathname === '/v1/operations/confirm-publication') {
         const ok = operations().confirmPublication(await body(request));
         return json(response, ok ? 200 : 409, ok ? { ok } : { error: 'draft_not_confirmable_for_publication' });

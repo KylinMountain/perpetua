@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { chmod } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
-import { createPublicationRunner, localImages, publishResult, publishScript, stagePublication } from '../dist/core/wechat-publish.js';
+import { createPublicationRunner, localImages, PublicationOutcomeUnknown, publishResult, publishScript, stagePublication } from '../dist/core/wechat-publish.js';
 
 const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000'
   + '1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082', 'hex');
@@ -92,7 +92,7 @@ test('the publish script uploads images and the cover, then adds one draft with 
   await mkdir(join(home, '.perpetua'));
   await writeFile(join(home, '.perpetua', 'wechat.env'), 'WECHAT_APP_ID=app-1\nWECHAT_APP_SECRET="secret-1"\n');
   const done = await run({});
-  assert.deepEqual(JSON.parse(done.stdout), { mediaId: 'draft-1', images: 2 });
+  assert.deepEqual(JSON.parse(done.stdout), { mediaId: 'draft-1', accountId: 'app-1', images: 2 });
   assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/media/uploadimg', '/media/uploadimg', '/material/add_material', '/draft/add']);
   assert.deepEqual(JSON.parse(calls[0].body), { grant_type: 'client_credential', appid: 'app-1', secret: 'secret-1' });
   assert.match(calls[1].query, /access_token=token-1/);
@@ -107,6 +107,7 @@ test('the publish script uploads images and the cover, then adds one draft with 
 test('a rewritten article updates the draft it came from instead of adding a second one', async t => {
   const calls = [];
   let updateError = null;
+  let lostUpdateReceipt = false;
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -114,6 +115,7 @@ test('a rewritten article updates the draft it came from instead of adding a sec
     const body = Buffer.concat(chunks);
     calls.push({ path, body });
     const update = path === '/draft/update' ? JSON.parse(body) : null;
+    if (update && lostUpdateReceipt) { request.socket.destroy(); return; }
     const invalidUpdate = update && (Array.isArray(update.articles) || typeof update.articles?.title !== 'string');
     const reply = invalidUpdate ? { errcode: 40032, errmsg: 'invalid articles' } : updateError && update ? updateError : {
       '/stable_token': { access_token: 'token-1', expires_in: 7200 },
@@ -128,11 +130,11 @@ test('a rewritten article updates the draft it came from instead of adding a sec
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => server.close());
-  const staging = await stagePublication(await draft(t, '<p>改过的正文<img src="shots/c.png"></p>'), { title: '改过的标题', updateMediaId: 'draft-1' });
+  const staging = await stagePublication(await draft(t, '<p>改过的正文<img src="shots/c.png"></p>'), { title: '改过的标题', updateMediaId: 'draft-1', expectedAccountId: 'app-1' });
   t.after(() => rm(staging, { recursive: true, force: true }));
   assert.deepEqual(JSON.parse(await readFile(join(staging, 'article.json'), 'utf8')), { title: '改过的标题' },
     'the media id stays out of the approved content digest');
-  assert.deepEqual(JSON.parse(await readFile(join(staging, 'update.json'), 'utf8')), { mediaId: 'draft-1' });
+  assert.deepEqual(JSON.parse(await readFile(join(staging, 'update.json'), 'utf8')), { mediaId: 'draft-1', accountId: 'app-1' });
   const home = await mkdtemp(join(tmpdir(), 'perpetua-publish-home-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   await mkdir(join(home, '.perpetua'));
@@ -142,7 +144,7 @@ test('a rewritten article updates the draft it came from instead of adding a sec
     (error, stdout) => resolve({ code: error?.code ?? 0, stdout })));
 
   const updated = await run();
-  assert.deepEqual(JSON.parse(updated.stdout), { mediaId: 'draft-1', images: 1, updated: true });
+  assert.deepEqual(JSON.parse(updated.stdout), { mediaId: 'draft-1', accountId: 'app-1', images: 1, updated: true });
   assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/media/uploadimg', '/material/add_material', '/draft/update']);
   const body = JSON.parse(calls.at(-1).body);
   assert.deepEqual([body.media_id, body.index], ['draft-1', 0]);
@@ -155,12 +157,29 @@ test('a rewritten article updates the draft it came from instead of adding a sec
   assert.match(JSON.parse(rejected.stdout).error, /40033/);
   assert.equal(calls.at(-1).path, '/draft/update');
 
-  // The draft it came from is gone: say so instead of pretending to have covered it.
+  // An invalid update target must not create another draft under the same approval.
   updateError = { errcode: 40007, errmsg: 'invalid media_id' };
   calls.length = 0;
-  const added = await run();
-  assert.deepEqual(JSON.parse(added.stdout), { mediaId: 'draft-2', images: 1, updated: false });
-  assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/media/uploadimg', '/material/add_material', '/draft/update', '/draft/add']);
+  const missing = await run();
+  assert.equal(missing.code, 1);
+  assert.equal(JSON.parse(missing.stdout).outcome, 'not_written');
+  assert.deepEqual(calls.map(call => call.path), ['/stable_token', '/media/uploadimg', '/material/add_material', '/draft/update']);
+
+  calls.length = 0;
+  lostUpdateReceipt = true;
+  const lost = await run();
+  assert.equal(lost.code, 1);
+  assert.equal(JSON.parse(lost.stdout).outcome, 'unknown');
+  assert.equal(calls.at(-1).path, '/draft/update');
+  assert.ok(!calls.some(call => call.path === '/draft/add'));
+
+  await writeFile(join(home, '.perpetua', 'wechat.env'), 'WECHAT_APP_ID=app-2\nWECHAT_APP_SECRET=fixture\n');
+  calls.length = 0;
+  const wrongAccount = await run();
+  assert.equal(wrongAccount.code, 1);
+  assert.equal(JSON.parse(wrongAccount.stdout).outcome, 'not_written');
+  assert.match(JSON.parse(wrongAccount.stdout).error, /公众号与已有草稿不一致/);
+  assert.deepEqual(calls, [], 'never make a request when the expected account changes');
 });
 
 test('src attributes with spaces around = are rewritten too', async t => {
@@ -184,6 +203,12 @@ test('publish failures say whether the host was unreachable or the remote step f
   };
   const refuse = createPublicationRunner({ ssh: await fake('refuse', 'echo "ssh: connect to host x port 22: Connection refused" >&2; exit 255') });
   await assert.rejects(refuse('aliyun', directory, { title: 'x' }, 'd1'), /连不上发布主机 aliyun：ssh: connect to host x port 22: Connection refused/);
+  // Simulate a remote commit followed by SSH disconnect before the receipt reaches the daemon.
+  const remoteWrite = join(bin, 'remote-effect');
+  const lost = createPublicationRunner({ ssh: await fake('lost',
+    'cat >/dev/null; printf "write\n" >> ' + JSON.stringify(remoteWrite) + '; exit 255') });
+  await assert.rejects(lost('aliyun', directory, { title: 'x' }, 'd1'), PublicationOutcomeUnknown);
+  assert.equal(await readFile(remoteWrite, 'utf8'), 'write\n');
   const nopython = createPublicationRunner({ ssh: await fake('nopython', 'cat >/dev/null; echo "sh: python3: command not found" >&2; exit 127') });
   await assert.rejects(nopython('aliyun', directory, { title: 'x' }, 'd1'), /发布主机 aliyun 上执行失败（退出码 127）：sh: python3: command not found/);
   const hang = createPublicationRunner({ ssh: await fake('hang', 'exec sleep 30'), timeoutMs: 300 });

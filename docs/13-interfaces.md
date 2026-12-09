@@ -25,6 +25,8 @@ source 标识包含 IntegrationInstance。一次被接受的收件可按各项�
 
 桌面 Owner 工作台连接本机 Employee 后，选择已激活的项目，在「公众号只读接入」中填写账号标识和 Access Token，点击「保存并授权读取」。设置接口 `POST /v1/wechat/setup` 需要 Owner 控制令牌和项目当前版本。保存时在本机建立读取配置，返回项目与账号标识。凭据仅保存在守护进程内存，服务重启或令牌过期后可在同一入口重填。已有项目授权沿用原版本，排队补拉可继续使用更新后的令牌。
 
+公众号草稿箱上传回执丢失时，文章页可用「核对草稿箱上传结果」登记人工核对。先确认原执行已结束，再核对对应公众号和此次稿件版本；记录匹配原上传的媒体 ID，或确认这次操作未写入。系统按原上传决定保存不可变核对凭据。这个操作不会上传、重推或把工单标为公开发表。查不到原版本的确切授权和主机时，不能登记为已写入。
+
 `ScheduleWechatBackfill` 提交 `backfillId`、`accountId`、`beginOn`、`endOn`，后台从起始日到结束日逐日只读补拉。`wechat-backfills [AFTER_SEQUENCE]` 显示下一待完成日、重试与阻塞原因。接口明确为当前的空文章列表可确认该日完成。若已返回文章却没有统计明细，或任一已返回统计日缺少阅读人数，任务停留在同一发表日并保留快照，原因记为 `wechat_read_users_missing`。明确报告的零阅读可通过；分享、收藏等可选字段缺失时继续保留未知值。延迟和时效未报告的响应留存证据并继续等待。授权错误立即阻塞，普通失败有限重试。Owner 可用 `ResumeWechatBackfill` 或 `CancelWechatBackfill` 提交 `backfillId`。授权轮换或撤销取消旧任务。
 
 `DiagnoseWechatArticleReach` 使用 `accountId`、`target`、`baseline`、`windowDays`（1–30）、`cohortEvidenceDigest` 和 `expectedRevision`（首次为 0）。文章选择器包含 `publishedOn` 和 `articleId`。Owner 提供可比受众证据及同账号的历史文章。报告按北京时间核对同龄累计阅读人数，引用所用来源快照与版本。`perpetua employee wechat-reach [AFTER_SEQUENCE]` 可查历史报告及数据缺口。

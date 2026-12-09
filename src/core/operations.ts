@@ -17,7 +17,7 @@ import { id } from './domain.js';
 import type { DepartmentReport } from './domain.js';
 import type { Governance } from './governance.js';
 import { dshText } from './agents.js';
-import { draftDigest, localImages, runPublication, type PublishRun } from './wechat-publish.js';
+import { draftDigest, localImages, PublicationOutcomeUnknown, runPublication, type PublishRun } from './wechat-publish.js';
 import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.js';
 import type { SessionRecord, SessionUse, WorkspaceRegistry } from './workspace-registry.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from './content-session.js';
@@ -245,7 +245,9 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 export type DraftSummary = { projectId: string; directiveId: string; reportId: string; optionId: string; state: string; directory: string | null;
   startedAt: number; finishedAt: number | null; detail: string | null; ticketKey: string | null;
   publicationConfirmedAt: number | null; canConfirmPublication: boolean } & ReturnType<typeof draftIssueStatus>;
-const confirmablePublication = `p.media_id IS NOT NULL AND p.state!='publishing' AND d.state='written'
+// A media id is deliberately kept when a newer revision is ready but has not been pushed yet.
+const confirmablePublication = `nullif(trim(p.media_id),'') IS NOT NULL AND p.state='published' AND d.state='written'
+  AND (p.uploaded_revision=coalesce(j.revision,0) OR (p.uploaded_revision IS NULL AND j.draft_id IS NULL))
   AND coalesce(j.state,'complete')='complete' AND coalesce(a.cancellation_state,'none')='none'`;
 type DraftRow = { directive_id: string; project_id: string; payload: string; report_id: string; day: string; topics: string; workspace: string };
 type DraftAssignment = { author_employee_id:string; reviewer_employee_id:string; author_snapshot:string; reviewer_snapshot:string;
@@ -254,6 +256,19 @@ export const contentReviewRequestInput = z.strictObject({ draftId:id,employeeId:
   expectedPackageDigest:z.string().regex(/^[a-f0-9]{64}$/).optional(),operationId:id.optional() });
 type DraftJob = { draft_id: string; stage: 'write' | 'review'; state: string; retry_at: number | null; reason: string | null;
   revision: number; title: string | null; directory: string; originalDirectory?: string; project_id: string; owner_note?: string | null };
+
+const uploadUnknownDetails = ['upload_outcome_unknown', 'cancelled_upload_outcome_unknown'];
+const uploadReconciliationInput = z.strictObject({
+  draftId: id, reportId: id, accountId: wechatAppId,
+  checkedRemoteAfterExit: z.literal(true),
+  evidence: z.string().trim().min(1).max(500),
+});
+const reconcileUploadRequest = z.discriminatedUnion('outcome', [
+  uploadReconciliationInput.extend({ outcome: z.literal('applied'), mediaId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,512}$/) }),
+  uploadReconciliationInput.extend({ outcome: z.literal('not_applied') }),
+]);
+type UploadAttempt = { revision: number; digest: string; host: string; accountId: string | null; mediaId: string | null;
+  replacedRevision: number | null; startedAt: number | null; provenance: 'at_launch' | 'retained_approval' };
 
 class DraftNotClosed extends Error {}
 
@@ -334,13 +349,107 @@ export class Operations {
     db.prepare(`UPDATE operations_draft_jobs SET state='blocked',reason='review_interrupted',updated_at=?
       WHERE owner_id=? AND stage='review' AND state='running'`).run(this.now(), ownerId);
     // A publish cut short by a restart may or may not have reached the draft box; never retry it blindly.
-    const interrupted = db.prepare(`SELECT p.draft_id,p.project_id,p.host,d.detail AS title FROM operations_publications p
+    const interrupted = db.prepare(`SELECT p.draft_id,p.project_id,p.report_id,d.detail AS title FROM operations_publications p
       JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
-      WHERE p.owner_id=? AND p.state='publishing'`).all(ownerId) as Record<string, string | null>[];
-    for (const row of interrupted) {
-      this.askToRetry(String(row.draft_id), String(row.project_id), row.title || '未命名稿件', row.host,
-        '服务重启时发布被打断，公众号草稿箱里可能已经有这篇，请先去后台确认再决定是否重推。', 'publish-interrupted-' + row.draft_id);
+      WHERE p.owner_id=? AND p.state='publishing'`).all(ownerId) as Record<string, string>[];
+    for (const row of interrupted) this.holdUnconfirmedUpload(row.draft_id, row.project_id, row.report_id, row.title);
+  }
+
+  private holdUnconfirmedUpload(draftId: string, projectId: string, reportId: string, title: string) {
+    return this.governance.departmentTransaction(() => {
+      const held = this.db.prepare(`UPDATE operations_publications SET state='failed',detail='upload_outcome_unknown',finished_at=?
+        WHERE owner_id=? AND draft_id=? AND report_id=? AND state='publishing'`).run(this.now(), this.ownerId, draftId, reportId);
+      if (!held.changes) return false;
+      this.report(projectId, { kind: 'blocked', urgency: 'now', factKey: ('wechat-upload-unknown-' + draftId).slice(0, 96),
+        causationId: reportId, evidenceRefs: [draftId, reportId],
+        summary: `《${title || '未命名稿件'}》未收到公众号草稿箱回执，远端可能已保存。为避免重复创建，暂停再次上传，请到公众号后台核对本次操作。` });
+      return true;
+    });
+  }
+
+  private uploadNeedsReconciliation(draftId: string) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=?
+      AND detail IN ('upload_outcome_unknown','cancelled_upload_outcome_unknown')`).get(this.ownerId, draftId));
+  }
+
+  private unknownUpload(draftId: string) {
+    return this.db.prepare(`SELECT p.report_id AS reportId,p.project_id AS projectId,p.host,p.detail,p.media_id AS priorMediaId,
+      p.uploaded_account_id AS priorAccountId,p.uploaded_revision AS priorRevision,coalesce(j.revision,0) AS revision,
+      a.digest AS approvalDigest,a.host AS approvalHost,d.detail AS title
+      FROM operations_publications p JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
+      LEFT JOIN draft_approvals a ON a.owner_id=p.owner_id AND a.report_id=p.report_id
+      LEFT JOIN operations_draft_jobs j ON j.owner_id=p.owner_id AND j.draft_id=p.draft_id
+      WHERE p.owner_id=? AND p.draft_id=? AND p.state='failed' AND p.detail IN (?,?)`).get(this.ownerId,draftId,...uploadUnknownDetails) as undefined | {
+        reportId: string; projectId: string; host: string | null; detail: string; priorMediaId: string | null; priorAccountId: string | null;
+        priorRevision: number | null; revision: number; approvalDigest: string | null; approvalHost: string | null; title: string;
+      };
+  }
+
+  private uploadAttempt(draftId: string, row: NonNullable<ReturnType<Operations['unknownUpload']>>): UploadAttempt | null {
+    const exact = this.db.prepare(`SELECT revision,digest,host,expected_account_id AS accountId,expected_media_id AS mediaId,
+      replaced_revision AS replacedRevision,started_at AS startedAt FROM operations_upload_attempts
+      WHERE owner_id=? AND draft_id=? AND report_id=?`).get(this.ownerId,draftId,row.reportId) as Omit<UploadAttempt,'provenance'> | undefined;
+    if (exact) return { ...exact, provenance: 'at_launch' };
+    // For an older held attempt, use the retained approval only when its host matches the recorded launch host.
+    // The unknown-upload hold prevents revisions while this report is current.
+    if (row.host && row.approvalHost === row.host && row.approvalDigest && /^[a-f0-9]{64}$/.test(row.approvalDigest)) {
+      return { revision: row.revision, digest: row.approvalDigest, host: row.host, accountId: row.priorAccountId,
+        mediaId: row.priorMediaId, replacedRevision: row.priorRevision, startedAt: null, provenance: 'retained_approval' };
     }
+    return null;
+  }
+
+  /** Records a result the Owner checked in WeChat. No upload, publication, or retry is performed or authorized. */
+  reconcileUpload(raw: unknown) {
+    const { draftId: inputDraftId, reportId, ...validation } = reconcileUploadRequest.parse(raw);
+    const draftId = new TicketIndex(this.db,this.ownerId).recordId('draft',inputDraftId);
+    return this.governance.departmentTransaction(() => {
+      const prior = this.db.prepare(`SELECT body,recorded_at AS recordedAt FROM operations_upload_reconciliations
+        WHERE owner_id=? AND draft_id=? AND report_id=?`).get(this.ownerId,draftId,reportId);
+      if (prior) {
+        const saved = JSON.parse(String(prior.body));
+        return JSON.stringify(saved.validation) === JSON.stringify(validation)
+          ? { status: 'recorded' as const, reportId, recordedAt: Number(prior.recordedAt) }
+          : { status: 'denied' as const, reason: 'upload_reconciliation_conflict' };
+      }
+      const row = this.unknownUpload(draftId);
+      if (!row || row.reportId !== reportId || this.activeDrafts.has(draftId) || this.isPublicDraft(draftId)) {
+        return { status:'denied' as const, reason:'upload_attempt_not_awaiting_reconciliation' };
+      }
+      const attempt = this.uploadAttempt(draftId,row);
+      const expectedAccount = attempt?.accountId ?? row.priorAccountId;
+      if (expectedAccount && expectedAccount !== validation.accountId) return { status:'denied' as const, reason:'upload_account_mismatch' };
+      const applied = validation.outcome === 'applied';
+      if (applied && (!attempt || attempt.revision !== row.revision)) return { status:'denied' as const, reason:'upload_revision_not_proven' };
+      if (applied && (attempt?.mediaId ?? row.priorMediaId) && (attempt?.mediaId ?? row.priorMediaId) !== validation.mediaId) {
+        return { status:'denied' as const, reason:'upload_media_id_mismatch' };
+      }
+      if (applied && this.db.prepare(`SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id<>? AND media_id=?
+        AND (uploaded_account_id IS NULL OR uploaded_account_id=?)`).get(this.ownerId,draftId,validation.mediaId,validation.accountId)) {
+        return { status:'denied' as const, reason:'upload_media_already_linked' };
+      }
+      const now = this.now();
+      const detail = applied ? 'upload_reconciled_applied' : 'upload_reconciled_not_applied';
+      if (applied && attempt) {
+        this.db.prepare(`UPDATE operations_publications SET state='published',detail=?,host=?,media_id=?,finished_at=?,
+          uploaded_revision=?,replaced_revision=?,uploaded_report_id=?,uploaded_at=?,uploaded_account_id=?,attempts=0
+          WHERE owner_id=? AND draft_id=? AND report_id=?`).run(detail,attempt.host,validation.mediaId,now,attempt.revision,
+          attempt.replacedRevision,reportId,now,validation.accountId,this.ownerId,draftId,reportId);
+      } else {
+        // Preserve any previous known upload. A later upload would need a new, independent Owner approval.
+        this.db.prepare(`UPDATE operations_publications SET state='held',detail=?,finished_at=?
+          WHERE owner_id=? AND draft_id=? AND report_id=?`).run(detail,now,this.ownerId,draftId,reportId);
+      }
+      this.db.prepare(`INSERT INTO operations_upload_reconciliations VALUES (?,?,?,?,?,?)`).run(this.ownerId,draftId,reportId,
+        validation.outcome,JSON.stringify({ source:'owner_attested', attempt, validation }),now);
+      this.db.prepare(`UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND project_id=? AND department='operations'
+        AND (report_id=? OR (fact_key=? AND json_extract(body,'$.causationId')=?)) AND superseded_at IS NULL`)
+        .run(now,this.ownerId,row.projectId,reportId,('wechat-upload-unknown-' + draftId).slice(0,96),reportId);
+      this.report(row.projectId,{ factKey:('wechat-upload-reconciliation-' + draftId).slice(0,96), causationId:reportId,
+        kind:'result',urgency:'digest',evidenceRefs:[draftId,reportId],summary:`《${row.title || '未命名稿件'}》` + (applied
+          ? '已由你核对确实在公众号草稿箱，尚未确认公开发表。' : '已由你核对本次操作未写入公众号草稿箱，未安排重推。') });
+      return { status:'recorded' as const, reportId, recordedAt:now };
+    });
   }
 
   // A failed publish goes back to the Owner as a new decision, so a transient failure (host down, no host chosen yet)
@@ -519,7 +628,8 @@ export class Operations {
     const job = this.job(input.draftId);
     if (this.config.workspaces?.sessions({ taskRef: 'draft:' + input.draftId }).some(session => session.state === 'busy' || session.state === 'unknown'))
       return { status: 'denied' as const, reason: 'draft_execution_requires_reconciliation' };
-    if (!job || this.isPublicDraft(input.draftId) || !this.draftEligible(job) || !await this.currentSource(input.draftId)
+    if (!job || this.isPublicDraft(input.draftId) || this.uploadNeedsReconciliation(input.draftId)
+      || !this.draftEligible(job) || !await this.currentSource(input.draftId)
       || this.activeDrafts.has(input.draftId) || job.state === 'running') return { status:'denied' as const,reason:'draft_not_reviewable' };
     const assignment = this.ensureAssignment(job);
     if (!assignment) return { status:'denied' as const,reason:'author_missing' };
@@ -547,8 +657,8 @@ export class Operations {
         if (old) return old.request_digest === requestDigest ? {status:'queued' as const,reviewId:String(old.review_id),reviewerEmployeeId:String(old.reviewer_employee_id),duplicate:true}
           : {status:'denied' as const,reason:'operation_payload_conflict'};
       }
-      if (!this.draftEligible(job) || this.isPublicDraft(job.draft_id) || this.activeDrafts.has(job.draft_id)
-        || this.job(job.draft_id)?.state === 'running') return {status:'denied' as const,reason:'draft_not_reviewable'};
+      if (!this.draftEligible(job) || this.isPublicDraft(job.draft_id) || this.uploadNeedsReconciliation(job.draft_id)
+        || this.activeDrafts.has(job.draft_id) || this.job(job.draft_id)?.state === 'running') return {status:'denied' as const,reason:'draft_not_reviewable'};
       this.cancelPreparedDraftSessions(input.draftId, 'Owner replaced unstarted work with this explicit independent review');
       const current=this.team.resolveRecipient({employeeId:assigned.employeeId,teamId:assigned.teamId,role:'reviewer',excludeEmployeeIds:[assignment.author_employee_id]});
       if (current.status !== 'resolved') return current;
@@ -739,7 +849,8 @@ export class Operations {
    * initiator is separate: the owner may request recovery without claiming to have checked the exit. */
   retryDraft(directiveId: string, checked = false, evidence = '老板核对了稿件目录，确认写稿已经结束。',
     initiator: 'owner' | 'department' = 'owner') {
-    if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || this.isPublicDraft(directiveId) || !this.currentMaterial(directiveId)) return false;
+    if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || this.isPublicDraft(directiveId)
+      || this.uploadNeedsReconciliation(directiveId) || !this.currentMaterial(directiveId)) return false;
     const registry = this.config.workspaces;
     const sessions = registry?.sessions({ taskRef: 'draft:' + directiveId }) ?? [];
     if (sessions.some(session => session.state === 'busy')) return false;
@@ -1276,7 +1387,7 @@ export class Operations {
       publishHosts: this.db.prepare(`SELECT project_id AS projectId,host FROM operations_publish_hosts WHERE owner_id=?
         ORDER BY project_id`).all(this.ownerId),
       publications: this.db.prepare(`SELECT draft_id AS draftId,project_id AS projectId,report_id AS reportId,state,host,media_id AS mediaId,
-        uploaded_revision AS uploadedRevision,replaced_revision AS replacedRevision,
+        uploaded_revision AS uploadedRevision,replaced_revision AS replacedRevision,uploaded_account_id AS uploadedAccountId,
         created_at AS createdAt,finished_at AS finishedAt,detail FROM operations_publications WHERE owner_id=?
         ORDER BY created_at DESC,rowid DESC LIMIT 20`).all(this.ownerId).map(row => {
           const draftId = String(row.draftId);
@@ -1288,7 +1399,7 @@ export class Operations {
   private draftPublicationView(draftId: string, row: { state?: unknown; detail?: unknown }) {
     const publicArticle = this.followup.publication(draftId);
     const phase = publicArticle?.evidenceAssurance || this.publicationConfirmation(draftId) ? 'public_published' : row.state === 'published' ? 'draft_uploaded'
-      : row.detail === 'waiting_review' ? 'waiting_review' : row.detail === 'revising' ? 'revising' : row.state === 'publishing' ? 'uploading_draft'
+      : uploadUnknownDetails.includes(String(row.detail)) ? 'upload_outcome_unknown' : row.detail === 'waiting_review' ? 'waiting_review' : row.detail === 'revising' ? 'revising' : row.state === 'publishing' ? 'uploading_draft'
         : row.state === 'waiting' ? 'awaiting_upload_approval' : String(row.state);
     return { phase, publicArticle };
   }
@@ -1297,6 +1408,9 @@ export class Operations {
   draftLifecycle(draftId: string) {
     const draft = this.queryDrafts(1, draftId)[0];
     if (!draft) return;
+    const unknownUpload = this.unknownUpload(draftId);
+    const previousUploadCheck = this.db.prepare(`SELECT report_id AS reportId,outcome,recorded_at AS recordedAt
+      FROM operations_upload_reconciliations WHERE owner_id=? AND draft_id=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
     const job = this.db.prepare(`SELECT j.stage,j.state,j.reason,j.title,j.revision,
         a.cancellation_state AS cancellationState,a.author_employee_id AS leadEmployeeId,
         CASE WHEN j.stage='write' THEN a.writer_runtime ELSE
@@ -1311,6 +1425,9 @@ export class Operations {
     const { result_json, ...reviewSummary } = review ?? {};
     return { draft, job: job ? { ...job, ticketKey: draft.ticketKey } : null,
       publication: publication ? this.draftPublicationView(draftId, publication) : null,
+      ...(unknownUpload ? { pendingUploadCheck: { reportId:unknownUpload.reportId,host:unknownUpload.host,
+        accountId:unknownUpload.priorAccountId, mediaId:unknownUpload.priorMediaId, attempt:this.uploadAttempt(draftId,unknownUpload) } } : {}),
+      ...(previousUploadCheck ? { previousUploadCheck } : {}),
       review: review ? { ...reviewSummary, result: result_json ? JSON.parse(String(result_json)) : null } : null };
   }
 
@@ -1358,21 +1475,16 @@ export class Operations {
     const draftId = new TicketIndex(this.db, this.ownerId).recordId('draft', input.draftId);
     return this.governance.departmentTransaction(() => {
       if (this.isPublicDraft(draftId)) return true;
-      const upload = this.db.prepare(`SELECT p.report_id,p.state FROM operations_publications p
+      const upload = this.db.prepare(`SELECT p.media_id,p.uploaded_account_id,p.uploaded_revision FROM operations_publications p
         JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
         LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
         LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
         WHERE p.owner_id=? AND p.draft_id=? AND ${confirmablePublication}`).get(this.ownerId, draftId);
       if (!upload) return false;
       const now = this.now();
-      this.db.prepare('INSERT INTO operations_publication_confirmations VALUES (?,?,?,?)')
-        .run(this.ownerId, draftId, now, secretaryMessageId ?? null);
-      if (upload.state === 'waiting') {
-        this.db.prepare("UPDATE operations_publications SET state='held',detail='owner_confirmed_publication' WHERE owner_id=? AND draft_id=?")
-          .run(this.ownerId, draftId);
-        this.db.prepare('UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND report_id=? AND superseded_at IS NULL')
-          .run(now, this.ownerId, upload.report_id!);
-      }
+      this.db.prepare(`INSERT INTO operations_publication_confirmations
+        (owner_id,draft_id,confirmed_at,secretary_message_id,uploaded_revision,media_id,account_id) VALUES (?,?,?,?,?,?,?)`)
+        .run(this.ownerId, draftId, now, secretaryMessageId ?? null, upload.uploaded_revision, upload.media_id, upload.uploaded_account_id);
       return true;
     });
   }
@@ -1404,7 +1516,9 @@ export class Operations {
   // Runs the Owner's answer to a "push to the draft box?" decision: hold it, or publish it on the project's publish host.
   async publishApproved(signal?: AbortSignal): Promise<boolean> {
     if (this.deliverUploadReceipt()) return true;
-    const row = this.db.prepare(`SELECT p.draft_id,p.project_id,p.report_id,p.media_id,p.uploaded_revision,
+    // Lack of a channel operator blocks external uploads, not the whole decision queue.
+    const canUpload = Boolean(this.channelOperator());
+    const row = this.db.prepare(`SELECT p.draft_id,p.project_id,p.report_id,p.media_id,p.uploaded_revision,p.uploaded_account_id,
       d.directory,d.detail AS title,x.directive_id,x.payload,j.revision AS job_revision
       FROM operations_publications p JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
       LEFT JOIN operations_draft_jobs j ON j.owner_id=p.owner_id AND j.draft_id=p.draft_id
@@ -1412,7 +1526,10 @@ export class Operations {
       JOIN projects project ON project.owner_id=p.owner_id AND project.id=p.project_id
       LEFT JOIN project_department dept ON dept.owner_id=p.owner_id AND dept.project_id=p.project_id
       WHERE p.owner_id=? AND p.state='waiting' AND project.state!='paused' AND dept.stopped_at IS NULL
-        AND coalesce(dept.department,'operations')='operations' ORDER BY x.decided_at LIMIT 1`).get(this.ownerId) as Record<string, string> | undefined;
+        AND coalesce(dept.department,'operations')='operations'
+        AND (? OR coalesce(json_extract(x.payload,'$.optionId'),'')<>'publish')
+        AND NOT EXISTS (SELECT 1 FROM operations_upload_reconciliations r WHERE r.owner_id=p.owner_id AND r.draft_id=p.draft_id AND r.report_id=p.report_id)
+      ORDER BY x.decided_at,x.rowid LIMIT 1`).get(this.ownerId,canUpload ? 1 : 0) as Record<string, string> | undefined;
     if (!row) return false;
     if ((this.assignment(row.draft_id)?.cancellation_state ?? 'none') !== 'none' || !this.currentMaterial(row.draft_id)) {
       this.db.prepare("UPDATE operations_publications SET state='held',detail='cancelled_or_source_changed' WHERE owner_id=? AND draft_id=?").run(this.ownerId,row.draft_id);
@@ -1471,6 +1588,8 @@ export class Operations {
       const claim = this.db.prepare("UPDATE operations_publications SET state='publishing',host=? WHERE owner_id=? AND draft_id=? AND state='waiting' AND report_id=?")
         .run(host.alias, this.ownerId, row.draft_id, row.report_id);
       if (!claim.changes) return false;
+      this.db.prepare(`INSERT INTO operations_upload_attempts VALUES (?,?,?,?,?,?,?,?,?,?)`).run(this.ownerId,row.draft_id,
+        row.report_id,version,digest,host.alias,row.uploaded_account_id ?? null,draftInBox ?? null,replacedVersion,this.now());
       this.channelAction('upload',row.project_id,row.draft_id,current,'wechat-publish',row.report_id);
       return true;
     });
@@ -1482,7 +1601,10 @@ export class Operations {
     try {
       const id = row.draft_id.replace(/[^A-Za-z0-9-]/g, '-').slice(0, 80);
       result = await (this.config.runPublish ?? runPublication)(host.alias, directory,
-        { title, digest, stillAuthorized, ...(draftInBox ? { updateMediaId: draftInBox } : {}) }, id, publicationSignal);
+        { title, digest, stillAuthorized, ...(draftInBox ? { updateMediaId: draftInBox } : {}),
+          ...(row.uploaded_account_id ? { expectedAccountId: row.uploaded_account_id } : {}) }, id, publicationSignal);
+      if (row.uploaded_account_id && result.accountId !== row.uploaded_account_id)
+        throw new PublicationOutcomeUnknown('上传回执未确认预期的公众号账号。');
     } catch (error) {
       if ((this.assignment(row.draft_id)?.cancellation_state ?? 'none') !== 'none') {
         this.db.prepare("UPDATE operations_publications SET state='failed',detail='cancelled_upload_outcome_unknown',finished_at=? WHERE owner_id=? AND draft_id=?")
@@ -1490,20 +1612,22 @@ export class Operations {
         this.db.prepare("UPDATE operations_draft_assignments SET cancellation_state='unknown',exit_confirmed=0 WHERE owner_id=? AND draft_id=?").run(this.ownerId,row.draft_id);
         return true;
       }
+      if (error instanceof PublicationOutcomeUnknown) return this.holdUnconfirmedUpload(row.draft_id,row.project_id,row.report_id,title);
       if (signal?.aborted) throw error;
       return fail(String((error as Error).message ?? error).slice(0,300),host.alias,digest);
     } finally { this.activeDrafts.delete(row.draft_id); }
     // Once the remote receipt exists, only report delivery is retryable. A rewritten article replaces the draft it
     // came from, and the 汇报 names both versions: which one went in, and which one it covered.
     const updated = result.updated ?? (draftInBox !== undefined && result.mediaId === draftInBox);
+    const account = wechatAppId.safeParse(result.accountId);
     const detail = '已进草稿箱，上传了 ' + result.images + ' 张图片'
       + (draftInBox && updated ? `，覆盖了草稿箱里第 ${(replacedVersion ?? 0) + 1} 版` : '')
       + (draftInBox && !updated ? '，公众号未识别原草稿 ID，这次新建了一条' : '') + '。';
     this.governance.departmentTransaction(() => {
       this.db.prepare(`UPDATE operations_publications SET state='published',host=?,media_id=?,finished_at=?,detail=?,
-        uploaded_revision=?,replaced_revision=?,uploaded_report_id=?,uploaded_at=?,attempts=0 WHERE owner_id=? AND draft_id=?`)
+        uploaded_revision=?,replaced_revision=?,uploaded_report_id=?,uploaded_at=?,uploaded_account_id=?,attempts=0 WHERE owner_id=? AND draft_id=?`)
         .run(host.alias, result.mediaId, this.now(), detail, version,
-          draftInBox && updated ? replacedVersion ?? 0 : null, row.report_id, this.now(), this.ownerId, row.draft_id);
+          draftInBox && updated ? replacedVersion ?? 0 : null, row.report_id, this.now(), account.success ? account.data : null, this.ownerId, row.draft_id);
     });
     this.db.prepare("UPDATE operations_draft_assignments SET cancellation_state='cancelled',exit_confirmed=1 WHERE owner_id=? AND draft_id=? AND cancellation_state='draining'").run(this.ownerId,row.draft_id);
     this.deliverUploadReceipt();
@@ -1529,7 +1653,7 @@ export class Operations {
       JOIN project_directives x ON x.owner_id=p.owner_id AND x.kind='choose' AND x.source_report_id=p.report_id
       JOIN project_department dept ON dept.owner_id=p.owner_id AND dept.project_id=p.project_id
       LEFT JOIN hosts h ON h.owner_id=p.owner_id AND h.alias=p.host
-      WHERE p.owner_id=? AND p.state='published' AND dept.department='operations' AND dept.stopped_at IS NULL
+      WHERE p.owner_id=? AND p.state='published' AND coalesce(p.detail,'')<>'upload_reconciled_applied' AND dept.department='operations' AND dept.stopped_at IS NULL
       AND NOT EXISTS(SELECT 1 FROM department_reports r WHERE r.owner_id=p.owner_id AND r.project_id=p.project_id
         AND r.department='operations' AND json_extract(r.body,'$.kind')='result'
         AND json_extract(r.body,'$.causationId')=x.directive_id)
@@ -2270,6 +2394,7 @@ export class Operations {
   // The review is one report for the Owner, not a gate. After it, and after a revision he asked for, he is asked
   // whether to revise, push this exact version to the draft box, or hold it. A revision is never reviewed again.
   private offerDraft(job: DraftJob, frozen: FrozenContent, reviewId: string | null): boolean {
+    if (this.uploadNeedsReconciliation(job.draft_id)) return this.block(job, '须先核对公众号草稿箱的上次上传结果。');
     const host = this.publishHost(job.project_id);
     const revised = reviewId === null;
     this.governance.departmentTransaction(() => {
@@ -2307,7 +2432,8 @@ export class Operations {
   reviseDraft(raw: unknown) {
     const { draftId, note } = z.strictObject({ draftId: id, note: z.string().trim().min(1).max(ownerNoteLimit).optional() }).parse(raw);
     const job = this.job(draftId);
-    if (!job || !this.draftEligible(job) || this.activeDrafts.has(draftId) || !['complete', 'blocked'].includes(job.state)) return false;
+    if (!job || !this.draftEligible(job) || this.uploadNeedsReconciliation(draftId)
+      || this.activeDrafts.has(draftId) || !['complete', 'blocked'].includes(job.state)) return false;
     if (this.config.workspaces?.sessions({ taskRef: 'draft:' + draftId }).some(session => session.state === 'busy' || session.state === 'unknown')) return false;
     // Being in the 草稿箱 is not being published: the article can still be rewritten and pushed over that draft.
     // An upload in flight cannot be revised, and neither can an article that already went out to readers.
@@ -2337,7 +2463,7 @@ export class Operations {
 
   private requireReview(draftId: string, projectId: string, title: string) {
     this.governance.departmentTransaction(() => {
-      if (this.isPublicDraft(draftId)) return;
+      if (this.isPublicDraft(draftId) || this.uploadNeedsReconciliation(draftId)) return;
       this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,retry_at,reason,revision,title,updated_at)
         VALUES (?,?,'review','pending',NULL,'review_required',0,?,?) ON CONFLICT(owner_id,draft_id) DO UPDATE SET
         stage='review',state='pending',retry_at=NULL,reason='review_required',title=excluded.title,updated_at=excluded.updated_at`)
