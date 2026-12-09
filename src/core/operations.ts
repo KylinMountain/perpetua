@@ -21,7 +21,8 @@ import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.j
 import type { SessionRecord, SessionUse, WorkspaceRegistry } from './workspace-registry.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from './content-session.js';
 import { draftIssueStatus, ownerHoldDetail } from './issue-status.js';
-import { DshImageInputRejected, dshObserveTurn, dshSessionRunning, stopDshSession } from './dsh-desktop.js';
+import { DshImageInputRejected, dshSessionRunning, stopDshSession } from './dsh-desktop.js';
+import { readDshJournalTurn } from './dsh-journal-receipt.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
 // a daily schedule turns recent signals into topic options for the Owner, and an Owner's choice starts a
@@ -72,7 +73,7 @@ export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgen
   /** Asks DSH whether a session still works on a turn; undefined when it cannot tell. Injected in tests. */
   dshTurnRunning?: (nativeSessionId: string) => Promise<boolean | undefined>;
   dshStop?: (nativeSessionId: string) => Promise<boolean>;
-  observeDshTurn?: typeof dshObserveTurn;
+  observeDshTurn?: (id: string, checkpoint: Parameters<typeof readDshJournalTurn>[1]) => ReturnType<typeof readDshJournalTurn>;
   agentFor?: (step: Step, preferred?: WriterAgent['kind']) => { kind: string; bin: string } | undefined; now?: () => number;
   /** The skill the Owner pinned for a step in settings; undefined lets the agent pick from its own list. */
   skillFor?: (step: Step) => string | undefined };
@@ -285,7 +286,7 @@ export class Operations {
         this.blockDraftImageRejection(job);
         continue;
       }
-      this.report(String(row.project_id), { kind: 'blocked', urgency: 'now', factKey: ('interrupted-' + row.directive_id).slice(0, 96),
+      this.report(String(row.project_id), { kind: 'blocked', urgency: 'now', factKey: 'wechat-draft-' + String(row.directive_id).slice(0, 32),
         causationId: String(row.directive_id), evidenceRefs: [String(row.directive_id)],
         summary: '写稿中断，请先核对原执行与目录 ' + row.directory + '。已有材料与会话索引保留；结果未知时不会自动重新调用。' });
       db.prepare("UPDATE operations_drafts SET state='failed',detail='interrupted' WHERE owner_id=? AND directive_id=?")
@@ -629,7 +630,7 @@ export class Operations {
       if (session.backend === 'dsh' && session.nativeSessionId) {
         const checkpointed = uses.filter(use => use.dshCheckpoint);
         const observations = await Promise.all(checkpointed.map(async use => ({ use,
-          result: await (this.config.observeDshTurn ?? dshObserveTurn)(session.nativeSessionId!, use.dshCheckpoint).catch(() => undefined) })));
+          result: await (this.config.observeDshTurn ?? readDshJournalTurn)(session.nativeSessionId!, use.dshCheckpoint).catch(() => undefined) })));
         for (const { use, result } of observations) {
           if (result?.state !== 'failed') continue;
           // A manual retry/cancellation may have raced the probe. Only change the job when this is still its current pending turn.
@@ -646,10 +647,11 @@ export class Operations {
           if (changed) imageRejected = true;
         }
         if (imageRejected) continue;
-        // A checkpointed turn must be inspected, not silently treated as a generic idle session.
+        // An end with no trustworthy result is not authorization to replay a writer or review.
+        // Only a completed reply or typed refusal can advance checkpointed recovery.
         const running = checkpointed.length
           ? (observations.some(({ result }) => result?.state === 'running') ? true
-            : observations.every(({ result }) => result?.state === 'idle' || result?.state === 'completed') ? false : undefined)
+            : observations.every(({ result }) => result?.state === 'completed') ? false : undefined)
           : await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId).catch(() => undefined);
         if (running === false) continue;
         if (running === undefined) {

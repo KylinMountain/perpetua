@@ -2695,7 +2695,7 @@ test('image-rejected writing keeps output for checked recovery and never rewrite
 
 for (const phase of ['write', 'review']) {
   test(`restart records the exact checkpointed DSH image rejection before a ${phase} retry`, async t => {
-    let writes = 0, reviews = 0, evidence, terminalReadable = false;
+    let writes = 0, reviews = 0, evidence, terminalReadable = false, terminalWithoutResult = false;
     const checkpoint = { afterSeq: 20, promptDigest: 'a'.repeat(64) };
     const run = await setup(t, { workspaceRegistry: true, writer: { kind: 'dsh', bin: '/fixture/dsh' },
       reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
@@ -2703,6 +2703,7 @@ for (const phase of ['write', 'review']) {
       observeDshTurn: async (id, saved) => {
         assert.equal(id, phase === 'write' ? 'cold-writer' : 'cold-reviewer');
         assert.deepEqual(saved, checkpoint);
+        if (terminalWithoutResult) return { state:'idle' };
         if (!terminalReadable) return undefined;
         evidence = true;
         return { state: 'failed', reason: 'image_unscreenable' };
@@ -2735,6 +2736,11 @@ for (const phase of ['write', 'review']) {
     assert.equal((await restored.retryDraftAfterCheck(draftId,true)).ok, false, 'manual stop alone cannot supply the exact result');
     assert.equal(await restored.writeChosenDrafts(), false);
     assert.deepEqual([writes,reviews], [1,1]);
+    terminalWithoutResult = true;
+    run.clock.value += 60_000;
+    assert.equal(await restored.checkUnknownDrafts(), false, 'a generic terminal frame alone must not replay the action');
+    assert.deepEqual([writes,reviews], [1,1]);
+    terminalWithoutResult = false;
     terminalReadable = true;
     run.clock.value += 60_000;
     assert.equal(await restored.checkUnknownDrafts(), true);
