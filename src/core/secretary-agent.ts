@@ -783,22 +783,6 @@ export class SecretaryAgent {
   }
   private forgetTurnPid(operationId:string,workspace?:string) { try { rmSync(this.turnPidFile(operationId,workspace),{force:true}); } catch { /* best effort */ } }
 
-  /** Whether `id` can have belonged to the pre-upgrade batch headed by `headId`: either it has the head's
-   * scope, or it is a legacy row that only later got its source binding, in the head's conversation. */
-  private reboundLegacyMember(headId:string,headScope:string,id:string) {
-    if (this.messageScopeKey(id)===headScope) return true;
-    const source=this.db.prepare('SELECT channel,binding,event_id FROM pika_message_sources WHERE owner_id=? AND message_id=?')
-      .get(this.ownerId,id) as {channel:string;binding:string;event_id:string}|undefined;
-    if (!source) return false;
-    if (source.channel==='web') return headScope==='legacy-web';
-    if (headScope!=='legacy-feishu' || id!=='feishu-'+source.event_id) return false;
-    // The inbound queue (when the Feishu bridge has ever run) tells which binding the head came from.
-    const inbound=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='im_feishu_inbound'").get();
-    const bindings=inbound ? this.db.prepare('SELECT DISTINCT binding FROM im_feishu_inbound WHERE owner_id=? AND event_id=?')
-      .all(this.ownerId,headId.slice('feishu-'.length)).map(row=>String((row as {binding:string}).binding)) : [];
-    return !bindings.length || bindings.includes(source.binding);
-  }
-
   private messageScopeKey(id: string) {
     const scope=this.db.prepare('SELECT channel,account,binding,thread FROM pika_message_sources WHERE owner_id=? AND message_id=?')
       .get(this.ownerId,id);
@@ -822,19 +806,18 @@ export class SecretaryAgent {
         let oldMemories:unknown;
         try { oldMemories=JSON.parse(use.context_snapshot ?? '{}')?.provided?.profile?.memories; } catch { continue; }
         if (JSON.stringify(oldMemories)!==JSON.stringify(memories)) continue;
+        const exact=this.db.prepare(`SELECT m.id,m.text,m.reply,m.origin,m.rowid FROM secretary_turn_members b
+          LEFT JOIN secretary_messages m ON m.owner_id=b.owner_id AND m.id=b.message_id AND m.state='answered'
+          WHERE b.owner_id=? AND b.operation_id=? ORDER BY b.position`).all(this.ownerId,use.operation_id);
+        if (exact.length) {
+          for (const row of exact) if (row.id) seen.set(String(row.id),row as Message);
+          continue;
+        }
         const range=use.operation_id.slice('secretary-message:'.length).split('..');
-        if (range.length>2) continue;
-        const first=this.db.prepare('SELECT rowid,id,origin FROM secretary_messages WHERE owner_id=? AND id=? AND state=\'answered\'')
-          .get(this.ownerId,range[0]!) as {rowid:number;id:string;origin:string}|undefined;
-        const last=range.length===2 ? this.db.prepare('SELECT rowid,id FROM secretary_messages WHERE owner_id=? AND id=? AND state=\'answered\'')
-          .get(this.ownerId,range[1]!) as {rowid:number;id:string}|undefined : first;
-        if (!first || !last || last.rowid<first.rowid) continue;
-        const scope=first.origin==='owner' ? this.messageScopeKey(first.id) : null;
-        if (scope!==null && this.messageScopeKey(last.id)!==scope) continue;
-        const rows=this.db.prepare(`SELECT rowid,id,text,reply,origin FROM secretary_messages
-          WHERE owner_id=? AND state='answered' AND rowid BETWEEN ? AND ? AND origin=? ORDER BY rowid`)
-          .all(this.ownerId,first.rowid,last.rowid,first.origin) as Message[];
-        for (const row of rows) if (scope===null || this.messageScopeKey(row.id)===scope) seen.set(row.id,row);
+        if (range.length!==1) continue;
+        const message=this.db.prepare("SELECT rowid,id,text,reply,origin FROM secretary_messages WHERE owner_id=? AND id=? AND state='answered'")
+          .get(this.ownerId,range[0]!) as Message|undefined;
+        if (message) seen.set(message.id,message);
       }
       messages=[...seen.values()].sort((a,b)=>a.rowid-b.rowid).slice(-30);
     } else {
@@ -2118,12 +2101,14 @@ export class SecretaryAgent {
 
   /** Transport acceptance/assistant response is never inferred to be a department launch. */
   admissionReceipt(id: string) {
-    const row=this.db.prepare(`SELECT m.id,m.created_at,m.state,s.channel,s.event_id FROM secretary_messages m
+    const row=this.db.prepare(`SELECT m.id,m.created_at,m.state,s.channel,s.event_id,
+        (SELECT h.reason FROM secretary_message_holds h WHERE h.owner_id=m.owner_id AND h.message_id=m.id) AS hold
+      FROM secretary_messages m
       LEFT JOIN pika_message_sources s ON s.owner_id=m.owner_id AND s.message_id=m.id
       WHERE m.owner_id=? AND m.id=?`).get(this.ownerId,id);
     return row ? { state:'received' as const, messageId:id, receivedAt:Number(row.created_at),
       channel:row.channel ?? 'web', sourceEventId:row.event_id ?? id,
-      replyState:row.state === 'thinking' ? 'queued' as const : row.state } : null;
+      replyState:row.hold ? 'needs_reconciliation' as const : row.state === 'thinking' ? 'queued' as const : row.state } : null;
   }
 
   messageReceipt(id:string) {
@@ -2158,11 +2143,13 @@ export class SecretaryAgent {
 
   messages(limit = 30, messageId: string | null = null) {
     return (this.db.prepare(`SELECT id,created_at AS createdAt,text,state,reply,actions,presented,answered_at AS answeredAt,origin,
+      (SELECT h.reason FROM secretary_message_holds h WHERE h.owner_id=m.owner_id AND h.message_id=m.id) AS hold,
       (SELECT json_group_array(json_object('position',position,'mime',mime)) FROM (SELECT position,mime FROM secretary_message_images i
         WHERE i.owner_id=m.owner_id AND i.message_id=m.id ORDER BY position)) AS images FROM secretary_messages m
       WHERE owner_id=? AND (? IS NULL OR id=?) ORDER BY created_at DESC,rowid DESC LIMIT ?`).all(this.ownerId, messageId, messageId, limit) as Array<{ id: string; createdAt: number;
-      text: string; state: string; reply: string | null; actions: string; presented: string; answeredAt: number | null; origin: string; images: string }>)
-      .reverse().map(row => ({ ...row, images: JSON.parse(row.images) as Array<{ position: number; mime: string }>, presented: JSON.parse(row.presented), actions: (JSON.parse(row.actions) as SecretaryAction[]).map(action =>
+      text: string; state: string; reply: string | null; actions: string; presented: string; answeredAt: number | null; origin: string; images: string; hold:string|null }>)
+      .reverse().map(({hold,...row}) => ({ ...row,
+        ...(hold ? {state:'needs_reconciliation',reply:hold} : {}), images: JSON.parse(row.images) as Array<{ position: number; mime: string }>, presented: JSON.parse(row.presented), actions: (JSON.parse(row.actions) as SecretaryAction[]).map(action =>
         action.status === 'proposed' && this.stale(row.answeredAt) ? { ...action, status: 'expired' as const } : action) }));
   }
 
@@ -2203,12 +2190,14 @@ export class SecretaryAgent {
       WHERE u.owner_id=? AND s.scope_kind='owner' AND s.task_ref LIKE 'secretary:%'
         AND u.state IN ('prepared','launching','unknown')`).get(this.ownerId);
     const waiting = this.db.prepare(`SELECT count(*) AS n FROM secretary_messages
-      WHERE owner_id=? AND state='thinking' AND id<>?`).get(this.ownerId, newMessageId);
+      WHERE owner_id=? AND state='thinking' AND id<>?
+      AND NOT EXISTS(SELECT 1 FROM secretary_message_holds h WHERE h.owner_id=secretary_messages.owner_id AND h.message_id=secretary_messages.id)`).get(this.ownerId, newMessageId);
     const unknown = Number(pending?.unknown ?? 0), launching = Number(pending?.launching ?? 0);
+    const held=Number(this.db.prepare('SELECT count(*) AS n FROM secretary_message_holds WHERE owner_id=?').get(this.ownerId)?.n ?? 0);
     const reply = (unknown
       ? `秘书有 ${unknown} 轮尚未核对结果。为避免重复操作，不会重发；你可以在原会话核对。`
       : launching ? `秘书有 ${launching} 轮已启动，暂未收到结束回执。`
-        : '秘书当前没有待核对的会话。') + `还有 ${Number(waiting?.n ?? 0)} 条消息等待处理。`;
+        : '秘书当前没有待核对的会话。') + `还有 ${Number(waiting?.n ?? 0)} 条消息等待处理。`+(held?`另有 ${held} 条旧消息待核对，不会自动重跑。`:'');
     this.db.prepare(`UPDATE secretary_messages SET state='answered',reply=?,answered_at=?
       WHERE owner_id=? AND id=? AND state='thinking'`).run(reply, this.now(), this.ownerId, newMessageId);
   }
@@ -2217,53 +2206,81 @@ export class SecretaryAgent {
   answerNext(signal?: AbortSignal): Promise<boolean> {
     return this.exclusive(async () => {
       if (signal?.aborted) return false;
-      type Waiting = { id: string; text: string; origin: string; presented: string; rowid: number };
-      const first = this.db.prepare(`SELECT m.rowid,m.id,m.text,m.origin,m.presented FROM secretary_messages m WHERE m.owner_id=? AND m.state='thinking'
-        AND NOT EXISTS(SELECT 1 FROM pika_explicit_work q WHERE q.owner_id=m.owner_id AND q.message_id=m.id) ORDER BY m.rowid LIMIT 1`).get(this.ownerId) as Waiting | undefined;
+      type Waiting = { id:string; text:string; origin:string; presented:string; rowid:number; created_at:number };
+      type Member = {message_id:string;operation_id:string;position:number;member_count:number;scope_key:string;origin:string};
+      const eligible=`m.owner_id=? AND m.state='thinking'
+        AND NOT EXISTS(SELECT 1 FROM pika_explicit_work q WHERE q.owner_id=m.owner_id AND q.message_id=m.id)
+        AND NOT EXISTS(SELECT 1 FROM secretary_message_holds h WHERE h.owner_id=m.owner_id AND h.message_id=m.id)`;
+      const rows=`SELECT m.rowid,m.id,m.text,m.origin,m.presented,m.created_at FROM secretary_messages m WHERE ${eligible}`;
+      const first=this.db.prepare(rows+' ORDER BY m.rowid LIMIT 1').get(this.ownerId) as Waiting|undefined;
       if (!first) return false;
-      // The scope is a durable binding and thread, not the current Feishu installation or an ID prefix.
-      const scope = this.messageScopeKey(first.id);
-      let batch = first.origin !== 'owner' ? [first] : (this.db.prepare(`SELECT rowid,id,text,origin,presented FROM secretary_messages m
-        WHERE owner_id=? AND state='thinking' AND origin='owner'
-        AND NOT EXISTS(SELECT 1 FROM pika_explicit_work q WHERE q.owner_id=m.owner_id AND q.message_id=m.id) ORDER BY rowid LIMIT ?`).all(this.ownerId, maxBatchedMessages) as Waiting[])
-        .filter(item => this.messageScopeKey(item.id) === scope);
-      // Reconstruct a previously sent turn from its original admission-order range, never from the current clock
-      // or a shortened pending page. A missing/different tail must not silently start a new operation.
-      const single = 'secretary-message:' + first.id, ranged = single + '..';
-      const started = this.config.workspaces ? this.db.prepare(`SELECT operation_id FROM workspace_session_uses WHERE owner_id=?
-        AND (operation_id=? OR substr(operation_id,1,?)=?) ORDER BY created_at DESC,rowid DESC LIMIT 1`)
-        .get(this.ownerId, single, ranged.length, ranged) as { operation_id: string } | undefined : undefined;
-      if (started?.operation_id === single) batch = [first];
-      else if (started) {
-        const lastId = started.operation_id.slice(ranged.length);
-        const tail = this.db.prepare(`SELECT rowid,id FROM secretary_messages WHERE owner_id=? AND id=? AND origin=? AND state='thinking'`)
-          .get(this.ownerId,lastId,first.origin) as {rowid:number;id:string}|undefined;
-        if (!tail || tail.rowid<=first.rowid || this.messageScopeKey(tail.id)!==scope) {
-          // The started batch cannot be rebuilt exactly. Do not rerun it, and do not leave the head
-          // waiting forever. Only a tail that is provably the same conversation bounds the batch: the
-          // owner Web workbench is one conversation, while a Feishu tail must be a pre-upgrade row that
-          // was later rebound (its id is the legacy form of its own event) on the head's known binding.
-          // Anything else, including an explicit other Feishu conversation, closes only the head.
-          const reply='这一轮之前已经开始处理，但原来的消息批次无法完整还原。为避免重复操作没有重跑，请在原会话核对后再交代。';
-          const close=this.db.prepare(`UPDATE secretary_messages SET state='failed',reply=?,answered_at=?
-            WHERE owner_id=? AND id=? AND origin=? AND state='thinking'`);
-          const tailScope=tail ? this.messageScopeKey(tail.id) : undefined;
-          const rebound=tail && tail.rowid>first.rowid && tailScope ? this.reboundLegacyMember(first.id,scope,tail.id) : false;
-          const members=tail && rebound ? (this.db.prepare(`SELECT id FROM secretary_messages m
-            WHERE owner_id=? AND origin=? AND state='thinking' AND rowid BETWEEN ? AND ?
-            AND NOT EXISTS(SELECT 1 FROM pika_explicit_work q WHERE q.owner_id=m.owner_id AND q.message_id=m.id) ORDER BY rowid`)
-            .all(this.ownerId,first.origin,first.rowid,tail.rowid) as {id:string}[])
-            .filter(item=>this.messageScopeKey(item.id)===scope || this.reboundLegacyMember(first.id,scope,item.id)) : [first];
-          for (const item of members) close.run(reply,this.now(),this.ownerId,item.id,first.origin);
-          return true;
+      const scope=this.messageScopeKey(first.id);
+      const single='secretary-message:'+first.id, ranged=single+'..';
+      const store=this.db.prepare('SELECT * FROM secretary_turn_members WHERE owner_id=? AND message_id=?');
+      const chosen=store.get(this.ownerId,first.id) as Member|undefined;
+      const oldTurn=(id:string)=>{
+        const one='secretary-message:'+id, many=one+'..';
+        return this.config.workspaces ? this.db.prepare(`SELECT operation_id,created_at FROM workspace_session_uses WHERE owner_id=?
+          AND (operation_id=? OR substr(operation_id,1,?)=?) ORDER BY created_at DESC,rowid DESC LIMIT 1`)
+          .get(this.ownerId,one,many.length,many) as {operation_id:string;created_at:number}|undefined : undefined;
+      };
+      const park=(operationId:string, ids:readonly string[])=>{
+        this.governance.departmentTransaction(()=>{
+          const insert=this.db.prepare(`INSERT OR IGNORE INTO secretary_message_holds(owner_id,message_id,operation_id,reason,created_at)
+            SELECT owner_id,id,?,?,? FROM secretary_messages WHERE owner_id=? AND id=? AND state='thinking'`);
+          for (const id of ids) insert.run(operationId,
+            '这条消息可能已经交给过秘书，但原批次待核对。为避免重复办事，不会自动重跑；请先查原会话或工单。',
+            this.now(),this.ownerId,id);
+        });
+        return true;
+      };
+      let batch:Waiting[], operationId:string;
+      if (chosen) {
+        operationId=chosen.operation_id;
+        const members=this.db.prepare('SELECT * FROM secretary_turn_members WHERE owner_id=? AND operation_id=? ORDER BY position')
+          .all(this.ownerId,operationId) as Member[];
+        const read=this.db.prepare(rows+' AND m.id=?');
+        const saved=members.map(member=>read.get(this.ownerId,member.message_id) as Waiting|undefined);
+        if (members.length!==chosen.member_count || members.some((member,i)=>member.position!==i
+          || member.member_count!==chosen.member_count || member.scope_key!==chosen.scope_key || member.origin!==chosen.origin)
+          || saved.some(row=>!row || row.origin!==chosen.origin || this.messageScopeKey(row.id)!==chosen.scope_key))
+          return park(operationId,members.map(member=>member.message_id));
+        batch=saved as Waiting[];
+      } else {
+        const old=oldTurn(first.id);
+        if (old && old.operation_id!==single) {
+          // Old databases stored a start and end, not the member list. The range is an upper bound for
+          // quarantine only: never attribute success/failure or replay rows from that range.
+          const tailId=old.operation_id.slice(ranged.length);
+          const tail=this.db.prepare('SELECT rowid FROM secretary_messages WHERE owner_id=? AND id=?')
+            .get(this.ownerId,tailId);
+          const last=tail && Number(tail.rowid)>first.rowid ? Number(tail.rowid) : Number.MAX_SAFE_INTEGER;
+          const candidates=(this.db.prepare(rows+' AND m.origin=? AND m.rowid>? AND m.rowid<=? AND m.created_at<=? ORDER BY m.rowid')
+            .all(this.ownerId,first.origin,first.rowid,last,old.created_at) as Waiting[])
+            .filter(item=>{
+              if (store.get(this.ownerId,item.id)) return false; // a different exact roster owns it
+              const candidate=this.messageScopeKey(item.id);
+              if (candidate===scope) return true;
+              // A legacy Feishu ID could have been rebound. A fully identified different scope or a
+              // scoped (hashed) newer Feishu ID is not a member of the unbound legacy batch.
+              if (scope!=='legacy-feishu') return false;
+              const source=this.db.prepare("SELECT event_id FROM pika_message_sources WHERE owner_id=? AND message_id=? AND channel='feishu'")
+                .get(this.ownerId,item.id);
+              return !!source && item.id==='feishu-'+source.event_id;
+            });
+          return park(old.operation_id,[first.id,...candidates.map(item=>item.id)]);
         }
-        batch = (this.db.prepare(`SELECT rowid,id,text,origin,presented FROM secretary_messages
-          WHERE owner_id=? AND origin=? AND state='thinking' AND rowid BETWEEN ? AND ?
-          AND NOT EXISTS(SELECT 1 FROM pika_explicit_work q WHERE q.owner_id=secretary_messages.owner_id AND q.message_id=secretary_messages.id) ORDER BY rowid`)
-          .all(this.ownerId,first.origin,first.rowid,tail.rowid) as Waiting[]).filter(item => this.messageScopeKey(item.id)===scope);
+        batch=old || first.origin!=='owner' ? [first] : (this.db.prepare(rows+" AND m.origin='owner' ORDER BY m.rowid LIMIT ?")
+          .all(this.ownerId,maxBatchedMessages) as Waiting[])
+          .filter(item=>this.messageScopeKey(item.id)===scope && (item.id===first.id || (!store.get(this.ownerId,item.id) && !oldTurn(item.id))));
+        operationId=batch.length>1?ranged+batch.at(-1)!.id:single;
+        // This transaction finishes before any tool mailbox or model call can start.
+        this.governance.departmentTransaction(()=>{
+          const insert=this.db.prepare('INSERT INTO secretary_turn_members VALUES (?,?,?,?,?,?,?)');
+          batch.forEach((member,i)=>insert.run(this.ownerId,member.id,operationId,i,batch.length,scope,first.origin));
+        });
       }
-      const row = batch.at(-1)!;
-      const operationId = batch.length > 1 ? ranged + row.id : single;
+      const row=batch.at(-1)!;
       const words = batch.length > 1 ? batch.map((item, index) => `${index + 1}. ${item.text}`).join('\n') : row.text;
       // Tool actions and the turn keep the oldest message's identity, so a turn retried after more messages arrived is
       // still the same operation.

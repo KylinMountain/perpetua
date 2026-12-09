@@ -667,15 +667,17 @@ test('a started batch that can no longer be rebuilt is closed visibly instead of
   const sessionRef=String(storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref);
   clock.value+=1000;
   secretary.say('First of an old batch.','old-head');
+  clock.value+=1;
   secretary.say('Unrelated later message.','later');
   // An earlier turn recorded a range whose tail message is gone, so that batch cannot be rebuilt exactly.
   storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
-    VALUES ('owner','secretary-message:old-head..vanished',?,'digest','{}','finished',?)`).run(sessionRef,clock.value);
+    VALUES ('owner','secretary-message:old-head..vanished',?,'digest','{}','finished',?)`).run(sessionRef,clock.value-1);
+  storage.db.prepare("UPDATE secretary_messages SET created_at=created_at+1 WHERE id='later'").run();
   const before=calls.length;
   assert.equal(await secretary.answerNext(),true);
   assert.equal(calls.length,before,'the unrebuildable batch must not be rerun');
-  const head=storage.db.prepare("SELECT state,reply FROM secretary_messages WHERE id='old-head'").get();
-  assert.equal(head.state,'failed');assert.match(String(head.reply),/没有重跑/);
+  const head=secretary.messages(1,'old-head')[0];
+  assert.equal(head.state,'needs_reconciliation');assert.match(head.reply,/不会自动重跑/);
   assert.equal(await secretary.answerNext(),true);
   assert.equal(calls.length,before+1);
   assert.equal(storage.db.prepare("SELECT state FROM secretary_messages WHERE id='later'").get().state,'answered');
@@ -689,17 +691,18 @@ test('a damaged legacy batch fails only its proven head and preserves other scop
   const source={channel:'feishu',account:'qa-account',binding:'qa-binding',thread:'qa-private-thread',eventId:'unrelated-feishu'};
   const feishu=scopedMessageId(source);
   assert.equal(secretary.say('An unrelated private message.',feishu,[],source),feishu);
+  clock.value+=2;
   secretary.say('Another independent Web request.','independent-web');
   const tail={...source,eventId:'mismatched-tail'};
   const tailId=scopedMessageId(tail);
   assert.equal(secretary.say('A mismatched recovery tail.',tailId,[],tail),tailId);
   storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
-    VALUES('owner',?,?, 'fixture','{}','finished',?)`).run('secretary-message:broken-web-head..'+tailId,sessionRef,clock.value+1);
+    VALUES('owner',?,?, 'fixture','{}','finished',?)`).run('secretary-message:broken-web-head..'+tailId,sessionRef,clock.value-1);
   const prior=calls.length;
   assert.equal(await secretary.answerNext(),true);
-  const state=id=>storage.db.prepare('SELECT state FROM secretary_messages WHERE id=?').get(id).state;
+  const state=id=>secretary.messages(1,id)[0].state;
   assert.equal(calls.length,prior);
-  assert.equal(state('broken-web-head'),'failed');
+  assert.equal(state('broken-web-head'),'needs_reconciliation');
   assert.equal(state(feishu),'thinking');
   assert.equal(state('independent-web'),'thinking');
   assert.equal(state(tailId),'thinking');
@@ -711,7 +714,7 @@ test('a damaged legacy batch fails only its proven head and preserves other scop
   assert.equal(state('independent-web'),'answered');
 });
 
-test('a same-channel legacy batch whose tail later got its source binding closes the whole original range',async t=>{
+test('a same-channel legacy batch whose tail later got its source binding holds its ambiguous original range without replay',async t=>{
   const {secretary,storage,calls,clock}=await setup(t);
   secretary.say('Warm up.','warm-up');assert.equal(await secretary.answerNext(),true);
   const sessionRef=storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref;
@@ -727,16 +730,16 @@ test('a same-channel legacy batch whose tail later got its source binding closes
   secretary.say('A later Web request.','later-web');
   const prior=calls.length;
   assert.equal(await secretary.answerNext(),true);
-  const state=id=>storage.db.prepare('SELECT state FROM secretary_messages WHERE id=?').get(id).state;
+  const state=id=>secretary.messages(1,id)[0].state;
   assert.equal(calls.length,prior,'the original turn must not be rerun');
-  assert.deepEqual(['feishu-legacy-head','feishu-legacy-middle','feishu-legacy-tail'].map(state),['failed','failed','failed']);
+  assert.deepEqual(['feishu-legacy-head','feishu-legacy-middle','feishu-legacy-tail'].map(state),['needs_reconciliation','needs_reconciliation','needs_reconciliation']);
   assert.equal(state('later-web'),'thinking');
   assert.equal(await secretary.answerNext(),true);
   assert.equal(state('later-web'),'answered');
   assert.equal(calls.length,prior+1,'only the unrelated later message gets a new turn');
 });
 
-test('a damaged range whose tail belongs to a different Feishu conversation closes only the proven head',async t=>{
+test('a damaged range whose tail belongs to a different Feishu conversation holds only the unproven old side',async t=>{
   const {secretary,storage,calls,clock}=await setup(t);
   secretary.say('Warm up.','warm-up');assert.equal(await secretary.answerNext(),true);
   const sessionRef=storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref;
@@ -752,11 +755,71 @@ test('a damaged range whose tail belongs to a different Feishu conversation clos
     VALUES('owner',?,?,'fixture','{}','finished',?)`).run('secretary-message:feishu-old-a..'+b2,sessionRef,clock.value+1);
   const prior=calls.length;
   assert.equal(await secretary.answerNext(),true);
-  const state=id=>storage.db.prepare('SELECT state FROM secretary_messages WHERE id=?').get(id).state;
+  const state=id=>secretary.messages(1,id)[0].state;
   assert.equal(calls.length,prior);
-  assert.equal(state('feishu-old-a'),'failed');
+  assert.equal(state('feishu-old-a'),'needs_reconciliation');
   assert.equal(state(b1),'thinking','an explicitly different conversation is not part of the damaged batch');
   assert.equal(state(b2),'thinking');
   assert.equal(await secretary.answerNext(),true);
   assert.deepEqual([state(b1),state(b2)],['answered','answered']);
+});
+
+test('a roster is committed before native dispatch; a missing member leaves only the original members held',async t=>{
+  const context=await setup(t),{secretary,calls,storage}=context;
+  const abort=new AbortController();
+  const feeder={channel:'feishu',account:'fixture',binding:'elsewhere',thread:'separate',eventId:'no-touch'};
+  const other=scopedMessageId(feeder);
+  secretary.say('First original.','roster-a');
+  secretary.say('An independent Feishu message.',other,[],feeder);
+  secretary.say('Middle original.','roster-b');
+  secretary.say('Tail original.','roster-c');
+  context.setResponder(async(_input,call)=>{
+    const saved=storage.db.prepare('SELECT message_id FROM secretary_turn_members WHERE operation_id=? ORDER BY position')
+      .all('secretary-message:roster-a..roster-c').map(row=>row.message_id);
+    assert.deepEqual(saved,['roster-a','roster-b','roster-c']);
+    abort.abort();
+    return {text:'Saved reply from original turn.',sessionId:call.nativeSessionId};
+  });
+  assert.equal(await secretary.answerNext(abort.signal),false);
+  storage.db.prepare("DELETE FROM secretary_messages WHERE owner_id='owner' AND id='roster-b'").run();
+  secretary.say('New Web message.','roster-next');
+  const restarted=context.restart();
+  context.setResponder(async(_input,call)=>({text:'Independent answer.',sessionId:call.nativeSessionId}));
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(calls.length,1);
+  for(const id of ['roster-a','roster-c']){
+    assert.equal(restarted.messages(1,id)[0].state,'needs_reconciliation');
+    assert.equal(restarted.messageReceipt(id).replyState,'needs_reconciliation');
+  }
+  assert.equal(restarted.messages(1,other)[0].state,'thinking');
+  assert.equal(restarted.messages(1,'roster-next')[0].state,'thinking');
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(restarted.messages(1,other)[0].state,'answered');
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(restarted.messages(1,'roster-next')[0].state,'answered');
+  assert.equal(calls.length,3);
+});
+
+test('unbound legacy and rebound candidates are held visibly, never failed or replied to on guessed membership',async t=>{
+  const {secretary,storage,calls,clock}=await setup(t);
+  secretary.say('Warm up.','warm-up');assert.equal(await secretary.answerNext(),true);
+  const sessionRef=storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref;
+  const legacy=storage.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state) VALUES ('owner',?,?,?,'thinking')");
+  legacy.run('feishu-unknown-head',clock.value,'Legacy head without a source');
+  const distinct={channel:'feishu',account:'different',binding:'different',thread:'explicit',eventId:'independent'};
+  const other=scopedMessageId(distinct);
+  secretary.say('A positively scoped independent request.',other,[],distinct);
+  legacy.run('feishu-rebound-tail',clock.value,'Legacy tail with a later binding');
+  storage.db.prepare("INSERT INTO pika_message_sources VALUES('owner','feishu','another','another','another','rebound-tail','feishu-rebound-tail','fixture',?)")
+    .run(clock.value);
+  storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
+    VALUES('owner','secretary-message:feishu-unknown-head..feishu-rebound-tail',?,'fixture','{}','finished',?)`).run(sessionRef,clock.value+1);
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls.length,1);
+  assert.equal(secretary.messageReceipt('feishu-rebound-tail').replyState,'needs_reconciliation');
+  assert.equal(storage.db.prepare("SELECT reply FROM secretary_messages WHERE id='feishu-rebound-tail'").get().reply,null,
+    'nothing is claimed as an outgoing Feishu reply from ambiguous recovery');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messageReceipt(other).replyState,'answered');
+  assert.equal(calls.length,2);
 });

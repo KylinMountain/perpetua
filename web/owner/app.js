@@ -1340,7 +1340,7 @@ function replyOf(message) {
   const reply = node('section', undefined, 'reply secretary-reply');
   const notes = workingNotes(message.reply ?? '');
   reply.append(markdown(notes ? '秘书没有另外总结，汇报在上面。' : message.reply,
-    message.state === 'failed' || notes ? 'muted' : undefined));
+    message.state === 'failed' || message.state === 'needs_reconciliation' || notes ? 'muted' : undefined));
   // What she handed on is drawn as a relay to the person doing it; anything else stays a plain note. Nothing here waits for a click.
   reply.append(...relays(message));
   for (const action of message.actions.filter(item => !relayOf(item))) {

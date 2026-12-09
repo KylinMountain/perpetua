@@ -1949,6 +1949,17 @@ const migrations = [
   pikaMessageMigration,
   operationsResearchHandoffMigration,
   engineeringEditorialHandoffWaitMigration,
+  `
+  CREATE TABLE secretary_turn_members (
+    owner_id TEXT NOT NULL, message_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+    position INTEGER NOT NULL, member_count INTEGER NOT NULL, scope_key TEXT NOT NULL, origin TEXT NOT NULL,
+    PRIMARY KEY(owner_id,message_id), UNIQUE(owner_id,operation_id,position)
+  ) STRICT;
+  CREATE TABLE secretary_message_holds (
+    owner_id TEXT NOT NULL, message_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+    reason TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(owner_id,message_id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {
