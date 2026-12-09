@@ -2448,8 +2448,11 @@ export class SecretaryAgent {
       const operationId=kind==='engineering' ? this.workSlot(id) : 'secretary-intake-'+presentationDigest([id,kind]);
       const row=receipt.get(this.ownerId,id,operationId);
       if (!row) continue;
-      const previous:ToolOutcome|null=row.state==='completed' ? JSON.parse(String(row.response)) : null;
-      if (previous && (!previous.ok || previous.domainKind!==kind)) continue;
+      let previous:ToolOutcome|null=null;
+      if (row.state==='completed') {
+        try { previous=JSON.parse(String(row.response)); } catch { continue; }
+        if (!previous?.ok || previous.domainKind!==kind) continue;
+      }
       const existing=kind==='engineering' ? this.existingWork(operationId) : this.recoveredIntake(kind,operationId);
       if (!existing?.ticketKey && !existing?.domainRef) continue;
       if (recover && !previous) this.finishWorkIntent(operationId,{...existing,ok:true,
@@ -2518,8 +2521,11 @@ export class SecretaryAgent {
       // A provider can finish before acknowledgement. The department ledger
       // can also prove the original receipt if the tool reply was interrupted.
       const finished=this.db.prepare(`SELECT m.id FROM secretary_messages m ${receiptJoin} WHERE ${available} AND u.state='finished'
-        AND EXISTS (SELECT 1 FROM secretary_tool_receipts r WHERE r.owner_id=m.owner_id AND r.message_id=m.id)
-        ORDER BY m.rowid LIMIT 20`).all(this.ownerId);
+        AND EXISTS (SELECT 1 FROM secretary_tool_receipts r WHERE r.owner_id=m.owner_id AND r.message_id=m.id
+          AND (r.state='started' OR (r.state='completed' AND json_valid(r.response)
+            AND json_extract(r.response,'$.ok')=1 AND json_extract(r.response,'$.domainKind') IN ('engineering','draft','research'))))
+        ORDER BY m.rowid`).all(this.ownerId);
+      // An old attempt with no accepted work must not hide a newer receipt after restart.
       for (const row of finished) if (this.finishIndependentIntake(String(row.id))) return true;
       // Fast turns keep the ordinary one-call path. A known unresolved turn is
       // enough to try a separate coordination turn, and the remaining age
