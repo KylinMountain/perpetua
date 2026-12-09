@@ -2718,11 +2718,21 @@ function renderOperations(channel) {
   const other = channel === 'wechat' ? pending.filter(item => !Object.hasOwn(channels, item.channelId)) : [];
   byId('fixture-publications').hidden = !other.length;
   byId('fixture-pending').replaceChildren(...other.map(item => publicationCard(item, 'card decision')));
-  fill('published', latest.map(item => button((item.report.target.title || item.articleId) + ' · ' + item.report.windowDays + ' 天', () => {
+  const confirmed = channel === 'wechat' ? operations?.confirmedPublications ?? [] : [];
+  const confirmedRows = confirmed.map(item => {
+    const row = node('div', undefined, 'entry');
+    const title = node('a', item.title, 'ops-work-title');
+    title.href = '#/article/' + encodeURIComponent(item.draftId);
+    const hasMetrics = item.articleId && latest.some(report => report.articleId === item.articleId && report.accountId === item.accountId);
+    const metrics = !item.articleId ? '待关联文章 ID' : hasMetrics ? '已有复盘' : '暂无阅读数据';
+    row.append(title, node('p', '你已确认发表 · ' + date(item.confirmedAt) + ' · ' + metrics, 'muted'));
+    return row;
+  });
+  fill('published', [...confirmedRows, ...latest.map(item => button((item.report.target.title || item.articleId) + ' · ' + item.report.windowDays + ' 天', () => {
     reachKey = keyOf(item);
     renderOperations(channel);
     [...byId('published').querySelectorAll('button')].find(option => option.getAttribute('aria-pressed') === 'true')?.focus();
-  }, 'secondary')), '暂无已发布内容的数据。');
+  }, 'secondary'))], '暂无已发布内容的数据。');
   [...byId('published').querySelectorAll('button')].forEach((option, index) =>
     option.setAttribute('aria-pressed', String(latest[index] === current)));
   if (!current) {

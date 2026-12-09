@@ -1152,6 +1152,14 @@ export class Operations {
       schedules: this.db.prepare(`SELECT project_id AS projectId,job,minute,last_run_day AS lastRunDay FROM operations_schedules
         WHERE owner_id=? ORDER BY project_id`).all(this.ownerId),
       drafts: this.drafts(),
+      // Owner confirmation is a publication event even before the article ID or reach metrics arrive.
+      confirmedPublications: this.db.prepare(`SELECT c.draft_id AS draftId,c.confirmed_at AS confirmedAt,
+        coalesce(nullif(j.title,''),CASE WHEN d.detail <> 'pending' THEN nullif(d.detail,'') END,'稿件') AS title,
+        l.article_id AS articleId,l.account_id AS accountId FROM operations_publication_confirmations c
+        JOIN operations_drafts d ON d.owner_id=c.owner_id AND d.directive_id=c.draft_id
+        LEFT JOIN operations_draft_jobs j ON j.owner_id=c.owner_id AND j.draft_id=c.draft_id
+        LEFT JOIN article_links l ON l.owner_id=c.owner_id AND l.draft_id=c.draft_id
+        WHERE c.owner_id=? ORDER BY c.confirmed_at DESC,c.draft_id DESC LIMIT 20`).all(this.ownerId),
       publishHosts: this.db.prepare(`SELECT project_id AS projectId,host FROM operations_publish_hosts WHERE owner_id=?
         ORDER BY project_id`).all(this.ownerId),
       publications: this.db.prepare(`SELECT draft_id AS draftId,project_id AS projectId,report_id AS reportId,state,host,media_id AS mediaId,

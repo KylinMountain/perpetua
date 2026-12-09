@@ -2593,3 +2593,21 @@ test('restart does not relaunch a native DSH review whose exit remains unknown',
   assert.equal(await restored.writeChosenDrafts(), false);
   assert.deepEqual([reviewCalls, run.writes.length], [2, 1]);
 });
+
+test('publication confirmations have an independent recent list before article metrics arrive', async t => {
+  const {storage, operations, clock}=await setup(t);
+  const draft=storage.db.prepare("INSERT INTO operations_drafts(owner_id,project_id,directive_id,report_id,option_id,state,directory,started_at,finished_at,detail) VALUES ('owner','wechat',?,'source',?,'written','/fixture',?,?,?)");
+  const now=clock.value;
+  draft.run('confirmed-before-recent','old-choice',now-100000,now-100000,'已确认但还没指标');
+  const upload=storage.db.prepare("INSERT INTO operations_publications(owner_id,draft_id,project_id,report_id,state,media_id,created_at) VALUES ('owner',?,'wechat',?,'published',?,?)");
+  upload.run('confirmed-before-recent','published-report','confirmed-media',now-1);
+  for(let i=0;i<21;i++) draft.run('newer-'+i,'new-option-'+i,now+i,now+i,'仅写完或尚未发布');
+  upload.run('newer-20','upload-only-report','unconfirmed-media',now);
+  assert.deepEqual(operations.overview().confirmedPublications,[],'an upload alone is not public');
+  assert.equal(operations.confirmPublication({draftId:'confirmed-before-recent'}),true);
+  const overview=operations.overview();
+  assert.ok(!overview.drafts.some(d=>d.directiveId==='confirmed-before-recent'));
+  assert.deepEqual(overview.confirmedPublications.map(item=>({...item})),[
+    {draftId:'confirmed-before-recent',confirmedAt:now,title:'已确认但还没指标',articleId:null,accountId:null},
+  ]);
+});
