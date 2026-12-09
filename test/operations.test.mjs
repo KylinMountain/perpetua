@@ -1073,6 +1073,11 @@ test('a skill pinned in settings is named to the writer and the reviewer; otherw
   await run.operations.writeChosenDrafts();
   assert.match(run.writes[0].prompt, /请用 tech-essay-writer skill 写一篇公众号文章/);
   assert.match(reviewPrompts[0], /用 wechat-editorial-review skill，写一份给老板看的完整审稿报告/);
+  const materials = reviewPackage(reviewPrompts[0]);
+  assert.match(materials.markdown.absolutePath, /final\.md$/);
+  assert.ok(materials.sources.some(source => source.hasText));
+  assert.equal(Object.hasOwn(materials, 'html'), false);
+  assert.doesNotMatch(reviewPrompts[0], /final\.wx\.html|uploadDigest/);
   run.config.skillFor = () => undefined;
   run.operations.pushSignals({ signals: [signal('2', '2026-11-26T00:20:00Z')] });
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');

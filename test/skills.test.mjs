@@ -111,10 +111,18 @@ test('写稿 and 审稿 can pin an installed skill over the control API, and the
     standards: { version: 2, report: '审稿' }, standardsDigest: 'a'.repeat(64),
     access: { root: '/tmp/draft', mode: 'read_only', instruction: '只读' },
     markdown: { path: 'final.md', absolutePath: '/tmp/draft/final.md', digest: 'a'.repeat(64), size: 1, mtimeMs: 0 },
-    html: null, sources: [], uploadDigest: null, packageDigest: 'a'.repeat(64) };
+    html: { path: 'final.wx.html', absolutePath: '/tmp/draft/final.wx.html', digest: 'b'.repeat(64), size: 100, mtimeMs: 0 },
+    sources: [], uploadDigest: 'b'.repeat(64), packageDigest: 'a'.repeat(64) };
   assert.match(contentReviewPrompt(frozen, undefined, roster.skill('operations.reviewer')), /用 archify skill，写一份给老板看的完整审稿报告/);
   assert.match(contentReviewPrompt(frozen), /用你认为合适的审稿 skill/);
-  assert.match(contentReviewPrompt(frozen), /不要用 head、cat、read 或 grep 将排版 HTML 或任何 data URL、base64 图片片段输出到工具结果/);
+  const review = contentReviewPrompt(frozen, undefined, roster.skill('operations.reviewer'));
+  assert.match(review, /仅审下面列出的正文 Markdown 和核对事实所需的来源/);
+  assert.match(review, /即使审稿 skill 要求看排版，也跳过该步骤/);
+  assert.match(review, /\/tmp\/draft\/final\.md/);
+  assert.doesNotMatch(review, /final\.wx\.html|uploadDigest|排版未核验/);
+  const reviewerInput = JSON.parse(review.split('\n冻结材料：\n').at(-1));
+  assert.equal(Object.hasOwn(reviewerInput, 'html'), false);
+  assert.equal(reviewerInput.packageDigest, frozen.packageDigest);
 
   assert.equal((await post('operations.writer', null)).status, 200);
   assert.equal(roster.skill('operations.writer'), undefined, 'clearing lets the agent pick again');
