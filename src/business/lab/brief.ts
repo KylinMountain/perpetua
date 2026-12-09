@@ -13,6 +13,7 @@ type Exploration = {
   attempt_state: 'queued' | 'claimed' | 'running' | 'unknown' | null;
   needs_decision: number;
   conclusion: string | null;
+  disposition: 'discarded' | 'parked' | 'converted' | null;
 };
 
 function short(text: string, limit: number) {
@@ -40,7 +41,9 @@ function explorationSummary(row: Exploration, test: boolean, needsDecision: bool
   }
   if (row.finished_at !== null) {
     const conclusion = row.conclusion ? short(row.conclusion, 80) : '';
-    return label + question + (test ? '：已完成' : '：已有研究结论')
+    const disposition = row.disposition === 'discarded' ? '，工单已关闭'
+      : row.disposition === 'parked' ? '，已暂放' : row.disposition === 'converted' ? '，已转成项目' : '';
+    return label + question + (test ? '：已完成' : '：已有研究结论') + disposition
       + (needsDecision ? '；请在实验室决定下一步' : '；无需你处理')
       + (conclusion ? '。结论：' + conclusion : '');
   }
@@ -55,6 +58,25 @@ function explorationSummary(row: Exploration, test: boolean, needsDecision: bool
   return label + question + '：' + status + '；目前无需你处理';
 }
 
+function isExplorationReport(report: BriefReport): report is BriefReport & { causationId: string } {
+  return report.department === 'lab' && !report.decision && report.reportId.startsWith('idea-report-event-') && typeof report.causationId === 'string' && report.causationId.length > 0;
+}
+
+/** The scheduler reserves room for terminal Lab updates before the general report cap can hide them. */
+export function labBriefSettlementLookup(db: DatabaseSync, ownerId: string) {
+  const lookup = db.prepare(`SELECT max(coalesce(stopped_at,0),coalesce(finished_at,0)) AS at
+    FROM idea_explorations WHERE owner_id=? AND project_id=? AND id=?`);
+  const times = new Map<string, number | null>();
+  return (report: BriefReport): number | null => {
+    if (!isExplorationReport(report)) return null;
+    const key = JSON.stringify([report.projectId,report.causationId]);
+    if (times.has(key)) return times.get(key) ?? null;
+    const at = Number(lookup.get(ownerId,report.projectId,report.causationId)?.at) || null;
+    times.set(key,at);
+    return at;
+  };
+}
+
 /** Fold lifecycle reports into the current state of the exact exploration. This is a
  * rendering projection: leave stored reports, decisions and execution receipts intact. */
 export function labBriefLines(db: DatabaseSync, ownerId: string, reports: readonly BriefReport[]) {
@@ -65,13 +87,17 @@ export function labBriefLines(db: DatabaseSync, ownerId: string, reports: readon
       ORDER BY CASE WHEN d.state IN ('running','unknown') THEN 0 ELSE 1 END,a.rowid DESC LIMIT 1) AS attempt_state,
     EXISTS(SELECT 1 FROM ideas i JOIN idea_reports r ON r.owner_id=i.owner_id AND r.idea_id=i.id AND r.id=i.latest_report_id
       WHERE i.owner_id=x.owner_id AND i.id=x.idea_id AND i.state='proposed' AND r.exploration_id=x.id) AS needs_decision,
+    (SELECT i.state FROM ideas i WHERE i.owner_id=x.owner_id AND i.id=x.idea_id
+      AND i.state IN ('discarded','parked','converted') AND NOT EXISTS (
+        SELECT 1 FROM idea_explorations newer WHERE newer.owner_id=x.owner_id AND newer.idea_id=x.idea_id
+          AND (newer.created_at>x.created_at OR (newer.created_at=x.created_at AND newer.rowid>x.rowid)))) AS disposition,
     (SELECT json_extract(r.body,'$.summary') FROM idea_reports r
       WHERE r.owner_id=x.owner_id AND r.idea_id=x.idea_id AND r.exploration_id=x.id ORDER BY r.revision DESC LIMIT 1) AS conclusion
     FROM idea_explorations x JOIN projects p ON p.owner_id=x.owner_id AND p.id=x.project_id
     WHERE x.owner_id=? AND x.project_id=? AND x.id=?`);
   const seen = new Set<string>();
   return reports.flatMap(report => {
-    if (report.department === 'lab' && !report.decision && report.reportId.startsWith('idea-report-event-') && report.causationId) {
+    if (isExplorationReport(report)) {
       // A report from another project must not deduplicate or reveal this run.
       const key = JSON.stringify([report.projectId, report.causationId]);
       if (seen.has(key)) return [];
