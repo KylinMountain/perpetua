@@ -10,6 +10,7 @@ import { z, ZodError } from 'zod';
 import { fixtureSourceEventJsonSchema, id, ownerCommandJsonSchema, ownerMessageJsonSchema, projectDirectiveRequest } from './domain.js';
 import { CommandConflict } from './governance.js';
 import type { Governance } from './governance.js';
+import type { RuntimeHealth } from './runtime.js';
 import { serveOwnerDashboard } from './owner-dashboard.js';
 import { discoveredProjects, discoveryTools, importCommandId } from './project-discovery.js';
 import type { Discovery } from './project-discovery.js';
@@ -46,7 +47,7 @@ function json(response: ServerResponse, status: number, body: unknown): void {
   response.end(JSON.stringify(body));
 }
 
-async function body(request: IncomingMessage, limit = maxBodyBytes): Promise<unknown> {
+async function readJsonBody(request: IncomingMessage, limit = maxBodyBytes): Promise<unknown> {
   if (request.headers['content-type']?.split(';', 1)[0].trim() !== 'application/json') {
     throw new RequestError(415, 'expected_json');
   }
@@ -123,6 +124,7 @@ export function controlServer(governance: Governance, config: {
   channels?: ImChannels;
   skills?: string;
   now?: () => number;
+  runtimeHealth?: () => RuntimeHealth;
 }) {
   const agents = () => {
     if (!config.agents) throw new RequestError(404, 'agents_unavailable');
@@ -175,6 +177,17 @@ export function controlServer(governance: Governance, config: {
   if (config.dsh && (config.dsh.token === config.token || !/^[\x21-\x7e]{24,}$/.test(config.dsh.token))) {
     throw new Error('The DSH bridge requires a separate token of at least 24 visible ASCII characters');
   }
+  const runtimeReady = (health: RuntimeHealth) => health.state === 'ready' || health.state === 'degraded';
+  const writeFenced = () => {
+    const health = config.runtimeHealth?.();
+    return health !== undefined && !runtimeReady(health);
+  };
+  const body = async (request: IncomingMessage, limit?: number): Promise<unknown> => {
+    const received = await readJsonBody(request, limit);
+    // The runtime may have failed while a request body was still arriving.
+    if (writeFenced()) throw new RequestError(503, 'runtime_not_ready');
+    return received;
+  };
   const expected = hash(`Bearer ${config.token}`);
   const expectedBridge = config.dsh && hash(`Bearer ${config.dsh.token}`);
   return createServer(async (request, response) => {
@@ -183,6 +196,7 @@ export function controlServer(governance: Governance, config: {
       if (request.method === 'GET' && serveOwnerDashboard(url.pathname, response)) return;
       const work = /^\/v1\/work-requests\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/(accept|reject)$/.exec(url.pathname);
       if (work && request.method === 'POST') {
+        if (writeFenced()) { request.resume(); return json(response, 503, { error: 'runtime_not_ready' }); }
         request.resume();
         const token = /^Bearer ([0-9a-f]{64})$/.exec(request.headers.authorization ?? '')?.[1];
         const responseValue = work[2] === 'accept' ? 'accepted' : 'rejected';
@@ -191,6 +205,7 @@ export function controlServer(governance: Governance, config: {
       }
       const transfer = /^\/v1\/responsibility-transfers\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/accept$/.exec(url.pathname);
       if (transfer && request.method === 'POST') {
+        if (writeFenced()) { request.resume(); return json(response, 503, { error: 'runtime_not_ready' }); }
         request.resume();
         const token = /^Bearer ([0-9a-f]{64})$/.exec(request.headers.authorization ?? '')?.[1];
         const accepted = token !== undefined && governance.acceptResponsibilityTransfer(config.ownerId, transfer[1], token);
@@ -201,6 +216,14 @@ export function controlServer(governance: Governance, config: {
       if (!requiredCredential || !timingSafeEqual(requiredCredential, hash(request.headers.authorization ?? ''))) {
         request.resume();
         return json(response, 401, { error: 'unauthorized' });
+      }
+      if (request.method === 'GET' && url.pathname === '/v1/runtime/health' && config.runtimeHealth) {
+        const health = config.runtimeHealth();
+        return json(response, runtimeReady(health) ? 200 : 503, health);
+      }
+      if (request.method !== 'GET' && request.method !== 'HEAD' && writeFenced()) {
+        request.resume();
+        return json(response, 503, { error: 'runtime_not_ready' });
       }
       if (bridgeRoute && config.dsh) {
         const { sourceId, projectId } = config.dsh;
@@ -718,6 +741,7 @@ export function controlServer(governance: Governance, config: {
               projects: governance.status(config.ownerId), localNode: governance.localCapacity(),
               portfolioBudget: governance.portfolioBudget(config.ownerId),
               planningAllowance: governance.planningAllowance(config.ownerId),
+              ...(config.runtimeHealth ? { runtime: config.runtimeHealth() } : {}),
             });
           case '/v1/workspace-settings':
             return json(response, 200, governance.workspaceSettings(config.ownerId));

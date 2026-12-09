@@ -25,7 +25,7 @@ import { checkStagedRestore } from './recovery-check.js';
 import { localFixtureNode } from './local-placement.js';
 import { loopbackModelPlanner } from './local-planner.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
-import { FixtureAdapter, FixtureVerifier, fixturePlanner, readCodexSnapshot, recoverModelTextCompletions, recoverDshCompletions, Runtime } from './runtime.js';
+import { FixtureAdapter, FixtureVerifier, fixturePlanner, readCodexSnapshot, recoverModelTextCompletions, recoverDshCompletions, Runtime, type RuntimeObserver } from './runtime.js';
 import { Storage } from './storage.js';
 import { wechatReader } from './wechat-article-reader.js';
 import { configuredWorkspaceSnapshot, workspaceSnapshotNode } from './workspace-snapshot.js';
@@ -193,7 +193,17 @@ async function start(path: string, port: number, ownerId: string, configuredToke
   let channels: ImChannels | undefined;
   let stopping = false;
   const controller = new AbortController();
+  let drainDeadline: ReturnType<typeof setTimeout> | undefined;
+  const armDrainDeadline = () => {
+    // Do not unlock storage under a still-running worker. If cooperative drain fails, the
+    // process exits while holding the lock; startup reconciliation handles unknown receipts.
+    drainDeadline ??= setTimeout(() => {
+      process.stderr.write('Perpetua runtime drain deadline exceeded\n');
+      process.exit(1);
+    }, 10_000).unref();
+  };
   const stop = () => {
+    armDrainDeadline();
     stopping = true;
     controller.abort();
     server?.close();
@@ -333,10 +343,14 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     // The app secret lives beside the database, not in it, so backups do not carry it.
     channels = new ImChannels(storage.db, ownerId, { path: join(dirname(path), 'channels.json'),
       imageBase: () => secretary.workspacePath(),
-      say: (text, messageId, images) => secretary.say(text, messageId, images) });
+      say: (text, messageId, images) => {
+        const state = runtime.health().state;
+        if (state !== 'ready' && state !== 'degraded') throw new Error('runtime_not_ready');
+        return secretary.say(text, messageId, images);
+      } });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, voice, channels, delivery, rootProjects, exploration,
       ...(process.platform === 'darwin' ? { pickFolder } : {}),
-      workspaces:workspaceRegistry,
+      workspaces:workspaceRegistry, runtimeHealth: () => runtime.health(),
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     const statsReader = (projectId: string, accountId: string) => operations.wechatStatsReader(projectId, accountId)
       ?? (control.wechat?.accountId === accountId ? control.wechat : undefined);
@@ -352,28 +366,44 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     const closed = once(server, 'close');
     print({ kind: 'employee.listening', address: server.address(), ...(desktop ? { desktopToken: token } : {}) });
     if (stopping) server.close();
-    // Connected only after the startup receipt: the desktop reads that first line of stdout.
-    void channels.start().catch(error => process.stderr.write(`[feishu error] ${(error as Error).message}\n`));
-    const observers: ((signal: AbortSignal) => Promise<boolean>)[] = [signal => observeGitHubReleases(governance, ownerId, signal),
-      () => rootProjects.due()];
     // Engineering tickets close when their PRs merge: the local gh is asked every few minutes.
     const pullRequests = new TicketPullRequestWatcher(storage.db, ownerId, delivery);
-    observers.push(signal => pullRequests.next(signal));
-    // 运营部 drafts and 实验室 explorations get their ticket keys shortly after they start; the scan runs at most every 15 s.
+    // 运营部 drafts and 实验室 explorations get their ticket keys shortly after they start.
     const ticketIndex = new TicketIndex(storage.db, ownerId);
     let indexedAt = -Infinity;
-    observers.push(async () => {
-      if (Date.now() - indexedAt < 15_000) return false;
-      indexedAt = Date.now();
-      return governance.departmentTransaction(() => ticketIndex.indexDepartmentRecords()) > 0;
-    });
-    observers.push(signal => governance.synchronizeWechat(ownerId, statsReader, signal));
-    observers.push(signal => exploration.tick(signal), signal => operations.runDueRounds(signal),
-      signal => operations.runRequestedRounds(signal), signal => operations.writeChosenDrafts(signal),
-      signal => operations.publishApproved(signal), signal => operations.followup.due(statsReader, signal), ...Array.from({ length: maxRunningLimit }, (_, slot) => (signal: AbortSignal) => delivery.next(signal, slot)), signal => delivery.cleanupWorktrees(signal), signal => patrol.runDue(signal), async () => patrol.applyAnswers(),
-      signal => secretary.answerNext(signal), () => secretary.relayNext(), () => secretary.speakNext(), signal => secretary.writeBrief(signal), () => secretary.notifyNext(), () => channels!.deliverNext());
-    const run = runtime.run(controller.signal, observers);
-    const settled = await Promise.allSettled([closed.finally(() => controller.abort()), run.catch(error => {
+    const observers: RuntimeObserver[] = [
+      { id: 'github-releases', step: signal => observeGitHubReleases(governance, ownerId, signal) },
+      { id: 'root-projects', step: () => rootProjects.due() },
+      { id: 'pull-request-watch', step: signal => pullRequests.next(signal) },
+      { id: 'ticket-index', step: async () => {
+        if (Date.now() - indexedAt < 15_000) return false;
+        indexedAt = Date.now();
+        return governance.departmentTransaction(() => ticketIndex.indexDepartmentRecords()) > 0;
+      } },
+      { id: 'wechat-stats', step: signal => governance.synchronizeWechat(ownerId, statsReader, signal) },
+      { id: 'idea-exploration', step: signal => exploration.tick(signal) },
+      { id: 'scheduled-topics', step: signal => operations.runDueRounds(signal) },
+      { id: 'requested-topics', step: signal => operations.runRequestedRounds(signal) },
+      { id: 'draft-writing', step: signal => operations.writeChosenDrafts(signal) },
+      { id: 'draft-upload', step: signal => operations.publishApproved(signal) },
+      { id: 'article-followup', step: signal => operations.followup.due(statsReader, signal) },
+      ...Array.from({ length: maxRunningLimit }, (_, slot): RuntimeObserver => ({
+        id: 'engineering-' + (slot + 1), step: signal => delivery.next(signal, slot),
+      })),
+      { id: 'worktree-cleanup', step: signal => delivery.cleanupWorktrees(signal) },
+      { id: 'engineering-patrol', step: signal => patrol.runDue(signal) },
+      { id: 'engineering-answers', step: async () => patrol.applyAnswers() },
+      { id: 'secretary-answer', step: signal => secretary.answerNext(signal) },
+      { id: 'secretary-relay', step: () => secretary.relayNext() },
+      { id: 'secretary-voice', step: () => secretary.speakNext() },
+      { id: 'secretary-brief', step: signal => secretary.writeBrief(signal) },
+      { id: 'desktop-notifications', step: () => secretary.notifyNext() },
+      { id: 'im-delivery', step: () => channels!.deliverNext() },
+    ];
+    const run = runtime.run(controller.signal, observers, armDrainDeadline);
+    // Connected only after the startup receipt: the desktop reads that first line of stdout.
+    if (!stopping && runtime.health().state !== 'fatal') void channels.start().catch(error => process.stderr.write(`[feishu error] ${(error as Error).message}\n`));
+    const settled = await Promise.allSettled([closed.finally(() => { armDrainDeadline(); controller.abort(); }), run.catch(error => {
       stop();
       throw error;
     })]);
@@ -385,9 +415,10 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     }
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
-    await channels?.stop();
-    storage?.close();
-    lock.close();
+    try { await channels?.stop(); }
+    finally {
+      try { storage?.close(); } finally { lock.close(); if (drainDeadline) clearTimeout(drainDeadline); }
+    }
   }
 }
 

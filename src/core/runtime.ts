@@ -3,7 +3,7 @@ import { addAbortListener } from 'node:events';
 import { constants } from 'node:fs';
 import { mkdir, open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as yieldTurn, setTimeout as delay } from 'node:timers/promises';
 import { id, planningLeaseMs, systemClock } from './domain.js';
 import type { Clock, Execution, ExecutionResult, Goal, MetricReceipt, Plan, ProjectMemory, PublicationReceipt, SourceObservation,
   VerificationInput, VerificationResult } from './domain.js';
@@ -159,7 +159,36 @@ export async function recoverModelTextCompletions(governance: Governance, ownerI
   }
 }
 
+export type RuntimeObserver = { id: string; step(signal: AbortSignal): Promise<boolean> };
+export type RuntimeHealth = {
+  state: 'starting' | 'ready' | 'degraded' | 'fatal' | 'stopping' | 'stopped';
+  degraded: Array<{ worker: string; failures: number; retryAt: number; code: 'observer_failed' }>;
+  fatal?: { worker: string; code: 'runtime_worker_failed' };
+};
+
+/** A domain observer may opt into the global fence for an invariant violation. */
+export class RuntimeInvariantError extends Error {}
+
+function sqlitePrimaryError(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return;
+  const sqlite = error as { code?: unknown; errcode?: unknown };
+  if (sqlite.code === 'ERR_SQLITE_ERROR' && typeof sqlite.errcode === 'number') return sqlite.errcode & 0xff;
+}
+
+const readyBatchSize = 32;
+const maxWorkerBackoffMs = 60_000;
+
 export class Runtime {
+  private phase: Exclude<RuntimeHealth['state'], 'degraded'> = 'starting';
+  private readonly degraded = new Map<string, RuntimeHealth['degraded'][number]>();
+  private fatal?: RuntimeHealth['fatal'];
+
+  health(): RuntimeHealth {
+    const degraded = [...this.degraded.values()].map(worker => ({ ...worker }));
+    return { state: this.phase === 'ready' && degraded.length ? 'degraded' : this.phase, degraded,
+      ...(this.fatal ? { fatal: { ...this.fatal } } : {}) };
+  }
+
   constructor(
     private readonly governance: Governance,
     private readonly planner: Planner,
@@ -295,33 +324,77 @@ export class Runtime {
     return true;
   }
 
-  async run(signal: AbortSignal, observeSources: ((signal: AbortSignal) => Promise<boolean>)[] = []): Promise<void> {
+  async run(signal: AbortSignal, observeSources: RuntimeObserver[] = [], onFatal?: () => void): Promise<void> {
+    if (this.phase !== 'starting') throw new RuntimeInvariantError('runtime_already_started');
     const failure = new AbortController();
     const stopping = AbortSignal.any([signal, failure.signal]);
-    const worker = async (step: () => Promise<boolean>) => {
+    this.phase = stopping.aborted ? 'stopping' : 'ready';
+    const listener = addAbortListener(stopping, () => { if (!this.fatal) this.phase = 'stopping'; });
+    const worker = async (id: string, step: () => Promise<boolean>, isolate = false) => {
+      let readyBatch = 0, failures = 0;
       try {
         while (!stopping.aborted) {
-          if (!await step()) await delay(250, undefined, { signal: stopping });
+          let ready: boolean;
+          try {
+            ready = await step();
+          } catch (error) {
+            if (stopping.aborted) return; // Shutdown is not another observer error.
+            const sqlite = sqlitePrimaryError(error);
+            const transientStoreContention = sqlite === 5 || sqlite === 6; // SQLITE_BUSY / SQLITE_LOCKED
+            const corruptStore = sqlite === 11 || sqlite === 26; // SQLITE_CORRUPT / SQLITE_NOTADB
+            if (error instanceof RuntimeInvariantError || corruptStore || (!isolate && !transientStoreContention)) {
+              this.fatal = { worker: id, code: 'runtime_worker_failed' };
+              this.phase = 'fatal'; // Fence before notifying or waiting for any other worker.
+              failure.abort();
+              onFatal?.();
+              return;
+            }
+            failures++;
+            readyBatch = 0;
+            const retryMs = Math.min(maxWorkerBackoffMs, 1_000 * 2 ** Math.min(6, failures - 1));
+            this.degraded.set(id, { worker: id, failures, retryAt: Date.now() + retryMs, code: 'observer_failed' });
+            await delay(retryMs, undefined, { signal: stopping });
+            continue;
+          }
+          if (failures > 0) { failures = 0; this.degraded.delete(id); }
+          if (!ready) {
+            readyBatch = 0;
+            await delay(250, undefined, { signal: stopping });
+          } else if (++readyBatch >= readyBatchSize) {
+            readyBatch = 0;
+            await yieldTurn(undefined, { signal: stopping });
+          }
         }
       } catch (error) {
-        if (stopping.aborted && (error as Error).name === 'AbortError') return;
-        failure.abort();
-        throw error;
+        if (!stopping.aborted) {
+          this.fatal = { worker: id, code: 'runtime_worker_failed' };
+          this.phase = 'fatal';
+          failure.abort();
+          onFatal?.();
+        } else if ((error as Error).name !== 'AbortError') {
+          throw new RuntimeInvariantError('runtime_worker_failed');
+        }
       }
     };
-    const results = await Promise.allSettled([
-      worker(async () => {
-        const brief = this.governance.produceDueBrief();
-        const attention = this.governance.produceDueAttention();
-        const secretary = this.governance.produceDueSecretary();
-        return brief || attention || secretary || await this.plan(stopping);
-      }),
-      worker(() => this.plan(stopping)),
-      ...Array.from({ length: this.executionWorkers }, () => worker(() => this.execute(stopping))),
-      worker(() => this.verify()), worker(() => this.reconcilePublication()),
-      worker(() => this.reconcileDeployment()),
-      ...observeSources.map(observe => worker(() => observe(stopping))),
-    ]);
-    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    try {
+      await Promise.allSettled([
+        worker('owner-briefing', async () => {
+          const brief = this.governance.produceDueBrief();
+          const attention = this.governance.produceDueAttention();
+          const secretary = this.governance.produceDueSecretary();
+          return brief || attention || secretary || await this.plan(stopping);
+        }),
+        worker('planning', () => this.plan(stopping)),
+        ...Array.from({ length: this.executionWorkers }, (_, slot) => worker('execution-' + (slot + 1), () => this.execute(stopping))),
+        worker('verification', () => this.verify()),
+        worker('publication-reconciliation', () => this.reconcilePublication()),
+        worker('deployment-reconciliation', () => this.reconcileDeployment()),
+        ...observeSources.map(source => worker(source.id, () => source.step(stopping), true)),
+      ]);
+      if (this.fatal) throw new RuntimeInvariantError(this.fatal.code);
+    } finally {
+      listener[Symbol.dispose]();
+      if (!this.fatal) this.phase = 'stopped';
+    }
   }
 }
