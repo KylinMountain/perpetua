@@ -1588,7 +1588,7 @@ test('a committed direct draft survives a crash before the secretary receipt wit
   assert.equal(run.command('ActivateCharter', { purpose: 'Draft receipt recovery', reportIntervalMs: 60000 }).verdict, 'allow');
   run.storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','wechat','operations')").run();
   const args = ['collect', 'https://example.com/article', '--write', '--title', 'Fixture draft'];
-  const message = { id: 'owner-draft-replay', origin: 'owner', text: '请写这篇', texts: ['请写这篇'] };
+  const message = { id: 'owner-draft-replay', origin: 'owner', text: '请写这篇', texts: ['请写这篇'], messageIds: ['owner-draft-replay'] };
   const secretary = (storage, kernel, operations) => {
     const instance = new SecretaryAgent(storage.db, kernel, 'owner', { workspace: run.root, operations, now: run.config.now });
     instance.toolMessage = message;
@@ -1603,7 +1603,7 @@ test('a committed direct draft survives a crash before the secretary receipt wit
   const rows = run.storage.db.prepare('SELECT draft_id, operation_id FROM operations_owner_briefs').all();
   assert.equal(rows.length, 1);
   const { draft_id: draftId, operation_id: operationId } = rows[0];
-  assert.match(operationId, /^secretary-[a-f0-9]+$/);
+  assert.match(operationId, /^secretary-intake-[a-f0-9]+$/);
   assert.equal(run.storage.db.prepare('SELECT state FROM secretary_tool_receipts WHERE operation_id=?').get(operationId).state, 'started');
   // A replay is a receipt lookup, not authorization to reactivate the project.
   run.storage.db.prepare("UPDATE projects SET state='paused' WHERE owner_id='owner' AND id='wechat'").run();
@@ -1614,7 +1614,7 @@ test('a committed direct draft survives a crash before the secretary receipt wit
   const kernel = new Governance(reopened, { now: run.config.now });
   const operations = new Operations(reopened.db, kernel, 'owner', run.config);
   const resumed = secretary(reopened, kernel, operations);
-  const result = await resumed.invokeTool(args, []);
+  const result = await resumed.invokeTool(['collect', 'https://example.com/article', '--write', '--title', 'Rephrased fixture draft'], []);
   assert.equal(result.ok, true);
   assert.ok(result.output.endsWith('稿件 id=' + draftId));
   assert.deepEqual(await resumed.invokeTool(args, []), result);
