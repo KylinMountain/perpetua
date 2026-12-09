@@ -392,6 +392,7 @@ function refresh() {
           : loadEndpoint(key, path, collection, inboxTask, session)));
       if (session !== generation) return;
       const errors = [];
+      articleLifecycleRevision++;
       results.forEach((result, i) => {
         const [key, label] = endpoints[i];
         if (result.status === 'fulfilled') snapshot[key] = result.value;
@@ -484,6 +485,7 @@ function render() {
   if (page === 'lab') renderLab(ideas ?? []);
   count('topics', (snapshot.topicRounds?.rounds ?? []).filter(round => round.state === 'open').length || null);
   if (page === 'article') renderArticle(selectRoute().draftId);
+  else articleLifecycle = null;
   if (page === 'topics') renderTopics(selectRoute().topicReportId);
   if (page === 'project') renderProject(selectRoute().projectId);
   if (page === 'tickets') renderTicket(selectRoute().ticketKey);
@@ -1423,7 +1425,10 @@ function topicStatus(report) {
   if (report.state === 'expired') return ['过期', 'expired'];
   const draft = (snapshot.operations?.drafts ?? []).find(item => item.reportId === report.reportId && (!report.chosenOptionId || item.optionId === report.chosenOptionId));
   if (!draft) return [report.state === 'answered' ? '已选' : '只是汇报', 'answered'];
-  const progress = articleProgress(articleFacts(draft.directiveId), draft.state === 'written');
+  const facts = articleFacts(draft.directiveId);
+  const cancellation = articleCancellation(facts);
+  if (cancellation) return [cancellation, 'answered'];
+  const progress = articleProgress(facts, draft.state === 'written');
   return progress.stuck ? ['卡在' + articleSteps[progress.at], 'stuck'] : progress.at >= 7 ? ['已发表', 'answered'] : [articleSteps[progress.at] + '中', 'answered'];
 }
 // The round's summary is the only record of the readings left out; each is "name（reason）" separated by "；".
@@ -1499,14 +1504,17 @@ function renderTopics(reportId) {
     if (draft) {
       // The chosen topic carries its article's progress, and the whole strip opens the article.
       const facts = articleFacts(draft.directiveId), progress = articleProgress(facts, draft.state === 'written');
-      const strip = node('a', undefined, 'topic-draft' + (progress.stuck ? ' stuck' : ''));
+      const cancellation = articleCancellation(facts);
+      const strip = node('a', undefined, 'topic-draft' + (!cancellation && progress.stuck ? ' stuck' : ''));
       strip.href = '#/article/' + encodeURIComponent(draft.directiveId);
       const bar = node('span', undefined, 'draft-steps');
       articleSteps.forEach((step, at) => bar.append(node('i', '', at < progress.at ? 'done' : at === progress.at ? 'current' : '')));
       const where = progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : progress.at >= 7 ? '已发表' : articleSteps[progress.at] + '中';
       const top = node('span', undefined, 'topic-draft-top');
       top.append(node('strong', facts.title), node('span', '看稿 →'));
-      strip.append(top, bar, node('small', where));
+      strip.append(top);
+      if (!cancellation) strip.append(bar);
+      strip.append(node('small', cancellation || where));
       card.append(strip);
     } else if (picked) {
       card.append(node('small', '已选，还没开始写。', 'muted'));
@@ -1540,6 +1548,7 @@ const reviewCriteria = { factual_support: '事实有据', scope: '不越出选�
 const reviewVerdicts = { pass: ['通过', 'pass'], revise: ['要改', 'revise'], unknown: ['没有结论', 'unknown'] };
 const articleCache = new Map();
 let articleMode = 'read', articleShown = null, articleQuote = '';
+let articleLifecycle = null, articleLifecycleRevision = 0;
 
 function cancelledDraft(draft, job) {
   return draft?.status === 'cancelled' || job?.cancellationState === 'cancelled' || job?.reason === 'cancelled';
@@ -1547,6 +1556,10 @@ function cancelledDraft(draft, job) {
 
 function draftExitPending(job) {
   return ['draining', 'unknown'].includes(job?.cancellationState) || job?.reason === 'cancellation_pending';
+}
+
+function articleCancellation({draft, job}) {
+  return cancelledDraft(draft, job) ? '已取消' : draftExitPending(job) ? '取消中 · 等待确认已停止' : '';
 }
 
 function articleFacts(draftId) {
@@ -1617,6 +1630,27 @@ function loadArticle(draftId, version, retry = false) {
   return entry;
 }
 
+// The dashboard is a bounded recent view. Only an authenticated per-ID response can enable article actions.
+function loadArticleLifecycle(draftId) {
+  if (articleLifecycle?.draftId === draftId && articleLifecycle.revision === articleLifecycleRevision
+    && articleLifecycle.session === generation) return articleLifecycle;
+  const entry = { draftId, revision: articleLifecycleRevision, session: generation, data: null, error: false };
+  articleLifecycle = entry;
+  request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/lifecycle')
+    .then(data => { if (data.draft?.directiveId === draftId) entry.data = data; else entry.error = true; })
+    .catch(() => { entry.error = true; })
+    .finally(() => {
+      if (articleLifecycle === entry && entry.session === generation && selectRoute().draftId === draftId) render();
+    });
+  return entry;
+}
+
+function activeArticleLifecycle(draftId) {
+  return articleLifecycle?.draftId === draftId && articleLifecycle.session === generation
+    && articleLifecycle.revision === articleLifecycleRevision && articleLifecycle.data && !articleCancellation(articleLifecycle.data)
+    ? articleLifecycle.data : null;
+}
+
 const articlePrefix = title => '关于稿件《' + title + '》：';
 function confirmArticlePublication(draftId, title) {
   approve('确认《' + title + '》已在公众号公开发表，并将工单移到 Done？', async () => {
@@ -1627,7 +1661,10 @@ function confirmArticlePublication(draftId, title) {
 }
 
 function renderArticle(draftId) {
-  const facts = articleFacts(draftId), { draft, job, review, title } = facts;
+  const lifecycle = loadArticleLifecycle(draftId);
+  const summary = articleFacts(draftId);
+  const facts = lifecycle.data ? { ...lifecycle.data, title: lifecycle.data.draft.detail || lifecycle.data.job?.title || '稿件' } : summary;
+  const { draft, job, review, title } = facts;
   const version = [draft?.state, draft?.finishedAt, job?.stage, job?.state, job?.revision, review?.reviewId].join('|');
   const loaded = loadArticle(draftId, version, articleShown?.draftId !== draftId), data = loaded.data;
   byId('article-title').textContent = title;
@@ -1646,9 +1683,11 @@ function renderArticle(draftId) {
   if (job?.actualRuntime) fact('工具', agents[job.actualRuntime] ?? job.actualRuntime);
   fact('更新', draft?.finishedAt ? date(draft.finishedAt) : '');
 
-  const cancellation = cancelledDraft(draft, job) ? '已取消' : draftExitPending(job) ? '取消中 · 等待确认已停止' : '';
+  const cancellation = articleCancellation(facts);
+  const unavailable = !lifecycle.data;
+  const status = unavailable ? (lifecycle.error ? '未能核实稿件状态' : '正在核实稿件状态…') : cancellation;
   const progress = articleProgress(facts, Boolean(data?.layout));
-  byId('article-pipeline').replaceChildren(...(cancellation ? [node('li', cancellation, 'muted')] : articleSteps.map((step, index) => {
+  byId('article-pipeline').replaceChildren(...(status ? [node('li', status, 'muted')] : articleSteps.map((step, index) => {
     const item = node('li', undefined, index < progress.at ? 'done' : index === progress.at ? (progress.stuck ? 'current stuck' : 'current') : '');
     item.append(node('i'), node('span', step));
     if (index === progress.at && progress.stuck) item.append(node('small', progress.stuck));
@@ -1656,9 +1695,9 @@ function renderArticle(draftId) {
   })));
   const publicationAction = byId('article-publication-action');
   publicationAction.replaceChildren();
-  if (!cancellation && draft?.canConfirmPublication) {
+  if (!status && draft?.canConfirmPublication) {
     publicationAction.append(button('确认已发表', () => confirmArticlePublication(draftId, title), 'secondary small'));
-  } else if (draft?.publicationConfirmedAt && !facts.publication?.publicArticle) {
+  } else if (!status && draft?.publicationConfirmedAt && !facts.publication?.publicArticle) {
     publicationAction.append(node('p', '你已确认发表 · 待关联文章 ID 以统计阅读数据', 'muted'));
   }
 
@@ -1681,8 +1720,10 @@ function renderArticle(draftId) {
   textBox.hidden = articleMode !== 'read';
   phone.hidden = articleMode !== 'layout';
 
-  renderArticleReview(facts, cancellation);
-  renderArticleTalk(facts, progress, cancellation);
+  renderArticleReview(facts, status);
+  byId('article-form').hidden = Boolean(status);
+  if (status) byId('article-quote').hidden = true;
+  renderArticleTalk(facts, progress, status);
 }
 
 function renderArticleReview({ job, review }, cancellation) {
@@ -1767,7 +1808,7 @@ byId('article-quoted').querySelector('button').onclick = () => { articleQuote = 
 byId('article-text').addEventListener('mouseup', () => {
   const selection = getSelection(), words = selection?.toString().trim() ?? '';
   const quote = byId('article-quote');
-  if (words.length < 2 || words.length > 800 || !byId('article-text').contains(selection.anchorNode)) { quote.hidden = true; return; }
+  if (!activeArticleLifecycle(selectRoute().draftId) || words.length < 2 || words.length > 800 || !byId('article-text').contains(selection.anchorNode)) { quote.hidden = true; return; }
   const box = selection.getRangeAt(0).getBoundingClientRect();
   quote.style.left = Math.max(12, box.left + box.width / 2 - 44) + 'px';
   quote.style.top = Math.max(12, box.top - 42) + 'px';
@@ -3699,7 +3740,9 @@ bindForm('secretary-form', async (form, session) => {
 bindForm('article-form', async (form, session) => {
   const say = byId('article-say').value.trim();
   if (!say && !articleQuote) return;
-  const { title } = articleFacts(selectRoute().draftId);
+  const lifecycle = activeArticleLifecycle(selectRoute().draftId);
+  if (!lifecycle) return;
+  const title = lifecycle.draft.detail || lifecycle.job?.title || '稿件';
   const text = articlePrefix(title) + (articleQuote ? '「' + articleQuote + '」' : '') + say;
   const messageId = stableRequestId(form, { text }, 'message');
   const result = await post('/v1/secretary/messages', { text, messageId });
@@ -4106,6 +4149,7 @@ byId('approval').addEventListener('close', async event => {
 byId('disconnect').onclick = () => {
   generation++;
   token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; failed = false;
+  articleLifecycle = null; articleCache.clear(); articleShown = null; articleQuote = '';
   workspaceFormSnapshot=undefined;
   teamProfileId = undefined; teamRenderKey = undefined; labDetail = undefined; labDetailTask = undefined;
   labDetailKey = undefined; labRequestedId = undefined; labCapture = undefined; employeeMemoryKey = undefined; employeeMemories.clear(); employeeMemoryRequests.clear(); projectDeliveries.clear();

@@ -455,6 +455,12 @@ export class Operations {
       this.updateJob(job,'blocked',inFlight ? 'cancellation_pending' : 'cancelled');
       this.db.prepare("UPDATE operations_publications SET state='held',detail=? WHERE owner_id=? AND draft_id=? AND state IN ('waiting','failed')")
         .run(note ?? '老板取消本篇文章',this.ownerId,draftId);
+      this.db.prepare(`UPDATE department_reports AS r SET superseded_at=? WHERE r.owner_id=?
+        AND r.superseded_at IS NULL AND r.department='operations' AND json_extract(r.body,'$.kind')='decision'
+        AND EXISTS (SELECT 1 FROM operations_publications p WHERE p.owner_id=r.owner_id
+          AND p.project_id=r.project_id AND p.report_id=r.report_id AND p.draft_id=?)
+        AND NOT EXISTS (SELECT 1 FROM project_directives q WHERE q.owner_id=r.owner_id AND q.source_report_id=r.report_id)`)
+        .run(this.now(),this.ownerId,draftId);
       this.cancelPreparedDraftSessions(draftId, note ?? 'Owner cancelled this draft before launch');
     });
     this.activeDrafts.get(draftId)?.abort(new Error('老板取消本篇文章'));
@@ -1158,17 +1164,45 @@ export class Operations {
         uploaded_revision AS uploadedRevision,replaced_revision AS replacedRevision,
         created_at AS createdAt,finished_at AS finishedAt,detail FROM operations_publications WHERE owner_id=?
         ORDER BY created_at DESC,rowid DESC LIMIT 20`).all(this.ownerId).map(row => {
-          const publicArticle = this.followup.publication(String(row.draftId));
-          const phase = publicArticle?.evidenceAssurance || this.publicationConfirmation(String(row.draftId)) ? 'public_published' : row.state === 'published' ? 'draft_uploaded'
-            : row.detail === 'waiting_review' ? 'waiting_review' : row.detail === 'revising' ? 'revising' : row.state === 'publishing' ? 'uploading_draft'
-              : row.state === 'waiting' ? 'awaiting_upload_approval' : String(row.state);
-          return { ...row, phase, publicArticle,...this.channelActor('upload',String(row.draftId)) };
+          const draftId = String(row.draftId);
+          return { ...row, ...this.draftPublicationView(draftId, row), ...this.channelActor('upload',draftId) };
         }),
     };
   }
 
+  private draftPublicationView(draftId: string, row: { state?: unknown; detail?: unknown }) {
+    const publicArticle = this.followup.publication(draftId);
+    const phase = publicArticle?.evidenceAssurance || this.publicationConfirmation(draftId) ? 'public_published' : row.state === 'published' ? 'draft_uploaded'
+      : row.detail === 'waiting_review' ? 'waiting_review' : row.detail === 'revising' ? 'revising' : row.state === 'publishing' ? 'uploading_draft'
+        : row.state === 'waiting' ? 'awaiting_upload_approval' : String(row.state);
+    return { phase, publicArticle };
+  }
+
+  /** Authoritative state of one owned draft, even if it has no manuscript or fell off the dashboard. */
+  draftLifecycle(draftId: string) {
+    const draft = this.queryDrafts(1, draftId)[0];
+    if (!draft) return;
+    const job = this.db.prepare(`SELECT j.stage,j.state,j.reason,j.title,j.revision,
+        a.cancellation_state AS cancellationState,a.author_employee_id AS leadEmployeeId,
+        CASE WHEN j.stage='write' THEN a.writer_runtime ELSE
+          (SELECT r.agent FROM content_reviews r WHERE r.owner_id=j.owner_id AND r.draft_id=j.draft_id
+            AND r.state IN ('running','passed','rejected') ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) END AS actualRuntime
+      FROM operations_draft_jobs j LEFT JOIN operations_draft_assignments a ON a.owner_id=j.owner_id AND a.draft_id=j.draft_id
+      WHERE j.owner_id=? AND j.draft_id=?`).get(this.ownerId,draftId);
+    const publication = this.db.prepare('SELECT state,detail FROM operations_publications WHERE owner_id=? AND draft_id=?').get(this.ownerId,draftId);
+    const review = this.db.prepare(`SELECT review_id AS reviewId,state,agent,finished_at AS finishedAt,
+        reviewer_employee_id AS reviewerEmployeeId,result_json
+      FROM content_reviews WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
+    const { result_json, ...reviewSummary } = review ?? {};
+    return { draft, job: job ? { ...job, ticketKey: draft.ticketKey } : null,
+      publication: publication ? this.draftPublicationView(draftId, publication) : null,
+      review: review ? { ...reviewSummary, result: result_json ? JSON.parse(String(result_json)) : null } : null };
+  }
+
   /** Recent drafts, each with the Multica status the 老板 sees and the step it is on. */
-  drafts(limit = 20): DraftSummary[] {
+  drafts(limit = 20): DraftSummary[] { return this.queryDrafts(limit); }
+
+  private queryDrafts(limit: number, draftId?: string): DraftSummary[] {
     // A draft row is stored as failed/pending until its writer starts; its job is what says whether it has failed.
     return this.db.prepare(`SELECT d.project_id AS projectId,d.directive_id AS directiveId,d.report_id AS reportId,d.option_id AS optionId,
       CASE WHEN d.state='failed' AND j.stage='write' AND j.state IN ('pending','waiting','running') THEN 'queued' ELSE d.state END AS state,
@@ -1183,7 +1217,8 @@ export class Operations {
       LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
       LEFT JOIN operations_publications p ON p.owner_id=d.owner_id AND p.draft_id=d.directive_id
       LEFT JOIN operations_publication_confirmations c ON c.owner_id=d.owner_id AND c.draft_id=d.directive_id
-      WHERE d.owner_id=? ORDER BY d.started_at DESC LIMIT ?`).all(this.ownerId, limit)
+      WHERE d.owner_id=? ${draftId === undefined ? '' : 'AND d.directive_id=?'} ORDER BY d.started_at DESC LIMIT ?`)
+      .all(...(draftId === undefined ? [this.ownerId, limit] : [this.ownerId, draftId, limit]))
       .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, cancellation, publication, publicationDetail, publicArticle, canConfirmPublication, ...row }) => ({ ...row,
         canConfirmPublication: Boolean(canConfirmPublication && !publicArticle && row.publicationConfirmedAt === null),
         ...draftIssueStatus({ draftState: draftState as string | null, draftDetail: draftDetail as string | null, stage: stage as string | null,
