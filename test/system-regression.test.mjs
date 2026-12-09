@@ -5,6 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -296,10 +297,56 @@ test('#131: restart adopts an accepted independent ticket even when the model re
     }
   });
   await s.stop();
+  // Fault injection in the isolated test DB: the engineering write committed,
+  // but the coordinator died before acknowledging its started tool intent.
+  const db=new DatabaseSync(join(s.root,'data','employee.sqlite'));
+  try {
+    assert.equal(db.prepare(`UPDATE secretary_tool_receipts SET state='started',response=NULL,completed_at=NULL
+      WHERE message_id=? AND operation_id=?`).run('qa-b-restart',original[0].operationId).changes,1);
+  } finally { db.close(); }
   await s.start();
   await s.chat('qa-b-restart', independent);
   const after=await s.reply('qa-b-restart');
-  assert.deepEqual(after.domainCommands, original);
+  assert.equal(after.domainCommands.length,1);
+  assert.equal(after.domainCommands[0].commandAccepted,1);
+  for (const field of ['operationId','domainKind','domainRef','domainVersion','ticketKey']) {
+    assert.equal(after.domainCommands[0][field],original[0][field],field);
+  }
   assert.equal((await s.request('/v1/engineering?projectId=qa-eng')).deliveries.length, 1);
   assert.equal((await events()).filter(event => event === 'b-enter').length, 1);
+});
+
+
+test('#131: a separate Lab request must bind an exact existing idea named by the owner', { timeout: 40_000 }, async t => {
+  const s = await system(t);
+  await createProject(s, 'qa-lab', 'lab');
+  for (const role of ['secretary', 'lab']) await s.request('/v1/agents/assignments', { role, agent: 'claude' });
+  await s.chat('qa-idea-first', '/记想法 第一条，允许做新的独立研究');
+  await s.chat('qa-idea-guess', '/记想法 第二条，不允许助手猜测并自行开工');
+  const { ideas } = await s.request('/v1/lab');
+  const { id: first } = ideas.find(idea => JSON.stringify(idea).includes('第一条'));
+  const { id: guessed } = ideas.find(idea => JSON.stringify(idea).includes('第二条'));
+  await writeFile(s.trace, '');
+  await writeFile(s.trace + '.guess-idea', guessed);
+  const events = async () => (await readFile(s.trace, 'utf8')).trim().split('\n');
+  await s.chat('qa-a-lab', 'QA阻塞A：等我把另一件事补完。');
+  await s.poll('A is held before new Lab intake', async () => (await events()).includes('a-enter'));
+  try {
+    await s.chat('qa-lab-b', 'QA独立研究：想法 ' + first + '，请单开一轮研究，核对证据与局限。');
+    const accepted=await s.reply('qa-lab-b');
+    assert.equal(accepted.domainCommands.length, 1);
+    assert.equal(accepted.domainCommands[0].commandAccepted, 1);
+    assert.equal(accepted.domainCommands[0].domainKind, 'research');
+    await s.chat('qa-lab-c', 'QA猜测研究：就按刚才说的那个再研究一下。');
+    await s.poll('independent mailbox rejects guessed idea', async () => (await events()).includes('lab-guess-denied'));
+    assert.equal((await s.receipt('qa-a-lab')).replyState, 'queued');
+    assert.equal((await s.receipt('qa-lab-c')).replyState, 'queued');
+    assert.deepEqual((await s.receipt('qa-lab-c')).domainCommands, []);
+    assert.equal((await s.request('/v1/lab/ideas/'+first)).explorations.length, 1);
+    assert.deepEqual((await s.request('/v1/lab/ideas/'+guessed)).explorations, []);
+  } finally {
+    await writeFile(s.trace + '.release-a', 'release');
+  }
+  await s.reply('qa-a-lab');
+  await s.reply('qa-lab-c');
 });

@@ -54,6 +54,22 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
       await trace('c-answered');
       reply('接着 A 的回复继续。');
     }
+  } else if (prompt.includes('[老板说] QA独立研究') || prompt.includes('[老板说] QA猜测研究')) {
+    const spec=JSON.stringify({projectId:'qa-lab',expectedVersion:1,maxUnits:1,maxAttempts:1,
+      question:'QA研究是否能归档',criteria:'返回有来源的观察和局限'});
+    if (prompt.includes('[老板说] QA独立研究')) {
+      const idea=/\[老板说\] QA独立研究：想法 ([A-Za-z0-9_-]+)/.exec(prompt)?.[1];
+      if (!idea) throw new Error('Exact current idea ID is missing');
+      await tool('research',idea,'--spec',spec);
+      reply('独立研究已登记。');
+    } else if (prompt.includes('你在独立派单轮')) {
+      const guess=await readFile(process.env.QA_TRACE + '.guess-idea', 'utf8');
+      await tool('research',guess,'--spec',spec).then(() => { throw new Error('Started research on a guessed idea'); }, error => {
+        if (!error.stderr.includes('这一轮只接明确独立的新工单')) throw error;
+      });
+      await trace('lab-guess-denied');
+      reply('尚未确定你指的是哪条想法。');
+    } else reply('需要核对你指的是哪条想法。');
   } else if (prompt.includes('[老板说] QA浏览素材')) {
     await tool('materials');
     reply('这是素材库。');
