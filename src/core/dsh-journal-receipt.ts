@@ -20,6 +20,31 @@ type Frame = {
     stream?: Array<{ chunk?: { reason?: unknown } }> };
 };
 
+/** Find one standard Zstandard frame (RFC 8878 §3.1); libzstd still validates/decodes it.
+ * Never ask Node's one-shot decoder to consume a following, potentially torn append. */
+function endOfZstdFrame(bytes: Buffer, start: number): number {
+  if (start + 5 > bytes.length || bytes.readUInt32LE(start) !== 0xfd2fb528)
+    throw new Error('invalid DSH journal frame');
+  const descriptor = bytes[start + 4]!;
+  const singleSegment = (descriptor & 0x20) !== 0;
+  const contentSizeFlag = descriptor >>> 6;
+  const contentSizeBytes = contentSizeFlag ? 1 << contentSizeFlag : Number(singleSegment);
+  const dictionaryIdBytes = [0, 1, 2, 4][descriptor & 3]!;
+  let cursor = start + 5 + Number(!singleSegment) + dictionaryIdBytes + contentSizeBytes;
+  for (;;) {
+    if (cursor + 3 > bytes.length) throw new Error('incomplete DSH journal block');
+    const block = bytes.readUIntLE(cursor, 3);
+    const kind = (block >>> 1) & 3;
+    if (kind === 3) throw new Error('invalid DSH journal block');
+    cursor += 3 + (kind === 1 ? 1 : block >>> 3);
+    if (block & 1) {
+      cursor += (descriptor & 4) ? 4 : 0;
+      if (cursor > bytes.length) throw new Error('incomplete DSH journal frame');
+      return cursor;
+    }
+  }
+}
+
 function* frames(bytes: Buffer, compressed: boolean): Generator<Frame> {
   let text = '', decoded = 0, cursor = 0;
   const utf8 = new StringDecoder('utf8');
@@ -27,14 +52,9 @@ function* frames(bytes: Buffer, compressed: boolean): Generator<Frame> {
     let block: Buffer;
     if (!compressed) { block = bytes; cursor = bytes.length; }
     else {
-      // Node decompresses one Zstandard frame per call. DSH appends independent frames.
-      const options = { info: true, maxOutputLength: maxDecodedBytes - decoded };
-      const result = zstdDecompressSync(bytes.subarray(cursor), options) as unknown as {
-        engine: { bytesWritten: number }; buffer: Buffer;
-      };
-      if (result.engine.bytesWritten <= 0) throw new Error('invalid DSH journal frame');
-      cursor += result.engine.bytesWritten;
-      block = result.buffer;
+      const end = endOfZstdFrame(bytes, cursor);
+      block = zstdDecompressSync(bytes.subarray(cursor, end), { maxOutputLength: maxDecodedBytes - decoded });
+      cursor = end;
     }
     decoded += block.length;
     if (decoded >= maxDecodedBytes) throw new Error('DSH journal exceeds read limit');
