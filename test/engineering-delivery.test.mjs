@@ -472,12 +472,14 @@ test('two historical tickets edit the same path in separate worktrees; recovery 
   const workspaces = new Set();
   let release;
   const barrier = new Promise(resolve => { release = resolve; });
-  const timeout = setTimeout(release,4000);
+  // Both Git worktrees must be prepared on the runner. Keep a watchdog for a real concurrency
+  // regression, but don't treat slow Git setup as proof that dispatch was serialized.
+  const timeout = setTimeout(release,20_000);
   state.agent = async workspace => {
     workspaces.add(workspace);
     if (workspaces.size === 2) release();
     await barrier;
-    assert.equal(workspaces.size,2);
+    assert.equal(workspaces.size,2,'both independent workers should reach the agent barrier');
     await writeFile(join(workspace,'value.mjs'),'export default 1;');
     return '已修复';
   };

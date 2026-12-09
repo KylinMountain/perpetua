@@ -1,16 +1,6 @@
 name: Desktop P5
 'on':
-  # Compile and unit-test when the launcher or its daemon contract changes. Installer tests are tag-only.
-  pull_request:
-    paths:
-      - 'desktop/**'
-      - 'scripts/prepare-macos-daemon.mjs'
-      - 'scripts/smoke-macos-package.sh'
-      - 'src/core/entry.ts'
-      - 'web/owner/**'
-      - '.github/workflows/p5.yml'
-  workflow_dispatch:
-  # release.yml runs this before packaging, which also covers web and daemon changes skipped above.
+  # Called by the desktop PR checks and release. Installation is only exercised on version tags.
   workflow_call:
 permissions:
   contents: read
