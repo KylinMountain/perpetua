@@ -36,13 +36,17 @@ jobs:
               exit 1
             fi
           done
+  # The normal pull_request workflows already run these suites once. Tags must run them again.
   core:
+    if: github.ref_type == 'tag'
     needs: version
     uses: ./.github/workflows/p1.yml
   dsh:
+    if: github.ref_type == 'tag'
     needs: version
     uses: ./.github/workflows/p2.yml
   adapters:
+    if: github.ref_type == 'tag'
     needs: version
     uses: ./.github/workflows/p3.yml
   # Desktop P5 builds, mounts and smoke-tests the universal DMG, then uploads packages-macos-15.
@@ -50,7 +54,7 @@ jobs:
     needs: version
     uses: ./.github/workflows/p5.yml
   package:
-    needs: [core, dsh, adapters, desktop]
+    needs: desktop
     name: Package (${{ matrix.platform }})
     strategy:
       fail-fast: false
@@ -126,7 +130,7 @@ jobs:
           if-no-files-found: error
   release:
     if: github.ref_type == 'tag'
-    needs: assets
+    needs: [core, dsh, adapters, assets]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
