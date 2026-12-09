@@ -50,8 +50,13 @@ export function contentExecutionDirectory(registry: WorkspaceRegistry | undefine
 /** Preserve the actual files, including local media, rather than claiming that
  * a link or the reviewer's shortened HTML is a backup of the source material. */
 export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined, scope: MaterialScope,
-  directory: string, relativePath: string) {
+  directory: string, relativePath: string, selected?: readonly { path: string; digest: string }[]) {
   if (!registry) return [];
+  const expected = selected && new Map(selected.map(file => [file.path, file.digest]));
+  const parents = new Set<string>();
+  for (const path of expected?.keys() ?? []) {
+    for (let parent = dirname(path); parent !== '.'; parent = dirname(parent)) parents.add(parent);
+  }
   const root = await realpath(directory), manifest: Array<{ name: string; artifactRef: string; digest: string; bytes: number }> = [];
   const saved = new Map(registry.artifacts({ taskRef: scope.taskRef }).map(item => [item.operationId, item]));
   let bytes = 0;
@@ -61,6 +66,7 @@ export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined
       // Hidden directories hold tool state (a browser profile for screenshots, caches, virtualenvs), not material.
       if (entry.name === 'node_modules' || (entry.name.startsWith('.') && entry.isDirectory())) continue;
       const name = local ? local + '/' + entry.name : entry.name, path = join(root, name);
+      if (expected && !expected.has(name) && !parents.has(name)) continue;
       if (entry.isSymbolicLink()) throw new ContentSessionBlocked('draft_material_symlink');
       if (entry.isDirectory()) { await walk(name, depth + 1); continue; }
       if (!entry.isFile()) throw new ContentSessionBlocked('draft_material_not_regular');
@@ -69,6 +75,7 @@ export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined
       bytes += metadata.size;
       if (manifest.length >= 512 || bytes > 64 * 1024 * 1024) throw new ContentSessionBlocked('draft_material_size_limit');
       const content = await readFile(path), sourceDigest = createHash('sha256').update(content).digest('hex');
+      if (expected && expected.get(name) !== sourceDigest) throw new ContentSessionBlocked('saved_draft_material_changed');
       const operationId = scope.operationId + ':file:' + contentDigest(name).slice(0, 24), previous = saved.get(operationId);
       if (previous && (!previous.available || previous.digest !== sourceDigest)) throw new ContentSessionBlocked('saved_draft_material_changed');
       const artifact = previous ?? registry.saveArtifact({ ...scope, operationId, storage:'registry',
@@ -79,6 +86,7 @@ export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined
     }
   };
   await walk('', 0);
+  if (expected && manifest.length !== expected.size) throw new ContentSessionBlocked('saved_draft_material_changed');
   preserveContentMaterial(registry, scope, relativePath + '/file-manifest.json', { kind: 'saved_files', files: manifest }, 'file-manifest', { storage:'registry' });
   return manifest;
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -768,8 +768,10 @@ test('a written draft whose layout references a missing image stays written and 
   broken.choose((await broken.operations.topicRound('wechat')).report.reportId, 'topic-1');
   assert.equal(await broken.operations.writeChosenDrafts(), true);
   const report = broken.kernel.departmentReports('owner', 0).at(-1);
-  assert.deepEqual([report.kind, report.decision], ['blocked', undefined]);
-  assert.match(report.summary, /无法冻结稿件.*不存在/);
+  assert.equal(report.kind, 'decision');
+  assert.deepEqual(report.decision.options.map(option => option.id), ['revise', 'hold']);
+  assert.match(report.summary, /审完了.*排版文件或引用图片不存在/);
+  assert.equal(broken.storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n, 0);
   assert.equal(broken.operations.overview().drafts[0].state, 'written');
 });
 
@@ -2167,9 +2169,8 @@ test('finished engineering work becomes one named editorial draft with frozen so
   assert.equal(await operations.writeChosenDrafts(),false);
 });
 
-test('formatted HTML with large inline images can still be frozen for review', async t => {
+test('formatted HTML is never part of the frozen editorial package even with large inline images', async t => {
   const { freezeContent } = await import('../dist/core/content-review.js');
-  const { createHash } = await import('node:crypto');
   const dir = await mkdtemp(join(tmpdir(), 'perpetua-freeze-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const image = Buffer.alloc(300 * 1024, 7).toString('base64');
@@ -2177,11 +2178,11 @@ test('formatted HTML with large inline images can still be frozen for review', a
   await writeFile(join(dir, 'final.md'), '# 标题\n\n正文');
   await writeFile(join(dir, 'final.wx.html'), html);
   const frozen = await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] });
-  assert.equal(frozen.html.digest, createHash('sha256').update(html).digest('hex'), 'the digest still binds the whole file');
-  assert.equal(frozen.html.size, Buffer.byteLength(html));
-  assert.equal(frozen.html.text, undefined, 'the formatted HTML is referenced, never copied into the prompt');
-  assert.equal(frozen.html.absolutePath, join(frozen.access.root, 'final.wx.html'));
-  // Neither a long draft nor a large HTML file is refused for its byte count; both are referenced by path.
+  assert.equal(frozen.html, null);
+  assert.equal(frozen.uploadDigest, null);
+  await rm(join(dir, 'final.wx.html'));
+  assert.equal((await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] })).packageDigest, frozen.packageDigest);
+  // Neither the rendering nor a long real Markdown article prevents a frozen reference.
   await writeFile(join(dir, 'final.md'), 'x'.repeat(300 * 1024));
   assert.equal((await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] })).markdown.size, 300 * 1024);
   await writeFile(join(dir, 'final.md'), 'x'.repeat(2 * 1024 * 1024 + 1));
@@ -2769,6 +2770,40 @@ for (const phase of ['write', 'review']) {
     assert.equal(await readFile(join(directory, 'final.md'), 'utf8'), '# Retained local draft');
   });
 }
+
+test('an explicit independent review keeps the Markdown version when generated layout or previews change', async t => {
+  let seen = 0, folder;
+  const run = await setup(t, { workspaceRegistry: true,
+    runReviewer: async (agent, prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'editorial-render-scope-' + ++seen);
+      const frozen = reviewPackage(prompt);
+      assert.equal(Object.hasOwn(frozen, 'html'), false);
+      if (folder) await writeFile(join(folder, 'final.wx.html'), '<img src="shots/missing-rendered-preview.png">');
+      return reviewResult(frozen);
+    },
+  });
+  assert.equal(run.command('ActivateCharter',{purpose:'Review the existing Markdown, not the rendered layout',reportIntervalMs:60000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const { draftId } = run.operations.startDraftFromLinks({ projectId:'wechat', urls:['https://example.com/source'] });
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  folder = run.operations.overview().drafts[0].directory;
+  const original = run.storage.db.prepare('SELECT package_digest FROM content_reviews WHERE draft_id=? ORDER BY rowid DESC').get(draftId);
+  await mkdir(join(folder, 'shots'), { recursive:true });
+  const oversized = join(folder, 'shots', 'large-unrelated-preview.png');
+  await writeFile(oversized, 'preview');
+  await truncate(oversized, 65 * 1024 * 1024);
+  const result = await run.operations.requestReview({ draftId, expectedPackageDigest: original.package_digest });
+  assert.equal(result.status, 'queued');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const review = run.storage.db.prepare('SELECT state,package_digest,upload_digest FROM content_reviews WHERE review_id=?').get(result.reviewId);
+  assert.deepEqual({ ...review }, { state:'passed', package_digest:original.package_digest, upload_digest:null });
+  assert.equal(seen, 2);
+  const artifacts = run.config.workspaces.artifacts({ taskRef:'draft:' + draftId })
+    .filter(item => item.relativePath.includes('/reviews/' + result.reviewId + '/files/'));
+  assert.ok(artifacts.some(item => item.relativePath.endsWith('/final.md')));
+  assert.ok(artifacts.some(item => item.relativePath.includes('/sources/')));
+  assert.ok(artifacts.every(item => !/final[.]wx[.]html|[/]shots[/]/.test(item.relativePath)));
+});
 
 test('a late exact DSH review is recorded after the local wait failed, without a new call or upload', async t => {
   for (const changed of [false, true]) await t.test(changed ? 'different draft is not adopted' : 'exact report is adopted once', async t => {

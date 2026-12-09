@@ -3,7 +3,6 @@ import { createReadStream } from 'node:fs';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { z } from 'zod';
-import { draftDigest } from './wechat-publish.js';
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -98,8 +97,8 @@ const identity = (file: ReferencedFile) => ({ path: file.path, absolutePath: fil
 const withoutReadState = (file: ReferencedFile): ReferencedFile =>
   ({ path: file.path, absolutePath: file.absolutePath, digest: file.digest, size: file.size, mtimeMs: file.mtimeMs });
 
-// The reviewer gets a reference list, not a copy: every referenced file is read from disk on demand. Only the
-// draft itself must be present for a review to start; the total package size never decides whether it can run.
+// The review identity covers Markdown and source snapshots only. The renderer's output and
+// upload digest belong to the separately approved publication handoff, never this snapshot.
 export async function freezeContent(directory: string, title: string, topic: FrozenContent['topic']): Promise<FrozenContent> {
   const root = await realpath(directory);
   const markdown = await reference(root, 'final.md');
@@ -128,11 +127,6 @@ export async function freezeContent(directory: string, title: string, topic: Fro
   await walk('sources', 0);
   const sources: FrozenSource[] = [];
   for (const [index, path] of files.entries()) sources.push({ id: 'source-' + (index + 1), ...await reference(root, path) });
-  const hasHtml = await lstat(join(root, 'final.wx.html')).catch(error => {
-    if (error.code === 'ENOENT') return undefined;
-    throw error;
-  });
-  const html = hasHtml ? await reference(root, 'final.wx.html') : null;
   const access = { root, mode: 'read_only' as const,
     instruction: '按绝对路径读取；不写入、不移动、不删除；' + root + ' 之外不属于本次材料。' };
   // mtime is evidence, not identity: touching a file without changing its bytes is not a new draft version.
@@ -140,10 +134,10 @@ export async function freezeContent(directory: string, title: string, topic: Fro
   const body = { version: 2 as const, title,
     topic: { title: topic.title, angle: topic.angle, urls: [...topic.urls] },
     standards: contentStandards, standardsDigest: digest(JSON.stringify(contentStandards)), access,
-    markdown: identity(markdown), html: html && identity(html),
+    markdown: identity(markdown), html: null,
     sources: sources.map(source => ({ id: source.id, hasText: source.hasText, ...identity(source) })),
-    uploadDigest: html ? await draftDigest(directory, title) : null };
-  const frozen = { ...body, markdown: withoutReadState(markdown), html: html && withoutReadState(html),
+    uploadDigest: null };
+  const frozen = { ...body, markdown: withoutReadState(markdown),
     sources: sources.map(source => ({ id: source.id, hasText: source.hasText, ...withoutReadState(source) })) };
   return { ...frozen, packageDigest: digest(JSON.stringify(body)) };
 }
@@ -195,6 +189,7 @@ export async function verifyFrozenContent(frozen: FrozenContent): Promise<Review
     }
   };
   await check(frozen.markdown);
+  // Older persisted snapshots included HTML; keep verifying that historical scope exactly.
   if (frozen.html) await check(frozen.html);
   for (const source of frozen.sources) await check(source);
   return problems;

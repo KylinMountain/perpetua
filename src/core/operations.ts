@@ -2218,7 +2218,7 @@ export class Operations {
         authorEmployeeId: assignment.author_employee_id, package: frozen };
       const cwd = contentExecutionDirectory(this.config.workspaces, scope, relativePath, material, 'review')
         ?? await mkdtemp(join(tmpdir(), 'perpetua-review-'));
-      await preserveDraftFiles(this.config.workspaces, scope, job.directory, relativePath);
+      await preserveDraftFiles(this.config.workspaces, scope, job.directory, relativePath, [frozen.markdown, ...frozen.sources]);
       preserveContentMaterial(this.config.workspaces, scope, relativePath + '/frozen-package.json', frozen, 'frozen-package',
         { sourceDigest: frozen.packageDigest, storage:'registry' });
       const prompt = contentReviewPrompt(frozen, { reviewer: reviewerSnapshot, authorEmployeeId: assignment.author_employee_id, executionContext }, this.config.skillFor?.('operations.reviewer'));
@@ -2313,10 +2313,10 @@ export class Operations {
     return this.finalizeReview(job, frozen, reviewId, result);
   }
 
-  private finalizeReview(job: DraftJob, frozen: FrozenContent, reviewId: string, result: ContentReview): boolean {
+  private async finalizeReview(job: DraftJob, frozen: FrozenContent, reviewId: string, result: ContentReview): Promise<boolean> {
     if (!this.draftEligible(job)) return this.suspend(job, 'review_finalization');
     try {
-      return this.offerDraft(job, frozen, reviewId);
+      return await this.offerDraft(job, frozen, reviewId);
     } catch (error) {
       this.updateJob(job, 'waiting', 'review_finalization', this.now() + 60_000);
       console.error('Could not finalize WeChat content review:', (error as Error).message);
@@ -2330,7 +2330,7 @@ export class Operations {
     try { frozen = await freezeContent(job.directory, job.title ?? topic.title, topic); }
     catch (error) { return this.block(job, '改好的稿件无法冻结给你确认：' + String((error as Error).message ?? error).slice(0, 300)); }
     try {
-      return this.offerDraft(job, frozen, null);
+      return await this.offerDraft(job, frozen, null);
     } catch (error) {
       this.updateJob(job, 'waiting', 'revision_finalization', this.now() + 60_000);
       console.error('Could not hand the revised WeChat draft to the Owner:', (error as Error).message);
@@ -2340,17 +2340,27 @@ export class Operations {
 
   // The review is one report for the Owner, not a gate. After it, and after a revision he asked for, he is asked
   // whether to revise, push this exact version to the draft box, or hold it. A revision is never reviewed again.
-  private offerDraft(job: DraftJob, frozen: FrozenContent, reviewId: string | null): boolean {
+  private async offerDraft(job: DraftJob, frozen: FrozenContent, reviewId: string | null): Promise<boolean> {
+    // This is a new, separate owner approval of the actual publishable bytes. A missing or
+    // invalid layout is not an editorial failure and does not trigger another reviewer.
+    const layout = await lstat(join(job.directory, 'final.wx.html')).catch(() => undefined);
+    const layoutReady = layout?.isFile() && layout.size > 0 && layout.size <= 12 * 1024 * 1024;
+    let uploadDigest = layoutReady ? await draftDigest(job.directory, frozen.title).catch(() => null) : null;
+    if (uploadDigest && (await verifyFrozenContent(frozen)).length) uploadDigest = null;
+    const current = this.job(job.draft_id);
+    if (!current || !this.draftEligible(current) || current.revision !== job.revision || current.directory !== job.directory) return false;
     const host = this.publishHost(job.project_id);
     const revised = reviewId === null;
+    const layoutMissing = !layout;
     this.governance.departmentTransaction(() => {
       const where = join(job.directory, 'final.md');
       const opening = revised ? `《${frozen.title}》按你的意思改好了，没有再审稿。稿件在 ${where}。`
         : `《${frozen.title}》审完了，审稿报告在文章页。稿件在 ${where}。`;
-      const question = !frozen.uploadDigest ? '还没有排版版，推不到草稿箱。要按审稿意见改一版吗？'
+      const question = !uploadDigest ? (layoutMissing ? '还没有排版版，推不到草稿箱。要按审稿意见改一版吗？'
+        : '排版文件或引用图片不存在、超限或无法读取，暂不提供上传。要按审稿意见改一版吗？')
         : revised ? '要推到公众号草稿箱，还是再改一版？' : '要按审稿意见改一版，还是直接推到公众号草稿箱？';
       const options = [
-        ...(frozen.uploadDigest ? [{ id: 'publish', label: '推到公众号草稿箱', cost: host ? `经 ${host.label} 上传` : '先在设置里选发布主机',
+        ...(uploadDigest ? [{ id: 'publish', label: '推到公众号草稿箱', cost: host ? `经 ${host.label} 上传` : '先在设置里选发布主机',
           consequence: '只进草稿箱，不群发。你在公众号后台预览确认后再群发。' }] : []),
         { id: 'revise', label: '按审稿意见改一版', cost: '写稿员工再写一轮', consequence: '改完拿给你看，不再审稿。' },
         { id: 'hold', label: '先不发', cost: '无', consequence: '稿件留在本地目录，不上传。' },
@@ -2358,10 +2368,10 @@ export class Operations {
       const recorded = this.report(job.project_id, { factKey: ('wechat-draft-' + job.draft_id.slice(0, 32) + '-' + job.revision).slice(0, 96),
         causationId: job.draft_id, evidenceRefs: [job.draft_id, ...(reviewId ? [reviewId] : [])], urgency: 'now', kind: 'decision',
         summary: opening + question,
-        decision: { options, recommendedOptionId: revised && frozen.uploadDigest ? 'publish' : 'revise',
+        decision: { options, recommendedOptionId: revised && uploadDigest ? 'publish' : 'revise',
           expiresAt: this.now() + 3 * 86_400_000, safeDefault: 'defer' } });
       if (recorded.status === 'denied') throw new Error('Review report denied: ' + recorded.reason);
-      if (frozen.uploadDigest) this.saveApproval(recorded.reportId, frozen.uploadDigest, host?.alias ?? null);
+      if (uploadDigest) this.saveApproval(recorded.reportId, uploadDigest, host?.alias ?? null);
       // An earlier upload of this draft is not a publication: the new version takes its place in the 草稿箱, keeping the
       // media id it replaces so the upload updates that draft. Only an upload in flight is left alone.
       this.db.prepare(`INSERT INTO operations_publications(owner_id,draft_id,project_id,report_id,state,created_at)
