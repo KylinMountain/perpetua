@@ -303,6 +303,7 @@ export class Operations {
   private draftBusy = false;
   private activeDrafts = new Map<string,AbortController>();
   private editorialClaims = new Map<string, EditorialClaim>();
+  private pikaInvoked = new Set<string>();
   readonly team:EmployeeTeam;
 
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
@@ -1016,7 +1017,7 @@ export class Operations {
   }
 
   async retryDraftAfterCheck(directiveId: string, checked = false) {
-    if (this.job(directiveId)?.execution_lane === 'pika') return { ok:false, why:pikaInterrupted };
+    if (this.config.workspaces && this.job(directiveId)?.execution_lane === 'pika') return { ok:false, why:pikaInterrupted };
     // Manually confirming that a worker stopped doesn't establish the end reason for a checkpointed DSH turn.
     // Inspect it first and never schedule a rewrite from an unavailable or unassociated observation.
     const registry = this.config.workspaces;
@@ -1617,7 +1618,8 @@ export class Operations {
     const { result_json, ...reviewSummary } = review ?? {};
     const { pikaClaimed, ...jobView } = job ?? {};
     const executionStatus = job?.executionLane !== 'pika' ? undefined
-      : this.editorialClaims.has(draftId) ? (job.state === 'running' ? 'executing' : 'claimed')
+      : this.pikaInvoked.has(draftId) ? 'executing'
+      : this.editorialClaims.has(draftId) ? (job.state === 'running' ? 'launch_committed' : 'claimed')
       : pikaClaimed ? 'outcome_unconfirmed' : job.state === 'pending' ? 'queued' : job.state;
     const attempt = job?.executionLane === 'pika' ? this.db.prepare(`SELECT operation_id AS operationId,
       route_epoch AS routeEpoch, revision, stage, state, created_at AS claimedAt, launched_at AS launchCommittedAt,
@@ -2322,6 +2324,7 @@ export class Operations {
         'pika-text',undefined,async () => {
           launched = true;
           if (signal.aborted) { returned = true; throw signal.reason; }
+          this.pikaInvoked.add(job.draft_id);
           const output = await adapter(request,signal);
           returned = true;
           return output;
@@ -2420,6 +2423,7 @@ export class Operations {
         return this.block(current,signal.aborted || !this.draftEligible(current) ? 'pika_authorization_changed' : stale ? 'pika_input_changed' : 'pika_output_unverified');
       });
     } finally {
+      this.pikaInvoked.delete(job.draft_id);
       this.editorialClaims.delete(job.draft_id);
       this.activeDrafts.delete(job.draft_id);
 

@@ -3361,3 +3361,29 @@ test('Pika cannot adopt a cancelled launch or a review of a concurrently changed
     assert.equal(await run.operations.writePikaDrafts(),false);
   });
 });
+
+test('Pika recovers only a proved pre-launch claim and uses the original operation id',async t=>{
+  const invoked=[];
+  const run=await setup(t,{disk:true,workspaceRegistry:true,pikaEditorial:async input=>{
+    invoked.push(input.operationId);return pikaFixtureOutput(input);
+  }});
+  const draft=launchPika(run.operations,'prelaunch');
+  const operation='pika-editorial:'+draft.draftId+':1:0:write';
+  // Simulate abrupt exit just after claiming, before any budget reservation or launch.
+  run.storage.db.prepare(`INSERT INTO operations_pika_attempts(owner_id,draft_id,route_epoch,revision,stage,
+    operation_id,claim_id,state,created_at) VALUES ('owner',?,1,0,'write',?,'old-claim','claimed',?)`)
+    .run(draft.draftId,operation,run.clock.value);
+  run.storage.db.prepare(`UPDATE operations_draft_jobs SET pika_claim_id='old-claim',pika_scope=?
+    WHERE owner_id='owner' AND draft_id=?`).run(join(run.root,'content','drafts','unused-candidate'),draft.draftId);
+  const storage=await Storage.open(run.storagePath); t.after(()=>storage.close());
+  const config={...run.config,workspaces:new WorkspaceRegistry(storage.db,'owner',{dataDirectory:join(run.root,'data'),now:()=>run.clock.value})};
+  const restored=new Operations(storage.db,new Governance(storage,{now:()=>run.clock.value}),'owner',config);
+  const before=restored.draftLifecycle(draft.draftId);
+  assert.equal(before.attempt.state,'not_started');
+  assert.equal(before.job.executionStatus,'queued');
+  assert.equal(before.attempt.launchCommittedAt,null);
+  assert.equal(await restored.writePikaDrafts(),true);
+  assert.deepEqual(invoked,[operation]);
+  assert.equal(restored.draftLifecycle(draft.draftId).attempt.state,'committed');
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM department_calls').get().n,1);
+});
