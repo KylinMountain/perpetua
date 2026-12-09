@@ -2769,3 +2769,40 @@ for (const phase of ['write', 'review']) {
     assert.equal(await readFile(join(directory, 'final.md'), 'utf8'), '# Retained local draft');
   });
 }
+
+test('a late exact DSH review is recorded after the local wait failed, without a new call or upload', async t => {
+  for (const changed of [false, true]) await t.test(changed ? 'different draft is not adopted' : 'exact report is adopted once', async t => {
+    const checkpoint = { afterSeq: 3, promptDigest: 'a'.repeat(64) };
+    let reviews = 0, finishedReport;
+    const run = await setup(t, { workspaceRegistry: true, reviewer: {kind:'dsh',bin:'/fixture/dsh'},
+      observeDshTurn: async (native, saved) => {
+        assert.equal(native, 'late-reviewer'); assert.deepEqual(saved, checkpoint);
+        return {state:'completed',text:finishedReport};
+      },
+      runReviewer: async (agent,prompt,_signal,_record,turn) => {
+        reviews++; nativeReceipt(agent,turn,'late-reviewer'); turn.onDshTurn(checkpoint);
+        finishedReport = reviewResult(reviewPackage(prompt));
+        throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
+      }});
+    assert.equal(run.command('ActivateCharter',{purpose:'Read late draft review once',reportIntervalMs:60000}).verdict,'allow');
+    assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const {draftId} = run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+    await run.operations.writeChosenDrafts();
+    const db = run.storage.db;
+    const getReview = () => db.prepare('SELECT state,result_json,review_id FROM content_reviews WHERE draft_id=?').get(draftId);
+    assert.equal(getReview().state,'unknown');
+    const prior = getReview().review_id;
+    const op = 'operations-review:' + prior;
+    const existing = run.config.workspaces.sessionForOperation(op);
+    const stop = run.config.workspaces.reconcileSession(existing.sessionRef,{operationId:op,processStopped:true,evidence:'The local wait only concluded that the original process stopped.'});
+    assert.equal(stop.status,'recorded');
+    if (changed) await writeFile(join(run.operations.overview().drafts[0].directory,'final.md'),'# A later draft');
+    assert.equal(await run.operations.checkUnknownDrafts(),!changed);
+    assert.equal(getReview().state,changed?'unknown':'passed');
+    if (!changed) assert.equal(JSON.parse(getReview().result_json).report,finishedReport);
+    assert.equal(getReview().review_id,prior);
+    assert.equal(await run.operations.checkUnknownDrafts(),false);
+    assert.equal(reviews,1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM operations_publications WHERE draft_id=?").get(draftId).n,0);
+  });
+});
