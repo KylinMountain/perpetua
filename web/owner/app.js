@@ -1541,6 +1541,14 @@ const reviewVerdicts = { pass: ['通过', 'pass'], revise: ['要改', 'revise'],
 const articleCache = new Map();
 let articleMode = 'read', articleShown = null, articleQuote = '';
 
+function cancelledDraft(draft, job) {
+  return draft?.status === 'cancelled' || job?.cancellationState === 'cancelled' || job?.reason === 'cancelled';
+}
+
+function draftExitPending(job) {
+  return ['draining', 'unknown'].includes(job?.cancellationState) || job?.reason === 'cancellation_pending';
+}
+
 function articleFacts(draftId) {
   const operations = snapshot.operations ?? {};
   const draft = operations.drafts?.find(item => item.directiveId === draftId);
@@ -1638,16 +1646,17 @@ function renderArticle(draftId) {
   if (job?.actualRuntime) fact('工具', agents[job.actualRuntime] ?? job.actualRuntime);
   fact('更新', draft?.finishedAt ? date(draft.finishedAt) : '');
 
+  const cancellation = cancelledDraft(draft, job) ? '已取消' : draftExitPending(job) ? '取消中 · 等待确认已停止' : '';
   const progress = articleProgress(facts, Boolean(data?.layout));
-  byId('article-pipeline').replaceChildren(...articleSteps.map((step, index) => {
+  byId('article-pipeline').replaceChildren(...(cancellation ? [node('li', cancellation, 'muted')] : articleSteps.map((step, index) => {
     const item = node('li', undefined, index < progress.at ? 'done' : index === progress.at ? (progress.stuck ? 'current stuck' : 'current') : '');
     item.append(node('i'), node('span', step));
     if (index === progress.at && progress.stuck) item.append(node('small', progress.stuck));
     return item;
-  }));
+  })));
   const publicationAction = byId('article-publication-action');
   publicationAction.replaceChildren();
-  if (draft?.canConfirmPublication) {
+  if (!cancellation && draft?.canConfirmPublication) {
     publicationAction.append(button('确认已发表', () => confirmArticlePublication(draftId, title), 'secondary small'));
   } else if (draft?.publicationConfirmedAt && !facts.publication?.publicArticle) {
     publicationAction.append(node('p', '你已确认发表 · 待关联文章 ID 以统计阅读数据', 'muted'));
@@ -1672,13 +1681,13 @@ function renderArticle(draftId) {
   textBox.hidden = articleMode !== 'read';
   phone.hidden = articleMode !== 'layout';
 
-  renderArticleReview(facts);
-  renderArticleTalk(facts, progress);
+  renderArticleReview(facts, cancellation);
+  renderArticleTalk(facts, progress, cancellation);
 }
 
-function renderArticleReview({ job, review }) {
+function renderArticleReview({ job, review }, cancellation) {
   const box = byId('article-review');
-  if (!review) { box.replaceChildren(node('p', job?.stage === 'write' ? '写完后交给独立审稿人。' : '还没审稿。', 'muted')); return; }
+  if (!review) { box.replaceChildren(node('p', cancellation ? '没有审稿记录。' : job?.stage === 'write' ? '写完后交给独立审稿人。' : '还没审稿。', 'muted')); return; }
   const result = review.result;
   // Since 2026-12 a review is one report for the Owner (version 2); older reviews kept their verdict and checks.
   const report = result?.version === 2 ? result.report : null;
@@ -1689,7 +1698,7 @@ function renderArticleReview({ job, review }) {
   head.append(who);
   const parts = [head];
   if (!result) {
-    parts.push(node('p', job?.stage === 'review' && job.reason ? humanize(job.reason) : '这次审稿没有留下报告，需要重新审。', 'muted'));
+    parts.push(node('p', cancellation ? '这次审稿没有留下报告。' : job?.stage === 'review' && job.reason ? humanize(job.reason) : '这次审稿没有留下报告，需要重新审。', 'muted'));
   } else if (report) {
     parts.push(markdown(report, 'article-report', {}, true));
   } else {
@@ -1724,7 +1733,7 @@ function renderArticleReview({ job, review }) {
   box.replaceChildren(...parts);
 }
 
-function renderArticleTalk({ title, review, job }, progress) {
+function renderArticleTalk({ title, review, job }, progress, cancellation) {
   const prefix = articlePrefix(title);
   const said = (snapshot.secretaryChat?.messages ?? []).filter(message => message.text.includes('《' + title + '》')).slice(-3);
   byId('article-thread').replaceChildren(...said.map(message => {
@@ -1735,7 +1744,7 @@ function renderArticleTalk({ title, review, job }, progress) {
     return turn;
   }));
   const chips = [];
-  if (progress.at < articleSteps.length) {
+  if (!cancellation && progress.at < articleSteps.length) {
     if (progress.at === 4) chips.push('可以，传到草稿箱');
     if (review?.result?.report || review?.result?.issues?.length || review?.result?.styleFindings?.length) chips.push('按审稿意见改一版');
     if (job?.state === 'blocked' && job.stage === 'review') chips.push('重新审一遍');
@@ -2601,21 +2610,26 @@ function renderOperations(channel) {
   }), '暂无选题。');
   const operations = channel === 'wechat' ? snapshot.operations : null;
   const jobStates = { pending: '等待处理', running: '进行中', waiting: '等待额度恢复', blocked: '需要处理', complete: '已完成审稿' };
-  fill('ops-work', (operations?.jobs ?? []).filter(item => item.state !== 'complete').map(item => {
+  const cancelled = new Set([
+    ...(operations?.drafts ?? []).filter(draft => cancelledDraft(draft)).map(draft => draft.directiveId),
+    ...(operations?.jobs ?? []).filter(job => cancelledDraft(undefined, job)).map(job => job.draftId),
+  ]);
+  fill('ops-work', (operations?.jobs ?? []).filter(item => item.state !== 'complete' && !cancelled.has(item.draftId)).map(item => {
+    const exitPending = draftExitPending(item);
     const finalizing = item.reason === 'review_finalization';
-    const reason = finalizing ? '审稿结论已保留'
+    const reason = exitPending ? '正在核对当前执行是否已停止' : finalizing ? '审稿结论已保留'
       : item.reason === 'project_suspended' ? '等待项目恢复推进' : item.reason;
     // The title opens the article page, which holds the text, the review and the records; the row says only where it is.
-    const row = node('div', undefined, 'entry ops-work-row' + (item.state === 'blocked' ? ' stuck' : ''));
+    const row = node('div', undefined, 'entry ops-work-row' + (item.state === 'blocked' && !exitPending ? ' stuck' : ''));
     const title = node('a', item.title || projectName(item.projectId), 'ops-work-title');
     title.href = '#/article/' + encodeURIComponent(item.draftId);
     row.append(title, node('p', (item.stage === 'review' ? '审稿' : '写稿') + ' · '
-      + (finalizing ? '等待完成审稿后续处理' : jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
+      + (exitPending ? '取消中' : finalizing ? '等待完成审稿后续处理' : jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
       + (item.retryAt ? ' · 下次 ' + date(item.retryAt) : ''), 'muted'));
     if (reason) row.append(node('p', humanize(reason), 'ops-work-reason'));
     const assigned = item.stage === 'review' ? item.reviewerEmployeeId : item.leadEmployeeId;
     if (assigned) { const member = node('p',item.stage === 'review' ? '审稿 · ' : '执笔 · ','muted'); member.append(employeeLink(assigned)); row.append(member); }
-    if (item.state === 'blocked') row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
+    if (item.state === 'blocked' && !exitPending) row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
       + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId, checked: true }))));
     return row;
   }), '暂无进行中的内容。');
@@ -2624,8 +2638,13 @@ function renderOperations(channel) {
   const draftOrder = ['needs', 'working', 'parked', 'done'];
   fill('ops-drafts', [...(operations?.drafts ?? [])].sort((a, b) => draftOrder.indexOf(statusTier(a)) - draftOrder.indexOf(statusTier(b))).map(item => {
     const facts = articleFacts(item.directiveId), progress = articleProgress(facts, item.state === 'written');
-    const card = node('a', undefined, 'draft-tile' + (progress.stuck ? ' stuck' : ''));
+    const isCancelled = cancelled.has(item.directiveId);
+    const card = node('a', undefined, 'draft-tile' + (!isCancelled && progress.stuck ? ' stuck' : ''));
     card.href = '#/article/' + encodeURIComponent(item.directiveId);
+    if (isCancelled) {
+      card.append(node('strong', facts.title), node('small', '已取消'));
+      return card;
+    }
     const bar = node('span', undefined, 'draft-steps');
     articleSteps.forEach((step, index) => bar.append(node('i', '', index < progress.at ? 'done' : index === progress.at ? 'current' : '')));
     const chip = statusChip(item);
