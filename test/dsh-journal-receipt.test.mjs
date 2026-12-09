@@ -149,3 +149,13 @@ test('a DSH compaction checkpoint does not count as a second human message', asy
     user(13, 'real follow-up'), reply(14), end(15)]);
   assert.equal(await f.read(), undefined, 'an actual second human message is still ambiguous');
 });
+
+test('a real V4 writer shape with two subagent settlement notices keeps its exact terminal reply', async t => {
+  const f = await fixture(t);
+  const settled = seq => user(seq, 'Generated subagent completion notification', 'subagent-settled');
+  const final = '{"title":"A finished draft"}';
+  await f.write([start(), user(), note(), settled(13), settled(14), reply(15, 3, final), end(16)]);
+  assert.deepEqual(await f.read(), { state: 'completed', text: final });
+  await f.write([start(), user(), note(), settled(13), user(14, 'A genuinely separate request'), reply(15, 3, final), end(16)]);
+  assert.equal(await f.read(), undefined, 'a real second request still prevents attribution');
+});

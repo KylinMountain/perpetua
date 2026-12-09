@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, truncate, utimes, writeFile } from 'node:fs/promises';
@@ -3386,4 +3387,55 @@ test('Pika recovers only a proved pre-launch claim and uses the original operati
   assert.deepEqual(invoked,[operation]);
   assert.equal(restored.draftLifecycle(draft.draftId).attempt.state,'committed');
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM department_calls').get().n,1);
+});
+
+test('a checkpointed completed writer automatically advances only its own retained package, never replays', async t => {
+  for (const mode of ['complete package','missing layout','different manuscript title']) await t.test(mode, async t => {
+    const retained=mode==='complete package';
+    const id='session-12345678-1234-4321-abcd-1234567890ab';
+    const prompt='one sanitized writer request';
+    const savedHome=process.env.DSH_HOME;
+    const {operations,command,config,storage}=await setup(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
+      runWriter:async (agent,directory,_prompt,_signal,_record,turn) => {
+        writes++;
+        nativeReceipt(agent,turn,id);
+        turn.onDshTurn({afterSeq:3,promptDigest:createHash('sha256').update(prompt).digest('hex')});
+        await writeFile(join(directory,'final.md'), mode==='different manuscript title' ? '# Different version' : '# Retained result\n\nA bounded test.\n');
+        if(mode!=='missing layout')await writeFile(join(directory,'final.wx.html'),'<h1>Retained result</h1><p>A bounded test.</p>');
+        throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
+      },
+      runReviewer:async (_agent, reviewPrompt) => {
+        reviews++;
+        return reviewResult(reviewPackage(reviewPrompt));
+      }});
+    let writes=0,reviews=0;
+    process.env.DSH_HOME=await mkdtemp(join(tmpdir(),'perpetua-writer-journal-'));
+    const home=process.env.DSH_HOME;
+    t.after(async()=>{if(savedHome===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=savedHome;await rm(home,{recursive:true,force:true});});
+    assert.equal(command('ActivateCharter',{purpose:'Recover the draft without rewriting it',reportIntervalMs:60000}).verdict,'allow');
+    assert.equal(command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const {draftId}=operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+    await operations.writeChosenDrafts();
+    const landing=operations.overview().drafts[0].directory;
+    assert.equal(operations.overview().jobs[0].state,'blocked');
+    assert.equal(config.workspaces.sessions({taskRef:'draft:'+draftId})[0].state,'unknown');
+    const folder=join(home,'sessions','fixture',id);
+    await mkdir(folder,{recursive:true});
+    const user=(seq,kind,text)=>({seq,type:'user/message',data:{role:'user',source:{kind},content:[{type:'text',text}]}});
+    const frames=[{type:'session',id,version:4,seq:3},{seq:4,type:'turn/start',data:{turn:1}},
+      user(5,'user',prompt),user(6,'subagent-settled','generated notice 1'),user(7,'subagent-settled','generated notice 2'),
+      {seq:8,type:'assistant/message',data:{turn:1,message:{role:'assistant',content:[{type:'text',text:'{"title":"Retained result"}'}]}}},
+      {seq:9,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}}];
+    await writeFile(join(folder,'session.v4.jsonl'),frames.map(frame=>JSON.stringify(frame)+'\n').join(''));
+    assert.equal(await operations.checkUnknownDrafts(),retained);
+    assert.equal(operations.overview().drafts[0].directory,landing);
+    assert.equal(operations.overview().jobs[0].stage,retained?'review':'write');
+    const writerUse=config.workspaces.sessions({taskRef:'draft:'+draftId})[0].uses[0];
+    if(retained){ assert.equal(writerUse.receipt.outcome,'completed'); assert.ok(writerUse.receipt.outputRef); }
+    else assert.equal(writerUse.state,'unknown');
+    assert.equal(await operations.checkUnknownDrafts(),false);
+    await operations.writeChosenDrafts();
+    assert.deepEqual([writes,reviews],[1,retained?1:0]);
+    assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_publications WHERE draft_id=? AND state<>\'waiting\'').get(draftId).n,0);
+  });
 });

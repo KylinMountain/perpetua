@@ -11,7 +11,7 @@ const maxJournalBytes = 16 * 1024 * 1024;
 const maxDecodedBytes = 64 * 1024 * 1024;
 // DSH represents these host/tool injections as user-role frames. Other sources still
 // count as potentially independent input rather than silently weakening the match.
-const injectedDshContext = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context', 'ptc-mode', 'compact-checkpoint']);
+const injectedDshContext = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context', 'ptc-mode', 'compact-checkpoint', 'subagent-settled']);
 
 type Message = { role?: string; source?: { kind?: string }; content?: Array<{ type?: string; text?: string }> };
 type Frame = {

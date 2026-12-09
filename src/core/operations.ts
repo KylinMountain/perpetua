@@ -761,7 +761,7 @@ export class Operations {
   /** A known DSH session must be observed idle. The local execution deadline alone does not stop a
    * detached desktop turn; it only tells us when to request a stop. */
   async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string; running?: boolean; checkingDsh?: boolean;
-    imageRejected?: boolean; dshEnded?: boolean }> {
+    imageRejected?: boolean; dshEnded?: boolean; writerRecovered?: boolean }> {
     const sessions = (this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? []).filter(session => session.state === 'unknown');
     if (!sessions.length) return { stopped: false };
     let waitMs = 0;
@@ -794,6 +794,17 @@ export class Operations {
           if (changed) imageRejected = true;
         }
         if (imageRejected) continue;
+        // A completed writer can only advance the same draft from its retained files.
+        // No usable package (or the same pre-revision files) is not authority to run it again.
+        const currentWriter = this.job(directiveId);
+        if (currentWriter?.stage === 'write' && observations.some(({ result }) => result?.state === 'completed')) {
+          const observed = observations[0];
+          if (sessions.length === 1 && uses.length === 1 && observed?.result?.state === 'completed'
+            && this.recoverCompletedWriter(currentWriter, session, observed.use, observed.result.text))
+            return { stopped: false, dshEnded: true, writerRecovered: true };
+          dshEnded = true;
+          continue;
+        }
         // Keep a proved stop separate from an unknown live turn. A generic terminal
         // cannot establish editorial success, and the exact review receipt path owns adoption.
         // In neither case should the fallback silently replace the review with a new model call.
@@ -834,6 +845,38 @@ export class Operations {
     if (waitMs <= 0) return { stopped: true };
     const minutes = Math.ceil(waitMs / 60_000);
     return { stopped: false, why: `上一轮开始不久、确认不了停没停，可能还在写；约 ${minutes} 分钟后运营部能自己确认，再接着走。` };
+  }
+
+  private recoverCompletedWriter(job: DraftJob, session: SessionRecord, use: SessionUse, output: string) {
+    const registry = this.config.workspaces;
+    const response = z.strictObject({title:z.string().trim().min(1).max(160)}).safeParse(jsonObject(output));
+    if (!registry || !response.success || !use.dshCheckpoint) return false;
+    try {
+      return this.governance.departmentTransaction(() => {
+        const saved = registry.session(session.sessionRef);
+        const savedUse = saved?.uses.find(candidate => candidate.operationId === use.operationId);
+        const current = this.job(job.draft_id);
+        if (!current || current.stage !== 'write' || current.state !== 'blocked' || current.revision !== job.revision
+          || current.directory !== job.directory || !this.draftEligible(current) || this.isPublicDraft(job.draft_id)
+          || this.uploadNeedsReconciliation(job.draft_id) || this.activeDrafts.has(job.draft_id)
+          || !saved?.employeeId || saved.nativeSessionId !== session.nativeSessionId || savedUse?.state !== 'unknown'
+          || contentDigest(savedUse.dshCheckpoint) !== contentDigest(use.dshCheckpoint)
+          || !this.isCurrentDraftTurn(current, saved, savedUse)
+          || registry.sessions({ taskRef: 'draft:' + job.draft_id }).some(item => item.state === 'busy'
+            || (item.state === 'unknown' && item.sessionRef !== saved.sessionRef))) return false;
+        const article = this.completedArticle(current.directory);
+        const heading = article?.match(/^#\s+(.+)$/m)?.[1]?.trim();
+        if (heading !== response.data.title) return false;
+        const receipt = preserveContentMaterial(registry, { operationId: use.operationId, projectId: current.project_id,
+          employeeId: saved.employeeId, taskRef: 'draft:' + job.draft_id, sessionRef: saved.sessionRef },
+          'draft-history/' + contentSegment(job.draft_id) + '/v' + current.revision + '/dsh-terminal-reply.txt',
+          output, 'late-dsh-writer-receipt', { text: true, storage: 'registry', sourceDigest: contentDigest(article) });
+        if (!receipt || registry.reconcileSession(saved.sessionRef, { operationId: use.operationId, processStopped: true,
+          outcome: 'completed', outputRef: receipt.id, evidence: 'Verified exact DSH writer reply and retained draft.' }).status !== 'recorded'
+          || !this.finishedArticle(job.draft_id)) throw new DraftNotClosed();
+        return true;
+      });
+    } catch (error) { if (error instanceof DraftNotClosed || error instanceof ContentSessionBlocked) return false; throw error; }
   }
 
   /** A desktop wait can fail locally while the exact review completes on the other side.
@@ -1011,7 +1054,7 @@ export class Operations {
       pending.running = check.running === true;
       pending.checkingDsh = check.checkingDsh === true;
       pending.dshEnded = check.dshEnded === true;
-      if (check.imageRejected || (check.stopped && this.retryDraft(id, true, selfCheckedDraft, 'department'))) changed = true;
+      if (check.writerRecovered || check.imageRejected || (check.stopped && this.retryDraft(id, true, selfCheckedDraft, 'department'))) changed = true;
     }
     return changed;
   }
@@ -1024,6 +1067,7 @@ export class Operations {
     const checkpointed = registry?.sessions({ taskRef: 'draft:' + directiveId }).some(session => session.state === 'unknown'
       && session.backend === 'dsh' && session.uses.some(use => use.state === 'unknown' && use.dshCheckpoint));
     const check = checked && !checkpointed ? { stopped: false } : await this.draftTurnsStopped(directiveId);
+    if ('writerRecovered' in check && check.writerRecovered) return { ok:true };
     const canRetry = !checkpointed || check.stopped || (checked && check.imageRejected === true);
     return { ok: canRetry && this.retryDraft(directiveId, checked || check.stopped, check.stopped ? selfCheckedDraft : undefined), why: check.why };
   }

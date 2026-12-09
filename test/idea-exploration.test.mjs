@@ -38,7 +38,7 @@ async function fixture(t, extra = {}) {
     const lab = new IdeaExploration(state.storage.db, g, { now, leaseMs: 10_000,
       agentFor: kind => ({ kind: state.forceKind ?? kind ?? 'codex', bin: 'fixture-' + (state.forceKind ?? kind ?? 'codex') }),
       dshTurnRunning: async id => state.dshRunning?.(id),
-      observeDshTurn: async (...args) => state.observeDshTurn?.(...args), dshStop: async id => state.dshStop?.(id) ?? false,
+      ...(state.useProductionJournal ? {} : { observeDshTurn: async (...args) => state.observeDshTurn?.(...args) }), dshStop: async id => state.dshStop?.(id) ?? false,
       backgroundTurns: state.backgroundTurns,
       checkQuota: kind => state.quota(kind), prototype: state.prototype,
       workspaces: state.registry,
@@ -902,4 +902,45 @@ test('research runs in the lab folder as one titled DSH workspace, each idea a t
   assert.equal(turns[0].workspaceTitle, '实验室');
   assert.match(turns[0].title, /^研究：/);
   assert.equal(lab.detail('owner', 'one-lab').status, 'in_review');
+});
+
+test('production Lab recovers a checkpointed DSH report from local journal once, without repeating the call', async t => {
+  const id = 'session-49ce8a5b-1234-4321-abcd-1234567890ab';
+  const prompt = 'sanitized frozen Lab request';
+  const previousHome = process.env.DSH_HOME;
+  const { start, lab, state, directory, reopen } = await fixture(t, { workspaceRegistry:true, forceKind:'dsh', useProductionJournal:true,
+    agent: async (agent, _prompt, _signal, _record, turn) => {
+      researchNativeReceipt(agent, turn, id);
+      turn.onDshTurn({ afterSeq:3, promptDigest:digest(prompt) });
+      return undefined;
+    },
+  });
+  process.env.DSH_HOME = join(directory, 'journal');
+  t.after(() => { if (previousHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previousHome; });
+  start('persisted-lab-receipt', {maxAttempts:1, maxUnits:1, deadline:state.at + 300_000, reviewAt:state.at + 200_000});
+  assert.equal(await lab.tick(), true);
+  const get = instance => instance.detail('owner','persisted-lab-receipt');
+  assert.equal(get(lab).reports.length, 0);
+  const folder = join(process.env.DSH_HOME, 'sessions', 'fixture', id);
+  await mkdir(folder, {recursive:true});
+  const header = {type:'session',id,version:4,seq:3};
+  const frames = [header, {seq:4,type:'turn/start',data:{turn:1}},
+    {seq:5,type:'user/message',data:{role:'user',source:{kind:'user'},content:[{type:'text',text:prompt}]}},
+    {seq:6,type:'assistant/message',data:{turn:1,message:{role:'assistant',content:[{type:'text',text:JSON.stringify(report)}]}}}];
+  const save = events => writeFile(join(folder,'session.v4.jsonl'),events.map(frame=>JSON.stringify(frame)+'\n').join(''));
+  await save(frames);
+  const {lab:restarted} = await reopen();
+  assert.equal(await restarted.tick(),false,'partial log does not prove the turn finished');
+  assert.equal(get(restarted).reports.length,0);
+  await save([...frames,{seq:7,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}}]);
+  state.at += 61_000;
+  assert.equal(await restarted.tick(),true);
+  assert.equal(get(restarted).reports.length,1);
+  assert.equal(get(restarted).status,'in_review');
+  assert.equal(get(restarted).sessions[0].uses[0].state,'finished');
+  assert.equal(get(restarted).sessions[0].uses[0].receipt.outcome,'completed');
+  assert.ok(get(restarted).sessions[0].uses[0].receipt.outputRef);
+  await restarted.tick(); await restarted.tick();
+  assert.equal(get(restarted).reports.length,1);
+  assert.equal(state.calls.length,1);
 });

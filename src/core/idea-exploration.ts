@@ -16,7 +16,8 @@ import { acquireDepartmentQuota, budgetExposure, departmentCall, isDepartmentUna
 import { secretarySchedule } from './secretary.js';
 import { setLocalPlacementState } from './local-placement.js';
 import { ideaIssueStatus, type IssueStatusView } from './issue-status.js';
-import { dshObserveTurn, dshSessionRunning, stopDshSession } from './dsh-desktop.js';
+import { dshSessionRunning, stopDshSession } from './dsh-desktop.js';
+import { readDshJournalTurn } from './dsh-journal-receipt.js';
 
 const natural = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const positive = natural.min(1);
@@ -94,7 +95,7 @@ export type IdeaExplorationConfig = {
   /** Asks DSH whether a session still works on a turn; undefined when it cannot tell. Injected in tests. */
   dshTurnRunning?: (nativeSessionId: string) => Promise<boolean | undefined>;
   /** Look up the reply for the exact saved turn, rather than the last message of a shared session. */
-  observeDshTurn?: typeof dshObserveTurn;
+  observeDshTurn?: typeof readDshJournalTurn;
   dshStop?: (nativeSessionId: string) => Promise<boolean>;
   /** Run research turns beside the observer loop instead of inside it, so one long turn does not hold up the rest
    * of the lab. The daemon sets this; tests await each turn inside tick. */
@@ -687,10 +688,15 @@ export class IdeaExploration {
             .run(waitReason, run.id, waitReason);
         }
         if (!stopped || stopped === 'running') continue;
-        if (stopped.reply !== undefined && this.harvest(run, attempt, stopped.reply)) {
-          this.selfCheckedAt.delete(attempt.id);
-          this.transaction(() => this.event(run, 'idea.execution_self_checked', { attemptId: attempt.id, evidence: 'dsh_reply_kept' }));
-          changed = true; continue;
+        if (stopped.reply !== undefined && researchReportSchema.safeParse(jsonObject(stopped.reply)).success) {
+          let accepted = false;
+          try { accepted = this.harvest(run, attempt, stopped.reply); } catch { /* Remain unresolved and try the receipt again. */ }
+          if (accepted) {
+            this.selfCheckedAt.delete(attempt.id);
+            this.transaction(() => this.event(run, 'idea.execution_self_checked', { attemptId: attempt.id, evidence: 'dsh_reply_kept' }));
+            changed = true;
+          }
+          continue;
         }
         const reserved = Number(this.db.prepare('SELECT amount FROM reservations WHERE dispatch_id=?').get(attempt.dispatch_id)?.amount ?? 0);
         const result = this.reconcile(run.owner_id, { ideaId: run.idea_id, attemptId: attempt.id, processStopped: true,
@@ -710,7 +716,7 @@ export class IdeaExploration {
     const stale = started !== null && this.now() - started >= staleTurnMs;
     if (session?.backend === 'dsh' && session.nativeSessionId) {
       const observed = use?.dshCheckpoint
-        ? await (this.config.observeDshTurn ?? dshObserveTurn)(session.nativeSessionId, use.dshCheckpoint).catch(() => undefined)
+        ? await (this.config.observeDshTurn ?? readDshJournalTurn)(session.nativeSessionId, use.dshCheckpoint).catch(() => undefined)
         : undefined;
       if (observed?.state === 'completed') return { evidence: 'dsh_session_idle', reply: observed.text };
       const running = use?.dshCheckpoint ? (observed && observed.state === 'running')
@@ -732,16 +738,23 @@ export class IdeaExploration {
   private harvest(run: Run, attempt: Attempt, output: string): boolean {
     if (!researchReportSchema.safeParse(jsonObject(output)).success) return false;
     if (this.attempts(run).some(item => item.id !== attempt.id && item.output === output)) return false;
-    try { this.preserveReport(run, attempt, output); } catch { return false; }
     const registry = this.config.workspaces;
     const session = registry?.ownerId === run.owner_id ? registry.sessionForOperation(attempt.operation_id) : undefined;
-    const use = session?.uses.find(item => item.operationId === attempt.operation_id);
+    if (!session || session.projectId !== run.project_id || session.ideaId !== run.idea_id
+      || session.employeeId !== attempt.employee_id || session.dispatchId !== attempt.dispatch_id) return false;
+    const use = session.uses.find(item => item.operationId === attempt.operation_id);
+    if (!use || !['launching', 'unknown'].includes(use.state)) return false;
     return this.transaction(() => {
-      if (session && use && ['launching', 'unknown'].includes(use.state)) {
-        const result = registry!.reconcileSession(session.sessionRef, { operationId: attempt.operation_id, processStopped: true,
-          evidence: 'The DSH session went idle; its final reply is attempt ' + attempt.id + "'s result" });
-        if (result.status === 'denied') return false;
-      }
+      const currentAttempt = this.attempts(run).find(item => item.id === attempt.id);
+      if (currentAttempt?.state !== 'unknown' || currentAttempt.output !== null) return false;
+      this.preserveReport(run, attempt, output);
+      const receipt = preserveContentMaterial(registry, {...this.materialScope(run, attempt), sessionRef: session.sessionRef},
+        this.materialPath(run, attempt) + '/dsh-terminal-reply.txt', output, 'late-dsh-research-receipt',
+        {text:true, storage:'registry'});
+      if (!receipt) return false;
+      const result = registry!.reconcileSession(session.sessionRef, { operationId: attempt.operation_id, processStopped: true,
+        outcome: 'completed', outputRef: receipt.id, evidence: 'Verified the exact checkpointed DSH research reply.' });
+      if (result.status !== 'recorded') return false;
       if (!this.db.prepare('UPDATE idea_exploration_attempts SET output=?,finished_at=? WHERE id=? AND output IS NULL')
         .run(output, this.now(), attempt.id).changes) return false;
       const current = this.run(run.owner_id, run.id)!;
