@@ -159,3 +159,18 @@ test('a real V4 writer shape with two subagent settlement notices keeps its exac
   await f.write([start(), user(), note(), settled(13), user(14, 'A genuinely separate request'), reply(15, 3, final), end(16)]);
   assert.equal(await f.read(), undefined, 'a real second request still prevents attribution');
 });
+
+test('the exact DSH review survives a host tool-job notice, but not a second real input', async t => {
+  const f = await fixture(t);
+  const jobs = user(14, 'Host: a background tool job has settled', 'tool-jobs');
+  jobs.data.source = { kind: 'tool-jobs', form: 'notice', summary: 'Tool settlement summary' };
+  const splice = { seq: 12, type: 'agent/inbox/spliced', data: { target: 'current', start: 0 } };
+  const step = { seq: 13, type: 'step/start', data: { turn: 3 } };
+  const final = '已审稿，结论见下。';
+  await f.write([start(), user(), splice, step, jobs, reply(15, 3, final), end(16)]);
+  assert.deepEqual(await f.read(), { state: 'completed', text: final });
+  await f.write([start(), user(), splice, step, jobs, user(15, 'Actually, review a different article'), reply(16, 3, final), end(17)]);
+  assert.equal(await f.read(), undefined, 'a real second user message still prevents attribution');
+  await f.write([start(), user(), splice, step, user(14, 'Unrecognized provenance', 'tool-jobs'), reply(15, 3, final), end(16)]);
+  assert.equal(await f.read(), undefined, 'do not exempt unknown variants or missing host provenance');
+});
