@@ -346,10 +346,10 @@ export class WorkspaceRegistry {
   }
 
   /** The coordination side turn must never share the main secretary's tool mailbox or cwd. */
-  secretaryIntakeDirectory(employeeId:string):string {
+  secretaryIntakeDirectory(employeeId:string, spare=false):string {
     if (this.currentSecretary()!==employeeId) fail('invalid_owner_coordination_scope');
     this.employeeHome(employeeId);
-    return safeDirectory(this.dataDirectory,join(this.dataDirectory,'secretary-intake',employeeId),true);
+    return safeDirectory(this.dataDirectory,join(this.dataDirectory,spare?'secretary-intake-spare':'secretary-intake',employeeId),true);
   }
 
   private refreshProfile(workspace:WorkspaceRecord,employee:ReturnType<EmployeeTeam['employee']>) {
@@ -775,7 +775,8 @@ export class WorkspaceRegistry {
     if (input.authorEmployeeId) this.employee(input.authorEmployeeId);
     let workspace:WorkspaceRecord,project:Row|undefined;
     if (input.scopeKind==='owner') {
-      const intake=input.taskRef==='secretary-intake:'+input.employeeId
+      const spareIntake=input.taskRef==='secretary-intake-spare:'+input.employeeId;
+      const intake=(input.taskRef==='secretary-intake:'+input.employeeId || spareIntake)
         && input.mode==='new' && !input.sessionRef && !input.predecessorSessionRef
         && input.operationId.startsWith('secretary-intake-message:');
       if (input.projectId || input.ideaId || input.workRequestId || input.taskId || input.dispatchId
@@ -784,7 +785,7 @@ export class WorkspaceRegistry {
         fail('invalid_owner_coordination_scope');
       workspace=preflight?.workspace??this.employeeHome(input.employeeId);
       const cwd=preflight?.cwd??canonical(input.cwd);
-      const expected=intake?join(this.dataDirectory,'secretary-intake',input.employeeId):workspace.path;
+      const expected=intake?join(this.dataDirectory,spareIntake?'secretary-intake-spare':'secretary-intake',input.employeeId):workspace.path;
       if (cwd!==expected) fail('session_cwd_outside_scope');
     } else {
       if (!input.projectId) fail('session_project_required');

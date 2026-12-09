@@ -346,7 +346,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       workspace: join(directory, 'secretary'), discover: ownWorkspaces,
       delivery, operations, exploration,
       notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0',
-      dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId) });
+      dispatch: (input,stillAuthorized) => delivery.dispatch(input,stillAuthorized), deliveries: projectId => delivery.overview(projectId) });
     // The speech key lives beside the database, not in it, so backups do not carry it.
     const voice = new Voice({ path: join(dirname(path), 'voice.json') });
     // The app secret lives beside the database, not in it, so backups do not carry it.

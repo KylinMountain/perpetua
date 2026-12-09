@@ -42,3 +42,8 @@ Track these and the real-client runs in [#134](https://github.com/KylinMountain/
 ### Blocked secretary / independent Web intake (#131)
 
 From the same Web chat, hold A at its native reply, then ask in plain language to open a clearly separate engineering ticket B. Verify B's exact source message and one accepted ticket before A returns. While A is still held, send C that depends on A; C remains queued, cannot change an existing ticket or use past approvals, and continues after A settles. Restart after B's ticket is committed but before its reply: the original B receipt must be reused, with no extra dispatch or guessed reply destination. The system regression uses a scripted local provider and an isolated auth token/database; it does not establish live DSH or Feishu behavior. An attached or context-dependent request, missing project authority, or provider limit can still require waiting.
+
+
+### A detached independent intake cannot stop another conversation
+
+When an independent DSH turn B loses its result without a department acceptance, verify only B shows “needs reconciliation,” and its exact native attempt remains unknown even if the desktop appears idle. Once the primary turn A returns, an independent ticket C in the same Web conversation can use the one spare coordinator mailbox. A linked follow-up still waits, and exhausting both side mailboxes must not block an authorized message in a different channel/thread through the normal coordinator. A late exact terminal updates only B's attempt; it cannot replay B or claim a ticket that does not exist. A frozen engineering intent whose authorization expires during placement creates no ticket unless the underlying domain acceptance had already committed.

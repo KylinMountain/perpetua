@@ -299,7 +299,7 @@ export class EngineeringDelivery {
 
   // The secretary hands over work it understood from the Owner's words. It starts at once, in the session the secretary
   // explicitly picked or in an isolated ticket workspace. The result comes back as a department report.
-  async dispatch(raw: unknown) {
+  async dispatch(raw: unknown, stillAuthorized?:()=>boolean) {
     const input = dispatchInput.parse(raw);
     const requestDigest = createHash('sha256').update(JSON.stringify(input)).digest('hex');
     const duplicate = () => {
@@ -334,6 +334,9 @@ export class EngineeringDelivery {
     return this.governance.departmentTransaction(() => {
       const repeated = duplicate();
       if (repeated) return repeated;
+      // Filesystem placement awaited above is not a business acceptance.
+      // A bounded secretary intake may lose authority before this transaction.
+      if (stillAuthorized && !stillAuthorized()) return {status:'denied' as const,reason:'secretary_intake_expired'};
       if (!this.prototypeParent(input,input.operationId)) return {status:'denied' as const,reason:'parent_exploration_not_current'};
       const current = this.db.prepare(`SELECT p.version FROM projects p LEFT JOIN project_department d
         ON d.owner_id=p.owner_id AND d.project_id=p.id WHERE p.owner_id=? AND p.id=? AND p.state='active'

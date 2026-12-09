@@ -35,8 +35,8 @@ async function setup(t,{legacySession=false}={}) {
   let respond=async(_input,call)=>({text:'Saved secretary answer '+calls.length+'.',sessionId:call.nativeSessionId});
   let quotaHook=async()=>{},running=async()=>undefined,observe=async()=>undefined,pid,started=()=>'Sun Dec  6 06:00:00 2026';
   const lab=new IdeaExploration(storage.db,governance,{now});
-  const delivery=new EngineeringDelivery(storage.db,governance,'owner',()=>undefined,undefined,{now});
-  const config={workspace:legacyHome,now,exploration:lab,delivery,agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),processStart:value=>started(value),
+  const delivery=new EngineeringDelivery(storage.db,governance,'owner',()=>undefined,undefined,undefined,now);
+  const config={workspace:legacyHome,now,exploration:lab,delivery,dispatch:(input,stillAuthorized)=>delivery.dispatch(input,stillAuthorized),agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),processStart:value=>started(value),
     observeDshTurn:(...args)=>observe(...args),
     checkQuota:async kind=>{quotaChecks.push(kind);await quotaHook(kind);},
     turn:async input=>{
@@ -55,7 +55,7 @@ async function setup(t,{legacySession=false}={}) {
     return new SecretaryAgent(storage.db,governance,'owner',{...config,workspaces:registry});
   };
   const secretary=restart();
-  return {root,dataDirectory,legacyHome,legacyMemory,storage,clock,governance,team,employeeId,calls,quotaChecks,secretary,restart,lab,
+  return {root,dataDirectory,legacyHome,legacyMemory,storage,clock,governance,team,employeeId,calls,quotaChecks,secretary,restart,lab,delivery,
     get registry(){return registry;},setAgent:value=>{agent=value;},setResponder:value=>{respond=value;},setQuotaHook:value=>{quotaHook=value;},setRunning:value=>{running=value;},setObserve:value=>{observe=value;},setPid:value=>{pid=value;},setStarted:value=>{started=value;}};
 }
 
@@ -977,4 +977,112 @@ test('recovered secretary turns acknowledge committed work instead of forwarding
   assert.doesNotMatch(message.reply,/直接发布/);
   const recovered=context.registry.sessionForOperation(operationId).uses.find(u=>u.operationId===operationId);
   assert.equal(context.registry.readArtifact(recovered.receipt.outputRef).content,notice);
+});
+
+
+test('an unknown detached side turn keeps its own exact fence but no longer blocks unrelated owner intake', async t => {
+  const context=await setup(t),{clock,root,calls,storage}=context;
+  await mkdir(join(root,'alpha'));
+  context.setAgent({kind:'dsh',bin:'scripted-dsh'});
+  context.setRunning(async()=>false); // Generic desktop idle is not a receipt.
+  let exact=false;
+  context.setObserve(async id=>id==='dsh-secretary-native-2' && exact ? {state:'completed',text:'Exact late reply, no work accepted.'} : undefined);
+  const entered=Promise.withResolvers(), release=Promise.withResolvers(), close=Promise.withResolvers();
+  const exec=promisify(execFile);
+  context.setResponder(async (input,call)=>{
+    if(input.prompt.includes('[老板说] A is the original turn')) {
+      entered.resolve();
+      await release.promise;
+    } else if(input.prompt.includes('[老板说] B detach this side turn') ||
+      input.prompt.includes('[老板说] E detach the spare side turn')) {
+      // B has an exact checkpoint we can later match. E lost the checkpoint;
+      // even that does not let a generic "idle" release its mailbox.
+      if (input.prompt.includes('[老板说] B detach this side turn')) input.turn.onDshTurn({afterSeq:13,promptDigest:'a'.repeat(64)});
+      throw new Error('App lost the response before returning');
+    } else if(input.prompt.includes('[老板说] C open an independent new ticket')) {
+      assert.ok(input.prompt.includes('你在独立派单轮'));
+      await exec('./perpetua',['open','alpha','--goal','Independent exact C work','--new','dsh','--main'],{cwd:input.workspace});
+    } else if(input.prompt.includes('[老板说] D continue B after it is confirmed')) {
+      assert.ok(input.prompt.includes('你在独立派单轮'),'a dependent same-scope message must not gain normal mutation authority');
+      await assert.rejects(exec('./perpetua',['done','QA-00001'],{cwd:input.workspace}),/这一轮只接明确独立的新工单/);
+      close.resolve();
+    }
+    return {text:'Known reply for '+call.nativeSessionId,sessionId:call.nativeSessionId};
+  });
+  let secretary=context.secretary;
+  secretary.say('A is the original turn','aaa-original');
+  const a=secretary.answerNext();
+  try {
+    await Promise.race([entered.promise,a.then(()=>assert.fail('A did not enter its native adapter'))]);
+    clock.value+=1_500;
+    secretary.say('B detach this side turn','bbb-detached');
+    await secretary.answerIndependent();
+    assert.equal(context.registry.sessionForOperation('secretary-intake-message:bbb-detached').state,'unknown');
+  } finally { release.resolve(); }
+  assert.equal(await a,true);
+  secretary=context.restart();
+  secretary.say('C open an independent new ticket','ccc-independent');
+  assert.equal(await secretary.answerIndependent(),true);
+  const two=context.registry.sessionForOperation('secretary-intake-message:bbb-detached');
+  const three=context.registry.sessionForOperation('secretary-intake-message:ccc-independent');
+  assert.notEqual(two.cwd,three.cwd);
+  assert.notEqual(two.nativeSessionId,three.nativeSessionId);
+  assert.equal(two.state,'unknown');
+  assert.equal(secretary.messageReceipt('bbb-detached').replyState,'needs_reconciliation');
+  assert.deepEqual(secretary.messageReceipt('bbb-detached').domainCommands,[]);
+  assert.equal(secretary.messageReceipt('ccc-independent').domainCommands[0].commandAccepted,1);
+  assert.equal(secretary.messageReceipt('ccc-independent').replyState,'answered');
+  secretary.say('D continue B after it is confirmed','ddd-dependent');
+  await secretary.answerIndependent();
+  await close.promise;
+  assert.equal(await secretary.answerNext(),false);
+  assert.equal(secretary.messageReceipt('ddd-dependent').replyState,'queued');
+  assert.deepEqual(secretary.messageReceipt('ddd-dependent').domainCommands,[]);
+
+  // Exhaust both side mailboxes, then prove another authenticated scope still
+  // advances through the ordinary coordinator. Never alias either held path.
+  secretary.say('E detach the spare side turn','eee-detached');
+  await secretary.answerIndependent();
+  await secretary.answerIndependent();
+  assert.equal(secretary.messageReceipt('eee-detached').replyState,'needs_reconciliation');
+  assert.equal(context.registry.sessionForOperation('secretary-intake-message:eee-detached').state,'unknown');
+  const source={channel:'feishu',account:'test-account',binding:'test-binding',thread:'another-thread',eventId:'independent-other-scope'};
+  const other=scopedMessageId(source);
+  secretary.say('Other authenticated conversation can continue',other,[],source);
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messageReceipt(other).replyState,'answered');
+  assert.equal(secretary.messageReceipt('ddd-dependent').replyState,'queued');
+
+  // An exact late result settles only its native attempt, without reinterpreting B.
+  exact=true;
+  clock.value+=21_000;
+  await secretary.answerIndependent();
+  assert.equal(context.registry.sessionForOperation('secretary-intake-message:bbb-detached').uses[0].state,'finished');
+  assert.equal(secretary.messageReceipt('bbb-detached').replyState,'needs_reconciliation');
+  assert.equal(context.registry.sessionForOperation('secretary-intake-message:eee-detached').uses[0].state,'unknown');
+  assert.equal(calls.filter(call=>call.prompt.includes('[老板说] B detach this side turn')).length,1);
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_delivery WHERE owner_id=?').get('owner').n,1);
+});
+
+test('a frozen engineering intent cannot create a ticket after independent authority expires during placement', async t => {
+  const {delivery,storage}=await setup(t);
+  const started=Promise.withResolvers(), resume=Promise.withResolvers();
+  delivery.placement=async()=>{
+    started.resolve();
+    await resume.promise;
+    return {why:'isolated test placement'};
+  };
+  const request={projectId:'alpha',goal:'Scoped title',operationId:'fixture-placement-revoke',session:{mode:'new',tool:'dsh'},workspace:'main'};
+  let authorized=true;
+  const pending=delivery.dispatch(request,()=>authorized);
+  await Promise.race([started.promise,pending.then(()=>assert.fail('the placement seam was not reached'))]);
+  authorized=false;
+  resume.resolve();
+  assert.deepEqual(await pending,{status:'denied',reason:'secretary_intake_expired'});
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_delivery WHERE owner_id=?').get('owner').n,0);
+  authorized=true;
+  assert.equal((await delivery.dispatch(request,()=>authorized)).status,'queued');
+  authorized=false;
+  assert.equal((await delivery.dispatch(request,()=>authorized)).status,'duplicate','already accepted exact work remains observable');
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_delivery WHERE owner_id=?').get('owner').n,1);
 });
