@@ -1,3 +1,5 @@
+import { dispatchInput, editorialInput, sessionRequest } from '../../core/engineering-dispatch-contract.js';
+export { dispatchInput, type EngineeringDispatchInput } from '../../core/engineering-dispatch-contract.js';
 import { invalidateEngineeringHandoff, existingEngineeringHandoff, engineeringEditorialDependencies } from '../../core/engineering-editorial-handoff.js';
 import { engineeringArtifactDigest } from '../../core/workspace-artifact-digest.js';
 import { execFile } from 'node:child_process';
@@ -34,7 +36,6 @@ import { TicketTimeline, ticketStatusOf, type TicketActor } from '../../core/tic
 // queued and the agent continues in its own session with his words. Nothing is retried or verified automatically.
 
 const exec = promisify(execFile);
-const editorialInput = z.strictObject({ projectId:id, employeeId:id.optional(), teamId:id.optional(), reviewerEmployeeId:id.optional() });
 // A plain object, not a strict one: rows stored before acceptance was removed may still carry check, qaEmployeeId,
 // continuation or requireOwnerReview. Those keys are dropped when read and never acted on.
 export const engineeringScope = z.object({ projectId: id, goal: z.string().trim().min(1).max(4000), employeeId: id.optional(), teamId:id.optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional(), baseCommit: z.string().regex(/^[a-f0-9]{40,64}$/).optional(),
@@ -65,17 +66,6 @@ type Job = { owner_id: string; project_id: string; report_id: string; project_ve
   worktree_head?:string|null };
 type TrackedEngineeringTurn = { session:SessionRecord; operationId:string; replayed?:string };
 type AttemptContext = EngineeringContext & { worktreeBaseline?: EngineeringWorktreeBaseline };
-/** `cwd` is where a resumed session was started (the workspace or a directory inside it); tools look sessions up by it. */
-const sessionRequest = z.discriminatedUnion('mode', [
-  z.strictObject({ mode: z.literal('resume'), tool: z.enum(agentKinds), sessionId: z.string().trim().min(1).max(200) }),
-  z.strictObject({ mode: z.literal('new'), tool: z.enum(agentKinds).optional() }),
-]);
-export const dispatchInput = z.strictObject({ projectId: id, goal: z.string().trim().min(1).max(4000), session: sessionRequest,
-  workspace: z.enum(['auto','main','worktree']).default('auto'), employeeId:id.optional(), teamId:id.optional(),
-  editorial:editorialInput.optional(), operationId:id.optional(), correlationId:id.optional(), parentRequestId:id.optional(), parentExplorationId:id.optional(),
-  /** Backlog: record the work without starting an agent; start() moves it to Todo later. */
-  backlog:z.boolean().optional(), expectedProjectVersion:z.number().int().positive().optional() });
-export type EngineeringDispatchInput = z.input<typeof dispatchInput>;
 /** A kept worktree is looked at again after this long: the work may have been committed and pushed since. */
 const worktreeRecheckMs = 10 * 60_000;
 const agentNames: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };

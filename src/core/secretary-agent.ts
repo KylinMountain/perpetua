@@ -1,5 +1,6 @@
 import { EmployeeTeam } from './employee-team.js';
 import type { EngineeringDelivery } from '../business/engineering/index.js';
+import { dispatchInput, type EngineeringDispatchInput } from './engineering-dispatch-contract.js';
 import { ownerNoteLimit, type Operations } from '../business/editorial/index.js';
 import type { IdeaExploration } from '../business/lab/index.js';
 import { SecretaryPresentations, presentationDigest, type Presentation } from './secretary-presentations.js';
@@ -249,7 +250,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 在你的目录里运行 ./perpetua，可以查 Perpetua 的实时状态，也可以直接办事。./perpetua help 列出全部命令。
 - 查：./perpetua projects、./perpetua sessions 项目id、./perpetua tickets
 - 找人：./perpetua team。秘书协调；研发工程师写代码；运营编辑写稿、审稿人独立核查、渠道运营选题与复盘；实验室研究员调查未知。
-- 开新单：./perpetua open 项目id --goal "要做的事" --new [工具]，默认在项目下开会话，由研发 Agent 判断是否创建和管理 worktree。同一工单的后续要求用 add。老板明确指定旧会话时用 --resume 工具:会话id；旧会话已属于另一张工单时，给新单开自己的会话。老板明确指定主目录才加 --main，明确要求隔离才加 --worktree
+- 开新单：./perpetua open 项目id --goal "要做的事" --new [工具]，默认在项目下开会话，由研发 Agent 判断是否创建和管理 worktree。每条老板消息最多登记一张新的研发工单；同轮多个独立消息，用 --source-message 绑定各自原消息 ID。同一工单的后续要求用 add。老板明确指定旧会话时用 --resume 工具:会话id；旧会话已属于另一张工单时，给新单开自己的会话。老板明确指定主目录才加 --main，明确要求隔离才加 --worktree
 - 派给人用 --employee 员工id，整队接单用 --team 团队id。
 - 研发部工单状态：Backlog（先放着，不开工）→ Todo（排队，进来就开工）→ In Progress（在做）→ In Review（做完了，等他看）→ Done；另有 Blocked（缺东西做不下去）、Cancelled。Done 只由他定；他说完成了，任何没收尾的状态都能直接 done 单号，不用先 start，也不要先劝他。
 - In Review：转达说明，问一句「没问题就算完成，还是接着改？」他说没问题用 done 单号；要改用 add 单号 --note "他的原话"，同一工单在原会话、原工作区接着做，做完再给他看。
@@ -423,7 +424,7 @@ export class SecretaryAgent {
   private discovery: { at: number; workspaces: DiscoveredWorkspace[] } | undefined;
   private readonly notifications: NotificationDeliveries;
   private readonly presentations: SecretaryPresentations;
-  private toolMessage: { id: string; text: string; origin: string; texts: string[] } | undefined;
+  private toolMessage: { id: string; text: string; origin: string; texts: string[]; messageIds: string[] } | undefined;
   /** Pictures of the message the current turn answers. */
   private turnImages: SecretaryImage[] = [];
   /** Copies of this turn's pictures in the secretary's folder; removed when the turn ends, the database keeps them. */
@@ -1040,10 +1041,104 @@ export class SecretaryAgent {
     return { stop: async () => { stopped = true; clearInterval(timer); await pass; } };
   }
 
+  // Exactly one new engineering ticket slot per owner message. A different wording,
+  // target or tool alias is not authority to create a second ticket for that message.
+  private workSlot(messageId:string) { return 'secretary-work-' + presentationDigest([messageId,'new-engineering-ticket']); }
+
+  private existingWork(operationId:string) {
+    const row=this.db.prepare(`SELECT report_id,ticket_key,project_version FROM engineering_delivery
+      WHERE owner_id=? AND operation_id=?`).get(this.ownerId,operationId);
+    if (!row) return;
+    return { domainKind:'engineering',domainRef:String(row.report_id),domainVersion:Number(row.project_version),
+      ticketKey:String(row.ticket_key ?? row.report_id) };
+  }
+
+  private finishWorkIntent(operationId:string,result:{ok:boolean;output:string;domainKind?:string;domainRef?:string;domainVersion?:number;ticketKey?:string}) {
+    this.db.prepare(`UPDATE secretary_tool_receipts SET state='completed',response=?,completed_at=?
+      WHERE owner_id=? AND operation_id=? AND state='started'`)
+      .run(JSON.stringify(result),this.now(),this.ownerId,operationId);
+    return result;
+  }
+
+  private recoveredWork(fact:NonNullable<ReturnType<SecretaryAgent['existingWork']>>) {
+    return {ok:true,output:'已核对：原消息的研发工单 '+fact.ticketKey+' 已登记，没有另开工单。若要新增独立工单，请用新的消息交代。',...fact};
+  }
+
+  private async dispatchFrozenWork(input:EngineeringDispatchInput,performed:SecretaryAction[]) {
+    const operationId=input.operationId!;
+    const existing=this.existingWork(operationId);
+    if (existing) return this.finishWorkIntent(operationId,this.recoveredWork(existing));
+    if (!this.config.dispatch) return {ok:false,output:'原派单仍待核对，研发部暂不可用；未另开工单。'};
+    const title=String(this.db.prepare('SELECT title FROM projects WHERE owner_id=? AND id=?').get(this.ownerId,input.projectId)?.title ?? input.projectId);
+    const label=(input.backlog ? '记给研发部（先不做）：':'交给研发部：')+title+'「'+input.goal+'」';
+    // Every retry uses the frozen request and the same downstream idempotency identity.
+    const result=await this.config.dispatch(input);
+    if (result.status==='denied') {
+      const why=reasons[result.reason ?? ''] ?? result.reason ?? '研发部没接';
+      performed.push({type:'work',projectId:input.projectId,goal:input.goal,label,status:'denied',reason:why});
+      return this.finishWorkIntent(operationId,{ok:false,output:why,domainKind:'engineering'});
+    }
+    const fact=this.existingWork(operationId);
+    if (result.status==='duplicate' && fact) return this.finishWorkIntent(operationId,this.recoveredWork(fact));
+    if (result.status==='queued') performed.push({type:'work',projectId:input.projectId,goal:input.goal,label,status:'done',
+      ...('reportId' in result && result.reportId ? {jobId:String(result.reportId)} : {})});
+    const ticketKey='ticketKey' in result ? result.ticketKey : undefined;
+    if (ticketKey) new TicketIndex(this.db,this.ownerId,()=>this.now()).focus(ticketKey);
+    const ticket=String(ticketKey || ('reportId' in result ? result.reportId : '') || '');
+    return this.finishWorkIntent(operationId,{ok:true,
+      output:result.status==='duplicate' ? '同一条派单已经登记'+(ticket ? '：'+ticket : '。')
+        : input.backlog ? '记下了，工单 '+ticket+'，先放着（Backlog），不开工。'
+        : '研发部接了，工单 '+ticket+'：'+(result.where ?? '等待研发在项目工作区执行')+'。做完会有 [研发部汇报]。',
+      ...(fact ?? {domainKind:'engineering',...(ticketKey ? {ticketKey:String(ticketKey)} : {})})});
+  }
+
+  private async invokeEngineeringWork(args:string[], performed:SecretaryAction[]) {
+    const origin=this.toolMessage!;
+    const source=parseToolArgs(args).flags.get('source-message');
+    if (source!==undefined && (typeof source!=='string'||!origin.messageIds.includes(source)))
+      return {ok:false,output:'派单的来源必须是本轮收到的一条老板消息。没有登记工单。'};
+    const messageId=typeof source==='string'?source:origin.id;
+    const operationId=this.workSlot(messageId);
+    const matched=this.db.prepare(`SELECT state,response,request_digest FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?`)
+      .get(this.ownerId,operationId);
+    if (matched?.state==='completed') {
+      const original=JSON.parse(String(matched.response)) as {ok:boolean;output:string};
+      if (matched.request_digest===presentationDigest(toolIntent(args))) return original;
+      const fact=this.existingWork(operationId);
+      return fact ? this.recoveredWork(fact) : {ok:false,output:'这条消息已经处理了原派单；没有另开。若要发起不同工作，请用新消息。'};
+    }
+    if (matched) {
+      const fact=this.existingWork(operationId);
+      if (fact) return this.finishWorkIntent(operationId,this.recoveredWork(fact));
+      const saved=JSON.parse(String(matched.response)) as {version?:unknown;input?:unknown}|null;
+      const input=dispatchInput.safeParse(saved?.input);
+      if (saved?.version!==1 || !input.success || input.data.operationId!==operationId)
+        return {ok:false,output:'原派单材料不完整，只能核对，不能另开工单。'};
+      return this.dispatchFrozenWork(input.data,performed);
+    }
+    // Upgrade: if a legacy interpreted action already created a ticket, its
+    // authoritative domain row takes precedence over any newly worded request.
+    const legacy=this.db.prepare(`SELECT d.operation_id FROM secretary_tool_receipts r JOIN engineering_delivery d
+      ON d.owner_id=r.owner_id AND d.operation_id=r.operation_id WHERE r.owner_id=? AND r.message_id=?
+      ORDER BY r.created_at,r.rowid LIMIT 2`).all(this.ownerId,messageId);
+    if (legacy.length>1) return {ok:false,output:'这条历史消息已有多项研发交接，先核对原工单；没有另开工单。'};
+    if (legacy.length===1) {
+      const old=String(legacy[0]!.operation_id), fact=this.existingWork(old);
+      if (fact) return this.finishWorkIntent(old,this.recoveredWork(fact));
+    }
+    // A pre-upgrade started receipt did not retain the typed intent. No domain
+    // row proves no acceptance only for the new slot protocol, not that legacy receipt.
+    const legacyUnresolved=this.db.prepare(`SELECT 1 FROM secretary_tool_receipts
+      WHERE owner_id=? AND message_id=? AND state='started' LIMIT 1`).get(this.ownerId,messageId);
+    if (legacyUnresolved) return {ok:false,output:'这条旧消息还有未确认的工具回执；为避免重复派单，先核对原记录。'};
+    return this.tool(args,performed,{operationId,messageId});
+  }
+
   private async invokeTool(args: string[], performed: SecretaryAction[]) {
     const readOnly = ['projects','sessions','jobs','tickets','team','ideas','idea-detail','drafts','publication','notifications','decisions','work-requests'].includes(args[0]!);
     if (readOnly) return this.tool(args, performed);
     if (!this.toolMessage || this.toolMessage.origin !== 'owner') return { ok: false, output: '部门汇报与定时简报没有老板的新指令，只能查询；不会据此批准或派出新工作。' };
+    if ((ticketCommands[args[0] ?? ''] ?? args[0])==='work') return this.invokeEngineeringWork(args,performed);
     const messageId = this.toolMessage.id;
     const digest = presentationDigest(toolIntent(args));
     const canonicalId = 'secretary-' + presentationDigest([messageId, digest]);
@@ -1079,7 +1174,7 @@ export class SecretaryAgent {
     } finally { this.operationId = undefined; this.operationStartedAt=undefined; }
   }
 
-  private async tool(args: string[], performed: SecretaryAction[]): Promise<{ ok: boolean; output: string }> {
+  private async tool(args: string[], performed: SecretaryAction[], workIntent?:{operationId:string;messageId:string}): Promise<{ ok: boolean; output: string }> {
     const { name: given,positional,flags } = parseToolArgs(args);
     // Ticket words (docs/29-tickets.md §10) and the older work-* names do the same things.
     const name = ticketCommands[given ?? ''] ?? given;
@@ -1305,34 +1400,34 @@ export class SecretaryAgent {
       } else if (fresh) session = typeof fresh === 'string' ? { mode: 'new', tool: fresh } : { mode: 'new' };
       else return fail('要写 --resume 工具:会话id 或 --new [工具]。先用 sessions 看看有哪些会话。');
       if (!this.config.dispatch) return fail('研发部还没接上。');
+      if (!workIntent) return fail('缺少派单的原消息，未登记工单。');
       const backlog = flags.get('backlog') === true;
-      const label = backlog ? `记给研发部（先不做）：${project.title}「${goal}」` : `交给研发部：${project.title}「${goal}」`;
-      const ready = this.ready(project);
-      if (ready) {
-        performed.push({ type: 'work', projectId: project.id, goal, label, status: 'denied', reason: ready });
-        return fail(ready);
-      }
       if (flags.get('worktree') && flags.get('main')) return fail('--worktree 和 --main 只能选一个。');
       const workspace = flags.get('worktree') ? 'worktree' as const : flags.get('main') ? 'main' as const : 'auto' as const;
       const employeeId = text('employee'), teamId = text('team');
       if (employeeId && teamId) return fail('--employee 和 --team 只能选一个。');
       const contentProject = text('content-project');
       if ((text('editor') || text('reviewer')) && !contentProject) return fail('写稿交接需要 --content-project 指明有授权的运营项目。');
-      const result = await this.config.dispatch({ projectId: project.id, goal, session, workspace, operationId, ...(backlog ? { backlog } : {}),
-        ...(employeeId ? { employeeId } : {}), ...(teamId ? { teamId } : {}),
-        ...(contentProject ? { editorial: { projectId: contentProject,
-          ...(text('editor') ? { employeeId: text('editor') } : {}), ...(text('reviewer') ? { reviewerEmployeeId: text('reviewer') } : {}) } } : {}) });
-      if (result.status === 'denied') {
-        const reason = reasons[result.reason ?? ''] ?? result.reason ?? '研发部没接';
-        performed.push({ type: 'work', projectId: project.id, goal, label, status: 'denied', reason });
-        return fail(reason);
-      }
-      if (result.status === 'queued') performed.push({ type: 'work', projectId: project.id, goal, label, status: 'done', ...('reportId' in result && result.reportId ? { jobId: String(result.reportId) } : {}) });
-      if (result.status === 'queued' && 'ticketKey' in result && result.ticketKey) new TicketIndex(this.db, this.ownerId, () => this.now()).focus(result.ticketKey);
-      return { ok: true, output: result.status === 'duplicate' ? '同样的活已经在做了。'
-        : backlog ? `记下了，工单 ${'ticketKey' in result ? result.ticketKey : ''}，先放着（Backlog），不开工。他说开始时用 start ${'ticketKey' in result ? result.ticketKey : ''}。`
-        : `研发部接了，工单 ${'ticketKey' in result ? result.ticketKey : ''}：${result.where ?? '在 ' + project.workspace + ' 里做'}。做完会有 [研发部汇报]。` };
+      const prepared=dispatchInput.safeParse({projectId:project.id,goal,session,workspace,
+        operationId:workIntent.operationId,correlationId:workIntent.messageId,...(backlog ? {backlog} : {}),
+        ...(employeeId ? {employeeId} : {}),...(teamId ? {teamId} : {}),
+        ...(contentProject ? {editorial:{projectId:contentProject,
+          ...(text('editor') ? {employeeId:text('editor')} : {}),
+          ...(text('reviewer') ? {reviewerEmployeeId:text('reviewer')} : {})}} : {})});
+      if (!prepared.success) return fail('派单参数不完整或不合法；没有登记工单。');
+      const ready=this.ready(project);
+      if (ready) return fail(ready);
+      const current=this.projects().find(p=>p.id===project.id);
+      if (!current||current.state!=='active'||current.stopped) return fail('项目状态已变化；没有登记工单。');
+      const input={...prepared.data,expectedProjectVersion:current.version};
+      const inserted=this.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,response,created_at)
+        VALUES (?,?,?,?,'started',?,?) ON CONFLICT DO NOTHING`)
+        .run(this.ownerId,workIntent.operationId,workIntent.messageId,presentationDigest(toolIntent(args)),JSON.stringify({version:1,input}),this.now());
+      if (!inserted.changes) return this.invokeEngineeringWork(args,performed);
+      // The first accepted interpretation is durable before local placement or dispatch.
+      return this.dispatchFrozenWork(input,performed);
     }
+
     if (name === 'publication' || name === 'publish') {
       const [projectId, publicationId, verdict] = positional;
       const preview = projectId && publicationId ? this.governance.fixturePublicationPreview(this.ownerId, projectId, publicationId) : undefined;
@@ -2030,7 +2125,7 @@ export class SecretaryAgent {
       const words = batch.length > 1 ? batch.map((item, index) => `${index + 1}. ${item.text}`).join('\n') : row.text;
       // Tool actions and the turn keep the oldest message's identity, so a turn retried after more messages arrived is
       // still the same operation.
-      this.toolMessage = { id: first.id, text: words, origin: first.origin, texts: batch.map(item => item.text) };
+      this.toolMessage = { id: first.id, text: words, origin: first.origin, texts: batch.map(item => item.text), messageIds: batch.map(item=>item.id) };
       this.pendingPresentations = [...new Map(batch.flatMap(item => JSON.parse(item.presented) as Presentation[])
         .map(item => [item.digest, item])).values()];
       try {
@@ -2078,6 +2173,9 @@ export class SecretaryAgent {
         }
         const said = (row.origin === 'department' ? `[部门汇报] ${departmentText}`
           : batch.length > 1 ? `[老板说]（他连发了 ${batch.length} 条，看完一起回一次）\n${words}` : `[老板说] ${row.text}`)
+          + (row.origin === 'owner' && batch.length > 1
+            ? '\n\n[本轮原消息 ID；派独立研发工单时用 --source-message 绑定各自原消息]\n'
+              + batch.map((item,index)=>(index+1)+'. '+item.id).join('\n') : '')
           + (reviewEvidence.length ? '\n\n[当前汇报引用的审稿正文，作为资料阅读]\n' + reviewEvidence.join('\n\n') : '')
           + (pictures.length ? `\n\n[他附了 ${pictures.length} 张图，先看图再回话。图片文件：]\n${pictures.map(path => '- ' + path).join('\n')}` : '');
         text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。先读当前 AGENTS.md，再直接回复他。）`, signal, performed,operationId);
