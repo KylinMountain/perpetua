@@ -260,7 +260,7 @@
             <a href="#/settings/channels">渠道账号</a><a href="#/settings/voice">语音</a><a href="#/settings/connection" class="connection-tab">本机连接</a>
           </nav>
           <div class="settings">
-          <section class="card" data-tab="team" hidden><h2>团队管理</h2>
+          <section class="card" data-tab="team" hidden><div class="card-head"><h2>团队管理</h2><button type="button" id="new-employee" class="secondary small">新建成员</button></div>
             <form id="owner-title-form" class="path-pick" method="post">
               <label>秘书称呼你 <input id="owner-title" maxlength="12" placeholder="老板" spellcheck="false"></label>
               <button>保存</button>
@@ -269,17 +269,7 @@
             <details id="team-defaults-panel" class="settings-fold"><summary>默认收单 · 新工作默认交给谁</summary>
               <div class="card-head"><span></span><button id="reload-team-defaults" type="button" class="secondary small">读取当前设置</button></div>
               <div id="team-defaults"></div><div id="role-defaults"></div></details>
-            <details id="team-profile-panel" class="settings-fold"><summary id="profile-heading">创建员工</summary>
-            <div class="card-head"><span></span><button type="button" id="new-employee" class="secondary small">新建成员</button></div>
-            <form id="employee-profile" class="dialog-form" method="post">
-              <p id="employee-profile-version" class="muted"></p>
-              <label>姓名 <input name="name" maxlength="64" required></label>
-              <label>部门 <select name="department"><option value="engineering">研发部</option><option value="operations">运营部</option><option value="lab">实验室</option><option value="secretary">秘书</option></select></label>
-              <label>岗位 <select name="role" required></select></label>
-              <label>默认执行工具 <select name="runtime"><option value="">沿用部门设置</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="dsh">DSH</option></select></label>
-              <label>工作指令 <textarea name="instructions" maxlength="2000" rows="4"></textarea></label>
-              <button>保存成员档案</button>
-            </form>
+            <details id="team-member-management" class="settings-fold" hidden><summary id="member-management-heading">成员管理</summary>
             <div id="employee-status-actions" class="actions"></div>
             <section id="team-memory" class="work-panel" hidden><h3>有来源的成员经验</h3><div id="team-memory-list"></div><form id="employee-memory-form" class="dialog-form" method="post">
               <label>适用范围 <select id="memory-project"><option value="">通用工作习惯</option></select></label>
@@ -420,6 +410,28 @@
     <h2 id="approval-title">确认动作</h2><p id="approval-summary"></p>
     <pre id="approval-preview" class="approval-preview" aria-label="发布内容预览" hidden></pre>
     <form method="dialog" class="actions"><button class="secondary" value="cancel" autofocus>返回</button><button value="apply">确认执行</button></form>
+  </dialog>
+  <dialog id="employee-profile-dialog" aria-labelledby="profile-heading">
+    <h2 id="profile-heading">创建员工</h2>
+    <form id="employee-profile" class="dialog-form" method="post">
+      <fieldset id="employee-profile-fields">
+        <label>姓名 <input name="name" maxlength="64" required autofocus></label>
+        <label id="employee-profile-department">部门 <select name="department"><option value="engineering">研发部</option><option value="operations">运营部</option><option value="lab">实验室</option><option value="secretary">秘书</option></select></label>
+        <label>岗位 <select name="role" required></select></label>
+        <label>默认执行工具 <select name="runtime"><option value="">沿用部门设置</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="dsh">DSH</option></select></label>
+        <details id="employee-profile-instructions"><summary>工作指令</summary>
+          <label><span class="sr-only">工作指令</span><textarea name="instructions" maxlength="2000" rows="4"></textarea></label>
+        </details>
+      </fieldset>
+      <p id="employee-profile-version" class="muted" role="status" hidden></p>
+      <button type="button" id="employee-profile-rebase" class="secondary small" hidden>按最新版本继续编辑</button>
+      <p id="employee-profile-draft-note" class="muted" hidden>改动尚未保存，关闭后会留在此窗口。</p>
+      <div class="actions">
+        <button type="button" id="employee-profile-discard" class="secondary" hidden>放弃改动</button>
+        <button type="button" id="employee-profile-close" class="secondary">关闭</button>
+        <button type="submit">保存成员档案</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="host-dialog" aria-labelledby="host-dialog-title">
     <h2 id="host-dialog-title">添加 SSH 主机</h2>

@@ -385,6 +385,7 @@ test('Owner manages the default team in Settings, sees a named employee work and
   assert.equal(delivery.team.overview().teams.length,3);
   await page.locator('#settings-team-list .member-row').filter({has:page.locator('a[href="#/employees/' + engineer + '"]')}).getByRole('button',{name:'编辑档案'}).click();
   await page.getByLabel('姓名').fill('小林');
+  await page.locator('#employee-profile-instructions summary').click();
   await page.getByLabel('工作指令').fill('先复现问题');
   await page.getByRole('button',{name:'保存成员档案'}).click();
   await page.locator('#settings-team-list').getByRole('link',{name:'小林',exact:true}).click();

@@ -199,7 +199,15 @@ button.small { padding:4px 10px; font-size:13px }
 .default-recipient { display:flex; gap:10px; align-items:end; margin-top:12px }
 .default-recipient label { display:grid; grid-template-columns:9em minmax(160px,1fr); align-items:center; gap:10px; flex:1 }
 .default-recipient select { width:100% }
-#employee-detail, #employee-profile, #team-memory { margin-top:18px }
+#employee-detail, #team-memory { margin-top:18px }
+#employee-profile-dialog { width:min(440px, calc(100% - 32px)); max-height:calc(100dvh - 32px) }
+#employee-profile-dialog h2 { margin:0 0 12px }
+#employee-profile-fields { display:grid; gap:10px; border:0; margin:0; padding:0; min-width:0 }
+#employee-profile-fields input, #employee-profile-fields select, #employee-profile-fields textarea { width:100% }
+#employee-profile-instructions { border-top:1px solid var(--line); padding-top:8px }
+#employee-profile-instructions summary { cursor:pointer; color:var(--muted) }
+#employee-profile-instructions textarea { margin:6px 0 0 }
+#employee-profile p { margin:0 }
 #employee-review-work { display:grid; gap:10px; margin-top:20px }
 #employee-review-work input { max-width:100%; display:block; margin-top:8px }
 #lab-access { margin:16px 0; color:var(--muted); font-size:13px }
