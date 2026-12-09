@@ -289,7 +289,7 @@ test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven 
 
 test('a stuck draft is picked back up from what was already written', async t => {
   const retried = [], asked = [];
-  const operations = { config: {}, retryDraftAfterCheck: Operations.prototype.retryDraftAfterCheck,
+  const operations = { config: {}, job: () => undefined, retryDraftAfterCheck: Operations.prototype.retryDraftAfterCheck,
     retryDraft: (draftId, checked, evidence) => { retried.push([draftId, checked, evidence]); return draftId.startsWith('draft-'); },
     draftTurnsStopped: async draftId => { asked.push(draftId); return draftId === 'draft-2' ? { stopped: true }
       : { stopped: false, why: draftId === 'gone' ? '上一轮还在 DSH 里跑，跑完运营部会接着走。' : undefined }; } };
