@@ -40,7 +40,9 @@ const frozenIntake = z.discriminatedUnion('kind', [
   z.object({ version:z.literal(1), kind:z.literal('draft'), input:ownerDraftRequest, projectVersion:z.number().int().positive() }),
 ]);
 type FrozenIntake = z.infer<typeof frozenIntake>;
-type ToolOutcome = {ok:boolean;output:string;domainKind?:string;domainRef?:string;domainVersion?:number;ticketKey?:string};
+const ticketNotClosable = '这张工单现在不能算完成：可能已经收尾或取消了，用 tickets 看状态。';
+type ToolOutcome = {ok:boolean;output:string;domainKind?:string;domainRef?:string;domainVersion?:number;ticketKey?:string;
+  noEffect?:'ticket_not_closable'};
 type IntakeSlot = {operationId:string;messageId:string;kind:IntakeKind};
 
 export type SecretaryTurn = (input: { agent: TopicAgent; workspace: string; prompt: string; sessionId: string | null; images?: readonly SecretaryImage[];
@@ -1280,7 +1282,7 @@ export class SecretaryAgent {
     } finally { this.operationId = undefined; this.operationStartedAt=undefined; }
   }
 
-  private async tool(args: string[], performed: SecretaryAction[], workIntent?:{operationId:string;messageId:string}, intake?:IntakeSlot): Promise<{ ok: boolean; output: string }> {
+  private async tool(args: string[], performed: SecretaryAction[], workIntent?:{operationId:string;messageId:string}, intake?:IntakeSlot): Promise<ToolOutcome> {
     const { name: given,positional,flags } = parseToolArgs(args);
     // Ticket words (docs/29-tickets.md §10) and the older work-* names do the same things.
     const name = ticketCommands[given ?? ''] ?? given;
@@ -1430,7 +1432,7 @@ export class SecretaryAgent {
         const note = text('note');
         const closed = this.config.delivery.close({ reportId, ...(note ? { note } : {}) });
         return closed ? { ok: true, output: `工单 ${reportId} 完成了（Done）。` + (hints.length ? '\n提示：' + hints.join('；') + '。' : '') }
-          : fail('这张工单现在不能算完成：可能已经收尾或取消了，用 tickets 看状态。');
+          : { ok:false,output:ticketNotClosable,noEffect:'ticket_not_closable' };
       }
       const note = text('note');
       if (!note) return fail('要接着做，--note 写上他的原话（卡住的就写他补上的东西）。');
@@ -2208,6 +2210,9 @@ export class SecretaryAgent {
     // The recovered roster is authoritative. A durable domain decision and the matching tool operation
     // can both survive loss of the assistant reply (and even loss of the tool's response).
     const receipts = this.db.prepare(`SELECT r.operation_id,d.action,json_extract(d.result,'$.state') AS idea_state,i.state AS current_idea_state,
+      CASE WHEN r.state='completed' AND json_extract(r.response,'$.ok')=0
+        AND (json_extract(r.response,'$.noEffect')='ticket_not_closable' OR json_extract(r.response,'$.output')=?)
+        THEN 1 ELSE 0 END AS definite_no_effect,
       current_decision.action AS current_idea_action,i.text AS idea_title,
       (SELECT CASE WHEN count(*)=1 THEN min(t.key) END
         FROM idea_explorations x JOIN tickets t
@@ -2221,9 +2226,10 @@ export class SecretaryAgent {
       LEFT JOIN idea_decisions current_decision
         ON current_decision.owner_id=i.owner_id AND current_decision.idea_id=i.id AND current_decision.id=i.decision_id
       WHERE m.owner_id=? AND m.operation_id=? AND m.origin='owner'
-      ORDER BY r.created_at,r.rowid`).all(this.ownerId,operationId);
+      ORDER BY r.created_at,r.rowid`).all(ticketNotClosable,this.ownerId,operationId);
     const tickets=new TicketIndex(this.db,this.ownerId);
     const confirmed: string[] = [];
+    let rejectedWithoutEffect = 0;
     const confirmedTickets = new Set<string>();
     const labels: Record<string,[string,string]> = {
       discard:['discarded','已关闭'],park:['parked','已暂放'],resume:['triaged','已恢复'],convert:['converted','已转成项目'],
@@ -2247,6 +2253,10 @@ export class SecretaryAgent {
       if (fact?.ticketKey && tickets.get(fact.ticketKey)) {
         confirmed.push(`工单 ${fact.ticketKey} 已登记`);
         confirmedTickets.add(fact.ticketKey);
+      } else if (row.definite_no_effect===1) {
+        // This typed rejection returns before any write. The exact old reply is recognized
+        // for existing databases; arbitrary ok:false receipts may still need reconciliation.
+        rejectedWithoutEffect++;
       }
     }
     // Resolve identifier mentions only for explaining uncertainty. These reads never authorize an action.
@@ -2272,7 +2282,7 @@ export class SecretaryAgent {
       const unresolved=[...mentioned].filter(key=>!confirmedTickets.has(key));
       const unspecified=ambiguous.size ? '没确认 '+[...ambiguous].join('、')+' 具体指哪张工单。' : '';
       const uncertainty=(unresolved.length ? unresolved.join('、')+' 的操作未确认。'
-        : !ambiguous.size && confirmed.length<receipts.length ? '另有操作的结果未确认。' : '')+unspecified;
+        : !ambiguous.size && confirmed.length+rejectedWithoutEffect<receipts.length ? '另有操作的结果未确认。' : '')+unspecified;
       return '已核实：'+confirmed.slice(0,8).join('；')+extra+'。'+uncertainty+'这轮没有重跑。';
     }
     const what=refs.length ? refs.join('、')+' 的操作' : batch.length>1 ? `你刚才那 ${batch.length} 条消息` : '你刚才这条消息';

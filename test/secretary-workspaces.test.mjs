@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
+import { EngineeringDelivery } from '../dist/business/engineering/index.js';
 import { IdeaExploration } from '../dist/business/lab/index.js';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { Governance } from '../dist/core/governance.js';
@@ -34,7 +35,8 @@ async function setup(t,{legacySession=false}={}) {
   let respond=async(_input,call)=>({text:'Saved secretary answer '+calls.length+'.',sessionId:call.nativeSessionId});
   let quotaHook=async()=>{},running=async()=>undefined,observe=async()=>undefined,pid,started=()=>'Sun Dec  6 06:00:00 2026';
   const lab=new IdeaExploration(storage.db,governance,{now});
-  const config={workspace:legacyHome,now,exploration:lab,agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),processStart:value=>started(value),
+  const delivery=new EngineeringDelivery(storage.db,governance,'owner',()=>undefined,undefined,{now});
+  const config={workspace:legacyHome,now,exploration:lab,delivery,agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),processStart:value=>started(value),
     observeDshTurn:(...args)=>observe(...args),
     checkQuota:async kind=>{quotaChecks.push(kind);await quotaHook(kind);},
     turn:async input=>{
@@ -327,11 +329,19 @@ test('a stopped secretary reply reports exact committed Lab decisions after rest
   const finalA=start('final-first'),finalB=start('final-second');
   resumed.say('关闭 '+finalA+' 和 '+finalB,'all-confirmed');
   context.setResponder(async ({workspace})=>{
+    for(const ticket of [finalA,finalB]) {
+      await assert.rejects(run(join(workspace,'perpetua'),['done',ticket],{cwd:workspace,encoding:'utf8'}),/现在不能算完成/);
+    }
     await close(workspace,'final-first');
     await close(workspace,'final-second');
     throw new Error('no final response');
   });
   assert.equal(await resumed.answerNext(),false);
+  const rejections=storage.db.prepare(`SELECT operation_id FROM secretary_tool_receipts
+    WHERE message_id='all-confirmed' AND json_extract(response,'$.noEffect')='ticket_not_closable' ORDER BY rowid`).all();
+  assert.equal(rejections.length,2,'both rejected attempts carried typed no-effect evidence');
+  storage.db.prepare("UPDATE secretary_tool_receipts SET response=json_remove(response,'$.noEffect') WHERE operation_id=?")
+    .run(rejections[0].operation_id); // The original incident used the older tool response format.
   clock.value+=20_000;
   assert.equal(await resumed.answerNext(),true);
   assert.equal(resumed.messages(1,'all-confirmed')[0].reply,
