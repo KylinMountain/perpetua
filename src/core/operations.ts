@@ -1253,6 +1253,18 @@ export class Operations {
       schedules: this.db.prepare(`SELECT project_id AS projectId,job,minute,last_run_day AS lastRunDay FROM operations_schedules
         WHERE owner_id=? ORDER BY project_id`).all(this.ownerId),
       drafts: this.drafts(),
+      // Confirmation or evidence-backed linkage is sufficient before reach metrics arrive. An upload alone is not.
+      confirmedPublications: this.db.prepare(`SELECT d.directive_id AS draftId,c.confirmed_at AS confirmedAt,
+        l.published_at AS publishedAt,
+        coalesce(nullif(j.title,''),CASE WHEN d.detail <> 'pending' THEN nullif(d.detail,'') END,'稿件') AS title,
+        l.article_id AS articleId,l.account_id AS accountId FROM operations_drafts d
+        LEFT JOIN operations_publication_confirmations c ON c.owner_id=d.owner_id AND c.draft_id=d.directive_id
+        LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
+        LEFT JOIN article_links l ON l.owner_id=d.owner_id AND l.draft_id=d.directive_id
+        LEFT JOIN article_publication_evidence e ON e.owner_id=l.owner_id AND e.draft_id=l.draft_id
+        WHERE d.owner_id=? AND (c.confirmed_at IS NOT NULL OR json_extract(e.receipt_json,'$.assurance')
+          IN ('owner_attested','source_identity_verified'))
+        ORDER BY coalesce(c.confirmed_at,l.published_at) DESC,d.directive_id DESC LIMIT 20`).all(this.ownerId),
       publishHosts: this.db.prepare(`SELECT project_id AS projectId,host FROM operations_publish_hosts WHERE owner_id=?
         ORDER BY project_id`).all(this.ownerId),
       publications: this.db.prepare(`SELECT draft_id AS draftId,project_id AS projectId,report_id AS reportId,state,host,media_id AS mediaId,
