@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { connectDshDesktop, DshImageInputRejected } from './dsh-desktop.js';
+import { connectDshDesktop, DshImageInputRejected, DshRateLimited } from './dsh-desktop.js';
 import { readDshJournalTurn } from './dsh-journal-receipt.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionReceipt } from './workspace-registry.js';
@@ -741,7 +741,7 @@ export class SecretaryAgent {
               content:observed.text,mediaType:'text/plain'}).id;
           }
           const reconciled=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
-            evidence:observed.state==='failed'?'秘书自动核对：DSH 已确认对应回合以图片拒收结束。'
+            evidence:observed.state==='failed'?(observed.reason==='rate_limited'?'秘书自动核对：DSH 已确认对应回合以限流结束。':'秘书自动核对：DSH 已确认对应回合以图片拒收结束。')
               :'秘书自动核对：DSH 已确认对应回合结束。',
             ...(observed.state==='failed'?{failureCode:observed.reason}:{}),
             ...(outputRef?{outcome:'completed',outputRef}:{})});
@@ -837,6 +837,7 @@ export class SecretaryAgent {
     const savedAnswer=(receipt:SessionReceipt) => {
       if (receipt.outcome!=='completed') {
         if (receipt.reason==='image_unscreenable') throw new DshImageInputRejected();
+        if (receipt.reason==='rate_limited') throw new DshRateLimited();
         if (receipt.reason==='process_stop_reconciled') throw new Error('上一轮已停止，但结果未能确认。为避免重复操作，请先核对原会话。');
         return undefined;
       }
@@ -966,7 +967,7 @@ export class SecretaryAgent {
       const ended=!locked && launched && processExited(error);
       if (!locked && !launched && !signal?.aborted) abandon(error);
       else registry.finishSession(session.sessionRef,{operationId,outcome:locked || !launched?'not_started':ended?'failed':'unknown',
-        reason:locked?'native_session_busy':error instanceof DshImageInputRejected?error.code
+        reason:locked?'native_session_busy':(error instanceof DshImageInputRejected||error instanceof DshRateLimited)?error.code
           :String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
       // The registry retires a known image-poisoned context atomically with its failure receipt.
       // An ordinary process failure leaves the conversation; missing native sessions are retired separately.

@@ -1,5 +1,5 @@
 import { beginExecution, executionAttempt, recordExecution, recoverExecutions, type ExecutionDomain } from './execution-protocol.js';
-import type { DshTurnCheckpoint } from './dsh-desktop.js';
+import type { DshTerminalFailure, DshTurnCheckpoint } from './dsh-desktop.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { constants, closeSync, existsSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
@@ -1134,14 +1134,14 @@ export class WorkspaceRegistry {
   }
 
   reconcileSession(sessionRef:string,input:{operationId:string;processStopped:true;evidence:string;
-    outcome?:'completed'|'failed'|'not_started';outputRef?:string;checkpoint?:unknown;failureCode?:'image_unscreenable'}) {
+    outcome?:'completed'|'failed'|'not_started';outputRef?:string;checkpoint?:unknown;failureCode?:DshTerminalFailure}) {
     return this.guard(()=>this.transaction(()=>{
       if (input.processStopped!==true || typeof input.evidence!=='string' || !input.evidence.trim() || input.evidence.length>8000)
         fail('process_stop_evidence_required');
       const use=this.use(input.operationId),session=this.sessionRow(sessionRef);
       if (!use || !session || use.session_ref!==sessionRef) fail('session_operation_mismatch');
       const outcome=input.outcome ?? 'failed';
-      if (input.failureCode && (input.failureCode!=='image_unscreenable' || session.backend!=='dsh' || outcome!=='failed'))
+      if (input.failureCode && (!['image_unscreenable','rate_limited'].includes(input.failureCode) || session.backend!=='dsh' || outcome!=='failed'))
         fail('invalid_session_outcome');
       const receipt:SessionReceipt={operationId:input.operationId,outcome,
         evidence:{processStopped:true,text:input.evidence},reason:input.failureCode ?? 'process_stop_reconciled',

@@ -27,7 +27,7 @@ import { runAgentSession, type AgentSessionTurn } from '../../core/agent-session
 import type { SessionRecord, SessionUse, WorkspaceRegistry } from '../../core/workspace-registry.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from '../../core/content-session.js';
 import { draftIssueStatus, ownerHoldDetail } from '../../core/issue-status.js';
-import { DshImageInputRejected, dshSessionRunning, stopDshSession } from '../../core/dsh-desktop.js';
+import { DshImageInputRejected, DshRateLimited, type DshTerminalFailure, dshSessionRunning, stopDshSession } from '../../core/dsh-desktop.js';
 import { readDshJournalTurn } from '../../core/dsh-journal-receipt.js';
 import { resolveLabEditorialReport, type LabEditorialReport } from '../../core/lab-report-handoff.js';
 import { beginExecution, drainExecutionRoute, executionAttempt, recordExecution, releaseEditorialControllerPath, revokeExecution, switchExecutionLane } from '../../core/execution-protocol.js';
@@ -75,6 +75,8 @@ const folderStateDigest = (state: Map<string, string>) => contentDigest([...stat
 const reviewBaselineKind = 'dsh-review-workspace-before';
 
 /** Evidence recorded when the department itself found the last turn stopped. */
+const writerRateLimited = 'DSH 限流，本轮写稿已结束，未确认成稿。已有材料保留；不会自动重写。';
+const reviewerRateLimited = 'DSH 限流，本轮审稿已结束，未生成可用审稿报告。现稿保留；不会自动重审或上传。';
 const writerImageRejected = 'DSH 图片输入被拒，本轮已结束。已有文件保留，核对完整成稿后可交独立审稿；不会自动重写。';
 const reviewerImageRejected = 'DSH 审稿图片输入被拒，本轮已结束；稿件已保留，不会自动重跑或上传。';
 export const selfCheckedDraft = '运营部核对了上一轮，已收到对应原生会话的结束证据。';
@@ -353,8 +355,9 @@ export class Operations {
       AND coalesce(j.execution_lane,'legacy')='legacy'`).all(ownerId);
     for (const row of incomplete) {
       const job = this.job(String(row.directive_id));
-      if (job?.stage === 'write' && this.hasSavedDraftImageRejection(job)) {
-        this.blockDraftImageRejection(job);
+      const failure=job?.stage==='write' ? this.savedDraftTerminalFailure(job) : undefined;
+      if (job && failure) {
+        this.blockDraftTerminalFailure(job,failure);
         continue;
       }
       this.report(String(row.project_id), { kind: 'blocked', urgency: 'now', factKey: 'wechat-draft-' + String(row.directive_id).slice(0, 32),
@@ -381,7 +384,8 @@ export class Operations {
       .all(ownerId) as Array<{draft_id:string;project_id:string;title:string|null}>;
     for (const row of interruptedReviews) {
       const job=this.job(row.draft_id);
-      if (job && this.hasSavedDraftImageRejection(job)) { this.blockDraftImageRejection(job);continue; }
+      const failure=job && this.savedDraftTerminalFailure(job);
+      if (job && failure) { this.blockDraftTerminalFailure(job,failure);continue; }
       this.supersedeDraftReports(row.draft_id);
       this.report(row.project_id,{factKey:'wechat-draft-'+row.draft_id.slice(0,32),causationId:row.draft_id,
         kind:'blocked',urgency:'digest',evidenceRefs:[row.draft_id],
@@ -815,41 +819,51 @@ export class Operations {
     return !!latest && use.operationId === 'operations-review:' + latest.review_id;
   }
 
-  private hasSavedDraftImageRejection(job: DraftJob) {
-    return (this.config.workspaces?.sessions({ taskRef: 'draft:' + job.draft_id }) ?? []).some(session =>
-      session.uses.some(use => this.isCurrentDraftTurn(job, session, use) && use.receipt?.outcome === 'failed'
-        && ['image_unscreenable', 'DSH image input rejected (image_unscreenable)'].includes(use.receipt.reason ?? '')));
+  private savedDraftTerminalFailure(job: DraftJob):DshTerminalFailure|undefined {
+    for (const session of this.config.workspaces?.sessions({ taskRef: 'draft:' + job.draft_id }) ?? []) {
+      for (const use of session.uses) {
+        if (!this.isCurrentDraftTurn(job,session,use)||use.receipt?.outcome!=='failed') continue;
+        const code=use.receipt.reason;
+        if (code==='rate_limited') return code;
+        if (code==='image_unscreenable'||code==='DSH image input rejected (image_unscreenable)') return 'image_unscreenable';
+      }
+    }
   }
 
-  private blockDraftImageRejection(job: DraftJob) {
+  private draftFailureText(stage:DraftJob['stage'], failure:DshTerminalFailure) {
+    return failure==='rate_limited' ? (stage==='write'?writerRateLimited:reviewerRateLimited)
+      : (stage==='write'?writerImageRejected:reviewerImageRejected);
+  }
+
+  private blockDraftTerminalFailure(job: DraftJob, failure:DshTerminalFailure) {
     if (job.stage === 'write') {
-      this.db.prepare("UPDATE operations_drafts SET state='failed',detail='image_unscreenable',finished_at=? WHERE owner_id=? AND directive_id=?")
-        .run(this.now(), this.ownerId, job.draft_id);
+      this.db.prepare("UPDATE operations_drafts SET state='failed',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
+        .run(failure, this.now(), this.ownerId, job.draft_id);
     } else {
       this.db.prepare(`UPDATE content_reviews SET state='unknown',result_json=?,finished_at=?
         WHERE owner_id=? AND draft_id=? AND review_id=(SELECT review_id FROM content_reviews WHERE owner_id=? AND draft_id=?
         ORDER BY created_at DESC,rowid DESC LIMIT 1)`)
-        .run(JSON.stringify({ reason: 'image_unscreenable' }),this.now(),this.ownerId,job.draft_id,this.ownerId,job.draft_id);
+        .run(JSON.stringify({ reason:failure }),this.now(),this.ownerId,job.draft_id,this.ownerId,job.draft_id);
     }
     // If another turn is unresolved, never claim every execution of this draft has exited.
     if (!(this.config.workspaces?.sessions({ taskRef: 'draft:' + job.draft_id }) ?? [])
       .some(session => session.state === 'busy' || session.state === 'unknown'))
       this.db.prepare('UPDATE operations_draft_assignments SET exit_confirmed=1 WHERE owner_id=? AND draft_id=?')
         .run(this.ownerId, job.draft_id);
-    return this.block(job, job.stage === 'write' ? writerImageRejected : reviewerImageRejected);
+    return this.block(job,this.draftFailureText(job.stage,failure),failure==='rate_limited'?failure:undefined);
   }
 
   /** A known DSH session must be observed idle. The local execution deadline alone does not stop a
    * detached desktop turn; it only tells us when to request a stop. */
   async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string; running?: boolean; checkingDsh?: boolean;
-    imageRejected?: boolean; dshEnded?: boolean; writerRecovered?: boolean }> {
+    terminalFailure?: DshTerminalFailure; dshEnded?: boolean; writerRecovered?: boolean }> {
     const sessions = (this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? []).filter(session => session.state === 'unknown');
     if (!sessions.length) return { stopped: false };
     let unmatchedExit = false;
     let checkingDsh = false;
     let dshEnded = false;
     let runningWhy: string | undefined;
-    let imageRejected = false;
+    let terminalFailure:DshTerminalFailure|undefined;
     for (const session of sessions) {
       const uses = session.uses.filter(use => use.state === 'unknown' || use.state === 'launching');
       // A turn never recorded as launched is aged from when it was prepared.
@@ -864,17 +878,21 @@ export class Operations {
           // A manual retry/cancellation may have raced the probe. Only change the job when this is still its current pending turn.
           const changed = this.governance.departmentTransaction(() => {
             const current = this.job(directiveId);
-            const saved = this.config.workspaces!.session(session.sessionRef)?.uses.find(item => item.operationId === use.operationId);
+            const latest = this.config.workspaces!.session(session.sessionRef);
+            const saved = latest?.uses.find(item => item.operationId === use.operationId);
             if (!current || current.state !== 'blocked' || !this.draftCurrent(current) || this.isPublicDraft(directiveId)
-              || !saved || !['unknown', 'launching'].includes(saved.state) || !this.isCurrentDraftTurn(current, session, saved)) return false;
+              || !latest || latest.nativeSessionId !== session.nativeSessionId
+              || !saved || !['unknown','launching'].includes(saved.state)
+              || contentDigest(saved.dshCheckpoint)!==contentDigest(use.dshCheckpoint)
+              || !this.isCurrentDraftTurn(current,latest,saved)) return false;
             const reconciled = this.config.workspaces!.reconcileSession(session.sessionRef, { operationId: saved.operationId,
-              processStopped: true, evidence: 'DSH 已确认对应回合以图片拒收结束。', failureCode: result.reason });
+              processStopped: true, evidence: result.reason==='rate_limited'?'DSH 确认对应回合以限流结束。':'DSH 已确认对应回合以图片拒收结束。', failureCode: result.reason });
             if (reconciled.status !== 'recorded') return false;
-            return this.blockDraftImageRejection(current);
+            return this.blockDraftTerminalFailure(current,result.reason);
           });
-          if (changed) imageRejected = true;
+          if (changed) terminalFailure=result.reason;
         }
-        if (imageRejected) continue;
+        if (terminalFailure) continue;
         // A completed writer can only advance the same draft from its retained files.
         // No usable package (or the same pre-revision files) is not authority to run it again.
         const currentWriter = this.job(directiveId);
@@ -916,10 +934,7 @@ export class Operations {
       }
       unmatchedExit = true;
     }
-    if (imageRejected) {
-      const current = this.job(directiveId);
-      return { stopped: false, imageRejected: true, why: current?.stage === 'review' ? reviewerImageRejected : writerImageRejected };
-    }
+    if (terminalFailure) return {stopped:false,terminalFailure,why:this.draftFailureText(this.job(directiveId)?.stage ?? 'write',terminalFailure)};
     if (runningWhy) return { stopped: false, running: true, why: runningWhy };
     if (checkingDsh) return { stopped: false, checkingDsh: true, why: '暂时查不到 DSH 的会话状态，运营部仍在核对；确认空闲前不会重试。' };
     if (dshEnded) return { stopped: false, dshEnded: true, why: 'DSH 上一轮已结束，结果尚未确认；不会自动重试。' };
@@ -1135,7 +1150,7 @@ export class Operations {
       pending.running = check.running === true;
       pending.checkingDsh = check.checkingDsh === true;
       pending.dshEnded = check.dshEnded === true;
-      if (check.writerRecovered || check.imageRejected || (check.stopped && this.retryDraft(id, true, selfCheckedDraft, 'department'))) changed = true;
+      if (check.writerRecovered || check.terminalFailure || (check.stopped && this.retryDraft(id, true, selfCheckedDraft, 'department'))) changed = true;
     }
     return changed;
   }
@@ -1149,7 +1164,7 @@ export class Operations {
       && session.backend === 'dsh' && session.uses.some(use => use.state === 'unknown' && use.dshCheckpoint));
     const check = checked && !checkpointed ? { stopped: false } : await this.draftTurnsStopped(directiveId);
     if ('writerRecovered' in check && check.writerRecovered) return { ok:true };
-    const canRetry = !checkpointed || check.stopped || (checked && check.imageRejected === true);
+    const canRetry = !checkpointed || check.stopped || (checked && !!check.terminalFailure);
     return { ok: canRetry && this.retryDraft(directiveId, checked || check.stopped, check.stopped ? selfCheckedDraft : undefined), why: check.why };
   }
 
@@ -2407,8 +2422,8 @@ export class Operations {
     return true;
   }
 
-  private block(job: DraftJob, reason: string) {
-    this.updateJob(job, 'blocked', reason);
+  private block(job: DraftJob, reason: string, statusReason=reason) {
+    this.updateJob(job, 'blocked', statusReason);
     this.jobReport(job, reason);
     return true;
   }
@@ -3111,10 +3126,10 @@ export class Operations {
         if (externalSignal?.aborted) throw error;
         if (!started && !this.projectEligible(job.project_id)) return this.suspend(job);
         if (!started && isDepartmentUnavailable(error)) return this.wait(job, error.reason, error.retryAt);
-        const rejected = error instanceof DshImageInputRejected;
-        this.db.prepare("UPDATE operations_drafts SET state='failed',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
-          .run(rejected ? 'image_unscreenable' : 'writer_result_unknown', this.now(), this.ownerId, job.draft_id);
-        if (rejected) return this.block(job, writerImageRejected);
+        if (error instanceof DshImageInputRejected||error instanceof DshRateLimited)
+          return this.governance.departmentTransaction(()=>this.blockDraftTerminalFailure(job,error.code));
+        this.db.prepare("UPDATE operations_drafts SET state='failed',detail='writer_result_unknown',finished_at=? WHERE owner_id=? AND directive_id=?")
+          .run(this.now(), this.ownerId, job.draft_id);
         return this.block(job, '写稿执行结果无法确认，请先核对已有文件：' + String((error as Error).message ?? error).slice(0, 300));
       } finally { releaseQuota?.(); }
       // The writer's saved result is independent of the next stage and its local reporting.
@@ -3316,11 +3331,8 @@ export class Operations {
         this.db.prepare("UPDATE content_reviews SET state='waiting' WHERE owner_id=? AND review_id=?").run(this.ownerId, reviewId);
         return this.wait(job, error.reason, error.retryAt);
       }
-      if (error instanceof DshImageInputRejected) {
-        this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
-          .run(JSON.stringify({ reason: 'image_unscreenable' }),this.now(),this.ownerId,reviewId);
-        return this.block(job, reviewerImageRejected);
-      }
+      if (error instanceof DshImageInputRejected||error instanceof DshRateLimited)
+        return this.governance.departmentTransaction(()=>this.blockDraftTerminalFailure(job,error.code));
       this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
         .run(JSON.stringify({ reason: 'review_failed', detail: String((error as Error).message ?? error).slice(0, 500) }),
           this.now(), this.ownerId, reviewId);

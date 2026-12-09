@@ -3122,8 +3122,8 @@ test('image-rejected writing keeps output for checked recovery and never rewrite
   });
 });
 
-for (const phase of ['write', 'review']) {
-  test(`restart records the exact checkpointed DSH image rejection before a ${phase} retry`, async t => {
+for (const phase of ['write', 'review']) for (const failure of ['image_unscreenable','rate_limited']) {
+  test(`restart records the exact checkpointed DSH ${failure} before a ${phase} retry`, async t => {
     let writes = 0, reviews = 0, evidence, terminalReadable = false, terminalWithoutResult = false, completed = false;
     const checkpoint = { afterSeq: 20, promptDigest: 'a'.repeat(64) };
     const run = await setup(t, { workspaceRegistry: true, writer: { kind: 'dsh', bin: '/fixture/dsh' },
@@ -3136,7 +3136,7 @@ for (const phase of ['write', 'review']) {
         if (completed) return { state: 'completed', text: '已有的审稿意见' };
         if (!terminalReadable) return undefined;
         evidence = true;
-        return { state: 'failed', reason: 'image_unscreenable' };
+        return { state: 'failed', reason: failure };
       },
       runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
         writes++; nativeReceipt(agent, turn, 'cold-writer');
@@ -3185,11 +3185,15 @@ for (const phase of ['write', 'review']) {
     assert.equal(await restored.checkUnknownDrafts(), true);
     assert.equal(evidence, true);
     const ctx = run.config.workspaces.sessions({ taskRef: 'draft:'+draftId }).find(s => s.nativeSessionId === (phase === 'write' ? 'cold-writer' : 'cold-reviewer'));
-    assert.equal(ctx.state, 'unavailable');
-    assert.equal(ctx.uses[0].receipt.reason, 'image_unscreenable');
+    assert.equal(ctx.state, failure==='image_unscreenable'?'unavailable':'available');
+    assert.equal(ctx.uses[0].receipt.reason, failure);
     assert.equal(restored.overview().drafts[0].directory, directory);
     assert.equal(restored.overview().jobs[0].state, 'blocked');
-    assert.match(restored.overview().jobs[0].reason, /图片输入被拒/);
+    if(failure==='rate_limited') {
+      assert.equal(restored.overview().jobs[0].reason,'rate_limited');
+      assert.match(restored.overview().drafts[0].statusNote,/限流/);
+      assert.equal(await restored.checkUnknownDrafts(),false,'known rate limits must not relaunch after the next check');
+    } else assert.match(restored.overview().jobs[0].reason,/图片输入被拒/);
     assert.equal(await restored.writeChosenDrafts(), false);
     assert.deepEqual([writes,reviews], [1,1]);
     assert.equal(await readFile(join(directory, 'final.md'), 'utf8'), '# Retained local draft');

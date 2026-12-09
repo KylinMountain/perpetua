@@ -25,8 +25,25 @@ type PromptText = { readonly text: string; readonly sessionId: string };
 // The submitted turn has its own end frame but no reply that can be shown.
 type PromptNoReply = { readonly noReply: true; readonly sessionId: string };
 export type DshTurnCheckpoint = { afterSeq: number; promptDigest: string };
+export type DshTerminalFailure = 'image_unscreenable' | 'rate_limited';
+
+/** Only a structured rate-limit code on the terminal frame proves this turn failed.
+ * In particular, a tool's own 429, a message mentioning 429, or an earlier assistant attempt do not. */
+export function dshTerminalRateLimit(reason: unknown): boolean {
+  if (!reason || typeof reason !== 'object') return false;
+  const r=reason as {kind?:unknown;error?:{code?:unknown};failure?:{code?:unknown}};
+  return (r.kind==='error'||r.kind==='failed') &&
+    [r.error?.code,r.failure?.code].some(code=>code==='RATE_LIMIT'||code===429||code==='429');
+}
+
+export class DshRateLimited extends Error {
+  readonly code = 'rate_limited';
+  readonly processExited = true;
+  constructor() { super('DSH ended this turn due to provider rate limiting.'); this.name='DshRateLimited'; }
+}
+
 export type DshTurnObservation = { state: 'running' | 'idle' } | { state: 'completed'; text: string }
-  | { state: 'failed'; reason: 'image_unscreenable' };
+  | { state: 'failed'; reason: DshTerminalFailure };
 
 export class DshImageInputRejected extends Error {
   readonly code = 'image_unscreenable';
@@ -140,7 +157,7 @@ async function unary(port: number, secret: Buffer, endpoint: string, args: objec
   return envelope.result.value;
 }
 
-type FinalReply = { text: string } | 'image_unscreenable' | 'none' | 'reasoning_echo' | 'interrupted';
+type FinalReply = { text: string } | DshTerminalFailure | 'none' | 'reasoning_echo' | 'interrupted';
 const isTurnEnd = (record: WaitValue['output']['records'][number]) =>
   (record.event?.type ?? record.event?.kind) === 'turn/end';
 const imageRejectionCode = (value: unknown) => typeof value === 'string' && /\bimage_unscreenable\b/i.test(value);
@@ -160,6 +177,7 @@ function finalReply(records: WaitValue['output']['records']): FinalReply {
   const end = records.find(isTurnEnd)?.event;
   const terminal = end?.data?.reason;
   if (imageFailure(terminal)) return 'image_unscreenable';
+  if (dshTerminalRateLimit(terminal)) return 'rate_limited';
   // An explicit terminal result wins. Some builds omit the error details from their terminal
   // frame, while the latest attempt of the same turn still has the provider rejection.
   const result = terminal && typeof terminal === 'object'
@@ -275,7 +293,7 @@ export async function connectDshDesktop(
       const matched = replyForTurn(wait.output.records, checkpoint);
       if (!matched) return undefined;
       const reply = matched.reply;
-      if (reply === 'image_unscreenable') return { state: 'failed', reason: reply };
+      if (reply === 'image_unscreenable'||reply==='rate_limited') return { state: 'failed', reason: reply };
       return typeof reply === 'object' ? { state: 'completed', text: reply.text } : { state: 'idle' };
     },
     async prompt(sessionId, text, signal, images = [], rememberTurn) {
@@ -322,6 +340,7 @@ export async function connectDshDesktop(
           if (!own) return undefined;
           const { reply, superseded } = own;
           if (reply === 'image_unscreenable') throw new DshImageInputRejected();
+          if (reply === 'rate_limited') throw new DshRateLimited();
           if (typeof reply === 'object') return { text: reply.text, sessionId };
           // Ask once for the actual answer in the same conversation; a second miss ends the turn without a reply.
           if (reply === 'reasoning_echo' && !superseded && !askedAgain) {
@@ -348,6 +367,7 @@ export async function connectDshDesktop(
       } catch { /* the stop is not confirmed */ }
       if (!stopped) return undefined;
       if (stopped.reply === 'image_unscreenable') throw new DshImageInputRejected();
+      if (stopped.reply === 'rate_limited') throw new DshRateLimited();
       return typeof stopped.reply === 'object' ? { text: stopped.reply.text, sessionId } : { noReply: true, sessionId };
     },
   };
