@@ -1,4 +1,4 @@
-import { createHash, randomInt } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,15 +8,16 @@ import type { SecretaryImage } from './secretary-agent.js';
 import { FeishuState, type FeishuAttachments, type InboundRow } from './im-feishu-state.js';
 import { formatter, isQuiet, localTime } from './owner-attention.js';
 import { secretaryFeed, secretarySchedule } from './secretary.js';
+import { PikaMessageStore, scopedMessageId, type DeliveryKind, type DeliveryScope, type MessageSource } from './pika-message-store.js';
 
 /** One message the 老板 sent the bot. Pictures are fetched only for messages from him. */
-export type ImInbound = { id: string; userId: string; text: string; attachments?: FeishuAttachments; images?: () => Promise<SecretaryImage[]> };
+export type ImInbound = { id: string; userId: string; text: string; threadId?: string; attachments?: FeishuAttachments; images?: () => Promise<SecretaryImage[]> };
 /** A picture to send out. The name is what the 老板 sees when it cannot be sent. */
 export type ImOutboundImage =
   | { name: string; mime: string; data: Buffer }
   | { name: string; mime: string; url: string };
 /** Implementations must tell the 老板 about a picture they could not send instead of throwing it away. */
-export type ImConnection = { send(text: string, images?: readonly ImOutboundImage[]): Promise<void>;
+export type ImConnection = { send(text: string, images?: readonly ImOutboundImage[], threadId?: string): Promise<void>;
   fetchImages?(attachment: FeishuAttachments): Promise<SecretaryImage[]>; stop(): Promise<void> };
 export type FeishuCredentials = { appId: string; appSecret: string; domain: 'feishu' | 'lark'; ownerOpenId: string };
 /** An app he created himself in the Feishu developer console. */
@@ -29,7 +30,7 @@ export type ImChannelsConfig = {
   /** The file holding the app secret and delivery cursor; kept out of the database and its backups. */
   path: string;
   /** Hands a message from the 老板 to the secretary; returns undefined when it was not taken. */
-  say: (text: string, messageId: string, images: SecretaryImage[]) => string | undefined;
+  say: (text: string, messageId: string, images: SecretaryImage[], source: MessageSource) => string | undefined;
   connectFeishu?: (credentials: FeishuCredentials, receive: (message: ImInbound) => Promise<void>, log: ImLog) => Promise<ImConnection>;
   registerFeishu?: (input: { onQRCode: (url: string, expiresInSeconds: number) => void; signal: AbortSignal }) => Promise<FeishuRegistration>;
   qrSvg?: (url: string) => Promise<string>;
@@ -43,19 +44,21 @@ export type ImChannelsConfig = {
   imageBase?: () => string;
 };
 
-// `notice` is the last brief that existed at binding; `sentNotices` the briefs sent since. A brief can be accepted out
-// of order (an older one retried after a newer one went out), so sent briefs are tracked one by one, not as a watermark.
-// Keep those receipts for the life of the binding. The scan is time-bounded, but dropping receipts by count can make
-// an already sent brief eligible again; nor should a later wall-clock correction resurrect an expired receipt.
+// `notice` is the last brief that existed at binding; `sentNotices` is the legacy file's per-brief receipts.
+// New sends have their own binding-scoped claim in SQLite. Neither an old or unknown send nor a desktop delivery
+// determines which brief the Feishu adapter may send next.
 const cursor = z.strictObject({ messageAt: z.number().int().min(0), messageRowid: z.number().int().min(0), notice: z.number().int().min(0),
   sentNotices: z.array(z.number().int().positive()).default([]), urgent: z.number().int().min(0).optional() });
 const feishuSettings = z.strictObject({
   appId: z.string().min(1).max(200), appSecret: z.string().min(1).max(500), domain: z.enum(['feishu', 'lark']),
-  ownerOpenId: z.string().min(1).max(200), boundAt: z.number().int().positive(), cursor,
+  ownerOpenId: z.string().min(1).max(200), boundAt: z.number().int().positive(), bindingId: z.string().uuid().optional(), cursor,
 });
 const settingsFile = z.strictObject({ feishu: feishuSettings.optional() });
 type Settings = z.infer<typeof settingsFile>;
 type FeishuSettings = z.infer<typeof feishuSettings>;
+type InboundEnvelope = { version: 1; thread: string; eventId?: string; resources?: FeishuAttachments; inline?: boolean };
+const ownerDM='owner-dm';
+
 
 export type FeishuStatus = {
   state: 'off' | 'binding' | 'pairing' | 'connecting' | 'online' | 'error';
@@ -224,24 +227,27 @@ export class ImChannels {
   private feishu: FeishuStatus = { state: 'off' };
   private connection: ImConnection | undefined;
   private binding: AbortController | undefined;
-  private failures = 0;
-  private retryAt = 0;
   private admissionRetryAt = 0;
   private delivering = false;
-  private unsavedCursor?: FeishuSettings['cursor'];
   private generation = 0;
   private reconnect: ReturnType<typeof setTimeout> | undefined;
   private connectFailures = 0;
   private storage: FeishuState;
+  private readonly messages: PikaMessageStore;
   private receiving = new Set<string>();
   private pairing: { app: z.infer<typeof feishuAppRequest>; code: string; expiresAt: number; timer: ReturnType<typeof setTimeout> } | undefined;
 
   constructor(private readonly db: DatabaseSync, private readonly ownerId: string, private readonly config: ImChannelsConfig) {
     this.storage = new FeishuState(db);
+    this.messages = new PikaMessageStore(db);
   }
 
   private scope(settings: FeishuSettings) {
-    return { ownerId: this.ownerId, binding: digest([settings.domain, settings.appId, settings.ownerOpenId, settings.boundAt]) };
+    return { ownerId: this.ownerId, binding: digest([settings.domain, settings.appId, settings.ownerOpenId, settings.bindingId ?? settings.boundAt]) };
+  }
+
+  private deliveryScope(settings: FeishuSettings, thread = ownerDM): DeliveryScope {
+    return { ...this.scope(settings), channel:'feishu', account:settings.ownerOpenId, thread };
   }
 
   private now() { return (this.config.now ?? Date.now)(); }
@@ -291,7 +297,8 @@ export class ImChannels {
     const issues = [this.feishu.error, retrying && `${retrying} 条飞书消息的图片还在重试，未派活`,
       retryingAdmission && `${retryingAdmission} 条飞书消息正在重试入队，已保留完整附件`,
       blocked && `${blocked} 条飞书消息没能入队，请检查后重新发一条`,
-      unknown && `${unknown} 条飞书急事投递结果不明，请在收件箱核对`].filter(Boolean).join('；');
+      (unknown + this.messages.unresolvedDeliveries(this.ownerId,'feishu')) > 0
+        && `${unknown + this.messages.unresolvedDeliveries(this.ownerId,'feishu')} 条飞书投递结果不明，请在收件箱核对`].filter(Boolean).join('；');
     return { feishu: { ...this.feishu, boundAt: settings.boundAt, ...(issues ? { error: issues } : {}) } };
   }
 
@@ -361,7 +368,7 @@ export class ImChannels {
       this.binding = undefined;
       if (!result.ownerOpenId) throw new Error('飞书没有返回扫码人的身份，换飞书最新版再扫一次');
       const settings: FeishuSettings = { appId: result.appId, appSecret: result.appSecret, domain: result.domain,
-        ownerOpenId: result.ownerOpenId, boundAt: this.now(), cursor: this.startingCursor() };
+        ownerOpenId: result.ownerOpenId, boundAt: this.now(), bindingId:randomUUID(), cursor: this.startingCursor() };
       this.settings = { ...this.settings, feishu: settings };
       await this.save();
       // Cancelled or shut down while the credentials were being written: the later change has already been saved after it.
@@ -414,17 +421,21 @@ export class ImChannels {
     const pairing = this.pairing!, generation = this.generation;
     clearTimeout(pairing.timer);
     this.pairing = undefined;
-    const settings: FeishuSettings = { ...pairing.app, ownerOpenId: userId, boundAt: this.now(), cursor: this.startingCursor() };
+    const settings: FeishuSettings = { ...pairing.app, ownerOpenId: userId, boundAt: this.now(), bindingId:randomUUID(), cursor: this.startingCursor() };
     this.settings = { ...this.settings, feishu: settings };
     await this.save();
     if (generation !== this.generation || this.settings.feishu !== settings) return;
     // The pairing connection did not know whom to write to; the bound one does.
     const pairingConnection = this.connection;
     this.connection = undefined;
+    const boundGeneration=this.generation+1;
     await this.connect(settings);
     void pairingConnection?.stop().catch(error => this.log('warn', `stop failed: ${(error as Error).message}`));
     const bound = this.connection as ImConnection | undefined;
-    await bound?.send('已绑定，之后在这里直接跟秘书说话。').catch((error: Error) => this.log('warn', `send failed: ${error.message}`));
+    if (boundGeneration===this.generation && this.settings.feishu===settings && bound) {
+      const scope=this.deliveryScope(settings);
+      await this.sendClaimed(scope,'reply','binding:'+scope.binding,'已绑定，之后在这里直接跟秘书说话。',[],bound);
+    }
   }
 
   async unbindFeishu(): Promise<{ feishu: FeishuStatus }> {
@@ -444,7 +455,7 @@ export class ImChannels {
     const message = this.db.prepare(`SELECT coalesce(max(answered_at),0) AS at FROM secretary_messages WHERE owner_id=?`).get(this.ownerId) as { at: number };
     const rowid = this.db.prepare(`SELECT coalesce(max(rowid),0) AS rowid FROM secretary_messages WHERE owner_id=? AND answered_at=?`)
       .get(this.ownerId, message.at) as { rowid: number };
-    const notice = this.db.prepare('SELECT coalesce(max(feed_sequence),0) AS sequence FROM secretary_notification_deliveries WHERE owner_id=?')
+    const notice = this.db.prepare("SELECT coalesce(max(sequence),0) AS sequence FROM secretary_feed WHERE owner_id=? AND kind IN ('morning','evening')")
       .get(this.ownerId) as { sequence: number };
     const urgent = this.db.prepare("SELECT coalesce(max(sequence),0) AS sequence FROM secretary_feed WHERE owner_id=? AND kind='immediate'")
       .get(this.ownerId) as { sequence: number };
@@ -461,12 +472,24 @@ export class ImChannels {
     const settings = this.settings.feishu;
     if (!settings || message.userId !== settings.ownerOpenId || !message.id) return;
     const text = message.text.trim().slice(0, 4_000);
-    if (!text && message.attachments?.fileKeys.length === 0) return;
+    if (!text && !(message.attachments?.fileKeys.length ?? 0) && !message.images) return;
     // Preserve the original namespace without conflating event IDs that differ only in punctuation.
     const eventId = /^[A-Za-z0-9._-]{1,100}$/.test(message.id) ? message.id : digest(message.id);
-    const metadata = message.attachments ? JSON.stringify(message.attachments) : null;
+    const thread = typeof message.threadId === 'string' && message.threadId.length > 0
+      && message.threadId.length <= 512 ? message.threadId : ownerDM;
+    const metadata = JSON.stringify({ version:1, thread, eventId, ...(message.attachments ? { resources:message.attachments }
+      : message.images ? { inline:true } : {}) } satisfies InboundEnvelope);
     const scope = this.scope(settings);
-    const row = this.storage.recordInbound(scope, eventId, text, metadata, this.now());
+    // Historical rows did not preserve threads. Reuse their exact original admission operation if a
+    // provider retries them on that binding; do not invent a new message from already accepted history.
+    const historical=this.storage.inbound(scope,eventId);
+    if (historical && (historical.attachments===null || !('version' in JSON.parse(historical.attachments)))) {
+      const legacyMetadata=message.attachments ? JSON.stringify(message.attachments) : null;
+      if (historical.text===text && historical.attachments===legacyMetadata)
+        await this.deliverInbound(settings,historical,generation,message.images);
+      return;
+    }
+    const row = this.storage.recordInbound(scope, digest([thread,eventId]), text, metadata, this.now());
     if (!row) { this.log('warn', 'conflicting duplicate Feishu message'); return; }
     await this.deliverInbound(settings, row, generation, message.images);
   }
@@ -478,19 +501,24 @@ export class ImChannels {
     const lock = scope.binding + ':' + row.eventId;
     if (!active() || this.receiving.has(lock) || row.state === 'dispatched' || row.state === 'blocked'
       || this.now() < row.nextAttemptAt || this.now() < this.admissionRetryAt) return false;
+    const stored = row.attachments === null ? null : JSON.parse(row.attachments) as InboundEnvelope | FeishuAttachments;
+    const envelope = stored && typeof stored==='object' && 'version' in stored ? stored : undefined;
+    const metadata = envelope ? envelope.resources : stored as FeishuAttachments | null;
+    const source: MessageSource = { channel:'feishu', account:settings.ownerOpenId,
+      binding:scope.binding, thread:envelope?.thread ?? ownerDM, eventId:envelope?.eventId ?? row.eventId };
+    const messageId=envelope ? scopedMessageId(source) : `feishu-${row.eventId}`;
     this.receiving.add(lock);
     try {
       if (row.state === 'waiting') {
         let images: SecretaryImage[];
         try {
-          const metadata: FeishuAttachments | null = row.attachments === null ? null : JSON.parse(row.attachments);
           if (metadata && (metadata.fileKeys.length > maxInboundImages
             || metadata.fileKeys.some(key => typeof key !== 'string' || !key || key.length > 256)
             || (metadata.fileKeys.length > 0 && (!metadata.messageId || metadata.messageId.length > 256)))) {
             this.storage.defer(scope, row.eventId, this.now(), undefined);
             return true;
           }
-          if (metadata?.fileKeys.length === 0) images = [];
+          if (metadata?.fileKeys.length === 0 || (envelope && !metadata && !envelope.inline)) images = [];
           else if (inlineImages) images = await this.bounded(inlineImages);
           else if (metadata && this.connection?.fetchImages) {
             const connection = this.connection;
@@ -517,7 +545,7 @@ export class ImChannels {
       try {
         const images = this.storage.bytes(scope, row.eventId);
         const accepted = !row.text && images.length === 0
-          || Boolean(this.config.say(row.text, `feishu-${row.eventId}`, images));
+          || Boolean(this.config.say(row.text, messageId, images, source));
         // An explicit rejection is terminal. If this receipt cannot commit, its transaction
         // rolls back both the state and byte deletion, making another exact admission safe.
         this.storage.finishInbound(scope, row.eventId, this.now(), accepted);
@@ -538,29 +566,39 @@ export class ImChannels {
   }
 
   private async deliverUrgent(settings: FeishuSettings, connection: ImConnection): Promise<boolean> {
-    const scope = this.scope(settings), now = this.now();
-    this.storage.recoverUrgent(scope, now);
-    const { policy } = secretarySchedule(this.db, this.ownerId);
-    if (isQuiet(policy, localTime(formatter(policy.time_zone), now).minute)) return false;
-    const sequence = this.storage.urgentNext(scope, settings.cursor.urgent ?? settings.cursor.notice, now - noticeAge);
-    if (sequence === undefined) return false;
-    const entry = secretaryFeed(this.db, this.ownerId, sequence - 1, 1, now).entries.find(row => row.sequence === sequence);
-    const report = entry && 'reports' in entry ? entry.reports[0] : undefined;
-    if (!report || (report.decision && report.state !== 'open')) {
-      return this.storage.claimUrgent(scope, sequence, now, 'suppressed');
+    const scope=this.deliveryScope(settings), now=this.now();
+    const { policy } = secretarySchedule(this.db,this.ownerId);
+    if (isQuiet(policy,localTime(formatter(policy.time_zone),now).minute)) return false;
+    const sequence=this.storage.urgentNext(scope,settings.cursor.urgent ?? settings.cursor.notice,now-noticeAge);
+    if (sequence===undefined) return false;
+    const entry=secretaryFeed(this.db,this.ownerId,sequence-1,1,now).entries.find(row=>row.sequence===sequence);
+    const report=entry && 'reports' in entry ? entry.reports[0] : undefined;
+    const id=String(sequence);
+    if (!report || (report.decision && report.state!=='open')) {
+      return Boolean(this.messages.claimDelivery(scope,'urgent',id,'',now,'suppressed'));
     }
-    if (!this.storage.claimUrgent(scope, sequence, now, 'sending')) return false;
+    const heading=report.decision ? '有一件事需要你决定' : '部门急事';
+    return this.sendClaimed(scope,'urgent',id,`${heading}（${report.projectId}）
+${report.summary.slice(0,800)}
+到工作台收件箱查看。`,[],connection);
+  }
+
+  private async sendClaimed(scope:DeliveryScope,kind:DeliveryKind,factId:string,text:string, images:readonly ImOutboundImage[],connection:ImConnection) {
+    const external=Boolean(text || images.length);
+    const fingerprint=JSON.stringify([text,images.map(image=>['data' in image ? createHash('sha256').update(image.data).digest('hex') : image.url,image.name,image.mime])]);
+    const attempt=this.messages.claimDelivery(scope,kind,factId,fingerprint,this.now(),external ? 'sending' : 'suppressed');
+    if (!attempt) return false;
+    if (!external) return true;
+    let accepted=false;
     try {
-      const heading = report.decision ? '有一件事需要你决定' : '部门急事';
-      await this.bounded(() => connection.send(`${heading}（${report.projectId}）
-${report.summary.slice(0, 800)}
-到工作台收件箱查看。`));
-      this.storage.completeUrgent(scope, sequence, this.now(), 'accepted');
+      await this.bounded(()=>connection.send(text,images,scope.thread === ownerDM ? undefined : scope.thread));
+      accepted=true;
     } catch {
-      // A platform/network error does not prove that the post failed. Don't silently resend.
-      this.storage.completeUrgent(scope, sequence, this.now(), 'unknown');
-      this.log('warn', 'Feishu urgent notice outcome unknown; not replaying');
+      // A transport rejection or timeout is not proof of non-delivery. Do not replay.
+      this.log('warn','Feishu delivery outcome unknown; not replaying');
     }
+    // An acknowledgement from an old connection settles only its old attempt and never changes a replacement binding.
+    this.messages.settleDelivery(scope,attempt,accepted?'accepted':'unknown',this.now());
     return true;
   }
 
@@ -618,69 +656,90 @@ ${report.summary.slice(0, 800)}
     return { text: lines.join('\n\n'), images, problems };
   }
 
-  /** Runtime observer: sends the next thing the 老板 should see on his phone. Never throws. */
+  /** Independent from outbound delivery: image staging never occupies the sender. */
+  async admitNext(): Promise<boolean> {
+    const settings=this.settings.feishu;
+    if (!settings || !this.connection || this.pairing || this.now()<this.admissionRetryAt) return false;
+    const row=this.storage.due(this.scope(settings),this.now());
+    return row ? this.deliverInbound(settings,row,this.generation) : false;
+  }
+
+  /** Runtime observer: claims an outbound attempt in SQLite before handing it to transport. */
   async deliverNext(): Promise<boolean> {
     if (this.delivering) return false;
     this.delivering = true;
     try {
       const settings = this.settings.feishu, connection = this.connection;
       if (!settings || !connection || this.pairing) return false;
-      if (await this.deliverUrgent(settings, connection)) return true;
-      const incoming = this.now() < this.admissionRetryAt ? undefined : this.storage.due(this.scope(settings), this.now());
-      if (incoming && await this.deliverInbound(settings, incoming, this.generation)) return true;
-      if (this.now() < this.retryAt) return false;
-      if (this.unsavedCursor) {
-        // The previous send succeeded. Retry saving its receipt before sending anything else, not the message again.
-        if (this.unsavedCursor === settings.cursor) await this.save();
-        this.unsavedCursor = undefined;
-        if (this.settings.feishu !== settings || this.connection !== connection) return false;
-      }
-      const next = this.nextOutbound(settings);
+      this.messages.recoverDeliveries(this.ownerId,'feishu',this.now());
+      this.storage.recoverUrgent(this.scope(settings),this.now());
+      // Replies to the owner are not delayed by quiet hours or a backlog of proactive notifications.
+      const direct=this.nextOutbound(settings,true);
+      if (!direct && await this.deliverUrgent(settings,connection)) return true;
+      const next = direct ?? this.nextOutbound(settings);
       if (!next) return false;
-      try {
-        const outbound = await this.outbound(next.text);
-        if (this.settings.feishu !== settings || this.connection !== connection) return false;
-        if (outbound.text || outbound.images.length) await connection.send(outbound.text, outbound.images);
-      } catch (error) {
-        this.retryAt = this.now() + retryDelays[Math.min(this.failures, retryDelays.length - 1)];
-        this.failures++;
-        this.log('warn', `send failed: ${(error as Error).message}`);
-        return false;
-      }
-      this.failures = 0;
-      if (this.settings.feishu !== settings) return true;
-      settings.cursor = { ...settings.cursor, ...next.cursor,
-        ...(next.notice ? { sentNotices: [...settings.cursor.sentNotices, next.notice] } : {}) };
-      this.unsavedCursor = settings.cursor;
-      await this.save();
-      this.unsavedCursor = undefined;
-      return true;
+      // A feed summary is data, not an instruction to locate and upload a markdown image from disk.
+      const outbound=next.kind==='brief' ? {text:next.text,images:[]} : await this.outbound(next.text);
+      if (this.settings.feishu!==settings || this.connection!==connection) return false;
+      // The source may have been withdrawn/replaced during attachment preparation. Observe the same fact again.
+      const current=this.nextOutbound(settings,true) ?? this.nextOutbound(settings);
+      if (!current || current.kind!==next.kind || current.factId!==next.factId
+        || current.text!==next.text || current.thread!==next.thread) return false;
+      return await this.sendClaimed(this.deliveryScope(settings,next.thread),next.kind,next.factId,outbound.text,outbound.images,connection);
     } catch (error) {
-      this.log('error', `delivery failed: ${(error as Error).message}`);
-      this.retryAt = this.now() + retryDelays[retryDelays.length - 1];
+      this.log('error',`delivery failed: ${(error as Error).message}`);
       return false;
     } finally {
       this.delivering = false;
     }
   }
 
-  private nextOutbound(settings: FeishuSettings): { text: string; cursor?: Partial<FeishuSettings['cursor']>; notice?: number } | undefined {
+  private nextOutbound(settings: FeishuSettings,directOnly=false): { text: string; kind: Exclude<DeliveryKind,'urgent'>; factId: string; thread?: string } | undefined {
     const { messageAt, messageRowid, notice, sentNotices } = settings.cursor;
-    // His own words from Feishu are answered there, failures included, so he is never left waiting. What the secretary
-    // raises herself reaches him too. Desktop conversation stays on the desktop.
-    const reply = this.db.prepare(`SELECT rowid,reply,answered_at AS answeredAt FROM secretary_messages WHERE owner_id=?
-      AND answered_at IS NOT NULL AND (answered_at>? OR (answered_at=? AND rowid>?))
-      AND ((id LIKE 'feishu-%' AND state IN ('answered','failed')) OR (origin='department' AND state='answered'))
-      ORDER BY answered_at,rowid LIMIT 1`).get(this.ownerId, messageAt, messageAt, messageRowid) as
-      { rowid: number; reply: string | null; answeredAt: number } | undefined;
-    if (reply) return { text: (reply.reply ?? '').trim(), cursor: { messageAt: Number(reply.answeredAt), messageRowid: Number(reply.rowid) } };
-    // Only recent briefs: one that took more than a day and a half to go out is no longer worth sending to the phone.
-    const sent = new Set(sentNotices);
-    const brief = (this.db.prepare(`SELECT feed_sequence AS sequence,title,body FROM secretary_notification_deliveries WHERE owner_id=?
-      AND kind IN ('morning','evening') AND state='accepted' AND feed_sequence>? AND feed_created_at>? ORDER BY feed_sequence`)
-      .all(this.ownerId, notice, this.now() - noticeAge) as Array<{ sequence: number; title: string | null; body: string | null }>)
-      .find(row => !sent.has(Number(row.sequence)));
-    if (brief) return { text: [brief.title, brief.body].filter(Boolean).join('\n'), notice: Number(brief.sequence) };
+    const { binding,account }=this.deliveryScope(settings);
+    const reply = this.db.prepare(`SELECT m.id,m.reply,s.thread
+      FROM secretary_messages m LEFT JOIN pika_message_sources s ON s.owner_id=m.owner_id AND s.message_id=m.id
+      WHERE m.owner_id=? AND m.answered_at IS NOT NULL AND (?=0 OR m.origin='owner')
+      AND ((m.answered_at>? OR (m.answered_at=? AND m.rowid>?)) AND
+          (m.origin='department' AND m.state='answered' AND m.created_at>=?
+            OR m.origin='owner' AND m.state IN ('answered','failed') AND s.message_id IS NULL AND m.id LIKE 'feishu-%' AND EXISTS
+              (SELECT 1 FROM im_feishu_inbound i WHERE i.owner_id=m.owner_id AND i.binding=?
+                AND i.event_id=substr(m.id,8) AND i.state='dispatched'))
+        OR m.origin='owner' AND m.state IN ('answered','failed') AND s.channel='feishu' AND s.binding=? AND s.account=?)
+      AND NOT EXISTS(SELECT 1 FROM pika_channel_deliveries a WHERE a.owner_id=m.owner_id AND a.channel='feishu'
+        AND a.kind='reply' AND a.fact_id=m.id)
+      ORDER BY m.answered_at,m.rowid LIMIT 1`).get(this.ownerId,Number(directOnly),messageAt,messageAt,messageRowid,
+      settings.boundAt,binding,binding,account);
+    if (reply) return { text:String(reply.reply ?? '').trim(),kind:'reply',factId:String(reply.id),
+      ...(typeof reply.thread==='string' ? { thread:reply.thread } : {}) };
+    if (directOnly) return;
+    const {policy}=secretarySchedule(this.db,this.ownerId);
+    const now=this.now(), format=formatter(policy.time_zone);
+    if (isQuiet(policy,localTime(format,now).minute)) return;
+    // The committed workbench feed is authoritative; a desktop acknowledgment is not a prerequisite.
+    // Keep the legacy file cutoff and add the binding time for old settings whose cutoff came from desktop capture.
+    const sent=new Set(sentNotices);
+    const candidates=this.db.prepare(`SELECT f.sequence,f.created_at FROM secretary_feed f
+      WHERE f.owner_id=? AND f.kind IN ('morning','evening') AND f.sequence>? AND f.created_at>=?
+        AND f.created_at>? AND NOT EXISTS(SELECT 1 FROM pika_channel_deliveries a WHERE a.owner_id=f.owner_id
+          AND a.channel='feishu' AND a.kind='brief' AND a.fact_id=CAST(f.sequence AS TEXT))
+      ORDER BY f.sequence`).all(this.ownerId,notice,settings.boundAt,now-noticeAge);
+    for (const candidate of candidates) {
+      const sequence=Number(candidate.sequence);
+      if (sent.has(sequence) || isQuiet(policy,localTime(format,Number(candidate.created_at)).minute)) continue;
+      const entry=secretaryFeed(this.db,this.ownerId,sequence-1,1,now).entries.find(row=>row.sequence===sequence);
+      if (!entry || !('reports' in entry) || !entry.reports.length) continue;
+      const title=entry.kind==='morning' ? '秘书早报' : '秘书日报';
+      const decisions=entry.reports.filter(report=>report.decision && report.state==='open').length;
+      const count=`${entry.reports.length} 件事${decisions ? `，${decisions} 件要你定` : ''}。`;
+      const summaries=entry.reports.slice(0,8).map(report=>{
+        let summary=report.summary.replace(/\s+/g,' ').trim();
+        for (const image of markdownImages(summary).reverse())
+          summary=summary.slice(0,image.start)+(image.alt || '图片见工作台')+summary.slice(image.end);
+        return '- '+summary.slice(0,240);
+      });
+      return { text:[title,count,...summaries,'到工作台收件箱查看。'].join('\n'),kind:'brief',factId:String(sequence) };
+    }
   }
 }
 
@@ -703,7 +762,7 @@ type SendChannel = DownloadChannel & { send(to: string, input: { image: { source
 
 /**
  * Sends a reply and its pictures. A picture that fails is announced in words; if that notice cannot be sent either,
- * the error escapes so the cursor does not advance and the existing retry can deliver it later.
+ * the error escapes so the durable attempt records an unknown outcome and is not blindly replayed.
  */
 export async function sendFeishuMessage(deps: { post: (markdown: string) => Promise<unknown>;
   image: (image: ImOutboundImage) => Promise<unknown>; log: ImLog }, text: string, images: readonly ImOutboundImage[] = []): Promise<void> {
@@ -749,19 +808,18 @@ export async function connectFeishu(credentials: FeishuCredentials, receive: (me
     }
     return found;
   };
-  const handle = async (_thread: unknown, message: import('chat').Message) => {
+  const handle = async (thread: { id: string }, message: import('chat').Message) => {
     if (message.author.isMe) return;
     const raw = message.raw as { messageId?: string; resources?: ResourceDescriptor[] } | undefined;
     const attachments = { messageId: raw?.messageId ?? '', fileKeys: (raw?.resources ?? [])
       .filter(item => item.type === 'image').slice(0, maxInboundImages + 1).map(item => item.fileKey ?? '') };
-    await receive({ id: message.id, userId: message.author.userId, text: message.text, attachments, images: () => fetchImages(attachments) });
+    await receive({ id: message.id, userId: message.author.userId, text: message.text, threadId:thread.id, attachments, images: () => fetchImages(attachments) });
   };
   bot.onDirectMessage(handle);
-  bot.onNewMention(handle);
   await bot.initialize();
   return {
-    send: async (text, images = []) => {
-      const thread = await lark.openDM(credentials.ownerOpenId);
+    send: async (text, images = [], threadId) => {
+      const thread = threadId ?? await lark.openDM(credentials.ownerOpenId);
       const channel = images.length ? lark._getChannel() as unknown as SendChannel | null : null;
       const to = channel ? lark.decodeThreadId(thread).chatId : '';
       await sendFeishuMessage({

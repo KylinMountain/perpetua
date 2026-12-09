@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { writerPrompt } from '../dist/core/operations.js';
+import { writerPrompt } from '../dist/business/editorial/operations.js';
 
 const script = fileURLToPath(new URL('../dist/inspect-wechat-layout.js', import.meta.url));
 

@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { locateAgent } from '../dist/core/agents.js';
-import { contentReviewPrompt, freezeContent, parseContentReview } from '../dist/core/content-review.js';
-import { deliveryPrompt, runDeliveryAgent } from '../dist/core/engineering-delivery.js';
-import { runReviewAgent } from '../dist/core/operations.js';
+import { contentReviewPrompt, freezeContent, parseContentReview } from '../dist/business/editorial/content-review.js';
+import { deliveryPrompt, runDeliveryAgent } from '../dist/business/engineering/engineering-delivery.js';
+import { runReviewAgent } from '../dist/business/editorial/operations.js';
 
 // These tests start the installed Claude Code, Codex and DSH CLIs with the exact arguments the daemon uses. They
 // spend real model calls, so they run only when PERPETUA_REAL_AGENTS=1 and skip each tool that is not installed.

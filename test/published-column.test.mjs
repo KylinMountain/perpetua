@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
-import { Operations } from '../dist/core/operations.js';
+import { Operations } from '../dist/business/editorial/operations.js';
 import { Storage } from '../dist/core/storage.js';
 const playwrightModule=process.env.PERPETUA_PLAYWRIGHT_MODULE;
 
@@ -53,6 +53,7 @@ test('owner-confirmed WeChat drafts appear in Published without read metrics', {
   await page.route('**/v1/operations',route=>route.fulfill({json:{
     drafts:[{directiveId:'upload-only',detail:'仅上传草稿箱',state:'written',status:'in_review'}],
     publications:[{draftId:'upload-only',phase:'draft_uploaded'}],
+    handoffWaits:[{reportId:'report-fixture',ticketKey:'PRE-00123',projectId:'wechat',reason:'editorial_project_unavailable',retryAt:10000}],
     contentReviews:[{draftId:'owner-only',state:'passed'}],
     confirmedPublications:[
       {draftId:'owner-only',title:'老板已确认的稿件',confirmedAt:1000,articleId:null},
@@ -76,6 +77,10 @@ test('owner-confirmed WeChat drafts appear in Published without read metrics', {
     await page.locator('a[href="#/ops"]').first().click();
   };
   await open();
+  const waiting=page.locator('#ops-work');
+  await waiting.getByText('目标运营项目不可用',{exact:true}).waitFor();
+  assert.match(await waiting.innerText(),/下次核对/);
+  assert.equal(await waiting.getByRole('link',{name:'PRE-00123'}).getAttribute('href'),'#/tickets/PRE-00123');
   const list=page.locator('#published');
   await list.getByRole('link',{name:'老板已确认的稿件'}).waitFor();
   assert.equal(await list.getByRole('link',{name:'老板已确认的稿件'}).getAttribute('href'),'#/article/owner-only');

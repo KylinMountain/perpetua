@@ -44,6 +44,7 @@ const validId = (value:unknown):value is string => typeof value==='string' && /^
 // A long coding turn streams every tool event as JSON. 16 MiB was a bootstrap constant that a busy session can
 // pass, and execFile then failed the whole turn with a bare "stdout maxBuffer length exceeded" (PP-00011).
 const defaultOutputBytes = 64 * 1024 * 1024;
+const closeAfterAbortGraceMs = 2_000;
 const humanBytes = (bytes:number) => bytes >= 1024*1024 ? Math.round(bytes/1024/1024)+'MB' : Math.round(bytes/1024)+'KB';
 
 /** execFile keeps no partial result when stdout passes its buffer; name the bound and the next step instead. */
@@ -234,6 +235,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     signal?.throwIfAborted();
     const stdout=await new Promise<string>((resolve,reject)=>{
       let pending='',callbackError:unknown,reported:string|null=null;
+      let closed=false, settle: (()=>void)|undefined, closeTimer: ReturnType<typeof setTimeout>|undefined;
       const notify=(data:string) => {
         const parsed=parseAgentSession(agent.kind,data);
         if (parsed.nativeSessionId && parsed.nativeSessionId!==reported) {
@@ -248,11 +250,19 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       const outputLimit=request.maxOutputBytes ?? defaultOutputBytes;
       const child=execFile(agent.bin,args,{cwd,encoding:'utf8',signal,timeout,maxBuffer:outputLimit},(error,output)=>{
         try { record?.(output);notify(output); } catch (e) { callbackError ??=e; }
-        // execFile calls back only after the child closed, so the invocation is over even when it failed.
-        if (callbackError) reject(markProcessExited(callbackError));
-        else if (error) reject(markProcessExited(agentOutputLimitError(error,outputLimit,cwd) ?? error));
-        else resolve(output);
+        // Node can call back on AbortSignal/execFile errors before the child's close event. A request
+        // to kill the process isn't exit evidence. Allow a bounded grace period to confirm its actual close.
+        settle=()=>{
+          if (closeTimer) clearTimeout(closeTimer);
+          const failure=callbackError ?? (error && (agentOutputLimitError(error,outputLimit,cwd) ?? error));
+          if (failure) reject(closed ? markProcessExited(failure) : failure);
+          else if (closed) resolve(output);
+          else reject(new Error('Agent close not confirmed.'));
+        };
+        if (closed) settle();
+        else closeTimer=setTimeout(settle,closeAfterAbortGraceMs);
       });
+      child.once('close',()=>{closed=true;settle?.();});
       child.once('spawn',()=>{try{turn?.onStarted?.(child.pid);}catch(error){callbackError=error;child.kill();}});
       child.stdout?.on('data',(chunk:string)=>{
         if (callbackError || agent.kind==='claude') return;

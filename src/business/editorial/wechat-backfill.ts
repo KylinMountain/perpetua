@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { timeAfter } from './domain.js';
-import type { OwnerCommand, ProjectScope } from './domain.js';
+import { timeAfter } from '../../core/domain.js';
+import type { OwnerCommand, ProjectScope } from '../../core/domain.js';
 import { validWechatReadDate, wechatGrant } from './wechat-article-reader.js';
 import type { WechatReadGrant, WechatReadResult } from './wechat-article-reader.js';
 

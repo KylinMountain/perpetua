@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
-import { IdeaExploration, PrototypeNotStarted, runResearchAgent } from '../dist/core/idea-exploration.js';
+import { IdeaExploration, PrototypeNotStarted, runResearchAgent } from '../dist/business/lab/idea-exploration.js';
+import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
 import { DepartmentUnavailable } from '../dist/core/resource-budget.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 import { TicketIndex } from '../dist/core/tickets.js';
+import { resolveLabEditorialReport } from '../dist/core/lab-report-handoff.js';
 import { captureDatabase, historicalMigrations, rebuildHistoricalDatabase } from './helpers/historical-storage.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -38,7 +41,7 @@ async function fixture(t, extra = {}) {
     const lab = new IdeaExploration(state.storage.db, g, { now, leaseMs: 10_000,
       agentFor: kind => ({ kind: state.forceKind ?? kind ?? 'codex', bin: 'fixture-' + (state.forceKind ?? kind ?? 'codex') }),
       dshTurnRunning: async id => state.dshRunning?.(id),
-      observeDshTurn: async (...args) => state.observeDshTurn?.(...args), dshStop: async id => state.dshStop?.(id) ?? false,
+      ...(state.useProductionJournal ? {} : { observeDshTurn: async (...args) => state.observeDshTurn?.(...args) }), dshStop: async id => state.dshStop?.(id) ?? false,
       backgroundTurns: state.backgroundTurns,
       checkQuota: kind => state.quota(kind), prototype: state.prototype,
       workspaces: state.registry,
@@ -98,10 +101,11 @@ test('research uses named employees and core reservations; its conclusion goes s
   const { lab, g, state, start, team, reopen } = await fixture(t);
   const receipt = start('export'); assert.equal(receipt.status, 'accepted');
   // The research is a ticket of its project; the idea page shows its key.
-  assert.equal(new TicketIndex(state.storage.db, 'owner').indexDepartmentRecords(), 1);
+  assert.equal(new TicketIndex(state.storage.db, 'owner').indexDepartmentRecords(), 0, 'ticket already exists when accepted');
   const initial = lab.detail('owner', 'export');
   const run = initial.explorations[0];
   assert.match(run.ticket_key, /^[A-Z]{2,5}-00001$/);
+  assert.equal(receipt.ticketKey, run.ticket_key);
   assert.equal(team.employee(run.employee_id).role, 'researcher');
   assert.equal(run.reviewer_id, null, 'nobody else is assigned to review the conclusion');
   const work = state.storage.db.prepare('SELECT * FROM work_requests WHERE id=?').get(run.work_request_id);
@@ -304,8 +308,16 @@ test('a minimal prototype uses one durable engineering operation and shares the 
     prototype: { projectId: 'engineering', goal: 'Export one document.', maxUnits: 2 } });
   assert.equal(g.claimExecution(), undefined);
   await lab.tick(); assert.equal(submitted.length, 1); assert.equal(await lab.tick(), false);
-  assert.equal(lab.detail('owner', 'prototype').explorations[0].budget.committedUnits, 2);
-  status = { state: 'completed', evidence: { detail: 'tested prototype', frozenDigest: digest('tested prototype') }, usedUnits: 2 };
+  const waiting = lab.detail('owner', 'prototype').explorations[0];
+  assert.equal(waiting.budget.committedUnits, 2);
+  assert.equal(waiting.attempts[0].execution.operationId, submitted[0].operationId);
+  assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM local_placements WHERE dispatch_id=?')
+    .get(waiting.attempts[0].dispatch_id).n, 0, 'parent handoff consumes budget, never the child execution slot');
+  status = { state: 'completed', evidence: { displayedStatus: 'done' }, usedUnits: 2, processStopped: false };
+  await lab.tick();
+  assert.equal(lab.detail('owner','prototype').explorations[0].attempts[0].execution.state,'unknown','a completed label does not prove exit');
+  assert.equal(state.calls.length,0,'an unconfirmed child cannot start research');
+  status = { state: 'completed', evidence: { detail: 'tested prototype', frozenDigest: digest('tested prototype') }, usedUnits: 2, processStopped: true };
   await lab.tick(); await lab.tick(); await lab.tick();
   assert.equal(submitted.length, 1); assert.equal(state.calls.length, 1); assert.equal(stopped.length, 0);
   const ready = lab.detail('owner', 'prototype');
@@ -341,7 +353,7 @@ test('prototype status after restart tracks the already submitted engineering jo
   status = { state: 'unknown' };
   await restarted.lab.tick();
   assert.equal(view().status, 'blocked');
-  status = { state: 'completed', usedUnits: 1, evidence: { checked: true } };
+  status = { state: 'completed', usedUnits: 1, evidence: { checked: true }, processStopped: true };
   await restarted.lab.tick();
   await restarted.lab.tick();
   assert.equal(submissions, 1);
@@ -409,6 +421,9 @@ test('a durable child receipt lost before local linkage is recovered by operatio
   assert.ok(stops.some(([, id]) => id === 'persisted-child'));
   assert.equal(linked.explorations[0].budget.committedUnits, 2);
   assert.equal(await recovered.lab.tick(), false); assert.equal(calls, 1);
+  status = { state: 'cancelled', processStopped: false, usedUnits: 1 };
+  assert.equal(await recovered.lab.tick(), false, 'a cancelled label is not a worker exit receipt');
+  assert.equal(recovered.lab.detail('owner', lost.id).explorations[0].budget.committedUnits, 2);
   status = { state: 'cancelled', processStopped: true, usedUnits: 1 }; await recovered.lab.tick();
   const stopped = recovered.lab.detail('owner', lost.id);
   assert.equal(stopped.state, 'discarded'); assert.equal(stopped.explorations[0].budget.committedUnits, 1);
@@ -428,7 +443,7 @@ test('a definite engineering rejection releases unused exploration credit instea
 
 test('the atomic charter path verifies the frozen report and consumes the same explicit Owner approval', async t => {
   const { lab, state, start, g } = await fixture(t);
-  start('formal'); await lab.tick(); const ready = lab.detail('owner', 'formal');
+  const started=start('formal'); await lab.tick(); const ready = lab.detail('owner', 'formal');
   const command = { version: 1, projectId: ready.proposedProjectId, type: 'ConfirmCharter', commandId: 'formal-charter', payload: {
     ideaId: ready.id, ideaVersion: ready.version, reportDigest: ready.latestReportDigest,
     project: { title: 'Formal export project', workspace: '/approved/workspace' },
@@ -441,6 +456,8 @@ test('the atomic charter path verifies the frozen report and consumes the same e
   assert.equal(g.command('owner', command).verdict, 'allow');
   assert.equal(lab.detail('owner', ready.id).state, 'converted');
   assert.equal(lab.detail('owner', ready.id).statusLabel, 'Done');
+  assert.equal(resolveLabEditorialReport(state.storage.db,'owner',started.ticketKey)?.reportId,ready.reports[0].id,
+    'a charted project can cite its original accepted Lab report');
   assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM idea_report_reviews').get().n, 0);
   assert.equal(state.calls.length, 1);
 });
@@ -666,7 +683,7 @@ test('the lab checks for itself that a DSH research turn whose end was missed ha
   assert.equal(lab.detail('owner', 'self-check').status, 'in_review');
 });
 
-test('a research turn older than any turn may run is taken as stopped when nothing can be asked', async t => {
+test('an unobservable research turn cannot release resources merely because it is old', async t => {
   let count = 0;
   const { lab, state, start } = await fixture(t, { workspaceRegistry: true,
     agent: async (agent, prompt, _signal, _record, turn) => {
@@ -679,7 +696,13 @@ test('a research turn older than any turn may run is taken as stopped when nothi
   await lab.tick();
   assert.equal(await lab.tick(), false, 'a codex turn of a minute ago may still run');
   state.at += 91 * 60_000;
-  assert.equal(await lab.tick(), true);
+  assert.equal(await lab.tick(), false);
+  const unresolved = lab.detail('owner', 'stale-turn').explorations[0].attempts[0];
+  assert.equal(unresolved.state, 'unknown');
+  assert.equal(state.storage.db.prepare('SELECT state FROM local_placements WHERE dispatch_id=?').get(unresolved.dispatch_id).state, 'release_pending');
+  assert.equal(count, 1);
+  assert.equal(lab.reconcile('owner', { ideaId:'stale-turn', attemptId: unresolved.id, processStopped:true,
+    evidenceDigest:digest('confirmed original test worker exit'), usedUnits:1 }).status, 'reconciled');
   await lab.tick(); await lab.tick();
   assert.equal(count, 2);
 });
@@ -701,7 +724,9 @@ test('research a restart found running is checked by the lab too, though the run
   assert.equal(state.storage.db.prepare('SELECT wait_reason FROM idea_explorations').get().wait_reason, null);
   assert.equal(await restarted.lab.tick(), false, 'a turn of a moment ago may still run');
   state.at += 91 * 60_000;
-  assert.equal(await restarted.lab.tick(), true, 'older than any research turn: settled without asking');
+  assert.equal(await restarted.lab.tick(), false, 'age after restart is still not a receipt');
+  assert.equal(restarted.lab.reconcile('owner', { ideaId:'restarted', attemptId:attempt.id, processStopped:true,
+    evidenceDigest:digest('confirmed original externally observed test worker exit'), usedUnits:0 }).status, 'reconciled');
   await restarted.lab.tick(); await restarted.lab.tick();
   assert.equal(count, 1, 'the research went on once');
   assert.equal(restarted.lab.detail('owner', 'restarted').status, 'in_review');
@@ -740,7 +765,7 @@ test('a DSH research turn that finished after the call stopped waiting keeps its
   assert.equal(lab.detail('owner', 'late-reply').reports.length, 1);
   const kept = state.storage.db.prepare("SELECT payload FROM outbox WHERE type='idea.execution_self_checked' ORDER BY rowid").all()
     .map(row => JSON.parse(row.payload).evidence);
-  assert.deepEqual(kept, ['dsh_session_idle', 'dsh_reply_kept']);
+  assert.deepEqual(kept, ['dsh_checkpoint_terminal', 'dsh_reply_kept']);
 });
 
 test('a DSH research turn still running past any research limit is asked to stop, then settled once idle', async t => {
@@ -795,6 +820,61 @@ test('with background turns one long research turn does not hold up the lab', as
   release();
   for (let i = 0; i < 100 && lab.detail('owner', 'background').status !== 'in_review'; i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(lab.detail('owner', 'background').status, 'in_review');
+});
+
+test('a slow provider check does not hold Lab placement or budget, and parking prevents its eventual launch', async t => {
+  let waiting, release;
+  const quotaEntered = new Promise(resolve => { waiting=resolve; });
+  const quotaResult = new Promise(resolve => { release=resolve; });
+  const {lab,state,start} = await fixture(t,{backgroundTurns:true,quota:() => { waiting(); return quotaResult; }});
+  start('blocked-provider', {deadline:state.at+300_000});
+  assert.equal(await lab.tick(),true);
+  await quotaEntered;
+  const original = lab.detail('owner','blocked-provider');
+  const attempt = original.explorations[0].attempts[0];
+  assert.equal(attempt.state,'queued');
+  assert.equal(original.explorations[0].budget.committedUnits,0);
+  assert.equal(state.storage.db.prepare('SELECT state FROM local_placements WHERE dispatch_id=?').get(attempt.dispatch_id),undefined);
+  assert.equal(lab.decide('owner',{ideaId:original.id,decisionId:'park-on-admission',expectedVersion:original.version,
+    action:'park',reason:'Do not go ahead'}).status,'decided');
+  release();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(lab.detail('owner','blocked-provider').explorations[0].attempts[0].state,'cancelled');
+  assert.equal(state.calls.length,0);
+});
+
+test('rolling back nested secretary admission cannot abort live Lab work', async t => {
+  const entered=Promise.withResolvers(), exited=Promise.withResolvers();
+  let observedSignal;
+  const {lab,g,state,start}=await fixture(t,{backgroundTurns:true,agent:async (_agent,_prompt,signal)=>{
+    observedSignal=signal;
+    entered.resolve();
+    await new Promise(resolve => signal.addEventListener('abort',resolve,{once:true}));
+    exited.resolve();
+    return JSON.stringify(report);
+  }});
+  start('nested-park',{deadline:state.at+180_000});
+  await lab.tick();
+  await entered.promise;
+  const before=lab.detail('owner','nested-park');
+  const command={ideaId:before.id,decisionId:'park-rolled-back',expectedVersion:before.version,
+    action:'park',reason:'Owner requested parking'};
+  assert.throws(()=>g.departmentTransaction(()=>{
+    assert.equal(lab.decide('owner',command).status,'decided');
+    assert.equal(observedSignal.aborted,false,'an uncommitted command is not a stop signal');
+    throw new Error('abort outer state update');
+  }),/abort outer state update/);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(observedSignal.aborted,false);
+  assert.equal(lab.detail('owner',before.id).explorations[0].attempts[0].state,'running');
+  assert.equal(lab.decide('owner',command).status,'decided','the same message may be retried after a rollback');
+  assert.equal(observedSignal.aborted,true,'the committed Owner intent signals the exact execution immediately');
+  await exited.promise;
+  for (let i=0;i<40&&lab.detail('owner',before.id).explorations[0].attempts[0].state!=='cancelled';i++)
+    await new Promise(resolve=>setTimeout(resolve,5));
+  const parked=lab.detail('owner',before.id);
+  assert.equal(parked.explorations[0].attempts[0].state,'cancelled');
+  assert.equal(parked.reports.length,0);
 });
 
 test('parking a concluded idea leaves its finished exploration and conclusion report untouched', async t => {
@@ -902,4 +982,239 @@ test('research runs in the lab folder as one titled DSH workspace, each idea a t
   assert.equal(turns[0].workspaceTitle, '实验室');
   assert.match(turns[0].title, /^研究：/);
   assert.equal(lab.detail('owner', 'one-lab').status, 'in_review');
+});
+
+test('production Lab recovers a checkpointed DSH report from local journal once, without repeating the call', async t => {
+  const id = 'session-49ce8a5b-1234-4321-abcd-1234567890ab';
+  const prompt = 'sanitized frozen Lab request';
+  const previousHome = process.env.DSH_HOME;
+  const { start, lab, state, directory, reopen } = await fixture(t, { workspaceRegistry:true, forceKind:'dsh', useProductionJournal:true,
+    agent: async (agent, _prompt, _signal, _record, turn) => {
+      researchNativeReceipt(agent, turn, id);
+      turn.onDshTurn({ afterSeq:3, promptDigest:digest(prompt) });
+      return undefined;
+    },
+  });
+  process.env.DSH_HOME = join(directory, 'journal');
+  t.after(() => { if (previousHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previousHome; });
+  start('persisted-lab-receipt', {maxAttempts:1, maxUnits:1, deadline:state.at + 300_000, reviewAt:state.at + 200_000});
+  assert.equal(await lab.tick(), true);
+  const get = instance => instance.detail('owner','persisted-lab-receipt');
+  assert.equal(get(lab).reports.length, 0);
+  const folder = join(process.env.DSH_HOME, 'sessions', 'fixture', id);
+  await mkdir(folder, {recursive:true});
+  const header = {type:'session',id,version:4,seq:3};
+  const frames = [header, {seq:4,type:'turn/start',data:{turn:1}},
+    {seq:5,type:'user/message',data:{role:'user',source:{kind:'user'},content:[{type:'text',text:prompt}]}},
+    {seq:6,type:'assistant/message',data:{turn:1,message:{role:'assistant',content:[{type:'text',text:JSON.stringify(report)}]}}}];
+  const save = events => writeFile(join(folder,'session.v4.jsonl'),events.map(frame=>JSON.stringify(frame)+'\n').join(''));
+  await save(frames);
+  const {lab:restarted} = await reopen();
+  assert.equal(await restarted.tick(),false,'partial log does not prove the turn finished');
+  assert.equal(get(restarted).reports.length,0);
+  await save([...frames,{seq:7,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}}]);
+  state.at += 61_000;
+  assert.equal(await restarted.tick(),true);
+  assert.equal(get(restarted).reports.length,1);
+  assert.equal(get(restarted).status,'in_review');
+  assert.equal(get(restarted).sessions[0].uses[0].state,'finished');
+  assert.equal(get(restarted).sessions[0].uses[0].receipt.outcome,'completed');
+  assert.ok(get(restarted).sessions[0].uses[0].receipt.outputRef);
+  await restarted.tick(); await restarted.tick();
+  assert.equal(get(restarted).reports.length,1);
+  assert.equal(state.calls.length,1);
+});
+test('stopped Lab exact receipt settles one occupied slot without producing a report or resuming the idea', async t => {
+  const nativeId = 'session-aaaa1111-2222-4333-8444-555566667777';
+  const checkpoint = { afterSeq: 3, promptDigest: digest('same stopped Lab turn') };
+  const { lab, state, start, reopen } = await fixture(t, {
+    node: localFixtureNode(1), workspaceRegistry: true, forceKind:'dsh',
+    agent: async (agent, _prompt, _signal, _record, turn) => {
+      researchNativeReceipt(agent, turn, state.calls.length === 1 ? nativeId : 'session-bbbb1111-2222-4333-8444-555566667777');
+      if (state.calls.length === 1) { turn.onDshTurn(checkpoint); return undefined; }
+      return JSON.stringify(report);
+    },
+  });
+  start('stop-fresh', { deadline: state.at + 10*60_000 });
+  await lab.tick();
+  const old = lab.detail('owner', 'stop-fresh');
+  const attempt = old.explorations[0].attempts[0];
+  assert.equal(attempt.state, 'unknown');
+  assert.equal(lab.decide('owner', { ideaId: old.id, decisionId:'park-fresh', expectedVersion:old.version,
+    action:'park',reason:'Do not pursue this idea' }).status, 'decided');
+  start('independent-after-stop', {deadline:state.at+10*60_000});
+  const restarted = await reopen();
+  assert.equal(await restarted.lab.tick(), false, 'a stopped goal with an unknown worker still holds capacity');
+  assert.equal(restarted.lab.detail('owner','independent-after-stop').waitReason,'lab_capacity');
+  assert.equal(state.storage.db.prepare('SELECT state FROM local_placements WHERE dispatch_id=?').get(attempt.dispatch_id).state,'release_pending');
+  state.observeDshTurn = (id, key) => {
+    assert.equal(id,nativeId);
+    assert.deepEqual(key,checkpoint);
+    return {state:'completed',text:JSON.stringify(report)};
+  };
+  state.at += 61_000;
+  assert.equal(await restarted.lab.tick(), true, 'observer finds the original exact late receipt after restart');
+  const parked = restarted.lab.detail('owner', old.id);
+  assert.equal(parked.state, 'parked');
+  assert.equal(parked.waitReason, 'parked');
+  assert.equal(parked.reports.length, 0);
+  assert.equal(parked.materials.some(item=>item.relativePath.endsWith('/report.json')),false,'late text is not a business report');
+  assert.equal(parked.sessions[0].uses[0].receipt.reason, 'execution_revoked');
+  assert.ok(parked.sessions[0].uses[0].receipt.outputRef, 'native completion stays auditable');
+  assert.equal(parked.explorations[0].attempts[0].state,'cancelled');
+  assert.equal(parked.explorations[0].attempts[0].output,null,'revoked native content is not in the business attempt');
+  assert.equal(parked.explorations[0].attempts[0].execution.state,'stopped');
+  const released = state.storage.db.prepare('SELECT state FROM local_placements WHERE dispatch_id=?').get(attempt.dispatch_id);
+  const settlement = state.storage.db.prepare('SELECT state,used FROM reservations WHERE dispatch_id=?').get(attempt.dispatch_id);
+  assert.equal(released.state,'released');
+  assert.equal(settlement.state,'settled'); assert.equal(settlement.used,1);
+  assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM idea_execution_reconciliations WHERE dispatch_id=?').get(attempt.dispatch_id).n, 1);
+  await restarted.lab.tick(); await restarted.lab.tick();
+  assert.equal(restarted.lab.detail('owner','independent-after-stop').reports.length,1);
+  assert.equal(state.calls.length, 2, 'only the independent idea starts after the slot is returned');
+  assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM idea_execution_reconciliations WHERE dispatch_id=?').get(attempt.dispatch_id).n, 1);
+});
+
+test('deadline during async receipt observation releases the worker but cannot adopt old research', async t => {
+  let observed, release;
+  const inProbe = new Promise(resolve => { observed=resolve; });
+  const result = new Promise(resolve => {release=resolve;});
+  const { lab,state,start } = await fixture(t,{workspaceRegistry:true,forceKind:'dsh',
+    agent: async (agent,_prompt,_signal,_record,turn) => {
+      researchNativeReceipt(agent,turn,'session-aaaa9999-2222-4333-8444-555566667777');
+      turn.onDshTurn({afterSeq:3,promptDigest:digest('race')});
+      return undefined;
+    }});
+  start('deadline-race', {deadline:state.at+120_000,reviewAt:state.at+30_000});
+  await lab.tick();
+  state.observeDshTurn = () => { observed(); return result; };
+  const pendingTick=lab.tick();
+  await inProbe;
+  state.at+=121_000;
+  release({state:'completed',text:JSON.stringify(report)});
+  assert.equal(await pendingTick,true);
+  await lab.tick();
+  const view=lab.detail('owner','deadline-race');
+  assert.equal(view.explorations[0].stop_reason,'deadline');
+  assert.equal(view.explorations[0].attempts[0].state,'cancelled');
+  assert.equal(view.explorations[0].attempts[0].execution.state,'stopped');
+  assert.equal(view.reports.length,0);
+  assert.equal(state.calls.length,1);
+});
+
+test('a prototype missing a child after restart retries only the same key on an idempotent bridge', async t => {
+  let accept=false;
+  const submits=[];
+  const jobs = new Map();
+  const prototype={ submitIdempotent:true,
+    submit: async r=>{
+      submits.push(r);
+      if (!accept) throw new Error('Crash between launch intent and child creation');
+      if (!jobs.has(r.operationId)) jobs.set(r.operationId,{reportId:'single-child'});
+      return jobs.get(r.operationId);
+    },
+    find:(_owner,id)=>jobs.get(id), inspect:()=>({state:'completed',usedUnits:1,evidence:{artifact:'bounded'},processStopped:true}), stop:()=>{}
+  };
+  const {lab,state,start,reopen}=await fixture(t,{prototype});
+  start('not-yet-dispatched-child',{mode:'prototype',maxUnits:3,maxAttempts:2,deadline:state.at+10*60_000,
+    prototype:{projectId:'engineering',goal:'Create one bounded fixture.',maxUnits:2}});
+  await lab.tick();
+  const before=lab.detail('owner','not-yet-dispatched-child').explorations[0];
+  assert.equal(before.attempts[0].state,'unknown'); assert.equal(before.attempts[0].execution.state,'unknown');
+  assert.equal(before.budget.committedUnits, 2);
+  const restart=await reopen();
+  accept=true;
+  await restart.lab.tick(); await restart.lab.tick(); await restart.lab.tick();
+  const done=restart.lab.detail('owner','not-yet-dispatched-child');
+  assert.deepEqual(submits.map(r=>r.operationId),[before.attempts[0].operation_id,before.attempts[0].operation_id]);
+  assert.deepEqual(submits[0].scope,submits[1].scope);
+  assert.equal(jobs.size,1);
+  assert.equal(done.reports.length,1);
+  assert.equal(done.explorations[0].budget.committedUnits,2, 'one child and one research unit, no duplicate parent reservation');
+  assert.equal(done.explorations[0].attempts[0].execution.state,'completed');
+});
+
+test('editorial reuses only a current settled Lab report version, not an accepted or parked ticket', async t => {
+  const {lab,state,start}=await fixture(t);
+  const first=start('editorial-handoff',{deadline:state.at+300_000});
+  const ticket = new TicketIndex(state.storage.db,'owner',()=>state.at).get(first.ticketKey);
+  assert.equal(resolveLabEditorialReport(state.storage.db,'owner',ticket.key),undefined,'work admission alone is not material');
+  await lab.tick();
+  const ready=lab.detail('owner','editorial-handoff');
+  const pinned=resolveLabEditorialReport(state.storage.db,'owner',ticket.key);
+  assert.deepEqual(pinned?.body,report);
+  assert.equal(pinned.reportId,ready.reports[0].id);
+  assert.equal(pinned.digest,ready.reports[0].digest);
+  assert.equal(resolveLabEditorialReport(state.storage.db,'other-owner',ticket.key),undefined);
+  assert.equal(lab.observe('owner',{ideaId:ready.id,eventId:'source-new-evidence',evidenceDigest:digest('latest outcomes'),
+    summary:'New evidence invalidates this conclusion as current material.'}).status,'observed');
+  assert.equal(resolveLabEditorialReport(state.storage.db,'owner',ticket.key),undefined,'new evidence invalidates the old report version');
+  assert.equal(lab.decide('owner',{ideaId:ready.id,decisionId:'park-editorial-source',action:'park',reason:'Stop sharing this result.',expectedVersion:ready.version}).status,'decided');
+  assert.equal(resolveLabEditorialReport(state.storage.db,'owner',ticket.key),undefined);
+});
+
+test('user journey: an idea allocates one actual Engineering ticket, recovers its lost acknowledgement, and hands its settled report onward', async t => {
+  let delivery, lostAck = true, dispatchedRequest;
+  const prototype = {
+    submitIdempotent:true,
+    async submit(request) {
+      dispatchedRequest = { projectId:request.scope.projectId, goal:request.scope.goal, workspace:'worktree',
+        session:{mode:'new'}, operationId:request.operationId, correlationId:request.explorationId, parentExplorationId:request.explorationId };
+      const receipt = await delivery.dispatch(dispatchedRequest);
+      if (!receipt.reportId) throw new PrototypeNotStarted(receipt.reason);
+      if (lostAck) { lostAck = false; throw new Error('simulated transport acknowledgment loss after Engineering committed'); }
+      return { reportId:receipt.reportId };
+    },
+    find(owner, op) {
+      const row=state.storage.db.prepare('SELECT report_id FROM engineering_delivery WHERE owner_id=? AND operation_id=?').get(owner,op);
+      return row ? {reportId:row.report_id} : undefined;
+    },
+    inspect(owner,id) {
+      const row=state.storage.db.prepare('SELECT state,exit_confirmed,attempt_count,artifact_digest FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(owner,id);
+      const attempt=state.storage.db.prepare('SELECT state,finished_at FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=? AND attempt=?')
+        .get(owner,id,row.attempt_count);
+      if (row.state==='done' && row.exit_confirmed===1 && attempt?.state==='done' && attempt.finished_at!=null && row.artifact_digest)
+        return {state:'completed',usedUnits:row.attempt_count,processStopped:true,evidence:{id,artifactDigest:row.artifact_digest}};
+      if (row.state==='queued') return {state:'queued'};
+      throw new Error('Engineering not yet verified: '+JSON.stringify({row,attempt}));
+    },
+    stop(owner,reportId,note) { delivery.cancel({reportId,attempt:1,note}); }
+  };
+  const {lab,state,start,directory,g,reopen}=await fixture(t,{prototype,workspaceRegistry:true});
+  const repo=join(directory,'engineering');
+  const git=(...args)=>execFileSync('git',['-C',repo,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',...args],{encoding:'utf8'});
+  git('init','-q'); await writeFile(join(repo,'value.mjs'),'export default 0;\n'); git('add','.'); git('commit','-qm','Seed');
+  let engineeringRuns=0;
+  const openDelivery=governance=>new EngineeringDelivery(state.storage.db,governance,'owner',
+    ()=>({kind:'codex',bin:'fixture-codex'}), async()=>{}, async(_agent,cwd,prompt,_signal,_record,turn)=>{
+      assert.notEqual(cwd,repo, 'prototype edits only an isolated worktree');
+      assert.doesNotMatch(prompt,/推送分支并开 PR/);
+      engineeringRuns++;
+      await writeFile(join(cwd,'value.mjs'),'export default 1;\n');
+      turn.started?.();
+      return '原型将值改为 1。\n执行目录：'+cwd;
+    },()=>state.at,{workspaces:state.registry});
+  delivery=openDelivery(g);
+  const first=start('journey-prototype',{mode:'prototype',deadline:state.at+300_000,maxUnits:3,
+    prototype:{projectId:'engineering',goal:'Try one isolated change.',maxUnits:1}});
+  await lab.tick();
+  const noAck=lab.detail('owner','journey-prototype').explorations[0].attempts[0];
+  assert.equal(noAck.state,'unknown'); assert.equal(noAck.external_ref,null);
+  const child = state.storage.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND operation_id=?').get('owner',noAck.operation_id);
+  assert.ok(child.ticket_key, 'Engineering allocated a durable ticket before acknowledgment was lost');
+  const restarted=await reopen();
+  delivery=openDelivery(restarted.g);
+  const replay=await delivery.dispatch(dispatchedRequest);
+  assert.equal(replay.status,'duplicate'); assert.equal(replay.reportId,child.report_id);
+  await restarted.lab.tick();
+  assert.equal(restarted.lab.detail('owner','journey-prototype').explorations[0].attempts[0].external_ref,child.report_id);
+  await delivery.next();
+  for (let step=0;step<4;step++) await restarted.lab.tick();
+  const ready=restarted.lab.detail('owner','journey-prototype');
+  assert.equal(engineeringRuns,1);
+  assert.equal(ready.explorations[0].attempts[0].execution.state,'completed');
+  assert.equal(ready.explorations[0].budget.committedUnits,2);
+  assert.equal(ready.reports.length,1);
+  assert.equal(resolveLabEditorialReport(state.storage.db,'owner',first.ticketKey)?.reportId,ready.reports[0].id);
+  assert.match(await readFile(join(repo,'value.mjs'),'utf8'),/default 0/);
 });

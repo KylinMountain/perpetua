@@ -1,11 +1,12 @@
-import { EngineeringDelivery } from './engineering-delivery.js';
-import { maxRunningLimit } from './engineering-settings.js';
+import { executionCapacity } from './execution-protocol.js';
+import { EngineeringDelivery } from '../business/engineering/index.js';
+import { maxRunningLimit } from '../business/engineering/index.js';
 import { TicketPullRequestWatcher } from './ticket-pull-requests.js';
 import { TicketIndex } from './tickets.js';
 import { EmployeeTeam } from './employee-team.js';
 import { WorkspaceRegistry } from './workspace-registry.js';
 import { pruneClosedDraftEvidence } from './ticket-board.js';
-import { IdeaExploration, PrototypeNotStarted, type PrototypeBridge } from './idea-exploration.js';
+import { IdeaExploration, PrototypeNotStarted, type PrototypeBridge } from '../business/lab/index.js';
 import { RootProjects } from './project-roots.js';
 import { ZodError } from 'zod';
 import { randomBytes } from 'node:crypto';
@@ -27,19 +28,19 @@ import { loopbackModelPlanner } from './local-planner.js';
 import { nodeEventJsonSchema } from './node-protocol.js';
 import { FixtureAdapter, FixtureVerifier, fixturePlanner, readCodexSnapshot, recoverModelTextCompletions, recoverDshCompletions, Runtime, type RuntimeObserver } from './runtime.js';
 import { Storage } from './storage.js';
-import { wechatReader } from './wechat-article-reader.js';
+import { wechatReader } from '../business/editorial/index.js';
 import { configuredWorkspaceSnapshot, workspaceSnapshotNode } from './workspace-snapshot.js';
 import { codexTextNode, configuredCodexText, modelTextNode, runCodexText } from './codex-text.js';
 import { claudeTextArgs, configuredClaudeText, runClaudeText } from './claude-text.js';
 import { readCodexQuota } from './codex-quota.js';
 import { AgentRoster, locateAgent } from './agents.js';
 import { HostRegistry } from './hosts.js';
-import { EngineeringPatrol } from './engineering.js';
+import { EngineeringPatrol } from '../business/engineering/index.js';
 import { SecretaryAgent } from './secretary-agent.js';
 import { Voice } from './voice.js';
 import { ImChannels } from './im-channels.js';
 import { discoverWorkspaces } from './project-discovery.js';
-import { Operations } from './operations.js';
+import { Operations } from '../business/editorial/index.js';
 import { defaultSkillDirectory } from './skills.js';
 import { knowLeafSignals } from './knowleaf.js';
 import { pickFolder } from './folder-picker.js';
@@ -245,7 +246,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     const agents = new AgentRoster(storage.db, ownerId, { bins: agentBins, skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory(),
       ...(process.env.PERPETUA_LOCAL_SLOTS ? { engineeringRunningCap: slots } : {}) });
     new EmployeeTeam(storage.db,ownerId).initializeDefaults();
-    const workspaceRegistry = new WorkspaceRegistry(storage.db,ownerId,{dataDirectory:directory});
+    const workspaceRegistry = new WorkspaceRegistry(storage.db,ownerId,{dataDirectory:directory,executionSlots:slots});
     workspaceRegistry.recoverLaunching();
     try { workspaceRegistry.shareDuplicateEvidence(); } catch { /* Disk space only: the evidence is intact either way. */ }
     for (const employee of new EmployeeTeam(storage.db,ownerId).overview().employees) {
@@ -253,7 +254,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     }
     storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
     const checkQuota = (kind: string, signal?: AbortSignal) => agents.checkQuota(kind, signal);
-    const operations = new Operations(storage.db, governance, ownerId, { workspaces:workspaceRegistry, checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred), skillFor: step => agents.skill(step),
+    const operations = new Operations(storage.db, governance, ownerId, {
+      workspaces:workspaceRegistry, checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred), skillFor: step => agents.skill(step),
       defaultWriterRuntime: () => agents.chosen('operations.writer') });
     const ownWorkspaces = async () => {
       const settings = governance.workspaceSettings(ownerId);
@@ -278,6 +280,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     pruneDraftEvidence();
     setInterval(pruneDraftEvidence, 6 * 3_600_000).unref();
     const prototype: PrototypeBridge = {
+      submitIdempotent: true,
       submit: async request => {
         if (request.ownerId !== ownerId) throw new PrototypeNotStarted('prototype_owner_mismatch');
         const parentCurrent=() => !request.signal?.aborted && !!storage!.db.prepare(`SELECT 1 FROM idea_explorations
@@ -311,11 +314,17 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       },
       inspect: (owner,reportId) => {
         if (owner !== ownerId) return { state: 'unknown', reason: 'prototype_owner_mismatch' };
-        const job = storage!.db.prepare('SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(ownerId,reportId);
+        const job = storage!.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
+          AND json_extract(goal,'$.parentExplorationId') IS NOT NULL`).get(ownerId,reportId);
         if (!job) return { state: 'unknown', reason: 'prototype_receipt_missing' };
-        const state = String(job.state);
-        const completed = state === 'done', cancelled = state === 'cancelled';
-        return { state: completed ? 'completed' : cancelled ? 'cancelled' : ['unknown_start','interrupted','draining'].includes(state) ? 'unknown'
+        const state = String(job.state), stopped=Boolean(job.exit_confirmed);
+        const attempt=storage!.db.prepare(`SELECT state,finished_at FROM engineering_delivery_attempts
+          WHERE owner_id=? AND report_id=? AND attempt=?`).get(ownerId,reportId,Number(job.attempt_count));
+        const completed = state === 'done' && stopped && attempt?.state==='done' && attempt.finished_at!=null
+          && typeof job.artifact_digest==='string' && /^[a-f0-9]{64}$/.test(job.artifact_digest);
+        const cancelled = state === 'cancelled' && stopped;
+        return { state: completed ? 'completed' : cancelled ? 'cancelled' : ['unknown_start','interrupted','draining'].includes(state)
+            || ((state==='done'||state==='cancelled')&&!stopped) ? 'unknown'
           : ['running','awaiting_worker'].includes(state) ? 'running' : ['queued','awaiting_resource'].includes(state) ? 'queued' : 'failed',
           usedUnits: Number(job.attempt_count), reason: job.detail == null ? undefined : String(job.detail),
           processStopped: Boolean(job.exit_confirmed),
@@ -343,14 +352,14 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     // The app secret lives beside the database, not in it, so backups do not carry it.
     channels = new ImChannels(storage.db, ownerId, { path: join(dirname(path), 'channels.json'),
       imageBase: () => secretary.workspacePath(),
-      say: (text, messageId, images) => {
+      say: (text, messageId, images, origin) => {
         const state = runtime.health().state;
         if (state !== 'ready' && state !== 'degraded') throw new Error('runtime_not_ready');
-        return secretary.say(text, messageId, images);
+        return secretary.say(text, messageId, images, origin);
       } });
     const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, voice, channels, delivery, rootProjects, exploration,
       ...(process.platform === 'darwin' ? { pickFolder } : {}),
-      workspaces:workspaceRegistry, runtimeHealth: () => runtime.health(),
+      workspaces:workspaceRegistry, runtimeHealth: () => runtime.health(), executionCapacity:()=>({...executionCapacity(storage!.db,ownerId),limit:slots,providerLimit:2}),
       skills: process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory() };
     const statsReader = (projectId: string, accountId: string) => operations.wechatStatsReader(projectId, accountId)
       ?? (control.wechat?.accountId === accountId ? control.wechat : undefined);
@@ -398,6 +407,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       { id: 'secretary-voice', step: () => secretary.speakNext() },
       { id: 'secretary-brief', step: signal => secretary.writeBrief(signal) },
       { id: 'desktop-notifications', step: () => secretary.notifyNext() },
+      { id: 'owner-dispatch', step: signal => secretary.dispatchNextExplicitWork(signal) },
+      { id: 'im-intake', step: () => channels!.admitNext() },
       { id: 'im-delivery', step: () => channels!.deliverNext() },
     ];
     const run = runtime.run(controller.signal, observers, armDrainDeadline);

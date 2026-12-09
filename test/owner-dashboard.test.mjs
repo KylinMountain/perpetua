@@ -9,7 +9,7 @@ import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Storage } from '../dist/core/storage.js';
-import { IdeaExploration } from '../dist/core/idea-exploration.js';
+import { IdeaExploration } from '../dist/business/lab/idea-exploration.js';
 
 // Run with PERPETUA_PLAYWRIGHT_MODULE=playwright and optionally PERPETUA_BROWSER_EXECUTABLE
 // and PERPETUA_SCREENSHOT_DIR after building. The browser tooling is development-only.
@@ -345,8 +345,8 @@ test('desktop v2 renders every route and preserves the local Owner approval flow
 
 test('Owner manages the default team in Settings, sees a named employee work and preserves delivery review', { skip: !playwrightModule }, async t => {
   const { chromium } = await import(playwrightModule);
-  const { EngineeringDelivery } = await import('../dist/core/engineering-delivery.js');
-  const { EngineeringPatrol } = await import('../dist/core/engineering.js');
+  const { EngineeringDelivery } = await import('../dist/business/engineering/engineering-delivery.js');
+  const { EngineeringPatrol } = await import('../dist/business/engineering/engineering.js');
   const storage = await Storage.open(':memory:');
   t.after(() => storage.close());
   const g = new Governance(storage);
@@ -360,7 +360,7 @@ test('Owner manages the default team in Settings, sees a named employee work and
   assert.equal(g.command(owner,{version:1,projectId:'demo',type:'ActivateCharter',commandId:'activate',expectedVersion:1,
     payload:{purpose:'交付可靠的导出工具',reportIntervalMs:60000}}).verdict,'allow');
   const patrol = new EngineeringPatrol(storage.db,g,owner,{ discover: async () => [], delivery });
-  const { Operations } = await import('../dist/core/operations.js');
+  const { Operations } = await import('../dist/business/editorial/operations.js');
   const operations = new Operations(storage.db,g,owner,{});
   const editor = delivery.team.save({ name:'阿禾', department:'operations', instructions:'',runtime:null });
   g.command(owner,{ version:1,projectId:'content',type:'CreateProject',commandId:'create-content',
@@ -426,7 +426,7 @@ test('Owner manages the default team in Settings, sees a named employee work and
 
 test('lab capture retries keep their message identity and research commands use the version the Owner opened', {skip:!playwrightModule},async t => {
   const {chromium} = await import(playwrightModule);
-  const {EngineeringDelivery} = await import('../dist/core/engineering-delivery.js');
+  const {EngineeringDelivery} = await import('../dist/business/engineering/engineering-delivery.js');
   const storage = await Storage.open(':memory:'); t.after(()=>storage.close());
   const g = new Governance(storage), owner = 'owner';
   const delivery = new EngineeringDelivery(storage.db,g,owner,()=>({kind:'codex',bin:'fixture'}));
@@ -501,7 +501,7 @@ test('the project directory form preserves the displayed directory version',
   {skip:!playwrightModule},async t=>{
   const {chromium}=await import(playwrightModule);
   const {WorkspaceRegistry}=await import('../dist/core/workspace-registry.js');
-  const {EngineeringDelivery}=await import('../dist/core/engineering-delivery.js');
+  const {EngineeringDelivery}=await import('../dist/business/engineering/engineering-delivery.js');
   const root=await mkdtemp(join(tmpdir(),'perpetua-workspace-ui-')),repo=join(root,'code');await mkdir(repo);
   const storage=await Storage.open(':memory:'),g=new Governance(storage);
   const delivery=new EngineeringDelivery(storage.db,g,'owner',()=>undefined);delivery.team.initializeDefaults();

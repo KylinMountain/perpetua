@@ -1340,7 +1340,7 @@ function replyOf(message) {
   const reply = node('section', undefined, 'reply secretary-reply');
   const notes = workingNotes(message.reply ?? '');
   reply.append(markdown(notes ? '秘书没有另外总结，汇报在上面。' : message.reply,
-    message.state === 'failed' || notes ? 'muted' : undefined));
+    message.state === 'failed' || message.state === 'needs_reconciliation' || notes ? 'muted' : undefined));
   // What she handed on is drawn as a relay to the person doing it; anything else stays a plain note. Nothing here waits for a click.
   reply.append(...relays(message));
   for (const action of message.actions.filter(item => !relayOf(item))) {
@@ -3023,7 +3023,7 @@ function renderOperations(channel) {
     ...(operations?.drafts ?? []).filter(draft => cancelledDraft(draft)).map(draft => draft.directiveId),
     ...(operations?.jobs ?? []).filter(job => cancelledDraft(undefined, job)).map(job => job.draftId),
   ]);
-  fill('ops-work', (operations?.jobs ?? []).filter(item => item.state !== 'complete' && !cancelled.has(item.draftId)).map(item => {
+  const workRows = (operations?.jobs ?? []).filter(item => item.state !== 'complete' && !cancelled.has(item.draftId)).map(item => {
     const exitPending = draftExitPending(item);
     const finalizing = item.reason === 'review_finalization';
     const reason = exitPending ? '正在核对当前执行是否已停止' : finalizing ? '审稿结论已保留'
@@ -3041,7 +3041,23 @@ function renderOperations(channel) {
     if (item.state === 'blocked' && !exitPending) row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
       + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId, checked: true }))));
     return row;
-  }), '暂无进行中的内容。');
+  });
+  const handoffReasons = {
+    editorial_project_unavailable: '目标运营项目不可用', editor_unavailable: '没有可接单的编辑',
+    independent_reviewer_unavailable: '没有可接单的独立审稿人', engineering_artifact_changed: '研发产物版本已变',
+    engineering_artifact_unavailable: '暂未找到可核验的研发产物', engineering_source_not_accepted: '研发交付未获验收',
+    assignment_snapshot_unavailable: '暂未取得当前人员的授权记录', editorial_workspace_unavailable: '目标运营工作区不可用',
+    handoff_not_authorized: '当前不允许交接', invalid_handoff_scope: '交接范围需要核对',
+  };
+  for (const item of (operations?.handoffWaits ?? []).slice(0, 10)) {
+    const row = node('div', undefined, 'entry ops-work-row');
+    row.append(node('h3', '研发交接待核对 · ' + projectName(item.projectId)));
+    if (item.ticketKey) row.append(ticketLink(item.ticketKey));
+    row.append(node('p', handoffReasons[item.reason] || humanize(item.reason), 'ops-work-reason'));
+    if (item.retryAt) row.append(node('p', '下次核对 ' + date(item.retryAt), 'muted'));
+    workRows.push(row);
+  }
+  fill('ops-work', workRows, '暂无进行中的内容。');
   // Every article the team wrote, newest first; each opens on its own reading page.
   const draftStates = { written: '已写完', queued: '排队写稿', running: '写稿中', failed: '没写成' };
   const draftOrder = ['needs', 'working', 'parked', 'done'];
@@ -3674,22 +3690,41 @@ function renderPublishHosts() {
   const owned = projects().filter(project => project.departmentStatus?.department === 'operations');
   if (!hosts.length) return fill('publish-hosts', [], '无 SSH 主机 · 在「基础设施」添加');
   fill('publish-hosts', owned.map(project => {
-    const row = node('label', undefined, 'role');
-    const select = document.createElement('select');
+    const row = node('form', undefined, 'role');
+    const select = document.createElement('select'), account = document.createElement('input');
+    select.setAttribute('aria-label', project.title + ' 发布主机');
     select.append(new Option('不上传', ''), ...hosts.map(host => new Option(host.label + (host.check?.reachable === false ? '（连不上）' : ''), host.id)));
-    select.value = operations.publishHosts.find(item => item.projectId === project.id)?.host ?? '';
-    const previous = select.value;
-    select.onchange = async () => {
-      const session = generation;
-      select.disabled = true;
-      try {
-        snapshot.operations = await post('/v1/operations/publish-host', { projectId: project.id, host: select.value || null });
-        if (session === generation) { notice(project.title + (select.value ? ' 草稿经 ' + select.selectedOptions[0].text + ' 上传。' : ' 不再上传草稿。')); renderSettings(); }
-      } catch (error) {
-        if (session === generation) { select.value = previous; notice(error.message, true); }
-      } finally { select.disabled = false; }
+    const bound = operations.publishHosts.find(item => item.projectId === project.id);
+    select.value = bound?.host ?? '';
+    account.setAttribute('aria-label', project.title + ' 公众号 AppID（不填密钥）');
+    account.placeholder = '公众号 AppID（不填密钥）';
+    account.pattern = 'wx[a-zA-Z0-9]{16}';
+    account.value = bound?.accountId ?? '';
+    account.disabled = !select.value;
+    account.required = Boolean(select.value);
+    select.onchange = () => {
+      account.value = select.value === bound?.host ? bound?.accountId ?? '' : '';
+      account.disabled = !select.value;
+      account.required = Boolean(select.value);
     };
-    row.append(node('span', project.title), select);
+    const save = node('button', '保存', 'secondary small');
+    save.type='submit';
+    row.onsubmit = async event => {
+      event.preventDefault();
+      const session = generation;
+      const target = { projectId:project.id, host:select.value || null, accountId:select.value ? account.value.trim() : null };
+      select.disabled = account.disabled = save.disabled = true;
+      try {
+        const updated = await post('/v1/operations/publish-host', target);
+        if (session === generation) {
+          snapshot.operations = updated;
+          notice(project.title + (target.host ? ' 已绑定草稿箱目标，旧批准不能用于新目标。' : ' 不再上传草稿。'));
+          renderSettings();
+        }
+      } catch (error) { if (session === generation) notice(error.message,true); }
+      finally { select.disabled = save.disabled = false; account.disabled = !select.value; }
+    };
+    row.append(node('span', project.title), select, account, save);
     return row;
   }), '无运营项目');
 }
@@ -3711,6 +3746,13 @@ function renderHosts(local) {
     if (host.address) card.append(node('span', host.address, 'host-line'));
     if (host.check?.detail) card.append(node('span', host.check.detail, 'host-line muted'));
     if (host.kind === 'local' && local) card.append(node('span', local.ready ? local.slots + ' 个执行槽位' : '暂无可用执行槽位', 'host-line muted'));
+    const execution = snapshot.status?.executionCapacity;
+    if (host.kind === 'local' && execution) {
+      card.append(node('span', '共用执行位：' + execution.running + ' / ' + execution.limit
+        + '；回执未确认：' + execution.uncertain
+        + (execution.needsReconciliation ? '（' + execution.needsReconciliation + ' 个超过 1 小时，需核对）' : '')
+        + '；已有预算记录尚待结清：' + execution.unsettledCostRefs, 'host-line muted'));
+    }
     if (host.note) card.append(node('span', host.note, 'host-line muted'));
     if (host.kind === 'ssh') {
       if (host.check) {
@@ -3906,6 +3948,8 @@ function renderEngineeringParallel(roster) {
   const capped = settings.runningCap != null && settings.runningCap < settings.maxRunning;
   runningLabel.append(node('span', capped ? 'PERPETUA_LOCAL_SLOTS 限 ' + settings.runningCap + ' 张'
     : '1–' + settings.maxRunningLimit + ' 张，跨项目', 'role-note'));
+  const shared = snapshot.status?.executionCapacity;
+  if (shared) runningLabel.append(node('span', '同时受全部门共用 ' + shared.limit + ' 个执行位和各工具容量约束', 'role-note'));
   const input = document.createElement('input');
   input.type = 'number'; input.min = '1'; input.max = String(settings.maxRunningLimit); input.step = '1';
   input.value = settings.maxRunning;

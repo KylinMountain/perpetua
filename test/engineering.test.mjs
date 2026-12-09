@@ -4,8 +4,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
-import { EngineeringPatrol, readGitActivity } from '../dist/core/engineering.js';
+import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
+import { EngineeringPatrol, readGitActivity } from '../dist/business/engineering/engineering.js';
 import { Governance } from '../dist/core/governance.js';
 import { Storage } from '../dist/core/storage.js';
 

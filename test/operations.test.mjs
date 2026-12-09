@@ -1,22 +1,24 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
-import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
+import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
+import { IdeaExploration } from '../dist/business/lab/idea-exploration.js';
 import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
-import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
+import { agentText, Operations, parseTopics } from '../dist/business/editorial/operations.js';
 import { ContentSessionBlocked } from '../dist/core/content-session.js';
 import { DshImageInputRejected } from '../dist/core/dsh-desktop.js';
 import { acquireDepartmentQuota, callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
-import { PublicationOutcomeUnknown } from '../dist/core/wechat-publish.js';
-import { cancelledPublicationDecisionsMigration } from '../dist/core/operations-publication-schema.js';
+import { PublicationOutcomeUnknown } from '../dist/business/editorial/wechat-publish.js';
+import { cancelledPublicationDecisionsMigration } from '../dist/business/editorial/operations-publication-schema.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 import { TicketIndex } from '../dist/core/tickets.js';
@@ -42,6 +44,8 @@ const nativeReceipt = (agent, turn, nativeSessionId) => {
   turn.onNative?.({ backend: agent.kind, cwd: turn.cwd, nativeSessionId,
     capabilities: { persistent: true, historyReadable: false, resumable: true, openable: false, reason: 'fixture_native_history' } });
 };
+
+const fixturePublishAccount = 'wx0000000000000001';
 
 async function setup(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'perpetua-operations-'));
@@ -72,7 +76,7 @@ async function setup(t, options = {}) {
     checkQuota: options.checkQuota,
     workspaces: options.workspaceRegistry ? new WorkspaceRegistry(storage.db, 'owner', { dataDirectory: join(root, 'data'), now }) : undefined,
     runAgent: options.runAgent ?? (async (_agent, prompt) => { prompts.push(prompt); return topics(promptRefs(prompt)); }),
-    runPublish: options.runPublish,
+    runPublish: options.runPublish && (async (...args) => ({ accountId: fixturePublishAccount, ...await options.runPublish(...args) })),
     dshTurnRunning: options.dshTurnRunning, dshStop: options.dshStop, observeDshTurn: options.observeDshTurn,
     runReviewer: options.runReviewer ?? (async (_agent, prompt) => { reviews.push(reviewPackage(prompt)); return reviewResult(reviewPackage(prompt)); }),
     runWriter: async (writer, directory, prompt, signal, record, turn) => {
@@ -187,7 +191,7 @@ test('draft upload and existing followup retain named channel ownership while le
     runPublish:async(...args)=>{uploads.push(args);return {mediaId:'named-channel-media',images:0};},
   });
   storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','channel-host','渠道主机','',1)").run();
-  assert.equal(operations.setPublishHost('wechat','channel-host'),'ok');
+  assert.equal(operations.setPublishHost('wechat','channel-host',fixturePublishAccount),'ok');
   operations.pushSignals({signals:[signal('channel-upload','2026-11-25T01:00:00Z')]});
   const round=await operations.topicRound('wechat'); assert.equal(choose(round.report.reportId,'topic-1').verdict,'allow');
   await operations.writeChosenDrafts();
@@ -204,7 +208,7 @@ test('draft upload and existing followup retain named channel ownership while le
   const draft=()=>operations.drafts().find(row=>row.directiveId===publication.draftId);
   assert.deepEqual([draft().ticketKey,draft().statusLabel,draft().statusNote],['WW-00001','In Review','在草稿箱，等你群发（要改就说）']);
   assert.equal(operations.overview().jobs.find(row=>row.draftId===publication.draftId).ticketKey,'WW-00001');
-  const subject={projectId:'wechat',draftId:publication.draftId,accountId:'named-account',articleId:'321_1'};
+  const subject={projectId:'wechat',draftId:publication.draftId,accountId:fixturePublishAccount,articleId:'321_1'};
   assert.ok(operations.followup.link({...subject,publishedAt:clock.value,cohort:'news',windowPolicy:'elapsed',
     evidence:manualEvidence(subject,clock.value,'named-channel-media')}));
   assert.deepEqual([draft().statusLabel,draft().statusNote],['Done','已发布']);
@@ -230,7 +234,7 @@ test('a deferred upload does not stop later hold and revise decisions', async t 
     runPublish: async (_host, dir) => { uploads.push(dir); return { mediaId: 'first-upload', images: 0 }; },
   });
   storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','test','Test','',1)").run();
-  operations.setPublishHost('wechat', 'test');
+  operations.setPublishHost('wechat','test',fixturePublishAccount);
   const drafts = [];
   for (const choice of ['publish', 'hold', 'revise']) {
     clock.value++;
@@ -271,7 +275,7 @@ test('only the current uploaded revision can be confirmed or linked as the publi
     runPublish: async () => ({ mediaId: 'box-versioned', accountId: 'wx0000000000000001', images: 0 }),
   });
   storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','test','Test','',1)").run();
-  operations.setPublishHost('wechat', 'test');
+  operations.setPublishHost('wechat','test',fixturePublishAccount);
   const draft = operations.startDraftFromLinks({ projectId: 'wechat', urls: ['https://example.org/versioned'] });
   assert.equal(draft.status, 'accepted');
   const id = draft.draftId;
@@ -321,7 +325,7 @@ test('a lost remote receipt or process restart leaves the upload unresolved with
     });
     const { operations, storage, kernel, config, choose } = run;
     storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','test','Test','',1)").run();
-    operations.setPublishHost('wechat', 'test');
+    operations.setPublishHost('wechat','test',fixturePublishAccount);
     const draft = operations.startDraftFromLinks({ projectId: 'wechat', urls: ['https://example.org/outcome'] });
     assert.equal(draft.status, 'accepted');
     assert.equal(await operations.writeChosenDrafts(), true);
@@ -365,7 +369,7 @@ test('the authenticated Owner can reconcile the exact unknown draft-box upload w
     });
     const { operations, kernel, storage, clock, choose, config } = run;
     storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','test','Test','',1)").run();
-    assert.equal(operations.setPublishHost('wechat','test'),'ok');
+    assert.equal(operations.setPublishHost('wechat','test',fixturePublishAccount),'ok');
     const draft = operations.startDraftFromLinks({ projectId:'wechat',urls:['https://example.org/reconcile'] });
     const draftId = draft.draftId;
     const approve = () => {
@@ -885,7 +889,7 @@ test('a written draft asks the Owner before it is pushed to the draft box on the
   assert.deepEqual([first.kind, first.decision.recommendedOptionId], ['decision', 'revise']);
   assert.deepEqual(first.decision.options.map(option => option.id), ['publish', 'revise', 'hold']);
   assert.match(first.summary, /审完了，审稿报告在文章页.*要按审稿意见改一版，还是直接推到公众号草稿箱/);
-  assert.equal(first.decision.options[0].cost, '先在设置里选发布主机');
+  assert.equal(first.decision.options[0].cost, '先在设置里绑定发布主机和公众号 AppID');
   assert.equal(await operations.publishApproved(), false, 'nothing runs before the Owner answers');
   assert.equal(choose(first.reportId, 'publish').verdict, 'allow');
   assert.equal(await operations.publishApproved(), true);
@@ -897,11 +901,11 @@ test('a written draft asks the Owner before it is pushed to the draft box on the
     'a failure asks again instead of stranding the draft');
   assert.equal(await operations.publishApproved(), false, 'the retry waits for the Owner too');
 
-  assert.equal(operations.setPublishHost('wechat', 'aliyun'), 'host_not_found');
+  assert.equal(operations.setPublishHost('wechat','aliyun',fixturePublishAccount), 'host_not_found');
   storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
   assert.equal(operations.setPublishHost('missing', 'aliyun'), 'project_not_found');
-  assert.equal(operations.setPublishHost('wechat', 'aliyun'), 'ok');
-  assert.deepEqual(operations.overview().publishHosts.map(row => ({ ...row })), [{ projectId: 'wechat', host: 'aliyun' }]);
+  assert.equal(operations.setPublishHost('wechat','aliyun',fixturePublishAccount), 'ok');
+  assert.deepEqual(operations.overview().publishHosts.map(row => ({ ...row })), [{ projectId: 'wechat', host: 'aliyun', accountId:fixturePublishAccount }]);
 
   assert.equal(choose(noHost.reportId, 'publish').verdict, 'allow');
   assert.equal(await operations.publishApproved(), true);
@@ -917,7 +921,7 @@ test('a written draft asks the Owner before it is pushed to the draft box on the
   assert.deepEqual([publication(firstDraft).state, publication(firstDraft).mediaId], ['published', 'media-1']);
 
   const second = await write('topic-2');
-  assert.equal(second.decision.options[0].cost, '经 阿里云 上传');
+  assert.equal(second.decision.options[0].cost, '经 阿里云 上传到 ' + fixturePublishAccount);
   assert.equal(choose(second.reportId, 'hold').verdict, 'allow');
   assert.equal(await operations.publishApproved(), true);
   assert.equal(published.length, 1, 'holding never uploads');
@@ -1128,7 +1132,7 @@ test('changed draft needs fresh approval and publication evidence feeds later to
     }, runPublish:async (...args) => {uploads.push(args);return {mediaId:'box-id',images:0};}
   });
   storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','test','test','',1)").run();
-  operations.setPublishHost('wechat','test');
+  operations.setPublishHost('wechat','test',fixturePublishAccount);
   operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
   const round = await operations.topicRound('wechat');
   choose(round.report.reportId,'topic-1');
@@ -1154,7 +1158,7 @@ test('changed draft needs fresh approval and publication evidence feeds later to
   assert.ok(await operations.publishApproved());
   assert.equal(await operations.publishApproved(),false);
   assert.equal(uploads.length,1);
-  const subject = {projectId:'wechat',accountId:'demo',articleId:'123_1',draftId:draft.directiveId};
+  const subject = {projectId:'wechat',accountId:fixturePublishAccount,articleId:'123_1',draftId:draft.directiveId};
   assert.equal(operations.followup.link({...subject,publishedAt:clock.value,cohort:'weekly',windowPolicy:'elapsed',
     evidence:manualEvidence(subject,clock.value,'box-id')}),true);
   const end = clock.value + 6*3600000;
@@ -1394,7 +1398,7 @@ test('the Owner decides after one review, and a revision he asks for comes back 
     return {mediaId:'media-1',images:0};
   }});
   run.storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
-  assert.equal(run.operations.setPublishHost('wechat','aliyun'),'ok');
+  assert.equal(run.operations.setPublishHost('wechat','aliyun',fixturePublishAccount),'ok');
   run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
   run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1');
   assert.equal(await run.operations.writeChosenDrafts(),true);
@@ -1584,7 +1588,7 @@ test('a committed direct draft survives a crash before the secretary receipt wit
   assert.equal(run.command('ActivateCharter', { purpose: 'Draft receipt recovery', reportIntervalMs: 60000 }).verdict, 'allow');
   run.storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','wechat','operations')").run();
   const args = ['collect', 'https://example.com/article', '--write', '--title', 'Fixture draft'];
-  const message = { id: 'owner-draft-replay', origin: 'owner', text: '请写这篇', texts: ['请写这篇'] };
+  const message = { id: 'owner-draft-replay', origin: 'owner', text: '请写这篇', texts: ['请写这篇'], messageIds: ['owner-draft-replay'] };
   const secretary = (storage, kernel, operations) => {
     const instance = new SecretaryAgent(storage.db, kernel, 'owner', { workspace: run.root, operations, now: run.config.now });
     instance.toolMessage = message;
@@ -1599,7 +1603,7 @@ test('a committed direct draft survives a crash before the secretary receipt wit
   const rows = run.storage.db.prepare('SELECT draft_id, operation_id FROM operations_owner_briefs').all();
   assert.equal(rows.length, 1);
   const { draft_id: draftId, operation_id: operationId } = rows[0];
-  assert.match(operationId, /^secretary-[a-f0-9]+$/);
+  assert.match(operationId, /^secretary-intake-[a-f0-9]+$/);
   assert.equal(run.storage.db.prepare('SELECT state FROM secretary_tool_receipts WHERE operation_id=?').get(operationId).state, 'started');
   // A replay is a receipt lookup, not authorization to reactivate the project.
   run.storage.db.prepare("UPDATE projects SET state='paused' WHERE owner_id='owner' AND id='wechat'").run();
@@ -1610,7 +1614,7 @@ test('a committed direct draft survives a crash before the secretary receipt wit
   const kernel = new Governance(reopened, { now: run.config.now });
   const operations = new Operations(reopened.db, kernel, 'owner', run.config);
   const resumed = secretary(reopened, kernel, operations);
-  const result = await resumed.invokeTool(args, []);
+  const result = await resumed.invokeTool(['collect', 'https://example.com/article', '--write', '--title', 'Rephrased fixture draft'], []);
   assert.equal(result.ok, true);
   assert.ok(result.output.endsWith('稿件 id=' + draftId));
   assert.deepEqual(await resumed.invokeTool(args, []), result);
@@ -1622,36 +1626,69 @@ test('a committed direct draft survives a crash before the secretary receipt wit
     urls: ['https://example.com/article'], title: 'Different title' }), { status: 'denied', reason: 'operation_payload_conflict' });
 });
 
-test('an article about lab research hands the writer the research tickets, not a summary of them', async t => {
-  const prompts = [], sources = [];
+test('Lab to editorial requires a committed report and freezes it; retry keeps the same handoff and stale scope cannot proceed', async t => {
+  const prompts = [], frozenSources = [];
   const run = await setup(t, { runWriter: async (_agent, directory, prompt) => {
     prompts.push(prompt);
-    await writeFile(join(directory, 'final.md'), '实测正文');
-    await writeFile(join(directory, 'final.wx.html'), '<p>实测正文</p>');
-    return '{"title":"32G 跑 35B"}';
+    const name = prompt.match(/实验室研究工单：([^\n]+)/)?.[1];
+    frozenSources.push(JSON.parse(await readFile(join(directory,'sources','lab-' + name + '.json'),'utf8')));
+    await writeFile(join(directory, 'final.md'), '实测正文在固定快照。');
+    await writeFile(join(directory, 'final.wx.html'), '<p>实测试验正文</p>');
+    return '{"title":"实测正文"}';
   } });
-  const db = run.storage.db;
-  for (const [seq, key] of [[1, 'LL-00001'], [2, 'LL-00002']]) db.prepare(`INSERT INTO tickets(owner_id,key,project_id,seq,department,title,record_kind,record_id,created_at)
-    VALUES ('owner',?,'lab',?,'lab','部署 qwen4','exploration',?,0)`).run(key, seq, 'exploration-' + seq);
-  db.prepare(`INSERT INTO tickets(owner_id,key,project_id,seq,department,title,record_kind,record_id,created_at)
-    VALUES ('owner','PP-00001','perpetua',1,'engineering','别的活','engineering','work-1',0)`).run();
-  assert.deepEqual(run.operations.startDraftFromLinks({ projectId: 'wechat', research: ['LL-00001', 'PP-00001', 'LL-00009'] }),
-    { status: 'denied', reason: 'research_ticket_not_found', tickets: ['PP-00001', 'LL-00009'] });
-  assert.throws(() => run.operations.startDraftFromLinks({ projectId: 'wechat' }), /urls or research required/);
-  const started = run.operations.startDraftFromLinks({ projectId: 'wechat', research: ['LL-00001', 'LL-00002', 'LL-00001'],
-    note: '把我们研究的 qwen4 部署写成实测' });
-  assert.equal(started.status, 'accepted');
-  assert.deepEqual(started.research, ['LL-00001', 'LL-00002']);
-  assert.equal(await run.operations.writeChosenDrafts(), true);
-  assert.match(prompts[0], /实验室研究工单：LL-00001、LL-00002/);
-  assert.match(prompts[0], /先读这些会话的原文/);
-  assert.doesNotMatch(prompts[0], /依据（老板转发或收藏的原始内容）/, 'no links were given, so no empty link list');
-  assert.match(prompts[0], /角度：把我们研究的 qwen4 部署写成实测/);
-  // A revision is written from the same brief, so the writer still has the research tickets.
-  assert.equal(run.operations.reviseDraft({ draftId: started.draftId, note: '开头再短一点' }), true);
-  await run.operations.writeChosenDrafts();
-  assert.match(prompts.at(-1), /实验室研究工单：LL-00001、LL-00002/);
-  assert.match(prompts.at(-1), /老板的话：开头再短一点/);
+  const {clock,storage,kernel,operations,command}=run;
+  await mkdir(join(run.root,'lab'),{recursive:true});
+  assert.equal(command('CreateProject',{title:'实验室',workspace:join(run.root,'lab')},'lab').verdict,'allow');
+  assert.equal(command('ActivateCharter',{purpose:'Prepare one source fixture',reportIntervalMs:60000},'lab').verdict,'allow');
+  assert.equal(command('RecordProjectDirective',{kind:'handover',payload:{department:'lab'}},'lab').verdict,'allow');
+  const output = {summary:'Only this accepted finding was approved.',facts:[{claim:'Fixture finding',source:'fixture-A'}],inferences:[],
+    unknowns:[],counterEvidence:[],recommendation:{action:'park',reason:'Bounded example',nextStep:'None',estimatedUnits:0,stopCondition:'Report ready'}};
+  let calls=0;
+  const lab=new IdeaExploration(storage.db,kernel,{now:()=>clock.value,agentFor:()=>({kind:'codex',bin:'/fixture/codex'}),
+    runAgent:async()=>{calls++;return JSON.stringify(output);}});
+  assert.equal(lab.capture('owner',{ideaId:'versioned-lab',text:'Use a bounded fixture',messageId:'versioned-lab-message'}).status,'captured');
+  const accepted = lab.start('owner',{requestId:'versioned-lab-request',ideaId:'versioned-lab',expectedVersion:1,projectId:'lab',
+    question:'Check the supplied fixture',criteria:'One grounded result',maxUnits:1,maxAttempts:1,
+    deadline:clock.value+60000,reviewAt:clock.value+60000});
+  assert.equal(accepted.status,'accepted');
+  const tickets = new TicketIndex(storage.db,'owner',()=>clock.value);
+  tickets.indexDepartmentRecords();
+  const ticket = tickets.forRecord('exploration',accepted.explorationId).key;
+  assert.deepEqual(operations.startDraftFromLinks({projectId:'wechat',operationId:'research-handoff',research:[ticket,'PP-00009']}),
+    {status:'denied',reason:'research_ticket_not_found',tickets:['PP-00009']});
+  assert.equal(operations.startDraftFromLinks({projectId:'wechat',research:[ticket]}).reason,'research_operation_id_required');
+  assert.equal(operations.startDraftFromLinks({projectId:'wechat',operationId:'research-handoff',research:[ticket]}).reason,'research_report_not_committed');
+  assert.equal(operations.overview().drafts.length,0);
+  assert.equal(await lab.tick(),true);
+  const oldReport = lab.detail('owner','versioned-lab').reports[0];
+  assert.ok(oldReport?.digest,'the positive control uses a real committed Lab report');
+  let result = operations.startDraftFromLinks({projectId:'wechat',operationId:'research-handoff',research:[ticket],
+    expectedResearchDigests:{[ticket]:'e'.repeat(64)}});
+  assert.equal(result.reason,'research_report_version_conflict');
+  const input = {projectId:'wechat',operationId:'research-handoff',research:[ticket,ticket],
+    expectedResearchDigests:{[ticket]:oldReport.digest},note:'写成实测'};
+  result=operations.startDraftFromLinks(input);
+  assert.equal(result.status,'accepted');
+  assert.match(result.ticketKey,/^[A-Z][A-Z0-9]*-\d+$/,'the accepted handoff names its new editorial ticket');
+  const restarted = new Operations(storage.db,kernel,'owner',run.config);
+  assert.deepEqual(restarted.startDraftFromLinks(input),result,'a lost dispatch reply returns the same draft after restart');
+  assert.equal(await restarted.writeChosenDrafts(),true);
+  assert.deepEqual([calls,prompts.length,frozenSources.length],[1,1,1]);
+  assert.equal(frozenSources[0].digest,oldReport.digest);
+  assert.equal(frozenSources[0].body.summary,output.summary);
+  assert.match(prompts[0], /交接时冻结/);
+  assert.doesNotMatch(prompts[0], /read_research/);
+  assert.equal(restarted.draftLifecycle(result.draftId).review.state,'passed');
+
+  // This (test) owner revokes the research scope by parking it; the original snapshot is retained but cannot proceed.
+  const stillCurrent = lab.detail('owner','versioned-lab');
+  assert.equal(lab.decide('owner',{decisionId:'park-versioned-lab',ideaId:'versioned-lab',expectedVersion:stillCurrent.version,
+    reason:'Withdraw this test source',action:'park',reportDigest:oldReport.digest}).status,'decided');
+  assert.equal(restarted.reviseDraft({draftId:result.draftId,note:'Try a new revision'}),false);
+  assert.equal((await restarted.requestReview({draftId:result.draftId})).reason,'draft_not_reviewable');
+  assert.deepEqual(restarted.startDraftFromLinks(input),result,'replay must not bind the old operation to a new report or draft');
+  assert.equal(restarted.startDraftFromLinks({...input,operationId:'different-handoff'}).reason,'research_report_not_committed');
+  assert.equal(restarted.overview().drafts.length,1);
 });
 
 test('several links sent at once are all read by the one owed round', async t => {
@@ -1886,7 +1923,7 @@ test('a draft already in the draft box can be revised, and the next push replace
     return '{"title":"第 ' + writeCalls + ' 版标题"}';
   }, runPublish: async (host, directory, article) => { published.push({ host, article }); return upload; } });
   run.storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
-  assert.equal(run.operations.setPublishHost('wechat', 'aliyun'), 'ok');
+  assert.equal(run.operations.setPublishHost('wechat','aliyun',fixturePublishAccount), 'ok');
   run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   assert.equal(await run.operations.writeChosenDrafts(), true);
@@ -1949,7 +1986,7 @@ test('a draft that already went out to readers, is uploading or is still being w
     return '{"title":"稿件"}';
   }, runPublish: async () => { uploads++; return { mediaId: 'box-1', images: 0 }; } });
   run.storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','aliyun','阿里云','',1)").run();
-  run.operations.setPublishHost('wechat', 'aliyun');
+  run.operations.setPublishHost('wechat','aliyun',fixturePublishAccount);
   run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   assert.equal(await run.operations.writeChosenDrafts(), true);
@@ -1968,7 +2005,7 @@ test('a draft that already went out to readers, is uploading or is still being w
   // Mass-sent: the public article is on record, so this one is finished and stays finished.
   run.storage.db.prepare("UPDATE operations_publications SET state='published'").run();
   run.clock.value += 3_600_000;
-  const subject = { projectId: 'wechat', draftId, accountId: 'demo', articleId: '123_1' };
+  const subject = { projectId: 'wechat', draftId, accountId: fixturePublishAccount, articleId: '123_1' };
   assert.equal(run.operations.followup.link({ ...subject, publishedAt: run.clock.value, cohort: 'news',
     evidence: manualEvidence(subject, run.clock.value, 'box-1') }), true);
   assert.equal(run.operations.reviseDraft({ draftId, note: '改一下' }), false, 'a published article cannot be rewritten');
@@ -2317,13 +2354,12 @@ test('edits during review and interrupted reviews cannot reuse an old report or 
   run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
   run.storage.db.prepare("UPDATE operations_draft_jobs SET state='running'").run();
   const restored = new Operations(run.storage.db,run.kernel,'owner',run.config);
-  // A review only reads the frozen draft: the one cut short starts again by itself, and the writer is not repeated.
-  assert.equal(restored.overview().jobs[0].state,'pending');
+  assert.equal(restored.overview().jobs[0].state,'blocked');
   assert.equal(restored.overview().contentReviews[0].state,'unknown');
-  assert.equal(await restored.writeChosenDrafts(),true);
+  assert.equal(await restored.writeChosenDrafts(),false,'a restart is not proof an old review stopped');
   assert.equal(restored.overview().drafts.find(item => item.directiveId === draftId) !== undefined,true);
   assert.equal(run.writes.length,1);
-  assert.equal(run.reviews.length,2);
+  assert.equal(run.reviews.length,1);
 });
 
 test('calendar measurement windows and publication evidence distinguish a draft upload from a public article', async t => {
@@ -2332,7 +2368,7 @@ test('calendar measurement windows and publication evidence distinguish a draft 
   },runPublish:async () => ({mediaId:'uploaded-media',images:0})});
   const {operations,storage,clock,choose,kernel} = run;
   storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','host','host','',1)").run();
-  operations.setPublishHost('wechat','host');
+  operations.setPublishHost('wechat','host',fixturePublishAccount);
   operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
   choose((await operations.topicRound('wechat')).report.reportId,'topic-1');
   await operations.writeChosenDrafts();
@@ -2342,7 +2378,7 @@ test('calendar measurement windows and publication evidence distinguish a draft 
   assert.equal(upload.phase,'draft_uploaded');
   assert.equal(upload.publicArticle,null);
   clock.value = at('2026-11-26T02:15:00Z');
-  const subject = {projectId:'wechat',draftId:upload.draftId,accountId:'demo',articleId:'123_1'};
+  const subject = {projectId:'wechat',draftId:upload.draftId,accountId:fixturePublishAccount,articleId:'123_1'};
   const request = {...subject,publishedAt:clock.value,cohort:'news',evidence:manualEvidence(subject,clock.value,'uploaded-media')};
   assert.equal(operations.followup.link({...request,evidence:manualEvidence(subject,clock.value,'wrong-media')}),false);
   assert.throws(() => operations.followup.link({...subject,publishedAt:clock.value,cohort:'news'}));
@@ -2358,9 +2394,9 @@ test('calendar measurement windows and publication evidence distinguish a draft 
   assert.equal(windows[0].dueAt-clock.value,13.75*3600000,'this is explicitly a calendar boundary, not an elapsed 24-hour measurement');
   assert.equal(windows.some(w=>w.hours===6),false);
   storage.db.prepare("UPDATE projects SET state='active' WHERE id='wechat'").run();
-  storage.db.prepare("INSERT INTO wechat_article_read_grants VALUES ('owner','wechat','demo',1,NULL)").run();
+  storage.db.prepare("INSERT INTO wechat_article_read_grants VALUES ('owner','wechat','wx0000000000000001',1,NULL)").run();
   clock.value=windows[0].dueAt;
-  const reader = {accountId:'demo',read:async date => {
+  const reader = {accountId:fixturePublishAccount,read:async date => {
     assert.equal(date,'2026-11-26');
     return {status:'observed',sourceDigest:'b'.repeat(64),snapshot:{endpoint:'datacube/getarticletotaldetail',freshness:'current',
       articles:[{articleId:'123_1',title:'稿件',publicUrl:null,days:[{on:'2026-11-26',readUsers:0}]}]}};
@@ -2432,8 +2468,8 @@ test('legacy article attestation exposes its immutable identity and preserves el
 });
 
 test('finished engineering work becomes one named editorial draft with frozen source evidence and independent review', async t => {
-  const { EngineeringDelivery } = await import('../dist/core/engineering-delivery.js');
-  const { EngineeringPatrol } = await import('../dist/core/engineering.js');
+  const { EngineeringDelivery } = await import('../dist/business/engineering/engineering-delivery.js');
+  const { EngineeringPatrol } = await import('../dist/business/engineering/engineering.js');
   const { storage, kernel, root, clock, operations, config, command, writes, reviews } = await setup(t,{ disk:true });
   const now = () => clock.value;
   const name = '工程编辑';
@@ -2479,8 +2515,67 @@ test('finished engineering work becomes one named editorial draft with frozen so
   assert.equal(await operations.writeChosenDrafts(),false);
 });
 
+test('unavailable engineering handoff backs off across restart without blocking later editorial work', async t => {
+  const { storage, storagePath, kernel, root, clock, operations, config, command, writes, reviews } = await setup(t, { disk:true });
+  const now = () => clock.value;
+  const engineeringWorkspace = join(root,'engineering-source');
+  const olderWorkspace = join(root,'other-editorial');
+  await mkdir(engineeringWorkspace);
+  await mkdir(olderWorkspace);
+  await writeFile(join(engineeringWorkspace,'design.md'), 'engineering evidence');
+  config.agentFor = (_step, preferred) => ({ kind:preferred ?? 'codex', bin:'fixture' });
+  const delivery = new EngineeringDelivery(storage.db,kernel,'owner',() => ({ kind:'codex', bin:'fixture' }),
+    undefined,async (_agent,_workspace,_prompt,_signal,_record,turn) => { turn.started(); return '已核对实现和设计。'; }, now);
+  assert.equal(command('CreateProject',{ title:'研发',workspace:engineeringWorkspace },'product').verdict,'allow');
+  assert.equal(command('CreateProject',{ title:'另一运营项目',workspace:olderWorkspace },'paused-ops').verdict,'allow');
+  storage.db.exec(`UPDATE projects SET state='active';
+    INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','wechat','operations'),('owner','paused-ops','operations')`);
+  const engineer = delivery.team.save({ name:'工程员',department:'engineering',instructions:'',runtime:'codex' });
+  const editor = delivery.team.save({ name:'责编',department:'operations',instructions:'',runtime:'claude' });
+  const closeWork = async (projectId,operationId) => {
+    const assigned = await delivery.dispatch({ projectId:'product',goal:'核对设计 '+operationId,
+      employeeId:engineer, operationId, session:{mode:'new'}, editorial:{projectId,employeeId:editor} });
+    assert.equal(assigned.status,'queued');
+    await delivery.next();
+    assert.ok(delivery.close({reportId:assigned.reportId}));
+    return assigned.reportId;
+  };
+  const older = await closeWork('paused-ops','older-handoff');
+  clock.value += 1_000;
+  const newer = await closeWork('wechat','newer-handoff');
+  storage.db.prepare("UPDATE projects SET state='paused' WHERE owner_id=? AND id=?").run('owner','paused-ops');
+
+  assert.equal(await operations.writeChosenDrafts(),true);
+  assert.equal(writes.length,1,'the later eligible handoff actually writes despite the older blocked target');
+  assert.equal(reviews.length,1);
+  const accepted = storage.db.prepare('SELECT report_id FROM engineering_editorial_handoffs ORDER BY rowid');
+  assert.deepEqual(accepted.all().map(row=>row.report_id),[newer]);
+  const [wait] = operations.overview().handoffWaits;
+  assert.equal(wait.reportId,older);
+  assert.equal(wait.reason,'editorial_project_unavailable');
+  assert.ok(wait.retryAt > now());
+  assert.equal(await operations.writeChosenDrafts(),false,'a deferred handoff does not keep the scheduler spinning');
+  assert.deepEqual(operations.overview().handoffWaits.map(row=>row.retryAt),[wait.retryAt]);
+
+  storage.close();
+  const reopened = await Storage.open(storagePath);
+  t.after(() => reopened.close());
+  const resumed = new Operations(reopened.db,new Governance(reopened,{now}),'owner',config);
+  assert.deepEqual(resumed.overview().handoffWaits.map(row=>row.reportId),[older]);
+  reopened.db.prepare("UPDATE projects SET state='active' WHERE owner_id=? AND id=?").run('owner','paused-ops');
+  assert.equal(await resumed.writeChosenDrafts(),false,'restart and reactivation do not erase the retry fence');
+  clock.value = wait.retryAt;
+  assert.equal(await resumed.writeChosenDrafts(),true);
+  assert.equal(writes.length,2);
+  assert.equal(reviews.length,2);
+  assert.deepEqual(resumed.overview().handoffWaits,[]);
+  const done = reopened.db.prepare('SELECT report_id FROM engineering_editorial_handoffs ORDER BY rowid').all();
+  assert.deepEqual(done.map(row=>row.report_id),[newer,older]);
+  assert.equal(await resumed.writeChosenDrafts(),false,'the original accepted handoffs do not replay');
+});
+
 test('formatted HTML is never part of the frozen editorial package even with large inline images', async t => {
-  const { freezeContent } = await import('../dist/core/content-review.js');
+  const { freezeContent } = await import('../dist/business/editorial/content-review.js');
   const dir = await mkdtemp(join(tmpdir(), 'perpetua-freeze-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const image = Buffer.alloc(300 * 1024, 7).toString('base64');
@@ -2579,10 +2674,10 @@ test('an unknown writer keeps its materials and native reference and cannot be r
   await writeFile(join(draft.directory, 'final.wx.html'), '<p>laid out after final.md</p>');
   const early = await operations.draftTurnsStopped(draft.directiveId);
   assert.equal(early.stopped, false, 'a writer turn of a moment ago may still run');
-  assert.match(early.why, /约 90 分钟后/, 'he is told when the department can confirm it, not that it is still writing');
+  assert.match(early.why, /等待时间不能证明它已停止/);
   clock.value += 91 * 60_000;
-  assert.deepEqual(await operations.draftTurnsStopped(draft.directiveId), { stopped: true }, 'older than any writer turn: it has stopped');
-  assert.equal(operations.retryDraft(draft.directiveId, true), true, 'the department checked and the writer is done');
+  assert.equal((await operations.draftTurnsStopped(draft.directiveId)).stopped,false,'elapsed time is not a native exit receipt');
+  assert.equal(operations.retryDraft(draft.directiveId,true,'Owner verified exact local test process has exited'),true);
   assert.notEqual(config.workspaces.sessions({ taskRef })[0].state, 'unknown');
   const checked = operations.overview().drafts[0];
   assert.equal(checked.state, 'written'); assert.equal(checked.detail, 'The partial file is not an exit receipt');
@@ -2838,7 +2933,7 @@ test('the article page gets its pictures and a layout written after the text, ne
   assert.equal(await run.operations.draftArticle('missing'), undefined);
 });
 
-test('a review cut short by a restart starts again by itself and sets the earlier verdict aside', async () => {
+test('an old review cut short by a restart with no trustworthy evidence remains blocked and sets the earlier verdict aside', async () => {
   const storage = await Storage.open(':memory:');
   const kernel = new Governance(storage);
   const at = Date.now() - 60_000;
@@ -2856,15 +2951,23 @@ test('a review cut short by a restart starts again by itself and sets the earlie
     VALUES ('owner',?,'review','running',NULL,'direct_review',0,'AI 写完代码之后',?)`).run(draftId, at);
   new Operations(storage.db, kernel, 'owner', { now: () => at + 1000 });
   const job = storage.db.prepare('SELECT state,reason FROM operations_draft_jobs WHERE draft_id=?').get(draftId);
-  assert.deepEqual({ ...job }, { state: 'pending', reason: 'review_resumed' });
+  assert.deepEqual({ ...job }, { state: 'blocked', reason: 'review_interrupted' });
   const reports = storage.db.prepare("SELECT report_id,superseded_at,body FROM department_reports WHERE department='operations' ORDER BY sequence").all();
   assert.notEqual(reports[0].superseded_at, null, 'the verdict from before the re-review is no longer current');
   assert.equal(reports.at(-1).superseded_at, null);
-  assert.match(JSON.parse(reports.at(-1).body).summary, /《AI 写完代码之后》的审稿被服务重启打断，已自动重新开审/);
+  assert.match(JSON.parse(reports.at(-1).body).summary, /《AI 写完代码之后》的审稿回执未确认；现稿保留，不会自动重审/);
   storage.close();
 });
 
-test('with the session registry, a review cut short by a restart is closed and runs again instead of staying blocked', async t => {
+function rewindNativeFixture(db,operationPattern) {
+  // This fixture simulates a process death before the app recorded the terminal receipt. Its
+  // initial run created real rows in both projections; rewind both, not just the UI/session view.
+  db.prepare(`DELETE FROM execution_evidence WHERE operation_id LIKE ? AND kind IN ('stopped','completed')`).run(operationPattern);
+  db.prepare(`UPDATE execution_attempts SET state='running',evidence_ref=NULL WHERE operation_id LIKE ?`).run(operationPattern);
+  db.prepare(`UPDATE workspace_session_uses SET state='launching',finished_at=NULL,receipt=NULL WHERE operation_id LIKE ?`).run(operationPattern);
+}
+
+test('a native review cut short by a restart stays blocked without proven exit, even after the deadline', async t => {
   const run = await setup(t, { workspaceRegistry: true });
   assert.equal(run.command('ActivateCharter', { purpose: 'Publish reviewed articles', reportIntervalMs: 60000 }).verdict, 'allow');
   assert.equal(run.command('RecordProjectDirective', { kind: 'handover', payload: { department: 'operations' } }).verdict, 'allow');
@@ -2873,14 +2976,15 @@ test('with the session registry, a review cut short by a restart is closed and r
   await run.operations.writeChosenDrafts();
   assert.equal(run.reviews.length, 1);
   // The daemon stopped while the reviewer was running: its turn was launching, and startup marks it unknown.
-  run.storage.db.prepare("UPDATE workspace_session_uses SET state='launching',finished_at=NULL WHERE operation_id LIKE 'operations-review:%'").run();
+  rewindNativeFixture(run.storage.db,'operations-review:%');
   run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
   run.storage.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='running'").run();
   run.config.workspaces.recoverLaunching();
   const restored = new Operations(run.storage.db, run.kernel, 'owner', run.config);
-  assert.equal(restored.overview().jobs[0].state, 'pending');
-  assert.equal(await restored.writeChosenDrafts(), true);
-  assert.equal(run.reviews.length, 2, 'the reviewer is invoked again, not blocked on the unknown turn');
+  assert.equal(restored.overview().jobs[0].state, 'blocked');
+  run.clock.value += 24*60*60_000;
+  assert.equal(await restored.writeChosenDrafts(),false);
+  assert.equal(run.reviews.length,1,'time alone is not a native exit receipt');
   assert.equal(run.writes.length, 1);
 });
 
@@ -2900,7 +3004,7 @@ test('restart does not relaunch a native DSH review whose exit remains unknown',
   await run.operations.writeChosenDrafts();
   assert.equal(reviewCalls, 1);
   // Simulate a daemon restart after Desktop accepted the review but before the local exit receipt.
-  run.storage.db.prepare("UPDATE workspace_session_uses SET state='launching',finished_at=NULL WHERE operation_id LIKE 'operations-review:%'").run();
+  rewindNativeFixture(run.storage.db,'operations-review:%');
   run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
   run.storage.db.prepare("UPDATE operations_draft_jobs SET stage='review',state='running'").run();
   run.config.workspaces.recoverLaunching();
@@ -3018,8 +3122,8 @@ test('image-rejected writing keeps output for checked recovery and never rewrite
   });
 });
 
-for (const phase of ['write', 'review']) {
-  test(`restart records the exact checkpointed DSH image rejection before a ${phase} retry`, async t => {
+for (const phase of ['write', 'review']) for (const failure of ['image_unscreenable','rate_limited']) {
+  test(`restart records the exact checkpointed DSH ${failure} before a ${phase} retry`, async t => {
     let writes = 0, reviews = 0, evidence, terminalReadable = false, terminalWithoutResult = false, completed = false;
     const checkpoint = { afterSeq: 20, promptDigest: 'a'.repeat(64) };
     const run = await setup(t, { workspaceRegistry: true, writer: { kind: 'dsh', bin: '/fixture/dsh' },
@@ -3032,7 +3136,7 @@ for (const phase of ['write', 'review']) {
         if (completed) return { state: 'completed', text: '已有的审稿意见' };
         if (!terminalReadable) return undefined;
         evidence = true;
-        return { state: 'failed', reason: 'image_unscreenable' };
+        return { state: 'failed', reason: failure };
       },
       runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
         writes++; nativeReceipt(agent, turn, 'cold-writer');
@@ -3052,7 +3156,7 @@ for (const phase of ['write', 'review']) {
     await run.operations.writeChosenDrafts();
     const directory = run.operations.overview().drafts[0].directory;
     const prefix = phase === 'write' ? 'operations-writer:%' : 'operations-review:%';
-    run.storage.db.prepare("UPDATE workspace_session_uses SET state='launching',finished_at=NULL,receipt=NULL WHERE operation_id LIKE ?").run(prefix);
+    rewindNativeFixture(run.storage.db,prefix);
     run.storage.db.prepare("UPDATE operations_draft_jobs SET stage=?,state='running'").run(phase);
     if (phase === 'write') run.storage.db.prepare("UPDATE operations_drafts SET state='writing'").run();
     else run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
@@ -3081,11 +3185,15 @@ for (const phase of ['write', 'review']) {
     assert.equal(await restored.checkUnknownDrafts(), true);
     assert.equal(evidence, true);
     const ctx = run.config.workspaces.sessions({ taskRef: 'draft:'+draftId }).find(s => s.nativeSessionId === (phase === 'write' ? 'cold-writer' : 'cold-reviewer'));
-    assert.equal(ctx.state, 'unavailable');
-    assert.equal(ctx.uses[0].receipt.reason, 'image_unscreenable');
+    assert.equal(ctx.state, failure==='image_unscreenable'?'unavailable':'available');
+    assert.equal(ctx.uses[0].receipt.reason, failure);
     assert.equal(restored.overview().drafts[0].directory, directory);
     assert.equal(restored.overview().jobs[0].state, 'blocked');
-    assert.match(restored.overview().jobs[0].reason, /图片输入被拒/);
+    if(failure==='rate_limited') {
+      assert.equal(restored.overview().jobs[0].reason,'rate_limited');
+      assert.match(restored.overview().drafts[0].statusNote,/限流/);
+      assert.equal(await restored.checkUnknownDrafts(),false,'known rate limits must not relaunch after the next check');
+    } else assert.match(restored.overview().jobs[0].reason,/图片输入被拒/);
     assert.equal(await restored.writeChosenDrafts(), false);
     assert.deepEqual([writes,reviews], [1,1]);
     assert.equal(await readFile(join(directory, 'final.md'), 'utf8'), '# Retained local draft');
@@ -3189,4 +3297,262 @@ test('a late exact DSH review needs an unchanged Markdown package and pre-call p
     assert.equal(reviews,1);
     assert.equal(db.prepare("SELECT count(*) AS n FROM operations_publications WHERE draft_id=?").get(draftId).n,0);
   });
+});
+
+test('cancelling an upload preserves the exact operation and late callback does not mark it published',async t=>{
+  for(const mode of ['unknown before cancel','callback late','decision replaced']) await t.test(mode, async t=>{
+    let release, started;
+    const wait=new Promise(resolve=>{release=resolve;});
+    const entered=new Promise(resolve=>{started=resolve;});
+    const run=await setup(t,{runWriter:async(_agent,dir)=>{
+      await writeFile(join(dir,'final.md'),'# Cancellation fixture');
+      await writeFile(join(dir,'final.wx.html'),'<p>Cancellation fixture.</p>');
+      return '{"title":"Cancellation fixture"}';
+    },runPublish:async()=>{
+      if (mode==='unknown before cancel') throw new PublicationOutcomeUnknown('Lost remote response');
+      started(); await wait;
+      return {mediaId:'late-exact-media',images:0,accountId:fixturePublishAccount};
+    }});
+    const {operations,storage,kernel,choose}=run;
+    storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','fixture','Fixture','',1)").run();
+    assert.equal(operations.setPublishHost('wechat','fixture',fixturePublishAccount),'ok');
+    const draft=operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/cancel']});
+    await operations.writeChosenDrafts();
+    const report=kernel.departmentReports('owner',0).at(-1);
+    assert.equal(choose(report.reportId,'publish').verdict,'allow');
+    const pending=operations.publishApproved();
+    if(mode==='unknown before cancel') {
+      await pending;
+      assert.equal(operations.cancelDraft({draftId:draft.draftId}),true);
+    }else{
+      await entered;
+      if (mode==='callback late') assert.equal(operations.cancelDraft({draftId:draft.draftId}),true);
+      else storage.db.prepare("UPDATE operations_publications SET report_id='newer-unapproved',state='waiting' WHERE draft_id=?").run(draft.draftId);
+      release(); await pending;
+    }
+    const lifecycle=operations.draftLifecycle(draft.draftId);
+    assert.equal(lifecycle.publication.phase,mode==='decision replaced'?'awaiting_upload_approval':'upload_outcome_unknown');
+    if (mode!=='decision replaced') assert.equal(lifecycle.pendingUploadCheck.reportId,report.reportId);
+    if (mode!=='unknown before cancel') assert.deepEqual([lifecycle.lateUploadReceipt.reportId,lifecycle.lateUploadReceipt.mediaId],
+      [report.reportId,'late-exact-media']);
+    assert.equal(await operations.publishApproved(),false);
+    if (mode==='decision replaced') {
+      assert.equal(kernel.reportFromDepartment('owner',{reportId:'newer-unapproved',projectId:'wechat',department:'operations',
+        factKey:'replacement-fixture',causationId:draft.draftId,kind:'decision',urgency:'now',createdAt:run.clock.value,
+        summary:'Fixture replacing a local choice',evidenceRefs:[draft.draftId],decision:{recommendedOptionId:'hold',
+          expiresAt:run.clock.value+60_000,safeDefault:'defer',options:[
+          {id:'publish',label:'Push',cost:'Fixture',consequence:'Draft box only'},
+          {id:'hold',label:'Hold',cost:'None',consequence:'Do not send'}]}}).status,'recorded');
+      assert.equal(choose('newer-unapproved','publish').verdict,'allow');
+      assert.equal(await operations.publishApproved(),true);
+      assert.equal(operations.draftLifecycle(draft.draftId).publication.phase,'held');
+      assert.equal(storage.db.prepare('SELECT COUNT(*) AS n FROM operations_upload_attempts').get().n,1);
+    }
+    assert.ok(!kernel.departmentReports('owner',0).some(item=>item.summary.includes('已推到公众号草稿箱')));
+  });
+});
+
+test('a checkpointed completed writer automatically advances only its own retained package, never replays', async t => {
+  for (const mode of ['complete package','missing layout','different manuscript title']) await t.test(mode, async t => {
+    const retained=mode==='complete package';
+    const id='session-12345678-1234-4321-abcd-1234567890ab';
+    const prompt='one sanitized writer request';
+    const savedHome=process.env.DSH_HOME;
+    const {operations,command,config,storage}=await setup(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
+      runWriter:async (agent,directory,_prompt,_signal,_record,turn) => {
+        writes++;
+        nativeReceipt(agent,turn,id);
+        turn.onDshTurn({afterSeq:3,promptDigest:createHash('sha256').update(prompt).digest('hex')});
+        await writeFile(join(directory,'final.md'), mode==='different manuscript title' ? '# Different version' : '# Retained result\n\nA bounded test.\n');
+        if(mode!=='missing layout')await writeFile(join(directory,'final.wx.html'),'<h1>Retained result</h1><p>A bounded test.</p>');
+        throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
+      },
+      runReviewer:async (_agent, reviewPrompt) => {
+        reviews++;
+        return reviewResult(reviewPackage(reviewPrompt));
+      }});
+    let writes=0,reviews=0;
+    process.env.DSH_HOME=await mkdtemp(join(tmpdir(),'perpetua-writer-journal-'));
+    const home=process.env.DSH_HOME;
+    t.after(async()=>{if(savedHome===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=savedHome;await rm(home,{recursive:true,force:true});});
+    assert.equal(command('ActivateCharter',{purpose:'Recover the draft without rewriting it',reportIntervalMs:60000}).verdict,'allow');
+    assert.equal(command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const {draftId}=operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+    await operations.writeChosenDrafts();
+    const landing=operations.overview().drafts[0].directory;
+    assert.equal(operations.overview().jobs[0].state,'blocked');
+    assert.equal(config.workspaces.sessions({taskRef:'draft:'+draftId})[0].state,'unknown');
+    const folder=join(home,'sessions','fixture',id);
+    await mkdir(folder,{recursive:true});
+    const user=(seq,kind,text)=>({seq,type:'user/message',data:{role:'user',source:{kind},content:[{type:'text',text}]}});
+    const frames=[{type:'session',id,version:4,seq:3},{seq:4,type:'turn/start',data:{turn:1}},
+      user(5,'user',prompt),user(6,'subagent-settled','generated notice 1'),user(7,'subagent-settled','generated notice 2'),
+      {seq:8,type:'assistant/message',data:{turn:1,message:{role:'assistant',content:[{type:'text',text:'{"title":"Retained result"}'}]}}},
+      {seq:9,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}}];
+    await writeFile(join(folder,'session.v4.jsonl'),frames.map(frame=>JSON.stringify(frame)+'\n').join(''));
+    assert.equal(await operations.checkUnknownDrafts(),retained);
+    assert.equal(operations.overview().drafts[0].directory,landing);
+    assert.equal(operations.overview().jobs[0].stage,retained?'review':'write');
+    const writerUse=config.workspaces.sessions({taskRef:'draft:'+draftId})[0].uses[0];
+    if(retained){ assert.equal(writerUse.receipt.outcome,'completed'); assert.ok(writerUse.receipt.outputRef); }
+    else assert.equal(writerUse.state,'unknown');
+    assert.equal(await operations.checkUnknownDrafts(),false);
+    await operations.writeChosenDrafts();
+    assert.deepEqual([writes,reviews],[1,retained?1:0]);
+    assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_publications WHERE draft_id=? AND state<>\'waiting\'').get(draftId).n,0);
+  });
+});
+
+
+test('a changed account on the same host invalidates the captured approval and first upload sends the explicitly approved account', async t => {
+  const second = 'wx0000000000000002', incoming = [];
+  const run = await setup(t, {runWriter:async (_agent,dir)=>{
+    await writeFile(join(dir,'final.md'),'# 目标绑定测试');
+    await writeFile(join(dir,'final.wx.html'),'<p>只验证本地替身。</p>');
+    return '{"title":"目标绑定测试"}';
+  },runPublish:async (_host,_dir,input)=>{
+    incoming.push(input.expectedAccountId);
+    return {mediaId:'second-account-fixture',accountId:input.expectedAccountId,images:0};
+  }});
+  const {operations,storage,kernel,choose}=run;
+  storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','fixture','本地替身','',1)").run();
+  assert.equal(operations.setPublishHost('wechat','fixture'),'ok');
+  const started = operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/source']});
+  assert.equal(await operations.writeChosenDrafts(),true);
+  const latest=()=>kernel.departmentReports('owner',0).at(-1);
+  assert.equal(choose(latest().reportId,'publish').verdict,'allow');
+  assert.equal(await operations.publishApproved(),true);
+  assert.deepEqual(incoming,[],'a host alias alone cannot authorize I/O');
+  assert.equal(operations.setPublishHost('wechat','fixture',fixturePublishAccount),'ok');
+  assert.equal(choose(latest().reportId,'publish').verdict,'allow');
+  assert.equal(await operations.publishApproved(),true);
+  const oldDecision=latest();
+  assert.equal(choose(oldDecision.reportId,'publish').verdict,'allow');
+  assert.equal(operations.setPublishHost('wechat','fixture',second),'ok');
+  assert.equal(await operations.publishApproved(),true);
+  assert.deepEqual(incoming,[],'an old account approval cannot write to a newly bound account');
+  assert.notEqual(latest().reportId,oldDecision.reportId);
+  assert.match(latest().decision.options[0].cost,new RegExp(second));
+  assert.equal(choose(latest().reportId,'publish').verdict,'allow');
+  assert.equal(await operations.publishApproved(),true);
+  assert.deepEqual(incoming,[second]);
+  assert.equal(operations.draftLifecycle(started.draftId).publication.phase,'draft_uploaded');
+  assert.equal(operations.draftLifecycle(started.draftId).publication.publicArticle,null);
+});
+
+for (const pollB of [true,false]) test('legacy prep preserves a prior review footprint (poll competitor: ' + pollB + ')', async t => {
+  let release,entered, aReply;
+  const started = new Promise(res => {entered=res});
+  const gate = new Promise(res => {release=res});
+  const calls=[];
+  let cert=false;
+  const checkpoint={afterSeq:3,promptDigest:'a'.repeat(64)};
+  const run = await setup(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
+    observeDshTurn:async native=>cert && native==='fixture-a-review' ? {state:'completed',text:aReply} : undefined,
+    runWriter:async (agent,dir,prompt,_signal,_record,turn)=>{
+      const name=prompt.includes('first-draft')?'A':'B'; calls.push('write '+name);
+      nativeReceipt(agent,turn,'fixture-writer-'+name);
+      await writeFile(join(dir,'final.md'),'# '+name);
+      return JSON.stringify({title:name});
+    },
+    runReviewer:async (agent,prompt,_signal,_record,turn)=>{
+      const frozen=reviewPackage(prompt); const name=frozen.title; calls.push('review '+name);
+      nativeReceipt(agent,turn,'fixture-'+name.toLowerCase()+'-review');
+      if(name==='A'){turn.onDshTurn(checkpoint); aReply=reviewResult(frozen); entered(); await gate; throw new Error('DSH Desktop turn did not finish; its outcome needs checking');}
+      return reviewResult(frozen);
+    }});
+  assert.equal(run.command('ActivateCharter',{purpose:'Fixture',reportIntervalMs:60000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const {operations,storage}=run;
+  const statExists=p=>import('node:fs/promises').then(x=>x.stat(p)).then(()=>true,()=>false);
+  const a=operations.startDraftFromLinks({projectId:'wechat',operationId:'first-draft',urls:['https://example.com/first-draft'],title:'A'});
+  const b=operations.startDraftFromLinks({projectId:'wechat',operationId:'second-draft',urls:['https://example.com/second-draft'],title:'B'});
+  assert.equal(a.status,'accepted'); assert.equal(b.status,'accepted');
+  const active=operations.writeChosenDrafts();
+  await Promise.race([started,active.then(()=>assert.fail('A never started: '+JSON.stringify({calls,job:operations.draftLifecycle(a.draftId)?.job})))]);
+  try {
+    assert.equal(await operations.writeChosenDrafts(),false,'active A monopolizes the legacy worker');
+    assert.deepEqual(calls,['write A','review A']);
+  } finally {release(); await active;}
+  const aReview=storage.db.prepare('SELECT state,review_id FROM content_reviews WHERE draft_id=?').get(a.draftId);
+  assert.equal(aReview.state,'unknown');
+  const aSession=run.config.workspaces.sessionForOperation('operations-review:'+aReview.review_id);
+  assert.equal(aSession.cwd,run.config.workspaces.projectDirectory('wechat').path);
+  const evidence=storage.db.prepare('SELECT state,resources FROM execution_attempts WHERE operation_id=?').get('operations-review:'+aReview.review_id);
+  assert.equal(evidence.state,'unknown');
+  assert.equal(JSON.parse(evidence.resources).find(x=>x.kind==='write_path').key,aSession.cwd);
+  const bDirectory=operations.draftLifecycle(b.draftId).draft.directory;
+  assert.equal(await statExists(bDirectory),false,'B directory absent before scheduler polling');
+  if(pollB) await operations.writeChosenDrafts();
+  assert.equal(await statExists(bDirectory),false,'the controller must not create B files before the shared footprint is safe');
+  assert.deepEqual(calls,['write A','review A'],'unknown A durably fences B even though the worker has returned');
+  const bJob=storage.db.prepare('SELECT state,reason,retry_at FROM operations_draft_jobs WHERE draft_id=?').get(b.draftId);
+  assert.equal(bJob.state,'pending');
+  cert=true; run.clock.value+=65_000;
+  assert.equal(await operations.checkUnknownDrafts(),true);
+  const outcome=storage.db.prepare('SELECT state,result_json FROM content_reviews WHERE review_id=?').get(aReview.review_id);
+  assert.equal(outcome.state,'passed');
+  assert.equal(await operations.writeChosenDrafts(),true);
+  assert.deepEqual(calls,['write A','review A','write B','review B'],'same operation settles A, then B proceeds without replaying A');
+});
+
+test('retired editorial endpoints are gone; archived trial jobs do not fall through to the standard writer',async t=>{
+  let writes=0;
+  const run=await setup(t,{writer:{kind:'codex',bin:'fixture'},runWriter:async()=>{writes++;throw new Error('unexpected writer');}});
+  assert.equal(run.command('ActivateCharter',{purpose:'Retired lane compatibility',reportIntervalMs:60000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const old=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'historical-probe',urls:['https://example.com/old']});
+  assert.equal(old.status,'accepted');
+  run.storage.db.prepare("UPDATE operations_draft_jobs SET execution_lane='pika' WHERE draft_id=?").run(old.draftId);
+  const control=controlServer(run.kernel,{ownerId:'owner',token:'retired-lane-fixture',operations:run.operations});
+  control.listen(0,'127.0.0.1');await once(control,'listening');t.after(()=>new Promise(resolve=>control.close(resolve)));
+  const base='http://127.0.0.1:'+control.address().port;
+  for (const path of ['/v1/operations/pika/drafts','/v1/operations/pika/lane']) {
+    const response=await fetch(base+path,{method:'POST',headers:{Authorization:'Bearer retired-lane-fixture','Content-Type':'application/json'},body:'{}'});
+    assert.equal(response.status,404);
+  }
+  assert.equal((await run.operations.writeChosenDrafts()),false);
+  assert.equal(writes,0);
+  const archived=run.operations.draftLifecycle(old.draftId);
+  assert.equal(archived.job.executionStatus,'retired');
+  assert.equal(archived.draft.status,'blocked');
+  assert.match(archived.draft.statusNote,/旧试点已停用/);
+  assert.equal(run.operations.retryDraft(old.draftId,true),false);
+  assert.equal(run.operations.reviseDraft({draftId:old.draftId,note:'do not launch'}),false);
+  assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM operations_draft_jobs').get().n,1);
+  const ordinary=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'standard-direct-intake',urls:['https://example.com/current']});
+  assert.equal(ordinary.status,'accepted');
+  assert.equal(run.operations.draftLifecycle(ordinary.draftId).job.executionLane,'legacy');
+});
+
+test('only unresolved archived trial claims fence the ordinary writer',async t=>{
+  const run=await setup(t);
+  assert.equal(run.command('ActivateCharter',{purpose:'Retired lane check',reportIntervalMs:60_000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const old=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'archived',urls:['https://example.com/old']});
+  const fresh=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'current',urls:['https://example.com/new']});
+  assert.equal(old.status,'accepted');assert.equal(fresh.status,'accepted');
+  const row=run.storage.db.prepare('SELECT directory FROM operations_drafts WHERE directive_id=?').get(fresh.draftId);
+  const retiredPath=join(dirname(row.directory),'archived-candidate');
+  const db=run.storage.db;
+  db.prepare("UPDATE operations_draft_jobs SET execution_lane='pika',pika_claim_id='retired-claim',pika_scope=? WHERE draft_id=?")
+    .run(retiredPath,old.draftId);
+  db.prepare(`INSERT INTO operations_pika_attempts(owner_id,draft_id,route_epoch,revision,stage,operation_id,claim_id,state,created_at)
+    VALUES('owner',?,1,0,'write','retired-op','retired-claim','discarded',1)`).run(old.draftId);
+  const set=db.prepare('UPDATE operations_pika_attempts SET state=?,launched_at=?,finished_at=? WHERE operation_id=?');
+  assert.equal(run.operations.eligibleJob(),undefined,'terminal label without a durable finish is insufficient');
+  set.run('discarded',2,3,'retired-op');
+  assert.equal(run.operations.eligibleJob()?.draft_id,fresh.draftId);
+  for(const safe of ['claimed','not_started']){
+    set.run(safe,null,null,'retired-op');
+    assert.equal(run.operations.eligibleJob()?.draft_id,fresh.draftId);
+  }
+  for(const unsafe of ['unknown','launch_committed']){
+    set.run(unsafe,2,null,'retired-op');
+    assert.equal(run.operations.eligibleJob(),undefined);
+  }
+  set.run('discarded',2,3,'retired-op');
+  db.prepare("UPDATE operations_draft_jobs SET route_epoch=2 WHERE draft_id=?").run(old.draftId);
+  assert.equal(run.operations.eligibleJob(),undefined,'a different route cannot prove this claim exited');
+  assert.equal(db.prepare("SELECT count(*) AS n FROM operations_pika_attempts").get().n,1,'checking never erases history');
 });

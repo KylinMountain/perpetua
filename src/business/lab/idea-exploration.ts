@@ -4,19 +4,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { id } from './domain.js';
-import type { Governance } from './governance.js';
-import { EmployeeTeam } from './employee-team.js';
-import { jsonObject } from './operations.js';
-import { type Agent, type AgentKind } from './agents.js';
-import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.js';
-import type { WorkspaceRegistry } from './workspace-registry.js';
-import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preservedAgentCall } from './content-session.js';
-import { acquireDepartmentQuota, budgetExposure, departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
-import { secretarySchedule } from './secretary.js';
-import { setLocalPlacementState } from './local-placement.js';
-import { ideaIssueStatus, type IssueStatusView } from './issue-status.js';
-import { dshObserveTurn, dshSessionRunning, stopDshSession } from './dsh-desktop.js';
+import { id } from '../../core/domain.js';
+import type { Governance } from '../../core/governance.js';
+import { EmployeeTeam } from '../../core/employee-team.js';
+import { jsonObject } from '../../core/model-json.js';
+import { type Agent, type AgentKind } from '../../core/agents.js';
+import { runAgentSession, type AgentSessionTurn } from '../../core/agent-session-runner.js';
+import type { WorkspaceRegistry } from '../../core/workspace-registry.js';
+import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preservedAgentCall } from '../../core/content-session.js';
+import { acquireDepartmentQuota, budgetExposure, departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from '../../core/resource-budget.js';
+import { secretarySchedule } from '../../core/secretary.js';
+import { setLocalPlacementState } from '../../core/local-placement.js';
+import { ideaIssueStatus, type IssueStatusView } from '../../core/issue-status.js';
+import { dshSessionRunning, stopDshSession } from '../../core/dsh-desktop.js';
+import { readDshJournalTurn } from '../../core/dsh-journal-receipt.js';
+import { beginExecution, executionAttempt, recordExecution, revokeExecution, type ExecutionObservation } from '../../core/execution-protocol.js';
+import { TicketIndex } from '../../core/tickets.js';
 
 const natural = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const positive = natural.min(1);
@@ -53,6 +56,11 @@ export const explorationStartRequest = z.strictObject({
   prototype: ideaPrototypeScope.optional(),
 }).refine(value => value.mode !== 'prototype' || !!value.prototype, 'prototype_scope_required');
 export type ExplorationStart = z.infer<typeof explorationStartRequest>;
+export function freezeExplorationStart(raw:unknown, now:number):ExplorationStart {
+  const spec=explorationStartRequest.parse(raw);
+  const deadline=spec.deadline ?? now+defaultResearchWindowMs;
+  return {...spec,deadline,reviewAt:spec.reviewAt ?? deadline};
+}
 export const ideaDecisionRequest = z.strictObject({
   decisionId: id, ideaId: id, expectedVersion: positive, action: z.enum(['park', 'discard', 'resume', 'convert']),
   reason: text.max(2000), reportDigest: hash.optional(), reviewAt: positive.optional(), condition: text.max(1000).optional(),
@@ -78,6 +86,8 @@ export type PrototypeSubmission = { ownerId: string; ideaId: string; exploration
 export type PrototypeStatus = { state: 'queued' | 'running' | 'completed' | 'failed' | 'unknown' | 'cancelled';
   evidence?: unknown; usedUnits?: number; reason?: string; processStopped?: boolean };
 export type PrototypeBridge = {
+  /** The receiver atomically deduplicates submit by the same owner-scoped operationId. */
+  submitIdempotent?: true;
   submit(request: PrototypeSubmission): Promise<{ reportId: string }>;
   find(ownerId: string, operationId: string): Promise<{ reportId: string } | undefined> | { reportId: string } | undefined;
   inspect(ownerId: string, reportId: string): Promise<PrototypeStatus> | PrototypeStatus;
@@ -94,7 +104,7 @@ export type IdeaExplorationConfig = {
   /** Asks DSH whether a session still works on a turn; undefined when it cannot tell. Injected in tests. */
   dshTurnRunning?: (nativeSessionId: string) => Promise<boolean | undefined>;
   /** Look up the reply for the exact saved turn, rather than the last message of a shared session. */
-  observeDshTurn?: typeof dshObserveTurn;
+  observeDshTurn?: typeof readDshJournalTurn;
   dshStop?: (nativeSessionId: string) => Promise<boolean>;
   /** Run research turns beside the observer loop instead of inside it, so one long turn does not hold up the rest
    * of the lab. The daemon sets this; tests await each turn inside tick. */
@@ -121,6 +131,7 @@ type Attempt = { id: string; owner_id: string; idea_id: string; exploration_id: 
   employee_id: string; stage: Stage; generation: number; attempt: number; started_at: number | null; finished_at: number | null;
   output: string | null; external_ref: string | null; report_id: string | null; state: string; task_state: string;
   operation_id: string; stop_requested_at: number | null; lease_owner: string | null; lease_expires_at: number | null };
+type AttemptStopObservation = { evidence: string; exact: boolean; reply?: string };
 type ReportRow = { id: string; owner_id: string; idea_id: string; exploration_id: string; attempt_id: string; revision: number;
   idea_version: number; employee_id: string; digest: string; body: string; created_at: number };
 export type IdeaSummary = { id: string; text: string; state: string; version: number; source: unknown; relatedIdeaRefs: string[];
@@ -224,7 +235,11 @@ export class IdeaExploration {
       materials: this.config.workspaces?.ownerId === ownerId ? this.config.workspaces.artifacts({ ideaId }) : [],
       sessions: this.config.workspaces?.ownerId === ownerId ? this.config.workspaces.sessions({ ideaId }) : [],
       explorations: explorations.map(run => ({ ...run,
-      spec: JSON.parse(run.spec), employee: JSON.parse(run.employee_snapshot), attempts: this.attempts(run), budget: this.exposure(run) })),
+        spec: JSON.parse(run.spec), employee: JSON.parse(run.employee_snapshot), attempts: this.attempts(run).map(attempt => {
+          const execution = executionAttempt(this.db, ownerId, attempt.operation_id);
+          return { ...attempt, execution: execution ? { operationId: execution.operation_id, state: execution.state,
+            routeEpoch: execution.route_epoch, revoked: execution.revoked_at !== null } : null };
+        }), budget: this.exposure(run) })),
       reports: this.db.prepare('SELECT * FROM idea_reports WHERE owner_id=? AND idea_id=? ORDER BY revision').all(ownerId, ideaId)
         .map(row => ({ ...row, body: JSON.parse(String(row.body)) })) };
   }
@@ -268,13 +283,21 @@ export class IdeaExploration {
       AND NOT EXISTS(SELECT 1 FROM responsibility_transfers t WHERE t.owner_id=p.owner_id AND t.project_id=p.id AND t.state='pending')`)
       .get(ownerId, projectId);
   }
+  /** Read-only acceptance proof; never start a new research round to recover a receipt. */
+  acceptedResearch(ownerId: string, requestId: string) {
+    const run = this.run(ownerId, key('exploration', ownerId, requestId));
+    if (!run) return;
+    const ticket = new TicketIndex(this.db, ownerId, this.now).forRecord('exploration', run.id);
+    return { explorationId: run.id, version: run.idea_version, ticketKey: ticket?.key };
+  }
   start(ownerId: string, raw: unknown) {
     const data = explorationStartRequest.parse(raw); id.parse(ownerId);
     return this.transaction(() => this.startWithin(ownerId, data));
   }
   private startWithin(ownerId: string, requested: ExplorationStart) {
     const runId = key('exploration', ownerId, requested.requestId), inputDigest = digest(requested), old = this.run(ownerId, runId);
-    if (old) return old.spec_digest === inputDigest ? { status: 'accepted' as const, explorationId: old.id, ideaId: old.idea_id, version: old.idea_version, replayed: true }
+    if (old) return old.spec_digest === inputDigest ? { status: 'accepted' as const, explorationId: old.id, ideaId: old.idea_id,
+      version: old.idea_version, ticketKey: this.explorationTicket(old), replayed: true }
       : denied('exploration_request_conflict');
     const idea = this.idea(ownerId, requested.ideaId);
     if (!idea || idea.version !== requested.expectedVersion) return denied('idea_version_conflict');
@@ -322,10 +345,15 @@ export class IdeaExploration {
         JSON.stringify(data), inputDigest, JSON.stringify(team.snapshot(researcher.employeeId, undefined, data.projectId)), authority.charter_revision,
         authority.generation, Number(policy?.version ?? 0), data.maxUnits, data.maxAttempts, data.deadline, data.reviewAt, now, idea.evidence_generation);
     const run = this.run(ownerId, runId)!;
+    const ticketKey = this.explorationTicket(run);
     this.enqueue(run, data.prototype ? 'prototype' : 'research', researcher.employeeId);
     this.emit(run, 'accepted', `研究员已接单：${data.question}；回报时间 ${new Date(data.reviewAt).toISOString()}`, 'accepted');
     this.wake(run, now, 'idea_exploration_accepted');
-    return { status: 'accepted' as const, explorationId: runId, ideaId: idea.id, version, replayed: false };
+    return { status: 'accepted' as const, explorationId: runId, ideaId: idea.id, version, ticketKey, replayed: false };
+  }
+  private explorationTicket(run: Run) {
+    return new TicketIndex(this.db, run.owner_id, this.now).open({ projectId: run.project_id,
+      department: 'lab', recordKind: 'exploration', recordId: run.id, title: run.question }).key;
   }
   private enqueue(run: Run, stage: Stage, employeeId: string, reportId?: string) {
     const attempt = Number(this.db.prepare('SELECT count(*) AS n FROM idea_exploration_attempts WHERE exploration_id=?').get(run.id)?.n ?? 0) + 1;
@@ -430,15 +458,28 @@ export class IdeaExploration {
       const receipt = session?.uses.find(use => use.operationId === attempt.operation_id)?.receipt;
       if (receipt?.outcome !== 'completed' || !receipt.outputRef) continue;
       const saved = registry.readArtifact(receipt.outputRef);
-      if (saved.status !== 'read' || saved.encoding !== 'utf8') { this.transaction(() => this.wait(run, 'saved_execution_output_unavailable')); continue; }
-      try { this.preserveReport(run, attempt, saved.content); }
-      catch { this.transaction(() => this.wait(run, 'research_material_save_failed')); continue; }
-      this.transaction(() => {
-        this.db.prepare('UPDATE idea_exploration_attempts SET output=?,finished_at=? WHERE id=? AND output IS NULL').run(saved.content, this.now(), attempt.id);
-        if (!this.isCurrent(run) || run.version !== attempt.generation) this.finishLate(run, attempt, 1);
-        else this.receiveResearch(run, attempt, saved.content);
-      });
-      return true;
+      if (saved.status !== 'read' || saved.encoding !== 'utf8') {
+        if (this.isCurrent(run)) this.transaction(() => this.wait(run, 'saved_execution_output_unavailable'));
+        continue;
+      }
+      try {
+        const recovered = this.transaction(() => {
+          const current = this.run(run.owner_id, run.id)!;
+          const matching = this.attempts(current).find(item => item.id === attempt.id);
+          if (!matching || matching.output !== null || !['running', 'unknown'].includes(matching.state)) return false;
+          const adopted = this.isCurrent(current) && current.version === attempt.generation && matching.stop_requested_at === null;
+          if (!adopted) { this.finishLate(current, matching, 1); return true; }
+          this.preserveReport(current, matching, saved.content);
+          this.db.prepare('UPDATE idea_exploration_attempts SET output=?,finished_at=? WHERE id=? AND output IS NULL')
+            .run(saved.content, this.now(), attempt.id);
+          this.receiveResearch(current, matching, saved.content);
+          return true;
+        });
+        if (recovered) return true;
+      } catch {
+        const current = this.run(run.owner_id, run.id)!;
+        if (this.isCurrent(current)) this.transaction(() => this.wait(current, 'research_material_save_failed'));
+      }
     }
     return false;
   }
@@ -480,7 +521,7 @@ export class IdeaExploration {
       }
       return changed;
     });
-    if (await this.pollPrototypes()) return true;
+    if (await this.pollPrototypes(signal)) return true;
     const candidates = this.db.prepare(`SELECT a.exploration_id FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
       JOIN idea_explorations x ON x.id=a.exploration_id JOIN projects p ON p.owner_id=x.owner_id AND p.id=x.project_id
       WHERE d.state='queued' AND x.stopped_at IS NULL AND x.finished_at IS NULL AND (x.retry_at IS NULL OR x.retry_at<=?)
@@ -496,15 +537,17 @@ export class IdeaExploration {
       const agent = attempt.stage === 'prototype' ? undefined : this.config.agentFor?.(employee?.runtime ?? undefined);
       if (attempt.stage !== 'prototype' && !agent) { this.transaction(() => this.wait(run, 'research_backend_unavailable')); continue; }
       if (attempt.stage === 'prototype' && !this.config.prototype) { this.transaction(() => this.wait(run, 'prototype_bridge_unavailable')); continue; }
-      if (!this.transaction(() => this.claim(run, attempt))) continue;
-      if (attempt.stage === 'prototype') await this.launchPrototype(run, attempt, signal);
-      else if (this.config.backgroundTurns) {
-        // The turn may run an hour; the lab keeps checking other ideas meanwhile. Capacity bounds how many run at once.
-        const turn: Promise<unknown> = this.executeText(run, attempt, agent!, employee, signal)
-          .catch(error => console.error('Lab research turn failed:', (error as Error).message))
+      const quotaKey = agent ? JSON.stringify([run.owner_id, agent.kind]) : undefined;
+      if (quotaKey && this.pendingQuota.has(quotaKey)) continue;
+      if (!agent && !this.transaction(() => this.claim(run, attempt))) continue;
+      const started = agent && quotaKey ? this.admitResearch(run, attempt, agent, quotaKey, signal) : this.launchPrototype(run, attempt, signal);
+      if (this.config.backgroundTurns) {
+        // A blocked provider admission does not take local capacity or block unrelated backends.
+        const turn: Promise<unknown> = started
+          .catch(error => console.error('Lab turn failed:', (error as Error).message))
           .finally(() => this.turns.delete(turn));
         this.turns.add(turn);
-      } else await this.executeText(run, attempt, agent!, employee, signal);
+      } else if (await started === false) continue;
       return true;
     }
     return changed;
@@ -530,13 +573,18 @@ export class IdeaExploration {
     }
     const capacity = this.governance.laboratoryCapacity(run.owner_id, run.project_id);
     const active = Number(this.db.prepare(`SELECT count(*) AS n FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
-      JOIN idea_explorations x ON x.id=a.exploration_id WHERE x.owner_id=? AND x.project_id=? AND d.state IN('claimed','running','unknown')`)
+      JOIN idea_explorations x ON x.id=a.exploration_id WHERE x.owner_id=? AND x.project_id=? AND a.stage<>'prototype'
+      AND d.state IN('claimed','running','unknown')`)
       .get(run.owner_id, run.project_id)?.n ?? 0);
-    if (!capacity.projectSlots) { this.wait(current, 'local_node_grant_unavailable'); return false; }
-    if (!capacity.ready || capacity.used >= capacity.slots || capacity.projectUsed >= capacity.projectSlots
-      || (policy && active >= Number(policy.max_concurrent))) { this.wait(current, 'lab_capacity'); return false; }
+    // Handing work to Engineering only holds the parent's budget. The child takes and
+    // releases its own execution slot and write resources; the parent cannot block it.
+    if (attempt.stage !== 'prototype') {
+      if (!capacity.projectSlots) { this.wait(current, 'local_node_grant_unavailable'); return false; }
+      if (!capacity.ready || capacity.used >= capacity.slots || capacity.projectUsed >= capacity.projectSlots
+        || (policy && active >= Number(policy.max_concurrent))) { this.wait(current, 'lab_capacity'); return false; }
+    }
     // Preserve admitted work from higher-priority responsibilities before taking a laboratory slot.
-    if (this.db.prepare(`SELECT 1 FROM dispatches d JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
+    if (attempt.stage !== 'prototype' && this.db.prepare(`SELECT 1 FROM dispatches d JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
       JOIN reservations r ON r.dispatch_id=d.id AND r.state='held' WHERE d.owner_id=? AND d.state='queued' AND p.state='active'
       AND p.priority>(SELECT priority FROM projects WHERE owner_id=? AND id=?) LIMIT 1`).get(run.owner_id, run.owner_id, run.project_id)) {
       this.wait(current, 'existing_commitment_priority'); return false;
@@ -547,7 +595,7 @@ export class IdeaExploration {
     this.db.prepare(`INSERT INTO reservations(dispatch_id,owner_id,project_id,amount,state) VALUES(?,?,?,?,'held')
       ON CONFLICT(dispatch_id) DO UPDATE SET state='held',used=NULL,amount=excluded.amount WHERE reservations.state='released'`)
       .run(attempt.dispatch_id, run.owner_id, run.project_id, reserve);
-    this.db.prepare(`INSERT INTO local_placements(dispatch_id,owner_id,project_id,node_id,capability_version,state,updated_at,grant_version)
+    if (attempt.stage !== 'prototype') this.db.prepare(`INSERT INTO local_placements(dispatch_id,owner_id,project_id,node_id,capability_version,state,updated_at,grant_version)
       VALUES(?,?,?,'local-fixture',?,'held',?,?) ON CONFLICT(dispatch_id)
       DO UPDATE SET state='held',updated_at=excluded.updated_at,grant_version=excluded.grant_version WHERE local_placements.state='released'`)
       .run(attempt.dispatch_id, run.owner_id, run.project_id, capacity.capabilityVersion, this.now(), capacity.grantVersion);
@@ -560,8 +608,15 @@ export class IdeaExploration {
     const employee = new EmployeeTeam(this.db, run.owner_id, this.now).resolveRecipient({ employeeId: attempt.employee_id, role: 'researcher' });
     if (employee.status !== 'resolved') throw new Error(employee.reason);
     const capacity = this.governance.laboratoryCapacity(run.owner_id, run.project_id);
-    const placement = this.db.prepare('SELECT grant_version FROM local_placements WHERE dispatch_id=?').get(attempt.dispatch_id);
-    if (!capacity.projectSlots || capacity.grantVersion !== placement?.grant_version) throw new Error('local_node_grant_changed');
+    if (attempt.stage !== 'prototype') {
+      const placement = this.db.prepare('SELECT grant_version FROM local_placements WHERE dispatch_id=?').get(attempt.dispatch_id);
+      if (!capacity.projectSlots || capacity.grantVersion !== placement?.grant_version) throw new Error('local_node_grant_changed');
+    } else {
+      const launch = beginExecution(this.db, { ownerId: run.owner_id, domain: 'lab', taskId: 'exploration:' + run.id,
+        operationId: attempt.operation_id, inputVersion: attempt.generation + ':' + run.spec_digest, lane: 'legacy',
+        resources: [], occupiesSlot: false, now: this.now(), costRef: 'lab-reservation:' + attempt.dispatch_id });
+      if (launch.status !== 'committed') throw new Error(launch.status === 'blocked' ? launch.reason : 'prototype_operation_already_registered');
+    }
     const changed = this.db.prepare("UPDATE dispatches SET state='running',launch_committed_at=? WHERE id=? AND state='claimed' AND lease_owner=? AND stop_requested_at IS NULL")
       .run(this.now(), attempt.dispatch_id, this.leaseOwner).changes;
     if (!changed) throw new Error('exploration_attempt_not_claimed');
@@ -569,7 +624,36 @@ export class IdeaExploration {
     this.db.prepare('UPDATE idea_exploration_attempts SET started_at=?,agent=? WHERE id=?').run(this.now(), agent, attempt.id);
     this.event(run, 'idea.execution_started', { attemptId: attempt.id, employeeId: attempt.employee_id, stage: attempt.stage, operationId: attempt.operation_id });
   }
-  private async executeText(run: Run, attempt: Attempt, agent: Agent, employee: unknown, stopping?: AbortSignal) {
+  private pendingQuota = new Set<string>();
+  private async admitResearch(run: Run, attempt: Attempt, agent: Agent, quotaKey: string, stopping?: AbortSignal) {
+    this.pendingQuota.add(quotaKey);
+    const controller = new AbortController();
+    this.controllers.set(attempt.dispatch_id, controller);
+    const timeout = AbortSignal.timeout(Math.max(1, Math.min(researchTurnMs + researchGraceMs, run.deadline - this.now())));
+    const signal = AbortSignal.any([controller.signal, timeout, ...(stopping ? [stopping] : [])]);
+    let releaseQuota: (() => void) | undefined;
+    try {
+      try {
+        if (needsNativeCall(this.config.workspaces, 'exploration:' + run.id, attempt.operation_id))
+          releaseQuota = await acquireDepartmentQuota(run.owner_id, agent.kind, this.config.checkQuota, signal);
+        signal.throwIfAborted();
+      } catch (error) {
+        this.transaction(() => {
+          const current = this.run(run.owner_id, run.id)!;
+          if (this.isCurrent(current)) this.wait(current, isDepartmentUnavailable(error) ? error.reason : 'research_admission_failed',
+            isDepartmentUnavailable(error) ? error.retryAt : undefined);
+        });
+        return false;
+      } finally {
+        this.pendingQuota.delete(quotaKey);
+        this.controllers.delete(attempt.dispatch_id);
+      }
+      if (!this.transaction(() => this.claim(run, attempt))) return false;
+      await this.executeText(run, attempt, agent, stopping);
+      return true;
+    } finally { releaseQuota?.(); }
+  }
+  private async executeText(run: Run, attempt: Attempt, agent: Agent, stopping?: AbortSignal) {
     const controller = new AbortController(); this.controllers.set(attempt.dispatch_id, controller);
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(researchTurnMs + researchGraceMs, run.deadline - this.now())));
     const signal = AbortSignal.any([controller.signal, timeout, ...(stopping ? [stopping] : [])]);
@@ -584,13 +668,10 @@ export class IdeaExploration {
     }, 1000);
     watch.unref();
     let launched = false;
-    let releaseQuota: (() => void) | undefined;
     try {
       const observations = this.db.prepare('SELECT digest,body FROM idea_evidence_events WHERE owner_id=? AND idea_id=? ORDER BY created_at').all(run.owner_id, run.idea_id);
       const prototype = this.attempts(run).find(item => item.stage === 'prototype' && item.output !== null)?.output;
       const spec = JSON.parse(run.spec) as ExplorationStart;
-      if (needsNativeCall(this.config.workspaces, 'exploration:' + run.id, attempt.operation_id))
-        releaseQuota = await acquireDepartmentQuota(run.owner_id, agent.kind, this.config.checkQuota, signal);
       const currentEmployee = new EmployeeTeam(this.db, run.owner_id, this.now).snapshot(attempt.employee_id, agent.kind, run.project_id);
       const original = this.db.prepare('SELECT text,source,created_at FROM ideas WHERE owner_id=? AND id=?').get(run.owner_id, run.idea_id)!;
       const prompt = researchPrompt(String(original.text), spec, currentEmployee, observations, prototype ? JSON.parse(prototype) : undefined);
@@ -613,17 +694,21 @@ export class IdeaExploration {
           if (contentDigest(live) !== contentDigest(currentEmployee)) throw new Error('research_context_changed');
           this.transaction(() => this.launch(run, attempt, agent.kind)); launched = true;
         },
-        admit: invoke => departmentCall(this.db, run.owner_id, run.project_id, 'lab.' + attempt.stage, agent.kind, undefined, invoke, this.now),
+        admit: (invoke,commitLaunch,prepareLaunch) => departmentCall(this.db, run.owner_id, run.project_id, 'lab.' + attempt.stage,
+          agent.kind, undefined, invoke, this.now, signal, commitLaunch, prepareLaunch),
         invoke: (turn, record) => (this.config.runAgent ?? runResearchAgent)(agent, prompt, signal, record,
           { ...turn, workspaceTitle: labWorkspaceTitle, title: researchTitle(spec.question || String(original.text)) }),
       });
-      if (output !== undefined) this.preserveReport(run, attempt, output);
       this.transaction(() => {
         if (output === undefined) { this.unknown(run, attempt, 'research_result_unknown'); return; }
-        this.db.prepare('UPDATE idea_exploration_attempts SET output=?,finished_at=? WHERE id=?').run(output, this.now(), attempt.id);
         const current = this.run(run.owner_id, run.id)!;
-        if (!this.isCurrent(current) || current.version !== attempt.generation) { this.finishLate(run, attempt, 1); return; }
-        this.receiveResearch(current, attempt, output);
+        const matching = this.attempts(current).find(item => item.id === attempt.id);
+        if (!matching || !['running', 'unknown'].includes(matching.state) || matching.output !== null) return;
+        const adopted = this.isCurrent(current) && current.version === attempt.generation && matching.stop_requested_at === null;
+        if (!adopted) { this.finishLate(current, matching, 1); return; }
+        this.preserveReport(current, matching, output);
+        this.db.prepare('UPDATE idea_exploration_attempts SET output=?,finished_at=? WHERE id=? AND output IS NULL').run(output, this.now(), attempt.id);
+        this.receiveResearch(current, matching, output);
       });
     } catch (error) {
       this.transaction(() => {
@@ -637,7 +722,7 @@ export class IdeaExploration {
           } else this.cancelQueued(run, attempt);
         } else this.unknown(run, attempt, error instanceof Error ? error.message : 'research_execution_unknown');
       });
-    } finally { releaseQuota?.(); clearInterval(watch); this.controllers.delete(attempt.dispatch_id); }
+    } finally { clearInterval(watch); this.controllers.delete(attempt.dispatch_id); }
   }
   private renewLease(run: Run, attempt: Attempt) {
     this.db.prepare(`UPDATE dispatches SET lease_expires_at=? WHERE id=? AND state IN('claimed','running') AND lease_owner=?`)
@@ -663,90 +748,124 @@ export class IdeaExploration {
   }
   private selfCheckedAt = new Map<string, number>();
   private turns = new Set<Promise<unknown>>();
-  /** Research whose outcome is unknown: the lab checks whether that turn stopped. A DSH turn that finished after
-   * the call stopped waiting keeps its reply as the result; any other stopped turn is settled and the research goes
-   * on (the same path the 老板's confirmation takes). A turn still running is left alone, and one still running past
-   * any research limit is asked to stop. Every owner's lab runs on this one observer, as the rest of tick does. */
+  /** Business stop and execution settlement are orthogonal. A deadline, parking, or permission
+   * change removes authority to advance, not our duty to reconcile that very execution. */
   private async checkUnknownAttempts(signal?: AbortSignal): Promise<boolean> {
-    // Chosen by the unknown dispatch, not the run's wait reason: restart recovery marks a turn that was running
-    // unknown without touching the run.
-    const runs = this.db.prepare(`SELECT DISTINCT x.* FROM idea_explorations x
-      JOIN idea_exploration_attempts a ON a.exploration_id=x.id JOIN dispatches d ON d.id=a.dispatch_id
-      WHERE d.state='unknown' AND a.stage<>'prototype' AND x.stopped_at IS NULL AND x.finished_at IS NULL`).all() as unknown as Run[];
+    const candidates = this.db.prepare(`SELECT a.exploration_id,a.id,x.owner_id
+      FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
+      JOIN idea_explorations x ON x.id=a.exploration_id
+      WHERE a.stage<>'prototype' AND (d.state='unknown'
+        OR (d.state='running' AND (d.stop_requested_at IS NOT NULL OR x.stopped_at IS NOT NULL)))
+      ORDER BY a.rowid`).all();
     let changed = false;
-    for (const run of runs) {
-      for (const attempt of this.attempts(run).filter(item => item.state === 'unknown' && item.stage !== 'prototype')) {
-        if (signal?.aborted) return changed;
-        if (this.controllers.has(attempt.dispatch_id) || this.now() - (this.selfCheckedAt.get(attempt.id) ?? -Infinity) < selfCheckEveryMs) continue;
-        this.selfCheckedAt.set(attempt.id, this.now());
-        const stopped = await this.attemptStopped(attempt);
-        // Shown as research in progress while DSH still works on the turn; back to unknown when that is not known.
-        const waitReason = stopped === 'running' ? 'dsh_still_running' : 'execution_unknown';
-        if (stopped === 'running' || !stopped) {
+    // The throttle is transient; the durable attempt is the source of scheduling authority.
+    const pending = new Set(candidates.map(row => String(row.id)));
+    for (const id of this.selfCheckedAt.keys()) if (!pending.has(id)) this.selfCheckedAt.delete(id);
+    for (const candidate of candidates) {
+      if (signal?.aborted) return changed;
+      const run = this.run(String(candidate.owner_id), String(candidate.exploration_id));
+      const attempt = run && this.attempts(run).find(item => item.id === candidate.id);
+      if (!run || !attempt || this.controllers.has(attempt.dispatch_id)
+        || this.now() - (this.selfCheckedAt.get(attempt.id) ?? -Infinity) < selfCheckEveryMs) continue;
+      this.selfCheckedAt.set(attempt.id, this.now());
+      const stopped = await this.attemptStopped(run, attempt);
+      if (signal?.aborted) return changed;
+      const current = this.run(run.owner_id, run.id);
+      const matching = current && this.attempts(current).find(item => item.id === attempt.id);
+      if (!current || !matching || !['running', 'unknown'].includes(matching.state)) continue;
+      const currentWork = this.isCurrent(current) && current.version === matching.generation && matching.stop_requested_at === null;
+      if (stopped === 'running' || !stopped) {
+        if (currentWork) {
+          const waitReason = stopped === 'running' ? 'dsh_still_running' : 'execution_unknown';
           this.db.prepare('UPDATE idea_explorations SET wait_reason=? WHERE id=? AND wait_reason IS NOT ? AND stopped_at IS NULL AND finished_at IS NULL')
-            .run(waitReason, run.id, waitReason);
+            .run(waitReason, current.id, waitReason);
         }
-        if (!stopped || stopped === 'running') continue;
-        if (stopped.reply !== undefined && this.harvest(run, attempt, stopped.reply)) {
-          this.selfCheckedAt.delete(attempt.id);
-          this.transaction(() => this.event(run, 'idea.execution_self_checked', { attemptId: attempt.id, evidence: 'dsh_reply_kept' }));
-          changed = true; continue;
-        }
-        const reserved = Number(this.db.prepare('SELECT amount FROM reservations WHERE dispatch_id=?').get(attempt.dispatch_id)?.amount ?? 0);
-        const result = this.reconcile(run.owner_id, { ideaId: run.idea_id, attemptId: attempt.id, processStopped: true,
-          evidenceDigest: digest(['lab-self-check', attempt.id, stopped.evidence]), usedUnits: Math.min(1, reserved) });
-        if (result.status !== 'reconciled') continue;
-        this.selfCheckedAt.delete(attempt.id);
-        this.transaction(() => this.event(run, 'idea.execution_self_checked', { attemptId: attempt.id, evidence: stopped.evidence }));
-        changed = true;
+        continue;
       }
+      // Idle hints from legacy, uncheckpointed sessions do not free resources for revoked work.
+      if (!currentWork && !stopped.exact) continue;
+      if (stopped.reply !== undefined && researchReportSchema.safeParse(jsonObject(stopped.reply)).success) {
+        let accepted = false;
+        try { accepted = this.harvest(current, matching, stopped.reply); }
+        catch { /* The separate terminal proof can still settle revoked work if its output cannot be archived. */ }
+        if (accepted) {
+          this.selfCheckedAt.delete(attempt.id);
+          this.transaction(() => this.event(current, 'idea.execution_self_checked', {
+            attemptId: attempt.id, evidence: currentWork ? 'dsh_reply_kept' : 'revoked_execution_settled',
+          }));
+          changed = true;
+          continue;
+        }
+        if (currentWork) continue; // Let a live task retain the opportunity to recover its valid report.
+      }
+      const reserved = Number(this.db.prepare('SELECT amount FROM reservations WHERE dispatch_id=?').get(attempt.dispatch_id)?.amount ?? 0);
+      const result = this.reconcile(current.owner_id, { ideaId: current.idea_id, attemptId: matching.id, processStopped: true,
+        evidenceDigest: digest(['lab-self-check', matching.operation_id, stopped.evidence]), usedUnits: Math.min(1, reserved) }, stopped);
+      if (result.status !== 'reconciled' || result.replayed) continue;
+      this.selfCheckedAt.delete(attempt.id);
+      this.transaction(() => this.event(current, 'idea.execution_self_checked', { attemptId: matching.id, evidence: stopped.evidence }));
+      changed = true;
     }
     return changed;
   }
-  private async attemptStopped(attempt: Attempt): Promise<{ evidence: string; reply?: string } | 'running' | undefined> {
-    const session = this.config.workspaces?.sessionForOperation(attempt.operation_id);
+  private async attemptStopped(run: Run, attempt: Attempt): Promise<AttemptStopObservation | 'running' | undefined> {
+    const registry = this.config.workspaces;
+    const session = registry?.ownerId === attempt.owner_id ? registry.sessionForOperation(attempt.operation_id) : undefined;
     const use = session?.uses.find(item => item.operationId === attempt.operation_id);
-    const started = use?.launchedAt ?? attempt.started_at;
-    const stale = started !== null && this.now() - started >= staleTurnMs;
-    if (session?.backend === 'dsh' && session.nativeSessionId) {
-      const observed = use?.dshCheckpoint
-        ? await (this.config.observeDshTurn ?? dshObserveTurn)(session.nativeSessionId, use.dshCheckpoint).catch(() => undefined)
-        : undefined;
-      if (observed?.state === 'completed') return { evidence: 'dsh_session_idle', reply: observed.text };
-      const running = use?.dshCheckpoint ? (observed && observed.state === 'running')
-        : await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId).catch(() => undefined);
-      if (running === false) return { evidence: 'dsh_session_idle' };
-      if (running === true) {
-        // Still working long past any research turn: stop it, and a later check finds it idle.
-        if (stale) await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
-        return 'running';
-      }
-      // A failed probe does not establish that a known DSH session stopped.
-      return undefined;
+    if (!session || !use || session.projectId !== run.project_id || session.ideaId !== attempt.idea_id
+      || session.employeeId !== attempt.employee_id || session.taskRef !== 'exploration:' + attempt.exploration_id
+      || use.executionRef !== attempt.id || use.attempt !== attempt.attempt) return undefined;
+    // A persisted registry terminal receipt may survive a crash before domain settlement.
+    if (use.state === 'finished' && (use.receipt?.outcome === 'failed'
+      || (use.receipt?.outcome === 'completed' && !this.isCurrent(run)))) {
+      return { exact: true, evidence: 'registered_terminal_receipt' };
     }
-    return stale ? { evidence: 'older_than_any_research_turn' } : undefined;
+    if (session.backend !== 'dsh' || !session.nativeSessionId) return undefined;
+    if (use.dshCheckpoint) {
+      const observed = await (this.config.observeDshTurn ?? readDshJournalTurn)(session.nativeSessionId, use.dshCheckpoint).catch(() => undefined);
+      if (observed?.state === 'completed') return { exact: true, evidence: 'dsh_checkpoint_completed', reply: observed.text };
+      if (observed?.state === 'idle' || observed?.state === 'failed') return { exact: true, evidence: 'dsh_checkpoint_terminal' };
+      if (observed?.state !== 'running') return undefined;
+    } else {
+      if (!this.isCurrent(run)) return undefined; // No new desktop probes for revoked legacy attempts.
+      const running = await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId).catch(() => undefined);
+      if (running === false) return { exact: false, evidence: 'dsh_session_idle' };
+      if (running !== true) return undefined;
+    }
+    const started = use.launchedAt ?? attempt.started_at;
+    // A clock is a reason to ask a proved-running execution to stop, never proof that it exited.
+    if (this.isCurrent(run) && started !== null && this.now() - started >= staleTurnMs)
+      await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
+    return 'running';
   }
   /** Keep the final reply of a DSH turn that finished after the call stopped waiting, instead of running the
-   * research again. Only a report of this turn counts: a reply that is not a research report, or one an earlier
-   * attempt already returned, settles nothing. */
+   * research again. The checkpoint identifies this turn; revoked output is evidence, never a business report. */
   private harvest(run: Run, attempt: Attempt, output: string): boolean {
     if (!researchReportSchema.safeParse(jsonObject(output)).success) return false;
-    if (this.attempts(run).some(item => item.id !== attempt.id && item.output === output)) return false;
-    try { this.preserveReport(run, attempt, output); } catch { return false; }
     const registry = this.config.workspaces;
     const session = registry?.ownerId === run.owner_id ? registry.sessionForOperation(attempt.operation_id) : undefined;
-    const use = session?.uses.find(item => item.operationId === attempt.operation_id);
+    if (!session || session.projectId !== run.project_id || session.ideaId !== run.idea_id
+      || session.employeeId !== attempt.employee_id || session.dispatchId !== attempt.dispatch_id) return false;
+    const use = session.uses.find(item => item.operationId === attempt.operation_id);
+    if (!use || !['launching', 'unknown'].includes(use.state)) return false;
     return this.transaction(() => {
-      if (session && use && ['launching', 'unknown'].includes(use.state)) {
-        const result = registry!.reconcileSession(session.sessionRef, { operationId: attempt.operation_id, processStopped: true,
-          evidence: 'The DSH session went idle; its final reply is attempt ' + attempt.id + "'s result" });
-        if (result.status === 'denied') return false;
-      }
+      const current = this.run(run.owner_id, run.id)!;
+      const currentAttempt = this.attempts(current).find(item => item.id === attempt.id);
+      if (!currentAttempt || !['running', 'unknown'].includes(currentAttempt.state) || currentAttempt.output !== null) return false;
+      const adopted = this.isCurrent(current) && current.version === attempt.generation && currentAttempt.stop_requested_at === null;
+      if (adopted) this.preserveReport(current, currentAttempt, output);
+      else revokeExecution(this.db, run.owner_id, attempt.operation_id, this.now());
+      const receipt = preserveContentMaterial(registry, {...this.materialScope(run, attempt), sessionRef: session.sessionRef},
+        this.materialPath(run, attempt) + '/dsh-terminal-reply.txt', output, 'late-dsh-research-receipt',
+        {text:true, storage:'registry'});
+      if (!receipt) return false;
+      const result = registry!.reconcileSession(session.sessionRef, { operationId: attempt.operation_id, processStopped: true,
+        outcome: 'completed', outputRef: receipt.id, evidence: 'Verified the exact checkpointed DSH research reply.' });
+      if (result.status !== 'recorded') return false;
+      if (!adopted) { this.finishLate(current, currentAttempt, 1); return true; }
       if (!this.db.prepare('UPDATE idea_exploration_attempts SET output=?,finished_at=? WHERE id=? AND output IS NULL')
         .run(output, this.now(), attempt.id).changes) return false;
-      const current = this.run(run.owner_id, run.id)!;
-      if (!this.isCurrent(current) || current.version !== attempt.generation) this.finishLate(run, attempt, 1);
-      else this.receiveResearch(current, attempt, output);
+      this.receiveResearch(current, currentAttempt, output);
       return true;
     });
   }
@@ -757,20 +876,25 @@ export class IdeaExploration {
       this.db.prepare("UPDATE reservations SET state='pending_reconciliation' WHERE dispatch_id=? AND state='held'").run(attempt.dispatch_id);
       setLocalPlacementState(this.db, { ownerId: run.owner_id, projectId: run.project_id }, attempt.dispatch_id, 'release_pending', this.now());
     }
-    this.wait(this.run(run.owner_id, run.id)!, 'execution_unknown');
-    this.event(run, 'idea.execution_unknown', { attemptId: attempt.id, reason });
+    if (!changed) return;
+    if (attempt.stage === 'prototype') this.recordPrototypeExecution(run, attempt, 'unknown', 'prototype_outcome_unknown');
+    const current = this.run(run.owner_id, run.id)!;
+    if (this.isCurrent(current)) this.wait(current, 'execution_unknown');
+    this.event(current, 'idea.execution_unknown', { attemptId: attempt.id, reason });
   }
   private finishLate(run: Run, attempt: Attempt, usedUnits: number) {
     const row = this.db.prepare('SELECT state FROM dispatches WHERE id=?').get(attempt.dispatch_id);
-    if (row?.state === 'unknown') {
-      this.db.prepare('INSERT OR IGNORE INTO idea_execution_reconciliations VALUES(?,?,1,?,?)').run(attempt.dispatch_id, digest(['late-return', attempt.id]), usedUnits, this.now());
-    }
-    if (row?.state === 'running' || row?.state === 'unknown') {
-      this.db.prepare("UPDATE dispatches SET state='cancelled',lease_owner=NULL,lease_expires_at=NULL WHERE id=?").run(attempt.dispatch_id);
-      this.db.prepare("UPDATE tasks SET state='cancelled',updated_at=? WHERE id=? AND state IN('running','unknown')").run(this.now(), attempt.task_id);
-      this.db.prepare("UPDATE reservations SET state='settled',used=? WHERE dispatch_id=?").run(usedUnits, attempt.dispatch_id);
-      setLocalPlacementState(this.db, { ownerId: run.owner_id, projectId: run.project_id }, attempt.dispatch_id, 'released', this.now());
-    }
+    if (!row || !['running', 'unknown'].includes(String(row.state))) return;
+    // The dispatch transition trigger requires evidence before an unknown can be released.
+    this.db.prepare('INSERT OR IGNORE INTO idea_execution_reconciliations VALUES(?,?,1,?,?)')
+      .run(attempt.dispatch_id, digest(['late-return', attempt.operation_id]), usedUnits, this.now());
+    const changed = this.db.prepare("UPDATE dispatches SET state='cancelled',lease_owner=NULL,lease_expires_at=NULL WHERE id=? AND state IN('running','unknown')")
+      .run(attempt.dispatch_id).changes;
+    if (!changed) return;
+    this.db.prepare("UPDATE tasks SET state='cancelled',updated_at=? WHERE id=? AND state IN('running','unknown')").run(this.now(), attempt.task_id);
+    this.db.prepare("UPDATE reservations SET state='settled',used=? WHERE dispatch_id=?").run(usedUnits, attempt.dispatch_id);
+    this.db.prepare('UPDATE idea_exploration_attempts SET finished_at=coalesce(finished_at,?) WHERE id=?').run(this.now(), attempt.id);
+    setLocalPlacementState(this.db, { ownerId: run.owner_id, projectId: run.project_id }, attempt.dispatch_id, 'released', this.now());
     this.event(run, 'idea.late_result_retained', { attemptId: attempt.id });
   }
   private receiveResearch(run: Run, attempt: Attempt, output: string) {
@@ -858,7 +982,49 @@ export class IdeaExploration {
     return { status: 'ready' as const };
   }
 
-  private async launchPrototype(run: Run, attempt: Attempt, signal?: AbortSignal) {
+  private recordPrototypeExecution(run: Run, attempt: Attempt, kind: ExecutionObservation['kind'], ref: string) {
+    if (!executionAttempt(this.db, run.owner_id, attempt.operation_id)) return; // Pre-migration attempts use the original ledger.
+    return recordExecution(this.db, run.owner_id, attempt.operation_id, { kind, evidenceRef: ref, now: this.now() });
+  }
+
+  private linkPrototype(run: Run, attempt: Attempt, reportId: string, recovered: boolean) {
+    return this.transaction(() => {
+      const matched = this.attempts(run).find(item => item.id === attempt.id && item.operation_id === attempt.operation_id);
+      if (!matched || !['running', 'unknown'].includes(matched.state)) return false;
+      if (matched.external_ref) return matched.external_ref === reportId;
+      const changed = this.db.prepare('UPDATE idea_exploration_attempts SET external_ref=? WHERE id=? AND external_ref IS NULL')
+        .run(reportId, attempt.id).changes;
+      if (!changed) return false;
+      this.event(run, recovered ? 'idea.prototype_receipt_recovered' : 'idea.prototype_linked', {
+        reportId, attemptId: attempt.id, operationId: attempt.operation_id,
+      });
+      return true;
+    });
+  }
+
+  private async requestPrototypeStop(run: Run, attempt: Attempt, reportId: string, reason: string) {
+    const matches = () => !!this.db.prepare(`SELECT 1 FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
+      WHERE a.owner_id=? AND a.exploration_id=? AND a.id=? AND d.operation_id=? AND a.external_ref=?
+        AND (d.state='cancelled' OR d.stop_requested_at IS NOT NULL)`)
+      .get(run.owner_id, run.id, attempt.id, attempt.operation_id, reportId);
+    const recorded = this.transaction(() => {
+      const changed = this.db.prepare(`UPDATE dispatches SET stop_requested_at=coalesce(stop_requested_at,?)
+        WHERE id=? AND owner_id=? AND operation_id=? AND state IN ('running','unknown') AND EXISTS (
+          SELECT 1 FROM idea_exploration_attempts a WHERE a.dispatch_id=dispatches.id AND a.exploration_id=? AND a.id=?
+          AND a.external_ref=?)`)
+        .run(this.now(), attempt.dispatch_id, run.owner_id, attempt.operation_id, run.id, attempt.id, reportId).changes;
+      if (changed) revokeExecution(this.db, run.owner_id, attempt.operation_id, this.now());
+      return matches();
+    });
+    if (!recorded) return;
+    const stop = async () => { await this.config.prototype!.stop(run.owner_id, reportId, reason); };
+    if (!this.db.isTransaction) { if (matches()) await stop(); return; }
+    this.governance.afterDepartmentCommit(() => {
+      void stop().catch(() => { /* The observer will inspect the still-unsettled child again. */ });
+    }, matches);
+  }
+
+  private async launchPrototype(run: Run, attempt: Attempt, signal?: AbortSignal, reuseAdmitted = false) {
     const scope = (JSON.parse(run.spec) as ExplorationStart).prototype!;
     const controller = new AbortController(); this.controllers.set(attempt.dispatch_id, controller);
     const combined = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(1, Math.min(10 * 60_000, run.deadline - this.now()))), ...(signal ? [signal] : [])]);
@@ -867,7 +1033,7 @@ export class IdeaExploration {
       if (!current || !this.isCurrent(current) || current.version !== attempt.generation || row?.stop_requested_at !== null) controller.abort();
     }, 1000);
     watch.unref();
-    let launched = false;
+    let launched = reuseAdmitted;
     try {
       combined.throwIfAborted();
       const materialScope = this.materialScope(run, attempt), relativePath = this.materialPath(run, attempt);
@@ -877,22 +1043,23 @@ export class IdeaExploration {
           specification: JSON.parse(run.spec),
           question: run.question, criteria: run.criteria, deadline: run.deadline, operationId: attempt.operation_id,
           sourceKind: 'authorized_engineering_assistance' }, 'prototype-input', {storage:'registry'});
-      this.transaction(() => this.launch(run, attempt, 'engineering'));
+      if (reuseAdmitted) {
+        const live = this.run(run.owner_id, run.id)!;
+        const matching = this.attempts(live).find(item => item.id === attempt.id);
+        if (!this.config.prototype?.submitIdempotent || !this.isCurrent(live) || live.version !== attempt.generation
+          || matching?.state !== 'unknown' || matching.stop_requested_at !== null || matching.external_ref) return;
+      } else this.transaction(() => this.launch(run, attempt, 'engineering'));
       launched = true;
       const reply = await this.config.prototype!.submit({ ownerId: run.owner_id, ideaId: run.idea_id, explorationId: run.id,
         sourceProjectId: run.project_id, operationId: attempt.operation_id, scope, deadline: run.deadline, signal: combined });
       const reportId = id.parse(reply.reportId);
-      this.transaction(() => {
-        this.db.prepare('UPDATE idea_exploration_attempts SET external_ref=? WHERE id=?').run(reportId, attempt.id);
-        this.event(run, 'idea.prototype_linked', { reportId, attemptId: attempt.id });
-      });
+      if (!this.linkPrototype(run, attempt, reportId, reuseAdmitted)) return;
       preserveContentMaterial(this.config.workspaces, materialScope, relativePath + '/prototype-reference.json',
         { kind: 'managed_artifact_reference', projectId: scope.projectId, reportId, ideaId: run.idea_id,
           explorationId: run.id, operationId: attempt.operation_id, originalScopePreserved: true }, 'prototype-reference');
       const current = this.run(run.owner_id, run.id)!;
       if (combined.aborted || !this.isCurrent(current) || current.version !== attempt.generation) {
-        this.db.prepare('UPDATE dispatches SET stop_requested_at=coalesce(stop_requested_at,?) WHERE id=?').run(this.now(), attempt.dispatch_id);
-        await this.config.prototype!.stop(run.owner_id, reportId, current.stop_reason ?? 'exploration_stopped');
+        await this.requestPrototypeStop(current, attempt, reportId, current.stop_reason ?? 'exploration_stopped');
       }
     } catch (error) {
       try {
@@ -902,12 +1069,14 @@ export class IdeaExploration {
           this.materialPath(run, attempt) + '/prototype-failures/' + contentDigest(failure) + '.json', failure,
           'prototype-failure-' + contentDigest(failure), {storage:'registry'});
       } catch { /* Original business receipt and the authorized workspace are retained. */ }
-      this.transaction(() => { if (launched && error instanceof PrototypeNotStarted) {
+      this.transaction(() => { if (launched && !reuseAdmitted && error instanceof PrototypeNotStarted) {
           this.db.prepare('UPDATE idea_exploration_attempts SET output=? WHERE id=?').run(JSON.stringify({ started: false, reason: error.reason }), attempt.id);
+          this.recordPrototypeExecution(run, attempt, 'not_started', 'prototype_rejected_before_submit:' + digest(error.reason));
           this.completeAttempt(run, attempt, 0, false);
           const current = this.run(run.owner_id, run.id)!;
           if (current.stopped_at === null) this.stopRun(current, error.reason, false);
-        } else if (launched) this.unknown(run, attempt, error instanceof Error ? error.message : 'prototype_submission_unknown');
+        } else if (launched && !reuseAdmitted) this.unknown(run, attempt, error instanceof Error ? error.message : 'prototype_submission_unknown');
+        else if (reuseAdmitted) { /* A repeat transport failure is not proof the original handoff did not happen. */ }
         else { const current = this.run(run.owner_id, run.id)!;
           if (this.isCurrent(current) && current.version === attempt.generation) {
             this.db.prepare("UPDATE dispatches SET state='queued',lease_owner=NULL,lease_expires_at=NULL WHERE id=? AND state='claimed'").run(attempt.dispatch_id);
@@ -917,42 +1086,60 @@ export class IdeaExploration {
         } });
     } finally { clearInterval(watch); this.controllers.delete(attempt.dispatch_id); }
   }
-  private async pollPrototypes() {
+  private prototypeCheckedAt = new Map<string, number>();
+  private async pollPrototypes(signal?: AbortSignal) {
     if (!this.config.prototype) return false;
     const rows = this.db.prepare(`SELECT a.exploration_id,a.id FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
       WHERE a.stage='prototype' AND d.state IN('running','unknown') ORDER BY a.rowid`).all();
     let changed = false;
+    const pending = new Set(rows.map(row => String(row.id)));
+    for (const id of this.prototypeCheckedAt.keys()) if (!pending.has(id)) this.prototypeCheckedAt.delete(id);
     for (const row of rows) {
-      const run = this.db.prepare('SELECT * FROM idea_explorations WHERE id=?').get(row.exploration_id) as Run;
+      if (signal?.aborted) return changed;
+      let run = this.db.prepare('SELECT * FROM idea_explorations WHERE id=?').get(row.exploration_id) as Run;
       let attempt = this.attempts(run).find(item => item.id === row.id)!;
+      if (this.controllers.has(attempt.dispatch_id)) continue;
       if (!attempt.external_ref) {
         let found: { reportId: string } | undefined;
         try { found = await this.config.prototype.find?.(run.owner_id, attempt.operation_id); }
-        catch { this.transaction(() => this.wait(run, 'prototype_lookup_unavailable')); continue; }
-        if (!found) continue; // A missing receipt is not proof that an external submit did not happen.
+        catch { if (this.isCurrent(run)) this.transaction(() => this.wait(run, 'prototype_lookup_unavailable')); continue; }
+        if (!found) {
+          if (this.config.prototype.submitIdempotent && this.isCurrent(run) && attempt.state === 'unknown'
+            && attempt.stop_requested_at === null && this.now() - (this.prototypeCheckedAt.get(attempt.id) ?? -Infinity) >= selfCheckEveryMs) {
+            this.prototypeCheckedAt.set(attempt.id, this.now());
+            await this.launchPrototype(run, attempt, signal, true);
+            if (this.attempts(run).find(item => item.id === attempt.id)?.external_ref) return true;
+          }
+          // A missing receipt by itself is not proof that the original submit did not happen.
+          continue;
+        }
         const reportId = id.parse(found.reportId);
-        this.transaction(() => {
-          this.db.prepare('UPDATE idea_exploration_attempts SET external_ref=? WHERE id=? AND external_ref IS NULL').run(reportId, attempt.id);
-          this.event(run, 'idea.prototype_receipt_recovered', { reportId, attemptId: attempt.id, operationId: attempt.operation_id });
-        });
+        if (!this.linkPrototype(run, attempt, reportId, true)) continue;
         attempt = this.attempts(run).find(item => item.id === row.id)!;
         changed = true;
       }
       if (attempt.stop_requested_at !== null || !this.isCurrent(run)) {
-        try { await this.config.prototype.stop(run.owner_id, attempt.external_ref!, run.stop_reason ?? 'exploration_stopped'); }
-        catch { this.transaction(() => this.wait(run, 'prototype_stop_unconfirmed')); }
+        try { await this.requestPrototypeStop(run, attempt, attempt.external_ref!, run.stop_reason ?? 'exploration_stopped'); }
+        catch { if (this.isCurrent(run)) this.transaction(() => this.wait(run, 'prototype_stop_unconfirmed')); }
       }
       let status: PrototypeStatus;
       try { status = await this.config.prototype.inspect(run.owner_id, attempt.external_ref!); }
-      catch { this.transaction(() => this.wait(run, 'prototype_inspection_unavailable')); continue; }
+      catch { if (this.isCurrent(run)) this.transaction(() => this.wait(run, 'prototype_inspection_unavailable')); continue; }
+      const priorRef = attempt.external_ref;
+      run = this.run(run.owner_id, run.id)!;
+      const current = this.attempts(run).find(item => item.id === attempt.id);
+      if (!current || !['running', 'unknown'].includes(current.state) || current.external_ref !== priorRef) continue;
+      attempt = current;
       try {
         const material = { kind: 'managed_artifact_reference', projectId: (JSON.parse(run.spec) as ExplorationStart).prototype!.projectId,
           reportId: attempt.external_ref, operationId: attempt.operation_id, status };
         preserveContentMaterial(this.config.workspaces, this.materialScope(run, attempt),
           this.materialPath(run, attempt) + '/prototype-receipts/' + contentDigest(material) + '.json',
           material, 'prototype-receipt-' + contentDigest(material), {storage:'registry'});
-      } catch { this.transaction(() => this.wait(run, 'prototype_material_save_failed')); continue; }
+      } catch { if (this.isCurrent(run)) this.transaction(() => this.wait(run, 'prototype_material_save_failed')); continue; }
       if (['queued', 'running'].includes(status.state)) {
+        if (status.state === 'running' && attempt.state === 'running')
+          this.recordPrototypeExecution(run, attempt, 'running', 'engineering-report:' + attempt.external_ref);
         if (attempt.state === 'unknown' && this.isCurrent(run)) {
           const reason = status.state === 'running' ? 'prototype_running_confirmed' : 'prototype_queued_confirmed';
           const updated = this.db.prepare('UPDATE idea_explorations SET wait_reason=?,retry_at=NULL WHERE id=? AND finished_at IS NULL AND stopped_at IS NULL AND wait_reason IS NOT ?')
@@ -973,33 +1160,36 @@ export class IdeaExploration {
       const units = (JSON.parse(run.spec) as ExplorationStart).prototype!.maxUnits;
       const used = status.usedUnits;
       const ambiguous = !Number.isSafeInteger(used) || used! < 0 || used! > units || (status.state === 'completed' && status.evidence === undefined)
-        || (status.state === 'failed' && status.processStopped !== true);
+        || status.processStopped !== true;
       if (ambiguous && attempt.state === 'unknown') continue;
-      this.transaction(() => {
-        if (status.state === 'unknown') { if (attempt.state !== 'unknown') this.unknown(run, attempt, status.reason ?? 'prototype_result_unknown'); return; }
-        if (ambiguous) { this.unknown(run, attempt, 'prototype_usage_or_stop_unknown'); return; }
+      const settled = this.transaction(() => {
+        if (status.state === 'unknown') { if (attempt.state !== 'unknown') this.unknown(run, attempt, status.reason ?? 'prototype_result_unknown'); return true; }
+        if (ambiguous) { this.unknown(run, attempt, 'prototype_usage_or_stop_unknown'); return true; }
+        const authoritative = this.isCurrent(run) && attempt.generation === run.version && attempt.stop_requested_at === null;
+        if (!authoritative) revokeExecution(this.db, run.owner_id, attempt.operation_id, this.now());
+        const receipt = this.recordPrototypeExecution(run, attempt, status.state === 'completed' ? 'completed' : 'stopped',
+          'prototype-terminal:' + attempt.external_ref + ':' + digest(status));
+        if (receipt?.status === 'blocked') return false;
         this.db.prepare('UPDATE idea_exploration_attempts SET output=?,finished_at=? WHERE id=?').run(JSON.stringify(status), this.now(), attempt.id);
-        if (!this.isCurrent(run) || attempt.generation !== run.version) {
-          if (status.processStopped === true || status.state === 'completed' || status.state === 'cancelled') this.finishLate(run, attempt, used!);
-          else this.unknown(run, attempt, 'prototype_stop_unconfirmed');
-          return;
+        if (!authoritative || (status.state === 'completed' && receipt?.mayAdopt === false)) {
+          this.finishLate(run, attempt, used!);
+          return true;
         }
-        if (attempt.state === 'unknown' && status.processStopped !== true && status.state !== 'completed' && status.state !== 'cancelled') {
-          this.wait(run, 'prototype_reconciliation_required'); return;
-        }
-        if (!this.completeAttempt(run, attempt, used!, status.state === 'completed')) return;
+        if (!this.completeAttempt(run, attempt, used!, status.state === 'completed')) return false;
         if (status.state === 'completed') {
           this.evaluation(run, attempt, 'engineering:verified-receipt', true, 'Bounded prototype returned its engineering evidence', digest(status.evidence));
           this.enqueue(run, 'research', run.employee_id);
         } else this.stopRun(run, 'prototype_failed', false);
+        return true;
       });
-      return true;
+      if (settled) return true;
     }
     return changed;
   }
 
   private cancelQueued(run: Run, attempt: Attempt) {
     this.db.prepare("UPDATE dispatches SET state='cancelled',lease_owner=NULL,lease_expires_at=NULL WHERE id=? AND state IN('queued','claimed')").run(attempt.dispatch_id);
+    this.abortAfterCommit(run, attempt);
     this.db.prepare("UPDATE tasks SET state='cancelled',updated_at=? WHERE id=? AND state='queued'").run(this.now(), attempt.task_id);
     this.db.prepare("UPDATE reservations SET state='released',used=0 WHERE dispatch_id=? AND state='held'").run(attempt.dispatch_id);
     setLocalPlacementState(this.db, { ownerId: run.owner_id, projectId: run.project_id }, attempt.dispatch_id, 'released', this.now());
@@ -1009,6 +1199,15 @@ export class IdeaExploration {
       if (use?.state === 'prepared') registry.cancelPrepared(session.sessionRef,
         { operationId: attempt.operation_id, reason: 'The exploration attempt was cancelled before launch' });
     }
+  }
+  private abortAfterCommit(run: Run, attempt: Attempt) {
+    const controller = this.controllers.get(attempt.dispatch_id);
+    if (!controller) return;
+    this.governance.afterDepartmentCommit(() => controller.abort(), () => this.controllers.get(attempt.dispatch_id) === controller
+      && !!this.db.prepare(`SELECT 1 FROM dispatches d JOIN idea_exploration_attempts a ON a.dispatch_id=d.id
+        WHERE d.id=? AND d.owner_id=? AND a.exploration_id=? AND a.id=? AND d.operation_id=?
+          AND (d.state='cancelled' OR d.stop_requested_at IS NOT NULL)`)
+        .get(attempt.dispatch_id, run.owner_id, run.id, attempt.id, attempt.operation_id));
   }
   private stopRun(run: Run, reason: string, cancelCommitment: boolean) {
     const now = this.now();
@@ -1020,7 +1219,8 @@ export class IdeaExploration {
       if (attempt.state === 'queued' || attempt.state === 'claimed') this.cancelQueued(run, attempt);
       if (attempt.state === 'running' || attempt.state === 'unknown') {
         this.db.prepare('UPDATE dispatches SET stop_requested_at=coalesce(stop_requested_at,?) WHERE id=?').run(now, attempt.dispatch_id);
-        this.controllers.get(attempt.dispatch_id)?.abort();
+        revokeExecution(this.db, run.owner_id, attempt.operation_id, now);
+        this.abortAfterCommit(run, attempt);
       }
       if (attempt.task_state === 'verifying') this.db.prepare("UPDATE tasks SET state='cancelled',updated_at=? WHERE id=?").run(now, attempt.task_id);
     }
@@ -1112,7 +1312,7 @@ export class IdeaExploration {
       return result;
     });
   }
-  reconcile(ownerId: string, raw: unknown) {
+  reconcile(ownerId: string, raw: unknown, observation?: AttemptStopObservation) {
     const data = ideaReconciliationRequest.parse(raw);
     return this.transaction(() => {
       const row = this.db.prepare('SELECT exploration_id FROM idea_exploration_attempts WHERE owner_id=? AND idea_id=? AND id=?').get(ownerId, data.ideaId, data.attemptId);
@@ -1122,8 +1322,11 @@ export class IdeaExploration {
       if (prior) return prior.evidence_digest === data.evidenceDigest && prior.used_units === data.usedUnits
         ? { status: 'reconciled' as const, replayed: true } : denied('idea_reconciliation_conflict');
       if (!['unknown', 'running'].includes(attempt.state)) return denied('idea_attempt_not_unknown');
+      const ongoing = this.isCurrent(run) && run.version === attempt.generation && attempt.stop_requested_at === null;
+      if (observation && !observation.exact && !ongoing) return denied('idea_terminal_evidence_required');
       const reserved = Number(this.db.prepare('SELECT amount FROM reservations WHERE dispatch_id=?').get(attempt.dispatch_id)?.amount ?? 0);
       if (data.usedUnits > reserved) return denied('idea_usage_exceeds_reservation');
+      if (!ongoing) revokeExecution(this.db, run.owner_id, attempt.operation_id, this.now());
       // The Owner has verified this specific attempt's old process has stopped.
       // Settle the matching native session before the domain retry can enqueue
       // its replacement; leave unrelated sessions and attempts untouched.
@@ -1133,7 +1336,8 @@ export class IdeaExploration {
         const use = session?.uses.find(item => item.operationId === attempt.operation_id);
         if (session && use && ['launching','unknown'].includes(use.state)) {
           const result = registry!.reconcileSession(session.sessionRef, { operationId:attempt.operation_id,
-            processStopped:true,evidence:'Lab attempt '+attempt.id+' stopped; Owner evidence digest '+data.evidenceDigest });
+            processStopped:true,evidence:'Lab attempt '+attempt.id+' stopped; '
+              + (observation ? 'observed '+observation.evidence : 'Owner evidence digest '+data.evidenceDigest) });
           if (result.status==='denied') return denied(result.reason);
         } else if (session && use?.state === 'prepared') {
           const result = registry!.cancelPrepared(session.sessionRef, { operationId:attempt.operation_id,
@@ -1141,17 +1345,22 @@ export class IdeaExploration {
           if (result.status==='denied') return denied(result.reason);
         }
       }
+      if (attempt.stage === 'prototype') {
+        const receipt = this.recordPrototypeExecution(run, attempt, 'stopped', 'reconciled:' + data.evidenceDigest);
+        if (receipt?.status === 'blocked') return denied(receipt.reason);
+      }
       this.db.prepare('INSERT INTO idea_execution_reconciliations VALUES(?,?,1,?,?)').run(attempt.dispatch_id, data.evidenceDigest, data.usedUnits, this.now());
       this.db.prepare("UPDATE dispatches SET state='cancelled',lease_owner=NULL,lease_expires_at=NULL WHERE id=?").run(attempt.dispatch_id);
       this.db.prepare("UPDATE tasks SET state='cancelled',updated_at=? WHERE id=? AND state IN('running','unknown')").run(this.now(), attempt.task_id);
       this.db.prepare("UPDATE reservations SET state='settled',used=? WHERE dispatch_id=?").run(data.usedUnits, attempt.dispatch_id);
       this.db.prepare('UPDATE idea_exploration_attempts SET finished_at=? WHERE id=?').run(this.now(), attempt.id);
       setLocalPlacementState(this.db, { ownerId, projectId: run.project_id }, attempt.dispatch_id, 'released', this.now());
-      this.controllers.get(attempt.dispatch_id)?.abort();
+      this.abortAfterCommit(run, attempt);
       // A review from before reviews were removed had a report to review: the run concludes from it on the next tick.
-      if (attempt.stage === 'review') this.wait(run, 'reconciled');
-      else if (run.stopped_at === null && run.finished_at === null && this.isCurrent(run)) this.retryResearch(run, 'reconciled_budget_exhausted');
-      else this.wait(run, 'reconciled');
+      if (ongoing) {
+        if (attempt.stage === 'review') this.wait(run, 'reconciled');
+        else this.retryResearch(run, 'reconciled_budget_exhausted');
+      }
       return { status: 'reconciled' as const, replayed: false };
     });
   }

@@ -632,3 +632,64 @@ test('a database still opens when the space cannot be given back yet', async t=>
   t.after(()=>storage.close());
   assert.equal(storage.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='workspace_artifact_manifests'").get(),undefined);
 });
+
+test('the native launch and domain authorization share a transaction; a rejected domain cannot leave a launch',async t=>{
+  const f=await fixture(t), cwd=await f.project('launch-fence');
+  const input=f.input('launch-fence',cwd,{operationId:'transactional-attempt'});
+  const created=ready(f.registry.beginSession(input)), ref=created.session.id, db=f.storage.db;
+  let calls=0;
+  assert.throws(()=>f.registry.markLaunching(ref,{operationId:input.operationId},()=>{
+    assert.equal(db.isTransaction,true);
+    assert.equal(db.prepare('SELECT state FROM execution_attempts WHERE operation_id=?').get(input.operationId).state,'launch_committed');
+    throw Error('domain authority changed');
+  }),/domain authority changed/);
+  assert.equal(f.registry.session(ref).uses[0].state,'prepared');
+  assert.equal(db.prepare('SELECT 1 FROM execution_attempts WHERE operation_id=?').get(input.operationId),undefined);
+  ready(f.registry.markLaunching(ref,{operationId:input.operationId},()=>{ assert.equal(db.isTransaction,true); }));
+  calls++; // Only a returned committed intent may cross into the external runner.
+  assert.equal(f.registry.markLaunching(ref,{operationId:input.operationId}).status,'waiting');
+  assert.equal(calls,1);
+  recorded(f.registry.recordNative(ref,{operationId:input.operationId,nativeSessionId:'verified-thread',cwd,backend:'codex',capabilities}));
+  assert.equal(db.prepare('SELECT state FROM execution_attempts WHERE operation_id=?').get(input.operationId).state,'running');
+});
+
+test('shared backend contention is pre-launch waiting, costs no new call, and can proceed once the exact old operation settles',async t=>{
+  const f=await fixture(t), db=f.storage.db;
+  const {beginExecution,recordExecution}=await import('../dist/core/execution-protocol.js');
+  const {departmentCall,DepartmentUnavailable}=await import('../dist/core/resource-budget.js');
+  const cwd=await f.project('blocked-worker');
+  for (const n of [1,2]){
+    assert.equal(beginExecution(db,{ownerId:'owner',domain:'lab',taskId:'holder-'+n,operationId:'hold-op-'+n,inputVersion:'1',
+      lane:'legacy',now:f.at,resources:[],provider:{key:'codex',limit:2}}).status,'committed');
+    recordExecution(db,'owner','hold-op-'+n,{kind:'unknown',evidenceRef:'lost-exact-'+n,now:f.at});
+  }
+  let calls=0;
+  const send=()=>preservedAgentCall({registry:f.registry,
+    session:f.input('blocked-worker',cwd,{operationId:'work-next'}),
+    relativePath:'wait-check',prompt:'fake bounded controls only',input:{body:'fixture'},
+    admit:(invoke,commit,prepare)=>departmentCall(db,'owner','blocked-worker','engineering','codex',undefined,invoke,
+      ()=>f.at,undefined,commit,prepare),
+    invoke:async()=>{calls++;return 'completed';}});
+  // Unknown holders keep their provider capacity but do not consume independent scheduling slots.
+  await assert.rejects(send(),error=>error instanceof DepartmentUnavailable && error.reason==='execution_provider_capacity_unconfirmed');
+  assert.equal(calls,0);assert.equal(db.prepare('SELECT count(*) AS n FROM department_calls').get().n,0);
+  assert.equal(f.registry.sessionForOperation('work-next')?.uses[0].state,'prepared');
+  recordExecution(db,'owner','hold-op-1',{kind:'stopped',evidenceRef:'exact-exit-1',now:f.at});
+  assert.equal(await send(),'completed');assert.equal(calls,1);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM department_calls').get().n,1);
+});
+
+test('a pre-protocol unknown native worker is still charged against the proper provider',async t=>{
+  const f=await fixture(t),db=f.storage.db,cwd=await f.project('previous-native');
+  const {beginExecution}=await import('../dist/core/execution-protocol.js');
+  const input=f.input('previous-native',cwd,{operationId:'pre-upgrade-native'});
+  const session=ready(f.registry.beginSession(input)).session;
+  ready(f.registry.markLaunching(session.id,{operationId:input.operationId}));
+  // Exercise the migration shape where there is only the historical session-uses ledger.
+  assert.equal(db.prepare('DELETE FROM execution_attempts WHERE operation_id=?').run(input.operationId).changes,1);
+  assert.equal(f.registry.recoverLaunching().recovered,1);
+  const args={ownerId:'owner',domain:'lab',taskId:'independent',operationId:'test-legacy-provider',
+    lane:'legacy',inputVersion:'1',resources:[],now:f.at,parallelLimit:2};
+  assert.equal(beginExecution(db,{...args,provider:{key:'codex',limit:1}}).reason,'execution_provider_capacity_unconfirmed');
+  assert.equal(beginExecution(db,{...args,provider:{key:'claude',limit:1}}).status,'committed');
+});

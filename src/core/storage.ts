@@ -1,14 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { backup, DatabaseSync } from 'node:sqlite';
+import { engineeringEditorialHandoffWaitMigration } from './engineering-editorial-handoff.js';
+import { executionProtocolMigration } from './execution-protocol.js';
+import { pikaMessageMigration } from './pika-message-store.js';
+import { operationsResearchHandoffMigration } from '../business/editorial/index.js';
 import { recoveryState } from './recovery-state.js';
 import { employeeTeamMigration } from './employee-team-schema.js';
 import { deliveryReviewMigration } from './delivery-review-schema.js';
-import { ideaExplorationMigration } from './idea-exploration-schema.js';
+import { ideaExplorationMigration } from '../business/lab/index.js';
 import { secretaryTeamMigration } from './secretary-team-schema.js';
 import { workRequestAssignmentMigration } from './work-request-assignment-schema.js';
 import { workspaceRegistryMigration } from './workspace-registry-schema.js';
-import { cancelledPublicationDecisionsMigration, operationsPublicationMigration, uploadReconciliationMigration } from './operations-publication-schema.js';
+import { cancelledPublicationDecisionsMigration, operationsPublicationMigration, uploadReconciliationMigration } from '../business/editorial/index.js';
 
 const migrations = [
   `
@@ -1922,6 +1926,40 @@ const migrations = [
   cancelledPublicationDecisionsMigration,
   operationsPublicationMigration,
   uploadReconciliationMigration,
+  `
+  -- Retain this numbered migration to open databases from builds that had the retired editorial trial.
+  -- Retired: existing receipts and claim metadata are read for history and safe legacy admission.
+  -- Historical 'pika' drafts never enter the standard writer.
+  ALTER TABLE operations_draft_jobs ADD COLUMN execution_lane TEXT NOT NULL DEFAULT 'legacy' CHECK(execution_lane IN ('legacy','pika'));
+  ALTER TABLE operations_draft_jobs ADD COLUMN pika_claim_id TEXT;
+  ALTER TABLE operations_draft_jobs ADD COLUMN pika_scope TEXT;
+  ALTER TABLE operations_draft_jobs ADD COLUMN route_epoch INTEGER NOT NULL DEFAULT 1 CHECK(route_epoch > 0);
+  CREATE TABLE operations_pika_attempts (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL, route_epoch INTEGER NOT NULL, revision INTEGER NOT NULL,
+    stage TEXT NOT NULL CHECK(stage IN ('write','review')), operation_id TEXT NOT NULL, claim_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('claimed','not_started','launch_committed','unknown','committed','discarded')),
+    input_digest TEXT, output_digest TEXT, budget_call_id TEXT, created_at INTEGER NOT NULL,
+    launched_at INTEGER, finished_at INTEGER,
+    PRIMARY KEY(owner_id,operation_id),
+    FOREIGN KEY(owner_id,draft_id) REFERENCES operations_draft_jobs(owner_id,draft_id)
+  ) STRICT;
+  CREATE INDEX operations_draft_jobs_lane ON operations_draft_jobs(owner_id,execution_lane,state,updated_at);
+  `,
+  executionProtocolMigration,
+  pikaMessageMigration,
+  operationsResearchHandoffMigration,
+  engineeringEditorialHandoffWaitMigration,
+  `
+  CREATE TABLE secretary_turn_members (
+    owner_id TEXT NOT NULL, message_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+    position INTEGER NOT NULL, member_count INTEGER NOT NULL, scope_key TEXT NOT NULL, origin TEXT NOT NULL,
+    PRIMARY KEY(owner_id,message_id), UNIQUE(owner_id,operation_id,position)
+  ) STRICT;
+  CREATE TABLE secretary_message_holds (
+    owner_id TEXT NOT NULL, message_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+    reason TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(owner_id,message_id)
+  ) STRICT;
+  `,
 ];
 
 export class Storage {

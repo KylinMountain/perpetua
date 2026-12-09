@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { departmentReportSchema } from '../dist/core/domain.js';
 import { Governance } from '../dist/core/governance.js';
 import { Storage } from '../dist/core/storage.js';
-import { ReviewMaterialError, freezeContent, verifyFrozenContent } from '../dist/core/content-review.js';
+import { ReviewMaterialError, freezeContent, verifyFrozenContent } from '../dist/business/editorial/content-review.js';
 import { runAgentSession } from '../dist/core/agent-session-runner.js';
 
 const report = overrides => ({

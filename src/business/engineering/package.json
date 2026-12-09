@@ -1,0 +1,8 @@
+{
+  "name": "@perpetua/engineering",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  }
+}

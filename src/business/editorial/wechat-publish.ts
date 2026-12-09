@@ -19,7 +19,7 @@ export class PublicationOutcomeUnknown extends Error {}
 class PublicationRejected extends Error {}
 
 const imageLimit = 1024 * 1024;
-export const publishScript = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'integrations', 'wechat-publish', 'wechat_publish.py');
+export const publishScript = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'integrations', 'wechat-publish', 'wechat_publish.py');
 
 const imageSource = /(<img\b[^>]*?\bsrc\s*=\s*["'])([^"']+)(["'])/gi;
 const imageSources = (html: string) => [...new Set([...html.matchAll(imageSource)].map(match => match[2]))];

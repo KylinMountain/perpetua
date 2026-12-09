@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { codexEnvironment, codexQuotaCeiling } from './codex-quota.js';
 import { callDepartments, agentKinds, type AgentKind } from './agent-definitions.js';
 import { callLimits, DepartmentUnavailable, setCallLimit } from './resource-budget.js';
-import { engineeringSettings, maxRunningLimit, setEngineeringSettings } from './engineering-settings.js';
+import { engineeringSettings, maxRunningLimit, setEngineeringSettings } from '../business/engineering/index.js';
 import { scanSkills } from './skills.js';
 export { agentKinds, type AgentKind } from './agent-definitions.js';
 
@@ -248,7 +248,8 @@ export type AgentRosterConfig = { bins: Partial<Record<AgentKind, string>>; defa
   engineeringRunningCap?: number };
 
 const callLimitRequest = z.strictObject({ department: z.enum(callDepartments), dailyLimit: z.number().int().min(0).max(10_000).nullable() });
-const engineeringRequest = z.strictObject({ parallelWorktrees: z.boolean().optional(), maxRunning: z.number().int().min(1).max(maxRunningLimit).optional() });
+// Build this schema at the settings boundary, after the business package has initialized.
+const engineeringRequest = () => z.strictObject({ parallelWorktrees: z.boolean().optional(), maxRunning: z.number().int().min(1).max(maxRunningLimit).optional() });
 
 export class AgentRoster {
   private readonly quotas = new Map<AgentKind, AgentQuota>();
@@ -304,7 +305,7 @@ export class AgentRoster {
   }
 
   setEngineering(raw: unknown) {
-    setEngineeringSettings(this.db, this.ownerId, engineeringRequest.parse(raw), this.now());
+    setEngineeringSettings(this.db, this.ownerId, engineeringRequest().parse(raw), this.now());
   }
 
   assign(raw: unknown) {

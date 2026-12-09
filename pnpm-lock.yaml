@@ -46,6 +46,12 @@ importers:
         specifier: 5.9.3
         version: 5.9.3
 
+  src/business/editorial: {}
+
+  src/business/engineering: {}
+
+  src/business/lab: {}
+
 packages:
 
   '@agentclientprotocol/sdk@2.12.0':

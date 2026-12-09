@@ -1,3 +1,4 @@
+import { beginExecution, executionAttempt, recordExecution, revokeExecution } from './execution-protocol.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { departmentReportSchema, dshTextAction, fixtureAction, fixturePublicationUnits, fixtureSourceEventSchema, id, isModelText, localDeploymentRunbook, localHealthDeploymentRunbook, ownerCommandSchema,
   ownerMessageConfirmationSchema, ownerMessageSchema, planningLeaseMs, planningResultSchema, systemClock, timeAfter, wechatReadRequestSchema } from './domain.js';
@@ -26,12 +27,12 @@ import { dshRequestMandate, eligibleWorkRequests, projectWorkRequests, proposeWo
   taskWorkRequest, transferWorkRequest } from './work-requests.js';
 import { feedbackReceipts, pendingSupportReviews, recordCustomerFeedback, reviewCustomerFeedback } from './customer-feedback.js';
 import { ownerMessageReceipt, ownerMessages, recordOwnerMessage } from './owner-messages.js';
-import { diagnosePublicationReach, publicationReachReports, recordPublicationEngagement } from './publication-reach.js';
-import { resolveWechatReader, saveWechatRead, validWechatReadDate, wechatGrant, wechatReadHistory } from './wechat-article-reader.js';
-import type { WechatReadGrant, WechatReader, WechatReaderFor, WechatReadResult } from './wechat-article-reader.js';
+import { diagnosePublicationReach, publicationReachReports, recordPublicationEngagement } from '../business/editorial/index.js';
+import { resolveWechatReader, saveWechatRead, validWechatReadDate, wechatGrant, wechatReadHistory } from '../business/editorial/index.js';
+import type { WechatReadGrant, WechatReader, WechatReaderFor, WechatReadResult } from '../business/editorial/index.js';
 import { cancelWechatBackfillsForGrant, claimWechatBackfill, finishWechatBackfill, scheduleWechatBackfill,
-  wechatBackfillHistory } from './wechat-backfill.js';
-import { diagnoseWechatReach, wechatReachReports } from './wechat-reach.js';
+  wechatBackfillHistory } from '../business/editorial/index.js';
+import { diagnoseWechatReach, wechatReachReports } from '../business/editorial/index.js';
 import type { WorkRequestRow } from './work-requests.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
@@ -45,7 +46,7 @@ import { snapshotRepository } from './workspace-snapshot.js';
 import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
 import { assessCodexQuota, codexQuotaCeiling } from './codex-quota.js';
 import type { CodexQuotaReading } from './codex-quota.js';
-import { IdeaExploration } from './idea-exploration.js';
+import { IdeaExploration } from '../business/lab/index.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {
@@ -99,6 +100,8 @@ export const defaultSessionReuseMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
 
 export class Governance {
   private readonly leaseOwner = randomUUID();
+  private departmentCommitEffects?: Array<()=>void>;
+  private readonly blockedSharedUntil = new Map<string,{at:number; reason:string}>();
 
   constructor(private readonly storage: Storage, private readonly clock: Clock = systemClock,
     private readonly localNode: LocalNode = localFixtureNode(), private readonly healthProbe?: LocalDeploymentProbe,
@@ -171,7 +174,31 @@ export class Governance {
   }
 
   departmentTransaction<T>(operation: () => T): T {
-    return this.storage.db.isTransaction ? operation() : this.storage.transaction(operation);
+    if (this.storage.db.isTransaction) {
+      const effects=this.departmentCommitEffects, start=effects?.length ?? 0;
+      try { return operation(); } catch (error) { effects?.splice(start); throw error; }
+    }
+    const effects:Array<()=>void>=[];
+    this.departmentCommitEffects=effects;
+    let value:T;
+    try { value=this.storage.transaction(operation); }
+    finally { this.departmentCommitEffects=undefined; }
+    for (const effect of effects) effect();
+    return value;
+  }
+
+  /** An in-memory stop signal cannot be rolled back. Fire it only when the
+   * surrounding durable intent is committed. If a domain has borrowed an
+   * unmanaged synchronous SQLite transaction, recheck its exact committed row
+   * on the next microtask, rather than assuming the caller committed. */
+  afterDepartmentCommit(effect:()=>void,stillCurrent?:()=>boolean):void {
+    const apply=()=>{
+      try { if (!stillCurrent||stillCurrent())effect(); }
+      catch { /* Intent remains durable; the observer can settle it next. */ }
+    };
+    if (!this.storage.db.isTransaction) { apply(); return; }
+    if (this.departmentCommitEffects) this.departmentCommitEffects.push(apply);
+    else if(stillCurrent)queueMicrotask(()=>{ if(!this.storage.db.isTransaction)apply(); });
   }
 
   // Internal department command. The Owner control API only exposes reports for reading.
@@ -1015,6 +1042,7 @@ export class Governance {
         WHERE json_extract(t.criteria,'$.kind') IN ('codexText','claudeText') AND (d.state IN ('claimed','running')
           OR (d.state='unknown' AND placement.state='release_pending'))`).all().map(row => row.kind) : []);
       for (const row of queued) {
+        if ((this.blockedSharedUntil.get(row.id)?.at??0)>now) continue;
         const scope = { ownerId: row.owner_id, projectId: row.project_id };
         if (!acceptsLocalTask(offer, scope, row.task_kind)) continue;
         if (busyModelKinds.has(row.task_kind)) continue;
@@ -1113,6 +1141,21 @@ export class Governance {
           this.cancelQueued(execution, row.id, row.task_id, `codex_quota_${quota.status}`, now);
           return false;
         }
+      }
+      if (isModelText(row.task_kind)||row.task_kind==='dshText') {
+        const backend=row.task_kind.replace(/Text$/,'');
+        const admitted=beginExecution(db,{ownerId:execution.ownerId,domain:'engineering',taskId:'goal-task:'+row.task_id,
+          operationId:execution.operationId,lane:'legacy',inputVersion:`${row.goal_version}:${row.mandate_version}:${snapshotDigest??''}`,
+          resources:[],provider:{key:backend,limit:2},parallelLimit:offer.slots,costRef:'dispatch:'+row.id,now});
+        if(admitted.status!=='committed') {
+          const reason=admitted.status==='blocked'?admitted.reason:'execution_already_registered',prior=this.blockedSharedUntil.get(row.id);
+          this.blockedSharedUntil.set(row.id,{at:now+1000,reason});
+          if(this.blockedSharedUntil.size>2000)this.blockedSharedUntil.delete(this.blockedSharedUntil.keys().next().value!);
+          this.releaseClaim(execution,row.id,now);
+          if(!prior || prior.reason!==reason)this.recordEvent(execution,'dispatch.shared_admission_wait',row.id,{reason},now);
+          return false;
+        }
+        this.blockedSharedUntil.delete(row.id);
       }
       db.prepare("UPDATE dispatches SET state='running', launch_committed_at=? WHERE id=?").run(now, row.id);
       db.prepare("UPDATE tasks SET state='running', updated_at=? WHERE id=?").run(now, row.task_id);
@@ -1281,6 +1324,11 @@ export class Governance {
         .get(input.dispatchId, input.ownerId, input.projectId, input.artifactRef, input.taskId, JSON.stringify(input.criteria));
       if (!row) return false;
       const now = this.clock.now();
+      if (executionAttempt(db,input.ownerId,input.artifactRef)) {
+        const receipt=recordExecution(db,input.ownerId,input.artifactRef,{kind:'completed',evidenceRef:result.evidenceHash!,now});
+        if (receipt.status==='blocked') return false;
+        if(!receipt.mayAdopt) { this.markUnknown(input,input.dispatchId,input.taskId,now,true); return true; }
+      }
       db.prepare("UPDATE dispatches SET state='succeeded',artifact_ref=?,lease_expires_at=NULL,lease_owner=NULL WHERE id=?")
         .run(input.artifactRef, input.dispatchId);
       db.prepare("UPDATE tasks SET state='verifying',updated_at=? WHERE id=?").run(now, input.taskId);
@@ -1295,6 +1343,11 @@ export class Governance {
 
   private markUnknown(scope: Scope, dispatchId: string, taskId: string, now: number, localStopped = false): void {
     const db = this.storage.db;
+    const prior=db.prepare('SELECT operation_id FROM dispatches WHERE owner_id=? AND project_id=? AND id=?')
+      .get(scope.ownerId,scope.projectId,dispatchId);
+    if (prior && executionAttempt(db,scope.ownerId,String(prior.operation_id)))
+      recordExecution(db,scope.ownerId,String(prior.operation_id),{kind:localStopped?'stopped':'unknown',
+        evidenceRef:localStopped?'local_worker_exit_confirmed':'domain_has_no_terminal_receipt',now});
     db.prepare("UPDATE dispatches SET state='unknown', lease_expires_at=NULL, lease_owner=NULL WHERE id=?").run(dispatchId);
     db.prepare("UPDATE reservations SET state='pending_reconciliation' WHERE dispatch_id=?").run(dispatchId);
     db.prepare("UPDATE tasks SET state='unknown', updated_at=? WHERE id=?").run(now, taskId);
@@ -1327,6 +1380,8 @@ export class Governance {
         goal_id: String(row.goal_id), mandate_version: Number(row.mandate_version), reserve_units: Number(row.reserve_units),
       }, now)) return false;
       if (row.dsh_session_id !== null) return row.dsh_session_id === sessionId;
+      if (executionAttempt(db,execution.ownerId,execution.operationId))
+        recordExecution(db,execution.ownerId,execution.operationId,{kind:'running',evidenceRef:sessionId,now});
       db.prepare('UPDATE dispatches SET dsh_session_id=? WHERE id=?').run(sessionId, execution.dispatchId);
       this.recordEvent(execution, 'dispatch.dsh_session_opened', execution.dispatchId, { sessionId }, now);
       return true;
@@ -1419,6 +1474,7 @@ export class Governance {
         || !this.dshMandateIsCurrent(execution, taskId, {
           goal_id: String(row.goal_id), mandate_version: Number(row.mandate_version), reserve_units: Number(row.reserve_units),
         }, now)))) {
+        revokeExecution(db,execution.ownerId,execution.operationId,now);
         this.markUnknown(execution, execution.dispatchId, taskId, now,
           result.state === 'succeeded' || (result.state === 'unknown' && result.localStopped === true));
         return true;
@@ -1437,6 +1493,11 @@ export class Governance {
         || !Number.isSafeInteger(result.used) || result.used < 0 || (isModelText(row.kind) && result.used !== 1)) {
         this.markUnknown(execution, execution.dispatchId, taskId, now, result.state === 'unknown' && result.localStopped === true);
         return true;
+      }
+      if (executionAttempt(db,execution.ownerId,execution.operationId)) {
+        const receipt=recordExecution(db,execution.ownerId,execution.operationId,{kind:'completed',evidenceRef:result.artifactRef,now});
+        if (receipt.status==='blocked') return false;
+        if(!receipt.mayAdopt) { this.markUnknown(execution,execution.dispatchId,taskId,now,true); return true; }
       }
       db.prepare(`UPDATE dispatches SET state='succeeded', lease_expires_at=NULL, lease_owner=NULL, artifact_ref=? WHERE id=?`)
         .run(result.artifactRef, execution.dispatchId);
@@ -2619,6 +2680,8 @@ export class Governance {
             return deny(`${adapter}_capacity_not_pending`);
           }
           setLocalPlacementState(db, scope, dispatchId, 'released', now);
+          if (executionAttempt(db,ownerId,operationId))
+            recordExecution(db,ownerId,operationId,{kind:'stopped',evidenceRef:evidenceDigest,now});
         } else {
           const reservation = db.prepare(`UPDATE reservations SET state='settled',used=?
             WHERE owner_id=? AND project_id=? AND dispatch_id=? AND state='pending_reconciliation' RETURNING amount`)

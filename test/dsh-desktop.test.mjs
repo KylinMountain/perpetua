@@ -5,7 +5,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { connectDshDesktop, DshImageInputRejected } from '../dist/core/dsh-desktop.js';
+import { connectDshDesktop, DshImageInputRejected, DshRateLimited } from '../dist/core/dsh-desktop.js';
 
 const SECRET = randomBytes(32);
 
@@ -471,4 +471,24 @@ test('desktop API: a human turn that arrives during backoff prevents an automati
   const desktop = await connectDshDesktop({ home: await fakeHome(), backoffMs: [10], discover: async () => [server.address().port] });
   assert.deepEqual(await desktop.prompt('s', 'interrupted request'), { noReply: true, sessionId: 's' });
   assert.equal(sends, 1);
+});
+
+test('desktop API: a terminal RATE_LIMIT does not continue or retry tools',async t=>{
+  const home=await fakeHome(), prompts=[];
+  const end={event:{type:'turn/end',data:{reason:{kind:'error',error:{code:'RATE_LIMIT',message:'provider (429)'}}}}};
+  const tool={event:{data:{message:{role:'assistant',content:[{type:'tool-call',name:'run_code'}]}}}};
+  const server=await fakeDsh({
+    'session/modelCatalog':()=>({}),
+    'session/state':()=>({cursor:4,running:false,queue:[]}),
+    'session/prompt':({request})=>{prompts.push(request.content[0].text);return {accepted:true};},
+    'session/wait':()=>({reason:'idle',output:{records:[end,tool,
+      {event:{data:{message:{role:'user',content:[{type:'text',text:prompts[0]}]}}}}]}}),
+  });
+  t.after(()=>server.close());
+  const desktop=await connectDshDesktop({home,backoffMs:[10],discover:async()=>[server.address().port]});
+  let checkpoint;
+  await assert.rejects(desktop.prompt('fixture','write',undefined,[],value=>{checkpoint=value;}),error=>
+    error instanceof DshRateLimited && error.code==='rate_limited' && error.processExited===true);
+  assert.equal(prompts.length,1);
+  assert.deepEqual(await desktop.observeTurn('fixture',checkpoint),{state:'failed',reason:'rate_limited'});
 });

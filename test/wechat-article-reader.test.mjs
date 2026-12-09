@@ -9,7 +9,7 @@ import { Script } from 'node:vm';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { Storage } from '../dist/core/storage.js';
-import { wechatReader, wechatReaderOnHost } from '../dist/core/wechat-article-reader.js';
+import { wechatReader, wechatReaderOnHost } from '../dist/business/editorial/wechat-article-reader.js';
 import { captureDatabase, rebuildHistoricalDatabase } from './helpers/historical-storage.mjs';
 
 test('a project can authorize and read through its publishing host without a desktop token', async t => {

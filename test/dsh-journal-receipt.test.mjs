@@ -149,3 +149,42 @@ test('a DSH compaction checkpoint does not count as a second human message', asy
     user(13, 'real follow-up'), reply(14), end(15)]);
   assert.equal(await f.read(), undefined, 'an actual second human message is still ambiguous');
 });
+
+test('a real V4 writer shape with two subagent settlement notices keeps its exact terminal reply', async t => {
+  const f = await fixture(t);
+  const settled = seq => user(seq, 'Generated subagent completion notification', 'subagent-settled');
+  const final = '{"title":"A finished draft"}';
+  await f.write([start(), user(), note(), settled(13), settled(14), reply(15, 3, final), end(16)]);
+  assert.deepEqual(await f.read(), { state: 'completed', text: final });
+  await f.write([start(), user(), note(), settled(13), user(14, 'A genuinely separate request'), reply(15, 3, final), end(16)]);
+  assert.equal(await f.read(), undefined, 'a real second request still prevents attribution');
+});
+
+test('the exact DSH review survives a host tool-job notice, but not a second real input', async t => {
+  const f = await fixture(t);
+  const jobs = user(14, 'Host: a background tool job has settled', 'tool-jobs');
+  jobs.data.source = { kind: 'tool-jobs', form: 'notice', summary: 'Tool settlement summary' };
+  const splice = { seq: 12, type: 'agent/inbox/spliced', data: { target: 'current', start: 0 } };
+  const step = { seq: 13, type: 'step/start', data: { turn: 3 } };
+  const final = '已审稿，结论见下。';
+  await f.write([start(), user(), splice, step, jobs, reply(15, 3, final), end(16)]);
+  assert.deepEqual(await f.read(), { state: 'completed', text: final });
+  await f.write([start(), user(), splice, step, jobs, user(15, 'Actually, review a different article'), reply(16, 3, final), end(17)]);
+  assert.equal(await f.read(), undefined, 'a real second user message still prevents attribution');
+  await f.write([start(), user(), splice, step, user(14, 'Unrecognized provenance', 'tool-jobs'), reply(15, 3, final), end(16)]);
+  assert.equal(await f.read(), undefined, 'do not exempt unknown variants or missing host provenance');
+});
+
+test('an exact typed RATE_LIMIT terminal is failed, not idle; earlier and unrelated 429s are not', async t=>{
+  const f=await fixture(t);
+  const limited={kind:'error',error:{code:'RATE_LIMIT',message:'one request at a time (429)'}};
+  await f.write([start(),user(),{seq:12,type:'assistant/message',data:{turn:3,message:{role:'assistant',content:[
+    {type:'reasoning',text:'work in progress'},{type:'tool-call',name:'run_code'}]}}},end(13,3,limited)]);
+  assert.deepEqual(await f.read(),{state:'failed',reason:'rate_limited'});
+  await f.write([start(),user(),user(12,'another live user prompt'),end(13,3,limited)]);
+  assert.equal(await f.read(),undefined);
+  await f.write([start(),user(),{seq:12,type:'tool/result',data:{turn:3,error:{code:'RATE_LIMIT'}}},end(13,3,{kind:'error'})]);
+  assert.deepEqual(await f.read(),{state:'idle'});
+  await f.write([start(),user(),reply(12,3,'如何处理 429'),end(13),start(14,4),user(15,'Later'),end(16,4,limited)]);
+  assert.deepEqual(await f.read(),{state:'completed',text:'如何处理 429'});
+});

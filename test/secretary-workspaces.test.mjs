@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { test } from 'node:test';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { Governance } from '../dist/core/governance.js';
+import { scopedMessageId } from '../dist/core/pika-message-store.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Storage } from '../dist/core/storage.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
@@ -75,6 +76,27 @@ test('chat exposes the admitted batch without showing later arrivals as running'
   } finally { release.resolve(); await running; }
   assert.deepEqual(secretary.chatState().activeMessageIds, []);
   assert.deepEqual(secretary.chatState().messages.filter(row => row.state === 'thinking').map(row => row.id), ['three']);
+});
+
+test('the secretary calls its adapter only after the same operation durably owns its cost and launch',async t=>{
+  const context=await setup(t),{secretary,storage}=context;
+  context.setResponder(async(input,call)=>{
+    const saved=storage.db.prepare(`SELECT a.state,a.cost_ref,b.state AS cost_state,u.state AS use_state
+      FROM execution_attempts a JOIN department_calls b ON b.id=a.cost_ref
+      JOIN workspace_session_uses u ON u.owner_id=a.owner_id AND u.operation_id=a.operation_id
+      WHERE a.owner_id=? AND a.operation_id=?`).get('owner','secretary-message:cost-linked');
+    assert.equal(saved.state,'running','native-session proof has been recorded by the injected adapter');
+    assert.equal(saved.cost_ref,input.record.callId);
+    assert.equal(saved.cost_state,'held');
+    assert.equal(saved.use_state,'launching');
+    return {text:'Exact call acknowledged.',sessionId:call.nativeSessionId};
+  });
+  secretary.say('Check the cost identity.','cost-linked');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(1,'cost-linked')[0].reply,'Exact call acknowledged.');
+  const row=storage.db.prepare(`SELECT a.state,b.state AS cost_state FROM execution_attempts a JOIN department_calls b
+    ON b.id=a.cost_ref WHERE a.owner_id=? AND a.operation_id=?`).get('owner','secretary-message:cost-linked');
+  assert.deepEqual({...row},{state:'completed',cost_state:'settled'});
 });
 
 test('the tracked secretary preserves the legacy home and native conversation across messages and restart',async t=>{
@@ -357,7 +379,9 @@ for (const outcome of ['failed','completed']) {
 test('messages he sends in a row are read together and answered once, without mixing Feishu and the desktop',async t=>{
   const context=await setup(t),{secretary,calls}=context;
   secretary.say('先看下公众号那篇','desk-1');secretary.say('再看看 alphaagents 卡在哪','desk-2');
-  secretary.say('手机上问一句','feishu-om_1');secretary.say('还有一句','desk-3');
+  const source={channel:'feishu',account:'fixture-app',binding:'fixture-binding',thread:'fixture-owner-thread',eventId:'om_1'};
+  const externalId=scopedMessageId(source);
+  secretary.say('手机上问一句',externalId,[],source);secretary.say('还有一句','desk-3');
   assert.equal(await secretary.answerNext(),true);
   assert.equal(calls.length,1);
   assert.match(calls[0].prompt,/\[老板说\]（他连发了 3 条/,'the batch keeps the marker that lets the secretary act on his words');
@@ -366,10 +390,40 @@ test('messages he sends in a row are read together and answered once, without mi
   const state=id=>secretary.messages(30,id)[0];
   assert.deepEqual(['desk-1','desk-2'].map(id=>[state(id).state,state(id).reply]),[['answered',null],['answered',null]]);
   assert.equal(state('desk-3').reply,'Saved secretary answer 1.');
-  assert.equal(state('feishu-om_1').state,'thinking');
+  assert.equal(state(externalId).state,'thinking');
   assert.equal(await secretary.answerNext(),true);
   assert.equal(calls.length,2);assert.match(calls[1].prompt,/\[老板说\] 手机上问一句/);
-  assert.equal(state('feishu-om_1').state,'answered');
+  assert.equal(state(externalId).state,'answered');
+});
+
+test('different Feishu bindings never share a live or recovered owner-message batch',async t=>{
+  const context=await setup(t),{secretary,calls,clock}=context;
+  const send=(binding,thread,eventId,content)=>{
+    const source={channel:'feishu',account:'fixture-app',binding,thread,eventId};
+    return secretary.say(content,scopedMessageId(source),[],source);
+  };
+  const first=send('first-binding','original-thread','event-a','旧绑定一');
+  const other=send('replacement-binding','replacement-thread','event-b','新绑定');
+  const last=send('first-binding','original-thread','event-c','旧绑定二');
+  const abort=new AbortController();
+  context.setResponder(async(_input,call)=>{abort.abort();return {text:'旧绑定回复',sessionId:call.nativeSessionId};});
+  assert.equal(await secretary.answerNext(abort.signal),false);
+  assert.match(calls[0].prompt,/1\. 旧绑定一\n2\. 旧绑定二/);
+  assert.doesNotMatch(calls[0].prompt,/新绑定/);
+  clock.value-=60_000;
+  const late=send('first-binding','original-thread','event-d','更晚接收的消息');
+  context.setResponder(async(_input,call)=>({text:'随后回复',sessionId:call.nativeSessionId}));
+  const restarted=context.restart();
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(calls.length,1,'a backward wall-clock step neither replays nor changes the claimed range');
+  const state=id=>restarted.messages(1,id)[0];
+  assert.equal(state(first).state,'answered');
+  assert.equal(state(last).reply,'旧绑定回复');
+  assert.equal(state(other).state,'thinking');
+  assert.equal(state(late).state,'thinking');
+  assert.equal(await restarted.answerNext(),true);
+  assert.match(calls[1].prompt,/\[老板说\] 新绑定/);
+  assert.doesNotMatch(calls[1].prompt,/更晚接收的消息/);
 });
 
 test('a saved answer for a batch covers only the messages that turn read; later ones wait for the next turn',async t=>{
@@ -574,7 +628,9 @@ test('a newly queued explicit status is served locally after restart; uncertain 
   assert.match(status.reply,/1 轮尚未核对/);
   assert.deepEqual(status.actions,[]);
   assert.equal(restarted.messages(30,'unknown-owner-work')[0].state,'thinking');
-  assert.equal(restarted.messages(30,'status-with-image')[0].state,'thinking');
+  const withImage=restarted.messages(30,'status-with-image')[0];
+  assert.equal(withImage.state,'answered');
+  assert.match(withImage.reply,/不带附件重发/,'a malformed explicit command is handled without entering the old model lane');
   assert.equal(calls.length,1);
   assert.equal(await restarted.answerNext(),false,'ordinary work remains fenced');
   assert.equal(calls.length,1);
@@ -603,4 +659,167 @@ test('the local status lane replies immediately while the secretary is awaiting 
   } finally { complete(); }
   assert.equal(await first,true);
   assert.equal(secretary.messages(30,'active-before-status')[0].reply,'Original results.');
+});
+
+test('a started batch that can no longer be rebuilt is closed visibly instead of blocking every later message',async t=>{
+  const context=await setup(t),{secretary,storage,calls,clock}=context;
+  secretary.say('Warm up the session.','warm-up');assert.equal(await secretary.answerNext(),true);
+  const sessionRef=String(storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref);
+  clock.value+=1000;
+  secretary.say('First of an old batch.','old-head');
+  clock.value+=1;
+  secretary.say('Unrelated later message.','later');
+  // An earlier turn recorded a range whose tail message is gone, so that batch cannot be rebuilt exactly.
+  storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
+    VALUES ('owner','secretary-message:old-head..vanished',?,'digest','{}','finished',?)`).run(sessionRef,clock.value-1);
+  storage.db.prepare("UPDATE secretary_messages SET created_at=created_at+1 WHERE id='later'").run();
+  const before=calls.length;
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls.length,before,'the unrebuildable batch must not be rerun');
+  const head=secretary.messages(1,'old-head')[0];
+  assert.equal(head.state,'needs_reconciliation');assert.match(head.reply,/不会自动重跑/);
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls.length,before+1);
+  assert.equal(storage.db.prepare("SELECT state FROM secretary_messages WHERE id='later'").get().state,'answered');
+});
+
+test('a damaged legacy batch fails only its proven head and preserves other scopes',async t=>{
+  const {secretary,storage,calls,clock}=await setup(t);
+  secretary.say('Warm up.','warm-up');assert.equal(await secretary.answerNext(),true);
+  const sessionRef=storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref;
+  secretary.say('A Web batch head.','broken-web-head');
+  const source={channel:'feishu',account:'qa-account',binding:'qa-binding',thread:'qa-private-thread',eventId:'unrelated-feishu'};
+  const feishu=scopedMessageId(source);
+  assert.equal(secretary.say('An unrelated private message.',feishu,[],source),feishu);
+  clock.value+=2;
+  secretary.say('Another independent Web request.','independent-web');
+  const tail={...source,eventId:'mismatched-tail'};
+  const tailId=scopedMessageId(tail);
+  assert.equal(secretary.say('A mismatched recovery tail.',tailId,[],tail),tailId);
+  storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
+    VALUES('owner',?,?, 'fixture','{}','finished',?)`).run('secretary-message:broken-web-head..'+tailId,sessionRef,clock.value-1);
+  const prior=calls.length;
+  assert.equal(await secretary.answerNext(),true);
+  const state=id=>secretary.messages(1,id)[0].state;
+  assert.equal(calls.length,prior);
+  assert.equal(state('broken-web-head'),'needs_reconciliation');
+  assert.equal(state(feishu),'thinking');
+  assert.equal(state('independent-web'),'thinking');
+  assert.equal(state(tailId),'thinking');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(state(feishu),'answered');
+  assert.equal(state(tailId),'answered');
+  assert.equal(state('independent-web'),'thinking');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(state('independent-web'),'answered');
+});
+
+test('a same-channel legacy batch whose tail later got its source binding holds its ambiguous original range without replay',async t=>{
+  const {secretary,storage,calls,clock}=await setup(t);
+  secretary.say('Warm up.','warm-up');assert.equal(await secretary.answerNext(),true);
+  const sessionRef=storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref;
+  // Pre-upgrade Feishu rows had no source binding; the turn for head..tail had already started.
+  const legacy=storage.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state) VALUES ('owner',?,?,?,'thinking')");
+  for (const [id,text] of [['feishu-legacy-head','记个想法：A'],['feishu-legacy-middle','记个想法：B'],['feishu-legacy-tail','就这些']])
+    legacy.run(id,clock.value,text);
+  storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
+    VALUES('owner','secretary-message:feishu-legacy-head..feishu-legacy-tail',?,'fixture','{}','finished',?)`).run(sessionRef,clock.value+1);
+  // A staged redelivery after the upgrade binds only the tail, so its scope key no longer equals the head's.
+  storage.db.prepare(`INSERT INTO pika_message_sources VALUES ('owner','feishu','qa-account','qa-binding','owner-dm','legacy-tail',
+    'feishu-legacy-tail','fixture',?)`).run(clock.value+2);
+  secretary.say('A later Web request.','later-web');
+  const prior=calls.length;
+  assert.equal(await secretary.answerNext(),true);
+  const state=id=>secretary.messages(1,id)[0].state;
+  assert.equal(calls.length,prior,'the original turn must not be rerun');
+  assert.deepEqual(['feishu-legacy-head','feishu-legacy-middle','feishu-legacy-tail'].map(state),['needs_reconciliation','needs_reconciliation','needs_reconciliation']);
+  assert.equal(state('later-web'),'thinking');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(state('later-web'),'answered');
+  assert.equal(calls.length,prior+1,'only the unrelated later message gets a new turn');
+});
+
+test('a damaged range whose tail belongs to a different Feishu conversation holds only the unproven old side',async t=>{
+  const {secretary,storage,calls,clock}=await setup(t);
+  secretary.say('Warm up.','warm-up');assert.equal(await secretary.answerNext(),true);
+  const sessionRef=storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref;
+  // Old conversation A: a pre-upgrade Feishu row whose turn had started.
+  storage.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state) VALUES ('owner','feishu-old-a',?,'A 的旧消息','thinking')").run(clock.value);
+  // New conversation B: two ordinary messages admitted with their own explicit source.
+  const b={channel:'feishu',account:'qa-account',binding:'binding-b',thread:'thread-b'};
+  const b1=scopedMessageId({...b,eventId:'b-1'}), b2=scopedMessageId({...b,eventId:'b-2'});
+  assert.equal(secretary.say('B 的第一条',b1,[],{...b,eventId:'b-1'}),b1);
+  assert.equal(secretary.say('B 的第二条',b2,[],{...b,eventId:'b-2'}),b2);
+  // The damaged recovery record names B's second message as the tail of A's batch.
+  storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
+    VALUES('owner',?,?,'fixture','{}','finished',?)`).run('secretary-message:feishu-old-a..'+b2,sessionRef,clock.value+1);
+  const prior=calls.length;
+  assert.equal(await secretary.answerNext(),true);
+  const state=id=>secretary.messages(1,id)[0].state;
+  assert.equal(calls.length,prior);
+  assert.equal(state('feishu-old-a'),'needs_reconciliation');
+  assert.equal(state(b1),'thinking','an explicitly different conversation is not part of the damaged batch');
+  assert.equal(state(b2),'thinking');
+  assert.equal(await secretary.answerNext(),true);
+  assert.deepEqual([state(b1),state(b2)],['answered','answered']);
+});
+
+test('a roster is committed before native dispatch; a missing member leaves only the original members held',async t=>{
+  const context=await setup(t),{secretary,calls,storage}=context;
+  const abort=new AbortController();
+  const feeder={channel:'feishu',account:'fixture',binding:'elsewhere',thread:'separate',eventId:'no-touch'};
+  const other=scopedMessageId(feeder);
+  secretary.say('First original.','roster-a');
+  secretary.say('An independent Feishu message.',other,[],feeder);
+  secretary.say('Middle original.','roster-b');
+  secretary.say('Tail original.','roster-c');
+  context.setResponder(async(_input,call)=>{
+    const saved=storage.db.prepare('SELECT message_id FROM secretary_turn_members WHERE operation_id=? ORDER BY position')
+      .all('secretary-message:roster-a..roster-c').map(row=>row.message_id);
+    assert.deepEqual(saved,['roster-a','roster-b','roster-c']);
+    abort.abort();
+    return {text:'Saved reply from original turn.',sessionId:call.nativeSessionId};
+  });
+  assert.equal(await secretary.answerNext(abort.signal),false);
+  storage.db.prepare("DELETE FROM secretary_messages WHERE owner_id='owner' AND id='roster-b'").run();
+  secretary.say('New Web message.','roster-next');
+  const restarted=context.restart();
+  context.setResponder(async(_input,call)=>({text:'Independent answer.',sessionId:call.nativeSessionId}));
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(calls.length,1);
+  for(const id of ['roster-a','roster-c']){
+    assert.equal(restarted.messages(1,id)[0].state,'needs_reconciliation');
+    assert.equal(restarted.messageReceipt(id).replyState,'needs_reconciliation');
+  }
+  assert.equal(restarted.messages(1,other)[0].state,'thinking');
+  assert.equal(restarted.messages(1,'roster-next')[0].state,'thinking');
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(restarted.messages(1,other)[0].state,'answered');
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(restarted.messages(1,'roster-next')[0].state,'answered');
+  assert.equal(calls.length,3);
+});
+
+test('unbound legacy and rebound candidates are held visibly, never failed or replied to on guessed membership',async t=>{
+  const {secretary,storage,calls,clock}=await setup(t);
+  secretary.say('Warm up.','warm-up');assert.equal(await secretary.answerNext(),true);
+  const sessionRef=storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref;
+  const legacy=storage.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state) VALUES ('owner',?,?,?,'thinking')");
+  legacy.run('feishu-unknown-head',clock.value,'Legacy head without a source');
+  const distinct={channel:'feishu',account:'different',binding:'different',thread:'explicit',eventId:'independent'};
+  const other=scopedMessageId(distinct);
+  secretary.say('A positively scoped independent request.',other,[],distinct);
+  legacy.run('feishu-rebound-tail',clock.value,'Legacy tail with a later binding');
+  storage.db.prepare("INSERT INTO pika_message_sources VALUES('owner','feishu','another','another','another','rebound-tail','feishu-rebound-tail','fixture',?)")
+    .run(clock.value);
+  storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
+    VALUES('owner','secretary-message:feishu-unknown-head..feishu-rebound-tail',?,'fixture','{}','finished',?)`).run(sessionRef,clock.value+1);
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls.length,1);
+  assert.equal(secretary.messageReceipt('feishu-rebound-tail').replyState,'needs_reconciliation');
+  assert.equal(storage.db.prepare("SELECT reply FROM secretary_messages WHERE id='feishu-rebound-tail'").get().reply,null,
+    'nothing is claimed as an outgoing Feishu reply from ambiguous recovery');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messageReceipt(other).replyState,'answered');
+  assert.equal(calls.length,2);
 });
