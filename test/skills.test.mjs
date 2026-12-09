@@ -114,6 +114,7 @@ test('写稿 and 审稿 can pin an installed skill over the control API, and the
     html: null, sources: [], uploadDigest: null, packageDigest: 'a'.repeat(64) };
   assert.match(contentReviewPrompt(frozen, undefined, roster.skill('operations.reviewer')), /用 archify skill，写一份给老板看的完整审稿报告/);
   assert.match(contentReviewPrompt(frozen), /用你认为合适的审稿 skill/);
+  assert.match(contentReviewPrompt(frozen), /不要用 head、cat、read 或 grep 将排版 HTML 或任何 data URL、base64 图片片段输出到工具结果/);
 
   assert.equal((await post('operations.writer', null)).status, 200);
   assert.equal(roster.skill('operations.writer'), undefined, 'clearing lets the agent pick again');
