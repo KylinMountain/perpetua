@@ -624,6 +624,11 @@ export function controlServer(governance: Governance, config: {
           const text = await operations().draftText(id.parse(decodeURIComponent(draftText[1])));
           return text ? json(response, 200, text) : json(response, 404, { error: 'draft_text_not_found' });
         }
+        const draftLifecycle = /^\/v1\/operations\/drafts\/([^/]+)\/lifecycle$/.exec(url.pathname);
+        if (draftLifecycle) {
+          const lifecycle = operations().draftLifecycle(id.parse(decodeURIComponent(draftLifecycle[1])));
+          return lifecycle ? json(response, 200, lifecycle) : json(response, 404, { error: 'draft_not_found' });
+        }
         const draftArticle = /^\/v1\/operations\/drafts\/([^/]+)\/article$/.exec(url.pathname);
         if (draftArticle) {
           const article = await operations().draftArticle(id.parse(decodeURIComponent(draftArticle[1])));

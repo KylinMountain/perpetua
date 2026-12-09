@@ -2593,3 +2593,68 @@ test('restart does not relaunch a native DSH review whose exit remains unknown',
   assert.equal(await restored.writeChosenDrafts(), false);
   assert.deepEqual([reviewCalls, run.writes.length], [2, 1]);
 });
+
+test('cancelling a reviewed draft withdraws its stale publication approval, including on legacy upgrade', async t => {
+  const run = await setup(t, { disk: true, runWriter: async (_agent,directory) => {
+    await writeFile(join(directory,'final.md'),'# 核对稿件');
+    await writeFile(join(directory,'final.wx.html'),'<p>核对稿件</p>');
+    return '{"title":"核对稿件"}';
+  } });
+  const work = async (title, suffix) => {
+    const {status,draftId} = run.operations.startDraftFromLinks({ projectId:'wechat', urls:['https://example.com/'+suffix], title });
+    assert.equal(status,'accepted');
+    assert.equal(await run.operations.writeChosenDrafts(),true);
+    return {draftId,reportId:run.operations.overview().publications.find(p=>p.draftId===draftId).reportId};
+  };
+  const cancelled = await work('取消这篇','cancel'), live = await work('保留这篇','live');
+  const pending = (kernel = run.kernel) => {
+    const feed = kernel.secretaryFeed('owner',0,100,true);
+    return [...feed.olderPending,...feed.entries.flatMap(entry=>entry.reports??[])]
+      .filter(row=>row.state==='open').map(row=>row.reportId).sort();
+  };
+  assert.deepEqual(pending(), [cancelled.reportId,live.reportId].sort());
+  run.clock.value += 1;
+  assert.equal(run.operations.cancelDraft({draftId:cancelled.draftId}),true);
+  assert.equal(run.operations.cancelDraft({draftId:cancelled.draftId}),true);
+  assert.deepEqual(pending(), [live.reportId]);
+  assert.equal(run.choose(cancelled.reportId,'publish').verdict,'deny');
+  const history = run.kernel.departmentReports('owner',0);
+  assert.equal(history.find(row=>row.reportId===cancelled.reportId).state,'superseded');
+  assert.equal(history.find(row=>row.reportId===live.reportId).state,'open');
+  assert.equal(run.operations.overview().publications.find(p=>p.draftId===cancelled.draftId).state,'held');
+
+  // Reproduce a database from before this data-only migration: terminal draft, linked open decision.
+  run.storage.db.prepare('UPDATE department_reports SET superseded_at=NULL WHERE owner_id=? AND report_id=?').run('owner',cancelled.reportId);
+  run.storage.db.exec('DELETE FROM schema_migrations WHERE version=(SELECT MAX(version) FROM schema_migrations)');
+  assert.deepEqual(pending(), [cancelled.reportId,live.reportId].sort());
+  run.storage.close();
+  const upgraded = await Storage.open(run.storagePath);
+  t.after(()=>upgraded.close());
+  const restored = new Governance(upgraded,{now:()=>run.clock.value});
+  assert.deepEqual(pending(restored),[live.reportId]);
+  assert.equal(restored.departmentReports('owner',0).find(row=>row.reportId===cancelled.reportId).state,'superseded');
+});
+
+test('cancelled draft lifecycle is available by ID outside the summary and before any text was written', async t => {
+  const { operations,storage,kernel,clock } = await setup(t);
+  const {draftId,status} = operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/old']});
+  assert.equal(status,'accepted');
+  assert.equal(operations.cancelDraft({draftId}),true);
+  const insert = storage.db.prepare("INSERT INTO operations_drafts(owner_id,project_id,directive_id,report_id,option_id,state,directory,started_at,detail) VALUES('owner','wechat',?,'r','o','failed','/tmp/fixture-no-file',?,'pending')");
+  for (let i=0;i<21;i++) insert.run('newer-'+i,clock.value+i+1);
+  assert.ok(!operations.overview().drafts.some(row=>row.directiveId===draftId));
+  assert.equal(await operations.draftText(draftId),undefined);
+  const server = controlServer(kernel,{ownerId:'owner',token:'draft-lifecycle-fixture',operations});
+  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const url='http://127.0.0.1:'+server.address().port+'/v1/operations/drafts/';
+  assert.equal((await fetch(url+draftId+'/lifecycle')).status,401);
+  const read=(suffix)=>fetch(url+suffix,{headers:{Authorization:'Bearer draft-lifecycle-fixture'}});
+  const res=await read(draftId+'/lifecycle');
+  assert.equal(res.status,200);
+  const state=await res.json();
+  assert.equal(state.draft.directiveId,draftId);
+  assert.equal(state.draft.status,'cancelled');
+  assert.equal(state.job.cancellationState,'cancelled');
+  assert.equal((await read(draftId+'/article')).status,404);
+  assert.equal((await read('not-a-draft/lifecycle')).status,404);
+});

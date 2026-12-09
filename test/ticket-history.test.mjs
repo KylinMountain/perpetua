@@ -92,11 +92,27 @@ test('the workbench shows ten closed cards and opens searchable, paginated histo
   const recent = page.locator('#ticket-board .board-column.done .board-card');
   await recent.last().waitFor();
   assert.equal(await recent.count(), 10);
+  const done = page.locator('#ticket-board .board-column.done');
+  assert.match(await done.locator('h2').innerText(), /近期预览.*10/);
+  await page.locator('#board-departments').getByRole('button', { name: '实验室', exact: true }).click();
+  assert.match(await done.locator('h2').innerText(), /近期预览.*0/);
+  assert.match(await done.locator('.board-empty').innerText(), /近期预览.*查看历史/);
+  await page.locator('#board-departments').getByRole('button', { name: '全部', exact: true }).click();
   await page.getByRole('link', { name: '查看历史 →' }).click();
   const cards = page.locator('#history-cards .board-card');
   await page.getByText('第 1 页 · 20 条', { exact: true }).waitFor();
   assert.equal(await cards.count(), 20);
   assert.ok((await cards.first().innerText()).includes(key(100)));
+  await cards.first().focus();
+  assert.equal(await cards.first().evaluate(async card => {
+    const refreshed = new Promise(resolve => {
+      const observer = new MutationObserver(() => { observer.disconnect(); resolve(); });
+      observer.observe(document.getElementById('history-summary'), { childList:true });
+    });
+    window.dispatchEvent(new Event('focus'));
+    await refreshed;
+    return card.isConnected && document.activeElement === card;
+  }), true, 'background refresh retains the focused card and its original DOM node');
   await page.getByRole('button', { name: '下一页', exact: true }).click();
   await page.getByText('第 2 页 · 20 条', { exact: true }).waitFor();
   assert.ok((await cards.first().innerText()).includes(key(80)));

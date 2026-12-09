@@ -60,6 +60,10 @@ test('owner-confirmed WeChat drafts appear in Published without read metrics', {
       {draftId:'verified-only',title:'仅凭据已发表',confirmedAt:null,publishedAt:3000,articleId:'verified-id',accountId:'account'},
     ],
   }}));
+  await page.route('**/v1/operations/drafts/owner-only/lifecycle',route=>route.fulfill({json:{
+    draft:{directiveId:'owner-only',detail:'老板已确认的稿件',state:'written',status:'done',publicationConfirmedAt:1000,canConfirmPublication:false},
+    job:null,review:null,publication:{phase:'public_published',publicArticle:null},
+  }}));
   let measured=false;
   await page.route(/\/v1\/wechat\/reach(?:\?|$)/,route=>route.fulfill({json:{reports:measured?[{
     projectId:'wechat',accountId:'account',articleId:'linked-id',publishedOn:'2026-12-09',
@@ -82,6 +86,7 @@ test('owner-confirmed WeChat drafts appear in Published without read metrics', {
   assert.equal(await list.getByText('仅上传草稿箱',{exact:true}).count(),0);
   await list.getByRole('link',{name:'老板已确认的稿件'}).click();
   await page.locator('#article-title').getByText('老板已确认的稿件',{exact:true}).waitFor();
+  await page.locator('#article-pipeline li.done').last().waitFor();
   assert.equal(await page.locator('#article-pipeline li.current').count(),0,'an older confirmed article never looks active');
   assert.equal(await page.locator('#article-pipeline li.done').count(),7);
   assert.equal(await page.locator('#article-chips button').count(),0,'history cannot offer upload again');

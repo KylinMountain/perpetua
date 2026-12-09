@@ -576,3 +576,89 @@ test('the secretary page shows a lab researcher busy while the research attempt 
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await row.getByText('都空闲').waitFor();
 });
+
+test('cancelled drafts are history, not retryable operations work', { skip: !playwrightModule }, async t => {
+  const { chromium } = await import(playwrightModule);
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const token = 'cancelled-draft-fixture';
+  const server = controlServer(new Governance(storage), { ownerId: 'owner', token });
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  server.listen(0, '127.0.0.1');
+  t.after(async () => { await browser.close(); await new Promise(resolve => server.close(resolve)); });
+  await once(server, 'listening');
+  const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+  page.setDefaultTimeout(8000);
+  const overview = {
+    drafts: [
+      { directiveId: 'cancelled-write', state: 'failed', status: 'cancelled', detail: 'Cancelled writing fixture' },
+      { directiveId: 'cancelled-review', reportId: 'fixture-topic', optionId: 'chosen', state: 'written', status: 'cancelled', detail: 'Cancelled review fixture' },
+      { directiveId: 'real-blocker', state: 'written', status: 'blocked', detail: 'Real blocker fixture' },
+    ],
+    jobs: [
+      { draftId: 'cancelled-write', title: 'Cancelled writing fixture', stage: 'write', state: 'blocked', reason: 'cancelled', cancellationState: 'cancelled' },
+      { draftId: 'cancelled-review', title: 'Cancelled review fixture', stage: 'review', state: 'blocked', reason: 'cancelled', cancellationState: 'cancelled' },
+      { draftId: 'real-blocker', title: 'Real blocker fixture', stage: 'review', state: 'blocked', reason: 'fixture_error', cancellationState: 'none' },
+      { draftId: 'unknown', title: 'Unknown exit fixture', stage: 'review', state: 'blocked', reason: 'cancellation_pending', cancellationState: 'unknown' },
+      { draftId: 'draining', title: 'Stopping fixture', stage: 'review', state: 'blocked', reason: 'cancellation_pending', cancellationState: 'draining' },
+    ],
+    publications: [{ draftId: 'cancelled-review', phase: 'held' }],
+  };
+  await page.route('**/v1/operations', route => route.fulfill({ json: overview }));
+  await page.route('**/v1/topic-rounds', route => route.fulfill({json:{rounds:[{reportId:'fixture-topic',chosenOptionId:'chosen',
+    projectId:'wechat',factKey:'wechat-topics-2026-12-09',state:'answered',evidenceRefs:[],decision:{options:[{id:'chosen',label:'Chosen cancelled topic'}]}}]}}));
+  let releaseLifecycle;
+  const gate = new Promise(resolve => { releaseLifecycle=resolve; });
+  await page.route('**/v1/operations/drafts/*/lifecycle', async route => {
+    const id = new URL(route.request().url()).pathname.split('/').at(-2);
+    if (id === 'old-draft') {
+      await gate;
+      return route.fulfill({json:{draft:{directiveId:id,status:'cancelled',state:'failed',detail:'Old cancelled draft'},job:{state:'blocked',cancellationState:'cancelled'},review:null,publication:null}});
+    }
+    return route.fulfill({json:{draft:overview.drafts.find(d=>d.directiveId===id) ?? {directiveId:id},
+      job:overview.jobs.find(j=>j.draftId===id),publication:overview.publications.find(p=>p.draftId===id)}});
+  });
+  await page.goto('http://127.0.0.1:' + server.address().port + '/');
+  await page.locator('#token').fill(token);
+  await page.getByRole('button', { name: '连接', exact: true }).click();
+  await page.locator('a[href="#/ops"]').first().click();
+  await page.locator('#ops-work').getByText('Real blocker fixture', { exact: true }).waitFor();
+  assert.equal(await page.locator('#ops-work').getByText(/Cancelled .* fixture/).count(), 0);
+  assert.equal(await page.locator('#ops-work .ops-work-row').filter({hasText:'Real blocker fixture'}).getByRole('button',{name:'检查后重试'}).count(), 1);
+  assert.equal(await page.locator('#ops-work .ops-work-row').filter({hasText:'Stopping fixture'}).getByRole('button',{name:'检查后重试'}).count(), 0);
+  for (const title of ['Cancelled writing fixture','Cancelled review fixture']) {
+    const card=page.locator('#ops-drafts .draft-tile').filter({hasText:title});
+    assert.equal(await card.getByText('已取消', {exact:true}).count(),1);
+    assert.equal(await card.getByText(/卡在/).count(),0);
+    assert.equal(await card.locator('.draft-steps').count(),0);
+  }
+  const cancelled = page.locator('#ops-drafts .draft-tile').filter({hasText:'Cancelled review fixture'});
+  await cancelled.click();
+  await page.locator('#article-pipeline').getByText('已取消',{exact:true}).waitFor();
+  assert.equal(await page.locator('#article-chips button').count(),0);
+  for (const title of ['Stopping fixture', 'Unknown exit fixture']) {
+    await page.locator('#article-back').click();
+    await page.locator('#ops-work').getByText(title,{exact:true}).click();
+    await page.locator('#article-pipeline').getByText('取消中 · 等待确认已停止',{exact:true}).waitFor();
+    assert.equal(await page.locator('#article-chips button').count(),0);
+  }
+  await page.locator('#article-back').click();
+  await page.locator('#ops-work').getByText('Real blocker fixture',{exact:true}).click();
+  await page.locator('#article-chips').getByRole('button',{name:'重新审一遍'}).waitFor();
+
+  await page.evaluate(() => {location.hash='#/topics/fixture-topic';});
+  await page.locator('#topic-days').getByText('已取消',{exact:true}).waitFor();
+  const candidate = page.locator('.topic-draft', {hasText:'Cancelled review fixture'});
+  await candidate.getByText('已取消',{exact:true}).waitFor();
+  assert.equal(await candidate.getByText(/卡在/).count(),0);
+  assert.equal(await candidate.locator('.draft-steps').count(),0);
+
+  await page.evaluate(() => {location.hash='#/article/old-draft';});
+  await page.locator('#article-pipeline').getByText('正在核实稿件状态…',{exact:true}).waitFor();
+  assert.equal(await page.locator('#article-form').isVisible(),false);
+  assert.equal(await page.locator('#article-chips button').count(),0);
+  releaseLifecycle();
+  await page.locator('#article-pipeline').getByText('已取消',{exact:true}).waitFor();
+  await page.locator('#article-title').getByText('Old cancelled draft',{exact:true}).waitFor();
+  assert.equal(await page.locator('#article-form').isVisible(),false);
+});
