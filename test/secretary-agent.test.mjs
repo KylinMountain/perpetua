@@ -11,6 +11,7 @@ import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
 import { Governance } from '../dist/core/governance.js';
 import { Operations } from '../dist/business/editorial/operations.js';
+import { PikaMessageStore, scopedMessageId } from '../dist/core/pika-message-store.js';
 import { DshImageInputRejected } from '../dist/core/dsh-desktop.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
@@ -388,6 +389,76 @@ test('archive browsing continues in fixed pages after a restart and keeps the or
   assert.match(await ask(resumed,'往前也没有吗','missing-next',['--next']),/最后一页/);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_owner_briefs').get().n,0);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM topic_round_requests').get().n,0);
+});
+
+test('a Feishu page advances only after acceptance; a requested repeat stays on that page', async t=>{
+  let operations;
+  const {storage,secretary,replies,clock}=await setup(t,{operations:(s,k,n)=>(operations=new Operations(s.db,k,'owner',{now:n}))});
+  operations.pushSignals({signals:Array.from({length:30},(_,i)=>({source:'fixture',externalId:'id'+i,action:'share',
+    url:'https://fixture.test/'+i,title:'收录 '+(i+1),occurredAt:clock.value}))});
+  const scope={ownerId:'owner',channel:'feishu',account:'fixture-account',binding:'fixture-binding',thread:'fixture-dm'};
+  const store=new PikaMessageStore(storage.db);
+  const request=async (text,eventId,args,allowed=true)=>{
+    const origin={...scope,eventId}, id=scopedMessageId(origin);
+    assert.equal(secretary.say(text,id,[],origin),id);
+    replies.push(async tool=>{
+      const result=await tool('materials',...args);
+      assert.equal(result.code===0,allowed,result.out);
+      return allowed ? '素材如下。' : result.out;
+    });
+    await secretary.answerNext();
+    return {id,reply:secretary.messages(1,id)[0].reply};
+  };
+  const receipt=(page,outcome)=>assert.ok(store.settleDelivery(scope,
+    store.claimDelivery(scope,'reply',page.id,page.reply,clock.value),outcome,clock.value));
+  const first=await request('有哪些素材','a',[]);
+  assert.match(first.reply,/1\. 收录 30（s30）/);
+  receipt(first,'accepted');
+  const second=await request('再看一页','b',['--next']);
+  assert.match(second.reply,/1\. 收录 18（s18）/);
+  const notSent=await request('再往前','bb',['--next'],false);
+  assert.match(notSent.reply,/发送还没确认/);
+  receipt(second,'unknown');
+  const unknown=await request('还可以往前看吗','c',['--next'],false);
+  assert.match(unknown.reply,/这次没有跳页/);
+  assert.doesNotMatch(unknown.reply,/素材清单 M-/);
+  const repeat=await request('上一页没收到，重新给我那一页','d',['--repeat']);
+  assert.match(repeat.reply,/1\. 收录 18（s18）/);
+  assert.deepEqual(store.receiptFor('owner','reply',second.id).map(row=>row.state),['unknown'],'does not replay or change the old outbound attempt');
+  receipt(repeat,'accepted');
+  const third=await request('再往前','e',['--next']);
+  assert.match(third.reply,/1\. 收录 6（s6）/);
+});
+
+test('two queried material lists are retained and can be paged by the resolved query', async t=>{
+  let operations;
+  const {storage,secretary,replies,clock}=await setup(t,{operations:(s,k,n)=>(operations=new Operations(s.db,k,'owner',{now:n}))});
+  operations.pushSignals({signals:[
+    ...Array.from({length:13},(_,i)=>({source:'fixture',externalId:'ticket'+i,action:'share',url:'https://fixture.test/ticket'+i,
+      title:'工单 '+(i+1),occurredAt:clock.value})),
+    {source:'fixture',externalId:'sky',action:'share',url:'https://fixture.test/sky',title:'星空照片',occurredAt:clock.value}]});
+  secretary.say('工单和星空两类都看看','two-material-lists');
+  replies.push(async tool=>{
+    assert.equal((await tool('materials','--query','工单')).code,0);
+    assert.equal((await tool('materials','--query','星空')).code,0);
+    assert.equal((await tool('materials','--query','星空')).code,0);
+    return '分两组列给你。';
+  });
+  await secretary.answerNext();
+  const reply=secretary.messages().at(-1).reply;
+  assert.match(reply,/工单 13/);
+  assert.match(reply,/星空照片/);
+  assert.match(reply,/分两组列给你/);
+  assert.equal(new Set(reply.match(/M-[a-f0-9]+/g)).size,2);
+  assert.equal(storage.db.prepare("SELECT count(*) n FROM secretary_presentations WHERE kind='materials'").get().n,2);
+  secretary.say('先往前看看','ambiguous-next');
+  replies.push(async tool=>(await tool('materials','--next')).out);
+  await secretary.answerNext();
+  assert.match(secretary.messages().at(-1).reply,/想接着看哪一类/);
+  secretary.say('工单那组再往前','continue-one-material-list');
+  replies.push(async tool=>{assert.equal((await tool('materials','--next','--query','工单')).code,0);return '接着看这组。';});
+  await secretary.answerNext();
+  assert.match(secretary.messages().at(-1).reply,/1\. 工单 1（s1）/);
 });
 
 test('a named writing request can use an archive lookup without displaying a new pick list', async t => {

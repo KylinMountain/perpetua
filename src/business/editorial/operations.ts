@@ -1644,7 +1644,10 @@ export class Operations {
           ...(typeof row.topicTitle==='string' ? {relatedTopic:row.topicTitle.slice(0,160)} : {})};
       });
     const materials=rows.slice(0,12);
-    return { materials,query:query ?? null,nextBefore:rows.length>materials.length ? materials.at(-1)!.ref : null };
+    // Anchor an explicitly repeated first page above its original first row, not above new arrivals.
+    const first=materials[0];
+    return { materials,query:query ?? null,before:before ?? (first ? 's'+(Number(first.ref.slice(1))+1) : null),
+      nextBefore:rows.length>materials.length ? materials.at(-1)!.ref : null };
   }
 
   /** The readings this project has not turned into candidates yet, oldest first. */
