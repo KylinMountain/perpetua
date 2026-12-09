@@ -44,6 +44,7 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
   if (publication === 'published') return issueView('in_review', '在草稿箱，等你群发（要改就说）');
   if (publication === 'publishing') return issueView('in_progress', '上传草稿箱');
   const revising = (facts.revision ?? 0) > 0 || jobReason === 'owner_revision' || jobReason === 'revision_finalization';
+  if (jobReason==='editorial_pilot_retired') return issueView('blocked','旧试点已停用，保留原稿');
   if (jobState==='blocked' && jobReason==='rate_limited')
     return issueView('blocked',stage==='review'?'DSH 限流，审稿已结束':'DSH 限流，本轮未确认成稿');
   if (facts.turnRunning) return {

@@ -10,7 +10,6 @@ export { cancelledPublicationDecisionsMigration } from './operations-publication
 export { operationsPublicationMigration } from './operations-publication-schema.js';
 export { uploadReconciliationMigration } from './operations-publication-schema.js';
 export { operationsResearchHandoffMigration } from './operations-source-schema.js';
-export { configuredPikaEditorial } from './pika-editorial-transport.js';
 export { diagnosePublicationReach } from './publication-reach.js';
 export { publicationReachReports } from './publication-reach.js';
 export { recordPublicationEngagement } from './publication-reach.js';

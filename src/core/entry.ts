@@ -1,4 +1,3 @@
-import { configuredPikaEditorial } from '../business/editorial/index.js';
 import { executionCapacity } from './execution-protocol.js';
 import { EngineeringDelivery } from '../business/engineering/index.js';
 import { maxRunningLimit } from '../business/engineering/index.js';
@@ -94,8 +93,7 @@ PERPETUA_DSH_BRIDGE_TOKEN, PERPETUA_DSH_BRIDGE_SOURCE, PERPETUA_DSH_BRIDGE_PROJE
 PERPETUA_DSH_TEXT_BIN, PERPETUA_DSH_TEXT_PROVIDER, PERPETUA_LOCAL_PLANNER_PORT, PERPETUA_LOCAL_SERVICE_PROBE_PORT,
 PERPETUA_WECHAT_ACCOUNT_ID, PERPETUA_WECHAT_ACCESS_TOKEN, PERPETUA_WORKSPACE_ROOT, PERPETUA_CODEX_BIN,
 PERPETUA_CLAUDE_BIN, ANTHROPIC_API_KEY,
-PERPETUA_AGENT_CLAUDE_BIN, PERPETUA_AGENT_CODEX_BIN, PERPETUA_AGENT_DSH_BIN, DSH_HOME, PERPETUA_SSH_CONFIG,
-PERPETUA_PIKA_EDITOR_TRUSTED_LOOPBACK, PERPETUA_PIKA_EDITOR_PORT, PERPETUA_PIKA_EDITOR_PROJECTS`;
+PERPETUA_AGENT_CLAUDE_BIN, PERPETUA_AGENT_CODEX_BIN, PERPETUA_AGENT_DSH_BIN, DSH_HOME, PERPETUA_SSH_CONFIG`;
 
 function portNumber(value: string): number {
   if (!/^\d+$/.test(value) || Number(value) > 65_535) throw new Error('Invalid control port');
@@ -256,9 +254,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     }
     storage.db.prepare("UPDATE department_calls SET state='unknown' WHERE owner_id=? AND state='held'").run(ownerId);
     const checkQuota = (kind: string, signal?: AbortSignal) => agents.checkQuota(kind, signal);
-    const pikaEditorial = configuredPikaEditorial(process.env);
     const operations = new Operations(storage.db, governance, ownerId, {
-      ...(pikaEditorial ?? {}), exclusivePikaRecovery:true, sharedExecutionLimit:slots, workspaces:workspaceRegistry, checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred), skillFor: step => agents.skill(step),
+      workspaces:workspaceRegistry, checkQuota, agentFor: (step, preferred) => agents.agentFor(step, preferred), skillFor: step => agents.skill(step),
       defaultWriterRuntime: () => agents.chosen('operations.writer') });
     const ownWorkspaces = async () => {
       const settings = governance.workspaceSettings(ownerId);
@@ -397,8 +394,6 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       { id: 'scheduled-topics', step: signal => operations.runDueRounds(signal) },
       { id: 'requested-topics', step: signal => operations.runRequestedRounds(signal) },
       { id: 'draft-writing', step: signal => operations.writeChosenDrafts(signal) },
-      { id: 'pika-editorial-1', step: signal => operations.writePikaDrafts(signal) },
-      { id: 'pika-editorial-2', step: signal => operations.writePikaDrafts(signal) },
       { id: 'draft-upload', step: signal => operations.publishApproved(signal) },
       { id: 'article-followup', step: signal => operations.followup.due(statsReader, signal) },
       ...Array.from({ length: maxRunningLimit }, (_, slot): RuntimeObserver => ({

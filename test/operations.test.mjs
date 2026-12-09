@@ -73,7 +73,7 @@ async function setup(t, options = {}) {
   const config = {
     topicAgent: { kind: 'claude', bin: '/fixture/claude' }, writer: options.writer === null ? undefined : options.writer ?? { kind: 'claude', bin: '/fixture/claude' }, now,
     reviewer: options.reviewer === null ? undefined : options.reviewer ?? { kind: 'codex', bin: '/fixture/codex' }, 
-    checkQuota: options.checkQuota, pikaEditorial:options.pikaEditorial, pikaProjectApproved:options.pikaProjectApproved,
+    checkQuota: options.checkQuota,
     workspaces: options.workspaceRegistry ? new WorkspaceRegistry(storage.db, 'owner', { dataDirectory: join(root, 'data'), now }) : undefined,
     runAgent: options.runAgent ?? (async (_agent, prompt) => { prompts.push(prompt); return topics(promptRefs(prompt)); }),
     runPublish: options.runPublish && (async (...args) => ({ accountId: fixturePublishAccount, ...await options.runPublish(...args) })),
@@ -3299,284 +3299,6 @@ test('a late exact DSH review needs an unchanged Markdown package and pre-call p
   });
 });
 
-const pikaDecision = 'Independent review: identify the precise source and remove claims that are not supported by the actual supplied passages.';
-const launchPika = (operations, name, operationId='fixture-pika-' + name) =>
-  operations.startDraftFromLinks({ projectId:'wechat', operationId, executionLane:'pika',
-    urls:['https://example.com/' + name], title:'Pilot ' + name });
-const pikaFixtureOutput = (input) => ({ title:input.title,markdown:'# ' + input.title + ' ' + input.revision,
-  sources:[{ url:input.urls[0], text:'A source snapshot from the bounded text-only fixture.' }] });
-
-test('Pika holds one unknown review without blocking another draft in the same channel, and legacy cannot claim either',async t => {
-  let signalA, signalB, resolveA, resolveB;
-  const aStarted = new Promise(resolve => { signalA=resolve; });
-  const bStarted = new Promise(resolve => { signalB=resolve; });
-  const gateA = new Promise(resolve => { resolveA=resolve; });
-  const gateB = new Promise(resolve => { resolveB=resolve; });
-  const calls = [];
-  const run = await setup(t,{disk:true,workspaceRegistry:true,pikaEditorial:async input => {
-    calls.push(input);
-    assert.ok(!Object.hasOwn(input,'cwd') && !Object.hasOwn(input,'directory'));
-    const persisted=run.storage.db.prepare('SELECT state,budget_call_id FROM operations_pika_attempts WHERE operation_id=?').get(input.operationId);
-    assert.equal(persisted.state,'launch_committed');
-    assert.ok(persisted.budget_call_id);
-    if (input.title === 'Pilot A' && input.step === 'review') { signalA(); await gateA; throw new Error('lost result'); }
-    if (input.title === 'Pilot B' && input.step === 'write') { signalB(); await gateB; }
-    return input.step === 'write' ? pikaFixtureOutput(input) : {report:pikaDecision};
-  }});
-  const {operations,storage}=run;
-  const a=launchPika(operations,'A'), b=launchPika(operations,'B'), c=launchPika(operations,'C');
-  for (const draft of [a,b,c]) { assert.equal(draft.status,'accepted'); assert.match(draft.ticketKey,/^[A-Z]+-\d+$/); }
-  assert.equal(launchPika(operations,'A').draftId,a.draftId);
-  assert.equal(operations.startDraftFromLinks({projectId:'wechat',operationId:'fixture-pika-A',urls:['https://example.com/A'],title:'Pilot A'}).reason,'operation_payload_conflict');
-  assert.equal(await operations.writeChosenDrafts(),false);
-  assert.equal(await operations.writePikaDrafts(),true,'A writes and releases its slot before its distinct review step');
-  const pendingA=operations.writePikaDrafts(); await aStarted;
-  const pendingB=operations.writePikaDrafts(); await bStarted;
-  assert.equal(operations.draftLifecycle(a.ticketKey).job.executionStatus,'executing');
-  assert.equal(operations.draftLifecycle(b.ticketKey).attempt.state,'launch_committed');
-  assert.equal(await operations.writePikaDrafts(),false,'two active text jobs fill the execution limit');
-  resolveB(); await pendingB;
-  // Preserve a genuine unknown outcome and its operation ID, not an inferred stopped state.
-  resolveA(); await pendingA;
-  assert.equal(operations.draftLifecycle(a.draftId).job.executionStatus,'outcome_unconfirmed');
-  await operations.writePikaDrafts(); await operations.writePikaDrafts(); await operations.writePikaDrafts();
-  assert.equal(operations.draftLifecycle(b.draftId).job.reason,'pika_review_ready');
-  assert.notEqual(operations.draftLifecycle(a.draftId).draft.directory,operations.draftLifecycle(b.draftId).draft.directory);
-  assert.deepEqual(calls.filter(call=>call.title==='Pilot A').map(call=>call.step),['write','review']);
-  assert.deepEqual(calls.filter(call=>call.title==='Pilot B').map(call=>call.step),['write','review']);
-  assert.equal(await operations.publishApproved(),false);
-  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_publications').get().n,0);
-  assert.equal(operations.reviseDraft({draftId:a.draftId,note:'Do not use an unverified review'}),false);
-  assert.equal(operations.reviseDraft({draftId:b.draftId,note:'Revise the reviewed text'}),true);
-  assert.equal(await operations.writePikaDrafts(),true);
-  assert.equal(operations.draftLifecycle(b.draftId).job.reason,'pika_revision_ready');
-  assert.equal(calls.at(-1).review,pikaDecision);
-  assert.equal(await operations.publishApproved(),false);
-});
-
-test('Pika restart holds launch-committed work and fences a late result from the old executor',async t=>{
-  let entered, release;
-  const gate=new Promise(resolve=>{release=resolve;});
-  const started=new Promise(resolve=>{entered=resolve;});
-  const calls=[];
-  const run=await setup(t,{disk:true,workspaceRegistry:true,pikaEditorial:async input=>{
-    calls.push(input.operationId);
-    if (input.title==='Pilot restart-A') { entered(); await gate; }
-    return input.step==='write' ? pikaFixtureOutput(input) : {report:pikaDecision};
-  }});
-  const a=launchPika(run.operations,'restart-A'), b=launchPika(run.operations,'restart-B');
-  const oldWorker=run.operations.writePikaDrafts(); await started;
-  assert.equal(run.operations.draftLifecycle(a.draftId).attempt.state,'launch_committed');
-  const storage=await Storage.open(run.storagePath); t.after(()=>storage.close());
-  const kernel=new Governance(storage,{now:()=>run.clock.value});
-  const config={...run.config,workspaces:new WorkspaceRegistry(storage.db,'owner',{dataDirectory:join(run.root,'data'),now:()=>run.clock.value})};
-  const restored=new Operations(storage.db,kernel,'owner',config);
-  assert.equal(restored.draftLifecycle(a.draftId).attempt.state,'unknown');
-  assert.equal(restored.draftLifecycle(a.draftId).job.executionStatus,'outcome_unconfirmed');
-  assert.equal(await restored.writeChosenDrafts(),false);
-  assert.equal(await restored.writePikaDrafts(),true);
-  assert.equal(await restored.writePikaDrafts(),true);
-  release(); assert.equal(await oldWorker,false,'late original callback cannot overwrite the reconciled outcome');
-  assert.equal(await restored.writePikaDrafts(),false);
-  assert.equal(restored.draftLifecycle(a.draftId).attempt.state,'unknown');
-  assert.equal(restored.draftLifecycle(a.draftId).job.executionStatus,'outcome_unconfirmed');
-  assert.equal(await restored.draftArticle(a.draftId),undefined);
-  assert.equal(restored.draftLifecycle(b.draftId).job.reason,'pika_review_ready');
-  assert.equal(calls.length,3,'exactly one legacy-free launch for A and two independent steps for B');
-});
-
-test('Pika intake is authenticated, idempotent, and visibly blocks an unconfigured adapter',async t=>{
-  const run=await setup(t,{disk:true,workspaceRegistry:true});
-  const token='pika-fixture-owner-control';
-  const server=controlServer(run.kernel,{ownerId:'owner',token,operations:run.operations});
-  server.listen(0,'127.0.0.1'); await once(server,'listening'); t.after(()=>server.close());
-  const base='http://127.0.0.1:'+server.address().port;
-  const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
-  const path=base+'/v1/operations/pika/drafts';
-  const body=JSON.stringify({projectId:'wechat',operationId:'pika-owner-bound-id',urls:['https://example.com/demo']});
-  assert.equal((await fetch(path,{method:'POST',body})).status,401);
-  const unavailable=await fetch(path,{method:'POST',headers,body}); assert.equal(unavailable.status,503);
-  assert.equal((await unavailable.json()).reason,'pika_isolation_unavailable');
-  assert.equal(run.operations.overview().drafts.length,0);
-  run.config.pikaEditorial=async input=>pikaFixtureOutput(input);
-  const accepted=await fetch(path,{method:'POST',headers,body}); assert.equal(accepted.status,202);
-  const draft=await accepted.json();
-  run.config.pikaEditorial=undefined;
-  const replay=await fetch(path,{method:'POST',headers,body}); assert.equal(replay.status,202);
-  assert.equal((await replay.json()).draftId,draft.draftId);
-  assert.equal(await run.operations.writeChosenDrafts(),false);
-  assert.equal(await run.operations.writePikaDrafts(),true);
-  const state=await fetch(base+'/v1/operations/drafts/'+draft.ticketKey+'/lifecycle',{headers});
-  assert.equal(state.status,200);
-  const status=await state.json();
-  assert.equal(status.job.executionStatus,'blocked');
-  assert.equal(status.job.reason,'pika_isolation_unavailable');
-  assert.equal(status.attempt,undefined);
-  assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM department_calls').get().n,0);
-});
-
-test('Pika project allowlist blocks intake and previously admitted work when access is withdrawn',async t=>{
-  let approved=false, calls=0;
-  const run=await setup(t,{disk:true,workspaceRegistry:true,pikaProjectApproved:id=>id==='wechat'&&approved,
-    pikaEditorial:async input=>{calls++;return pikaFixtureOutput(input);}});
-  assert.equal(launchPika(run.operations,'unapproved').reason,'pika_isolation_unavailable');
-  assert.equal(run.operations.drafts().length,0);
-  approved=true;
-  const draft=launchPika(run.operations,'now-approved');
-  assert.equal(draft.status,'accepted');
-  approved=false;
-  assert.equal(launchPika(run.operations,'now-approved').ticketKey,draft.ticketKey,'same delivery returns its original ticket but cannot launch');
-  assert.equal(await run.operations.writePikaDrafts(),true);
-  assert.equal(run.operations.draftLifecycle(draft.draftId).job.reason,'pika_isolation_unavailable');
-  assert.equal(run.operations.draftLifecycle(draft.draftId).attempt,undefined);
-  assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM department_calls').get().n,0);
-  assert.equal(calls,0);
-});
-
-test('Pika unknown return fences its result, not an unrelated legacy writer after the controller exited',async t=>{
-  let calls=0;
-  const run=await setup(t,{disk:true,workspaceRegistry:true,pikaEditorial:async()=>{calls++;throw new Error('missing terminal receipt');},
-    runWriter:async(agent,directory,_prompt,_signal,_record,turn)=>{
-      nativeReceipt(agent,turn,'legacy-after-pika');
-      await writeFile(join(directory,'final.md'),'# Independent legacy manuscript');
-      return '{"title":"Independent legacy manuscript"}';
-    }});
-  assert.equal(run.command('ActivateCharter',{purpose:'Use separate draft operations',reportIntervalMs:60_000}).verdict,'allow');
-  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
-  const a=launchPika(run.operations,'lost');
-  assert.equal(await run.operations.writePikaDrafts(),true);
-  assert.equal(run.operations.draftLifecycle(a.draftId).attempt.state,'unknown');
-  const job=run.storage.db.prepare('SELECT pika_scope,pika_claim_id FROM operations_draft_jobs WHERE draft_id=?').get(a.draftId);
-  assert.equal(job.pika_scope,null,'no outstanding writer owns the vanished controller path');
-  assert.ok(job.pika_claim_id,'unknown must hold its existing attempt');
-  const b=run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/legacy']});
-  assert.equal(b.status,'accepted');
-  assert.equal(await run.operations.writeChosenDrafts(),true);
-  assert.match((await run.operations.draftArticle(b.draftId)).text,/Independent legacy manuscript/);
-  assert.equal(await run.operations.writePikaDrafts(),false);
-  assert.equal(run.operations.draftLifecycle(a.draftId).attempt.state,'unknown');
-  assert.equal(calls,1);
-});
-
-test('an unstarted draft can switch lanes by exact revision and epoch; a launched draft cannot switch',async t=>{
-  let calls=0;
-  const run=await setup(t,{disk:true,workspaceRegistry:true,pikaEditorial:async input=>{calls++;return input.step==='write'?pikaFixtureOutput(input):{report:pikaDecision};}});
-  const draft=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'switch-draft',urls:['https://example.com/switch']});
-  const move=(lane,epoch)=>run.operations.switchDraftExecutionLane({draftId:draft.draftId,lane,expectedRevision:0,expectedRouteEpoch:epoch});
-  assert.equal(move('pika',1).routeEpoch,2);
-  assert.equal(move('legacy',1).reason,'draft_route_version_changed');
-  assert.equal(move('legacy',2).routeEpoch,3);
-  assert.equal(move('pika',3).routeEpoch,4);
-  assert.equal(run.operations.draftLifecycle(draft.draftId).job.routeEpoch,4);
-  assert.equal(await run.operations.writeChosenDrafts(),false);
-  assert.equal(await run.operations.writePikaDrafts(),true);
-  assert.equal(run.operations.draftLifecycle(draft.draftId).attempt.routeEpoch,4);
-  assert.equal(move('legacy',4).reason,'draft_route_not_quiescent');
-  assert.equal(await run.operations.writePikaDrafts(),true,'its independent review receives the same compatible routing epoch');
-  assert.equal(run.operations.draftLifecycle(draft.draftId).job.reason,'pika_review_ready');
-  assert.equal(calls,2);
-});
-
-test('two unresolved Pika adapter results hold provider capacity but release proved local writer paths',async t=>{
-  let calls=0;
-  const run=await setup(t,{disk:true,workspaceRegistry:true,pikaEditorial:async()=>{calls++;throw new Error('missing result');}});
-  const a=launchPika(run.operations,'provider-a'), b=launchPika(run.operations,'provider-b'), c=launchPika(run.operations,'provider-c');
-  assert.equal(await run.operations.writePikaDrafts(),true);
-  assert.equal(await run.operations.writePikaDrafts(),true);
-  assert.equal(run.operations.draftLifecycle(a.draftId).attempt.state,'unknown');
-  assert.equal(run.operations.draftLifecycle(b.draftId).attempt.state,'unknown');
-  assert.equal(await run.operations.writePikaDrafts(),true);
-  assert.equal(run.operations.draftLifecycle(c.draftId).job.reason,'execution_provider_capacity_unconfirmed');
-  assert.equal(calls,2);
-  assert.equal(run.storage.db.prepare("SELECT COUNT(*) AS n FROM operations_draft_jobs WHERE pika_scope IS NOT NULL").get().n,0);
-  assert.equal(run.storage.db.prepare("SELECT COUNT(*) AS n FROM department_calls").get().n,2,'blocked provider does not reserve another call');
-});
-
-test('the exclusive restarted controller recovers exact fsynced Pika results, not partial or modified candidates',async t=>{
-  for (const mode of ['write','review','modified','corrupt','stale','revoked','opted out']) await t.test(mode, async t=>{
-    const run=await setup(t,{disk:true,workspaceRegistry:true,pikaEditorial:async input=>pikaFixtureOutput(input),
-      runWriter:async(agent,directory,_prompt,_signal,_record,turn)=>{
-        nativeReceipt(agent,turn,'independent-native-after-restart');
-        await writeFile(join(directory,'final.md'),'# 受控的独立稿件');
-        return '{"title":"受控的独立稿件"}';
-      }});
-    assert.equal(run.command('ActivateCharter',{purpose:'Allow an independent legacy sibling',reportIntervalMs:60_000}).verdict,'allow');
-    assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
-    const draft=launchPika(run.operations,'real-crash-'+mode.replaceAll(' ','-'));
-    if (mode==='review'||mode==='stale') assert.equal(await run.operations.writePikaDrafts(),true);
-    const child=new Promise((resolve,reject)=>execFile(process.execPath,['--input-type=module','-e',`
-      import { existsSync, readdirSync } from 'node:fs';
-      import { join } from 'node:path';
-      import { Storage } from './dist/core/storage.js';
-      import { Governance } from './dist/core/governance.js';
-      import { Operations } from './dist/business/editorial/operations.js';
-      import { WorkspaceRegistry } from './dist/core/workspace-registry.js';
-      const [store, root, timestamp, phase] = process.argv.slice(1);
-      const storage=await Storage.open(store);
-      const baseline=new Set(existsSync(root)?readdirSync(root):[]);
-      const now=()=>{
-        if (existsSync(root) && readdirSync(root).some(dir=>!baseline.has(dir)&&existsSync(join(root,dir,'.perpetua-editorial-result.json'))))
-          process.exit(73); // fsync returned, but SQLite adoption did not commit
-        return Number(timestamp);
-      };
-      const registry=new WorkspaceRegistry(storage.db,'owner',{dataDirectory:join(root,'..','..','data'),now});
-      const operations=new Operations(storage.db,new Governance(storage,{now}),'owner',{now,workspaces:registry,
-        pikaEditorial:async input=>input.step==='write'?{title:input.title,markdown:'# '+input.title,
-          sources:[{url:input.urls[0],text:'Evidence from the controlled crash fixture.'}]}:{report:${JSON.stringify(pikaDecision)}}});
-      await operations.writePikaDrafts();
-    `,run.storagePath,join(run.root,'content','drafts'),String(run.clock.value),mode],{cwd:new URL('..',import.meta.url),timeout:10_000},
-      (error,stdout,stderr)=>error?.code===73?resolve(undefined):reject(new Error('unexpected child exit: '+error+' '+stdout+' '+stderr))));
-    await child;
-    const retained=run.storage.db.prepare('SELECT pika_scope FROM operations_draft_jobs WHERE draft_id=?').get(draft.draftId).pika_scope;
-    assert.match(retained,/pika-/);
-    assert.equal(run.operations.draftLifecycle(draft.draftId).attempt.state,'launch_committed');
-    if (mode==='modified') await writeFile(join(retained,'final.md'),'# Modified candidate is not the model reply');
-    if (mode==='corrupt') await writeFile(join(retained,'.perpetua-editorial-result.json'),'bad json');
-    if (mode==='stale') await writeFile(join(run.operations.draftLifecycle(draft.draftId).draft.directory,'final.md'),'# A later external revision');
-    if (mode==='revoked') assert.equal(run.operations.cancelDraft({draftId:draft.draftId}),true);
-    let calls=0;
-    const recovered=new Operations(run.storage.db,run.kernel,'owner',{...run.config,exclusivePikaRecovery:true,
-      pikaProjectApproved:()=>mode!=='opted out',
-      pikaEditorial:async()=>{calls++;throw new Error('must not rerun the crashed operation');}});
-    const accepted=mode==='write'||mode==='review';
-    assert.equal(await recovered.writePikaDrafts(),accepted);
-    const lifecycle=recovered.draftLifecycle(draft.draftId);
-    if (!accepted) {
-      const terminal=mode==='revoked'||mode==='opted out';
-      assert.equal(lifecycle.attempt.state,terminal?'discarded':'unknown');
-      if (mode==='stale') assert.equal(lifecycle.review,null);
-      else assert.equal(await recovered.draftArticle(draft.draftId),undefined);
-      const unsettled=run.storage.db.prepare('SELECT state,resources FROM execution_attempts WHERE operation_id=?').get(lifecycle.attempt.operationId);
-      assert.equal(unsettled.state,terminal?'stopped':'unknown');
-      if (!terminal) {
-        assert.ok(JSON.parse(unsettled.resources).some(r=>r.kind==='provider'),'unproved provider capacity stays reserved');
-        assert.ok(!JSON.parse(unsettled.resources).some(r=>r.kind==='write_path'),'local controller path is no longer busy');
-      }
-      const audit=run.storage.db.prepare('SELECT path,reason,terminal_digest FROM operations_pika_candidate_quarantine WHERE operation_id=?').get(lifecycle.attempt.operationId);
-      assert.equal(audit.path,retained);
-      assert.equal(Boolean(audit.terminal_digest),terminal);
-      assert.equal(audit.reason,terminal?'candidate_authority_withdrawn':mode==='stale'?'candidate_input_stale':'candidate_unverified');
-      assert.notEqual(lifecycle.draft.directory,retained,'an unadopted candidate cannot become the live manuscript');
-      assert.equal(run.storage.db.prepare('SELECT pika_scope FROM operations_draft_jobs WHERE draft_id=?').get(draft.draftId).pika_scope,null);
-      const legacy=recovered.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/legacy-after-crash']});
-      assert.equal(await recovered.writeChosenDrafts(),true,'an unrelated legacy draft in the same workspace can progress');
-      assert.match((await recovered.draftArticle(legacy.draftId)).text,/稿件/);
-      assert.equal(await recovered.writePikaDrafts(),false,'no blind relaunch or candidate adoption after quarantine');
-    } else {
-      assert.equal(lifecycle.attempt.state,'committed');
-      if (mode==='write') {
-        assert.match((await recovered.draftArticle(draft.draftId)).text,/real-crash-write/);
-        assert.equal(lifecycle.job.stage,'review');
-      } else {
-        assert.equal(lifecycle.review.result.report,pikaDecision);
-        assert.equal(await recovered.writePikaDrafts(),false);
-      }
-    }
-    assert.equal(calls,0);
-    assert.equal(run.storage.db.prepare("SELECT COUNT(*) AS n FROM operations_upload_attempts").get().n,0);
-  });
-});
-
 test('cancelling an upload preserves the exact operation and late callback does not mark it published',async t=>{
   for(const mode of ['unknown before cancel','callback late','decision replaced']) await t.test(mode, async t=>{
     let release, started;
@@ -3628,87 +3350,6 @@ test('cancelling an upload preserves the exact operation and late callback does 
     }
     assert.ok(!kernel.departmentReports('owner',0).some(item=>item.summary.includes('已推到公众号草稿箱')));
   });
-});
-
-test('Pika and a legacy writer cannot own overlapping write footprints',async t=>{
-  let entered, release;
-  const gate=new Promise(resolve=>{release=resolve;});
-  const started=new Promise(resolve=>{entered=resolve;});
-  let calls=0;
-  const run=await setup(t,{disk:true,workspaceRegistry:true,pikaEditorial:async input=>{ calls++; return pikaFixtureOutput(input); },
-    runWriter:async (agent,directory,_prompt,_signal,_record,turn)=>{
-      entered(); await gate;
-      nativeReceipt(agent,turn,'legacy-overlap-writer');
-      await writeFile(join(directory,'final.md'),'# Legacy fixture');
-      return '{"title":"Legacy fixture"}';
-    }});
-  assert.equal(run.command('ActivateCharter',{purpose:'Run a controlled older writer',reportIntervalMs:60_000}).verdict,'allow');
-  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
-  const legacyDraft=run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/legacy'],title:'Legacy fixture'});
-  assert.equal(legacyDraft.status,'accepted');
-  const same=launchPika(run.operations,'shared');
-  const otherDirectory=join(run.root,'other-project'); await mkdir(otherDirectory);
-  assert.equal(run.command('CreateProject',{title:'Independent publication scope',workspace:otherDirectory},'other-publication').verdict,'allow');
-  const other=run.operations.startDraftFromLinks({projectId:'other-publication',operationId:'other-pika-intake',
-    executionLane:'pika',urls:['https://example.com/disjoint'],title:'Independent fixture'});
-  assert.equal(other.status,'accepted');
-  const legacy=run.operations.writeChosenDrafts();
-  await Promise.race([started,legacy.then(()=>assert.fail('legacy writer did not start: '+JSON.stringify(run.operations.draftLifecycle(legacyDraft.draftId)?.job)))]);
-  try {
-    assert.equal(await run.operations.writePikaDrafts(),true,'the worker skips occupied scope and admits unrelated work');
-    assert.equal(calls,1);
-    assert.equal(run.operations.draftLifecycle(same.draftId).job.executionStatus,'queued');
-    assert.equal(run.operations.draftLifecycle(other.draftId).attempt.state,'committed');
-  } finally { release(); await legacy; }
-});
-
-test('Pika cannot adopt a cancelled launch or a review of a concurrently changed manuscript',async t=>{
-  for (const mode of ['cancel','change manuscript']) await t.test(mode,async t=>{
-    let entered, release;
-    const gate=new Promise(resolve=>{release=resolve;});
-    const started=new Promise(resolve=>{entered=resolve;});
-    const run=await setup(t,{disk:true,workspaceRegistry:true,pikaEditorial:async input=>{
-      if (input.step==='write') return pikaFixtureOutput(input);
-      entered(); await gate; return {report:pikaDecision};
-    }});
-    const a=launchPika(run.operations,mode.replaceAll(' ','-'));
-    await run.operations.writePikaDrafts();
-    const pending=run.operations.writePikaDrafts(); await started;
-    if (mode==='cancel') assert.ok(run.operations.cancelDraft({draftId:a.draftId,note:'End this fixture'}));
-    else await writeFile(join(run.operations.draftLifecycle(a.draftId).draft.directory,'final.md'),'A later external revision');
-    release(); await pending;
-    const state=run.operations.draftLifecycle(a.draftId);
-    assert.equal(state.attempt.state,'discarded');
-    assert.equal(state.review,null);
-    assert.equal(state.publication,null);
-    assert.equal(await run.operations.writePikaDrafts(),false);
-  });
-});
-
-test('Pika recovers only a proved pre-launch claim and uses the original operation id',async t=>{
-  const invoked=[];
-  const run=await setup(t,{disk:true,workspaceRegistry:true,pikaEditorial:async input=>{
-    invoked.push(input.operationId);return pikaFixtureOutput(input);
-  }});
-  const draft=launchPika(run.operations,'prelaunch');
-  const operation='pika-editorial:'+draft.draftId+':1:0:write';
-  // Simulate abrupt exit just after claiming, before any budget reservation or launch.
-  run.storage.db.prepare(`INSERT INTO operations_pika_attempts(owner_id,draft_id,route_epoch,revision,stage,
-    operation_id,claim_id,state,created_at) VALUES ('owner',?,1,0,'write',?,'old-claim','claimed',?)`)
-    .run(draft.draftId,operation,run.clock.value);
-  run.storage.db.prepare(`UPDATE operations_draft_jobs SET pika_claim_id='old-claim',pika_scope=?
-    WHERE owner_id='owner' AND draft_id=?`).run(join(run.root,'content','drafts','unused-candidate'),draft.draftId);
-  const storage=await Storage.open(run.storagePath); t.after(()=>storage.close());
-  const config={...run.config,workspaces:new WorkspaceRegistry(storage.db,'owner',{dataDirectory:join(run.root,'data'),now:()=>run.clock.value})};
-  const restored=new Operations(storage.db,new Governance(storage,{now:()=>run.clock.value}),'owner',config);
-  const before=restored.draftLifecycle(draft.draftId);
-  assert.equal(before.attempt.state,'not_started');
-  assert.equal(before.job.executionStatus,'queued');
-  assert.equal(before.attempt.launchCommittedAt,null);
-  assert.equal(await restored.writePikaDrafts(),true);
-  assert.deepEqual(invoked,[operation]);
-  assert.equal(restored.draftLifecycle(draft.draftId).attempt.state,'committed');
-  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM department_calls').get().n,1);
 });
 
 test('a checkpointed completed writer automatically advances only its own retained package, never replays', async t => {
@@ -3853,4 +3494,33 @@ for (const pollB of [true,false]) test('legacy prep preserves a prior review foo
   assert.equal(outcome.state,'passed');
   assert.equal(await operations.writeChosenDrafts(),true);
   assert.deepEqual(calls,['write A','review A','write B','review B'],'same operation settles A, then B proceeds without replaying A');
+});
+
+test('retired editorial endpoints are gone; archived trial jobs do not fall through to the standard writer',async t=>{
+  let writes=0;
+  const run=await setup(t,{writer:{kind:'codex',bin:'fixture'},runWriter:async()=>{writes++;throw new Error('unexpected writer');}});
+  assert.equal(run.command('ActivateCharter',{purpose:'Retired lane compatibility',reportIntervalMs:60000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const old=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'historical-probe',urls:['https://example.com/old']});
+  assert.equal(old.status,'accepted');
+  run.storage.db.prepare("UPDATE operations_draft_jobs SET execution_lane='pika' WHERE draft_id=?").run(old.draftId);
+  const control=controlServer(run.kernel,{ownerId:'owner',token:'retired-lane-fixture',operations:run.operations});
+  control.listen(0,'127.0.0.1');await once(control,'listening');t.after(()=>new Promise(resolve=>control.close(resolve)));
+  const base='http://127.0.0.1:'+control.address().port;
+  for (const path of ['/v1/operations/pika/drafts','/v1/operations/pika/lane']) {
+    const response=await fetch(base+path,{method:'POST',headers:{Authorization:'Bearer retired-lane-fixture','Content-Type':'application/json'},body:'{}'});
+    assert.equal(response.status,404);
+  }
+  assert.equal((await run.operations.writeChosenDrafts()),false);
+  assert.equal(writes,0);
+  const archived=run.operations.draftLifecycle(old.draftId);
+  assert.equal(archived.job.executionStatus,'retired');
+  assert.equal(archived.draft.status,'blocked');
+  assert.match(archived.draft.statusNote,/旧试点已停用/);
+  assert.equal(run.operations.retryDraft(old.draftId,true),false);
+  assert.equal(run.operations.reviseDraft({draftId:old.draftId,note:'do not launch'}),false);
+  assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM operations_draft_jobs').get().n,1);
+  const ordinary=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'standard-direct-intake',urls:['https://example.com/current']});
+  assert.equal(ordinary.status,'accepted');
+  assert.equal(run.operations.draftLifecycle(ordinary.draftId).job.executionLane,'legacy');
 });

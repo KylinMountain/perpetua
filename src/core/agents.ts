@@ -248,7 +248,8 @@ export type AgentRosterConfig = { bins: Partial<Record<AgentKind, string>>; defa
   engineeringRunningCap?: number };
 
 const callLimitRequest = z.strictObject({ department: z.enum(callDepartments), dailyLimit: z.number().int().min(0).max(10_000).nullable() });
-const engineeringRequest = z.strictObject({ parallelWorktrees: z.boolean().optional(), maxRunning: z.number().int().min(1).max(maxRunningLimit).optional() });
+// Build this schema at the settings boundary, after the business package has initialized.
+const engineeringRequest = () => z.strictObject({ parallelWorktrees: z.boolean().optional(), maxRunning: z.number().int().min(1).max(maxRunningLimit).optional() });
 
 export class AgentRoster {
   private readonly quotas = new Map<AgentKind, AgentQuota>();
@@ -304,7 +305,7 @@ export class AgentRoster {
   }
 
   setEngineering(raw: unknown) {
-    setEngineeringSettings(this.db, this.ownerId, engineeringRequest.parse(raw), this.now());
+    setEngineeringSettings(this.db, this.ownerId, engineeringRequest().parse(raw), this.now());
   }
 
   assign(raw: unknown) {

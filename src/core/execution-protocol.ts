@@ -204,23 +204,3 @@ export function executionCapacity(db:DatabaseSync,owner:string) {
     THEN 1 END) AS unsettledCostRefs
     FROM execution_attempts WHERE owner_id=? AND domain<>'secretary'`).get(owner);
 }
-
-/** Only for the editorial text-only adapter, which has no access to this local
- * attempt directory. Callers must be the stopped local controller or its
- * replacement under the exclusive daemon lock. The unknown provider result and
- * budget remain fenced; no other resource or route is released. */
-export function releaseEditorialControllerPath(db:DatabaseSync,owner:string,op:string,path:string,
-  proof:'controller_returned'|'exclusive_daemon_recovered',now:number) {
-  return tx(db,()=>{
-    const attempt=executionAttempt(db,owner,op);
-    if (!attempt||attempt.domain!=='editorial'||attempt.lane!=='pika'||attempt.state!=='unknown'||!isAbsolute(path))
-      return denied('execution_controller_release_denied');
-    const key=resolve(path),resources=JSON.parse(attempt.resources) as ExecutionResource[];
-    const next=resources.filter(r=>r.kind!=='write_path'||r.key!==key);
-    if (next.length===resources.length) return {status:'replayed' as const};
-    regEvidence(db,owner,op,'controller_path_released',proof+':'+hash(key),now);
-    db.prepare('UPDATE execution_attempts SET resources=?,updated_at=? WHERE owner_id=? AND operation_id=? AND state=\'unknown\'')
-      .run(JSON.stringify(next),now,owner,op);
-    return {status:'released' as const};
-  });
-}

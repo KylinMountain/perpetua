@@ -1927,6 +1927,7 @@ const migrations = [
   operationsPublicationMigration,
   uploadReconciliationMigration,
   `
+  -- Retain this numbered migration to open databases from builds that had the retired editorial trial.
   ALTER TABLE operations_draft_jobs ADD COLUMN execution_lane TEXT NOT NULL DEFAULT 'legacy' CHECK(execution_lane IN ('legacy','pika'));
   ALTER TABLE operations_draft_jobs ADD COLUMN pika_claim_id TEXT;
   ALTER TABLE operations_draft_jobs ADD COLUMN pika_scope TEXT;
