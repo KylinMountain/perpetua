@@ -9,6 +9,8 @@ import { EngineeringDelivery } from '../dist/business/engineering/index.js';
 import { IdeaExploration } from '../dist/business/lab/index.js';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { Governance } from '../dist/core/governance.js';
+import { ImChannels } from '../dist/core/im-channels.js';
+import { presentationDigest } from '../dist/core/secretary-presentations.js';
 import { scopedMessageId } from '../dist/core/pika-message-store.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Storage } from '../dist/core/storage.js';
@@ -1021,8 +1023,21 @@ test('an unknown detached side turn keeps its own exact fence but no longer bloc
   } finally { release.resolve(); }
   assert.equal(await a,true);
   secretary=context.restart();
+  exact=true;
+  let archiveFailed=false;
+  const save=context.registry.saveArtifact.bind(context.registry);
+  context.registry.saveArtifact=(input)=>{
+    if (input.operationId==='secretary-intake-message:bbb-detached:output' && !archiveFailed) {
+      archiveFailed=true;
+      assert.equal(secretary.messageReceipt('bbb-detached').replyState,'needs_reconciliation',
+        'B must be held before attempting to archive its terminal output');
+      throw Object.assign(new Error('Injected archive write failure'),{code:'EIO'});
+    }
+    return save(input);
+  };
   secretary.say('C open an independent new ticket','ccc-independent');
   assert.equal(await secretary.answerIndependent(),true);
+  assert.equal(archiveFailed,true);
   const two=context.registry.sessionForOperation('secretary-intake-message:bbb-detached');
   const three=context.registry.sessionForOperation('secretary-intake-message:ccc-independent');
   assert.notEqual(two.cwd,three.cwd);
@@ -1058,7 +1073,8 @@ test('an unknown detached side turn keeps its own exact fence but no longer bloc
   clock.value+=21_000;
   await secretary.answerIndependent();
   assert.equal(context.registry.sessionForOperation('secretary-intake-message:bbb-detached').uses[0].state,'finished');
-  assert.equal(secretary.messageReceipt('bbb-detached').replyState,'needs_reconciliation');
+  assert.equal(secretary.messageReceipt('bbb-detached').replyState,'answered');
+  assert.match(secretary.messages(1,'bbb-detached')[0].reply,/没查到这条消息对应的工单.*没有重新派单/);
   assert.equal(context.registry.sessionForOperation('secretary-intake-message:eee-detached').uses[0].state,'unknown');
   assert.equal(calls.filter(call=>call.prompt.includes('[老板说] B detach this side turn')).length,1);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_delivery WHERE owner_id=?').get('owner').n,1);
@@ -1085,4 +1101,79 @@ test('a frozen engineering intent cannot create a ticket after independent autho
   authorized=false;
   assert.equal((await delivery.dispatch(request,()=>authorized)).status,'duplicate','already accepted exact work remains observable');
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_delivery WHERE owner_id=?').get('owner').n,1);
+});
+
+
+test('a settled detached no-ticket reply reaches only the original Feishu thread once, even if exact acceptance comes later', async t => {
+  const context=await setup(t),{clock,root,calls,storage,delivery}=context;
+  await mkdir(join(root,'alpha'));
+  context.setAgent({kind:'dsh',bin:'scripted-dsh'});
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  let exact=false;
+  context.setObserve(async sid=>exact && sid==='dsh-secretary-native-2' ? {state:'completed',text:'Terminal reply with no confirmed ticket.'} : undefined);
+  context.setResponder(async(input,call)=>{
+    if (input.prompt.includes('[老板说] Hold previous Web turn')) {
+      entered.resolve();
+      await release.promise;
+    } else if (input.prompt.includes('[老板说] Detached Feishu request')) {
+      input.turn.onDshTurn({afterSeq:20,promptDigest:'b'.repeat(64)});
+      throw new Error('Provider went away before returning the result');
+    }
+    return {text:'Finished normal turn.',sessionId:call.nativeSessionId};
+  });
+  let secretary=context.secretary,bMessage,receive;
+  const sent=[], path=join(root,'isolated-feishu.json');
+  await writeFile(path,JSON.stringify({feishu:{appId:'fixture-app',appSecret:'fixture-secret',ownerOpenId:'ou_test',
+    domain:'feishu',boundAt:clock.value-1000,cursor:{messageAt:0,messageRowid:0,notice:0}}}));
+  const channels=new ImChannels(storage.db,'owner',{path,now:()=>clock.value,log:()=>{},
+    say:(text,id,images,source)=>{bMessage=id;return secretary.say(text,id,images,source);},
+    connectFeishu:async(_credentials,onMessage)=>{
+      receive=onMessage;
+      return {send:async (text,_images,thread)=>{sent.push({text,thread});},stop:async()=>{}};
+    }
+  });
+  await channels.start();t.after(()=>channels.stop());
+  assert.equal(channels.status().feishu.state,'online');
+  secretary.say('Hold previous Web turn','first-web');
+  const a=secretary.answerNext();
+  try {
+    await Promise.race([entered.promise,a.then(()=>assert.fail('A did not enter its native adapter'))]);
+    clock.value+=1_500;
+    await receive({id:'feishu-detached',userId:'ou_test',threadId:'fixture-original-thread',text:'Detached Feishu request'});
+    assert.ok(bMessage);
+    await secretary.answerIndependent();
+    await secretary.answerIndependent();
+    assert.equal(secretary.messageReceipt(bMessage).replyState,'needs_reconciliation');
+    assert.equal(await channels.deliverNext(),false);
+  } finally { release.resolve(); }
+  assert.equal(await a,true);
+  clock.value+=21_000;
+  exact=true;
+  secretary.finishHeldIntakeWithoutTicket=()=>{throw new Error('Injected crash between exact receipt and reply');};
+  await assert.rejects(secretary.answerIndependent(),/Injected crash between exact receipt and reply/);
+  assert.equal(context.registry.sessionForOperation('secretary-intake-message:'+bMessage).uses[0].state,'finished');
+  secretary=context.restart();
+  assert.equal(await secretary.answerIndependent(),true);
+  assert.equal(await channels.deliverNext(),true);
+  assert.equal(await channels.deliverNext(),false);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].thread,'fixture-original-thread');
+  assert.match(sent[0].text,/没查到这条消息对应的工单.*没有重新派单/);
+  assert.equal(secretary.messageReceipt(bMessage).replyState,'answered');
+  assert.equal(secretary.messageReceipt(bMessage).channelDeliveries[0].state,'accepted');
+
+  // Inject an exact department commit from the already-started tool request,
+  // then verify late recovery updates only the ledger/owner view, never the sent fact ID.
+  const operationId='secretary-work-'+presentationDigest([bMessage,'new-engineering-ticket']);
+  storage.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,created_at)
+    VALUES('owner',?,?,?,'started',?)`).run(operationId,bMessage,'test-digest',clock.value);
+  const late=await delivery.dispatch({projectId:'alpha',goal:'Already accepted from original request',
+    operationId,correlationId:bMessage,session:{mode:'new',tool:'dsh'},workspace:'main'});
+  assert.equal(late.status,'queued');
+  assert.equal(await secretary.answerIndependent(),true);
+  assert.equal(secretary.messageReceipt(bMessage).domainCommands[0].ticketKey,late.ticketKey);
+  assert.ok(secretary.messages(1,bMessage)[0].reply.includes(late.ticketKey));
+  assert.equal(await channels.deliverNext(),false);
+  assert.equal(sent.length,1);
+  assert.equal(calls.filter(call=>call.prompt.includes('[老板说] Detached Feishu request')).length,1);
 });
