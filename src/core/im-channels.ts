@@ -226,6 +226,7 @@ export class ImChannels {
   private binding: AbortController | undefined;
   private failures = 0;
   private retryAt = 0;
+  private admissionRetryAt = 0;
   private delivering = false;
   private unsavedCursor?: FeishuSettings['cursor'];
   private generation = 0;
@@ -286,9 +287,10 @@ export class ImChannels {
   status(): { feishu: FeishuStatus } {
     const settings = this.settings.feishu;
     if (!settings) return { feishu: { ...this.feishu } };
-    const { blocked, retrying, unknown } = this.storage.problems(this.scope(settings));
+    const { blocked, retrying, retryingAdmission, unknown } = this.storage.problems(this.scope(settings));
     const issues = [this.feishu.error, retrying && `${retrying} 条飞书消息的图片还在重试，未派活`,
-      blocked && `${blocked} 条飞书消息没能入队，请检查附件后重新发一条`,
+      retryingAdmission && `${retryingAdmission} 条飞书消息正在重试入队，已保留完整附件`,
+      blocked && `${blocked} 条飞书消息没能入队，请检查后重新发一条`,
       unknown && `${unknown} 条飞书急事投递结果不明，请在收件箱核对`].filter(Boolean).join('；');
     return { feishu: { ...this.feishu, boundAt: settings.boundAt, ...(issues ? { error: issues } : {}) } };
   }
@@ -474,7 +476,8 @@ export class ImChannels {
     const scope = this.scope(settings);
     const active = () => this.settings.feishu === settings && this.generation === generation && !this.pairing;
     const lock = scope.binding + ':' + row.eventId;
-    if (!active() || this.receiving.has(lock) || row.state === 'dispatched' || row.state === 'blocked') return false;
+    if (!active() || this.receiving.has(lock) || row.state === 'dispatched' || row.state === 'blocked'
+      || this.now() < row.nextAttemptAt || this.now() < this.admissionRetryAt) return false;
     this.receiving.add(lock);
     try {
       if (row.state === 'waiting') {
@@ -509,18 +512,27 @@ export class ImChannels {
         if (!active()) return false;
         this.storage.saveInboundBytes(scope, row.eventId, this.now(), images);
       }
-      const images = this.storage.bytes(scope, row.eventId);
-      // say() commits the exact input under a stable ID, so a crash before updating this receipt
-      // can replay the SAME bytes without creating a second job or downgrading it to text-only.
+      // say() commits the exact input under a stable ID. A thrown persistence error is not
+      // evidence of denial: the commit may even have succeeded. Retry the same ID and bytes.
       try {
+        const images = this.storage.bytes(scope, row.eventId);
         const accepted = !row.text && images.length === 0
           || Boolean(this.config.say(row.text, `feishu-${row.eventId}`, images));
+        // An explicit rejection is terminal. If this receipt cannot commit, its transaction
+        // rolls back both the state and byte deletion, making another exact admission safe.
         this.storage.finishInbound(scope, row.eventId, this.now(), accepted);
         return true;
       } catch {
-        this.storage.finishInbound(scope, row.eventId, this.now(), false);
-        this.log('error', 'secretary could not persist the complete Feishu message');
-        return true;
+        const attempts = row.state === 'ready' ? row.attempts : 0;
+        const delay = retryDelays[Math.min(attempts, retryDelays.length - 1)]!;
+        try { this.storage.deferAdmission(scope, row.eventId, this.now(), delay); }
+        catch {
+          // SQLite may still be unavailable. The already committed ready row survives; back
+          // off this instance even if we couldn't save the retry time.
+          this.admissionRetryAt = Math.max(this.admissionRetryAt, this.now() + delay);
+        }
+        this.log('warn', 'Feishu inbound receipt could not persist; staged input will be retried');
+        return false;
       }
     } finally { this.receiving.delete(lock); }
   }
@@ -614,7 +626,7 @@ ${report.summary.slice(0, 800)}
       const settings = this.settings.feishu, connection = this.connection;
       if (!settings || !connection || this.pairing) return false;
       if (await this.deliverUrgent(settings, connection)) return true;
-      const incoming = this.storage.due(this.scope(settings), this.now());
+      const incoming = this.now() < this.admissionRetryAt ? undefined : this.storage.due(this.scope(settings), this.now());
       if (incoming && await this.deliverInbound(settings, incoming, this.generation)) return true;
       if (this.now() < this.retryAt) return false;
       if (this.unsavedCursor) {

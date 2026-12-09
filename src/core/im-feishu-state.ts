@@ -4,7 +4,7 @@ import type { SecretaryImage } from './secretary-agent.js';
 
 export type FeishuAttachments = { messageId: string; fileKeys: string[] };
 export type InboundState = 'waiting' | 'ready' | 'dispatched' | 'blocked';
-export type InboundRow = { eventId: string; text: string; attachments: string | null; state: InboundState; attempts: number };
+export type InboundRow = { eventId: string; text: string; attachments: string | null; state: InboundState; attempts: number; nextAttemptAt: number };
 export type UrgentState = 'sending' | 'accepted' | 'unknown' | 'suppressed';
 type Scope = { ownerId: string; binding: string };
 
@@ -34,21 +34,21 @@ export class FeishuState {
 
   private transaction(fn: () => void) {
     this.db.exec('BEGIN IMMEDIATE');
-    try { fn(); this.db.exec('COMMIT'); } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    try { fn(); this.db.exec('COMMIT'); } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error; }
   }
 
   recordInbound(scope: Scope, eventId: string, text: string, attachments: string | null, now: number): InboundRow | undefined {
     this.db.prepare(`INSERT INTO im_feishu_inbound(owner_id,binding,event_id,text,attachments,state,next_attempt_at,updated_at)
       VALUES (?,?,?,?,?,'waiting',?,?) ON CONFLICT(owner_id,binding,event_id) DO NOTHING`)
       .run(scope.ownerId, scope.binding, eventId, text, attachments, now, now);
-    const row = this.db.prepare(`SELECT event_id AS eventId,text,attachments,state,attempts FROM im_feishu_inbound
+    const row = this.db.prepare(`SELECT event_id AS eventId,text,attachments,state,attempts,next_attempt_at AS nextAttemptAt FROM im_feishu_inbound
       WHERE owner_id=? AND binding=? AND event_id=?`).get(scope.ownerId, scope.binding, eventId) as InboundRow | undefined;
     return row?.text === text && row.attachments === attachments ? row : undefined;
   }
 
   due(scope: Scope, now: number): InboundRow | undefined {
-    return this.db.prepare(`SELECT event_id AS eventId,text,attachments,state,attempts FROM im_feishu_inbound
-      WHERE owner_id=? AND binding=? AND (state='ready' OR (state='waiting' AND next_attempt_at<=?))
+    return this.db.prepare(`SELECT event_id AS eventId,text,attachments,state,attempts,next_attempt_at AS nextAttemptAt FROM im_feishu_inbound
+      WHERE owner_id=? AND binding=? AND state IN ('waiting','ready') AND next_attempt_at<=?
       ORDER BY updated_at,event_id LIMIT 1`).get(scope.ownerId, scope.binding, now) as InboundRow | undefined;
   }
 
@@ -60,8 +60,8 @@ export class FeishuState {
 
   saveInboundBytes(scope: Scope, eventId: string, now: number, images: readonly SecretaryImage[]) {
     this.transaction(() => {
-      const held = this.db.prepare(`UPDATE im_feishu_inbound SET state='ready',updated_at=?
-        WHERE owner_id=? AND binding=? AND event_id=? AND state='waiting'`).run(now, scope.ownerId, scope.binding, eventId);
+      const held = this.db.prepare(`UPDATE im_feishu_inbound SET state='ready',attempts=0,next_attempt_at=?,updated_at=?
+        WHERE owner_id=? AND binding=? AND event_id=? AND state='waiting'`).run(now, now, scope.ownerId, scope.binding, eventId);
       if (!held.changes) return;
       const insert = this.db.prepare('INSERT INTO im_feishu_inbound_images VALUES (?,?,?,?,?,?)');
       images.forEach((image, i) => insert.run(scope.ownerId, scope.binding, eventId, i, image.mime, image.data));
@@ -75,12 +75,18 @@ export class FeishuState {
     return rows.map(row => ({ mime: row.mime, data: Buffer.from(row.data) }));
   }
 
+  deferAdmission(scope: Scope, eventId: string, now: number, delay: number) {
+    this.db.prepare(`UPDATE im_feishu_inbound SET attempts=attempts+1,next_attempt_at=?,updated_at=?
+      WHERE owner_id=? AND binding=? AND event_id=? AND state='ready'`)
+      .run(now + delay, now, scope.ownerId, scope.binding, eventId);
+  }
+
   finishInbound(scope: Scope, eventId: string, now: number, accepted: boolean) {
     this.transaction(() => {
-      this.db.prepare(`UPDATE im_feishu_inbound SET state=?,updated_at=?
+      const finished = this.db.prepare(`UPDATE im_feishu_inbound SET state=?,updated_at=?
         WHERE owner_id=? AND binding=? AND event_id=? AND state='ready'`)
         .run(accepted ? 'dispatched' : 'blocked', now, scope.ownerId, scope.binding, eventId);
-      this.db.prepare('DELETE FROM im_feishu_inbound_images WHERE owner_id=? AND binding=? AND event_id=?')
+      if (finished.changes) this.db.prepare('DELETE FROM im_feishu_inbound_images WHERE owner_id=? AND binding=? AND event_id=?')
         .run(scope.ownerId, scope.binding, eventId);
     });
   }
@@ -116,8 +122,11 @@ export class FeishuState {
       .get(scope.ownerId, scope.binding);
     const retrying = this.db.prepare(`SELECT count(*) AS n FROM im_feishu_inbound
       WHERE owner_id=? AND binding=? AND state='waiting' AND attempts>0`).get(scope.ownerId, scope.binding);
+    const retryingAdmission = this.db.prepare(`SELECT count(*) AS n FROM im_feishu_inbound
+      WHERE owner_id=? AND binding=? AND state='ready' AND attempts>0`).get(scope.ownerId, scope.binding);
     const unknown = this.db.prepare(`SELECT count(*) AS n FROM im_feishu_urgent WHERE owner_id=? AND binding=? AND state='unknown'`)
       .get(scope.ownerId, scope.binding);
-    return { blocked:Number(blocked?.n ?? 0), retrying:Number(retrying?.n ?? 0), unknown:Number(unknown?.n ?? 0) };
+    return { blocked:Number(blocked?.n ?? 0), retrying:Number(retrying?.n ?? 0),
+      retryingAdmission:Number(retryingAdmission?.n ?? 0), unknown:Number(unknown?.n ?? 0) };
   }
 }
