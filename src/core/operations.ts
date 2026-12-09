@@ -519,8 +519,11 @@ export class Operations {
     const assigned = this.team.resolveRecipient({ employeeId:input.employeeId,teamId:input.teamId,role:'reviewer',excludeEmployeeIds:[assignment.author_employee_id] });
     if (assigned.status !== 'resolved') return assigned;
     const editorial = this.editorial(input.draftId);
+    const brief = this.ownerBrief(input.draftId);
     const choice = this.choiceFor(input.draftId);
-    const topic = editorial ? { title:String(JSON.parse(editorial.material).goal),angle:'工程实践复盘',urls:[] } : choice && this.chosenTopic(choice);
+    const topic = editorial ? { title:String(JSON.parse(editorial.material).goal),angle:'工程实践复盘',urls:[] }
+      : brief ? { title:brief.title,angle:brief.angle,urls:brief.urls,...(brief.research.length ? { research:brief.research } : {}) }
+        : choice && this.chosenTopic(choice);
     if (!topic) return { status:'denied' as const,reason:'draft_source_missing' };
     let frozen:FrozenContent;
     try { frozen = await freezeContent(job.directory,job.title ?? topic.title,topic); }

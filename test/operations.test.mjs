@@ -1317,6 +1317,14 @@ test('links the Owner sends with 写这篇 become one draft without a topic roun
   assert.equal(run.operations.overview().drafts[0].directiveId, started.draftId);
   // A first draft is still reviewed before he sees it; that is the department's check, not a question to him.
   assert.deepEqual([run.operations.overview().jobs[0].stage, run.operations.overview().jobs[0].state], ['review', 'complete']);
+  const recheck = await run.operations.requestReview({ draftId: started.draftId, operationId:'explicit-review-existing-links' });
+  assert.equal(recheck.status, 'queued');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(prompts.length, 1, 'manual re-review of the frozen direct-link article must not run the writer again');
+  const frozen = run.storage.db.prepare('SELECT state, snapshot_json FROM content_reviews WHERE review_id=?').get(recheck.reviewId);
+  assert.equal(frozen.state, 'passed', 'the review must actually finish against the same frozen topic');
+  assert.deepEqual(JSON.parse(frozen.snapshot_json).topic.urls,
+    ['https://mp.weixin.qq.com/s/a', 'https://mp.weixin.qq.com/s/b', 'https://mp.weixin.qq.com/s/c']);
   // Another request starts its own draft instead of reusing this one.
   const second = run.operations.startDraftFromLinks({ projectId: 'wechat', urls: ['https://mp.weixin.qq.com/s/d'] });
   assert.notEqual(second.draftId, started.draftId);
