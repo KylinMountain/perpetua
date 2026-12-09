@@ -23,7 +23,7 @@ async function setup() {
     (owner_id,feed_sequence,kind,feed_created_at,state,title,body,created_at,updated_at) VALUES ('owner',?,?,0,?,?,?,0,0)`)
     .run(sequence, kind, state, kind === 'morning' ? '秘书早报' : '急事', `第 ${sequence} 条`);
   const make = (overrides = {}) => new ImChannels(storage.db, 'owner', {
-    path, now: () => time, log: () => undefined, connectRetryMs: [10], ...overrides,
+    path, now: () => time, log: () => undefined, connectRetryMs: [10],
     say: (text, id, images) => { said.push({ text, id, images }); return id; },
     qrSvg: async url => `<svg>${url}</svg>`,
     registerFeishu: ({ onQRCode }) => new Promise((resolve, reject) => {
@@ -40,6 +40,7 @@ async function setup() {
       connections.push(connection);
       return connection;
     },
+    ...overrides,
   });
   return { storage, folder, path, said, sent, sentImages, connections, make, message, brief,
     receive: input => receive(input), finish: result => finishRegistration(result),
@@ -438,4 +439,86 @@ test('a percent-encoded data URL is decoded as bytes', async () => {
     assert.equal(t.sentImages[0][0].mime, 'image/png');
     assert.deepEqual(t.sentImages[0][0].data, png);
   } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('Feishu archives an incoming event before image I/O and recovers attachments without redelivery after restart', async () => {
+  const t = await setup();
+  let pulls = 0, receive;
+  const settings = { feishu: { appId: 'cli_fixture', appSecret: 'fake', ownerOpenId: 'ou_owner', domain: 'feishu',
+    boundAt: 1_000, cursor: { messageAt: 0, messageRowid: 0, notice: 0, sentNotices: [] } } };
+  await writeFile(t.path, JSON.stringify(settings));
+  const descriptors = { messageId: 'om_fixture_2', fileKeys: ['img_fixture_1','img_fixture_2'] };
+  const connectFeishu = async (_credentials, callback) => {
+    receive = callback;
+    return { stop: async () => {}, send: async () => {}, fetchImages: async refs => {
+      pulls++;
+      assert.deepEqual(refs, descriptors);
+      return [secretaryImage(png), secretaryImage(png)];
+    } };
+  };
+  let channels = t.make({ connectFeishu });
+  try {
+    await channels.start();
+    const event = { id: 'evt_2', text: '按两张图做', userId: 'ou_owner', attachments: descriptors };
+    await receive({ ...event, images: async () => {
+      const row = t.storage.db.prepare("SELECT state,attachments FROM im_feishu_inbound WHERE event_id='evt_2'").get();
+      assert.equal(row.state, 'waiting');
+      assert.deepEqual(JSON.parse(row.attachments), descriptors);
+      return [secretaryImage(png)]; // The second attachment is missing; do not dispatch with just this one.
+    } });
+    assert.deepEqual(t.said, []);
+    assert.match(channels.status().feishu.error, /未派活/);
+    await channels.stop();
+    t.advance(5_001);
+    channels = t.make({ connectFeishu });
+    await channels.start();
+    assert.equal(await channels.deliverNext(), true, 'poller resumes from persisted descriptors');
+    assert.equal(pulls, 1);
+    assert.deepEqual(t.said.map(row => [row.id, row.text, row.images.length]), [['feishu-evt_2','按两张图做',2]]);
+    await receive({ ...event, images: async () => { throw new Error('accepted duplicates must not download again'); } });
+    assert.equal(t.said.length, 1);
+    assert.equal(t.storage.db.prepare('SELECT count(*) AS n FROM im_feishu_inbound_images').get().n, 0, 'temporary copies freed after acceptance');
+  } finally { await channels.stop(); t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
+});
+
+test('Feishu urgent feed bypasses a blocked secretary, and an ambiguous phone post is not replayed', async () => {
+  const t = await setup();
+  const db = t.storage.db;
+  db.prepare(`INSERT INTO projects(owner_id,id,title,workspace,steward_id,state,version,priority,created_at,updated_at)
+    VALUES ('owner','p','Fixture','/tmp/fixture','person1','active',1,1,1000,1000)`).run();
+  db.prepare(`INSERT INTO secretary_messages(owner_id,id,created_at,text,state,origin)
+    VALUES ('owner','stuck',1000,'previous turn','thinking','department')`).run();
+  const settings = { feishu: { appId: 'cli_fixture', appSecret: 'fake', ownerOpenId: 'ou_owner', domain: 'feishu',
+    boundAt: 1000, cursor: { messageAt: 0, messageRowid: 0, notice: 0, sentNotices: [], urgent: 0 } } };
+  await writeFile(t.path, JSON.stringify(settings));
+  const urgent = db.prepare(`INSERT INTO department_reports(owner_id,project_id,report_id,department,fact_key,fact_digest,received_at,body)
+    VALUES ('owner','p',?,'engineering',?,?,1000,?) RETURNING sequence`);
+  const emit = (id, summary) => {
+    const row = urgent.get(id,id,id,JSON.stringify({reportId:id,projectId:'p',kind:'blocked',department:'engineering',summary}));
+    return db.prepare(`INSERT INTO secretary_feed(owner_id,kind,created_at,body)
+      VALUES ('owner','immediate',1000,?) RETURNING sequence`).get(JSON.stringify([row.sequence])).sequence;
+  };
+  const seen = [];
+  const connectFeishu = async () => ({ stop: async () => {}, send: async text => {
+    seen.push(text);
+    if (text.includes('结果不明')) throw Error('network closed after post');
+  } });
+  let channels = t.make({ connectFeishu });
+  try {
+    await channels.start();
+    const a = emit('urgent1', '需要收到的原始事实');
+    const b = emit('urgent2', '结果不明');
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(await channels.deliverNext(), true);
+    assert.match(seen[0], /需要收到的原始事实/);
+    assert.equal(db.prepare('SELECT state FROM secretary_messages WHERE id=?').get('stuck').state, 'thinking');
+    assert.deepEqual(db.prepare('SELECT feed_sequence,state FROM im_feishu_urgent ORDER BY feed_sequence').all().map(r => [r.feed_sequence,r.state]),
+      [[a,'accepted'],[b,'unknown']]);
+    await channels.stop();
+    channels = t.make({ connectFeishu });
+    await channels.start();
+    assert.equal(await channels.deliverNext(), false);
+    assert.equal(seen.length, 2, 'neither accepted nor unknown notices are replayed across restart');
+    assert.match(channels.status().feishu.error, /投递结果不明/);
+  } finally { await channels.stop(); t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
 });
