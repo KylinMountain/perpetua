@@ -670,7 +670,9 @@ test('shared backend contention is pre-launch waiting, costs no new call, and ca
     admit:(invoke,commit,prepare)=>departmentCall(db,'owner','blocked-worker','engineering','codex',undefined,invoke,
       ()=>f.at,undefined,commit,prepare),
     invoke:async()=>{calls++;return 'completed';}});
-  await assert.rejects(send(),error=>error instanceof DepartmentUnavailable && error.reason==='execution_provider_capacity_unconfirmed');
+  // Unknown holders may still be running, so they fill the shared slots as well as the provider capacity.
+  await assert.rejects(send(),error=>error instanceof DepartmentUnavailable
+    && ['execution_slot_busy','execution_provider_capacity_unconfirmed'].includes(error.reason));
   assert.equal(calls,0);assert.equal(db.prepare('SELECT count(*) AS n FROM department_calls').get().n,0);
   assert.equal(f.registry.sessionForOperation('work-next')?.uses[0].state,'prepared');
   recordExecution(db,'owner','hold-op-1',{kind:'stopped',evidenceRef:'exact-exit-1',now:f.at});

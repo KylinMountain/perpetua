@@ -660,3 +660,23 @@ test('the local status lane replies immediately while the secretary is awaiting 
   assert.equal(await first,true);
   assert.equal(secretary.messages(30,'active-before-status')[0].reply,'Original results.');
 });
+
+test('a started batch that can no longer be rebuilt is closed visibly instead of blocking every later message',async t=>{
+  const context=await setup(t),{secretary,storage,calls,clock}=context;
+  secretary.say('Warm up the session.','warm-up');assert.equal(await secretary.answerNext(),true);
+  const sessionRef=String(storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref);
+  clock.value+=1000;
+  secretary.say('First of an old batch.','old-head');
+  secretary.say('Unrelated later message.','later');
+  // An earlier turn recorded a range whose tail message is gone, so that batch cannot be rebuilt exactly.
+  storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
+    VALUES ('owner','secretary-message:old-head..vanished',?,'digest','{}','finished',?)`).run(sessionRef,clock.value);
+  const before=calls.length;
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls.length,before,'the unrebuildable batch must not be rerun');
+  const head=storage.db.prepare("SELECT state,reply FROM secretary_messages WHERE id='old-head'").get();
+  assert.equal(head.state,'failed');assert.match(String(head.reply),/没有重跑/);
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(calls.length,before+1);
+  assert.equal(storage.db.prepare("SELECT state FROM secretary_messages WHERE id='later'").get().state,'answered');
+});

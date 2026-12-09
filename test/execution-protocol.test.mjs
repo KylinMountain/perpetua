@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { Storage } from '../dist/core/storage.js';
 import {
   beginExecution, drainExecutionRoute, executionAttempt, executionCapacity,
-  recordExecution, recoverExecutions, revokeExecution, switchExecutionLane
+  recordExecution, recoverExecutions, revokeExecution, switchExecutionLane, uncertainCapacityHoldMs
 } from '../dist/core/execution-protocol.js';
 
 async function fixture(t) {
@@ -83,10 +83,24 @@ test('unknown provider capacity is isolated from other providers and non-worker 
   finish(f.db,'provider-A','unknown','lost-receipt');
   assert.equal(start(f.db,'provider-B',{domain:'lab',provider:{key:'dsh',limit:1}}).reason,'execution_provider_capacity_unconfirmed');
   assert.equal(start(f.db,'parent-handoff',{domain:'lab',occupiesSlot:false,parallelLimit:1}).status,'committed');
-  assert.equal(start(f.db,'provider-C',{domain:'editorial',provider:{key:'codex',limit:1},parallelLimit:1}).status,'committed');
+  // The unknown attempt may still be running detached, so it keeps its running slot.
+  assert.equal(start(f.db,'provider-C',{domain:'editorial',provider:{key:'codex',limit:1},parallelLimit:1}).reason,'execution_slot_busy');
+  assert.equal(start(f.db,'provider-C',{domain:'editorial',provider:{key:'codex',limit:1},parallelLimit:2}).status,'committed');
   assert.deepEqual({...executionCapacity(f.db,'owner')},{running:1,uncertain:1,unsettledCostRefs:0});
   finish(f.db,'provider-A','stopped','verified-process-exit');
   assert.equal(start(f.db,'provider-B',{domain:'lab',taskId:'next',provider:{key:'dsh',limit:1},parallelLimit:2}).status,'committed');
+});
+
+test('an unknown attempt hands back shared capacity after the hold, but never its write scope',async t=>{
+  const f=await fixture(t), cwd=resolve(f.dir,'held');
+  assert.equal(start(f.db,'lost',{resources:[{kind:'write_path',key:cwd}],provider:{key:'dsh',limit:1}}).status,'committed');
+  finish(f.db,'lost','unknown','daemon_restart_before_terminal_receipt');
+  const later=(op,changes)=>start(f.db,op,{domain:'lab',taskId:op,now:20+uncertainCapacityHoldMs,...changes});
+  assert.equal(start(f.db,'early',{domain:'lab',taskId:'early',now:21,provider:{key:'dsh',limit:1}}).reason,'execution_provider_capacity_unconfirmed');
+  assert.equal(start(f.db,'early-slot',{domain:'lab',taskId:'early-slot',now:21,parallelLimit:1}).reason,'execution_slot_busy');
+  assert.equal(later('same-path',{resources:[{kind:'write_path',key:join(cwd,'sub')}],provider:{key:'dsh',limit:1}}).reason,'execution_resource_busy');
+  assert.equal(later('elsewhere',{resources:[{kind:'write_path',key:resolve(f.dir,'other')}],provider:{key:'dsh',limit:1},parallelLimit:1}).status,'committed');
+  assert.equal(executionAttempt(f.db,'owner','lost').state,'unknown');
 });
 
 test('cancel IO can only happen after the owner receipt transaction commits', async t=>{

@@ -1070,6 +1070,17 @@ export class SecretaryAgent {
     return result;
   }
 
+  /** A department refusal created nothing, so it must not use up the message's one slot: the secretary
+   * may correct its own arguments in the same turn. Accepted or unknown outcomes keep the slot. */
+  private reopenRejectedSlot(operationId:string,row:{state?:unknown;response?:unknown},domainRecorded:boolean) {
+    if (row.state!=='completed' || domainRecorded) return false;
+    let outcome:unknown;
+    try { outcome=JSON.parse(String(row.response)); } catch { return false; }
+    if (!outcome || typeof outcome!=='object' || (outcome as {ok?:unknown}).ok!==false) return false;
+    return Boolean(this.db.prepare(`DELETE FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=? AND state='completed'`)
+      .run(this.ownerId,operationId).changes);
+  }
+
   private recoveredWork(fact:NonNullable<ReturnType<SecretaryAgent['existingWork']>>) {
     return {ok:true,output:'已核对：原消息的研发工单 '+fact.ticketKey+' 已登记，没有另开工单。若要新增独立工单，请用新的消息交代。',...fact};
   }
@@ -1109,8 +1120,9 @@ export class SecretaryAgent {
       return {ok:false,output:'派单的来源必须是本轮收到的一条老板消息。没有登记工单。'};
     const messageId=typeof source==='string'?source:origin.id;
     const operationId=this.workSlot(messageId);
-    const matched=this.db.prepare(`SELECT state,response,request_digest FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?`)
+    let matched=this.db.prepare(`SELECT state,response,request_digest FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?`)
       .get(this.ownerId,operationId);
+    if (matched && this.reopenRejectedSlot(operationId,matched,Boolean(this.existingWork(operationId)))) matched=undefined;
     if (matched?.state==='completed') {
       const original=JSON.parse(String(matched.response)) as {ok:boolean;output:string};
       if (matched.request_digest===presentationDigest(toolIntent(args))) return original;
@@ -1208,7 +1220,8 @@ export class SecretaryAgent {
     const slot={kind,messageId,operationId};
     const row=this.db.prepare('SELECT state,response FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?')
       .get(this.ownerId,operationId);
-    if (row) return this.resumeIntake(slot,row,performed);
+    if (row && !this.reopenRejectedSlot(operationId,row,Boolean(this.recoveredIntake(kind,operationId))))
+      return this.resumeIntake(slot,row,performed);
     // Older contextual receipts used an argument-derived key and did not freeze their input.
     // Find their authoritative acceptance before interpreting any new wording.
     const legacy=this.db.prepare(`SELECT operation_id,state FROM secretary_tool_receipts WHERE owner_id=? AND message_id=?
@@ -1516,7 +1529,11 @@ export class SecretaryAgent {
           ...(text('reviewer') ? {reviewerEmployeeId:text('reviewer')} : {})}} : {})});
       if (!prepared.success) return fail('派单参数不完整或不合法；没有登记工单。');
       const ready=this.ready(project);
-      if (ready) return fail(ready);
+      if (ready) {
+        const label=(backlog ? '记给研发部（先不做）：' : '交给研发部：')+project.title+'「'+goal+'」';
+        performed.push({type:'work',projectId:project.id,goal,label,status:'denied',reason:ready});
+        return fail(ready);
+      }
       const current=this.projects().find(p=>p.id===project.id);
       if (!current||current.state!=='active'||current.stopped) return fail('项目状态已变化；没有登记工单。');
       const input={...prepared.data,expectedProjectVersion:current.version};
@@ -2205,7 +2222,15 @@ export class SecretaryAgent {
         const lastId = started.operation_id.slice(ranged.length);
         const tail = this.db.prepare(`SELECT rowid,id FROM secretary_messages WHERE owner_id=? AND id=? AND origin=? AND state='thinking'`)
           .get(this.ownerId,lastId,first.origin) as {rowid:number;id:string}|undefined;
-        if (!tail || tail.rowid<=first.rowid || this.messageScopeKey(tail.id)!==scope) return false;
+        if (!tail || tail.rowid<=first.rowid || this.messageScopeKey(tail.id)!==scope) {
+          // The started batch cannot be rebuilt exactly. Do not rerun it, and do not leave the head
+          // waiting forever in front of every later message: close what that turn may have covered.
+          this.db.prepare(`UPDATE secretary_messages SET state='failed',reply=?,answered_at=?
+            WHERE owner_id=? AND origin=? AND state='thinking' AND rowid BETWEEN ? AND ?`)
+            .run('这一轮之前已经开始处理，但原来的消息批次无法完整还原。为避免重复操作没有重跑，请在原会话核对后再交代。',
+              this.now(),this.ownerId,first.origin,first.rowid,tail && tail.rowid>first.rowid ? tail.rowid : first.rowid);
+          return true;
+        }
         batch = (this.db.prepare(`SELECT rowid,id,text,origin,presented FROM secretary_messages
           WHERE owner_id=? AND origin=? AND state='thinking' AND rowid BETWEEN ? AND ?
           AND NOT EXISTS(SELECT 1 FROM pika_explicit_work q WHERE q.owner_id=secretary_messages.owner_id AND q.message_id=secretary_messages.id) ORDER BY rowid`)

@@ -1716,3 +1716,27 @@ for (const moveVersion of [false,true]) test('frozen editorial intake before acc
     assert.deepEqual(JSON.parse(draft.urls),['https://a.example/1']);
   }
 });
+
+test('a department refusal does not use up the message slot, so the secretary can correct itself in the same turn', async t => {
+  const {storage,workspace,secretary,replies,delivery}=await setup(t);
+  const repo=join(workspace,'refused-work-fixture'),run=promisify(execFile);
+  await mkdir(repo);
+  await run('git',['init','-b','main',repo]);
+  await run('git',['-C',repo,'-c','user.email=fixture@example.test','-c','user.name=Fixture','commit','--allow-empty','-m','fixture']);
+  storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(repo);
+  secretary.say('修一下登录','refused-then-fixed');
+  replies.push(async tool => {
+    const refused=await tool('work','alpha','--goal','修登录','--new','--employee','no-such-engineer');
+    assert.equal(refused.code,1,refused.out);
+    const fixed=await tool('work','alpha','--goal','修登录','--new');
+    assert.equal(fixed.code,0,fixed.out);
+    const again=await tool('work','alpha','--goal','再开一张','--new');
+    assert.doesNotMatch(again.out,/研发部接了/);
+    return [refused.out,fixed.out,again.out].join('\n');
+  });
+  assert.equal(await secretary.answerNext(),true);
+  assert.deepEqual(delivery.overview('alpha').map(job=>job.goal),['修登录']);
+  const commands=secretary.messageReceipt('refused-then-fixed').domainCommands;
+  assert.equal(commands.length,1);
+  assert.equal(commands[0].commandAccepted,1);
+});
