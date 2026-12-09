@@ -10,6 +10,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSyn
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from './domain.js';
@@ -209,6 +210,12 @@ function reviewReport(saved: string) {
 }
 
 const writerImagePreviewRule = '原始配图有需要时可以逐张看。自己生成的整页或长图预览只保存到 shots/，不要作为图片读回会话；用文本、画面尺寸和排版结构核对。确实还要目视检查时，只读一张缩略图或局部裁图，不要反复读同一张图。';
+const writerHtmlInspectionRule = [
+  '检查 final.wx.html 时，不要用 head、cat、read 或 grep 把原始 HTML 或属性值回显到工具结果。内嵌图片（data URL）会被截断；不要输出其中任何片段。',
+  '从本篇工作目录运行 Perpetua 的本地布局检查器。下行第一项是要运行的 Node，第二项是脚本；请按当前 shell 的规则分别引用路径，不要再传文件名：',
+  JSON.stringify(process.execPath) + ' ' + JSON.stringify(fileURLToPath(new URL('../inspect-wechat-layout.js', import.meta.url))),
+  '它只输出有长度上限的结构统计（标题、图片、表格、内嵌图引用数）或错误状态，不会改动稿件。若无法运行，只返回你能核对的结构统计，不要回显 HTML 作为备用。',
+].join('\n');
 
 export function writerPrompt(topic: { title: string; angle: string; urls: string[]; research?: string[] }, skill?: string) {
   const research = topic.research ?? [];
@@ -229,6 +236,7 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 - 老板指定篇幅时按其要求写。平常依照写作 skill 取舍材料，复杂选题写到约 3000 字也合适。证据讲完即可收笔。
 - 写到 final.md 定稿，核对正文长度，并按 skill 的说明生成 final.wx.html。
 - ${writerImagePreviewRule}
+- ${writerHtmlInspectionRule}
 - 不要发布，不要推送到公众号，不要修改当前目录以外的文件。
 - 读不到的信源如实写明，不得编造事实。
 - 最后只输出一个 JSON 对象：{"title":"文章标题"}`;
@@ -1967,7 +1975,7 @@ export class Operations {
           });
           prompt = '你是内容运营员工' + editor.name + '。工作指令：' + editor.instructions + '\n冻结员工快照：' + JSON.stringify(editor) +
             '\n请依据 sources/engineering.json 中的研发交付、测试和评审记录写一篇工程复盘。保留来源快照，' +
-            '未记录的设计取舍标为待作者补充。只在当前目录生成 final.md，可附 final.wx.html。不要发布。最后以 JSON 返回 title。\n' + writerImagePreviewRule;
+            '未记录的设计取舍标为待作者补充。只在当前目录生成 final.md，可附 final.wx.html。不要发布。最后以 JSON 返回 title。\n' + writerImagePreviewRule + '\n' + writerHtmlInspectionRule;
         }
         const previous = job.revision ? this.db.prepare(`SELECT result_json FROM content_reviews WHERE owner_id=? AND draft_id=?
           AND state IN ('passed','rejected') AND result_json IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id) : undefined;
