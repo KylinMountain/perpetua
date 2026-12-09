@@ -2857,6 +2857,15 @@ export class Operations {
       // Recovering work re-enters the exact operation even when output is missing or malformed.
       // Only an explicit retry may replace rejected output with a new invocation.
       if (job.reason !== 'explicit_review_retry') return true;
+      // The owner may start a genuinely new review after this DSH result was adjudicated
+      // and rejected. Do not turn a crash with no verdict into a second invocation.
+      if (session.backend === 'dsh' && old.state === 'unknown' && old.result_json != null) {
+        try {
+          const prior = JSON.parse(String(old.result_json));
+          if (['project_changed_during_review','draft_changed_during_review','late_review_read_only_unverified',
+            'invalid_review_evidence','review_incomplete'].includes(prior?.reason)) return false;
+        } catch { /* An unrecognized record does not authorize replacing the original execution. */ }
+      }
       if (!use.receipt.outputRef) return false;
       const saved = this.config.workspaces!.readArtifact(use.receipt.outputRef);
       return saved.status === 'read' && saved.encoding === 'utf8'

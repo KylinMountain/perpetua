@@ -3014,10 +3014,11 @@ for (const complete of [true, false]) {
 }
 
 test('a DSH review that changes anything in the project folder does not count', async t => {
-  let stray = true;
+  let stray = true, reviewerCalls = 0;
   const { operations, storage, command, choose } = await setup(t, { workspaceRegistry: true,
     reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
     runReviewer: async (_agent, prompt, _signal, _record, turn) => {
+      reviewerCalls++;
       if (stray) { stray = false; await writeFile(join(turn.cwd, 'stray-note.md'), 'written by a review'); }
       return reviewResult(reviewPackage(prompt));
     },
@@ -3036,6 +3037,8 @@ test('a DSH review that changes anything in the project folder does not count', 
   await operations.writeChosenDrafts();
   assert.equal(reviews().at(-1).state, 'passed', 'a review that changes nothing counts');
   assert.equal(operations.overview().drafts[0].status, 'in_review');
+  assert.equal(reviews().length,2,'an explicit retry creates a new review after a recorded rejection');
+  assert.equal(reviewerCalls,2,'the rejected native report was not re-interpreted as valid');
 });
 
 test('a retry after an interrupted finalization reuses the saved writer result from the project-folder session', async t => {
