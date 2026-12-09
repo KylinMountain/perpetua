@@ -894,6 +894,12 @@ export class SecretaryAgent {
         if (receipt.reason==='process_stop_reconciled') throw new SecretaryReplyLost();
         return undefined;
       }
+      if (receipt.reason==='process_stop_reconciled' && this.toolMessage?.origin==='owner') {
+        // The original late answer stays in history. If tools committed work, acknowledge the
+        // durable facts, not an older model narrative about jobs that may already have moved on.
+        const facts=this.stoppedReply(operationId,this.toolMessage.texts.map(text=>({text,origin:'owner'})),false);
+        if (facts) return facts;
+      }
       if (receipt.outputRef) {
         const output=registry.readArtifact(receipt.outputRef);
         if (output.status!=='read' || output.encoding!=='utf8') throw new Error('已完成秘书答复的材料暂不可读取，请核对原会话');
@@ -2302,7 +2308,7 @@ export class SecretaryAgent {
       WHERE owner_id=? AND id=? AND state='thinking'`).run(reply, this.now(), this.ownerId, newMessageId);
   }
 
-  private stoppedReply(operationId: string, batch: readonly { text: string; origin: string }[]) {
+  private stoppedReply(operationId: string, batch: readonly { text: string; origin: string }[], withUnknown=true) {
     if (batch[0]?.origin !== 'owner') return '这次部门汇报没能生成完整答复，没有自动重跑。';
     // The recovered roster is authoritative. A durable domain decision and the matching tool operation
     // can both survive loss of the assistant reply (and even loss of the tool's response).
@@ -2382,6 +2388,7 @@ export class SecretaryAgent {
         : !ambiguous.size && confirmed.length+rejectedWithoutEffect<receipts.length ? '另有操作的结果未确认。' : '')+unspecified;
       return '已核实：'+confirmed.slice(0,8).join('；')+extra+'。'+uncertainty+'这轮没有重跑。';
     }
+    if (!withUnknown) return '';
     const what=refs.length ? refs.join('、')+' 的操作' : batch.length>1 ? `你刚才那 ${batch.length} 条消息` : '你刚才这条消息';
     return what+'，结果未能确认。这轮没有重跑，以免重复办事。';
   }

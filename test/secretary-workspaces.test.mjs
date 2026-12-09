@@ -949,3 +949,32 @@ test('unbound legacy and rebound candidates are held visibly, never failed or re
   assert.equal(secretary.messageReceipt(other).replyState,'answered');
   assert.equal(calls.length,2);
 });
+
+test('recovered secretary turns acknowledge committed work instead of forwarding stale agent claims', async t => {
+  const context=await setup(t),{secretary,lab,registry,calls}=context;
+  context.setAgent({kind:'dsh',bin:'fixture-dsh'});
+  const idea=lab.capture('owner',{ideaId:'settled-idea',text:'A fixture idea',messageId:'original-capture'});
+  const notice='旧回复错误地说这件事还没开始，顺便保证直接发布。';
+  const messageId='lost-reply-after-domain-commit', operationId='secretary-message:'+messageId;
+  secretary.say('请关闭这个想法 settled-idea',messageId);
+  context.setResponder(async ({workspace,turn})=>{
+    turn.onDshTurn({afterSeq:4,promptDigest:'a'.repeat(64)});
+    await promisify(execFile)(join(workspace,'perpetua'),['idea-decide','settled-idea','--spec',
+      JSON.stringify({expectedVersion:idea.version,action:'discard',reason:'Owner requested it.'})],
+    {cwd:workspace,encoding:'utf8'});
+    throw new Error('fixture Desktop wait did not match the frame');
+  });
+  assert.equal(await secretary.answerNext(),false);
+  assert.equal(lab.detail('owner','settled-idea').state,'discarded');
+  assert.equal(registry.sessionForOperation(operationId).uses.find(u=>u.operationId===operationId).state,'unknown');
+  context.setObserve(async()=>({state:'completed',text:notice}));
+  const restarted=context.restart();
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(calls.length,1);
+  const message=restarted.messages(1,messageId)[0];
+  assert.equal(message.state,'answered');
+  assert.match(message.reply,/已核实.*已关闭/);
+  assert.doesNotMatch(message.reply,/直接发布/);
+  const recovered=context.registry.sessionForOperation(operationId).uses.find(u=>u.operationId===operationId);
+  assert.equal(context.registry.readArtifact(recovered.receipt.outputRef).content,notice);
+});
