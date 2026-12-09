@@ -1922,6 +1922,22 @@ const migrations = [
   cancelledPublicationDecisionsMigration,
   operationsPublicationMigration,
   uploadReconciliationMigration,
+  `
+  ALTER TABLE operations_draft_jobs ADD COLUMN execution_lane TEXT NOT NULL DEFAULT 'legacy' CHECK(execution_lane IN ('legacy','pika'));
+  ALTER TABLE operations_draft_jobs ADD COLUMN pika_claim_id TEXT;
+  ALTER TABLE operations_draft_jobs ADD COLUMN pika_scope TEXT;
+  ALTER TABLE operations_draft_jobs ADD COLUMN route_epoch INTEGER NOT NULL DEFAULT 1 CHECK(route_epoch > 0);
+  CREATE TABLE operations_pika_attempts (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL, route_epoch INTEGER NOT NULL, revision INTEGER NOT NULL,
+    stage TEXT NOT NULL CHECK(stage IN ('write','review')), operation_id TEXT NOT NULL, claim_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('claimed','not_started','launch_committed','unknown','committed','discarded')),
+    input_digest TEXT, output_digest TEXT, budget_call_id TEXT, created_at INTEGER NOT NULL,
+    launched_at INTEGER, finished_at INTEGER,
+    PRIMARY KEY(owner_id,operation_id),
+    FOREIGN KEY(owner_id,draft_id) REFERENCES operations_draft_jobs(owner_id,draft_id)
+  ) STRICT;
+  CREATE INDEX operations_draft_jobs_lane ON operations_draft_jobs(owner_id,execution_lane,state,updated_at);
+  `,
 ];
 
 export class Storage {

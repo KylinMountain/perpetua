@@ -385,6 +385,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       { id: 'scheduled-topics', step: signal => operations.runDueRounds(signal) },
       { id: 'requested-topics', step: signal => operations.runRequestedRounds(signal) },
       { id: 'draft-writing', step: signal => operations.writeChosenDrafts(signal) },
+      { id: 'pika-editorial-1', step: signal => operations.writePikaDrafts(signal) },
+      { id: 'pika-editorial-2', step: signal => operations.writePikaDrafts(signal) },
       { id: 'draft-upload', step: signal => operations.publishApproved(signal) },
       { id: 'article-followup', step: signal => operations.followup.due(statsReader, signal) },
       ...Array.from({ length: maxRunningLimit }, (_, slot): RuntimeObserver => ({

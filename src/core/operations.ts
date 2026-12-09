@@ -3,13 +3,13 @@ import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { TicketIndex } from './tickets.js';
 import { ArticleFollowup } from './article-followup.js';
 import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
-import { acquireDepartmentQuota, departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
+import { acquireDepartmentQuota, departmentCall, isDepartmentUnavailable, nextDepartmentDay, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, hasSameEditorialContent, parseContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -71,7 +71,17 @@ const reviewBaselineKind = 'dsh-review-workspace-before';
 const writerImageRejected = 'DSH 图片输入被拒，本轮已结束。已有文件保留，核对完整成稿后可交独立审稿；不会自动重写。';
 const reviewerImageRejected = 'DSH 审稿图片输入被拒，本轮已结束；稿件已保留，不会自动重跑或上传。';
 export const selfCheckedDraft = '运营部自己核对了上一轮：有原生会话的 DSH 已确认空闲；其他回合按执行时限判断。';
-export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
+/** Trusted host integration: only bounded text values cross this interface. No CLI/native
+ * session adapter may be plugged in here. No project path, shell, tools, layout or write grants. */
+export type PikaEditorialRequest = Readonly<{
+  operationId: string; step: 'write'|'review'; revision: number; title: string; angle: string;
+  urls: readonly string[]; note?: string; markdown?: string; sources?: readonly string[]; review?: string;
+}>;
+export type PikaEditorialRunner = (input: PikaEditorialRequest, signal: AbortSignal) => Promise<unknown>;
+const pikaWriteResult = z.strictObject({ title:z.string().trim().min(1).max(160), markdown:z.string().trim().min(1).max(96_000),
+  sources:z.array(z.strictObject({ url:z.string().url().max(2048), text:z.string().trim().min(1).max(12_000) })).min(1).max(20) });
+const pikaReviewResult = z.strictObject({ report:z.string().trim().min(1).max(32_000) });
+export type OperationsConfig = { pikaEditorial?: PikaEditorialRunner; checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
   runAgent?: AgentRun; runWriter?: WriterRun; runReviewer?: AgentRun; runPublish?: PublishRun;
   defaultWriterRuntime?: () => WriterAgent['kind']; workspaces?: WorkspaceRegistry;
   /** Asks DSH whether a session still works on a turn; undefined when it cannot tell. Injected in tests. */
@@ -258,8 +268,14 @@ type DraftAssignment = { author_employee_id:string; reviewer_employee_id:string;
   team_id:string|null; cancellation_state:string; cancel_requested_at:number|null; exit_confirmed:number };
 export const contentReviewRequestInput = z.strictObject({ draftId:id,employeeId:id.optional(),teamId:id.optional(),
   expectedPackageDigest:z.string().regex(/^[a-f0-9]{64}$/).optional(),operationId:id.optional() });
+type DraftLane = 'legacy' | 'pika';
+const editorialParallelLimit = 2;
+const pikaInterrupted = '试点原执行结果未核实；保留现稿和工作区，不会自动重跑。';
+type EditorialClaim = { draftId: string; scope: string; lane: DraftLane; revision: number; token?: string };
+type PikaClaim = EditorialClaim & { token: string; operationId: string; routeEpoch: number };
 type DraftJob = { draft_id: string; stage: 'write' | 'review'; state: string; retry_at: number | null; reason: string | null;
-  revision: number; title: string | null; directory: string; originalDirectory?: string; project_id: string; owner_note?: string | null };
+  revision: number; title: string | null; directory: string; originalDirectory?: string; project_id: string; owner_note?: string | null;
+  execution_lane: DraftLane; pika_claim_id: string | null; pika_scope: string | null; route_epoch:number };
 
 const uploadUnknownDetails = ['upload_outcome_unknown', 'cancelled_upload_outcome_unknown'];
 const uploadReconciliationInput = z.strictObject({
@@ -286,6 +302,7 @@ export class Operations {
   private retryReceiptReportAt = 0;
   private draftBusy = false;
   private activeDrafts = new Map<string,AbortController>();
+  private editorialClaims = new Map<string, EditorialClaim>();
   readonly team:EmployeeTeam;
 
   constructor(private readonly db: DatabaseSync, private readonly governance: Governance, private readonly ownerId: string,
@@ -305,7 +322,10 @@ export class Operations {
           .run(reportId,this.ownerId,actionId);
       } };
     });
-    const incomplete = db.prepare("SELECT * FROM operations_drafts WHERE owner_id=? AND state='writing'").all(ownerId);
+    this.recoverPikaClaimsAfterRestart();
+    const incomplete = db.prepare(`SELECT d.* FROM operations_drafts d LEFT JOIN operations_draft_jobs j
+      ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id WHERE d.owner_id=? AND d.state='writing'
+      AND coalesce(j.execution_lane,'legacy')='legacy'`).all(ownerId);
     for (const row of incomplete) {
       const job = this.job(String(row.directive_id));
       if (job?.stage === 'write' && this.hasSavedDraftImageRejection(job)) {
@@ -325,7 +345,7 @@ export class Operations {
     // Review invocations cannot publish or modify the frozen snapshot. Re-entering here only reconciles saved evidence;
     // an interrupted/unknown reviewer requires an explicit retry, never a second writer invocation.
     db.prepare(`UPDATE operations_draft_jobs SET state='pending',reason='review_finalization',updated_at=?
-      WHERE owner_id=? AND stage='review' AND state='running' AND (SELECT state FROM content_reviews r
+      WHERE owner_id=? AND execution_lane='legacy' AND stage='review' AND state='running' AND (SELECT state FROM content_reviews r
       WHERE r.owner_id=operations_draft_jobs.owner_id AND r.draft_id=operations_draft_jobs.draft_id
       ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) IN ('passed','rejected')`).run(this.now(), ownerId);
     // A review only reads the frozen draft, so one cut short by a restart starts again by itself. The verdict the
@@ -630,6 +650,7 @@ export class Operations {
         : { status:'denied' as const,reason:'operation_payload_conflict' };
     }
     const job = this.job(input.draftId);
+    if (job?.execution_lane === 'pika') return { status:'denied' as const, reason:'pika_explicit_review_not_supported' };
     if (this.config.workspaces?.sessions({ taskRef: 'draft:' + input.draftId }).some(session => session.state === 'busy' || session.state === 'unknown'))
       return { status: 'denied' as const, reason: 'draft_execution_requires_reconciliation' };
     if (!job || this.isPublicDraft(input.draftId) || this.uploadNeedsReconciliation(input.draftId)
@@ -824,7 +845,7 @@ export class Operations {
     const waitEnded = 'DSH Desktop turn did not finish; its outcome needs checking';
     const rows = this.db.prepare(`SELECT r.draft_id FROM content_reviews r JOIN operations_draft_jobs j
       ON j.owner_id=r.owner_id AND j.draft_id=r.draft_id
-      WHERE r.owner_id=? AND r.agent='dsh' AND r.state='unknown' AND json_valid(r.result_json)
+      WHERE r.owner_id=? AND j.execution_lane='legacy' AND r.agent='dsh' AND r.state='unknown' AND json_valid(r.result_json)
       AND json_extract(r.result_json,'$.reason')='review_failed'
       AND json_extract(r.result_json,'$.detail')=?
       AND j.stage='review' AND j.state IN ('blocked','pending','complete')
@@ -926,7 +947,7 @@ export class Operations {
     const rows = this.db.prepare(`SELECT d.directive_id,r.review_id,r.package_digest,r.snapshot_json,r.result_json FROM operations_drafts d
       JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
       JOIN content_reviews r ON r.owner_id=d.owner_id AND r.draft_id=d.directive_id
-      WHERE d.owner_id=? AND d.state='failed' AND d.detail='image_unscreenable'
+      WHERE d.owner_id=? AND j.execution_lane='legacy' AND d.state='failed' AND d.detail='image_unscreenable'
       AND j.stage='review' AND j.state='complete' AND j.reason='late_review_recovered'
       AND r.state='passed' AND r.rowid=(SELECT prior.rowid FROM content_reviews prior WHERE prior.owner_id=r.owner_id
         AND prior.draft_id=r.draft_id ORDER BY prior.created_at DESC,prior.rowid DESC LIMIT 1)`).all(this.ownerId);
@@ -966,7 +987,7 @@ export class Operations {
     const drafts = new Set(this.db.prepare(`SELECT d.directive_id AS id FROM operations_drafts d
       LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
       LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
-      WHERE d.owner_id=? AND coalesce(a.cancellation_state,'none')='none' AND (d.state='failed' OR j.state='blocked')`)
+      WHERE d.owner_id=? AND coalesce(j.execution_lane,'legacy')='legacy' AND coalesce(a.cancellation_state,'none')='none' AND (d.state='failed' OR j.state='blocked')`)
       .all(this.ownerId).map(row => String(row.id)));
     for (const id of this.draftChecks.keys()) {
       if (!drafts.has(id)) this.draftChecks.delete(id);
@@ -995,6 +1016,7 @@ export class Operations {
   }
 
   async retryDraftAfterCheck(directiveId: string, checked = false) {
+    if (this.job(directiveId)?.execution_lane === 'pika') return { ok:false, why:pikaInterrupted };
     // Manually confirming that a worker stopped doesn't establish the end reason for a checkpointed DSH turn.
     // Inspect it first and never schedule a rewrite from an unavailable or unassociated observation.
     const registry = this.config.workspaces;
@@ -1009,7 +1031,8 @@ export class Operations {
    * initiator is separate: the owner may request recovery without claiming to have checked the exit. */
   retryDraft(directiveId: string, checked = false, evidence = '老板核对了稿件目录，确认写稿已经结束。',
     initiator: 'owner' | 'department' = 'owner') {
-    if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || this.isPublicDraft(directiveId)
+    if (this.job(directiveId)?.execution_lane === 'pika'
+      || (this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' || this.isPublicDraft(directiveId)
       || this.uploadNeedsReconciliation(directiveId) || !this.currentMaterial(directiveId)) return false;
     const registry = this.config.workspaces;
     const sessions = registry?.sessions({ taskRef: 'draft:' + directiveId }) ?? [];
@@ -1347,7 +1370,7 @@ export class Operations {
   /** Links and research tickets become one draft, with no intermediate topic round. A secretary request carries
    * its stable operation ID so a crash after committing the draft can recover the exact same response. */
   startDraftFromLinks(raw: unknown) {
-    const input = z.strictObject({ projectId: id, operationId: id.optional(),
+    const input = z.strictObject({ projectId: id, operationId: id.optional(), executionLane: z.literal('pika').optional(),
       urls: z.array(z.string().url().max(2048).refine(url => /^https?:/.test(url))).max(20).default([]),
       research: z.array(z.string().trim().regex(/^[A-Z][A-Z0-9]*-\d+$/)).max(20).default([]),
       title: z.string().trim().min(1).max(160).optional(),
@@ -1356,8 +1379,13 @@ export class Operations {
       .refine(input => input.urls.length || input.research.length, 'urls or research required').parse(raw);
     const research = [...new Set(input.research)];
     const urls = [...new Set(input.urls)];
+    const pika = input.executionLane === 'pika';
+    if (pika && (!input.operationId || !urls.length || research.length))
+      return { status: 'denied' as const, reason: 'pika_requires_direct_links_and_operation_id', tickets:undefined };
+    const tickets = new TicketIndex(this.db, this.ownerId, () => this.now());
+    const pilotReceipt = (draftId: string) => pika ? { executionLane:'pika' as const, ticketKey:tickets.forRecord('draft',draftId)?.key } : {};
     const digest = contentDigest({ projectId: input.projectId, urls, research,
-      title: input.title ?? null, angle: input.angle ?? null, note: input.note ?? null });
+      title: input.title ?? null, angle: input.angle ?? null, note: input.note ?? null, ...(pika ? { executionLane:'pika' } : {}) });
 
     return this.governance.departmentTransaction(() => {
       if (input.operationId) {
@@ -1366,10 +1394,12 @@ export class Operations {
           WHERE b.owner_id=? AND b.operation_id=?`).get(this.ownerId, input.operationId) as
           { draft_id: string; title: string; request_digest: string; report_id: string } | undefined;
         if (prior) return prior.request_digest === digest
-          ? { status: 'accepted' as const, draftId: prior.draft_id, title: prior.title, links: urls.length, research, reportId: prior.report_id }
+          ? { status: 'accepted' as const, draftId: prior.draft_id, title: prior.title, links: urls.length, research, reportId: prior.report_id, ...pilotReceipt(prior.draft_id) }
           : { status: 'denied' as const, reason: 'operation_payload_conflict' };
       }
       if (!this.projectEligible(input.projectId)) return { status: 'denied' as const, reason: 'project_not_available' };
+      if (pika && !this.config.pikaEditorial) return { status:'denied' as const, reason:'pika_isolation_unavailable', tickets:undefined };
+      if (pika && !this.pikaProjectScope(input.projectId)) return { status: 'denied' as const, reason: 'pika_workspace_unavailable', tickets:undefined };
       const unknown = research.filter(key => !this.db.prepare("SELECT 1 FROM tickets WHERE owner_id=? AND key=? AND record_kind='exploration'")
         .get(this.ownerId, key));
       if (unknown.length) return { status: 'denied' as const, reason: 'research_ticket_not_found', tickets: unknown };
@@ -1394,9 +1424,10 @@ export class Operations {
       this.db.prepare(`INSERT INTO operations_drafts(owner_id,project_id,directive_id,report_id,option_id,state,directory,started_at,finished_at,detail)
         VALUES (?,?,?,?,'owner','failed',?,?,NULL,'pending')`)
         .run(this.ownerId, input.projectId, draftId, recorded.reportId, directory, this.now());
-      this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at) VALUES (?,?,'write','pending',?)`)
-        .run(this.ownerId, draftId, this.now());
-      return { status: 'accepted' as const, draftId, title, links: urls.length, research, reportId: recorded.reportId };
+      this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at,execution_lane) VALUES (?,?,'write','pending',?,?)`)
+        .run(this.ownerId, draftId, this.now(), pika ? 'pika' : 'legacy');
+      if (pika) tickets.open({ projectId:input.projectId, department:'operations', title, recordKind:'draft', recordId:draftId });
+      return { status: 'accepted' as const, draftId, title, links: urls.length, research, reportId: recorded.reportId, ...pilotReceipt(draftId) };
     });
   }
 
@@ -1566,13 +1597,14 @@ export class Operations {
 
   /** Authoritative state of one owned draft, even if it has no manuscript or fell off the dashboard. */
   draftLifecycle(draftId: string) {
+    draftId = new TicketIndex(this.db,this.ownerId).recordId('draft',draftId);
     const draft = this.queryDrafts(1, draftId)[0];
     if (!draft) return;
     const unknownUpload = this.unknownUpload(draftId);
     const previousUploadCheck = this.db.prepare(`SELECT report_id AS reportId,outcome,recorded_at AS recordedAt
       FROM operations_upload_reconciliations WHERE owner_id=? AND draft_id=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
-    const job = this.db.prepare(`SELECT j.stage,j.state,j.reason,j.title,j.revision,
-        a.cancellation_state AS cancellationState,a.author_employee_id AS leadEmployeeId,
+    const job = this.db.prepare(`SELECT j.stage,j.state,j.reason,j.title,j.revision,j.execution_lane AS executionLane,
+        j.pika_claim_id IS NOT NULL AS pikaClaimed,a.cancellation_state AS cancellationState,a.author_employee_id AS leadEmployeeId,
         CASE WHEN j.stage='write' THEN a.writer_runtime ELSE
           (SELECT r.agent FROM content_reviews r WHERE r.owner_id=j.owner_id AND r.draft_id=j.draft_id
             AND r.state IN ('running','passed','rejected') ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) END AS actualRuntime
@@ -1583,7 +1615,15 @@ export class Operations {
         reviewer_employee_id AS reviewerEmployeeId,result_json
       FROM content_reviews WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
     const { result_json, ...reviewSummary } = review ?? {};
-    return { draft, job: job ? { ...job, ticketKey: draft.ticketKey } : null,
+    const { pikaClaimed, ...jobView } = job ?? {};
+    const executionStatus = job?.executionLane !== 'pika' ? undefined
+      : this.editorialClaims.has(draftId) ? (job.state === 'running' ? 'executing' : 'claimed')
+      : pikaClaimed ? 'outcome_unconfirmed' : job.state === 'pending' ? 'queued' : job.state;
+    const attempt = job?.executionLane === 'pika' ? this.db.prepare(`SELECT operation_id AS operationId,
+      route_epoch AS routeEpoch, revision, stage, state, created_at AS claimedAt, launched_at AS launchCommittedAt,
+      finished_at AS finishedAt, input_digest AS inputDigest, output_digest AS outputDigest FROM operations_pika_attempts
+      WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId) : undefined;
+    return { draft, ...(attempt ? { attempt } : {}), job: job ? { ...jobView, ...(executionStatus ? { executionStatus } : {}), ticketKey: draft.ticketKey } : null,
       publication: publication ? this.draftPublicationView(draftId, publication) : null,
       ...(unknownUpload ? { pendingUploadCheck: { reportId:unknownUpload.reportId,host:unknownUpload.host,
         accountId:unknownUpload.priorAccountId, mediaId:unknownUpload.priorMediaId, attempt:this.uploadAttempt(draftId,unknownUpload) } } : {}),
@@ -1686,7 +1726,7 @@ export class Operations {
       JOIN project_directives x ON x.owner_id=p.owner_id AND x.kind='choose' AND x.source_report_id=p.report_id
       JOIN projects project ON project.owner_id=p.owner_id AND project.id=p.project_id
       LEFT JOIN project_department dept ON dept.owner_id=p.owner_id AND dept.project_id=p.project_id
-      WHERE p.owner_id=? AND p.state='waiting' AND project.state!='paused' AND dept.stopped_at IS NULL
+      WHERE p.owner_id=? AND coalesce(j.execution_lane,'legacy')='legacy' AND p.state='waiting' AND project.state!='paused' AND dept.stopped_at IS NULL
         AND coalesce(dept.department,'operations')='operations'
         AND (? OR coalesce(json_extract(x.payload,'$.optionId'),'')<>'publish')
         AND NOT EXISTS (SELECT 1 FROM operations_upload_reconciliations r WHERE r.owner_id=p.owner_id AND r.draft_id=p.draft_id AND r.report_id=p.report_id)
@@ -2142,15 +2182,260 @@ export class Operations {
     return true;
   }
 
+  private pikaProjectScope(projectId:string) {
+    try {
+      const workspace = this.config.workspaces?.projectDirectory(projectId);
+      return workspace?.available ? workspace.canonicalPath : undefined;
+    } catch { return undefined; }
+  }
+
+  private overlappingEditorialScopes(left:string,right:string) {
+    const contains = (root:string,path:string) => {
+      const offset = relative(root,path);
+      return !offset || (offset !== '..' && !offset.startsWith('..' + sep) && !isAbsolute(offset));
+    };
+    return contains(left,right) || contains(right,left);
+  }
+
+  private releasePikaClaim(claim:PikaClaim) {
+    this.db.prepare(`UPDATE operations_draft_jobs SET pika_claim_id=NULL,pika_scope=NULL
+      WHERE owner_id=? AND draft_id=? AND execution_lane='pika' AND route_epoch=? AND revision=? AND pika_claim_id=?`)
+      .run(this.ownerId,claim.draftId,claim.routeEpoch,claim.revision,claim.token);
+  }
+
+  private recoverPikaClaimsAfterRestart() {
+    this.governance.departmentTransaction(() => {
+      const jobs = this.db.prepare(`SELECT draft_id,pika_claim_id FROM operations_draft_jobs
+        WHERE owner_id=? AND execution_lane='pika' AND pika_claim_id IS NOT NULL`).all(this.ownerId);
+      for (const row of jobs) {
+        const operation = this.db.prepare(`SELECT state,operation_id FROM operations_pika_attempts
+          WHERE owner_id=? AND draft_id=? AND claim_id=?`).get(this.ownerId,row.draft_id,row.pika_claim_id);
+        if (operation?.state === 'claimed') {
+          // This lane has no path to the adapter without the launch transaction. An unlaunched claim is safe to release.
+          this.db.prepare("UPDATE operations_pika_attempts SET state='not_started',finished_at=? WHERE owner_id=? AND operation_id=?")
+            .run(this.now(),this.ownerId,operation.operation_id);
+          this.db.prepare("UPDATE operations_draft_jobs SET pika_claim_id=NULL,pika_scope=NULL WHERE owner_id=? AND draft_id=?")
+            .run(this.ownerId,row.draft_id);
+        } else if (operation?.state !== 'unknown') {
+          this.db.prepare(`UPDATE operations_pika_attempts SET state='unknown' WHERE owner_id=? AND draft_id=?
+            AND claim_id=? AND state='launch_committed'`).run(this.ownerId,row.draft_id,row.pika_claim_id);
+          const job = this.job(String(row.draft_id));
+          if (job) this.block(job,pikaInterrupted);
+        }
+      }
+    });
+  }
+
+  private currentPikaClaim(claim:PikaClaim) {
+    const job = this.db.prepare(`SELECT j.*,d.directory,d.project_id FROM operations_draft_jobs j JOIN operations_drafts d
+      ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id WHERE j.owner_id=? AND j.draft_id=?`)
+      .get(this.ownerId,claim.draftId) as DraftJob|undefined;
+    const permitted = this.db.prepare(`SELECT 1 FROM operations_pika_attempts WHERE owner_id=? AND operation_id=?
+      AND claim_id=? AND state IN ('claimed','launch_committed')`).get(this.ownerId,claim.operationId,claim.token);
+    return permitted && job?.execution_lane === 'pika' && job.route_epoch === claim.routeEpoch && job.revision === claim.revision
+      && job.pika_claim_id === claim.token ? job : undefined;
+  }
+
+  private legacyScopeOccupied(scope:string) {
+    return this.db.prepare(`SELECT pika_scope FROM operations_draft_jobs WHERE owner_id=? AND execution_lane='pika'
+        AND pika_claim_id IS NOT NULL`).all(this.ownerId).some(row => typeof row.pika_scope === 'string'
+          && this.overlappingEditorialScopes(scope,row.pika_scope));
+  }
+
+  private pikaLegacyConflict(scope:string) {
+    if ([...this.editorialClaims.values()].some(claim => claim.lane === 'legacy' && this.overlappingEditorialScopes(scope,claim.scope))) return true;
+    // Preserve the footprint of a legacy native session even after its local waiter failed.
+    return this.db.prepare(`SELECT DISTINCT s.cwd FROM workspace_sessions s JOIN workspace_session_uses u
+      ON u.owner_id=s.owner_id AND u.session_ref=s.id
+      WHERE s.owner_id=? AND u.state IN ('launching','unknown')`).all(this.ownerId)
+      .some(row => this.overlappingEditorialScopes(scope,String(row.cwd)));
+  }
+
+  /** One bounded worker step. The text-only adapter never receives a writable path or tool authority. */
+  async writePikaDrafts(externalSignal?: AbortSignal): Promise<boolean> {
+    if (externalSignal?.aborted || this.editorialClaims.size >= editorialParallelLimit) return false;
+    let selected:DraftJob|undefined;
+    let claim:PikaClaim|undefined;
+    const adapter = this.config.pikaEditorial;
+    const admission = this.governance.departmentTransaction(() => {
+      const rows = this.db.prepare(`SELECT draft_id FROM operations_draft_jobs WHERE owner_id=? AND execution_lane='pika'
+        AND pika_claim_id IS NULL AND state IN ('pending','waiting') AND (retry_at IS NULL OR retry_at<=?)
+        ORDER BY updated_at,rowid`).all(this.ownerId,this.now());
+      for (const row of rows) {
+        const job = this.job(String(row.draft_id));
+        if (!job || !this.draftEligible(job)) continue;
+        if (!adapter) return this.block(job,'pika_isolation_unavailable');
+        const root = this.pikaProjectScope(job.project_id);
+        if (!root || this.pikaLegacyConflict(root)) continue;
+        const token = randomUUID();
+        const operationId = 'pika-editorial:' + job.draft_id + ':' + job.route_epoch + ':' + job.revision + ':' + job.stage;
+        const scope = this.projectPath(job.project_id,join(root,'drafts','pika-' + token));
+        const bound = this.db.prepare(`INSERT INTO operations_pika_attempts(owner_id,draft_id,route_epoch,revision,stage,operation_id,
+          claim_id,state,created_at) VALUES (?,?,?,?,?,?,?,'claimed',?)
+          ON CONFLICT(owner_id,operation_id) DO UPDATE SET claim_id=excluded.claim_id,state='claimed',finished_at=NULL
+          WHERE operations_pika_attempts.state='not_started'`).run(this.ownerId,job.draft_id,job.route_epoch,job.revision,job.stage,operationId,token,this.now());
+        if (!bound.changes) continue;
+        const nowClaimed = this.db.prepare(`UPDATE operations_draft_jobs SET pika_claim_id=?,pika_scope=?
+          WHERE owner_id=? AND draft_id=? AND execution_lane='pika' AND route_epoch=? AND revision=? AND pika_claim_id IS NULL`)
+          .run(token,scope,this.ownerId,job.draft_id,job.route_epoch,job.revision);
+        if (!nowClaimed.changes) throw new Error('pika_claim_conflict');
+        claim = { draftId:job.draft_id, lane:'pika', scope, token, operationId, routeEpoch:job.route_epoch, revision:job.revision };
+        selected = job;
+        return true;
+      }
+      return false;
+    });
+    if (!selected || !claim || !adapter) return admission;
+    const job = selected, work = claim;
+    this.editorialClaims.set(job.draft_id,work);
+    const stopped = new AbortController();
+    this.activeDrafts.set(job.draft_id,stopped);
+    const signal = externalSignal ? AbortSignal.any([externalSignal,stopped.signal]) : stopped.signal;
+    let launched = false, returned = false, budgetRetryAt:number|undefined;
+    try {
+      const brief = this.ownerBrief(job.draft_id);
+      const assignment = this.ensureAssignment(job);
+      if (!brief || !assignment || !brief.urls.length || brief.research.length) throw new Error('pika_direct_brief_unavailable');
+      const role = job.stage === 'write' ? 'editor' : 'reviewer';
+      const employeeId = job.stage === 'write' ? assignment.author_employee_id : assignment.reviewer_employee_id;
+      if (this.team.resolveRecipient({ employeeId,role }).status !== 'resolved' || assignment.author_employee_id === assignment.reviewer_employee_id)
+        throw new Error('pika_editorial_assignment_unavailable');
+      const topic = { title:brief.title,angle:brief.angle,urls:brief.urls };
+      const frozen = job.stage === 'review' || job.revision > 0 ? await freezeContent(job.directory,job.title ?? brief.title,topic) : undefined;
+      const readText = async (file:{ absolutePath:string; size:number; digest:string }, max:number) => {
+        if (file.size > max) throw new Error('pika_input_size_limit');
+        const bytes = await readFile(file.absolutePath);
+        if (bytes.length !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.digest) throw new Error('pika_input_changed');
+        return bytes.toString('utf8');
+      };
+      const previous = job.stage === 'write' && job.revision > 0 && frozen ? this.db.prepare(`SELECT result_json FROM content_reviews
+        WHERE owner_id=? AND draft_id=? AND package_digest=? AND state='passed' ORDER BY rowid DESC LIMIT 1`)
+        .get(this.ownerId,job.draft_id,frozen.packageDigest) : undefined;
+      const review = previous && frozen ? parseContentReview(String(previous.result_json),frozen)?.report : undefined;
+      if (job.stage === 'write' && job.revision > 0 && !review) throw new Error('pika_stale_revision_review');
+      const request:PikaEditorialRequest = Object.freeze({ operationId:work.operationId,step:job.stage,revision:job.revision,
+        title:job.title ?? brief.title,angle:brief.angle,urls:Object.freeze([...brief.urls]),...(job.owner_note ? {note:job.owner_note} : {}),
+        ...(frozen ? { markdown:await readText(frozen.markdown,256_000),
+          sources:Object.freeze(await Promise.all(frozen.sources.map(file => readText(file,48_000)))) } : {}),...(review ? {review} : {}) });
+      const inputDigest = contentDigest(request);
+      const result = await departmentCall(this.db,this.ownerId,job.project_id,job.stage === 'write' ? 'operations.writer' : 'operations.reviewer',
+        'pika-text',undefined,async () => {
+          launched = true;
+          if (signal.aborted) { returned = true; throw signal.reason; }
+          const output = await adapter(request,signal);
+          returned = true;
+          return output;
+        },()=>this.now(),signal,budgetCallId => {
+          signal.throwIfAborted();
+          const current = this.currentPikaClaim(work);
+          if (!current || current.stage !== job.stage || !this.draftEligible(current)) throw new Error('pika_authorization_changed');
+          const recipient = this.assignment(work.draftId);
+          const stillAssigned = job.stage === 'write' ? recipient?.author_employee_id === employeeId
+            : recipient?.reviewer_employee_id === employeeId;
+          if (!stillAssigned || this.team.resolveRecipient({ employeeId,role }).status !== 'resolved') throw new Error('pika_authorization_changed');
+          const budget = this.db.prepare(`SELECT count(*) AS n FROM operations_pika_attempts a JOIN department_calls c
+            ON c.id=a.budget_call_id WHERE a.owner_id=? AND c.day=?`).get(this.ownerId,this.today());
+          if (Number(budget?.n ?? 0) >= 12) {
+            budgetRetryAt = nextDepartmentDay(this.db,this.ownerId,this.now());
+            throw new Error('pika_daily_call_limit');
+          }
+          const recorded = this.db.prepare(`UPDATE operations_pika_attempts SET state='launch_committed',input_digest=?,budget_call_id=?,launched_at=?
+            WHERE owner_id=? AND operation_id=? AND claim_id=? AND state='claimed'`)
+            .run(inputDigest,budgetCallId,this.now(),this.ownerId,work.operationId,work.token);
+          if (!recorded.changes) throw new Error('pika_launch_conflict');
+          this.updateJob(current,'running');
+        });
+      if (result === undefined) { returned = false; throw new Error('pika_missing_result'); }
+      if (signal.aborted || !this.currentPikaClaim(work) || !this.draftEligible(job)) throw new Error('pika_authorization_changed');
+      if (frozen && (await verifyFrozenContent(frozen)).length) throw new Error('pika_input_changed');
+      let reviewOutput:ContentReview|undefined;
+      let outputDigest:string;
+      let title = request.title;
+      if (job.stage === 'write') {
+        const output = pikaWriteResult.parse(result);
+        if (output.markdown === request.markdown?.trim() || output.sources.some(source => !request.urls.includes(source.url)))
+          throw new Error('pika_invalid_writer_output');
+        title = output.title;
+        await mkdir(dirname(work.scope),{recursive:true});
+        await mkdir(work.scope); // each launch owns a unique directory; never overwrite an earlier candidate
+        await mkdir(join(work.scope,'sources'));
+        await writeFile(join(work.scope,'final.md'),output.markdown + '\n',{flag:'wx',flush:true});
+        for (const [i,source] of output.sources.entries())
+          await writeFile(join(work.scope,'sources','source-' + (i+1) + '.txt'),'URL: ' + source.url + '\n\n' + source.text + '\n',{flag:'wx',flush:true});
+        const candidate = await freezeContent(work.scope,title,topic);
+        outputDigest = candidate.packageDigest;
+      } else {
+        const output = pikaReviewResult.parse(result);
+        reviewOutput = frozen && parseContentReview(output.report,frozen);
+        if (!reviewOutput) throw new Error('pika_invalid_review_output');
+        outputDigest = contentDigest(reviewOutput);
+      }
+      return this.governance.departmentTransaction(() => {
+        const current = this.currentPikaClaim(work);
+        if (signal.aborted || !current || current.stage !== job.stage || !this.draftEligible(current)) throw new Error('pika_stale_completion');
+        const committed = this.db.prepare(`UPDATE operations_pika_attempts SET state='committed',output_digest=?,finished_at=?
+          WHERE owner_id=? AND operation_id=? AND claim_id=? AND state='launch_committed'`)
+          .run(outputDigest,this.now(),this.ownerId,work.operationId,work.token);
+        if (!committed.changes) throw new Error('pika_stale_completion');
+        if (job.stage === 'write') {
+          this.db.prepare(`UPDATE operations_drafts SET directory=?,state='written',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?`)
+            .run(work.scope,title,this.now(),this.ownerId,job.draft_id);
+          if (job.revision === 0) this.finishWrite(job,title);
+          else this.updateJob(job,'complete','pika_revision_ready');
+        } else if (frozen && reviewOutput) {
+          this.db.prepare(`INSERT INTO content_reviews(owner_id,draft_id,review_id,state,agent,package_digest,upload_digest,snapshot_json,
+            result_json,created_at,finished_at,author_employee_id,reviewer_employee_id,reviewer_snapshot,execution_context)
+            VALUES (?,?,?,'passed','pika-text',?,NULL,?,?,?,?,?,?,?,?)`).run(this.ownerId,job.draft_id,'review-' + randomUUID(),
+            frozen.packageDigest,JSON.stringify(frozen),JSON.stringify(reviewOutput),this.now(),this.now(),assignment.author_employee_id,
+            assignment.reviewer_employee_id,assignment.reviewer_snapshot,JSON.stringify({operationId:work.operationId,routeEpoch:work.routeEpoch}));
+          this.updateJob(job,'complete','pika_review_ready');
+        }
+        if (job.stage === 'review' || job.revision > 0) {
+          const receipt = this.report(job.project_id,{ kind:'result', factKey:'pika-editorial-' + contentDigest(work.operationId).slice(0,32),
+            causationId:job.draft_id,evidenceRefs:[job.draft_id],urgency:'digest',
+            summary:job.stage === 'review' ? '《' + title + '》的独立审稿已记录。未上传。' : '《' + title + '》的修订已核对落盘。未上传。'});
+          if (receipt.status === 'denied') throw new Error('pika_report_not_recorded');
+        }
+        this.releasePikaClaim(work);
+        return true;
+      });
+    } catch (error) {
+      return this.governance.departmentTransaction(() => {
+        const current = this.currentPikaClaim(work);
+        if (!current) return false; // old process/claim cannot change the current article or receipt
+        if (launched && !returned) {
+          this.db.prepare(`UPDATE operations_pika_attempts SET state='unknown' WHERE owner_id=? AND operation_id=?
+            AND claim_id=? AND state='launch_committed'`).run(this.ownerId,work.operationId,work.token);
+          return this.block(current,pikaInterrupted);
+        }
+        this.db.prepare(`UPDATE operations_pika_attempts SET state=?,finished_at=? WHERE owner_id=? AND operation_id=? AND claim_id=?
+          AND state IN ('claimed','launch_committed')`).run(launched ? 'discarded' : 'not_started',this.now(),this.ownerId,work.operationId,work.token);
+        this.releasePikaClaim(work);
+        if (returned || !launched) this.db.prepare(`UPDATE operations_draft_assignments SET exit_confirmed=1,
+          cancellation_state=CASE WHEN cancellation_state='draining' THEN 'cancelled' ELSE cancellation_state END
+          WHERE owner_id=? AND draft_id=?`).run(this.ownerId,job.draft_id);
+        if (!launched && budgetRetryAt !== undefined) return this.wait(current,'pika_daily_call_limit',budgetRetryAt);
+        if (!launched && isDepartmentUnavailable(error)) return this.wait(current,error.reason,error.retryAt);
+        const stale = error instanceof Error && ['pika_input_changed','pika_stale_revision_review'].includes(error.message);
+        return this.block(current,signal.aborted || !this.draftEligible(current) ? 'pika_authorization_changed' : stale ? 'pika_input_changed' : 'pika_output_unverified');
+      });
+    } finally {
+      this.editorialClaims.delete(job.draft_id);
+      this.activeDrafts.delete(job.draft_id);
+
+    }
+  }
+
   private eligibleJob(): DraftJob | undefined {
-    const row = this.db.prepare(`SELECT j.draft_id FROM operations_draft_jobs j JOIN operations_drafts d
+    const rows = this.db.prepare(`SELECT j.draft_id FROM operations_draft_jobs j JOIN operations_drafts d
       ON d.owner_id=j.owner_id AND d.directive_id=j.draft_id JOIN projects p ON p.owner_id=d.owner_id AND p.id=d.project_id
       LEFT JOIN project_department dept ON dept.owner_id=p.owner_id AND dept.project_id=p.id
-      WHERE j.owner_id=? AND j.state IN ('pending','waiting') AND (j.retry_at IS NULL OR j.retry_at<=?)
+      WHERE j.owner_id=? AND j.execution_lane='legacy' AND j.state IN ('pending','waiting') AND (j.retry_at IS NULL OR j.retry_at<=?)
       AND NOT EXISTS (SELECT 1 FROM operations_draft_assignments a WHERE a.owner_id=j.owner_id AND a.draft_id=j.draft_id AND a.cancellation_state!='none')
       AND p.state!='paused' AND dept.stopped_at IS NULL AND coalesce(dept.department,'operations')='operations'
-      ORDER BY j.updated_at,j.rowid LIMIT 1`).get(this.ownerId, this.now());
-    return row ? this.job(String(row.draft_id)) : undefined;
+      ORDER BY j.updated_at,j.rowid`).all(this.ownerId, this.now());
+    return rows.map(row=>this.job(String(row.draft_id))).find(job => job && !this.legacyScopeOccupied(
+      this.pikaProjectScope(job.project_id) ?? dirname(dirname(job.directory))));
   }
 
   // A written draft from before independent review that never reached an upload decision is reviewed once.
@@ -2167,7 +2452,7 @@ export class Operations {
   }
 
   async writeChosenDrafts(signal?: AbortSignal): Promise<boolean> {
-    if (this.draftBusy) return false;
+    if (this.draftBusy || this.editorialClaims.size >= editorialParallelLimit) return false;
     if (await this.checkUnknownDrafts(signal)) return true;
     this.draftBusy = true;
     let activeDraftId:string|undefined;
@@ -2208,6 +2493,10 @@ export class Operations {
         });
         job = this.job(choice.directive_id)!;
       }
+      const legacyRoot=this.pikaProjectScope(job.project_id) ?? dirname(dirname(job.directory));
+      if (this.editorialClaims.size >= editorialParallelLimit || this.legacyScopeOccupied(legacyRoot)) return false;
+      this.editorialClaims.set(job.draft_id,{draftId:job.draft_id,scope:legacyRoot,lane:'legacy',revision:job.revision});
+      activeDraftId=job.draft_id;
       const assignment = this.ensureAssignment(job);
       if (!assignment) return this.block(job,'找不到不同身份的编辑与审稿员工。');
       if (!this.draftEligible(job) || !await this.currentSource(job.draft_id)) return this.suspend(job);
@@ -2348,6 +2637,7 @@ export class Operations {
     } finally {
       if (watcher) clearInterval(watcher);
       if (activeDraftId) {
+        this.editorialClaims.delete(activeDraftId);
         this.activeDrafts.delete(activeDraftId);
         this.db.prepare(`UPDATE operations_draft_assignments SET exit_confirmed=1,
           cancellation_state=CASE WHEN cancellation_state='draining' THEN 'cancelled' ELSE cancellation_state END
@@ -2631,7 +2921,7 @@ export class Operations {
   reviseDraft(raw: unknown) {
     const { draftId, note } = z.strictObject({ draftId: id, note: z.string().trim().min(1).max(ownerNoteLimit).optional() }).parse(raw);
     const job = this.job(draftId);
-    if (!job || !this.draftEligible(job) || this.uploadNeedsReconciliation(draftId)
+    if (!job || !this.draftEligible(job) || this.uploadNeedsReconciliation(draftId) || job.pika_claim_id
       || this.activeDrafts.has(draftId) || !['complete', 'blocked'].includes(job.state)) return false;
     if (this.config.workspaces?.sessions({ taskRef: 'draft:' + draftId }).some(session => session.state === 'busy' || session.state === 'unknown')) return false;
     // Being in the 草稿箱 is not being published: the article can still be rewritten and pushed over that draft.

@@ -142,7 +142,8 @@ export function usageReceipt(kind: string, stdout: string) {
 }
 
 export async function departmentCall<T>(db: DatabaseSync, ownerId: string, projectId: string | null, role: string,
-  agent: string, check: CheckQuota | undefined, run: (record: RecordUsage) => Promise<T>, now: () => number = Date.now, signal?: AbortSignal) {
+  agent: string, check: CheckQuota | undefined, run: (record: RecordUsage) => Promise<T>, now: () => number = Date.now, signal?: AbortSignal,
+  commitLaunch?: (callId: string) => void) {
   const department = callDepartment(role);
   if (!(callDepartments as readonly string[]).includes(department)) throw new Error('Unknown call department');
   const checkLimit = () => {
@@ -164,6 +165,9 @@ export async function departmentCall<T>(db: DatabaseSync, ownerId: string, proje
       checkLimit();
       db.prepare("INSERT INTO department_calls VALUES (?,?,?,?,?,'held',?,NULL,NULL,?)")
         .run(id, ownerId, projectId, role, agent, now(), today(db, ownerId, now()));
+      // Optional trusted domain check/write occurs before the reservation commits.
+      // Never call a provider or touch the filesystem here.
+      commitLaunch?.(id);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
     let usage: string | null = null;

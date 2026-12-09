@@ -601,6 +601,14 @@ export function controlServer(governance: Governance, config: {
         const { title } = ownerTitleRequest.parse(await body(request));
         return json(response, 200, { title: governance.setOwnerTitle(config.ownerId, title) });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/pika/drafts') {
+        const input=z.strictObject({ projectId:id,operationId:id,
+          urls:z.array(z.string().url().max(2048).refine(value=>/^https?:/.test(value))).min(1).max(20),
+          title:z.string().trim().min(1).max(160).optional(),angle:z.string().trim().min(1).max(400).optional(),
+          note:z.string().trim().min(1).max(4000).optional() }).parse(await body(request));
+        const result=operations().startDraftFromLinks({ ...input,executionLane:'pika' });
+        return json(response,result.status === 'accepted' ? 202 : result.reason === 'pika_isolation_unavailable' ? 503 : 409,result);
+      }
       if (request.method === 'POST' && url.pathname === '/v1/operations/schedule') {
         const data = scheduleRequest.parse(await body(request));
         return operations().setSchedule(data.projectId, data.time)
