@@ -124,3 +124,12 @@ test('a completed writing turn still has one initiating user prompt despite DSH 
   await f.write([start(), user(), ...context.slice(0, 4), user(16, 'another request', 'unfamiliar-source'), ...tail]);
   assert.equal(await f.read(), undefined, 'unknown sources must not be discarded as generated context');
 });
+
+test('a DSH compaction checkpoint does not count as a second human message', async t => {
+  const f = await fixture(t);
+  await f.write([start(), user(), user(12, 'Generated history checkpoint', 'compact-checkpoint'), reply(), end()]);
+  assert.deepEqual(await f.read(), { state: 'completed', text: '已完成。' });
+  await f.write([start(), user(), user(12, 'Generated history checkpoint', 'compact-checkpoint'),
+    user(13, 'real follow-up'), reply(14), end(15)]);
+  assert.equal(await f.read(), undefined, 'an actual second human message is still ambiguous');
+});
