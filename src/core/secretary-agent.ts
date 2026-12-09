@@ -1,3 +1,4 @@
+import { ownerProjectKey, ownerWorkIntent } from './owner-work-intent.js';
 import { EmployeeTeam } from './employee-team.js';
 import type { EngineeringDelivery } from '../business/engineering/index.js';
 import { ownerNoteLimit, type Operations } from '../business/editorial/index.js';
@@ -1722,13 +1723,17 @@ export class SecretaryAgent {
     const parsed=fields.length===2 && input.length===2 && /^\d{1,12}$/.test(input[1]!)
       ? schema.safeParse({projectId:input[0],expectedProjectVersion:input[1],goal:fields[1]}) : undefined;
     if (!parsed?.success) return this.answerLocalMessage(id,'用法：/派单 研发项目ID 项目版本 | 明确目标和边界。未登记工单。');
+    return this.enqueueEngineeringWork(id,words,parsed.data);
+  }
+
+  private enqueueEngineeringWork(id:string,words:string,payload:{projectId:string;expectedProjectVersion:number;goal:string}) {
     if (!this.config.delivery) return this.answerLocalMessage(id,'研发部未接通，未登记工单。');
     const {requestDigest,operationId}=this.localCommand(id,'dispatch_engineering',words);
     const now=this.now();
     this.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,created_at)
       VALUES (?,?,?,?,'started',?)`).run(this.ownerId,operationId,id,requestDigest,now);
     this.db.prepare(`INSERT INTO pika_explicit_work(owner_id,message_id,operation_id,input,state,next_check_at)
-      VALUES (?,?,?,?,'queued',?)`).run(this.ownerId,id,operationId,JSON.stringify(parsed.data),now);
+      VALUES (?,?,?,?,'queued',?)`).run(this.ownerId,id,operationId,JSON.stringify(payload),now);
   }
 
   /**
@@ -1836,7 +1841,38 @@ export class SecretaryAgent {
     }
     const explicit=localExplicitRequest.exec(words);
     if (explicit) return this.dispatchLocalWork(id,words,explicit[1]!.toLowerCase(),explicit[2] ?? '');
-    const query=ticketStatusRequest.exec(words);
+    const intent=ownerWorkIntent(words);
+    if (intent && intent.kind!=='status') {
+      // Resolve full names/IDs inside the inbox transaction, without fuzzy matching
+      // or silently choosing one of two similarly scoped projects.
+      const key=ownerProjectKey(intent.project);
+      const projects=this.db.prepare(`SELECT p.id,p.title,p.state,p.version,d.department,d.stopped_at
+        FROM projects p LEFT JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
+        WHERE p.owner_id=? ORDER BY p.id`).all(this.ownerId).filter(
+        row=>[row.id,row.title].some(value=>typeof value==='string' && ownerProjectKey(value)===key));
+      const command=this.localCommand(id,intent.kind==='continue'?'continue_project':'dispatch_engineering',words);
+      if (projects.length!==1) return command.respond(false,projects.length
+        ? '找到不止一个叫「'+intent.project+'」的项目，告诉我是哪一个。没有登记工单。'
+        : '没有找到「'+intent.project+'」，告诉我项目全名或编号。没有登记工单。',
+      {domainKind:'project'});
+      const project=projects[0]!;
+      const projectId=String(project.id), version=Number(project.version);
+      if (project.state!=='active' || project.stopped_at!=null) return command.respond(false,
+        '「'+project.title+'」没有在推进，先确认要恢复它。这次没有派单。',{domainKind:'project',domainRef:projectId,domainVersion:version});
+      if (intent.kind==='engineering') {
+        if (project.department!=null&&project.department!=='engineering') return command.respond(false,
+          '「'+project.title+'」不是研发项目，没有登记研发工单。',{domainKind:'project',domainRef:projectId,domainVersion:version});
+        return this.enqueueEngineeringWork(id,words,{projectId,expectedProjectVersion:version,goal:intent.goal});
+      }
+      const result=this.governance.command(this.ownerId,{version:1,commandId:command.operationId,projectId,
+        expectedVersion:version,type:'RecordProjectDirective',payload:{kind:'continue',
+          payload:intent.note ? {constraint:intent.note.slice(0,500)} : {}}});
+      return command.respond(result.verdict==='allow',result.verdict==='allow'
+        ? '已给「'+project.title+'」登记继续推进，沿用已批准的范围；还没确认开工。'
+        : '没有登记继续推进：'+(reasons[result.reason] ?? result.reason),
+      {domainKind:'project',domainRef:projectId,domainVersion:version});
+    }
+    const query=intent?.kind==='status' ? [words,intent.ticket] : ticketStatusRequest.exec(words);
     const cancel=ticketCancelRequest.exec(words);
     const idea=localIdeaRequest.exec(words);
     if (idea) {

@@ -24,16 +24,16 @@ async function fixture(t,options={}) {
   execFileSync('git',['-C',repo,'add','.']);
   execFileSync('git',['-C',repo,'-c','user.name=test','-c','user.email=test@example.invalid','commit','-qm','base']);
   const storage=await Storage.open(join(root,'state.sqlite')); t.after(()=>storage.close());
-  const governance=new Governance(storage);
+  const governance=new Governance(storage,options.now && {now:options.now});
   for (const [projectId,workspace] of [['eng',repo],['ops',articles]]) assert.equal(governance.command('owner',{
     version:1,commandId:'create-'+projectId,type:'CreateProject',projectId,payload:{title:projectId,workspace}}).verdict,'allow');
   storage.db.exec("UPDATE projects SET state='active'; INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','ops','operations')");
   const calls={engineer:0,reviews:[],writes:[]};
   const delivery=new EngineeringDelivery(storage.db,governance,'owner',()=>({kind:'codex',bin:'fixture'}),undefined,
     async (_agent,workspace,_prompt,_signal,_record,turn)=>{ calls.engineer++; turn.started(); await writeFile(join(workspace,'value.mjs'),'export default 1;'); return '已修复'; },
-    undefined,{discover:options.discover});
+    options.now,{discover:options.discover});
   const config={writer:{kind:'codex',bin:'fixture'},reviewer:{kind:'codex',bin:'fixture'},
-    checkQuota:options.checkQuota,
+    now:options.now, checkQuota:options.checkQuota,
     runWriter:async (_agent,directory,prompt,signal)=>{calls.writes.push({directory,prompt,signal});
       if(options.writeBarrier) await options.writeBarrier(signal);
       await writeFile(join(directory,'final.md'),'# 复盘\n\n研发已做完');
@@ -220,13 +220,18 @@ test('a legacy inline review record stays readable and re-reviewing the draft fr
 });
 
 test('source edits after the work is done cannot enter a new handoff or pass another article review',async t=>{
-  const {delivery,operations,input,jobs,repo,drafts}=await fixture(t);
+  let now=Date.now();
+  const {delivery,operations,input,jobs,repo,drafts}=await fixture(t,{now:()=>now});
   const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   const original=jobs()[0].artifactDigest;
   await writeFile(join(repo,'value.mjs'),'export default 2;');
   assert.equal(operations.handoff({reportId:assigned.reportId,projectId:'ops',expectedArtifactDigest:original}),false);
   assert.equal(await operations.writeChosenDrafts(),false);
+  const [wait] = operations.overview().handoffWaits;
+  assert.equal(wait.reason,'engineering_artifact_changed');
   await writeFile(join(repo,'value.mjs'),'export default 1;');
+  assert.equal(await operations.writeChosenDrafts(),false,'restoring the source does not erase the scheduled retry');
+  now=wait.retryAt;
   assert.ok(await operations.writeChosenDrafts());
   const draft=drafts()[0];
   await writeFile(join(repo,'value.mjs'),'export default 3;');

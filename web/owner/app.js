@@ -3023,7 +3023,7 @@ function renderOperations(channel) {
     ...(operations?.drafts ?? []).filter(draft => cancelledDraft(draft)).map(draft => draft.directiveId),
     ...(operations?.jobs ?? []).filter(job => cancelledDraft(undefined, job)).map(job => job.draftId),
   ]);
-  fill('ops-work', (operations?.jobs ?? []).filter(item => item.state !== 'complete' && !cancelled.has(item.draftId)).map(item => {
+  const workRows = (operations?.jobs ?? []).filter(item => item.state !== 'complete' && !cancelled.has(item.draftId)).map(item => {
     const exitPending = draftExitPending(item);
     const finalizing = item.reason === 'review_finalization';
     const reason = exitPending ? '正在核对当前执行是否已停止' : finalizing ? '审稿结论已保留'
@@ -3041,7 +3041,23 @@ function renderOperations(channel) {
     if (item.state === 'blocked' && !exitPending) row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
       + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId, checked: true }))));
     return row;
-  }), '暂无进行中的内容。');
+  });
+  const handoffReasons = {
+    editorial_project_unavailable: '目标运营项目不可用', editor_unavailable: '没有可接单的编辑',
+    independent_reviewer_unavailable: '没有可接单的独立审稿人', engineering_artifact_changed: '研发产物版本已变',
+    engineering_artifact_unavailable: '暂未找到可核验的研发产物', engineering_source_not_accepted: '研发交付未获验收',
+    assignment_snapshot_unavailable: '暂未取得当前人员的授权记录', editorial_workspace_unavailable: '目标运营工作区不可用',
+    handoff_not_authorized: '当前不允许交接', invalid_handoff_scope: '交接范围需要核对',
+  };
+  for (const item of (operations?.handoffWaits ?? []).slice(0, 10)) {
+    const row = node('div', undefined, 'entry ops-work-row');
+    row.append(node('h3', '研发交接待核对 · ' + projectName(item.projectId)));
+    if (item.ticketKey) row.append(ticketLink(item.ticketKey));
+    row.append(node('p', handoffReasons[item.reason] || humanize(item.reason), 'ops-work-reason'));
+    if (item.retryAt) row.append(node('p', '下次核对 ' + date(item.retryAt), 'muted'));
+    workRows.push(row);
+  }
+  fill('ops-work', workRows, '暂无进行中的内容。');
   // Every article the team wrote, newest first; each opens on its own reading page.
   const draftStates = { written: '已写完', queued: '排队写稿', running: '写稿中', failed: '没写成' };
   const draftOrder = ['needs', 'working', 'parked', 'done'];

@@ -38,9 +38,21 @@ async function setup() {
       VALUES ('owner',?,?,?,?,?,?,?)`).run(canonical, answeredAt-1, '问', state, reply, answeredAt, origin);
     return canonical;
   };
-  const brief = (sequence, kind, state) => storage.db.prepare(`INSERT INTO secretary_notification_deliveries
-    (owner_id,feed_sequence,kind,feed_created_at,state,title,body,created_at,updated_at) VALUES ('owner',?,?,0,?,?,?,0,0)`)
-    .run(sequence, kind, state, kind === 'morning' ? '秘书早报' : '急事', `第 ${sequence} 条`);
+  const brief = (sequence, kind, state, {createdAt=time,summary=`第 ${sequence} 条`}={}) => {
+    if (kind !== 'immediate') {
+      storage.db.prepare(`INSERT OR IGNORE INTO projects(owner_id,id,title,workspace,steward_id,state,version,priority,created_at,updated_at)
+        VALUES ('owner','brief-fixture','Brief Fixture','/fixture','person1','active',1,1,0,0)`).run();
+      const reportId=`brief-${sequence}`;
+      const report=storage.db.prepare(`INSERT INTO department_reports(owner_id,project_id,report_id,department,fact_key,fact_digest,received_at,body)
+        VALUES ('owner','brief-fixture',?,'engineering',?,?,?,?) RETURNING sequence`).get(reportId,reportId,reportId,createdAt,
+        JSON.stringify({reportId,projectId:'brief-fixture',department:'engineering',kind:'result',summary}));
+      storage.db.prepare(`INSERT INTO secretary_feed(sequence,owner_id,kind,created_at,body) VALUES (?,'owner',?,?,?)`)
+        .run(sequence,kind,createdAt,JSON.stringify([report.sequence]));
+    }
+    if (state) storage.db.prepare(`INSERT INTO secretary_notification_deliveries
+      (owner_id,feed_sequence,kind,feed_created_at,state,title,body,created_at,updated_at) VALUES ('owner',?,?,?,?,?,?,0,0)`)
+      .run(sequence,kind,createdAt,state,'Desktop only',`第 ${sequence} 条`);
+  };
   const make = (overrides = {}) => new ImChannels(storage.db, 'owner', {
     path, now: () => time, log: () => undefined, connectRetryMs: [10],
     say: (text, id, images, source) => { said.push({ text, id, images, source }); return id; },
@@ -136,7 +148,9 @@ test('only the 老板 is heard, with his pictures, and he gets what he should se
     t.advance(5_000);
     while (await channels.deliverNext()) { /* drain */ }
     assert.deepEqual(t.sent.slice(0,2).sort(), ['回复 dept', '秘书这次没有回应'].sort());
-    assert.equal(t.sent[2], '秘书早报\n第 3 条');
+    assert.match(t.sent[2], /^秘书早报[\s\S]*第 3 条/);
+    assert.match(t.sent[3], /^秘书日报[\s\S]*第 4 条/, 'the desktop suppression does not suppress Feishu');
+    assert.match(t.sent[4], /^秘书日报[\s\S]*第 6 条/, 'Feishu can send before the desktop');
 
     // After a restart delivery resumes where it stopped.
     await channels.stop();
@@ -145,20 +159,18 @@ test('only the 老板 is heard, with his pictures, and he gets what he should se
     await again.start();
     await until(() => again.status().feishu.state === 'online');
     while (await again.deliverNext()) { /* drain */ }
-    assert.deepEqual(t.sent.slice(3), ['回复 dept-2']);
+    assert.deepEqual(t.sent.slice(5), ['回复 dept-2']);
 
-    // A brief accepted late, after a newer one went out, is still sent — once.
-    t.brief(7, 'morning', 'accepted');
-    while (await again.deliverNext()) { /* drain */ }
+    t.brief(7, 'morning', null);
+    assert.equal(await again.deliverNext(), true, 'a durable brief needs no desktop row');
+    assert.match(t.sent[6], /^秘书早报[\s\S]*第 7 条/);
     t.storage.db.prepare(`UPDATE secretary_notification_deliveries SET state='accepted' WHERE feed_sequence=6`).run();
-    while (await again.deliverNext()) { /* drain */ }
-    while (await again.deliverNext()) { /* drain */ }
-    assert.deepEqual(t.sent.slice(4), ['秘书早报\n第 7 条', '急事\n第 6 条']);
+    assert.equal(await again.deliverNext(), false, 'later desktop acceptance does not cause a new send');
     await again.stop();
   } finally { t.storage.close(); await rm(t.folder, { recursive: true, force: true }); }
 });
 
-test('Feishu retains every delivered brief across a burst and restart, including a late older brief', async () => {
+test('Feishu retains every delivered brief across a burst and restart, including an older eligible ID', async () => {
   const t = await setup();
   const channels = t.make();
   const restarted = t.make();
@@ -166,27 +178,82 @@ test('Feishu retains every delivered brief across a burst and restart, including
     await channels.bindFeishu();
     t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
     await until(() => channels.status().feishu.state === 'online');
-    t.brief(1, 'morning', 'pending');
     // More than both the old 20-receipt eviction and the old 50-entry parse limit.
     for (let sequence = 2; sequence <= 52; sequence++) t.brief(sequence, 'morning', 'accepted');
     for (let sequence = 2; sequence <= 52; sequence++) {
       assert.equal(await channels.deliverNext(), true);
-      assert.match(t.sent.at(-1), new RegExp('第 ' + sequence + ' 条$'));
+      assert.match(t.sent.at(-1), new RegExp('第 ' + sequence + ' 条'));
     }
     assert.equal(await channels.deliverNext(), false, 'the next poll cannot cycle to a sent brief');
     await channels.stop();
     await restarted.start();
     await until(() => restarted.status().feishu.state === 'online');
     assert.equal(await restarted.deliverNext(), false, 'all delivery receipts survived restart');
-    t.storage.db.prepare("UPDATE secretary_notification_deliveries SET state='accepted' WHERE feed_sequence=1").run();
+    t.brief(1, 'morning', 'unknown');
     assert.equal(await restarted.deliverNext(), true);
-    assert.match(t.sent.at(-1), /第 1 条$/);
+    assert.match(t.sent.at(-1), /第 1 条/);
     assert.equal(await restarted.deliverNext(), false);
     assert.equal(t.sent.length, 52);
   } finally {
     await channels.stop(); await restarted.stop();
     t.storage.close(); await rm(t.folder, { recursive: true, force: true });
   }
+});
+
+
+test('Feishu briefs use current feed reports, independent of desktop and confined to the current binding', async () => {
+  const t = await setup(), channels = t.make();
+  const bind = async () => {
+    await channels.bindFeishu();
+    t.finish({ appId: 'same-app', appSecret: 'fixture', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+  };
+  try {
+    t.brief(1, 'morning', null); // No desktop cursor exists to tell a fresh binding about this older event.
+    await bind();
+    t.brief(2, 'morning', 'accepted');
+    t.storage.db.prepare("UPDATE department_reports SET superseded_at=1000 WHERE report_id='brief-2'").run();
+    t.brief(3, 'morning', 'failed', { summary: '原始结果 ![图见工作台](/private/fixture/example.png)' });
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(await channels.deliverNext(), false);
+    assert.equal(t.sent.length,1);
+    assert.match(t.sent[0], /原始结果 图见工作台/);
+    assert.doesNotMatch(t.sent[0], /private|图片没发出去|Desktop only/);
+    assert.deepEqual(t.sentImages[0],[]);
+
+    t.brief(4, 'evening', null); // Pending on the old binding, on the same wall-clock tick.
+    await channels.unbindFeishu();
+    await bind();
+    t.brief(5, 'evening', 'unknown');
+    assert.equal(await channels.deliverNext(), true);
+    assert.equal(await channels.deliverNext(), false);
+    assert.equal(t.sent.length,2);
+    assert.match(t.sent[1], /第 5 条/);
+    assert.deepEqual(t.storage.db.prepare("SELECT fact_id FROM pika_channel_deliveries WHERE kind='brief' ORDER BY fact_id").all()
+      .map(row=>row.fact_id),['3','5']);
+  } finally { await channels.stop(); t.storage.close(); await rm(t.folder, { recursive:true, force:true }); }
+});
+
+test('Feishu sends no brief during quiet hours or from a pre-bind feed on old saved settings',async()=>{
+  const t=await setup(),channels=t.make();
+  const db=t.storage.db;
+  try {
+    await writeFile(t.path,JSON.stringify({feishu:{appId:'fixture',appSecret:'fake',ownerOpenId:'ou_owner',domain:'feishu',
+      boundAt:120000,cursor:{messageAt:0,messageRowid:0,notice:0,sentNotices:[]}}}));
+    db.prepare(`INSERT INTO owner_attention_policies(owner_id,interval_ms,time_zone,quiet_start,quiet_end,daily_limit,max_decisions,next_at)
+      VALUES ('owner',60000,'UTC',2,3,3,5,0)`).run();
+    t.advance(119_000);
+    t.brief(1,'morning',null,{createdAt:119_500}); // Outside quiet hours, but before this old saved binding.
+    t.brief(2,'morning',null); // Recorded during quiet hours before today's policy settled.
+    await channels.start();
+    assert.equal(await channels.deliverNext(),false);
+    t.advance(60_000);
+    t.brief(3,'morning',null);
+    assert.equal(await channels.deliverNext(),true);
+    assert.equal(await channels.deliverNext(),false);
+    assert.equal(t.sent.length,1);
+    assert.match(t.sent[0],/第 3 条/);
+  } finally { await channels.stop(); t.storage.close(); await rm(t.folder,{recursive:true,force:true}); }
 });
 
 test('Feishu never resends when API acceptance was followed by a SQLite outage', async () => {
@@ -202,11 +269,13 @@ test('Feishu never resends when API acceptance was followed by a SQLite outage',
     t.storage.db.exec(`CREATE TEMP TRIGGER fail_accept BEFORE UPDATE ON pika_channel_deliveries WHEN NEW.state='accepted'
       BEGIN SELECT RAISE(ABORT,'fixture: acknowledgement not written'); END`);
     assert.deepEqual(await Promise.all([channels.deliverNext(), channels.deliverNext()]), [false, false]);
-    assert.deepEqual(t.sent, ['秘书早报\n第 1 条'], 'overlapping calls send only once');
+    assert.equal(t.sent.length, 1, 'overlapping calls send only once');
+    assert.match(t.sent[0], /^秘书早报[\s\S]*第 1 条/);
     t.storage.db.exec('DROP TRIGGER fail_accept');
     t.advance(10 * 60_000);
     assert.equal(await channels.deliverNext(), true, 'another fact proceeds without replaying an unsettled fact');
-    assert.deepEqual(t.sent, ['秘书早报\n第 1 条', '急事\n第 2 条']);
+    assert.equal(t.sent.length, 2);
+    assert.match(t.sent[1], /^秘书日报[\s\S]*第 2 条/);
     assert.deepEqual(t.storage.db.prepare("SELECT state FROM pika_channel_deliveries ORDER BY fact_id").all().map(x=>x.state),['unknown','accepted']);
     await channels.stop();
     await restarted.start();

@@ -110,7 +110,11 @@ export class Governance {
   command(actorId: string, raw: unknown): Decision {
     const ownerId = id.parse(actorId);
     const command = ownerCommandSchema.parse(raw);
-    return this.storage.transaction(() => this.decideCommand(ownerId, command));
+    // Inbox admission owns the outer transaction for in-process, deterministic
+    // owner commands. Keep the decision, wake and message receipt atomic there.
+    const decide = () => this.decideCommand(ownerId, command);
+    return this.departmentCommitEffects && this.storage.db.isTransaction
+      ? this.departmentTransaction(decide) : this.storage.transaction(decide);
   }
 
   private decideCommand(ownerId: string, command: OwnerCommand): Decision {

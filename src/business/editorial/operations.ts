@@ -1,4 +1,6 @@
-import { acceptedEngineeringSource, currentEngineeringMaterial, boundEngineeringWorkspace, markReplacedEngineeringSources, nextEngineeringEditorialHandoff } from '../../core/engineering-editorial-handoff.js';
+import { acceptedEngineeringSource, currentEngineeringMaterial, boundEngineeringWorkspace, markReplacedEngineeringSources,
+  dueEngineeringEditorialHandoffs, deferEngineeringEditorialHandoff, clearEngineeringEditorialHandoffWait,
+  waitingEngineeringEditorialHandoffs } from '../../core/engineering-editorial-handoff.js';
 import { jsonObject } from '../../core/model-json.js';
 export { jsonObject } from '../../core/model-json.js';
 import { engineeringArtifactDigest, engineeringArtifactDigestSync } from '../../core/workspace-artifact-digest.js';
@@ -279,6 +281,9 @@ export const contentReviewRequestInput = z.strictObject({ draftId:id,employeeId:
   expectedPackageDigest:z.string().regex(/^[a-f0-9]{64}$/).optional(),operationId:id.optional() });
 type DraftLane = 'legacy' | 'pika';
 const editorialParallelLimit = 2;
+const engineeringHandoffRetryMs = 5 * 60_000;
+const engineeringHandoffInput = z.strictObject({ reportId:id,projectId:id,
+  employeeId:id.optional(),teamId:id.optional(),reviewerEmployeeId:id.optional(),expectedArtifactDigest:z.string().regex(/^[a-f0-9]{64}$/).optional() });
 const pikaInterrupted = '试点原执行结果未核实；保留现稿和工作区，不会自动重跑。';
 type EditorialClaim = { draftId: string; scope: string; lane: DraftLane; revision: number; token?: string };
 type PikaClaim = EditorialClaim & { token: string; operationId: string; routeEpoch: number };
@@ -506,49 +511,57 @@ export class Operations {
   }
 
   handoff(raw: unknown) {
-    const { reportId: sourceId,projectId,employeeId,teamId,reviewerEmployeeId,expectedArtifactDigest } = z.strictObject({ reportId:id,projectId:id,
-      employeeId:id.optional(),teamId:id.optional(),reviewerEmployeeId:id.optional(),expectedArtifactDigest:z.string().regex(/^[a-f0-9]{64}$/).optional() }).parse(raw);
+    return this.recordEngineeringHandoff(engineeringHandoffInput.parse(raw)) === 'accepted';
+  }
+
+  private recordEngineeringHandoff({ reportId: sourceId,projectId,employeeId,teamId,reviewerEmployeeId,expectedArtifactDigest }:
+    z.infer<typeof engineeringHandoffInput>) {
     const reportId = new TicketIndex(this.db, this.ownerId).recordId('engineering', sourceId);
     return this.governance.departmentTransaction(() => {
       const existing = this.db.prepare('SELECT * FROM engineering_editorial_handoffs WHERE owner_id=? AND report_id=?').get(this.ownerId,reportId);
       if (existing) return existing.project_id === projectId && (!employeeId || existing.employee_id === employeeId)
-        && (!expectedArtifactDigest || existing.source_digest === expectedArtifactDigest) && this.currentMaterial(String(existing.draft_id));
+        && (!expectedArtifactDigest || existing.source_digest === expectedArtifactDigest) && this.currentMaterial(String(existing.draft_id)) ? 'accepted' : 'handoff_already_exists';
       const editor = this.team.resolveRecipient({ employeeId,teamId,role:'editor' });
-      if (editor.status !== 'resolved') return false;
+      if (editor.status !== 'resolved') return 'editor_unavailable';
       const reviewer = this.team.resolveRecipient({ employeeId:reviewerEmployeeId,role:'reviewer',excludeEmployeeIds:[editor.employeeId] });
-      if (reviewer.status !== 'resolved') return false;
+      if (reviewer.status !== 'resolved') return 'independent_reviewer_unavailable';
       const target = this.db.prepare(`SELECT p.workspace FROM projects p JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
         WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.department='operations' AND d.stopped_at IS NULL`).get(this.ownerId,projectId);
+      if (!target) return 'editorial_project_unavailable';
       const source = acceptedEngineeringSource(this.db, this.ownerId, reportId);
-      if (!target || !source || (expectedArtifactDigest && source.artifact_digest !== expectedArtifactDigest)) return false;
+      if (!source || (expectedArtifactDigest && source.artifact_digest !== expectedArtifactDigest)) return 'engineering_source_not_accepted';
       const sourceProject=this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?').get(this.ownerId,source.project_id);
-      if (!sourceProject || !source.artifact_digest) return false;
+      if (!sourceProject || !source.artifact_digest) return 'engineering_artifact_unavailable';
       const sourceScope=JSON.parse(String(source.goal));
-      try { if (engineeringArtifactDigestSync(this.projectPath(String(source.project_id), String(source.worktree ?? sourceScope.checkout ?? sourceProject.workspace)),JSON.parse(String(source.artifact_exclusions ?? '[]'))) !== source.artifact_digest) return false; }
-      catch { return false; }
+      try { if (engineeringArtifactDigestSync(this.projectPath(String(source.project_id), String(source.worktree ?? sourceScope.checkout ?? sourceProject.workspace)),JSON.parse(String(source.artifact_exclusions ?? '[]'))) !== source.artifact_digest) return 'engineering_artifact_changed'; }
+      catch { return 'engineering_artifact_unavailable'; }
       const scope = JSON.parse(String(source.goal));
       const planned = scope.editorial?.projectId === projectId && scope.editorial.employeeId === editor.employeeId;
       const approved:EmployeeSnapshot|null = planned && source.editor_snapshot ? JSON.parse(String(source.editor_snapshot)) : null;
       const editorSnapshot = approved ?? this.team.snapshot(editor.employeeId,this.defaultWriterRuntime(),projectId);
       const reviewerSnapshot = this.team.snapshot(reviewer.employeeId,this.agent('operations.reviewer')?.kind,projectId);
-      if (!editorSnapshot || !reviewerSnapshot) return false;
+      if (!editorSnapshot || !reviewerSnapshot) return 'assignment_snapshot_unavailable';
+      let targetDirectory: string;
+      try { targetDirectory = this.projectPath(projectId, String(target.workspace)); }
+      catch { return 'editorial_workspace_unavailable'; }
       const draftId = 'draft-' + randomUUID();
       const material = { reportId,projectId:source.project_id,attempt:source.attempt,artifactDigest:source.artifact_digest,
         engineerEmployeeId:source.employee_id,engineer:source.name,goal:scope.goal,report:source.detail,
         artifact:source.artifact_summary ? JSON.parse(String(source.artifact_summary)) : source.checkout && JSON.parse(String(source.checkout)) };
       const report = this.report(projectId,{ kind:'accepted',factKey:draftId,causationId:reportId,evidenceRefs:[reportId,draftId],
         urgency:'digest',summary:editorSnapshot.name + '接手研发交付「' + material.goal + '」的复盘初稿。' });
-      if (report.status !== 'recorded') return false;
+      if (report.status !== 'recorded') return 'handoff_not_authorized';
       this.db.prepare(`INSERT INTO engineering_editorial_handoffs(owner_id,report_id,draft_id,employee_id,project_id,material,employee_snapshot,source_attempt,source_digest)
         VALUES (?,?,?,?,?,?,?,?,?)`).run(this.ownerId,reportId,draftId,editor.employeeId,projectId,JSON.stringify(material,null,2),JSON.stringify(editorSnapshot),source.attempt,source.artifact_digest);
       this.db.prepare("INSERT INTO operations_drafts VALUES (?,?,?,?,'engineering','failed',?,?,NULL,'pending')")
-        .run(this.ownerId,projectId,draftId,report.reportId,join(this.projectPath(projectId, String(target.workspace)),'drafts',draftId),this.now());
+        .run(this.ownerId,projectId,draftId,report.reportId,join(targetDirectory,'drafts',draftId),this.now());
       this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,updated_at) VALUES (?,?,'write','pending',?)`).run(this.ownerId,draftId,this.now());
       this.db.prepare(`INSERT INTO operations_draft_assignments
         (owner_id,draft_id,author_employee_id,reviewer_employee_id,author_snapshot,reviewer_snapshot,team_id,correlation_id,parent_request_id)
         VALUES (?,?,?,?,?,?,?,?,?)`).run(this.ownerId,draftId,editor.employeeId,reviewer.employeeId,JSON.stringify(editorSnapshot),JSON.stringify(reviewerSnapshot),
           editor.teamId ?? null,source.correlation_id ?? reportId,reportId);
-      return true;
+      clearEngineeringEditorialHandoffWait(this.db, this.ownerId, reportId);
+      return 'accepted';
     });
   }
 
@@ -1715,6 +1728,7 @@ export class Operations {
 
   overview() {
     return {
+      handoffWaits: waitingEngineeringEditorialHandoffs(this.db, this.ownerId),
       reviews: this.followup.reviews().map(row=>({...row,...this.channelActor('followup',row.draftId+':'+row.hours)})),
       topicRounds:this.db.prepare(`SELECT r.project_id AS projectId,r.report_id AS reportId,r.day,r.agent AS actualRuntime,d.fact_key AS factKey
         FROM topic_rounds r JOIN department_reports d ON d.owner_id=r.owner_id AND d.report_id=r.report_id
@@ -2486,7 +2500,12 @@ export class Operations {
 
   private pikaLegacyConflict(scope:string) {
     if ([...this.editorialClaims.values()].some(claim => claim.lane === 'legacy' && this.overlappingEditorialScopes(scope,claim.scope))) return true;
-    // Preserve the footprint of a legacy native session even after its local waiter failed.
+    return this.nativeMaterialConflict(scope);
+  }
+
+  private nativeMaterialConflict(scope:string) {
+    // A running or unknown native session still owns its physical footprint,
+    // including against our preparatory file writes before committing launch.
     return this.db.prepare(`SELECT DISTINCT s.cwd FROM workspace_sessions s JOIN workspace_session_uses u
       ON u.owner_id=s.owner_id AND u.session_ref=s.id
       WHERE s.owner_id=? AND u.state IN ('launching','unknown')`).all(this.ownerId)
@@ -2857,8 +2876,11 @@ export class Operations {
       AND NOT EXISTS (SELECT 1 FROM operations_draft_assignments a WHERE a.owner_id=j.owner_id AND a.draft_id=j.draft_id AND a.cancellation_state!='none')
       AND p.state!='paused' AND dept.stopped_at IS NULL AND coalesce(dept.department,'operations')='operations'
       ORDER BY j.updated_at,j.rowid`).all(this.ownerId, this.now());
-    return rows.map(row=>this.job(String(row.draft_id))).find(job => job && !this.legacyScopeOccupied(
-      this.pikaProjectScope(job.project_id) ?? dirname(dirname(job.directory))));
+    return rows.map(row=>this.job(String(row.draft_id))).find(job => {
+      if (!job) return false;
+      const scope=this.pikaProjectScope(job.project_id) ?? dirname(dirname(job.directory));
+      return !this.legacyScopeOccupied(scope) && !this.nativeMaterialConflict(scope);
+    });
   }
 
   // A written draft from before independent review that never reached an upload decision is reviewed once.
@@ -2889,9 +2911,15 @@ export class Operations {
       this.db.prepare(`UPDATE operations_publications SET state='held',detail='upstream_material_changed' WHERE owner_id=? AND state='waiting'
         AND EXISTS (SELECT 1 FROM engineering_editorial_handoffs h WHERE h.owner_id=operations_publications.owner_id
         AND h.draft_id=operations_publications.draft_id AND h.material_state='stale')`).run(this.ownerId);
-      const pending = nextEngineeringEditorialHandoff(this.db, this.ownerId);
-      if (pending) this.handoff({ reportId:pending.reportId,projectId:pending.projectId,
-        ...(pending.employeeId ? { employeeId:pending.employeeId } : {}),...(pending.reviewerEmployeeId ? { reviewerEmployeeId:pending.reviewerEmployeeId } : {}) });
+      for (const candidate of dueEngineeringEditorialHandoffs(this.db, this.ownerId, this.now())) {
+        if (signal?.aborted) return false;
+        const input = engineeringHandoffInput.safeParse({ reportId:candidate.reportId,projectId:candidate.projectId,
+          ...(candidate.employeeId != null ? { employeeId:candidate.employeeId } : {}),
+          ...(candidate.reviewerEmployeeId != null ? { reviewerEmployeeId:candidate.reviewerEmployeeId } : {}) });
+        const result = input.success ? this.recordEngineeringHandoff(input.data) : 'invalid_handoff_scope';
+        if (result === 'accepted') break;
+        deferEngineeringEditorialHandoff(this.db, this.ownerId, candidate, result, this.now() + engineeringHandoffRetryMs);
+      }
       this.adoptLegacyDraft();
       let job = this.eligibleJob();
       if (!job) {
@@ -2911,7 +2939,8 @@ export class Operations {
         job = this.job(choice.directive_id)!;
       }
       const legacyRoot=this.pikaProjectScope(job.project_id) ?? dirname(dirname(job.directory));
-      if (this.editorialClaims.size >= editorialParallelLimit || this.legacyScopeOccupied(legacyRoot)) return false;
+      if (this.editorialClaims.size >= editorialParallelLimit || this.legacyScopeOccupied(legacyRoot)
+          || this.nativeMaterialConflict(legacyRoot)) return false;
       this.editorialClaims.set(job.draft_id,{draftId:job.draft_id,scope:legacyRoot,lane:'legacy',revision:job.revision});
       activeDraftId=job.draft_id;
       const assignment = this.ensureAssignment(job);
@@ -2952,6 +2981,10 @@ export class Operations {
         if (needsNativeCall(this.config.workspaces, taskRef, operationId))
           releaseQuota = await acquireDepartmentQuota(this.ownerId, writer.kind, this.config.checkQuota, signal);
         editor = { ...savedEditor, memories: this.team.memories.recall(savedEditor.id, job.project_id) };
+        // Quota checks may yield. Recheck immediately before the first filesystem
+        // mutation; the durable attempt gate still owns the actual adapter launch.
+        if (this.legacyScopeOccupied(legacyRoot) || this.nativeMaterialConflict(legacyRoot))
+          return this.wait(job, 'execution_resource_busy', this.now() + 5_000);
         await mkdir(job.directory, { recursive: true });
         this.config.workspaces?.registerExecutionDirectory({ projectId: job.project_id, path: job.directory, purpose: 'draft' });
         let prompt = '具名编辑与冻结的适用记忆：' + JSON.stringify(editor) + '\n' + writerPrompt(topic, this.config.skillFor?.('operations.writer'));

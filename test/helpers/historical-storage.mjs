@@ -7,6 +7,7 @@ import {deliveryReviewMigration} from '../../dist/core/delivery-review-schema.js
 import {ideaExplorationMigration} from '../../dist/business/lab/idea-exploration-schema.js';
 import {secretaryTeamMigration} from '../../dist/core/secretary-team-schema.js';
 import {workRequestAssignmentMigration} from '../../dist/core/work-request-assignment-schema.js';
+import {engineeringEditorialHandoffWaitMigration} from '../../dist/core/engineering-editorial-handoff.js';
 import {executionProtocolMigration} from '../../dist/core/execution-protocol.js';
 import {pikaMessageMigration} from '../../dist/core/pika-message-store.js';
 import {operationsResearchHandoffMigration} from '../../dist/business/editorial/operations-source-schema.js';
@@ -22,7 +23,7 @@ export async function historicalMigrations() {
     const values=runInNewContext(expression,{employeeTeamMigration,deliveryReviewMigration,ideaExplorationMigration,
       secretaryTeamMigration,workRequestAssignmentMigration,workspaceRegistryMigration,
       cancelledPublicationDecisionsMigration,operationsPublicationMigration,uploadReconciliationMigration,
-      executionProtocolMigration,pikaMessageMigration,operationsResearchHandoffMigration},{timeout:1000});
+      executionProtocolMigration,pikaMessageMigration,operationsResearchHandoffMigration,engineeringEditorialHandoffWaitMigration},{timeout:1000});
     assert.ok(Array.isArray(values) && values.every(value=>typeof value==='string'));
     return Object.freeze(Array.from(values));
   });

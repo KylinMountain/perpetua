@@ -44,10 +44,9 @@ export type ImChannelsConfig = {
   imageBase?: () => string;
 };
 
-// `notice` is the last brief that existed at binding; `sentNotices` the briefs sent since. A brief can be accepted out
-// of order (an older one retried after a newer one went out), so sent briefs are tracked one by one, not as a watermark.
-// Keep those receipts for the life of the binding. The scan is time-bounded, but dropping receipts by count can make
-// an already sent brief eligible again; nor should a later wall-clock correction resurrect an expired receipt.
+// `notice` is the last brief that existed at binding; `sentNotices` is the legacy file's per-brief receipts.
+// New sends have their own binding-scoped claim in SQLite. Neither an old or unknown send nor a desktop delivery
+// determines which brief the Feishu adapter may send next.
 const cursor = z.strictObject({ messageAt: z.number().int().min(0), messageRowid: z.number().int().min(0), notice: z.number().int().min(0),
   sentNotices: z.array(z.number().int().positive()).default([]), urgent: z.number().int().min(0).optional() });
 const feishuSettings = z.strictObject({
@@ -456,7 +455,7 @@ export class ImChannels {
     const message = this.db.prepare(`SELECT coalesce(max(answered_at),0) AS at FROM secretary_messages WHERE owner_id=?`).get(this.ownerId) as { at: number };
     const rowid = this.db.prepare(`SELECT coalesce(max(rowid),0) AS rowid FROM secretary_messages WHERE owner_id=? AND answered_at=?`)
       .get(this.ownerId, message.at) as { rowid: number };
-    const notice = this.db.prepare('SELECT coalesce(max(feed_sequence),0) AS sequence FROM secretary_notification_deliveries WHERE owner_id=?')
+    const notice = this.db.prepare("SELECT coalesce(max(sequence),0) AS sequence FROM secretary_feed WHERE owner_id=? AND kind IN ('morning','evening')")
       .get(this.ownerId) as { sequence: number };
     const urgent = this.db.prepare("SELECT coalesce(max(sequence),0) AS sequence FROM secretary_feed WHERE owner_id=? AND kind='immediate'")
       .get(this.ownerId) as { sequence: number };
@@ -679,7 +678,8 @@ ${report.summary.slice(0,800)}
       if (!direct && await this.deliverUrgent(settings,connection)) return true;
       const next = direct ?? this.nextOutbound(settings);
       if (!next) return false;
-      const outbound=await this.outbound(next.text);
+      // A feed summary is data, not an instruction to locate and upload a markdown image from disk.
+      const outbound=next.kind==='brief' ? {text:next.text,images:[]} : await this.outbound(next.text);
       if (this.settings.feishu!==settings || this.connection!==connection) return false;
       // The source may have been withdrawn/replaced during attachment preparation. Observe the same fact again.
       const current=this.nextOutbound(settings,true) ?? this.nextOutbound(settings);
@@ -714,16 +714,32 @@ ${report.summary.slice(0,800)}
       ...(typeof reply.thread==='string' ? { thread:reply.thread } : {}) };
     if (directOnly) return;
     const {policy}=secretarySchedule(this.db,this.ownerId);
-    if (isQuiet(policy,localTime(formatter(policy.time_zone),this.now()).minute)) return;
-    // Preserve the legacy SQLite/file cutoff on upgrade. New successes live only in the attempt ledger.
+    const now=this.now(), format=formatter(policy.time_zone);
+    if (isQuiet(policy,localTime(format,now).minute)) return;
+    // The committed workbench feed is authoritative; a desktop acknowledgment is not a prerequisite.
+    // Keep the legacy file cutoff and add the binding time for old settings whose cutoff came from desktop capture.
     const sent=new Set(sentNotices);
-    const brief=this.db.prepare(`SELECT n.feed_sequence AS sequence,n.title,n.body FROM secretary_notification_deliveries n
-      WHERE n.owner_id=? AND n.kind IN ('morning','evening') AND n.state='accepted' AND n.feed_sequence>?
-        AND n.feed_created_at>? AND NOT EXISTS(SELECT 1 FROM pika_channel_deliveries a WHERE a.owner_id=n.owner_id
-          AND a.channel='feishu' AND a.kind='brief' AND a.fact_id=CAST(n.feed_sequence AS TEXT))
-      ORDER BY n.feed_sequence`).all(this.ownerId,notice,this.now()-noticeAge)
-      .find(row=>!sent.has(Number(row.sequence)));
-    if (brief) return { text:[brief.title,brief.body].filter(Boolean).join('\n'),kind:'brief',factId:String(brief.sequence) };
+    const candidates=this.db.prepare(`SELECT f.sequence,f.created_at FROM secretary_feed f
+      WHERE f.owner_id=? AND f.kind IN ('morning','evening') AND f.sequence>? AND f.created_at>=?
+        AND f.created_at>? AND NOT EXISTS(SELECT 1 FROM pika_channel_deliveries a WHERE a.owner_id=f.owner_id
+          AND a.channel='feishu' AND a.kind='brief' AND a.fact_id=CAST(f.sequence AS TEXT))
+      ORDER BY f.sequence`).all(this.ownerId,notice,settings.boundAt,now-noticeAge);
+    for (const candidate of candidates) {
+      const sequence=Number(candidate.sequence);
+      if (sent.has(sequence) || isQuiet(policy,localTime(format,Number(candidate.created_at)).minute)) continue;
+      const entry=secretaryFeed(this.db,this.ownerId,sequence-1,1,now).entries.find(row=>row.sequence===sequence);
+      if (!entry || !('reports' in entry) || !entry.reports.length) continue;
+      const title=entry.kind==='morning' ? '秘书早报' : '秘书日报';
+      const decisions=entry.reports.filter(report=>report.decision && report.state==='open').length;
+      const count=`${entry.reports.length} 件事${decisions ? `，${decisions} 件要你定` : ''}。`;
+      const summaries=entry.reports.slice(0,8).map(report=>{
+        let summary=report.summary.replace(/\s+/g,' ').trim();
+        for (const image of markdownImages(summary).reverse())
+          summary=summary.slice(0,image.start)+(image.alt || '图片见工作台')+summary.slice(image.end);
+        return '- '+summary.slice(0,240);
+      });
+      return { text:[title,count,...summaries,'到工作台收件箱查看。'].join('\n'),kind:'brief',factId:String(sequence) };
+    }
   }
 }
 

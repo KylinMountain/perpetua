@@ -1386,3 +1386,52 @@ test('durable /派单 bypasses old model work, uses an exact Git project version
   } finally { release.resolve();await old; }
   assert.equal(await secretary.answerNext(),false,'explicit inbox work is never replayed by the old model lane');
 });
+
+test('ordinary Feishu language reaches the same durable dispatch while the old conversation is held', async t => {
+  const {storage,delivery,kernel,workspace,clock}=await setup(t);
+  const repo=join(workspace,'natural-engineering'),run=promisify(execFile);
+  await mkdir(repo);
+  await run('git',['init','-b','main',repo]);
+  await run('git',['-C',repo,'-c','user.email=fixture@example.test','-c','user.name=Fixture','commit','--allow-empty','-m','fixture']);
+  storage.db.prepare("UPDATE projects SET workspace=?,title='登录服务' WHERE id='alpha'").run(repo);
+  const started=Promise.withResolvers(), release=Promise.withResolvers();
+  let calls=0;
+  const config={workspace,delivery,now:()=>clock.value,agent:()=>({kind:'dsh',bin:'fixture'}),
+    turn:async()=>{calls++;started.resolve();await release.promise;return {text:'上一轮结束',sessionId:'old-fixture'};}};
+  const secretary=new SecretaryAgent(storage.db,kernel,'owner',config);
+  secretary.say('请帮我想一个周末活动','old-conversation');
+  const older=secretary.answerNext();
+  try {
+    await started.promise;
+    const {scopedMessageId}=await import('../dist/core/pika-message-store.js');
+    const source={channel:'feishu',account:'owner-account',binding:'app-a',thread:'owner-chat',eventId:'natural-dispatch'};
+    const id=scopedMessageId(source);
+    const message='帮我在「登录服务」项目里修一下登录回调。只做本地验证，不推送。';
+    assert.equal(secretary.say(message,id,[],source),id);
+    assert.equal(secretary.say(message,id,[],source),id);
+    assert.equal(secretary.messageReceipt(id).ownerDispatch.state,'queued');
+    assert.equal(delivery.overview('alpha').length,0);
+    // Reopening the coordinator does not lose the original admission or its version fence.
+    const restarted=new SecretaryAgent(storage.db,kernel,'owner',config);
+    assert.equal(await restarted.dispatchNextExplicitWork(),true);
+    const [job]=delivery.overview('alpha');
+    assert.equal(job.state,'queued');
+    assert.equal(job.goal,'修一下登录回调。只做本地验证，不推送。');
+    assert.equal(secretary.messageReceipt(id).ownerDispatch.state,'acknowledged');
+    assert.equal(secretary.messageReceipt(id).domainCommands[0].ticketKey,job.ticketKey);
+    assert.equal(secretary.say('看看工单 '+job.ticketKey+' 的进度','natural-status'),'natural-status');
+    assert.match(secretary.messages(1,'natural-status')[0].reply,/Todo/);
+    assert.equal(secretary.say('继续推进登录服务','natural-continue'),'natural-continue');
+    assert.match(secretary.messages(1,'natural-continue')[0].reply,/沿用已批准的范围/);
+    assert.equal(secretary.say('继续推进 BETA','natural-paused'),'natural-paused');
+    assert.match(secretary.messages(1,'natural-paused')[0].reply,/没有在推进/);
+    storage.db.prepare("UPDATE projects SET title='登录服务' WHERE id='gamma'").run();
+    assert.equal(secretary.say('请在登录服务里修复超时','ambiguous-natural'),'ambiguous-natural');
+    assert.match(secretary.messages(1,'ambiguous-natural')[0].reply,/不止一个/);
+    assert.equal(secretary.say('如果在登录服务里修复超时，影响大吗？','natural-question'),'natural-question');
+    assert.equal(secretary.admissionReceipt('natural-question').replyState,'queued');
+    assert.equal(await secretary.dispatchNextExplicitWork(),false);
+    assert.equal(delivery.overview('alpha').length,1);
+    assert.equal(calls,1,'bounded natural requests do not add a model turn');
+  } finally { release.resolve(); await older; }
+});

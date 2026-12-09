@@ -2515,6 +2515,65 @@ test('finished engineering work becomes one named editorial draft with frozen so
   assert.equal(await operations.writeChosenDrafts(),false);
 });
 
+test('unavailable engineering handoff backs off across restart without blocking later editorial work', async t => {
+  const { storage, storagePath, kernel, root, clock, operations, config, command, writes, reviews } = await setup(t, { disk:true });
+  const now = () => clock.value;
+  const engineeringWorkspace = join(root,'engineering-source');
+  const olderWorkspace = join(root,'other-editorial');
+  await mkdir(engineeringWorkspace);
+  await mkdir(olderWorkspace);
+  await writeFile(join(engineeringWorkspace,'design.md'), 'engineering evidence');
+  config.agentFor = (_step, preferred) => ({ kind:preferred ?? 'codex', bin:'fixture' });
+  const delivery = new EngineeringDelivery(storage.db,kernel,'owner',() => ({ kind:'codex', bin:'fixture' }),
+    undefined,async (_agent,_workspace,_prompt,_signal,_record,turn) => { turn.started(); return '已核对实现和设计。'; }, now);
+  assert.equal(command('CreateProject',{ title:'研发',workspace:engineeringWorkspace },'product').verdict,'allow');
+  assert.equal(command('CreateProject',{ title:'另一运营项目',workspace:olderWorkspace },'paused-ops').verdict,'allow');
+  storage.db.exec(`UPDATE projects SET state='active';
+    INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','wechat','operations'),('owner','paused-ops','operations')`);
+  const engineer = delivery.team.save({ name:'工程员',department:'engineering',instructions:'',runtime:'codex' });
+  const editor = delivery.team.save({ name:'责编',department:'operations',instructions:'',runtime:'claude' });
+  const closeWork = async (projectId,operationId) => {
+    const assigned = await delivery.dispatch({ projectId:'product',goal:'核对设计 '+operationId,
+      employeeId:engineer, operationId, session:{mode:'new'}, editorial:{projectId,employeeId:editor} });
+    assert.equal(assigned.status,'queued');
+    await delivery.next();
+    assert.ok(delivery.close({reportId:assigned.reportId}));
+    return assigned.reportId;
+  };
+  const older = await closeWork('paused-ops','older-handoff');
+  clock.value += 1_000;
+  const newer = await closeWork('wechat','newer-handoff');
+  storage.db.prepare("UPDATE projects SET state='paused' WHERE owner_id=? AND id=?").run('owner','paused-ops');
+
+  assert.equal(await operations.writeChosenDrafts(),true);
+  assert.equal(writes.length,1,'the later eligible handoff actually writes despite the older blocked target');
+  assert.equal(reviews.length,1);
+  const accepted = storage.db.prepare('SELECT report_id FROM engineering_editorial_handoffs ORDER BY rowid');
+  assert.deepEqual(accepted.all().map(row=>row.report_id),[newer]);
+  const [wait] = operations.overview().handoffWaits;
+  assert.equal(wait.reportId,older);
+  assert.equal(wait.reason,'editorial_project_unavailable');
+  assert.ok(wait.retryAt > now());
+  assert.equal(await operations.writeChosenDrafts(),false,'a deferred handoff does not keep the scheduler spinning');
+  assert.deepEqual(operations.overview().handoffWaits.map(row=>row.retryAt),[wait.retryAt]);
+
+  storage.close();
+  const reopened = await Storage.open(storagePath);
+  t.after(() => reopened.close());
+  const resumed = new Operations(reopened.db,new Governance(reopened,{now}),'owner',config);
+  assert.deepEqual(resumed.overview().handoffWaits.map(row=>row.reportId),[older]);
+  reopened.db.prepare("UPDATE projects SET state='active' WHERE owner_id=? AND id=?").run('owner','paused-ops');
+  assert.equal(await resumed.writeChosenDrafts(),false,'restart and reactivation do not erase the retry fence');
+  clock.value = wait.retryAt;
+  assert.equal(await resumed.writeChosenDrafts(),true);
+  assert.equal(writes.length,2);
+  assert.equal(reviews.length,2);
+  assert.deepEqual(resumed.overview().handoffWaits,[]);
+  const done = reopened.db.prepare('SELECT report_id FROM engineering_editorial_handoffs ORDER BY rowid').all();
+  assert.deepEqual(done.map(row=>row.report_id),[newer,older]);
+  assert.equal(await resumed.writeChosenDrafts(),false,'the original accepted handoffs do not replay');
+});
+
 test('formatted HTML is never part of the frozen editorial package even with large inline images', async t => {
   const { freezeContent } = await import('../dist/business/editorial/content-review.js');
   const dir = await mkdtemp(join(tmpdir(), 'perpetua-freeze-'));
@@ -3734,4 +3793,60 @@ test('a changed account on the same host invalidates the captured approval and f
   assert.deepEqual(incoming,[second]);
   assert.equal(operations.draftLifecycle(started.draftId).publication.phase,'draft_uploaded');
   assert.equal(operations.draftLifecycle(started.draftId).publication.publicArticle,null);
+});
+
+for (const pollB of [true,false]) test('legacy prep preserves a prior review footprint (poll competitor: ' + pollB + ')', async t => {
+  let release,entered, aReply;
+  const started = new Promise(res => {entered=res});
+  const gate = new Promise(res => {release=res});
+  const calls=[];
+  let cert=false;
+  const checkpoint={afterSeq:3,promptDigest:'a'.repeat(64)};
+  const run = await setup(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
+    observeDshTurn:async native=>cert && native==='fixture-a-review' ? {state:'completed',text:aReply} : undefined,
+    runWriter:async (agent,dir,prompt,_signal,_record,turn)=>{
+      const name=prompt.includes('first-draft')?'A':'B'; calls.push('write '+name);
+      nativeReceipt(agent,turn,'fixture-writer-'+name);
+      await writeFile(join(dir,'final.md'),'# '+name);
+      return JSON.stringify({title:name});
+    },
+    runReviewer:async (agent,prompt,_signal,_record,turn)=>{
+      const frozen=reviewPackage(prompt); const name=frozen.title; calls.push('review '+name);
+      nativeReceipt(agent,turn,'fixture-'+name.toLowerCase()+'-review');
+      if(name==='A'){turn.onDshTurn(checkpoint); aReply=reviewResult(frozen); entered(); await gate; throw new Error('DSH Desktop turn did not finish; its outcome needs checking');}
+      return reviewResult(frozen);
+    }});
+  assert.equal(run.command('ActivateCharter',{purpose:'Fixture',reportIntervalMs:60000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const {operations,storage}=run;
+  const statExists=p=>import('node:fs/promises').then(x=>x.stat(p)).then(()=>true,()=>false);
+  const a=operations.startDraftFromLinks({projectId:'wechat',operationId:'first-draft',urls:['https://example.com/first-draft'],title:'A'});
+  const b=operations.startDraftFromLinks({projectId:'wechat',operationId:'second-draft',urls:['https://example.com/second-draft'],title:'B'});
+  assert.equal(a.status,'accepted'); assert.equal(b.status,'accepted');
+  const active=operations.writeChosenDrafts();
+  await Promise.race([started,active.then(()=>assert.fail('A never started: '+JSON.stringify({calls,job:operations.draftLifecycle(a.draftId)?.job})))]);
+  try {
+    assert.equal(await operations.writeChosenDrafts(),false,'active A monopolizes the legacy worker');
+    assert.deepEqual(calls,['write A','review A']);
+  } finally {release(); await active;}
+  const aReview=storage.db.prepare('SELECT state,review_id FROM content_reviews WHERE draft_id=?').get(a.draftId);
+  assert.equal(aReview.state,'unknown');
+  const aSession=run.config.workspaces.sessionForOperation('operations-review:'+aReview.review_id);
+  assert.equal(aSession.cwd,run.config.workspaces.projectDirectory('wechat').path);
+  const evidence=storage.db.prepare('SELECT state,resources FROM execution_attempts WHERE operation_id=?').get('operations-review:'+aReview.review_id);
+  assert.equal(evidence.state,'unknown');
+  assert.equal(JSON.parse(evidence.resources).find(x=>x.kind==='write_path').key,aSession.cwd);
+  const bDirectory=operations.draftLifecycle(b.draftId).draft.directory;
+  assert.equal(await statExists(bDirectory),false,'B directory absent before scheduler polling');
+  if(pollB) await operations.writeChosenDrafts();
+  assert.equal(await statExists(bDirectory),false,'the controller must not create B files before the shared footprint is safe');
+  assert.deepEqual(calls,['write A','review A'],'unknown A durably fences B even though the worker has returned');
+  const bJob=storage.db.prepare('SELECT state,reason,retry_at FROM operations_draft_jobs WHERE draft_id=?').get(b.draftId);
+  assert.equal(bJob.state,'pending');
+  cert=true; run.clock.value+=65_000;
+  assert.equal(await operations.checkUnknownDrafts(),true);
+  const outcome=storage.db.prepare('SELECT state,result_json FROM content_reviews WHERE review_id=?').get(aReview.review_id);
+  assert.equal(outcome.state,'passed');
+  assert.equal(await operations.writeChosenDrafts(),true);
+  assert.deepEqual(calls,['write A','review A','write B','review B'],'same operation settles A, then B proceeds without replaying A');
 });

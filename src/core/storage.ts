@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { backup, DatabaseSync } from 'node:sqlite';
+import { engineeringEditorialHandoffWaitMigration } from './engineering-editorial-handoff.js';
 import { executionProtocolMigration } from './execution-protocol.js';
 import { pikaMessageMigration } from './pika-message-store.js';
 import { operationsResearchHandoffMigration } from '../business/editorial/index.js';
@@ -1944,6 +1945,7 @@ const migrations = [
   executionProtocolMigration,
   pikaMessageMigration,
   operationsResearchHandoffMigration,
+  engineeringEditorialHandoffWaitMigration,
 ];
 
 export class Storage {
