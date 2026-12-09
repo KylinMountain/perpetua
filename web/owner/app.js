@@ -1,5 +1,5 @@
 const byId = id => document.getElementById(id);
-const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单', board: '工单' };
+const names = { secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单', board: '工单', history: '工单历史' };
 const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'voice', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
@@ -8,6 +8,7 @@ const channels = {
 const departments = { secretary: '秘书', engineering: '研发部', operations: '运营部', lab: '实验室' };
 // The 工单 board's cards and filters; render() reads it on every page, for the sidebar count.
 const boardState = { at: 0, cards: null, loading: false, project: '', department: '' };
+let ticketHistoryState;
 const memberRoles = { secretary: ['秘书', 'secretary'], engineer: ['研发工程师', 'engineering'], qa: ['QA', 'engineering'],
   editor: ['内容编辑', 'operations'], reviewer: ['内容审稿人', 'operations'], channel_operator: ['渠道运营', 'operations'], researcher: ['研究／探索员', 'lab'] };
 const memberStatuses = { active: '在岗', suspended: '已停用', retired: '已离职' };
@@ -430,6 +431,7 @@ function selectRoute() {
   const [prefix, root, rawChild, ...rest] = location.hash.split('/');
   // #/tickets is the board of every ticket; #/tickets/KEY is one engineering ticket.
   if (prefix === '#' && root === 'tickets' && !rawChild && !rest.length) return { page: 'board', channel: 'wechat', tab: settingsTabs[0] };
+  if (prefix === '#' && root === 'tickets' && rawChild === 'history' && !rest.length) return { page: 'history', channel: 'wechat', tab: settingsTabs[0] };
   // The project sources and project directories pages were merged; old links still land on the merged page.
   const child = root === 'settings' && ['sources', 'workspaces'].includes(rawChild) ? 'projects'
     : root === 'settings' && rawChild === 'departments' ? 'content' : rawChild;
@@ -456,11 +458,11 @@ function render() {
   byId('page-title').dataset.page = page;
   byId('page-subtitle').textContent = {
     employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
-    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '', board: '',
+    ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '', board: '', history: '',
   }[page];
   for (const name of Object.keys(names)) byId(name).hidden = name !== page;
   for (const link of document.querySelectorAll('.sidebar a')) {
-    if (link.hash === '#/' + ({ article: 'ops', project: 'dev', tickets: 'tickets', board: 'tickets' }[page] ?? page)) link.setAttribute('aria-current', 'page');
+    if (link.hash === '#/' + ({ article: 'ops', project: 'dev', tickets: 'tickets', board: 'tickets', history: 'tickets' }[page] ?? page)) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
   count('secretary', (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
@@ -488,6 +490,7 @@ function render() {
   if (page === 'project') renderProject(selectRoute().projectId);
   if (page === 'tickets') renderTicket(selectRoute().ticketKey);
   if (page === 'board') renderBoard(); else loadBoard();
+  if (page === 'history') renderTicketHistory();
   boardBadge();
   if (page === 'settings') {
     for (const section of document.querySelectorAll('#settings [data-tab]')) section.hidden = section.dataset.tab !== tab;
@@ -2389,16 +2392,17 @@ function boardHref(card) {
   if (card.recordKind === 'exploration') return card.ideaId ? '#/lab/' + encodeURIComponent(card.ideaId) : '#/lab';
   return '#/tickets/' + card.key;
 }
-function boardCard(card) {
+function boardCard(card, projectTitle = projectName(card.projectId)) {
   const item = node('a', undefined, 'board-card ' + statusTier(card));
   item.href = boardHref(card);
   const head = node('p', undefined, 'board-card-head');
   head.append(node('span', card.key, 'ticket-key'), node('span', departments[card.department] ?? card.department, 'board-department ' + card.department));
+  if (closedTicket(card)) head.append(node('span', card.status === 'cancelled' ? '已取消' : '已完成', 'board-closed-state'));
   item.append(head, node('p', card.title, 'board-card-title'));
   if (card.statusNote) item.append(node('p', card.statusNote, 'board-card-note'));
   const facts = node('p', undefined, 'board-card-facts');
   const add = text => { if (!text) return; if (facts.childNodes.length) facts.append(' · '); facts.append(text); };
-  add(projectName(card.projectId));
+  add(projectTitle);
   const person = card.leadEmployeeId && snapshot.team?.employees?.find(person => person.id === card.leadEmployeeId);
   add(person ? person.name : '');
   add(new Date(card.updatedAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }));
@@ -2415,7 +2419,7 @@ function renderBoard() {
   loadBoard();
   const cards = boardState.cards;
   const select = byId('board-project');
-  const projectIds = [...new Set((cards ?? []).map(card => card.projectId))];
+  const projectIds = [...new Set([...projects().map(project => project.id), ...(cards ?? []).map(card => card.projectId)])];
   if (boardState.project && !projectIds.includes(boardState.project)) boardState.project = '';
   select.replaceChildren(new Option('全部项目', ''), ...projectIds.map(id => new Option(projectName(id), id)));
   select.value = boardState.project;
@@ -2433,10 +2437,84 @@ function renderBoard() {
     const column = node('section', undefined, 'board-column ' + status);
     const inColumn = shown.filter(card => status === 'done' ? card.status === 'done' || card.status === 'cancelled' : card.status === status);
     const head = node('h2'); head.append(label, node('span', String(inColumn.length), 'board-column-count'));
-    column.append(head, ...(inColumn.length ? inColumn.map(boardCard) : [node('p', '—', 'board-empty')]));
+    column.append(head, ...(inColumn.length ? inColumn.map(card => boardCard(card)) : [node('p', '—', 'board-empty')]));
     return column;
   }));
 }
+
+function newTicketHistory(projectId = '', department = '') {
+  return { generation, filters: { projectId, department, status: '', q: '' }, projects: [], cards: null,
+    page: 0, cursors: [null], loading: false, error: false };
+}
+
+byId('board-history-link').onclick = event => {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  ticketHistoryState = newTicketHistory(boardState.project, boardState.department);
+};
+
+async function loadTicketHistory(state, page) {
+  if (state.loading) return;
+  state.loading = true;
+  state.error = false;
+  renderTicketHistory();
+  try {
+    const query = new URLSearchParams(Object.entries(state.filters).filter(([, value]) => value));
+    if (state.cursors[page]) query.set('after', state.cursors[page]);
+    const result = await request('/v1/tickets/history?' + query);
+    if (state !== ticketHistoryState || state.generation !== generation) return;
+    state.page = page;
+    state.cards = result.cards;
+    state.projects = result.projects;
+    state.cursors.length = page + 1;
+    if (result.nextCursor) state.cursors.push(result.nextCursor);
+  } catch {
+    state.error = true;
+  } finally {
+    state.loading = false;
+    if (state === ticketHistoryState && state.generation === generation && selectRoute().page === 'history') renderTicketHistory();
+  }
+}
+
+function renderTicketHistory() {
+  if (!ticketHistoryState || ticketHistoryState.generation !== generation) ticketHistoryState = newTicketHistory();
+  const state = ticketHistoryState;
+  const form = byId('ticket-history-filters');
+  const project = byId('history-project');
+  if (form.historyState !== state) {
+    form.historyState = state;
+    byId('history-department').value = state.filters.department;
+    byId('history-status').value = state.filters.status;
+    byId('history-query').value = state.filters.q;
+  }
+  const selected = form.projectState === state ? project.value : state.filters.projectId;
+  const choices = new Map([...projects(), ...state.projects].map(item => [item.id, item.title]));
+  if (selected && !choices.has(selected)) choices.set(selected, selected);
+  const optionKey = JSON.stringify([...choices]);
+  // Background refreshes must not rebuild an open selector or erase an unapplied filter.
+  if (form.projectState !== state || form.historyProjects !== optionKey) {
+    form.projectState = state;
+    form.historyProjects = optionKey;
+    project.replaceChildren(new Option('全部项目', ''), ...[...choices].map(([id, title]) => new Option(title, id)));
+    project.value = selected;
+  }
+  const summary = byId('history-summary');
+  summary.textContent = state.loading ? '正在读取历史…' : state.error ? '读取历史失败，请重试筛选或翻页。'
+    : state.cards?.length ? '第 ' + (state.page + 1) + ' 页 · ' + state.cards.length + ' 条' : '没有符合条件的工单。';
+  byId('history-cards').replaceChildren(...(state.cards ?? []).map(card => boardCard(card, choices.get(card.projectId) ?? card.projectId)));
+  byId('history-prev').disabled = state.loading || state.page === 0;
+  byId('history-next').disabled = state.loading || !state.cursors[state.page + 1];
+  if (!state.loading && state.cards === null && !state.error) void loadTicketHistory(state, 0);
+}
+
+byId('ticket-history-filters').onsubmit = event => {
+  event.preventDefault();
+  const filters = { projectId: byId('history-project').value, department: byId('history-department').value,
+    status: byId('history-status').value, q: byId('history-query').value.trim() };
+  ticketHistoryState = { ...newTicketHistory(), filters, projects: ticketHistoryState?.projects ?? [] };
+  void loadTicketHistory(ticketHistoryState, 0);
+};
+byId('history-prev').onclick = () => void loadTicketHistory(ticketHistoryState, ticketHistoryState.page - 1);
+byId('history-next').onclick = () => void loadTicketHistory(ticketHistoryState, ticketHistoryState.page + 1);
 
 function duration(ms) {
   const minutes = Math.max(1, Math.round(ms / 60_000));

@@ -745,3 +745,16 @@ select option { background:var(--surface-2); color:var(--ink) }
 .board-card-with-action .board-card { margin-bottom:4px }
 .board-empty { color:var(--faint); font-size:12px; text-align:center; margin:12px 0 }
 #board { display:block; padding:24px 28px; min-height:0 }
+
+/* Closed tickets have a bounded separate view, not another scrolling board column. */
+.board-history-link { margin-inline-start:auto; white-space:nowrap }
+#history { display:block; padding:24px 28px; min-height:0 }
+.ticket-history { margin-top:12px }
+.ticket-history .board-filters { align-items:end }
+.history-field { display:grid; gap:4px; font-size:12px; color:var(--muted) }
+.ticket-history .board-filters select, .ticket-history .board-filters input { min-width:0; width:100% }
+.history-query { flex:1 1 12rem }
+.history-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr)); gap:8px }
+.history-cards .board-card { margin:0; opacity:1 }
+.board-closed-state { color:var(--muted); font-size:11px; flex-shrink:0 }
+.history-pages { display:flex; gap:8px; margin-top:14px }

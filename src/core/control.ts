@@ -24,6 +24,8 @@ import { scanSkills } from './skills.js';
 import { ownerTitleLimit } from './secretary.js';
 import { catchUpTopicRequest, localDay, publishHostRequest, scheduleRequest, selfCheckedDraft, topicRequest } from './operations.js';
 import type { Operations } from './operations.js';
+import { decodeTicketHistoryCursor } from './ticket-board.js';
+import { employeeDepartments } from './employee-team.js';
 
 const maxBodyBytes = 128 * 1024;
 // A message to the secretary may carry up to four pictures (screenshots), each at most 5 MiB.
@@ -630,6 +632,17 @@ export function controlServer(governance: Governance, config: {
         // Every draft has a ticket, so every draft's status is needed (LIMIT -1 is no limit in SQLite).
         if (url.pathname === '/v1/tickets') return json(response, 200, { cards: delivery().board({
           drafts: config.operations?.drafts(-1), ideas: config.exploration?.list(config.ownerId) }) });
+        if (url.pathname === '/v1/tickets/history') {
+          const cursorParam = url.searchParams.get('after');
+          const after = cursorParam === null ? undefined : decodeTicketHistoryCursor(cursorParam);
+          if (after === null) throw new RequestError(400, 'invalid_cursor');
+          const filters = z.object({ projectId: id.optional(), department: z.enum(employeeDepartments).optional(),
+            status: z.enum(['done', 'cancelled']).optional(), q: z.string().trim().max(128).optional() })
+            .parse(Object.fromEntries(url.searchParams));
+          return json(response, 200, delivery().ticketHistory({
+            drafts: config.operations?.drafts(-1), ideas: config.exploration?.list(config.ownerId),
+          }, filters, after));
+        }
         const ticket = /^\/v1\/tickets\/([A-Z]{2,5}-\d{5,})$/.exec(url.pathname);
         if (ticket) {
           const detail = delivery().ticketDetail(ticket[1]!);

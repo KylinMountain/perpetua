@@ -9,7 +9,7 @@ import { connectDshDesktop, dshObserveTurn, dshReadWorktree, type DshDesktop, ty
 import { id } from './domain.js';
 import { TicketIndex } from './tickets.js';
 import { linkedKey, ticketReadyForSettlement, ticketSettlementAttempt, type PullRequest } from './ticket-pull-requests.js';
-import { ticketBoard } from './ticket-board.js';
+import { ticketBoard, ticketHistory } from './ticket-board.js';
 import { DepartmentUnavailable, departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
 import type { Governance } from './governance.js';
 import { agentKinds, type Agent, type AgentKind } from './agents.js';
@@ -1844,6 +1844,11 @@ export class EngineeringDelivery {
   /** Every department's tickets for the 工单 board; drafts and ideas bring the statuses their own flows give them. */
   board(sources: Parameters<typeof ticketBoard>[2], allClosed = false) {
     return ticketBoard(this.db, this.owner, sources, this.now(), allClosed);
+  }
+
+  ticketHistory(sources: Parameters<typeof ticketHistory>[2], filters: Parameters<typeof ticketHistory>[4],
+    after?: Parameters<typeof ticketHistory>[5]) {
+    return ticketHistory(this.db, this.owner, sources, this.now(), filters, after);
   }
 
   /** One ticket for its page: the work's current record, its PRs and a timeline of what was asked, each round and how it closed. */
