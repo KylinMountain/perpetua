@@ -1,19 +1,23 @@
-import { randomInt } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { SecretaryImage } from './secretary-agent.js';
+import { FeishuState, type FeishuAttachments, type InboundRow } from './im-feishu-state.js';
+import { formatter, isQuiet, localTime } from './owner-attention.js';
+import { secretaryFeed, secretarySchedule } from './secretary.js';
 
 /** One message the 老板 sent the bot. Pictures are fetched only for messages from him. */
-export type ImInbound = { id: string; userId: string; text: string; images: () => Promise<SecretaryImage[]> };
+export type ImInbound = { id: string; userId: string; text: string; attachments?: FeishuAttachments; images?: () => Promise<SecretaryImage[]> };
 /** A picture to send out. The name is what the 老板 sees when it cannot be sent. */
 export type ImOutboundImage =
   | { name: string; mime: string; data: Buffer }
   | { name: string; mime: string; url: string };
 /** Implementations must tell the 老板 about a picture they could not send instead of throwing it away. */
-export type ImConnection = { send(text: string, images?: readonly ImOutboundImage[]): Promise<void>; stop(): Promise<void> };
+export type ImConnection = { send(text: string, images?: readonly ImOutboundImage[]): Promise<void>;
+  fetchImages?(attachment: FeishuAttachments): Promise<SecretaryImage[]>; stop(): Promise<void> };
 export type FeishuCredentials = { appId: string; appSecret: string; domain: 'feishu' | 'lark'; ownerOpenId: string };
 /** An app he created himself in the Feishu developer console. */
 export const feishuAppRequest = z.strictObject({ appId: z.string().trim().min(1).max(200), appSecret: z.string().trim().min(1).max(500),
@@ -33,6 +37,8 @@ export type ImChannelsConfig = {
   now?: () => number;
   /** How long to wait before reconnecting after each failed attempt; the last delay repeats. */
   connectRetryMs?: readonly number[];
+  /** Bounds a new Feishu operation even if the SDK never settles. */
+  transportTimeoutMs?: number;
   /** Folder that relative picture paths in a reply are resolved from. Defaults to the daemon's working directory. */
   imageBase?: () => string;
 };
@@ -42,7 +48,7 @@ export type ImChannelsConfig = {
 // Keep those receipts for the life of the binding. The scan is time-bounded, but dropping receipts by count can make
 // an already sent brief eligible again; nor should a later wall-clock correction resurrect an expired receipt.
 const cursor = z.strictObject({ messageAt: z.number().int().min(0), messageRowid: z.number().int().min(0), notice: z.number().int().min(0),
-  sentNotices: z.array(z.number().int().positive()).default([]) });
+  sentNotices: z.array(z.number().int().positive()).default([]), urgent: z.number().int().min(0).optional() });
 const feishuSettings = z.strictObject({
   appId: z.string().min(1).max(200), appSecret: z.string().min(1).max(500), domain: z.enum(['feishu', 'lark']),
   ownerOpenId: z.string().min(1).max(200), boundAt: z.number().int().positive(), cursor,
@@ -65,6 +71,9 @@ const imageMime = (data: Buffer): SecretaryImage['mime'] | undefined =>
       : data.subarray(0, 4).toString('latin1') === 'GIF8' ? 'image/gif'
         : data.subarray(0, 4).toString('latin1') === 'RIFF' && data.subarray(8, 12).toString('latin1') === 'WEBP' ? 'image/webp' : undefined;
 const maxImageBytes = 5 * 1024 * 1024;
+const maxInboundImages = 4;
+const noticeAge = 36 * 3_600_000;
+const digest = (input: unknown) => createHash('sha256').update(JSON.stringify(input)).digest('hex');
 
 /** Keeps a picture the secretary can read: a known image type within the size the desktop also allows. */
 export function secretaryImage(data: Buffer): SecretaryImage | undefined {
@@ -217,16 +226,34 @@ export class ImChannels {
   private binding: AbortController | undefined;
   private failures = 0;
   private retryAt = 0;
+  private admissionRetryAt = 0;
   private delivering = false;
   private unsavedCursor?: FeishuSettings['cursor'];
   private generation = 0;
   private reconnect: ReturnType<typeof setTimeout> | undefined;
   private connectFailures = 0;
+  private storage: FeishuState;
+  private receiving = new Set<string>();
   private pairing: { app: z.infer<typeof feishuAppRequest>; code: string; expiresAt: number; timer: ReturnType<typeof setTimeout> } | undefined;
 
-  constructor(private readonly db: DatabaseSync, private readonly ownerId: string, private readonly config: ImChannelsConfig) {}
+  constructor(private readonly db: DatabaseSync, private readonly ownerId: string, private readonly config: ImChannelsConfig) {
+    this.storage = new FeishuState(db);
+  }
+
+  private scope(settings: FeishuSettings) {
+    return { ownerId: this.ownerId, binding: digest([settings.domain, settings.appId, settings.ownerOpenId, settings.boundAt]) };
+  }
 
   private now() { return (this.config.now ?? Date.now)(); }
+  private async bounded<T>(operation: () => Promise<T>): Promise<T> {
+    const ms = Math.min(60_000, Math.max(1, this.config.transportTimeoutMs ?? 15_000));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([operation(), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Feishu operation timed out')), ms);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
   private log(level: 'warn' | 'error', message: string) { (this.config.log ?? stderrLog)(level, message); }
 
   private async load() {
@@ -258,7 +285,14 @@ export class ImChannels {
   }
 
   status(): { feishu: FeishuStatus } {
-    return { feishu: { ...this.feishu, ...(this.settings.feishu ? { boundAt: this.settings.feishu.boundAt } : {}) } };
+    const settings = this.settings.feishu;
+    if (!settings) return { feishu: { ...this.feishu } };
+    const { blocked, retrying, retryingAdmission, unknown } = this.storage.problems(this.scope(settings));
+    const issues = [this.feishu.error, retrying && `${retrying} 条飞书消息的图片还在重试，未派活`,
+      retryingAdmission && `${retryingAdmission} 条飞书消息正在重试入队，已保留完整附件`,
+      blocked && `${blocked} 条飞书消息没能入队，请检查后重新发一条`,
+      unknown && `${unknown} 条飞书急事投递结果不明，请在收件箱核对`].filter(Boolean).join('；');
+    return { feishu: { ...this.feishu, boundAt: settings.boundAt, ...(issues ? { error: issues } : {}) } };
   }
 
   /** Connects whatever was bound before. A failure is shown in settings and retried; it never stops the daemon. */
@@ -285,7 +319,7 @@ export class ImChannels {
     this.feishu = { state: 'connecting' };
     try {
       const connect = this.config.connectFeishu ?? connectFeishu;
-      const connection = await connect(settings, message => this.receive(message), (level, message) => this.log(level, message));
+      const connection = await connect(settings, message => this.receive(message, generation), (level, message) => this.log(level, message));
       if (generation !== this.generation) { await connection.stop().catch(() => undefined); return; }
       this.connection = connection;
       this.connectFailures = 0;
@@ -363,7 +397,7 @@ export class ImChannels {
     this.feishu = { state: 'connecting' };
     try {
       const connect = this.config.connectFeishu ?? connectFeishu;
-      const connection = await connect({ ...app, ownerOpenId: '' }, message => this.receive(message), (level, message) => this.log(level, message));
+      const connection = await connect({ ...app, ownerOpenId: '' }, message => this.receive(message, generation), (level, message) => this.log(level, message));
       if (generation !== this.generation) { await connection.stop().catch(() => undefined); return this.status(); }
       this.connection = connection;
       this.feishu = { state: 'pairing', pairing: { code, expiresAt } };
@@ -412,22 +446,122 @@ export class ImChannels {
       .get(this.ownerId, message.at) as { rowid: number };
     const notice = this.db.prepare('SELECT coalesce(max(feed_sequence),0) AS sequence FROM secretary_notification_deliveries WHERE owner_id=?')
       .get(this.ownerId) as { sequence: number };
-    return { messageAt: Number(message.at), messageRowid: Number(rowid.rowid), notice: Number(notice.sequence), sentNotices: [] };
+    const urgent = this.db.prepare("SELECT coalesce(max(sequence),0) AS sequence FROM secretary_feed WHERE owner_id=? AND kind='immediate'")
+      .get(this.ownerId) as { sequence: number };
+    return { messageAt: Number(message.at), messageRowid: Number(rowid.rowid), notice: Number(notice.sequence),
+      sentNotices: [], urgent: Number(urgent.sequence) };
   }
 
-  private async receive(message: ImInbound) {
+  private async receive(message: ImInbound, generation: number) {
+    if (generation !== this.generation) return;
     if (this.pairing) {
       if (message.text.trim() === this.pairing.code && this.now() <= this.pairing.expiresAt) await this.completePairing(message.userId);
       return;
     }
     const settings = this.settings.feishu;
-    if (!settings || message.userId !== settings.ownerOpenId) return;
-    const id = `feishu-${message.id.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 100)}`;
-    let images: SecretaryImage[] = [];
-    try { images = (await message.images()).slice(0, 4); } catch (error) { this.log('warn', `image download failed: ${(error as Error).message}`); }
-    const text = message.text.trim();
-    if (!text && !images.length) return;
-    try { this.config.say(text, id, images); } catch (error) { this.log('error', `secretary refused message: ${(error as Error).message}`); }
+    if (!settings || message.userId !== settings.ownerOpenId || !message.id) return;
+    const text = message.text.trim().slice(0, 4_000);
+    if (!text && message.attachments?.fileKeys.length === 0) return;
+    // Preserve the original namespace without conflating event IDs that differ only in punctuation.
+    const eventId = /^[A-Za-z0-9._-]{1,100}$/.test(message.id) ? message.id : digest(message.id);
+    const metadata = message.attachments ? JSON.stringify(message.attachments) : null;
+    const scope = this.scope(settings);
+    const row = this.storage.recordInbound(scope, eventId, text, metadata, this.now());
+    if (!row) { this.log('warn', 'conflicting duplicate Feishu message'); return; }
+    await this.deliverInbound(settings, row, generation, message.images);
+  }
+
+  private async deliverInbound(settings: FeishuSettings, row: InboundRow, generation: number,
+    inlineImages?: () => Promise<SecretaryImage[]>): Promise<boolean> {
+    const scope = this.scope(settings);
+    const active = () => this.settings.feishu === settings && this.generation === generation && !this.pairing;
+    const lock = scope.binding + ':' + row.eventId;
+    if (!active() || this.receiving.has(lock) || row.state === 'dispatched' || row.state === 'blocked'
+      || this.now() < row.nextAttemptAt || this.now() < this.admissionRetryAt) return false;
+    this.receiving.add(lock);
+    try {
+      if (row.state === 'waiting') {
+        let images: SecretaryImage[];
+        try {
+          const metadata: FeishuAttachments | null = row.attachments === null ? null : JSON.parse(row.attachments);
+          if (metadata && (metadata.fileKeys.length > maxInboundImages
+            || metadata.fileKeys.some(key => typeof key !== 'string' || !key || key.length > 256)
+            || (metadata.fileKeys.length > 0 && (!metadata.messageId || metadata.messageId.length > 256)))) {
+            this.storage.defer(scope, row.eventId, this.now(), undefined);
+            return true;
+          }
+          if (metadata?.fileKeys.length === 0) images = [];
+          else if (inlineImages) images = await this.bounded(inlineImages);
+          else if (metadata && this.connection?.fetchImages) {
+            const connection = this.connection;
+            images = await this.bounded(() => connection.fetchImages!(metadata));
+          }
+          else {
+            // Legacy/injected callback had no recoverable resource descriptor.
+            this.storage.defer(scope, row.eventId, this.now(), undefined);
+            return true;
+          }
+          if ((metadata && images.length !== metadata.fileKeys.length) || images.length > maxInboundImages
+            || images.some(picture => secretaryImage(picture.data)?.mime !== picture.mime)) throw new Error('not all Feishu images are available');
+        } catch {
+          if (!active()) return false;
+          this.storage.defer(scope, row.eventId, this.now(), retryDelays[row.attempts]);
+          this.log('warn', 'Feishu message attachments unavailable; not dispatching');
+          return true;
+        }
+        if (!active()) return false;
+        this.storage.saveInboundBytes(scope, row.eventId, this.now(), images);
+      }
+      // say() commits the exact input under a stable ID. A thrown persistence error is not
+      // evidence of denial: the commit may even have succeeded. Retry the same ID and bytes.
+      try {
+        const images = this.storage.bytes(scope, row.eventId);
+        const accepted = !row.text && images.length === 0
+          || Boolean(this.config.say(row.text, `feishu-${row.eventId}`, images));
+        // An explicit rejection is terminal. If this receipt cannot commit, its transaction
+        // rolls back both the state and byte deletion, making another exact admission safe.
+        this.storage.finishInbound(scope, row.eventId, this.now(), accepted);
+        return true;
+      } catch {
+        const attempts = row.state === 'ready' ? row.attempts : 0;
+        const delay = retryDelays[Math.min(attempts, retryDelays.length - 1)]!;
+        try { this.storage.deferAdmission(scope, row.eventId, this.now(), delay); }
+        catch {
+          // SQLite may still be unavailable. The already committed ready row survives; back
+          // off this instance even if we couldn't save the retry time.
+          this.admissionRetryAt = Math.max(this.admissionRetryAt, this.now() + delay);
+        }
+        this.log('warn', 'Feishu inbound receipt could not persist; staged input will be retried');
+        return false;
+      }
+    } finally { this.receiving.delete(lock); }
+  }
+
+  private async deliverUrgent(settings: FeishuSettings, connection: ImConnection): Promise<boolean> {
+    const scope = this.scope(settings), now = this.now();
+    this.storage.recoverUrgent(scope, now);
+    const { policy } = secretarySchedule(this.db, this.ownerId);
+    if (isQuiet(policy, localTime(formatter(policy.time_zone), now).minute)) return false;
+    const sequence = this.storage.urgentNext(scope, settings.cursor.urgent ?? settings.cursor.notice, now - noticeAge);
+    if (sequence === undefined) return false;
+    const entry = secretaryFeed(this.db, this.ownerId, sequence - 1, 1, now).entries.find(row => row.sequence === sequence);
+    const report = entry && 'reports' in entry ? entry.reports[0] : undefined;
+    if (!report || (report.decision && report.state !== 'open')) {
+      return this.storage.claimUrgent(scope, sequence, now, 'suppressed');
+    }
+    if (!this.storage.claimUrgent(scope, sequence, now, 'sending')) return false;
+    try {
+      const heading = report.decision ? '有一件事需要你决定' : '部门急事';
+      await this.bounded(() => connection.send(`${heading}（${report.projectId}）
+${report.summary.slice(0, 800)}
+到工作台收件箱查看。`));
+      this.storage.completeUrgent(scope, sequence, this.now(), 'accepted');
+    } catch {
+      // A platform/network error does not prove that the post failed. Don't silently resend.
+      this.storage.completeUrgent(scope, sequence, this.now(), 'unknown');
+      this.log('warn', 'Feishu urgent notice outcome unknown; not replaying');
+    }
+    return true;
   }
 
   private imageBase() {
@@ -490,7 +624,11 @@ export class ImChannels {
     this.delivering = true;
     try {
       const settings = this.settings.feishu, connection = this.connection;
-      if (!settings || !connection || this.pairing || this.now() < this.retryAt) return false;
+      if (!settings || !connection || this.pairing) return false;
+      if (await this.deliverUrgent(settings, connection)) return true;
+      const incoming = this.now() < this.admissionRetryAt ? undefined : this.storage.due(this.scope(settings), this.now());
+      if (incoming && await this.deliverInbound(settings, incoming, this.generation)) return true;
+      if (this.now() < this.retryAt) return false;
       if (this.unsavedCursor) {
         // The previous send succeeded. Retry saving its receipt before sending anything else, not the message again.
         if (this.unsavedCursor === settings.cursor) await this.save();
@@ -540,7 +678,7 @@ export class ImChannels {
     const sent = new Set(sentNotices);
     const brief = (this.db.prepare(`SELECT feed_sequence AS sequence,title,body FROM secretary_notification_deliveries WHERE owner_id=?
       AND kind IN ('morning','evening') AND state='accepted' AND feed_sequence>? AND feed_created_at>? ORDER BY feed_sequence`)
-      .all(this.ownerId, notice, this.now() - 36 * 3_600_000) as Array<{ sequence: number; title: string | null; body: string | null }>)
+      .all(this.ownerId, notice, this.now() - noticeAge) as Array<{ sequence: number; title: string | null; body: string | null }>)
       .find(row => !sent.has(Number(row.sequence)));
     if (brief) return { text: [brief.title, brief.body].filter(Boolean).join('\n'), notice: Number(brief.sequence) };
   }
@@ -599,20 +737,24 @@ export async function connectFeishu(credentials: FeishuCredentials, receive: (me
   const lark = createLarkAdapter({ appId: credentials.appId, appSecret: credentials.appSecret, domain: credentials.domain,
     userName: 'perpetua', logger: logger('lark') });
   const bot = new Chat({ userName: 'perpetua', adapters: { lark }, state: createMemoryState(), logger: logger('chat'), onLockConflict: 'force' });
-  const images = async (raw: unknown): Promise<SecretaryImage[]> => {
-    const message = raw as { messageId?: string; resources?: ResourceDescriptor[] } | undefined;
+  const fetchImages = async (attachment: FeishuAttachments): Promise<SecretaryImage[]> => {
+    if (!attachment.fileKeys.length) return [];
     const channel = lark._getChannel() as unknown as SendChannel | null;
-    if (!channel || !message?.messageId) return [];
+    if (!channel || !attachment.messageId) throw new Error('Feishu attachments temporarily unavailable');
     const found: SecretaryImage[] = [];
-    for (const resource of (message.resources ?? []).filter(item => item.type === 'image').slice(0, 4)) {
-      const image = secretaryImage(await channel.downloadResource(message.messageId, resource.fileKey, 'image'));
-      if (image) found.push(image);
+    for (const key of attachment.fileKeys) {
+      const image = secretaryImage(await channel.downloadResource(attachment.messageId, key, 'image'));
+      if (!image) throw new Error('Feishu attachment format or size is unsupported');
+      found.push(image);
     }
     return found;
   };
   const handle = async (_thread: unknown, message: import('chat').Message) => {
     if (message.author.isMe) return;
-    await receive({ id: message.id, userId: message.author.userId, text: message.text, images: () => images(message.raw) });
+    const raw = message.raw as { messageId?: string; resources?: ResourceDescriptor[] } | undefined;
+    const attachments = { messageId: raw?.messageId ?? '', fileKeys: (raw?.resources ?? [])
+      .filter(item => item.type === 'image').slice(0, maxInboundImages + 1).map(item => item.fileKey ?? '') };
+    await receive({ id: message.id, userId: message.author.userId, text: message.text, attachments, images: () => fetchImages(attachments) });
   };
   bot.onDirectMessage(handle);
   bot.onNewMention(handle);
@@ -631,6 +773,7 @@ export async function connectFeishu(credentials: FeishuCredentials, receive: (me
         log,
       }, text, images);
     },
+    fetchImages,
     stop: () => bot.shutdown(),
   };
 }
