@@ -326,7 +326,7 @@ aside h2 { font-size:11px; font-weight:650; letter-spacing:.12em; color:var(--fa
 .stat.purple .stat-value { color:var(--purple) }
 
 .conversation { justify-content:flex-start; gap:20px }
-.feed { gap:18px; flex:1 }
+.feed { gap:18px; flex:1; align-content:start }
 .reply::before { color:var(--accent); background:var(--accent-soft); border:1px solid var(--accent-line); font-size:13px }
 .reply.card, .feed > .card { background:var(--surface); border-color:var(--line) }
 .owner-message { background:linear-gradient(160deg, rgba(96,165,250,.16), rgba(96,165,250,.08)); border:1px solid rgba(96,165,250,.22); color:#dbe7fb }
@@ -766,3 +766,18 @@ select option { background:var(--surface-2); color:var(--ink) }
 .history-cards .board-card { margin:0; opacity:1 }
 .board-closed-state { color:var(--muted); font-size:11px; flex-shrink:0 }
 .history-pages { display:flex; gap:8px; margin-top:14px }
+
+/* Keep recovery state visible next to the composer instead of showing multiple typing animations. */
+.runtime-health { flex:none; margin-inline-start:auto; border:1px solid var(--line); border-radius:999px; padding:4px 9px; font-size:11px; color:var(--muted); white-space:nowrap }
+.runtime-health[data-tone="attention"] { border-color:color-mix(in srgb, var(--attn) 40%, var(--line)); color:var(--attn) }
+.runtime-health[data-tone="healthy"] { color:var(--accent) }
+.secretary-recovery { display:flex; justify-content:space-between; align-items:center; gap:12px; margin:0 0 8px; padding:10px 14px; border-radius:12px; border:1px solid color-mix(in srgb, var(--attn) 35%, var(--line)); background:var(--surface) }
+.secretary-recovery strong { font-size:13px; color:var(--attn) }
+.secretary-recovery p { margin:3px 0 0; font-size:12px; line-height:1.45; color:var(--muted) }
+.secretary-recovery button { flex:none; white-space:nowrap }
+.reply.secretary-queue-note { font-size:12px; color:var(--muted) }
+@media (max-width:540px) {
+  .topbar { column-gap:8px }
+  .topbar #page-subtitle:has(+ .runtime-health:not([hidden])) { display:none }
+  .secretary-recovery { align-items:flex-start; padding:8px 10px }
+}
