@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1010,8 +1010,10 @@ test('a written draft whose layout references a missing image stays written and 
   broken.choose((await broken.operations.topicRound('wechat')).report.reportId, 'topic-1');
   assert.equal(await broken.operations.writeChosenDrafts(), true);
   const report = broken.kernel.departmentReports('owner', 0).at(-1);
-  assert.deepEqual([report.kind, report.decision], ['blocked', undefined]);
-  assert.match(report.summary, /无法冻结稿件.*不存在/);
+  assert.equal(report.kind, 'decision');
+  assert.deepEqual(report.decision.options.map(option => option.id), ['revise', 'hold']);
+  assert.match(report.summary, /审完了.*排版文件或引用图片不存在/);
+  assert.equal(broken.storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n, 0);
   assert.equal(broken.operations.overview().drafts[0].state, 'written');
 });
 
@@ -1315,6 +1317,11 @@ test('a skill pinned in settings is named to the writer and the reviewer; otherw
   await run.operations.writeChosenDrafts();
   assert.match(run.writes[0].prompt, /请用 tech-essay-writer skill 写一篇公众号文章/);
   assert.match(reviewPrompts[0], /用 wechat-editorial-review skill，写一份给老板看的完整审稿报告/);
+  const materials = reviewPackage(reviewPrompts[0]);
+  assert.match(materials.markdown.absolutePath, /final\.md$/);
+  assert.ok(materials.sources.some(source => source.hasText));
+  assert.equal(Object.hasOwn(materials, 'html'), false);
+  assert.doesNotMatch(reviewPrompts[0], /final\.wx\.html|uploadDigest/);
   run.config.skillFor = () => undefined;
   run.operations.pushSignals({ signals: [signal('2', '2026-11-26T00:20:00Z')] });
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
@@ -1559,6 +1566,14 @@ test('links the Owner sends with 写这篇 become one draft without a topic roun
   assert.equal(run.operations.overview().drafts[0].directiveId, started.draftId);
   // A first draft is still reviewed before he sees it; that is the department's check, not a question to him.
   assert.deepEqual([run.operations.overview().jobs[0].stage, run.operations.overview().jobs[0].state], ['review', 'complete']);
+  const recheck = await run.operations.requestReview({ draftId: started.draftId, operationId:'explicit-review-existing-links' });
+  assert.equal(recheck.status, 'queued');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(prompts.length, 1, 'manual re-review of the frozen direct-link article must not run the writer again');
+  const frozen = run.storage.db.prepare('SELECT state, snapshot_json FROM content_reviews WHERE review_id=?').get(recheck.reviewId);
+  assert.equal(frozen.state, 'passed', 'the review must actually finish against the same frozen topic');
+  assert.deepEqual(JSON.parse(frozen.snapshot_json).topic.urls,
+    ['https://mp.weixin.qq.com/s/a', 'https://mp.weixin.qq.com/s/b', 'https://mp.weixin.qq.com/s/c']);
   // Another request starts its own draft instead of reusing this one.
   const second = run.operations.startDraftFromLinks({ projectId: 'wechat', urls: ['https://mp.weixin.qq.com/s/d'] });
   assert.notEqual(second.draftId, started.draftId);
@@ -2088,6 +2103,77 @@ test('an explicit retry recovers a written draft stranded by an older review-rep
   assert.equal(run.operations.retryDraft(draft.directiveId), false);
 });
 
+test('a pending layout-bound review handoff across upgrade never repeats the reviewer', async t => {
+  for (const mode of ['layout regenerated', 'source changed']) await t.test(mode, async t => {
+    let reviewerCalls = 0;
+    const run = await setup(t, { runReviewer: async (_agent, prompt) => {
+      reviewerCalls++;
+      return reviewResult(reviewPackage(prompt));
+    } });
+    run.storage.db.exec(`CREATE TRIGGER upgrade_fail_review_report BEFORE INSERT ON department_reports
+      WHEN NEW.fact_key LIKE 'wechat-draft-%' BEGIN SELECT RAISE(ABORT,'review report unavailable'); END`);
+    const { draftId } = run.operations.startDraftFromLinks({ projectId:'wechat', urls:['https://example.com/source'] });
+    assert.equal(await run.operations.writeChosenDrafts(), true);
+    const db = run.storage.db;
+    const saved = db.prepare('SELECT review_id, snapshot_json, result_json FROM content_reviews WHERE draft_id=?').get(draftId);
+    const snapshot = JSON.parse(saved.snapshot_json);
+    const result = JSON.parse(saved.result_json);
+    const layout = join(snapshot.access.root, 'final.wx.html');
+    const legacy = { ...snapshot, html:{ path:'final.wx.html', absolutePath:layout, size:8, mtimeMs:0, digest:'b'.repeat(64) },
+      uploadDigest:'c'.repeat(64), packageDigest:'a'.repeat(64) };
+    const preserved = { ...result, packageDigest:legacy.packageDigest };
+    db.prepare('UPDATE content_reviews SET package_digest=?, upload_digest=?, snapshot_json=?, result_json=? WHERE review_id=?')
+      .run(legacy.packageDigest,legacy.uploadDigest,JSON.stringify(legacy),JSON.stringify(preserved),saved.review_id);
+    const waiting = run.operations.overview().jobs[0];
+    assert.equal(waiting.reason, 'review_finalization');
+    const storage = run.storage;
+    const operations = new Operations(storage.db, run.kernel, 'owner', run.config);
+    await writeFile(layout, '<p>A regenerated layout</p>');
+    if (mode === 'source changed') await writeFile(snapshot.sources[0].absolutePath, 'A different reviewed source');
+    db.exec('DROP TRIGGER upgrade_fail_review_report');
+    run.clock.value = waiting.retryAt;
+    assert.equal(await operations.writeChosenDrafts(), true);
+    assert.equal(reviewerCalls, 1, 'local finalization cannot start a new reviewer');
+    assert.equal(operations.overview().contentReviews.length, 1);
+    assert.deepEqual(operations.overview().contentReviews[0].result, preserved, 'the original receipt digest was not rewritten');
+    assert.equal(operations.overview().jobs[0].state, mode === 'source changed' ? 'blocked' : 'complete');
+    const last = run.kernel.departmentReports('owner', 0).at(-1);
+    if (mode === 'source changed') {
+      assert.match(last.summary, /原记录已保留，未自动重审或上传/);
+      assert.equal(operations.overview().publications.length, 0);
+    } else {
+      assert.match(last.summary, /审完了/);
+      assert.ok(last.decision.options.some(option => option.id === 'publish'));
+    }
+    assert.equal(await operations.writeChosenDrafts(), false);
+  });
+});
+
+test('an explicit review queued for a layout-bound package blocks on upgrade until the owner selects a version', async t => {
+  let reviewerCalls = 0;
+  const run = await setup(t, { runReviewer: async (_agent, prompt) => {
+    reviewerCalls++;
+    return reviewResult(reviewPackage(prompt));
+  } });
+  const { draftId } = run.operations.startDraftFromLinks({ projectId:'wechat', urls:['https://example.com/source'] });
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const request = await run.operations.requestReview({ draftId, operationId:'legacy-explicit-review-operation' });
+  assert.equal(request.status, 'queued');
+  const db = run.storage.db;
+  const snapshot = JSON.parse(db.prepare('SELECT snapshot_json FROM content_reviews WHERE review_id=?').get(request.reviewId).snapshot_json);
+  const legacy = { ...snapshot, html:{ path:'final.wx.html', absolutePath:join(snapshot.access.root, 'final.wx.html'),
+    size:8, mtimeMs:0, digest:'b'.repeat(64) }, uploadDigest:'c'.repeat(64), packageDigest:'a'.repeat(64) };
+  db.prepare('UPDATE content_reviews SET package_digest=?, upload_digest=?, snapshot_json=? WHERE review_id=?')
+    .run(legacy.packageDigest,legacy.uploadDigest,JSON.stringify(legacy),request.reviewId);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(reviewerCalls, 1);
+  assert.equal(run.operations.overview().jobs[0].state, 'blocked');
+  assert.match(run.operations.overview().jobs[0].reason, /未启动审稿/);
+  assert.equal(JSON.parse(db.prepare('SELECT result_json FROM content_reviews WHERE review_id=?').get(request.reviewId).result_json).reason, 'requested_version_changed');
+  assert.equal(await run.operations.writeChosenDrafts(), false);
+  assert.equal(reviewerCalls, 1);
+});
+
 test('a saved review survives failed local reporting without repeating an agent', async t => {
   for (const restart of [false, true]) await t.test(restart ? 'disk restart' : 'same process', async t => {
     let writeCalls = 0, reviewCalls = 0;
@@ -2393,9 +2479,8 @@ test('finished engineering work becomes one named editorial draft with frozen so
   assert.equal(await operations.writeChosenDrafts(),false);
 });
 
-test('formatted HTML with large inline images can still be frozen for review', async t => {
+test('formatted HTML is never part of the frozen editorial package even with large inline images', async t => {
   const { freezeContent } = await import('../dist/core/content-review.js');
-  const { createHash } = await import('node:crypto');
   const dir = await mkdtemp(join(tmpdir(), 'perpetua-freeze-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const image = Buffer.alloc(300 * 1024, 7).toString('base64');
@@ -2403,11 +2488,11 @@ test('formatted HTML with large inline images can still be frozen for review', a
   await writeFile(join(dir, 'final.md'), '# 标题\n\n正文');
   await writeFile(join(dir, 'final.wx.html'), html);
   const frozen = await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] });
-  assert.equal(frozen.html.digest, createHash('sha256').update(html).digest('hex'), 'the digest still binds the whole file');
-  assert.equal(frozen.html.size, Buffer.byteLength(html));
-  assert.equal(frozen.html.text, undefined, 'the formatted HTML is referenced, never copied into the prompt');
-  assert.equal(frozen.html.absolutePath, join(frozen.access.root, 'final.wx.html'));
-  // Neither a long draft nor a large HTML file is refused for its byte count; both are referenced by path.
+  assert.equal(frozen.html, null);
+  assert.equal(frozen.uploadDigest, null);
+  await rm(join(dir, 'final.wx.html'));
+  assert.equal((await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] })).packageDigest, frozen.packageDigest);
+  // Neither the rendering nor a long real Markdown article prevents a frozen reference.
   await writeFile(join(dir, 'final.md'), 'x'.repeat(300 * 1024));
   assert.equal((await freezeContent(dir, '标题', { title: '标题', angle: '角度', urls: [] })).markdown.size, 300 * 1024);
   await writeFile(join(dir, 'final.md'), 'x'.repeat(2 * 1024 * 1024 + 1));
@@ -2935,7 +3020,7 @@ test('image-rejected writing keeps output for checked recovery and never rewrite
 
 for (const phase of ['write', 'review']) {
   test(`restart records the exact checkpointed DSH image rejection before a ${phase} retry`, async t => {
-    let writes = 0, reviews = 0, evidence, terminalReadable = false;
+    let writes = 0, reviews = 0, evidence, terminalReadable = false, terminalWithoutResult = false, completed = false;
     const checkpoint = { afterSeq: 20, promptDigest: 'a'.repeat(64) };
     const run = await setup(t, { workspaceRegistry: true, writer: { kind: 'dsh', bin: '/fixture/dsh' },
       reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
@@ -2943,6 +3028,8 @@ for (const phase of ['write', 'review']) {
       observeDshTurn: async (id, saved) => {
         assert.equal(id, phase === 'write' ? 'cold-writer' : 'cold-reviewer');
         assert.deepEqual(saved, checkpoint);
+        if (terminalWithoutResult) return { state:'idle' };
+        if (completed) return { state: 'completed', text: '已有的审稿意见' };
         if (!terminalReadable) return undefined;
         evidence = true;
         return { state: 'failed', reason: 'image_unscreenable' };
@@ -2975,6 +3062,20 @@ for (const phase of ['write', 'review']) {
     assert.equal((await restored.retryDraftAfterCheck(draftId,true)).ok, false, 'manual stop alone cannot supply the exact result');
     assert.equal(await restored.writeChosenDrafts(), false);
     assert.deepEqual([writes,reviews], [1,1]);
+    terminalWithoutResult = true;
+    run.clock.value += 60_000;
+    assert.equal(await restored.checkUnknownDrafts(), false, 'a generic terminal frame alone must not replay the action');
+    assert.match((await restored.retryDraftAfterCheck(draftId, true)).why, /上一轮已结束/);
+    assert.deepEqual([writes,reviews], [1,1]);
+    terminalWithoutResult = false;
+    if (phase === 'review') {
+      completed = true;
+      run.clock.value += 60_000;
+      assert.equal(await restored.checkUnknownDrafts(), false, 'do not rerun a completed review without first adopting its exact result');
+      assert.equal(await restored.writeChosenDrafts(), false);
+      assert.deepEqual([writes,reviews], [1,1]);
+      completed = false;
+    }
     terminalReadable = true;
     run.clock.value += 60_000;
     assert.equal(await restored.checkUnknownDrafts(), true);
@@ -2990,3 +3091,102 @@ for (const phase of ['write', 'review']) {
     assert.equal(await readFile(join(directory, 'final.md'), 'utf8'), '# Retained local draft');
   });
 }
+
+test('an explicit independent review keeps the Markdown version when generated layout or previews change', async t => {
+  let seen = 0, folder;
+  const run = await setup(t, { workspaceRegistry: true,
+    runReviewer: async (agent, prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'editorial-render-scope-' + ++seen);
+      const frozen = reviewPackage(prompt);
+      assert.equal(Object.hasOwn(frozen, 'html'), false);
+      if (folder) await writeFile(join(folder, 'final.wx.html'), '<img src="shots/missing-rendered-preview.png">');
+      return reviewResult(frozen);
+    },
+  });
+  assert.equal(run.command('ActivateCharter',{purpose:'Review the existing Markdown, not the rendered layout',reportIntervalMs:60000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const { draftId } = run.operations.startDraftFromLinks({ projectId:'wechat', urls:['https://example.com/source'] });
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  folder = run.operations.overview().drafts[0].directory;
+  const original = run.storage.db.prepare('SELECT package_digest FROM content_reviews WHERE draft_id=? ORDER BY rowid DESC').get(draftId);
+  await mkdir(join(folder, 'shots'), { recursive:true });
+  const oversized = join(folder, 'shots', 'large-unrelated-preview.png');
+  await writeFile(oversized, 'preview');
+  await truncate(oversized, 65 * 1024 * 1024);
+  const result = await run.operations.requestReview({ draftId, expectedPackageDigest: original.package_digest });
+  assert.equal(result.status, 'queued');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const review = run.storage.db.prepare('SELECT state,package_digest,upload_digest FROM content_reviews WHERE review_id=?').get(result.reviewId);
+  assert.deepEqual({ ...review }, { state:'passed', package_digest:original.package_digest, upload_digest:null });
+  assert.equal(seen, 2);
+  const artifacts = run.config.workspaces.artifacts({ taskRef:'draft:' + draftId })
+    .filter(item => item.relativePath.includes('/reviews/' + result.reviewId + '/files/'));
+  assert.ok(artifacts.some(item => item.relativePath.endsWith('/final.md')));
+  assert.ok(artifacts.some(item => item.relativePath.includes('/sources/')));
+  assert.ok(artifacts.every(item => !/final[.]wx[.]html|[/]shots[/]/.test(item.relativePath)));
+});
+
+test('a late exact DSH review needs an unchanged Markdown package and pre-call project evidence', async t => {
+  for (const mode of ['unchanged', 'changed manuscript', 'changed project file', 'missing baseline']) await t.test(mode, async t => {
+    const checkpoint = { afterSeq: 3, promptDigest: 'a'.repeat(64) };
+    let reviews = 0, finishedReport;
+    const run = await setup(t, { workspaceRegistry: true, reviewer: {kind:'dsh',bin:'/fixture/dsh'},
+      observeDshTurn: async (native, saved) => {
+        assert.equal(native, 'late-reviewer'); assert.deepEqual(saved, checkpoint);
+        return {state:'completed',text:finishedReport};
+      },
+      runReviewer: async (agent,prompt,_signal,_record,turn) => {
+        reviews++; nativeReceipt(agent,turn,'late-reviewer'); turn.onDshTurn(checkpoint);
+        finishedReport = reviewResult(reviewPackage(prompt));
+        if (mode === 'changed project file') await writeFile(join(turn.cwd, 'stray-review-notes.md'), 'Unapproved edit');
+        throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
+      }});
+    assert.equal(run.command('ActivateCharter',{purpose:'Read late draft review once',reportIntervalMs:60000}).verdict,'allow');
+    assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const {draftId} = run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+    await run.operations.writeChosenDrafts();
+    const db = run.storage.db;
+    const getReview = () => db.prepare('SELECT state,result_json,review_id FROM content_reviews WHERE draft_id=?').get(draftId);
+    assert.equal(getReview().state,'unknown');
+    const prior = getReview().review_id;
+    const op = 'operations-review:' + prior;
+    const originalBlocker = db.prepare("SELECT report_id FROM department_reports WHERE json_extract(body,'$.causationId')=? AND json_extract(body,'$.kind')='blocked'").get(draftId);
+    assert.ok(originalBlocker);
+    const existing = run.config.workspaces.sessionForOperation(op);
+    const priorStop = mode === 'unchanged' || mode === 'changed manuscript';
+    if (priorStop) {
+      const stop = run.config.workspaces.reconcileSession(existing.sessionRef,{operationId:op,processStopped:true,evidence:'The local wait only concluded that the original process stopped.'});
+      assert.equal(stop.status,'recorded');
+    }
+    if (mode === 'changed manuscript') await writeFile(join(run.operations.overview().drafts[0].directory,'final.md'),'# A later draft');
+    if (mode === 'missing baseline') {
+      const baseline = run.config.workspaces.artifacts({ sessionRef:existing.sessionRef })
+        .find(item => item.operationId === op + ':dsh-review-workspace-before');
+      assert.ok(baseline);
+      await rm(baseline.path);
+    }
+    db.prepare("UPDATE operations_drafts SET state='failed',detail='image_unscreenable' WHERE directive_id=?").run(draftId);
+    assert.equal(await run.operations.checkUnknownDrafts(), mode !== 'changed manuscript');
+    assert.equal(getReview().state,mode === 'unchanged' ? 'passed' : 'unknown');
+    if (mode === 'unchanged') {
+      assert.equal(JSON.parse(getReview().result_json).report,finishedReport);
+      assert.ok(db.prepare('SELECT superseded_at FROM department_reports WHERE report_id=?').get(originalBlocker.report_id).superseded_at);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM department_reports WHERE fact_key=? AND superseded_at IS NULL")
+        .get('late-editorial-review-' + prior).n,1);
+    }
+    if (!priorStop) {
+      assert.equal(JSON.parse(getReview().result_json).reason, 'late_review_read_only_unverified');
+      const reconciled = run.config.workspaces.sessionForOperation(op).uses.find(use => use.operationId === op);
+      assert.equal(reconciled.receipt.outcome, 'failed', 'terminal is recorded, but the review is not accepted');
+      assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary, /未采纳报告，不会自动重审或上传/);
+    }
+    assert.equal(getReview().review_id,prior);
+    assert.equal(await run.operations.checkUnknownDrafts(),mode === 'unchanged','repair only the same verified draft');
+    assert.equal(db.prepare('SELECT state FROM operations_drafts WHERE directive_id=?').get(draftId).state,
+      mode === 'unchanged' ? 'written' : 'failed');
+    assert.equal(await run.operations.checkUnknownDrafts(),false);
+    assert.equal(await run.operations.writeChosenDrafts(),false);
+    assert.equal(reviews,1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM operations_publications WHERE draft_id=?").get(draftId).n,0);
+  });
+});

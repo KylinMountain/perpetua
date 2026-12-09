@@ -12,7 +12,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { connectDshDesktop, dshObserveTurn, DshImageInputRejected } from './dsh-desktop.js';
+import { connectDshDesktop, DshImageInputRejected } from './dsh-desktop.js';
+import { readDshJournalTurn } from './dsh-journal-receipt.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionReceipt } from './workspace-registry.js';
 import type { Governance } from './governance.js';
@@ -44,7 +45,7 @@ export type SecretaryAgentConfig = {
   turn?: SecretaryTurn;
   /** Whether a native session is still running a turn; undefined when its backend cannot say. Test seam. */
   sessionRunning?: (backend: string, nativeSessionId: string) => Promise<boolean | undefined>;
-  observeDshTurn?: typeof dshObserveTurn;
+  observeDshTurn?: (id: string, checkpoint: Parameters<typeof readDshJournalTurn>[1]) => ReturnType<typeof readDshJournalTurn>;
   /** When the process with this pid started, or undefined when there is none; tests inject it instead of real pids. */
   processStart?: (pid: number) => string | undefined;
   notify?: Notify;
@@ -139,6 +140,7 @@ const proposalTtlMs = dayMs;
 const busyRetryMs = 20_000;
 // The most text one message to the secretary holds.
 const messageLimit = 4000;
+const localStatusRequests = ['状态', '/状态', '/status'] as const;
 const busyError = /already owned by an active write handle|session.*(is )?(locked|in use)/i;
 const missingSession = /(?:session|thread|conversation).{0,40}(?:not found|does not exist|no longer exists)|(?:no such|unknown) (?:session|thread|conversation)/i;
 class SessionBusy extends Error { constructor() { super('秘书的会话正在另一个窗口里打开着'); } }
@@ -298,6 +300,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 # 回复
 
 直接用中文跟他说话，口语，简短，像当面说话。不要输出 JSON。
+工具只返回「状态未知」或「暂时查不到」时，就报告未知、已知事实和下一步核对项。不要猜是 Token、桥接变量或进程问题；不凭猜测建议加凭证、重启或重发。DSH Bridge 接收项目事件，不等于 DSH 会话恢复。
 id 只用 ./perpetua 或 context/ 里出现的，不要编造。
 要给他看图，就在回复里单独写一行 ![说明](图片路径)，路径相对你的工作目录（也可以用绝对路径）。飞书会先上传再当作图片消息发出去；发不出去会在回复里说明原因。
 
@@ -711,8 +714,9 @@ export class SecretaryAgent {
           exited=true;
         }
         if (!exited && session.backend==='dsh' && session.nativeSessionId && use.dshCheckpoint) {
-          const observed=await (this.config.observeDshTurn ?? dshObserveTurn)(session.nativeSessionId,use.dshCheckpoint).catch(()=>undefined);
-          if (!observed || observed.state==='running') continue;
+          const observed=await (this.config.observeDshTurn ?? readDshJournalTurn)(session.nativeSessionId,use.dshCheckpoint).catch(()=>undefined);
+          if (!observed) { this.dshReceiptUnavailable = true; continue; }
+          if (observed.state==='running') continue;
           let outputRef:string|undefined;
           if (observed.state==='completed') {
             outputRef=registry.saveArtifact({employeeId,sessionRef:session.sessionRef,taskRef:'secretary:'+employeeId,
@@ -826,7 +830,7 @@ export class SecretaryAgent {
     // Changes made by that answer, or a later reassignment, must not dispatch it twice.
     const completed=registry.sessions().filter(item=>item.scopeKind==='owner' && item.taskRef==='secretary:'+item.employeeId)
       .flatMap(item=>item.uses).find(use=>use.operationId===operationId && use.state==='finished' && use.receipt?.outcome==='completed');
-    if (completed) { this.reconciliationCheckedAt=null; return savedAnswer(completed.receipt!); }
+    if (completed) { this.reconciliationCheckedAt=null; this.dshReceiptUnavailable=false; return savedAnswer(completed.receipt!); }
     const team=new EmployeeTeam(this.db,this.ownerId,()=>this.now());
     const assigned=team.resolveRecipient({role:'secretary'});
     if (assigned.status!=='resolved') throw new Error('秘书员工不可接单');
@@ -841,7 +845,7 @@ export class SecretaryAgent {
       prior=registry.sessionForOperation(operationId)?.uses.find(use=>use.operationId===operationId);
       if (prior?.state==='unknown' || prior?.state==='launching') throw this.waitForReconciliation();
     }
-    if (prior?.state==='finished' && prior.receipt) { this.reconciliationCheckedAt=null; return savedAnswer(prior.receipt); }
+    if (prior?.state==='finished' && prior.receipt) { this.reconciliationCheckedAt=null; this.dshReceiptUnavailable=false; return savedAnswer(prior.receipt); }
     const saved=this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
       {agent:TopicAgent['kind'];session_id:string;turns:number}|undefined;
     if (saved) {
@@ -863,7 +867,7 @@ export class SecretaryAgent {
     if (prepared.status==='waiting' && await this.settleStuckTurns(registry,assigned.employeeId)) ({result:prepared}=freeze());
     if (prepared.status==='waiting') throw this.waitForReconciliation();
     if (prepared.status==='denied') throw new Error('秘书会话需要核对：'+prepared.reason);
-    this.reconciliationCheckedAt=null;
+    this.reconciliationCheckedAt=null; this.dshReceiptUnavailable=false;
     if (prepared.status==='replayed') return savedAnswer(prepared.receipt);
     // A caller abandons this operation after a non-busy failure, so an intent that never launched is withdrawn;
     // a prepared use left behind would block every later secretary turn. An aborted turn is retried with the
@@ -1477,6 +1481,7 @@ export class SecretaryAgent {
   private busySince: number | null = null;
   private busyCheckedAt = 0;
   private reconciliationCheckedAt: number | null = null;
+  private dshReceiptUnavailable = false;
 
   private waitForReconciliation() { this.reconciliationCheckedAt=this.now(); return new SessionReconciliationPending(); }
 
@@ -1486,7 +1491,9 @@ export class SecretaryAgent {
 
   /** Why the secretary's turns are waiting, if they are. */
   waiting() {
-    if (this.reconciliationCheckedAt !== null) return '秘书正在核对上一轮是否结束，会自动重试。';
+    if (this.reconciliationCheckedAt !== null) return this.dshReceiptUnavailable
+      ? '秘书未能从本机 DSH 日志确认上一轮结果。请核对原会话；为避免重复操作，不会重发。可以发送 /状态 查看目前排队情况。'
+      : '秘书正在核对上一轮是否结束，会自动重试。';
     return this.busySince === null ? null : '秘书的会话正在 DSH 里打开着，被那个窗口占用。在 DSH 里关掉这个会话，她就接着回你。';
   }
 
@@ -1564,11 +1571,20 @@ export class SecretaryAgent {
   // is put to him in conversation by the secretary instead of waiting as a card. Digest reports wait for the next brief,
   // and work the secretary handed over comes back through relayNext.
   speakNext(): Promise<boolean> {
-    // Everything waiting is raised together, so several reports become one message and one answer, not one each.
+    // Keep the report ledger intact, but don't send older blocked statuses for the same known draft
+    // through the model when a newer report is already available.
     const rows = this.db.prepare(`SELECT r.report_id,r.project_id,r.department,r.body,p.title FROM department_reports r
       JOIN projects p ON p.owner_id=r.owner_id AND p.id=r.project_id WHERE r.owner_id=? AND r.superseded_at IS NULL AND r.received_at>?
       AND json_extract(r.body,'$.urgency')='now' AND json_extract(r.body,'$.kind') IN ('decision','stalled','blocked','risk')
       AND r.report_id NOT LIKE 'work-%' AND r.fact_key NOT LIKE 'delivery-work-%'
+      AND NOT (
+        r.department='operations' AND json_extract(r.body,'$.kind')='blocked'
+        AND EXISTS (SELECT 1 FROM operations_drafts d WHERE d.owner_id=r.owner_id AND d.project_id=r.project_id
+          AND d.directive_id=json_extract(r.body,'$.causationId'))
+        AND EXISTS (SELECT 1 FROM department_reports newest WHERE newest.owner_id=r.owner_id AND newest.project_id=r.project_id
+          AND newest.department=r.department AND newest.sequence>r.sequence AND newest.superseded_at IS NULL
+          AND json_extract(newest.body,'$.causationId')=json_extract(r.body,'$.causationId')
+          AND json_extract(newest.body,'$.kind')='blocked' AND json_extract(newest.body,'$.urgency')='now'))
       AND NOT EXISTS (SELECT 1 FROM secretary_spoken s WHERE s.owner_id=r.owner_id AND s.report_id=r.report_id)
       ORDER BY r.sequence LIMIT 10`).all(this.ownerId, this.now() - dayMs) as
       Array<{ report_id: string; project_id: string; department: string; body: string; title: string }>;
@@ -1640,6 +1656,9 @@ export class SecretaryAgent {
         .run(this.ownerId, id, this.now(), words);
       const insert = this.db.prepare('INSERT INTO secretary_message_images(owner_id,message_id,position,mime,data) VALUES (?,?,?,?,?)');
       images.forEach((image, index) => insert.run(this.ownerId, id, index + 1, image.mime, image.data));
+      // A freshly admitted exact status request is answered synchronously from SQLite, even during
+      // a long model call. It cannot have been included in an earlier frozen batch.
+      if (images.length === 0 && localStatusRequests.some(text => text === words)) this.answerLocalStatus(id);
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     return id;
@@ -1690,9 +1709,29 @@ export class SecretaryAgent {
     return { ...action, label, status: 'proposed', expectedVersion: project.version };
   }
 
-  // Runtime observer: answers the oldest message still waiting for the secretary.
+  /** Only newly admitted status requests take the local lane. Existing queue rows may
+   * already belong to a native batch, including a completed batch awaiting acknowledgment. */
+  private answerLocalStatus(newMessageId: string): void {
+    const pending = this.db.prepare(`SELECT count(*) FILTER (WHERE u.state='unknown') AS unknown,
+      count(*) FILTER (WHERE u.state='launching') AS launching
+      FROM workspace_session_uses u JOIN workspace_sessions s ON s.owner_id=u.owner_id AND s.id=u.session_ref
+      WHERE u.owner_id=? AND s.scope_kind='owner' AND s.task_ref LIKE 'secretary:%'
+        AND u.state IN ('prepared','launching','unknown')`).get(this.ownerId);
+    const waiting = this.db.prepare(`SELECT count(*) AS n FROM secretary_messages
+      WHERE owner_id=? AND state='thinking' AND id<>?`).get(this.ownerId, newMessageId);
+    const unknown = Number(pending?.unknown ?? 0), launching = Number(pending?.launching ?? 0);
+    const reply = (unknown
+      ? `秘书有 ${unknown} 轮尚未核对结果。为避免重复操作，不会重发；你可以在原会话核对。`
+      : launching ? `秘书有 ${launching} 轮已启动，暂未收到结束回执。`
+        : '秘书当前没有待核对的会话。') + `还有 ${Number(waiting?.n ?? 0)} 条消息等待处理。`;
+    this.db.prepare(`UPDATE secretary_messages SET state='answered',reply=?,answered_at=?
+      WHERE owner_id=? AND id=? AND state='thinking'`).run(reply, this.now(), this.ownerId, newMessageId);
+  }
+
+  // Runtime observer: answers the oldest ordinary message; explicit local status never needs the model.
   answerNext(signal?: AbortSignal): Promise<boolean> {
     return this.exclusive(async () => {
+      if (signal?.aborted) return false;
       type Waiting = { id: string; text: string; origin: string; presented: string };
       const first = this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages WHERE owner_id=? AND state='thinking'
         ORDER BY created_at,rowid LIMIT 1`).get(this.ownerId) as Waiting | undefined;

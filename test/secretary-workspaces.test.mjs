@@ -331,6 +331,7 @@ for (const outcome of ['failed','completed']) {
     assert.deepEqual(oldSession.uses[0].dshCheckpoint,checkpoint);
     const restarted=context.restart();
     assert.equal(await restarted.answerNext(),false,'without exact end evidence there is still no result');
+    assert.match(restarted.waiting(), /不会重发/);
     assert.equal(calls.length,1);
     context.setObserve(async(id,saved)=>{
       assert.equal(id,oldSession.nativeSessionId);
@@ -388,6 +389,23 @@ test('a saved answer for a batch covers only the messages that turn read; later 
   assert.equal(await restarted.answerNext(),true);
   assert.equal(calls.length,2);assert.match(calls[1].prompt,/\[老板说\] 三/);
   assert.equal(state('batch-3').reply,'Answer to three.');
+});
+
+test('an old status message in a completed batch cannot split its unacknowledged receipt after restart', async t => {
+  const context = await setup(t), { secretary, calls, storage } = context;
+  const abort = new AbortController();
+  context.setResponder(async (_input, call) => { abort.abort(); return { text: 'Saved answer.', sessionId: call.nativeSessionId }; });
+  secretary.say('Carry out this action once.', 'legacy-status-first');
+  secretary.say('What is the status?', 'legacy-status-end');
+  assert.equal(await secretary.answerNext(abort.signal), false);
+  // A status command admitted before the local fast lane could be part of a sealed batch.
+  storage.db.prepare('UPDATE secretary_messages SET text=? WHERE id=?').run('/状态', 'legacy-status-end');
+  const restarted = context.restart();
+  assert.equal(await restarted.answerNext(), true);
+  assert.equal(restarted.messages(30, 'legacy-status-first')[0].state, 'answered');
+  assert.equal(restarted.messages(30, 'legacy-status-end')[0].reply, 'Saved answer.');
+  assert.equal(await restarted.answerNext(), false);
+  assert.equal(calls.length, 1, 'never run an existing owner action under a new operation ID');
 });
 
 test('a finished turn without a reply fails that message only and the next message resumes the native session',async t=>{
@@ -534,4 +552,55 @@ test('a replacement secretary receives a separate home and native context while 
   assert.equal(current[0].taskRef,'secretary:'+replacement);assert.notEqual(current[0].sessionRef,oldSession.sessionRef);
   assert.equal(context.registry.session(oldSession.sessionRef).cwd,legacyHome);
   assert.equal(context.registry.session(oldSession.sessionRef).nativeSessionId,'legacy-secretary-native');
+});
+
+test('a newly queued explicit status is served locally after restart; uncertain work stays frozen and never replays',async t=>{
+  const context=await setup(t),{secretary,clock,calls}=context;
+  context.setAgent({kind:'dsh',bin:'unused-dsh'});
+  context.setRunning(async()=>assert.fail('checkpointed turn must not use global idle'));
+  context.setResponder(async input=>{
+    input.turn.onDshTurn({afterSeq:12,promptDigest:'a'.repeat(64)});
+    throw new Error('desktop connection lost');
+  });
+  secretary.say('Record this project action only once.','unknown-owner-work');
+  assert.equal(await secretary.answerNext(),false);
+  const restarted=context.restart();
+  assert.equal(await restarted.answerNext(),false);
+  clock.value+=20_000;
+  restarted.say('/状态','status-with-image',[{ mime:'image/png',data:Buffer.from('fixture') }]);
+  restarted.say('/状态','owner-local-status');
+  const status=restarted.messages(30,'owner-local-status')[0];
+  assert.equal(status.state,'answered');
+  assert.match(status.reply,/1 轮尚未核对/);
+  assert.deepEqual(status.actions,[]);
+  assert.equal(restarted.messages(30,'unknown-owner-work')[0].state,'thinking');
+  assert.equal(restarted.messages(30,'status-with-image')[0].state,'thinking');
+  assert.equal(calls.length,1);
+  assert.equal(await restarted.answerNext(),false,'ordinary work remains fenced');
+  assert.equal(calls.length,1);
+});
+
+test('the local status lane replies immediately while the secretary is awaiting an active model',async t=>{
+  const context=await setup(t),{secretary,calls}=context;
+  let entered,complete;
+  const started=new Promise(resolve=>{entered=resolve;});
+  const finish=new Promise(resolve=>{complete=resolve;});
+  context.setResponder(async (_input,call)=>{
+    entered();
+    await finish;
+    return {text:'Original results.',sessionId:call.nativeSessionId};
+  });
+  secretary.say('Original pending work.','active-before-status');
+  const first=secretary.answerNext();
+  try {
+    await started;
+    secretary.say('/状态','active-status-query');
+    const status=secretary.messages(30,'active-status-query')[0];
+    assert.equal(status.state,'answered');
+    assert.match(status.reply,/1 轮已启动/);
+    assert.equal(calls.length,1);
+    assert.equal(secretary.messages(30,'active-before-status')[0].state,'thinking');
+  } finally { complete(); }
+  assert.equal(await first,true);
+  assert.equal(secretary.messages(30,'active-before-status')[0].reply,'Original results.');
 });
