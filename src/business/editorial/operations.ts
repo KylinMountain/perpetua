@@ -982,42 +982,6 @@ export class Operations {
     } catch (error) { if (error instanceof DraftNotClosed || error instanceof ContentSessionBlocked) return false; throw error; }
   }
 
-  private async reviewWorkspaceProof(session: SessionRecord | undefined, operationId: string, frozen: FrozenContent) {
-    const registry = this.config.workspaces;
-    if (!registry || !session?.projectId || !session.taskRef || session.backend !== 'dsh') return 'unverified';
-    const artifact = registry.artifacts({ taskRef: session.taskRef, sessionRef: session.sessionRef })
-      .find(item => item.operationId === operationId + ':' + reviewBaselineKind && item.sourceDigest === frozen.packageDigest);
-    const baseline = artifact && registry.readArtifact(artifact.id);
-    if (baseline?.status !== 'read' || baseline.encoding !== 'utf8') return 'unverified';
-    try {
-      const value = JSON.parse(baseline.content);
-      if (value.version !== 1 || !/^[a-f0-9]{64}$/.test(value.digest)) return 'unverified';
-      return folderStateDigest(await folderState(this.projectPath(session.projectId, session.cwd))) === value.digest
-        ? 'unchanged' : 'changed';
-    } catch { return 'unverified'; }
-  }
-
-  private retainedDshReviewOutput(session: SessionRecord, use: SessionUse) {
-    if (session.backend !== 'dsh' || use.state !== 'finished' || use.receipt?.outcome !== 'completed'
-      || use.receipt.operationId !== use.operationId || !use.receipt.outputRef) return;
-    const output = this.config.workspaces?.readArtifact(use.receipt.outputRef);
-    if (output?.status === 'read' && output.encoding === 'utf8'
-      && output.artifact.sessionRef === session.sessionRef && output.artifact.taskRef === session.taskRef
-      && output.artifact.operationId === use.operationId + ':' + session.sessionRef + ':output')
-      return output.content;
-  }
-
-  private async reviewEvidence(raw: string | undefined, frozen: FrozenContent, reviewId: string,
-    proveReadOnly: () => Promise<'unchanged' | 'changed' | 'unverified'>) {
-    const changed = await verifyFrozenContent(frozen);
-    if (changed.length) return { kind:'material_changed' as const, changed };
-    const proof = await proveReadOnly();
-    if (proof !== 'unchanged') return { kind:'workspace_unverified' as const, proof };
-    const receipt = parseReviewReceipt(raw,frozen,reviewId);
-    return receipt?.status === 'completed' ? { kind:'completed' as const, result:receipt.result }
-      : { kind:'incomplete' as const, failure:reviewOutputFailure(raw,receipt) };
-  }
-
   /** A desktop wait can fail locally while the exact review completes on the other side.
    * Keep the historical runner receipt; record independently verified editorial evidence. */
   private async recoverLateEditorialReceipt(signal?: AbortSignal) {
@@ -2790,6 +2754,42 @@ export class Operations {
       }
       this.draftBusy = false;
     }
+  }
+
+  private async reviewWorkspaceProof(session: SessionRecord | undefined, operationId: string, frozen: FrozenContent) {
+    const registry = this.config.workspaces;
+    if (!registry || !session?.projectId || !session.taskRef || session.backend !== 'dsh') return 'unverified';
+    const artifact = registry.artifacts({ taskRef: session.taskRef, sessionRef: session.sessionRef })
+      .find(item => item.operationId === operationId + ':' + reviewBaselineKind && item.sourceDigest === frozen.packageDigest);
+    const baseline = artifact && registry.readArtifact(artifact.id);
+    if (baseline?.status !== 'read' || baseline.encoding !== 'utf8') return 'unverified';
+    try {
+      const value = JSON.parse(baseline.content);
+      if (value.version !== 1 || !/^[a-f0-9]{64}$/.test(value.digest)) return 'unverified';
+      return folderStateDigest(await folderState(this.projectPath(session.projectId, session.cwd))) === value.digest
+        ? 'unchanged' : 'changed';
+    } catch { return 'unverified'; }
+  }
+
+  private retainedDshReviewOutput(session: SessionRecord, use: SessionUse) {
+    if (session.backend !== 'dsh' || use.state !== 'finished' || use.receipt?.outcome !== 'completed'
+      || use.receipt.operationId !== use.operationId || !use.receipt.outputRef) return;
+    const output = this.config.workspaces?.readArtifact(use.receipt.outputRef);
+    if (output?.status === 'read' && output.encoding === 'utf8'
+      && output.artifact.sessionRef === session.sessionRef && output.artifact.taskRef === session.taskRef
+      && output.artifact.operationId === use.operationId + ':' + session.sessionRef + ':output')
+      return output.content;
+  }
+
+  private async reviewEvidence(raw: string | undefined, frozen: FrozenContent, reviewId: string,
+    proveReadOnly: () => Promise<'unchanged' | 'changed' | 'unverified'>) {
+    const changed = await verifyFrozenContent(frozen);
+    if (changed.length) return { kind:'material_changed' as const, changed };
+    const proof = await proveReadOnly();
+    if (proof !== 'unchanged') return { kind:'workspace_unverified' as const, proof };
+    const receipt = parseReviewReceipt(raw,frozen,reviewId);
+    return receipt?.status === 'completed' ? { kind:'completed' as const, result:receipt.result }
+      : { kind:'incomplete' as const, failure:reviewOutputFailure(raw,receipt) };
   }
 
   private async reviewDraft(job: DraftJob, topic: FrozenContent['topic'], signal?: AbortSignal): Promise<boolean> {
