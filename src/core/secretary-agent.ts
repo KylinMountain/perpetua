@@ -140,6 +140,7 @@ const proposalTtlMs = dayMs;
 const busyRetryMs = 20_000;
 // The most text one message to the secretary holds.
 const messageLimit = 4000;
+const localStatusRequests = ['状态', '/状态', '/status'] as const;
 const busyError = /already owned by an active write handle|session.*(is )?(locked|in use)/i;
 const missingSession = /(?:session|thread|conversation).{0,40}(?:not found|does not exist|no longer exists)|(?:no such|unknown) (?:session|thread|conversation)/i;
 class SessionBusy extends Error { constructor() { super('秘书的会话正在另一个窗口里打开着'); } }
@@ -1485,7 +1486,7 @@ export class SecretaryAgent {
   /** Why the secretary's turns are waiting, if they are. */
   waiting() {
     if (this.reconciliationCheckedAt !== null) return this.dshReceiptUnavailable
-      ? '秘书未能从本机 DSH 日志确认上一轮结果。请核对原会话；为避免重复操作，不会重发。'
+      ? '秘书未能从本机 DSH 日志确认上一轮结果。请核对原会话；为避免重复操作，不会重发。可以发送 /状态 查看目前排队情况。'
       : '秘书正在核对上一轮是否结束，会自动重试。';
     return this.busySince === null ? null : '秘书的会话正在 DSH 里打开着，被那个窗口占用。在 DSH 里关掉这个会话，她就接着回你。';
   }
@@ -1640,6 +1641,9 @@ export class SecretaryAgent {
         .run(this.ownerId, id, this.now(), words);
       const insert = this.db.prepare('INSERT INTO secretary_message_images(owner_id,message_id,position,mime,data) VALUES (?,?,?,?,?)');
       images.forEach((image, index) => insert.run(this.ownerId, id, index + 1, image.mime, image.data));
+      // A freshly admitted exact status request is answered synchronously from SQLite, even during
+      // a long model call. It cannot have been included in an earlier frozen batch.
+      if (images.length === 0 && localStatusRequests.some(text => text === words)) this.answerLocalStatus(id);
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     return id;
@@ -1690,9 +1694,38 @@ export class SecretaryAgent {
     return { ...action, label, status: 'proposed', expectedVersion: project.version };
   }
 
-  // Runtime observer: answers the oldest message still waiting for the secretary.
+  /** Owner status has a narrow local lane: never give an uncertain mutation to another model.
+   * Do not steal a message which may already belong to a started assistant batch. */
+  private answerLocalStatus(newMessageId?: string): boolean {
+    const pending = this.db.prepare(`SELECT count(*) FILTER (WHERE u.state='unknown') AS unknown,
+      count(*) FILTER (WHERE u.state='launching') AS launching, MAX(u.created_at) AS newest
+      FROM workspace_session_uses u JOIN workspace_sessions s ON s.owner_id=u.owner_id AND s.id=u.session_ref
+      WHERE u.owner_id=? AND s.scope_kind='owner' AND s.task_ref LIKE 'secretary:%'
+        AND u.state IN ('prepared','launching','unknown')`).get(this.ownerId);
+    const message = this.db.prepare(`SELECT m.id FROM secretary_messages m
+      WHERE m.owner_id=? AND m.state='thinking' AND m.origin='owner'
+        AND m.text IN (?,?,?)
+        AND ((? IS NOT NULL AND m.id=?) OR (? IS NULL AND (? IS NULL OR m.created_at>?)))
+        AND NOT EXISTS(SELECT 1 FROM secretary_message_images i WHERE i.owner_id=m.owner_id AND i.message_id=m.id)
+      ORDER BY m.created_at,m.rowid LIMIT 1`).get(this.ownerId, ...localStatusRequests,
+      newMessageId ?? null, newMessageId ?? null, newMessageId ?? null, pending?.newest ?? null, pending?.newest ?? null);
+    if (!message) return false;
+    const waiting = this.db.prepare(`SELECT count(*) AS n FROM secretary_messages
+      WHERE owner_id=? AND state='thinking' AND id<>?`).get(this.ownerId, message.id!);
+    const unknown = Number(pending?.unknown ?? 0), launching = Number(pending?.launching ?? 0);
+    const reply = (unknown
+      ? `秘书有 ${unknown} 轮尚未核对结果。为避免重复操作，不会重发；你可以在原会话核对。`
+      : launching ? `秘书有 ${launching} 轮已启动，暂未收到结束回执。`
+        : '秘书当前没有待核对的会话。') + `还有 ${Number(waiting?.n ?? 0)} 条消息等待处理。`;
+    return Number(this.db.prepare(`UPDATE secretary_messages SET state='answered',reply=?,answered_at=?
+      WHERE owner_id=? AND id=? AND state='thinking'`).run(reply, this.now(), this.ownerId, message.id!).changes) === 1;
+  }
+
+  // Runtime observer: answers the oldest ordinary message; explicit local status never needs the model.
   answerNext(signal?: AbortSignal): Promise<boolean> {
     return this.exclusive(async () => {
+      if (signal?.aborted) return false;
+      if (this.answerLocalStatus()) return true;
       type Waiting = { id: string; text: string; origin: string; presented: string };
       const first = this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages WHERE owner_id=? AND state='thinking'
         ORDER BY created_at,rowid LIMIT 1`).get(this.ownerId) as Waiting | undefined;

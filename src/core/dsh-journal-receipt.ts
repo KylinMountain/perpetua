@@ -13,7 +13,8 @@ const maxDecodedBytes = 64 * 1024 * 1024;
 type Message = { role?: string; source?: { kind?: string }; content?: Array<{ type?: string; text?: string }> };
 type Frame = {
   seq: number; type: string; id?: string; version?: number;
-  data?: Message & { turn?: number; message?: Message; reason?: { kind?: string; error?: { code?: string; message?: string } } };
+  data?: Message & { turn?: number; message?: Message; reason?: unknown;
+    stream?: Array<{ chunk?: { reason?: unknown } }> };
 };
 
 function* frames(bytes: Buffer, compressed: boolean): Generator<Frame> {
@@ -48,11 +49,27 @@ function content(message: Message, type: string) {
   return (message.content ?? []).filter(part => part.type === type && typeof part.text === 'string').map(part => part.text).join('');
 }
 
+function reasonFields(reason: unknown): { kind?: string; error?: unknown; failure?: unknown } {
+  return reason && typeof reason === 'object' ? reason as { kind?: string; error?: unknown; failure?: unknown } : {};
+}
+
+function imageRejection(value: unknown): boolean {
+  if (typeof value === 'string') return /\bimage_unscreenable\b/i.test(value);
+  if (!value || typeof value !== 'object') return false;
+  const item = value as { code?: unknown; message?: unknown };
+  return [item.code, item.message].some(field => typeof field === 'string' && imageRejection(field));
+}
+
+function typedImageFailure(reason: unknown): boolean {
+  const fields = reasonFields(reason);
+  return imageRejection(reason) || [fields.error, fields.failure].some(imageRejection);
+}
+
 function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnCheckpoint): DshTurnObservation | undefined {
   const header = events.next().value as Frame | undefined;
   if (header?.type !== 'session' || header.version !== 4 || header.id !== id) return;
   let turn: number | undefined, users = 0, ours = false, answer: Message | undefined;
-  let result: DshTurnObservation | undefined, priorSeq = -1, expected = checkpoint.afterSeq + 1;
+  let lastAttemptImageRejected = false, priorSeq = -1, expected = checkpoint.afterSeq + 1;
   for (const event of events) {
     if (!Number.isSafeInteger(event.seq) || event.seq <= priorSeq) return;
     priorSeq = event.seq;
@@ -60,35 +77,41 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
     if (event.seq !== expected++) return; // A missing frame could hide another user message.
     const data = event.data;
     if (event.type === 'turn/start') {
+      if (ours) return; // Matching admission without that turn's end is never an outcome.
       turn = data?.turn;
-      users = 0; ours = false; answer = undefined;
+      users = 0; ours = false; answer = undefined; lastAttemptImageRejected = false;
     } else if (turn !== undefined && event.type === 'user/message') {
       const message = data?.message ?? data;
       if (message?.role !== 'user' || message.source?.kind === 'time-context') continue;
       users++;
       if (createHash('sha256').update(content(message, 'text')).digest('hex') === checkpoint.promptDigest) {
         // The Perpetua prompt includes a unique receipt ID. A repeated match is ambiguous.
-        if (ours || result) return;
+        if (ours) return;
         ours = true;
       }
-    } else if (turn !== undefined && data?.turn === turn && event.type === 'assistant/message') {
+    } else if (ours && turn !== undefined && data?.turn === turn && event.type === 'assistant/attempt') {
+      lastAttemptImageRejected = Array.isArray(data.stream)
+        && data.stream.some(part => typedImageFailure(part?.chunk?.reason));
+    } else if (ours && turn !== undefined && data?.turn === turn && event.type === 'assistant/message') {
       if (data.message?.role === 'assistant') answer = data.message;
     } else if (turn !== undefined && data?.turn === turn && event.type === 'turn/end') {
-      if (ours && users === 1) {
-        const reason = data.reason;
-        const error = reason?.error;
+      if (ours) {
+        if (users !== 1) return; // A mixed user turn is ambiguous, even if the assistant completed.
+        const reason = reasonFields(data.reason);
         const text = answer && content(answer, 'text');
-        if (reason?.kind === 'completed' && text?.trim()
-            && text.trim().replace(/\s+/g, ' ') !== content(answer!, 'reasoning').trim().replace(/\s+/g, ' ')
-            && answer!.content?.at(-1)?.type === 'text') result = { state: 'completed', text };
-        else if (reason?.kind === 'error' && (error?.code === 'image_unscreenable'
-            || /\bimage_unscreenable\b/i.test(error?.message ?? ''))) result = { state: 'failed', reason: 'image_unscreenable' };
-        else result = { state: 'idle' };
+        const plain = (value: string) => value.trim().replace(/\s+/g, ' ');
+        if (reason.kind === 'completed') {
+          return text?.trim() && plain(text) !== plain(content(answer!, 'reasoning'))
+            && answer!.content?.at(-1)?.type === 'text' ? { state: 'completed', text } : { state: 'idle' };
+        }
+        if (typedImageFailure(data.reason) || (!reason.error && !reason.failure && lastAttemptImageRejected))
+          return { state: 'failed', reason: 'image_unscreenable' };
+        // The matched local prefix ends here. A later unrelated crash or torn append cannot undo this receipt.
+        return { state: 'idle' };
       }
       turn = undefined;
     }
   }
-  return result;
 }
 
 /** Recover a checkpointed reply from the same user's DSH journal. Never start a DSH process, use a login credential,
@@ -119,8 +142,9 @@ export async function readDshJournalTurn(id: string, checkpoint?: DshTurnCheckpo
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
       const stat = await file.stat();
-      if (!stat.isFile() || stat.size <= 0 || stat.size > maxJournalBytes) return;
-      const bytes = Buffer.alloc(stat.size);
+      if (!stat.isFile() || stat.size <= 0) return;
+      // Keep memory bounded without refusing a known receipt solely because the later file grew.
+      const bytes = Buffer.alloc(Math.min(stat.size, maxJournalBytes));
       const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
       if (bytesRead !== bytes.length) return;
       return exactReceipt(frames(bytes, path.endsWith('.zstd')), id, checkpoint);

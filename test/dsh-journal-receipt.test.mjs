@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
@@ -65,4 +65,44 @@ test('read-only DSH recovery recognizes typed failure and rejects missing, parti
     await symlink(join(f.home, 'elsewhere'), f.directory);
     assert.equal(await f.read(), undefined, 'the session path may not escape the journal root');
   }
+});
+
+test('the accepted receipt ends at its own terminal record, not at a later torn append', async t => {
+  const f = await fixture(t);
+  const accepted = [start(), user(), note(), reply(), end()];
+  const unrelated = zstdCompressSync(Buffer.from(JSON.stringify(start(15, 4)) + '\n'));
+  await writeFile(f.file, Buffer.concat([f.encode(accepted), unrelated.subarray(0, -3)]));
+  assert.deepEqual(await f.read(), { state: 'completed', text: '已完成。' });
+  await f.write([...accepted, start(16, 4), user(17, 'Unrelated')]);
+  assert.deepEqual(await f.read(), { state: 'completed', text: '已完成。' });
+  await truncate(f.file, 16 * 1024 * 1024 + 1);
+  assert.deepEqual(await f.read(), { state: 'completed', text: '已完成。' },
+    'later growth past the read window cannot hide a previous attested reply');
+  await f.write([start(), reply(11), user(12), end(13)]);
+  assert.deepEqual(await f.read(), { state: 'idle' }, 'an earlier assistant frame is not our answer');
+  await f.write([start(), user(), note(), end(14)]);
+  assert.equal(await f.read(), undefined, 'a sequence gap before the matched end still prevents recovery');
+});
+
+test('typed image refusal supports provider reason variants without borrowing older attempts or unrelated ends', async t => {
+  const f = await fixture(t);
+  const refused = { state: 'failed', reason: 'image_unscreenable' };
+  await f.write([start(), user(), end(12, 3, { kind: 'error', error: 'HTTP 400 image_unscreenable' })]);
+  assert.deepEqual(await f.read(), refused);
+  await f.write([start(), user(), end(12, 3, { kind: 'failed', failure: { code: 'image_unscreenable' } })]);
+  assert.deepEqual(await f.read(), refused);
+  const attempt = (seq, why, turn = 3) => ({ seq, type: 'assistant/attempt',
+    data: { turn, stream: [{ chunk: { reason: why } }] } });
+  const image = { failure: { code: 'image_unscreenable' } };
+  const ordinary = { error: 'other model error' };
+  await f.write([start(), user(), attempt(12, image), end(13, 3, { kind: 'error' })]);
+  assert.deepEqual(await f.read(), refused);
+  await f.write([start(), user(), attempt(12, image), attempt(13, ordinary), end(14, 3, { kind: 'error' })]);
+  assert.deepEqual(await f.read(), { state: 'idle' }, 'only the last attempt can explain a detail-free terminal failure');
+  await f.write([start(), user(), attempt(12, image), reply(13), end(14)]);
+  assert.deepEqual(await f.read(), { state: 'completed', text: '已完成。' });
+  await f.write([start(), user(), attempt(12, image, 2), end(13, 3, { kind: 'error' })]);
+  assert.deepEqual(await f.read(), { state: 'idle' }, 'an attempt from a different turn cannot classify ours');
+  await f.write([start(), user(), attempt(12, image)]);
+  assert.equal(await f.read(), undefined, 'an attempt cannot prove the turn stopped');
 });
