@@ -2805,8 +2805,8 @@ test('an explicit independent review keeps the Markdown version when generated l
   assert.ok(artifacts.every(item => !/final[.]wx[.]html|[/]shots[/]/.test(item.relativePath)));
 });
 
-test('a late exact DSH review is recorded after the local wait failed, without a new call or upload', async t => {
-  for (const changed of [false, true]) await t.test(changed ? 'different draft is not adopted' : 'exact report is adopted once', async t => {
+test('a late exact DSH review needs an unchanged Markdown package and pre-call project evidence', async t => {
+  for (const mode of ['unchanged', 'changed manuscript', 'changed project file', 'missing baseline']) await t.test(mode, async t => {
     const checkpoint = { afterSeq: 3, promptDigest: 'a'.repeat(64) };
     let reviews = 0, finishedReport;
     const run = await setup(t, { workspaceRegistry: true, reviewer: {kind:'dsh',bin:'/fixture/dsh'},
@@ -2817,6 +2817,7 @@ test('a late exact DSH review is recorded after the local wait failed, without a
       runReviewer: async (agent,prompt,_signal,_record,turn) => {
         reviews++; nativeReceipt(agent,turn,'late-reviewer'); turn.onDshTurn(checkpoint);
         finishedReport = reviewResult(reviewPackage(prompt));
+        if (mode === 'changed project file') await writeFile(join(turn.cwd, 'stray-review-notes.md'), 'Unapproved edit');
         throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
       }});
     assert.equal(run.command('ActivateCharter',{purpose:'Read late draft review once',reportIntervalMs:60000}).verdict,'allow');
@@ -2828,15 +2829,38 @@ test('a late exact DSH review is recorded after the local wait failed, without a
     assert.equal(getReview().state,'unknown');
     const prior = getReview().review_id;
     const op = 'operations-review:' + prior;
+    const originalBlocker = db.prepare("SELECT report_id FROM department_reports WHERE json_extract(body,'$.causationId')=? AND json_extract(body,'$.kind')='blocked'").get(draftId);
+    assert.ok(originalBlocker);
     const existing = run.config.workspaces.sessionForOperation(op);
-    const stop = run.config.workspaces.reconcileSession(existing.sessionRef,{operationId:op,processStopped:true,evidence:'The local wait only concluded that the original process stopped.'});
-    assert.equal(stop.status,'recorded');
-    if (changed) await writeFile(join(run.operations.overview().drafts[0].directory,'final.md'),'# A later draft');
-    assert.equal(await run.operations.checkUnknownDrafts(),!changed);
-    assert.equal(getReview().state,changed?'unknown':'passed');
-    if (!changed) assert.equal(JSON.parse(getReview().result_json).report,finishedReport);
+    const priorStop = mode === 'unchanged' || mode === 'changed manuscript';
+    if (priorStop) {
+      const stop = run.config.workspaces.reconcileSession(existing.sessionRef,{operationId:op,processStopped:true,evidence:'The local wait only concluded that the original process stopped.'});
+      assert.equal(stop.status,'recorded');
+    }
+    if (mode === 'changed manuscript') await writeFile(join(run.operations.overview().drafts[0].directory,'final.md'),'# A later draft');
+    if (mode === 'missing baseline') {
+      const baseline = run.config.workspaces.artifacts({ sessionRef:existing.sessionRef })
+        .find(item => item.operationId === op + ':dsh-review-workspace-before');
+      assert.ok(baseline);
+      await rm(baseline.path);
+    }
+    assert.equal(await run.operations.checkUnknownDrafts(), mode !== 'changed manuscript');
+    assert.equal(getReview().state,mode === 'unchanged' ? 'passed' : 'unknown');
+    if (mode === 'unchanged') {
+      assert.equal(JSON.parse(getReview().result_json).report,finishedReport);
+      assert.ok(db.prepare('SELECT superseded_at FROM department_reports WHERE report_id=?').get(originalBlocker.report_id).superseded_at);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM department_reports WHERE fact_key=? AND superseded_at IS NULL")
+        .get('late-editorial-review-' + prior).n,1);
+    }
+    if (!priorStop) {
+      assert.equal(JSON.parse(getReview().result_json).reason, 'late_review_read_only_unverified');
+      const reconciled = run.config.workspaces.sessionForOperation(op).uses.find(use => use.operationId === op);
+      assert.equal(reconciled.receipt.outcome, 'failed', 'terminal is recorded, but the review is not accepted');
+      assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary, /未采纳报告，不会自动重审或上传/);
+    }
     assert.equal(getReview().review_id,prior);
     assert.equal(await run.operations.checkUnknownDrafts(),false);
+    assert.equal(await run.operations.writeChosenDrafts(),false);
     assert.equal(reviews,1);
     assert.equal(db.prepare("SELECT count(*) AS n FROM operations_publications WHERE draft_id=?").get(draftId).n,0);
   });
