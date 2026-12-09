@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +14,7 @@ export type NativeSessionReceipt = { backend:AgentKind; cwd:string; nativeSessio
   nativeWorkspaceId?:string|null; capabilities:SessionCapabilities; openTarget?:string|null };
 export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDesktop?:boolean;
   /** Titles shown in the DSH app: the workspace the session is grouped under, and a new session's own title. */
-  workspaceTitle?:string; title?:string;
+  workspaceTitle?:string; disambiguateWorkspaceTitle?:boolean; title?:string;
   /** Project directory used to group a native session independently of its execution cwd. */
   projectDirectory?:string;
   nativeDshWorktree?: { base:string; expectedPath?:string; desktop?:DshDesktop; record(worktree:DshWorktree):Promise<void> };
@@ -165,7 +166,18 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       if (!sid) {
         workspaceId = await desktop.workspaceFor(cwd).catch(()=>undefined);
         // Titles are only labels in the app: a refused rename never stops the turn.
-        if (workspaceId && turn?.workspaceTitle) await desktop.rename?.({workspaceId},turn.workspaceTitle).catch(()=>undefined);
+        if (workspaceId && turn?.workspaceTitle && desktop.rename) {
+          try { await desktop.rename({ workspaceId }, turn.workspaceTitle); }
+          catch (error) {
+            // After a project moves, the old DSH workspace can still own the canonical name.
+            // Keep its history in place and only give the current directory a stable distinct title.
+            if (turn.disambiguateWorkspaceTitle && error instanceof Error
+              && /title_taken|duplicate|already (?:exists|in use|taken)|(?:标题|名称).*(?:重复|已存在|已被使用)/i.test(error.message)) {
+              const directoryKey = createHash('sha256').update(cwd).digest('hex').slice(0, 8);
+              await desktop.rename({ workspaceId }, turn.workspaceTitle + '（目录 ' + directoryKey + '）').catch(() => undefined);
+            }
+          }
+        }
         signal?.throwIfAborted();
         sid = await desktop.create(workspaceId ? {workspaceId} : {cwd});
       }

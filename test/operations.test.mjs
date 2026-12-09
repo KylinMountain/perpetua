@@ -12,6 +12,7 @@ import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
 import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
 import { ContentSessionBlocked } from '../dist/core/content-session.js';
+import { DshImageInputRejected } from '../dist/core/dsh-desktop.js';
 import { acquireDepartmentQuota, callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
@@ -2592,4 +2593,37 @@ test('restart does not relaunch a native DSH review whose exit remains unknown',
   assert.equal(await restored.writeChosenDrafts(), true);
   assert.equal(await restored.writeChosenDrafts(), false);
   assert.deepEqual([reviewCalls, run.writes.length], [2, 1]);
+});
+
+test('image-rejected writing keeps output for checked recovery and never rewrites automatically', async t => {
+  for (const hasLayout of [true,false]) await t.test(hasLayout?'complete files':'partial files', async t => {
+    let writes=0;
+    const run=await setup(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
+      runWriter:async(agent,directory,prompt,_signal,_record,turn)=>{
+      writes++;
+      nativeReceipt(agent,turn,'permanent-image-writer');
+      assert.match(prompt,/原始配图有需要时可以逐张看/);
+      assert.match(prompt,/长图预览只保存到 shots\/，不要作为图片读回会话/);
+      await writeFile(join(directory,'final.md'),'# 已落盘\n\n这部分必须原样保留。');
+      if(hasLayout)await writeFile(join(directory,'final.wx.html'),'<p>排版已就绪</p>');
+      throw new DshImageInputRejected();
+    }});
+    assert.equal(run.command('ActivateCharter',{purpose:'Preserve retained editorial output',reportIntervalMs:60000}).verdict,'allow');
+    assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const result=run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+    assert.equal(result.status,'accepted');
+    assert.equal(await run.operations.writeChosenDrafts(),true);
+    assert.equal(writes,1);
+    const draft=run.operations.overview().drafts[0];
+    assert.equal(draft.state,'failed');
+    const job=run.operations.overview().jobs[0];
+    assert.deepEqual([job.stage,job.state],['write','blocked']);
+    assert.match(job.reason,/图片输入被拒，本轮已结束/);
+    assert.equal(await run.operations.checkUnknownDrafts(),false,'a proved terminal failure is not treated as an unknown process');
+    assert.equal(run.operations.retryDraft(result.draftId),false,'no unchecked retry for permanent input error');
+    assert.equal(run.operations.retryDraft(result.draftId,true),hasLayout);
+    assert.equal(writes,1);
+    assert.equal(await readFile(join(draft.directory,'final.md'),'utf8'),'# 已落盘\n\n这部分必须原样保留。');
+    assert.equal(run.operations.overview().jobs[0].stage,hasLayout?'review':'write');
+  });
 });

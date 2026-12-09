@@ -5,7 +5,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { connectDshDesktop } from '../dist/core/dsh-desktop.js';
+import { connectDshDesktop, DshImageInputRejected } from '../dist/core/dsh-desktop.js';
 
 const SECRET = randomBytes(32);
 
@@ -228,6 +228,60 @@ test('desktop API: a turn cut off by a busy model is resumed in the same session
   const busy = await connectDshDesktop({ home, totalMs: 5000, backoffMs: [10], discover: async () => [stuck.address().port] });
   assert.deepEqual(await busy.prompt('session-y', '在吗', undefined), { noReply: true, sessionId: 'session-y' }, 'retries are bounded');
   server.close(); stuck.close();
+});
+
+test('desktop API: a terminal image rejection is not continued in the same context', async t => {
+  const home = await fakeHome();
+  const prompts = [];
+  const cut = { event: { data: { message: { role: 'assistant', content: [{ type: 'tool-call', name: 'run_code' }] } } } };
+  const message = 'FreePi: send images inline (HTTP 400, image_unscreenable, request id fixture)';
+  const failure = { event: { type: 'turn/end', data: { reason: { error: { message } } } } };
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 4, running: false, queue: [] }),
+    'session/prompt': ({ request }) => { prompts.push(request.content[0].text); return { accepted: true }; },
+    'session/wait': () => ({ reason: 'idle', output: { records: [
+      failure, cut, { event: { data: { message: { role: 'user', content: [{ type: 'text', text: prompts[0] }] } } } },
+    ] } }),
+  });
+  t.after(() => server.close());
+  const desktop = await connectDshDesktop({ home, backoffMs: [10], discover: async () => [server.address().port] });
+  let checkpoint;
+  await assert.rejects(desktop.prompt('session-image-rejection', '继续写稿', undefined, [], value => { checkpoint = value; }), error => {
+    assert.ok(error instanceof DshImageInputRejected);
+    assert.equal(error.code, 'image_unscreenable');
+    assert.equal(error.processExited, true);
+    assert.doesNotMatch(error.message, /request id fixture/);
+    return true;
+  });
+  assert.equal(prompts.length, 1, 'a text-only retry would still carry the rejected image from history');
+  assert.deepEqual(await desktop.observeTurn('session-image-rejection', checkpoint), { state: 'failed', reason: 'image_unscreenable' });
+  assert.deepEqual(await desktop.observeTurn('session-image-rejection', { ...checkpoint, promptDigest: 'another turn' }), { state: 'idle' },
+    'do not attribute a rejection to an unrelated recovery checkpoint');
+});
+
+test('desktop API: recognizes image failures in the latest attempt even without a turn-end frame', async t => {
+  const home = await fakeHome();
+  let prompts = 0, withFailure = true;
+  const attempt = { event: { kind: 'assistant/attempt', data: { stream: [
+    { chunk: { reason: { failure: { code: 'image_unscreenable' } } } },
+  ] } } };
+  const answer = { event: { data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Related error: image_unscreenable.' }] } } } };
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 4, running: false, queue: [] }),
+    'session/prompt': () => { prompts++; return { accepted: true }; },
+    'session/wait': () => ({ reason: 'idle', output: { records: withFailure ? [attempt, answer] : [
+      { event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } }, answer, attempt,
+    ] } }),
+  });
+  t.after(() => server.close());
+  const desktop = await connectDshDesktop({ home, backoffMs: [10], discover: async () => [server.address().port] });
+  await assert.rejects(desktop.prompt('session-x', '写稿', undefined), DshImageInputRejected);
+  withFailure = false;
+  assert.deepEqual(await desktop.prompt('session-x', '解释报错', undefined),
+    { text: 'Related error: image_unscreenable.', sessionId: 'session-x' }, 'do not interpret a successful explanation or an older attempt as a current failure');
+  assert.equal(prompts, 2);
 });
 
 test('desktop API: a turn that ends without a usable reply is reported as finished, not unknown', async () => {

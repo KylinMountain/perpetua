@@ -26,13 +26,29 @@ type PromptText = { readonly text: string; readonly sessionId: string };
 // input request, its end is known.
 type PromptNoReply = { readonly noReply: true; readonly sessionId: string };
 export type DshTurnCheckpoint = { afterSeq: number; promptDigest: string };
-export type DshTurnObservation = { state: 'running' | 'idle' } | { state: 'completed'; text: string };
+export type DshTurnObservation = { state: 'running' | 'idle' } | { state: 'completed'; text: string }
+  | { state: 'failed'; reason: 'image_unscreenable' };
 
-// A DSH session event frame as session/wait returns it (newest first); only assistant text is read.
+export class DshImageInputRejected extends Error {
+  readonly code = 'image_unscreenable';
+  // We only surface this after a refused submission or an observed idle turn.
+  readonly processExited = true;
+  constructor() { super('DSH image input rejected (image_unscreenable)'); this.name = 'DshImageInputRejected'; }
+}
+
+// The desktop returns newest-first event frames; history messages are not trusted as failure statuses.
+type WaitEvent = {
+  readonly type?: string;
+  readonly kind?: string;
+  readonly data?: {
+    readonly message?: { readonly role?: string; readonly content?: readonly { readonly type?: string; readonly text?: unknown }[] };
+    readonly reason?: unknown;
+    readonly stream?: readonly { readonly chunk?: { readonly reason?: unknown } }[];
+  };
+};
 type WaitValue = {
   readonly reason: 'idle' | 'input-required' | 'timeout';
-  readonly output: { readonly records: readonly { readonly event?: { readonly data?: { readonly message?: {
-    readonly role?: string; readonly content?: readonly { readonly type?: string; readonly text?: unknown }[] } } } }[] };
+  readonly output: { readonly records: readonly { readonly event?: WaitEvent }[] };
 };
 
 export type DshDesktop = {
@@ -125,7 +141,29 @@ async function unary(port: number, secret: Buffer, endpoint: string, args: objec
   return envelope.result.value;
 }
 
-function finalReply(records: WaitValue['output']['records']): { text: string } | 'none' | 'reasoning_echo' | 'interrupted' {
+type FinalReply = { text: string } | 'image_unscreenable' | 'none' | 'reasoning_echo' | 'interrupted';
+const imageRejectionCode = (value: unknown) => typeof value === 'string' && /\bimage_unscreenable\b/i.test(value);
+function imageFailure(reason: unknown): boolean {
+  if (!reason || typeof reason !== 'object') return false;
+  const record = reason as { error?: unknown; failure?: unknown };
+  return [record.error, record.failure].some(error => {
+    if (typeof error === 'string') return imageRejectionCode(error);
+    if (!error || typeof error !== 'object') return false;
+    const { code, message } = error as { code?: unknown; message?: unknown };
+    return imageRejectionCode(code) || imageRejectionCode(message);
+  });
+}
+
+function finalReply(records: WaitValue['output']['records']): FinalReply {
+  const kind = (event: WaitEvent | undefined) => event?.type ?? event?.kind;
+  const end = records.find(({ event }) => kind(event) === 'turn/end')?.event;
+  if (end) {
+    if (imageFailure(end.data?.reason)) return 'image_unscreenable';
+  } else {
+    // Some desktop builds only return the last attempt frame with the failure details.
+    const attempt = records.find(({ event }) => kind(event) === 'assistant/attempt')?.event;
+    if (Array.isArray(attempt?.data?.stream) && attempt.data.stream.some(part => imageFailure(part?.chunk?.reason))) return 'image_unscreenable';
+  }
   // Records arrive newest first; the last assistant message of the turn is the first assistant record here.
   const message = records.find(record => record.event?.data?.message?.role === 'assistant')?.event?.data?.message;
   // A turn that stopped right after asking for a tool never got to answer: the model call failed, typically because
@@ -152,8 +190,7 @@ function replyForTurn(records: WaitValue['output']['records'], turn: DshTurnChec
   ) === turn.promptDigest);
   if (own < 0) return;
   const newerUser = messages.slice(0, own).findLastIndex(message => message?.role === 'user');
-  const reply = finalReply(records.slice(newerUser + 1, own));
-  return typeof reply === 'object' ? reply.text : undefined;
+  return finalReply(records.slice(newerUser + 1, own));
 }
 
 const replyAgain = '你上一条只写了自己的思考过程，他看不到也看不懂。不要再写思考，需要查的先查完，然后直接写要对他说的话。';
@@ -227,8 +264,9 @@ export async function connectDshDesktop(
       if (!checkpoint) return { state: 'idle' };
       const wait = await call('session/wait', { sessionId, timeoutMs: 1000, afterSeq: checkpoint.afterSeq }) as WaitValue;
       if (wait.reason !== 'idle') return undefined;
-      const text = replyForTurn(wait.output.records, checkpoint);
-      return text ? { state: 'completed', text } : { state: 'idle' };
+      const reply = replyForTurn(wait.output.records, checkpoint);
+      if (reply === 'image_unscreenable') return { state: 'failed', reason: reply };
+      return typeof reply === 'object' ? { state: 'completed', text: reply.text } : { state: 'idle' };
     },
     async prompt(sessionId, text, signal, images = [], rememberTurn) {
       const submit = async (content: string, attached: readonly PromptImage[] = []) => {
@@ -243,7 +281,10 @@ export async function connectDshDesktop(
         await call('session/prompt', { requestId, sessionId, mode: 'queue',
           content: [{ type: 'text', text: submitted },
             ...attached.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal)
-          .catch(error => { throw refusedTurnEnded(error); });
+          .catch(error => {
+            if (error instanceof DshRejection && imageRejectionCode(error.message)) throw new DshImageInputRejected();
+            throw refusedTurnEnded(error);
+          });
         return before.cursor;
       };
       let cursor = await submit(text, images), askedAgain = false, interruptions = 0;
@@ -254,6 +295,7 @@ export async function connectDshDesktop(
           signal) as WaitValue;
         if (wait.reason === 'idle' && wait.output.records.length > 0) {
           const reply = finalReply(wait.output.records);
+          if (reply === 'image_unscreenable') throw new DshImageInputRejected();
           if (typeof reply === 'object') return { text: reply.text, sessionId };
           // Ask once for the actual answer in the same conversation; a second miss ends the turn without a reply.
           if (reply === 'reasoning_echo' && !askedAgain) { askedAgain = true; cursor = await submit(replyAgain); continue; }
