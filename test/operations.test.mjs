@@ -3373,7 +3373,7 @@ test('image-rejected writing keeps output for checked recovery and never rewrite
 
 for (const phase of ['write', 'review']) for (const failure of ['image_unscreenable','rate_limited']) {
   test(`restart records the exact checkpointed DSH ${failure} before a ${phase} retry`, async t => {
-    let writes = 0, reviews = 0, evidence, terminalReadable = false, terminalWithoutResult = false;
+    let writes = 0, reviews = 0, evidence, terminalReadable = false, terminalWithoutResult = false, completed = false;
     const checkpoint = { afterSeq: 20, promptDigest: 'a'.repeat(64) };
     const run = await setup(t, { workspaceRegistry: true, writer: { kind: 'dsh', bin: '/fixture/dsh' },
       reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
@@ -3382,6 +3382,7 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
         assert.equal(id, phase === 'write' ? 'cold-writer' : 'cold-reviewer');
         assert.deepEqual(saved, checkpoint);
         if (terminalWithoutResult) return { state:'idle' };
+        if (completed) return { state: 'completed', text: '已有的审稿意见' };
         if (!terminalReadable) return undefined;
         evidence = true;
         return { state: 'failed', reason: failure };
@@ -3414,8 +3415,8 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
     assert.equal((await restored.retryDraftAfterCheck(draftId,true)).ok, false, 'manual stop alone cannot supply the exact result');
     assert.equal(await restored.writeChosenDrafts(), false);
     assert.deepEqual([writes,reviews], [1,1]);
-    // Ended-but-unaccepted reviews have dedicated cases. Until a terminal
-    // record is readable, keep this interrupted call fenced.
+    // An ended-but-unaccepted review has its own footprint regression below.
+    // Keep this review pending until the typed terminal evidence is available.
     if (phase === 'write') {
       terminalWithoutResult = true;
       run.clock.value += 60_000;
@@ -3423,6 +3424,17 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
       assert.match((await restored.retryDraftAfterCheck(draftId, true)).why, /上一轮已结束/);
       assert.deepEqual([writes,reviews], [1,1]);
       terminalWithoutResult = false;
+    }
+    if (phase === 'review') {
+      completed = true;
+      // This journal result belongs to the old revision, so it cannot settle the current work.
+      run.storage.db.prepare("UPDATE operations_draft_jobs SET revision=1 WHERE draft_id=?").run(draftId);
+      run.clock.value += 60_000;
+      assert.equal(await restored.checkUnknownDrafts(), false, 'an older native revision cannot settle this review');
+      assert.equal(await restored.writeChosenDrafts(), false);
+      assert.deepEqual([writes,reviews], [1,1]);
+      run.storage.db.prepare("UPDATE operations_draft_jobs SET revision=0 WHERE draft_id=?").run(draftId);
+      completed = false;
     }
     terminalReadable = true;
     run.clock.value += 60_000;
