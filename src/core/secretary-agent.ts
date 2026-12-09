@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { connectDshDesktop, DshImageInputRejected } from './dsh-desktop.js';
+import { connectDshDesktop, dshObserveTurn, DshImageInputRejected } from './dsh-desktop.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionReceipt } from './workspace-registry.js';
 import type { Governance } from './governance.js';
@@ -44,6 +44,7 @@ export type SecretaryAgentConfig = {
   turn?: SecretaryTurn;
   /** Whether a native session is still running a turn; undefined when its backend cannot say. Test seam. */
   sessionRunning?: (backend: string, nativeSessionId: string) => Promise<boolean | undefined>;
+  observeDshTurn?: typeof dshObserveTurn;
   /** When the process with this pid started, or undefined when there is none; tests inject it instead of real pids. */
   processStart?: (pid: number) => string | undefined;
   notify?: Notify;
@@ -690,8 +691,8 @@ export class SecretaryAgent {
   }
 
   /**
-   * Records an earlier secretary turn as stopped when its end was never recorded: at once when the backend says the
-   * session is idle or its CLI process is gone, otherwise (no process was ever started) once it is older than any turn
+   * Records an earlier secretary turn as stopped when its end was never recorded: from its exact DSH journal end
+   * or an exited CLI process, otherwise (no process was ever started) once it is older than any turn
    * may run. Returns whether anything was settled.
    */
   private async settleStuckTurns(registry:WorkspaceRegistry,employeeId:string) {
@@ -708,12 +709,31 @@ export class SecretaryAgent {
           if (start!==undefined && (saved.start===undefined || start===saved.start)) continue;
           exited=true;
         }
+        if (!exited && session.backend==='dsh' && session.nativeSessionId && use.dshCheckpoint) {
+          const observed=await (this.config.observeDshTurn ?? dshObserveTurn)(session.nativeSessionId,use.dshCheckpoint).catch(()=>undefined);
+          if (!observed || observed.state==='running') continue;
+          let outputRef:string|undefined;
+          if (observed.state==='completed') {
+            outputRef=registry.saveArtifact({employeeId,sessionRef:session.sessionRef,taskRef:'secretary:'+employeeId,
+              storage:'employee',operationId:use.operationId+':output',
+              relativePath:'session-history/'+session.sessionRef+'/'+presentationDigest(use.operationId)+'/output.txt',
+              content:observed.text,mediaType:'text/plain'}).id;
+          }
+          const reconciled=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
+            evidence:observed.state==='failed'?'秘书自动核对：DSH 已确认对应回合以图片拒收结束。'
+              :'秘书自动核对：DSH 已确认对应回合结束。',
+            ...(observed.state==='failed'?{failureCode:observed.reason}:{}),
+            ...(outputRef?{outcome:'completed',outputRef}:{})});
+          if (reconciled.status!=='recorded') { console.error('[secretary] could not settle '+use.operationId+': '+reconciled.reason); continue; }
+          this.forgetTurnPid(use.operationId,session.cwd);
+          settled=true;
+          continue;
+        }
         const running=exited || !session.nativeSessionId ? undefined
           : await (this.config.sessionRunning ?? dshSessionRunning)(session.backend,session.nativeSessionId).catch(()=>undefined);
         if (running===true) continue;
         const idle=running===false && use.state==='unknown';
-        // A DSH turn in the app is not a process of ours: our polling deadline does not stop it. Only the app saying the
-        // session is idle settles it. A turn with no recorded process never started one, so age is enough there.
+        // The old idle fallback is only for sessions launched before they saved checkpoints.
         const old=!saved && session.backend!=='dsh' && this.now()-(use.finishedAt ?? use.launchedAt ?? use.createdAt)>=stuckTurnMs;
         if (!exited && !idle && !old) continue;
         const result=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
@@ -787,6 +807,7 @@ export class SecretaryAgent {
     const registry=this.config.workspaces!;
     const savedAnswer=(receipt:SessionReceipt) => {
       if (receipt.outcome!=='completed') {
+        if (receipt.reason==='image_unscreenable') throw new DshImageInputRejected();
         if (receipt.reason==='process_stop_reconciled') throw new Error('上一轮已停止，但结果未能确认。为避免重复操作，请先核对原会话。');
         return undefined;
       }
@@ -882,9 +903,11 @@ export class SecretaryAgent {
           if (native.status==='denied') throw new Error(native.reason);
         };
         const onStarted:AgentSessionTurn['onStarted']=pid=>{ if (pid) this.rememberTurnPid(operationId,pid); };
+        const onDshTurn:AgentSessionTurn['onDshTurn']=agent.kind==='dsh'
+          ? checkpoint=>registry.recordDshCheckpoint(session.sessionRef,operationId,checkpoint):undefined;
         const output=await (this.config.turn ?? runSecretaryTurn)({agent,record,workspace:this.workspace(),
           prompt:actualPrompt,images:this.turnImages,
-          sessionId:session.nativeSessionId,signal,turn:{onNative,onStarted}});
+          sessionId:session.nativeSessionId,signal,turn:{onNative,onStarted,onDshTurn}});
         if (output?.sessionId) onNative(output.receipt ?? {backend:agent.kind,cwd:session.cwd,nativeSessionId:output.sessionId,
           capabilities:nativeSessionCapabilities(output.sessionId)});
         const outputRef=output===undefined?undefined:registry.saveArtifact({...materialScope,operationId:operationId+':output',

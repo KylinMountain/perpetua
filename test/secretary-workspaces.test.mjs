@@ -30,8 +30,9 @@ async function setup(t,{legacySession=false}={}) {
   const calls=[],quotaChecks=[];
   let agent={kind:'codex',bin:'unused-real-agent'},registry=new WorkspaceRegistry(storage.db,'owner',{dataDirectory,now});
   let respond=async(_input,call)=>({text:'Saved secretary answer '+calls.length+'.',sessionId:call.nativeSessionId});
-  let quotaHook=async()=>{},running=async()=>undefined,pid,started=()=>'Sun Dec  6 06:00:00 2026';
+  let quotaHook=async()=>{},running=async()=>undefined,observe=async()=>undefined,pid,started=()=>'Sun Dec  6 06:00:00 2026';
   const config={workspace:legacyHome,now,agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),processStart:value=>started(value),
+    observeDshTurn:(...args)=>observe(...args),
     checkQuota:async kind=>{quotaChecks.push(kind);await quotaHook(kind);},
     turn:async input=>{
       const nativeSessionId=input.sessionId ?? input.agent.kind+'-secretary-native-'+(calls.length+1);
@@ -50,7 +51,7 @@ async function setup(t,{legacySession=false}={}) {
   };
   const secretary=restart();
   return {root,dataDirectory,legacyHome,legacyMemory,storage,clock,governance,team,employeeId,calls,quotaChecks,secretary,restart,
-    get registry(){return registry;},setAgent:value=>{agent=value;},setResponder:value=>{respond=value;},setQuotaHook:value=>{quotaHook=value;},setRunning:value=>{running=value;},setPid:value=>{pid=value;},setStarted:value=>{started=value;}};
+    get registry(){return registry;},setAgent:value=>{agent=value;},setResponder:value=>{respond=value;},setQuotaHook:value=>{quotaHook=value;},setRunning:value=>{running=value;},setObserve:value=>{observe=value;},setPid:value=>{pid=value;},setStarted:value=>{started=value;}};
 }
 
 test('the tracked secretary preserves the legacy home and native conversation across messages and restart',async t=>{
@@ -290,6 +291,44 @@ test('headless DSH stays unknown while its process lives even if the app says id
   const old=context.registry.sessions({employeeId}).flatMap(item=>item.uses).find(use=>use.operationId==='secretary-message:lost-headless');
   assert.match(old.receipt.evidence.text,/进程已退出/);
 });
+
+for (const outcome of ['failed','completed']) {
+  test('a restarted secretary recovers the exact DSH turn: '+outcome,async t=>{
+    const context=await setup(t),{secretary,clock,calls}=context;
+    const checkpoint={afterSeq:12,promptDigest:'a'.repeat(64)};
+    context.setAgent({kind:'dsh',bin:'unused-dsh'});
+    context.setRunning(async()=>assert.fail('a tracked turn must not use global idle'));
+    context.setResponder(async input=>{
+      input.turn.onDshTurn(checkpoint);
+      throw new Error('desktop connection lost');
+    });
+    secretary.say('Image turn received by DSH.','exact-old');
+    assert.equal(await secretary.answerNext(),false);
+    const oldSession=context.registry.sessionForOperation('secretary-message:exact-old');
+    assert.deepEqual(oldSession.uses[0].dshCheckpoint,checkpoint);
+    const restarted=context.restart();
+    assert.equal(await restarted.answerNext(),false,'without exact end evidence there is still no result');
+    assert.equal(calls.length,1);
+    context.setObserve(async(id,saved)=>{
+      assert.equal(id,oldSession.nativeSessionId);
+      assert.deepEqual(saved,checkpoint);
+      return outcome==='failed'?{state:'failed',reason:'image_unscreenable'}:{state:'completed',text:'Restored without replay.'};
+    });
+    context.setResponder(async(_input,call)=>({text:'New text answer.',sessionId:call.nativeSessionId}));
+    clock.value+=20_000;
+    assert.equal(await restarted.answerNext(),true);
+    const oldMessage=restarted.messages(30,'exact-old')[0];
+    assert.equal(oldMessage.state,outcome==='failed'?'failed':'answered');
+    if (outcome==='completed') assert.equal(oldMessage.reply,'Restored without replay.');
+    assert.equal(calls.length,1,'never resubmit the recovered message');
+    const finished=context.registry.sessionForOperation('secretary-message:exact-old');
+    assert.equal(finished.uses[0].receipt.outcome,outcome);
+    if (outcome==='failed') assert.equal(finished.state,'unavailable');
+    restarted.say('New plain text.','exact-new');
+    assert.equal(await restarted.answerNext(),true);
+    assert.equal(calls[1].sessionId,outcome==='failed'?null:oldSession.nativeSessionId);
+  });
+}
 
 test('messages he sends in a row are read together and answered once, without mixing Feishu and the desktop',async t=>{
   const context=await setup(t),{secretary,calls}=context;

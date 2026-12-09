@@ -18,6 +18,7 @@ async function fakeHome() {
 }
 
 // A stand-in for the desktop /api: it verifies the forged cookie, then answers the session RPCs.
+const turnEnd = (kind = 'completed') => ({ event: { type: 'turn/end', data: { reason: { kind } } } });
 const messageFrame = (role, text) => ({ event: { data: { message: { role, content: [{ type: 'text', text }] } } } });
 
 function fakeDsh(handlers, { echoPrompt = true } = {}) {
@@ -43,7 +44,11 @@ function fakeDsh(handlers, { echoPrompt = true } = {}) {
         // Most tests specify only assistant output. The RPC also journals the submitted user turn.
         if (echoPrompt && endpoint === 'session/wait' && typeof lastPrompt === 'string' && value2?.reason === 'idle'
           && value2.output?.records?.length && !value2.output.records.some(row => row.event?.data?.message?.role === 'user'))
+        {
+          if (!value2.output.records.some(row => (row.event?.type ?? row.event?.kind) === 'turn/end'))
+            value2.output.records.unshift(turnEnd());
           value2.output.records.push(messageFrame('user', lastPrompt));
+        }
       }
       catch (error) { res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: false, error: { message: error.message } } })); return; }
       res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: true, value: value2 ?? {} } }));
@@ -88,7 +93,7 @@ test('desktop API: recovery reads only the reply for a saved turn after its curs
       assert.equal(request.afterSeq, 13);
       return { reason: 'idle', output: { records: [
         frame('assistant', '人后来发的另一轮回复'), frame('user', '后来的另一轮'),
-        ...(omitOriginal ? [] : [frame('assistant', '工单这一轮的回复'), frame('user', submitted)]),
+        ...(omitOriginal ? [] : [turnEnd(), frame('assistant', '工单这一轮的回复'), frame('user', submitted)]),
       ] } };
     },
   });
@@ -272,7 +277,7 @@ test('desktop API: a terminal image rejection is not continued in the same conte
     'do not attribute a rejection to an unrelated recovery checkpoint');
 });
 
-test('desktop API: recognizes image failures in the latest attempt even without a turn-end frame', async t => {
+test('desktop API: recognizes image failures from the latest attempt when the turn end has no details', async t => {
   const home = await fakeHome();
   let prompts = 0, withFailure = true;
   const attempt = { event: { kind: 'assistant/attempt', data: { stream: [
@@ -283,7 +288,7 @@ test('desktop API: recognizes image failures in the latest attempt even without 
     'session/modelCatalog': () => ({}),
     'session/state': () => ({ cursor: 4, running: false, queue: [] }),
     'session/prompt': () => { prompts++; return { accepted: true }; },
-    'session/wait': () => ({ reason: 'idle', output: { records: withFailure ? [attempt, answer] : [
+    'session/wait': () => ({ reason: 'idle', output: { records: withFailure ? [turnEnd('failed'), attempt, answer] : [
       { event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } }, answer, attempt,
     ] } }),
   });
@@ -313,20 +318,21 @@ test('desktop API: a turn that ends without a usable reply is reported as finish
   server.close();
 });
 
-test('desktop API: a turn still running at the deadline is cancelled and reported finished once it stops', async () => {
+test('desktop API: a turn still running at the deadline is cancelled and reported finished from its own terminal frame', async t => {
   const home = await fakeHome();
   let cancelled = 0, running = true;
   const server = await fakeDsh({
     'session/modelCatalog': () => ({}),
     'session/state': () => ({ cursor: 3, running }),
     'session/prompt': () => ({ accepted: true }),
-    'session/wait': () => ({ reason: 'timeout', output: { records: [] } }),
+    'session/wait': () => running ? { reason: 'timeout', output: { records: [] } }
+      : { reason: 'idle', output: { records: [turnEnd('cancelled')] } },
     'session/cancel': () => { cancelled++; running = false; return {}; },
   });
   const desktop = await connectDshDesktop({ home, totalMs: 1, discover: async () => [server.address().port] });
+  t.after(() => server.close());
   assert.deepEqual(await desktop.prompt('session-x', '查一下', undefined), { noReply: true, sessionId: 'session-x' });
   assert.equal(cancelled, 1);
-  server.close();
 });
 
 test('desktop API: a deadline whose cancel is not confirmed keeps the outcome unknown', async () => {
@@ -410,5 +416,59 @@ test('desktop API: an idle result without this submission remains unconfirmed', 
   t.after(() => server.close());
   const desktop = await connectDshDesktop({ home, discover: async () => [server.address().port] });
   assert.equal(await desktop.prompt('s', 'queued request'), undefined);
+  assert.equal(sends, 1);
+});
+
+test('desktop API: its user frame and incomplete output cannot establish an end in an idle session', async t => {
+  let submitted, checkpoint, frames = [];
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 10, running: false, queue: [] }),
+    'session/prompt': ({ request }) => { submitted = request.content[0].text; return { accepted: true }; },
+    'session/wait': () => ({ reason: 'idle', output: { records: [...frames, messageFrame('user', submitted)] } }),
+  }, { echoPrompt: false });
+  t.after(() => server.close());
+  const desktop = await connectDshDesktop({ home: await fakeHome(), discover: async () => [server.address().port] });
+  const send = () => desktop.prompt('s', 'queued request', undefined, [], saved => { checkpoint = saved; });
+  assert.equal(await send(), undefined, 'live result with only admission is unknown');
+  assert.equal(await desktop.observeTurn('s', checkpoint), undefined, 'recovery with only admission is unknown');
+  frames = [turnEnd(), messageFrame('assistant', 'unrelated reply'), messageFrame('user', 'human request'), messageFrame('assistant', 'partial own answer')];
+  assert.equal(await send(), undefined, 'partial output and the next request end do not complete this request');
+  assert.equal(await desktop.observeTurn('s', checkpoint), undefined);
+  assert.deepEqual(await desktop.observeTurn('s'), { state: 'idle' }, 'uncheckpointed callers keep global idle semantics');
+  frames = [turnEnd()];
+  assert.deepEqual(await send(), { noReply: true, sessionId: 's' });
+  assert.deepEqual(await desktop.observeTurn('s', checkpoint), { state: 'idle' }, 'the exact terminal frame is enough without output');
+});
+
+test('desktop API: an expired turn remains unknown when cancellation yields only global idle', async t => {
+  let cancelled = false, submitted;
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 10, running: !cancelled, queue: [] }),
+    'session/prompt': ({ request }) => { submitted = request.content[0].text; return { accepted: true }; },
+    'session/wait': () => cancelled ? { reason: 'idle', output: { records: [messageFrame('user', submitted)] } }
+      : { reason: 'timeout', output: { records: [] } },
+    'session/cancel': () => { cancelled = true; return {}; },
+  }, { echoPrompt: false });
+  t.after(() => server.close());
+  const desktop = await connectDshDesktop({ home: await fakeHome(), totalMs: 1, discover: async () => [server.address().port] });
+  assert.equal(await desktop.prompt('s', 'queued request'), undefined);
+  assert.equal(cancelled, true);
+});
+
+test('desktop API: a human turn that arrives during backoff prevents an automatic continuation', async t => {
+  let read = 0, sends = 0;
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ++read < 3 ? { cursor: read === 1 ? 0 : 3, running: false, queue: [] }
+      : { cursor: 4, running: true, queue: ['human'] },
+    'session/prompt': () => { sends++; return { accepted: true }; },
+    'session/wait': () => ({ reason: 'idle', output: { records: [turnEnd('failed'),
+      { event: { data: { message: { role: 'assistant', content: [{ type: 'tool-call' }] } } } }] } }),
+  });
+  t.after(() => server.close());
+  const desktop = await connectDshDesktop({ home: await fakeHome(), backoffMs: [10], discover: async () => [server.address().port] });
+  assert.deepEqual(await desktop.prompt('s', 'interrupted request'), { noReply: true, sessionId: 's' });
   assert.equal(sends, 1);
 });
