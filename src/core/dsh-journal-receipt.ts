@@ -9,6 +9,9 @@ import type { DshTurnCheckpoint, DshTurnObservation } from './dsh-desktop.js';
 
 const maxJournalBytes = 16 * 1024 * 1024;
 const maxDecodedBytes = 64 * 1024 * 1024;
+// DSH represents these host/tool injections as user-role frames. Other sources still
+// count as potentially independent input rather than silently weakening the match.
+const injectedDshContext = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context', 'ptc-mode']);
 
 type Message = { role?: string; source?: { kind?: string }; content?: Array<{ type?: string; text?: string }> };
 type Frame = {
@@ -82,7 +85,7 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
       users = 0; ours = false; answer = undefined; lastAttemptImageRejected = false;
     } else if (turn !== undefined && event.type === 'user/message') {
       const message = data?.message ?? data;
-      if (message?.role !== 'user' || message.source?.kind === 'time-context') continue;
+      if (message?.role !== 'user' || injectedDshContext.has(message.source?.kind ?? '')) continue;
       users++;
       if (createHash('sha256').update(content(message, 'text')).digest('hex') === checkpoint.promptDigest) {
         // The Perpetua prompt includes a unique receipt ID. A repeated match is ambiguous.

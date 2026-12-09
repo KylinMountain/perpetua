@@ -106,3 +106,21 @@ test('typed image refusal supports provider reason variants without borrowing ol
   await f.write([start(), user(), attempt(12, image)]);
   assert.equal(await f.read(), undefined, 'an attempt cannot prove the turn stopped');
 });
+
+
+test('a completed writing turn still has one initiating user prompt despite DSH workspace and tool context', async t => {
+  const f = await fixture(t);
+  const context = [
+    user(12, 'workspace instructions', 'agent-instructions'),
+    user(13, 'runtime context', 'runtime-context'),
+    user(14, 'available skills', 'skill-catalog'),
+    user(15, 'time hint', 'time-context'),
+    user(16, '', 'ptc-mode'),
+  ];
+  context[4].data.content = [{ type: 'image' }];
+  const tail = [reply(17, 3, '稿件已写完。'), end(18)];
+  await f.write([start(), user(), ...context, ...tail]);
+  assert.deepEqual(await f.read(), { state: 'completed', text: '稿件已写完。' });
+  await f.write([start(), user(), ...context.slice(0, 4), user(16, 'another request', 'unfamiliar-source'), ...tail]);
+  assert.equal(await f.read(), undefined, 'unknown sources must not be discarded as generated context');
+});
