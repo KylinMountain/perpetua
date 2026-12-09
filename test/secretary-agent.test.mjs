@@ -1213,7 +1213,7 @@ test('the scoped owner inbox returns an admission receipt and handles status, sa
   assert.equal(cancelReceipt.ticketKey,job.ticketKey);
   assert.equal(cancelReceipt.domainVersion,job.attempt);
   assert.equal(delivery.overview('alpha')[0].state,'cancelled');
-  const idea='记个想法：测试架构的同一条输入';
+  const idea='/记想法 测试架构的同一条输入';
   assert.equal(agent.say(idea,'inert-idea'), 'inert-idea');
   assert.equal(agent.say(idea,'inert-idea'), 'inert-idea');
   assert.equal(lab.list('owner').length,1);
@@ -1222,7 +1222,7 @@ test('the scoped owner inbox returns an admission receipt and handles status, sa
   assert.equal(secretary.admissionReceipt('missing'),null);
 });
 
-test('HTTP admission captures natural ideas and returns exact ticket status while an ordinary model turn is still waiting', async t => {
+test('HTTP admission captures explicit ideas and returns exact ticket status while an ordinary model turn is still waiting', async t => {
   const { storage,delivery,workspace,kernel,clock } = await setup(t);
   const { IdeaExploration } = await import('../dist/business/lab/idea-exploration.js');
   const lab=new IdeaExploration(storage.db,kernel,{});
@@ -1263,12 +1263,12 @@ test('HTTP admission captures natural ideas and returns exact ticket status whil
   const outstanding=secretary.answerNext();
   try {
     await running;
-    const text='记个想法 让测试流程更可验证';
+    const text='/记想法 让测试流程更可验证';
     const request=await (await post('idea-http',text)).json();
     const repeat=await (await post('idea-http',text)).json();
     assert.deepEqual(request.receipt,repeat.receipt);
     assert.equal(repeat.receipt.replyState,'answered');
-    assert.equal((await post('idea-http','记个想法 不同内容')).status,409);
+    assert.equal((await post('idea-http','/记想法 不同内容')).status,409);
     assert.equal(lab.list(ownerId).length,1);
     const captured=await (await fetch(url+'/idea-http/receipt',{headers})).json();
     assert.equal(captured.domainCommands.length,1,'retry acknowledges the same domain dispatch, without capture twice');
@@ -1276,7 +1276,7 @@ test('HTTP admission captures natural ideas and returns exact ticket status whil
     assert.equal(captured.domainCommands[0].domainKind,'idea');
     assert.equal(captured.domainCommands[0].domainRef,lab.list(ownerId)[0].id);
     assert.equal(captured.domainCommands[0].domainVersion,1);
-    const another='记下这个想法：用最少步骤验证每个状态';
+    const another='/记想法 用最少步骤验证每个状态';
     assert.equal((await (await post('idea-2',another)).json()).receipt.replyState,'answered');
     assert.deepEqual(lab.list(ownerId).map(x=>x.source.originalText).sort(),[text,another].sort());
     assert.equal(storage.db.prepare('SELECT count(*) AS n FROM idea_explorations').get().n,0);
@@ -1387,51 +1387,40 @@ test('durable /派单 bypasses old model work, uses an exact Git project version
   assert.equal(await secretary.answerNext(),false,'explicit inbox work is never replayed by the old model lane');
 });
 
-test('ordinary Feishu language reaches the same durable dispatch while the old conversation is held', async t => {
-  const {storage,delivery,kernel,workspace,clock}=await setup(t);
-  const repo=join(workspace,'natural-engineering'),run=promisify(execFile);
+test('ordinary text reaches the same contextual agent; a typed tool action owns dispatch', async t => {
+  const {storage,kernel,workspace,secretary,turns,prompts,replies,delivery}=await setup(t);
+  const repo=join(workspace,'contextual-project'),run=promisify(execFile);
   await mkdir(repo);
   await run('git',['init','-b','main',repo]);
   await run('git',['-C',repo,'-c','user.email=fixture@example.test','-c','user.name=Fixture','commit','--allow-empty','-m','fixture']);
   storage.db.prepare("UPDATE projects SET workspace=?,title='登录服务' WHERE id='alpha'").run(repo);
-  const started=Promise.withResolvers(), release=Promise.withResolvers();
-  let calls=0;
-  const config={workspace,delivery,now:()=>clock.value,agent:()=>({kind:'dsh',bin:'fixture'}),
-    turn:async()=>{calls++;started.resolve();await release.promise;return {text:'上一轮结束',sessionId:'old-fixture'};}};
-  const secretary=new SecretaryAgent(storage.db,kernel,'owner',config);
-  secretary.say('请帮我想一个周末活动','old-conversation');
-  const older=secretary.answerNext();
-  try {
-    await started.promise;
-    const {scopedMessageId}=await import('../dist/core/pika-message-store.js');
-    const source={channel:'feishu',account:'owner-account',binding:'app-a',thread:'owner-chat',eventId:'natural-dispatch'};
-    const id=scopedMessageId(source);
-    const message='帮我在「登录服务」项目里修一下登录回调。只做本地验证，不推送。';
-    assert.equal(secretary.say(message,id,[],source),id);
-    assert.equal(secretary.say(message,id,[],source),id);
-    assert.equal(secretary.messageReceipt(id).ownerDispatch.state,'queued');
-    assert.equal(delivery.overview('alpha').length,0);
-    // Reopening the coordinator does not lose the original admission or its version fence.
-    const restarted=new SecretaryAgent(storage.db,kernel,'owner',config);
-    assert.equal(await restarted.dispatchNextExplicitWork(),true);
-    const [job]=delivery.overview('alpha');
-    assert.equal(job.state,'queued');
-    assert.equal(job.goal,'修一下登录回调。只做本地验证，不推送。');
-    assert.equal(secretary.messageReceipt(id).ownerDispatch.state,'acknowledged');
-    assert.equal(secretary.messageReceipt(id).domainCommands[0].ticketKey,job.ticketKey);
-    assert.equal(secretary.say('看看工单 '+job.ticketKey+' 的进度','natural-status'),'natural-status');
-    assert.match(secretary.messages(1,'natural-status')[0].reply,/Todo/);
-    assert.equal(secretary.say('继续推进登录服务','natural-continue'),'natural-continue');
-    assert.match(secretary.messages(1,'natural-continue')[0].reply,/沿用已批准的范围/);
-    assert.equal(secretary.say('继续推进 BETA','natural-paused'),'natural-paused');
-    assert.match(secretary.messages(1,'natural-paused')[0].reply,/没有在推进/);
-    storage.db.prepare("UPDATE projects SET title='登录服务' WHERE id='gamma'").run();
-    assert.equal(secretary.say('请在登录服务里修复超时','ambiguous-natural'),'ambiguous-natural');
-    assert.match(secretary.messages(1,'ambiguous-natural')[0].reply,/不止一个/);
-    assert.equal(secretary.say('如果在登录服务里修复超时，影响大吗？','natural-question'),'natural-question');
-    assert.equal(secretary.admissionReceipt('natural-question').replyState,'queued');
-    assert.equal(await secretary.dispatchNextExplicitWork(),false);
-    assert.equal(delivery.overview('alpha').length,1);
-    assert.equal(calls,1,'bounded natural requests do not add a model turn');
-  } finally { release.resolve(); await older; }
+  const first='登录服务有两个方案，给我列出来。';
+  secretary.say(first,'owner-options');
+  replies.push('方案一重写登录；方案二只补一条本地测试。');
+  assert.equal(await secretary.answerNext(),true);
+  assert.match(prompts[0],/有两个方案/);
+  const second='就按刚才第二个做。';
+  const id=secretary.say(second,'owner-refers-to-second');
+  assert.equal(secretary.admissionReceipt(id).replyState,'queued');
+  assert.equal(secretary.messageReceipt(id).domainCommands.length,0);
+  assert.equal(delivery.overview('alpha').length,0);
+  let dispatched;
+  replies.push(async tool=>{
+    dispatched=await tool('work','alpha','--goal','只补一条本地测试','--new','--worktree');
+    return dispatched.out;
+  });
+  assert.equal(await secretary.answerNext(),true);
+  assert.match(prompts[1],/刚才第二个/);
+  assert.equal(turns[1].sessionId,'sess-1');
+  assert.equal(dispatched.code,0,dispatched.out);
+  assert.equal(delivery.overview('alpha')[0].goal,'只补一条本地测试');
+  assert.equal(secretary.say(second,id),id);
+  assert.equal(delivery.overview('alpha').length,1);
+  for (const [key,text] of [['direct-phrase','帮我在「登录服务」项目里修一下登录回调。'],['idea-phrase','记个想法：用小样本核对登录'],['status-word','状态']]) {
+    assert.equal(secretary.say(text,key),key);
+    assert.equal(secretary.admissionReceipt(key).replyState,'queued');
+    assert.equal(secretary.messageReceipt(key).domainCommands.length,0);
+  }
+  assert.equal(delivery.overview('alpha').length,1);
+  assert.equal(kernel.ideas('owner').length,0);
 });
