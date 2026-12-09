@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const args = process.argv.slice(2);
 if (args.includes('/usage')) {
@@ -20,7 +21,25 @@ async function trace(stage) {
   await appendFile(process.env.QA_TRACE, stage + '\n');
 }
 if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '40') {
-  if (prompt.includes('[老板说] QA浏览素材')) {
+  if (prompt.includes('[老板说] QA阻塞A')) {
+    await trace('a-enter');
+    const deadline = Date.now() + 15_000;
+    while (!(await stat(process.env.QA_TRACE + '.release-a').catch(() => undefined))) {
+      if (Date.now() > deadline) throw new Error('Test did not release A');
+      await delay(40);
+    }
+    await trace('a-release');
+    reply('A 已释放。');
+  } else if (prompt.includes('[老板说] QA独立B')) {
+    await trace('b-enter');
+    await tool('open', 'qa-eng', '--goal', 'QA研发标记：隔离 B 工单', '--new', 'claude', '--main');
+    reply('B 已登记。');
+  } else if (prompt.includes('[老板说] QA依赖C')) {
+    // This scripted model reports from the dependency once the coordinator runs it;
+    // it does not decide whether the product may process the request early.
+    await trace('c-answered');
+    reply('接着 A 的回复继续。');
+  } else if (prompt.includes('[老板说] QA浏览素材')) {
     await tool('materials');
     reply('这是素材库。');
   } else if (prompt.includes('[老板说] QA口述开稿')) {

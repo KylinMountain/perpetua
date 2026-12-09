@@ -60,8 +60,8 @@ async function system(t) {
     assert.equal(response.status, expected, path + ': ' + JSON.stringify(payload));
     return payload;
   };
-  async function poll(label, check) {
-    const deadline = Date.now() + 20_000;
+  async function poll(label, check, timeoutMs = 20_000) {
+    const deadline = Date.now() + timeoutMs;
     do {
       const result = await check();
       if (result) return result;
@@ -214,4 +214,63 @@ test('PR #124: Engineering holds the same real file delivery for Owner review ac
   assert.equal(after[0].state, 'in_review');
   assert.equal(after[0].attempt, delivered.attempt);
   assert.equal((await readFile(s.trace, 'utf8')).trim(), 'engineering');
+});
+
+test('#131: independent natural-language work can dispatch while a related turn waits in the same Web thread', { timeout: 40_000 }, async t => {
+  const s = await system(t);
+  await createProject(s, 'qa-eng', 'engineering');
+  for (const role of ['secretary', 'engineering']) {
+    await s.request('/v1/agents/assignments', { role, agent: 'claude' });
+  }
+  const deliveries = async () => (await s.request('/v1/engineering?projectId=qa-eng')).deliveries;
+  await writeFile(s.trace, '');
+  const trace = async () => (await readFile(s.trace, 'utf8')).trim().split('\n');
+  const independent = 'QA独立B：另起一张研发工单记录标记文件。和上一条不是一件事。';
+  const dependent = 'QA依赖C：等前面 A 的回复出来，再接着回复 A 说的那件事。';
+  await s.chat('qa-a', 'QA阻塞A：等我给你补一份说明。');
+  await s.poll('A reaches its model boundary', async () => (await trace()).includes('a-enter'));
+  let accepted;
+  try {
+    await s.chat('qa-b', independent);
+    accepted = await s.poll('B records its own accepted engineering command while A is still held', async () => {
+      assert.equal((await s.receipt('qa-a')).replyState, 'queued');
+      assert.ok(!(await trace()).includes('a-release'));
+      const receipt = await s.receipt('qa-b');
+      const [command] = receipt.domainCommands;
+      return command?.commandAccepted === 1 && command.ticketKey && receipt;
+    }, 6000);
+    assert.equal(accepted.domainCommands.length, 1);
+    const [{ ticketKey }] = accepted.domainCommands;
+    assert.match(ticketKey, /^[A-Z0-9]+-\d+$/);
+    assert.equal((await deliveries()).length, 1);
+    await s.chat('qa-c', dependent);
+    // Give the secretary observer more than one pass while A is still held. C
+    // should not complete or acquire a domain receipt from stale context.
+    await delay(750);
+    assert.equal((await s.receipt('qa-a')).replyState, 'queued');
+    const waiting = await s.receipt('qa-c');
+    assert.equal(waiting.replyState, 'queued');
+    assert.deepEqual(waiting.domainCommands, []);
+    assert.ok(!(await trace()).includes('a-release'));
+  } finally {
+    // On a red test, let the scripted turn exit before the test tears down the daemon.
+    await writeFile(s.trace + '.release-a', 'release');
+  }
+  await s.reply('qa-a');
+  await s.reply('qa-b');
+  await s.reply('qa-c');
+  await s.poll('B delivers the scripted work before restart', async () => (await deliveries())[0]?.state === 'in_review');
+  const order = await trace();
+  assert.equal(order.filter(event => event === 'b-enter').length, 1);
+  assert.equal(order.filter(event => event === 'c-answered').length, 1);
+  assert.ok(order.indexOf('b-enter') < order.indexOf('a-release'), order.join(', '));
+  assert.ok(order.indexOf('c-answered') > order.indexOf('a-release'), order.join(', '));
+  await s.stop();
+  await s.start();
+  await s.chat('qa-b', independent);
+  await s.chat('qa-c', dependent);
+  assert.deepEqual((await s.receipt('qa-b')).domainCommands, accepted.domainCommands);
+  assert.deepEqual((await s.receipt('qa-c')).domainCommands, []);
+  assert.equal((await deliveries()).length, 1);
+  assert.deepEqual(await trace(), order);
 });
