@@ -1513,6 +1513,42 @@ test('historical unbound reports stay readable but cannot mint an upload decisio
   });
 });
 
+test('editing before the first complete review cannot skip that review or open an upload decision', async t => {
+  for (const secondCompletes of [false,true]) await t.test(secondCompletes ? 'the first completion is on the revision' : 'the revision also has no report',async t=>{
+    let writes = 0;
+    const received = [];
+    const run = await setup(t, {
+      runWriter:async (_agent,directory,prompt)=>{
+        if (writes) assert.match(prompt,/老板的话：把第一段写短/);
+        await writeFile(join(directory,'final.md'),'# 第 ' + ++writes + ' 版正文');
+        await writeFile(join(directory,'final.wx.html'),'<p>第 ' + writes + ' 版正文</p>');
+        return '{"title":"还没交审稿报告的稿子"}';
+      },
+      runReviewer:async(_agent,prompt)=>{
+        const frozen = reviewPackage(prompt);
+        received.push(frozen);
+        return secondCompletes && received.length === 2
+          ? reviewResult(frozen,'第二版建议保留短开头。') : incompleteReview(frozen,'来源没读完。');
+      },
+    });
+    const {draftId} = run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/source']});
+    assert.equal(await run.operations.writeChosenDrafts(),true);
+    assert.equal(run.operations.overview().jobs[0].state,'blocked');
+    assert.equal(run.operations.overview().publications.length,0);
+    assert.equal(run.operations.reviseDraft({draftId,note:'把第一段写短'}),true,'explicit Owner edits are still allowed');
+    assert.equal(await run.operations.writeChosenDrafts(),true);
+    const view = run.operations.overview();
+    assert.deepEqual([writes,received.length],[2,2],'the revised draft still needs its first completed review');
+    assert.notEqual(received[1].packageDigest,received[0].packageDigest);
+    assert.notEqual(received[1].reviewId,received[0].reviewId);
+    assert.equal(view.jobs[0].revision,1);
+    assert.equal(view.jobs[0].state,secondCompletes ? 'complete' : 'blocked');
+    assert.equal(view.publications.length,secondCompletes ? 1 : 0);
+    assert.equal(view.contentReviews.filter(review=>review.state==='passed').length,secondCompletes ? 1 : 0);
+    assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n,secondCompletes ? 1 : 0);
+  });
+});
+
 test('a draft without saved sources is not sent to review or offered for upload', async t => {
   const run = await setup(t, {sources:false});
   run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
@@ -3144,6 +3180,63 @@ test('a native review cut short by a restart stays blocked without proven exit, 
   assert.equal(run.writes.length, 1);
 });
 
+
+test('restart claims only the exact terminal DSH review and never auto-uploads or repeats it', async t => {
+  for (const mode of ['completed','incomplete','different current attempt','changed material']) await t.test(mode, async t=>{
+    const checkpoint = {afterSeq:3,promptDigest:'a'.repeat(64)};
+    let calls = 0, observed = 0, raw;
+    const run = await setup(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
+      runReviewer:async(agent,prompt,_signal,_record,turn)=>{
+        calls++; nativeReceipt(agent,turn,'restart-exact-review'); turn.onDshTurn(checkpoint);
+        const frozen = reviewPackage(prompt);
+        raw = mode === 'incomplete' ? incompleteReview(frozen,'稿件读不全。') : reviewResult(frozen,'本轮审稿的短意见。');
+        return raw;
+      },
+      observeDshTurn: async (native,saved)=>{
+        observed++;
+        assert.equal(native,'restart-exact-review'); assert.deepEqual(saved,checkpoint);
+        return {state:'completed',text:raw};
+      },
+    });
+    assert.equal(run.command('ActivateCharter',{purpose:'Recover the exact review once',reportIntervalMs:60000}).verdict,'allow');
+    assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const {draftId} = run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/source']});
+    assert.equal(await run.operations.writeChosenDrafts(),true);
+    const view = run.operations.overview();
+    const reviewId = view.contentReviews[0].reviewId;
+    const operationId = 'operations-review:' + reviewId;
+    // Model the real persisted crash point: launch/checkpoint/baseline saved, local report not committed.
+    const db = run.storage.db;
+    rewindNativeFixture(db,operationId);
+    db.prepare("UPDATE content_reviews SET state='running',result_json=NULL,finished_at=NULL WHERE review_id=?").run(reviewId);
+    db.prepare("UPDATE operations_draft_jobs SET stage='review',state='running',reason=NULL,revision=? WHERE draft_id=?")
+      .run(mode === 'different current attempt' ? 1 : 0,draftId);
+    db.exec('DELETE FROM operations_draft_approval_targets; DELETE FROM draft_approvals; DELETE FROM operations_publications;');
+    if (mode === 'changed material') await writeFile(join(view.drafts[0].directory,'final.md'),'# No longer the frozen manuscript');
+    run.storage.close();
+    const storage = await Storage.open(run.storagePath);
+    t.after(()=>storage.close());
+    const workspaces = new WorkspaceRegistry(storage.db,'owner',{dataDirectory:join(run.root,'data'),now:run.config.now});
+    workspaces.recoverLaunching();
+    const restored = new Operations(storage.db,new Governance(storage,{now:run.config.now}),'owner',{...run.config,workspaces});
+    assert.equal(restored.overview().jobs[0].reason,'review_interrupted');
+    assert.equal(await restored.checkUnknownDrafts(),mode !== 'different current attempt');
+    const state = restored.overview(), review = state.contentReviews[0];
+    const use = workspaces.sessionForOperation(operationId).uses.find(use=>use.operationId===operationId);
+    assert.equal(state.jobs[0].state,mode === 'completed' ? 'complete' : 'blocked');
+    assert.equal(review.state,mode === 'completed' ? 'passed' : 'unknown');
+    assert.equal(mode === 'different current attempt' ? use.state : use.receipt.outcome,
+      mode === 'different current attempt' ? 'unknown' : mode === 'completed' ? 'completed' : 'failed');
+    if (mode === 'completed') assert.equal(review.result.report,'本轮审稿的短意见。');
+    if (mode === 'incomplete') assert.equal(review.result.diagnostic,'稿件读不全。');
+    if (mode === 'changed material') assert.equal(review.result.reason,'draft_changed_during_review');
+    assert.ok(observed>0);
+    assert.equal(await restored.writeChosenDrafts(),false);
+    assert.equal(calls,1);
+    assert.equal(state.publications.length,0);
+    assert.equal(storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n,0);
+  });
+});
 
 test('restart does not relaunch a native DSH review whose exit remains unknown', async t => {
   let running, reviewCalls = 0;
