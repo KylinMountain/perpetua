@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { Storage } from '../dist/core/storage.js';
 import {
   beginExecution, drainExecutionRoute, executionAttempt, executionCapacity,
-  recordExecution, recoverExecutions, revokeExecution, switchExecutionLane, uncertainCapacityHoldMs
+  recordExecution, recoverExecutions, revokeExecution, switchExecutionLane, uncertainCapacityAlertMs
 } from '../dist/core/execution-protocol.js';
 
 async function fixture(t) {
@@ -29,7 +29,7 @@ test('one durable operation across restart: unknown reserves resources but is no
   assert.equal(start(f.db,'A',{domain:'editorial',resources:[{kind:'write_path',key:cwd}],costRef:'oa-budget-A'}).status,'replayed');
   assert.equal(start(f.db,'B',{domain:'lab',resources:[{kind:'write_path',key:join(cwd,'sub')}]}).reason,'execution_resource_busy');
   assert.equal(start(f.db,'B',{domain:'lab',resources:[{kind:'write_path',key:resolve(f.dir,'other')}],parallelLimit:2}).status,'committed');
-  assert.deepEqual({...executionCapacity(f.db,'owner')},{running:1,uncertain:1,unsettledCostRefs:1});
+  assert.deepEqual({...executionCapacity(f.db,'owner',21)},{running:1,uncertain:1,needsReconciliation:0,unsettledCostRefs:1});
   assert.equal(finish(f.db,'A','completed','verified-artifact').mayAdopt,true);
   assert.equal(finish(f.db,'A','completed','verified-artifact').status,'replayed');
   assert.equal(finish(f.db,'A','completed','different-artifact').reason,'execution_already_settled');
@@ -83,24 +83,31 @@ test('unknown provider capacity is isolated from other providers and non-worker 
   finish(f.db,'provider-A','unknown','lost-receipt');
   assert.equal(start(f.db,'provider-B',{domain:'lab',provider:{key:'dsh',limit:1}}).reason,'execution_provider_capacity_unconfirmed');
   assert.equal(start(f.db,'parent-handoff',{domain:'lab',occupiesSlot:false,parallelLimit:1}).status,'committed');
-  // The unknown attempt may still be running detached, so it keeps its running slot.
-  assert.equal(start(f.db,'provider-C',{domain:'editorial',provider:{key:'codex',limit:1},parallelLimit:1}).reason,'execution_slot_busy');
-  assert.equal(start(f.db,'provider-C',{domain:'editorial',provider:{key:'codex',limit:1},parallelLimit:2}).status,'committed');
-  assert.deepEqual({...executionCapacity(f.db,'owner')},{running:1,uncertain:1,unsettledCostRefs:0});
+  assert.equal(start(f.db,'provider-C',{domain:'editorial',provider:{key:'codex',limit:1},parallelLimit:1}).status,'committed');
+  assert.deepEqual({...executionCapacity(f.db,'owner',21)},{running:1,uncertain:1,needsReconciliation:0,unsettledCostRefs:0});
   finish(f.db,'provider-A','stopped','verified-process-exit');
   assert.equal(start(f.db,'provider-B',{domain:'lab',taskId:'next',provider:{key:'dsh',limit:1},parallelLimit:2}).status,'committed');
 });
 
-test('an unknown attempt hands back shared capacity after the hold, but never its write scope',async t=>{
+test('one hour is a diagnostic, not proof an unknown provider turn has stopped',async t=>{
   const f=await fixture(t), cwd=resolve(f.dir,'held');
-  assert.equal(start(f.db,'lost',{resources:[{kind:'write_path',key:cwd}],provider:{key:'dsh',limit:1}}).status,'committed');
-  finish(f.db,'lost','unknown','daemon_restart_before_terminal_receipt');
-  const later=(op,changes)=>start(f.db,op,{domain:'lab',taskId:op,now:20+uncertainCapacityHoldMs,...changes});
-  assert.equal(start(f.db,'early',{domain:'lab',taskId:'early',now:21,provider:{key:'dsh',limit:1}}).reason,'execution_provider_capacity_unconfirmed');
-  assert.equal(start(f.db,'early-slot',{domain:'lab',taskId:'early-slot',now:21,parallelLimit:1}).reason,'execution_slot_busy');
-  assert.equal(later('same-path',{resources:[{kind:'write_path',key:join(cwd,'sub')}],provider:{key:'dsh',limit:1}}).reason,'execution_resource_busy');
-  assert.equal(later('elsewhere',{resources:[{kind:'write_path',key:resolve(f.dir,'other')}],provider:{key:'dsh',limit:1},parallelLimit:1}).status,'committed');
+  const provider={key:'dsh',limit:1};
+  assert.equal(start(f.db,'lost',{resources:[{kind:'write_path',key:cwd}],provider}).status,'committed');
+  await f.reopen();
+  assert.equal(recoverExecutions(f.db,'owner',20),1);
+  const boundary=20+uncertainCapacityAlertMs;
+  const later=(op,changes,now=boundary)=>start(f.db,op,{domain:'lab',taskId:op,now,parallelLimit:1,...changes});
+  assert.equal(executionCapacity(f.db,'owner',boundary-1).needsReconciliation,0);
+  assert.equal(executionCapacity(f.db,'owner',boundary).needsReconciliation,1);
+  for(const now of [boundary-1,boundary,boundary+1,2*boundary]){
+    assert.equal(later('same-provider',{provider},now).reason,'execution_provider_capacity_unconfirmed');
+    assert.equal(later('same-path',{resources:[{kind:'write_path',key:join(cwd,'sub')}]},now).reason,'execution_resource_busy');
+  }
+  assert.equal(later('separate-provider',{provider:{key:'codex',limit:1}}).status,'committed');
   assert.equal(executionAttempt(f.db,'owner','lost').state,'unknown');
+  assert.equal(recordExecution(f.db,'owner','lost',{kind:'stopped',evidenceRef:'verified-native-stop',now:boundary+2}).state,'stopped');
+  assert.equal(later('same-provider',{provider,parallelLimit:2},boundary+3).status,'committed');
+  assert.equal(executionCapacity(f.db,'owner',boundary+4).needsReconciliation,0);
 });
 
 test('cancel IO can only happen after the owner receipt transaction commits', async t=>{

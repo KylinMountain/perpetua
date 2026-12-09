@@ -37,3 +37,5 @@ Contextual engineering dispatch, Lab research, and editorial direct writing rese
 A typed DSH rate-limit terminal is a **failed attempt**, not a missing receipt. The desktop adapter and the checkpointed journal agree on that result for the exact turn. A tool error or a mention of HTTP 429 is not equivalent. The editorial job keeps the original revision and reports the reason without automatic replay; an unmatched or incomplete turn remains unknown.
 
 The experimental editorial HTTP lane is not shipped. Standard direct-link drafts remain on the existing writer and independent reviewer. Archived trial jobs are read-only and never fall through to that writer. The existing schema records are retained without renumbering migrations.
+
+An outcome that is still unknown keeps its original provider allowance and write/session fences until verified terminal evidence; it does not hold a local scheduling slot. A one-hour age indicator requests reconciliation without changing admission. A broken secretary batch can close only proven members; a corrupt legacy range cannot mark other scopes failed. Retired pilot paths stay fenced when their exact old attempt is inconclusive.

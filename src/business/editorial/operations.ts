@@ -2382,11 +2382,17 @@ export class Operations {
     return contains(left,right) || contains(right,left);
   }
 
-  // Exclude any still-unresolved local scope from a database created by the retired trial.
+  // Retain old claims for audit. Only a proved pre-launch or terminal attempt frees its local scope.
   private legacyScopeOccupied(scope:string) {
-    return this.db.prepare(`SELECT pika_scope FROM operations_draft_jobs WHERE owner_id=? AND execution_lane='pika'
-        AND pika_claim_id IS NOT NULL`).all(this.ownerId).some(row => typeof row.pika_scope === 'string'
-          && this.overlappingEditorialScopes(scope,row.pika_scope));
+    return this.db.prepare(`SELECT j.pika_scope AS path FROM operations_draft_jobs j
+      LEFT JOIN operations_pika_attempts a ON a.owner_id=j.owner_id AND a.draft_id=j.draft_id
+        AND a.claim_id=j.pika_claim_id AND a.route_epoch=j.route_epoch AND a.revision=j.revision AND a.stage=j.stage
+      LEFT JOIN execution_attempts e ON e.owner_id=a.owner_id AND e.operation_id=a.operation_id
+      WHERE j.owner_id=? AND j.execution_lane='pika' AND j.pika_claim_id IS NOT NULL
+        AND (a.operation_id IS NULL OR (e.state IN ('launch_committed','running','unknown'))
+          OR NOT ((a.state IN ('claimed','not_started') AND a.launched_at IS NULL)
+            OR (a.state IN ('committed','discarded') AND a.finished_at IS NOT NULL)))`)
+      .all(this.ownerId).some(row => typeof row.path === 'string' && this.overlappingEditorialScopes(scope,row.path));
   }
 
   private nativeMaterialConflict(scope:string) {

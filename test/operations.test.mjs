@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
@@ -3523,4 +3523,36 @@ test('retired editorial endpoints are gone; archived trial jobs do not fall thro
   const ordinary=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'standard-direct-intake',urls:['https://example.com/current']});
   assert.equal(ordinary.status,'accepted');
   assert.equal(run.operations.draftLifecycle(ordinary.draftId).job.executionLane,'legacy');
+});
+
+test('only unresolved archived trial claims fence the ordinary writer',async t=>{
+  const run=await setup(t);
+  assert.equal(run.command('ActivateCharter',{purpose:'Retired lane check',reportIntervalMs:60_000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const old=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'archived',urls:['https://example.com/old']});
+  const fresh=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'current',urls:['https://example.com/new']});
+  assert.equal(old.status,'accepted');assert.equal(fresh.status,'accepted');
+  const row=run.storage.db.prepare('SELECT directory FROM operations_drafts WHERE directive_id=?').get(fresh.draftId);
+  const retiredPath=join(dirname(row.directory),'archived-candidate');
+  const db=run.storage.db;
+  db.prepare("UPDATE operations_draft_jobs SET execution_lane='pika',pika_claim_id='retired-claim',pika_scope=? WHERE draft_id=?")
+    .run(retiredPath,old.draftId);
+  db.prepare(`INSERT INTO operations_pika_attempts(owner_id,draft_id,route_epoch,revision,stage,operation_id,claim_id,state,created_at)
+    VALUES('owner',?,1,0,'write','retired-op','retired-claim','discarded',1)`).run(old.draftId);
+  const set=db.prepare('UPDATE operations_pika_attempts SET state=?,launched_at=?,finished_at=? WHERE operation_id=?');
+  assert.equal(run.operations.eligibleJob(),undefined,'terminal label without a durable finish is insufficient');
+  set.run('discarded',2,3,'retired-op');
+  assert.equal(run.operations.eligibleJob()?.draft_id,fresh.draftId);
+  for(const safe of ['claimed','not_started']){
+    set.run(safe,null,null,'retired-op');
+    assert.equal(run.operations.eligibleJob()?.draft_id,fresh.draftId);
+  }
+  for(const unsafe of ['unknown','launch_committed']){
+    set.run(unsafe,2,null,'retired-op');
+    assert.equal(run.operations.eligibleJob(),undefined);
+  }
+  set.run('discarded',2,3,'retired-op');
+  db.prepare("UPDATE operations_draft_jobs SET route_epoch=2 WHERE draft_id=?").run(old.draftId);
+  assert.equal(run.operations.eligibleJob(),undefined,'a different route cannot prove this claim exited');
+  assert.equal(db.prepare("SELECT count(*) AS n FROM operations_pika_attempts").get().n,1,'checking never erases history');
 });

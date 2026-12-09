@@ -2224,11 +2224,11 @@ export class SecretaryAgent {
           .get(this.ownerId,lastId,first.origin) as {rowid:number;id:string}|undefined;
         if (!tail || tail.rowid<=first.rowid || this.messageScopeKey(tail.id)!==scope) {
           // The started batch cannot be rebuilt exactly. Do not rerun it, and do not leave the head
-          // waiting forever in front of every later message: close what that turn may have covered.
+          // waiting forever. Only the head is proven here: do not infer membership from a bad tail.
           this.db.prepare(`UPDATE secretary_messages SET state='failed',reply=?,answered_at=?
-            WHERE owner_id=? AND origin=? AND state='thinking' AND rowid BETWEEN ? AND ?`)
+            WHERE owner_id=? AND id=? AND origin=? AND state='thinking'`)
             .run('这一轮之前已经开始处理，但原来的消息批次无法完整还原。为避免重复操作没有重跑，请在原会话核对后再交代。',
-              this.now(),this.ownerId,first.origin,first.rowid,tail && tail.rowid>first.rowid ? tail.rowid : first.rowid);
+              this.now(),this.ownerId,first.id,first.origin);
           return true;
         }
         batch = (this.db.prepare(`SELECT rowid,id,text,origin,presented FROM secretary_messages

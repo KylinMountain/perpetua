@@ -43,11 +43,8 @@ const activeSql = "state IN ('launch_committed','running','unknown')";
 const transientAdmissionReasons = new Set(['execution_slot_busy','execution_resource_busy','execution_task_busy',
   'execution_legacy_resource_unconfirmed','execution_provider_capacity_unconfirmed','session_intent_pending','session_busy','session_result_unknown']);
 export function executionAdmissionWaits(reason:string):boolean { return transientAdmissionReasons.has(reason); }
-/** An unknown attempt may still be running detached, so it keeps using a running slot and its
- * provider's capacity for this long after it became unknown. Its write paths and sessions stay
- * fenced until real evidence settles it; only the shared capacity is handed back afterwards, so
- * one crashed worker without a terminal receipt cannot stall every department indefinitely. */
-export const uncertainCapacityHoldMs = 60 * 60_000;
+/** Owner-facing diagnostic only. Elapsed time never proves a detached provider turn stopped. */
+export const uncertainCapacityAlertMs = 60 * 60_000;
 
 
 function tx<T>(db:DatabaseSync, act:()=>T):T {
@@ -113,11 +110,10 @@ export function beginExecution(db:DatabaseSync,input:ExecutionStart) {
     if ((input.expectedEpoch!==undefined && input.expectedEpoch!==epoch)||(old && old.route_epoch!==epoch))
       return denied('execution_epoch_changed');
     if (input.authorize?.()===false) return denied('execution_not_authorized');
-    const active = db.prepare('SELECT domain,task_id,state,resources,occupies_slot,updated_at FROM execution_attempts WHERE owner_id=? AND '+activeSql)
-      .all(owner) as (Pick<Row,'domain'|'task_id'|'state'|'resources'|'occupies_slot'>&{updated_at:number})[];
+    const active = db.prepare('SELECT domain,task_id,state,resources,occupies_slot FROM execution_attempts WHERE owner_id=? AND '+activeSql)
+      .all(owner) as Pick<Row,'domain'|'task_id'|'state'|'resources'|'occupies_slot'>[];
     if (active.some(r=>r.domain===domain&&r.task_id===task)) return denied('execution_task_busy');
-    const holdsCapacity=(r:{state:State;updated_at:number})=>r.state!=='unknown'||now-Number(r.updated_at)<uncertainCapacityHoldMs;
-    if (occupiesSlot&&input.parallelLimit!==undefined && active.filter(r=>r.domain!=='secretary'&&r.occupies_slot===1&&holdsCapacity(r)).length>=input.parallelLimit)
+    if (occupiesSlot&&input.parallelLimit!==undefined && active.filter(r=>r.domain!=='secretary'&&r.occupies_slot===1&&r.state!=='unknown').length>=input.parallelLimit)
       return denied('execution_slot_busy');
     if (active.some(r=>(JSON.parse(r.resources) as ExecutionResource[]).some(a=>resources.some(b=>overlaps(a,b)))))
       return denied('execution_resource_busy');
@@ -130,7 +126,7 @@ export function beginExecution(db:DatabaseSync,input:ExecutionStart) {
     if(native.some(row=>resources.some(b=>overlaps({kind:'write_path',key:String(row.cwd)},b)
       || overlaps({kind:'session',key:String(row.id)},b)))) return denied('execution_legacy_resource_unconfirmed');
     const provider=input.provider;
-    if (provider && (active.filter(r=>holdsCapacity(r)&&(JSON.parse(r.resources) as ExecutionResource[])
+    if (provider && (active.filter(r=>(JSON.parse(r.resources) as ExecutionResource[])
       .some(a=>a.kind==='provider'&&a.key===provider.key)).length
       + native.filter(r=>r.scope_kind!=='owner'&&r.backend===provider.key).length)>=provider.limit)
       return denied('execution_provider_capacity_unconfirmed');
@@ -197,10 +193,11 @@ export function recoverExecutions(db:DatabaseSync,owner:string,now:number) {
     return rows.length;
   });
 }
-export function executionCapacity(db:DatabaseSync,owner:string) {
+export function executionCapacity(db:DatabaseSync,owner:string,now=Date.now()) {
   return db.prepare(`SELECT
     count(CASE WHEN occupies_slot=1 AND state IN ('launch_committed','running') THEN 1 END) AS running,
     count(CASE WHEN occupies_slot=1 AND state='unknown' THEN 1 END) AS uncertain,
+    count(CASE WHEN occupies_slot=1 AND state='unknown' AND updated_at<=? THEN 1 END) AS needsReconciliation,
     count(CASE WHEN (
       cost_ref LIKE 'dispatch:%' AND EXISTS(SELECT 1 FROM reservations r
         WHERE r.dispatch_id=substr(cost_ref,10) AND r.state IN ('held','pending_reconciliation'))
@@ -208,5 +205,5 @@ export function executionCapacity(db:DatabaseSync,owner:string) {
       (${activeSql} OR EXISTS(SELECT 1 FROM department_calls c
         WHERE c.id=cost_ref AND c.owner_id=execution_attempts.owner_id AND c.state IN ('held','unknown'))))
     THEN 1 END) AS unsettledCostRefs
-    FROM execution_attempts WHERE owner_id=? AND domain<>'secretary'`).get(owner);
+    FROM execution_attempts WHERE owner_id=? AND domain<>'secretary'`).get(now-uncertainCapacityAlertMs,owner);
 }

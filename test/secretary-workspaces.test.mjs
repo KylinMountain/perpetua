@@ -680,3 +680,33 @@ test('a started batch that can no longer be rebuilt is closed visibly instead of
   assert.equal(calls.length,before+1);
   assert.equal(storage.db.prepare("SELECT state FROM secretary_messages WHERE id='later'").get().state,'answered');
 });
+
+test('a damaged legacy batch fails only its proven head and preserves other scopes',async t=>{
+  const {secretary,storage,calls,clock}=await setup(t);
+  secretary.say('Warm up.','warm-up');assert.equal(await secretary.answerNext(),true);
+  const sessionRef=storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref;
+  secretary.say('A Web batch head.','broken-web-head');
+  const source={channel:'feishu',account:'qa-account',binding:'qa-binding',thread:'qa-private-thread',eventId:'unrelated-feishu'};
+  const feishu=scopedMessageId(source);
+  assert.equal(secretary.say('An unrelated private message.',feishu,[],source),feishu);
+  secretary.say('Another independent Web request.','independent-web');
+  const tail={...source,eventId:'mismatched-tail'};
+  const tailId=scopedMessageId(tail);
+  assert.equal(secretary.say('A mismatched recovery tail.',tailId,[],tail),tailId);
+  storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
+    VALUES('owner',?,?, 'fixture','{}','finished',?)`).run('secretary-message:broken-web-head..'+tailId,sessionRef,clock.value+1);
+  const prior=calls.length;
+  assert.equal(await secretary.answerNext(),true);
+  const state=id=>storage.db.prepare('SELECT state FROM secretary_messages WHERE id=?').get(id).state;
+  assert.equal(calls.length,prior);
+  assert.equal(state('broken-web-head'),'failed');
+  assert.equal(state(feishu),'thinking');
+  assert.equal(state('independent-web'),'thinking');
+  assert.equal(state(tailId),'thinking');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(state(feishu),'answered');
+  assert.equal(state(tailId),'answered');
+  assert.equal(state('independent-web'),'thinking');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(state('independent-web'),'answered');
+});

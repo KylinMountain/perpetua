@@ -1928,8 +1928,8 @@ const migrations = [
   uploadReconciliationMigration,
   `
   -- Retain this numbered migration to open databases from builds that had the retired editorial trial.
-  -- Retired: nothing reads or writes operations_pika_attempts, pika_claim_id, pika_scope or route_epoch any more.
-  -- execution_lane stays only so a historical 'pika' draft is shown as retired instead of being run.
+  -- Retired: existing receipts and claim metadata are read for history and safe legacy admission.
+  -- Historical 'pika' drafts never enter the standard writer.
   ALTER TABLE operations_draft_jobs ADD COLUMN execution_lane TEXT NOT NULL DEFAULT 'legacy' CHECK(execution_lane IN ('legacy','pika'));
   ALTER TABLE operations_draft_jobs ADD COLUMN pika_claim_id TEXT;
   ALTER TABLE operations_draft_jobs ADD COLUMN pika_scope TEXT;

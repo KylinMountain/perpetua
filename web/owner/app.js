@@ -3749,7 +3749,9 @@ function renderHosts(local) {
     const execution = snapshot.status?.executionCapacity;
     if (host.kind === 'local' && execution) {
       card.append(node('span', '共用执行位：' + execution.running + ' / ' + execution.limit
-        + '；回执未确认：' + execution.uncertain + '；已有预算记录尚待结清：' + execution.unsettledCostRefs, 'host-line muted'));
+        + '；回执未确认：' + execution.uncertain
+        + (execution.needsReconciliation ? '（' + execution.needsReconciliation + ' 个超过 1 小时，需核对）' : '')
+        + '；已有预算记录尚待结清：' + execution.unsettledCostRefs, 'host-line muted'));
     }
     if (host.note) card.append(node('span', host.note, 'host-line muted'));
     if (host.kind === 'ssh') {
