@@ -1864,6 +1864,77 @@ test('an explicit retry recovers a written draft stranded by an older review-rep
   assert.equal(run.operations.retryDraft(draft.directiveId), false);
 });
 
+test('a pending layout-bound review handoff across upgrade never repeats the reviewer', async t => {
+  for (const mode of ['layout regenerated', 'source changed']) await t.test(mode, async t => {
+    let reviewerCalls = 0;
+    const run = await setup(t, { runReviewer: async (_agent, prompt) => {
+      reviewerCalls++;
+      return reviewResult(reviewPackage(prompt));
+    } });
+    run.storage.db.exec(`CREATE TRIGGER upgrade_fail_review_report BEFORE INSERT ON department_reports
+      WHEN NEW.fact_key LIKE 'wechat-draft-%' BEGIN SELECT RAISE(ABORT,'review report unavailable'); END`);
+    const { draftId } = run.operations.startDraftFromLinks({ projectId:'wechat', urls:['https://example.com/source'] });
+    assert.equal(await run.operations.writeChosenDrafts(), true);
+    const db = run.storage.db;
+    const saved = db.prepare('SELECT review_id, snapshot_json, result_json FROM content_reviews WHERE draft_id=?').get(draftId);
+    const snapshot = JSON.parse(saved.snapshot_json);
+    const result = JSON.parse(saved.result_json);
+    const layout = join(snapshot.access.root, 'final.wx.html');
+    const legacy = { ...snapshot, html:{ path:'final.wx.html', absolutePath:layout, size:8, mtimeMs:0, digest:'b'.repeat(64) },
+      uploadDigest:'c'.repeat(64), packageDigest:'a'.repeat(64) };
+    const preserved = { ...result, packageDigest:legacy.packageDigest };
+    db.prepare('UPDATE content_reviews SET package_digest=?, upload_digest=?, snapshot_json=?, result_json=? WHERE review_id=?')
+      .run(legacy.packageDigest,legacy.uploadDigest,JSON.stringify(legacy),JSON.stringify(preserved),saved.review_id);
+    const waiting = run.operations.overview().jobs[0];
+    assert.equal(waiting.reason, 'review_finalization');
+    const storage = run.storage;
+    const operations = new Operations(storage.db, run.kernel, 'owner', run.config);
+    await writeFile(layout, '<p>A regenerated layout</p>');
+    if (mode === 'source changed') await writeFile(snapshot.sources[0].absolutePath, 'A different reviewed source');
+    db.exec('DROP TRIGGER upgrade_fail_review_report');
+    run.clock.value = waiting.retryAt;
+    assert.equal(await operations.writeChosenDrafts(), true);
+    assert.equal(reviewerCalls, 1, 'local finalization cannot start a new reviewer');
+    assert.equal(operations.overview().contentReviews.length, 1);
+    assert.deepEqual(operations.overview().contentReviews[0].result, preserved, 'the original receipt digest was not rewritten');
+    assert.equal(operations.overview().jobs[0].state, mode === 'source changed' ? 'blocked' : 'complete');
+    const last = run.kernel.departmentReports('owner', 0).at(-1);
+    if (mode === 'source changed') {
+      assert.match(last.summary, /原记录已保留，未自动重审或上传/);
+      assert.equal(operations.overview().publications.length, 0);
+    } else {
+      assert.match(last.summary, /审完了/);
+      assert.ok(last.decision.options.some(option => option.id === 'publish'));
+    }
+    assert.equal(await operations.writeChosenDrafts(), false);
+  });
+});
+
+test('an explicit review queued for a layout-bound package blocks on upgrade until the owner selects a version', async t => {
+  let reviewerCalls = 0;
+  const run = await setup(t, { runReviewer: async (_agent, prompt) => {
+    reviewerCalls++;
+    return reviewResult(reviewPackage(prompt));
+  } });
+  const { draftId } = run.operations.startDraftFromLinks({ projectId:'wechat', urls:['https://example.com/source'] });
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const request = await run.operations.requestReview({ draftId, operationId:'legacy-explicit-review-operation' });
+  assert.equal(request.status, 'queued');
+  const db = run.storage.db;
+  const snapshot = JSON.parse(db.prepare('SELECT snapshot_json FROM content_reviews WHERE review_id=?').get(request.reviewId).snapshot_json);
+  const legacy = { ...snapshot, html:{ path:'final.wx.html', absolutePath:join(snapshot.access.root, 'final.wx.html'),
+    size:8, mtimeMs:0, digest:'b'.repeat(64) }, uploadDigest:'c'.repeat(64), packageDigest:'a'.repeat(64) };
+  db.prepare('UPDATE content_reviews SET package_digest=?, upload_digest=?, snapshot_json=? WHERE review_id=?')
+    .run(legacy.packageDigest,legacy.uploadDigest,JSON.stringify(legacy),request.reviewId);
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  assert.equal(reviewerCalls, 1);
+  assert.equal(run.operations.overview().jobs[0].state, 'blocked');
+  assert.match(run.operations.overview().jobs[0].reason, /未启动审稿/);
+  assert.equal(JSON.parse(db.prepare('SELECT result_json FROM content_reviews WHERE review_id=?').get(request.reviewId).result_json).reason, 'requested_version_changed');
+  assert.equal(await run.operations.writeChosenDrafts(), false);
+  assert.equal(reviewerCalls, 1);
+});
+
 test('a saved review survives failed local reporting without repeating an agent', async t => {
   for (const restart of [false, true]) await t.test(restart ? 'disk restart' : 'same process', async t => {
     let writeCalls = 0, reviewCalls = 0;
