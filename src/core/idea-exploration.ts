@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { id } from './domain.js';
 import type { Governance } from './governance.js';
 import { EmployeeTeam } from './employee-team.js';
-import { jsonObject } from './operations.js';
+import { jsonObject } from './model-json.js';
 import { type Agent, type AgentKind } from './agents.js';
 import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.js';
 import type { WorkspaceRegistry } from './workspace-registry.js';

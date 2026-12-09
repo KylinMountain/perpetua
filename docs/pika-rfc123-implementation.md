@@ -22,3 +22,5 @@ Run the integration, replay and fault tests without real accounts first. Inspect
 - Verify separate Web/Feishu binding scope, bounded paused work, legitimate draft-box receipt versus public confirmation, and that independent tasks keep progressing while a resource or provider is unknown.
 - Real acceptance is a separate signed-off run on fresh isolated tickets using [the user steps](pika-user-acceptance.md). Verify native workspaces, sessions, original replies, exact attempt records, and actual files. Use only an explicitly approved draft box; do not infer real channel delivery or public release from simulated/provider status.
 - No deployment is approved by a passing fixture. If the trusted text service, live signed-in Feishu client, or designated WeChat test draft-box target is unavailable, the corresponding real behavior remains unverified. Legacy free conversation remains a serial chat fallback, not a claim that arbitrary natural-language commands are dispatched by a model-free pool.
+
+Business packaging and entitlement boundaries: [independently selectable modules](business-package-boundaries.md).

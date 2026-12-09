@@ -1,3 +1,5 @@
+import { jsonObject } from './model-json.js';
+export { jsonObject } from './model-json.js';
 import { engineeringArtifactDigest, engineeringArtifactDigestSync } from './engineering-context.js';
 import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
 import { TicketIndex } from './tickets.js';
@@ -166,13 +168,6 @@ const topicResult = z.object({
   skipped: z.array(z.object({ ref: z.string(), reason: z.string().trim().min(1).max(200) })).max(500).default([]),
   unread: z.array(z.string()).max(500).default([]),
 });
-
-export function jsonObject(text: string) {
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start < 0 || end <= start) return;
-  try { return JSON.parse(text.slice(start, end + 1)) as unknown; } catch { return; }
-}
 
 export function parseTopics(text: string, items: ReadingSignal[]) {
   const parsed = topicResult.safeParse(jsonObject(text));
