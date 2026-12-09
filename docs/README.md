@@ -9,7 +9,7 @@
 - [员工与责任](14-employee.md) / [自主经营](10-stewardship.md) / [组织](19-organization.md)
 - [治理](05-governance.md) / [资源预算](11-budget.md) / [记忆及验收](12-memory-evaluation.md)
 - [感知](15-observation.md) / [运行时](06-runtime.md) / [执行适配器](07-agent-adapters.md)
-- [运营](20-operations.md) / [分析与实验](21-analytics-experiment.md)
+- [运营](20-operations.md) / [ADR 006 素材库浏览与开稿](adr/006-secretary-materials.md) / [分析与实验](21-analytics-experiment.md)
 - [基础设施](22-infrastructure.md) / [多节点协议](23-distributed-execution.md)
 - [Owner 体验](16-owner-experience.md) / [接口与事务](13-interfaces.md)
 - [员工 daemon 使用指南](employee-operations.md)
@@ -23,6 +23,10 @@
 - [外部源码论证](02-reference-research.md) / [许可证](09-license-review.md) / [修订追踪](18-review-v2.md)
 ## 规范规则
 MUST 表示必要条件；SHOULD 表示推荐且偏离需 ADR。领域状态以 04 为准，事务以 13 为准，安全以 05/23 为准，阶段以 08/17 为准；专业文档不得复制竞争状态机。冲突不得由实现者自行猜测，先修规范。未知外部结果不得等同失败；未知指标不得等同零。本文是待实现及测试的设计基准，不是完成证明。
+
+## 什么时候写 ADR
+
+修改共用机制、数据归属、权限边界，或作了以后容易被改回去的长期产品取舍，建议在 `docs/adr/` 写一页：背景、决定、为什么没选另一条路、怎么验。普通功能写清行为和验收即可；文案、样式和按现有规则修 bug 不额外写 ADR。
 
 ## 评审记录
 
