@@ -300,6 +300,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 # 回复
 
 直接用中文跟他说话，口语，简短，像当面说话。不要输出 JSON。
+工具只返回「状态未知」或「暂时查不到」时，就报告未知、已知事实和下一步核对项。不要猜是 Token、桥接变量或进程问题；不凭猜测建议加凭证、重启或重发。DSH Bridge 接收项目事件，不等于 DSH 会话恢复。
 id 只用 ./perpetua 或 context/ 里出现的，不要编造。
 要给他看图，就在回复里单独写一行 ![说明](图片路径)，路径相对你的工作目录（也可以用绝对路径）。飞书会先上传再当作图片消息发出去；发不出去会在回复里说明原因。
 
@@ -1565,11 +1566,20 @@ export class SecretaryAgent {
   // is put to him in conversation by the secretary instead of waiting as a card. Digest reports wait for the next brief,
   // and work the secretary handed over comes back through relayNext.
   speakNext(): Promise<boolean> {
-    // Everything waiting is raised together, so several reports become one message and one answer, not one each.
+    // Keep the report ledger intact, but don't send older blocked statuses for the same known draft
+    // through the model when a newer report is already available.
     const rows = this.db.prepare(`SELECT r.report_id,r.project_id,r.department,r.body,p.title FROM department_reports r
       JOIN projects p ON p.owner_id=r.owner_id AND p.id=r.project_id WHERE r.owner_id=? AND r.superseded_at IS NULL AND r.received_at>?
       AND json_extract(r.body,'$.urgency')='now' AND json_extract(r.body,'$.kind') IN ('decision','stalled','blocked','risk')
       AND r.report_id NOT LIKE 'work-%' AND r.fact_key NOT LIKE 'delivery-work-%'
+      AND NOT (
+        r.department='operations' AND json_extract(r.body,'$.kind')='blocked'
+        AND EXISTS (SELECT 1 FROM operations_drafts d WHERE d.owner_id=r.owner_id AND d.project_id=r.project_id
+          AND d.directive_id=json_extract(r.body,'$.causationId'))
+        AND EXISTS (SELECT 1 FROM department_reports newest WHERE newest.owner_id=r.owner_id AND newest.project_id=r.project_id
+          AND newest.department=r.department AND newest.sequence>r.sequence AND newest.superseded_at IS NULL
+          AND json_extract(newest.body,'$.causationId')=json_extract(r.body,'$.causationId')
+          AND json_extract(newest.body,'$.kind')='blocked' AND json_extract(newest.body,'$.urgency')='now'))
       AND NOT EXISTS (SELECT 1 FROM secretary_spoken s WHERE s.owner_id=r.owner_id AND s.report_id=r.report_id)
       ORDER BY r.sequence LIMIT 10`).all(this.ownerId, this.now() - dayMs) as
       Array<{ report_id: string; project_id: string; department: string; body: string; title: string }>;
