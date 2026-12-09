@@ -1514,7 +1514,9 @@ test('historical unbound reports stay readable but cannot mint an upload decisio
 });
 
 test('editing before the first complete review cannot skip that review or open an upload decision', async t => {
-  for (const secondCompletes of [false,true]) await t.test(secondCompletes ? 'the first completion is on the revision' : 'the revision also has no report',async t=>{
+  for (const [secondCompletes,legacy] of [[false,false],[true,false],[false,true]]) await t.test(
+    legacy ? 'unbound historic report does not authorize a new upload choice'
+      : secondCompletes ? 'the first completion is on the revision' : 'the revision also has no report',async t=>{
     let writes = 0;
     const received = [];
     const run = await setup(t, {
@@ -1535,6 +1537,11 @@ test('editing before the first complete review cannot skip that review or open a
     assert.equal(await run.operations.writeChosenDrafts(),true);
     assert.equal(run.operations.overview().jobs[0].state,'blocked');
     assert.equal(run.operations.overview().publications.length,0);
+    if (legacy) {
+      const old = run.operations.overview().contentReviews[0];
+      run.storage.db.prepare("UPDATE content_reviews SET state='passed',result_json=? WHERE review_id=?")
+        .run(JSON.stringify({version:2,packageDigest:old.packageDigest,report:'历史上误登记的不完整报告。'}),old.reviewId);
+    }
     assert.equal(run.operations.reviseDraft({draftId,note:'把第一段写短'}),true,'explicit Owner edits are still allowed');
     assert.equal(await run.operations.writeChosenDrafts(),true);
     const view = run.operations.overview();
@@ -1544,7 +1551,7 @@ test('editing before the first complete review cannot skip that review or open a
     assert.equal(view.jobs[0].revision,1);
     assert.equal(view.jobs[0].state,secondCompletes ? 'complete' : 'blocked');
     assert.equal(view.publications.length,secondCompletes ? 1 : 0);
-    assert.equal(view.contentReviews.filter(review=>review.state==='passed').length,secondCompletes ? 1 : 0);
+    assert.equal(view.contentReviews.filter(review=>review.state==='passed').length,secondCompletes || legacy ? 1 : 0);
     assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n,secondCompletes ? 1 : 0);
   });
 });
@@ -3488,6 +3495,147 @@ test('an explicit independent review keeps the Markdown version when generated l
   assert.ok(artifacts.some(item => item.relativePath.endsWith('/final.md')));
   assert.ok(artifacts.some(item => item.relativePath.includes('/sources/')));
   assert.ok(artifacts.every(item => !/final[.]wx[.]html|[/]shots[/]/.test(item.relativePath)));
+});
+
+test('retained DSH output after restart still needs exact output, frozen material and read-only evidence', async t=>{
+  for (const mode of ['clean','changed workspace','missing baseline','missing output','wrong artifact','manual retry']) await t.test(mode,async t=>{
+    let calls=0;
+    const checkpoint={afterSeq:3,promptDigest:'a'.repeat(64)};
+    const run=await setup(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
+      runWriter:async(_agent,dir)=>{
+        await writeFile(join(dir,'final.md'),'# Fixed manuscript');
+        await writeFile(join(dir,'final.wx.html'),'<p>Fixed manuscript</p>');
+        return '{"title":"Fixed manuscript"}';
+      },
+      runReviewer:async(agent,prompt,_signal,_record,turn)=>{
+        calls++;
+        nativeReceipt(agent,turn,'restart-retained-dsh-review'); turn.onDshTurn(checkpoint);
+        if (mode==='changed workspace' || mode==='manual retry')
+          await writeFile(join(turn.cwd,'reviewer-wrote.txt'),'An unapproved project change.');
+        return reviewResult(reviewPackage(prompt),'这轮审稿有明确意见。');
+      },
+      observeDshTurn:async()=>{throw Error('The retained receipt does not need a journal lookup');},
+    });
+    assert.equal(run.command('ActivateCharter',{purpose:'Verify a retained DSH receipt',reportIntervalMs:60000}).verdict,'allow');
+    assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const {draftId}=run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/source']});
+    assert.equal(await run.operations.writeChosenDrafts(),true);
+    const reviewId=run.operations.overview().contentReviews[0].reviewId, op='operations-review:'+reviewId;
+    const old=run.config.workspaces.sessionForOperation(op), use=old.uses.find(u=>u.operationId===op);
+    assert.equal(use.state,'finished');
+    assert.ok(use.receipt.outputRef);
+    const db=run.storage.db;
+    db.prepare("UPDATE content_reviews SET state='running',result_json=NULL,finished_at=NULL WHERE review_id=?").run(reviewId);
+    db.prepare("UPDATE operations_draft_jobs SET stage='review',state='running',reason=NULL WHERE draft_id=?").run(draftId);
+    db.exec('DELETE FROM operations_draft_approval_targets; DELETE FROM draft_approvals; DELETE FROM operations_publications;');
+    if (mode==='missing baseline') {
+      const baseline=run.config.workspaces.artifacts({sessionRef:old.sessionRef})
+        .find(a=>a.operationId===op+':dsh-review-workspace-before');
+      await rm(baseline.path);
+    }
+    if (mode==='missing output') await rm(run.config.workspaces.readArtifact(use.receipt.outputRef).artifact.path);
+    if (mode==='wrong artifact') {
+      const baseline=run.config.workspaces.artifacts({sessionRef:old.sessionRef})
+        .find(a=>a.operationId===op+':dsh-review-workspace-before');
+      db.prepare('UPDATE workspace_session_uses SET receipt=? WHERE operation_id=?')
+        .run(JSON.stringify({...use.receipt,outputRef:baseline.id}),op);
+    }
+    run.storage.close();
+    const storage=await Storage.open(run.storagePath); t.after(()=>storage.close());
+    const registry=new WorkspaceRegistry(storage.db,'owner',{dataDirectory:join(run.root,'data'),now:run.config.now});
+    registry.recoverLaunching();
+    const restored=new Operations(storage.db,new Governance(storage,{now:run.config.now}),'owner',{...run.config,workspaces:registry});
+    assert.equal(restored.overview().jobs[0].reason,'review_interrupted');
+    if (mode==='manual retry') assert.equal((await restored.retryDraftAfterCheck(draftId)).ok,true);
+    assert.equal(await restored.writeChosenDrafts(),true);
+    const result=restored.overview();
+    assert.equal(result.jobs[0].state,mode==='clean'?'complete':'blocked');
+    assert.equal(result.contentReviews[0].state,mode==='clean'?'passed':'unknown');
+    if (mode==='clean') assert.equal(result.contentReviews[0].result.report,'这轮审稿有明确意见。');
+    else assert.equal(result.contentReviews[0].result.reason,['missing output','wrong artifact'].includes(mode)?'invalid_review_evidence':'late_review_read_only_unverified');
+    assert.equal(result.publications.length,0);
+    assert.equal(storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n,0);
+    assert.equal(await restored.writeChosenDrafts(),false);
+    assert.equal(calls,1);
+  });
+});
+
+test('a withdrawn Lab source does not retain a verified stopped reviewer footprint', async t => {
+  const checkpoint={afterSeq:5,promptDigest:'b'.repeat(64)};
+  let raw, observations=0, reviews=0, terminal=false;
+  const run=await setup(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
+    runReviewer:async(agent,prompt,_signal,_record,turn)=>{
+      ++reviews; nativeReceipt(agent,turn,'stale-lab-native-'+reviews); turn.onDshTurn(checkpoint);
+      raw=reviewResult(reviewPackage(prompt)); return raw;
+    },observeDshTurn:async(native,saved)=>{
+      assert.equal(native,'stale-lab-native-1');
+      if (!terminal) return undefined;
+      assert.deepEqual(saved,checkpoint); ++observations; return {state:'completed',text:raw};
+    }});
+  const {clock,storage,kernel,operations,command}=run;
+  assert.equal(command('ActivateCharter',{purpose:'Retain an exact ended review',reportIntervalMs:60000}).verdict,'allow');
+  assert.equal(command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  await mkdir(join(run.root,'lab'),{recursive:true});
+  assert.equal(command('CreateProject',{title:'实验室',workspace:join(run.root,'lab')},'lab').verdict,'allow');
+  assert.equal(command('ActivateCharter',{purpose:'Prepare one source fixture',reportIntervalMs:60000},'lab').verdict,'allow');
+  assert.equal(command('RecordProjectDirective',{kind:'handover',payload:{department:'lab'}},'lab').verdict,'allow');
+  const output = {summary:'Only this accepted finding was approved.',facts:[{claim:'Fixture finding',source:'fixture-A'}],inferences:[],
+    unknowns:[],counterEvidence:[],recommendation:{action:'park',reason:'Bounded example',nextStep:'None',estimatedUnits:0,stopCondition:'Report ready'}};
+  let calls=0;
+  const lab=new IdeaExploration(storage.db,kernel,{now:()=>clock.value,agentFor:()=>({kind:'codex',bin:'/fixture/codex'}),
+    runAgent:async()=>{calls++;return JSON.stringify(output);}});
+  assert.equal(lab.capture('owner',{ideaId:'versioned-lab',text:'Use a bounded fixture',messageId:'versioned-lab-message'}).status,'captured');
+  const accepted = lab.start('owner',{requestId:'versioned-lab-request',ideaId:'versioned-lab',expectedVersion:1,projectId:'lab',
+    question:'Check the supplied fixture',criteria:'One grounded result',maxUnits:1,maxAttempts:1,
+    deadline:clock.value+60000,reviewAt:clock.value+60000});
+  assert.equal(accepted.status,'accepted');
+  const tickets = new TicketIndex(storage.db,'owner',()=>clock.value);
+  tickets.indexDepartmentRecords();
+  const ticket = tickets.forRecord('exploration',accepted.explorationId).key;
+  assert.equal(await lab.tick(),true);
+  const report=lab.detail('owner','versioned-lab').reports[0];
+  const result=operations.startDraftFromLinks({projectId:'wechat',operationId:'research-handoff',
+    research:[ticket],expectedResearchDigests:{[ticket]:report.digest},note:'A researched editor fixture'});
+  assert.equal(result.status,'accepted');
+  assert.equal(await operations.writeChosenDrafts(),true);
+  assert.equal(reviews,1);
+  const reviewId=operations.overview().contentReviews[0].reviewId;
+  const op='operations-review:'+reviewId;
+  const db=storage.db;
+  rewindNativeFixture(db,op);
+  db.prepare("UPDATE content_reviews SET state='running',result_json=NULL,finished_at=NULL WHERE review_id=?").run(reviewId);
+  db.prepare("UPDATE operations_draft_jobs SET stage='review',state='running',reason=NULL WHERE draft_id=?").run(result.draftId);
+  db.exec('DELETE FROM operations_draft_approval_targets; DELETE FROM draft_approvals; DELETE FROM operations_publications;');
+  const prior=lab.detail('owner','versioned-lab');
+  assert.equal(lab.decide('owner',{decisionId:'park-versioned-lab',ideaId:'versioned-lab',expectedVersion:prior.version,
+    reason:'Withdraw the source',action:'park',reportDigest:report.digest}).status,'decided');
+  const successor=operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/second']});
+  assert.equal(successor.status,'accepted');
+  storage.close();
+  const reopened=await Storage.open(run.storagePath); t.after(()=>reopened.close());
+  const workspaces=new WorkspaceRegistry(reopened.db,'owner',{dataDirectory:join(run.root,'data'),now:run.config.now});
+  workspaces.recoverLaunching();
+  const restored=new Operations(reopened.db,new Governance(reopened,{now:run.config.now}),'owner',{...run.config,workspaces});
+  assert.equal(restored.currentMaterial(result.draftId),false);
+  const before=restored.overview().jobs.find(j=>j.draftId===result.draftId);
+  const oldReports=()=>reopened.db.prepare(`SELECT count(*) AS n FROM department_reports
+    WHERE json_extract(body,'$.causationId')=?`).get(result.draftId).n;
+  const previousReports=oldReports();
+  assert.equal(await restored.writeChosenDrafts(),false,'unavailable journal evidence cannot release the reviewer');
+  assert.equal(workspaces.sessionForOperation(op).uses.find(u=>u.operationId===op).state,'unknown');
+  terminal=true;
+  clock.value+=61_000;
+  assert.equal(await restored.checkUnknownDrafts(),true);
+  assert.ok(observations>0,'the exit is proved for the exact old turn, not merely an idle process');
+  assert.equal(workspaces.sessionForOperation(op).uses.find(u=>u.operationId===op).receipt.outcome,'failed');
+  assert.equal(reopened.db.prepare('SELECT state FROM execution_attempts WHERE operation_id=?').get(op).state,'stopped');
+  assert.deepEqual(restored.overview().jobs.find(j=>j.draftId===result.draftId),before);
+  assert.equal(oldReports(),previousReports,'only the physical receipt is settled');
+  assert.equal(restored.overview().contentReviews.find(r=>r.reviewId===reviewId).state,'unknown');
+  assert.equal(restored.overview().publications.length,0);
+  assert.equal(await restored.writeChosenDrafts(),true);
+  assert.equal(restored.overview().jobs.find(j=>j.draftId===successor.draftId).state,'complete');
+  assert.equal(reviews,2,'one review for each draft, no resubmission of the withdrawn draft');
 });
 
 test('a late exact DSH review needs an unchanged Markdown package and pre-call project evidence', async t => {
