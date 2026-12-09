@@ -1609,7 +1609,7 @@ test('the Owner decides after one review, and a revision he asks for comes back 
 
   assert.equal(await run.operations.writeChosenDrafts(),true);
   assert.deepEqual([writeCalls,reviewCalls],[2,1],'the revision is not reviewed again');
-  assert.match(writerPrompts[1],/老板读过审稿报告后要你修改本篇/);
+  assert.match(writerPrompts[1],/老板要你修改本篇/);
   assert.match(writerPrompts[1],/审稿报告：\n## 审稿报告/);
   assert.match(writerPrompts[1],/第二段可以收紧/);
   assert.doesNotMatch(writerPrompts[1],/Owner 的话/);
@@ -3373,7 +3373,7 @@ test('image-rejected writing keeps output for checked recovery and never rewrite
 
 for (const phase of ['write', 'review']) for (const failure of ['image_unscreenable','rate_limited']) {
   test(`restart records the exact checkpointed DSH ${failure} before a ${phase} retry`, async t => {
-    let writes = 0, reviews = 0, evidence, terminalReadable = false, terminalWithoutResult = false, completed = false;
+    let writes = 0, reviews = 0, evidence, terminalReadable = false, terminalWithoutResult = false;
     const checkpoint = { afterSeq: 20, promptDigest: 'a'.repeat(64) };
     const run = await setup(t, { workspaceRegistry: true, writer: { kind: 'dsh', bin: '/fixture/dsh' },
       reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
@@ -3382,7 +3382,6 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
         assert.equal(id, phase === 'write' ? 'cold-writer' : 'cold-reviewer');
         assert.deepEqual(saved, checkpoint);
         if (terminalWithoutResult) return { state:'idle' };
-        if (completed) return { state: 'completed', text: '已有的审稿意见' };
         if (!terminalReadable) return undefined;
         evidence = true;
         return { state: 'failed', reason: failure };
@@ -3415,8 +3414,8 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
     assert.equal((await restored.retryDraftAfterCheck(draftId,true)).ok, false, 'manual stop alone cannot supply the exact result');
     assert.equal(await restored.writeChosenDrafts(), false);
     assert.deepEqual([writes,reviews], [1,1]);
-    // An ended-but-unaccepted review has its own footprint regression below.
-    // Keep this review pending until the typed terminal evidence is available.
+    // Ended-but-unaccepted reviews have dedicated cases. Until a terminal
+    // record is readable, keep this interrupted call fenced.
     if (phase === 'write') {
       terminalWithoutResult = true;
       run.clock.value += 60_000;
@@ -3424,14 +3423,6 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
       assert.match((await restored.retryDraftAfterCheck(draftId, true)).why, /上一轮已结束/);
       assert.deepEqual([writes,reviews], [1,1]);
       terminalWithoutResult = false;
-    }
-    if (phase === 'review') {
-      completed = true;
-      run.clock.value += 60_000;
-      assert.equal(await restored.checkUnknownDrafts(), false, 'do not rerun a completed review without first adopting its exact result');
-      assert.equal(await restored.writeChosenDrafts(), false);
-      assert.deepEqual([writes,reviews], [1,1]);
-      completed = false;
     }
     terminalReadable = true;
     run.clock.value += 60_000;
