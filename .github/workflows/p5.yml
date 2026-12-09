@@ -1,6 +1,6 @@
 name: Desktop P5
 'on':
-  # Test the installer when the launcher or its daemon startup contract changes.
+  # Compile and unit-test when the launcher or its daemon contract changes. Installer tests are tag-only.
   pull_request:
     paths:
       - 'desktop/**'
@@ -27,7 +27,10 @@ jobs:
       - name: Install Tauri build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev xvfb xauth dbus-x11
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev
+      - name: Install Linux installer smoke-test dependencies
+        if: github.ref_type == 'tag'
+        run: sudo apt-get install -y xvfb xauth dbus-x11
       - name: Compile the independent desktop window
         working-directory: desktop
         run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle
@@ -37,6 +40,7 @@ jobs:
           rustc --edition=2021 --test src-tauri/src/endpoint.rs -o "$RUNNER_TEMP/desktop-endpoint-tests"
           "$RUNNER_TEMP/desktop-endpoint-tests"
       - name: Install and upgrade the native Debian package
+        if: github.ref_type == 'tag'
         working-directory: desktop
         run: |
           target=$(cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --format-version 1 | jq -r .target_directory)
@@ -57,6 +61,7 @@ jobs:
           test -x "$executable"
           printf 'PERPETUA_DESKTOP_EXECUTABLE=%s\n' "$executable" >> "$GITHUB_ENV"
       - name: Open and close the native window while the daemon keeps serving
+        if: github.ref_type == 'tag'
         working-directory: desktop
         run: |
           pnpm --dir .. install --frozen-lockfile --ignore-scripts
@@ -112,6 +117,7 @@ jobs:
         run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle
 
   macos-package:
+    if: github.ref_type == 'tag'
     name: macOS installer smoke test
     runs-on: macos-15
     timeout-minutes: 35

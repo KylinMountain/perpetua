@@ -31,4 +31,6 @@ pnpm dlx @tauri-apps/cli@2.13.0 build --target universal-apple-darwin --bundles 
 
 ### 发布桌面安装包
 
+普通 PR 只跑常规测试；改到桌面入口时，Desktop P5 只跑桌面编译和代码测试，不生成安装包。安装、升级和三平台打包都只在版本 tag 流程里执行。
+
 发版时先运行 `node scripts/set-version.mjs 0.2.0`，把 `package.json`、`desktop/src-tauri/tauri.conf.json` 和 `Cargo.toml` 的版本号改成同一个值，提交后打 tag 并推送（`git tag v0.2.0 && git push origin v0.2.0`）。Release 工作流先核对 tag 和这三个文件的版本号，不一致就停止。接着跑完整测试：核心、DSH、适配器和桌面工作流，包括 Linux 上 daemon 与桌面窗口的联调。全部通过后在三个平台分别打包：macOS 通用版 `.dmg`（同时支持 Apple 芯片和 Intel），Windows `.msi` 和 `-setup.exe`，Linux `.deb` 和 `.AppImage`。tag 只能是 `v主.次.修订` 这种纯数字格式，因为 Windows 安装包不接受预发布后缀。打好的包附在同名的 GitHub Release 草稿上，由 Owner 检查后手动发布。macOS Release 草稿复用已通过安装启动测试的同一个 `.dmg`。目前未配置 Developer ID 签名和 Apple 公证，从互联网下载的构建可能受到 Gatekeeper 限制。Windows 仍可能显示 SmartScreen 提示。

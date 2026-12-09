@@ -7,10 +7,6 @@ name: Release
   push:
     tags:
       - 'v*'
-  # Verify the bundle and asset handoff before tagging; PRs must never create releases.
-  pull_request:
-    paths:
-      - '.github/workflows/release.yml'
 permissions:
   contents: read
 jobs:
@@ -20,7 +16,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check the tag against the committed versions
-        if: github.ref_type == 'tag'
         run: |
           version="${GITHUB_REF_NAME#v}"
           # Windows installers only accept numeric versions, so pre-release suffixes are refused.
@@ -36,17 +31,13 @@ jobs:
               exit 1
             fi
           done
-  # The normal pull_request workflows already run these suites once. Tags must run them again.
   core:
-    if: github.ref_type == 'tag'
     needs: version
     uses: ./.github/workflows/p1.yml
   dsh:
-    if: github.ref_type == 'tag'
     needs: version
     uses: ./.github/workflows/p2.yml
   adapters:
-    if: github.ref_type == 'tag'
     needs: version
     uses: ./.github/workflows/p3.yml
   # Desktop P5 builds, mounts and smoke-tests the universal DMG, then uploads packages-macos-15.
@@ -54,7 +45,7 @@ jobs:
     needs: version
     uses: ./.github/workflows/p5.yml
   package:
-    needs: desktop
+    needs: [core, dsh, adapters, desktop]
     name: Package (${{ matrix.platform }})
     strategy:
       fail-fast: false
