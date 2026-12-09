@@ -1073,8 +1073,8 @@ test('an unknown detached side turn keeps its own exact fence but no longer bloc
   clock.value+=21_000;
   await secretary.answerIndependent();
   assert.equal(context.registry.sessionForOperation('secretary-intake-message:bbb-detached').uses[0].state,'finished');
-  assert.equal(secretary.messageReceipt('bbb-detached').replyState,'answered');
-  assert.match(secretary.messages(1,'bbb-detached')[0].reply,/没查到这条消息对应的工单.*没有重新派单/);
+  assert.equal(secretary.messageReceipt('bbb-detached').replyState,'queued','no action receipt: let normal conversation handle it');
+  assert.equal(secretary.messages(1,'bbb-detached')[0].reply,null);
   assert.equal(context.registry.sessionForOperation('secretary-intake-message:eee-detached').uses[0].state,'unknown');
   assert.equal(calls.filter(call=>call.prompt.includes('[老板说] B detach this side turn')).length,1);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_delivery WHERE owner_id=?').get('owner').n,1);
@@ -1116,6 +1116,9 @@ test('a settled detached no-ticket reply reaches only the original Feishu thread
       entered.resolve();
       await release.promise;
     } else if (input.prompt.includes('[老板说] Detached Feishu request')) {
+      const operationId='secretary-work-'+presentationDigest([bMessage,'new-engineering-ticket']);
+      storage.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,created_at)
+        VALUES('owner',?,?,?,'started',?)`).run(operationId,bMessage,'test-digest',clock.value);
       input.turn.onDshTurn({afterSeq:20,promptDigest:'b'.repeat(64)});
       throw new Error('Provider went away before returning the result');
     }
@@ -1165,8 +1168,6 @@ test('a settled detached no-ticket reply reaches only the original Feishu thread
   // Inject an exact department commit from the already-started tool request,
   // then verify late recovery updates only the ledger/owner view, never the sent fact ID.
   const operationId='secretary-work-'+presentationDigest([bMessage,'new-engineering-ticket']);
-  storage.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,created_at)
-    VALUES('owner',?,?,?,'started',?)`).run(operationId,bMessage,'test-digest',clock.value);
   const late=await delivery.dispatch({projectId:'alpha',goal:'Already accepted from original request',
     operationId,correlationId:bMessage,session:{mode:'new',tool:'dsh'},workspace:'main'});
   assert.equal(late.status,'queued');
@@ -1176,4 +1177,80 @@ test('a settled detached no-ticket reply reaches only the original Feishu thread
   assert.equal(await channels.deliverNext(),false);
   assert.equal(sent.length,1);
   assert.equal(calls.filter(call=>call.prompt.includes('[老板说] Detached Feishu request')).length,1);
+});
+
+test('a contextual progress question can check the original ticket without creating a new one',async t=>{
+  const context=await setup(t),{secretary,storage,delivery,clock,root}=context;
+  await mkdir(join(root,'alpha'));
+  context.setAgent({kind:'dsh',bin:'fixture'});
+  const original={channel:'feishu',account:'owner-dm-account',binding:'current-binding',
+    thread:'lark:oc_fixture:om_original',eventId:'ask'};
+  const followup={...original,thread:'lark:oc_fixture:om_progress',eventId:'progress'};
+  const askId=scopedMessageId(original), progressId=scopedMessageId(followup);
+  const project=await delivery.dispatch({projectId:'alpha',goal:'Original morning task',operationId:'fixture-original',
+    correlationId:askId,session:{mode:'new',tool:'dsh'},workspace:'main'});
+  assert.equal(project.status,'queued');
+  secretary.say('Write this morning’s original item',askId,[],original);
+  assert.equal(await secretary.answerNext(),true);
+  storage.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,response,created_at)
+    VALUES('owner','fixture-original',?,'mock-digest','completed',?,?)`)
+    .run(askId,JSON.stringify({ok:true,domainKind:'engineering',ticketKey:project.ticketKey}),clock.value);
+  const entered=Promise.withResolvers(),release=Promise.withResolvers();
+  context.setResponder(async(input,call)=>{
+    if (input.prompt.includes('[老板说] Hold earlier turn')) {
+      entered.resolve();await release.promise;
+    } else if(input.prompt.includes('[老板说] 结果如何呢？进展呢？')) {
+      assert.ok(input.prompt.includes(project.ticketKey),'original ticket from the same conversation is visible');
+      const output=await promisify(execFile)(join(input.workspace,'perpetua'),['ticket-status',project.ticketKey],{cwd:input.workspace,encoding:'utf8'});
+      assert.ok(output.stdout.includes(project.ticketKey));
+    }
+    return {text:'Fixture prose that does not verify a ticket.',sessionId:call.nativeSessionId};
+  });
+  secretary.say('Hold earlier turn','fixture-hold');
+  const a=secretary.answerNext();
+  try {
+    await Promise.race([entered.promise,a.then(()=>assert.fail('expected blocked main turn'))]);
+    clock.value+=1_500;
+    secretary.say('结果如何呢？进展呢？',progressId,[],followup);
+    assert.equal(await secretary.answerIndependent(),true);
+    const answer=secretary.messages(1,progressId)[0];
+    assert.equal(answer.state,'answered');
+    assert.ok(answer.reply.includes(project.ticketKey));
+    assert.doesNotMatch(answer.reply,/没查到这条消息对应的工单|Fixture prose/);
+    assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_delivery').get().n,1);
+  } finally {release.resolve();await a;}
+});
+
+test('a detached side attempt with no actions returns the original question to normal conversation',async t=>{
+  const context=await setup(t),{secretary,storage,clock,calls}=context;
+  context.setAgent({kind:'dsh',bin:'fixture'});
+  const entered=Promise.withResolvers(),release=Promise.withResolvers();
+  let exact=false;
+  context.setObserve(async sid=>exact && sid==='dsh-secretary-native-2'?{state:'idle'}:undefined);
+  context.setResponder(async(input,call)=>{
+    if (input.prompt.includes('[老板说] Hold earlier turn')) {entered.resolve();await release.promise;}
+    if (input.prompt.includes('[老板说] 结果如何呢？进展呢？') && input.prompt.includes('你在独立派单轮')) {
+      input.turn.onDshTurn({afterSeq:30,promptDigest:'f'.repeat(64)});
+      throw new Error('Detached before read or dispatch');
+    }
+    return {text:'普通会话处理了原问题。',sessionId:call.nativeSessionId};
+  });
+  secretary.say('Hold earlier turn','fixture-hold');
+  const a=secretary.answerNext();
+  try {
+    await Promise.race([entered.promise,a.then(()=>assert.fail('expected blocked main turn'))]);
+    clock.value+=1_500;
+    secretary.say('结果如何呢？进展呢？','fixture-progress');
+    await secretary.answerIndependent();
+    await secretary.answerIndependent();
+    assert.equal(secretary.messageReceipt('fixture-progress').replyState,'needs_reconciliation');
+  } finally {release.resolve();await a;}
+  exact=true;clock.value+=21_000;
+  assert.equal(await secretary.answerIndependent(),true);
+  assert.equal(secretary.messageReceipt('fixture-progress').replyState,'queued');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(1,'fixture-progress')[0].reply,'普通会话处理了原问题。');
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM engineering_delivery').get().n,0);
+  assert.equal(calls.filter(call=>call.prompt.includes('[老板说] 结果如何呢？进展呢？')).length,2,
+    'one read-less side probe and one ordinary conversation turn; no business dispatch');
 });

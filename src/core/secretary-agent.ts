@@ -1320,7 +1320,67 @@ export class SecretaryAgent {
     return this.tool(args,performed,undefined,slot);
   }
 
+  private ticketProgress(key:string) {
+    const ticket=new TicketIndex(this.db,this.ownerId).get(key.toUpperCase());
+    if (!ticket) return;
+    const label=ticket.key+' · 「'+ticket.title+'」：';
+    if (ticket.recordKind==='draft') {
+      const view=this.config.operations?.draftLifecycle(ticket.recordId);
+      return view?.job ? label+issueLine(view.draft) : undefined;
+    }
+    if (ticket.recordKind==='engineering') {
+      const view=this.config.delivery?.overview(ticket.projectId,ticket.recordId)[0];
+      return view ? label+issueLine(view) : undefined;
+    }
+    if (ticket.recordKind==='exploration') {
+      const row=this.db.prepare('SELECT idea_id FROM idea_explorations WHERE owner_id=? AND id=?').get(this.ownerId,ticket.recordId);
+      const view=row && this.config.exploration?.detail(this.ownerId,String(row.idea_id));
+      if (view?.explorations.at(-1)?.id===ticket.recordId) return label+(view.statusLabel ?? view.phase)+(view.statusNote?' · '+view.statusNote:'');
+    }
+  }
+
+  private readConversationKey(id:string) {
+    const source=this.db.prepare('SELECT channel,account,binding,thread FROM pika_message_sources WHERE owner_id=? AND message_id=?')
+      .get(this.ownerId,id);
+    if (!source) return this.messageScopeKey(id);
+    // One Feishu DM chat has a separate reply root for each top-level message.
+    // Share read-only ticket context at chat level, but keep the exact thread
+    // unchanged for delivery, batching, and authorization of writes.
+    const chat=source.channel==='feishu' && /^lark:(oc_[A-Za-z0-9_-]+):om_[A-Za-z0-9_-]+$/.exec(String(source.thread));
+    return chat ? JSON.stringify([source.channel,source.account,source.binding,chat[1]]) : this.messageScopeKey(id);
+  }
+
+  private recentTicketProgress(id:string) {
+    const current=this.db.prepare('SELECT rowid FROM secretary_messages WHERE owner_id=? AND id=?').get(this.ownerId,id);
+    if (!current) return [];
+    const scope=this.readConversationKey(id);
+    const rows=this.db.prepare(`SELECT m.id,json_extract(r.response,'$.ticketKey') AS ticket
+      FROM secretary_messages m JOIN secretary_tool_receipts r ON r.owner_id=m.owner_id AND r.message_id=m.id
+      WHERE m.owner_id=? AND m.origin='owner' AND m.rowid<? AND r.state='completed' AND json_valid(r.response)
+        AND json_extract(r.response,'$.ok')=1 AND json_extract(r.response,'$.domainKind') IN ('engineering','draft','research')
+        AND json_extract(r.response,'$.ticketKey') IS NOT NULL ORDER BY m.rowid DESC,r.rowid DESC LIMIT 60`)
+      .all(this.ownerId,current.rowid);
+    return [...new Set(rows.filter(row=>this.readConversationKey(String(row.id))===scope).map(row=>String(row.ticket)))]
+      .slice(0,5).map(key=>this.ticketProgress(key)).filter(Boolean);
+  }
+
   private async invokeTool(args: string[], performed: SecretaryAction[]) {
+    if (args[0]==='ticket-status') {
+      const key=args[1]?.toUpperCase();
+      if (args.length!==2 || !key || !/^[A-Z]{2,5}-[0-9]{5,}$/.test(key))
+        return {ok:false,output:'用法：ticket-status 工单号。此命令只读。'};
+      if (this.independentIntake && !this.intakeAuthority?.()) return {ok:false,output:'这次查询已过期。'};
+      const output=this.ticketProgress(key);
+      if (!output) return {ok:false,output:'没有核到 '+key+' 的可用状态。'};
+      if (this.independentIntake && this.toolMessage) {
+        const id=this.toolMessage.id, operationId=this.intakeOperation(id)+':read-status:'+key;
+        this.db.prepare(`INSERT OR IGNORE INTO secretary_tool_receipts
+          (owner_id,operation_id,message_id,request_digest,state,response,created_at) VALUES(?,?,?,?,'completed',?,?)`)
+          .run(this.ownerId,operationId,id,presentationDigest(['ticket-status',key]),
+            JSON.stringify({ok:true,domainKind:'status_read',ticketKey:key}),this.now());
+      }
+      return {ok:true,output};
+    }
     const readOnly = ['projects','sessions','jobs','tickets','team','ideas','idea-detail','drafts','publication','notifications','decisions','work-requests','materials'].includes(args[0]!);
     if (this.independentIntake) {
       // The agent decides whether this instruction is independent in context. The tool
@@ -1987,9 +2047,11 @@ export class SecretaryAgent {
         text: `实验室·In Review：${presentation.label}（想法 ${idea.id}，版本 ${idea.version}）。先用 idea-detail 看事实、推断与未知，再用一句话问他：接着研究、先放着、不做，还是转成项目？` }];
     });
     const items = [...rows.map(row => {
-      const body = JSON.parse(row.body) as { summary: string; decision?: { options: Array<{ id: string; label: string; cost: string; consequence: string }>; recommendedOptionId?: string } };
+      const body = JSON.parse(row.body) as { summary: string; causationId?:string; decision?: { options: Array<{ id: string; label: string; cost: string; consequence: string }>; recommendedOptionId?: string } };
+      const ticket=row.department==='operations' && body.causationId
+        ? new TicketIndex(this.db,this.ownerId).forRecord('draft',body.causationId) : undefined;
       return { key: row.report_id, presentation: this.reportPresentation(row.report_id),
-        text: `${departments[row.department] ?? row.department}·${row.title}（${row.project_id}）：${body.summary}${reportChoices(row.report_id, body.decision)}` };
+        text: `${departments[row.department] ?? row.department}·${row.title}（${row.project_id}）：${ticket?'工单 '+ticket.key+'。':''}${body.summary}${reportChoices(row.report_id, body.decision)}` };
     }), ...publications.map(item => {
       const expires = new Date(item.expiresAt).toLocaleString('zh-CN', { timeZone: this.timeZone(), hour12: false });
       return { key: `publication-${item.projectId}-${item.publicationId}`, presentation: this.publicationPresentation(item.projectId,item.publicationId),
@@ -2518,9 +2580,47 @@ export class SecretaryAgent {
         this.now(),this.ownerId,id,operationId).changes;
   }
 
+  private intakeHasActionReceipt(id:string) {
+    const prefix=this.intakeOperation(id)+':read-status:';
+    return !!this.db.prepare(`SELECT 1 FROM secretary_tool_receipts WHERE owner_id=? AND message_id=?
+      AND substr(operation_id,1,?)<>? LIMIT 1`).get(this.ownerId,id,prefix.length,prefix);
+  }
+
+  private finishIndependentStatus(id:string) {
+    return this.governance.departmentTransaction(()=>{
+      const operationId=this.intakeOperation(id), prefix=operationId+':read-status:';
+      if (this.intakeHasActionReceipt(id)
+        || !this.db.prepare(`SELECT 1 FROM workspace_session_uses u JOIN workspace_sessions s ON s.owner_id=u.owner_id AND s.id=u.session_ref
+          WHERE u.owner_id=? AND u.operation_id=? AND u.state='finished' AND s.scope_kind='owner'
+            AND s.task_ref IN ('secretary-intake:'||s.employee_id,'secretary-intake-spare:'||s.employee_id)`
+        ).get(this.ownerId,operationId)) return false;
+      const rows=this.db.prepare(`SELECT json_extract(response,'$.ticketKey') AS ticket FROM secretary_tool_receipts
+        WHERE owner_id=? AND message_id=? AND substr(operation_id,1,?)=? AND state='completed' AND json_valid(response)
+        AND json_extract(response,'$.domainKind')='status_read' AND json_extract(response,'$.ok')=1 ORDER BY rowid`)
+        .all(this.ownerId,id,prefix.length,prefix);
+      const lines=[...new Set(rows.map(row=>String(row.ticket)))].slice(0,5).map(key=>this.ticketProgress(key)).filter(Boolean);
+      if (!lines.length) return false;
+      const changed=!!this.db.prepare(`UPDATE secretary_messages AS m SET state='answered',reply=?,answered_at=?
+        WHERE m.owner_id=? AND m.id=? AND m.state='thinking' AND m.origin='owner'
+        AND NOT EXISTS(SELECT 1 FROM secretary_message_holds h WHERE h.owner_id=m.owner_id AND h.message_id=m.id AND h.operation_id<>?)`)
+        .run(lines.join('\n'),this.now(),this.ownerId,id,operationId).changes;
+      if (changed) this.db.prepare('DELETE FROM secretary_message_holds WHERE owner_id=? AND message_id=? AND operation_id=?')
+        .run(this.ownerId,id,operationId);
+      return changed;
+    });
+  }
+
   private finishHeldIntakeWithoutTicket(id:string) {
     return this.governance.departmentTransaction(()=>{
       if (this.independentIntakeFacts(id).length) return false;
+      if (!this.intakeHasActionReceipt(id)) {
+        // No write intent was recorded, so let normal conversation answer the
+        // original message once its exact side attempt has ended.
+        return !!this.db.prepare(`DELETE FROM secretary_message_holds WHERE owner_id=? AND message_id=? AND operation_id=?
+          AND EXISTS(SELECT 1 FROM secretary_messages WHERE owner_id=? AND id=? AND state='thinking')
+          AND EXISTS(SELECT 1 FROM workspace_session_uses WHERE owner_id=? AND operation_id=? AND state='finished')`)
+          .run(this.ownerId,id,this.intakeOperation(id),this.ownerId,id,this.ownerId,this.intakeOperation(id)).changes;
+      }
       const reply='这次派单回合已经结束，但我还没查到这条消息对应的工单。我没有重新派单。';
       const operationId=this.intakeOperation(id);
       const changed=!!this.db.prepare(`UPDATE secretary_messages AS m SET state='answered',reply=?,answered_at=?
@@ -2592,7 +2692,7 @@ export class SecretaryAgent {
           .get(this.ownerId,operationId);
         if (exact?.state==='finished') {
           this.intakeLastProbes.delete(operationId);
-          changed=this.finishHeldIntakeWithoutTicket(original) || changed;
+          changed=this.finishIndependentStatus(original) || this.finishHeldIntakeWithoutTicket(original) || changed;
         } else occupied.add(slot);
         continue;
       }
@@ -2613,10 +2713,10 @@ export class SecretaryAgent {
           OR ((m.state='thinking' OR (m.state='answered' AND h.message_id IS NOT NULL))
             AND EXISTS(SELECT 1 FROM secretary_tool_receipts r WHERE r.owner_id=m.owner_id AND r.message_id=m.id
               AND (r.state='started' OR (r.state='completed' AND json_valid(r.response)
-                AND json_extract(r.response,'$.ok')=1 AND json_extract(r.response,'$.domainKind') IN ('engineering','draft','research'))))))
+                AND json_extract(r.response,'$.ok')=1 AND json_extract(r.response,'$.domainKind') IN ('engineering','draft','research','status_read'))))))
         ORDER BY m.rowid`).all(this.ownerId);
       for (const row of finished) {
-        if (this.finishIndependentIntake(String(row.id)) || this.finishHeldIntakeWithoutTicket(String(row.id))) return true;
+        if (this.finishIndependentIntake(String(row.id)) || this.finishIndependentStatus(String(row.id)) || this.finishHeldIntakeWithoutTicket(String(row.id))) return true;
       }
       if (occupied.size===2) return changed;
       const unresolved="(u.state='unknown' OR (u.state='launching' AND u.launched_at<=?))";
@@ -2668,9 +2768,11 @@ export class SecretaryAgent {
         await worker.turn(`你在独立派单轮，较早的秘书回合尚未确认。这些同一会话的早前消息只是背景，不能授权本轮：
 ${JSON.stringify(earlier)}
 
+[同一会话原有工单及当前状态，不授权写操作] ${JSON.stringify(this.recentTicketProgress(candidate.id))}
+
 [老板说] ${candidate.text}
 
-只根据这条老板消息判断是否明确交代了一件可以不等上文的全新任务。只有目标和所需材料都明确、无需等较早的消息或结果时，才用 ./perpetua open 项目 --new --goal 或 collect --write --project；若本条明确带了一个已记录且还没有研究的想法 ID，也可用 research 想法ID --spec 登记独立研究。项目必须已经启用。不要根据早前消息猜‘那篇’、‘刚才的’、当前工单或批准。不能独立办理就不要调用办理工具，让这条等正常会话。不要写记忆或假称办成。`,stopping,actions,this.intakeOperation(candidate.id));
+如果是在查进展，先结合上文确认对应工单号，再用 ./perpetua ticket-status 工单号只读查状态，不能派新单；指代不清留给正常会话。只根据这条老板消息判断是否明确交代了一件可以不等上文的全新任务。只有目标和所需材料都明确、无需等较早的消息或结果时，才用 ./perpetua open 项目 --new --goal 或 collect --write --project；若本条明确带了一个已记录且还没有研究的想法 ID，也可用 research 想法ID --spec 登记独立研究。项目必须已经启用。不要根据早前消息猜‘那篇’、‘刚才的’、当前工单或批准。不能独立办理就不要调用办理工具，让这条等正常会话。不要写记忆或假称办成。`,stopping,actions,this.intakeOperation(candidate.id));
       } catch (error) {
         if (signal?.aborted) return false;
         if (!(error instanceof SessionBusy || error instanceof SessionReconciliationPending || error instanceof SecretaryReplyLost) && !timeout.aborted) throw error;
@@ -2679,7 +2781,7 @@ ${JSON.stringify(earlier)}
         worker.activeWorkspace=undefined;
         worker.intakeAuthority=undefined;
       }
-      return this.finishIndependentIntake(candidate.id,actions) || changed;
+      return this.finishIndependentIntake(candidate.id,actions) || this.finishIndependentStatus(candidate.id) || changed;
     } finally { this.intakeMessageId=undefined; }
   }
 
@@ -2845,7 +2947,9 @@ ${JSON.stringify(earlier)}
           .filter(item=>this.messageScopeKey(String(item.id))===scope).slice(0,4);
         const handoffContext=(independent.length ? '\n\n[同一会话已登记的独立派单；仅供上下文理解，不要重新派单]\n'+JSON.stringify(independent) : '')
           +(deferred.length ? '\n\n[同一会话需要核对的原消息，不能当成已建工单或新授权]\n'+JSON.stringify(deferred) : '');
-        text = await this.turn(`${said}${handoffContext}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。先读当前 AGENTS.md，再直接回复他。）`, signal, performed,operationId);
+        const progress=row.origin==='owner' ? this.recentTicketProgress(first.id) : [];
+        const ticketContext=progress.length ? '\n\n[同一会话已查实的工单状态，仅供答复，不是新指令]\n'+JSON.stringify(progress) : '';
+        text = await this.turn(`${said}${handoffContext}${ticketContext}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。先读当前 AGENTS.md，再直接回复他。）`, signal, performed,operationId);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy || error instanceof SessionReconciliationPending) return false;
         finish('failed', error instanceof SecretaryReplyLost ? this.stoppedReply(operationId,batch)

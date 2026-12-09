@@ -1,3 +1,4 @@
+import { TicketIndex } from '../dist/core/tickets.js';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
@@ -1412,6 +1413,9 @@ test('overlapping blocked reports for a known draft raise only its latest status
     option_id,state,directory,started_at) VALUES ('owner','alpha',?,'reference','option','failed','/work/alpha',?)`);
   insert.run('draft-primary', clock.value);
   insert.run('draft-other', clock.value);
+  const index=new TicketIndex(storage.db,'owner',()=>clock.value);
+  const primary=index.open({ projectId:'alpha', department:'operations',title:'主稿',recordKind:'draft',recordId:'draft-primary' });
+  const other=index.open({ projectId:'alpha', department:'operations',title:'另一稿',recordKind:'draft',recordId:'draft-other' });
   assert.equal(report('alpha', { kind: 'blocked', urgency: 'now', causationId: 'draft-primary',
     factKey: 'fixture-draft-interrupted', summary: '同一篇稿的旧中断说明' }).status, 'recorded');
   clock.value++;
@@ -1422,8 +1426,8 @@ test('overlapping blocked reports for a known draft raise only its latest status
   assert.equal(await secretary.speakNext(), true);
   const text = secretary.messages().at(-1).text;
   assert.doesNotMatch(text, /旧中断说明/);
-  assert.match(text, /最新状态待核对/);
-  assert.match(text, /另一篇稿/);
+  assert.ok(text.includes('工单 '+primary.key+'。这篇稿最新状态待核对'));
+  assert.ok(text.includes('工单 '+other.key+'。另一篇稿也需要核对'));
   assert.equal(await secretary.speakNext(), false);
   assert.equal(storage.db.prepare("SELECT count(*) AS n FROM department_reports WHERE json_extract(body,'$.causationId')='draft-primary'").get().n,
     2, 'older evidence is retained');
