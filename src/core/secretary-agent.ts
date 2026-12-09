@@ -1704,38 +1704,29 @@ export class SecretaryAgent {
     return { ...action, label, status: 'proposed', expectedVersion: project.version };
   }
 
-  /** Owner status has a narrow local lane: never give an uncertain mutation to another model.
-   * Do not steal a message which may already belong to a started assistant batch. */
-  private answerLocalStatus(newMessageId?: string): boolean {
+  /** Only newly admitted status requests take the local lane. Existing queue rows may
+   * already belong to a native batch, including a completed batch awaiting acknowledgment. */
+  private answerLocalStatus(newMessageId: string): void {
     const pending = this.db.prepare(`SELECT count(*) FILTER (WHERE u.state='unknown') AS unknown,
-      count(*) FILTER (WHERE u.state='launching') AS launching, MAX(u.created_at) AS newest
+      count(*) FILTER (WHERE u.state='launching') AS launching
       FROM workspace_session_uses u JOIN workspace_sessions s ON s.owner_id=u.owner_id AND s.id=u.session_ref
       WHERE u.owner_id=? AND s.scope_kind='owner' AND s.task_ref LIKE 'secretary:%'
         AND u.state IN ('prepared','launching','unknown')`).get(this.ownerId);
-    const message = this.db.prepare(`SELECT m.id FROM secretary_messages m
-      WHERE m.owner_id=? AND m.state='thinking' AND m.origin='owner'
-        AND m.text IN (?,?,?)
-        AND ((? IS NOT NULL AND m.id=?) OR (? IS NULL AND (? IS NULL OR m.created_at>?)))
-        AND NOT EXISTS(SELECT 1 FROM secretary_message_images i WHERE i.owner_id=m.owner_id AND i.message_id=m.id)
-      ORDER BY m.created_at,m.rowid LIMIT 1`).get(this.ownerId, ...localStatusRequests,
-      newMessageId ?? null, newMessageId ?? null, newMessageId ?? null, pending?.newest ?? null, pending?.newest ?? null);
-    if (!message) return false;
     const waiting = this.db.prepare(`SELECT count(*) AS n FROM secretary_messages
-      WHERE owner_id=? AND state='thinking' AND id<>?`).get(this.ownerId, message.id!);
+      WHERE owner_id=? AND state='thinking' AND id<>?`).get(this.ownerId, newMessageId);
     const unknown = Number(pending?.unknown ?? 0), launching = Number(pending?.launching ?? 0);
     const reply = (unknown
       ? `秘书有 ${unknown} 轮尚未核对结果。为避免重复操作，不会重发；你可以在原会话核对。`
       : launching ? `秘书有 ${launching} 轮已启动，暂未收到结束回执。`
         : '秘书当前没有待核对的会话。') + `还有 ${Number(waiting?.n ?? 0)} 条消息等待处理。`;
-    return Number(this.db.prepare(`UPDATE secretary_messages SET state='answered',reply=?,answered_at=?
-      WHERE owner_id=? AND id=? AND state='thinking'`).run(reply, this.now(), this.ownerId, message.id!).changes) === 1;
+    this.db.prepare(`UPDATE secretary_messages SET state='answered',reply=?,answered_at=?
+      WHERE owner_id=? AND id=? AND state='thinking'`).run(reply, this.now(), this.ownerId, newMessageId);
   }
 
   // Runtime observer: answers the oldest ordinary message; explicit local status never needs the model.
   answerNext(signal?: AbortSignal): Promise<boolean> {
     return this.exclusive(async () => {
       if (signal?.aborted) return false;
-      if (this.answerLocalStatus()) return true;
       type Waiting = { id: string; text: string; origin: string; presented: string };
       const first = this.db.prepare(`SELECT id,text,origin,presented FROM secretary_messages WHERE owner_id=? AND state='thinking'
         ORDER BY created_at,rowid LIMIT 1`).get(this.ownerId) as Waiting | undefined;
