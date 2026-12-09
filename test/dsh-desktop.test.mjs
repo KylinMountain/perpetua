@@ -18,7 +18,10 @@ async function fakeHome() {
 }
 
 // A stand-in for the desktop /api: it verifies the forged cookie, then answers the session RPCs.
-function fakeDsh(handlers) {
+const messageFrame = (role, text) => ({ event: { data: { message: { role, content: [{ type: 'text', text }] } } } });
+
+function fakeDsh(handlers, { echoPrompt = true } = {}) {
+  let lastPrompt;
   const server = createServer((req, res) => {
     let body = '';
     req.on('data', chunk => { body += chunk; });
@@ -33,7 +36,15 @@ function fakeDsh(handlers) {
       const rpcId = JSON.parse(body).rpcId;
       if (!ok) { res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: false, error: { message: 'unauthenticated' } } })); return; }
       let value2;
-      try { value2 = handlers[endpoint]?.(JSON.parse(body).payload.args); }
+      try {
+        const args = JSON.parse(body).payload.args;
+        value2 = handlers[endpoint]?.(args);
+        if (endpoint === 'session/prompt') lastPrompt = args.request?.content?.[0]?.text;
+        // Most tests specify only assistant output. The RPC also journals the submitted user turn.
+        if (echoPrompt && endpoint === 'session/wait' && typeof lastPrompt === 'string' && value2?.reason === 'idle'
+          && value2.output?.records?.length && !value2.output.records.some(row => row.event?.data?.message?.role === 'user'))
+          value2.output.records.push(messageFrame('user', lastPrompt));
+      }
       catch (error) { res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: false, error: { message: error.message } } })); return; }
       res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: true, value: value2 ?? {} } }));
     });
@@ -57,7 +68,7 @@ test('desktop API: prompt queues and returns the assistant final text', async ()
   const result = await desktop.prompt('session-x', '你好', undefined);
   assert.deepEqual(result, { text: '收到。', sessionId: 'session-x' });
   assert.equal(prompts[0].mode, 'queue');
-  assert.equal(prompts[0].content[0].text, '你好');
+  assert.match(prompts[0].content[0].text, /^你好\n\n\[Perpetua 本轮回执标识：/);
   server.close();
 });
 
@@ -83,10 +94,11 @@ test('desktop API: recovery reads only the reply for a saved turn after its curs
   });
   t.after(() => server.close());
   const desktop = await connectDshDesktop({ home, discover: async () => [server.address().port] });
-  await desktop.prompt('session-x', '工单要求', undefined, [], checkpoint => { saved = checkpoint; });
+  assert.deepEqual(await desktop.prompt('session-x', '工单要求', undefined, [], checkpoint => { saved = checkpoint; }),
+    { text: '工单这一轮的回复', sessionId: 'session-x' });
   assert.deepEqual(await desktop.observeTurn('session-x', saved), { state: 'completed', text: '工单这一轮的回复' });
   omitOriginal = true;
-  assert.deepEqual(await desktop.observeTurn('session-x', saved), { state: 'idle' });
+  assert.equal(await desktop.observeTurn('session-x', saved), undefined);
 });
 
 test('desktop API: pictures go into the prompt as DSH image parts', async () => {
@@ -103,8 +115,8 @@ test('desktop API: pictures go into the prompt as DSH image parts', async () => 
   const desktop = await connectDshDesktop({ home, totalMs: 5000, discover: async () => [server.address().port] });
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
   await desktop.prompt('session-x', '看这张', undefined, [{ mime: 'image/png', data: png }]);
-  assert.deepEqual(prompts[0].content, [{ type: 'text', text: '看这张' },
-    { type: 'image', mediaType: 'image/png', data: png.toString('base64') }]);
+  assert.match(prompts[0].content[0].text, /^看这张\n\n\[Perpetua 本轮回执标识：/);
+  assert.deepEqual(prompts[0].content.slice(1), [{ type: 'image', mediaType: 'image/png', data: png.toString('base64') }]);
   server.close();
 });
 
@@ -256,7 +268,7 @@ test('desktop API: a terminal image rejection is not continued in the same conte
   });
   assert.equal(prompts.length, 1, 'a text-only retry would still carry the rejected image from history');
   assert.deepEqual(await desktop.observeTurn('session-image-rejection', checkpoint), { state: 'failed', reason: 'image_unscreenable' });
-  assert.deepEqual(await desktop.observeTurn('session-image-rejection', { ...checkpoint, promptDigest: 'another turn' }), { state: 'idle' },
+  assert.equal(await desktop.observeTurn('session-image-rejection', { ...checkpoint, promptDigest: 'another turn' }), undefined,
     'do not attribute a rejection to an unrelated recovery checkpoint');
 });
 
@@ -362,4 +374,41 @@ test('desktop API: asks Forge to create the worktree and only reports its effect
     cwd=worktree.path;
     assert.deepEqual(await desktop.worktree('session-ticket'),worktree);
   } finally {server.close();}
+});
+
+test('desktop API: earlier rejected submission wins over a queued duplicate text and later success', async t => {
+  let submitted, sends = 0;
+  const home = await fakeHome();
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 10, running: false }),
+    'session/prompt': ({ request }) => { sends++; submitted = request.content[0].text; return { accepted: true }; },
+    'session/wait': () => ({ reason: 'idle', output: { records: [
+      { event: { type: 'turn/end', data: { reason: { kind: 'completed' } } } },
+      messageFrame('assistant', 'a later unrelated reply'),
+      messageFrame('user', 'the same instructions'),
+      { event: { type: 'turn/end', data: { reason: { kind: 'failed' } } } },
+      { event: { type: 'assistant/attempt', data: { stream: [{ chunk: { reason: { failure: { code: 'image_unscreenable' } } } }] } } },
+      messageFrame('user', submitted),
+    ] } }),
+  });
+  t.after(() => server.close());
+  const desktop = await connectDshDesktop({ home, backoffMs: [10], discover: async () => [server.address().port] });
+  await assert.rejects(desktop.prompt('s', 'the same instructions'), DshImageInputRejected);
+  assert.equal(sends, 1);
+});
+
+test('desktop API: an idle result without this submission remains unconfirmed', async t => {
+  let sends = 0;
+  const home = await fakeHome();
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 10, running: false }),
+    'session/prompt': () => { sends++; return { accepted: true }; },
+    'session/wait': () => ({ reason: 'idle', output: { records: [messageFrame('assistant', 'unrelated reply')] } }),
+  }, { echoPrompt: false });
+  t.after(() => server.close());
+  const desktop = await connectDshDesktop({ home, discover: async () => [server.address().port] });
+  assert.equal(await desktop.prompt('s', 'queued request'), undefined);
+  assert.equal(sends, 1);
 });

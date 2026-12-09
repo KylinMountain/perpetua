@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
 import { processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
+import { DshImageInputRejected } from './dsh-desktop.js';
 import type { RecordUsage } from './resource-budget.js';
 import type { ArtifactRecord, SessionInput, SessionRecord, WorkspaceRegistry } from './workspace-registry.js';
 
@@ -140,7 +141,7 @@ export async function preservedAgentCall(options: {
       options.beforeStart?.();
       const turn: AgentSessionTurn = { cwd: input.cwd,
         sessionId: input.independentReview ? null : session.nativeSessionId,
-        ...(input.scopeKind === 'idea' ? {
+        ...(input.backend === 'dsh' ? {
           onDshTurn: checkpoint => registry.recordDshCheckpoint(session.sessionRef, input.operationId, checkpoint),
         } : {}),
         onNative: receipt => {
@@ -175,7 +176,7 @@ export async function preservedAgentCall(options: {
           'failure-' + contentDigest([invoked, String(error)]), { storage:'registry' });
       } catch { /* The live directory and registry intent are retained if saving also failed. */ }
       registry.finishSession(session.sessionRef, { operationId: input.operationId, outcome: !invoked ? 'not_started' : returned ? 'failed' : 'unknown',
-        reason: error instanceof Error ? error.message : String(error), evidence: { materialRef: evidence?.id ?? null, departmentCallId: callId ?? null } });
+        reason: error instanceof DshImageInputRejected ? error.code : error instanceof Error ? error.message : String(error), evidence: { materialRef: evidence?.id ?? null, departmentCallId: callId ?? null } });
     }
     throw error;
   }

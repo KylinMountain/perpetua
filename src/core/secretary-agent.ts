@@ -1,6 +1,6 @@
 import { EmployeeTeam } from './employee-team.js';
 import type { EngineeringDelivery } from './engineering-delivery.js';
-import { ownerNoteLimit, selfCheckedDraft, type Operations } from './operations.js';
+import { ownerNoteLimit, type Operations } from './operations.js';
 import type { IdeaExploration } from './idea-exploration.js';
 import { SecretaryPresentations, presentationDigest, type Presentation } from './secretary-presentations.js';
 import { acquireDepartmentQuota, departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { connectDshDesktop } from './dsh-desktop.js';
+import { connectDshDesktop, DshImageInputRejected } from './dsh-desktop.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionReceipt } from './workspace-registry.js';
 import type { Governance } from './governance.js';
@@ -912,9 +912,10 @@ export class SecretaryAgent {
       const ended=!locked && launched && processExited(error);
       if (!locked && !launched && !signal?.aborted) abandon(error);
       else registry.finishSession(session.sessionRef,{operationId,outcome:locked || !launched?'not_started':ended?'failed':'unknown',
-        reason:locked?'native_session_busy':String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
-      // A rejected prompt or a failed process does not invalidate the conversation. Only a definite missing
-      // native session needs replacement; unknown outcomes remain blocked until reconciled.
+        reason:locked?'native_session_busy':error instanceof DshImageInputRejected?error.code
+          :String((error as Error).message ?? error).slice(0,2000),checkpoint:{inputRef}});
+      // The registry retires a known image-poisoned context atomically with its failure receipt.
+      // An ordinary process failure leaves the conversation; missing native sessions are retired separately.
       if (ended && session.nativeSessionId && missingSession.test(String((error as Error).message))) registry.retireSession(session.sessionRef,'native_session_missing');
       // An unknown turn keeps its pid so a later check can see whether the process still runs.
       if (locked || !launched || ended) this.forgetTurnPid(operationId);
@@ -935,7 +936,13 @@ export class SecretaryAgent {
     const run = (sessionId: string | null) => departmentCall(this.db, this.ownerId, null, 'secretary', agent.kind, this.config.checkQuota,
       record => (this.config.turn ?? runSecretaryTurn)({ agent, record, workspace: this.workspace(),
       prompt: sessionId ? prompt : `先读 AGENTS.md 和 memory.md，你接下来一直按这里的规矩做事。${this.continuationHistory()}\n\n${prompt}`, images: this.turnImages, sessionId, signal })
-      .catch(error => { if (sessionId && busyError.test(String((error as Error)?.message))) busy = true;
+      .catch(error => {
+        if (error instanceof DshImageInputRejected) {
+          if (sessionId) this.db.prepare('DELETE FROM secretary_sessions WHERE owner_id=? AND agent=? AND session_id=?')
+            .run(this.ownerId,agent.kind,sessionId);
+          throw error;
+        }
+        if (sessionId && busyError.test(String((error as Error)?.message))) busy = true;
         if (sessionId && processExited(error) && missingSession.test(String((error as Error)?.message))) missing = true;
         return undefined; }), () => this.now(), signal);
     let result = await run(current);
@@ -1129,10 +1136,9 @@ export class SecretaryAgent {
       // --checked only on the Owner's own word that the writing is over: it closes a turn whose end was never seen.
       // The department checks for itself whether the last turn stopped; the 老板 is not asked.
       const said = flags.get('checked') === true;
-      const check = said ? { stopped: false } : await this.config.operations.draftTurnsStopped(draftId);
-      return this.config.operations.retryDraft(draftId, said || check.stopped, check.stopped ? selfCheckedDraft : undefined)
-        ? { ok: true, output: '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
-        : fail(check.why ?? '这篇稿子现在不能接着走：可能已取消、已发出去，或者找不到。');
+      const result = await this.config.operations.retryDraftAfterCheck(draftId, said);
+      return result.ok ? { ok: true, output: '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
+        : fail(result.why ?? '这篇稿子现在不能接着走：可能已取消、已发出去，或者找不到。');
     }
     if (name === 'keep-open') {
       if (!this.config.delivery) return fail('工程办理入口还没有接上。');

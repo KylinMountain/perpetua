@@ -157,10 +157,13 @@ function imageFailure(reason: unknown): boolean {
 function finalReply(records: WaitValue['output']['records']): FinalReply {
   const kind = (event: WaitEvent | undefined) => event?.type ?? event?.kind;
   const end = records.find(({ event }) => kind(event) === 'turn/end')?.event;
-  if (end) {
-    if (imageFailure(end.data?.reason)) return 'image_unscreenable';
-  } else {
-    // Some desktop builds only return the last attempt frame with the failure details.
+  const terminal = end?.data?.reason;
+  if (imageFailure(terminal)) return 'image_unscreenable';
+  // An explicit terminal result wins. Some builds omit the error details from their terminal
+  // frame, while the latest attempt of the same turn still has the provider rejection.
+  const result = terminal && typeof terminal === 'object'
+    ? terminal as { kind?: string; error?: unknown; failure?: unknown } : undefined;
+  if (!end || (!result?.error && !result?.failure && result?.kind !== 'completed')) {
     const attempt = records.find(({ event }) => kind(event) === 'assistant/attempt')?.event;
     if (Array.isArray(attempt?.data?.stream) && attempt.data.stream.some(part => imageFailure(part?.chunk?.reason))) return 'image_unscreenable';
   }
@@ -190,7 +193,7 @@ function replyForTurn(records: WaitValue['output']['records'], turn: DshTurnChec
   ) === turn.promptDigest);
   if (own < 0) return;
   const newerUser = messages.slice(0, own).findLastIndex(message => message?.role === 'user');
-  return finalReply(records.slice(newerUser + 1, own));
+  return { reply: finalReply(records.slice(newerUser + 1, own)), superseded: newerUser >= 0 };
 }
 
 const replyAgain = '你上一条只写了自己的思考过程，他看不到也看不懂。不要再写思考，需要查的先查完，然后直接写要对他说的话。';
@@ -264,7 +267,9 @@ export async function connectDshDesktop(
       if (!checkpoint) return { state: 'idle' };
       const wait = await call('session/wait', { sessionId, timeoutMs: 1000, afterSeq: checkpoint.afterSeq }) as WaitValue;
       if (wait.reason !== 'idle') return undefined;
-      const reply = replyForTurn(wait.output.records, checkpoint);
+      const matched = replyForTurn(wait.output.records, checkpoint);
+      if (!matched) return undefined;
+      const reply = matched.reply;
       if (reply === 'image_unscreenable') return { state: 'failed', reason: reply };
       return typeof reply === 'object' ? { state: 'completed', text: reply.text } : { state: 'idle' };
     },
@@ -273,11 +278,10 @@ export async function connectDshDesktop(
         const before = await call('session/state', { sessionId }, signal).catch(error => { throw refusedTurnEnded(error); }) as { cursor: number };
         const requestId = randomUUID();
         // A repeated prompt or a later human turn must not pass as this request after a daemon restart.
-        const submitted = rememberTurn ? content + '\n\n[Perpetua 本轮回执标识：' + requestId + ']' : content;
-        if (rememberTurn) {
-          if (!Number.isSafeInteger(before.cursor) || before.cursor < 0) throw new Error('DSH did not provide a valid session cursor');
-          rememberTurn({ afterSeq: before.cursor, promptDigest: promptDigest(submitted) });
-        }
+        const submitted = content + '\n\n[Perpetua 本轮回执标识：' + requestId + ']';
+        if (!Number.isSafeInteger(before.cursor) || before.cursor < 0) throw new Error('DSH did not provide a valid session cursor');
+        const checkpoint = { afterSeq: before.cursor, promptDigest: promptDigest(submitted) };
+        rememberTurn?.(checkpoint);
         await call('session/prompt', { requestId, sessionId, mode: 'queue',
           content: [{ type: 'text', text: submitted },
             ...attached.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal)
@@ -285,25 +289,28 @@ export async function connectDshDesktop(
             if (error instanceof DshRejection && imageRejectionCode(error.message)) throw new DshImageInputRejected();
             throw refusedTurnEnded(error);
           });
-        return before.cursor;
+        return checkpoint;
       };
-      let cursor = await submit(text, images), askedAgain = false, interruptions = 0;
+      let turn = await submit(text, images), askedAgain = false, interruptions = 0;
       const deadline = Date.now() + totalMs;
       while (Date.now() < deadline) {
         const wait = await call('session/wait',
-          { sessionId, timeoutMs: Math.min(waitPollMs, Math.max(1000, deadline - Date.now())), afterSeq: cursor },
+          { sessionId, timeoutMs: Math.min(waitPollMs, Math.max(1000, deadline - Date.now())), afterSeq: turn.afterSeq },
           signal) as WaitValue;
         if (wait.reason === 'idle' && wait.output.records.length > 0) {
-          const reply = finalReply(wait.output.records);
+          const own = replyForTurn(wait.output.records, turn);
+          // Don't accept a reply or retry when this submission cannot be identified in the history.
+          if (!own) return undefined;
+          const { reply, superseded } = own;
           if (reply === 'image_unscreenable') throw new DshImageInputRejected();
           if (typeof reply === 'object') return { text: reply.text, sessionId };
           // Ask once for the actual answer in the same conversation; a second miss ends the turn without a reply.
-          if (reply === 'reasoning_echo' && !askedAgain) { askedAgain = true; cursor = await submit(replyAgain); continue; }
-          if (reply === 'interrupted' && interruptions < (options.backoffMs ?? interruptedBackoffMs).length
+          if (reply === 'reasoning_echo' && !superseded && !askedAgain) { askedAgain = true; turn = await submit(replyAgain); continue; }
+          if (reply === 'interrupted' && !superseded && interruptions < (options.backoffMs ?? interruptedBackoffMs).length
             && Date.now() + (options.backoffMs ?? interruptedBackoffMs)[interruptions] < deadline) {
             await new Promise(resolve => setTimeout(resolve, (options.backoffMs ?? interruptedBackoffMs)[interruptions++]));
             signal?.throwIfAborted();
-            cursor = await submit(carryOn);
+            turn = await submit(carryOn);
             continue;
           }
           return { noReply: true, sessionId };

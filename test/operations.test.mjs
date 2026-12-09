@@ -71,7 +71,7 @@ async function setup(t, options = {}) {
     workspaces: options.workspaceRegistry ? new WorkspaceRegistry(storage.db, 'owner', { dataDirectory: join(root, 'data'), now }) : undefined,
     runAgent: options.runAgent ?? (async (_agent, prompt) => { prompts.push(prompt); return topics(promptRefs(prompt)); }),
     runPublish: options.runPublish,
-    dshTurnRunning: options.dshTurnRunning, dshStop: options.dshStop,
+    dshTurnRunning: options.dshTurnRunning, dshStop: options.dshStop, observeDshTurn: options.observeDshTurn,
     runReviewer: options.runReviewer ?? (async (_agent, prompt) => { reviews.push(reviewPackage(prompt)); return reviewResult(reviewPackage(prompt)); }),
     runWriter: async (writer, directory, prompt, signal, record, turn) => {
       if (options.sources !== false) {
@@ -2627,3 +2627,54 @@ test('image-rejected writing keeps output for checked recovery and never rewrite
     assert.equal(run.operations.overview().jobs[0].stage,hasLayout?'review':'write');
   });
 });
+
+for (const phase of ['write', 'review']) {
+  test(`restart records the exact checkpointed DSH image rejection before a ${phase} retry`, async t => {
+    let writes = 0, reviews = 0, evidence;
+    const checkpoint = { afterSeq: 20, promptDigest: 'a'.repeat(64) };
+    const run = await setup(t, { workspaceRegistry: true, writer: { kind: 'dsh', bin: '/fixture/dsh' },
+      reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
+      dshTurnRunning: async () => { throw new Error('checkpointed turn must not be treated as generic idle'); },
+      observeDshTurn: async (id, saved) => {
+        assert.equal(id, phase === 'write' ? 'cold-writer' : 'cold-reviewer');
+        assert.deepEqual(saved, checkpoint);
+        evidence = true;
+        return { state: 'failed', reason: 'image_unscreenable' };
+      },
+      runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
+        writes++; nativeReceipt(agent, turn, 'cold-writer');
+        turn.onDshTurn(checkpoint);
+        await writeFile(join(directory, 'final.md'), '# Retained local draft');
+        return '{"title":"Retained local draft"}';
+      },
+      runReviewer: async (agent, prompt, _signal, _record, turn) => {
+        reviews++; nativeReceipt(agent, turn, 'cold-reviewer');
+        turn.onDshTurn(checkpoint);
+        return reviewResult(reviewPackage(prompt));
+      },
+    });
+    assert.equal(run.command('ActivateCharter',{purpose:'Preserve restart evidence',reportIntervalMs:60000}).verdict,'allow');
+    assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const { draftId } = run.operations.startDraftFromLinks({ projectId: 'wechat', urls: ['https://example.com/source'] });
+    await run.operations.writeChosenDrafts();
+    const directory = run.operations.overview().drafts[0].directory;
+    const prefix = phase === 'write' ? 'operations-writer:%' : 'operations-review:%';
+    run.storage.db.prepare("UPDATE workspace_session_uses SET state='launching',finished_at=NULL,receipt=NULL WHERE operation_id LIKE ?").run(prefix);
+    run.storage.db.prepare("UPDATE operations_draft_jobs SET stage=?,state='running'").run(phase);
+    if (phase === 'write') run.storage.db.prepare("UPDATE operations_drafts SET state='writing'").run();
+    else run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
+    run.config.workspaces.recoverLaunching();
+    const restored = new Operations(run.storage.db, run.kernel, 'owner', run.config);
+    assert.equal(await restored.checkUnknownDrafts(), true);
+    assert.equal(evidence, true);
+    const ctx = run.config.workspaces.sessions({ taskRef: 'draft:'+draftId }).find(s => s.nativeSessionId === (phase === 'write' ? 'cold-writer' : 'cold-reviewer'));
+    assert.equal(ctx.state, 'unavailable');
+    assert.equal(ctx.uses[0].receipt.reason, 'image_unscreenable');
+    assert.equal(restored.overview().drafts[0].directory, directory);
+    assert.equal(restored.overview().jobs[0].state, 'blocked');
+    assert.match(restored.overview().jobs[0].reason, /图片输入被拒/);
+    assert.equal(await restored.writeChosenDrafts(), false);
+    assert.deepEqual([writes,reviews], [1,1]);
+    assert.equal(await readFile(join(directory, 'final.md'), 'utf8'), '# Retained local draft');
+  });
+}

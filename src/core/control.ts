@@ -22,7 +22,7 @@ import type { Voice } from './voice.js';
 import type { ImChannels } from './im-channels.js';
 import { scanSkills } from './skills.js';
 import { ownerTitleLimit } from './secretary.js';
-import { catchUpTopicRequest, localDay, publishHostRequest, scheduleRequest, selfCheckedDraft, topicRequest } from './operations.js';
+import { catchUpTopicRequest, localDay, publishHostRequest, scheduleRequest, topicRequest } from './operations.js';
 import type { Operations } from './operations.js';
 
 const maxBodyBytes = 128 * 1024;
@@ -470,9 +470,8 @@ export function controlServer(governance: Governance, config: {
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/retry-draft') {
         const { draftId, checked } = z.strictObject({ draftId: id, checked: z.literal(true).optional() }).parse(await body(request));
-        const check = checked === true ? { stopped: false } : await operations().draftTurnsStopped(draftId);
-        const ok = operations().retryDraft(draftId, checked === true || check.stopped, check.stopped ? selfCheckedDraft : undefined);
-        return json(response, ok ? 200 : 409, { ok, ...(!ok && check.why ? { why: check.why } : {}) });
+        const { ok, why } = await operations().retryDraftAfterCheck(draftId, checked === true);
+        return json(response, ok ? 200 : 409, { ok, ...(!ok && why ? { why } : {}) });
       }
       if (url.pathname === '/v1/employees' && (request.method === 'GET' || request.method === 'POST')) {
         if (!config.delivery) throw new RequestError(404, 'not_found');

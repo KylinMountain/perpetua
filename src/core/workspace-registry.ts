@@ -1021,9 +1021,19 @@ export class WorkspaceRegistry {
       const state=receipt.outcome==='not_started'?'prepared':receipt.outcome==='unknown'?'unknown':'finished';
       this.db.prepare('UPDATE workspace_session_uses SET state=?,receipt=?,finished_at=? WHERE owner_id=? AND operation_id=?')
         .run(state,JSON.stringify(receipt),state==='prepared'?null:this.now(),this.ownerId,receipt.operationId);
-      this.db.prepare('UPDATE workspace_sessions SET updated_at=? WHERE owner_id=? AND id=?').run(this.now(),this.ownerId,sessionRef);
+      if (!this.retireRejectedDshContext(sessionRef,session,receipt))
+        this.db.prepare('UPDATE workspace_sessions SET updated_at=? WHERE owner_id=? AND id=?').run(this.now(),this.ownerId,sessionRef);
       return {status:'recorded' as const,session:this.session(sessionRef)!,receipt};
     }));
+  }
+
+  // A known rejection permanently disqualifies this context for automatic native resumption.
+  // Keep the native ID and history to inspect, and mark it in the same transaction as the failed receipt.
+  private retireRejectedDshContext(sessionRef:string,session:Row,receipt:SessionReceipt) {
+    if (session.backend!=='dsh' || receipt.outcome!=='failed' || receipt.reason!=='image_unscreenable') return false;
+    this.db.prepare("UPDATE workspace_sessions SET availability='unavailable',reason=?,updated_at=? WHERE owner_id=? AND id=?")
+      .run(receipt.reason,this.now(),this.ownerId,sessionRef);
+    return true;
   }
 
   /** Stops offering a native session for resumption after a finished, failed
@@ -1063,14 +1073,17 @@ export class WorkspaceRegistry {
   }
 
   reconcileSession(sessionRef:string,input:{operationId:string;processStopped:true;evidence:string;
-    outcome?:'completed'|'failed'|'not_started';outputRef?:string;checkpoint?:unknown}) {
+    outcome?:'completed'|'failed'|'not_started';outputRef?:string;checkpoint?:unknown;failureCode?:'image_unscreenable'}) {
     return this.guard(()=>this.transaction(()=>{
       if (input.processStopped!==true || typeof input.evidence!=='string' || !input.evidence.trim() || input.evidence.length>8000)
         fail('process_stop_evidence_required');
       const use=this.use(input.operationId),session=this.sessionRow(sessionRef);
       if (!use || !session || use.session_ref!==sessionRef) fail('session_operation_mismatch');
-      const receipt:SessionReceipt={operationId:input.operationId,outcome:input.outcome ?? 'failed',
-        evidence:{processStopped:true,text:input.evidence},reason:'process_stop_reconciled',
+      const outcome=input.outcome ?? 'failed';
+      if (input.failureCode && (input.failureCode!=='image_unscreenable' || session.backend!=='dsh' || outcome!=='failed'))
+        fail('invalid_session_outcome');
+      const receipt:SessionReceipt={operationId:input.operationId,outcome,
+        evidence:{processStopped:true,text:input.evidence},reason:input.failureCode ?? 'process_stop_reconciled',
         ...(input.outputRef?{outputRef:input.outputRef}:{}),...(input.checkpoint===undefined?{}:{checkpoint:input.checkpoint})};
       if (use.state==='finished') {
         if (stable(JSON.parse(String(use.receipt)))!==stable(receipt)) fail('session_receipt_conflict');
@@ -1086,6 +1099,7 @@ export class WorkspaceRegistry {
       // budget, evaluation or publication row is changed here.
       this.db.prepare('UPDATE workspace_session_uses SET state=?,receipt=?,finished_at=? WHERE owner_id=? AND operation_id=?')
         .run(receipt.outcome==='not_started'?'prepared':'finished',JSON.stringify(receipt),this.now(),this.ownerId,input.operationId);
+      this.retireRejectedDshContext(sessionRef,session,receipt);
       return {status:'recorded' as const,session:this.session(sessionRef)!,receipt};
     }));
   }
