@@ -111,6 +111,7 @@ const shortDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeri
 const ownText = new Map();
 let discoveryTask, discoveryCheckedAt = null, discoveryError = '';
 let token = '', generation = 0, snapshot = {}, refreshTask, proposal, reachKey, failed = false;
+let runtimeStatusUnavailable = false, secretaryReadUnavailable = false;
 let teamProfileId, teamRenderKey, teamRosterKey, employeeProfileEdit, labDetail, labDetailTask, labDetailKey, labRequestedId, labCapture, employeeMemoryKey;
 let workspaceFormSnapshot, workspaceEditing=null;
 const employeeMemories = new Map();
@@ -293,7 +294,11 @@ function notice(text = '', error = false) {
 byId('notice').onclick = () => notice();
 
 async function request(path, options = {}, optional = false) {
-  const response = await fetch(path, { ...options, headers: { Authorization: 'Bearer ' + token,
+  // A hanging read cannot keep the old snapshot looking current indefinitely. Do not time out writes here.
+  const read = !options.method || options.method === 'GET';
+  const timeout = read ? AbortSignal.timeout(15_000) : undefined;
+  const signal = options.signal && timeout ? AbortSignal.any([options.signal, timeout]) : options.signal ?? timeout;
+  const response = await fetch(path, { ...options, signal, headers: { Authorization: 'Bearer ' + token,
     ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
   const result = await response.json();
   if (optional && response.status === 404 && ['not_found', 'secretary_unavailable', 'discovery_unavailable', 'agents_unavailable', 'skills_unavailable', 'hosts_unavailable', 'operations_unavailable', 'engineering_unavailable', 'lab_unavailable','workspaces_unavailable', 'voice_unavailable', 'channels_unavailable'].includes(result.error)) return null;
@@ -397,6 +402,8 @@ function refresh() {
       articleLifecycleRevision++;
       results.forEach((result, i) => {
         const [key, label] = endpoints[i];
+        if (key === 'status') runtimeStatusUnavailable = result.status === 'rejected';
+        if (key === 'secretaryChat') secretaryReadUnavailable = result.status === 'rejected';
         if (result.status === 'fulfilled') snapshot[key] = result.value;
         else errors.push(label + '：' + result.reason.message);
       });
@@ -451,6 +458,24 @@ function count(id, value) {
   badge.textContent = value ?? '';
 }
 
+function setStatusText(element, label) {
+  if (element.textContent !== label) element.textContent = label;
+}
+
+function renderRuntimeHealth() {
+  const badge = byId('runtime-health');
+  const state = snapshot.status?.runtime?.state;
+  let label = '', tone = 'attention';
+  if (runtimeStatusUnavailable) label = '运行状态未更新';
+  else if (state === 'ready') { label = '后台在线'; tone = 'healthy'; }
+  else if (state === 'degraded') label = '部分后台任务受阻';
+  else if (state === 'starting') label = '后台启动中';
+  else if (state === 'fatal' || state === 'stopping' || state === 'stopped') label = '后台已暂停';
+  badge.hidden = !label;
+  badge.dataset.tone = tone;
+  setStatusText(badge, label);
+}
+
 function render() {
   const { page, channel, tab } = selectRoute();
   const inbox = snapshot.inbox;
@@ -458,6 +483,7 @@ function render() {
   const active = projects().filter(project => project.state === 'active');
   byId('page-title').textContent = names[page];
   byId('page-title').dataset.page = page;
+  renderRuntimeHealth();
   byId('page-subtitle').textContent = {
     employees: '', secretary: shortDate.format(new Date()), dev: '把想法做出来，持续往前推，别烂尾',
     ops: '本月收益与目标暂无数据', lab: '想法先在这里试，靠谱了再交给研发部或运营部', settings: '本机工作台', article: '', topics: '', project: '', tickets: '', board: '', history: '',
@@ -1267,7 +1293,10 @@ function ownerTurn(message) {
 function secretaryChat() {
   // A report that already shows as a card in the timeline needs no second line for the same words.
   const carded = (snapshot.secretary?.entries ?? []).flatMap(item => item.reports ?? []).map(report => report.summary?.slice(0, 40)).filter(Boolean);
-  return (snapshot.secretaryChat?.messages ?? []).flatMap(message => {
+  const messages = snapshot.secretaryChat?.messages ?? [];
+  const firstPending = messages.find(message => message.state === 'thinking');
+  const suspended = Boolean(snapshot.secretaryChat?.waiting || secretaryReadUnavailable);
+  return messages.flatMap(message => {
     if (message.origin === 'department' && message.state !== 'thinking' && carded.some(summary => noteText(message.text).includes(summary)))
       return message.reply ? [[message.answeredAt ?? message.createdAt + 1, replyOf(message)]] : [];
     // Department reports and briefs are not the Owner's words; they show as small notes above what she says about them.
@@ -1275,9 +1304,13 @@ function secretaryChat() {
       : message.origin === 'department' ? departmentNote(message.text)
       : node('p', noteText(message.text), 'event-note muted')]];
     if (message.state === 'thinking') {
+      if (suspended) {
+        items.push([message.createdAt + 1, node('p', secretaryReadUnavailable ? '状态待更新'
+          : message.id === firstPending?.id ? '等待核对上一轮' : '已收到 · 暂在排队', 'reply secretary-queue-note')]);
+        return items;
+      }
       const typing = node('p', undefined, 'reply typing');
-      typing.append(node('i'), node('i'), node('i'), node('span', snapshot.secretaryChat?.waiting
-        ?? (message.origin === 'department' ? '秘书在看部门交上来的事…' : '秘书正在想…')));
+      typing.append(node('i'), node('i'), node('i'), node('span', message.origin === 'department' ? '秘书在看部门交上来的事…' : '秘书正在想…'));
       items.push([message.createdAt + 1, typing]);
       return items;
     }
@@ -1963,8 +1996,18 @@ byId('article-text').addEventListener('mouseup', () => {
 document.addEventListener('mousedown', event => { if (event.target !== byId('article-quote')) byId('article-quote').hidden = true; });
 window.addEventListener('scroll', () => { byId('article-quote').hidden = true; }, { passive: true });
 
+function renderSecretaryRecovery() {
+  const waiting = snapshot.secretaryChat?.waiting;
+  const pending = (snapshot.secretaryChat?.messages ?? []).some(message => message.state === 'thinking');
+  byId('secretary-recovery').hidden = !(secretaryReadUnavailable || (waiting && pending));
+  setStatusText(byId('secretary-recovery-title'), secretaryReadUnavailable ? '暂时读不到秘书状态' : '秘书队列在等待');
+  setStatusText(byId('secretary-recovery-detail'), secretaryReadUnavailable
+    ? '下面保留的是上次读到的记录。先刷新确认，不用把原消息再发一遍。'
+    : waiting ?? '');
+}
+
 let chatPoll;
-function pollSecretary() {
+function pollSecretary(delay = 2000) {
   if (chatPoll || !(snapshot.secretaryChat?.messages ?? []).some(message => message.state === 'thinking')) return;
   const session = generation;
   chatPoll = setTimeout(async () => {
@@ -1973,12 +2016,23 @@ function pollSecretary() {
       const result = await request('/v1/secretary/messages');
       if (session !== generation) return;
       snapshot.secretaryChat = result;
+      secretaryReadUnavailable = false;
       // A finished turn may have changed projects, ideas, work or memory through the secretary's tools.
       if (result.messages.some(message => message.state === 'thinking')) render();
       else await refresh();
-    } catch { /* the next full refresh retries */ }
-  }, 2000);
+    } catch {
+      if (session !== generation) return;
+      const wasUnavailable = secretaryReadUnavailable;
+      secretaryReadUnavailable = true;
+      if (!wasUnavailable && selectRoute().page === 'secretary') {
+        // Reserve the next check before rendering, so rendering cannot replace it with the fast poll.
+        pollSecretary(5000);
+        render();
+      } else pollSecretary(5000);
+    }
+  }, delay);
 }
+byId('secretary-check-status').onclick = () => refresh();
 
 function renderSecretary(active) {
   const inbox = snapshot.inbox;
@@ -1988,6 +2042,7 @@ function renderSecretary(active) {
   for (const cache of [relayNodes, relayOpen]) for (const key of cache.keys()) if (!shownIds.has(key.slice(0, key.lastIndexOf(':') + 1))) cache.delete(key);
   for (const key of relayPlayed) if (!shownIds.has(key.slice(0, key.lastIndexOf(':') + 1))) relayPlayed.delete(key);
   relayLatest = (snapshot.secretaryChat?.messages ?? []).filter(message => message.actions?.some(relayOf)).at(-1)?.id ?? null;
+  renderSecretaryRecovery();
   const timeline = [...secretaryTimeline(), ...secretaryChat()];
   pollSecretary();
   const receipts = latestBy([...(snapshot.messages?.messages ?? []), ...(inbox?.pendingOwnerMessages ?? [])], item => item.messageId);
@@ -3976,7 +4031,7 @@ bindForm('secretary-form', async (form, session) => {
   renderComposerImages();
   fitComposer();
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { messages: result.messages };
+  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
   render();
 });
 
@@ -3994,7 +4049,7 @@ bindForm('article-form', async (form, session) => {
   byId('article-say').value = '';
   articleQuote = '';
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { messages: result.messages };
+  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
   render();
 });
 
@@ -4007,7 +4062,7 @@ bindForm('topics-talk', async (form, session) => {
   if (session !== generation) return;
   byId('topics-say').value = '';
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { messages: result.messages };
+  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
   notice('已交给秘书。');
   render();
   pollSecretary();
@@ -4024,7 +4079,7 @@ bindForm('project-talk', async (form, session) => {
   if (session !== generation) return;
   byId('project-say').value = '';
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { messages: result.messages };
+  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
   render();
 });
 
@@ -4040,7 +4095,7 @@ bindForm('ticket-talk', async (form, session) => {
   if (session !== generation) return;
   byId('ticket-say').value = '';
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { messages: result.messages };
+  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
   ticketDetails.delete(key);
   render();
 });
@@ -4057,7 +4112,7 @@ bindForm('lab-talk', async (form, session) => {
   if (session !== generation) return;
   byId('lab-say').value = '';
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { messages: result.messages };
+  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
   render();
 });
 
@@ -4393,6 +4448,7 @@ byId('approval').addEventListener('close', async event => {
 byId('disconnect').onclick = () => {
   generation++;
   token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; failed = false;
+  runtimeStatusUnavailable = false; secretaryReadUnavailable = false;
   articleLifecycle = null; articleCache.clear(); articleShown = null; articleQuote = '';
   workspaceFormSnapshot=undefined;
   teamProfileId = undefined; teamRenderKey = undefined; teamRosterKey = undefined;
