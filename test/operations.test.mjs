@@ -2709,7 +2709,7 @@ test('image-rejected writing keeps output for checked recovery and never rewrite
 
 for (const phase of ['write', 'review']) {
   test(`restart records the exact checkpointed DSH image rejection before a ${phase} retry`, async t => {
-    let writes = 0, reviews = 0, evidence, terminalReadable = false, terminalWithoutResult = false;
+    let writes = 0, reviews = 0, evidence, terminalReadable = false, terminalWithoutResult = false, completed = false;
     const checkpoint = { afterSeq: 20, promptDigest: 'a'.repeat(64) };
     const run = await setup(t, { workspaceRegistry: true, writer: { kind: 'dsh', bin: '/fixture/dsh' },
       reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
@@ -2718,6 +2718,7 @@ for (const phase of ['write', 'review']) {
         assert.equal(id, phase === 'write' ? 'cold-writer' : 'cold-reviewer');
         assert.deepEqual(saved, checkpoint);
         if (terminalWithoutResult) return { state:'idle' };
+        if (completed) return { state: 'completed', text: '已有的审稿意见' };
         if (!terminalReadable) return undefined;
         evidence = true;
         return { state: 'failed', reason: 'image_unscreenable' };
@@ -2753,8 +2754,17 @@ for (const phase of ['write', 'review']) {
     terminalWithoutResult = true;
     run.clock.value += 60_000;
     assert.equal(await restored.checkUnknownDrafts(), false, 'a generic terminal frame alone must not replay the action');
+    assert.match((await restored.retryDraftAfterCheck(draftId, true)).why, /上一轮已结束/);
     assert.deepEqual([writes,reviews], [1,1]);
     terminalWithoutResult = false;
+    if (phase === 'review') {
+      completed = true;
+      run.clock.value += 60_000;
+      assert.equal(await restored.checkUnknownDrafts(), false, 'do not rerun a completed review without first adopting its exact result');
+      assert.equal(await restored.writeChosenDrafts(), false);
+      assert.deepEqual([writes,reviews], [1,1]);
+      completed = false;
+    }
     terminalReadable = true;
     run.clock.value += 60_000;
     assert.equal(await restored.checkUnknownDrafts(), true);
