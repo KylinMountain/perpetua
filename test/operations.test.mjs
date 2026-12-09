@@ -2797,8 +2797,11 @@ test('a late exact DSH review is recorded after the local wait failed, without a
     const stop = run.config.workspaces.reconcileSession(existing.sessionRef,{operationId:op,processStopped:true,evidence:'The local wait only concluded that the original process stopped.'});
     assert.equal(stop.status,'recorded');
     if (changed) await writeFile(join(run.operations.overview().drafts[0].directory,'final.md'),'# A later draft');
+    db.prepare("UPDATE operations_drafts SET state='failed',detail='image_unscreenable' WHERE directive_id=?").run(draftId);
     assert.equal(await run.operations.checkUnknownDrafts(),!changed);
     assert.equal(getReview().state,changed?'unknown':'passed');
+    assert.equal(await run.operations.checkUnknownDrafts(),!changed,'repair only the same verified draft');
+    assert.equal(db.prepare('SELECT state FROM operations_drafts WHERE directive_id=?').get(draftId).state,changed?'failed':'written');
     if (!changed) assert.equal(JSON.parse(getReview().result_json).report,finishedReport);
     assert.equal(getReview().review_id,prior);
     assert.equal(await run.operations.checkUnknownDrafts(),false);

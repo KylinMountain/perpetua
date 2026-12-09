@@ -757,6 +757,41 @@ export class Operations {
     return false;
   }
 
+  /** A recovered independent report certifies the preserved article, not the failed writer execution.
+   * Reopen that manuscript for an owner revision without calling either agent or touching publication. */
+  private async reopenVerifiedEditorialDraft(signal?: AbortSignal) {
+    const rows = this.db.prepare(`SELECT d.directive_id,r.review_id,r.package_digest,r.snapshot_json,r.result_json FROM operations_drafts d
+      JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
+      JOIN content_reviews r ON r.owner_id=d.owner_id AND r.draft_id=d.directive_id
+      WHERE d.owner_id=? AND d.state='failed' AND d.detail='image_unscreenable'
+      AND j.stage='review' AND j.state='complete' AND j.reason='late_review_recovered'
+      AND r.state='passed' AND r.rowid=(SELECT prior.rowid FROM content_reviews prior WHERE prior.owner_id=r.owner_id
+        AND prior.draft_id=r.draft_id ORDER BY prior.created_at DESC,prior.rowid DESC LIMIT 1)`).all(this.ownerId);
+    for (const row of rows) {
+      if (signal?.aborted) return false;
+      const id = String(row.directive_id), job = this.job(id);
+      if (!job || !this.draftEligible(job) || this.isPublicDraft(id) || !await this.currentSource(id)) continue;
+      const frozen = JSON.parse(String(row.snapshot_json)) as FrozenContent;
+      if (frozen.version !== 2 || frozen.packageDigest !== row.package_digest
+        || frozen.markdown.absolutePath !== join(job.directory, 'final.md')
+        || !parseContentReview(String(row.result_json),frozen)
+        || (await verifyFrozenContent(frozen)).length) continue;
+      const changed = this.governance.departmentTransaction(() => {
+        const current = this.job(id);
+        if (!current || !this.draftEligible(current) || this.isPublicDraft(id) || this.activeDrafts.has(id)
+            || current.directory !== job.directory || current.revision !== job.revision
+            || current.stage !== 'review' || current.state !== 'complete' || current.reason !== 'late_review_recovered') return false;
+        const latest = this.db.prepare("SELECT review_id,state FROM content_reviews WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1").get(this.ownerId,id);
+        if (latest?.review_id !== row.review_id || latest.state !== 'passed') return false;
+        const result = this.db.prepare("UPDATE operations_drafts SET state='written',detail=?,finished_at=? WHERE owner_id=? AND directive_id=? AND state='failed' AND detail='image_unscreenable'")
+          .run(frozen.title,this.now(),this.ownerId,id);
+        return result.changes === 1;
+      });
+      if (changed) return true;
+    }
+    return false;
+  }
+
   private draftChecks = new Map<string, { at: number; running: boolean; checkingDsh: boolean }>();
   /** Drafts whose last turn's end was missed (a restart while it ran, or a call that gave up waiting): once a minute
    * the department checks whether that turn stopped, and when it has, picks the draft back up from what was written,
@@ -764,7 +799,7 @@ export class Operations {
   async checkUnknownDrafts(signal?: AbortSignal): Promise<boolean> {
     const registry = this.config.workspaces;
     if (!registry) return false;
-    if (await this.recoverLateEditorialReceipt(signal)) return true;
+    if (await this.recoverLateEditorialReceipt(signal) || await this.reopenVerifiedEditorialDraft(signal)) return true;
     const drafts = new Set(this.db.prepare(`SELECT d.directive_id AS id FROM operations_drafts d
       LEFT JOIN operations_draft_jobs j ON j.owner_id=d.owner_id AND j.draft_id=d.directive_id
       LEFT JOIN operations_draft_assignments a ON a.owner_id=d.owner_id AND a.draft_id=d.directive_id
