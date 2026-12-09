@@ -2224,11 +2224,21 @@ export class SecretaryAgent {
           .get(this.ownerId,lastId,first.origin) as {rowid:number;id:string}|undefined;
         if (!tail || tail.rowid<=first.rowid || this.messageScopeKey(tail.id)!==scope) {
           // The started batch cannot be rebuilt exactly. Do not rerun it, and do not leave the head
-          // waiting forever. Only the head is proven here: do not infer membership from a bad tail.
-          this.db.prepare(`UPDATE secretary_messages SET state='failed',reply=?,answered_at=?
-            WHERE owner_id=? AND id=? AND origin=? AND state='thinking'`)
-            .run('这一轮之前已经开始处理，但原来的消息批次无法完整还原。为避免重复操作没有重跑，请在原会话核对后再交代。',
-              this.now(),this.ownerId,first.id,first.origin);
+          // waiting forever. A missing, earlier or other-channel tail proves only the head: a batch never
+          // mixed channels. A same-channel tail whose scope key changed (a legacy row that later got its
+          // source binding) still bounds that turn's members, so close them too rather than answer them
+          // again under new tool identities.
+          const reply='这一轮之前已经开始处理，但原来的消息批次无法完整还原。为避免重复操作没有重跑，请在原会话核对后再交代。';
+          const close=this.db.prepare(`UPDATE secretary_messages SET state='failed',reply=?,answered_at=?
+            WHERE owner_id=? AND id=? AND origin=? AND state='thinking'`);
+          const channel=(key:string)=>key.startsWith('legacy-') ? key.slice('legacy-'.length) : String(JSON.parse(key).channel);
+          const sameChannel=tail && tail.rowid>first.rowid && channel(this.messageScopeKey(tail.id))===channel(scope);
+          const members=tail && sameChannel ? (this.db.prepare(`SELECT id FROM secretary_messages m
+            WHERE owner_id=? AND origin=? AND state='thinking' AND rowid BETWEEN ? AND ?
+            AND NOT EXISTS(SELECT 1 FROM pika_explicit_work q WHERE q.owner_id=m.owner_id AND q.message_id=m.id) ORDER BY rowid`)
+            .all(this.ownerId,first.origin,first.rowid,tail.rowid) as {id:string}[])
+            .filter(item=>[scope,this.messageScopeKey(tail.id)].includes(this.messageScopeKey(item.id))) : [first];
+          for (const item of members) close.run(reply,this.now(),this.ownerId,item.id,first.origin);
           return true;
         }
         batch = (this.db.prepare(`SELECT rowid,id,text,origin,presented FROM secretary_messages

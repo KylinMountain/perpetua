@@ -710,3 +710,28 @@ test('a damaged legacy batch fails only its proven head and preserves other scop
   assert.equal(await secretary.answerNext(),true);
   assert.equal(state('independent-web'),'answered');
 });
+
+test('a same-channel legacy batch whose tail later got its source binding closes the whole original range',async t=>{
+  const {secretary,storage,calls,clock}=await setup(t);
+  secretary.say('Warm up.','warm-up');assert.equal(await secretary.answerNext(),true);
+  const sessionRef=storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref;
+  // Pre-upgrade Feishu rows had no source binding; the turn for head..tail had already started.
+  const legacy=storage.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state) VALUES ('owner',?,?,?,'thinking')");
+  for (const [id,text] of [['feishu-legacy-head','记个想法：A'],['feishu-legacy-middle','记个想法：B'],['feishu-legacy-tail','就这些']])
+    legacy.run(id,clock.value,text);
+  storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
+    VALUES('owner','secretary-message:feishu-legacy-head..feishu-legacy-tail',?,'fixture','{}','finished',?)`).run(sessionRef,clock.value+1);
+  // A staged redelivery after the upgrade binds only the tail, so its scope key no longer equals the head's.
+  storage.db.prepare(`INSERT INTO pika_message_sources VALUES ('owner','feishu','qa-account','qa-binding','owner-dm','legacy-tail',
+    'feishu-legacy-tail','fixture',?)`).run(clock.value+2);
+  secretary.say('A later Web request.','later-web');
+  const prior=calls.length;
+  assert.equal(await secretary.answerNext(),true);
+  const state=id=>storage.db.prepare('SELECT state FROM secretary_messages WHERE id=?').get(id).state;
+  assert.equal(calls.length,prior,'the original turn must not be rerun');
+  assert.deepEqual(['feishu-legacy-head','feishu-legacy-middle','feishu-legacy-tail'].map(state),['failed','failed','failed']);
+  assert.equal(state('later-web'),'thinking');
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(state('later-web'),'answered');
+  assert.equal(calls.length,prior+1,'only the unrelated later message gets a new turn');
+});

@@ -733,3 +733,29 @@ test('a new DSH ticket waits for DSH Desktop before falling back to a Perpetua w
   assert.equal(JSON.parse(saved.goal).ticketWorkspace,true,'after the wait it runs in a Perpetua worktree');
   assert.equal(seen.length,1);
 });
+
+test('a ticket closed mid-run and reopened adopts its next attempt instead of treating it as the revoked one', async t => {
+  const { state, delivery, input, row } = await fixture(t);
+  let ready;
+  const started = new Promise(resolve => { ready = resolve; });
+  state.run = async (_workspace, { turn, signal }) => {
+    native(turn, 'native-closed-mid-run');
+    ready();
+    return new Promise((_resolve, reject) => signal.addEventListener('abort', () => {
+      reject(Object.assign(new Error('fixture worker exited'), {processExited:true}));
+    }, {once:true}));
+  };
+  const work = await delivery.dispatch(input);
+  const running = delivery.next();
+  await started;
+  assert.equal(delivery.close({reportId:work.reportId}), true);
+  assert.equal(await running, true);
+  assert.notEqual(executionAttempt(state.storage.db, 'owner', 'engineering:' + work.reportId + ':1').revoked_at, null);
+  assert.deepEqual([row(work.reportId).state,row(work.reportId).exit_confirmed], ['done',1]);
+  state.run = async (_workspace, { turn }) => { native(turn, 'native-closed-mid-run'); return 'Reopened work is finished.\n状态：in_review'; };
+  assert.ok(delivery.revise({reportId:work.reportId,note:'还有一处要改'}));
+  assert.equal(await delivery.next(), true);
+  assert.equal(row(work.reportId).attempt_count, 2);
+  assert.equal(row(work.reportId).state, 'in_review', String(row(work.reportId).detail));
+  assert.equal(executionAttempt(state.storage.db, 'owner', 'engineering:' + work.reportId + ':2').revoked_at, null);
+});
