@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { labBriefSettlementLookup } from '../business/lab/index.js';
 import type { DepartmentReport, ProjectDirective, ProjectScope } from './domain.js';
 import { attentionCount, formatter, isQuiet, localTime } from './owner-attention.js';
 import type { AttentionPolicy } from './owner-attention.js';
@@ -205,14 +206,23 @@ export function produceSecretaryBriefs(db: DatabaseSync, now: number): boolean {
           WHEN json_extract(r.body,'$.kind')='risk' THEN 1 WHEN json_extract(r.body,'$.kind')='blocked' THEN 2
           WHEN json_extract(r.body,'$.kind')='stalled' THEN 3 ELSE 4 END,r.sequence`)
         .all(ownerId, kind, now) as unknown as ReportRow[];
-      let decisions = 0;
+      let decisions = 0, regularReports = 0;
+      const settledAt = labBriefSettlementLookup(db, ownerId);
       const selected: ReportRow[] = [];
       for (const report of rows) {
         const received = localTime(format, report.received_at);
         if (received.day === local.day && received.minute > minute) continue;
-        if (reportBody(report).decision && !report.replied && ++decisions > schedule.policy.max_decisions) continue;
+        const body = reportBody(report);
+        if (body.decision && !report.replied && ++decisions > schedule.policy.max_decisions) continue;
+        const at = settledAt(body);
+        // Today's settled Lab runs don't consume the general allotment. Keep all of a run's
+        // eligible reports together so the renderer can fold and deliver them once.
+        const settled = at === null ? null : localTime(format, at);
+        if (settled?.day !== local.day || settled.minute > minute) {
+          if (regularReports >= 50) continue;
+          regularReports++;
+        }
         selected.push(report);
-        if (selected.length === 50) break;
       }
       if (!selected.length) continue;
       addReportDelivery(db, ownerId, kind, local.day, selected, now);

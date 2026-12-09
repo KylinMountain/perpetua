@@ -4,6 +4,7 @@ import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { labBriefLines } from '../business/lab/index.js';
 import type { SecretaryImage } from './secretary-agent.js';
 import { FeishuState, type FeishuAttachments, type InboundRow } from './im-feishu-state.js';
 import { formatter, isQuiet, localTime } from './owner-attention.js';
@@ -730,15 +731,20 @@ ${report.summary.slice(0,800)}
       const entry=secretaryFeed(this.db,this.ownerId,sequence-1,1,now).entries.find(row=>row.sequence===sequence);
       if (!entry || !('reports' in entry) || !entry.reports.length) continue;
       const title=entry.kind==='morning' ? '秘书早报' : '秘书日报';
-      const decisions=entry.reports.filter(report=>report.decision && report.state==='open').length;
-      const count=`${entry.reports.length} 件事${decisions ? `，${decisions} 件要你定` : ''}。`;
-      const summaries=entry.reports.slice(0,8).map(report=>{
+      const lines=labBriefLines(this.db,this.ownerId,entry.reports);
+      const decisions=entry.reports.filter(report=>report.decision && report.state==='open').length
+        + lines.filter(line=>line.needsDecision).length;
+      const count=`${lines.length} 条汇报${decisions ? `，${decisions} 件要你定` : ''}。`;
+      // Keep the regular preview short without hiding today's research and test outcomes.
+      const summaries=lines.filter((report,index)=>index<8 || report.lab).map(report=>{
         let summary=report.summary.replace(/\s+/g,' ').trim();
         for (const image of markdownImages(summary).reverse())
           summary=summary.slice(0,image.start)+(image.alt || '图片见工作台')+summary.slice(image.end);
         return '- '+summary.slice(0,240);
       });
-      return { text:[title,count,...summaries,'到工作台收件箱查看。'].join('\n'),kind:'brief',factId:String(sequence) };
+      const remaining=lines.length-summaries.length;
+      const footer=remaining>0 ? `另有 ${remaining} 条见工作台收件箱。` : '到工作台收件箱查看。';
+      return { text:[title,count,...summaries,footer].join('\n'),kind:'brief',factId:String(sequence) };
     }
   }
 }
