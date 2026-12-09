@@ -12,6 +12,7 @@ import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
 import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
 import { ContentSessionBlocked } from '../dist/core/content-session.js';
+import { DshImageInputRejected } from '../dist/core/dsh-desktop.js';
 import { acquireDepartmentQuota, callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
@@ -70,7 +71,7 @@ async function setup(t, options = {}) {
     workspaces: options.workspaceRegistry ? new WorkspaceRegistry(storage.db, 'owner', { dataDirectory: join(root, 'data'), now }) : undefined,
     runAgent: options.runAgent ?? (async (_agent, prompt) => { prompts.push(prompt); return topics(promptRefs(prompt)); }),
     runPublish: options.runPublish,
-    dshTurnRunning: options.dshTurnRunning, dshStop: options.dshStop,
+    dshTurnRunning: options.dshTurnRunning, dshStop: options.dshStop, observeDshTurn: options.observeDshTurn,
     runReviewer: options.runReviewer ?? (async (_agent, prompt) => { reviews.push(reviewPackage(prompt)); return reviewResult(reviewPackage(prompt)); }),
     runWriter: async (writer, directory, prompt, signal, record, turn) => {
       if (options.sources !== false) {
@@ -2658,3 +2659,94 @@ test('cancelled draft lifecycle is available by ID outside the summary and befor
   assert.equal((await read(draftId+'/article')).status,404);
   assert.equal((await read('not-a-draft/lifecycle')).status,404);
 });
+
+test('image-rejected writing keeps output for checked recovery and never rewrites automatically', async t => {
+  for (const hasLayout of [true,false]) await t.test(hasLayout?'complete files':'partial files', async t => {
+    let writes=0;
+    const run=await setup(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
+      runWriter:async(agent,directory,prompt,_signal,_record,turn)=>{
+      writes++;
+      nativeReceipt(agent,turn,'permanent-image-writer');
+      assert.match(prompt,/原始配图有需要时可以逐张看/);
+      assert.match(prompt,/长图预览只保存到 shots\/，不要作为图片读回会话/);
+      await writeFile(join(directory,'final.md'),'# 已落盘\n\n这部分必须原样保留。');
+      if(hasLayout)await writeFile(join(directory,'final.wx.html'),'<p>排版已就绪</p>');
+      throw new DshImageInputRejected();
+    }});
+    assert.equal(run.command('ActivateCharter',{purpose:'Preserve retained editorial output',reportIntervalMs:60000}).verdict,'allow');
+    assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const result=run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+    assert.equal(result.status,'accepted');
+    assert.equal(await run.operations.writeChosenDrafts(),true);
+    assert.equal(writes,1);
+    const draft=run.operations.overview().drafts[0];
+    assert.equal(draft.state,'failed');
+    const job=run.operations.overview().jobs[0];
+    assert.deepEqual([job.stage,job.state],['write','blocked']);
+    assert.match(job.reason,/图片输入被拒，本轮已结束/);
+    assert.equal(await run.operations.checkUnknownDrafts(),false,'a proved terminal failure is not treated as an unknown process');
+    assert.equal(run.operations.retryDraft(result.draftId),false,'no unchecked retry for permanent input error');
+    assert.equal(run.operations.retryDraft(result.draftId,true),hasLayout);
+    assert.equal(writes,1);
+    assert.equal(await readFile(join(draft.directory,'final.md'),'utf8'),'# 已落盘\n\n这部分必须原样保留。');
+    assert.equal(run.operations.overview().jobs[0].stage,hasLayout?'review':'write');
+  });
+});
+
+for (const phase of ['write', 'review']) {
+  test(`restart records the exact checkpointed DSH image rejection before a ${phase} retry`, async t => {
+    let writes = 0, reviews = 0, evidence, terminalReadable = false;
+    const checkpoint = { afterSeq: 20, promptDigest: 'a'.repeat(64) };
+    const run = await setup(t, { workspaceRegistry: true, writer: { kind: 'dsh', bin: '/fixture/dsh' },
+      reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
+      dshTurnRunning: async () => { throw new Error('checkpointed turn must not be treated as generic idle'); },
+      observeDshTurn: async (id, saved) => {
+        assert.equal(id, phase === 'write' ? 'cold-writer' : 'cold-reviewer');
+        assert.deepEqual(saved, checkpoint);
+        if (!terminalReadable) return undefined;
+        evidence = true;
+        return { state: 'failed', reason: 'image_unscreenable' };
+      },
+      runWriter: async (agent, directory, _prompt, _signal, _record, turn) => {
+        writes++; nativeReceipt(agent, turn, 'cold-writer');
+        turn.onDshTurn(checkpoint);
+        await writeFile(join(directory, 'final.md'), '# Retained local draft');
+        return '{"title":"Retained local draft"}';
+      },
+      runReviewer: async (agent, prompt, _signal, _record, turn) => {
+        reviews++; nativeReceipt(agent, turn, 'cold-reviewer');
+        turn.onDshTurn(checkpoint);
+        return reviewResult(reviewPackage(prompt));
+      },
+    });
+    assert.equal(run.command('ActivateCharter',{purpose:'Preserve restart evidence',reportIntervalMs:60000}).verdict,'allow');
+    assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const { draftId } = run.operations.startDraftFromLinks({ projectId: 'wechat', urls: ['https://example.com/source'] });
+    await run.operations.writeChosenDrafts();
+    const directory = run.operations.overview().drafts[0].directory;
+    const prefix = phase === 'write' ? 'operations-writer:%' : 'operations-review:%';
+    run.storage.db.prepare("UPDATE workspace_session_uses SET state='launching',finished_at=NULL,receipt=NULL WHERE operation_id LIKE ?").run(prefix);
+    run.storage.db.prepare("UPDATE operations_draft_jobs SET stage=?,state='running'").run(phase);
+    if (phase === 'write') run.storage.db.prepare("UPDATE operations_drafts SET state='writing'").run();
+    else run.storage.db.prepare("UPDATE content_reviews SET state='running'").run();
+    run.config.workspaces.recoverLaunching();
+    const restored = new Operations(run.storage.db, run.kernel, 'owner', run.config);
+    assert.equal(await restored.checkUnknownDrafts(), false, 'no exact end: keep the existing draft and do not retry');
+    assert.equal((await restored.retryDraftAfterCheck(draftId,true)).ok, false, 'manual stop alone cannot supply the exact result');
+    assert.equal(await restored.writeChosenDrafts(), false);
+    assert.deepEqual([writes,reviews], [1,1]);
+    terminalReadable = true;
+    run.clock.value += 60_000;
+    assert.equal(await restored.checkUnknownDrafts(), true);
+    assert.equal(evidence, true);
+    const ctx = run.config.workspaces.sessions({ taskRef: 'draft:'+draftId }).find(s => s.nativeSessionId === (phase === 'write' ? 'cold-writer' : 'cold-reviewer'));
+    assert.equal(ctx.state, 'unavailable');
+    assert.equal(ctx.uses[0].receipt.reason, 'image_unscreenable');
+    assert.equal(restored.overview().drafts[0].directory, directory);
+    assert.equal(restored.overview().jobs[0].state, 'blocked');
+    assert.match(restored.overview().jobs[0].reason, /图片输入被拒/);
+    assert.equal(await restored.writeChosenDrafts(), false);
+    assert.deepEqual([writes,reviews], [1,1]);
+    assert.equal(await readFile(join(directory, 'final.md'), 'utf8'), '# Retained local draft');
+  });
+}

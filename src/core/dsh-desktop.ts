@@ -22,17 +22,32 @@ const waitPollMs = 25_000;
 export type DshWorktree = { path: string; branch: string; baseCommit: string; repositoryRoot: string };
 export type PromptImage = { readonly mime: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; readonly data: Uint8Array };
 type PromptText = { readonly text: string; readonly sessionId: string };
-// The turn finished (the session went idle) without a reply that can be shown. Unlike a poll deadline or an
-// input request, its end is known.
+// The submitted turn has its own end frame but no reply that can be shown.
 type PromptNoReply = { readonly noReply: true; readonly sessionId: string };
 export type DshTurnCheckpoint = { afterSeq: number; promptDigest: string };
-export type DshTurnObservation = { state: 'running' | 'idle' } | { state: 'completed'; text: string };
+export type DshTurnObservation = { state: 'running' | 'idle' } | { state: 'completed'; text: string }
+  | { state: 'failed'; reason: 'image_unscreenable' };
 
-// A DSH session event frame as session/wait returns it (newest first); only assistant text is read.
+export class DshImageInputRejected extends Error {
+  readonly code = 'image_unscreenable';
+  // We only surface this after a refused submission or a journaled end for this turn.
+  readonly processExited = true;
+  constructor() { super('DSH image input rejected (image_unscreenable)'); this.name = 'DshImageInputRejected'; }
+}
+
+// The desktop returns newest-first event frames; history messages are not trusted as failure statuses.
+type WaitEvent = {
+  readonly type?: string;
+  readonly kind?: string;
+  readonly data?: {
+    readonly message?: { readonly role?: string; readonly content?: readonly { readonly type?: string; readonly text?: unknown }[] };
+    readonly reason?: unknown;
+    readonly stream?: readonly { readonly chunk?: { readonly reason?: unknown } }[];
+  };
+};
 type WaitValue = {
   readonly reason: 'idle' | 'input-required' | 'timeout';
-  readonly output: { readonly records: readonly { readonly event?: { readonly data?: { readonly message?: {
-    readonly role?: string; readonly content?: readonly { readonly type?: string; readonly text?: unknown }[] } } } }[] };
+  readonly output: { readonly records: readonly { readonly event?: WaitEvent }[] };
 };
 
 export type DshDesktop = {
@@ -125,7 +140,34 @@ async function unary(port: number, secret: Buffer, endpoint: string, args: objec
   return envelope.result.value;
 }
 
-function finalReply(records: WaitValue['output']['records']): { text: string } | 'none' | 'reasoning_echo' | 'interrupted' {
+type FinalReply = { text: string } | 'image_unscreenable' | 'none' | 'reasoning_echo' | 'interrupted';
+const isTurnEnd = (record: WaitValue['output']['records'][number]) =>
+  (record.event?.type ?? record.event?.kind) === 'turn/end';
+const imageRejectionCode = (value: unknown) => typeof value === 'string' && /\bimage_unscreenable\b/i.test(value);
+function imageFailure(reason: unknown): boolean {
+  if (!reason || typeof reason !== 'object') return false;
+  const record = reason as { error?: unknown; failure?: unknown };
+  return [record.error, record.failure].some(error => {
+    if (typeof error === 'string') return imageRejectionCode(error);
+    if (!error || typeof error !== 'object') return false;
+    const { code, message } = error as { code?: unknown; message?: unknown };
+    return imageRejectionCode(code) || imageRejectionCode(message);
+  });
+}
+
+function finalReply(records: WaitValue['output']['records']): FinalReply {
+  const kind = (event: WaitEvent | undefined) => event?.type ?? event?.kind;
+  const end = records.find(isTurnEnd)?.event;
+  const terminal = end?.data?.reason;
+  if (imageFailure(terminal)) return 'image_unscreenable';
+  // An explicit terminal result wins. Some builds omit the error details from their terminal
+  // frame, while the latest attempt of the same turn still has the provider rejection.
+  const result = terminal && typeof terminal === 'object'
+    ? terminal as { kind?: string; error?: unknown; failure?: unknown } : undefined;
+  if (!end || (!result?.error && !result?.failure && result?.kind !== 'completed')) {
+    const attempt = records.find(({ event }) => kind(event) === 'assistant/attempt')?.event;
+    if (Array.isArray(attempt?.data?.stream) && attempt.data.stream.some(part => imageFailure(part?.chunk?.reason))) return 'image_unscreenable';
+  }
   // Records arrive newest first; the last assistant message of the turn is the first assistant record here.
   const message = records.find(record => record.event?.data?.message?.role === 'assistant')?.event?.data?.message;
   // A turn that stopped right after asking for a tool never got to answer: the model call failed, typically because
@@ -152,8 +194,11 @@ function replyForTurn(records: WaitValue['output']['records'], turn: DshTurnChec
   ) === turn.promptDigest);
   if (own < 0) return;
   const newerUser = messages.slice(0, own).findLastIndex(message => message?.role === 'user');
-  const reply = finalReply(records.slice(newerUser + 1, own));
-  return typeof reply === 'object' ? reply.text : undefined;
+  const ownRecords = records.slice(newerUser + 1, own);
+  // A user message proves admission, not completion. The journal may be truncated even if
+  // the whole session is now idle. Never borrow the next user's end or trust a partial reply.
+  if (!ownRecords.some(isTurnEnd)) return;
+  return { reply: finalReply(ownRecords), superseded: newerUser >= 0 };
 }
 
 const replyAgain = '你上一条只写了自己的思考过程，他看不到也看不懂。不要再写思考，需要查的先查完，然后直接写要对他说的话。';
@@ -227,58 +272,83 @@ export async function connectDshDesktop(
       if (!checkpoint) return { state: 'idle' };
       const wait = await call('session/wait', { sessionId, timeoutMs: 1000, afterSeq: checkpoint.afterSeq }) as WaitValue;
       if (wait.reason !== 'idle') return undefined;
-      const text = replyForTurn(wait.output.records, checkpoint);
-      return text ? { state: 'completed', text } : { state: 'idle' };
+      const matched = replyForTurn(wait.output.records, checkpoint);
+      if (!matched) return undefined;
+      const reply = matched.reply;
+      if (reply === 'image_unscreenable') return { state: 'failed', reason: reply };
+      return typeof reply === 'object' ? { state: 'completed', text: reply.text } : { state: 'idle' };
     },
     async prompt(sessionId, text, signal, images = [], rememberTurn) {
-      const submit = async (content: string, attached: readonly PromptImage[] = []) => {
-        const before = await call('session/state', { sessionId }, signal).catch(error => { throw refusedTurnEnded(error); }) as { cursor: number };
+      const readState = async () => (await call('session/state', { sessionId }, signal)
+        .catch(error => { throw refusedTurnEnded(error); })) as { cursor: number; running?: boolean; queue?: unknown[] | null };
+      const isBusy = (state: Awaited<ReturnType<typeof readState>>) => state.running === true || (state.queue?.length ?? 0) > 0;
+      const submit = async (content: string, attached: readonly PromptImage[] = [], expectedCursor?: number) => {
+        const before = await readState();
+        if (expectedCursor !== undefined && (before.cursor !== expectedCursor || isBusy(before))) return;
         const requestId = randomUUID();
         // A repeated prompt or a later human turn must not pass as this request after a daemon restart.
-        const submitted = rememberTurn ? content + '\n\n[Perpetua 本轮回执标识：' + requestId + ']' : content;
-        if (rememberTurn) {
-          if (!Number.isSafeInteger(before.cursor) || before.cursor < 0) throw new Error('DSH did not provide a valid session cursor');
-          rememberTurn({ afterSeq: before.cursor, promptDigest: promptDigest(submitted) });
-        }
+        const submitted = content + '\n\n[Perpetua 本轮回执标识：' + requestId + ']';
+        if (!Number.isSafeInteger(before.cursor) || before.cursor < 0) throw new Error('DSH did not provide a valid session cursor');
+        const checkpoint = { afterSeq: before.cursor, promptDigest: promptDigest(submitted) };
+        rememberTurn?.(checkpoint);
         await call('session/prompt', { requestId, sessionId, mode: 'queue',
           content: [{ type: 'text', text: submitted },
             ...attached.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal)
-          .catch(error => { throw refusedTurnEnded(error); });
-        return before.cursor;
+          .catch(error => {
+            if (error instanceof DshRejection && imageRejectionCode(error.message)) throw new DshImageInputRejected();
+            throw refusedTurnEnded(error);
+          });
+        return checkpoint;
       };
-      let cursor = await submit(text, images), askedAgain = false, interruptions = 0;
+      let turn = await submit(text, images), askedAgain = false, interruptions = 0;
+      if (!turn) return undefined;
+      const retryFrom = async (previous: DshTurnCheckpoint, content: string, delay: number) => {
+        const baseline = await readState();
+        if (isBusy(baseline) || !Number.isSafeInteger(baseline.cursor) || baseline.cursor < 0) return;
+        // A new turn might already have finished between the previous wait and this snapshot.
+        const confirm = await call('session/wait', { sessionId, timeoutMs: 1000, afterSeq: previous.afterSeq }, signal) as WaitValue;
+        if (confirm.reason !== 'idle' || replyForTurn(confirm.output.records, previous)?.superseded !== false) return;
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        signal?.throwIfAborted();
+        return submit(content, [], baseline.cursor);
+      };
       const deadline = Date.now() + totalMs;
       while (Date.now() < deadline) {
         const wait = await call('session/wait',
-          { sessionId, timeoutMs: Math.min(waitPollMs, Math.max(1000, deadline - Date.now())), afterSeq: cursor },
+          { sessionId, timeoutMs: Math.min(waitPollMs, Math.max(1000, deadline - Date.now())), afterSeq: turn.afterSeq },
           signal) as WaitValue;
-        if (wait.reason === 'idle' && wait.output.records.length > 0) {
-          const reply = finalReply(wait.output.records);
+        if (wait.reason === 'idle') {
+          const own = replyForTurn(wait.output.records, turn);
+          if (!own) return undefined;
+          const { reply, superseded } = own;
+          if (reply === 'image_unscreenable') throw new DshImageInputRejected();
           if (typeof reply === 'object') return { text: reply.text, sessionId };
           // Ask once for the actual answer in the same conversation; a second miss ends the turn without a reply.
-          if (reply === 'reasoning_echo' && !askedAgain) { askedAgain = true; cursor = await submit(replyAgain); continue; }
-          if (reply === 'interrupted' && interruptions < (options.backoffMs ?? interruptedBackoffMs).length
+          if (reply === 'reasoning_echo' && !superseded && !askedAgain) {
+            askedAgain = true;
+            const next = await retryFrom(turn, replyAgain, 0);
+            if (next) { turn = next; continue; }
+          }
+          if (reply === 'interrupted' && !superseded && interruptions < (options.backoffMs ?? interruptedBackoffMs).length
             && Date.now() + (options.backoffMs ?? interruptedBackoffMs)[interruptions] < deadline) {
-            await new Promise(resolve => setTimeout(resolve, (options.backoffMs ?? interruptedBackoffMs)[interruptions++]));
-            signal?.throwIfAborted();
-            cursor = await submit(carryOn);
-            continue;
+            const next = await retryFrom(turn, carryOn, (options.backoffMs ?? interruptedBackoffMs)[interruptions++]!);
+            if (next) { turn = next; continue; }
           }
           return { noReply: true, sessionId };
         }
         if (wait.reason === 'input-required') return undefined;
       }
-      // Out of time. Stop the turn so its end is known and the caller can move on; only a stop DSH cannot
-      // confirm leaves the outcome unknown.
+      // The cancel request is session-wide. Only this submission's terminal frame proves
+      // that its outcome is known; global idleness is not a receipt.
+      let stopped: ReturnType<typeof replyForTurn>;
       try {
         await call('session/cancel', { sessionId });
-        for (let check = 0; check < 20; check++) {
-          const state = await call('session/state', { sessionId }) as { running?: boolean };
-          if (state.running === false) return { noReply: true, sessionId };
-          await new Promise(resolve => setTimeout(resolve, 500));
-        }
+        const wait = await call('session/wait', { sessionId, timeoutMs: 10_000, afterSeq: turn.afterSeq }) as WaitValue;
+        if (wait.reason === 'idle') stopped = replyForTurn(wait.output.records, turn);
       } catch { /* the stop is not confirmed */ }
-      return undefined;
+      if (!stopped) return undefined;
+      if (stopped.reply === 'image_unscreenable') throw new DshImageInputRejected();
+      return typeof stopped.reply === 'object' ? { text: stopped.reply.text, sessionId } : { noReply: true, sessionId };
     },
   };
 }

@@ -9,6 +9,9 @@ import { controlServer } from '../dist/core/control.js';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
 import { Governance } from '../dist/core/governance.js';
+import { Operations } from '../dist/core/operations.js';
+import { DshImageInputRejected } from '../dist/core/dsh-desktop.js';
+import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Storage } from '../dist/core/storage.js';
 
@@ -283,7 +286,8 @@ test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven 
 
 test('a stuck draft is picked back up from what was already written', async t => {
   const retried = [], asked = [];
-  const operations = { retryDraft: (draftId, checked, evidence) => { retried.push([draftId, checked, evidence]); return draftId.startsWith('draft-'); },
+  const operations = { config: {}, retryDraftAfterCheck: Operations.prototype.retryDraftAfterCheck,
+    retryDraft: (draftId, checked, evidence) => { retried.push([draftId, checked, evidence]); return draftId.startsWith('draft-'); },
     draftTurnsStopped: async draftId => { asked.push(draftId); return draftId === 'draft-2' ? { stopped: true }
       : { stopped: false, why: draftId === 'gone' ? '上一轮还在 DSH 里跑，跑完运营部会接着走。' : undefined }; } };
   const { secretary, replies } = await setup(t, { operations });
@@ -1110,3 +1114,40 @@ test('bare approvals sent in a row still name no decision when several wait for 
   assert.notEqual(refused.code, 0);
   assert.match(refused.out, /多项待决定/);
 });
+
+for (const tracked of [true, false]) {
+  test(`an image-rejected ${tracked ? 'tracked' : 'legacy'} secretary turn cannot poison a later text request`, async t => {
+    const storage = await Storage.open(':memory:');
+    t.after(() => storage.close());
+    const base = await mkdtemp(join(tmpdir(), 'perpetua-secretary-image-rejected-'));
+    t.after(() => rm(base, { recursive: true, force: true }));
+    const kernel = new Governance(storage);
+    const workspaces = tracked ? new WorkspaceRegistry(storage.db, 'owner', { dataDirectory: join(base, 'registry') }) : undefined;
+    const seen = [];
+    let serial = 0;
+    const secretary = new SecretaryAgent(storage.db, kernel, 'owner', { workspace: join(base, 'secretary'), workspaces,
+      agent: () => ({ kind: 'dsh', bin: '/fixture/dsh' }),
+      turn: async ({ sessionId, prompt, turn, workspace }) => {
+        const native = sessionId ?? 'desktop-' + ++serial;
+        seen.push({ sessionId, native, prompt });
+        turn?.onNative?.({ backend: 'dsh', cwd: workspace, nativeSessionId: native,
+          capabilities: { persistent:true, historyReadable:false, resumable:true, openable:false } });
+        if (seen.length === 2) throw new DshImageInputRejected();
+        return { sessionId: native, text: seen.length === 1 ? 'the earlier answer stays' : 'a fresh answer' };
+      },
+    });
+    for (const text of ['the first question', 'rejected input', 'the next question']) {
+      secretary.say(text);
+      await secretary.answerNext();
+    }
+    assert.deepEqual(seen.map(turn => turn.sessionId), [null, 'desktop-1', null]);
+    assert.deepEqual(secretary.messages().map(message => message.state), ['answered', 'failed', 'answered']);
+    assert.match(seen[2].prompt, /the earlier answer stays/);
+    if (workspaces) {
+      const old = workspaces.sessions().find(item => item.nativeSessionId === 'desktop-1');
+      assert.equal(old.state, 'unavailable');
+      assert.equal(old.reason, 'image_unscreenable');
+      assert.deepEqual(old.uses.map(use => use.receipt.outcome), ['completed', 'failed']);
+    }
+  });
+}
