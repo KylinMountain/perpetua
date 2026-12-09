@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { zstdCompressSync } from 'node:zlib';
+import { constants, zstdCompressSync } from 'node:zlib';
 import { readDshJournalTurn } from '../dist/core/dsh-journal-receipt.js';
 
 const id = 'session-12345678-1234-1234-abcd-1234567890ab';
@@ -82,6 +82,22 @@ test('the accepted receipt ends at its own terminal record, not at a later torn 
   assert.deepEqual(await f.read(), { state: 'idle' }, 'an earlier assistant frame is not our answer');
   await f.write([start(), user(), note(), end(14)]);
   assert.equal(await f.read(), undefined, 'a sequence gap before the matched end still prevents recovery');
+});
+
+test('bounded Zstandard framing retains multi-block receipts and requires their checksum', async t => {
+  const f = await fixture(t);
+  const largeReply = '一'.repeat(110_000);
+  const compress = data => zstdCompressSync(data, { params: { [constants.ZSTD_c_checksumFlag]: 1 } });
+  const complete = compress(Buffer.from([ { type: 'session', id, version: 4 },
+    start(), user(), note(), reply(13, 3, largeReply), end()
+  ].map(event => JSON.stringify(event) + '\n').join('')));
+  const later = compress(Buffer.from(JSON.stringify(start(15, 4)) + '\n'));
+  await writeFile(f.file, Buffer.concat([complete, later.subarray(0, -2)]));
+  assert.deepEqual(await f.read(), { state: 'completed', text: largeReply });
+  const broken = Buffer.from(complete);
+  broken[broken.length - 1] ^= 1;
+  await writeFile(f.file, broken);
+  assert.equal(await f.read(), undefined, 'the accepted terminal must itself come from a valid compressed frame');
 });
 
 test('typed image refusal supports provider reason variants without borrowing older attempts or unrelated ends', async t => {
