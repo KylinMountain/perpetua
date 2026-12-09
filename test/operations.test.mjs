@@ -3166,12 +3166,16 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
     assert.equal((await restored.retryDraftAfterCheck(draftId,true)).ok, false, 'manual stop alone cannot supply the exact result');
     assert.equal(await restored.writeChosenDrafts(), false);
     assert.deepEqual([writes,reviews], [1,1]);
-    terminalWithoutResult = true;
-    run.clock.value += 60_000;
-    assert.equal(await restored.checkUnknownDrafts(), false, 'a generic terminal frame alone must not replay the action');
-    assert.match((await restored.retryDraftAfterCheck(draftId, true)).why, /上一轮已结束/);
-    assert.deepEqual([writes,reviews], [1,1]);
-    terminalWithoutResult = false;
+    // An ended-but-unaccepted review has its own footprint regression below.
+    // Keep this review pending until the typed terminal evidence is available.
+    if (phase === 'write') {
+      terminalWithoutResult = true;
+      run.clock.value += 60_000;
+      assert.equal(await restored.checkUnknownDrafts(), false, 'a generic terminal frame alone must not replay the action');
+      assert.match((await restored.retryDraftAfterCheck(draftId, true)).why, /上一轮已结束/);
+      assert.deepEqual([writes,reviews], [1,1]);
+      terminalWithoutResult = false;
+    }
     if (phase === 'review') {
       completed = true;
       run.clock.value += 60_000;
@@ -3440,7 +3444,7 @@ test('a changed account on the same host invalidates the captured approval and f
   assert.equal(operations.draftLifecycle(started.draftId).publication.publicArticle,null);
 });
 
-for (const pollB of [true,false]) test('legacy prep preserves a prior review footprint (poll competitor: ' + pollB + ')', async t => {
+for (const terminal of ['completed','idle']) for (const pollB of [true,false]) test('legacy prep preserves a prior review footprint until ' + terminal + ' (poll competitor: ' + pollB + ')', async t => {
   let release,entered, aReply;
   const started = new Promise(res => {entered=res});
   const gate = new Promise(res => {release=res});
@@ -3448,7 +3452,7 @@ for (const pollB of [true,false]) test('legacy prep preserves a prior review foo
   let cert=false;
   const checkpoint={afterSeq:3,promptDigest:'a'.repeat(64)};
   const run = await setup(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
-    observeDshTurn:async native=>cert && native==='fixture-a-review' ? {state:'completed',text:aReply} : undefined,
+    observeDshTurn:async native=>cert && native==='fixture-a-review' ? terminal==='idle' ? {state:'idle'} : {state:'completed',text:aReply} : undefined,
     runWriter:async (agent,dir,prompt,_signal,_record,turn)=>{
       const name=prompt.includes('first-draft')?'A':'B'; calls.push('write '+name);
       nativeReceipt(agent,turn,'fixture-writer-'+name);
@@ -3491,7 +3495,16 @@ for (const pollB of [true,false]) test('legacy prep preserves a prior review foo
   cert=true; run.clock.value+=65_000;
   assert.equal(await operations.checkUnknownDrafts(),true);
   const outcome=storage.db.prepare('SELECT state,result_json FROM content_reviews WHERE review_id=?').get(aReview.review_id);
-  assert.equal(outcome.state,'passed');
+  assert.equal(outcome.state,terminal==='idle'?'unknown':'passed');
+  if (terminal==='idle') {
+    const oldJob=storage.db.prepare('SELECT state,reason FROM operations_draft_jobs WHERE draft_id=?').get(a.draftId);
+    assert.equal(oldJob.state,'blocked');
+    assert.match(oldJob.reason,/没拿到可用的审稿结果/);
+    const oldUse=storage.db.prepare('SELECT state,receipt FROM workspace_session_uses WHERE operation_id=?').get('operations-review:'+aReview.review_id);
+    assert.equal(oldUse.state,'finished');
+    assert.equal(JSON.parse(oldUse.receipt).outcome,'failed');
+    assert.equal(storage.db.prepare('SELECT state FROM execution_attempts WHERE operation_id=?').get('operations-review:'+aReview.review_id).state,'stopped');
+  }
   assert.equal(await operations.writeChosenDrafts(),true);
   assert.deepEqual(calls,['write A','review A','write B','review B'],'same operation settles A, then B proceeds without replaying A');
 });

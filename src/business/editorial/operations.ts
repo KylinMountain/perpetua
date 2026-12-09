@@ -825,12 +825,13 @@ export class Operations {
   /** A known DSH session must be observed idle. The local execution deadline alone does not stop a
    * detached desktop turn; it only tells us when to request a stop. */
   async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string; running?: boolean; checkingDsh?: boolean;
-    terminalFailure?: DshTerminalFailure; dshEnded?: boolean; writerRecovered?: boolean }> {
+    terminalFailure?: DshTerminalFailure; dshEnded?: boolean; writerRecovered?: boolean; reviewExitReconciled?: boolean }> {
     const sessions = (this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? []).filter(session => session.state === 'unknown');
     if (!sessions.length) return { stopped: false };
     let unmatchedExit = false;
     let checkingDsh = false;
     let dshEnded = false;
+    let reviewExitReconciled = false;
     let runningWhy: string | undefined;
     let terminalFailure:DshTerminalFailure|undefined;
     for (const session of sessions) {
@@ -880,6 +881,34 @@ export class Operations {
           && observations.length && observations.every(({ result }) => result?.state === 'idle' || result?.state === 'completed')
           && (this.job(directiveId)?.stage === 'review' || observations.some(({ result }) => result?.state === 'idle'))) {
           dshEnded = true;
+          const review = this.job(directiveId);
+          if (review?.stage === 'review' && review.state === 'blocked') {
+            for (const {use,result} of observations) {
+              // 'idle' here means the journal matched the exact terminal event, not a missing reply
+              // or an idle process. A complete reply still belongs to the review recovery path.
+              if (result?.state !== 'idle') continue;
+              const reconciled = this.governance.departmentTransaction(() => {
+                const current = this.job(directiveId);
+                const latest = this.config.workspaces!.session(session.sessionRef);
+                const saved = latest?.uses.find(item => item.operationId === use.operationId);
+                if (!current || current.stage !== 'review' || current.state !== 'blocked'
+                  || this.activeDrafts.has(directiveId) || !latest || latest.nativeSessionId !== session.nativeSessionId
+                  || !saved || !['unknown','launching'].includes(saved.state)
+                  || contentDigest(saved.dshCheckpoint) !== contentDigest(use.dshCheckpoint)
+                  || !this.isCurrentDraftTurn(current,latest,saved)) return false;
+                const result = this.config.workspaces!.reconcileSession(session.sessionRef, {
+                  operationId:saved.operationId,processStopped:true,outcome:'failed',
+                  evidence:'The exact checkpointed DSH review reached a terminal event without an accepted review result.',
+                });
+                if (result.status !== 'recorded') return false;
+                if (!this.config.workspaces!.sessions({taskRef:'draft:'+directiveId})
+                  .some(item=>item.state==='busy' || item.state==='unknown'))
+                  this.updateJob(current,'blocked','旧审稿已退出，但没拿到可用的审稿结果。已释放工作目录，不会自动重审。');
+                return true;
+              });
+              reviewExitReconciled ||= reconciled;
+            }
+          }
           continue;
         }
         const running = checkpointed.length
@@ -906,7 +935,7 @@ export class Operations {
     if (terminalFailure) return {stopped:false,terminalFailure,why:this.draftFailureText(this.job(directiveId)?.stage ?? 'write',terminalFailure)};
     if (runningWhy) return { stopped: false, running: true, why: runningWhy };
     if (checkingDsh) return { stopped: false, checkingDsh: true, why: '暂时查不到 DSH 的会话状态，运营部仍在核对；确认空闲前不会重试。' };
-    if (dshEnded) return { stopped: false, dshEnded: true, why: 'DSH 上一轮已结束，结果尚未确认；不会自动重试。' };
+    if (dshEnded) return { stopped: false, dshEnded: true, reviewExitReconciled, why: 'DSH 上一轮已结束，结果尚未确认；不会自动重试。' };
     if (!unmatchedExit) return { stopped: true };
     return { stopped: false, why: '上一轮没有可核对的退出回执；等待时间不能证明它已停止，不会自动重试。' };
   }
@@ -1119,7 +1148,7 @@ export class Operations {
       pending.running = check.running === true;
       pending.checkingDsh = check.checkingDsh === true;
       pending.dshEnded = check.dshEnded === true;
-      if (check.writerRecovered || check.terminalFailure || (check.stopped && this.retryDraft(id, true, selfCheckedDraft, 'department'))) changed = true;
+      if (check.writerRecovered || check.terminalFailure || check.reviewExitReconciled || (check.stopped && this.retryDraft(id, true, selfCheckedDraft, 'department'))) changed = true;
     }
     return changed;
   }
