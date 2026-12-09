@@ -111,7 +111,7 @@ const shortDate = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeri
 const ownText = new Map();
 let discoveryTask, discoveryCheckedAt = null, discoveryError = '';
 let token = '', generation = 0, snapshot = {}, refreshTask, proposal, reachKey, failed = false;
-let teamProfileId, teamRenderKey, labDetail, labDetailTask, labDetailKey, labRequestedId, labCapture, employeeMemoryKey;
+let teamProfileId, teamRenderKey, teamRosterKey, employeeProfileEdit, labDetail, labDetailTask, labDetailKey, labRequestedId, labCapture, employeeMemoryKey;
 let workspaceFormSnapshot, workspaceEditing=null;
 const employeeMemories = new Map();
 const employeeMemoryRequests = new Map();
@@ -301,7 +301,8 @@ async function request(path, options = {}, optional = false) {
     if (response.status === 401) throw new Error('控制令牌无效。');
     // A rejection may carry the file and next step the Owner needs; show that instead of a generic code.
     const detail = typeof result.detail === 'string' ? result.detail.trim() : '';
-    throw new Error(detail || reasons[result.error || result.reason] || (result.error || result.reason || 'HTTP ' + response.status));
+    const code = result.error || result.reason;
+    throw Object.assign(new Error(detail || reasons[code] || (code || 'HTTP ' + response.status)), { code });
   }
   return result;
 }
@@ -675,70 +676,229 @@ function renderTeam() {
   renderEmployeeMemories(selected.id, 'employee-memory-list');
 }
 
-byId('employee-profile').onsubmit = async event => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const id = form.dataset.employee === 'new' ? undefined : form.dataset.employee;
-  const session = generation;
-  const submit = form.querySelector('button[type="submit"],button:not([type])');
-  submit.disabled = true;
-  try {
-    const role = form.elements.role.value || null;
-    const preserved = JSON.parse(form.dataset.roles || '[]').filter(value => value !== form.dataset.primaryRole);
-    const result = await post('/v1/employees', { ...(id ? { id } : {}), name: form.elements.name.value,
-      ...(id ? { expectedVersion: Number(form.dataset.version) } : {}), role,roles:[...new Set([...preserved,...(role ? [role] : [])])],
-      department: form.elements.department.value, instructions: form.elements.instructions.value, runtime: form.elements.runtime.value || null });
-    if (session !== generation) return;
-    snapshot.team = result;
-    const saved = snapshot.team.savedId;
-    delete form.dataset.employee;
-    if (saved) teamProfileId = saved;
-    teamRenderKey = undefined;
-    render();
-    notice('员工档案已保存。');
-  } catch (error) { if (session === generation) notice(error.message, true); }
-  finally { if (session === generation) submit.disabled = false; }
-};
+// Unsaved edits belong to an employee, not the last row opened. Keep them only in this connected window.
+const employeeProfileDrafts = new Map();
+const profileFieldNames = ['name', 'department', 'role', 'runtime', 'instructions'];
+const profileValues = person => ({ name: person?.name || '', department: person?.department || 'engineering',
+  role: person?.role || '', runtime: person?.runtime || '', instructions: person?.instructions || '' });
+const profilePerson = id => id ? (snapshot.team?.employees ?? []).find(person => person.id === id) : undefined;
+const profileDirty = edit => profileFieldNames.some(key => edit.values[key] !== edit.baseline[key]);
+
+function captureEmployeeProfile() {
+  const edit = employeeProfileEdit;
+  if (!edit) return;
+  const form = byId('employee-profile');
+  edit.values = Object.fromEntries(profileFieldNames.map(key => [key, form.elements[key].value]));
+}
 
 function profileRoles(department, selectedRole) {
   const select = byId('employee-profile').elements.role;
   select.replaceChildren(new Option('选择明确岗位', ''), ...Object.entries(memberRoles).filter(([,value]) => value[1] === department)
     .map(([role,value]) => new Option(value[0], role)));
-  select.value = selectedRole || '';
+  select.value = [...select.options].some(option => option.value === selectedRole) ? selectedRole : '';
+}
+
+function profileStatus() {
+  const edit = employeeProfileEdit;
+  if (!edit) return;
+  const latest = profilePerson(edit.id);
+  const unavailable = edit.id && (!latest || latest.status === 'retired');
+  const stale = !unavailable && (edit.stale || (latest && latest.version !== edit.version));
+  const warning = byId('employee-profile-version');
+  warning.textContent = unavailable ? '此档案已不可编辑，改动仍保留。' : stale
+    ? '档案已有更新，改动仍保留。可按最新版本继续，只带入你改过的字段。'
+    : edit.error || '';
+  warning.hidden = !warning.textContent;
+  byId('employee-profile-rebase').hidden = !stale || !latest || latest.version === edit.version;
+  byId('employee-profile-rebase').disabled = edit.saving;
+  byId('employee-profile-fields').disabled = edit.saving;
+  byId('employee-profile').querySelector('button[type="submit"]').disabled = Boolean(edit.saving || stale || unavailable);
+  byId('employee-profile-draft-note').hidden = !profileDirty(edit);
+  byId('employee-profile-discard').hidden = !profileDirty(edit);
+  byId('employee-profile-discard').disabled = edit.saving;
+  byId('employee-profile-close').disabled = edit.saving;
+}
+
+function loadEmployeeProfileFields(edit, person) {
+  const form = byId('employee-profile');
+  for (const key of profileFieldNames) if (key !== 'role') form.elements[key].value = edit.values[key];
+  form.elements.department.disabled = Boolean(person?.department);
+  byId('employee-profile-department').hidden = Boolean(person?.department);
+  profileRoles(edit.values.department, edit.values.role);
+  captureEmployeeProfile();
+}
+
+function closeEmployeeProfile({ discard = false, restoreFocus = true } = {}) {
+  const edit = employeeProfileEdit;
+  if (!edit || edit.saving) return false;
+  captureEmployeeProfile();
+  if (!discard && profileDirty(edit)) employeeProfileDrafts.set(edit.id, edit);
+  else employeeProfileDrafts.delete(edit.id);
+  employeeProfileEdit = undefined;
+  if (byId('employee-profile-dialog').open) byId('employee-profile-dialog').close();
+  if (restoreFocus) focusEmployeeProfileTrigger(edit.id);
+  return true;
+}
+
+function focusEmployeeProfileTrigger(id) {
+  if (selectRoute().page !== 'settings' || selectRoute().tab !== 'team') return;
+  const trigger = id
+    ? [...byId('settings-team-list').querySelectorAll('[data-edit-employee]')].find(button => button.dataset.editEmployee === id)
+    : byId('new-employee');
+  trigger?.focus();
 }
 
 function openEmployeeProfile(id) {
-  teamProfileId = id;
-  byId('team-profile-panel').open = true;
-  delete byId('employee-profile').dataset.employee;
-  employeeMemoryKey = undefined;
-  if (selectRoute().page !== 'settings' || selectRoute().tab !== 'team') location.hash = '#/settings/team';
-  else renderTeamSettings();
+  const dialog = byId('employee-profile-dialog');
+  if (employeeProfileEdit && employeeProfileEdit.id === id) {
+    byId('employee-profile').elements.name.focus();
+    return;
+  }
+  if (employeeProfileEdit && !closeEmployeeProfile({ restoreFocus: false })) return;
+  const person = profilePerson(id);
+  if (id && !person) return;
+  const baseline = profileValues(person);
+  const edit = employeeProfileDrafts.get(id) || {
+    id, baseline, values: { ...baseline }, version: person?.version, roles: person?.roles ?? [], saving: false,
+  };
+  employeeProfileEdit = edit;
+  byId('profile-heading').textContent = person ? '编辑 ' + person.name : '创建员工';
+  byId('employee-profile-instructions').open = edit.values.instructions !== edit.baseline.instructions;
+  loadEmployeeProfileFields(edit, person);
+  profileStatus();
+  if (!dialog.open) dialog.showModal();
+  byId('employee-profile').elements.name.focus();
 }
+
+byId('employee-profile').oninput = () => { captureEmployeeProfile(); profileStatus(); };
+byId('employee-profile-close').onclick = () => closeEmployeeProfile();
+byId('employee-profile-discard').onclick = () => closeEmployeeProfile({ discard: true });
+byId('employee-profile-dialog').addEventListener('cancel', event => { event.preventDefault(); closeEmployeeProfile(); });
+byId('employee-profile-dialog').addEventListener('keydown', event => {
+  if (event.key !== 'Tab') return;
+  const stops = [...event.currentTarget.querySelectorAll('button,input,select,textarea,summary')]
+    .filter(control => control.tabIndex >= 0 && !control.matches(':disabled') && control.getClientRects().length > 0);
+  // Keep Tab in the compact dialog, even on browsers that can otherwise move focus to their toolbar.
+  if (!stops.length || (event.shiftKey ? document.activeElement === stops[0] : document.activeElement === stops.at(-1))) {
+    event.preventDefault();
+    (event.shiftKey ? stops.at(-1) : stops[0])?.focus();
+  }
+});
+byId('employee-profile-rebase').onclick = () => {
+  const edit = employeeProfileEdit, person = profilePerson(edit?.id);
+  if (!person || person.status === 'retired' || edit.saving || person.version === edit.version) return;
+  captureEmployeeProfile();
+  const next = profileValues(person);
+  for (const key of profileFieldNames) if (edit.values[key] !== edit.baseline[key] && !(key === 'department' && person.department))
+    next[key] = edit.values[key];
+  Object.assign(edit, { baseline: profileValues(person), values: next, version: person.version, roles: person.roles ?? [], stale: false, error: '' });
+  loadEmployeeProfileFields(edit, person);
+  profileStatus();
+  byId('employee-profile').elements.name.focus();
+};
+
+byId('employee-profile').onsubmit = async event => {
+  event.preventDefault();
+  const edit = employeeProfileEdit, session = generation;
+  if (!edit || edit.saving || event.currentTarget.querySelector('button[type="submit"]').disabled) return;
+  captureEmployeeProfile();
+  const { id, values, version, roles, baseline } = edit;
+  edit.saving = true; edit.error = ''; profileStatus();
+  try {
+    const role = values.role || null;
+    const preserved = roles.filter(value => value !== baseline.role);
+    const result = await post('/v1/employees', { ...(id ? { id, expectedVersion: version } : {}), ...values,
+      role, roles: [...new Set([...preserved, ...(role ? [role] : [])])], runtime: values.runtime || null });
+    // A background read started before the save must finish before we install the acknowledged row.
+    await refreshTask;
+    if (session !== generation || employeeProfileEdit !== edit) return;
+    snapshot.team = result;
+    edit.saving = false;
+    closeEmployeeProfile({ discard: true, restoreFocus: false });
+    teamRenderKey = undefined;
+    render();
+    focusEmployeeProfileTrigger(edit.id);
+    notice('员工档案已保存。');
+  } catch (error) {
+    if (session !== generation || employeeProfileEdit !== edit) return;
+    edit.error = error.message;
+    if (error.code === 'employee_profile_conflict') {
+      // The endpoint also uses 409 for non-version conflicts, e.g. an assigned default role.
+      // Only offer a rebase when a newer version actually exists.
+      await refresh();
+      const latest = profilePerson(edit.id);
+      edit.stale = Boolean(latest && latest.version !== edit.version);
+      if (!edit.stale) edit.error = '当前姓名、岗位或工具设置无法保存，改动仍保留。请核对默认收单等设置。';
+    }
+  } finally {
+    if (session === generation && employeeProfileEdit === edit) { edit.saving = false; profileStatus(); }
+  }
+};
+
+function openMemberManagement(id) {
+  const panel = byId('team-member-management');
+  if (teamProfileId !== id) {
+    teamProfileId = id;
+    const form = byId('employee-memory-form');
+    form.reset(); delete form.dataset.requestPayload;
+    form.elements.validUntil.value = localDateInput(Date.now() + 90 * dayMs).slice(0,16);
+  }
+  panel.open = true;
+  renderMemberManagement();
+  panel.querySelector('summary').focus();
+}
+
+function renderMemberManagement() {
+  const person = profilePerson(teamProfileId), panel = byId('team-member-management');
+  panel.hidden = !person;
+  if (!person) return;
+  byId('member-management-heading').textContent = '成员管理 · ' + person.name;
+  if (!panel.open) return;
+  fill('employee-status-actions', person.status !== 'retired' ? memberStatusActions(person) : [], '');
+  byId('team-memory').hidden = false;
+  projectOptions('memory-project', projects(), '通用工作习惯');
+  renderEmployeeMemories(person.id, 'team-memory-list');
+}
+
+byId('team-member-management').addEventListener('toggle', () => {
+  if (byId('team-member-management').open) renderMemberManagement();
+});
 byId('new-employee').onclick = () => openEmployeeProfile(undefined);
 byId('reload-team-defaults').onclick = () => { delete byId('team-defaults').dataset.dirty; delete byId('role-defaults').dataset.dirty; teamRenderKey=undefined; renderTeamSettings(); };
-byId('employee-profile').elements.department.onchange = event => profileRoles(event.target.value);
+byId('employee-profile').elements.department.onchange = event => {
+  profileRoles(event.target.value);
+  captureEmployeeProfile(); profileStatus();
+};
 
 function renderTeamSettings() {
   const people = snapshot.team?.employees ?? [];
-  const groups = Object.entries(departments).map(([department,title]) => {
-    const group = node('section', undefined, 'team-group'); group.append(node('h3', title));
-    for (const person of people.filter(person => person.department === department)) {
-      const row = node('div', undefined, 'member-row');
-      const details = node('div'); details.append(employeeLink(person.id), node('p', [rolesText(person) === person.name ? '' : rolesText(person), memberStatuses[person.status] || '待补档案',
-        person.runtime ? '默认工具 ' + agents[person.runtime] : ''].filter(Boolean).join(' · '), 'muted'));
-      const controls = node('div', undefined, 'actions'); controls.append(button('编辑档案', () => openEmployeeProfile(person.id)));
-      row.append(details,controls); group.append(row);
+  const rosterKey = JSON.stringify(people.map(person => [person.id, person.name, person.department, person.status, person.roles, person.role, person.runtime]));
+  if (teamRosterKey !== rosterKey) {
+    teamRosterKey = rosterKey;
+    const groups = Object.entries(departments).map(([department,title]) => {
+      const group = node('section', undefined, 'team-group'); group.append(node('h3', title));
+      for (const person of people.filter(person => person.department === department)) {
+        const row = node('div', undefined, 'member-row');
+        const details = node('div'); details.append(employeeLink(person.id), node('p', [rolesText(person) === person.name ? '' : rolesText(person), memberStatuses[person.status] || '待补档案',
+          person.runtime ? '默认工具 ' + agents[person.runtime] : ''].filter(Boolean).join(' · '), 'muted'));
+        const controls = node('div', undefined, 'actions');
+        const edit = button('编辑档案', () => openEmployeeProfile(person.id)); edit.dataset.editEmployee = person.id;
+        controls.append(edit, button('成员管理', () => openMemberManagement(person.id)));
+        row.append(details,controls); group.append(row);
+      }
+      return group;
+    });
+    const legacy = people.filter(person => !person.department);
+    if (legacy.length) {
+      const row = node('section', undefined, 'team-group'); row.append(node('h3','待明确部门与岗位'));
+      for (const person of legacy) {
+        const edit = button('补充档案', () => openEmployeeProfile(person.id)); edit.dataset.editEmployee = person.id;
+        row.append(employeeLink(person.id), edit, button('成员管理', () => openMemberManagement(person.id)));
+      }
+      groups.push(row);
     }
-    return group;
-  });
-  const legacy = people.filter(person => !person.department);
-  if (legacy.length) {
-    const row = node('section', undefined, 'team-group'); row.append(node('h3','待明确部门与岗位'));
-    for (const person of legacy) row.append(employeeLink(person.id), button('补充档案', () => openEmployeeProfile(person.id)));
-    groups.push(row);
+    fill('settings-team-list', people.length ? groups : [], '团队接口尚未接入。');
   }
-  fill('settings-team-list', people.length ? groups : [], '团队接口尚未接入。');
   const defaultsKey = JSON.stringify([snapshot.team?.teams,snapshot.team?.defaults,people.map(person => [person.id,person.name,person.status,person.roles])]);
   if (teamRenderKey !== defaultsKey && !byId('team-defaults').dataset.dirty && !byId('role-defaults').dataset.dirty) {
     teamRenderKey = defaultsKey;
@@ -747,33 +907,11 @@ function renderTeamSettings() {
     fill('role-defaults', (snapshot.team?.defaults ?? []).map(item => defaultRecipientRow(memberRoles[item.role]?.[0] || item.role,
       availablePeople(item.role), item.employeeId, Boolean(item.enabled), '/v1/employees/default', { role:item.role,expectedVersion:item.version })), '暂无岗位默认成员。');
   }
-  const selected = people.find(person => person.id === teamProfileId);
-  const form = byId('employee-profile'), key = selected?.id || 'new';
-  if (form.dataset.employee !== key) {
-    form.reset(); form.dataset.employee = key; form.dataset.version = selected?.version || '';
-    form.dataset.roles = JSON.stringify(selected?.roles || []); form.dataset.primaryRole = selected?.role || '';
-    form.elements.name.value = selected?.name || '';
-    form.elements.department.value = selected?.department || 'engineering';
-    form.elements.department.disabled = Boolean(selected?.department);
-    profileRoles(form.elements.department.value, selected?.role);
-    form.elements.runtime.value = selected?.runtime || '';
-    form.elements.instructions.value = selected?.instructions || '';
-    byId('employee-memory-form').reset();
-    byId('employee-memory-form').elements.validUntil.value = localDateInput(Date.now() + 90 * dayMs).slice(0,16);
-  }
-  byId('profile-heading').textContent = selected ? '编辑 ' + selected.name : '创建员工';
-  byId('employee-profile-version').textContent = selected && String(selected.version) !== form.dataset.version
-    ? '档案已更新，请重新点击「编辑档案」后保存。' : '';
-  form.querySelector('button:not([type])').disabled = selected?.status === 'retired';
-  fill('employee-status-actions', selected && selected.status !== 'retired' ? memberStatusActions(selected) : [], '');
-  byId('team-memory').hidden = !selected;
-  if (selected) {
-    projectOptions('memory-project',projects(),'通用工作习惯');
-    renderEmployeeMemories(selected.id, 'team-memory-list');
-  }
+  profileStatus();
+  renderMemberManagement();
 }
 
-// Stopping or retiring a member is rare, so it sits in the member's profile, not on every row.
+// Stopping or retiring a member belongs in member management, not the editing form.
 function memberStatusActions(person) {
   const next = person.status === 'active' ? 'suspended' : 'active';
   const actions = [actionButton(next === 'suspended' ? '停用新收单' : '恢复收单', () => mutation('/v1/employees/status',
@@ -840,7 +978,9 @@ byId('employee-memory-form').onsubmit = async event => {
       validUntil:new Date(form.elements.validUntil.value).getTime() };
     await mutation('/v1/employees/memory', { ...payload,memoryId:stableRequestId(form,payload) }, '成员经验已记录，按项目范围与有效期使用。');
     if (session !== generation) return;
-    form.elements.text.value = ''; form.elements.sourceText.value = ''; delete form.dataset.requestPayload;
+    if (teamProfileId === employeeId) {
+      form.elements.text.value = ''; form.elements.sourceText.value = ''; delete form.dataset.requestPayload;
+    }
     employeeMemories.delete(employeeId); employeeMemoryRequests.delete(employeeId); render();
   } catch (error) { if (session === generation) notice(error.message,true); }
   finally { if (session === generation) submit.disabled = false; }
@@ -4166,7 +4306,11 @@ byId('disconnect').onclick = () => {
   generation++;
   token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; failed = false;
   workspaceFormSnapshot=undefined;
-  teamProfileId = undefined; teamRenderKey = undefined; labDetail = undefined; labDetailTask = undefined;
+  teamProfileId = undefined; teamRenderKey = undefined; teamRosterKey = undefined;
+  employeeProfileEdit = undefined; employeeProfileDrafts.clear();
+  byId('employee-profile').reset();
+  byId('team-member-management').hidden = true; byId('team-member-management').open = false;
+  labDetail = undefined; labDetailTask = undefined;
   labDetailKey = undefined; labRequestedId = undefined; labCapture = undefined; employeeMemoryKey = undefined; employeeMemories.clear(); employeeMemoryRequests.clear(); projectDeliveries.clear();
   clearTimeout(chatPoll);
   chatPoll = undefined;
@@ -4232,6 +4376,8 @@ renderSecretaryPanel();
 window.addEventListener('hashchange', () => {
   if (!token || byId('workspace').hidden) return;
   const shown = byId('page-title').dataset.page;
+  const next = selectRoute();
+  if (employeeProfileEdit && (next.page !== 'settings' || next.tab !== 'team')) closeEmployeeProfile({ restoreFocus: false });
   if (shown === 'secretary') secretaryLeft = { y: window.scrollY, latest: (snapshot.secretaryChat?.messages ?? []).at(-1)?.id ?? null };
   render();
   const { page } = selectRoute();
