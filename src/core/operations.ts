@@ -717,7 +717,7 @@ export class Operations {
     const checkpointed = registry?.sessions({ taskRef: 'draft:' + directiveId }).some(session => session.state === 'unknown'
       && session.backend === 'dsh' && session.uses.some(use => use.state === 'unknown' && use.dshCheckpoint));
     const check = checked && !checkpointed ? { stopped: false } : await this.draftTurnsStopped(directiveId);
-    const canRetry = !checkpointed || check.stopped || (checked && check.imageRejected);
+    const canRetry = !checkpointed || check.stopped || (checked && check.imageRejected === true);
     return { ok: canRetry && this.retryDraft(directiveId, checked || check.stopped, check.stopped ? selfCheckedDraft : undefined), why: check.why };
   }
 
