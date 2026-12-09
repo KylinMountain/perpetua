@@ -1548,7 +1548,7 @@ function articleFacts(draftId) {
   const operations = snapshot.operations ?? {};
   const confirmation = operations.confirmedPublications?.find(item => item.draftId === draftId);
   const draft = operations.drafts?.find(item => item.directiveId === draftId)
-    ?? (confirmation ? { state: 'written', detail: confirmation.title, publicationConfirmedAt: confirmation.confirmedAt } : undefined);
+    ?? (confirmation ? { state: 'written', detail: confirmation.title, publicationConfirmedAt: confirmation.confirmedAt ?? confirmation.publishedAt } : undefined);
   const job = operations.jobs?.find(item => item.draftId === draftId);
   const review = operations.contentReviews?.find(item => item.draftId === draftId);
   const publication = operations.publications?.find(item => item.draftId === draftId);
@@ -2727,7 +2727,8 @@ function renderOperations(channel) {
     title.href = '#/article/' + encodeURIComponent(item.draftId);
     const hasMetrics = item.articleId && latest.some(report => report.articleId === item.articleId && report.accountId === item.accountId);
     const metrics = !item.articleId ? '待关联文章 ID' : hasMetrics ? '已有复盘' : '暂无阅读数据';
-    row.append(title, node('p', '你已确认发表 · ' + date(item.confirmedAt) + ' · ' + metrics, 'muted'));
+    const status = item.confirmedAt != null ? '你已确认发表' : '已关联发表凭据';
+    row.append(title, node('p', status + ' · ' + date(item.confirmedAt ?? item.publishedAt) + ' · ' + metrics, 'muted'));
     return row;
   });
   fill('published', [...confirmedRows, ...latest.map(item => button((item.report.target.title || item.articleId) + ' · ' + item.report.windowDays + ' 天', () => {
