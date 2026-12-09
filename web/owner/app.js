@@ -1705,6 +1705,16 @@ function articleCancellation({draft, job}) {
   return cancelledDraft(draft, job) ? '已取消' : draftExitPending(job) ? '取消中 · 等待确认已停止' : '';
 }
 
+function readableArticleTitle(draft, job, confirmation, markdownText) {
+  // A failed draft's detail is also used to store an internal execution reason.
+  const heading = (markdownText ?? '').trimStart().split(/\r?\n/, 1)[0]
+    ?.match(/^#[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/)?.[1]?.trim().slice(0, 160);
+  const saved = draft?.detail?.trim();
+  const isExecutionCode = draft?.state === 'failed'
+    && (saved === job?.reason || /^(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|pending|interrupted|cancelled|failed)$/i.test(saved ?? ''));
+  return heading || job?.title || confirmation?.title || (isExecutionCode ? '' : saved) || '稿件';
+}
+
 function articleFacts(draftId) {
   const operations = snapshot.operations ?? {};
   const confirmation = operations.confirmedPublications?.find(item => item.draftId === draftId);
@@ -1713,7 +1723,7 @@ function articleFacts(draftId) {
   const job = operations.jobs?.find(item => item.draftId === draftId);
   const review = operations.contentReviews?.find(item => item.draftId === draftId);
   const publication = operations.publications?.find(item => item.draftId === draftId);
-  return { draft, job, review, publication, confirmation, title: draft?.detail || confirmation?.title || job?.title || '稿件' };
+  return { draft, job, review, publication, confirmation, title: readableArticleTitle(draft, job, confirmation) };
 }
 
 // Where the article is in 选题 → 发表; a stuck step says why.
@@ -1808,10 +1818,11 @@ function confirmArticlePublication(draftId, title) {
 function renderArticle(draftId) {
   const lifecycle = loadArticleLifecycle(draftId);
   const summary = articleFacts(draftId);
-  const facts = lifecycle.data ? { ...lifecycle.data, confirmation: summary.confirmation, title: lifecycle.data.draft.detail || summary.confirmation?.title || lifecycle.data.job?.title || '稿件' } : summary;
-  const { draft, job, review, title } = facts;
+  const facts = lifecycle.data ? { ...lifecycle.data, confirmation: summary.confirmation } : summary;
+  const { draft, job, review } = facts;
   const version = [draft?.state, draft?.finishedAt, job?.stage, job?.state, job?.revision, review?.reviewId].join('|');
   const loaded = loadArticle(draftId, version, articleShown?.draftId !== draftId), data = loaded.data;
+  const title = readableArticleTitle(draft, job, facts.confirmation, data?.text);
   byId('article-title').textContent = title;
   if (job?.ticketKey) byId('article-title').prepend(node('span', job.ticketKey, 'ticket-key article-ticket'), ' ');
   byId('article-back').href = '#/ops';
@@ -1868,7 +1879,7 @@ function renderArticle(draftId) {
   renderArticleReview(facts, status);
   byId('article-form').hidden = Boolean(status);
   if (status) byId('article-quote').hidden = true;
-  renderArticleTalk(facts, progress, status);
+  renderArticleTalk({ ...facts, title }, progress, status);
 }
 
 function renderArticleReview({ job, review }, cancellation) {
@@ -3984,9 +3995,10 @@ bindForm('secretary-form', async (form, session) => {
 bindForm('article-form', async (form, session) => {
   const say = byId('article-say').value.trim();
   if (!say && !articleQuote) return;
-  const lifecycle = activeArticleLifecycle(selectRoute().draftId);
+  const { draftId } = selectRoute();
+  const lifecycle = activeArticleLifecycle(draftId);
   if (!lifecycle) return;
-  const title = lifecycle.draft.detail || lifecycle.job?.title || '稿件';
+  const title = readableArticleTitle(lifecycle.draft, lifecycle.job, articleFacts(draftId).confirmation, articleCache.get(draftId)?.data?.text);
   const text = articlePrefix(title) + (articleQuote ? '「' + articleQuote + '」' : '') + say;
   const messageId = stableRequestId(form, { text }, 'message');
   const result = await post('/v1/secretary/messages', { text, messageId });

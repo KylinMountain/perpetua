@@ -663,3 +663,26 @@ test('cancelled drafts are history, not retryable operations work', { skip: !pla
   await page.locator('#article-title').getByText('Old cancelled draft',{exact:true}).waitFor();
   assert.equal(await page.locator('#article-form').isVisible(),false);
 });
+
+test('a blocked article uses the saved markdown heading, never its provider error code as the title', { skip: !playwrightModule }, async t => {
+  const { chromium } = await import(playwrightModule);
+  const storage = await Storage.open(':memory:');
+  const token = 'fixture-article-heading';
+  const server = controlServer(new Governance(storage), { ownerId: 'owner', token });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  t.after(async () => { await browser.close(); await new Promise(resolve => server.close(resolve)); storage.close(); });
+  const p = await browser.newPage();
+  await p.route('**/v1/operations/drafts/fixture/lifecycle', route => route.fulfill({ json: {
+    draft: { directiveId: 'fixture', state: 'failed', status: 'blocked', detail: 'image_unscreenable' },
+    job: { stage: 'write', state: 'blocked', reason: 'DSH 图片输入被拒', ticketKey: 'WW-00009' },
+  } }));
+  await p.route('**/v1/operations/drafts/fixture/article', route => route.fulfill({ json: {
+    text: '# 正文里的真实标题\n\n保留好的稿件。', name: 'final.md', layout: '<p>排版</p>',
+  } }));
+  await p.goto('http://127.0.0.1:' + server.address().port + '/#/article/fixture');
+  await p.locator('#token').fill(token); await p.getByRole('button', { name: '连接', exact: true }).click();
+  await p.locator('#article-title').getByText('正文里的真实标题').waitFor();
+  assert.doesNotMatch(await p.locator('#article-title').textContent(), /image_unscreenable/);
+  await p.locator('#article-pipeline').getByText('DSH 图片输入被拒').waitFor();
+});
