@@ -12,7 +12,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { connectDshDesktop, dshObserveTurn, DshImageInputRejected } from './dsh-desktop.js';
+import { connectDshDesktop, DshImageInputRejected } from './dsh-desktop.js';
+import { readDshJournalTurn } from './dsh-journal-receipt.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionReceipt } from './workspace-registry.js';
 import type { Governance } from './governance.js';
@@ -44,7 +45,7 @@ export type SecretaryAgentConfig = {
   turn?: SecretaryTurn;
   /** Whether a native session is still running a turn; undefined when its backend cannot say. Test seam. */
   sessionRunning?: (backend: string, nativeSessionId: string) => Promise<boolean | undefined>;
-  observeDshTurn?: typeof dshObserveTurn;
+  observeDshTurn?: (id: string, checkpoint: Parameters<typeof readDshJournalTurn>[1]) => ReturnType<typeof readDshJournalTurn>;
   /** When the process with this pid started, or undefined when there is none; tests inject it instead of real pids. */
   processStart?: (pid: number) => string | undefined;
   notify?: Notify;
@@ -710,8 +711,9 @@ export class SecretaryAgent {
           exited=true;
         }
         if (!exited && session.backend==='dsh' && session.nativeSessionId && use.dshCheckpoint) {
-          const observed=await (this.config.observeDshTurn ?? dshObserveTurn)(session.nativeSessionId,use.dshCheckpoint).catch(()=>undefined);
-          if (!observed || observed.state==='running') continue;
+          const observed=await (this.config.observeDshTurn ?? readDshJournalTurn)(session.nativeSessionId,use.dshCheckpoint).catch(()=>undefined);
+          if (!observed) { this.dshReceiptUnavailable = true; continue; }
+          if (observed.state==='running') continue;
           let outputRef:string|undefined;
           if (observed.state==='completed') {
             outputRef=registry.saveArtifact({employeeId,sessionRef:session.sessionRef,taskRef:'secretary:'+employeeId,
@@ -825,7 +827,7 @@ export class SecretaryAgent {
     // Changes made by that answer, or a later reassignment, must not dispatch it twice.
     const completed=registry.sessions().filter(item=>item.scopeKind==='owner' && item.taskRef==='secretary:'+item.employeeId)
       .flatMap(item=>item.uses).find(use=>use.operationId===operationId && use.state==='finished' && use.receipt?.outcome==='completed');
-    if (completed) { this.reconciliationCheckedAt=null; return savedAnswer(completed.receipt!); }
+    if (completed) { this.reconciliationCheckedAt=null; this.dshReceiptUnavailable=false; return savedAnswer(completed.receipt!); }
     const team=new EmployeeTeam(this.db,this.ownerId,()=>this.now());
     const assigned=team.resolveRecipient({role:'secretary'});
     if (assigned.status!=='resolved') throw new Error('秘书员工不可接单');
@@ -840,7 +842,7 @@ export class SecretaryAgent {
       prior=registry.sessionForOperation(operationId)?.uses.find(use=>use.operationId===operationId);
       if (prior?.state==='unknown' || prior?.state==='launching') throw this.waitForReconciliation();
     }
-    if (prior?.state==='finished' && prior.receipt) { this.reconciliationCheckedAt=null; return savedAnswer(prior.receipt); }
+    if (prior?.state==='finished' && prior.receipt) { this.reconciliationCheckedAt=null; this.dshReceiptUnavailable=false; return savedAnswer(prior.receipt); }
     const saved=this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
       {agent:TopicAgent['kind'];session_id:string;turns:number}|undefined;
     if (saved) {
@@ -862,7 +864,7 @@ export class SecretaryAgent {
     if (prepared.status==='waiting' && await this.settleStuckTurns(registry,assigned.employeeId)) ({result:prepared}=freeze());
     if (prepared.status==='waiting') throw this.waitForReconciliation();
     if (prepared.status==='denied') throw new Error('秘书会话需要核对：'+prepared.reason);
-    this.reconciliationCheckedAt=null;
+    this.reconciliationCheckedAt=null; this.dshReceiptUnavailable=false;
     if (prepared.status==='replayed') return savedAnswer(prepared.receipt);
     // A caller abandons this operation after a non-busy failure, so an intent that never launched is withdrawn;
     // a prepared use left behind would block every later secretary turn. An aborted turn is retried with the
@@ -1476,12 +1478,15 @@ export class SecretaryAgent {
   private busySince: number | null = null;
   private busyCheckedAt = 0;
   private reconciliationCheckedAt: number | null = null;
+  private dshReceiptUnavailable = false;
 
   private waitForReconciliation() { this.reconciliationCheckedAt=this.now(); return new SessionReconciliationPending(); }
 
   /** Why the secretary's turns are waiting, if they are. */
   waiting() {
-    if (this.reconciliationCheckedAt !== null) return '秘书正在核对上一轮是否结束，会自动重试。';
+    if (this.reconciliationCheckedAt !== null) return this.dshReceiptUnavailable
+      ? '秘书未能从本机 DSH 日志确认上一轮结果。请核对原会话；为避免重复操作，不会重发。'
+      : '秘书正在核对上一轮是否结束，会自动重试。';
     return this.busySince === null ? null : '秘书的会话正在 DSH 里打开着，被那个窗口占用。在 DSH 里关掉这个会话，她就接着回你。';
   }
 

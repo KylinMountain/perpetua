@@ -308,6 +308,7 @@ for (const outcome of ['failed','completed']) {
     assert.deepEqual(oldSession.uses[0].dshCheckpoint,checkpoint);
     const restarted=context.restart();
     assert.equal(await restarted.answerNext(),false,'without exact end evidence there is still no result');
+    assert.match(restarted.waiting(), /不会重发/);
     assert.equal(calls.length,1);
     context.setObserve(async(id,saved)=>{
       assert.equal(id,oldSession.nativeSessionId);
