@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
-import { Operations } from '../dist/core/operations.js';
+import { Operations } from '../dist/business/editorial/operations.js';
 import { Storage } from '../dist/core/storage.js';
 const playwrightModule=process.env.PERPETUA_PLAYWRIGHT_MODULE;
 

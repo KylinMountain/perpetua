@@ -4,14 +4,14 @@ import {DatabaseSync} from 'node:sqlite';
 import {runInNewContext} from 'node:vm';
 import {employeeTeamMigration} from '../../dist/core/employee-team-schema.js';
 import {deliveryReviewMigration} from '../../dist/core/delivery-review-schema.js';
-import {ideaExplorationMigration} from '../../dist/core/idea-exploration-schema.js';
+import {ideaExplorationMigration} from '../../dist/business/lab/idea-exploration-schema.js';
 import {secretaryTeamMigration} from '../../dist/core/secretary-team-schema.js';
 import {workRequestAssignmentMigration} from '../../dist/core/work-request-assignment-schema.js';
 import {executionProtocolMigration} from '../../dist/core/execution-protocol.js';
 import {pikaMessageMigration} from '../../dist/core/pika-message-store.js';
-import {operationsResearchHandoffMigration} from '../../dist/core/operations-source-schema.js';
+import {operationsResearchHandoffMigration} from '../../dist/business/editorial/operations-source-schema.js';
 import {workspaceRegistryMigration} from '../../dist/core/workspace-registry-schema.js';
-import {cancelledPublicationDecisionsMigration,operationsPublicationMigration,uploadReconciliationMigration} from '../../dist/core/operations-publication-schema.js';
+import {cancelledPublicationDecisionsMigration,operationsPublicationMigration,uploadReconciliationMigration} from '../../dist/business/editorial/operations-publication-schema.js';
 
 const quote=name=>'"'+name.replaceAll('"','""')+'"';
 let definitions;

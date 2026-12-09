@@ -3,8 +3,8 @@ import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { id } from './domain.js';
-import type { ProjectScope } from './domain.js';
+import { id } from '../../core/domain.js';
+import type { ProjectScope } from '../../core/domain.js';
 import { publishScript } from './wechat-publish.js';
 
 const dayMs = 86_400_000;

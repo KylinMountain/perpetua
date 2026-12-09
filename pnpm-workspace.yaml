@@ -1,4 +1,5 @@
 packages:
   - .
+  - src/business/*
 allowBuilds:
   protobufjs: false

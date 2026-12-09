@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { OwnerCommand, ProjectScope } from './domain.js';
+import type { OwnerCommand, ProjectScope } from '../../core/domain.js';
 import { decimalHalf, twiceMedian } from './publication-reach.js';
 import { validWechatReadDate, wechatGrant } from './wechat-article-reader.js';
 import type { WechatSnapshot } from './wechat-article-reader.js';

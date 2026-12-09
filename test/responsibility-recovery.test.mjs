@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
-import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
+import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
 import { Governance } from '../dist/core/governance.js';
 import { NotificationDeliveryError } from '../dist/core/notification-delivery.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';

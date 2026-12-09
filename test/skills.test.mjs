@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AgentRoster } from '../dist/core/agents.js';
-import { contentReviewPrompt } from '../dist/core/content-review.js';
+import { contentReviewPrompt } from '../dist/business/editorial/content-review.js';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
-import { writerPrompt } from '../dist/core/operations.js';
+import { writerPrompt } from '../dist/business/editorial/operations.js';
 import { scanSkills, skillFrontmatter } from '../dist/core/skills.js';
 import { Storage } from '../dist/core/storage.js';
 

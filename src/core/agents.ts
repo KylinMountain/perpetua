@@ -9,7 +9,7 @@ import { z } from 'zod';
 import { codexEnvironment, codexQuotaCeiling } from './codex-quota.js';
 import { callDepartments, agentKinds, type AgentKind } from './agent-definitions.js';
 import { callLimits, DepartmentUnavailable, setCallLimit } from './resource-budget.js';
-import { engineeringSettings, maxRunningLimit, setEngineeringSettings } from './engineering-settings.js';
+import { engineeringSettings, maxRunningLimit, setEngineeringSettings } from '../business/engineering/index.js';
 import { scanSkills } from './skills.js';
 export { agentKinds, type AgentKind } from './agent-definitions.js';
 

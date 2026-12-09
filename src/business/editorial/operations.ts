@@ -1,11 +1,12 @@
-import { jsonObject } from './model-json.js';
-export { jsonObject } from './model-json.js';
-import { engineeringArtifactDigest, engineeringArtifactDigestSync } from './engineering-context.js';
-import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
-import { TicketIndex } from './tickets.js';
+import { acceptedEngineeringSource, currentEngineeringMaterial, boundEngineeringWorkspace, markReplacedEngineeringSources, nextEngineeringEditorialHandoff } from '../../core/engineering-editorial-handoff.js';
+import { jsonObject } from '../../core/model-json.js';
+export { jsonObject } from '../../core/model-json.js';
+import { engineeringArtifactDigest, engineeringArtifactDigestSync } from '../../core/workspace-artifact-digest.js';
+import { EmployeeTeam, type EmployeeSnapshot } from '../../core/employee-team.js';
+import { TicketIndex } from '../../core/tickets.js';
 import { ArticleFollowup } from './article-followup.js';
 import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
-import { acquireDepartmentQuota, departmentCall, isDepartmentUnavailable, nextDepartmentDay, type RecordUsage, type CheckQuota } from './resource-budget.js';
+import { acquireDepartmentQuota, departmentCall, isDepartmentUnavailable, nextDepartmentDay, type RecordUsage, type CheckQuota } from '../../core/resource-budget.js';
 import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, hasSameEditorialContent, parseContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
@@ -15,19 +16,19 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { id } from './domain.js';
-import type { DepartmentReport } from './domain.js';
-import type { Governance } from './governance.js';
-import { dshText } from './agents.js';
+import { id } from '../../core/domain.js';
+import type { DepartmentReport } from '../../core/domain.js';
+import type { Governance } from '../../core/governance.js';
+import { dshText } from '../../core/agents.js';
 import { draftDigest, localImages, PublicationOutcomeUnknown, runPublication, type PublishRun } from './wechat-publish.js';
-import { runAgentSession, type AgentSessionTurn } from './agent-session-runner.js';
-import type { SessionRecord, SessionUse, WorkspaceRegistry } from './workspace-registry.js';
-import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from './content-session.js';
-import { draftIssueStatus, ownerHoldDetail } from './issue-status.js';
-import { DshImageInputRejected, dshSessionRunning, stopDshSession } from './dsh-desktop.js';
-import { readDshJournalTurn } from './dsh-journal-receipt.js';
-import { resolveLabEditorialReport, type LabEditorialReport } from './lab-report-handoff.js';
-import { beginExecution, drainExecutionRoute, executionAttempt, recordExecution, releaseEditorialControllerPath, revokeExecution, switchExecutionLane } from './execution-protocol.js';
+import { runAgentSession, type AgentSessionTurn } from '../../core/agent-session-runner.js';
+import type { SessionRecord, SessionUse, WorkspaceRegistry } from '../../core/workspace-registry.js';
+import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from '../../core/content-session.js';
+import { draftIssueStatus, ownerHoldDetail } from '../../core/issue-status.js';
+import { DshImageInputRejected, dshSessionRunning, stopDshSession } from '../../core/dsh-desktop.js';
+import { readDshJournalTurn } from '../../core/dsh-journal-receipt.js';
+import { resolveLabEditorialReport, type LabEditorialReport } from '../../core/lab-report-handoff.js';
+import { beginExecution, drainExecutionRoute, executionAttempt, recordExecution, releaseEditorialControllerPath, revokeExecution, switchExecutionLane } from '../../core/execution-protocol.js';
 
 // The operations department's WeChat channel: reading signals are pushed in by collectors such as KnowLeaf,
 // a daily schedule turns recent signals into topic options for the Owner, and an Owner's choice starts a
@@ -237,7 +238,7 @@ const writerImagePreviewRule = '原始配图有需要时可以逐张看。自己
 const writerHtmlInspectionRule = [
   '检查 final.wx.html 时，不要用 head、cat、read 或 grep 把原始 HTML 或属性值回显到工具结果。内嵌图片（data URL）会被截断；不要输出其中任何片段。',
   '从本篇工作目录运行 Perpetua 的本地布局检查器。下行第一项是要运行的 Node，第二项是脚本；请按当前 shell 的规则分别引用路径，不要再传文件名：',
-  JSON.stringify(process.execPath) + ' ' + JSON.stringify(fileURLToPath(new URL('../inspect-wechat-layout.js', import.meta.url))),
+  JSON.stringify(process.execPath) + ' ' + JSON.stringify(fileURLToPath(new URL('../../inspect-wechat-layout.js', import.meta.url))),
   '它只输出有长度上限的结构统计（标题、图片、表格、内嵌图引用数）或错误状态，不会改动稿件。若无法运行，只返回你能核对的结构统计，不要回显 HTML 作为备用。',
 ].join('\n');
 
@@ -518,8 +519,7 @@ export class Operations {
       if (reviewer.status !== 'resolved') return false;
       const target = this.db.prepare(`SELECT p.workspace FROM projects p JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
         WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.department='operations' AND d.stopped_at IS NULL`).get(this.ownerId,projectId);
-      const source = this.db.prepare(`SELECT j.*,e.name FROM engineering_delivery j JOIN employees e ON e.owner_id=j.owner_id AND e.id=j.employee_id
-        WHERE j.owner_id=? AND j.report_id=? AND j.state='done' AND j.cancel_requested_at IS NULL`).get(this.ownerId,reportId);
+      const source = acceptedEngineeringSource(this.db, this.ownerId, reportId);
       if (!target || !source || (expectedArtifactDigest && source.artifact_digest !== expectedArtifactDigest)) return false;
       const sourceProject=this.db.prepare('SELECT workspace FROM projects WHERE owner_id=? AND id=?').get(this.ownerId,source.project_id);
       if (!sourceProject || !source.artifact_digest) return false;
@@ -613,9 +613,7 @@ export class Operations {
 
   private currentMaterial(draftId:string) {
     if (!this.currentResearch(draftId)) return false;
-    const row = this.db.prepare(`SELECT h.material_state,h.source_attempt,h.source_digest,j.attempt,j.artifact_digest,j.cancel_requested_at
-      FROM engineering_editorial_handoffs h JOIN engineering_delivery j ON j.owner_id=h.owner_id AND j.report_id=h.report_id
-      WHERE h.owner_id=? AND h.draft_id=?`).get(this.ownerId,draftId);
+    const row = currentEngineeringMaterial(this.db, this.ownerId, draftId);
     if (!row) return true;
     const current = row.material_state === 'current' && row.source_attempt === row.attempt && row.source_digest === row.artifact_digest;
     if (!current) this.db.prepare("UPDATE engineering_editorial_handoffs SET material_state='stale' WHERE owner_id=? AND draft_id=?").run(this.ownerId,draftId);
@@ -624,9 +622,7 @@ export class Operations {
 
   private async currentSource(draftId:string) {
     if (!this.currentMaterial(draftId)) return false;
-    const row=this.db.prepare(`SELECT h.source_digest,j.project_id AS source_project_id,j.worktree,j.goal,j.artifact_exclusions,p.workspace FROM engineering_editorial_handoffs h
-      JOIN engineering_delivery j ON j.owner_id=h.owner_id AND j.report_id=h.report_id
-      JOIN projects p ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE h.owner_id=? AND h.draft_id=?`).get(this.ownerId,draftId);
+    const row=boundEngineeringWorkspace(this.db, this.ownerId, draftId);
     if (!row) return true;
     let workspace: string;
     try { workspace=this.projectPath(String(row.source_project_id), String(row.worktree ?? JSON.parse(String(row.goal)).checkout ?? row.workspace)); }
@@ -2886,20 +2882,14 @@ export class Operations {
     let watcher:ReturnType<typeof setInterval>|undefined;
     const externalSignal = signal;
     try {
-      this.db.prepare(`UPDATE engineering_editorial_handoffs AS h SET material_state='stale' WHERE h.owner_id=? AND EXISTS
-        (SELECT 1 FROM engineering_delivery j WHERE j.owner_id=h.owner_id AND j.report_id=h.report_id
-          AND (j.attempt!=h.source_attempt OR j.artifact_digest IS NOT h.source_digest))`).run(this.ownerId);
+      markReplacedEngineeringSources(this.db, this.ownerId);
       this.db.prepare(`UPDATE operations_draft_jobs SET state='blocked',reason='upstream_material_changed',retry_at=NULL,updated_at=?
         WHERE owner_id=? AND EXISTS (SELECT 1 FROM engineering_editorial_handoffs h WHERE h.owner_id=operations_draft_jobs.owner_id
         AND h.draft_id=operations_draft_jobs.draft_id AND h.material_state='stale')`).run(this.now(),this.ownerId);
       this.db.prepare(`UPDATE operations_publications SET state='held',detail='upstream_material_changed' WHERE owner_id=? AND state='waiting'
         AND EXISTS (SELECT 1 FROM engineering_editorial_handoffs h WHERE h.owner_id=operations_publications.owner_id
         AND h.draft_id=operations_publications.draft_id AND h.material_state='stale')`).run(this.ownerId);
-      const pending = this.db.prepare(`SELECT j.report_id AS reportId,json_extract(j.goal,'$.editorial.projectId') AS projectId,
-        json_extract(j.goal,'$.editorial.employeeId') AS employeeId,json_extract(j.goal,'$.editorial.reviewerEmployeeId') AS reviewerEmployeeId
-        FROM engineering_delivery j WHERE j.owner_id=? AND j.state='done' AND j.cancel_requested_at IS NULL
-        AND json_extract(j.goal,'$.editorial.projectId') IS NOT NULL AND NOT EXISTS
-        (SELECT 1 FROM engineering_editorial_handoffs h WHERE h.owner_id=j.owner_id AND h.report_id=j.report_id) ORDER BY j.rowid LIMIT 1`).get(this.ownerId);
+      const pending = nextEngineeringEditorialHandoff(this.db, this.ownerId);
       if (pending) this.handoff({ reportId:pending.reportId,projectId:pending.projectId,
         ...(pending.employeeId ? { employeeId:pending.employeeId } : {}),...(pending.reviewerEmployeeId ? { reviewerEmployeeId:pending.reviewerEmployeeId } : {}) });
       this.adoptLegacyDraft();

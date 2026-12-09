@@ -3,15 +3,15 @@ import { existsSync } from 'node:fs';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { executionProtocolMigration } from './execution-protocol.js';
 import { pikaMessageMigration } from './pika-message-store.js';
-import { operationsResearchHandoffMigration } from './operations-source-schema.js';
+import { operationsResearchHandoffMigration } from '../business/editorial/index.js';
 import { recoveryState } from './recovery-state.js';
 import { employeeTeamMigration } from './employee-team-schema.js';
 import { deliveryReviewMigration } from './delivery-review-schema.js';
-import { ideaExplorationMigration } from './idea-exploration-schema.js';
+import { ideaExplorationMigration } from '../business/lab/index.js';
 import { secretaryTeamMigration } from './secretary-team-schema.js';
 import { workRequestAssignmentMigration } from './work-request-assignment-schema.js';
 import { workspaceRegistryMigration } from './workspace-registry-schema.js';
-import { cancelledPublicationDecisionsMigration, operationsPublicationMigration, uploadReconciliationMigration } from './operations-publication-schema.js';
+import { cancelledPublicationDecisionsMigration, operationsPublicationMigration, uploadReconciliationMigration } from '../business/editorial/index.js';
 
 const migrations = [
   `

@@ -7,9 +7,9 @@ import { join } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
-import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
+import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
 import { SecretaryAgent, workingNotes } from '../dist/core/secretary-agent.js';
-import { IdeaExploration } from '../dist/core/idea-exploration.js';
+import { IdeaExploration } from '../dist/business/lab/idea-exploration.js';
 
 const conclusion = { summary: 'The result is unchanged: demand is still unverified.', facts: [], inferences: ['A small validation may help.'],
   unknowns: ['Demand'], counterEvidence: [], recommendation: { action: 'validate', reason: 'Demand remains unknown.',

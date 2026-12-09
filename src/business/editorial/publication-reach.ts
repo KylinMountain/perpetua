@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { OwnerCommand, ProjectScope } from './domain.js';
+import type { OwnerCommand, ProjectScope } from '../../core/domain.js';
 
 type Reading = Extract<OwnerCommand, { type: 'RecordPublicationEngagement' }>['payload'];
 type Request = Extract<OwnerCommand, { type: 'DiagnosePublicationReach' }>['payload'];

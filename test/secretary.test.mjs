@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
-import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
+import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
 import { Governance } from '../dist/core/governance.js';
 import { Runtime } from '../dist/core/runtime.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';

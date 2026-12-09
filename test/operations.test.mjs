@@ -8,17 +8,17 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
-import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
-import { IdeaExploration } from '../dist/core/idea-exploration.js';
+import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
+import { IdeaExploration } from '../dist/business/lab/idea-exploration.js';
 import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
-import { agentText, Operations, parseTopics } from '../dist/core/operations.js';
+import { agentText, Operations, parseTopics } from '../dist/business/editorial/operations.js';
 import { ContentSessionBlocked } from '../dist/core/content-session.js';
 import { DshImageInputRejected } from '../dist/core/dsh-desktop.js';
 import { acquireDepartmentQuota, callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
 import { Storage } from '../dist/core/storage.js';
-import { PublicationOutcomeUnknown } from '../dist/core/wechat-publish.js';
-import { cancelledPublicationDecisionsMigration } from '../dist/core/operations-publication-schema.js';
+import { PublicationOutcomeUnknown } from '../dist/business/editorial/wechat-publish.js';
+import { cancelledPublicationDecisionsMigration } from '../dist/business/editorial/operations-publication-schema.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 import { TicketIndex } from '../dist/core/tickets.js';
@@ -2468,8 +2468,8 @@ test('legacy article attestation exposes its immutable identity and preserves el
 });
 
 test('finished engineering work becomes one named editorial draft with frozen source evidence and independent review', async t => {
-  const { EngineeringDelivery } = await import('../dist/core/engineering-delivery.js');
-  const { EngineeringPatrol } = await import('../dist/core/engineering.js');
+  const { EngineeringDelivery } = await import('../dist/business/engineering/engineering-delivery.js');
+  const { EngineeringPatrol } = await import('../dist/business/engineering/engineering.js');
   const { storage, kernel, root, clock, operations, config, command, writes, reviews } = await setup(t,{ disk:true });
   const now = () => clock.value;
   const name = '工程编辑';
@@ -2516,7 +2516,7 @@ test('finished engineering work becomes one named editorial draft with frozen so
 });
 
 test('formatted HTML is never part of the frozen editorial package even with large inline images', async t => {
-  const { freezeContent } = await import('../dist/core/content-review.js');
+  const { freezeContent } = await import('../dist/business/editorial/content-review.js');
   const dir = await mkdtemp(join(tmpdir(), 'perpetua-freeze-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const image = Buffer.alloc(300 * 1024, 7).toString('base64');
@@ -3446,7 +3446,7 @@ test('the exclusive restarted controller recovers exact fsynced Pika results, no
       import { join } from 'node:path';
       import { Storage } from './dist/core/storage.js';
       import { Governance } from './dist/core/governance.js';
-      import { Operations } from './dist/core/operations.js';
+      import { Operations } from './dist/business/editorial/operations.js';
       import { WorkspaceRegistry } from './dist/core/workspace-registry.js';
       const [store, root, timestamp, phase] = process.argv.slice(1);
       const storage=await Storage.open(store);

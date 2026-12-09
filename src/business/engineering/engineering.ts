@@ -1,12 +1,13 @@
+import { engineeringEditorialProgress } from '../../core/engineering-editorial-handoff.js';
 import { engineeringScope, requestKey, type EngineeringDelivery } from './engineering-delivery.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { DepartmentReport } from './domain.js';
-import type { Governance } from './governance.js';
-import { formatter, localTime } from './owner-attention.js';
-import type { DiscoveredWorkspace } from './project-discovery.js';
-import { secretarySchedule } from './secretary.js';
+import type { DepartmentReport } from '../../core/domain.js';
+import type { Governance } from '../../core/governance.js';
+import { formatter, localTime } from '../../core/owner-attention.js';
+import type { DiscoveredWorkspace } from '../../core/project-discovery.js';
+import { secretarySchedule } from '../../core/secretary.js';
 import { worktreeBase } from './engineering-worktree.js';
 
 // Activities, accepted deliveries and goal gaps are separate facts. Patrol reuses durable decisions and existing
@@ -139,9 +140,7 @@ export class EngineeringPatrol {
       }
       const scope=JSON.parse(job.goal) as Parameters<EngineeringDelivery['offer']>[2];
       if (job.state === 'done' && scope.editorial) {
-        const draft=this.db.prepare(`SELECT h.draft_id,j.state,a.cancellation_state,a.exit_confirmed FROM engineering_editorial_handoffs h
-          JOIN operations_draft_jobs j ON j.owner_id=h.owner_id AND j.draft_id=h.draft_id LEFT JOIN operations_draft_assignments a
-          ON a.owner_id=h.owner_id AND a.draft_id=h.draft_id WHERE h.owner_id=? AND h.report_id=?`).get(this.ownerId,job.report_id);
+        const draft=engineeringEditorialProgress(this.db, this.ownerId, String(job.report_id));
         if (!draft || (draft.state !== 'complete' && !(draft.cancellation_state === 'cancelled' && draft.exit_confirmed)))
           return {reason:`工程工单 ${job.report_id} 已做完，原委托仍等待${draft ? '文章 '+draft.draft_id+'（'+draft.state+'）' : '已授权的内容交接'}。`,refs:[job.report_id,...(draft ? [String(draft.draft_id)] : [])]};
       }

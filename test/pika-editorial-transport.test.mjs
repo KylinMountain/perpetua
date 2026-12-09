@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {test} from 'node:test';
-import {configuredPikaEditorial,loopbackPikaEditorial} from '../dist/core/pika-editorial-transport.js';
+import {configuredPikaEditorial,loopbackPikaEditorial} from '../dist/business/editorial/pika-editorial-transport.js';
 
 const request={operationId:'oa-test-1',step:'write',revision:0,title:'fixture',angle:'bounded',urls:['https://example.test/doc']};
 async function service(t,handle) {

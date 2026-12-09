@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { id } from './domain.js';
-import type { Governance } from './governance.js';
+import { id } from '../../core/domain.js';
+import type { Governance } from '../../core/governance.js';
 import { decimalHalf, twiceMedian } from './publication-reach.js';
 import { resolveWechatReader, wechatGrant, type WechatReader, type WechatReaderFor, type WechatSnapshot, validWechatReadDate } from './wechat-article-reader.js';
 

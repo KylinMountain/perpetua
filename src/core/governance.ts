@@ -27,12 +27,12 @@ import { dshRequestMandate, eligibleWorkRequests, projectWorkRequests, proposeWo
   taskWorkRequest, transferWorkRequest } from './work-requests.js';
 import { feedbackReceipts, pendingSupportReviews, recordCustomerFeedback, reviewCustomerFeedback } from './customer-feedback.js';
 import { ownerMessageReceipt, ownerMessages, recordOwnerMessage } from './owner-messages.js';
-import { diagnosePublicationReach, publicationReachReports, recordPublicationEngagement } from './publication-reach.js';
-import { resolveWechatReader, saveWechatRead, validWechatReadDate, wechatGrant, wechatReadHistory } from './wechat-article-reader.js';
-import type { WechatReadGrant, WechatReader, WechatReaderFor, WechatReadResult } from './wechat-article-reader.js';
+import { diagnosePublicationReach, publicationReachReports, recordPublicationEngagement } from '../business/editorial/index.js';
+import { resolveWechatReader, saveWechatRead, validWechatReadDate, wechatGrant, wechatReadHistory } from '../business/editorial/index.js';
+import type { WechatReadGrant, WechatReader, WechatReaderFor, WechatReadResult } from '../business/editorial/index.js';
 import { cancelWechatBackfillsForGrant, claimWechatBackfill, finishWechatBackfill, scheduleWechatBackfill,
-  wechatBackfillHistory } from './wechat-backfill.js';
-import { diagnoseWechatReach, wechatReachReports } from './wechat-reach.js';
+  wechatBackfillHistory } from '../business/editorial/index.js';
+import { diagnoseWechatReach, wechatReachReports } from '../business/editorial/index.js';
 import type { WorkRequestRow } from './work-requests.js';
 import { advanceCadences, initializeCadence, priorCadence, supportsRecurrence } from './recurring-commitments.js';
 import { latestProjectBriefs, ownerRiskSnapshot, pendingOwnerDecisions, produceProjectBrief,
@@ -46,7 +46,7 @@ import { snapshotRepository } from './workspace-snapshot.js';
 import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
 import { assessCodexQuota, codexQuotaCeiling } from './codex-quota.js';
 import type { CodexQuotaReading } from './codex-quota.js';
-import { IdeaExploration } from './idea-exploration.js';
+import { IdeaExploration } from '../business/lab/index.js';
 
 type Scope = ProjectScope;
 type ProjectRow = {

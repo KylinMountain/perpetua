@@ -8,9 +8,9 @@ import { join, relative, sep } from 'node:path';
 import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
 import { processExited, runAgentSession } from '../dist/core/agent-session-runner.js';
-import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
-import { EngineeringPatrol } from '../dist/core/engineering.js';
-import { engineeringArtifactDigest, engineeringArtifactDigestSync } from '../dist/core/engineering-context.js';
+import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
+import { EngineeringPatrol } from '../dist/business/engineering/engineering.js';
+import { engineeringArtifactDigest, engineeringArtifactDigestSync } from '../dist/core/workspace-artifact-digest.js';
 import { beginExecution, executionAttempt, recordExecution, revokeExecution } from '../dist/core/execution-protocol.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { chmod } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
-import { createPublicationRunner, localImages, PublicationOutcomeUnknown, publishResult, publishScript, stagePublication } from '../dist/core/wechat-publish.js';
+import { createPublicationRunner, localImages, PublicationOutcomeUnknown, publishResult, publishScript, stagePublication } from '../dist/business/editorial/wechat-publish.js';
 
 const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000'
   + '1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082', 'hex');

@@ -1,3 +1,5 @@
+import { invalidateEngineeringHandoff, existingEngineeringHandoff, engineeringEditorialDependencies } from '../../core/engineering-editorial-handoff.js';
+import { engineeringArtifactDigest } from '../../core/workspace-artifact-digest.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
@@ -5,26 +7,26 @@ import { join, relative as relativePath, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { connectDshDesktop, dshReadWorktree, type DshDesktop, type DshWorktree } from './dsh-desktop.js';
-import { readDshJournalTurn } from './dsh-journal-receipt.js';
-import { executionAdmissionWaits, executionAttempt, revokeExecution } from './execution-protocol.js';
-import { id } from './domain.js';
-import { TicketIndex } from './tickets.js';
-import { linkedKey, ticketReadyForSettlement, ticketSettlementAttempt, type PullRequest } from './ticket-pull-requests.js';
-import { ticketBoard, ticketHistory } from './ticket-board.js';
-import { DepartmentUnavailable, departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from './resource-budget.js';
-import type { Governance } from './governance.js';
-import { agentKinds, type Agent, type AgentKind } from './agents.js';
+import { connectDshDesktop, dshReadWorktree, type DshDesktop, type DshWorktree } from '../../core/dsh-desktop.js';
+import { readDshJournalTurn } from '../../core/dsh-journal-receipt.js';
+import { executionAdmissionWaits, executionAttempt, revokeExecution } from '../../core/execution-protocol.js';
+import { id } from '../../core/domain.js';
+import { TicketIndex } from '../../core/tickets.js';
+import { linkedKey, ticketReadyForSettlement, ticketSettlementAttempt, type PullRequest } from '../../core/ticket-pull-requests.js';
+import { ticketBoard, ticketHistory } from '../../core/ticket-board.js';
+import { DepartmentUnavailable, departmentCall, isDepartmentUnavailable, type CheckQuota, type RecordUsage } from '../../core/resource-budget.js';
+import type { Governance } from '../../core/governance.js';
+import { agentKinds, type Agent, type AgentKind } from '../../core/agents.js';
 import { worktreeBase, prepareWorktree, prepareTicketWorkspace, removeTicketWorktree, ticketWorktreeDirectory, ticketWorktreePath, freshDefaultBranch,
   engineeringArtifact, engineeringWorktreeBaseline, defaultBranch, linkedCheckout, linkedWorktrees, type EngineeringWorktreeBaseline } from './engineering-worktree.js';
-import { EmployeeTeam, type EmployeeSnapshot } from './employee-team.js';
-import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
-import type { WorkspaceRegistry, SessionRecord, SessionInput } from './workspace-registry.js';
-import { continuation, type Continuation, type DiscoveredWorkspace } from './project-discovery.js';
-import { engineeringContext, engineeringArtifactDigest, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
-import { engineeringIssueStatus } from './issue-status.js';
+import { EmployeeTeam, type EmployeeSnapshot } from '../../core/employee-team.js';
+import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from '../../core/agent-session-runner.js';
+import type { WorkspaceRegistry, SessionRecord, SessionInput } from '../../core/workspace-registry.js';
+import { continuation, type Continuation, type DiscoveredWorkspace } from '../../core/project-discovery.js';
+import { engineeringContext, type EngineeringContext, type PreviousEngineeringAttempt } from './engineering-context.js';
+import { engineeringIssueStatus } from '../../core/issue-status.js';
 import { engineeringSettings } from './engineering-settings.js';
-import { TicketTimeline, ticketStatusOf, type TicketActor } from './ticket-timeline.js';
+import { TicketTimeline, ticketStatusOf, type TicketActor } from '../../core/ticket-timeline.js';
 
 // 研发部 hands a goal to the Owner's chosen agent, which works in the project itself and manages its own branches and
 // commits. Work moves through a status, not a check: queued → running → in_review (the agent's own account is back
@@ -207,7 +209,7 @@ ${context ? '\n' + contextNotes(scope, context) : ''}`;
 }
 
 /** Multica's issue statuses: the mapping lives in issue-status.ts, shared with 运营部 and 实验室. */
-export { engineeringIssueStatus as issueStatus, issueStatusLabels, type IssueStatus } from './issue-status.js';
+export { engineeringIssueStatus as issueStatus, issueStatusLabels, type IssueStatus } from '../../core/issue-status.js';
 
 // The agent decides, as in Multica, whether it delivered (in_review) or cannot go on without something (blocked).
 const statusRule = `- 说明的最后单独一行写状态，二选一：做完了要做的写「状态：in_review」；缺东西做不下去写「状态：blocked」，并在说明里写清缺的是什么。`;
@@ -1280,8 +1282,7 @@ export class EngineeringDelivery {
         AND state IN ('running','interrupted','awaiting_worker')`)
         .run(artifact,artifactDigest,this.owner,job.report_id,job.attempt,job.attempt_count).changes;
       if (!current) throw new Error('工程交付已经不是当前尝试');
-      this.db.prepare("UPDATE engineering_editorial_handoffs SET material_state='stale' WHERE owner_id=? AND report_id=? AND (source_attempt!=? OR source_digest IS NOT ?)")
-        .run(this.owner,job.report_id,job.attempt,artifactDigest);
+      invalidateEngineeringHandoff(this.db, this.owner, job.report_id, job.attempt, artifactDigest);
       return artifact;
     });
   }
@@ -1573,8 +1574,7 @@ export class EngineeringDelivery {
       AND (json_extract(goal,'$.checkout')=? OR (worktree=? AND state NOT IN ('done','cancelled')))`)
       .get(this.owner, job.report_id, job.worktree, job.worktree);
     // 编辑部 hashes the delivered files again before writing, reviewing and publishing an article about them.
-    const editorial = Boolean(parseScope(job.goal).editorial) || Boolean(this.db.prepare(
-      'SELECT 1 FROM engineering_editorial_handoffs WHERE owner_id=? AND report_id=?').get(this.owner, job.report_id));
+    const editorial = Boolean(parseScope(job.goal).editorial) || Boolean(existingEngineeringHandoff(this.db, this.owner, job.report_id));
     const closed = () => Boolean(this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=?
       AND state IN ('done','cancelled')`).get(this.owner, job.report_id));
     let result: { removed: boolean; reason?: string; branch?: string; head?: string };
@@ -2165,12 +2165,7 @@ export class EngineeringDelivery {
       const last = this.db.prepare(`SELECT * FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=?
         ORDER BY attempt DESC LIMIT 1`).get(this.owner, job.report_id);
       const scope = parseScope(job.goal);
-      const dependencies = this.db.prepare(`SELECT h.draft_id AS draftId,h.project_id AS projectId,h.employee_id AS leadEmployeeId,
-        h.material_state AS materialState,j.state,j.stage,j.reason,a.reviewer_employee_id AS reviewerEmployeeId,
-        a.cancellation_state AS cancellationState,a.exit_confirmed AS exitConfirmed FROM engineering_editorial_handoffs h
-        JOIN operations_draft_jobs j ON j.owner_id=h.owner_id AND j.draft_id=h.draft_id
-        LEFT JOIN operations_draft_assignments a ON a.owner_id=h.owner_id AND a.draft_id=h.draft_id
-        WHERE h.owner_id=? AND h.report_id=?`).all(this.owner,job.report_id);
+      const dependencies = engineeringEditorialDependencies(this.db, this.owner, job.report_id);
       const pendingDependency = dependencies.find(item => item.cancellationState === 'draining' || item.cancellationState === 'unknown'
         || (item.cancellationState !== 'cancelled' && item.state !== 'complete'));
       const overallState = job.state !== 'done' ? job.state : pendingDependency ? 'waiting_dependency'

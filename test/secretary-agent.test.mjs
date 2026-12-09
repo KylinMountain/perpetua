@@ -8,9 +8,9 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { controlServer } from '../dist/core/control.js';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
-import { EngineeringDelivery } from '../dist/core/engineering-delivery.js';
+import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
 import { Governance } from '../dist/core/governance.js';
-import { Operations } from '../dist/core/operations.js';
+import { Operations } from '../dist/business/editorial/operations.js';
 import { DshImageInputRejected } from '../dist/core/dsh-desktop.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
@@ -1178,7 +1178,7 @@ test('overlapping blocked reports for a known draft raise only its latest status
 
 test('the scoped owner inbox returns an admission receipt and handles status, safe cancellation and inert capture without a model', async t => {
   const { secretary,storage,delivery,workspace,kernel,prompts }=await setup(t);
-  const { IdeaExploration }=await import('../dist/core/idea-exploration.js');
+  const { IdeaExploration }=await import('../dist/business/lab/idea-exploration.js');
   const { scopedMessageId }=await import('../dist/core/pika-message-store.js');
   const lab=new IdeaExploration(storage.db,kernel,{});
   // Use a scoped test project on disk, never an actual owner repository.
@@ -1224,7 +1224,7 @@ test('the scoped owner inbox returns an admission receipt and handles status, sa
 
 test('HTTP admission captures natural ideas and returns exact ticket status while an ordinary model turn is still waiting', async t => {
   const { storage,delivery,workspace,kernel,clock } = await setup(t);
-  const { IdeaExploration } = await import('../dist/core/idea-exploration.js');
+  const { IdeaExploration } = await import('../dist/business/lab/idea-exploration.js');
   const lab=new IdeaExploration(storage.db,kernel,{});
   const token='private-unit-test-only', ownerId='owner';
   const authorize=(projectId,type,payload)=>{

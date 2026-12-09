@@ -9,10 +9,10 @@ import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
 import { prefixCandidates } from '../dist/core/tickets.js';
 import { linkedKey, parsePullRequests, TicketPullRequestWatcher } from '../dist/core/ticket-pull-requests.js';
-import { EngineeringDelivery, engineeringScope, runDeliveryAgent, agentStatus, issueStatus } from '../dist/core/engineering-delivery.js';
-import { EngineeringPatrol } from '../dist/core/engineering.js';
+import { EngineeringDelivery, engineeringScope, runDeliveryAgent, agentStatus, issueStatus } from '../dist/business/engineering/engineering-delivery.js';
+import { EngineeringPatrol } from '../dist/business/engineering/engineering.js';
 import { departmentCall, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
-import { engineeringSettings, setEngineeringSettings } from '../dist/core/engineering-settings.js';
+import { engineeringSettings, setEngineeringSettings } from '../dist/business/engineering/engineering-settings.js';
 import { historicalDatabase, historicalMigrations } from './helpers/historical-storage.mjs';
 
 async function fixture(t) {
