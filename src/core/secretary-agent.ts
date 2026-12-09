@@ -1,8 +1,8 @@
 import { EmployeeTeam } from './employee-team.js';
 import type { EngineeringDelivery } from '../business/engineering/index.js';
 import { dispatchInput, type EngineeringDispatchInput } from './engineering-dispatch-contract.js';
-import { ownerNoteLimit, type Operations } from '../business/editorial/index.js';
-import type { IdeaExploration } from '../business/lab/index.js';
+import { ownerDraftRequest, ownerNoteLimit, type Operations } from '../business/editorial/index.js';
+import { explorationStartRequest, freezeExplorationStart, type IdeaExploration } from '../business/lab/index.js';
 import { SecretaryPresentations, presentationDigest, type Presentation } from './secretary-presentations.js';
 import { acquireDepartmentQuota, departmentCall, type RecordUsage, type CheckQuota } from './resource-budget.js';
 import { execFile, execFileSync } from 'node:child_process';
@@ -33,6 +33,15 @@ import { messageFingerprint, PikaMessageStore, scopedMessageId, webMessageSource
 // context folder Perpetua refreshes before every turn. Everything goes through that one session: what the Owner says,
 // and the morning and evening briefs. It may read the Owner's project directories and write only its own directory.
 // It keeps its own memory. Changes to Perpetua go through proposals confirmed by the Owner.
+
+type IntakeKind = 'research' | 'draft';
+const frozenIntake = z.discriminatedUnion('kind', [
+  z.object({ version:z.literal(1), kind:z.literal('research'), input:explorationStartRequest, projectVersion:z.number().int().positive() }),
+  z.object({ version:z.literal(1), kind:z.literal('draft'), input:ownerDraftRequest, projectVersion:z.number().int().positive() }),
+]);
+type FrozenIntake = z.infer<typeof frozenIntake>;
+type ToolOutcome = {ok:boolean;output:string;domainKind?:string;domainRef?:string;domainVersion?:number;ticketKey?:string};
+type IntakeSlot = {operationId:string;messageId:string;kind:IntakeKind};
 
 export type SecretaryTurn = (input: { agent: TopicAgent; workspace: string; prompt: string; sessionId: string | null; images?: readonly SecretaryImage[];
   signal?: AbortSignal; record?: RecordUsage; turn?:AgentSessionTurn }) => Promise<{ text: string; sessionId: string | null; receipt?:NativeSessionReceipt } | undefined>;
@@ -263,7 +272,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
 - 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿停没停由运营部自己核对，不问他；只有他自己说上一轮已经停了，才照他的话加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；老板明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
-- 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。
+- 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。每条原消息只登记一张新的研究工单；同轮多条独立来信使用 --source-message 各自绑定。
 - 实验室额度：可选，lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只在老板主动要求限额时办理。
 - 想法去向：idea-decide 想法id --spec JSON（expectedVersion、action=park/discard/resume/convert、reason，按需reviewAt/condition/evidenceDigest/target）；转化加 --shown 展示id，target必须是已建立并有授权的实际下游项目/目标/工单。暂存与放弃会停止该想法的派发，不影响其他想法。
 - 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明的研究：实验室会自己核对上一轮停没停，停了就自动接着研究。不要问他停没停；他又要研究时告诉他实验室在核对，核对完就接着做。只有他自己说上一轮已经停了，才照他的话用 idea-reconcile 填他说的核对证据。
@@ -289,7 +298,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   3. 开新单要他说。项目里没有没收尾的单，或者看着是另一件事：先问一句「单开一张『…』？」，他说开才开。他的话本身就是开新单（「开一单…」「这是另一件事」「单独做」）就直接开。
   4. 开新单时用 sessions 看这个项目的会话。哪个会话做的就是这件事或紧密相关的事，就 --resume 那个；都不相关就 --new。新开时用他在这个项目上常用的工具，看不出来就不写。然后用 open 开单派出去，--goal 写清楚要做什么、做到什么程度算完：他的原话加上你查到的背景。
   5. 告诉他记在哪张单上：挂上去的说单号和接着在做；新开的说交给了研发部，实际执行目录以 Agent 回执为准。做完研发部会汇报，你再转告他。
-- 他发链接过来说要写（「这篇可以写」「帮我写一篇」「按这几个链接写」）：直接用 collect 链接1 链接2 … --write [--title 标题] [--angle 角度] [--note 他的原话] [--project 运营项目id]。一条命令就开稿，写稿员工拿这些链接和他给的角度写，写完直接给他看；中间不要出选题、不要让他挑候选、不要问提纲。几条链接是同一篇的素材，一次全给他。
+- 他发链接过来说要写（「这篇可以写」「帮我写一篇」「按这几个链接写」）：直接用 collect 链接1 链接2 … --write [--title 标题] [--angle 角度] [--note 他的原话] [--project 运营项目id]。一条命令就开稿，写稿员工拿这些链接和他给的角度写，写完直接给他看；中间不要出选题、不要让他挑候选、不要问提纲。几条链接是同一篇的素材，一次全给他。每条原消息只开一篇；同轮多条独立来信使用 --source-message 各自绑定。
 - 他要把实验室做过的研究写成文章（「把我们研究的 X 写成文章」「实验室那个跑通了，写一篇」）：先用 ideas、idea-detail 找到那个想法，每一轮研究的 ticket_key 就是研究工单号（如 LL-00005）；用 collect --write --research 工单号1,工单号2 … [链接…] [--title 标题] [--angle 角度] [--note 他的原话] 开稿，把这个想法所有轮次的工单都带上，有链接就一起给。只允许使用已经正式入账的冻结研究报告；不要把会话原文或未确认的回执当稿件素材。
 - 他发链接但没说写不写（只是分享）：用 collect 链接…（不加 --write）记进当天收录，再让运营部出题；不要回他「只能从选题里写」。
 - 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部读过去 24 小时尚未用于选题的收录。告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
@@ -1053,7 +1062,7 @@ export class SecretaryAgent {
       ticketKey:String(row.ticket_key ?? row.report_id) };
   }
 
-  private finishWorkIntent(operationId:string,result:{ok:boolean;output:string;domainKind?:string;domainRef?:string;domainVersion?:number;ticketKey?:string}) {
+  private finishWorkIntent(operationId:string,result:ToolOutcome) {
     this.db.prepare(`UPDATE secretary_tool_receipts SET state='completed',response=?,completed_at=?
       WHERE owner_id=? AND operation_id=? AND state='started'`)
       .run(JSON.stringify(result),this.now(),this.ownerId,operationId);
@@ -1134,11 +1143,94 @@ export class SecretaryAgent {
     return this.tool(args,performed,{operationId,messageId});
   }
 
+  private recoveredIntake(kind:IntakeKind, operationId:string):ToolOutcome|undefined {
+    const fact=kind==='research' ? this.config.exploration?.acceptedResearch?.(this.ownerId,operationId) : undefined;
+    if (fact) return {ok:true,output:'已找回原研究工单 '+(fact.ticketKey ?? fact.explorationId)+'，没有另开工单。',
+      domainKind:kind,domainRef:fact.explorationId,domainVersion:fact.version,ticketKey:fact.ticketKey};
+    const draft=kind==='draft' ? this.config.operations?.acceptedOwnerDraft?.(operationId) : undefined;
+    if (draft) return {ok:true,output:'已找回原稿《'+draft.title+'》，没有另开工单。稿件 id='+draft.draftId,
+      domainKind:kind,domainRef:draft.draftId,ticketKey:draft.ticketKey};
+  }
+
+  private dispatchIntake(operationId:string, saved:FrozenIntake, performed:SecretaryAction[]):ToolOutcome {
+    const kind=saved.kind;
+    const prior=this.recoveredIntake(kind,operationId);
+    if (prior) return this.finishWorkIntent(operationId,prior);
+    const finish=(result:ToolOutcome)=>this.finishWorkIntent(operationId,{...result,domainKind:kind});
+    const project=this.projects().find(item=>item.id===saved.input.projectId);
+    if (!project || project.version!==saved.projectVersion || project.department!==(kind==='research'?'lab':'operations') ||
+        project.state!=='active' || project.stopped)
+      return finish({ok:false,output:'原项目版本或权限已变更；没有另开工单。'});
+    if (kind==='research') {
+      if (!this.config.exploration) return {ok:false,output:'原研究尚未确认，实验室暂不可用；没有另开。'};
+      const result=this.config.exploration.start(this.ownerId,saved.input);
+      if (result.status!=='accepted') return finish({ok:false,output:String(result.reason)});
+      return finish({ok:true,output:JSON.stringify(result),domainRef:result.explorationId,domainVersion:result.version,ticketKey:result.ticketKey});
+    }
+    if (!this.config.operations) return {ok:false,output:'原稿尚未确认，运营部暂不可用；没有另开。'};
+    const started=this.config.operations.startDraftFromLinks(saved.input);
+    if (started.status!=='accepted') return finish({ok:false,output:started.reason==='research_report_version_conflict'
+      ? '研究报告已经变更，请核对本次授权的版本后再开稿。' : '这张稿子没能开出来：'+started.reason});
+    performed.push({type:'topics',projectId:project.id,label:'按交代开写：《'+started.title+'》',status:'done'});
+    const basis=[saved.input.urls.length ? `你这 ${started.links} 条链接` : '',
+      saved.input.research.length ? '实验室研究 '+saved.input.research.join('、')+' 的已入账报告' : ''].filter(Boolean).join('和');
+    return finish({ok:true,output:'写稿已登记：《'+started.title+'》，用的是'+basis+'。尚未确认开工。稿件 id='+started.draftId,
+      domainRef:started.draftId,ticketKey:started.ticketKey});
+  }
+
+  private prepareIntake(slot:IntakeSlot,saved:FrozenIntake,args:string[],performed:SecretaryAction[]) {
+    this.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,response,created_at)
+      VALUES(?,?,?,?,'started',?,?) ON CONFLICT DO NOTHING`)
+      .run(this.ownerId,slot.operationId,slot.messageId,presentationDigest(toolIntent(args)),JSON.stringify(saved),this.now());
+    const row=this.db.prepare('SELECT state,response FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?')
+      .get(this.ownerId,slot.operationId)!;
+    return this.resumeIntake(slot,row,performed);
+  }
+
+  private resumeIntake(slot:IntakeSlot,row:{state?:unknown;response?:unknown},performed:SecretaryAction[]) {
+    const data=JSON.parse(String(row.response));
+    if (row.state==='completed') return data as ToolOutcome;
+    const saved=frozenIntake.safeParse(data);
+    if (!saved.success || saved.data.kind!==slot.kind ||
+        ('requestId' in saved.data.input ? saved.data.input.requestId : saved.data.input.operationId)!==slot.operationId)
+      return {ok:false,output:'原派单材料不完整，需要核对；没有另开工单。'};
+    return this.dispatchIntake(slot.operationId,saved.data,performed);
+  }
+
+  private invokeContextualIntake(kind:IntakeKind,args:string[],performed:SecretaryAction[]) {
+    const origin=this.toolMessage!;
+    const source=parseToolArgs(args).flags.get('source-message');
+    if (source!==undefined && (typeof source!=='string'||!origin.messageIds.includes(source)))
+      return {ok:false,output:'派单的来源必须是本轮收到的一条老板消息。没有登记工单。'};
+    const messageId=typeof source==='string'?source:origin.id;
+    const operationId='secretary-intake-'+presentationDigest([messageId,kind]);
+    const slot={kind,messageId,operationId};
+    const row=this.db.prepare('SELECT state,response FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?')
+      .get(this.ownerId,operationId);
+    if (row) return this.resumeIntake(slot,row,performed);
+    // Older contextual receipts used an argument-derived key and did not freeze their input.
+    // Find their authoritative acceptance before interpreting any new wording.
+    const legacy=this.db.prepare(`SELECT operation_id,state FROM secretary_tool_receipts WHERE owner_id=? AND message_id=?
+      AND operation_id LIKE 'secretary-%' AND operation_id NOT LIKE 'secretary-intake-%'
+      AND operation_id NOT LIKE 'secretary-work-%' ORDER BY created_at,rowid`).all(this.ownerId,messageId);
+    const facts=legacy.flatMap(item=>{
+      const oldId=String(item.operation_id), fact=this.recoveredIntake(kind,oldId);
+      return fact ? [{oldId,fact}] : [];
+    });
+    if (facts.length>1) return {ok:false,output:'这条旧消息对应多张工单，请核对原记录；没有另开。'};
+    if (facts[0]) return this.finishWorkIntent(facts[0].oldId,facts[0].fact);
+    if (legacy.some(item=>item.state==='started')) return {ok:false,output:'这条旧消息还有未确认的回执，先核对原记录；没有另开。'};
+    return this.tool(args,performed,undefined,slot);
+  }
+
   private async invokeTool(args: string[], performed: SecretaryAction[]) {
     const readOnly = ['projects','sessions','jobs','tickets','team','ideas','idea-detail','drafts','publication','notifications','decisions','work-requests'].includes(args[0]!);
     if (readOnly) return this.tool(args, performed);
     if (!this.toolMessage || this.toolMessage.origin !== 'owner') return { ok: false, output: '部门汇报与定时简报没有老板的新指令，只能查询；不会据此批准或派出新工作。' };
     if ((ticketCommands[args[0] ?? ''] ?? args[0])==='work') return this.invokeEngineeringWork(args,performed);
+    if (args[0]==='research') return this.invokeContextualIntake('research',args,performed);
+    if (args[0]==='collect' && parseToolArgs(args).flags.get('write'))
+      return this.invokeContextualIntake('draft',args,performed);
     const messageId = this.toolMessage.id;
     const digest = presentationDigest(toolIntent(args));
     const canonicalId = 'secretary-' + presentationDigest([messageId, digest]);
@@ -1174,7 +1266,7 @@ export class SecretaryAgent {
     } finally { this.operationId = undefined; this.operationStartedAt=undefined; }
   }
 
-  private async tool(args: string[], performed: SecretaryAction[], workIntent?:{operationId:string;messageId:string}): Promise<{ ok: boolean; output: string }> {
+  private async tool(args: string[], performed: SecretaryAction[], workIntent?:{operationId:string;messageId:string}, intake?:IntakeSlot): Promise<{ ok: boolean; output: string }> {
     const { name: given,positional,flags } = parseToolArgs(args);
     // Ticket words (docs/29-tickets.md §10) and the older work-* names do the same things.
     const name = ticketCommands[given ?? ''] ?? given;
@@ -1230,6 +1322,14 @@ export class SecretaryAgent {
       }
       const input = z.record(z.string(),z.unknown()).parse(JSON.parse(text('spec') ?? '{}'));
       const ideaId = positional[0] ?? input.ideaId;
+      if (name==='research') {
+        if (!intake) return fail('研究缺少原消息绑定；未开单。');
+        const frozen=freezeExplorationStart({...input,ideaId,requestId:intake.operationId},now);
+        const project=findProject(frozen.projectId);
+        if (!project || project.department!=='lab' || project.state!=='active' || project.stopped)
+          return fail('没有已授权的实验室项目；未开单。');
+        return this.prepareIntake(intake,{version:1,kind:'research',input:frozen,projectVersion:project.version},args,performed);
+      }
       if (name === 'idea-decide' && input.action === 'convert') {
         if (this.decisionAmbiguous()) return fail('有多个待决定事项，请指明对应的研究结论。');
         const shown = this.presentations.resolve('idea',String(ideaId ?? ''),text('shown'));
@@ -1242,7 +1342,6 @@ export class SecretaryAgent {
         input.expectedVersion = shown.payload.ideaVersion;
       }
       const result = name === 'lab-config' ? lab.configure(this.ownerId,input)
-        : name === 'research' ? lab.start(this.ownerId,{ ...input,ideaId,requestId: operationId })
         : name === 'idea-decide' ? lab.decide(this.ownerId,{ ...input,ideaId,decisionId: operationId })
         : name === 'idea-observe' ? lab.observe(this.ownerId,{ ...input,ideaId,eventId: operationId })
         : lab.reconcile(this.ownerId,{ ...input,ideaId });
@@ -1482,40 +1581,31 @@ export class SecretaryAgent {
       const operations = this.config.operations;
       if (!operations) return fail('运营部还没接上。');
       const writing = Boolean(flags.get('write'));
-      const originalProject = writing ? operations.ownerDraftOperationProject?.(operationId) : undefined;
       const requestedProject = text('project');
       const named = requestedProject ? findProject(requestedProject) : undefined;
       const candidates = projects.filter(project => project.department === 'operations' && !project.stopped && project.state !== 'draft');
       const project = named ?? (candidates.length === 1 ? candidates[0] : undefined);
-      // Recovering an already committed operation is read-only; it must not restart a paused project
-      // or infer a different project when the currently available candidates have changed.
-      if (!originalProject) {
-        if (requestedProject && !named) return fail('找不到项目 ' + requestedProject + '，用 projects 看 id。');
-        if (named && named.department !== 'operations') return fail(`「${named.title}」不归运营部。`);
-        if (named?.stopped) return fail(`「${named.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
-        if (!project) return fail('用 --project 指明让哪个运营项目出题。');
-        const ready = this.ready(project);
-        if (ready) return fail(ready);
-      }
-      if (writing) {
-        // Straight to a draft: his links are the material and his own words are the angle. Nothing to choose first.
-        const projectId = requestedProject ?? originalProject ?? project!.id;
-        const started = operations.startDraftFromLinks({ projectId, operationId, urls, ...(research.length ? { research } : {}),
-          ...(text('title') ? { title: text('title')! } : {}), ...(text('angle') ? { angle: text('angle')! } : {}),
-          ...(text('note') ? { note: text('note')! } : {}) });
-        if (started.status !== 'accepted') return fail(started.reason === 'no_editor' ? '运营部还没有编辑能接稿。'
-          : started.reason === 'research_ticket_not_found' ? '这些不是实验室研究工单：' + (started.tickets ?? []).join('、') + '。用 idea-detail 看每轮的 ticket_key。'
-          : started.reason === 'research_report_not_committed' ? '这项研究还没有正式入账的报告，不能开稿。'
-          : started.reason === 'research_report_version_conflict' ? '研究报告已经变更，请核对本次授权的版本后再开稿。'
-          : started.reason === 'research_operation_id_required' ? '研究交稿需要绑定本次请求。'
-          : started.reason === 'operation_payload_conflict' ? '这条交代已绑定不同的稿件材料，没再开一篇。'
-          : '这张稿子没能开出来。');
-        const label = `按他${urls.length ? '发来的链接' : '要的实验室研究'}直接开写：${started.title}`;
-        performed.push({ type: 'topics', projectId, label, status: 'done' });
-        const basis = [urls.length ? `你这 ${started.links} 条链接` : '', research.length ? '实验室研究 ' + research.join('、') + ' 的已入账报告' : ''].filter(Boolean).join('和');
-        return { ok: true, output: `写稿已登记：《${started.title}》，用的是${basis}。尚未确认开工。稿件 id=${started.draftId}` };
-      }
+      if (requestedProject && !named) return fail('找不到项目 ' + requestedProject + '，用 projects 看 id。');
+      if (named && named.department !== 'operations') return fail(`「${named.title}」不归运营部。`);
+      if (named?.stopped) return fail(`「${named.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
       if (!project) return fail('用 --project 指明让哪个运营项目出题。');
+      const ready = this.ready(project);
+      if (ready) return fail(ready);
+      if (writing) {
+        if (!intake) return fail('写稿缺少原消息绑定；未开稿。');
+        const evidence=research.length ? operations.ownerDraftResearchEvidence(research) : undefined;
+        if (evidence?.unknown.length) return fail('这些不是实验室研究工单：'+evidence.unknown.join('、')+'。');
+        if (evidence?.unavailable.length) return fail('这些研究没有当前已入账的报告：'+evidence.unavailable.join('、')+'。');
+        const brand=Object.fromEntries(['title','angle','note'].flatMap(key=>{
+          const value=text(key);
+          return value ? [[key,value]] : [];
+        }));
+        const input=ownerDraftRequest.parse({projectId:project.id,operationId:intake.operationId,urls,research,
+          ...(evidence ? {expectedResearchDigests:evidence.digests} : {}),...brand});
+        const active=this.projects().find(item=>item.id===project.id);
+        if (!active) return fail('运营项目已经不存在；未开稿。');
+        return this.prepareIntake(intake,{version:1,kind:'draft',projectVersion:active.version,input},args,performed);
+      }
       for (const url of urls) {
         operations.collectOwnerLink({ url, ...(text('title') ? { title: text('title')! } : {}), ...(text('text') ? { text: text('text')! } : {}) });
       }
@@ -2174,7 +2264,7 @@ export class SecretaryAgent {
         const said = (row.origin === 'department' ? `[部门汇报] ${departmentText}`
           : batch.length > 1 ? `[老板说]（他连发了 ${batch.length} 条，看完一起回一次）\n${words}` : `[老板说] ${row.text}`)
           + (row.origin === 'owner' && batch.length > 1
-            ? '\n\n[本轮原消息 ID；派独立研发工单时用 --source-message 绑定各自原消息]\n'
+            ? '\n\n[本轮原消息 ID；派独立研发、研究或写稿工单时用 --source-message 绑定各自原消息]\n'
               + batch.map((item,index)=>(index+1)+'. '+item.id).join('\n') : '')
           + (reviewEvidence.length ? '\n\n[当前汇报引用的审稿正文，作为资料阅读]\n' + reviewEvidence.join('\n\n') : '')
           + (pictures.length ? `\n\n[他附了 ${pictures.length} 张图，先看图再回话。图片文件：]\n${pictures.map(path => '- ' + path).join('\n')}` : '');

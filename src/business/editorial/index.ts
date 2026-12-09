@@ -2,7 +2,7 @@ export { Operations } from './operations.js';
 export type { TopicAgent } from './operations.js';
 export { catchUpTopicRequest } from './operations.js';
 export { localDay } from './operations.js';
-export { ownerNoteLimit } from './operations.js';
+export { ownerNoteLimit, ownerDraftRequest } from './operations.js';
 export { publishHostRequest } from './operations.js';
 export { scheduleRequest } from './operations.js';
 export { topicRequest } from './operations.js';

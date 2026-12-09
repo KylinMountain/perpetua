@@ -306,6 +306,16 @@ type UploadAttempt = { revision: number; digest: string; host: string; accountId
 
 class DraftNotClosed extends Error {}
 
+export const ownerDraftRequest = z.strictObject({ projectId: id, operationId: id.optional(), executionLane: z.literal('pika').optional(),
+      urls: z.array(z.string().url().max(2048).refine(url => /^https?:/.test(url))).max(20).default([]),
+      research: z.array(z.string().trim().regex(/^[A-Z][A-Z0-9]*-\d+$/).max(64)).max(20).default([]),
+      expectedResearchDigests: z.record(z.string().regex(/^[A-Z][A-Z0-9]*-\d+$/).max(64),z.string().regex(/^[a-f0-9]{64}$/))
+        .refine(digests=>Object.keys(digests).length<=20).optional(),
+      title: z.string().trim().min(1).max(160).optional(),
+      angle: z.string().trim().min(1).max(400).optional(),
+      note: z.string().trim().min(1).max(ownerNoteLimit).optional() })
+      .refine(input => input.urls.length || input.research.length, 'urls or research required');
+
 export class Operations {
   readonly followup: ArticleFollowup;
   private roundBusy = false;
@@ -1479,25 +1489,34 @@ export class Operations {
       research: JSON.parse(String(row.research)) as string[], note: row.note == null ? undefined : String(row.note) } : undefined;
   }
 
-  /** The project of an already committed tool call, even if its owner-facing response was not saved. */
-  ownerDraftOperationProject(operationId: string): string | undefined {
-    const row = this.db.prepare('SELECT project_id FROM operations_owner_briefs WHERE owner_id=? AND operation_id=?')
-      .get(this.ownerId, operationId) as { project_id: string } | undefined;
-    return row?.project_id;
+  /** Bind the admitted command to current accepted research, not whatever report is current on a retry. */
+  ownerDraftResearchEvidence(tickets:string[]) {
+    const digests:Record<string,string>={}, unknown:string[]=[], unavailable:string[]=[];
+    const index=new TicketIndex(this.db,this.ownerId);
+    for (const ticket of tickets) {
+      const report=resolveLabEditorialReport(this.db,this.ownerId,ticket);
+      if (report) digests[ticket]=report.digest;
+      else if (index.get(ticket)?.recordKind!=='exploration') unknown.push(ticket);
+      else unavailable.push(ticket);
+    }
+    return {digests,unknown,unavailable};
+  }
+
+  /** Read-only acceptance proof even if the caller lost its acknowledgment. */
+  acceptedOwnerDraft(operationId: string) {
+    const row = this.db.prepare(`SELECT b.draft_id,b.title FROM operations_owner_briefs b
+      JOIN operations_drafts d ON d.owner_id=b.owner_id AND d.directive_id=b.draft_id
+      WHERE b.owner_id=? AND b.operation_id=?`).get(this.ownerId, operationId);
+    if (!row) return;
+    const draftId=String(row.draft_id);
+    return { draftId, title:String(row.title),
+      ticketKey:new TicketIndex(this.db,this.ownerId,()=>this.now()).forRecord('draft',draftId)?.key };
   }
 
   /** Links and research tickets become one draft, with no intermediate topic round. A secretary request carries
    * its stable operation ID so a crash after committing the draft can recover the exact same response. */
   startDraftFromLinks(raw: unknown) {
-    const input = z.strictObject({ projectId: id, operationId: id.optional(), executionLane: z.literal('pika').optional(),
-      urls: z.array(z.string().url().max(2048).refine(url => /^https?:/.test(url))).max(20).default([]),
-      research: z.array(z.string().trim().regex(/^[A-Z][A-Z0-9]*-\d+$/).max(64)).max(20).default([]),
-      expectedResearchDigests: z.record(z.string().regex(/^[A-Z][A-Z0-9]*-\d+$/).max(64),z.string().regex(/^[a-f0-9]{64}$/))
-        .refine(digests=>Object.keys(digests).length<=20).optional(),
-      title: z.string().trim().min(1).max(160).optional(),
-      angle: z.string().trim().min(1).max(400).optional(),
-      note: z.string().trim().min(1).max(ownerNoteLimit).optional() })
-      .refine(input => input.urls.length || input.research.length, 'urls or research required').parse(raw);
+    const input = ownerDraftRequest.parse(raw);
     const research = [...new Set(input.research)];
     const urls = [...new Set(input.urls)];
     const pika = input.executionLane === 'pika';
@@ -1506,7 +1525,7 @@ export class Operations {
     const tickets = new TicketIndex(this.db, this.ownerId, () => this.now());
     const pilotReceipt = (draftId: string) => ({
       ...(pika ? { executionLane:'pika' as const } : {}),
-      ...(pika || research.length ? { ticketKey:tickets.forRecord('draft',draftId)?.key } : {}),
+      ...(pika || research.length || input.operationId ? { ticketKey:tickets.forRecord('draft',draftId)?.key } : {}),
     });
     const digest = contentDigest({ projectId: input.projectId, urls, research,
       title: input.title ?? null, angle: input.angle ?? null, note: input.note ?? null, ...(pika ? { executionLane:'pika' } : {}),
@@ -1575,7 +1594,7 @@ export class Operations {
         this.db.prepare(`INSERT INTO operations_research_handoffs(owner_id,draft_id,ticket_key,report_id,source_digest,snapshot)
           VALUES (?,?,?,?,?,?)`).run(this.ownerId,draftId,report.ticketKey,report.reportId,report.digest,snapshots[index]!);
       }
-      if (pika || research.length) tickets.open({ projectId:input.projectId, department:'operations', title, recordKind:'draft', recordId:draftId });
+      if (pika || research.length || input.operationId) tickets.open({ projectId:input.projectId, department:'operations', title, recordKind:'draft', recordId:draftId });
       return { status: 'accepted' as const, draftId, title, links: urls.length, research, reportId: recorded.reportId, ...pilotReceipt(draftId) };
     });
   }

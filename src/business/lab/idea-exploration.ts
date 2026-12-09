@@ -56,6 +56,11 @@ export const explorationStartRequest = z.strictObject({
   prototype: ideaPrototypeScope.optional(),
 }).refine(value => value.mode !== 'prototype' || !!value.prototype, 'prototype_scope_required');
 export type ExplorationStart = z.infer<typeof explorationStartRequest>;
+export function freezeExplorationStart(raw:unknown, now:number):ExplorationStart {
+  const spec=explorationStartRequest.parse(raw);
+  const deadline=spec.deadline ?? now+defaultResearchWindowMs;
+  return {...spec,deadline,reviewAt:spec.reviewAt ?? deadline};
+}
 export const ideaDecisionRequest = z.strictObject({
   decisionId: id, ideaId: id, expectedVersion: positive, action: z.enum(['park', 'discard', 'resume', 'convert']),
   reason: text.max(2000), reportDigest: hash.optional(), reviewAt: positive.optional(), condition: text.max(1000).optional(),
@@ -277,6 +282,13 @@ export class IdeaExploration {
       WHERE p.owner_id=? AND p.id=? AND p.state='active' AND d.department='lab' AND d.stopped_at IS NULL
       AND NOT EXISTS(SELECT 1 FROM responsibility_transfers t WHERE t.owner_id=p.owner_id AND t.project_id=p.id AND t.state='pending')`)
       .get(ownerId, projectId);
+  }
+  /** Read-only acceptance proof; never start a new research round to recover a receipt. */
+  acceptedResearch(ownerId: string, requestId: string) {
+    const run = this.run(ownerId, key('exploration', ownerId, requestId));
+    if (!run) return;
+    const ticket = new TicketIndex(this.db, ownerId, this.now).forRecord('exploration', run.id);
+    return { explorationId: run.id, version: run.idea_version, ticketKey: ticket?.key };
   }
   start(ownerId: string, raw: unknown) {
     const data = explorationStartRequest.parse(raw); id.parse(ownerId);
