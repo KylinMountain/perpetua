@@ -735,3 +735,28 @@ test('a same-channel legacy batch whose tail later got its source binding closes
   assert.equal(state('later-web'),'answered');
   assert.equal(calls.length,prior+1,'only the unrelated later message gets a new turn');
 });
+
+test('a damaged range whose tail belongs to a different Feishu conversation closes only the proven head',async t=>{
+  const {secretary,storage,calls,clock}=await setup(t);
+  secretary.say('Warm up.','warm-up');assert.equal(await secretary.answerNext(),true);
+  const sessionRef=storage.db.prepare("SELECT session_ref FROM workspace_session_uses WHERE operation_id='secretary-message:warm-up'").get().session_ref;
+  // Old conversation A: a pre-upgrade Feishu row whose turn had started.
+  storage.db.prepare("INSERT INTO secretary_messages(owner_id,id,created_at,text,state) VALUES ('owner','feishu-old-a',?,'A 的旧消息','thinking')").run(clock.value);
+  // New conversation B: two ordinary messages admitted with their own explicit source.
+  const b={channel:'feishu',account:'qa-account',binding:'binding-b',thread:'thread-b'};
+  const b1=scopedMessageId({...b,eventId:'b-1'}), b2=scopedMessageId({...b,eventId:'b-2'});
+  assert.equal(secretary.say('B 的第一条',b1,[],{...b,eventId:'b-1'}),b1);
+  assert.equal(secretary.say('B 的第二条',b2,[],{...b,eventId:'b-2'}),b2);
+  // The damaged recovery record names B's second message as the tail of A's batch.
+  storage.db.prepare(`INSERT INTO workspace_session_uses(owner_id,operation_id,session_ref,payload_digest,payload,state,created_at)
+    VALUES('owner',?,?,'fixture','{}','finished',?)`).run('secretary-message:feishu-old-a..'+b2,sessionRef,clock.value+1);
+  const prior=calls.length;
+  assert.equal(await secretary.answerNext(),true);
+  const state=id=>storage.db.prepare('SELECT state FROM secretary_messages WHERE id=?').get(id).state;
+  assert.equal(calls.length,prior);
+  assert.equal(state('feishu-old-a'),'failed');
+  assert.equal(state(b1),'thinking','an explicitly different conversation is not part of the damaged batch');
+  assert.equal(state(b2),'thinking');
+  assert.equal(await secretary.answerNext(),true);
+  assert.deepEqual([state(b1),state(b2)],['answered','answered']);
+});

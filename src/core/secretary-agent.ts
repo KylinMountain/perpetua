@@ -783,6 +783,22 @@ export class SecretaryAgent {
   }
   private forgetTurnPid(operationId:string,workspace?:string) { try { rmSync(this.turnPidFile(operationId,workspace),{force:true}); } catch { /* best effort */ } }
 
+  /** Whether `id` can have belonged to the pre-upgrade batch headed by `headId`: either it has the head's
+   * scope, or it is a legacy row that only later got its source binding, in the head's conversation. */
+  private reboundLegacyMember(headId:string,headScope:string,id:string) {
+    if (this.messageScopeKey(id)===headScope) return true;
+    const source=this.db.prepare('SELECT channel,binding,event_id FROM pika_message_sources WHERE owner_id=? AND message_id=?')
+      .get(this.ownerId,id) as {channel:string;binding:string;event_id:string}|undefined;
+    if (!source) return false;
+    if (source.channel==='web') return headScope==='legacy-web';
+    if (headScope!=='legacy-feishu' || id!=='feishu-'+source.event_id) return false;
+    // The inbound queue (when the Feishu bridge has ever run) tells which binding the head came from.
+    const inbound=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='im_feishu_inbound'").get();
+    const bindings=inbound ? this.db.prepare('SELECT DISTINCT binding FROM im_feishu_inbound WHERE owner_id=? AND event_id=?')
+      .all(this.ownerId,headId.slice('feishu-'.length)).map(row=>String((row as {binding:string}).binding)) : [];
+    return !bindings.length || bindings.includes(source.binding);
+  }
+
   private messageScopeKey(id: string) {
     const scope=this.db.prepare('SELECT channel,account,binding,thread FROM pika_message_sources WHERE owner_id=? AND message_id=?')
       .get(this.ownerId,id);
@@ -2224,20 +2240,20 @@ export class SecretaryAgent {
           .get(this.ownerId,lastId,first.origin) as {rowid:number;id:string}|undefined;
         if (!tail || tail.rowid<=first.rowid || this.messageScopeKey(tail.id)!==scope) {
           // The started batch cannot be rebuilt exactly. Do not rerun it, and do not leave the head
-          // waiting forever. A missing, earlier or other-channel tail proves only the head: a batch never
-          // mixed channels. A same-channel tail whose scope key changed (a legacy row that later got its
-          // source binding) still bounds that turn's members, so close them too rather than answer them
-          // again under new tool identities.
+          // waiting forever. Only a tail that is provably the same conversation bounds the batch: the
+          // owner Web workbench is one conversation, while a Feishu tail must be a pre-upgrade row that
+          // was later rebound (its id is the legacy form of its own event) on the head's known binding.
+          // Anything else, including an explicit other Feishu conversation, closes only the head.
           const reply='这一轮之前已经开始处理，但原来的消息批次无法完整还原。为避免重复操作没有重跑，请在原会话核对后再交代。';
           const close=this.db.prepare(`UPDATE secretary_messages SET state='failed',reply=?,answered_at=?
             WHERE owner_id=? AND id=? AND origin=? AND state='thinking'`);
-          const channel=(key:string)=>key.startsWith('legacy-') ? key.slice('legacy-'.length) : String(JSON.parse(key).channel);
-          const sameChannel=tail && tail.rowid>first.rowid && channel(this.messageScopeKey(tail.id))===channel(scope);
-          const members=tail && sameChannel ? (this.db.prepare(`SELECT id FROM secretary_messages m
+          const tailScope=tail ? this.messageScopeKey(tail.id) : undefined;
+          const rebound=tail && tail.rowid>first.rowid && tailScope ? this.reboundLegacyMember(first.id,scope,tail.id) : false;
+          const members=tail && rebound ? (this.db.prepare(`SELECT id FROM secretary_messages m
             WHERE owner_id=? AND origin=? AND state='thinking' AND rowid BETWEEN ? AND ?
             AND NOT EXISTS(SELECT 1 FROM pika_explicit_work q WHERE q.owner_id=m.owner_id AND q.message_id=m.id) ORDER BY rowid`)
             .all(this.ownerId,first.origin,first.rowid,tail.rowid) as {id:string}[])
-            .filter(item=>[scope,this.messageScopeKey(tail.id)].includes(this.messageScopeKey(item.id))) : [first];
+            .filter(item=>this.messageScopeKey(item.id)===scope || this.reboundLegacyMember(first.id,scope,item.id)) : [first];
           for (const item of members) close.run(reply,this.now(),this.ownerId,item.id,first.origin);
           return true;
         }
