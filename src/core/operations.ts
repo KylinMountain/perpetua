@@ -43,18 +43,19 @@ type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal, record
 type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal?: AbortSignal, record?: RecordUsage, turn?: AgentSessionTurn) => Promise<string | undefined>;
 // Longer than any writer turn (an hour) may run: a turn still unaccounted for after this has stopped.
 const staleDraftTurnMs = 90 * 60_000;
-/** Every file under a folder with its size and modification time, leaving out Perpetua's own records and tool
- * folders. Taken around a review that runs where read-only cannot be enforced (the DSH app), to see what it touched. */
+/** Bounded metadata inventory for a review that runs where read-only cannot be enforced.
+ * An unreadable or incomplete inventory is not evidence that the project stayed unchanged. */
 async function folderState(root: string): Promise<Map<string, string>> {
   const state = new Map<string, string>();
   const skip = new Set(['draft-history', '.git', 'node_modules']);
   const walk = async (folder: string) => {
-    for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
-      if (state.size >= 50_000) return;
+    for (const entry of await readdir(folder, { withFileTypes: true })) {
+      if (folder === root && skip.has(entry.name)) continue;
+      if (state.size >= 50_000) throw new Error('review_workspace_inventory_limit');
       const path = join(folder, entry.name);
-      if (entry.isDirectory()) { if (!(folder === root && skip.has(entry.name))) await walk(path); continue; }
-      const info = await lstat(path).catch(() => undefined);
-      if (info) state.set(relative(root, path), info.size + ':' + info.mtimeMs);
+      const info = await lstat(path);
+      state.set(relative(root, path), [info.ino, info.mode, info.size, info.mtimeMs, info.ctimeMs].join(':'));
+      if (info.isDirectory()) await walk(path);
     }
   };
   await walk(root);
@@ -62,6 +63,8 @@ async function folderState(root: string): Promise<Map<string, string>> {
 }
 const changedPaths = (before: Map<string, string>, after: Map<string, string>) =>
   [...new Set([...before.keys(), ...after.keys()])].filter(path => before.get(path) !== after.get(path)).sort();
+const folderStateDigest = (state: Map<string, string>) => contentDigest([...state.keys()].sort().map(path => [path, state.get(path)]));
+const reviewBaselineKind = 'dsh-review-workspace-before';
 
 /** Evidence recorded when the department itself found the last turn stopped. */
 const writerImageRejected = 'DSH 图片输入被拒，本轮已结束。已有文件保留，核对完整成稿后可交独立审稿；不会自动重写。';
@@ -727,6 +730,23 @@ export class Operations {
       const { text: raw } = observed;
       const result = parseContentReview(raw, frozen);
       if (!result || signal?.aborted || (await verifyFrozenContent(frozen)).length) continue;
+      // The normal DSH path checks the project before and after the call. A terminal journal
+      // record tells us it stopped, not that it ran read-only. Use the same pre-call evidence
+      // here, including across daemon restart. Do not trust old attempts with no baseline.
+      const artifact = registry.artifacts({ taskRef: 'draft:' + id, sessionRef: session.sessionRef })
+        .find(item => item.operationId === operationId + ':' + reviewBaselineKind && item.sourceDigest === frozen.packageDigest);
+      const savedBaseline = artifact && registry.readArtifact(artifact.id);
+      let baseline: string | undefined;
+      if (savedBaseline?.status === 'read' && savedBaseline.encoding === 'utf8') {
+        try {
+          const value = JSON.parse(savedBaseline.content);
+          if (value.version === 1 && /^[a-f0-9]{64}$/.test(value.digest)) baseline = value.digest;
+        } catch { /* An unreadable baseline cannot establish a read-only review. */ }
+      }
+      const after = baseline ? await folderState(this.projectPath(job!.project_id, session.cwd))
+        .then(folderStateDigest).catch(() => undefined) : undefined;
+      const readOnlyConfirmed = baseline !== undefined && after === baseline;
+      if (signal?.aborted) return false;
       const recover = () => this.governance.departmentTransaction(() => {
         const current = this.job(id), saved = latest(id), currentAssignment = this.assignment(id);
         if (!current || !eligible(current) || current.revision !== job!.revision || current.directory !== job!.directory
@@ -737,19 +757,35 @@ export class Operations {
         if (!savedUse || savedUse.state !== use.state || contentDigest(savedUse.dshCheckpoint) !== contentDigest(use.dshCheckpoint)) return false;
         const scope = { operationId, projectId: current.project_id, employeeId: assignment.reviewer_employee_id,
           taskRef: 'draft:' + id, sessionRef: session.sessionRef };
+        if (!readOnlyConfirmed) {
+          // A known terminal prevents automatic reruns, even when its report cannot be adopted.
+          if (savedUse.state !== 'finished' && registry.reconcileSession(session.sessionRef, { operationId,
+            processStopped: true, outcome: 'failed',
+            evidence: 'Exact DSH terminal observed; the project read-only check could not be confirmed.' }).status !== 'recorded') throw new DraftNotClosed();
+          this.db.prepare("UPDATE content_reviews SET result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
+            .run(JSON.stringify({ reason: 'late_review_read_only_unverified' }),this.now(),this.ownerId,review.review_id);
+          return this.block(current, after
+            ? 'DSH 审稿已结束，但期间项目文件有变化；已保留现稿，未采纳报告，不会自动重审或上传。'
+            : 'DSH 审稿已结束，但缺少可核对的只读执行记录；已保留现稿，未采纳报告，不会自动重审或上传。');
+        }
         const output = preserveContentMaterial(registry, scope,
           'draft-history/' + contentSegment(id) + '/reviews/' + contentSegment(String(review.review_id)) + '/late-report.txt',
           raw, 'late-dsh-editorial-receipt', { text: true, storage: 'registry', sourceDigest: frozen.packageDigest });
         if (!output) throw new DraftNotClosed();
         if (savedUse.state !== 'finished' && registry.reconcileSession(session.sessionRef, { operationId, processStopped: true,
-          outcome: 'completed', outputRef: output.id, evidence: 'Verified exact DSH editorial terminal journal and frozen draft.' }).status !== 'recorded') throw new DraftNotClosed();
+          outcome: 'completed', outputRef: output.id, evidence: 'Verified exact DSH editorial terminal journal, frozen draft, and unchanged project inventory.' }).status !== 'recorded') throw new DraftNotClosed();
         this.db.prepare("UPDATE content_reviews SET state='passed',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
           .run(JSON.stringify(result),this.now(),this.ownerId,review.review_id);
         // No old publication approval is replaced, replayed, or created by a late receipt.
         this.updateJob(current,'complete','late_review_recovered');
-        this.report(current.project_id, { factKey: 'late-editorial-review-' + review.review_id,
+        const recovered = this.report(current.project_id, { factKey: 'late-editorial-review-' + review.review_id,
           causationId: id, evidenceRefs: [id, String(review.review_id)], kind: 'result', urgency: 'now',
           summary: '《' + frozen.title + '》的原审稿回执已找回，报告在文章页。没有重新审稿或上传。' });
+        if (recovered.status === 'denied') throw new DraftNotClosed();
+        this.db.prepare(`UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND project_id=?
+          AND department='operations' AND superseded_at IS NULL AND fact_key=?
+          AND json_extract(body,'$.kind')='blocked' AND json_extract(body,'$.causationId')=?`)
+          .run(this.now(),this.ownerId,current.project_id,'wechat-draft-' + id.slice(0,32),id);
         return true;
       });
       try { if (recover()) return true; } catch (error) { if (!(error instanceof DraftNotClosed)) throw error; }
@@ -2253,7 +2289,7 @@ export class Operations {
         authorEmployeeId: assignment.author_employee_id, package: frozen };
       const cwd = contentExecutionDirectory(this.config.workspaces, scope, relativePath, material, 'review')
         ?? await mkdtemp(join(tmpdir(), 'perpetua-review-'));
-      await preserveDraftFiles(this.config.workspaces, scope, job.directory, relativePath);
+      await preserveDraftFiles(this.config.workspaces, scope, job.directory, relativePath, [frozen.markdown, ...frozen.sources]);
       preserveContentMaterial(this.config.workspaces, scope, relativePath + '/frozen-package.json', frozen, 'frozen-package',
         { sourceDigest: frozen.packageDigest, storage:'registry' });
       const prompt = contentReviewPrompt(frozen, { reviewer: reviewerSnapshot, authorEmployeeId: assignment.author_employee_id, executionContext }, this.config.skillFor?.('operations.reviewer'));
@@ -2282,6 +2318,13 @@ export class Operations {
           // A DSH review may run in the DSH app, which cannot be held to read-only: anything it changes in the
           // project folder means the review does not count.
           const before = reviewer.kind === 'dsh' ? await folderState(cwd) : undefined;
+          if (before && this.config.workspaces) {
+            const session = this.config.workspaces.sessionForOperation(operationId);
+            if (!session || !preserveContentMaterial(this.config.workspaces, { ...scope, sessionRef: session.sessionRef },
+              relativePath + '/dsh-readonly-baseline.json', { version: 1, digest: folderStateDigest(before) },
+              reviewBaselineKind, { storage: 'registry', sourceDigest: frozen.packageDigest }))
+              throw new ContentSessionBlocked('review_workspace_inventory_unavailable');
+          }
           const reply = await (this.config.runReviewer ?? runReviewAgent)(reviewer, prompt, signal, record,
             { ...turn, ...this.desktopLabels(job.project_id, '审稿：' + frozen.title) });
           if (before) touched = changedPaths(before, await folderState(cwd));
@@ -2348,10 +2391,10 @@ export class Operations {
     return this.finalizeReview(job, frozen, reviewId, result);
   }
 
-  private finalizeReview(job: DraftJob, frozen: FrozenContent, reviewId: string, result: ContentReview): boolean {
+  private async finalizeReview(job: DraftJob, frozen: FrozenContent, reviewId: string, result: ContentReview): Promise<boolean> {
     if (!this.draftEligible(job)) return this.suspend(job, 'review_finalization');
     try {
-      return this.offerDraft(job, frozen, reviewId);
+      return await this.offerDraft(job, frozen, reviewId);
     } catch (error) {
       this.updateJob(job, 'waiting', 'review_finalization', this.now() + 60_000);
       console.error('Could not finalize WeChat content review:', (error as Error).message);
@@ -2365,7 +2408,7 @@ export class Operations {
     try { frozen = await freezeContent(job.directory, job.title ?? topic.title, topic); }
     catch (error) { return this.block(job, '改好的稿件无法冻结给你确认：' + String((error as Error).message ?? error).slice(0, 300)); }
     try {
-      return this.offerDraft(job, frozen, null);
+      return await this.offerDraft(job, frozen, null);
     } catch (error) {
       this.updateJob(job, 'waiting', 'revision_finalization', this.now() + 60_000);
       console.error('Could not hand the revised WeChat draft to the Owner:', (error as Error).message);
@@ -2375,17 +2418,27 @@ export class Operations {
 
   // The review is one report for the Owner, not a gate. After it, and after a revision he asked for, he is asked
   // whether to revise, push this exact version to the draft box, or hold it. A revision is never reviewed again.
-  private offerDraft(job: DraftJob, frozen: FrozenContent, reviewId: string | null): boolean {
+  private async offerDraft(job: DraftJob, frozen: FrozenContent, reviewId: string | null): Promise<boolean> {
+    // This is a new, separate owner approval of the actual publishable bytes. A missing or
+    // invalid layout is not an editorial failure and does not trigger another reviewer.
+    const layout = await lstat(join(job.directory, 'final.wx.html')).catch(() => undefined);
+    const layoutReady = layout?.isFile() && layout.size > 0 && layout.size <= 12 * 1024 * 1024;
+    let uploadDigest = layoutReady ? await draftDigest(job.directory, frozen.title).catch(() => null) : null;
+    if (uploadDigest && (await verifyFrozenContent(frozen)).length) uploadDigest = null;
+    const current = this.job(job.draft_id);
+    if (!current || !this.draftEligible(current) || current.revision !== job.revision || current.directory !== job.directory) return false;
     const host = this.publishHost(job.project_id);
     const revised = reviewId === null;
+    const layoutMissing = !layout;
     this.governance.departmentTransaction(() => {
       const where = join(job.directory, 'final.md');
       const opening = revised ? `《${frozen.title}》按你的意思改好了，没有再审稿。稿件在 ${where}。`
         : `《${frozen.title}》审完了，审稿报告在文章页。稿件在 ${where}。`;
-      const question = !frozen.uploadDigest ? '还没有排版版，推不到草稿箱。要按审稿意见改一版吗？'
+      const question = !uploadDigest ? (layoutMissing ? '还没有排版版，推不到草稿箱。要按审稿意见改一版吗？'
+        : '排版文件或引用图片不存在、超限或无法读取，暂不提供上传。要按审稿意见改一版吗？')
         : revised ? '要推到公众号草稿箱，还是再改一版？' : '要按审稿意见改一版，还是直接推到公众号草稿箱？';
       const options = [
-        ...(frozen.uploadDigest ? [{ id: 'publish', label: '推到公众号草稿箱', cost: host ? `经 ${host.label} 上传` : '先在设置里选发布主机',
+        ...(uploadDigest ? [{ id: 'publish', label: '推到公众号草稿箱', cost: host ? `经 ${host.label} 上传` : '先在设置里选发布主机',
           consequence: '只进草稿箱，不群发。你在公众号后台预览确认后再群发。' }] : []),
         { id: 'revise', label: '按审稿意见改一版', cost: '写稿员工再写一轮', consequence: '改完拿给你看，不再审稿。' },
         { id: 'hold', label: '先不发', cost: '无', consequence: '稿件留在本地目录，不上传。' },
@@ -2393,10 +2446,10 @@ export class Operations {
       const recorded = this.report(job.project_id, { factKey: ('wechat-draft-' + job.draft_id.slice(0, 32) + '-' + job.revision).slice(0, 96),
         causationId: job.draft_id, evidenceRefs: [job.draft_id, ...(reviewId ? [reviewId] : [])], urgency: 'now', kind: 'decision',
         summary: opening + question,
-        decision: { options, recommendedOptionId: revised && frozen.uploadDigest ? 'publish' : 'revise',
+        decision: { options, recommendedOptionId: revised && uploadDigest ? 'publish' : 'revise',
           expiresAt: this.now() + 3 * 86_400_000, safeDefault: 'defer' } });
       if (recorded.status === 'denied') throw new Error('Review report denied: ' + recorded.reason);
-      if (frozen.uploadDigest) this.saveApproval(recorded.reportId, frozen.uploadDigest, host?.alias ?? null);
+      if (uploadDigest) this.saveApproval(recorded.reportId, uploadDigest, host?.alias ?? null);
       // An earlier upload of this draft is not a publication: the new version takes its place in the 草稿箱, keeping the
       // media id it replaces so the upload updates that draft. Only an upload in flight is left alone.
       this.db.prepare(`INSERT INTO operations_publications(owner_id,draft_id,project_id,report_id,state,created_at)
