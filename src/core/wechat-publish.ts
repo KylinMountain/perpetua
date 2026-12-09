@@ -11,9 +11,12 @@ import { fileURLToPath } from 'node:url';
 
 // `updateMediaId` names the draft this version replaces: the 草稿箱 entry is updated in place instead of a second
 // draft appearing beside it. The media id is staged in its own file, so it never enters the approved content digest.
-export type PublishArticle = { title: string; digest?: string; stillAuthorized?: () => boolean; updateMediaId?: string };
+export type PublishArticle = { title: string; digest?: string; stillAuthorized?: () => boolean; updateMediaId?: string; expectedAccountId?: string };
 export type PublishRun = (host: string, directory: string, article: PublishArticle, id: string, signal?: AbortSignal)
-  => Promise<{ mediaId: string; images: number; updated?: boolean }>;
+  => Promise<{ mediaId: string; images: number; updated?: boolean; accountId?: string }>;
+
+export class PublicationOutcomeUnknown extends Error {}
+class PublicationRejected extends Error {}
 
 const imageLimit = 1024 * 1024;
 export const publishScript = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'integrations', 'wechat-publish', 'wechat_publish.py');
@@ -32,7 +35,7 @@ const run = (command: string, args: string[]) => new Promise<void>((resolve, rej
 // Copies final.wx.html and the images it uses into a fresh directory as files under images/.
 // Inline data: images are decoded. WeChat body images must be PNG or JPEG under 1MB, so on
 // macOS anything else or anything larger is re-encoded to JPEG with sips.
-export async function stagePublication(directory: string, article: { title: string; updateMediaId?: string }) {
+export async function stagePublication(directory: string, article: Pick<PublishArticle, 'title' | 'updateMediaId' | 'expectedAccountId'>) {
   const staging = await mkdtemp(join(tmpdir(), 'perpetua-publish-'));
   try {
     const root = await realpath(directory);
@@ -76,7 +79,8 @@ export async function stagePublication(directory: string, article: { title: stri
     html = html.replace(imageSource, (_match, open: string, source: string, close: string) => open + (staged.get(source) ?? source) + close);
     await writeFile(join(staging, 'final.wx.html'), html);
     await writeFile(join(staging, 'article.json'), JSON.stringify({ title: article.title }));
-    if (article.updateMediaId) await writeFile(join(staging, 'update.json'), JSON.stringify({ mediaId: article.updateMediaId }));
+    if (article.updateMediaId || article.expectedAccountId) await writeFile(join(staging, 'update.json'),
+      JSON.stringify({ mediaId: article.updateMediaId, accountId: article.expectedAccountId }));
     await copyFile(publishScript, join(staging, 'wechat_publish.py'));
     return staging;
   } catch (error) {
@@ -98,14 +102,19 @@ export async function draftDigest(directory: string, title: string) {
   finally { await rm(staging, { recursive: true, force: true }); }
 }
 
-export function publishResult(stdout: string): { mediaId: string; images: number; updated?: boolean } {
+export function publishResult(stdout: string): Awaited<ReturnType<PublishRun>> {
   const line = stdout.trim().split('\n').at(-1) ?? '';
-  let parsed: { mediaId?: unknown; images?: unknown; updated?: unknown; error?: unknown };
+  let parsed: { mediaId?: unknown; images?: unknown; updated?: unknown; accountId?: unknown; error?: unknown; outcome?: unknown };
   try { parsed = JSON.parse(line); } catch { throw new Error('发布脚本没有给出结果：' + line.slice(0, 300)); }
-  if (typeof parsed.error === 'string') throw new Error(parsed.error);
-  if (typeof parsed.mediaId !== 'string') throw new Error('发布脚本没有返回草稿 ID。');
+  if (typeof parsed.error === 'string') {
+    if (parsed.outcome === 'unknown') throw new PublicationOutcomeUnknown(parsed.error);
+    if (parsed.outcome === 'not_written') throw new PublicationRejected(parsed.error);
+    throw new Error(parsed.error);
+  }
+  if (typeof parsed.mediaId !== 'string' || !parsed.mediaId.trim()) throw new Error('发布脚本没有返回草稿 ID。');
   return { mediaId: parsed.mediaId, images: typeof parsed.images === 'number' ? parsed.images : 0,
-    ...(typeof parsed.updated === 'boolean' ? { updated: parsed.updated } : {}) };
+    ...(typeof parsed.updated === 'boolean' ? { updated: parsed.updated } : {}),
+    ...(typeof parsed.accountId === 'string' ? { accountId: parsed.accountId } : {}) };
 }
 
 const exitCode = (child: ChildProcess) => new Promise<number | null>((resolve, reject) => {
@@ -139,15 +148,21 @@ export function createPublicationRunner(options: { ssh?: string; timeoutMs?: num
       ssh.stdout.on('data', chunk => { stdout += chunk; });
       ssh.stderr.on('data', chunk => { stderr += chunk; });
       const [packed, code] = await Promise.allSettled([exitCode(tar), exitCode(ssh)]);
-      if (timeout.aborted && !signal?.aborted) {
-        throw new Error(`发布超过 ${Math.round(timeoutMs / 60_000)} 分钟没有结束，已中止。草稿箱里可能已经有这篇，请先去后台确认。`);
+      // The remote can complete even if its SSH reply is lost. A captured structured receipt still counts;
+      // after dispatch, only the script's explicit pre-write/rejection receipt is safe to retry.
+      if (stdout.trim()) try { return publishResult(stdout); }
+      catch (error) {
+        if (error instanceof PublicationRejected || error instanceof PublicationOutcomeUnknown) throw error;
+        throw new PublicationOutcomeUnknown('发布主机没有给出可核验的上传回执。');
       }
-      if (code.status === 'rejected') throw code.reason;
-      if (stdout.trim()) return publishResult(stdout);
+      if (code.status === 'rejected' && ssh.pid === undefined) throw code.reason;
+      if (timeout.aborted && !signal?.aborted)
+        throw new PublicationOutcomeUnknown(`发布超过 ${Math.round(timeoutMs / 60_000)} 分钟没有结束，已中止。草稿箱里可能已经有这篇，请先去后台确认。`);
+      if (code.status === 'rejected') throw new PublicationOutcomeUnknown('与发布主机的连接中断，未收到上传回执。');
       const reason = (stderr.trim().split('\n').at(-1) ?? '').slice(0, 300);
-      if (code.value === 255) throw new Error(`连不上发布主机 ${host}：` + (reason || 'ssh 连接失败'));
-      if (packed.status === 'rejected' || packed.value !== 0) throw new Error('本机打包稿件失败。');
-      throw new Error(`发布主机 ${host} 上执行失败（退出码 ${code.value}）：` + (reason || '没有输出'));
+      if (code.value === 255) throw new PublicationOutcomeUnknown(`连不上发布主机 ${host}：` + (reason || 'ssh 连接失败'));
+      if (packed.status === 'rejected' || packed.value !== 0) throw new PublicationOutcomeUnknown('本机打包或主机接收稿件未完成，未收到上传回执。');
+      throw new PublicationOutcomeUnknown(`发布主机 ${host} 上执行失败（退出码 ${code.value}）：` + (reason || '没有输出'));
     } finally {
       await rm(staging, { recursive: true, force: true });
     }

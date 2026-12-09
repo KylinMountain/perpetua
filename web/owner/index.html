@@ -28,11 +28,15 @@
       <a class="settings-link" href="#/settings"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>设置</a>
     </nav>
     <main>
-      <header class="topbar"><h1 id="page-title" tabindex="-1">秘书</h1><span id="page-subtitle" class="muted"></span></header>
+      <header class="topbar"><h1 id="page-title" tabindex="-1">秘书</h1><span id="page-subtitle" class="muted"></span><span id="runtime-health" class="runtime-health" role="status" hidden></span></header>
       <div class="route" id="secretary">
         <div class="primary conversation">
           <div id="secretary-feed" class="feed"></div>
           <div class="compose-area">
+            <section id="secretary-recovery" class="secretary-recovery" hidden>
+              <div role="status"><strong id="secretary-recovery-title"></strong><p id="secretary-recovery-detail"></p></div>
+              <button type="button" id="secretary-check-status" class="secondary small">刷新状态</button>
+            </section>
             <form id="secretary-form" class="card composer chat-composer" method="post">
               <div id="secretary-images" class="composer-images" hidden></div>
               <label class="sr-only" for="secretary-text">跟秘书说</label>
@@ -410,6 +414,22 @@
     <h2 id="approval-title">确认动作</h2><p id="approval-summary"></p>
     <pre id="approval-preview" class="approval-preview" aria-label="发布内容预览" hidden></pre>
     <form method="dialog" class="actions"><button class="secondary" value="cancel" autofocus>返回</button><button value="apply">确认执行</button></form>
+  </dialog>
+  <dialog id="upload-check-dialog" aria-labelledby="upload-check-title">
+    <h2 id="upload-check-title">登记公众号草稿箱核对结果</h2>
+    <p id="upload-check-scope"></p>
+    <p class="muted">先确认原上传已经结束，再到对应公众号草稿箱核对这次提交的版本。这里只记结果，不上传、不重推，也不算发表。</p>
+    <form id="upload-check-form" method="post" class="dialog-form">
+      <label>核对结果 <select name="outcome" required><option value="">请选择</option>
+        <option value="applied">这次提交的稿件已在草稿箱</option><option value="not_applied">确认这次操作未写入草稿箱</option>
+      </select></label>
+      <label>核对的公众号 AppID <input name="accountId" pattern="wx[a-zA-Z0-9]{16}" required></label>
+      <label id="upload-check-media" hidden>草稿媒体 ID <input name="mediaId" maxlength="512" pattern="[A-Za-z0-9_\-]+"></label>
+      <label>核对依据 <textarea name="evidence" maxlength="500" rows="3" placeholder="简述核对的版本、记录或其他证据，不填账号密钥或令牌" required></textarea></label>
+      <label><input type="checkbox" name="checkedRemoteAfterExit" required> 我已确认原上传结束，并在之后核对了草稿箱。</label>
+      <p id="upload-check-error" role="status" hidden></p>
+      <div class="actions"><button type="button" id="upload-check-cancel" class="secondary">取消</button><button type="submit">登记核对结果</button></div>
+    </form>
   </dialog>
   <dialog id="employee-profile-dialog" aria-labelledby="profile-heading">
     <h2 id="profile-heading">创建员工</h2>

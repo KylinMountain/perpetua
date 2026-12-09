@@ -8,6 +8,7 @@ import { ideaExplorationMigration } from './idea-exploration-schema.js';
 import { secretaryTeamMigration } from './secretary-team-schema.js';
 import { workRequestAssignmentMigration } from './work-request-assignment-schema.js';
 import { workspaceRegistryMigration } from './workspace-registry-schema.js';
+import { cancelledPublicationDecisionsMigration, operationsPublicationMigration, uploadReconciliationMigration } from './operations-publication-schema.js';
 
 const migrations = [
   `
@@ -1918,19 +1919,9 @@ const migrations = [
     FOREIGN KEY(owner_id,project_id) REFERENCES projects(owner_id,id)
   ) STRICT;
   `,
-  // Withdraw old pending publication decisions for already-cancelled drafts without touching their history.
-  `
-  UPDATE department_reports AS r SET superseded_at=(
-    SELECT coalesce(a.cancel_requested_at,unixepoch()*1000) FROM operations_publications p
-    JOIN operations_draft_assignments a ON a.owner_id=p.owner_id AND a.draft_id=p.draft_id
-    WHERE p.owner_id=r.owner_id AND p.project_id=r.project_id AND p.report_id=r.report_id AND a.cancellation_state<>'none'
-    LIMIT 1)
-  WHERE r.superseded_at IS NULL AND r.department='operations' AND json_extract(r.body,'$.kind')='decision'
-    AND EXISTS (SELECT 1 FROM operations_publications p JOIN operations_draft_assignments a
-      ON a.owner_id=p.owner_id AND a.draft_id=p.draft_id
-      WHERE p.owner_id=r.owner_id AND p.project_id=r.project_id AND p.report_id=r.report_id AND a.cancellation_state<>'none')
-    AND NOT EXISTS (SELECT 1 FROM project_directives q WHERE q.owner_id=r.owner_id AND q.source_report_id=r.report_id);
-  `,
+  cancelledPublicationDecisionsMigration,
+  operationsPublicationMigration,
+  uploadReconciliationMigration,
 ];
 
 export class Storage {

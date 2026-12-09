@@ -10,7 +10,7 @@ Credentials never leave this host. They are read from the environment or from
 
 It only creates a draft, or updates the draft named in an optional update.json (the same media id, new content).
 Mass-sending stays a manual step in the WeChat admin page.
-Prints one JSON line: {"mediaId": ..., "images": n} on success, {"error": ...} on failure.
+Prints one JSON line: {"mediaId": ..., "accountId": ..., "images": n} on success; failures also identify whether the draft write outcome is known.
 Standard library only.
 """
 import json
@@ -34,6 +34,10 @@ class PublishError(Exception):
     def __init__(self, message, code=None):
         super().__init__(message)
         self.code = code
+
+
+class DraftOutcomeUnknown(PublishError):
+    pass
 
 
 def credentials():
@@ -118,21 +122,30 @@ def read(directory, name):
 
 
 # The API rejects an unrecognized media ID with 40007. Other errors leave the draft alone.
-INVALID_MEDIA_ID = 40007
-
-
-def update_media_id(directory):
+def update_target(directory):
     path = os.path.join(directory, 'update.json')
     if not os.path.isfile(path):
-        return None
+        return {}
     with open(path, encoding='utf-8') as handle:
-        return json.load(handle).get('mediaId') or None
+        return json.load(handle)
+
+
+def write_draft(path, payload):
+    try:
+        return call(path, payload)
+    except PublishError as error:
+        if error.code is not None:
+            raise
+        raise DraftOutcomeUnknown('公众号草稿操作未收到可核验的回执。') from error
+    except (OSError, KeyError, ValueError, TypeError, AttributeError) as error:
+        raise DraftOutcomeUnknown('公众号草稿操作未收到可核验的回执。') from error
 
 
 def publish(directory):
     with open(os.path.join(directory, 'article.json'), encoding='utf-8') as handle:
         article = json.load(handle)
-    replace = update_media_id(directory)
+    target = update_target(directory)
+    replace = target.get('mediaId')
     with open(os.path.join(directory, 'final.wx.html'), encoding='utf-8') as handle:
         html = handle.read()
     occurrences = [source for source in re.findall(r'<img\b[^>]*?\bsrc\s*=\s*["\']([^"\']+)["\']', html, flags=re.I)
@@ -142,7 +155,10 @@ def publish(directory):
     estimate = len(html) + sum(URL_ALLOWANCE - len(source) for source in occurrences)
     if estimate >= CONTENT_LIMIT:
         raise PublishError('正文排版后约 %d 字符，超过公众号草稿 %d 字符的上限，需要精简正文或排版样式' % (estimate, CONTENT_LIMIT))
-    access = token(*credentials())
+    account_id, secret = credentials()
+    if target.get('accountId') and target['accountId'] != account_id:
+        raise PublishError('发布主机上的公众号与已有草稿不一致，未上传。')
+    access = token(account_id, secret)
 
     uploaded = {}
     for source in local:
@@ -171,15 +187,15 @@ def publish(directory):
         'only_fans_can_comment': 0,
     }
     if replace:
-        # Updating in place keeps the draft box entry and its media id: a rewritten article is not a second draft.
-        try:
-            call('draft/update?access_token=' + access, {'media_id': replace, 'index': 0, 'articles': draft})
-            return {'mediaId': replace, 'images': len(uploaded), 'updated': True}
-        except PublishError as error:
-            if error.code != INVALID_MEDIA_ID:
-                raise
-    result = call('draft/add?access_token=' + access, {'articles': [draft]})
-    return {'mediaId': result['media_id'], 'images': len(uploaded), **({'updated': False} if replace else {})}
+        # An update is authorized for this target only; a missing media id never authorizes a new entry.
+        result = write_draft('draft/update?access_token=' + access, {'media_id': replace, 'index': 0, 'articles': draft})
+        if result.get('errcode') != 0:
+            raise DraftOutcomeUnknown('公众号未返回可核验的草稿更新回执。')
+        return {'mediaId': replace, 'accountId': account_id, 'images': len(uploaded), 'updated': True}
+    result = write_draft('draft/add?access_token=' + access, {'articles': [draft]})
+    if not isinstance(result.get('media_id'), str) or not result['media_id'].strip():
+        raise DraftOutcomeUnknown('公众号未返回可核验的草稿 ID。')
+    return {'mediaId': result['media_id'], 'accountId': account_id, 'images': len(uploaded)}
 
 
 def main():
@@ -192,8 +208,11 @@ def main():
     try:
         print(json.dumps(publish(sys.argv[1]), ensure_ascii=False))
         return 0
+    except DraftOutcomeUnknown as error:
+        print(json.dumps({'error': str(error), 'outcome': 'unknown'}, ensure_ascii=False))
+        return 1
     except (PublishError, OSError, KeyError, ValueError) as error:
-        print(json.dumps({'error': str(error)}, ensure_ascii=False))
+        print(json.dumps({'error': str(error), 'outcome': 'not_written'}, ensure_ascii=False))
         return 1
 
 

@@ -435,7 +435,7 @@ export function controlServer(governance: Governance, config: {
         const data = z.strictObject({ text: z.string().max(4000), messageId: id.optional(),
           images: z.array(secretaryImage).max(4).default([]) }).parse(await body(request, maxSecretaryMessageBytes));
         const messageId = secretary().say(data.text,data.messageId,data.images);
-        return messageId ? json(response, 200, { id: messageId, messages: secretary().messages() })
+        return messageId ? json(response, 200, { id: messageId, ...secretary().chatState() })
           : data.text.trim() || data.images.length ? json(response,409,{ error: 'message_id_conflict' }) : json(response,400,{ error: 'empty_message' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/voice') {
@@ -484,6 +484,10 @@ export function controlServer(governance: Governance, config: {
       if (request.method === 'POST' && url.pathname === '/v1/operations/article') {
         const ok = operations().followup.link(await body(request));
         return json(response, ok ? 200 : 409, { ok });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/operations/reconcile-upload') {
+        const receipt = operations().reconcileUpload(await body(request));
+        return json(response, receipt.status === 'recorded' ? 200 : 409, receipt);
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/confirm-publication') {
         const ok = operations().confirmPublication(await body(request));
@@ -683,7 +687,7 @@ export function controlServer(governance: Governance, config: {
         if (url.pathname === '/v1/skills') return json(response, 200, await scanSkills(skills()));
         if (url.pathname === '/v1/hosts') return json(response, 200, await hosts().overview());
         if (url.pathname === '/v1/channels') return json(response, 200, channels().status());
-        if (url.pathname === '/v1/secretary/messages') return json(response, 200, { messages: secretary().messages(), waiting: secretary().waiting() });
+        if (url.pathname === '/v1/secretary/messages') return json(response, 200, secretary().chatState());
         const messageImage = /^\/v1\/secretary\/messages\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/images\/([1-4])$/.exec(url.pathname);
         if (messageImage) {
           const image = secretary().image(messageImage[1], Number(messageImage[2]));

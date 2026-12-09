@@ -413,6 +413,7 @@ export const systemNotify: Notify = createSystemNotify();
 
 export class SecretaryAgent {
   private busy = false;
+  private activeMessageIds: string[] = [];
   private discovery: { at: number; workspaces: DiscoveredWorkspace[] } | undefined;
   private readonly notifications: NotificationDeliveries;
   private readonly presentations: SecretaryPresentations;
@@ -1484,6 +1485,10 @@ export class SecretaryAgent {
 
   private waitForReconciliation() { this.reconciliationCheckedAt=this.now(); return new SessionReconciliationPending(); }
 
+  chatState() {
+    return { messages: this.messages(), waiting: this.waiting(), activeMessageIds: [...this.activeMessageIds] };
+  }
+
   /** Why the secretary's turns are waiting, if they are. */
   waiting() {
     if (this.reconciliationCheckedAt !== null) return this.dshReceiptUnavailable
@@ -1757,6 +1762,7 @@ export class SecretaryAgent {
       this.pendingPresentations = [...new Map(batch.flatMap(item => JSON.parse(item.presented) as Presentation[])
         .map(item => [item.digest, item])).values()];
       try {
+      this.activeMessageIds = batch.map(item => item.id);
       const finish = (state: 'answered' | 'failed', reply: string, actions: SecretaryAction[] = []) => {
         this.db.exec('BEGIN IMMEDIATE');
         try {
@@ -1823,6 +1829,7 @@ export class SecretaryAgent {
       finish('answered', parsed.success ? parsed.data.reply : text.trim().slice(0, 8000) || '（秘书没有说话）', performed);
       return true;
       } finally {
+        this.activeMessageIds = [];
         this.toolMessage = undefined;
         this.turnImages = [];
         await Promise.all(this.turnImageFiles.map(path => rm(path, { force: true }))).catch(() => undefined);
