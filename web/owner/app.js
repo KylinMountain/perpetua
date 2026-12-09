@@ -1546,11 +1546,13 @@ let articleMode = 'read', articleShown = null, articleQuote = '';
 
 function articleFacts(draftId) {
   const operations = snapshot.operations ?? {};
-  const draft = operations.drafts?.find(item => item.directiveId === draftId);
+  const confirmation = operations.confirmedPublications?.find(item => item.draftId === draftId);
+  const draft = operations.drafts?.find(item => item.directiveId === draftId)
+    ?? (confirmation ? { state: 'written', detail: confirmation.title, publicationConfirmedAt: confirmation.confirmedAt } : undefined);
   const job = operations.jobs?.find(item => item.draftId === draftId);
   const review = operations.contentReviews?.find(item => item.draftId === draftId);
   const publication = operations.publications?.find(item => item.draftId === draftId);
-  return { draft, job, review, publication, title: draft?.detail || job?.title || '稿件' };
+  return { draft, job, review, publication, confirmation, title: draft?.detail || confirmation?.title || job?.title || '稿件' };
 }
 
 // Where the article is in 选题 → 发表; a stuck step says why.
@@ -1652,7 +1654,7 @@ function renderArticle(draftId) {
   publicationAction.replaceChildren();
   if (draft?.canConfirmPublication) {
     publicationAction.append(button('确认已发表', () => confirmArticlePublication(draftId, title), 'secondary small'));
-  } else if (draft?.publicationConfirmedAt && !facts.publication?.publicArticle) {
+  } else if (draft?.publicationConfirmedAt && !facts.confirmation?.articleId && !facts.publication?.publicArticle) {
     publicationAction.append(node('p', '你已确认发表 · 待关联文章 ID 以统计阅读数据', 'muted'));
   }
 
