@@ -1165,7 +1165,8 @@ export class SecretaryAgent {
     const title=String(this.db.prepare('SELECT title FROM projects WHERE owner_id=? AND id=?').get(this.ownerId,input.projectId)?.title ?? input.projectId);
     const label=(input.backlog ? '记给研发部（先不做）：':'交给研发部：')+title+'「'+input.goal+'」';
     // Every retry uses the frozen request and the same downstream idempotency identity.
-    const result=await this.config.dispatch(input,this.independentIntake?()=>this.intakeAuthority?.()===true:undefined);
+    const authority=this.intakeAuthority;
+    const result=await this.config.dispatch(input,this.independentIntake?()=>authority?.()===true:undefined);
     if (result.status==='denied') {
       const why=result.reason==='secretary_intake_expired' ? '这次独立派单已过期，未开工单。' : reasons[result.reason ?? ''] ?? result.reason ?? '研发部没接';
       performed.push({type:'work',projectId:input.projectId,goal:input.goal,label,status:'denied',reason:why});
