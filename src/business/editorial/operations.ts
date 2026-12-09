@@ -53,16 +53,23 @@ type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal
 const staleDraftTurnMs = 90 * 60_000;
 /** Bounded metadata inventory for a review that runs where read-only cannot be enforced.
  * An unreadable or incomplete inventory is not evidence that the project stayed unchanged. */
-async function folderState(root: string): Promise<Map<string, string>> {
+async function folderState(root: string, version: 1 | 2): Promise<Map<string, string>> {
   const state = new Map<string, string>();
   const skip = new Set(['draft-history', '.git', 'node_modules']);
   const walk = async (folder: string) => {
     for (const entry of await readdir(folder, { withFileTypes: true })) {
       if (folder === root && skip.has(entry.name)) continue;
+      // Finder updates this metadata even when the reviewer has not touched the project.
+      // Do not exempt symlinks, directories or any other dotfiles.
+      if (version === 2 && entry.name === '.DS_Store' && entry.isFile()) continue;
       if (state.size >= 50_000) throw new Error('review_workspace_inventory_limit');
       const path = join(folder, entry.name);
       const info = await lstat(path);
-      state.set(relative(root, path), [info.ino, info.mode, info.size, info.mtimeMs, info.ctimeMs].join(':'));
+      // Adding/removing a Finder file also changes its parent directory's metadata.
+      // Directory identity and mode still matter; its contents are checked entry by entry.
+      const stamp = version === 2 && info.isDirectory()
+        ? [info.ino, info.mode] : [info.ino, info.mode, info.size, info.mtimeMs, info.ctimeMs];
+      state.set(relative(root, path), stamp.join(':'));
       if (info.isDirectory()) await walk(path);
     }
   };
@@ -1026,16 +1033,16 @@ export class Operations {
       const artifact = registry.artifacts({ taskRef: 'draft:' + id, sessionRef: session.sessionRef })
         .find(item => item.operationId === operationId + ':' + reviewBaselineKind && item.sourceDigest === frozen.packageDigest);
       const savedBaseline = artifact && registry.readArtifact(artifact.id);
-      let baseline: string | undefined;
+      let baseline: { version: 1 | 2; digest: string } | undefined;
       if (savedBaseline?.status === 'read' && savedBaseline.encoding === 'utf8') {
         try {
           const value = JSON.parse(savedBaseline.content);
-          if (value.version === 1 && /^[a-f0-9]{64}$/.test(value.digest)) baseline = value.digest;
+          if ((value.version === 1 || value.version === 2) && /^[a-f0-9]{64}$/.test(value.digest)) baseline = value;
         } catch { /* An unreadable baseline cannot establish a read-only review. */ }
       }
-      const after = baseline ? await folderState(this.projectPath(job!.project_id, session.cwd))
+      const after = baseline ? await folderState(this.projectPath(job!.project_id, session.cwd), baseline.version)
         .then(folderStateDigest).catch(() => undefined) : undefined;
-      const readOnlyConfirmed = baseline !== undefined && after === baseline;
+      const readOnlyConfirmed = baseline !== undefined && after === baseline.digest;
       if (signal?.aborted) return false;
       const recover = () => this.governance.departmentTransaction(() => {
         const current = this.job(id), saved = latest(id), currentAssignment = this.assignment(id);
@@ -1165,9 +1172,19 @@ export class Operations {
     const checkpointed = registry?.sessions({ taskRef: 'draft:' + directiveId }).some(session => session.state === 'unknown'
       && session.backend === 'dsh' && session.uses.some(use => use.state === 'unknown' && use.dshCheckpoint));
     const check = checked && !checkpointed ? { stopped: false } : await this.draftTurnsStopped(directiveId);
-    if ('writerRecovered' in check && check.writerRecovered) return { ok:true };
-    const canRetry = !checkpointed || check.stopped || (checked && !!check.terminalFailure);
-    return { ok: canRetry && this.retryDraft(directiveId, checked || check.stopped, check.stopped ? selfCheckedDraft : undefined), why: check.why };
+    if ('writerRecovered' in check && check.writerRecovered) return { ok:true, stage:'review' as const };
+    const finishedWithoutPackage = this.writerExitWithoutPackage(directiveId);
+    const canRetry = !checkpointed || check.stopped || finishedWithoutPackage || (checked && !!check.terminalFailure);
+    const ok = canRetry && this.retryDraft(directiveId, checked || check.stopped, check.stopped ? selfCheckedDraft : undefined);
+    return { ok, why: check.why, stage: ok ? this.job(directiveId)?.stage : undefined };
+  }
+
+  private writerExitWithoutPackage(directiveId: string) {
+    const job = this.job(directiveId);
+    return job?.stage === 'write' && job.state === 'blocked' && job.reason === 'writer_ended_without_verified_package'
+      && this.assignment(directiveId)?.exit_confirmed === 1
+      && !(this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? [])
+        .some(session => session.state === 'busy' || session.state === 'unknown');
   }
 
   /** A checked retry records exit evidence, supplied by the owner or verified by the department. The
@@ -1206,7 +1223,7 @@ export class Operations {
       if (!closed) return false;
     }
     this.draftChecks.delete(directiveId);
-    if (checked && this.finishedArticle(directiveId)) return true;
+    if ((checked || this.writerExitWithoutPackage(directiveId)) && this.finishedArticle(directiveId)) return true;
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare('SELECT stage,state,title FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null } | undefined;
       if (job?.stage === 'review' && job.state === 'blocked') {
@@ -1241,7 +1258,7 @@ export class Operations {
       const currentDirectory = this.projectPath(String(draft.project_id), String(draft.directory));
       const forThisDirectory = ':' + contentDigest(String(draft.directory)).slice(0, 16);
       const retained = (use: SessionUse) => use.state === 'prepared' || (use.receipt?.outcome === 'completed' && use.receipt.outputRef);
-      if (draft.detail !== 'missing_final' && sessions.some(session => session.uses.some(use => retained(use)
+      if (draft.detail !== 'missing_final' && !this.writerExitWithoutPackage(directiveId) && sessions.some(session => session.uses.some(use => retained(use)
         && (this.projectPath(String(draft.project_id), session.cwd) === currentDirectory
           || (use.operationId.startsWith('operations-writer:' + directiveId + ':') && use.operationId.endsWith(forThisDirectory)))))) {
         this.db.prepare("UPDATE operations_draft_jobs SET state='pending',reason='retained_writer_receipt',retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?")
@@ -2868,17 +2885,17 @@ export class Operations {
         invoke: async (turn, record) => {
           // A DSH review may run in the DSH app, which cannot be held to read-only: anything it changes in the
           // project folder means the review does not count.
-          const before = reviewer.kind === 'dsh' ? await folderState(cwd) : undefined;
+          const before = reviewer.kind === 'dsh' ? await folderState(cwd, 2) : undefined;
           if (before && this.config.workspaces) {
             const session = this.config.workspaces.sessionForOperation(operationId);
             if (!session || !preserveContentMaterial(this.config.workspaces, { ...scope, sessionRef: session.sessionRef },
-              relativePath + '/dsh-readonly-baseline.json', { version: 1, digest: folderStateDigest(before) },
+              relativePath + '/dsh-readonly-baseline.json', { version: 2, digest: folderStateDigest(before) },
               reviewBaselineKind, { storage: 'registry', sourceDigest: frozen.packageDigest }))
               throw new ContentSessionBlocked('review_workspace_inventory_unavailable');
           }
           const reply = await (this.config.runReviewer ?? runReviewAgent)(reviewer, prompt, signal, record,
             { ...turn, ...this.desktopLabels(job.project_id, '审稿：' + frozen.title) });
-          if (before) touched = changedPaths(before, await folderState(cwd));
+          if (before) touched = changedPaths(before, await folderState(cwd, 2));
           return reply;
         },
       });

@@ -539,7 +539,8 @@ test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven 
 
 test('a stuck draft is picked back up from what was already written', async t => {
   const retried = [], asked = [];
-  const operations = { config: {}, job: () => undefined, retryDraftAfterCheck: Operations.prototype.retryDraftAfterCheck,
+  const operations = { config: {}, job: id => id === 'draft-1' ? { stage: 'write' } : undefined,
+    writerExitWithoutPackage: () => false, retryDraftAfterCheck: Operations.prototype.retryDraftAfterCheck,
     retryDraft: (draftId, checked, evidence) => { retried.push([draftId, checked, evidence]); return draftId.startsWith('draft-'); },
     draftTurnsStopped: async draftId => { asked.push(draftId); return draftId === 'draft-2' ? { stopped: true }
       : { stopped: false, why: draftId === 'gone' ? '上一轮还在 DSH 里跑，跑完运营部会接着走。' : undefined }; } };
@@ -553,7 +554,8 @@ test('a stuck draft is picked back up from what was already written', async t =>
   });
   await secretary.answerNext();
   assert.deepEqual(outputs.map(item => item.code), [0, 1, 0, 0]);
-  assert.match(outputs[0].out, /直接去审稿/);
+  assert.match(outputs[0].out, /原稿单安排继续写/);
+  assert.match(outputs[2].out, /直接去审稿/);
   assert.match(outputs[1].out, /还在 DSH 里跑/, 'he hears why it cannot go on yet');
   assert.deepEqual(retried.map(item => item.slice(0, 2)), [['draft-1', false], ['gone', false], ['draft-2', true], ['draft-3', true]],
     'the department checks for itself whether the last writer turn stopped; the 老板 is not asked');

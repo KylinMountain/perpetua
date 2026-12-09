@@ -250,6 +250,7 @@ function entry(title, detail, className = 'entry') {
 
 // Internal reason codes and tool output reach the Owner only as plain words.
 const rawReasons = {
+  writer_ended_without_verified_package: '写稿已结束，未交付可核实的完整稿件。已有文件保留。',
   session_result_unknown: '会话结果待核对', draft_material_depth_limit: '稿件目录里的工具缓存太深，没能整体收进材料',
   review_interrupted: '审稿被中断（服务重启），需要重新审稿', owner_revision: '按你的意思在改', revised: '改好了，等你看', revision_finalization: '改好了，正在交给你', invalid_review_evidence: '审稿结果的证据不合格，需要重新审稿',
   requested_version_changed: '稿件版本已变化', cancelled_or_source_changed: '已取消或来源已变化', no_reply: 'agent 没有回话',
@@ -3038,7 +3039,9 @@ function renderOperations(channel) {
     if (reason) row.append(node('p', humanize(reason), 'ops-work-reason'));
     const assigned = item.stage === 'review' ? item.reviewerEmployeeId : item.leadEmployeeId;
     if (assigned) { const member = node('p',item.stage === 'review' ? '审稿 · ' : '执笔 · ','muted'); member.append(employeeLink(assigned)); row.append(member); }
-    if (item.state === 'blocked' && !exitPending) row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
+    if (item.state === 'blocked' && !exitPending && item.reason === 'writer_ended_without_verified_package')
+      row.append(button('重试这张稿单', () => post('/v1/operations/retry-draft', { draftId: item.draftId })));
+    else if (item.state === 'blocked' && !exitPending) row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
       + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId, checked: true }))));
     return row;
   });

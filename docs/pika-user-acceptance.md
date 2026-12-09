@@ -17,3 +17,9 @@ Record the channel and owner message, its one work ticket, department, expected 
 | Project change → revision → accepted | In a no-remote disposable repository, ask for one exact file. Compare the native reply, real Git status and Workbench diff. Request a revision in the same ticket, then accept. | Correct workspace and attempt-to-session association; exact two output versions and changed files. In Review is not Done; acceptance moves it to Done once. No push, PR, or change in another directory. |
 
 Treat each case as Passed, Failed, or Blocked, with one concrete observation. Keep old failures intact and validate fixes with new markers and tickets.
+
+
+### Editorial retry and Finder metadata
+
+- A writer turn confirmed stopped without a complete package stays on its original ticket. Explicit retry first checks the retained draft: a complete package goes straight to review; otherwise the same ticket queues one writing attempt in a fresh directory. The previous files survive. Unknown execution stays fenced; nothing is retried or uploaded automatically by this action.
+- During a DSH review, let Finder update a regular `.DS_Store` at the project root and create one inside a folder. The original report is accepted if the exact frozen Markdown and sources, other project files, and execution evidence are unchanged. Modify a real project file as a negative control. Repeat for the late-receipt path with no second review or upload.
