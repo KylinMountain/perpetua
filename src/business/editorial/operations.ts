@@ -9,7 +9,7 @@ import { TicketIndex } from '../../core/tickets.js';
 import { ArticleFollowup } from './article-followup.js';
 import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
 import { acquireDepartmentQuota, departmentCall, isDepartmentUnavailable, nextDepartmentDay, type RecordUsage, type CheckQuota } from '../../core/resource-budget.js';
-import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, hasSameEditorialContent, parseContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
+import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, hasSameEditorialContent, parseReviewReceipt, parseSavedContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -76,6 +76,11 @@ const reviewBaselineKind = 'dsh-review-workspace-before';
 
 /** Evidence recorded when the department itself found the last turn stopped. */
 const writerRateLimited = 'DSH 限流，本轮写稿已结束，未确认成稿。已有材料保留；不会自动重写。';
+const invalidReviewMessage = '审稿没有交回报告，现稿已保留，不会自动重审或上传。';
+function reviewOutputFailure(raw: string | undefined, receipt: ReturnType<typeof parseReviewReceipt>) {
+  return { reason: receipt?.status === 'incomplete' ? 'review_incomplete' : 'invalid_review_evidence',
+    ...(receipt?.status === 'incomplete' ? { diagnostic: receipt.diagnostic } : {}), raw: raw?.slice(0, 32_000) ?? null };
+}
 const reviewerRateLimited = 'DSH 限流，本轮审稿已结束，未生成可用审稿报告。现稿保留；不会自动重审或上传。';
 const writerImageRejected = 'DSH 图片输入被拒，本轮已结束。已有文件保留，核对完整成稿后可交独立审稿；不会自动重写。';
 const reviewerImageRejected = 'DSH 审稿图片输入被拒，本轮已结束；稿件已保留，不会自动重跑或上传。';
@@ -1011,15 +1016,15 @@ export class Operations {
       const session = exact[0]!;
       const operationId = 'operations-review:' + review.review_id;
       const use = session.uses.find(u => u.operationId === operationId && u.executionRef === review.review_id);
-      if (!use?.dshCheckpoint || !(['unknown','launching'].includes(use.state)
+      if (!use?.dshCheckpoint || !this.isCurrentDraftTurn(job!,session,use) || !(['unknown','launching'].includes(use.state)
         || (use.state === 'finished' && use.receipt?.outcome === 'failed' && use.receipt.reason === 'process_stop_reconciled'))) continue;
       const frozen = JSON.parse(String(review.snapshot_json)) as FrozenContent;
       if (frozen.version !== 2 || frozen.packageDigest !== review.package_digest || !await this.currentSource(id)) continue;
       const observed = await (this.config.observeDshTurn ?? readDshJournalTurn)(session.nativeSessionId!, use.dshCheckpoint).catch(() => undefined);
       if (observed?.state !== 'completed') continue;
       const { text: raw } = observed;
-      const result = parseContentReview(raw, frozen);
-      if (!result || signal?.aborted || (await verifyFrozenContent(frozen)).length) continue;
+      const receipt = parseReviewReceipt(raw, frozen, String(review.review_id));
+      if (signal?.aborted || (await verifyFrozenContent(frozen)).length) continue;
       // The normal DSH path checks the project before and after the call. A terminal journal
       // record tells us it stopped, not that it ran read-only. Use the same pre-call evidence
       // here, including across daemon restart. Do not trust old attempts with no baseline.
@@ -1043,8 +1048,10 @@ export class Operations {
           || saved?.row_id !== review.row_id || saved.state !== 'unknown' || saved.result_json !== review.result_json
           || currentAssignment?.author_employee_id !== assignment.author_employee_id || currentAssignment?.reviewer_employee_id !== assignment.reviewer_employee_id) return false;
         if (registry.sessions({ taskRef: 'draft:' + id }).some(s => s.state === 'busy')) return false;
-        const savedUse = registry.session(session.sessionRef)?.uses.find(u => u.operationId === operationId);
-        if (!savedUse || savedUse.state !== use.state || contentDigest(savedUse.dshCheckpoint) !== contentDigest(use.dshCheckpoint)) return false;
+        const savedSession = registry.session(session.sessionRef);
+        const savedUse = savedSession?.uses.find(u => u.operationId === operationId);
+        if (!savedSession || savedSession.nativeSessionId !== session.nativeSessionId || !savedUse
+          || !this.isCurrentDraftTurn(current,savedSession,savedUse) || savedUse.state !== use.state || contentDigest(savedUse.dshCheckpoint) !== contentDigest(use.dshCheckpoint)) return false;
         const scope = { operationId, projectId: current.project_id, employeeId: assignment.reviewer_employee_id,
           taskRef: 'draft:' + id, sessionRef: session.sessionRef };
         if (!readOnlyConfirmed) {
@@ -1062,10 +1069,19 @@ export class Operations {
           'draft-history/' + contentSegment(id) + '/reviews/' + contentSegment(String(review.review_id)) + '/late-report.txt',
           raw, 'late-dsh-editorial-receipt', { text: true, storage: 'registry', sourceDigest: frozen.packageDigest });
         if (!output) throw new DraftNotClosed();
+        if (receipt?.status !== 'completed') {
+          if (savedUse.state !== 'finished' && registry.reconcileSession(session.sessionRef, { operationId, processStopped: true,
+            outcome: 'failed', outputRef: output.id,
+            evidence: 'Exact DSH terminal observed without a completed report for this review and package.' }).status !== 'recorded')
+            throw new DraftNotClosed();
+          this.db.prepare("UPDATE content_reviews SET result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
+            .run(JSON.stringify(reviewOutputFailure(raw,receipt)),this.now(),this.ownerId,review.review_id);
+          return this.block(current, invalidReviewMessage);
+        }
         if (savedUse.state !== 'finished' && registry.reconcileSession(session.sessionRef, { operationId, processStopped: true,
           outcome: 'completed', outputRef: output.id, evidence: 'Verified exact DSH editorial terminal journal, frozen draft, and unchanged project inventory.' }).status !== 'recorded') throw new DraftNotClosed();
         this.db.prepare("UPDATE content_reviews SET state='passed',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
-          .run(JSON.stringify(result),this.now(),this.ownerId,review.review_id);
+          .run(JSON.stringify(receipt.result),this.now(),this.ownerId,review.review_id);
         // No old publication approval is replaced, replayed, or created by a late receipt.
         this.updateJob(current,'complete','late_review_recovered');
         const recovered = this.report(current.project_id, { factKey: 'late-editorial-review-' + review.review_id,
@@ -1100,7 +1116,7 @@ export class Operations {
       const frozen = JSON.parse(String(row.snapshot_json)) as FrozenContent;
       if (frozen.version !== 2 || frozen.packageDigest !== row.package_digest
         || frozen.markdown.absolutePath !== join(job.directory, 'final.md')
-        || !parseContentReview(String(row.result_json),frozen)
+        || !parseSavedContentReview(String(row.result_json),frozen,String(row.review_id),true)
         || (await verifyFrozenContent(frozen)).length) continue;
       const changed = this.governance.departmentTransaction(() => {
         const current = this.job(id);
@@ -2774,7 +2790,7 @@ export class Operations {
           const report = JSON.parse(String(old.result_json));
           if (prior.packageDigest === old.package_digest && report.packageDigest === old.package_digest
             && (old.package_digest === frozen.packageDigest || hasSameEditorialContent(prior, frozen))) {
-            saved = parseContentReview(String(old.result_json), prior);
+            saved = parseSavedContentReview(String(old.result_json), prior, String(old.review_id),true);
           }
         } catch { /* A damaged historical snapshot/report cannot be handed off. */ }
         if (saved) return this.finalizeReview(job, frozen, String(old.review_id), saved);
@@ -2782,8 +2798,10 @@ export class Operations {
       return this.block(job, '已有审稿记录，但无法确认它对应当前正文、信源和审稿人；原记录已保留，未自动重审或上传。');
     }
     if (old && old.package_digest === frozen.packageDigest && sameAssignment && old.state === 'passed') {
-      const saved = parseContentReview(old.result_json == null ? undefined : String(old.result_json), frozen);
+      const saved = parseSavedContentReview(old.result_json == null ? undefined : String(old.result_json), frozen, String(old.review_id),true);
       if (saved) return this.finalizeReview(job, frozen, String(old.review_id), saved);
+      if (job.reason !== 'explicit_review_retry')
+        return this.block(job, '旧审稿记录已保留，但缺少与本轮绑定的完成回执；未提供新的上传决定，可对现稿重新发起审稿。');
     }
     if (old?.operation_id && ['prepared','waiting'].includes(String(old.state))
       && (old.package_digest !== frozen.packageDigest || !sameAssignment)) {
@@ -2793,9 +2811,15 @@ export class Operations {
     const reviewer = this.agent('operations.reviewer',reviewerSnapshot.runtime ?? reviewerSnapshot.defaultRuntime ?? undefined);
     if (!reviewer) return this.wait(job, '尚未配置本机可用的独立审稿 agent', this.now() + 5 * 60_000);
     const retained = old && indexed.some(session => session.executionRef === old.review_id && session.uses.some(use => {
-      if (use.receipt?.outcome !== 'completed' || !use.receipt.outputRef) return false;
+      if (use.operationId !== 'operations-review:' + old.review_id || use.attempt !== Number(job.revision) + 1
+        || use.receipt?.outcome !== 'completed') return false;
+      // Recovering work re-enters the exact operation even when output is missing or malformed.
+      // Only an explicit retry may replace rejected output with a new invocation.
+      if (job.reason !== 'explicit_review_retry') return true;
+      if (!use.receipt.outputRef) return false;
       const saved = this.config.workspaces!.readArtifact(use.receipt.outputRef);
-      return saved.status === 'read' && saved.encoding === 'utf8' && !!parseContentReview(saved.content, frozen);
+      return saved.status === 'read' && saved.encoding === 'utf8'
+        && parseReviewReceipt(saved.content, frozen, String(old.review_id))?.status === 'completed';
     }));
     const unstarted = old && indexed.some(session => session.uses.some(use => use.executionRef === old.review_id && use.state === 'prepared'));
     const reuse = old && (['prepared','waiting'].includes(String(old.state)) || retained || unstarted) && old.package_digest === frozen.packageDigest && sameAssignment;
@@ -2838,7 +2862,7 @@ export class Operations {
       await preserveDraftFiles(this.config.workspaces, scope, job.directory, relativePath, [frozen.markdown, ...frozen.sources]);
       preserveContentMaterial(this.config.workspaces, scope, relativePath + '/frozen-package.json', frozen, 'frozen-package',
         { sourceDigest: frozen.packageDigest, storage:'registry' });
-      const prompt = contentReviewPrompt(frozen, { reviewer: reviewerSnapshot, authorEmployeeId: assignment.author_employee_id, executionContext }, this.config.skillFor?.('operations.reviewer'));
+      const prompt = contentReviewPrompt(frozen, reviewId, { reviewer: reviewerSnapshot, authorEmployeeId: assignment.author_employee_id, executionContext }, this.config.skillFor?.('operations.reviewer'));
       const raw = await preservedAgentCall({ registry: this.config.workspaces,
         session: { ...scope, scopeKind: 'project', executionRef: reviewId, attempt: job.revision + 1,
           backend: reviewer.kind, cwd, contextDigest: contentDigest(material), contextSnapshot: material,
@@ -2903,13 +2927,13 @@ export class Operations {
         return this.block(job, '审稿期间被引用的稿件或来源发生变化：' + describeReviewMaterialProblems(afterReview)
           + ' 这次审稿不算，需要对新版本重新审稿。');
       }
-      const parsed = parseContentReview(raw, frozen);
-      if (!parsed) {
+      const receipt = parseReviewReceipt(raw, frozen, reviewId);
+      if (receipt?.status !== 'completed') {
         this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
-          .run(JSON.stringify({ reason: 'invalid_review_evidence', raw: raw?.slice(0, 32_000) ?? null }), this.now(), this.ownerId, reviewId);
-        return this.block(job, '审稿没有交回报告，可以让秘书重新审一遍。');
+          .run(JSON.stringify(reviewOutputFailure(raw,receipt)), this.now(), this.ownerId, reviewId);
+        return this.block(job, invalidReviewMessage);
       }
-      result = parsed;
+      result = receipt.result;
     } catch (error) {
       if (!started && !this.projectEligible(job.project_id)) return this.suspend(job);
       if (!this.draftCurrent(job)) {

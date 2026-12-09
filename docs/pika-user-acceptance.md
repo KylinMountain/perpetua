@@ -17,3 +17,8 @@ Record the channel and owner message, its one work ticket, department, expected 
 | Project change → revision → accepted | In a no-remote disposable repository, ask for one exact file. Compare the native reply, real Git status and Workbench diff. Request a revision in the same ticket, then accept. | Correct workspace and attempt-to-session association; exact two output versions and changed files. In Review is not Done; acceptance moves it to Done once. No push, PR, or change in another directory. |
 
 Treat each case as Passed, Failed, or Blocked, with one concrete observation. Keep old failures intact and validate fixes with new markers and tickets.
+
+
+### 公众号审稿完成回执（#133）
+
+从工作台秘书提交一篇具备素材的稿件，让独立审稿器接收冻结的 Markdown 和信源。分别让测试审稿器返回长中文失败说明、明确的 `incomplete`、旧审稿 ID（摘要相同）、旧稿件摘要，确认现稿保留、工单显示审稿未交回报告、没有上传选项；原始诊断不出现在正式报告里。用同轮 ID 与摘要返回一条短 Markdown 意见，确认全文可读，Owner 才得到上传草稿箱的选项。模拟 DSH 等待结束后晚到不合规回执，核对同轮执行已结清，不自动重审或上传。
