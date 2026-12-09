@@ -234,6 +234,63 @@ test('Feishu briefs use current feed reports, independent of desktop and confine
   } finally { await channels.stop(); t.storage.close(); await rm(t.folder, { recursive:true, force:true }); }
 });
 
+test('Feishu digest tells the owner which Lab checks settled and drops their intermediate states', async () => {
+  const t = await setup(), channels = t.make(), db = t.storage.db;
+  try {
+    await channels.bindFeishu();
+    t.finish({ appId: 'cli_1', appSecret: 'secret-1', domain: 'feishu', ownerOpenId: 'ou_owner' });
+    await until(() => channels.status().feishu.state === 'online');
+    t.brief(1, 'evening', null, { summary:'研发有交付' });
+    db.exec(`UPDATE projects SET title='【验收】实验室' WHERE id='brief-fixture';
+      INSERT INTO ideas(owner_id,id,proposed_project_id,text,version,created_at,state)
+        VALUES ('owner','test-idea','brief-fixture','验收',1,0,'triaged'),
+               ('owner','completed-idea','brief-fixture','验证提醒',1,0,'proposed');`);
+    const run = db.prepare(`INSERT INTO idea_explorations(id,owner_id,idea_id,project_id,employee_id,goal_id,commitment_id,work_request_id,
+      idea_version,version,question,criteria,spec,spec_digest,employee_snapshot,charter_revision,responsibility_generation,policy_version,
+      max_units,max_attempts,deadline,review_at,created_at,evidence_generation,stopped_at,stop_reason,finished_at,wait_reason)
+      VALUES (?,'owner',?,'brief-fixture','e','g','c','w',1,1,?,'criteria','{}','s','{}',1,1,1,1,1,1000,1000,0,0,?,?,?,?)`);
+    run.run('test-run','test-idea','区分收到请求和核验完成',1000,'deadline',null,'deadline');
+    run.run('completed-run','completed-idea','比较 24 小时和 72 小时提醒',null,null,1000,null);
+    run.run('stopping-run','test-idea','检查另一种执行回执',1000,'deadline',null,'deadline');
+    db.exec(`INSERT INTO dispatches(id,owner_id,project_id,task_id,attempt,operation_id,state)
+        VALUES ('unknown','owner','brief-fixture','t',1,'o','unknown');
+      INSERT INTO idea_exploration_attempts(id,owner_id,idea_id,exploration_id,task_id,dispatch_id,employee_id,stage,generation,attempt)
+        VALUES ('a','owner','test-idea','stopping-run','t','unknown','e','research',1,1);`);
+    db.exec(`INSERT INTO projects(owner_id,id,title,workspace,steward_id,state,version,priority,created_at,updated_at)
+        VALUES ('owner','real-lab','实验室','/fixture','person2','active',1,1,0,0);
+      INSERT INTO ideas(owner_id,id,proposed_project_id,text,version,created_at,state,latest_report_id)
+        VALUES ('owner','real-idea','real-lab','真实研究',1,0,'proposed','real-result');`);
+    run.run('real-run','real-idea','分析待重试队列',null,null,1000,null);
+    db.exec(`UPDATE idea_explorations SET project_id='real-lab' WHERE id='real-run';
+      INSERT INTO idea_reports(id,owner_id,idea_id,exploration_id,attempt_id,revision,idea_version,employee_id,digest,body,created_at)
+        VALUES ('real-result','owner','real-idea','real-run','r',1,1,'e','d','{"summary":"建议先处理可恢复的作业"}',1000);`);
+    const insert = db.prepare(`INSERT INTO department_reports(owner_id,project_id,report_id,department,fact_key,fact_digest,received_at,body)
+      VALUES ('owner',?,?,?,?,?,1000,?) RETURNING sequence`);
+    const emit = (id, causationId, summary, kind = 'blocked', department = 'lab', projectId = 'brief-fixture') =>
+      insert.get(projectId,id,department,id,id,JSON.stringify({reportId:id,projectId,department,kind,causationId,summary})).sequence;
+    const rows = [
+      ...Array.from({length:8}, (_,i) => emit('risk-'+i, 'unrelated', '风险汇报 '+i, 'risk','engineering')),
+      emit('idea-report-event-old','test-run','探索等待：execution_unknown；已有证据与原工单保留。'),
+      emit('idea-report-event-stop','test-run','探索已停止：deadline。'),
+      emit('idea-report-event-late','completed-run','探索等待：execution_unknown；已有证据与原工单保留。'),
+      emit('idea-report-event-stop-unknown','stopping-run','探索已停止：deadline。'),
+      emit('idea-report-event-real','real-run','研究有结论了，等你定。','review','lab','real-lab'),
+    ];
+    db.prepare('UPDATE secretary_feed SET body=? WHERE sequence=1').run(JSON.stringify([1,...rows]));
+    assert.equal(await channels.deliverNext(),true);
+    const digest = t.sent[0];
+    assert.match(digest,/13 条汇报，1 件要你定/);
+    assert.match(digest,/【验收】区分收到请求和核验完成：到期停止，未完成；无需你处理/);
+    assert.match(digest,/【验收】比较 24 小时和 72 小时提醒：已完成；无需你处理/);
+    assert.match(digest,/检查另一种执行回执：到期停止，未完成；执行仍待核对，无需你处理/);
+    assert.match(digest,/【研究】分析待重试队列：已有研究结论；请在实验室决定下一步。结论：建议先处理可恢复的作业/);
+    assert.equal(digest.match(/区分收到请求和核验完成/g).length,1);
+    assert.doesNotMatch(digest,/deadline|execution_unknown/);
+    assert.match(digest,/另有 1 条见工作台/);
+    assert.equal(await channels.deliverNext(),false);
+  } finally { await channels.stop(); t.storage.close(); await rm(t.folder,{recursive:true,force:true}); }
+});
+
 test('Feishu sends no brief during quiet hours or from a pre-bind feed on old saved settings',async()=>{
   const t=await setup(),channels=t.make();
   const db=t.storage.db;
