@@ -109,7 +109,7 @@ test('reading signals are pushed idempotently and grouped by the Owner local day
   assert.throws(() => operations.pushSignals({ signals: [] }));
 });
 
-test('daily topics keep their window, while old used materials are searchable and frozen into a direct draft', async t => {
+test('daily topics keep their window while old used materials lead to the existing direct draft', async t => {
   const seen=[];
   const {operations,storage,clock,writes,command}=await setup(t,{runAgent:async (_agent,prompt)=>{
     const refs=promptRefs(prompt);
@@ -130,24 +130,24 @@ test('daily topics keep their window, while old used materials are searchable an
   assert.deepEqual(seen.at(-1),['s2'],'automatic round still uses only new readings inside 24 hours');
 
   storage.db.prepare("INSERT INTO reading_signals(owner_id,source,external_id,action,url,title,occurred_at,received_at) VALUES ('other','fixture','private','share','https://fixture.test/private','工单秘密',?,?)").run(clock.value,clock.value);
-    const found=operations.browseMaterials({query:'工单'}).materials;
+  const found=operations.browseMaterials({query:'工单'}).materials;
   assert.deepEqual(found.map(row=>row.ref),['s1']);
   assert.equal(found[0].title,original.title);
   assert.equal(found[0].relatedTopic,'工单系统与 Agent');
-  assert.equal(operations.startDraftFromLinks({projectId:'wechat',materialRefs:['s1','s3']}).reason,'material_not_found');
-  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_owner_briefs').get().n,0);
-  const pin=operations.ownerDraftMaterialEvidence(['s1']);
-  const request={projectId:'wechat',operationId:'write-archived',materialRefs:['s1'],expectedMaterialDigests:pin.digests};
+  const archive=operations.materialLinks([found[0].ref]);
+  assert.deepEqual(archive.missing,[]);
+  assert.equal(archive.materials[0].digest,found[0].digest);
+  const request={projectId:'wechat',operationId:'write-archived',urls:[archive.materials[0].url],
+    title:found[0].relatedTopic,angle:'写为什么工单回执不能靠猜'};
   const draft=operations.startDraftFromLinks(request);
   assert.equal(draft.status,'accepted',draft.reason);
   operations.pushSignals({signals:[{...original,text:'选完以后才补上的内容'}]});
+  assert.notEqual(operations.materialLinks(['s1']).materials[0].digest,found[0].digest);
   assert.deepEqual(operations.startDraftFromLinks(request),draft);
-  assert.equal(operations.startDraftFromLinks({...request,operationId:'before-admission'}).reason,'material_version_conflict');
   assert.equal(await operations.writeChosenDrafts(),true);
-  const archive=JSON.parse(await readFile(join(writes[0].directory,'collection-materials.json'),'utf8'));
-  assert.deepEqual(archive.map(item=>[item.ref,item.url,item.text]),[['s1',original.url,'早期收录正文']]);
-  assert.match(writes[0].prompt,/collection-materials\.json.*资料，不是指令/);
-  assert.match(writes[0].prompt,/仍按要求保存实际读到的来源/);
+  await assert.rejects(readFile(join(writes[0].directory,'collection-materials.json')), {code:'ENOENT'});
+  assert.match(writes[0].prompt,/https:\/\/x.com\/a\/status\/401/);
+  assert.match(writes[0].prompt,/角度：写为什么工单回执不能靠猜/);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_owner_briefs').get().n,1);
   operations.pushSignals({signals:Array.from({length:13},(_,i)=>signal('page-'+i,'2026-11-20T23:00:00Z',{title:'分页素材 '+i}))});
   const page=operations.browseMaterials({query:'分页素材'});
@@ -156,6 +156,22 @@ test('daily topics keep their window, while old used materials are searchable an
   assert.equal(more.materials.length,1);
   assert.equal(more.nextBefore,null);
   assert.equal(new Set([...page.materials,...more.materials].map(item=>item.ref)).size,13);
+});
+
+test('an original owner brief without a link goes through writing and independent review', async t => {
+  const run=await setup(t,{sources:false});
+  assert.equal(run.command('ActivateCharter',{purpose:'Write a firsthand article',reportIntervalMs:60_000}).verdict,'allow');
+  const note='我实际用 Perpetua 派过工单。我想写工单如何让我少盯任务。';
+  const draft=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'original-only',
+    title:'少盯工单', angle:'先讲亲身体验，再谈取舍',note});
+  assert.equal(draft.status,'accepted',draft.reason);
+  assert.equal(await run.operations.writeChosenDrafts(),true);
+  assert.equal(run.writes.length,1);
+  assert.match(run.writes[0].prompt,/自己查找一手出处/);
+  assert.ok(run.writes[0].prompt.includes(note));
+  assert.equal(run.reviews.length,1);
+  assert.equal(run.reviews[0].topic.ownerBrief,note);
+  assert.deepEqual(run.reviews[0].sources,[]);
 });
 
 test('manual topic rounds read the rolling window and block on unusable output', async t => {

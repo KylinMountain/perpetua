@@ -258,50 +258,104 @@ test('a link the Owner shares without a write request is only collected', async 
   assert.deepEqual(secretary.messages().at(-1).actions, []);
 });
 
-test('the owner can browse older archived materials and write the selected source without a topic decision', async t => {
+test('selecting an archived page uses the shown order, not guessed references, and reuses the direct draft', async t => {
   let operations;
-  const {storage,secretary,replies,clock,workspace}=await setup(t, {
+  const {storage,secretary,replies,clock,workspace,restartSecretary}=await setup(t, {
     operations: (storage,kernel,now)=>(operations=new Operations(storage.db,kernel,'owner',{now})),
   });
   storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','alpha','operations')").run();
-  operations.pushSignals({signals:[
-    {source:'fixture',externalId:'old',action:'share',url:'https://fixture.test/archive',title:'工单系统里的回执',
-     text:'选中时的素材正文',occurredAt:clock.value-10*day},
-    {source:'fixture',externalId:'new',action:'share',url:'https://fixture.test/new',title:'不相关的今天素材',
-     occurredAt:clock.value-2000},
-  ]});
-  const writes=()=>storage.db.prepare('SELECT draft_id,title,urls,materials FROM operations_owner_briefs').all();
-  let chosen;
+  const original={source:'fixture',externalId:'old',action:'share',url:'https://fixture.test/archive',title:'工单系统里的回执',
+    text:'选中时的素材正文',occurredAt:clock.value-10*day};
+  const second={source:'fixture',externalId:'second',action:'share',url:'https://fixture.test/second',title:'工单系统里的派单',
+    occurredAt:clock.value-9*day};
+  operations.pushSignals({signals:[original,second]});
+  const writes=()=>storage.db.prepare('SELECT draft_id,title,urls,angle,note FROM operations_owner_briefs ORDER BY rowid').all();
   secretary.say('有啥关于工单的题材？','browse-materials');
+  let next;
   replies.push(async tool=>{
     const result=await tool('materials','--query','工单');
     assert.equal(result.code,0,result.out);
     const page=JSON.parse(result.out);
-    assert.equal(page.materials.length,1);
-    chosen=page.materials[0];
-    assert.equal(chosen.url,'https://fixture.test/archive');
-    return '1. '+chosen.title+'（'+chosen.ref+'）';
+    assert.deepEqual(page.materials.map(item=>item.ref),['s2','s1']);
+    next=page.materials[0].ref;
+    return '模型打算乱序显示，但用户实际看到系统清单。';
   });
   await secretary.answerNext();
+  const first=secretary.messages().at(-1).reply;
+  assert.match(first,/1\. 工单系统里的派单/);
+  assert.doesNotMatch(first,/乱序/);
   assert.match(await readFile(join(workspace,'AGENTS.md'),'utf8'),/不限日期、不限是否用过/);
   assert.deepEqual(writes(),[]);
-  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM topic_round_requests').get().n,0);
-  secretary.say('写第一个','write-archived');
+
+  let agent=restartSecretary();
+  agent.say('写第一个','single-list');
   replies.push(async tool=>{
-    const result=await tool('collect','--write','--materials',chosen.ref,'--project','alpha');
-    assert.equal(result.code,0,result.out);
-    const replay=await tool('collect','--write','--materials',chosen.ref,'--project','alpha','--title','改个标题');
-    assert.equal(replay.out,result.out,'a second tool call reuses this message’s exact draft');
+    const pick=await tool('collect','--write','--material-number','1','--project','alpha','--angle','为什么要有派单回执');
+    assert.equal(pick.code,0,pick.out);
+    const replay=await tool('collect','--write','--material-number','2','--project','alpha');
+    assert.equal(replay.out,pick.out,'a repeated call cannot create an alternative draft');
+    return pick.out;
+  });
+  await agent.answerNext();
+  assert.equal(writes().length,1);
+  assert.deepEqual(JSON.parse(writes()[0].urls),[second.url]);
+  assert.equal(writes()[0].angle,'为什么要有派单回执');
+
+  agent.say('给我再看前面的素材','another-page');
+  replies.push(async tool=>(await tool('materials','--query','工单','--before',next)).out);
+  await agent.answerNext();
+  const other=agent.messages().at(-1).reply;
+  assert.match(other,/1\. 工单系统里的回执/);
+  const key=other.match(/M-[a-f0-9]+/)[0];
+  agent.say('写第一个','ambiguous-number');
+  replies.push(async tool=>{
+    const result=await tool('collect','--write','--material-number','1','--project','alpha');
+    assert.notEqual(result.code,0);
     return result.out;
   });
-  await secretary.answerNext();
-  const [draft]=writes();
+  await agent.answerNext();
+  assert.match(agent.messages().at(-1).reply,/没法确定/);
   assert.equal(writes().length,1);
-  assert.equal(draft.title,'工单系统里的回执');
-  assert.deepEqual(JSON.parse(draft.urls),['https://fixture.test/archive']);
-  assert.equal(JSON.parse(draft.materials)[0].text,'选中时的素材正文');
+
+  agent.say('写 '+key+' 的第一个','identified-page');
+  replies.push(async tool=>(await tool('collect','--write','--material-number','1','--list',key,'--project','alpha')).out);
+  await agent.answerNext();
+  assert.equal(writes().length,2);
+  assert.deepEqual(JSON.parse(writes()[1].urls),[original.url]);
+
+  operations.pushSignals({signals:[{...original,text:'后来更新了一版'}]});
+  agent.say('重新写 s1','source-changed');
+  replies.push(async tool=>(await tool('collect','--write','--materials','s1','--project','alpha')).out);
+  await agent.answerNext();
+  assert.match(agent.messages().at(-1).reply,/素材有更新/);
+  assert.equal(writes().length,2);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM topic_round_requests').get().n,0);
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM project_directives').get().n,0);
+});
+
+test('a spoken writing brief does not require a link or a new topic round', async t => {
+  const {storage,kernel,secretary,replies}=await setup(t, {operations:(storage,kernel,now)=>new Operations(storage.db,kernel,'owner',{now})});
+  storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','alpha','operations')").run();
+  const note='我想讲我是怎么用 Perpetua 派工单的。提到 Multica 时请编辑自己查证。';
+  const token='loopback-voice-fixture';
+  const server=controlServer(kernel,{ownerId:'owner',token,secretary});
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>server.close());
+  const url='http://127.0.0.1:'+server.address().port+'/v1/secretary/messages';
+  const post=()=>fetch(url,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+    body:JSON.stringify({messageId:'write-from-voice',text:'按我的口述写一篇：'+note})});
+  assert.equal((await (await post()).json()).receipt.replyState,'queued');
+  replies.push(async tool=>(await tool('collect','--write','--note',note,'--title','我为什么给 AI 员工派工单')).out);
+  await secretary.answerNext();
+  assert.equal((await (await post()).json()).receipt.replyState,'answered');
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_owner_briefs').get().n,1);
+
+  assert.match(secretary.messages().at(-1).reply,/用的是你的原话和写作思路/);
+  const brief=storage.db.prepare('SELECT urls,note FROM operations_owner_briefs').get();
+  assert.deepEqual(JSON.parse(brief.urls),[]);
+  assert.equal(brief.note,note);
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM topic_round_requests').get().n,0);
 });
 
 test('the secretary sees 运营部 drafts and 实验室 ideas in the same seven statuses and asks about a conclusion in one sentence', async t => {

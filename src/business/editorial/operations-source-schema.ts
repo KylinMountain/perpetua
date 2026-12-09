@@ -52,9 +52,3 @@ CREATE TABLE operations_pika_candidate_quarantine (
 ) STRICT;
 
 `;
-
-/** Keep the exact archived material chosen by the Owner with the direct draft brief. */
-export const operationsMaterialsMigration = `
-  ALTER TABLE operations_owner_briefs ADD COLUMN materials TEXT NOT NULL DEFAULT '[]'
-    CHECK(json_valid(materials) AND json_type(materials)='array');
-`;

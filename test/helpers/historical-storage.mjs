@@ -10,7 +10,7 @@ import {workRequestAssignmentMigration} from '../../dist/core/work-request-assig
 import {engineeringEditorialHandoffWaitMigration} from '../../dist/core/engineering-editorial-handoff.js';
 import {executionProtocolMigration} from '../../dist/core/execution-protocol.js';
 import {pikaMessageMigration} from '../../dist/core/pika-message-store.js';
-import {operationsMaterialsMigration,operationsResearchHandoffMigration} from '../../dist/business/editorial/operations-source-schema.js';
+import {operationsResearchHandoffMigration} from '../../dist/business/editorial/operations-source-schema.js';
 import {workspaceRegistryMigration} from '../../dist/core/workspace-registry-schema.js';
 import {cancelledPublicationDecisionsMigration,operationsPublicationMigration,uploadReconciliationMigration} from '../../dist/business/editorial/operations-publication-schema.js';
 
@@ -23,7 +23,7 @@ export async function historicalMigrations() {
     const values=runInNewContext(expression,{employeeTeamMigration,deliveryReviewMigration,ideaExplorationMigration,
       secretaryTeamMigration,workRequestAssignmentMigration,workspaceRegistryMigration,
       cancelledPublicationDecisionsMigration,operationsPublicationMigration,uploadReconciliationMigration,
-      executionProtocolMigration,pikaMessageMigration,operationsMaterialsMigration,operationsResearchHandoffMigration,engineeringEditorialHandoffWaitMigration},{timeout:1000});
+      executionProtocolMigration,pikaMessageMigration,operationsResearchHandoffMigration,engineeringEditorialHandoffWaitMigration},{timeout:1000});
     assert.ok(Array.isArray(values) && values.every(value=>typeof value==='string'));
     return Object.freeze(Array.from(values));
   });
