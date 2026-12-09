@@ -48,7 +48,7 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
   if (jobState==='blocked' && jobReason==='rate_limited')
     return issueView('blocked',stage==='review'?'DSH 限流，审稿已结束':'DSH 限流，本轮未确认成稿');
   if (stage === 'write' && jobState === 'blocked' && jobReason === 'writer_ended_without_verified_package')
-    return issueView('blocked', '写稿已结束，未交付完整稿件；可在原稿单重试');
+    return issueView('blocked', '写稿已结束，未交付完整稿件；保留已有文件，可在原稿单重试');
   if (facts.turnRunning) return {
     ...issueView('in_progress', (stage === 'review' && !revising ? '审稿' : revising ? '改稿' : '写稿') + ' · DSH 还在跑'),
     turnRunning: true,
