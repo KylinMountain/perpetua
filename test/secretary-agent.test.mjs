@@ -333,6 +333,68 @@ test('selecting an archived page uses the shown order, not guessed references, a
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM project_directives').get().n,0);
 });
 
+test('archive browsing continues in fixed pages after a restart and keeps the original search', async t => {
+  let operations;
+  const {storage,secretary,replies,clock,restartSecretary}=await setup(t, {
+    operations: (storage,kernel,now)=>(operations=new Operations(storage.db,kernel,'owner',{now})),
+  });
+  const capture=(id,title)=>({source:'fixture',externalId:String(id),action:'share',title,
+    url:'https://fixture.test/'+id,occurredAt:clock.value-day});
+  operations.pushSignals({signals:Array.from({length:26},(_,i)=>capture(i+1,'收录 '+(i+1)))});
+  const refs = msg => [...msg.matchAll(/（(s[0-9]+)）/g)].map(x=>x[1]);
+  const expected=(first,length)=>Array.from({length},(_,i)=>'s'+(first-i));
+  const ask=async (agent,words,id,command)=> {
+    agent.say(words,id);
+    replies.push(async tool=>{
+      const result=await tool('materials', ...command);
+      assert.equal(result.code,0,result.out);
+      return result.out;
+    });
+    assert.equal(await agent.answerNext(),true);
+    return agent.messages().at(-1).reply;
+  };
+  assert.deepEqual(refs(await ask(secretary,'最近有啥能写？','raw-page-one',[])),expected(26,12));
+  operations.pushSignals({signals:[capture(27,'翻页中到的新素材')]});
+  const resumed=restartSecretary();
+  assert.deepEqual(refs(await ask(resumed,'再往前看看','raw-page-two',['--next'])),expected(14,12));
+  const last=await ask(resumed,'更早还有啥','raw-page-three',['--next']);
+  assert.deepEqual(refs(last),expected(2,2));
+  assert.doesNotMatch(last,/下一页/);
+  assert.match(await ask(resumed,'还有吗','raw-page-end',['--next']),/最后一页/);
+
+  operations.pushSignals({signals:Array.from({length:14},(_,i)=>capture(30+i,i===0 ? '无关旧素材' : '工单 '+(30+i)))});
+  assert.deepEqual(refs(await ask(resumed,'看看工单相关的材料','query-page-one',['--query','工单'])),expected(41,12));
+  const continued=await ask(resumed,'这个还有更早的吗','query-page-two',['--next']);
+  assert.deepEqual(refs(continued),['s29']);
+  assert.doesNotMatch(continued,/无关旧素材/);
+  assert.match(await ask(resumed,'有讲帆船的吗','missing-query',['--query','帆船']),/没找到/);
+  assert.match(await ask(resumed,'往前也没有吗','missing-next',['--next']),/最后一页/);
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_owner_briefs').get().n,0);
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM topic_round_requests').get().n,0);
+});
+
+test('a named writing request can use an archive lookup without displaying a new pick list', async t => {
+  let operations;
+  const {storage,secretary,clock,replies}=await setup(t,{operations:(storage,kernel,now)=>(operations=new Operations(storage.db,kernel,'owner',{now}))});
+  storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','alpha','operations')").run();
+  operations.pushSignals({signals:[{source:'fixture',externalId:'ticket-receipts',action:'share',title:'工单与回执',
+    url:'https://fixture.test/receipts',occurredAt:clock.value-8*day}]});
+  secretary.say('上回讲工单回执那个，写一篇，重点放在为什么不能猜执行结果。','topic-described');
+  replies.push(async tool=>{
+    const found=JSON.parse((await tool('materials','--query','工单','--lookup')).out);
+    assert.equal(found.materials.length,1);
+    return (await tool('collect',found.materials[0].url,'--write','--angle','为什么不能猜执行结果')).out;
+  });
+  await secretary.answerNext();
+  const answer=secretary.messages().at(-1).reply;
+  assert.match(answer,/写稿已登记/);
+  assert.doesNotMatch(answer,/素材清单/);
+  assert.equal(storage.db.prepare("SELECT count(*) AS n FROM secretary_presentations WHERE kind='materials'").get().n,0);
+  const brief=storage.db.prepare('SELECT urls,angle FROM operations_owner_briefs').get();
+  assert.deepEqual(JSON.parse(brief.urls),['https://fixture.test/receipts']);
+  assert.equal(brief.angle,'为什么不能猜执行结果');
+});
+
 test('a spoken writing brief does not require a link or a new topic round', async t => {
   const {storage,kernel,secretary,replies}=await setup(t, {operations:(storage,kernel,now)=>new Operations(storage.db,kernel,'owner',{now})});
   storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','alpha','operations')").run();

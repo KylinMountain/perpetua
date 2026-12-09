@@ -134,6 +134,10 @@ test('daily topics keep their window while old used materials lead to the existi
   assert.deepEqual(found.map(row=>row.ref),['s1']);
   assert.equal(found[0].title,original.title);
   assert.equal(found[0].relatedTopic,'工单系统与 Agent');
+  const raw=operations.browseMaterials({});
+  assert.deepEqual(raw.materials.map(item=>item.title),['新素材',original.title]);
+  assert.ok(raw.materials.every(item=>item.relatedTopic===undefined),'unfiltered archive does not enrich titles using generated topics');
+
   const archive=operations.materialLinks([found[0].ref]);
   assert.deepEqual(archive.missing,[]);
   assert.equal(archive.materials[0].digest,found[0].digest);

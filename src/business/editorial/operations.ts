@@ -1627,8 +1627,8 @@ export class Operations {
       FROM topic_rounds r, json_each(r.topics) candidate, json_each(CASE WHEN candidate.type='object' THEN candidate.value ELSE '{}' END,'$.basis') ref
       WHERE r.owner_id=? AND ref.type='text' AND ref.value GLOB 's[1-9]*'
         AND substr(ref.value,2) NOT GLOB '*[^0-9]*' AND json_type(candidate.value,'$.title')='text'
-        AND (?='' OR instr(lower(json_extract(candidate.value,'$.title')),lower(?))>0
-          OR instr(lower(coalesce(json_extract(candidate.value,'$.angle'),'')),lower(?))>0)
+        AND (?<>'' AND (instr(lower(json_extract(candidate.value,'$.title')),lower(?))>0
+          OR instr(lower(coalesce(json_extract(candidate.value,'$.angle'),'')),lower(?))>0))
       GROUP BY sequence
     )
     SELECT s.sequence,s.source,s.action,s.url,s.title,s.text,s.occurred_at AS occurredAt,context.topicTitle
@@ -1644,7 +1644,7 @@ export class Operations {
           ...(typeof row.topicTitle==='string' ? {relatedTopic:row.topicTitle.slice(0,160)} : {})};
       });
     const materials=rows.slice(0,12);
-    return { materials,nextBefore:rows.length>materials.length ? materials.at(-1)!.ref : null };
+    return { materials,query:query ?? null,nextBefore:rows.length>materials.length ? materials.at(-1)!.ref : null };
   }
 
   /** The readings this project has not turned into candidates yet, oldest first. */
