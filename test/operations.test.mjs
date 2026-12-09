@@ -22,6 +22,7 @@ import { cancelledPublicationDecisionsMigration } from '../dist/business/editori
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 import { TicketIndex } from '../dist/core/tickets.js';
+import { drainExecutionRoute } from '../dist/core/execution-protocol.js';
 
 const at = (iso) => Date.parse(iso);
 const signal = (externalId, occurredAt, extra = {}) => ({ source: 'x', externalId, action: 'repost',
@@ -3417,15 +3418,17 @@ test('cancelling an upload preserves the exact operation and late callback does 
 });
 
 test('a checkpointed DSH writer recovers its own package or releases the slot without rewriting', async t => {
-  for (const mode of ['complete package','missing layout','different manuscript title','terminal without reply','invalid reply without files','wrong prompt','stale revision','no terminal event']) await t.test(mode, async t => {
+  for (const mode of ['complete package','missing layout','different manuscript title','terminal without reply','invalid reply without files','cancelled','cancelled typed failure','stale revision','stale source','revoked route','wrong prompt','wrong session','no terminal event']) await t.test(mode, async t => {
     const retained=mode==='complete package';
-    const unknown=['wrong prompt','stale revision','no terminal event'].includes(mode);
+    const cancelled=mode.startsWith('cancelled');
+    const historical=['stale revision','stale source','revoked route'].includes(mode);
+    const unknown=['wrong prompt','wrong session','no terminal event'].includes(mode);
     const noManuscript=mode==='invalid reply without files';
     const id='session-12345678-1234-4321-abcd-1234567890ab';
     const prompt='one sanitized writer request';
     const savedHome=process.env.DSH_HOME;
     let writes=0,reviews=0;
-    const {operations,command,config,storage,root,storagePath,clock}=await setup(t,{disk:true,workspaceRegistry:true,
+    const {operations,command,config,storage,root,storagePath,clock,kernel}=await setup(t,{disk:true,workspaceRegistry:true,
       writer:{kind:'dsh',bin:'/fixture/dsh'},
       runWriter:async (agent,directory,_prompt,_signal,_record,turn) => {
         writes++;
@@ -3450,7 +3453,33 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
     t.after(async()=>{if(savedHome===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=savedHome;await rm(home,{recursive:true,force:true});});
     assert.equal(command('ActivateCharter',{purpose:'Recover the draft without rewriting it',reportIntervalMs:60000}).verdict,'allow');
     assert.equal(command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
-    const {draftId}=operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+    let startInput={projectId:'wechat',urls:['https://example.com/source']}, withdrawSource;
+    if (mode==='stale source') {
+      await mkdir(join(root,'lab'));
+      assert.equal(command('CreateProject',{title:'实验室',workspace:join(root,'lab')},'lab').verdict,'allow');
+      assert.equal(command('ActivateCharter',{purpose:'Prepare a real frozen source',reportIntervalMs:60000},'lab').verdict,'allow');
+      assert.equal(command('RecordProjectDirective',{kind:'handover',payload:{department:'lab'}},'lab').verdict,'allow');
+      const lab=new IdeaExploration(storage.db,kernel,{now:()=>clock.value,agentFor:()=>({kind:'codex',bin:'/fixture/codex'}),
+        runAgent:async()=>JSON.stringify({summary:'Frozen finding',facts:[{claim:'Test finding',source:'test source'}],
+          inferences:[],unknowns:[],counterEvidence:[],recommendation:{action:'park',reason:'Bounded result',
+            nextStep:'None',estimatedUnits:0,stopCondition:'Report ready'}})});
+      const capture=lab.capture('owner',{ideaId:'writer-source',text:'Test a source',messageId:'source-message'});
+      const started=lab.start('owner',{requestId:'writer-source-run',ideaId:'writer-source',expectedVersion:capture.version,projectId:'lab',
+        question:'Check the fixture',criteria:'One result',maxUnits:1,maxAttempts:1,deadline:clock.value+60000,reviewAt:clock.value+60000});
+      assert.equal(started.status,'accepted');
+      assert.equal(await lab.tick(),true);
+      const tickets=new TicketIndex(storage.db,'owner',()=>clock.value);
+      tickets.indexDepartmentRecords();
+      startInput={projectId:'wechat',operationId:'bound-writer',research:[tickets.forRecord('exploration',started.explorationId).key]};
+      withdrawSource=()=>{
+        const idea=lab.detail('owner','writer-source');
+        assert.equal(lab.decide('owner',{decisionId:'withdraw-test-source',ideaId:'writer-source',expectedVersion:idea.version,
+          reason:'Withdraw this fixture source',action:'park',reportDigest:idea.reports[0].digest}).status,'decided');
+      };
+    }
+    const first=operations.startDraftFromLinks(startInput);
+    assert.equal(first.status,'accepted');
+    const {draftId}=first;
     await operations.writeChosenDrafts();
     const landing=operations.draftLifecycle(draftId).draft.directory;
     const manuscript=()=>readFile(join(landing,'final.md'),'utf8');
@@ -3469,18 +3498,24 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
     const folder=join(home,'sessions','fixture',id);
     await mkdir(folder,{recursive:true});
     const user=(seq,kind,text)=>({seq,type:'user/message',data:{role:'user',source:{kind},content:[{type:'text',text}]}});
-    const frames=[{type:'session',id,version:4,seq:3},{seq:4,type:'turn/start',data:{turn:1}},
+    const frames=[{type:'session',id:mode==='wrong session' ? 'session-12345678-1234-4321-abcd-1234567890af' : id,version:4,seq:3},{seq:4,type:'turn/start',data:{turn:1}},
       user(5,'user',mode==='wrong prompt' ? 'a different request' : prompt),
       user(6,'subagent-settled','generated notice 1'),user(7,'subagent-settled','generated notice 2')];
     if (mode!=='terminal without reply')
       frames.push({seq:frames.length+3,type:'assistant/message',data:{turn:1,message:{role:'assistant',content:[{type:'text',text:noManuscript ? 'I could not finish the draft. No article was written.' : '{"title":"Retained result"}'}]}}});
     if (mode!=='no terminal event')
-      frames.push({seq:frames.length+3,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}});
+      frames.push({seq:frames.length+3,type:'turn/end',data:{turn:1,reason:mode==='cancelled typed failure'?{kind:'error',error:{code:'RATE_LIMIT',message:'one request at a time'}}:{kind:'completed'}}});
     await writeFile(join(folder,'session.v4.jsonl'),frames.map(frame=>JSON.stringify(frame)+'\n').join(''));
-    if (mode==='stale revision') storage.db.prepare('UPDATE operations_draft_jobs SET revision=revision+1 WHERE draft_id=?').run(draftId);
+    if (cancelled) assert.equal(operations.cancelDraft({draftId}),true);
+    if (mode==='stale revision') storage.db.prepare("UPDATE operations_draft_jobs SET revision=revision+1,reason='newer_revision' WHERE draft_id=?").run(draftId);
+    if (mode==='revoked route') assert.equal(drainExecutionRoute(storage.db,'owner','editorial',draftId+':write',1,clock.value),true);
+    withdrawSource?.();
+    const savedJob=operations.draftLifecycle(draftId).job;
     clock.value += 60_001; // the periodic observer may already have checked before the terminal frame arrived
     assert.equal(await operations.checkUnknownDrafts(),!unknown);
     assert.equal(operations.draftLifecycle(draftId).draft.directory,landing);
+    if (historical) assert.deepEqual(operations.draftLifecycle(draftId).job,savedJob,'settlement cannot change the newer job or stale business status');
+    if (cancelled) assert.equal(operations.draftLifecycle(draftId).job.cancellationState,'cancelled');
     if (noManuscript) await assert.rejects(manuscript, {code:'ENOENT'});
     else assert.equal(await manuscript(),original);
     const writerUse=useOf(config.workspaces);
@@ -3506,10 +3541,9 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
         assert.equal(restored.draftLifecycle(draftId).job.state,'blocked');
         assert.equal(restored.draftLifecycle(draftId).review,null);
         assert.equal(restored.draftLifecycle(draftId).publication,null);
-        if (!unknown) {
-          assert.match(restored.draftLifecycle(draftId).draft.statusNote,/已结束.*保留已有文件/);
+        if (!unknown && !cancelled && !historical) assert.match(restored.draftLifecycle(draftId).draft.statusNote,/已结束.*保留已有文件/);
+        if (!unknown && mode!=='stale revision')
           assert.equal(reopened.db.prepare('SELECT exit_confirmed FROM operations_draft_assignments WHERE draft_id=?').get(draftId).exit_confirmed,1);
-        }
         assert.equal(await restored.writeChosenDrafts(),!unknown);
         assert.equal(restored.draftLifecycle(second.draftId).job.state,unknown?'pending':'complete');
         assert.equal(reopened.db.prepare('SELECT count(*) AS count FROM execution_attempts WHERE operation_id=?').get(op).count,1);
