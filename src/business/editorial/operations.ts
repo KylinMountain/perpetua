@@ -75,6 +75,7 @@ const folderStateDigest = (state: Map<string, string>) => contentDigest([...stat
 const reviewBaselineKind = 'dsh-review-workspace-before';
 
 /** Evidence recorded when the department itself found the last turn stopped. */
+const writerUnverifiedPackage = 'DSH 写稿已结束，但未能核实完整稿件。已有文件保留，其他稿件可以继续；本稿不会自动重写。';
 const writerRateLimited = 'DSH 限流，本轮写稿已结束，未确认成稿。已有材料保留；不会自动重写。';
 const reviewerRateLimited = 'DSH 限流，本轮审稿已结束，未生成可用审稿报告。现稿保留；不会自动重审或上传。';
 const writerImageRejected = 'DSH 图片输入被拒，本轮已结束。已有文件保留，核对完整成稿后可交独立审稿；不会自动重写。';
@@ -829,7 +830,7 @@ export class Operations {
   /** A known DSH session must be observed idle. The local execution deadline alone does not stop a
    * detached desktop turn; it only tells us when to request a stop. */
   async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string; running?: boolean; checkingDsh?: boolean;
-    terminalFailure?: DshTerminalFailure; dshEnded?: boolean; writerRecovered?: boolean; reviewExitReconciled?: boolean }> {
+    terminalFailure?: DshTerminalFailure; dshEnded?: boolean; writerRecovered?: boolean; writerExitReconciled?: boolean; reviewExitReconciled?: boolean }> {
     const sessions = (this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? []).filter(session => session.state === 'unknown');
     if (!sessions.length) return { stopped: false };
     let unmatchedExit = false;
@@ -867,14 +868,19 @@ export class Operations {
           if (changed) terminalFailure=result.reason;
         }
         if (terminalFailure) continue;
-        // A completed writer can only advance the same draft from its retained files.
-        // No usable package (or the same pre-revision files) is not authority to run it again.
+        // A checkpointed terminal event proves exit, not editorial success. Keep the exact
+        // recovery path for valid output; otherwise settle execution without retrying the draft.
         const currentWriter = this.job(directiveId);
-        if (currentWriter?.stage === 'write' && observations.some(({ result }) => result?.state === 'completed')) {
-          const observed = observations[0];
-          if (sessions.length === 1 && uses.length === 1 && observed?.result?.state === 'completed'
-            && this.recoverCompletedWriter(currentWriter, session, observed.use, observed.result.text))
-            return { stopped: false, dshEnded: true, writerRecovered: true };
+        const writerTerminal = observations.find(({result}) => result?.state === 'completed' || result?.state === 'idle');
+        if (currentWriter?.stage === 'write' && writerTerminal) {
+          if (sessions.length === 1 && uses.length === 1) {
+            const {use,result} = writerTerminal;
+            if (result?.state === 'completed' && this.recoverCompletedWriter(currentWriter, session, use, result.text))
+              return { stopped: false, dshEnded: true, writerRecovered: true };
+            if (this.reconcileWriterExit(currentWriter, session, use))
+              return { stopped: false, dshEnded: true, writerExitReconciled: true,
+                why: writerUnverifiedPackage };
+          }
           dshEnded = true;
           continue;
         }
@@ -975,6 +981,32 @@ export class Operations {
         return true;
       });
     } catch (error) { if (error instanceof DraftNotClosed || error instanceof ContentSessionBlocked) return false; throw error; }
+  }
+
+  private reconcileWriterExit(job: DraftJob, session: SessionRecord, use: SessionUse) {
+    const registry = this.config.workspaces;
+    if (!registry || !use.dshCheckpoint) return false;
+    return this.governance.departmentTransaction(() => {
+      const current = this.job(job.draft_id), saved = registry.session(session.sessionRef);
+      const savedUse = saved?.uses.find(candidate => candidate.operationId === use.operationId);
+      if (!current || current.stage !== 'write' || current.state !== 'blocked' || current.revision !== job.revision
+        || current.directory !== job.directory || !this.draftCurrent(current) || this.isPublicDraft(current.draft_id)
+        || this.uploadNeedsReconciliation(current.draft_id) || this.activeDrafts.has(current.draft_id)
+        || !saved || saved.nativeSessionId !== session.nativeSessionId || !savedUse
+        || !['unknown', 'launching'].includes(savedUse.state)
+        || contentDigest(savedUse.dshCheckpoint) !== contentDigest(use.dshCheckpoint)
+        || !this.isCurrentDraftTurn(current, saved, savedUse)
+        || registry.sessions({taskRef: 'draft:' + current.draft_id}).some(item =>
+          item.uses.some(candidate => ['unknown', 'launching'].includes(candidate.state) && candidate.operationId !== use.operationId))) return false;
+      const reconciled = registry.reconcileSession(saved.sessionRef, {operationId:savedUse.operationId,
+        processStopped:true, outcome:'failed', evidence:'The exact checkpointed DSH writer ended without a verified draft package.'});
+      if (reconciled.status !== 'recorded') return false;
+      this.db.prepare("UPDATE operations_drafts SET state='failed',detail='writer_ended_without_verified_package',finished_at=? WHERE owner_id=? AND directive_id=?")
+        .run(this.now(),this.ownerId,current.draft_id);
+      this.db.prepare('UPDATE operations_draft_assignments SET exit_confirmed=1 WHERE owner_id=? AND draft_id=?')
+        .run(this.ownerId,current.draft_id);
+      return this.block(current,writerUnverifiedPackage,'writer_ended_without_verified_package');
+    });
   }
 
   /** A desktop wait can fail locally while the exact review completes on the other side.
@@ -1119,9 +1151,8 @@ export class Operations {
   }
 
   private draftChecks = new Map<string, { at: number; running: boolean; checkingDsh: boolean; dshEnded: boolean }>();
-  /** Drafts whose last turn's end was missed (a restart while it ran, or a call that gave up waiting): once a minute
-   * the department checks whether that turn stopped, and when it has, picks the draft back up from what was written,
-   * as retry-draft does. Nobody is asked. */
+  /** Recheck missed turn ends once a minute. An exact terminal DSH receipt can recover its own verified package
+   * or release its execution footprint while retaining the blocked draft. Terminal evidence alone never rewrites it. */
   async checkUnknownDrafts(signal?: AbortSignal): Promise<boolean> {
     const registry = this.config.workspaces;
     if (!registry) return false;
@@ -1152,7 +1183,7 @@ export class Operations {
       pending.running = check.running === true;
       pending.checkingDsh = check.checkingDsh === true;
       pending.dshEnded = check.dshEnded === true;
-      if (check.writerRecovered || check.terminalFailure || check.reviewExitReconciled || (check.stopped && this.retryDraft(id, true, selfCheckedDraft, 'department'))) changed = true;
+      if (check.writerRecovered || check.terminalFailure || check.writerExitReconciled || check.reviewExitReconciled || (check.stopped && this.retryDraft(id, true, selfCheckedDraft, 'department'))) changed = true;
     }
     return changed;
   }
