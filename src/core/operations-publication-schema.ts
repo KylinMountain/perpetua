@@ -20,3 +20,23 @@ export const operationsPublicationMigration = `
   ALTER TABLE operations_publication_confirmations ADD COLUMN media_id TEXT;
   ALTER TABLE operations_publication_confirmations ADD COLUMN account_id TEXT;
 `;
+
+// Freeze the exact authorized upload attempt and its optional, owner-attested resolution separately.
+export const uploadReconciliationMigration = `
+  CREATE TABLE operations_upload_attempts (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL, report_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>=0), digest TEXT NOT NULL, host TEXT NOT NULL,
+    expected_account_id TEXT, expected_media_id TEXT, replaced_revision INTEGER, started_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,draft_id,report_id)
+  ) STRICT;
+  CREATE TABLE operations_upload_reconciliations (
+    owner_id TEXT NOT NULL, draft_id TEXT NOT NULL, report_id TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('applied','not_applied')),
+    body TEXT NOT NULL CHECK(json_valid(body)), recorded_at INTEGER NOT NULL,
+    PRIMARY KEY(owner_id,draft_id,report_id)
+  ) STRICT;
+  CREATE TRIGGER operations_upload_reconciliation_no_update BEFORE UPDATE ON operations_upload_reconciliations
+    BEGIN SELECT RAISE(ABORT,'an upload reconciliation receipt is immutable'); END;
+  CREATE TRIGGER operations_upload_reconciliation_no_delete BEFORE DELETE ON operations_upload_reconciliations
+    BEGIN SELECT RAISE(ABORT,'an upload reconciliation receipt is immutable'); END;
+`;

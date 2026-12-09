@@ -8,7 +8,7 @@ import { ideaExplorationMigration } from './idea-exploration-schema.js';
 import { secretaryTeamMigration } from './secretary-team-schema.js';
 import { workRequestAssignmentMigration } from './work-request-assignment-schema.js';
 import { workspaceRegistryMigration } from './workspace-registry-schema.js';
-import { cancelledPublicationDecisionsMigration, operationsPublicationMigration } from './operations-publication-schema.js';
+import { cancelledPublicationDecisionsMigration, operationsPublicationMigration, uploadReconciliationMigration } from './operations-publication-schema.js';
 
 const migrations = [
   `
@@ -1921,6 +1921,7 @@ const migrations = [
   `,
   cancelledPublicationDecisionsMigration,
   operationsPublicationMigration,
+  uploadReconciliationMigration,
 ];
 
 export class Storage {

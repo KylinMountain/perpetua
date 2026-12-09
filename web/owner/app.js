@@ -1721,6 +1721,7 @@ function articleProgress({ draft, job, review, publication }, laidOut) {
   if (draft?.publicationConfirmedAt || publication?.phase === 'public_published') return { at: 7, stuck: '' };
   if (publication && !(job?.stage === 'write' && job.state !== 'complete')) {
     const at = { waiting_review: 3, awaiting_upload_approval: 4, uploading_draft: 5, draft_uploaded: 6 }[publication.phase] ?? 5;
+    if (publication.phase === 'upload_outcome_unknown') return { at, stuck: '上传结果待核对' };
     return { at, stuck: ['failed', 'held'].includes(publication.phase) ? (publication.phase === 'held' ? '暂缓上传' : '上传失败') : '' };
   }
   if (job?.stage === 'write') return { at: laidOut ? 2 : 1, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
@@ -1805,6 +1806,56 @@ function confirmArticlePublication(draftId, title) {
   });
 }
 
+function reconcileArticleUpload(draftId, title, pending) {
+  const dialog = byId('upload-check-dialog'), form = byId('upload-check-form'), fields = form.elements;
+  const source = pending.attempt;
+  const error = byId('upload-check-error'), submit = form.querySelector('button[type="submit"]');
+  const session = generation;
+  form.reset();
+  submit.disabled = false;
+  error.hidden = true;
+  byId('upload-check-scope').textContent = '《' + title + '》' + (source
+    ? '第 ' + (source.revision + 1) + ' 版 · 摘要 ' + source.digest.slice(0,12) + ' · 主机 ' + source.host
+    : ' · 缺少原上传的版本凭据，不能登记为已写入。');
+  fields.outcome.querySelector('option[value="applied"]').disabled = !source;
+  fields.accountId.value = source?.accountId ?? pending.accountId ?? '';
+  fields.accountId.readOnly = Boolean(fields.accountId.value);
+  fields.mediaId.value = source?.mediaId ?? pending.mediaId ?? '';
+  fields.mediaId.readOnly = Boolean(fields.mediaId.value);
+  fields.outcome.onchange = () => {
+    const required = fields.outcome.value === 'applied';
+    byId('upload-check-media').hidden = !required;
+    fields.mediaId.required = required;
+    fields.mediaId.disabled = !required;
+  };
+  fields.outcome.onchange();
+  byId('upload-check-cancel').onclick = () => dialog.close();
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (session !== generation || !form.reportValidity()) return;
+    const input = { draftId,reportId:pending.reportId,accountId:fields.accountId.value.trim(),
+      outcome:fields.outcome.value,evidence:fields.evidence.value.trim(),checkedRemoteAfterExit:true };
+    if (input.outcome === 'applied') input.mediaId = fields.mediaId.value.trim();
+    submit.disabled = true;
+    try {
+      await post('/v1/operations/reconcile-upload', input);
+      if (session !== generation) return;
+      dialog.close();
+      articleLifecycleRevision++;
+      boardState.at = 0;
+      render();
+    } catch (failure) {
+      const messages = { upload_attempt_not_awaiting_reconciliation:'状态已更新，请关闭并重新打开稿件。',
+        upload_reconciliation_conflict:'这次上传已经登记了另一条核对结果。', upload_account_mismatch:'公众号 AppID 与原上传不一致。',
+        upload_revision_not_proven:'没有足够证据匹配上传版本。', upload_media_id_mismatch:'媒体 ID 与原草稿不一致。',
+        upload_media_already_linked:'该媒体 ID 已关联另一篇稿件。' };
+      error.textContent = messages[failure.code] ?? '未能登记核对结果，请检查输入或重新打开稿件。';
+      error.hidden = false;
+    } finally { submit.disabled = false; }
+  };
+  dialog.showModal();
+}
+
 function renderArticle(draftId) {
   const lifecycle = loadArticleLifecycle(draftId);
   const summary = articleFacts(draftId);
@@ -1840,6 +1891,14 @@ function renderArticle(draftId) {
   })));
   const publicationAction = byId('article-publication-action');
   publicationAction.replaceChildren();
+  if (lifecycle.data?.pendingUploadCheck) {
+    publicationAction.append(button('核对草稿箱上传结果',
+      () => reconcileArticleUpload(draftId,title,lifecycle.data.pendingUploadCheck), 'secondary small'));
+  } else if (lifecycle.data?.previousUploadCheck && !draft?.publicationConfirmedAt) {
+    const check = lifecycle.data.previousUploadCheck;
+    publicationAction.append(node('p', (check.outcome === 'applied' ? '已核对进入草稿箱' : '已核对未写入 · 未安排重推')
+      + ' · ' + date(check.recordedAt), 'muted'));
+  }
   if (!status && draft?.canConfirmPublication) {
     publicationAction.append(button('确认已发表', () => confirmArticlePublication(draftId, title), 'secondary small'));
   } else if (!status && draft?.publicationConfirmedAt && !facts.confirmation?.articleId && !facts.publication?.publicArticle) {

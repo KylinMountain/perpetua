@@ -345,6 +345,118 @@ test('a lost remote receipt or process restart leaves the upload unresolved with
   });
 });
 
+test('the authenticated Owner can reconcile the exact unknown draft-box upload without sending anything', async t => {
+  for (const resolution of ['applied','not_applied']) await t.test(resolution, async t => {
+    let remoteCalls = 0, write = 0;
+    const accountId = 'wx0000000000000001', mediaId = 'box-upload-checked';
+    const run = await setup(t,{
+      runWriter: async (_agent,dir) => {
+        const title = 'Fixture ' + ++write;
+        await writeFile(join(dir,'final.md'),'# ' + title);
+        await writeFile(join(dir,'final.wx.html'),'<p>' + title + '</p>');
+        return JSON.stringify({ title });
+      },
+      runPublish: async (_host,_dir,attempt) => {
+        if (++remoteCalls === 1) return { mediaId,accountId,images:0 };
+        assert.equal(attempt.updateMediaId,mediaId);
+        assert.equal(attempt.expectedAccountId,accountId);
+        throw new PublicationOutcomeUnknown('simulated unknown update');
+      },
+    });
+    const { operations, kernel, storage, clock, choose, config } = run;
+    storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','test','Test','',1)").run();
+    assert.equal(operations.setPublishHost('wechat','test'),'ok');
+    const draft = operations.startDraftFromLinks({ projectId:'wechat',urls:['https://example.org/reconcile'] });
+    const draftId = draft.draftId;
+    const approve = () => {
+      const report = kernel.departmentReports('owner',0).findLast(item => item.decision?.options.some(o => o.id === 'publish'));
+      assert.equal(choose(report.reportId,'publish').verdict,'allow');
+      return report.reportId;
+    };
+    assert.equal(await operations.writeChosenDrafts(),true);
+    const previousReport = approve();
+    assert.equal(await operations.publishApproved(),true);
+    assert.equal(operations.reviseDraft({ draftId, note:'Change the second paragraph.' }),true);
+    clock.value++;
+    assert.equal(await operations.writeChosenDrafts(),true);
+    const reportId = approve();
+    assert.equal(await operations.publishApproved(),true);
+    const restarted = new Operations(storage.db,kernel,'owner',config);
+    const server = controlServer(kernel,{ ownerId:'owner',token:'reconciliation-test',operations:restarted });
+    server.listen(0,'127.0.0.1');
+    await once(server,'listening');
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    const base = 'http://127.0.0.1:' + server.address().port + '/v1/operations';
+    const valid = { 'Content-Type':'application/json', Authorization:'Bearer reconciliation-test' };
+    const post = (input,headers=valid) => fetch(base+'/reconcile-upload',{ method:'POST',headers,body:JSON.stringify(input) });
+    const context = async () => (await (await fetch(base+'/drafts/'+draftId+'/lifecycle',{ headers:valid })).json());
+    const { pendingUploadCheck:pending } = await context();
+    assert.equal(pending.reportId,reportId);
+    assert.deepEqual([pending.attempt.host,pending.attempt.revision,pending.attempt.accountId,pending.attempt.mediaId,pending.attempt.provenance],
+      ['test',1,accountId,mediaId,'at_launch']);
+    assert.match(pending.attempt.digest,/^[a-f0-9]{64}$/);
+    const input = { draftId,reportId,accountId,checkedRemoteAfterExit:true,evidence:'Checked version 2 after completion',outcome:resolution,
+      ...(resolution === 'applied' ? {mediaId} : {}) };
+    assert.equal((await post(input,{'Content-Type':'application/json'})).status,401);
+    assert.equal((await post({...input,checkedRemoteAfterExit:false})).status,400);
+    assert.equal((await post({...input,reportId:previousReport})).status,409);
+    assert.equal((await (await post({...input,accountId:'wx0000000000000002'})).json()).reason,'upload_account_mismatch');
+    if (resolution === 'applied') {
+      assert.equal((await (await post({...input,mediaId:'not-the-same-draft'})).json()).reason,'upload_media_id_mismatch');
+      storage.db.prepare('UPDATE operations_draft_jobs SET revision=2 WHERE owner_id=? AND draft_id=?').run('owner',draftId);
+      assert.equal((await (await post(input)).json()).reason,'upload_revision_not_proven');
+      storage.db.prepare('UPDATE operations_draft_jobs SET revision=1 WHERE owner_id=? AND draft_id=?').run('owner',draftId);
+    }
+    if (resolution === 'applied' && process.env.PERPETUA_PLAYWRIGHT_MODULE) {
+      const { chromium } = await import(process.env.PERPETUA_PLAYWRIGHT_MODULE);
+      const browser = await chromium.launch({ executablePath:process.env.PERPETUA_BROWSER_EXECUTABLE });
+      try {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(8_000);
+        await page.goto(new URL('/#/article/'+draftId,base).href);
+        await page.locator('#token').fill('reconciliation-test');
+        await page.getByRole('button',{ name:'连接',exact:true }).click();
+        await page.getByRole('button',{ name:'核对草稿箱上传结果',exact:true }).click();
+        const dialog = page.getByRole('dialog',{ name:'登记公众号草稿箱核对结果' });
+        await dialog.getByLabel('核对结果').selectOption('applied');
+        assert.equal(await dialog.getByLabel('核对的公众号 AppID').inputValue(),accountId);
+        assert.equal(await dialog.getByLabel('草稿媒体 ID').inputValue(),mediaId);
+        await dialog.getByLabel('核对依据').fill(input.evidence);
+        await dialog.getByRole('checkbox').check();
+        await dialog.getByRole('button',{ name:'登记核对结果' }).click();
+        await page.getByText(/已核对进入草稿箱/).waitFor();
+        await page.getByRole('button',{ name:'确认已发表',exact:true }).waitFor();
+      } finally { await browser.close(); }
+    }
+    const first = await post(input);
+    assert.equal(first.status,200);
+    const receipt = await first.json();
+    assert.deepEqual(await (await post(input)).json(),receipt);
+    assert.equal((await post({...input,evidence:'contradictory replacement'})).status,409);
+    assert.equal((await context()).pendingUploadCheck,undefined);
+    assert.equal((await context()).previousUploadCheck.outcome,resolution);
+    assert.equal((await context()).publication.phase,resolution === 'applied' ? 'draft_uploaded' : 'held');
+    assert.equal((await context()).draft.canConfirmPublication,resolution === 'applied');
+    assert.equal((await context()).draft.publicationConfirmedAt,null);
+    const saved = storage.db.prepare('SELECT body FROM operations_upload_reconciliations WHERE owner_id=? AND draft_id=?').get('owner',draftId);
+    const evidence = JSON.parse(saved.body);
+    assert.equal(evidence.source,'owner_attested');
+    assert.deepEqual(evidence.attempt,pending.attempt);
+    assert.equal(evidence.validation.evidence,input.evidence);
+    assert.throws(() => storage.db.exec('UPDATE operations_upload_reconciliations SET recorded_at=0'),/immutable/);
+    const original = restarted.overview().publications.find(row => row.draftId === draftId);
+    assert.equal(original.uploadedRevision,resolution === 'applied' ? 1 : 0,'a refused replacement preserves the previous receipt');
+    assert.equal(original.mediaId,mediaId);
+    assert.equal(await restarted.publishApproved(),false,'reconciliation never reuses the old authorization');
+    if (resolution === 'not_applied') {
+      storage.db.prepare("UPDATE operations_publications SET state='waiting' WHERE owner_id=? AND draft_id=?").run('owner',draftId);
+      assert.equal(await restarted.publishApproved(),false,'even a stale queue entry cannot reuse a reconciled approval');
+    }
+    assert.equal(remoteCalls,2);
+    assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_publication_confirmations').get().n,0);
+  });
+});
+
 test('the Owner can finish uploaded draft tickets from the workbench or by telling the secretary they went out', async t => {
   const { root, operations, storage, kernel, clock } = await setup(t);
   const tickets = new TicketIndex(storage.db, 'owner');

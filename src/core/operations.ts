@@ -249,6 +249,19 @@ export const contentReviewRequestInput = z.strictObject({ draftId:id,employeeId:
 type DraftJob = { draft_id: string; stage: 'write' | 'review'; state: string; retry_at: number | null; reason: string | null;
   revision: number; title: string | null; directory: string; originalDirectory?: string; project_id: string; owner_note?: string | null };
 
+const uploadUnknownDetails = ['upload_outcome_unknown', 'cancelled_upload_outcome_unknown'];
+const uploadReconciliationInput = z.strictObject({
+  draftId: id, reportId: id, accountId: wechatAppId,
+  checkedRemoteAfterExit: z.literal(true),
+  evidence: z.string().trim().min(1).max(500),
+});
+const reconcileUploadRequest = z.discriminatedUnion('outcome', [
+  uploadReconciliationInput.extend({ outcome: z.literal('applied'), mediaId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,512}$/) }),
+  uploadReconciliationInput.extend({ outcome: z.literal('not_applied') }),
+]);
+type UploadAttempt = { revision: number; digest: string; host: string; accountId: string | null; mediaId: string | null;
+  replacedRevision: number | null; startedAt: number | null; provenance: 'at_launch' | 'retained_approval' };
+
 class DraftNotClosed extends Error {}
 
 export class Operations {
@@ -349,6 +362,86 @@ export class Operations {
   private uploadNeedsReconciliation(draftId: string) {
     return Boolean(this.db.prepare(`SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=?
       AND detail IN ('upload_outcome_unknown','cancelled_upload_outcome_unknown')`).get(this.ownerId, draftId));
+  }
+
+  private unknownUpload(draftId: string) {
+    return this.db.prepare(`SELECT p.report_id AS reportId,p.project_id AS projectId,p.host,p.detail,p.media_id AS priorMediaId,
+      p.uploaded_account_id AS priorAccountId,p.uploaded_revision AS priorRevision,coalesce(j.revision,0) AS revision,
+      a.digest AS approvalDigest,a.host AS approvalHost,d.detail AS title
+      FROM operations_publications p JOIN operations_drafts d ON d.owner_id=p.owner_id AND d.directive_id=p.draft_id
+      LEFT JOIN draft_approvals a ON a.owner_id=p.owner_id AND a.report_id=p.report_id
+      LEFT JOIN operations_draft_jobs j ON j.owner_id=p.owner_id AND j.draft_id=p.draft_id
+      WHERE p.owner_id=? AND p.draft_id=? AND p.state='failed' AND p.detail IN (?,?)`).get(this.ownerId,draftId,...uploadUnknownDetails) as undefined | {
+        reportId: string; projectId: string; host: string | null; detail: string; priorMediaId: string | null; priorAccountId: string | null;
+        priorRevision: number | null; revision: number; approvalDigest: string | null; approvalHost: string | null; title: string;
+      };
+  }
+
+  private uploadAttempt(draftId: string, row: NonNullable<ReturnType<Operations['unknownUpload']>>): UploadAttempt | null {
+    const exact = this.db.prepare(`SELECT revision,digest,host,expected_account_id AS accountId,expected_media_id AS mediaId,
+      replaced_revision AS replacedRevision,started_at AS startedAt FROM operations_upload_attempts
+      WHERE owner_id=? AND draft_id=? AND report_id=?`).get(this.ownerId,draftId,row.reportId) as Omit<UploadAttempt,'provenance'> | undefined;
+    if (exact) return { ...exact, provenance: 'at_launch' };
+    // For an older held attempt, use the retained approval only when its host matches the recorded launch host.
+    // The unknown-upload hold prevents revisions while this report is current.
+    if (row.host && row.approvalHost === row.host && row.approvalDigest && /^[a-f0-9]{64}$/.test(row.approvalDigest)) {
+      return { revision: row.revision, digest: row.approvalDigest, host: row.host, accountId: row.priorAccountId,
+        mediaId: row.priorMediaId, replacedRevision: row.priorRevision, startedAt: null, provenance: 'retained_approval' };
+    }
+    return null;
+  }
+
+  /** Records a result the Owner checked in WeChat. No upload, publication, or retry is performed or authorized. */
+  reconcileUpload(raw: unknown) {
+    const { draftId: inputDraftId, reportId, ...validation } = reconcileUploadRequest.parse(raw);
+    const draftId = new TicketIndex(this.db,this.ownerId).recordId('draft',inputDraftId);
+    return this.governance.departmentTransaction(() => {
+      const prior = this.db.prepare(`SELECT body,recorded_at AS recordedAt FROM operations_upload_reconciliations
+        WHERE owner_id=? AND draft_id=? AND report_id=?`).get(this.ownerId,draftId,reportId);
+      if (prior) {
+        const saved = JSON.parse(String(prior.body));
+        return JSON.stringify(saved.validation) === JSON.stringify(validation)
+          ? { status: 'recorded' as const, reportId, recordedAt: Number(prior.recordedAt) }
+          : { status: 'denied' as const, reason: 'upload_reconciliation_conflict' };
+      }
+      const row = this.unknownUpload(draftId);
+      if (!row || row.reportId !== reportId || this.activeDrafts.has(draftId) || this.isPublicDraft(draftId)) {
+        return { status:'denied' as const, reason:'upload_attempt_not_awaiting_reconciliation' };
+      }
+      const attempt = this.uploadAttempt(draftId,row);
+      const expectedAccount = attempt?.accountId ?? row.priorAccountId;
+      if (expectedAccount && expectedAccount !== validation.accountId) return { status:'denied' as const, reason:'upload_account_mismatch' };
+      const applied = validation.outcome === 'applied';
+      if (applied && (!attempt || attempt.revision !== row.revision)) return { status:'denied' as const, reason:'upload_revision_not_proven' };
+      if (applied && (attempt?.mediaId ?? row.priorMediaId) && (attempt?.mediaId ?? row.priorMediaId) !== validation.mediaId) {
+        return { status:'denied' as const, reason:'upload_media_id_mismatch' };
+      }
+      if (applied && this.db.prepare(`SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id<>? AND media_id=?
+        AND (uploaded_account_id IS NULL OR uploaded_account_id=?)`).get(this.ownerId,draftId,validation.mediaId,validation.accountId)) {
+        return { status:'denied' as const, reason:'upload_media_already_linked' };
+      }
+      const now = this.now();
+      const detail = applied ? 'upload_reconciled_applied' : 'upload_reconciled_not_applied';
+      if (applied && attempt) {
+        this.db.prepare(`UPDATE operations_publications SET state='published',detail=?,host=?,media_id=?,finished_at=?,
+          uploaded_revision=?,replaced_revision=?,uploaded_report_id=?,uploaded_at=?,uploaded_account_id=?,attempts=0
+          WHERE owner_id=? AND draft_id=? AND report_id=?`).run(detail,attempt.host,validation.mediaId,now,attempt.revision,
+          attempt.replacedRevision,reportId,now,validation.accountId,this.ownerId,draftId,reportId);
+      } else {
+        // Preserve any previous known upload. A later upload would need a new, independent Owner approval.
+        this.db.prepare(`UPDATE operations_publications SET state='held',detail=?,finished_at=?
+          WHERE owner_id=? AND draft_id=? AND report_id=?`).run(detail,now,this.ownerId,draftId,reportId);
+      }
+      this.db.prepare(`INSERT INTO operations_upload_reconciliations VALUES (?,?,?,?,?,?)`).run(this.ownerId,draftId,reportId,
+        validation.outcome,JSON.stringify({ source:'owner_attested', attempt, validation }),now);
+      this.db.prepare(`UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND project_id=? AND department='operations'
+        AND (report_id=? OR (fact_key=? AND json_extract(body,'$.causationId')=?)) AND superseded_at IS NULL`)
+        .run(now,this.ownerId,row.projectId,reportId,('wechat-upload-unknown-' + draftId).slice(0,96),reportId);
+      this.report(row.projectId,{ factKey:('wechat-upload-reconciliation-' + draftId).slice(0,96), causationId:reportId,
+        kind:'result',urgency:'digest',evidenceRefs:[draftId,reportId],summary:`《${row.title || '未命名稿件'}》` + (applied
+          ? '已由你核对确实在公众号草稿箱，尚未确认公开发表。' : '已由你核对本次操作未写入公众号草稿箱，未安排重推。') });
+      return { status:'recorded' as const, reportId, recordedAt:now };
+    });
   }
 
   // A failed publish goes back to the Owner as a new decision, so a transient failure (host down, no host chosen yet)
@@ -1298,7 +1391,7 @@ export class Operations {
   private draftPublicationView(draftId: string, row: { state?: unknown; detail?: unknown }) {
     const publicArticle = this.followup.publication(draftId);
     const phase = publicArticle?.evidenceAssurance || this.publicationConfirmation(draftId) ? 'public_published' : row.state === 'published' ? 'draft_uploaded'
-      : row.detail === 'upload_outcome_unknown' ? 'upload_outcome_unknown' : row.detail === 'waiting_review' ? 'waiting_review' : row.detail === 'revising' ? 'revising' : row.state === 'publishing' ? 'uploading_draft'
+      : uploadUnknownDetails.includes(String(row.detail)) ? 'upload_outcome_unknown' : row.detail === 'waiting_review' ? 'waiting_review' : row.detail === 'revising' ? 'revising' : row.state === 'publishing' ? 'uploading_draft'
         : row.state === 'waiting' ? 'awaiting_upload_approval' : String(row.state);
     return { phase, publicArticle };
   }
@@ -1307,6 +1400,9 @@ export class Operations {
   draftLifecycle(draftId: string) {
     const draft = this.queryDrafts(1, draftId)[0];
     if (!draft) return;
+    const unknownUpload = this.unknownUpload(draftId);
+    const previousUploadCheck = this.db.prepare(`SELECT report_id AS reportId,outcome,recorded_at AS recordedAt
+      FROM operations_upload_reconciliations WHERE owner_id=? AND draft_id=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
     const job = this.db.prepare(`SELECT j.stage,j.state,j.reason,j.title,j.revision,
         a.cancellation_state AS cancellationState,a.author_employee_id AS leadEmployeeId,
         CASE WHEN j.stage='write' THEN a.writer_runtime ELSE
@@ -1321,6 +1417,9 @@ export class Operations {
     const { result_json, ...reviewSummary } = review ?? {};
     return { draft, job: job ? { ...job, ticketKey: draft.ticketKey } : null,
       publication: publication ? this.draftPublicationView(draftId, publication) : null,
+      ...(unknownUpload ? { pendingUploadCheck: { reportId:unknownUpload.reportId,host:unknownUpload.host,
+        accountId:unknownUpload.priorAccountId, mediaId:unknownUpload.priorMediaId, attempt:this.uploadAttempt(draftId,unknownUpload) } } : {}),
+      ...(previousUploadCheck ? { previousUploadCheck } : {}),
       review: review ? { ...reviewSummary, result: result_json ? JSON.parse(String(result_json)) : null } : null };
   }
 
@@ -1421,6 +1520,7 @@ export class Operations {
       WHERE p.owner_id=? AND p.state='waiting' AND project.state!='paused' AND dept.stopped_at IS NULL
         AND coalesce(dept.department,'operations')='operations'
         AND (? OR coalesce(json_extract(x.payload,'$.optionId'),'')<>'publish')
+        AND NOT EXISTS (SELECT 1 FROM operations_upload_reconciliations r WHERE r.owner_id=p.owner_id AND r.draft_id=p.draft_id AND r.report_id=p.report_id)
       ORDER BY x.decided_at,x.rowid LIMIT 1`).get(this.ownerId,canUpload ? 1 : 0) as Record<string, string> | undefined;
     if (!row) return false;
     if ((this.assignment(row.draft_id)?.cancellation_state ?? 'none') !== 'none' || !this.currentMaterial(row.draft_id)) {
@@ -1480,6 +1580,8 @@ export class Operations {
       const claim = this.db.prepare("UPDATE operations_publications SET state='publishing',host=? WHERE owner_id=? AND draft_id=? AND state='waiting' AND report_id=?")
         .run(host.alias, this.ownerId, row.draft_id, row.report_id);
       if (!claim.changes) return false;
+      this.db.prepare(`INSERT INTO operations_upload_attempts VALUES (?,?,?,?,?,?,?,?,?,?)`).run(this.ownerId,row.draft_id,
+        row.report_id,version,digest,host.alias,row.uploaded_account_id ?? null,draftInBox ?? null,replacedVersion,this.now());
       this.channelAction('upload',row.project_id,row.draft_id,current,'wechat-publish',row.report_id);
       return true;
     });
@@ -1543,7 +1645,7 @@ export class Operations {
       JOIN project_directives x ON x.owner_id=p.owner_id AND x.kind='choose' AND x.source_report_id=p.report_id
       JOIN project_department dept ON dept.owner_id=p.owner_id AND dept.project_id=p.project_id
       LEFT JOIN hosts h ON h.owner_id=p.owner_id AND h.alias=p.host
-      WHERE p.owner_id=? AND p.state='published' AND dept.department='operations' AND dept.stopped_at IS NULL
+      WHERE p.owner_id=? AND p.state='published' AND coalesce(p.detail,'')<>'upload_reconciled_applied' AND dept.department='operations' AND dept.stopped_at IS NULL
       AND NOT EXISTS(SELECT 1 FROM department_reports r WHERE r.owner_id=p.owner_id AND r.project_id=p.project_id
         AND r.department='operations' AND json_extract(r.body,'$.kind')='result'
         AND json_extract(r.body,'$.causationId')=x.directive_id)
