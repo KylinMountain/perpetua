@@ -1296,6 +1296,10 @@ function secretaryChat() {
   const messages = snapshot.secretaryChat?.messages ?? [];
   const firstPending = messages.find(message => message.state === 'thinking');
   const suspended = Boolean(snapshot.secretaryChat?.waiting || secretaryReadUnavailable);
+  const active = snapshot.secretaryChat?.activeMessageIds;
+  // One typing indicator per admitted batch, at the message where its reply will appear.
+  const lastActive = Array.isArray(active)
+    ? messages.findLast(message => message.state === 'thinking' && active.includes(message.id)) : undefined;
   return messages.flatMap(message => {
     if (message.origin === 'department' && message.state !== 'thinking' && carded.some(summary => noteText(message.text).includes(summary)))
       return message.reply ? [[message.answeredAt ?? message.createdAt + 1, replyOf(message)]] : [];
@@ -1307,6 +1311,12 @@ function secretaryChat() {
       if (suspended) {
         items.push([message.createdAt + 1, node('p', secretaryReadUnavailable ? '状态待更新'
           : message.id === firstPending?.id ? '等待核对上一轮' : '已收到 · 暂在排队', 'reply secretary-queue-note')]);
+        return items;
+      }
+      if (message.id !== lastActive?.id) {
+        const label = !Array.isArray(active) ? '已收到 · 处理状态待确认'
+          : active.includes(message.id) ? '与后续消息一起处理' : '已收到 · 暂在排队';
+        items.push([message.createdAt + 1, node('p', label, 'reply secretary-queue-note')]);
         return items;
       }
       const typing = node('p', undefined, 'reply typing');
@@ -4031,7 +4041,7 @@ bindForm('secretary-form', async (form, session) => {
   renderComposerImages();
   fitComposer();
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
+  snapshot.secretaryChat = { messages: result.messages, waiting: result.waiting, activeMessageIds: result.activeMessageIds };
   render();
 });
 
@@ -4049,7 +4059,7 @@ bindForm('article-form', async (form, session) => {
   byId('article-say').value = '';
   articleQuote = '';
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
+  snapshot.secretaryChat = { messages: result.messages, waiting: result.waiting, activeMessageIds: result.activeMessageIds };
   render();
 });
 
@@ -4062,7 +4072,7 @@ bindForm('topics-talk', async (form, session) => {
   if (session !== generation) return;
   byId('topics-say').value = '';
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
+  snapshot.secretaryChat = { messages: result.messages, waiting: result.waiting, activeMessageIds: result.activeMessageIds };
   notice('已交给秘书。');
   render();
   pollSecretary();
@@ -4079,7 +4089,7 @@ bindForm('project-talk', async (form, session) => {
   if (session !== generation) return;
   byId('project-say').value = '';
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
+  snapshot.secretaryChat = { messages: result.messages, waiting: result.waiting, activeMessageIds: result.activeMessageIds };
   render();
 });
 
@@ -4095,7 +4105,7 @@ bindForm('ticket-talk', async (form, session) => {
   if (session !== generation) return;
   byId('ticket-say').value = '';
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
+  snapshot.secretaryChat = { messages: result.messages, waiting: result.waiting, activeMessageIds: result.activeMessageIds };
   ticketDetails.delete(key);
   render();
 });
@@ -4112,7 +4122,7 @@ bindForm('lab-talk', async (form, session) => {
   if (session !== generation) return;
   byId('lab-say').value = '';
   delete form.dataset.messagePayload;
-  snapshot.secretaryChat = { ...snapshot.secretaryChat, messages: result.messages };
+  snapshot.secretaryChat = { messages: result.messages, waiting: result.waiting, activeMessageIds: result.activeMessageIds };
   render();
 });
 

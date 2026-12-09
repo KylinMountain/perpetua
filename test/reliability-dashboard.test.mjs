@@ -26,20 +26,25 @@ test('the secretary shows a single blocked queue explanation without calling it 
   const output = process.env.PERPETUA_SCREENSHOT_DIR;
   if (output) await mkdir(output, { recursive: true });
   for (const width of [1440, 390]) {
-    let blocked = true, offline = false, posts = 0;
+    let mode = 'working', offline = false, posts = 0;
     const page = await browser.newPage({ viewport: { width, height: 900 } });
     await page.route('**/v1/status', route => offline ? route.abort() : route.fulfill({
-      json: { projects: [], runtime: { state: blocked ? 'degraded' : 'ready', degraded: [] } },
+      json: { projects: [], runtime: { state: mode === 'answered' ? 'ready' : 'degraded', degraded: [] } },
     }));
     await page.route('**/v1/secretary/messages', route => {
       if (route.request().method() !== 'GET') posts++;
       if (offline) return route.abort();
-      return route.fulfill({ json: { waiting: blocked ? '还没确认上一轮的结果，不会重发。' : null,
-        messages: blocked ? pending : pending.map(msg => ({ ...msg, state: 'answered', answeredAt: now + 3, reply: '回复已恢复。' })) } });
+      return route.fulfill({ json: { waiting: mode === 'blocked' ? '还没确认上一轮的结果，不会重发。' : null,
+        activeMessageIds: mode === 'working' ? ['fixture-old'] : [],
+        messages: mode !== 'answered' ? pending : pending.map(msg => ({ ...msg, state: 'answered', answeredAt: now + 3, reply: '回复已恢复。' })) } });
     });
     await page.goto('http://127.0.0.1:' + server.address().port + '/#/secretary');
     await page.locator('#token').fill('fixture-reliability');
     await page.getByRole('button', { name: '连接', exact: true }).click();
+    await page.getByText('秘书正在想…', { exact: true }).waitFor();
+    assert.equal(await page.locator('#secretary-feed .typing').count(), 1);
+    assert.equal(await page.getByText('已收到 · 暂在排队').count(), 1);
+    mode = 'blocked';
     await page.getByText('部分后台任务受阻').waitFor();
     await page.getByText('秘书队列在等待').waitFor();
     assert.equal(await page.getByText('还没确认上一轮的结果，不会重发。', { exact: true }).count(), 1);
@@ -53,7 +58,7 @@ test('the secretary shows a single blocked queue explanation without calling it 
     await page.getByRole('button', { name: '刷新状态' }).click();
     await page.getByText('运行状态未更新', { exact: true }).waitFor();
     await page.getByText('暂时读不到秘书状态', { exact: true }).waitFor();
-    offline = false; blocked = false;
+    offline = false; mode = 'answered';
     await page.getByRole('button', { name: '刷新状态' }).click();
     await page.getByText('后台在线', { exact: true }).waitFor();
     await page.locator('#secretary-recovery').waitFor({ state: 'hidden' });

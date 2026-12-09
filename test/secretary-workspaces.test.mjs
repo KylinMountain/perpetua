@@ -54,6 +54,29 @@ async function setup(t,{legacySession=false}={}) {
     get registry(){return registry;},setAgent:value=>{agent=value;},setResponder:value=>{respond=value;},setQuotaHook:value=>{quotaHook=value;},setRunning:value=>{running=value;},setObserve:value=>{observe=value;},setPid:value=>{pid=value;},setStarted:value=>{started=value;}};
 }
 
+test('chat exposes the admitted batch without showing later arrivals as running', async t => {
+  const { secretary, setResponder } = await setup(t);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  setResponder(async (_input, call) => {
+    entered.resolve();
+    await release.promise;
+    return { text: 'Finished batch.', sessionId: call.nativeSessionId };
+  });
+  secretary.say('first', 'one');
+  secretary.say('second', 'two');
+  assert.deepEqual(secretary.chatState().activeMessageIds, []);
+  const running = secretary.answerNext();
+  try {
+    await Promise.race([entered.promise, running.then(() => assert.fail('batch did not enter the worker'))]);
+    secretary.say('arrives while running', 'three');
+    const snapshot = secretary.chatState();
+    assert.deepEqual(snapshot.activeMessageIds, ['one','two']);
+    assert.deepEqual(snapshot.messages.filter(row => row.state === 'thinking').map(row => row.id), ['one','two','three']);
+  } finally { release.resolve(); await running; }
+  assert.deepEqual(secretary.chatState().activeMessageIds, []);
+  assert.deepEqual(secretary.chatState().messages.filter(row => row.state === 'thinking').map(row => row.id), ['three']);
+});
+
 test('the tracked secretary preserves the legacy home and native conversation across messages and restart',async t=>{
   const context=await setup(t,{legacySession:true}),{secretary,calls,employeeId,legacyHome,legacyMemory,storage,clock}=context;
   secretary.say('First Owner message.','legacy-message-one');assert.equal(await secretary.answerNext(),true);
