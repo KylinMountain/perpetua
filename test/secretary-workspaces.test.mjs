@@ -368,6 +368,23 @@ test('a saved answer for a batch covers only the messages that turn read; later 
   assert.equal(state('batch-3').reply,'Answer to three.');
 });
 
+test('an old status message in a completed batch cannot split its unacknowledged receipt after restart', async t => {
+  const context = await setup(t), { secretary, calls, storage } = context;
+  const abort = new AbortController();
+  context.setResponder(async (_input, call) => { abort.abort(); return { text: 'Saved answer.', sessionId: call.nativeSessionId }; });
+  secretary.say('Carry out this action once.', 'legacy-status-first');
+  secretary.say('What is the status?', 'legacy-status-end');
+  assert.equal(await secretary.answerNext(abort.signal), false);
+  // A status command admitted before the local fast lane could be part of a sealed batch.
+  storage.db.prepare('UPDATE secretary_messages SET text=? WHERE id=?').run('/状态', 'legacy-status-end');
+  const restarted = context.restart();
+  assert.equal(await restarted.answerNext(), true);
+  assert.equal(restarted.messages(30, 'legacy-status-first')[0].state, 'answered');
+  assert.equal(restarted.messages(30, 'legacy-status-end')[0].reply, 'Saved answer.');
+  assert.equal(await restarted.answerNext(), false);
+  assert.equal(calls.length, 1, 'never run an existing owner action under a new operation ID');
+});
+
 test('a finished turn without a reply fails that message only and the next message resumes the native session',async t=>{
   const context=await setup(t),{secretary,employeeId}=context;
   context.setResponder(async()=>undefined);

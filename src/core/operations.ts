@@ -615,11 +615,12 @@ export class Operations {
   /** A known DSH session must be observed idle. The local execution deadline alone does not stop a
    * detached desktop turn; it only tells us when to request a stop. */
   async draftTurnsStopped(directiveId: string): Promise<{ stopped: boolean; why?: string; running?: boolean; checkingDsh?: boolean;
-    imageRejected?: boolean }> {
+    imageRejected?: boolean; dshEnded?: boolean }> {
     const sessions = (this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? []).filter(session => session.state === 'unknown');
     if (!sessions.length) return { stopped: false };
     let waitMs = 0;
     let checkingDsh = false;
+    let dshEnded = false;
     let runningWhy: string | undefined;
     let imageRejected = false;
     for (const session of sessions) {
@@ -647,8 +648,15 @@ export class Operations {
           if (changed) imageRejected = true;
         }
         if (imageRejected) continue;
-        // An end with no trustworthy result is not authorization to replay a writer or review.
-        // Only a completed reply or typed refusal can advance checkpointed recovery.
+        // Keep a proved stop separate from an unknown live turn. A generic terminal
+        // cannot establish editorial success, and the exact review receipt path owns adoption.
+        // In neither case should the fallback silently replace the review with a new model call.
+        if (checkpointed.length === uses.length
+          && observations.length && observations.every(({ result }) => result?.state === 'idle' || result?.state === 'completed')
+          && (this.job(directiveId)?.stage === 'review' || observations.some(({ result }) => result?.state === 'idle'))) {
+          dshEnded = true;
+          continue;
+        }
         const running = checkpointed.length
           ? (observations.some(({ result }) => result?.state === 'running') ? true
             : observations.every(({ result }) => result?.state === 'completed') ? false : undefined)
@@ -676,12 +684,13 @@ export class Operations {
     }
     if (runningWhy) return { stopped: false, running: true, why: runningWhy };
     if (checkingDsh) return { stopped: false, checkingDsh: true, why: '暂时查不到 DSH 的会话状态，运营部仍在核对；确认空闲前不会重试。' };
+    if (dshEnded) return { stopped: false, dshEnded: true, why: 'DSH 上一轮已结束，结果尚未确认；不会自动重试。' };
     if (waitMs <= 0) return { stopped: true };
     const minutes = Math.ceil(waitMs / 60_000);
     return { stopped: false, why: `上一轮开始不久、确认不了停没停，可能还在写；约 ${minutes} 分钟后运营部能自己确认，再接着走。` };
   }
 
-  private draftChecks = new Map<string, { at: number; running: boolean; checkingDsh: boolean }>();
+  private draftChecks = new Map<string, { at: number; running: boolean; checkingDsh: boolean; dshEnded: boolean }>();
   /** Drafts whose last turn's end was missed (a restart while it ran, or a call that gave up waiting): once a minute
    * the department checks whether that turn stopped, and when it has, picks the draft back up from what was written,
    * as retry-draft does. Nobody is asked. */
@@ -706,13 +715,14 @@ export class Operations {
       const last = this.draftChecks.get(id);
       const now = this.now();
       if (last && now - last.at < 60_000) continue;
-      const pending = { at: now, running: last?.running ?? false, checkingDsh: last?.checkingDsh ?? false };
+      const pending = { at: now, running: last?.running ?? false, checkingDsh: last?.checkingDsh ?? false, dshEnded: last?.dshEnded ?? false };
       this.draftChecks.set(id, pending);
       const check = await this.draftTurnsStopped(id);
       // An explicit retry can reconcile the draft while the DSH probe is in flight.
       if (this.draftChecks.get(id) !== pending) continue;
       pending.running = check.running === true;
       pending.checkingDsh = check.checkingDsh === true;
+      pending.dshEnded = check.dshEnded === true;
       if (check.imageRejected || (check.stopped && this.retryDraft(id, true, selfCheckedDraft, 'department'))) changed = true;
     }
     return changed;
@@ -1335,7 +1345,8 @@ export class Operations {
           cancellation: cancellation as string | null, publication: publication as string | null, publicationDetail: publicationDetail as string | null,
           publicArticle: Boolean(publicArticle), ownerConfirmedPublication: row.publicationConfirmedAt !== null,
           turnRunning: this.draftChecks.get(String(row.directiveId))?.running,
-          checkingDsh: this.draftChecks.get(String(row.directiveId))?.checkingDsh }) })) as DraftSummary[];
+          checkingDsh: this.draftChecks.get(String(row.directiveId))?.checkingDsh,
+          dshEnded: this.draftChecks.get(String(row.directiveId))?.dshEnded }) })) as DraftSummary[];
   }
 
   private publicationConfirmation(draftId: string) {
