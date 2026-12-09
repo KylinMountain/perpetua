@@ -1,6 +1,6 @@
 # Perpetua business packages and entitlements
 
-The objective is independently selectable products, not a cosmetic folder split. The hosted shell and current desktop can still compose them into one app and one SQLite database. Separate processes or databases are not necessary to sell a module. Do not fork execution, receipt or notification code for each business.
+The design is a modular monolith: one repository, one application and deployment, one SQLite database, with separate source packages for each business capability. Package boundaries are enforced in code, not by shipping separate binaries. All business packages use the same message and receipt protocols and the same task and execution-attempt state machine. Splitting a business package must not change those contracts.
 
 | Package | Owns | Can run without |
 | --- | --- | --- |
@@ -16,10 +16,14 @@ The objective is independently selectable products, not a cosmetic folder split.
 
 - Business packages provide services through registered commands and expose immutable, versioned result references through ports. A business package does not import another department's worker or query its private tables. The host wires bridges such as Lab report → editorial material or accepted engineering proof → editorial. If a bridge or target package is absent, report exactly that; the originating work stays usable and no child task, budget or approval is fabricated.
 - Put runtime helpers in the shared package; keep durable domain state and domain migrations with its owning module. Keep historical schema numbers stable and compose existing migrations. Never uninstall by dropping historic data. Disabled features stop new execution immediately, still reconcile exact already-enqueued work, and allow owners to read/export their history.
-- Change components in this order: extract dependency-free helpers/ports and enforce the import boundary; move public service interfaces and versioned migrations into workspace packages; compose all-on, editorial-only, and editorial-disabled profiles in CI. Package folders alone are not evidence that the profiles actually work.
+- Change components in this order: extract dependency-free helpers/ports and enforce the import boundary; move domain implementations, public service interfaces, and versioned migrations into internal workspace packages; test full and reduced module registration through the same host in CI. Package folders alone are not evidence that the profiles actually work.
 - Current code is still a single pnpm workspace package. The first extraction removes Lab's import of an editorial-specific model JSON helper; business package manifests and independently enabled app profiles are not yet implemented.
 
-## Charging is not the same as permission to publish
+## Future licensing option (not part of this change)
+
+A seven-day editorial trial is an option, not a product decision. If introduced, expiry should block new editorial actions at their business entry points without changing message or receipt handling, interrupting other modules, or denying access to existing drafts and exports. Do not add trial clocks, payment integration, or separate installers in this refactor.
+
+Charging is not the same as permission to publish.
 
 The host should provide an entitlement port such as `canUse(owner, feature, project, operation)`. A plan purchase can allow the `editorial.compose` feature; it does not authorize posting as the owner. External actions still require a separate authorization bound to the exact current content, action type, recipient account, and approved version. Missing publisher entitlement or account should not prevent writing, reviewing, or exporting Markdown.
 
