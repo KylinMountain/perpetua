@@ -3166,12 +3166,16 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
     assert.equal((await restored.retryDraftAfterCheck(draftId,true)).ok, false, 'manual stop alone cannot supply the exact result');
     assert.equal(await restored.writeChosenDrafts(), false);
     assert.deepEqual([writes,reviews], [1,1]);
-    terminalWithoutResult = true;
-    run.clock.value += 60_000;
-    assert.equal(await restored.checkUnknownDrafts(), false, 'a generic terminal frame alone must not replay the action');
-    assert.match((await restored.retryDraftAfterCheck(draftId, true)).why, /上一轮已结束/);
-    assert.deepEqual([writes,reviews], [1,1]);
-    terminalWithoutResult = false;
+    // An ended-but-unaccepted review has its own footprint regression below.
+    // Keep this review pending until the typed terminal evidence is available.
+    if (phase === 'write') {
+      terminalWithoutResult = true;
+      run.clock.value += 60_000;
+      assert.equal(await restored.checkUnknownDrafts(), false, 'a generic terminal frame alone must not replay the action');
+      assert.match((await restored.retryDraftAfterCheck(draftId, true)).why, /上一轮已结束/);
+      assert.deepEqual([writes,reviews], [1,1]);
+      terminalWithoutResult = false;
+    }
     if (phase === 'review') {
       completed = true;
       run.clock.value += 60_000;
