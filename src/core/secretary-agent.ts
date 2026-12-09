@@ -456,6 +456,7 @@ export class SecretaryAgent {
   private activeWorkspace: string | undefined;
   private intakeWorker: SecretaryAgent | undefined;
   private intakeMessageId: string | undefined;
+  private intakeLastProbe: { operationId:string; at:number } | undefined;
   private intakeAuthority: (()=>boolean) | undefined;
 
   private taskRef(employeeId:string) { return (this.independentIntake?'secretary-intake:':'secretary:')+employeeId; }
@@ -2504,8 +2505,12 @@ export class SecretaryAgent {
       if (active.state==='launching' || active.state==='unknown') {
         // One physical mailbox. A prior DSH run may still read it even after
         // its department acceptance was independently proved or the reply sent.
+        const reported=this.finishIndependentIntake(original);
+        const now=this.now();
+        if (this.intakeLastProbe?.operationId===operationId && now-this.intakeLastProbe.at<busyRetryMs) return reported;
+        this.intakeLastProbe={operationId,at:now};
         const changed=await worker.settleStuckTurns(this.config.workspaces,String(active.employee_id));
-        return this.finishIndependentIntake(original) || changed;
+        return this.finishIndependentIntake(original) || reported || changed;
       }
       next=this.db.prepare(`SELECT m.id,m.text,m.rowid FROM secretary_messages m
         WHERE ${available} AND m.id=?`).get(this.ownerId,original) as Waiting|undefined;
