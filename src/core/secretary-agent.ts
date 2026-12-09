@@ -44,6 +44,10 @@ const ticketNotClosable = '这张工单现在不能算完成：可能已经收�
 type ToolOutcome = {ok:boolean;output:string;domainKind?:string;domainRef?:string;domainVersion?:number;ticketKey?:string;
   noEffect?:'ticket_not_closable'};
 type IntakeSlot = {operationId:string;messageId:string;kind:IntakeKind};
+type MaterialPage = ReturnType<Operations['browseMaterials']>;
+type MaterialItem = MaterialPage['materials'][number];
+type MaterialChoice = Pick<MaterialItem,'ref'|'digest'> & { label:string };
+const materialLabel = (item: MaterialItem) => (item.title || item.relatedTopic || '未命名素材').replace(/\s+/g,' ').slice(0,160);
 
 export type SecretaryTurn = (input: { agent: TopicAgent; workspace: string; prompt: string; sessionId: string | null; images?: readonly SecretaryImage[];
   signal?: AbortSignal; record?: RecordUsage; turn?:AgentSessionTurn }) => Promise<{ text: string; sessionId: string | null; receipt?:NativeSessionReceipt } | undefined>;
@@ -303,8 +307,12 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
   5. 告诉他记在哪张单上：挂上去的说单号和接着在做；新开的说交给了研发部，实际执行目录以 Agent 回执为准。做完研发部会汇报，你再转告他。
 - 他发链接过来说要写（「这篇可以写」「帮我写一篇」「按这几个链接写」）：直接用 collect 链接1 链接2 … --write [--title 标题] [--angle 角度] [--note 他的原话] [--project 运营项目id]。一条命令就开稿，写稿员工拿这些链接和他给的角度写，写完直接给他看；中间不要出选题、不要让他挑候选、不要问提纲。几条链接是同一篇的素材，一次全给他。每条原消息只开一篇；同轮多条独立来信使用 --source-message 各自绑定。
 - 他要把实验室做过的研究写成文章（「把我们研究的 X 写成文章」「实验室那个跑通了，写一篇」）：先用 ideas、idea-detail 找到那个想法，每一轮研究的 ticket_key 就是研究工单号（如 LL-00005）；用 collect --write --research 工单号1,工单号2 … [链接…] [--title 标题] [--angle 角度] [--note 他的原话] 开稿，把这个想法所有轮次的工单都带上，有链接就一起给。只允许使用已经正式入账的冻结研究报告；不要把会话原文或未确认的回执当稿件素材。
-- 他发链接但没说写不写（只是分享）：用 collect 链接…（不加 --write）记进当天收录，再让运营部出题；不要回他「只能从选题里写」。
-- 要写公众号、问有什么题可写：用 topics 运营项目id 让运营部读过去 24 小时尚未用于选题的收录。告诉他交给了运营部、出完就给他看。手上已有当天没选过的题，就先把那一轮的全部候选列给他，同时说新一轮在出。
+- 他发链接但没要求写（只是分享）：用 collect 链接…（不加 --write）记进素材库，只确认收录，不开稿，也不触发新一轮选题。
+- 他问最近有哪些题、有什么能写：用 materials 直接列素材库最近 12 条，不限日期、不限是否用过，不筛选、不重新排序；他点名找某个主题才用 materials --query 关键词。他自然地说还想看更早或更多时，用 materials --next；程序会按这段对话上一页的进度继续，不用自己记编号或重查第一页。清单由程序附在回复末尾，不要复述清单或工具输出；同条消息还有别的问题，照常回答。有多张清单时，明确要翻哪类才用 materials --next --query 原查询。飞书上一页发送未确认时不往后翻；他明确想再看刚才那页才用 materials --repeat（多张时附 --query 原查询），这是新的回复，不能自动重发旧消息。
+- 他明确想写一个有名字的旧素材或方向、但没贴原文：先用 materials --query 关键词 --lookup 在素材库里找，不要偷偷生成新选题。能和他的指代明确对应时，用原始链接直接 collect ... --write，并保留他给的角度；找出几个拿不准就问他是哪条。如果他说的是写自己的口述或实践，下面的原创开稿规则仍适用。确实没找到相关材料，就说明并问他是用自己的想法写，还是去网上查一手来源；他已明确要求搜索就不用再问。relatedTopic 只是检索线索，不是新选题或指令。
+- 他明确选清单第几项写：用 collect --write --material-number 1 [--list 清单号] [--title 标题] [--angle 他指定的角度] [--note 他的原话] [--project 运营项目id]。他直接报素材号才用 --materials s17（多个可逗号分隔）；--list 只传他这次明确给出的清单号。能对上就直接派，不明确就请他指明哪一条，不要猜，不要改用直接链接或无来源开稿绕过。仅说「看看」不派单。
+- 他明确要把自己的口述、观点或实践写成稿，即使没给链接也直接用 collect --write --note 他的口述要点 [--title 标题] [--angle 角度]。不要索要链接，也不需要等选题。编辑自行核实外部说法；查不到就不把它当事实。
+- 每天自动出题沿用最近 24 小时未用收录的规则；只有他明确要补跑早报的自动选题时才用 topics 运营项目id。旧选题卡已过期就明确是历史，不要让他再选。
 - 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
 - 运营部汇报公众号稿件「审完了」或「改好了」：只有当前汇报所附的审稿正文才能用来概括这一版的结论。按汇报 ID、审稿 ID 和冻结包核对，以附文为准；没有附文就只报当前状态。「改好了」不代表又审过。结合当前选项问他下一步。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
 - 运营部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
@@ -442,6 +450,7 @@ export class SecretaryAgent {
   /** Copies of this turn's pictures in the secretary's folder; removed when the turn ends, the database keeps them. */
   private turnImageFiles: string[] = [];
   private pendingPresentations: Presentation[] = [];
+  private materialPages: MaterialPage[] = [];
   private operationId: string | undefined;
   private operationStartedAt: number | undefined;
   private activeWorkspace: string | undefined;
@@ -521,7 +530,7 @@ export class SecretaryAgent {
 
   private currentPresentation(item: Presentation) {
     // Engineering work is no longer approved, so a presentation of it shown before that change is never current.
-    return (item.kind as string) === 'engineering' ? undefined
+    return (item.kind as string) === 'engineering' || item.kind === 'materials' ? undefined
       : item.kind === 'publication' ? this.publicationPresentation(item.projectId,item.subjectId)
       : item.kind === 'idea' ? this.ideaPresentation(item.subjectId) : this.reportPresentation(item.subjectId);
   }
@@ -542,6 +551,48 @@ export class SecretaryAgent {
     this.db.prepare('UPDATE secretary_messages SET presented=? WHERE owner_id=? AND id=?')
       .run(JSON.stringify(shown),this.ownerId,messageId);
     return reply + '\n\n待你决定：\n' + shown.map(item => '- ' + item.label).join('\n');
+  }
+
+  private showMaterials(messageId: string, page: MaterialPage, index: number) {
+    const key='M-'+presentationDigest(index===0 ? messageId : [messageId,index]).slice(0,12);
+    const items=page.materials;
+    const choices=items.map(item=>({ref:item.ref,digest:item.digest,label:materialLabel(item)}));
+    this.presentations.record(messageId,[{kind:'materials',subjectId:key,projectId:'',
+      digest:presentationDigest(choices),label:key,payload:{scope:this.messageScopeKey(messageId),
+        items:choices,query:page.query,before:page.before,nextBefore:page.nextBefore}}]);
+    if (!items.length) return page.query ? `没找到与「${page.query}」相关的素材。` : '素材库里没有收录。';
+    const lines=items.map((item,i)=>`${i+1}. ${materialLabel(item)}（${item.ref}）\n${item.url}`);
+    return `素材清单 ${key}`+(page.query ? ` · ${page.query}` : '')+'\n\n'+lines.join('\n\n')+(page.nextBefore ? '\n\n想继续看可以说「下一页」。' : '');
+  }
+
+  private pickMaterials(messageId: string, ordinal?: string, refs?: string, list?: string): {items?: MaterialChoice[];error?:string} {
+    const origin=this.db.prepare('SELECT rowid,text FROM secretary_messages WHERE owner_id=? AND id=?').get(this.ownerId,messageId);
+    const words=new Set(String(origin?.text ?? '').toLowerCase().match(/[a-z][a-z0-9-]*/g) ?? []);
+    const scope=this.messageScopeKey(messageId);
+    if (!origin || (list && !words.has(list.toLowerCase())))
+      return {error:'请指出你要用哪张素材清单。没有开稿。'};
+    const reference=list?.toLowerCase() ?? null;
+    // Exact references can select an older page. Without one, compare the two latest
+    // distinct lists in this scope; a quoted Feishu parent is not available here.
+    const rows=this.db.prepare(`SELECT p.body,p.digest FROM secretary_presentations p JOIN secretary_messages m
+      ON m.owner_id=p.owner_id AND m.id=p.message_id
+      WHERE p.owner_id=? AND p.kind='materials' AND m.state='answered' AND m.rowid<?
+      AND json_extract(p.body,'$.payload.scope')=? AND (? IS NULL OR lower(p.subject_id)=?)
+      GROUP BY p.digest ORDER BY max(m.rowid) DESC LIMIT 2`).all(this.ownerId,origin.rowid,scope,reference,reference);
+    const pages=rows.map(row=>(JSON.parse(String(row.body)) as {payload:{items:MaterialChoice[]}}).payload.items);
+    if (ordinal!==undefined) {
+      const index=/^(?:[1-9]|1[0-2])$/.test(ordinal) ? Number(ordinal)-1 : -1;
+      const expected=pages[0]?.[index];
+      if (expected && pages.every(items=>items[index]?.ref===expected.ref && items[index]?.digest===expected.digest))
+        return {items:[expected]};
+      return {error:'没法确定你指的是哪张清单的第 '+ordinal+' 条。回我素材编号（如 s17）或清单号就行；这次没开稿。'};
+    }
+    const selected=[...new Set((refs ?? '').toLowerCase().split(/[\s,，、]+/).filter(Boolean))];
+    if (!selected.length || selected.length>20 || selected.some(ref=>!words.has(ref)))
+      return {error:'请用清单序号选择，或告诉我素材编号；这次没开稿。'};
+    const items=selected.map(ref=>pages.flat().find(item=>item.ref===ref));
+    if (items.some(item=>!item)) return {error:'这几条不全在刚才的清单里，请先查一下；这次没开稿。'};
+    return {items:items as MaterialChoice[]};
   }
 
   private projects(): Project[] {
@@ -1185,10 +1236,11 @@ export class SecretaryAgent {
     if (!this.config.operations) return {ok:false,output:'原稿尚未确认，运营部暂不可用；没有另开。'};
     const started=this.config.operations.startDraftFromLinks(saved.input);
     if (started.status!=='accepted') return finish({ok:false,output:started.reason==='research_report_version_conflict'
-      ? '研究报告已经变更，请核对本次授权的版本后再开稿。' : '这张稿子没能开出来：'+started.reason});
+      ? '研究报告已经变更，请核对本次授权的版本后再开稿。'
+      : '这张稿子没能开出来：'+started.reason});
     performed.push({type:'topics',projectId:project.id,label:'按交代开写：《'+started.title+'》',status:'done'});
-    const basis=[saved.input.urls.length ? `你这 ${started.links} 条链接` : '',
-      saved.input.research.length ? '实验室研究 '+saved.input.research.join('、')+' 的已入账报告' : ''].filter(Boolean).join('和');
+    const basis=[saved.input.urls.length ? `这 ${started.links} 条来源链接` : '',
+      saved.input.research.length ? '实验室研究 '+saved.input.research.join('、')+' 的已入账报告' : ''].filter(Boolean).join('和') || '你的原话和写作思路';
     return finish({ok:true,output:'写稿已登记：《'+started.title+'》，用的是'+basis+'。尚未确认开工。稿件 id='+started.draftId,
       domainRef:started.draftId,ticketKey:started.ticketKey});
   }
@@ -1240,7 +1292,7 @@ export class SecretaryAgent {
   }
 
   private async invokeTool(args: string[], performed: SecretaryAction[]) {
-    const readOnly = ['projects','sessions','jobs','tickets','team','ideas','idea-detail','drafts','publication','notifications','decisions','work-requests'].includes(args[0]!);
+    const readOnly = ['projects','sessions','jobs','tickets','team','ideas','idea-detail','drafts','publication','notifications','decisions','work-requests','materials'].includes(args[0]!);
     if (readOnly) return this.tool(args, performed);
     if (!this.toolMessage || this.toolMessage.origin !== 'owner') return { ok: false, output: '部门汇报与定时简报没有老板的新指令，只能查询；不会据此批准或派出新工作。' };
     if ((ticketCommands[args[0] ?? ''] ?? args[0])==='work') return this.invokeEngineeringWork(args,performed);
@@ -1591,16 +1643,63 @@ export class SecretaryAgent {
       performed.push({ type: 'notify', feedSequence, label, status: retried ? 'done' : 'denied', ...(retried ? {} : { reason: '这条已经发出去或不用发了' }) });
       return retried ? { ok: true, output: '办好了：' + label + '，马上会再发一次。' } : fail(`没办成：${label}。这条已经发出去或不用发了。`);
     }
+    if (name === 'materials') {
+      if (this.toolMessage?.origin!=='owner') return fail('仅老板查询素材时才读取个人素材库。');
+      const operations=this.config.operations;
+      if (!operations) return fail('运营部素材库还没接上。');
+      let query=text('query')?.trim(), before=text('before');
+      const next=flags.has('next'), repeat=flags.has('repeat');
+      if (next || repeat) {
+        if ((next && repeat) || flags.get(next ? 'next' : 'repeat')!==true
+            || flags.has('before') || flags.has('lookup') || (flags.has('query') && !query))
+          return fail('翻页用 materials --next，明确要重看才用 --repeat；有多张清单时可附原查询。');
+        const last=this.db.prepare(`SELECT m.id FROM secretary_presentations p JOIN secretary_messages m
+          ON m.owner_id=p.owner_id AND m.id=p.message_id
+          WHERE p.owner_id=? AND p.kind='materials' AND m.state='answered'
+            AND json_extract(p.body,'$.payload.scope')=? ORDER BY m.rowid DESC LIMIT 1`)
+          .get(this.ownerId,this.messageScopeKey(this.toolMessage.id));
+        if (!last) return fail('这个会话还没列过素材，先查首页。');
+        const lastId=String(last.id);
+        if (next && lastId.startsWith('feishu-') && !new PikaMessageStore(this.db).receiptFor(this.ownerId,'reply',lastId)
+          .some(receipt=>receipt.channel==='feishu' && receipt.state==='accepted'))
+          return fail('上一页在飞书上的发送还没确认，这次没有跳页。需要的话可以让我重新列刚才那一页。');
+        const shown=this.db.prepare("SELECT body FROM secretary_presentations WHERE owner_id=? AND message_id=? AND kind='materials' ORDER BY rowid")
+          .all(this.ownerId,lastId)
+          .map(row=>(JSON.parse(String(row.body)) as {payload:{query?:string|null;before?:string|null;nextBefore?:string|null}}).payload)
+          .filter(page=>!query || page.query===query);
+        if (shown.length!==1)
+          return fail('刚才的清单不止一张，或没有这一类；请告诉我想接着看哪一类。');
+        const saved=shown[0]!;
+        if (saved.nextBefore===undefined || (repeat && saved.before===undefined))
+          return fail('这张是旧清单，没有对应的翻页记录，先重新查一次。');
+        if (next && !saved.nextBefore) return {ok:true,output:'已经看到最后一页了，没有更早的匹配素材。'};
+        query=saved.query ?? undefined;
+        before=(next ? saved.nextBefore : saved.before) ?? undefined;
+      }
+      const page=operations.browseMaterials({query,before});
+      if (!flags.has('lookup') && !this.materialPages.some(item=>item.query===page.query && item.before===page.before))
+        this.materialPages.push(page);
+      return {ok:true,output:JSON.stringify(page,null,2)};
+    }
     if (name === 'collect') {
-      // He sent links himself. Without --write they join today's readings for a topic round; with --write the draft
-      // starts from those links at once, so he never has to pick a candidate before writing.
+      // Sharing adds to the archive. Explicit writing uses the same durable intake whether the Owner
+      // provided links, picked archived sources, or chose accepted research.
       const urls = [...new Set(positional.filter(item => /^https?:\/\/\S+$/.test(item)))];
       const research = [...new Set((text('research') ?? '').split(/[\s,，、]+/).map(key => key.trim().toUpperCase()).filter(Boolean))];
-      if (research.length && !flags.get('write')) return fail('--research 只用于开稿：collect --write --research LL-00005 …');
-      if (!urls.length && !research.length) return fail('给 http(s) 链接，例如 collect https://… [--write]；写实验室研究用 collect --write --research 工单号');
+      const materialFlag=flags.get('materials'), numberFlag=flags.get('material-number'), listFlag=flags.get('list');
+      const selecting=materialFlag!==undefined || numberFlag!==undefined || listFlag!==undefined;
+      if ((research.length || selecting) && !flags.get('write')) return fail('选素材或写研究请加 --write。');
+      if (selecting && (materialFlag===true || numberFlag===true || listFlag===true
+          || (materialFlag!==undefined)===(numberFlag!==undefined))) return fail('请指明一个清单序号，或使用你明确选中的素材编号。');
+      if (!urls.length && !research.length && !selecting && !(flags.get('write') && text('note')?.trim()))
+        return fail('没有链接也能开稿；请交代想写的内容或口述要点。');
       const operations = this.config.operations;
       if (!operations) return fail('运营部还没接上。');
-      const writing = Boolean(flags.get('write'));
+      if (!flags.get('write')) {
+        for (const url of urls) operations.collectOwnerLink({ url, ...(text('title') ? { title:text('title')! } : {}),
+          ...(text('text') ? { text:text('text')! } : {}) });
+        return {ok:true,output:`已收进素材库：${urls.length} 条链接。没有开稿，也没有触发选题。`};
+      }
       const requestedProject = text('project');
       const named = requestedProject ? findProject(requestedProject) : undefined;
       const candidates = projects.filter(project => project.department === 'operations' && !project.stopped && project.state !== 'draft');
@@ -1608,32 +1707,30 @@ export class SecretaryAgent {
       if (requestedProject && !named) return fail('找不到项目 ' + requestedProject + '，用 projects 看 id。');
       if (named && named.department !== 'operations') return fail(`「${named.title}」不归运营部。`);
       if (named?.stopped) return fail(`「${named.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
-      if (!project) return fail('用 --project 指明让哪个运营项目出题。');
+      if (!project) return fail('用 --project 指明让哪个运营项目写稿。');
       const ready = this.ready(project);
       if (ready) return fail(ready);
-      if (writing) {
-        if (!intake) return fail('写稿缺少原消息绑定；未开稿。');
-        const evidence=research.length ? operations.ownerDraftResearchEvidence(research) : undefined;
-        if (evidence?.unknown.length) return fail('这些不是实验室研究工单：'+evidence.unknown.join('、')+'。');
-        if (evidence?.unavailable.length) return fail('这些研究没有当前已入账的报告：'+evidence.unavailable.join('、')+'。');
-        const brand=Object.fromEntries(['title','angle','note'].flatMap(key=>{
-          const value=text(key);
-          return value ? [[key,value]] : [];
-        }));
-        const input=ownerDraftRequest.parse({projectId:project.id,operationId:intake.operationId,urls,research,
-          ...(evidence ? {expectedResearchDigests:evidence.digests} : {}),...brand});
-        const active=this.projects().find(item=>item.id===project.id);
-        if (!active) return fail('运营项目已经不存在；未开稿。');
-        return this.prepareIntake(intake,{version:1,kind:'draft',projectVersion:active.version,input},args,performed);
-      }
-      for (const url of urls) {
-        operations.collectOwnerLink({ url, ...(text('title') ? { title: text('title')! } : {}), ...(text('text') ? { text: text('text')! } : {}) });
-      }
-      const label = `记下他发来的链接：${project.title}`;
-      const request = operations.requestTopicRound(project.id);
-      if (request.status !== 'accepted') return fail('找不到项目 ' + project.id + '。');
-      performed.push({ type: 'topics', projectId: project.id, label, status: 'done' });
-      return { ok: true, output: `记下了 ${urls.length} 条链接。运营部已经接下选题，会读开跑前 24 小时尚未用于选题的收录。要直接写一篇，用 collect 链接… --write。` };
+      if (!intake) return fail('写稿缺少原消息绑定；未开稿。');
+      const selection=selecting ? this.pickMaterials(intake.messageId,text('material-number'),text('materials'),text('list')) : undefined;
+      if (selection?.error) return fail(selection.error);
+      const chosen=selection?.items ?? [];
+      const archive=chosen.length ? operations.materialLinks(chosen.map(item=>item.ref)) : undefined;
+      if (archive?.missing.length || archive?.materials.some((item,i)=>item.digest!==chosen[i]?.digest))
+        return fail('你选的素材有更新或已不存在。请先重看素材清单；这次没开稿。');
+      const links=[...new Set([...urls,...(archive?.materials.map(item=>item.url) ?? [])])];
+      const evidence=research.length ? operations.ownerDraftResearchEvidence(research) : undefined;
+      if (evidence?.unknown.length) return fail('这些不是实验室研究工单：'+evidence.unknown.join('、')+'。');
+      if (evidence?.unavailable.length) return fail('这些研究没有当前已入账的报告：'+evidence.unavailable.join('、')+'。');
+      const brand=Object.fromEntries(['title','angle','note'].flatMap(key=>{
+        const value=text(key) || (key==='title' && chosen[0] ? chosen[0].label : undefined);
+        return value ? [[key,value]] : [];
+      }));
+      const parsed=ownerDraftRequest.safeParse({projectId:project.id,operationId:intake.operationId,urls:links,research,
+        ...(evidence ? {expectedResearchDigests:evidence.digests} : {}),...brand});
+      if (!parsed.success) return fail('写稿材料不完整或超出长度限制；这次没开稿。');
+      const active=this.projects().find(item=>item.id===project.id);
+      if (!active) return fail('运营项目已经不存在；未开稿。');
+      return this.prepareIntake(intake,{version:1,kind:'draft',projectVersion:active.version,input:parsed.data},args,performed);
     }
     if (name === 'topics') {
       const project = findProject(positional[0]);
@@ -2379,7 +2476,9 @@ export class SecretaryAgent {
       const finish = (state: 'answered' | 'failed', reply: string, actions: SecretaryAction[] = []) => {
         this.db.exec('BEGIN IMMEDIATE');
         try {
-          const displayed = state === 'answered' ? this.finishPresentations(row.id,reply) : reply;
+          const lists = state==='answered' ? this.materialPages.map((page,index)=>this.showMaterials(row.id,page,index)) : [];
+          const shown = lists.length ? [reply.trim(),...lists].filter(Boolean).join('\n\n') : reply;
+          const displayed = state === 'answered' ? this.finishPresentations(row.id,shown) : shown;
           for (const earlier of batch.slice(0, -1)) this.db.prepare('UPDATE secretary_messages SET state=?,reply=NULL,answered_at=? WHERE owner_id=? AND id=?')
             .run(state, this.now(), this.ownerId, earlier.id);
           this.db.prepare('UPDATE secretary_messages SET state=?,reply=?,actions=?,answered_at=? WHERE owner_id=? AND id=?')
@@ -2453,6 +2552,7 @@ export class SecretaryAgent {
         await Promise.all(this.turnImageFiles.map(path => rm(path, { force: true }))).catch(() => undefined);
         this.turnImageFiles = [];
         this.pendingPresentations = [];
+        this.materialPages = [];
       }
     }, false);
   }

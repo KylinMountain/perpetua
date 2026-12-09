@@ -226,6 +226,7 @@ const writerHtmlInspectionRule = [
 
 export function writerPrompt(topic: { title: string; angle: string; urls: string[]; research?: string[] }, skill?: string) {
   const research = topic.research ?? [];
+  const original = !topic.urls.length && !research.length;
   return `你是运营部公众号渠道的「写稿」步骤。老板已经选定下面的选题，${skill ? `请用 ${skill} skill` : '请用你认为合适的写作 skill'} 写一篇公众号文章。
 
 选题：${topic.title}
@@ -237,7 +238,7 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 ` : ''}
 要求：
 - 当前目录就是本篇的工作区，所有产物都写在这里（sources/、shots/、notes.md、draft.md、final.md）。
-- sources/ 必须保存实际读到的文本来源快照（.md/.txt/.json/.html），标明原始 URL 和读取时间；链接列表不能代替来源正文。独立审稿会核对正文与这些快照。
+- ${original ? '这是老板的原创口述或实践稿，按角度写，区分亲身经历、观点和可核查的外部说法。需要引用外部事实时自己查找一手出处；查不到就删掉该说法或标明未核实，不要冒充原始引文。若没有外部引用，不要求虚构来源。实际读到且引用的来源仍保存于 sources/。' : 'sources/ 必须保存实际读到的文本来源快照（.md/.txt/.json/.html），标明原始 URL 和读取时间；链接列表不能代替来源正文。独立审稿会核对正文与这些快照。'}
 - 老板指定篇幅时按其要求写。平常依照写作 skill 取舍材料，复杂选题写到约 3000 字也合适。证据讲完即可收笔。
 - 写到 final.md 定稿，核对正文长度，并按 skill 的说明生成 final.wx.html。
 - ${writerImagePreviewRule}
@@ -283,6 +284,9 @@ type UploadAttempt = { revision: number; digest: string; host: string; accountId
 
 class DraftNotClosed extends Error {}
 
+const materialRef = z.string().regex(/^s[1-9]\d{0,14}$/);
+const browseMaterialsRequest = z.strictObject({ query: z.string().trim().min(1).max(160).optional(), before: materialRef.optional() });
+
 export const ownerDraftRequest = z.strictObject({ projectId: id, operationId: id.optional(),
       urls: z.array(z.string().url().max(2048).refine(url => /^https?:/.test(url))).max(20).default([]),
       research: z.array(z.string().trim().regex(/^[A-Z][A-Z0-9]*-\d+$/).max(64)).max(20).default([]),
@@ -291,7 +295,7 @@ export const ownerDraftRequest = z.strictObject({ projectId: id, operationId: id
       title: z.string().trim().min(1).max(160).optional(),
       angle: z.string().trim().min(1).max(400).optional(),
       note: z.string().trim().min(1).max(ownerNoteLimit).optional() })
-      .refine(input => input.urls.length || input.research.length, 'urls or research required');
+      .refine(input => input.urls.length || input.research.length || input.note, 'urls, research or an original brief required');
 
 export class Operations {
   readonly followup: ArticleFollowup;
@@ -1579,11 +1583,11 @@ export class Operations {
       if (!project) return { status: 'denied' as const, reason: 'project_not_available' };
       const editor = this.team.resolveRecipient({ role: 'editor' });
       if (editor.status !== 'resolved') return { status: 'denied' as const, reason: 'no_editor' };
-      const title = input.title ?? (!urls.length ? '按实验室研究 ' + research.join('、') + ' 写一篇'
+      const title = input.title ?? (!urls.length ? (research.length ? '按实验室研究 ' + research.join('、') + ' 写一篇' : input.note!.slice(0,160))
         : urls.length === 1 ? '按你发的这条链接写一篇' : '按你发来的 ' + urls.length + ' 条链接写一篇');
       const angle = input.angle ?? input.note ?? (urls.length ? '按他给的链接写成一篇公众号文章，围绕他提到的重点'
         : '把实验室做过的这项研究写成一篇公众号文章');
-      const material = [urls.length ? urls.length + ' 条链接' : '', research.length ? '实验室研究 ' + research.join('、') : ''].filter(Boolean).join('和');
+      const material = [urls.length ? urls.length + ' 条链接' : '', research.length ? '实验室研究 ' + research.join('、') : ''].filter(Boolean).join('和') || '你交代的原创稿件';
       const draftId = 'draft-' + randomUUID();
       const directory = join(this.projectPath(input.projectId, String(project.workspace)), 'drafts', this.today() + '-owner-' + draftId.slice(-8));
       const recorded = this.report(input.projectId, { kind: 'accepted', factKey: draftId, causationId: draftId, evidenceRefs: [draftId],
@@ -1616,6 +1620,63 @@ export class Operations {
       .filter(row => localDay(Number(row.occurredAt), timeZone) === when)
       .map(row => ({ ref: 's' + row.sequence, source: String(row.source), action: String(row.action), url: String(row.url),
         title: row.title == null ? null : String(row.title), text: row.text == null ? null : String(row.text), occurredAt: Number(row.occurredAt) }));
+  }
+
+  private reading(row: Record<string, unknown>): ReadingSignal {
+    return { ref:'s'+row.sequence,source:String(row.source),action:String(row.action),url:String(row.url),
+      title:row.title==null ? null : String(row.title),text:row.text==null ? null : String(row.text),occurredAt:Number(row.occurredAt) };
+  }
+
+  private selectedMaterials(refs: readonly string[]) {
+    const find=this.db.prepare(`SELECT sequence,source,action,url,title,text,occurred_at AS occurredAt
+      FROM reading_signals WHERE owner_id=? AND sequence=?`);
+    const materials: ReadingSignal[] = [], missing: string[] = [];
+    for (const ref of refs) {
+      if (!materialRef.safeParse(ref).success) { missing.push(ref); continue; }
+      const row=find.get(this.ownerId,Number(ref.slice(1)));
+      if (row) materials.push(this.reading(row));
+      else missing.push(ref);
+    }
+    return {materials,missing};
+  }
+
+  /** The archive stays the source of truth until the owner selects a displayed record. */
+  materialLinks(refs: readonly string[]) {
+    const {materials,missing}=this.selectedMaterials(refs);
+    return {missing,materials:materials.map(item=>({ref:item.ref,url:item.url,digest:contentDigest(item)}))};
+  }
+
+  /** The Owner's archive is independent of daily topic consumption and approval expiry. */
+  browseMaterials(raw: unknown) {
+    const { query,before }=browseMaterialsRequest.parse(raw);
+    // Historical round titles can describe a link-only capture. Use them only as search metadata:
+    // the objects returned are still original owner-scoped source rows, never expired approval options.
+    const rows=this.db.prepare(`WITH context AS (
+      SELECT CAST(substr(ref.value,2) AS INTEGER) sequence,max(json_extract(candidate.value,'$.title')) AS topicTitle
+      FROM topic_rounds r, json_each(r.topics) candidate, json_each(CASE WHEN candidate.type='object' THEN candidate.value ELSE '{}' END,'$.basis') ref
+      WHERE r.owner_id=? AND ref.type='text' AND ref.value GLOB 's[1-9]*'
+        AND substr(ref.value,2) NOT GLOB '*[^0-9]*' AND json_type(candidate.value,'$.title')='text'
+        AND (?<>'' AND (instr(lower(json_extract(candidate.value,'$.title')),lower(?))>0
+          OR instr(lower(coalesce(json_extract(candidate.value,'$.angle'),'')),lower(?))>0))
+      GROUP BY sequence
+    )
+    SELECT s.sequence,s.source,s.action,s.url,s.title,s.text,s.occurred_at AS occurredAt,context.topicTitle
+      FROM reading_signals s LEFT JOIN context ON context.sequence=s.sequence
+      WHERE s.owner_id=? AND s.sequence<? AND (?='' OR context.topicTitle IS NOT NULL
+        OR instr(lower(coalesce(s.title,'')),lower(?))>0 OR instr(lower(s.url),lower(?))>0
+        OR instr(lower(coalesce(s.text,'')),lower(?))>0)
+      ORDER BY s.sequence DESC LIMIT 13`).all(this.ownerId,query ?? '',query ?? '',query ?? '',
+      this.ownerId,before ? Number(before.slice(1)):Number.MAX_SAFE_INTEGER,query ?? '',query ?? '',query ?? '',query ?? '')
+      .map(row=>{
+        const item=this.reading(row);
+        return {...item,text:item.text?.slice(0,240) ?? null,digest:contentDigest(item),
+          ...(typeof row.topicTitle==='string' ? {relatedTopic:row.topicTitle.slice(0,160)} : {})};
+      });
+    const materials=rows.slice(0,12);
+    // Anchor an explicitly repeated first page above its original first row, not above new arrivals.
+    const first=materials[0];
+    return { materials,query:query ?? null,before:before ?? (first ? 's'+(Number(first.ref.slice(1))+1) : null),
+      nextBefore:rows.length>materials.length ? materials.at(-1)!.ref : null };
   }
 
   /** The readings this project has not turned into candidates yet, oldest first. */
@@ -2521,7 +2582,8 @@ export class Operations {
       const brief = this.ownerBrief(job.draft_id);
       // His own links and angle are the topic when he asked to write straight from them.
       const topic = editorial ? { title: String(JSON.parse(editorial.material).goal), angle: '工程实践复盘', urls: [] }
-        : brief ? { title: brief.title, angle: brief.angle, urls: brief.urls, ...(brief.research.length ? { research: brief.research } : {}) }
+        : brief ? { title: brief.title, angle: brief.angle, urls: brief.urls, ...(brief.research.length ? { research: brief.research } : {}),
+          ...(!brief.urls.length && !brief.research.length && brief.note ? { ownerBrief:brief.note } : {}) }
         : choice && this.chosenTopic(choice);
       if (!topic) return this.block(job, '找不到原来选定的选题。');
       if (job.stage === 'review') return await this.reviewDraft(job, topic, signal);
@@ -2746,7 +2808,7 @@ export class Operations {
       VALUES (?,?,?,'prepared',?,?,?,?,NULL,?,NULL,?,?,?,?)`).run(this.ownerId,job.draft_id,reviewId,reviewer.kind,frozen.packageDigest,
         frozen.uploadDigest,JSON.stringify(frozen),this.now(),assignment.author_employee_id,assignment.reviewer_employee_id,
         JSON.stringify(reviewerSnapshot),JSON.stringify(executionContext));
-    if (!frozen.sources.some(source => source.hasText)) {
+    if (!frozen.topic.ownerBrief && !frozen.sources.some(source => source.hasText)) {
       this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
         .run(JSON.stringify({ reason: 'source_evidence_missing' }), this.now(), this.ownerId, reviewId);
       return this.block(job, '没有保存可核查的 sources/ 来源正文；不能把稿件存在当作内容验收通过。补齐来源后可重新审稿。');

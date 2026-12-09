@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 
 export type Presentation = {
-  kind: 'publication' | 'report' | 'idea';
+  kind: 'publication' | 'report' | 'idea' | 'materials';
   subjectId: string; projectId: string; digest: string; label: string;
   payload: Record<string, unknown>;
 };
@@ -27,7 +27,7 @@ export class SecretaryPresentations {
 
   pending(): ShownPresentation[] {
     return (this.db.prepare(`SELECT id,message_id,shown_at,body FROM secretary_presentations
-      WHERE owner_id=? AND consumed_at IS NULL ORDER BY shown_at DESC,rowid DESC LIMIT 100`).all(this.owner))
+      WHERE owner_id=? AND kind<>'materials' AND consumed_at IS NULL ORDER BY shown_at DESC,rowid DESC LIMIT 100`).all(this.owner))
       .map(row => ({ ...JSON.parse(String(row.body)) as Presentation, id: String(row.id),
         messageId: String(row.message_id), shownAt: Number(row.shown_at) }));
   }
