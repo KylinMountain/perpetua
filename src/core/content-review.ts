@@ -97,6 +97,20 @@ const identity = (file: ReferencedFile) => ({ path: file.path, absolutePath: fil
 const withoutReadState = (file: ReferencedFile): ReferencedFile =>
   ({ path: file.path, absolutePath: file.absolutePath, digest: file.digest, size: file.size, mtimeMs: file.mtimeMs });
 
+/** Compatibility check for a persisted pre-split review. Its original digest
+ * stays attached to the report, but unchanged editorial bytes can still be handed off. */
+export function hasSameEditorialContent(previous: unknown, current: FrozenContent): boolean {
+  const sameVersion = (snapshot: FrozenContent) => JSON.stringify({
+    title: snapshot.title, topic: snapshot.topic, standardsDigest: snapshot.standardsDigest,
+    root: snapshot.access.root, markdown: identity(snapshot.markdown),
+    sources: snapshot.sources.map(source => ({ id: source.id, hasText: source.hasText, ...identity(source) })),
+  });
+  try {
+    const saved = previous as FrozenContent;
+    return saved.version === 2 && sameVersion(saved) === sameVersion(current);
+  } catch { return false; }
+}
+
 // The review identity covers Markdown and source snapshots only. The renderer's output and
 // upload digest belong to the separately approved publication handoff, never this snapshot.
 export async function freezeContent(directory: string, title: string, topic: FrozenContent['topic']): Promise<FrozenContent> {

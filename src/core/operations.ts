@@ -4,7 +4,7 @@ import { TicketIndex } from './tickets.js';
 import { ArticleFollowup } from './article-followup.js';
 import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
 import { acquireDepartmentQuota, departmentCall, isDepartmentUnavailable, type RecordUsage, type CheckQuota } from './resource-budget.js';
-import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, parseContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
+import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, hasSameEditorialContent, parseContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -2245,15 +2245,35 @@ export class Operations {
     const editorialDigest = editorial && createHash('sha256').update(editorial.material).digest('hex');
     if (editorial && !frozen.sources.some(source => source.path === 'sources/engineering.json' && source.digest === editorialDigest))
       return this.block(job, '稿件中的研发来源与交接记录不符。');
-    const old = this.db.prepare(`SELECT review_id,state,package_digest,result_json,reviewer_employee_id,operation_id FROM content_reviews WHERE owner_id=? AND draft_id=?
-      ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id);
-    if (old && old.package_digest === frozen.packageDigest && old.reviewer_employee_id === assignment.reviewer_employee_id && (old.state === 'passed' || job.reason === 'review_finalization')) {
+    const old = this.db.prepare(`SELECT review_id,state,package_digest,result_json,snapshot_json,author_employee_id,reviewer_employee_id,operation_id
+      FROM content_reviews WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id);
+    const sameAssignment = old?.author_employee_id === assignment.author_employee_id
+      && old?.reviewer_employee_id === assignment.reviewer_employee_id;
+    if (job.reason === 'review_finalization') {
+      // A finished review only needs a local handoff. An upgrade must never turn
+      // incompatible or missing saved evidence into another reviewer invocation.
+      if (old && sameAssignment && ['passed','rejected'].includes(String(old.state))) {
+        let saved: ContentReview | undefined;
+        try {
+          const prior = JSON.parse(String(old.snapshot_json));
+          const report = JSON.parse(String(old.result_json));
+          if (prior.packageDigest === old.package_digest && report.packageDigest === old.package_digest
+            && (old.package_digest === frozen.packageDigest || hasSameEditorialContent(prior, frozen))) {
+            saved = parseContentReview(String(old.result_json), prior);
+          }
+        } catch { /* A damaged historical snapshot/report cannot be handed off. */ }
+        if (saved) return this.finalizeReview(job, frozen, String(old.review_id), saved);
+      }
+      return this.block(job, '已有审稿记录，但无法确认它对应当前正文、信源和审稿人；原记录已保留，未自动重审或上传。');
+    }
+    if (old && old.package_digest === frozen.packageDigest && sameAssignment && old.state === 'passed') {
       const saved = parseContentReview(old.result_json == null ? undefined : String(old.result_json), frozen);
       if (saved) return this.finalizeReview(job, frozen, String(old.review_id), saved);
     }
-    if (old?.operation_id && ['prepared','waiting'].includes(String(old.state)) && old.package_digest !== frozen.packageDigest) {
+    if (old?.operation_id && ['prepared','waiting'].includes(String(old.state))
+      && (old.package_digest !== frozen.packageDigest || !sameAssignment)) {
       this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?").run(JSON.stringify({reason:'requested_version_changed'}),this.now(),this.ownerId,old.review_id);
-      return this.block(job,'直接审稿委托所指的稿件版本已变化，请核对新版本。');
+      return this.block(job,'无法确认直接审稿委托仍指向当前版本和审稿人；未启动审稿，请核对后重新发起。');
     }
     const reviewer = this.agent('operations.reviewer',reviewerSnapshot.runtime ?? reviewerSnapshot.defaultRuntime ?? undefined);
     if (!reviewer) return this.wait(job, '尚未配置本机可用的独立审稿 agent', this.now() + 5 * 60_000);
@@ -2263,7 +2283,7 @@ export class Operations {
       return saved.status === 'read' && saved.encoding === 'utf8' && !!parseContentReview(saved.content, frozen);
     }));
     const unstarted = old && indexed.some(session => session.uses.some(use => use.executionRef === old.review_id && use.state === 'prepared'));
-    const reuse = old && (['prepared','waiting'].includes(String(old.state)) || retained || unstarted) && old.package_digest === frozen.packageDigest && old.reviewer_employee_id === assignment.reviewer_employee_id;
+    const reuse = old && (['prepared','waiting'].includes(String(old.state)) || retained || unstarted) && old.package_digest === frozen.packageDigest && sameAssignment;
     const reviewId = reuse ? String(old.review_id) : 'review-' + randomUUID();
     const executionContext = { employeeId:assignment.reviewer_employee_id,authorEmployeeId:assignment.author_employee_id,
       sessionId:null,permissions:'read_frozen_material',packageDigest:frozen.packageDigest,source:this.editorial(job.draft_id)?.material ?? null };
