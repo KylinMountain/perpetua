@@ -1003,15 +1003,23 @@ export class Operations {
         .get(this.ownerId, attempt.task_id, attempt.route_epoch)));
   }
 
+  private hasRetainedManuscript(directory: string) {
+    for (const name of ['final.md','draft.md']) {
+      try { lstatSync(join(directory,name)); return true; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    }
+    return false;
+  }
+
   /** Called only with an exact stopped writer receipt. Persist the one recovery
    * and its destination in the same transaction as the business state change. */
   private queueNoDeliveryRecovery(job: DraftJob) {
     if (job.stage !== 'write' || job.revision !== 0 || job.no_delivery_recovery_operation
       || !this.draftEligible(job) || this.hasUnconfirmedDraftExit(job.draft_id)
       || this.isPublicDraft(job.draft_id) || this.uploadNeedsReconciliation(job.draft_id)) return false;
-    // An existing manuscript, even if incomplete, is not permission to overwrite it.
-    try { lstatSync(join(job.directory, 'final.md')); return false; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false; }
+    // A final or partial manuscript is not permission to rewrite; a failed inspection is not proof of absence.
+    try { if (this.hasRetainedManuscript(job.directory)) return false; }
+    catch { return false; }
     const path = join(dirname(job.directory), 'recover-' + randomUUID());
     const operation = 'operations-writer:' + job.draft_id + ':0:' + contentDigest(path).slice(0,16);
     const now = this.now();
@@ -1036,9 +1044,7 @@ export class Operations {
   }
 
   private holdRecoveryIfManuscriptAppeared(job: DraftJob, originalDirectory?: string) {
-    if (!originalDirectory) return false;
-    try { lstatSync(join(this.projectPath(job.project_id,originalDirectory),'final.md')); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code==='ENOENT') return false; else throw error; }
+    if (!originalDirectory || !this.hasRetainedManuscript(this.projectPath(job.project_id,originalDirectory))) return false;
     return this.governance.departmentTransaction(() => {
       const current=this.job(job.draft_id);
       if (!current || current.stage!=='write' || !['pending','waiting'].includes(current.state)
