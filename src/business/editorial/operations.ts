@@ -1081,12 +1081,19 @@ export class Operations {
         }
         this.db.prepare("UPDATE content_reviews SET state='passed',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
           .run(JSON.stringify(evidence.result),this.now(),this.ownerId,review.review_id);
-        // No old publication approval is replaced, replayed, or created by a late receipt.
-        this.updateJob(current,'complete','late_review_recovered');
-        const recovered = this.report(current.project_id, { factKey: 'late-editorial-review-' + review.review_id,
-          causationId: id, evidenceRefs: [id, String(review.review_id)], kind: 'result', urgency: 'now',
-          summary: '《' + frozen.title + '》的原审稿回执已找回，报告在文章页。没有重新审稿或上传。' });
-        if (recovered.status === 'denied') throw new DraftNotClosed();
+        // A retained successful native reply may have been saved just before the daemon died.
+        // Finish the normal first Owner handoff once; never replace an existing publication decision.
+        const needsFirstDecision = retained && !!this.db.prepare(
+          "SELECT 1 FROM operations_drafts WHERE owner_id=? AND directive_id=? AND state='written'").get(this.ownerId,id)
+          && !this.db.prepare('SELECT 1 FROM operations_publications WHERE owner_id=? AND draft_id=?').get(this.ownerId,id);
+        if (needsFirstDecision) this.updateJob(current,'pending','review_finalization');
+        else {
+          this.updateJob(current,'complete','late_review_recovered');
+          const recovered = this.report(current.project_id, { factKey: 'late-editorial-review-' + review.review_id,
+            causationId: id, evidenceRefs: [id, String(review.review_id)], kind: 'result', urgency: 'now',
+            summary: '《' + frozen.title + '》的原审稿回执已找回，报告在文章页。没有重新审稿或上传。' });
+          if (recovered.status === 'denied') throw new DraftNotClosed();
+        }
         this.db.prepare(`UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND project_id=?
           AND department='operations' AND superseded_at IS NULL AND fact_key=?
           AND json_extract(body,'$.kind')='blocked' AND json_extract(body,'$.causationId')=?`)

@@ -3501,8 +3501,8 @@ test('an explicit independent review keeps the Markdown version when generated l
 });
 
 test('retained DSH output after restart still needs exact output, frozen material and read-only evidence', async t=>{
-  for (const mode of ['clean','changed workspace','missing baseline','missing output','wrong artifact','manual retry']) await t.test(mode,async t=>{
-    let calls=0;
+  for (const mode of ['clean','existing decision','changed workspace','missing baseline','missing output','wrong artifact','manual retry']) await t.test(mode,async t=>{
+    let calls=0, uploads=0;
     const checkpoint={afterSeq:3,promptDigest:'a'.repeat(64)};
     const run=await setup(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
       runWriter:async(_agent,dir)=>{
@@ -3517,20 +3517,29 @@ test('retained DSH output after restart still needs exact output, frozen materia
           await writeFile(join(turn.cwd,'reviewer-wrote.txt'),'An unapproved project change.');
         return reviewResult(reviewPackage(prompt),'这轮审稿有明确意见。');
       },
+      runPublish:async()=>{ uploads++; return {mediaId:'unexpected-upload',images:0}; },
       observeDshTurn:async()=>{throw Error('The retained receipt does not need a journal lookup');},
     });
     assert.equal(run.command('ActivateCharter',{purpose:'Verify a retained DSH receipt',reportIntervalMs:60000}).verdict,'allow');
     assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
     const {draftId}=run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/source']});
+    const db=run.storage.db;
+    if (mode === 'clean') db.exec(`CREATE TRIGGER fail_first_review_decision BEFORE INSERT ON department_reports
+      WHEN NEW.fact_key LIKE 'wechat-draft-%' BEGIN SELECT RAISE(ABORT,'first review decision unavailable'); END`);
     assert.equal(await run.operations.writeChosenDrafts(),true);
+    if (mode === 'clean') {
+      assert.equal(run.operations.overview().publications.length,0);
+      db.exec('DROP TRIGGER fail_first_review_decision');
+    }
+    const priorPublication = mode === 'existing decision' ? run.operations.overview().publications[0] : undefined;
     const reviewId=run.operations.overview().contentReviews[0].reviewId, op='operations-review:'+reviewId;
     const old=run.config.workspaces.sessionForOperation(op), use=old.uses.find(u=>u.operationId===op);
     assert.equal(use.state,'finished');
     assert.ok(use.receipt.outputRef);
-    const db=run.storage.db;
     db.prepare("UPDATE content_reviews SET state='running',result_json=NULL,finished_at=NULL WHERE review_id=?").run(reviewId);
     db.prepare("UPDATE operations_draft_jobs SET stage='review',state='running',reason=NULL WHERE draft_id=?").run(draftId);
-    db.exec('DELETE FROM operations_draft_approval_targets; DELETE FROM draft_approvals; DELETE FROM operations_publications;');
+    if (mode !== 'existing decision')
+      db.exec('DELETE FROM operations_draft_approval_targets; DELETE FROM draft_approvals; DELETE FROM operations_publications;');
     if (mode==='missing baseline') {
       const baseline=run.config.workspaces.artifacts({sessionRef:old.sessionRef})
         .find(a=>a.operationId===op+':dsh-review-workspace-before');
@@ -3547,19 +3556,36 @@ test('retained DSH output after restart still needs exact output, frozen materia
     const storage=await Storage.open(run.storagePath); t.after(()=>storage.close());
     const registry=new WorkspaceRegistry(storage.db,'owner',{dataDirectory:join(run.root,'data'),now:run.config.now});
     registry.recoverLaunching();
-    const restored=new Operations(storage.db,new Governance(storage,{now:run.config.now}),'owner',{...run.config,workspaces:registry});
+    const kernel=new Governance(storage,{now:run.config.now});
+    const restored=new Operations(storage.db,kernel,'owner',{...run.config,workspaces:registry});
     assert.equal(restored.overview().jobs[0].reason,'review_interrupted');
     if (mode==='manual retry') assert.equal((await restored.retryDraftAfterCheck(draftId)).ok,true);
     assert.equal(await restored.writeChosenDrafts(),true);
     const result=restored.overview();
-    assert.equal(result.jobs[0].state,mode==='clean'?'complete':'blocked');
-    assert.equal(result.contentReviews[0].state,mode==='clean'?'passed':'unknown');
-    if (mode==='clean') assert.equal(result.contentReviews[0].result.report,'这轮审稿有明确意见。');
+    const accepted = mode === 'clean' || mode === 'existing decision';
+    assert.equal(result.jobs[0].state,mode==='clean'?'pending':accepted?'complete':'blocked');
+    assert.equal(result.contentReviews[0].state,accepted?'passed':'unknown');
+    if (accepted) assert.equal(result.contentReviews[0].result.report,'这轮审稿有明确意见。');
     else assert.equal(result.contentReviews[0].result.reason,['missing output','wrong artifact'].includes(mode)?'invalid_review_evidence':'late_review_read_only_unverified');
-    assert.equal(result.publications.length,0);
-    assert.equal(storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n,0);
+    if (mode === 'clean') {
+      assert.equal(result.jobs[0].reason,'review_finalization');
+      assert.equal(result.publications.length,0);
+      assert.equal(await restored.writeChosenDrafts(),true,'finalize the first Owner decision without invoking DSH');
+      assert.equal(restored.overview().jobs[0].state,'complete');
+      assert.equal(restored.overview().publications.length,1);
+      const decisions=kernel.departmentReports('owner',0).filter(r=>r.kind==='decision' && r.causationId===draftId);
+      assert.equal(decisions.length,1);
+      assert.ok(decisions[0].decision.options.some(o=>o.id==='publish'));
+    } else if (mode === 'existing decision') {
+      assert.ok(priorPublication);
+      assert.deepEqual(result.publications,[priorPublication],'never replace an existing Owner decision');
+    } else {
+      assert.equal(result.publications.length,0);
+      assert.equal(storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n,0);
+    }
     assert.equal(await restored.writeChosenDrafts(),false);
     assert.equal(calls,1);
+    assert.equal(uploads,0);
   });
 });
 
