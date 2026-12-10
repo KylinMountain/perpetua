@@ -901,7 +901,9 @@ export class Operations {
       const uses = session.uses.filter(use => use.state === 'unknown' || use.state === 'launching');
       // A turn never recorded as launched is aged from when it was prepared.
       const youngest = Math.max(0, ...uses.map(use => use.launchedAt ?? use.createdAt));
-      const left = staleDraftTurnMs - (this.now() - youngest);
+      // An Owner cancellation is its own deadline: request the stop now instead of waiting out the turn.
+      const cancelled = (this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none';
+      const left = cancelled ? 0 : staleDraftTurnMs - (this.now() - youngest);
       if (session.backend === 'dsh' && session.nativeSessionId) {
         const checkpointed = uses.filter(use => use.dshCheckpoint);
         const observations = await Promise.all(checkpointed.map(async use => ({ use,
