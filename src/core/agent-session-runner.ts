@@ -273,6 +273,11 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
         turn.dshReplyProfileDigest!==createHash('sha256').update(profile).digest('hex'))) throw markProcessExited(new Error('DSH 当前桌面模型或账户无法原样用于本轮；没有调用别的模型'));
       await writeFile(patch,profile+(mode==='secretary-readonly' ? secretaryReadOnlyDshPatch : ''),{mode:0o600});
       args=dshHeadlessArgs(patch,requested ?? undefined,mode==='review' || mode==='review-dsh' || mode==='secretary-readonly' ? 'read-only' : 'workspace-write');
+      if (mode==='review-dsh') {
+        // Start the reviewer in an empty folder: the project folder is the Owner's archive, whose instructions
+        // and other articles pulled a real reviewer away from the package. Never the folder holding the patch.
+        execCwd=await mkdtemp(join(scratch,'review-'));
+      }
     } else {
       args=agentSessionArguments(agent.kind,mode,requested);
       if (mode==='review') {
