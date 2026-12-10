@@ -66,3 +66,19 @@ test('layout checker will not read a symbolic link instead of the article layout
   await symlink(target, layout);
   assert.deepEqual(run(cwd).result, { status: 'not_a_regular_file' });
 });
+
+test('writing and revision prompts open with different tasks and retain delivery guards', () => {
+  const topic = { title: 'fixture', angle: '主题角度', urls: ['https://example.invalid/source'] };
+  const writing = writerPrompt(topic, 'tech-essay-writer');
+  assert.match(writing, /^请用 tech-essay-writer skill 写一篇公众号文章/);
+  const revision = writerPrompt(topic, 'tech-essay-writer', { ownerNote: '修正标题', report: '核对事实' });
+  assert.match(revision, /^老板要你修改本篇。以现有 final\.md 为起点/);
+  assert.doesNotMatch(revision, /写一篇公众号文章/);
+  assert.match(revision, /老板的话：修正标题[\s\S]*审稿报告：\n核对事实/);
+  for (const prompt of [writing, revision]) {
+    assert.match(prompt, /sources\/.*来源/);
+    assert.match(prompt, /inspect-wechat-layout\.js/);
+    assert.match(prompt, /不要输出其中任何片段/);
+    assert.match(prompt, /\{"title":"文章标题"\}/);
+  }
+});

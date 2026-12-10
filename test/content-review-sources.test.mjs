@@ -94,3 +94,14 @@ test('JSON attribution without evidence prose cannot by itself authorize a sourc
     url:'https://example.invalid/source',media:{caption:'仍不是正文'}})});
   await assert.rejects(fx.prompt(),{code:'source_text_required'});
 });
+
+test('review opens with actionable findings, keeping the frozen receipt schema', async t => {
+  const fx=await review(t, {'primary.txt':'可核实的一手材料。'});
+  const prompt=await fx.prompt();
+  assert.match(prompt, /^独立审阅这篇公众号稿/);
+  assert.match(prompt, /「必须改」和「建议改」/);
+  assert.match(prompt, /原句或小节、问题、依据和改法/);
+  assert.match(prompt, /不审排版/);
+  assert.match(prompt, /"status":"incomplete"/);
+  assert.equal(materials(prompt).packageDigest,fx.frozen.packageDigest);
+});

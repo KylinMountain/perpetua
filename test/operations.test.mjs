@@ -948,7 +948,7 @@ test('choosing a topic starts one draft and reports the result to the secretary'
   assert.match(writes[0].prompt, /合适的写作 skill/);
   assert.match(writes[0].prompt, /选题二/);
   assert.match(writes[0].prompt, /x\.com\/a\/status\/2/);
-  assert.match(writes[0].prompt, /不要发布/);
+  assert.match(writes[0].prompt, /本轮止于交付文件/);
   const result = kernel.departmentReports('owner', 0).at(-1);
   assert.deepEqual([result.kind, result.urgency], ['decision', 'now']);
   assert.match(result.summary, /成稿标题/);
@@ -2920,7 +2920,7 @@ test('content sessions preserve project materials and separate writer and review
   assert.equal(calls.find(item => item.step === 'topics').cwd, calls.find(item => item.step === 'writer').cwd);
   const writing = calls.find(item => item.step === 'writer');
   assert.notEqual(writing.cwd, writing.directory); assert.ok(writing.directory.startsWith(writing.cwd + '/'));
-  assert.ok(writing.prompt.includes('本篇的工作目录是 ') && writing.prompt.includes(writing.directory), 'the writer is told where its article lives');
+  assert.ok(writing.prompt.includes('本篇交付目录：') && writing.prompt.includes(writing.directory), 'the writer is told where its article lives');
   const artifacts = config.workspaces.artifacts({ taskRef });
   assert.ok(artifacts.some(item => item.relativePath.endsWith('/frozen-package.json')));
   assert.ok(artifacts.some(item => item.relativePath.endsWith('/files/shots/source.png')));
