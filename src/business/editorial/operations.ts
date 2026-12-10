@@ -53,7 +53,7 @@ type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal
 const staleDraftTurnMs = 90 * 60_000;
 /** Bounded metadata inventory for a review that runs where read-only cannot be enforced.
  * An unreadable or incomplete inventory is not evidence that the project stayed unchanged. */
-async function folderState(root: string, version: 1 | 2 = 1): Promise<Map<string, string>> {
+async function folderState(root: string, version: 1 | 2): Promise<Map<string, string>> {
   const state = new Map<string, string>();
   const skip = new Set(['draft-history', '.git', 'node_modules']);
   const walk = async (folder: string) => {
@@ -61,10 +61,12 @@ async function folderState(root: string, version: 1 | 2 = 1): Promise<Map<string
       if (folder === root && skip.has(entry.name)) continue;
       const path = join(folder, entry.name);
       const info = await lstat(path);
-      // Existing v2 baselines ignore regular Finder files and directory timestamp noise.
-      // v1 inventories and new v1 baselines keep their original comparison semantics.
+      // Finder updates this metadata even when the reviewer has not touched the project.
+      // Do not exempt symlinks, directories or any other dotfiles.
       if (version === 2 && entry.name === '.DS_Store' && info.isFile()) continue;
       if (state.size >= 50_000) throw new Error('review_workspace_inventory_limit');
+      // Adding/removing a Finder file also changes its parent directory's metadata.
+      // Directory identity and mode still matter; its contents are checked entry by entry.
       const stamp = version === 2 && info.isDirectory()
         ? [info.ino, info.mode] : [info.ino, info.mode, info.size, info.mtimeMs, info.ctimeMs];
       state.set(relative(root, path), stamp.join(':'));
@@ -1270,9 +1272,28 @@ export class Operations {
     const checkpointed = registry?.sessions({ taskRef: 'draft:' + directiveId }).some(session => session.state === 'unknown'
       && session.backend === 'dsh' && session.uses.some(use => use.state === 'unknown' && use.dshCheckpoint));
     const check = checked && !checkpointed ? { stopped: false } : await this.draftTurnsStopped(directiveId);
-    if ('writerRecovered' in check && check.writerRecovered) return { ok:true };
-    const canRetry = !checkpointed || check.stopped || (checked && !!check.terminalFailure);
-    return { ok: canRetry && this.retryDraft(directiveId, checked || check.stopped, check.stopped ? selfCheckedDraft : undefined), why: check.why };
+    if ('writerRecovered' in check && check.writerRecovered) return { ok:true, stage:'review' as const };
+    const finishedWithoutPackage = this.writerExitWithoutPackage(directiveId);
+    const canRetry = !checkpointed || check.stopped || finishedWithoutPackage || (checked && !!check.terminalFailure);
+    const ok = canRetry && this.retryDraft(directiveId, checked || check.stopped, check.stopped ? selfCheckedDraft : undefined);
+    return { ok, why: check.why, stage: ok ? this.job(directiveId)?.stage : undefined };
+  }
+
+  private writerExitWithoutPackage(directiveId: string) {
+    const job = this.job(directiveId);
+    return job?.stage === 'write' && job.state === 'blocked' && job.reason === 'writer_ended_without_verified_package'
+      && this.assignment(directiveId)?.exit_confirmed === 1
+      && !(this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? [])
+        .some(session => session.state === 'busy' || session.state === 'unknown');
+  }
+
+  /** The detail page retries the exact stopped attempt it showed, not a later attempt or another stage. */
+  retryShownStoppedWrite(draftId: string, expectedUpdatedAt: number) {
+    const current = this.db.prepare('SELECT updated_at FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?')
+      .get(this.ownerId, draftId);
+    if (current?.updated_at !== expectedUpdatedAt || !this.writerExitWithoutPackage(draftId)) return { ok: false as const };
+    if (!this.retryDraft(draftId)) return { ok: false as const };
+    return { ok: true as const, stage: this.job(draftId)?.stage };
   }
 
   /** A checked retry records exit evidence, supplied by the owner or verified by the department. The
@@ -1311,7 +1332,7 @@ export class Operations {
       if (!closed) return false;
     }
     this.draftChecks.delete(directiveId);
-    if (checked && this.finishedArticle(directiveId)) return true;
+    if ((checked || this.writerExitWithoutPackage(directiveId)) && this.finishedArticle(directiveId)) return true;
     return this.governance.departmentTransaction(() => {
       const job = this.db.prepare('SELECT stage,state,title FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null } | undefined;
       if (job?.stage === 'review' && job.state === 'blocked') {
@@ -1346,7 +1367,7 @@ export class Operations {
       const currentDirectory = this.projectPath(String(draft.project_id), String(draft.directory));
       const forThisDirectory = ':' + contentDigest(String(draft.directory)).slice(0, 16);
       const retained = (use: SessionUse) => use.state === 'prepared' || (use.receipt?.outcome === 'completed' && use.receipt.outputRef);
-      if (draft.detail !== 'missing_final' && sessions.some(session => session.uses.some(use => retained(use)
+      if (draft.detail !== 'missing_final' && !this.writerExitWithoutPackage(directiveId) && sessions.some(session => session.uses.some(use => retained(use)
         && (this.projectPath(String(draft.project_id), session.cwd) === currentDirectory
           || (use.operationId.startsWith('operations-writer:' + directiveId + ':') && use.operationId.endsWith(forThisDirectory)))))) {
         this.db.prepare("UPDATE operations_draft_jobs SET state='pending',reason='retained_writer_receipt',retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?")
@@ -1950,7 +1971,7 @@ export class Operations {
       ORDER BY received_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
     const previousUploadCheck = this.db.prepare(`SELECT report_id AS reportId,outcome,recorded_at AS recordedAt
       FROM operations_upload_reconciliations WHERE owner_id=? AND draft_id=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
-    const job = this.db.prepare(`SELECT j.stage,j.state,j.reason,j.title,j.revision,j.route_epoch AS routeEpoch,j.execution_lane AS executionLane,
+    const job = this.db.prepare(`SELECT j.stage,j.state,j.reason,j.title,j.revision,j.updated_at AS updatedAt,j.route_epoch AS routeEpoch,j.execution_lane AS executionLane,
         a.cancellation_state AS cancellationState,a.author_employee_id AS leadEmployeeId,
         CASE WHEN j.stage='write' THEN a.writer_runtime ELSE
           (SELECT r.agent FROM content_reviews r WHERE r.owner_id=j.owner_id AND r.draft_id=j.draft_id
@@ -1962,12 +1983,20 @@ export class Operations {
         reviewer_employee_id AS reviewerEmployeeId,result_json
       FROM content_reviews WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
     const { result_json, ...reviewSummary } = review ?? {};
+    const brief = this.ownerBrief(draftId), choice = brief ? undefined : this.choiceFor(draftId);
+    const topic = brief ?? (choice ? this.chosenTopic(choice) : undefined);
+    const ticket = new TicketIndex(this.db,this.ownerId).forRecord('draft',draftId);
+    const source = topic ? { title: topic.title, urls: topic.urls } : ticket ? { title: ticket.title, urls: [] } : null;
+    const stoppedWriteUpdatedAt = job && this.writerExitWithoutPackage(draftId) && draft.state === 'failed'
+      && (job.cancellationState ?? 'none') === 'none' && !unknownUpload && !this.isPublicDraft(draftId)
+      ? Number(job.updatedAt) : undefined;
     const executionStatus=job?.executionLane==='pika'?'retired':undefined;
     const attempt = job?.executionLane === 'pika' ? this.db.prepare(`SELECT operation_id AS operationId,
       route_epoch AS routeEpoch, revision, stage, state, created_at AS claimedAt, launched_at AS launchCommittedAt,
       finished_at AS finishedAt, input_digest AS inputDigest, output_digest AS outputDigest FROM operations_pika_attempts
       WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId) : undefined;
-    return { draft, ...(attempt ? { attempt } : {}), job: job ? { ...job, ...(executionStatus ? { executionStatus, reason:retiredEditorialPilot } : {}), ticketKey: draft.ticketKey } : null,
+    return { draft, source, ...(stoppedWriteUpdatedAt === undefined ? {} : { stoppedWriteUpdatedAt }),
+      ...(attempt ? { attempt } : {}), job: job ? { ...job, ...(executionStatus ? { executionStatus, reason:retiredEditorialPilot } : {}), ticketKey: draft.ticketKey } : null,
       publication: publication ? this.draftPublicationView(draftId, publication) : null,
       ...(unknownUpload ? { pendingUploadCheck: { reportId:unknownUpload.reportId,host:unknownUpload.host,
         accountId:unknownUpload.priorAccountId, mediaId:unknownUpload.priorMediaId, attempt:this.uploadAttempt(draftId,unknownUpload) } } : {}),
@@ -3035,17 +3064,17 @@ export class Operations {
         invoke: async (turn, record) => {
           // A DSH review may run in the DSH app, which cannot be held to read-only: anything it changes in the
           // project folder means the review does not count.
-          const before = reviewer.kind === 'dsh' ? await folderState(cwd) : undefined;
+          const before = reviewer.kind === 'dsh' ? await folderState(cwd, 2) : undefined;
           if (before && this.config.workspaces) {
             const session = this.config.workspaces.sessionForOperation(operationId);
             if (!session || !preserveContentMaterial(this.config.workspaces, { ...scope, sessionRef: session.sessionRef },
-              relativePath + '/dsh-readonly-baseline.json', { version: 1, digest: folderStateDigest(before) },
+              relativePath + '/dsh-readonly-baseline.json', { version: 2, digest: folderStateDigest(before) },
               reviewBaselineKind, { storage: 'registry', sourceDigest: frozen.packageDigest }))
               throw new ContentSessionBlocked('review_workspace_inventory_unavailable');
           }
           const reply = await (this.config.runReviewer ?? runReviewAgent)(reviewer, prompt, signal, record,
             { ...turn, ...this.desktopLabels(job.project_id, '审稿：' + frozen.title) });
-          if (before) touched = changedPaths(before, await folderState(cwd));
+          if (before) touched = changedPaths(before, await folderState(cwd, 2));
           return reply;
         },
       });

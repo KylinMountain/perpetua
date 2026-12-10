@@ -42,3 +42,8 @@ The next system cases are **not covered by this suite yet**. Keep the current na
 - **#124:** extend the Lab case through the current research report's transfer to editorial and reject a stale report. Extend Engineering through an actual revision and the explicit Owner-acceptance step.
 
 Track these and the real-client runs in [#134](https://github.com/KylinMountain/perpetua/issues/134). A scripted model is not evidence that a real model interprets arbitrary language the same way, and an HTTP test is not a browser or native-app UI test.
+
+## Editorial retry and Finder metadata
+
+- A writer turn confirmed stopped without a complete package stays on its original ticket. Explicit retry first checks the retained draft: a complete package goes straight to review; otherwise the same ticket queues one writing attempt in a fresh directory. The previous files survive. Open the details from the work list; a stale detail version must return a conflict instead of retrying a different stage. Unknown execution stays fenced; nothing is retried or uploaded automatically by this action.
+- During a DSH review, let Finder update a regular `.DS_Store` at the project root and create one inside a folder. The original report is accepted if the exact frozen Markdown and sources, other project files, and execution evidence are unchanged. Modify a real project file as a negative control. Repeat for the late-receipt path with no second review or upload.

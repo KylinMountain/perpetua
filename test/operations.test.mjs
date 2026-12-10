@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { lstat, mkdir, mkdtemp, readFile, rm, truncate, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { controlServer } from '../dist/core/control.js';
@@ -1326,6 +1326,69 @@ test('blocked writes require an explicit atomic retry, retaining the previous di
     assert.equal(await readFile(join(draft.directory,'partial.md'),'utf8'),'retain the first attempt');
     assert.notEqual(attempts[0],attempts[1]);
   }
+});
+
+test('an explicit retry keeps the same ticket after a known unverified writer exit', async t => {
+  for (const complete of [false,true]) await t.test(complete ? 'retained package' : 'no package', async t => {
+    let writers = 0, terminal = false;
+    const checkpoint = {afterSeq:7,promptDigest:'a'.repeat(64)};
+    const run = await setup(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
+      observeDshTurn:async (native,saved)=>{
+        assert.equal(native,'stopped-writer-retry'); assert.deepEqual(saved,checkpoint);
+        return terminal ? {state:'idle'} : undefined;
+      },
+      runWriter:async (agent,dir,_prompt,_signal,_record,turn)=>{
+        writers++;
+        nativeReceipt(agent,turn,'stopped-writer-retry');
+        turn.onDshTurn(checkpoint);
+        await writeFile(join(dir,'partial.md'),'previous evidence');
+        throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
+      },
+    });
+    assert.equal(run.command('ActivateCharter',{purpose:'Retry this exact draft',reportIntervalMs:60000}).verdict,'allow');
+    assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const {draftId}=run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+    await run.operations.writeChosenDrafts();
+    const before=run.operations.draftLifecycle(draftId);
+    const dir=before.draft.directory;
+    const db=run.storage.db;
+    assert.equal(before.stoppedWriteUpdatedAt,undefined,'an unknown exact turn does not expose retry');
+    terminal = true;
+    assert.equal(await run.operations.checkUnknownDrafts(),true);
+    assert.equal(run.operations.draftLifecycle(draftId).job.reason,'writer_ended_without_verified_package');
+    assert.equal(db.prepare("SELECT exit_confirmed FROM operations_draft_assignments WHERE draft_id=?").get(draftId).exit_confirmed,1);
+    if(complete) {
+      await writeFile(join(dir,'final.md'),'# Recovered original article');
+      await writeFile(join(dir,'final.wx.html'),'<h1>Recovered original article</h1>');
+    }
+    assert.equal(await run.operations.writeChosenDrafts(),false,'no automatic rewrite');
+    const token = 'fixture-stopped-writing';
+    const server = controlServer(run.kernel,{ownerId:'owner',token,operations:run.operations});
+    server.listen(0,'127.0.0.1'); await once(server,'listening');
+    t.after(()=>new Promise(resolve=>server.close(resolve)));
+    const base='http://127.0.0.1:'+server.address().port+'/v1/operations';
+    const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
+    const details=await fetch(base+'/drafts/'+draftId+'/lifecycle',{headers});
+    assert.equal(details.status,200);
+    const shown=await details.json();
+    assert.equal(shown.stoppedWriteUpdatedAt, shown.job.updatedAt);
+    assert.deepEqual(shown.source, { title:'按你发的这条链接写一篇', urls:['https://example.com/source'] });
+    const click=version=>fetch(base+'/retry-draft',{method:'POST',headers,body:JSON.stringify({draftId,expectedStoppedWriteUpdatedAt:version})});
+    assert.equal((await click(shown.stoppedWriteUpdatedAt+1)).status,409,'stale page cannot queue writing');
+    const retry=await click(shown.stoppedWriteUpdatedAt);
+    assert.equal(retry.status,200);
+    assert.deepEqual(await retry.json(),{ok:true,stage:complete?'review':'write'});
+    assert.equal((await run.operations.retryDraftAfterCheck(draftId)).ok,false,'generic rechecks do not requeue');
+    assert.equal((await click(shown.stoppedWriteUpdatedAt)).status,409,'the old detail does not queue a second attempt');
+    const after=run.operations.draftLifecycle(draftId);
+    assert.equal(after.stoppedWriteUpdatedAt,undefined);
+    assert.equal(after.job.state,'pending');
+    assert.equal(after.draft.directory===dir,complete,'only a fresh writing attempt gets a new directory');
+    assert.equal(await readFile(join(dir,'partial.md'),'utf8'),'previous evidence');
+    assert.equal(run.operations.overview().drafts.length,1);
+    assert.equal(writers,1,'retry schedules, it does not invoke the writer inline');
+    assert.equal(run.operations.overview().publications.length,0);
+  });
 });
 
 test('a delayed daily reading is retried only for an aligned window', async t => {
@@ -3682,9 +3745,12 @@ test('a withdrawn Lab source does not retain a verified stopped reviewer footpri
 });
 
 test('a late exact DSH review needs an unchanged Markdown package and pre-call project evidence', async t => {
-  for (const mode of ['unchanged', 'changed manuscript', 'changed project file', 'missing baseline', 'invalid late output', 'wrong late review', 'incomplete late output']) await t.test(mode, async t => {
+  for (const mode of ['unchanged', 'legacy v1 baseline', 'Finder metadata', 'live Finder metadata', 'Finder non-file entry',
+    'changed manuscript', 'changed project file', 'missing baseline', 'invalid late output', 'wrong late review', 'incomplete late output']) await t.test(mode, async t => {
+    const finder = mode.endsWith('Finder metadata');
+    const accepted = mode === 'unchanged' || mode === 'legacy v1 baseline' || finder;
     const checkpoint = { afterSeq: 3, promptDigest: 'a'.repeat(64) };
-    let reviews = 0, finishedReport;
+    let reviews = 0, finishedReport, oldInventoryDigest;
     const run = await setup(t, { workspaceRegistry: true, reviewer: {kind:'dsh',bin:'/fixture/dsh'},
       observeDshTurn: async (native, saved) => {
         assert.equal(native, 'late-reviewer'); assert.deepEqual(saved, checkpoint);
@@ -3696,37 +3762,76 @@ test('a late exact DSH review needs an unchanged Markdown package and pre-call p
         finishedReport = mode === 'invalid late output' ? '抱歉，无法审阅这份稿件和信源。'.repeat(8)
           : mode === 'incomplete late output' ? incompleteReview(frozen,'没有访问到本轮来源。')
           : reviewResult(frozen,undefined,mode === 'wrong late review' ? {reviewId:'old-review-id'} : {});
+        if (mode === 'legacy v1 baseline') {
+          // Reconstruct the previous release's inventory for a genuinely versioned persisted fixture.
+          const entries = [];
+          const walk = async folder => {
+            for (const entry of await readdir(folder, {withFileTypes:true})) {
+              if (folder === turn.cwd && ['draft-history','.git','node_modules'].includes(entry.name)) continue;
+              const path = join(folder,entry.name), st = await lstat(path);
+              entries.push([relative(turn.cwd,path),[st.ino,st.mode,st.size,st.mtimeMs,st.ctimeMs].join(':')]);
+              if (st.isDirectory()) await walk(path);
+            }
+          };
+          await walk(turn.cwd);
+          entries.sort(([a],[b])=>a < b ? -1 : a > b ? 1 : 0);
+          oldInventoryDigest=createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+        }
+        if (mode === 'Finder non-file entry') await mkdir(join(turn.cwd, '.DS_Store'));
         if (mode === 'changed project file') await writeFile(join(turn.cwd, 'stray-review-notes.md'), 'Unapproved edit');
+        if (finder) {
+          // An existing nested directory is restamped when Finder creates metadata beside a normal file.
+          await writeFile(join(turn.cwd, 'fixture-notes', '.DS_Store'), 'nested finder metadata');
+          await writeFile(join(turn.cwd, '.DS_Store'), 'new finder metadata');
+        }
+        if (mode === 'live Finder metadata') return finishedReport;
         throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
       }});
     assert.equal(run.command('ActivateCharter',{purpose:'Read late draft review once',reportIntervalMs:60000}).verdict,'allow');
     assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+    const root = run.config.workspaces.projectDirectory('wechat').path;
+    if (finder) {
+      await mkdir(join(root, 'fixture-notes'));
+      await writeFile(join(root, 'fixture-notes', 'keep.md'), 'a monitored file');
+      await writeFile(join(root, '.DS_Store'), 'old finder metadata');
+    }
     const {draftId} = run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
     await run.operations.writeChosenDrafts();
     const db = run.storage.db;
     const getReview = () => db.prepare('SELECT state,result_json,review_id FROM content_reviews WHERE draft_id=?').get(draftId);
+    if (mode === 'live Finder metadata') {
+      assert.equal(getReview().state, 'passed');
+      assert.equal(reviews,1);
+      return;
+    }
     assert.equal(getReview().state,'unknown');
     const prior = getReview().review_id;
     const op = 'operations-review:' + prior;
     const originalBlocker = db.prepare("SELECT report_id FROM department_reports WHERE json_extract(body,'$.causationId')=? AND json_extract(body,'$.kind')='blocked'").get(draftId);
     assert.ok(originalBlocker);
     const existing = run.config.workspaces.sessionForOperation(op);
-    const priorStop = mode === 'unchanged' || mode === 'changed manuscript';
+    const priorStop = accepted || mode === 'changed manuscript';
     if (priorStop) {
       const stop = run.config.workspaces.reconcileSession(existing.sessionRef,{operationId:op,processStopped:true,evidence:'The local wait only concluded that the original process stopped.'});
       assert.equal(stop.status,'recorded');
     }
     if (mode === 'changed manuscript') await writeFile(join(run.operations.overview().drafts[0].directory,'final.md'),'# A later draft');
-    if (mode === 'missing baseline') {
+    if (mode === 'missing baseline' || mode === 'legacy v1 baseline') {
       const baseline = run.config.workspaces.artifacts({ sessionRef:existing.sessionRef })
         .find(item => item.operationId === op + ':dsh-review-workspace-before');
       assert.ok(baseline);
-      await rm(baseline.path);
+      if (mode === 'missing baseline') await rm(baseline.path);
+      else {
+        const bytes = Buffer.from(JSON.stringify({version:1,digest:oldInventoryDigest}));
+        await writeFile(baseline.path,bytes);
+        db.prepare('UPDATE workspace_artifacts SET digest=?,size=? WHERE id=?')
+          .run(createHash('sha256').update(bytes).digest('hex'),bytes.length,baseline.id);
+      }
     }
     db.prepare("UPDATE operations_drafts SET state='failed',detail='image_unscreenable' WHERE directive_id=?").run(draftId);
     assert.equal(await run.operations.checkUnknownDrafts(), mode !== 'changed manuscript');
-    assert.equal(getReview().state,mode === 'unchanged' ? 'passed' : 'unknown');
-    if (mode === 'unchanged') {
+    assert.equal(getReview().state,accepted ? 'passed' : 'unknown');
+    if (accepted) {
       assert.equal(JSON.parse(getReview().result_json).report,JSON.parse(finishedReport).report);
       assert.ok(db.prepare('SELECT superseded_at FROM department_reports WHERE report_id=?').get(originalBlocker.report_id).superseded_at);
       assert.equal(db.prepare("SELECT count(*) AS n FROM department_reports WHERE fact_key=? AND superseded_at IS NULL")
@@ -3743,9 +3848,9 @@ test('a late exact DSH review needs an unchanged Markdown package and pre-call p
       assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary, /不会自动重审或上传/);
     }
     assert.equal(getReview().review_id,prior);
-    assert.equal(await run.operations.checkUnknownDrafts(),mode === 'unchanged','repair only the same verified draft');
+    assert.equal(await run.operations.checkUnknownDrafts(),accepted,'repair only the same verified draft');
     assert.equal(db.prepare('SELECT state FROM operations_drafts WHERE directive_id=?').get(draftId).state,
-      mode === 'unchanged' ? 'written' : 'failed');
+      accepted ? 'written' : 'failed');
     assert.equal(await run.operations.checkUnknownDrafts(),false);
     assert.equal(await run.operations.writeChosenDrafts(),false);
     assert.equal(reviews,1);
