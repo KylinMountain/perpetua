@@ -1,3 +1,4 @@
+import { fixtureWriterDirectory } from './writer-destination.mjs';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
@@ -110,7 +111,7 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
   await trace('engineering:' + ticket + ':end');
   reply('产物已写入 qa-result.txt，请验收。\nSTATUS: IN_REVIEW');
 } else if (args.includes('Skill,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash,mcp__chrome-devtools')) {
-  const directory = /（绝对路径 ([^\n]+)）。下文/.exec(prompt)?.[1] ?? process.cwd();
+  const directory = await fixtureWriterDirectory(prompt);
   const part=/隔离素材 (QA-[ABC])/.exec(prompt)?.[1];
   await mkdir(directory, { recursive: true });
   const research = /实验室研究工单：([A-Z]+-\d+)/.exec(prompt)?.[1];

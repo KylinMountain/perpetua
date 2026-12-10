@@ -1,3 +1,4 @@
+import { fixtureWriterDirectory } from './writer-destination.mjs';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
@@ -33,7 +34,7 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
     reply('测试秘书已收到。');
   }
 } else if (args.includes('Skill,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash,mcp__chrome-devtools')) {
-  const directory = /（绝对路径 ([^\n]+)）。下文/.exec(prompt)?.[1] ?? process.cwd();
+  const directory = await fixtureWriterDirectory(prompt);
   await mkdir(directory, { recursive: true });
   await writeFile(join(directory, 'final.md'), '# QA原稿\n\n这是一次本地实践。\n');
   await writeFile(join(directory, 'final.wx.html'), '<h1>QA原稿</h1><p>QA_LAYOUT_MUST_NOT_REACH_REVIEWER</p>');

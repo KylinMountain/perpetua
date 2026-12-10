@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -17,6 +17,7 @@ async function system(t) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'perpetua-system-'));
   const home = join(root, 'home');
   await mkdir(home);
+  await copyFile(new URL('./fixtures/writer-destination.mjs',import.meta.url),join(root,'writer-destination.mjs'));
   const agent = join(root, 'scripted-claude'),trace=join(root,'trace');
   const version="if(process.env.PERPETUA_REVIEW_CLAUDE_API_KEY)process.exit(9); if(process.argv.includes('--version')){console.log('2.1.300 (Claude Code)');process.exit(0)}\n";
   const script=(await readFile(fake,'utf8')).replace('process.env.QA_TRACE',JSON.stringify(trace));

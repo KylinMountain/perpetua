@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -20,6 +20,7 @@ async function system(t, options = {}) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'perpetua-work-v2-'));
   const home = join(root, 'home');
   await mkdir(home);
+  await copyFile(new URL('./fixtures/writer-destination.mjs',import.meta.url),join(root,'writer-destination.mjs'));
   await writeFile(join(root, 'package.json'), '{"type":"module"}');
   const binary = join(root, 'scripted-claude');
   const agent=await readFile(fixture,'utf8');

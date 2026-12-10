@@ -1,3 +1,4 @@
+import { fixtureWriterDirectory } from './writer-destination.mjs';
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
@@ -13,7 +14,7 @@ for await (const chunk of process.stdin.setEncoding('utf8')) prompt+=chunk;
 const brief=inputs[1];
 if (!prompt.includes(brief.publicSourceUrl) || !prompt.includes(brief.title) || !prompt.includes(brief.summary))
   throw new Error('The writer did not get the same selected source and brief');
-const directory=/（绝对路径 ([^\n]+)）。下文/.exec(prompt)?.[1] ?? process.cwd();
+const directory = await fixtureWriterDirectory(prompt);
 const inside=relative(root,directory);
 if (!inside || isAbsolute(inside) || inside.startsWith('..')) throw new Error('Writer scratch is outside isolated daemon directory');
 const traceFile=join(root,'trace');

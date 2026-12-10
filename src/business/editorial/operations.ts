@@ -2879,7 +2879,7 @@ export class Operations {
         if (freshRecovery && this.holdRecoveryIfManuscriptAppeared(job,recovery.originalDirectory)) return true;
         const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
           : root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
-        const place = cwd === job.directory ? '' : '\n\n本篇交付目录：' + job.directory + '。从这里读取和保存本篇文件。';
+        const place = cwd === job.directory ? '' : '\n\n本篇交付目录：' + job.directory + '\n从这里读取和保存本篇文件。';
         let launchBaseline: string | undefined;
         const text = await preservedAgentCall({ registry: this.config.workspaces,
           session: { operationId, employeeId: editor.id, scopeKind: 'project', projectId: job.project_id, taskRef,
