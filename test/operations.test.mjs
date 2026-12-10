@@ -1455,10 +1455,14 @@ test('an explicit retry keeps the same ticket after a known unverified writer ex
         assert.equal(native,'stopped-writer-retry'); assert.deepEqual(saved,checkpoint);
         return terminal ? {state:'idle'} : undefined;
       },
-      runWriter:async (agent,dir,_prompt,_signal,_record,turn)=>{
+      runWriter:async (agent,dir,prompt,_signal,_record,turn)=>{
         writers++;
         starts.push(turn.sessionId);
         if (writers === 2) {
+          const fromProject=dir.slice(turn.cwd.length+1);
+          assert.match(fromProject,/^drafts\/retry-[a-f0-9-]+$/);
+          assert.ok(prompt.startsWith('从当前工作目录读取和保存本篇文件，使用相对路径：'+fromProject+'\n'));
+          assert.ok(!prompt.includes(originalDirectory),'second attempt must not instruct the writer to use old folder');
           nativeReceipt(agent,turn,turn.sessionId ?? 'stopped-writer-fresh');
           // Replay the real Desktop failure: an old conversation remembers the old article folder.
           await writeFile(join(turn.sessionId ? originalDirectory : dir,'final.md'),'# Retried article');

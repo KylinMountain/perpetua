@@ -1469,7 +1469,7 @@ export class Operations {
       // Recovery found no finished result. Keep the old directory and report who initiated the rewrite.
       const reason = initiator === 'department' ? 'automatic_write_recovery' : 'explicit_write_retry';
       const provenance = initiator === 'department' ? '运营部确认上一轮结束后，已另起目录重写' : '已按老板要求另起目录重写';
-      const directory = join(dirname(currentDirectory), `${choice?.day ?? directiveId}-${draft.option_id}-${randomUUID()}`);
+      const directory = join(dirname(currentDirectory), 'retry-' + randomUUID());
       const recorded = this.report(String(draft.project_id), { factKey: 'wechat-draft-retry-' + randomUUID(),
         causationId: directiveId, evidenceRefs: [directiveId], kind: 'result', urgency: 'digest',
         summary: `${provenance}。上次状态：${draft.detail}；上次目录完整保留：${draft.directory}` });
@@ -2966,12 +2966,18 @@ export class Operations {
         const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
           : root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
         const place = cwd === job.directory ? '' : '\n\n本篇交付目录：' + job.directory + '\n从这里读取和保存本篇文件。';
+        // A retry still uses the project workspace. Give the writer one path relative to the
+        // actual tool working directory instead of asking it to reconstruct a long absolute path.
+        const freshPlace = sessionMode === 'new' && /^retry-[a-f0-9-]+$/.test(job.directory.split(sep).at(-1) ?? '') && place
+          ? '从当前工作目录读取和保存本篇文件，使用相对路径：' + relative(cwd, job.directory) + '\n\n'
+          : '';
+        const writerInput = freshPlace ? freshPlace + prompt : prompt + place;
         let launchBaseline: string | undefined;
         const text = await preservedAgentCall({ registry: this.config.workspaces,
           session: { operationId, employeeId: editor.id, scopeKind: 'project', projectId: job.project_id, taskRef,
             executionRef: operationId, attempt: job.revision + 1, backend: writer.kind, cwd,
             contextDigest: contentDigest(material), contextSnapshot: material, mode: sessionMode },
-          relativePath, prompt: prompt + place, input: material,
+          relativePath, prompt: writerInput, input: material,
           sources: editorial ? [{ kind: 'managed_artifact', value: JSON.parse(editorial.material) }]
             : [...topic.urls.map(ref => ({ kind: 'external_reference', ref })),
               ...researchSources.map(source => ({ kind: 'committed_research_report', ref:source.ticketKey, reportId:source.reportId, digest:source.digest }))],
@@ -2999,7 +3005,7 @@ export class Operations {
           },
           admit: (invoke, commitLaunch, prepareLaunch) => departmentCall(this.db,this.ownerId,job!.project_id,'operations.writer',writer.kind,
             undefined,invoke,()=>this.now(),signal,commitLaunch,prepareLaunch),
-          invoke: (turn, record) => (this.config.runWriter ?? runWriter)(writer, job!.directory, prompt + place, signal, record,
+          invoke: (turn, record) => (this.config.runWriter ?? runWriter)(writer, job!.directory, writerInput, signal, record,
             { ...turn, ...this.desktopLabels(job!.project_id, (job!.revision ? '改稿：' : '写稿：') + topic.title) }),
         });
         await preserveDraftFiles(this.config.workspaces, { operationId, projectId: job.project_id, employeeId: editor.id, taskRef }, job.directory, relativePath);
