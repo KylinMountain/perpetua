@@ -19,7 +19,8 @@ export type ImOutboundImage =
   | { name: string; mime: string; data: Buffer }
   | { name: string; mime: string; url: string };
 /** Implementations must tell the 老板 about a picture they could not send instead of throwing it away. */
-export type ImConnection = { send(text: string, images?: readonly ImOutboundImage[], threadId?: string, signal?: AbortSignal): Promise<void>;
+export type ImConnection = { send(text: string, images?: readonly ImOutboundImage[], threadId?: string, signal?: AbortSignal,
+  textMode?: 'plain'): Promise<void>;
   fetchImages?(attachment: FeishuAttachments): Promise<SecretaryImage[]>; stop(): Promise<void> };
 export type FeishuCredentials = { appId: string; appSecret: string; domain: 'feishu' | 'lark'; ownerOpenId: string };
 /** An app he created himself in the Feishu developer console. */
@@ -614,10 +615,11 @@ ${report.summary.slice(0,800)}
   }
 
   private async sendClaimed(scope:DeliveryScope,kind:DeliveryKind,factId:string,text:string, images:readonly ImOutboundImage[],
-    transport:FeishuTransport,lane:DeliveryLane='reply',stopping?:AbortSignal) {
+    transport:FeishuTransport,lane:DeliveryLane='reply',stopping?:AbortSignal,textMode?:'plain') {
     if (this.transport!==transport || stopping?.aborted || transport.busy.has(lane)) return false;
     const external=Boolean(text || images.length);
-    const fingerprint=JSON.stringify([text,images.map(image=>['data' in image ? createHash('sha256').update(image.data).digest('hex') : image.url,image.name,image.mime])]);
+    const fingerprint=JSON.stringify([text,images.map(image=>['data' in image ? createHash('sha256').update(image.data).digest('hex') : image.url,image.name,image.mime]),
+      ...(textMode ? [textMode] : [])]);
     const attempt=this.messages.claimDelivery(scope,kind,factId,fingerprint,this.now(),external ? 'sending' : 'suppressed');
     if (!attempt) return false;
     if (!external) return true;
@@ -628,7 +630,7 @@ ${report.summary.slice(0,800)}
     const signal=AbortSignal.any([timeout.signal,transport.cancelled.signal,...(stopping ? [stopping] : [])]);
     const operation=Promise.resolve().then(()=>{
       signal.throwIfAborted();
-      return transport.connection.send(text,images,scope.thread===ownerDM ? undefined : scope.thread,signal);
+      return transport.connection.send(text,images,scope.thread===ownerDM ? undefined : scope.thread,signal,textMode);
     });
     // This closure can outlive a disconnect. It can release only its own connection's token.
     const release=()=>{transport.busy.delete(lane);};
@@ -733,15 +735,20 @@ ${report.summary.slice(0,800)}
       if (lane==='proactive' && await this.deliverUrgent(settings,transport,signal)) return true;
       const next = this.nextOutbound(settings,lane);
       if (!next) return false;
-      // A feed summary is data, not an instruction to locate and upload a markdown image from disk.
-      const outbound=next.kind==='brief' ? {text:next.text,images:[]} : await this.outbound(next.text);
+      // Read-only output may quote an image reference. It must never become an attachment
+      // lookup/upload in this process or a markdown image handled by the SDK.
+      let text=next.text;
+      if (next.readOnly) for (const image of markdownImages(text).reverse())
+        text=text.slice(0,image.start)+'（只读答复未附图）'+text.slice(image.end);
+      const outbound=next.readOnly || next.kind==='brief' ? {text,images:[]} : await this.outbound(text);
       if (this.settings.feishu!==settings || this.transport!==transport || signal?.aborted) return false;
       // The source may have been withdrawn/replaced during attachment preparation. Observe the same fact again.
       if (lane==='proactive' && this.replyReady(settings,transport)) return false;
       const current=this.nextOutbound(settings,lane);
       if (!current || current.kind!==next.kind || current.factId!==next.factId
-        || current.text!==next.text || current.thread!==next.thread) return false;
-      return await this.sendClaimed(this.deliveryScope(settings,next.thread),next.kind,next.factId,outbound.text,outbound.images,transport,lane,signal);
+        || current.text!==next.text || current.thread!==next.thread || current.readOnly!==next.readOnly) return false;
+      return await this.sendClaimed(this.deliveryScope(settings,next.thread),next.kind,next.factId,outbound.text,outbound.images,
+        transport,lane,signal,next.readOnly ? 'plain' : undefined);
     } catch (error) {
       this.log('error',`delivery failed: ${(error as Error).message}`);
       return false;
@@ -754,10 +761,14 @@ ${report.summary.slice(0,800)}
     return !transport.busy.has('reply') && Boolean(this.nextOutbound(settings,'reply'));
   }
 
-  private nextOutbound(settings: FeishuSettings,lane:DeliveryLane): { text: string; kind: Exclude<DeliveryKind,'urgent'>; factId: string; thread?: string } | undefined {
+  private nextOutbound(settings: FeishuSettings,lane:DeliveryLane): { text: string; kind: Exclude<DeliveryKind,'urgent'>; factId: string;
+    thread?: string; readOnly?: boolean } | undefined {
     const { messageAt, messageRowid, notice, sentNotices } = settings.cursor;
     const { binding,account }=this.deliveryScope(settings);
-    const reply = this.db.prepare(`SELECT m.id,m.reply,s.thread
+    const reply = this.db.prepare(`SELECT m.id,m.reply,s.thread,
+      EXISTS(SELECT 1 FROM secretary_turn_members r WHERE r.owner_id=m.owner_id AND r.message_id=m.id
+        AND r.operation_id='secretary-readonly:' || m.id AND r.origin='owner' AND m.origin='owner'
+        AND r.position=0 AND r.member_count=1) AS readonly
       FROM secretary_messages m LEFT JOIN pika_message_sources s ON s.owner_id=m.owner_id AND s.message_id=m.id
       WHERE m.owner_id=? AND m.answered_at IS NOT NULL AND m.origin=?
       AND ((m.answered_at>? OR (m.answered_at=? AND m.rowid>?)) AND
@@ -770,7 +781,7 @@ ${report.summary.slice(0,800)}
         AND a.kind='reply' AND a.fact_id=m.id)
       ORDER BY m.answered_at,m.rowid LIMIT 1`).get(this.ownerId,lane==='reply' ? 'owner' : 'department',messageAt,messageAt,messageRowid,
       settings.boundAt,binding,binding,account);
-    if (reply) return { text:String(reply.reply ?? '').trim(),kind:'reply',factId:String(reply.id),
+    if (reply) return { text:String(reply.reply ?? '').trim(),kind:'reply',factId:String(reply.id),readOnly:reply.readonly===1,
       ...(typeof reply.thread==='string' ? { thread:reply.thread } : {}) };
     if (lane==='reply') return;
     const {policy}=secretarySchedule(this.db,this.ownerId);
@@ -823,7 +834,7 @@ async function registerFeishu(input: { onQRCode: (url: string, expiresInSeconds:
 type ResourceDescriptor = { type: string; fileKey: string };
 type DownloadChannel = { downloadResource(messageId: string, fileKey: string, type: 'image' | 'file'): Promise<Buffer> };
 // The channel uploads the buffer through im/v1/images first and then posts a message with the returned image_key.
-type SendChannel = DownloadChannel & { send(to: string, input: { image: { source: Buffer | string } },
+type SendChannel = DownloadChannel & { send(to: string, input: { image: { source: Buffer | string } } | { text: string },
   options?: { replyTo: string }): Promise<unknown> };
 
 /**
@@ -902,11 +913,18 @@ export async function connectFeishu(credentials: FeishuCredentials, receive: (me
     }
   };
   return {
-    send: async (text, images = [], threadId, signal) => {
+    send: async (text, images = [], threadId, signal, textMode) => {
       signal?.throwIfAborted();
       const thread = threadId ?? await lark.openDM(credentials.ownerOpenId);
-      const channel = images.length ? lark._getChannel() as unknown as SendChannel | null : null;
+      const channel = images.length || textMode==='plain' ? lark._getChannel() as unknown as SendChannel | null : null;
       const target = channel ? lark.decodeThreadId(thread) : undefined;
+      if (textMode==='plain') {
+        if (!channel || !target) throw new Error('飞书连接还没有准备好');
+        await pace(signal);
+        signal?.throwIfAborted();
+        await channel.send(target.chatId,{text},target.rootId ? {replyTo:target.rootId} : undefined);
+        return;
+      }
       await sendFeishuMessage({
         post: async markdown => {
           await pace(signal);

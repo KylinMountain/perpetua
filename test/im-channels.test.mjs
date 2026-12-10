@@ -879,6 +879,39 @@ test('an aborted text send cannot go on to post its attachments or image failure
   assert.deepEqual(images,[]);
 });
 
+test('Feishu submits a persisted read-only reply as text without resolving an attachment reference',async()=>{
+  const t=await setup(),sent=[];
+  let imageBaseReads=0;
+  const channels=t.make({imageBase:()=>{imageBaseReads++;return t.folder;},connectFeishu:async()=>({
+    stop:async()=>{},
+    send:async(text,images,thread,_signal,textMode)=>{sent.push({text,images,thread,textMode});},
+  })});
+  try {
+    await writeFile(t.path,JSON.stringify({feishu:{appId:'fixture',appSecret:'fake',domain:'feishu',ownerOpenId:'ou_owner',
+      boundAt:1_000,cursor:{messageAt:0,messageRowid:0,notice:0,sentNotices:[]}}}));
+    await writeFile(join(t.folder,'sample.png'),png);
+    const settings=JSON.parse(await readFile(t.path,'utf8')).feishu;
+    const source={channel:'feishu',account:settings.ownerOpenId,
+      binding:createHash('sha256').update(JSON.stringify([settings.domain,settings.appId,settings.ownerOpenId,settings.boundAt])).digest('hex'),
+      thread:'lark:oc_fixture:om_original',eventId:'read-only-display'};
+    const reply='只答复，不执行。\n\n![合成样图](sample.png)';
+    const fact=t.message('feishu-read-only-display','owner','answered',1_200,reply,source);
+    t.storage.db.prepare('INSERT INTO secretary_turn_members VALUES (?,?,?,0,1,?,?)')
+      .run('owner',fact,'secretary-readonly:'+fact,JSON.stringify(source),'owner');
+    await channels.start();
+    assert.equal(await channels.deliverNext('reply'),true);
+    assert.equal(imageBaseReads,0,'read-only mode is checked before any image source is resolved');
+    assert.deepEqual(sent,[{text:'只答复，不执行。\n\n（只读答复未附图）',images:[],thread:source.thread,textMode:'plain'}]);
+    assert.equal(await channels.deliverNext('reply'),false,'typed plain-text reply is still claimed once');
+
+    // Neither a mention of read-only nor the prompt label can decide transport mode.
+    t.message('feishu-ordinary-display','owner','answered',1_201,reply,{...source,eventId:'ordinary-display'});
+    assert.equal(await channels.deliverNext('reply'),true);
+    assert.equal(imageBaseReads,1);
+    assert.deepEqual(sent[1],{text:'只答复，不执行。',images:[{name:'合成样图',mime:'image/png',data:png}],thread:source.thread,textMode:undefined});
+  } finally {await channels.stop();t.storage.close();await rm(t.folder,{recursive:true,force:true});}
+});
+
 test('a replacement Feishu connection can reply before the old SDK settles, and its own capacity stays fenced', async()=>{
   const t=await setup(), attempts=[];
   let connectionNumber=0,finishOld,finishNew;

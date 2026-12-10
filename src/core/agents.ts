@@ -68,10 +68,24 @@ export function desktopModelEntries(patch: string) {
   return [providers, known ? model : undefined].filter(Boolean).map(entry => entry!.trimEnd() + '\n').join('');
 }
 
-export function dshPatch(home = process.env.DSH_HOME || join(homedir(), '.dsh')) {
+function dshDesktopEntries(home = process.env.DSH_HOME || join(homedir(), '.dsh')) {
   let desktop = '';
   try { desktop = readFileSync(join(home, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8'); } catch { /* no desktop app */ }
-  return dshCredentialsPatch + desktopModelEntries(desktop);
+  return desktopModelEntries(desktop);
+}
+
+export function dshPatch(home?:string) { return dshCredentialsPatch + dshDesktopEntries(home); }
+
+/** Optional fallback must never silently switch accounts or select headless's
+ * built-in paid default when the Desktop account/model cannot be mapped. */
+export function dshReadOnlyReplyPatch(home?:string):string|undefined {
+  const copied=dshDesktopEntries(home);
+  const entry=copied.split(/^(?=- )/m).find(item=>/^- id:\s*["']?agent-default-model(?:["']|[\r\n])/m.test(item));
+  if (!entry) return;
+  const provider=[...entry.matchAll(/^ +provider:[ \t]+["']?([\w.-]+)["']?[ \t]*$/gm)];
+  const model=[...entry.matchAll(/^ +model:[ \t]+["']?([\w./:@+~-]+)["']?[ \t]*$/gm)];
+  if (provider.length!==1 || model.length!==1) return;
+  return dshCredentialsPatch+copied;
 }
 
 // Nobody answers approval prompts in an unattended run, so requests outside the working directory sandbox

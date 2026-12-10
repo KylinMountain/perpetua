@@ -298,3 +298,53 @@ test('a moved operations directory gets a distinct DSH title without moving olde
   await runAgentSession({...req,turn:{...req.turn,sessionId:'new-content-session'}});
   assert.deepEqual(names,[],'resuming a session never renames the workspace');
 });
+
+test('the live read-only secretary runner uses a fresh headless DSH call and does not grant application tools',async t=>{
+  const {root,cwd}=await fixture(t,'readonly-secretary');
+  const bin=await fakeCli(root,
+    "const args=process.argv.slice(2);const patch=await import('node:fs').then(fs=>fs.readFileSync(args[args.indexOf('--patch')+1],'utf8'));" +
+    "writeFileSync(join(process.cwd(),'captured.patch'),patch);" +
+    "if (prompt==='Unexpected tools.') console.log(JSON.stringify({type:'tool_call',name:'unexpected'}));" +
+    "console.log(JSON.stringify({type:'final',sessionId:'separate-readonly',reason:{kind:'completed'},text:'只读答复。'}));");
+  let desktopCalls=0;
+  const previous=process.env.DSH_HOME;
+  const profiles=join(root,'private-dsh','profiles','desktop');
+  process.env.DSH_HOME=join(root,'private-dsh');
+  t.after(()=>{if(previous===undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME=previous;});
+  await mkdir(profiles,{recursive:true});
+  const providerSettings=join(profiles,'cordis.patch.yml');
+  const config=provider=>`- id: llm-pi-ai
+  config:
+    providers:
+      fixture-gateway:
+        api: openai-completions
+        baseURL: http://127.0.0.1:4000/v1
+- id: agent-default-model
+  config:
+    provider: ${provider}
+    model: fixture-model
+`;
+  const req={agent:{kind:'dsh',bin},mode:'secretary-readonly',cwd,prompt:'Only explain the known state.',
+    // Even if the caller supplies a Desktop connector without an opt-out, mode itself fences it.
+    connectDesktop:async()=>{desktopCalls++;throw new Error('this runtime must not touch Desktop');}};
+  await assert.rejects(runAgentSession(req),/没有调用别的模型/);
+  await writeFile(providerSettings,config('deepseek-account'));
+  await assert.rejects(runAgentSession(req),/没有调用别的模型/);
+  await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
+  await writeFile(providerSettings,config('fixture-gateway'));
+  const out=await runAgentSession(req);
+  assert.equal(out.text,'只读答复。');
+  assert.equal(desktopCalls,0);
+  const invocation=JSON.parse(await readFile(join(cwd,'invocation.json'),'utf8'));
+  assert.equal(invocation.args[invocation.args.indexOf('--profile')+1],'headless');
+  assert.equal(invocation.args[invocation.args.indexOf('--permission-mode')+1],'read-only');
+  assert.equal(invocation.args[invocation.args.indexOf('--approval-policy')+1],'never');
+  assert.equal(invocation.args.includes('--session-id'),false);
+  const patch=await readFile(join(cwd,'captured.patch'),'utf8');
+  assert.match(patch,/provider: fixture-gateway/);
+  assert.match(patch,/model: fixture-model/);
+  for (const plugin of ['tool-bash','tool-fs','tool-jobs','tool-web','mcp-resources','tool-subagent'])
+    assert.match(patch,new RegExp('^- id: '+plugin+'\n  disabled: true$','m'));
+  await assert.rejects(runAgentSession({...req,turn:{sessionId:'original-writable-session'}}),/fresh DSH session/);
+  await assert.rejects(runAgentSession({...req,prompt:'Unexpected tools.'}),/意外工具事件/);
+});

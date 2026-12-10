@@ -3,13 +3,13 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { dshHeadlessArgs, dshPatch, type Agent, type AgentKind } from './agents.js';
+import { dshHeadlessArgs, dshPatch, dshReadOnlyReplyPatch, type Agent, type AgentKind } from './agents.js';
 import { connectDshDesktop, unsupportedDshWorktreeGrouping, type DshDesktop, type DshWorktree, type DshTurnCheckpoint, type PromptImage } from './dsh-desktop.js';
 import { groupCodexThread } from './codex-project.js';
 import type { RecordUsage } from './resource-budget.js';
 import type { SessionCapabilities } from './workspace-registry.js';
 
-export type AgentSessionMode = 'engineering' | 'writer' | 'topics' | 'review' | 'research' | 'secretary';
+export type AgentSessionMode = 'engineering' | 'writer' | 'topics' | 'review' | 'research' | 'secretary' | 'secretary-readonly';
 export type NativeSessionReceipt = { backend:AgentKind; cwd:string; nativeSessionId:string|null;
   nativeWorkspaceId?:string|null; capabilities:SessionCapabilities; openTarget?:string|null };
 export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDesktop?:boolean;
@@ -17,6 +17,8 @@ export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDeskt
   workspaceTitle?:string; disambiguateWorkspaceTitle?:boolean; title?:string;
   /** Project directory used to group a native session independently of its execution cwd. */
   projectDirectory?:string;
+  /** Bind a non-persistent read-only answer to the selected Desktop model/provider snapshot. */
+  dshReplyProfileDigest?:string;
   nativeDshWorktree?: { base:string; expectedPath?:string; desktop?:DshDesktop; record(worktree:DshWorktree):Promise<void> };
   onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void; onDshTurn?(checkpoint:DshTurnCheckpoint):void };
 export type AgentSessionReply = { text:string; sessionId:string|null; receipt:NativeSessionReceipt };
@@ -45,6 +47,13 @@ const validId = (value:unknown):value is string => typeof value==='string' && /^
 // pass, and execFile then failed the whole turn with a bare "stdout maxBuffer length exceeded" (PP-00011).
 const defaultOutputBytes = 64 * 1024 * 1024;
 const closeAfterAbortGraceMs = 2_000;
+// The DSH headless read-only phase must not inherit execution, network tools,
+// jobs, skills, MCP or subagents from the normal secretary profile.
+const secretaryReadOnlyDshPatch = [
+  'tool-bash','tool-pwsh','tool-jobs','tool-fs','tool-fs-search','tool-skill','tool-subagent-control',
+  'tool-subagent-list-agents','tool-subagent','tool-subagent-fork','tool-workflow','tool-todo','tool-goal',
+  'tool-web','mcp-resources','session-title-llm','tool-working-directory','plan-mode',
+].map(id=>`- id: ${id}\n  disabled: true\n`).join('');
 const humanBytes = (bytes:number) => bytes >= 1024*1024 ? Math.round(bytes/1024/1024)+'MB' : Math.round(bytes/1024)+'KB';
 
 /** execFile keeps no partial result when stdout passes its buffer; name the bound and the next step instead. */
@@ -60,6 +69,7 @@ export function nativeSessionCapabilities(nativeSessionId:string|null, desktopGr
 
 /** Modes preserve the existing tool restrictions; persistence does not grant more tools. */
 export function agentSessionArguments(kind:'claude'|'codex',mode:AgentSessionMode,sessionId:string|null):string[] {
+  if (mode==='secretary-readonly') throw new Error('Secretary read-only continuation only supports the selected DSH runtime');
   if (sessionId && !validId(sessionId)) throw new Error('Invalid native session ID');
   if (mode==='review' && sessionId) throw new Error('Independent review cannot resume an author or previous review session');
   const resume=sessionId ? ['--resume',sessionId] : [];
@@ -123,6 +133,8 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
   const requested=turn?.sessionId ?? null;
   if (requested && !validId(requested)) throw new Error('Invalid native session ID');
   if (mode==='review' && requested) throw new Error('Independent review requires a fresh session');
+  if (mode==='secretary-readonly' && (agent.kind!=='dsh' || requested || turn?.nativeDshWorktree))
+    throw new Error('Secretary read-only continuation requires a fresh DSH session');
   const timeout=request.timeoutMs ?? (mode==='engineering' || mode==='writer' ? 60*60_000 : 10*60_000);
   let receipt:NativeSessionReceipt={backend:agent.kind,cwd,nativeSessionId:null,capabilities:nativeSessionCapabilities(null)};
   let reportedReceipt:string|undefined;
@@ -140,7 +152,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
   // holds. An independent review runs there too, so the Owner can watch it: it always gets a new session (a review
   // never resumes one). The app cannot be held to read-only, so the caller checks that the review changed nothing in
   // the project folder.
-  if (agent.kind==='dsh' && turn?.allowDesktop!==false) {
+  if (agent.kind==='dsh' && mode!=='secretary-readonly' && turn?.allowDesktop!==false) {
     const managed=turn?.nativeDshWorktree;
     const desktop=managed?.desktop ?? await (request.connectDesktop ?? (()=>connectDshDesktop({totalMs:timeout})))().catch(()=>undefined);
     if (managed?.expectedPath && !requested) {
@@ -228,9 +240,12 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     if (agent.kind==='dsh') {
       scratch=await mkdtemp(join(tmpdir(),'perpetua-session-'));
       const patch=join(scratch,'dsh-credentials.patch.yml');
-      await writeFile(patch,dshPatch(),{mode:0o600});
+      const profile=mode==='secretary-readonly' ? dshReadOnlyReplyPatch() : dshPatch();
+      if (profile === undefined || (mode==='secretary-readonly' && turn?.dshReplyProfileDigest &&
+        turn.dshReplyProfileDigest!==createHash('sha256').update(profile).digest('hex'))) throw markProcessExited(new Error('DSH 当前桌面模型或账户无法原样用于只读回复；没有调用别的模型'));
+      await writeFile(patch,profile+(mode==='secretary-readonly' ? secretaryReadOnlyDshPatch : ''),{mode:0o600});
       // An independent review runs in the project folder beside the draft, so it may read but never write.
-      args=dshHeadlessArgs(patch,requested ?? undefined,mode==='review' ? 'read-only' : 'workspace-write');
+      args=dshHeadlessArgs(patch,requested ?? undefined,mode==='review' || mode==='secretary-readonly' ? 'read-only' : 'workspace-write');
     } else args=agentSessionArguments(agent.kind,mode,requested);
     signal?.throwIfAborted();
     const stdout=await new Promise<string>((resolve,reject)=>{
@@ -276,6 +291,9 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       child.stdin?.on('error',()=>{});
       child.stdin?.end(prompt);
     });
+    if (mode==='secretary-readonly' && frames(stdout).some(frame=>
+      ['tool_call','tool_result','tool_use','tool-call','tool-result'].includes(String(frame.type))))
+      throw markProcessExited(new Error('DSH 只读回复出现了意外工具事件，没有采用这条答复'));
     const parsed=parseAgentSession(agent.kind,stdout);
     const sid=parsed.nativeSessionId ?? requested;
     report(sid,parsed.nativeWorkspaceId,false);
