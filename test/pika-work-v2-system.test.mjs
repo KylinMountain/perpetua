@@ -121,6 +121,20 @@ function engineering(projectId, label) {
     session: { mode: 'new', tool: 'claude' }, operationId: 'work-v2-test-' + label.toLowerCase() };
 }
 
+async function requestOwnerReview(s, title) {
+  const d = await s.until('the completed manuscript is handed to the Owner',async()=>{
+    const {drafts}=await s.request('/v1/operations');
+    const draft=title?drafts.find(item=>item.detail===title || item.title===title):drafts[0];
+    if (!draft) return;
+    const life=await s.request('/v1/operations/drafts/'+draft.directiveId+'/lifecycle');
+    return life.job?.reason==='owner_draft_ready' && !life.review && draft;
+  });
+  assert.equal(d.status,'in_review');
+  const result=await s.request('/v1/operations/review',{draftId:d.directiveId,operationId:'qa-independent-'+d.directiveId});
+  assert.equal(result.status,'queued');
+  return d;
+}
+
 test('Pika v2 Web: explicit ticket status is read-only while the secretary and local worker are both busy', { timeout: 30_000 }, async t => {
   const s = await system(t);
   const projectId = 'qa-status';
@@ -214,6 +228,7 @@ test('Pika v2 Web: Lab and Content status reflect the board and leave the real p
   });
   assert.match(JSON.stringify(research), /Pika QA 研究结论/);
   await s.request('/v1/secretary/messages', { messageId: 'qa-ops-request', text: '把这次亲身经验整理成一篇文章，只用我给的文字。' });
+  await requestOwnerReview(s);
   const draft = await s.until('Content has written and independently reviewed the Markdown', async () => {
     const { drafts } = await s.request('/v1/operations');
     const d = drafts[0];
@@ -356,6 +371,7 @@ test('Pika v2 Workbench: a committed Lab ticket crosses to a unique independentl
   const text = '把实验室这份报告写成公众号：' + labTicket.key;
   const message = { messageId:'qa-ops-from-lab', text };
   await s.request(messages,message);
+  await requestOwnerReview(s);
   const draft = await s.until('the same report entered a fully reviewed manuscript', async () => {
     const d = (await s.request('/v1/operations')).drafts[0];
     if (!d) return;
@@ -392,6 +408,7 @@ test('Pika v2 Workbench: selecting DSH leaves a written draft waiting when the r
   await s.request('/v1/agents/assignments',{ role:'operations.reviewer',agent:'dsh' });
   await s.request('/v1/secretary/messages', { messageId:'qa-unscoped-review',
     text:'把这次亲身经验整理成一篇文章，只用我给的文字。' });
+  await requestOwnerReview(s);
   const waiting = await s.until('review waits without invoking an unsuitable tool',async () => {
     const [draft] = (await s.request('/v1/operations')).drafts;
     if (!draft) return;
@@ -403,7 +420,7 @@ test('Pika v2 Workbench: selecting DSH leaves a written draft waiting when the r
   assert.match(waiting.job.reason,/本次没有调用模型、没有改稿或上传/);
   assert.equal(waiting.review.agent,'dsh');
   assert.equal(waiting.review.finishedAt,null);
-  assert.equal(waiting.publication,null);
+  assert.equal(waiting.publication?.publicArticle,null);
   assert.deepEqual(await s.trace(),['secretary:write-request','write:completed']);
 });
 
@@ -415,6 +432,7 @@ test('Pika v2 daemon: a held review does not block a different editorial project
     await s.request('/v1/agents/assignments',{role,agent:'claude'});
   const send=(part)=>s.request('/v1/secretary/messages',{messageId:'editorial-fixture-'+part,text:'记录实际体验 '+part});
   await send('QA-A');
+  await requestOwnerReview(s,'QA-A');
   await s.until('native fixture starts review A',async()=> (await s.trace()).includes('review:QA-A:start'));
   await send('QA-C');
   await s.until('same-root C is durably queued',async()=> (await s.request('/v1/operations')).drafts.length===2);
@@ -424,6 +442,8 @@ test('Pika v2 daemon: a held review does not block a different editorial project
   assert.equal(held.includes('review:QA-A:completed'),false);
   assert.equal(held.includes('write:QA-C:completed'),false);
   await s.gate('review-QA-A');
+  await requestOwnerReview(s,'QA-B');
+  await requestOwnerReview(s,'QA-C');
   await s.until('same project C proceeds only after A releases',async()=> {
     const trace=await s.trace();
     return trace.includes('review:QA-C:completed')&&trace.includes('review:QA-B:completed');
@@ -444,12 +464,13 @@ for (const {options,reason} of [
   for (const role of ['secretary','operations.writer','operations.reviewer'])
     await s.request('/v1/agents/assignments',{role,agent:'claude'});
   await s.request('/v1/secretary/messages',{messageId:'review-auth-negative',text:'把这次亲身经验整理成一篇文章。'});
+  await requestOwnerReview(s);
   const view=await s.until(reason,async()=>{
     const data=await s.request('/v1/operations');
     return data.contentReviews.some(r=>r.state==='waiting'&&r.result?.reason===reason)&&data;
   });
   assert.equal(view.calls.filter(call=>call.role==='operations.reviewer').length,0);
-  assert.equal(view.publications.length,0);
+  assert.ok(view.publications.every(item=>item.state==='held'));
   assert.ok((await s.trace()).includes('write:completed'));
   assert.equal((await s.trace()).includes('review:completed'),false);
 });

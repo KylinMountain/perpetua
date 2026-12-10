@@ -57,6 +57,8 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
   if (stage === 'write' && jobReason === 'writer_recovery_queued') return issueView('todo', '未交稿，已安排一次恢复');
   if (stage === 'write' && jobState === 'blocked' && jobReason === 'writer_ended_without_verified_package')
     return issueView('blocked', '写稿已结束，未交付完整稿件；保留已有文件，可在原稿单重试');
+  if (jobReason === 'writer_handoff')
+    return issueView('in_review', revising ? '改好了，等你看稿' : '写好了，等你看稿');
   if (facts.turnRunning) return {
     ...issueView('in_progress', (stage === 'review' && !revising ? '审稿' : revising ? '改稿' : '写稿') + ' · DSH 还在跑'),
     turnRunning: true,
@@ -88,6 +90,8 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
   }
   if (publication === 'failed') return issueView('blocked', publicationDetail === 'upload_outcome_unknown'
     ? '草稿箱上传结果待核对，不会重推' : '上传失败');
+  if (jobReason === 'owner_draft_ready' && (!publication || publication === 'waiting'))
+    return issueView('in_review', revising ? '改好了，等你看稿' : '写好了，等你看稿');
   if (publication === 'waiting') return issueView('in_review', revising ? '改完了，等你定' : '审完了，等你定');
   if (publication === 'held' && publicationDetail === 'upload_reconciled_not_applied') return issueView('in_review', '已核对未写入，未安排重推');
   if (publication === 'held') return publicationDetail === ownerHoldDetail ? issueView('backlog', '先放着')

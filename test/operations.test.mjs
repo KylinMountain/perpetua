@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, truncate, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -103,18 +103,113 @@ async function setup(t, options = {}) {
   return { root, storage, storagePath, kernel, operations, clock, prompts, writes, reviews, config, choose, command };
 }
 
-test('Work point-read keeps a draft in Todo when its reviewer has not started', async t => {
+// Review-focused fixtures explicitly ask for a first review once the writer hands it to the Owner.
+async function setupWithOwnerReview(t, options) {
+  const run = await setup(t, options);
+  const operations = run.operations;
+  const tick = operations.writeChosenDrafts.bind(operations);
+  const requested = new Set();
+  operations.writeChosenDrafts = async (...args) => {
+    const changed = await tick(...args);
+    if (args[1]?.separateRecoveryAndReview) return changed;
+    const ready = operations.overview().jobs.find(j=>j.reason==='owner_draft_ready' && j.state==='complete'
+      && !requested.has(j.draftId) && j.revision===0);
+    if (!ready) return changed;
+    const result = await operations.requestReview({ draftId: ready.draftId });
+    if (result.status!=='queued') return changed;
+    requested.add(ready.draftId);
+    return await tick(...args) || changed;
+  };
+  return run;
+}
+
+test('verified writer hands the draft to the Owner without invoking independent review', async t => {
   const run = await setup(t, { reviewer: null });
-  const draft = run.operations.startDraftFromLinks({ projectId: 'wechat', operationId: 'queued-review-fixture',
-    urls: ['https://example.test/article'], title: 'A pending independent review' });
+  const draft = run.operations.startDraftFromLinks({ projectId: 'wechat', operationId: 'owner-ready-fixture',
+    urls: ['https://example.test/article'], title: 'A first draft' });
   assert.equal(draft.status, 'accepted');
   assert.ok(draft.ticketKey);
-  await run.operations.writeChosenDrafts();
+  assert.equal(await run.operations.writeChosenDrafts(),true);
   const state = run.operations.draftLifecycle(draft.draftId);
-  assert.deepEqual([state.job.stage, state.job.state], ['review', 'waiting']);
+  assert.deepEqual([state.job.stage, state.job.state, state.job.reason], ['review', 'complete','owner_draft_ready']);
   const status = run.operations.draftStatus(draft.draftId);
-  assert.deepEqual([status.status, status.statusNote], ['todo', '等可用审稿工具']);
-  assert.equal(run.reviews.length, 0);
+  assert.deepEqual([status.status, status.statusNote], ['in_review', '写好了，等你看稿']);
+  assert.equal(state.review,null);
+  assert.equal(run.reviews.length,0);
+  assert.equal(await run.operations.writeChosenDrafts(),false);
+  assert.equal(run.kernel.departmentReports('owner',0).filter(r=>r.factKey.startsWith('wechat-ready-')).length,1);
+  assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/写好了/);
+});
+
+test('Owner can approve the shown version for draft-box upload without independent review; edits fence approval', async t => {
+  for (const changed of [false,true]) await t.test(changed ? 'changed source' : 'unchanged version', async t => {
+    const uploads=[];
+    const run=await setup(t,{ reviewer:null,runPublish:async (...args)=>{ uploads.push(args); return {mediaId:'draft-only',images:0}; },
+      runWriter:async (_agent,directory)=>{
+        await writeFile(join(directory,'final.md'),'# 已写好的正文');
+        await writeFile(join(directory,'final.wx.html'),'<h1>已写好的正文</h1>');
+        return '{"title":"已写好的正文"}';
+      } });
+    const {operations,kernel}=run;
+    run.storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','fixture','Fixture','',1)").run();
+    assert.equal(operations.setPublishHost('wechat','fixture',fixturePublishAccount),'ok');
+    const draft=operations.startDraftFromLinks({ projectId:'wechat',operationId:'writer-direct-approval',
+      urls:['https://example.test/article'],title:'Direct approval' });
+    await operations.writeChosenDrafts();
+    const report=kernel.departmentReports('owner',0).find(r=>r.factKey.startsWith('wechat-ready-'));
+    assert.ok(report?.decision?.options.some(o=>o.id==='publish'));
+    assert.equal(await operations.publishApproved(),false);
+    assert.equal(run.choose(report.reportId,'publish').verdict,'allow');
+    if (changed) await appendFile(join(operations.draftLifecycle(draft.draftId).draft.directory,'sources','source.md'),' changed');
+    assert.equal(await operations.publishApproved(),true);
+    assert.equal(uploads.length,changed?0:1);
+    assert.equal(operations.draftLifecycle(draft.draftId).review,null);
+    assert.equal(run.reviews.length,0);
+    assert.equal(operations.draftLifecycle(draft.draftId).publication.publicArticle,null);
+  });
+});
+
+test('the Owner may explicitly ask for optional review from the handoff', async t => {
+  const run = await setup(t);
+  const draft = run.operations.startDraftFromLinks({ projectId:'wechat', operationId:'explicit-review-from-ready',
+    urls:['https://example.test/article'], title:'Review by choice' });
+  await run.operations.writeChosenDrafts();
+  const offer = run.kernel.departmentReports('owner',0).find(r=>r.factKey.startsWith('wechat-ready-'));
+  assert.equal(run.reviews.length,0);
+  assert.equal(run.choose(offer.reportId,'review').verdict,'allow');
+  assert.equal(await run.operations.publishApproved(),true);
+  assert.equal(run.operations.draftLifecycle(draft.draftId).review.state,'prepared');
+  await run.operations.writeChosenDrafts();
+  assert.equal(run.reviews.length,1);
+  assert.equal(run.operations.draftLifecycle(draft.draftId).review.state,'passed');
+  assert.equal(await run.operations.publishApproved(),false);
+});
+
+test('startup recovers a finished draft parked in an unrequested automatic review without repeating the writer', async t => {
+  for (const preflight of [false,true]) await t.test(preflight ? 'old DSH preflight wait' : 'old pending job',async t=>{
+    const run=await setup(t);
+    const draft=run.operations.startDraftFromLinks({ projectId:'wechat',operationId:'old-automatic-review-wait',
+      urls:['https://example.test/article'], title:'Already written' });
+    assert.equal(await run.operations.writeChosenDrafts(undefined,{separateRecoveryAndReview:true}),true);
+    const db=run.storage.db;
+    if (preflight) {
+      assert.equal((await run.operations.requestReview({draftId:draft.draftId})).status,'queued');
+      db.prepare("UPDATE content_reviews SET state='waiting',request_digest=NULL,result_json=? WHERE draft_id=?")
+        .run(JSON.stringify({reason:'review_backend_scope_unavailable',backend:'dsh'}),draft.draftId);
+      db.prepare("UPDATE operations_draft_jobs SET state='waiting',reason='old review capability reason' WHERE draft_id=?").run(draft.draftId);
+    } else {
+      db.prepare("UPDATE operations_draft_jobs SET reason=NULL WHERE draft_id=?").run(draft.draftId);
+    }
+    const reopened=new Operations(db,run.kernel,'owner',run.config);
+    assert.equal(await reopened.writeChosenDrafts(),true);
+    assert.equal(run.writes.length,1);
+    assert.equal(run.reviews.length,0);
+    assert.equal(reopened.draftStatus(draft.draftId).status,'in_review');
+    assert.equal(reopened.draftLifecycle(draft.draftId).review,null);
+    assert.equal(await reopened.writeChosenDrafts(),false);
+    assert.equal(run.kernel.departmentReports('owner',0).filter(r=>r.factKey.startsWith('wechat-ready-')).length,1);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM content_reviews WHERE draft_id=?').get(draft.draftId).n,preflight?1:0);
+  });
 });
 
 test('reading signals are pushed idempotently and grouped by the Owner local day', async t => {
@@ -184,7 +279,7 @@ test('daily topics keep their window while old used materials lead to the existi
 });
 
 test('an original owner brief without a link goes through writing and independent review', async t => {
-  const run=await setup(t,{sources:false});
+  const run=await setupWithOwnerReview(t,{sources:false});
   assert.equal(run.command('ActivateCharter',{purpose:'Write a firsthand article',reportIntervalMs:60_000}).verdict,'allow');
   const note='我实际用 Perpetua 派过工单。我想写工单如何让我少盯任务。';
   const draft=run.operations.startDraftFromLinks({projectId:'wechat',operationId:'original-only',
@@ -323,7 +418,7 @@ test('draft upload and existing followup retain named channel ownership while le
 
 test('a deferred upload does not stop later hold and revise decisions', async t => {
   const uploads = [];
-  const { operations, storage, kernel, clock, choose } = await setup(t, {
+  const { operations, storage, kernel, clock, choose } = await setupWithOwnerReview(t, {
     runWriter: async (_agent, dir) => {
       await writeFile(join(dir, 'final.md'), '# Fixture');
       await writeFile(join(dir, 'final.wx.html'), '<p>Fixture</p>');
@@ -952,8 +1047,8 @@ test('choosing a topic starts one draft and reports the result to the secretary'
   const result = kernel.departmentReports('owner', 0).at(-1);
   assert.deepEqual([result.kind, result.urgency], ['decision', 'now']);
   assert.match(result.summary, /成稿标题/);
-  assert.match(result.summary, /审完了.*推不到草稿箱/);
-  assert.deepEqual(result.decision.options.map(option => option.id), ['revise', 'hold'], 'without a layout only a revision or holding is offered');
+  assert.match(result.summary, /写好了.*还不能推草稿箱/);
+  assert.deepEqual(result.decision.options.map(option => option.id), ['review', 'hold'], 'no upload option without layout');
   assert.equal(operations.overview().drafts[0].state, 'written');
 });
 
@@ -984,9 +1079,9 @@ test('a written draft asks the Owner before it is pushed to the draft box on the
   const publication = draft => operations.overview().publications.find(item => item.draftId === draft);
   const first = await write('topic-1');
   const firstDraft = operations.overview().drafts[0].directiveId;
-  assert.deepEqual([first.kind, first.decision.recommendedOptionId], ['decision', 'revise']);
-  assert.deepEqual(first.decision.options.map(option => option.id), ['publish', 'revise', 'hold']);
-  assert.match(first.summary, /审完了，审稿报告在文章页.*要按审稿意见改一版，还是直接推到公众号草稿箱/);
+  assert.deepEqual([first.kind, first.decision.recommendedOptionId], ['decision', 'hold']);
+  assert.deepEqual(first.decision.options.map(option => option.id), ['publish', 'review', 'hold']);
+  assert.match(first.summary, /写好了.*先看稿.*确认推到草稿箱/);
   assert.equal(first.decision.options[0].cost, '先在设置里绑定发布主机和公众号 AppID');
   assert.equal(await operations.publishApproved(), false, 'nothing runs before the Owner answers');
   assert.equal(choose(first.reportId, 'publish').verdict, 'allow');
@@ -1113,8 +1208,8 @@ test('a written draft whose layout references a missing image stays written and 
   assert.equal(await broken.operations.writeChosenDrafts(), true);
   const report = broken.kernel.departmentReports('owner', 0).at(-1);
   assert.equal(report.kind, 'decision');
-  assert.deepEqual(report.decision.options.map(option => option.id), ['revise', 'hold']);
-  assert.match(report.summary, /审完了.*排版文件或引用图片不存在/);
+  assert.deepEqual(report.decision.options.map(option => option.id), ['review', 'hold']);
+  assert.match(report.summary, /写好了.*还不能推草稿箱/);
   assert.equal(broken.storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n, 0);
   assert.equal(broken.operations.overview().drafts[0].state, 'written');
 });
@@ -1211,11 +1306,10 @@ test('a selected draft resumes across a disk restart and daily limits without re
   assert.equal(writes.length,1);
   assert.equal(reviews.length,0);
   const reviewWait = restored.overview().jobs[0];
-  assert.deepEqual([reviewWait.draftId,reviewWait.stage,reviewWait.state],[waiting.draftId,'review','waiting']);
-  clock.value = reviewWait.retryAt;
-  assert.equal(await restored.writeChosenDrafts(),true);
-  assert.equal(writes.length,1,'only the pending review resumes on the third day');
-  assert.equal(reviews.length,1);
+  assert.deepEqual([reviewWait.draftId,reviewWait.stage,reviewWait.state],[waiting.draftId,'review','complete']);
+  assert.equal(reviewWait.reason,'owner_draft_ready');
+  assert.equal(writes.length,1,'the final handoff does not repeat the writer');
+  assert.equal(reviews.length,0,'a restart is not an independent review request');
   assert.equal(restored.overview().jobs[0].state,'complete');
   assert.equal(await restored.writeChosenDrafts(),false);
 });
@@ -1242,10 +1336,11 @@ test('changed draft needs fresh approval and publication evidence feeds later to
   await operations.publishApproved();
   assert.equal(uploads.length,0);
   // The approval named the old version: the Owner is asked again about the new one, without a second review.
+  assert.equal(await operations.writeChosenDrafts(),true,'re-offer changed files locally');
   assert.equal(operations.overview().publications[0].phase,'awaiting_upload_approval');
-  assert.match(latest().summary,/稿件版本或发布主机已变化/);
+  assert.match(latest().summary,/写好了.*确认推到草稿箱/);
   assert.equal(await operations.writeChosenDrafts(),false);
-  assert.equal(storage.db.prepare('SELECT count(*) n FROM content_reviews').get().n,1);
+  assert.equal(storage.db.prepare('SELECT count(*) n FROM content_reviews').get().n,0);
   assert.equal(choose(latest().reportId,'publish').verdict,'allow');
   storage.db.exec(`CREATE TRIGGER fail_upload_report BEFORE INSERT ON department_reports
     WHEN json_extract(NEW.body,'$.kind')='result' BEGIN SELECT RAISE(ABORT,'report unavailable'); END`);
@@ -1474,7 +1569,7 @@ test('only a typed preflight refusal can resume automatically; a started writer 
 
 test('the writer may load its selected skill; reviewer only sees an inline evidence package', async t => {
   const reviewPrompts = [];
-  const run = await setup(t, { runReviewer: async (_agent, prompt) => { reviewPrompts.push(prompt); return reviewResult(reviewPackage(prompt)); } });
+  const run = await setupWithOwnerReview(t, { runReviewer: async (_agent, prompt) => { reviewPrompts.push(prompt); return reviewResult(reviewPackage(prompt)); } });
   const pinned = { 'operations.writer': 'tech-essay-writer', 'operations.reviewer': 'wechat-editorial-review' };
   run.config.skillFor = step => pinned[step];
   run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
@@ -1509,7 +1604,7 @@ test('a review receipt must report completion for the exact review and frozen ve
     ['short completed report', f => reviewResult(f,'第二段删一句套话。'), null],
   ]) await t.test(name,async t=>{
     let raw, reviews = 0;
-    const run = await setup(t, {
+    const run = await setupWithOwnerReview(t, {
       runReviewer:async (_agent,prompt) => { reviews++; return raw = reply(reviewPackage(prompt)); },
       runWriter:async (_agent,directory) => {
         await writeFile(join(directory,'final.md'),'受控正文'); await writeFile(join(directory,'final.wx.html'),'<p>受控正文</p>');
@@ -1523,7 +1618,7 @@ test('a review receipt must report completion for the exact review and frozen ve
     const report = run.kernel.departmentReports('owner',0).at(-1);
     if (reason) {
       assert.equal(state.jobs[0].state,'blocked');
-      assert.equal(state.publications.length,0);
+      assert.ok(state.publications.every(item=>item.state==='held'),'a failed requested review cannot reactivate an earlier upload choice');
       assert.equal(state.contentReviews[0].state,'unknown');
       assert.equal(state.contentReviews[0].result.reason,reason);
       assert.equal(state.contentReviews[0].result.raw,raw);
@@ -1546,7 +1641,7 @@ test('a review receipt must report completion for the exact review and frozen ve
 test('a retained native advisory message is still not a completed review after process restart', async t => {
   let calls = 0;
   const raw = '这次没有读到稿件，审稿未完成。'.repeat(8);
-  const run = await setup(t, {disk:true,workspaceRegistry:true,runReviewer:async()=>{ calls++; return raw; }});
+  const run = await setupWithOwnerReview(t, {disk:true,workspaceRegistry:true,runReviewer:async()=>{ calls++; return raw; }});
   assert.equal(run.command('ActivateCharter',{purpose:'Verify retained reviewer output',reportIntervalMs:60000}).verdict,'allow');
   assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
   const {draftId} = run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
@@ -1571,13 +1666,14 @@ test('a retained native advisory message is still not a completed review after p
   assert.equal(recovered.contentReviews.length,1);
   assert.equal(recovered.contentReviews[0].reviewId,review.reviewId);
   assert.equal(recovered.contentReviews[0].result.raw,raw);
-  assert.equal(recovered.publications.length,0);
+  assert.ok(recovered.publications.every(item=>item.state==='held'));
+  assert.equal(await restarted.publishApproved(),false);
   assert.equal(calls,1,'validating a retained native reply must not run the reviewer again');
 });
 
 test('historical unbound reports stay readable but cannot mint an upload decision', async t => {
   for (const recoveryReason of ['review_finalization','automatic_review_recovery']) await t.test(recoveryReason,async t=>{
-    const run = await setup(t, {runWriter:async (_agent,directory)=>{
+    const run = await setupWithOwnerReview(t, {runWriter:async (_agent,directory)=>{
       await writeFile(join(directory,'final.md'),'# 保存的旧稿');
       await writeFile(join(directory,'final.wx.html'),'<p>保存的旧稿</p>');
       return '{"title":"保存的旧稿"}';
@@ -1601,7 +1697,7 @@ test('historical unbound reports stay readable but cannot mint an upload decisio
   });
 });
 
-test('editing before the first complete review cannot skip that review or open an upload decision', async t => {
+test('a new revision is delivered to the Owner even without a completed review; review remains version-bound', async t => {
   for (const [secondCompletes,legacy] of [[false,false],[true,false],[false,true]]) await t.test(
     legacy ? 'unbound historic report does not authorize a new upload choice'
       : secondCompletes ? 'the first completion is on the revision' : 'the revision also has no report',async t=>{
@@ -1623,8 +1719,10 @@ test('editing before the first complete review cannot skip that review or open a
     });
     const {draftId} = run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.test/source']});
     assert.equal(await run.operations.writeChosenDrafts(),true);
+    assert.equal((await run.operations.requestReview({draftId})).status,'queued');
+    assert.equal(await run.operations.writeChosenDrafts(),true);
     assert.equal(run.operations.overview().jobs[0].state,'blocked');
-    assert.equal(run.operations.overview().publications.length,0);
+    assert.ok(run.operations.overview().publications.every(item=>item.state==='held'));
     if (legacy) {
       const old = run.operations.overview().contentReviews[0];
       run.storage.db.prepare("UPDATE content_reviews SET state='passed',result_json=? WHERE review_id=?")
@@ -1632,30 +1730,40 @@ test('editing before the first complete review cannot skip that review or open a
     }
     assert.equal(run.operations.reviseDraft({draftId,note:'把第一段写短'}),true,'explicit Owner edits are still allowed');
     assert.equal(await run.operations.writeChosenDrafts(),true);
+    assert.deepEqual([writes,received.length],[2,1],'revising does not request a review implicitly');
+    const ownerReady=run.kernel.departmentReports('owner',0).at(-1);
+    assert.match(ownerReady.summary,/改好了/);
+    assert.ok(ownerReady.decision.options.some(option=>option.id==='publish'));
+    assert.equal(run.operations.draftStatus(draftId).status,'in_review');
+    assert.equal((await run.operations.requestReview({draftId})).status,'queued');
+    assert.equal(await run.operations.writeChosenDrafts(),true);
     const view = run.operations.overview();
-    assert.deepEqual([writes,received.length],[2,2],'the revised draft still needs its first completed review');
+    assert.deepEqual([writes,received.length],[2,2]);
     assert.notEqual(received[1].packageDigest,received[0].packageDigest);
     assert.notEqual(received[1].reviewId,received[0].reviewId);
     assert.equal(view.jobs[0].revision,1);
     assert.equal(view.jobs[0].state,secondCompletes ? 'complete' : 'blocked');
-    assert.equal(view.publications.length,secondCompletes ? 1 : 0);
+    assert.equal(view.publications[0].state,secondCompletes ? 'waiting' : 'held');
+    assert.equal(await run.operations.publishApproved(),false,'neither reviewing nor revising authorizes upload');
     assert.equal(view.contentReviews.filter(review=>review.state==='passed').length,secondCompletes || legacy ? 1 : 0);
-    assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n,secondCompletes ? 1 : 0);
+    assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM draft_approvals a JOIN department_reports r ON r.owner_id=a.owner_id AND r.report_id=a.report_id WHERE r.superseded_at IS NULL').get().n,secondCompletes ? 1 : 0);
   });
 });
 
 test('a draft without saved sources is not sent to review or offered for upload', async t => {
-  const run = await setup(t, {sources:false});
+  const run = await setupWithOwnerReview(t, {sources:false});
   run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
   run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1');
   await run.operations.writeChosenDrafts();
-  assert.deepEqual([run.reviews.length,run.operations.overview().publications.length],[0,0]);
+  assert.equal(run.reviews.length,0);
+  assert.ok(run.operations.overview().publications.every(item=>item.state==='held'));
+  assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n,0);
   assert.equal(run.operations.overview().jobs[0].state,'blocked');
   assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/没有保存可核查的 sources/);
 });
 
 test('whitespace-only sources still count as missing evidence without inlining them', async t => {
-  const run = await setup(t, {runWriter:async (_agent,directory) => {
+  const run = await setupWithOwnerReview(t, {runWriter:async (_agent,directory) => {
     await mkdir(join(directory,'sources'),{recursive:true});
     await writeFile(join(directory,'sources','source.md'),'  \n\t\n');
     await writeFile(join(directory,'final.md'),'正文');
@@ -1673,7 +1781,7 @@ test('whitespace-only sources still count as missing evidence without inlining t
 test('the Owner decides after one review, and a revision he asks for comes back to him without a second review', async t => {
   let writeCalls = 0, reviewCalls = 0;
   const writerPrompts = [], published = [];
-  const run = await setup(t, {runWriter:async (_agent,directory,prompt) => {
+  const run = await setupWithOwnerReview(t, {runWriter:async (_agent,directory,prompt) => {
     writerPrompts.push(prompt);
     writeCalls++;
     await writeFile(join(directory,'final.md'),'正文版本 '+writeCalls);
@@ -1725,7 +1833,7 @@ test('the Owner decides after one review, and a revision he asks for comes back 
 
 test('a revision whose turn never landed is not reported as 改完了 after the department checks it stopped', async t => {
   let writeCalls = 0;
-  const run = await setup(t, { runWriter: async (_agent, directory) => {
+  const run = await setupWithOwnerReview(t, { runWriter: async (_agent, directory) => {
     writeCalls++;
     if (writeCalls === 1) {
       await writeFile(join(directory, 'final.md'), '版本一正文');
@@ -1755,7 +1863,7 @@ test('a revision whose turn never landed is not reported as 改完了 after the 
 
 test('a second revision that never landed is not reported as 改完了 either', async t => {
   let writeCalls = 0;
-  const run = await setup(t, { runWriter: async (_agent, directory) => {
+  const run = await setupWithOwnerReview(t, { runWriter: async (_agent, directory) => {
     writeCalls++;
     if (writeCalls === 3) throw new Error('the second revision turn ended without a receipt');
     await writeFile(join(directory, 'final.md'), '正文版本 ' + writeCalls);
@@ -1784,7 +1892,7 @@ test('a second revision that never landed is not reported as 改完了 either', 
 
 test('a revision that landed before its receipt was lost goes back to the Owner without a second review', async t => {
   let writeCalls = 0, reviewCalls = 0;
-  const run = await setup(t, { runWriter: async (_agent, directory) => {
+  const run = await setupWithOwnerReview(t, { runWriter: async (_agent, directory) => {
     writeCalls++;
     await writeFile(join(directory, 'final.md'), '正文版本 ' + writeCalls);
     await writeFile(join(directory, 'final.wx.html'), '<p>正文版本 ' + writeCalls + '</p>');
@@ -1915,7 +2023,7 @@ test('a committed direct draft survives a crash before the secretary receipt wit
 
 test('Lab to editorial requires a committed report and freezes it; retry keeps the same handoff and stale scope cannot proceed', async t => {
   const prompts = [], frozenSources = [];
-  const run = await setup(t, { runWriter: async (_agent, directory, prompt) => {
+  const run = await setupWithOwnerReview(t, { runWriter: async (_agent, directory, prompt) => {
     prompts.push(prompt);
     const name = prompt.match(/实验室研究工单：([^\n]+)/)?.[1];
     frozenSources.push(JSON.parse(await readFile(join(directory,'sources','lab-' + name + '.json'),'utf8')));
@@ -1965,6 +2073,9 @@ test('Lab to editorial requires a committed report and freezes it; retry keeps t
   assert.equal(frozenSources[0].body.summary,output.summary);
   assert.match(prompts[0], /交接时冻结/);
   assert.doesNotMatch(prompts[0], /read_research/);
+  assert.equal(restarted.draftLifecycle(result.draftId).review,null);
+  assert.equal((await restarted.requestReview({draftId:result.draftId})).status,'queued');
+  assert.equal(await restarted.writeChosenDrafts(),true);
   assert.equal(restarted.draftLifecycle(result.draftId).review.state,'passed');
 
   // This (test) owner revokes the research scope by parking it; the original snapshot is retained but cannot proceed.
@@ -2176,7 +2287,7 @@ test('a topic request waits while no agent is configured and runs by itself once
 test('the Owner can ask for a revision in his own words through the secretary', async t => {
   const writerPrompts = [];
   let reviewCalls = 0;
-  const run = await setup(t, {runWriter:async (_agent,directory,prompt) => {
+  const run = await setupWithOwnerReview(t, {runWriter:async (_agent,directory,prompt) => {
     writerPrompts.push(prompt);
     await writeFile(join(directory,'final.md'),'正文 '+writerPrompts.length);
     return '{"title":"受控稿件"}';
@@ -2227,7 +2338,7 @@ test('a draft already in the draft box can be revised, and the next push replace
   assert.equal(await run.operations.writeChosenDrafts(), true);
   assert.match(writerPrompts[1], /标题改成《一个 PR 一夜评审了五十多轮》/);
   assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary,
-    /《第 2 版标题》按你的意思改好了，没有再审稿.*要推到公众号草稿箱，还是再改一版/);
+    /《第 2 版标题》改好了.*确认推到草稿箱/);
   assert.equal(box().state, 'waiting', 'the new version comes back as an upload decision, not a permanent block');
 
   upload = { mediaId: 'box-1', images: 2, updated: true };
@@ -2242,7 +2353,7 @@ test('a draft already in the draft box can be revised, and the next push replace
 
   // A third round keeps working, and says so when the old draft is gone instead of claiming to have covered it.
   upload = { mediaId: 'box-2', images: 1, updated: false };
-  assert.equal(run.operations.reviseDraft({ draftId }), true);
+  assert.equal(run.operations.reviseDraft({ draftId, note:'按我提供的反馈更新这版。' }), true);
   assert.equal(await run.operations.writeChosenDrafts(), true);
   assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'publish').verdict, 'allow');
   assert.equal(await run.operations.publishApproved(), true);
@@ -2251,12 +2362,12 @@ test('a draft already in the draft box can be revised, and the next push replace
     /《第 3 版标题》第 3 版已推到公众号草稿箱（经 阿里云，上传 1 张图片，公众号未识别原草稿 ID，这次新建了一条）/);
   assert.deepEqual([box().mediaId, box().uploadedRevision, box().replacedRevision], ['box-2', 2, null]);
 
-  assert.equal(run.operations.reviseDraft({ draftId }), true);
+  assert.equal(run.operations.reviseDraft({ draftId, note:'按我提供的反馈更新这版。' }), true);
   assert.equal(await run.operations.writeChosenDrafts(), true);
   assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'hold').verdict, 'allow');
   assert.equal(await run.operations.publishApproved(), true);
   assert.deepEqual([box().state, box().mediaId, box().uploadedRevision], ['held', 'box-2', 2]);
-  assert.equal(run.operations.reviseDraft({ draftId }), true);
+  assert.equal(run.operations.reviseDraft({ draftId, note:'按我提供的反馈更新这版。' }), true);
   assert.equal(await run.operations.writeChosenDrafts(), true);
   upload = { mediaId: 'box-2', images: 1, updated: true };
   assert.equal(run.choose(run.kernel.departmentReports('owner', 0).at(-1).reportId, 'publish').verdict, 'allow');
@@ -2303,7 +2414,7 @@ test('a draft that already went out to readers, is uploading or is still being w
 test('the secretary gets the exact review quoted by the current draft decision after a revision', async t => {
   let revision = 0;
   const verdicts = [];
-  const run = await setup(t, { runWriter: async (_agent, directory) => {
+  const run = await setupWithOwnerReview(t, { runWriter: async (_agent, directory) => {
     await writeFile(join(directory, 'final.md'), '# 第 ' + ++revision + ' 版正文');
     return '{"title":"受控稿件"}';
   }, runReviewer: async (_agent, prompt) => {
@@ -2364,7 +2475,7 @@ test('the secretary gets the exact review quoted by the current draft decision a
 
 test('a revised draft whose hand-off to the Owner fails waits and retries without rewriting or reviewing it', async t => {
   let reviewCalls = 0;
-  const run = await setup(t, { runReviewer: async (_agent, prompt) => { reviewCalls++; return reviewResult(reviewPackage(prompt)); } });
+  const run = await setupWithOwnerReview(t, { runReviewer: async (_agent, prompt) => { reviewCalls++; return reviewResult(reviewPackage(prompt)); } });
   run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
@@ -2398,7 +2509,7 @@ test('a revised draft whose hand-off to the Owner fails waits and retries withou
 
 test('a long review report is kept whole while the Owner summary stays short', async t => {
   const report = '## 审稿报告\n\n' + '需要收紧。'.repeat(20_000);
-  const run = await setup(t, { runReviewer: async (_agent, prompt) => reviewResult(reviewPackage(prompt),report) });
+  const run = await setupWithOwnerReview(t, { runReviewer: async (_agent, prompt) => reviewResult(reviewPackage(prompt),report) });
   run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   assert.equal(await run.operations.writeChosenDrafts(), true);
@@ -2410,7 +2521,7 @@ test('a long review report is kept whole while the Owner summary stays short', a
 
 test('an explicit retry recovers a written draft stranded by an older review-report failure without rewriting it', async t => {
   let reviewCalls = 0;
-  const run = await setup(t, { runReviewer: async (_agent, prompt) => { reviewCalls++; return reviewResult(reviewPackage(prompt)); } });
+  const run = await setupWithOwnerReview(t, { runReviewer: async (_agent, prompt) => { reviewCalls++; return reviewResult(reviewPackage(prompt)); } });
   run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
@@ -2430,7 +2541,7 @@ test('an explicit retry recovers a written draft stranded by an older review-rep
 test('a pending layout-bound review handoff across upgrade never repeats the reviewer', async t => {
   for (const mode of ['layout regenerated', 'source changed']) await t.test(mode, async t => {
     let reviewerCalls = 0;
-    const run = await setup(t, { runReviewer: async (_agent, prompt) => {
+    const run = await setupWithOwnerReview(t, { runReviewer: async (_agent, prompt) => {
       reviewerCalls++;
       return reviewResult(reviewPackage(prompt));
     } });
@@ -2464,7 +2575,8 @@ test('a pending layout-bound review handoff across upgrade never repeats the rev
     const last = run.kernel.departmentReports('owner', 0).at(-1);
     if (mode === 'source changed') {
       assert.match(last.summary, /原记录已保留，未自动重审或上传/);
-      assert.equal(operations.overview().publications.length, 0);
+      assert.ok(operations.overview().publications.every(item=>item.state==='held'));
+      assert.equal(await operations.publishApproved(),false);
     } else {
       assert.match(last.summary, /审完了/);
       assert.ok(last.decision.options.some(option => option.id === 'publish'));
@@ -2475,7 +2587,7 @@ test('a pending layout-bound review handoff across upgrade never repeats the rev
 
 test('an explicit review queued for a layout-bound package blocks on upgrade until the owner selects a version', async t => {
   let reviewerCalls = 0;
-  const run = await setup(t, { runReviewer: async (_agent, prompt) => {
+  const run = await setupWithOwnerReview(t, { runReviewer: async (_agent, prompt) => {
     reviewerCalls++;
     return reviewResult(reviewPackage(prompt));
   } });
@@ -2501,7 +2613,7 @@ test('an explicit review queued for a layout-bound package blocks on upgrade unt
 test('a saved review survives failed local reporting without repeating an agent', async t => {
   for (const restart of [false, true]) await t.test(restart ? 'disk restart' : 'same process', async t => {
     let writeCalls = 0, reviewCalls = 0;
-    const run = await setup(t, { disk: true, runWriter: async (_agent, directory) => {
+    const run = await setupWithOwnerReview(t, { disk: true, runWriter: async (_agent, directory) => {
       writeCalls++;
       await writeFile(join(directory, 'final.md'), '受控正文');
       await writeFile(join(directory, 'final.wx.html'), '<p>受控正文</p>');
@@ -2522,8 +2634,9 @@ test('a saved review survives failed local reporting without repeating an agent'
     assert.equal(run.operations.overview().drafts[0].state, 'written');
     assert.equal(run.operations.overview().contentReviews[0].state, 'passed');
     assert.match(run.operations.overview().contentReviews[0].result.report, /第二段可以收紧/);
-    assert.equal(run.operations.overview().publications.length, 0);
-    assert.deepEqual(run.kernel.departmentReports('owner', 0), reportsBefore, 'the failed finalization report rolls back');
+    assert.ok(run.operations.overview().publications.every(item=>item.state==='held'));
+    assert.equal(await run.operations.publishApproved(), false);
+    assert.equal(run.kernel.departmentReports('owner',0).filter(r=>r.factKey.startsWith('wechat-draft-')&&r.decision).length,0,'the failed review offer rolls back');
     assert.equal(await run.operations.writeChosenDrafts(), false);
     let storage = run.storage, kernel = run.kernel, operations = run.operations;
     if (restart) {
@@ -2542,11 +2655,11 @@ test('a saved review survives failed local reporting without repeating an agent'
     assert.deepEqual([finished.stage, finished.state, finished.revision], ['review', 'complete', 0]);
     assert.equal(operations.overview().contentReviews.length, 1);
     assert.equal(operations.overview().publications.length, 1);
-    assert.equal(kernel.departmentReports('owner', 0).length, reportsBefore.length + 1);
+    assert.equal(kernel.departmentReports('owner',0).filter(r=>r.factKey.startsWith('wechat-draft-')&&r.decision&&r.state==='open').length,1);
   });
 });
 
-test('pausing during the writer leaves its completed draft pending review until continue', async t => {
+test('pausing during the writer defers the owner handoff until continue', async t => {
   let writeCalls = 0;
   const run = await setup(t, { runWriter: async (_agent, directory) => {
     writeCalls++;
@@ -2565,7 +2678,8 @@ test('pausing during the writer leaves its completed draft pending review until 
   assert.equal(await run.operations.writeChosenDrafts(), false);
   assert.equal(run.command('RecordProjectDirective', { kind: 'continue', payload: {} }).verdict, 'allow');
   assert.equal(await run.operations.writeChosenDrafts(), true);
-  assert.deepEqual([writeCalls, run.reviews.length], [1, 1]);
+  assert.deepEqual([writeCalls, run.reviews.length], [1, 0]);
+  assert.equal(run.operations.overview().jobs[0].reason,'owner_draft_ready');
   assert.equal(run.operations.overview().jobs[0].state, 'complete');
 });
 
@@ -2582,6 +2696,10 @@ test('pausing during asynchronous writer or reviewer admission resumes only the 
     run.storage.db.exec("UPDATE projects SET state='active'");
     run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
     run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+    if (stage === 'review') {
+      assert.equal(await run.operations.writeChosenDrafts(),true);
+      assert.equal((await run.operations.requestReview({draftId:run.operations.overview().drafts[0].directiveId})).status,'queued');
+    }
     armed = true;
     assert.equal(await run.operations.writeChosenDrafts(), true);
     const job = run.operations.overview().jobs[0];
@@ -2592,7 +2710,7 @@ test('pausing during asynchronous writer or reviewer admission resumes only the 
     assert.equal(await run.operations.writeChosenDrafts(), false);
     assert.equal(run.command('RecordProjectDirective', { kind: 'continue', payload: {} }).verdict, 'allow');
     assert.equal(await run.operations.writeChosenDrafts(), true);
-    assert.deepEqual([run.writes.length, run.reviews.length], [1, 1]);
+    assert.deepEqual([run.writes.length, run.reviews.length], [1, stage === 'review' ? 1 : 0]);
     assert.equal(run.operations.overview().jobs[0].state, 'complete');
   });
 });
@@ -2608,6 +2726,8 @@ test('pausing during review preserves its completed receipt for local finalizati
   run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   const reports = () => run.storage.db.prepare('SELECT sequence,body FROM department_reports WHERE owner_id=? ORDER BY sequence').all('owner');
+  assert.equal(await run.operations.writeChosenDrafts(),true);
+  assert.equal((await run.operations.requestReview({draftId:run.operations.overview().drafts[0].directiveId})).status,'queued');
   const reportsBefore = reports();
   assert.equal(await run.operations.writeChosenDrafts(), true);
   assert.deepEqual([run.operations.overview().jobs[0].stage, run.operations.overview().jobs[0].state], ['review', 'pending']);
@@ -2623,7 +2743,7 @@ test('pausing during review preserves its completed receipt for local finalizati
 
 test('edits during review and interrupted reviews cannot reuse an old report or restart the writer', async t => {
   let directory;
-  const changed = await setup(t, {runWriter:async (_agent,dir) => {directory=dir;await writeFile(join(dir,'final.md'),'before');return '{"title":"稿件"}';},
+  const changed = await setupWithOwnerReview(t, {runWriter:async (_agent,dir) => {directory=dir;await writeFile(join(dir,'final.md'),'before');return '{"title":"稿件"}';},
     runReviewer:async (_agent,prompt) => {
       const result = reviewResult(reviewPackage(prompt)); await writeFile(join(directory,'final.md'),'changed during review'); return result;
     }});
@@ -2633,7 +2753,7 @@ test('edits during review and interrupted reviews cannot reuse an old report or 
   assert.equal(changed.operations.overview().contentReviews[0].result.reason,'draft_changed_during_review');
   assert.equal(changed.operations.overview().jobs[0].state,'blocked');
 
-  const run = await setup(t);
+  const run = await setupWithOwnerReview(t);
   run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
   run.choose((await run.operations.topicRound('wechat')).report.reportId,'topic-1');
   await run.operations.writeChosenDrafts();
@@ -2757,7 +2877,7 @@ test('legacy article attestation exposes its immutable identity and preserves el
 test('finished engineering work becomes one named editorial draft with frozen source evidence and independent review', async t => {
   const { EngineeringDelivery } = await import('../dist/business/engineering/engineering-delivery.js');
   const { EngineeringPatrol } = await import('../dist/business/engineering/engineering.js');
-  const { storage, kernel, root, clock, operations, config, command, writes, reviews } = await setup(t,{ disk:true });
+  const { storage, kernel, root, clock, operations, config, command, writes, reviews } = await setupWithOwnerReview(t,{ disk:true });
   const now = () => clock.value;
   const name = '工程编辑';
   config.agentFor = (step,preferred) => ({ kind:preferred || 'codex', bin:'fixture' });
@@ -2803,7 +2923,7 @@ test('finished engineering work becomes one named editorial draft with frozen so
 });
 
 test('unavailable engineering handoff backs off across restart without blocking later editorial work', async t => {
-  const { storage, storagePath, kernel, root, clock, operations, config, command, writes, reviews } = await setup(t, { disk:true });
+  const { storage, storagePath, kernel, root, clock, operations, config, command, writes, reviews } = await setupWithOwnerReview(t, { disk:true });
   const now = () => clock.value;
   const engineeringWorkspace = join(root,'engineering-source');
   const olderWorkspace = join(root,'other-editorial');
@@ -2854,7 +2974,7 @@ test('unavailable engineering handoff backs off across restart without blocking 
   clock.value = wait.retryAt;
   assert.equal(await resumed.writeChosenDrafts(),true);
   assert.equal(writes.length,2);
-  assert.equal(reviews.length,2);
+  assert.equal(reviews.length,1,'restart hands off the second draft without an independent request');
   assert.deepEqual(resumed.overview().handoffWaits,[]);
   const done = reopened.db.prepare('SELECT report_id FROM engineering_editorial_handoffs ORDER BY rowid').all();
   assert.deepEqual(done.map(row=>row.report_id),[newer,older]);
@@ -2883,7 +3003,7 @@ test('formatted HTML is never part of the frozen editorial package even with lar
 
 test('content sessions preserve project materials and separate writer and reviewer native context on the same backend', async t => {
   const calls = [];
-  const fixture = await setup(t, { workspaceRegistry: true,
+  const fixture = await setupWithOwnerReview(t, { workspaceRegistry: true,
     runAgent: async (agent, prompt, _signal, _record, turn) => {
       nativeReceipt(agent, turn, 'topics-native'); calls.push({ step: 'topics', cwd: turn.cwd, sessionId: turn.sessionId });
       return topics(promptRefs(prompt));
@@ -3028,10 +3148,10 @@ for (const retry of ['automatic', 'manual']) {
       probe = Promise.withResolvers();
       const checking = operations.checkUnknownDrafts();
       assert.equal(operations.retryDraft(draft().directiveId, true), true);
-      assert.deepEqual([draft().status, draft().statusNote, draft().turnRunning], ['todo', '等审稿', undefined]);
+      assert.deepEqual([draft().status, draft().statusNote, draft().turnRunning], ['in_review', '写好了，等你看稿', undefined]);
       probe.resolve(true);
       assert.equal(await checking, false, 'an earlier probe cannot restore a reconciled turn');
-      assert.deepEqual([draft().status, draft().statusNote, draft().turnRunning], ['todo', '等审稿', undefined]);
+      assert.deepEqual([draft().status, draft().statusNote, draft().turnRunning], ['in_review', '写好了，等你看稿', undefined]);
     }
     assert.notEqual(config.workspaces.sessions({ taskRef: 'draft:' + draft().directiveId })[0].state, 'unknown');
     await operations.writeChosenDrafts();
@@ -3088,7 +3208,7 @@ for (const complete of [true, false]) {
     if (complete) {
       assert.equal(job().stage, 'review');
       await operations.writeChosenDrafts();
-      assert.deepEqual([writes, reviews.length], [1, 1]);
+      assert.deepEqual([writes, reviews.length], [1, 0]);
     } else {
       assert.equal(job().reason, 'automatic_write_recovery');
       assert.notEqual(draft().directory, initial.directory);
@@ -3103,7 +3223,7 @@ for (const complete of [true, false]) {
 
 test('a DSH review that changes anything in the project folder does not count', async t => {
   let stray = true, reviewerCalls = 0;
-  const { operations, storage, command, choose } = await setup(t, { workspaceRegistry: true,
+  const { operations, storage, command, choose } = await setupWithOwnerReview(t, { workspaceRegistry: true,
     reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
     runReviewer: async (_agent, prompt, _signal, _record, turn) => {
       reviewerCalls++;
@@ -3258,7 +3378,7 @@ function rewindNativeFixture(db,operationPattern) {
 }
 
 test('a native review cut short by a restart stays blocked without proven exit, even after the deadline', async t => {
-  const run = await setup(t, { workspaceRegistry: true });
+  const run = await setupWithOwnerReview(t, { workspaceRegistry: true });
   assert.equal(run.command('ActivateCharter', { purpose: 'Publish reviewed articles', reportIntervalMs: 60000 }).verdict, 'allow');
   assert.equal(run.command('RecordProjectDirective', { kind: 'handover', payload: { department: 'operations' } }).verdict, 'allow');
   run.operations.pushSignals({signals:[signal('1','2026-11-25T01:00:00Z')]});
@@ -3283,7 +3403,7 @@ test('restart claims only the exact terminal DSH review and never auto-uploads o
   for (const mode of ['completed','incomplete','different current attempt','changed material']) await t.test(mode, async t=>{
     const checkpoint = {afterSeq:3,promptDigest:'a'.repeat(64)};
     let calls = 0, observed = 0, raw;
-    const run = await setup(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
+    const run = await setupWithOwnerReview(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
       runReviewer:async(agent,prompt,_signal,_record,turn)=>{
         calls++; nativeReceipt(agent,turn,'restart-exact-review'); turn.onDshTurn(checkpoint);
         const frozen = reviewPackage(prompt);
@@ -3338,7 +3458,7 @@ test('restart claims only the exact terminal DSH review and never auto-uploads o
 
 test('restart does not relaunch a native DSH review whose exit remains unknown', async t => {
   let running, reviewCalls = 0;
-  const run = await setup(t, { workspaceRegistry: true, reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
+  const run = await setupWithOwnerReview(t, { workspaceRegistry: true, reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
     dshTurnRunning: async () => running,
     runReviewer: async (agent, prompt, _signal, _record, turn) => {
       nativeReceipt(agent, turn, 'restart-dsh-review-' + ++reviewCalls);
@@ -3500,6 +3620,10 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
     assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
     const { draftId } = run.operations.startDraftFromLinks({ projectId: 'wechat', urls: ['https://example.com/source'] });
     await run.operations.writeChosenDrafts();
+    if (phase==='review') {
+      assert.equal((await run.operations.requestReview({draftId})).status,'queued');
+      assert.equal(await run.operations.writeChosenDrafts(),true);
+    }
     const directory = run.operations.overview().drafts[0].directory;
     const prefix = phase === 'write' ? 'operations-writer:%' : 'operations-review:%';
     rewindNativeFixture(run.storage.db,prefix);
@@ -3511,7 +3635,7 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
     assert.equal(await restored.checkUnknownDrafts(), false, 'no exact end: keep the existing draft and do not retry');
     assert.equal((await restored.retryDraftAfterCheck(draftId,true)).ok, false, 'manual stop alone cannot supply the exact result');
     assert.equal(await restored.writeChosenDrafts(), false);
-    assert.deepEqual([writes,reviews], [1,1]);
+    assert.deepEqual([writes,reviews], [1,phase==='review'?1:0]);
     // Leave the same operation unknown until its typed terminal record is readable.
     // Generic exact ends are exercised independently; a terminal event cannot change its reason later.
     if (phase === 'review') {
@@ -3521,7 +3645,7 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
       run.clock.value += 60_000;
       assert.equal(await restored.checkUnknownDrafts(), false, 'an older native revision cannot settle this review');
       assert.equal(await restored.writeChosenDrafts(), false);
-      assert.deepEqual([writes,reviews], [1,1]);
+      assert.deepEqual([writes,reviews], [1,phase==='review'?1:0]);
       run.storage.db.prepare("UPDATE operations_draft_jobs SET revision=0 WHERE draft_id=?").run(draftId);
       completed = false;
     }
@@ -3540,7 +3664,7 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
       assert.equal(await restored.checkUnknownDrafts(),false,'known rate limits must not relaunch after the next check');
     } else assert.match(restored.overview().jobs[0].reason,/图片输入被拒/);
     assert.equal(await restored.writeChosenDrafts(), false);
-    assert.deepEqual([writes,reviews], [1,1]);
+    assert.deepEqual([writes,reviews], [1,phase==='review'?1:0]);
     assert.equal(await readFile(join(directory, 'final.md'), 'utf8'), '# Retained local draft');
   });
 }
@@ -3561,6 +3685,8 @@ test('an explicit independent review keeps the Markdown version when generated l
   const { draftId } = run.operations.startDraftFromLinks({ projectId:'wechat', urls:['https://example.com/source'] });
   assert.equal(await run.operations.writeChosenDrafts(), true);
   folder = run.operations.overview().drafts[0].directory;
+  assert.equal((await run.operations.requestReview({draftId})).status,'queued');
+  assert.equal(await run.operations.writeChosenDrafts(),true);
   const original = run.storage.db.prepare('SELECT package_digest FROM content_reviews WHERE draft_id=? ORDER BY rowid DESC').get(draftId);
   await mkdir(join(folder, 'shots'), { recursive:true });
   const oversized = join(folder, 'shots', 'large-unrelated-preview.png');
@@ -3605,7 +3731,7 @@ test('retained DSH output after restart still needs exact output, frozen materia
   for (const mode of ['clean','existing decision','changed workspace','missing baseline','missing output','wrong artifact','manual retry']) await t.test(mode,async t=>{
     let calls=0, uploads=0;
     const checkpoint={afterSeq:3,promptDigest:'a'.repeat(64)};
-    const run=await setup(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
+    const run=await setupWithOwnerReview(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
       runWriter:async(_agent,dir)=>{
         await writeFile(join(dir,'final.md'),'# Fixed manuscript');
         await writeFile(join(dir,'final.wx.html'),'<p>Fixed manuscript</p>');
@@ -3629,7 +3755,7 @@ test('retained DSH output after restart still needs exact output, frozen materia
       WHEN NEW.fact_key LIKE 'wechat-draft-%' BEGIN SELECT RAISE(ABORT,'first review decision unavailable'); END`);
     assert.equal(await run.operations.writeChosenDrafts(),true);
     if (mode === 'clean') {
-      assert.equal(run.operations.overview().publications.length,0);
+      assert.ok(run.operations.overview().publications.every(item=>item.state==='held'));
       db.exec('DROP TRIGGER fail_first_review_decision');
     }
     const priorPublication = mode === 'existing decision' ? run.operations.overview().publications[0] : undefined;
@@ -3674,7 +3800,7 @@ test('retained DSH output after restart still needs exact output, frozen materia
       assert.equal(await restored.writeChosenDrafts(),true,'finalize the first Owner decision without invoking DSH');
       assert.equal(restored.overview().jobs[0].state,'complete');
       assert.equal(restored.overview().publications.length,1);
-      const decisions=kernel.departmentReports('owner',0).filter(r=>r.kind==='decision' && r.causationId===draftId);
+      const decisions=kernel.departmentReports('owner',0).filter(r=>r.kind==='decision' && r.state==='open' && r.causationId===draftId);
       assert.equal(decisions.length,1);
       assert.ok(decisions[0].decision.options.some(o=>o.id==='publish'));
     } else if (mode === 'existing decision') {
@@ -3693,7 +3819,7 @@ test('retained DSH output after restart still needs exact output, frozen materia
 test('a withdrawn Lab source does not retain a verified stopped reviewer footprint', async t => {
   const checkpoint={afterSeq:5,promptDigest:'b'.repeat(64)};
   let raw, observations=0, reviews=0, terminal=false;
-  const run=await setup(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
+  const run=await setupWithOwnerReview(t,{disk:true,workspaceRegistry:true,reviewer:{kind:'dsh',bin:'/fixture/dsh'},
     runReviewer:async(agent,prompt,_signal,_record,turn)=>{
       ++reviews; nativeReceipt(agent,turn,'stale-lab-native-'+reviews); turn.onDshTurn(checkpoint);
       raw=reviewResult(reviewPackage(prompt)); return raw;
@@ -3768,7 +3894,7 @@ test('a withdrawn Lab source does not retain a verified stopped reviewer footpri
   assert.equal(restored.overview().publications.length,0);
   assert.equal(await restored.writeChosenDrafts(),true);
   assert.equal(restored.overview().jobs.find(j=>j.draftId===successor.draftId).state,'complete');
-  assert.equal(reviews,2,'one review for each draft, no resubmission of the withdrawn draft');
+  assert.equal(reviews,1,'the withdrawn draft is not resubmitted and the successor awaits Owner choice');
 });
 
 test('a late exact DSH review needs an unchanged Markdown package and pre-call project evidence', async t => {
@@ -3778,7 +3904,7 @@ test('a late exact DSH review needs an unchanged Markdown package and pre-call p
     const accepted = mode === 'unchanged' || mode === 'legacy v1 baseline' || finder;
     const checkpoint = { afterSeq: 3, promptDigest: 'a'.repeat(64) };
     let reviews = 0, finishedReport, oldInventoryDigest;
-    const run = await setup(t, { workspaceRegistry: true, reviewer: {kind:'dsh',bin:'/fixture/dsh'},
+    const run = await setupWithOwnerReview(t, { workspaceRegistry: true, reviewer: {kind:'dsh',bin:'/fixture/dsh'},
       observeDshTurn: async (native, saved) => {
         assert.equal(native, 'late-reviewer'); assert.deepEqual(saved, checkpoint);
         return {state:'completed',text:finishedReport};
@@ -3881,7 +4007,8 @@ test('a late exact DSH review needs an unchanged Markdown package and pre-call p
     assert.equal(await run.operations.checkUnknownDrafts(),false);
     assert.equal(await run.operations.writeChosenDrafts(),false);
     assert.equal(reviews,1);
-    assert.equal(db.prepare("SELECT count(*) AS n FROM operations_publications WHERE draft_id=?").get(draftId).n,0);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM operations_publications WHERE draft_id=? AND state<>'held'").get(draftId).n,0);
+    assert.equal(await run.operations.publishApproved(),false);
   });
 });
 
@@ -4048,7 +4175,8 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
       assert.ok(writerUse.receipt.outputRef);
       assert.equal(attemptOf(storage.db),'completed');
       assert.equal(await operations.writeChosenDrafts(),true);
-      assert.deepEqual([writes,reviews],[1,1]);
+      assert.deepEqual([writes,reviews],[1,0]);
+      assert.equal(operations.draftStatus(draftId).status,'in_review');
     } else {
       assert.equal(writerUse.state,unknown?'unknown':'finished');
       assert.equal(attemptOf(storage.db),unknown?'unknown':'stopped');
@@ -4078,7 +4206,7 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
           await assert.rejects(manuscript,{code:'ENOENT'});
         }
         assert.equal(await restored.writeChosenDrafts(),false);
-        assert.deepEqual([writes,reviews],retryable?[3,2]:unknown?[1,0]:[2,1]);
+        assert.deepEqual([writes,reviews],retryable?[3,0]:unknown?[1,0]:[2,0]);
       } finally { reopened.close(); }
     }
   });
@@ -4234,6 +4362,9 @@ for (const terminal of ['completed','idle']) for (const pollB of [true,false]) t
   const a=operations.startDraftFromLinks({projectId:'wechat',operationId:'first-draft',urls:['https://example.com/first-draft'],title:'A'});
   const b=operations.startDraftFromLinks({projectId:'wechat',operationId:'second-draft',urls:['https://example.com/second-draft'],title:'B'});
   assert.equal(a.status,'accepted'); assert.equal(b.status,'accepted');
+  assert.equal(await operations.writeChosenDrafts(),true);
+  assert.deepEqual(calls,['write A']);
+  assert.equal((await operations.requestReview({draftId:a.draftId})).status,'queued');
   const active=operations.writeChosenDrafts();
   await Promise.race([started,active.then(()=>assert.fail('A never started: '+JSON.stringify({calls,job:operations.draftLifecycle(a.draftId)?.job})))]);
   try {
@@ -4268,7 +4399,7 @@ for (const terminal of ['completed','idle']) for (const pollB of [true,false]) t
     assert.equal(storage.db.prepare('SELECT state FROM execution_attempts WHERE operation_id=?').get('operations-review:'+aReview.review_id).state,'stopped');
   }
   assert.equal(await operations.writeChosenDrafts(),true);
-  assert.deepEqual(calls,['write A','review A','write B','review B'],'same operation settles A, then B proceeds without replaying A');
+  assert.deepEqual(calls,['write A','review A','write B'],'same operation settles A, then B proceeds without replaying A');
 });
 
 test('retired editorial endpoints are gone; archived trial jobs do not fall through to the standard writer',async t=>{
@@ -4373,7 +4504,10 @@ test('editorial point status waits for distinct writer and reviewer native activ
     writer.exit();await writerDone.entered;
     assert.deepEqual([phase().status,phase().statusNote],['in_progress','写稿']);
     writerDone.exit();await writing;
-    assert.deepEqual([phase().status,phase().statusNote],['todo','等审稿']);
+    assert.deepEqual([phase().status,phase().statusNote],['in_review','写好了，等你看稿']);
+    assert.equal(await step(),true);
+    const review=await f.operations.requestReview({draftId:draft.draftId});
+    assert.equal(review.status,'queued');
     reviewing=step();
     await Promise.race([reviewer.entered, reviewing.then(()=>assert.fail(f.operations.draftLifecycle(draft.draftId)?.job?.reason??'Reviewer did not enter'))]);
     assert.deepEqual([phase().status,phase().statusNote],['todo','已登记启动，等执行器确认']);

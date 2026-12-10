@@ -94,6 +94,13 @@ async function prototypeFixture(t,options={}) {
   return {...context,lab,park,submitted:()=>submitted};
 }
 
+async function explicitlyReviewFirstDraft(operations, drafts) {
+  const draft = drafts()[0];
+  assert.equal(operations.draftLifecycle(draft.draftId).review,null,'the draft is first delivered to the Owner');
+  assert.equal((await operations.requestReview({draftId:draft.draftId})).status,'queued');
+  assert.equal(await operations.writeChosenDrafts(),true);
+}
+
 test('finished work hands off to one named article right away; retries create no second article',async t=>{
   const {delivery,operations,input,calls,jobs,drafts,storage}=await fixture(t);
   const assigned=await delivery.dispatch(input);
@@ -109,6 +116,7 @@ test('finished work hands off to one named article right away; retries create no
   assert.equal((await delivery.dispatch(input)).reportId,assigned.reportId,'completed message replay does not redispatch');
   assert.equal((await delivery.dispatch({...input,goal:'another goal'})).reason,'operation_payload_conflict');
   assert.ok(await operations.writeChosenDrafts());
+  await explicitlyReviewFirstDraft(operations,drafts);
   assert.equal(calls.writes.length,1); assert.equal(calls.reviews.length,1);
   const draft=drafts()[0];
   assert.equal(draft.state,'complete'); assert.notEqual(draft.leadEmployeeId,draft.reviewerEmployeeId);
@@ -144,6 +152,7 @@ test('direct content review keeps original editor and binds the requested versio
   const {delivery,operations,input,drafts,calls,storage}=await fixture(t);
   const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   await operations.writeChosenDrafts();
+  await explicitlyReviewFirstDraft(operations,drafts);
   const draft=drafts()[0];
   assert.equal((await operations.requestReview({draftId:draft.draftId,employeeId:draft.leadEmployeeId})).status,'denied');
   const fresh=operations.team.save({name:'第二审稿人',department:'operations',role:'reviewer',instructions:'核对引用',runtime:'codex'});
@@ -165,6 +174,7 @@ test('over 1MB of visible evidence stays in the frozen manifest and blocks revie
     'page-1.html':page,'page-2.html':page,'page-3.html':page,'page-4.html':page}});
   const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   assert.equal(await operations.writeChosenDrafts(),true);
+  await explicitlyReviewFirstDraft(operations,drafts);
   assert.equal(drafts()[0].state,'blocked');
   assert.equal(calls.writes.length,1);
   assert.equal(calls.reviews.length,0,'there is no fallback to absolute paths or a silently truncated package');
@@ -189,6 +199,7 @@ test('a referenced source changed during review invalidates the review and says 
     }});
   const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   await operations.writeChosenDrafts();
+  await explicitlyReviewFirstDraft(operations,drafts);
   const review=operations.overview().contentReviews[0];
   assert.equal(review.state,'unknown');
   assert.equal(review.result.reason,'draft_changed_during_review');
@@ -203,6 +214,7 @@ test('a legacy inline review record stays readable and re-reviewing the draft fr
   const {delivery,operations,input,drafts,calls,storage}=await fixture(t);
   const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   await operations.writeChosenDrafts();
+  await explicitlyReviewFirstDraft(operations,drafts);
   const draft=drafts()[0];
   const current=JSON.parse(storage.db.prepare('SELECT snapshot_json FROM content_reviews WHERE draft_id=? ORDER BY rowid DESC LIMIT 1').get(draft.draftId).snapshot_json);
   const legacyDigest='a'.repeat(64);
@@ -241,7 +253,7 @@ test('source edits after the work is done cannot enter a new handoff or pass ano
   assert.ok(await operations.writeChosenDrafts());
   const draft=drafts()[0];
   await writeFile(join(repo,'value.mjs'),'export default 3;');
-  assert.equal((await operations.requestReview({draftId:draft.draftId,expectedPackageDigest:draft.packageDigest})).status,'denied');
+  assert.equal((await operations.requestReview({draftId:draft.draftId})).status,'denied');
   assert.equal(drafts()[0].materialState,'stale');
 });
 

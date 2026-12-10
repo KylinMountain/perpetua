@@ -307,8 +307,8 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 以「关于工单 单号」开头的话是他在那张单的页面上说的：要做的事都挂到那张单（add 单号），问情况就只查不动。
 - PR 合并自动收尾的消息：转告一句就行，不用问他。
 - 工程完成后写稿：open 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
-- 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
-- 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的原稿单接着走（已有完整稿就送审；确认未交稿才按他的重试要求重新排写，保留原文件）；上一轮写稿停没停由运营部自己核对，不问他；只有他自己说上一轮已经停了，才照他的话加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
+- 写稿完成先把稿子交给他看；不自动派审稿。只有他要独立审稿时，才用 review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
+- 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的原稿单接着走（已有完整稿就交给他看，不自动送审；确认未交稿才按他的重试要求重新排写，保留原文件）；上一轮写稿停没停由运营部自己核对，不问他；只有他自己说上一轮已经停了，才照他的话加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；老板明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
 - 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。旧的单条开单工具按原消息去重；同轮多个新任务用 delegate。
 - 实验室额度：可选，lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只在老板主动要求限额时办理。
@@ -1806,7 +1806,7 @@ export class SecretaryAgent {
       const result = await this.config.operations.retryDraftAfterCheck(draftId, said);
       return result.ok ? { ok: true, output: result.stage === 'write'
         ? '已在原稿单安排继续写，已有文件保留。现在已排队，还没写完。'
-        : '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
+        : '运营部接着处理原稿单了。写好的稿子先拿给他看；独立审稿由他决定。' }
         : fail(result.why ?? '这篇稿子现在不能接着走：可能已取消、已发出去，或者找不到。');
     }
     if (name === 'keep-open') {

@@ -126,6 +126,18 @@ test('PR #127, #112 and #121: archive browsing does not open topics; replayed or
     return drafts.length ? drafts : undefined;
   });
   const path = '/v1/operations/drafts/' + draft.directiveId;
+  await s.poll('writer stops for the Owner',async()=>{
+    const life=await s.request(path+'/lifecycle');
+    return life.job?.reason==='owner_draft_ready' && life.review===null;
+  });
+  assert.deepEqual((await readFile(s.trace,'utf8')).trim().split('\n'),['write']);
+  const feed=await s.request('/v1/secretary/feed?recent=1');
+  const evidence = [...feed.entries.flatMap(entry=>entry.reports??[]),...(feed.olderPending??[])]
+    .filter(report=>report.causationId===draft.directiveId && report.factKey.startsWith('wechat-ready-'));
+  assert.equal(evidence.length,1,'the secretary has one owner-facing writer delivery');
+  assert.match(evidence[0].summary,/写好了/);
+  const review=await s.request('/v1/operations/review',{draftId:draft.directiveId,operationId:'qa-independent-from-owner'});
+  assert.equal(review.status,'queued');
   await s.poll('writer and independent reviewer to finish', async () => {
     const { job } = await s.request(path + '/lifecycle');
     return job?.state === 'complete';

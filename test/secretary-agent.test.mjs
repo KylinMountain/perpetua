@@ -561,7 +561,7 @@ test('a stuck draft is picked back up from what was already written', async t =>
   await secretary.answerNext();
   assert.deepEqual(outputs.map(item => item.code), [0, 1, 0, 0]);
   assert.match(outputs[0].out, /原稿单安排继续写/);
-  assert.match(outputs[2].out, /直接去审稿/);
+  assert.match(outputs[2].out, /写好的稿子先拿给他看；独立审稿由他决定/);
   assert.match(outputs[1].out, /还在 DSH 里跑/, 'he hears why it cannot go on yet');
   assert.deepEqual(retried.map(item => item.slice(0, 2)), [['draft-1', false], ['gone', false], ['draft-2', true], ['draft-3', true]],
     'the department checks for itself whether the last writer turn stopped; the 老板 is not asked');
