@@ -757,6 +757,12 @@ export class WorkspaceRegistry {
     return rows.map(row=>this.session(String(row.id))!);
   }
 
+  /** Preserve the exact launch intent when a business job advances to another status. */
+  sessionModeForOperation(operationId:string):SessionInput['mode'] {
+    const row=this.use(operationId);
+    return row ? (JSON.parse(String(row.payload)) as SessionInput).mode : undefined;
+  }
+
   sessionForOperation(operationId:string):SessionRecord|undefined {
     const use=this.use(operationId);
     return use ? this.session(String(use.session_ref)) : undefined;

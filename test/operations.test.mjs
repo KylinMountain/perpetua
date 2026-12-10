@@ -1447,7 +1447,8 @@ test('blocked writes require an explicit atomic retry, retaining the previous di
 
 test('an explicit retry keeps the same ticket after a known unverified writer exit', async t => {
   for (const complete of [false,true]) await t.test(complete ? 'retained package' : 'no package', async t => {
-    let writers = 0, terminal = false;
+    let writers = 0, terminal = false, originalDirectory;
+    const starts = [];
     const checkpoint = {afterSeq:7,promptDigest:'a'.repeat(64)};
     const run = await setup(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
       observeDshTurn:async (native,saved)=>{
@@ -1456,6 +1457,14 @@ test('an explicit retry keeps the same ticket after a known unverified writer ex
       },
       runWriter:async (agent,dir,_prompt,_signal,_record,turn)=>{
         writers++;
+        starts.push(turn.sessionId);
+        if (writers === 2) {
+          nativeReceipt(agent,turn,turn.sessionId ?? 'stopped-writer-fresh');
+          // Replay the real Desktop failure: an old conversation remembers the old article folder.
+          await writeFile(join(turn.sessionId ? originalDirectory : dir,'final.md'),'# Retried article');
+          return '{"title":"Retried article"}';
+        }
+        originalDirectory = dir;
         nativeReceipt(agent,turn,'stopped-writer-retry');
         turn.onDshTurn(checkpoint);
         await writeFile(join(dir,'partial.md'),'previous evidence');
@@ -1505,6 +1514,15 @@ test('an explicit retry keeps the same ticket after a known unverified writer ex
     assert.equal(run.operations.overview().drafts.length,1);
     assert.equal(writers,1,'retry schedules, it does not invoke the writer inline');
     assert.equal(run.operations.overview().publications.length,0);
+    if (!complete) {
+      assert.equal(await run.operations.writeChosenDrafts(),true);
+      assert.deepEqual(starts,[null,null],'a fresh folder must not resume the old DSH conversation');
+      assert.equal(run.operations.draftLifecycle(draftId).draft.status,'in_review');
+      assert.equal(await readFile(join(after.draft.directory,'final.md'),'utf8'),'# Retried article');
+      await assert.rejects(readFile(join(dir,'final.md')),{code:'ENOENT'});
+      assert.equal(await run.operations.writeChosenDrafts(),false);
+      assert.equal(run.operations.draftLifecycle(draftId).review,null,'handoff waits for the owner to request review');
+    }
   });
 });
 

@@ -2956,6 +2956,12 @@ export class Operations {
         const earlier = this.config.workspaces?.sessionForOperation(operationId);
         const recovery = this.recoveryIntent(job);
         const freshRecovery = recovery?.operation === operationId;
+        // These retries allocate a new article directory but keep the same ticket and project cwd.
+        // A resumed DSH conversation still has the old article path in its history.
+        // An already-recorded operation must replay with its original mode even after a status update.
+        const freshWriteRetry = job.reason === 'explicit_write_retry' || job.reason === 'automatic_write_recovery';
+        const sessionMode = this.config.workspaces?.sessionModeForOperation(operationId)
+          ?? (freshRecovery || freshWriteRetry ? 'new' : 'auto');
         if (freshRecovery && this.holdRecoveryIfManuscriptAppeared(job,recovery.originalDirectory)) return true;
         const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
           : root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
@@ -2964,7 +2970,7 @@ export class Operations {
         const text = await preservedAgentCall({ registry: this.config.workspaces,
           session: { operationId, employeeId: editor.id, scopeKind: 'project', projectId: job.project_id, taskRef,
             executionRef: operationId, attempt: job.revision + 1, backend: writer.kind, cwd,
-            contextDigest: contentDigest(material), contextSnapshot: material, mode: freshRecovery ? 'new' : 'auto' },
+            contextDigest: contentDigest(material), contextSnapshot: material, mode: sessionMode },
           relativePath, prompt: prompt + place, input: material,
           sources: editorial ? [{ kind: 'managed_artifact', value: JSON.parse(editorial.material) }]
             : [...topic.urls.map(ref => ({ kind: 'external_reference', ref })),
