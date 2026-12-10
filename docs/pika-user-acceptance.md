@@ -17,3 +17,23 @@ Record the channel and owner message, its one work ticket, department, expected 
 | Project change → revision → accepted | In a no-remote disposable repository, ask for one exact file. Compare the native reply, real Git status and Workbench diff. Request a revision in the same ticket, then accept. | Correct workspace and attempt-to-session association; exact two output versions and changed files. In Review is not Done; acceptance moves it to Done once. No push, PR, or change in another directory. |
 
 Treat each case as Passed, Failed, or Blocked, with one concrete observation. Keep old failures intact and validate fixes with new markers and tickets.
+
+## System regressions from historical PRs
+
+Run `pnpm build && node --test test/system-regression.test.mjs` to rerun the system tier. The file is included in the existing Core P1 job through `pnpm test`; it is not another required CI check. Each case starts the production CLI on an ephemeral loopback port and uses the Workbench HTTP contract, real SQLite, and real scheduled observers. Only the model executable and its quota response are scripted. The fixture never reads production credentials or sends to Feishu or WeChat.
+
+| Historical PRs | Automated system assertion |
+| --- | --- |
+| #127 (archive intake), #112 and #121 (review inputs and recovery) | An older saved source appears in the archive without a scheduled topic round. A no-link oral brief writes a real Markdown file, exposes only Markdown and approved sources to the scripted independent reviewer, and does not run the writer or reviewer again when the same admission is replayed across restart. |
+| #124 and #126 (secretary identity and safe recovery) | A repeated message ID still resolves to one captured idea and one reply after restart; different text on that ID is refused. |
+| #124 and #125 (Lab execution and report handling) | Capturing an idea starts no exploration. Explicit research files a report; replay after daemon restart does not spend a second call or run a second reviewer. |
+| #124 (shared execution and department hand-back) | A real Engineering output file is visible before Owner review. Restart and replay retain the same ticket and attempt rather than reporting accepted or doing the work again. |
+
+The next system cases are **not covered by this suite yet**. Keep the current narrower tests, then transfer each to the system tier without making a known bug look like a pass:
+
+- **#108, #112, #121, #128, and #132:** supply exact native terminal evidence, a late reply, and an unrelated-turn negative control. A verified ended review with no report must release the directory without accepting the draft (#128). The equivalent writer case still needs #132; test the writer's missing deliverable and a second queued draft as separate observations. These require a native protocol fixture, not the scripted Claude adapter used above.
+- **#55, #124, and #126:** replay a Feishu envelope and lose its outbound acknowledgment. Check channel/thread identity and no duplicate send. Run transport simulation separately from live Feishu acceptance.
+- **#106, #121, and #127:** reject a stale publication/revision approval and do not upload when the owner only asks to edit. Check the design with an explicitly approved test draft box for live acceptance.
+- **#124:** extend the Lab case through the current research report's transfer to editorial and reject a stale report. Extend Engineering through an actual revision and the explicit Owner-acceptance step.
+
+Track these and the real-client runs in [#134](https://github.com/KylinMountain/perpetua/issues/134). A scripted model is not evidence that a real model interprets arbitrary language the same way, and an HTTP test is not a browser or native-app UI test.
