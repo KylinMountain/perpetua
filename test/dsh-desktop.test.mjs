@@ -492,3 +492,27 @@ test('desktop API: a terminal RATE_LIMIT does not continue or retry tools',async
   assert.equal(prompts.length,1);
   assert.deepEqual(await desktop.observeTurn('fixture',checkpoint),{state:'failed',reason:'rate_limited'});
 });
+
+test('desktop API: a repeat-tool notice is not a newer human message', async t => {
+  const home = await fakeHome();
+  const host = messageFrame('user', 'Host reminded the model about a repeated tool call');
+  host.event.data.message.source = { kind: 'repeat-tool-reminder', form: 'notice', summary: 'One repeat' };
+  let submitted, checkpoint, extra = host;
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({ models: [] }),
+    'session/state': () => ({ cursor: 13, running: false, queue: [] }),
+    'session/prompt': ({ request }) => { submitted = request.content[0].text; },
+    'session/wait': () => ({ reason: 'idle', output: {
+      records: [turnEnd(), messageFrame('assistant', '已登记工单。'), extra, messageFrame('user', submitted)],
+    } }),
+  }, { echoPrompt: false });
+  t.after(() => server.close());
+  const desktop = await connectDshDesktop({ home, discover: async () => [server.address().port] });
+  assert.deepEqual(await desktop.prompt('session-x', '请开单', undefined, [], value => { checkpoint = value; }),
+    { text: '已登记工单。', sessionId: 'session-x' });
+  assert.deepEqual(await desktop.observeTurn('session-x', checkpoint), { state: 'completed', text: '已登记工单。' });
+  extra = messageFrame('user', '行不行？');
+  assert.equal(await desktop.observeTurn('session-x', checkpoint), undefined);
+  extra.event.data.message.source = { kind: 'repeat-tool-reminder', form: 'notice' };
+  assert.equal(await desktop.observeTurn('session-x', checkpoint), undefined);
+});
