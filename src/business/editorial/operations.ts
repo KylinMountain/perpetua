@@ -256,7 +256,7 @@ export function writerPrompt(topic: { title: string; angle: string; urls: string
     revision.ownerNote ? '老板的话：' + revision.ownerNote : '按审稿报告修改；未采纳的意见，在 notes.md 简短说明理由。',
     ...(revision.report ? ['审稿报告：\n' + revision.report] : []),
     ...(skill ? ['沿用已有稿件的写作方式，参考 ' + skill + ' skill。'] : []),
-    '这一轮只改老板点到的地方（没点到具体地方时按审稿报告改），用文件工具直接改 final.md；不整理 sources/、不重拍图片。',
+    '这一轮只改老板点到的地方（没点到具体地方时按审稿报告改），用文件工具直接改 final.md；不整理 sources/，已有的图不重拍。老板或审稿要求补的图（比如评论截图）照补，按写作 skill 里的办法截。',
     ...(revision.current ? ['当前 final.md 全文（就是要改的这篇，不用再去找文件）：\n<<<稿件开始>>>\n' + revision.current + '\n<<<稿件结束>>>'] : []),
     '老板说删的内容就删，不要改成带「没核到」「原帖没给出处」的保留版本；正文不写核实过程。'
       + '审稿报告里的示范改写只是方向：其中有来源里没有的新说法时不要照抄。结尾不要把开头的结论再说一遍。',
