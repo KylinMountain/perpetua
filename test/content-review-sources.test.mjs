@@ -36,7 +36,7 @@ test('DSH reviewer is asked for concrete tone edits and can verify public source
   assert.match(prompt,/先加载 wechat-editorial-review skill/);
   assert.match(prompt,/连续原句、模式名称/);
   assert.match(prompt,/报告单列「AI 味」一节/);
-  assert.match(prompt,/需要时可查公开资料/);
+  assert.match(prompt,/需要时可以看原帖、原文和评论区/);
   assert.match(prompt,/不审排版/);
   assert.doesNotMatch(prompt,/没有读文件、图片、联网/);
   assert.doesNotMatch(prompt,/NOT_THE_REVIEW_RENDER/);
@@ -144,7 +144,7 @@ test('a reviewer whose provider drops long messages gets the article inline and 
   assert.equal(sent.markdown.text,'先记住一句话。');
   assert.ok(sent.sources.length>=1);
   assert.ok(sent.sources.every(source=>source.text===undefined && source.file.startsWith(fx.frozen.access.root)));
-  assert.match(prompt,/来源快照没有随本消息附上/);
+  assert.match(prompt,/素材快照没有随本消息附上/);
   assert.doesNotMatch(prompt,/已冻结的第一手来源/);
 });
 

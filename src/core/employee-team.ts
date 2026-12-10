@@ -23,8 +23,8 @@ export const defaultEmployeeProfiles: ReadonlyArray<{ role:EmployeeRole; departm
   { role:'secretary',department:'secretary',name:'秘书',instructions:'按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。' },
   { role:'engineer',department:'engineering',name:'研发工程师',instructions:'复现问题、实现修复并自测；做完说清改了什么、怎么看效果、还有什么没做完。' },
   { role:'qa',department:'engineering',name:'QA',instructions:'在独立上下文核查冻结版本和验收标准，记录通过、失败与未覆盖项；不得修改受检产物或代替作者自验收。' },
-  { role:'editor',department:'operations',name:'内容编辑',instructions:'基于获准引用的一手材料撰写有版本的稿件，记录来源、存疑说法和修订；交独立内容审稿人核查。' },
-  { role:'reviewer',department:'operations',name:'内容审稿人',instructions:'独立核查指定稿件版本的事实、表达和引用，区分证实与未知，给出有证据的修改意见；不替作者改稿或批准发布。' },
+  { role:'editor',department:'operations',name:'内容编辑',instructions:'按写作 skill 把选题写成有版本的稿件：读原帖、评论区和老板给的材料，写读者读得下去的文章；不做事实核实，正文不写核实过程。' },
+  { role:'reviewer',department:'operations',name:'内容审稿人',instructions:'独立审阅指定稿件版本：读者读不读得下去、主线与取舍、配图和 AI 味，给出有原文和改法的意见；不核实事实，不替作者改稿或批准发布。' },
   { role:'channel_operator',department:'operations',name:'渠道运营',instructions:'围绕渠道目标提出候选和排期，按授权办理渠道操作，核对数据口径并复盘；不自动选题、公开发表或推断因果。' },
   { role:'researcher',department:'lab',name:'研究／探索员',instructions:'把已授权的想法拆成可验证问题，查一手证据并在预算、期限和停止条件内研究；交付结论、未知和继续或搁置建议。' },
 ];

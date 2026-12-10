@@ -288,7 +288,7 @@ test('an original owner brief without a link goes through writing and independen
   assert.equal(draft.status,'accepted',draft.reason);
   assert.equal(await run.operations.writeChosenDrafts(),true);
   assert.equal(run.writes.length,1);
-  assert.match(run.writes[0].prompt,/自己查找一手出处/);
+  assert.match(run.writes[0].prompt,/引用外部说法时归给说的人/);
   assert.ok(run.writes[0].prompt.includes(note));
   assert.equal(run.reviews.length,1);
   assert.equal(run.reviews[0].topic.ownerBrief,note);
@@ -1600,7 +1600,7 @@ test('writer and reviewer both load their selected skills; reviewer gets an inli
   await run.operations.writeChosenDrafts();
   assert.match(run.writes[0].prompt, /请用 tech-essay-writer skill 写一篇公众号文章/);
   assert.match(reviewPrompts[0], /先加载 wechat-editorial-review skill/);
-  assert.match(reviewPrompts[0], /需要时可查公开资料核对事实/);
+  assert.match(reviewPrompts[0], /需要时可以看原帖、原文和评论区/);
   const materials = reviewPackage(reviewPrompts[0]);
   assert.equal(materials.markdown.path, 'final.md');
   assert.match(materials.markdown.text,/\S/);
@@ -1784,7 +1784,7 @@ test('a draft without saved sources is not sent to review or offered for upload'
   assert.ok(run.operations.overview().publications.every(item=>item.state==='held'));
   assert.equal(run.storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n,0);
   assert.equal(run.operations.overview().jobs[0].state,'blocked');
-  assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/没有保存可核查的 sources/);
+  assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/没有保存 sources\/ 素材原文/);
 });
 
 test('whitespace-only sources still count as missing evidence without inlining them', async t => {
@@ -1799,7 +1799,7 @@ test('whitespace-only sources still count as missing evidence without inlining t
   await run.operations.writeChosenDrafts();
   assert.equal(run.reviews.length,0);
   assert.equal(run.operations.overview().jobs[0].state,'blocked');
-  assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/没有保存可核查的 sources/);
+  assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/没有保存 sources\/ 素材原文/);
   assert.equal(run.operations.overview().contentReviews[0].state,'unknown');
 });
 
