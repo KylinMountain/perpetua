@@ -11,7 +11,7 @@ import { groupCodexThread } from './codex-project.js';
 import type { RecordUsage } from './resource-budget.js';
 import type { SessionCapabilities } from './workspace-registry.js';
 
-export type AgentSessionMode = 'engineering' | 'writer' | 'topics' | 'review' | 'research' | 'secretary' | 'secretary-readonly';
+export type AgentSessionMode = 'engineering' | 'writer' | 'topics' | 'review' | 'review-dsh' | 'research' | 'secretary' | 'secretary-readonly';
 export type NativeSessionReceipt = { backend:AgentKind; cwd:string; nativeSessionId:string|null;
   nativeWorkspaceId?:string|null; capabilities:SessionCapabilities; openTarget?:string|null };
 export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDesktop?:boolean;
@@ -70,11 +70,11 @@ export function nativeSessionCapabilities(nativeSessionId:string|null, desktopGr
     reason:nativeSessionId ? 'native_history_managed_by_backend' : 'native_session_id_not_reported' };
 }
 
-export const independentReviewUnsupported = '选定的审稿工具不能保证只收到冻结的正文和来源。本次没有调用模型、没有改稿或上传。当前仅支持明确选择的 Claude Code，且须单独授权并配置付费 API；不是用订阅登录。';
+export const independentReviewUnsupported = '选定的审稿工具不能保证只收到冻结的正文和来源。本次没有调用模型、没有改稿或上传。请明确选择 DSH 并配置当前桌面模型，或选择独立授权的 Claude Code API。';
 
 /** Modes preserve the existing tool restrictions; persistence does not grant more tools. */
 export function agentSessionArguments(kind:'claude'|'codex',mode:AgentSessionMode,sessionId:string|null):string[] {
-  if (mode==='secretary-readonly') throw new Error('Secretary read-only continuation only supports the selected DSH runtime');
+  if (mode==='secretary-readonly'||mode==='review-dsh') throw new Error('Secretary read-only continuation only supports the selected DSH runtime');
   if (sessionId && !validId(sessionId)) throw new Error('Invalid native session ID');
   if (mode==='review') {
     if (sessionId) throw new Error('Independent review cannot resume an author or previous review session');
@@ -145,6 +145,8 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     if (!reviewApiKey) throw markProcessExited(new Error(claudeReviewPaidUnavailable));
   }
   const cwd=await realpath(turn?.cwd ?? request.cwd);
+  if (mode==='review-dsh' && (agent.kind!=='dsh'||requested||request.images?.length||turn?.nativeDshWorktree))
+    throw new Error('Independent DSH review requires a fresh session');
   if (mode==='secretary-readonly' && (agent.kind!=='dsh' || requested || turn?.nativeDshWorktree))
     throw new Error('Secretary read-only continuation requires a fresh DSH session');
   const timeout=request.timeoutMs ?? (mode==='engineering' || mode==='writer' ? 60*60_000 : 10*60_000);
@@ -162,7 +164,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
 
   // Desktop has the owner's disk access. It must never receive an independent
   // editorial review merely because it is running; read-only writes are not a read scope.
-  if (agent.kind==='dsh' && mode!=='secretary-readonly' && turn?.allowDesktop!==false) {
+  if (agent.kind==='dsh' && mode!=='secretary-readonly' && mode!=='review-dsh' && turn?.allowDesktop!==false) {
     const managed=turn?.nativeDshWorktree;
     const desktop=managed?.desktop ?? await (request.connectDesktop ?? (()=>connectDshDesktop({totalMs:timeout})))().catch(()=>undefined);
     if (managed?.expectedPath && !requested) {
@@ -260,11 +262,11 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     if (agent.kind==='dsh') {
       scratch=await mkdtemp(join(tmpdir(),'perpetua-session-'));
       const patch=join(scratch,'dsh-credentials.patch.yml');
-      const profile=mode==='secretary-readonly' ? dshReadOnlyReplyPatch() : dshPatch();
-      if (profile === undefined || (mode==='secretary-readonly' && turn?.dshReplyProfileDigest &&
-        turn.dshReplyProfileDigest!==createHash('sha256').update(profile).digest('hex'))) throw markProcessExited(new Error('DSH 当前桌面模型或账户无法原样用于只读回复；没有调用别的模型'));
+      const profile=mode==='secretary-readonly'||mode==='review-dsh' ? dshReadOnlyReplyPatch() : dshPatch();
+      if (profile === undefined || ((mode==='secretary-readonly'||mode==='review-dsh') && turn?.dshReplyProfileDigest &&
+        turn.dshReplyProfileDigest!==createHash('sha256').update(profile).digest('hex'))) throw markProcessExited(new Error('DSH 当前桌面模型或账户无法原样用于本轮；没有调用别的模型'));
       await writeFile(patch,profile+(mode==='secretary-readonly' ? secretaryReadOnlyDshPatch : ''),{mode:0o600});
-      args=dshHeadlessArgs(patch,requested ?? undefined,mode==='review' || mode==='secretary-readonly' ? 'read-only' : 'workspace-write');
+      args=dshHeadlessArgs(patch,requested ?? undefined,mode==='review' || mode==='review-dsh' || mode==='secretary-readonly' ? 'read-only' : 'workspace-write');
     } else {
       args=agentSessionArguments(agent.kind,mode,requested);
       if (mode==='review') {

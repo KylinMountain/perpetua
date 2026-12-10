@@ -30,6 +30,19 @@ test('review ignores copied layout disguised as a text or Markdown source, not l
   assert.match(prompt,/这是给读者看的 Markdown 正文/);
 });
 
+test('DSH reviewer is asked for concrete tone edits and can verify public sources without receiving layout',async t=>{
+  const fx=await review(t,{'primary.txt':'已冻结的第一手来源。'},'先记住一句话。');
+  const prompt=await contentReviewPrompt(fx.frozen,'dsh-review-tone',undefined,true,'wechat-editorial-review');
+  assert.match(prompt,/先加载 wechat-editorial-review skill/);
+  assert.match(prompt,/连续原句、模式名称/);
+  assert.match(prompt,/报告单列「AI 味」一节/);
+  assert.match(prompt,/需要时可查公开资料/);
+  assert.match(prompt,/不审排版/);
+  assert.doesNotMatch(prompt,/没有读文件、图片、联网/);
+  assert.doesNotMatch(prompt,/NOT_THE_REVIEW_RENDER/);
+  assert.equal(materials(prompt).markdown.text,'先记住一句话。');
+});
+
 test('renamed layout or image-only JSON cannot satisfy the required source evidence check',async t=>{
   const renamed=await review(t,{'layout.txt':'<article>仅有排版而非来源</article>'});
   await assert.rejects(renamed.prompt(),{code:'source_text_required'});

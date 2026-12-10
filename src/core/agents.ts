@@ -36,8 +36,8 @@ export const agentRoles = {
 } as const satisfies Record<string, { supported: readonly AgentKind[]; fallback: AgentKind; wired: boolean } & Record<string, unknown>>;
 export type AgentRole = keyof typeof agentRoles;
 
-// Steps where the Owner may pin a skill from ~/.agents/skills. Without one, the agent picks from its own list.
-export const skillRoles = ['operations.writer'] as const satisfies readonly AgentRole[];
+// Editorial steps where the Owner may pin a skill from ~/.agents/skills.
+export const skillRoles = ['operations.writer','operations.reviewer'] as const satisfies readonly AgentRole[];
 const skillRequest = z.strictObject({ role: z.enum(skillRoles), skill: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,99}$/i).nullable() });
 
 export const assignmentRequest = z.strictObject({

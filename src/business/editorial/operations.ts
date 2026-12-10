@@ -11,7 +11,7 @@ import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
 import { acquireDepartmentQuota, departmentCall, DepartmentUnavailable, isDepartmentUnavailable, nextDepartmentDay, type RecordUsage, type CheckQuota } from '../../core/resource-budget.js';
 import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, hasSameEditorialContent, parseReviewReceipt, parseSavedContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
@@ -21,7 +21,7 @@ import { z } from 'zod';
 import { id } from '../../core/domain.js';
 import type { DepartmentReport } from '../../core/domain.js';
 import type { Governance } from '../../core/governance.js';
-import { dshText } from '../../core/agents.js';
+import { dshReadOnlyReplyPatch, dshText } from '../../core/agents.js';
 import { draftDigest, localImages, PublicationOutcomeUnknown, runPublication, type PublishRun } from './wechat-publish.js';
 import { claudeReviewKey, claudeReviewCliReady, claudeReviewCliUnavailable, claudeReviewPaidUnavailable,
   claudeReviewSelectionRequired } from '../../core/claude-review-auth.js';
@@ -221,7 +221,7 @@ const runTopicAgent: AgentRun = async (agent, prompt, signal, record, turn) => {
 // Production never opens an ordinary desktop coding session for new reviews.
 export const runReviewAgent: AgentRun = async (agent, prompt, signal, record, turn) => {
   const cwd = turn?.cwd ?? await mkdtemp(join(tmpdir(), 'perpetua-review-'));
-  return (await runAgentSession({ agent, mode: 'review', cwd, prompt, signal, record,
+  return (await runAgentSession({ agent, mode: agent.kind==='dsh' ? 'review-dsh' : 'review', cwd, prompt, signal, record,
     turn: { ...turn, sessionId: turn?.sessionId ?? null }, timeoutMs: reviewTimeoutMs }))?.text;
 };
 
@@ -268,6 +268,7 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 - 所有产物交到本篇工作区（sources/、shots/、notes.md、draft.md、final.md）。
 - ${engineering ? '引用其他材料时，保留来源快照；未核实的细节不要补写。' : original ? '这是老板的原创口述或实践稿，按角度写，区分亲身经历、观点和可核查的外部说法。需要引用外部事实时自己查找一手出处；查不到就删掉该说法或标明未核实，不要冒充原始引文。若没有外部引用，不要求虚构来源。实际读到且引用的来源仍保存于 sources/。' : 'sources/ 必须保存实际读到的文本来源快照（.md/.txt/.json/.html），标明原始 URL 和读取时间；链接列表不能代替来源正文。独立审稿会核对正文与这些快照。'}
 - 老板指定篇幅时按其要求写。平常依照写作 skill 取舍材料，复杂选题写到约 3000 字也合适。证据讲完即可收笔。
+- 交稿前通读正文，动手改掉空泛开场、虚空对比、重复总结和端着说话的句子。先说人、事和结果；不靠禁词表，不改文章主线。
 - 交付 final.md，核对正文长度。已有证据图可引用；非必要的示意图只留位置和图注。写稿和改稿都不做排版、HTML 导出或手机预览。
 - 读不到的信源如实写明，不得编造事实。
 - 本轮止于交付文件。最后回一个 JSON 标题：{"title":"文章标题"}`;
@@ -1426,7 +1427,7 @@ export class Operations {
     this.draftChecks.delete(directiveId);
     if ((checked || this.writerExitWithoutPackage(directiveId)) && this.finishedArticle(directiveId)) return true;
     return this.governance.departmentTransaction(() => {
-      const job = this.db.prepare('SELECT stage,state,title FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null } | undefined;
+      const job = this.db.prepare('SELECT stage,state,title,revision FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null; revision: number } | undefined;
       if (job?.stage === 'review' && job.state === 'blocked') {
         // A revision whose hand-off was blocked goes back to the Owner; it is not reviewed a second time.
         const handOff = Number(this.job(directiveId)?.revision ?? 0) > 0 && this.hasBoundReview(directiveId);
@@ -1450,6 +1451,19 @@ export class Operations {
       // Image rejection is a known input failure, not a signal to invoke the same writer again.
       // A checked recovery of intact files has already been handled above; never silently rewrite the rest.
       if (draft.detail === 'image_unscreenable') return false;
+      if (job?.revision && this.writerExitWithoutPackage(directiveId)) {
+        // A confirmed unsuccessful revision must not fall through to the first-draft rewrite path.
+        // Keep the manuscript and the same review instructions, and give the next attempt its own receipt.
+        if (!draft.directory) return false;
+        const base=this.inputBaseline(directiveId,job.revision);
+        const currentDirectory=this.projectPath(String(draft.project_id),String(draft.directory));
+        if (!base || this.folderSignature(currentDirectory)!==base) return false;
+        this.db.prepare("UPDATE operations_draft_jobs SET revision=revision+1,state='pending',reason='explicit_revision_retry',retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?")
+          .run(this.now(),this.ownerId,directiveId);
+        this.db.prepare("UPDATE operations_drafts SET state='failed',detail='pending',finished_at=NULL WHERE owner_id=? AND directive_id=?")
+          .run(this.ownerId,directiveId);
+        return true;
+      }
       const choice = this.choiceFor(directiveId);
       if (!choice && !this.editorial(directiveId) && !this.ownerBrief(directiveId)) return false;
       // The native result was saved but local task finalization may have been interrupted.
@@ -2959,7 +2973,7 @@ export class Operations {
         // These retries allocate a new article directory but keep the same ticket and project cwd.
         // A resumed DSH conversation still has the old article path in its history.
         // An already-recorded operation must replay with its original mode even after a status update.
-        const freshWriteRetry = job.reason === 'explicit_write_retry' || job.reason === 'automatic_write_recovery';
+        const freshWriteRetry = job.reason === 'explicit_write_retry' || job.reason === 'automatic_write_recovery' || job.reason === 'explicit_revision_retry';
         const sessionMode = this.config.workspaces?.sessionModeForOperation(operationId)
           ?? (freshRecovery || freshWriteRetry ? 'new' : 'auto');
         if (freshRecovery && this.holdRecoveryIfManuscriptAppeared(job,recovery.originalDirectory)) return true;
@@ -2968,7 +2982,7 @@ export class Operations {
         const place = cwd === job.directory ? '' : '\n\n本篇交付目录：' + job.directory + '\n从这里读取和保存本篇文件。';
         // A retry still uses the project workspace. Give the writer one path relative to the
         // actual tool working directory instead of asking it to reconstruct a long absolute path.
-        const freshPlace = sessionMode === 'new' && /^retry-[a-f0-9-]+$/.test(job.directory.split(sep).at(-1) ?? '') && place
+        const freshPlace = place && (job.revision > 0 || sessionMode === 'new' && /^retry-[a-f0-9-]+$/.test(job.directory.split(sep).at(-1) ?? ''))
           ? '从当前工作目录读取和保存本篇文件，使用相对路径：' + relative(cwd, job.directory) + '\n\n'
           : '';
         const writerInput = freshPlace ? freshPlace + prompt : prompt + place;
@@ -3220,25 +3234,33 @@ export class Operations {
       const operationId = 'operations-review:' + reviewId;
       const nativeCall = needsNativeCall(this.config.workspaces, taskRef, operationId);
       const productionReview=nativeCall&&!this.config.runReviewer;
-      const reviewerStillSelected=()=>{
+      const desiredReviewer=()=>{
         const current=this.team.snapshot(assignment.reviewer_employee_id,undefined,job.project_id);
         return (current?.runtime??this.config.explicitlyChosenReviewer?.()??
-          (!this.config.agentFor?this.config.reviewer?.kind:undefined))==='claude';
+          (!this.config.agentFor?this.config.reviewer?.kind:undefined));
       };
       const waitForReviewer=(reason:string,message:string)=>{
         this.db.prepare("UPDATE content_reviews SET state='waiting',result_json=? WHERE owner_id=? AND review_id=?")
           .run(JSON.stringify({reason,backend:reviewer.kind}),this.ownerId,reviewId);
         return this.wait(job,message,this.now()+5*60_000);
       };
-      if (productionReview) {
+      const ordinaryDshReview=productionReview&&reviewer.kind==='dsh';
+      const dshReviewProfile=ordinaryDshReview ? dshReadOnlyReplyPatch() : undefined;
+      if (ordinaryDshReview) {
+        if (desiredReviewer()!=='dsh') return waitForReviewer('reviewer_not_explicitly_selected','先在审稿设置里明确选择 DSH。');
+        try { accessSync(reviewer.bin,constants.X_OK); }
+        catch { return waitForReviewer('review_backend_scope_unavailable','没有找到可启动的 DSH。'); }
+        if (!dshReviewProfile) return waitForReviewer('review_backend_scope_unavailable','DSH 当前桌面模型不能原样用于审稿；没有切换到其他模型。');
+      }
+      if (productionReview && !ordinaryDshReview) {
         if (reviewer.kind!=='claude') return waitForReviewer('review_backend_scope_unavailable',independentReviewUnsupported);
-        if (!reviewerStillSelected()) return waitForReviewer('reviewer_not_explicitly_selected',claudeReviewSelectionRequired);
+        if (desiredReviewer()!=='claude') return waitForReviewer('reviewer_not_explicitly_selected',claudeReviewSelectionRequired);
         if (!claudeReviewKey()) return waitForReviewer('review_paid_auth_not_configured',claudeReviewPaidUnavailable);
         if (!await claudeReviewCliReady(reviewer.bin,signal)) return waitForReviewer('review_cli_unsupported',claudeReviewCliUnavailable);
       }
       // The dedicated pay-as-you-go route is unrelated to anybody's
       // subscription quota. It still uses the department's local budget and Work slot.
-      if (nativeCall && !productionReview) releaseQuota = await acquireDepartmentQuota(this.ownerId, reviewer.kind, this.config.checkQuota, signal);
+      if (nativeCall && (!productionReview || ordinaryDshReview)) releaseQuota = await acquireDepartmentQuota(this.ownerId, reviewer.kind, this.config.checkQuota, signal);
       reviewerSnapshot = { ...savedReviewer, memories: this.team.memories.recall(savedReviewer.id, job.project_id) };
       const scope = { operationId, projectId: job.project_id, employeeId: reviewerSnapshot.id, taskRef };
       const relativePath = 'draft-history/' + contentSegment(job.draft_id) + '/reviews/' + contentSegment(reviewId);
@@ -3250,7 +3272,7 @@ export class Operations {
       preserveContentMaterial(this.config.workspaces, scope, relativePath + '/frozen-package.json', frozen, 'frozen-package',
         { sourceDigest: frozen.packageDigest, storage:'registry' });
       const prompt = nativeCall ? await contentReviewPrompt(frozen, reviewId, { reviewer: { id:reviewerSnapshot.id,name:reviewerSnapshot.name },
-        authorEmployeeId: assignment.author_employee_id }) : '';
+        authorEmployeeId: assignment.author_employee_id }, ordinaryDshReview, this.config.skillFor?.('operations.reviewer')) : '';
       const priorSession = this.config.workspaces?.sessionForOperation(operationId);
       const priorUse = priorSession?.uses.find(use => use.operationId === operationId);
       const retainedDsh = priorSession?.backend === 'dsh' && priorUse?.state === 'finished' && priorUse.receipt?.outcome === 'completed';
@@ -3270,7 +3292,9 @@ export class Operations {
         beforeStart: () => {
           signal?.throwIfAborted();
           if (!this.draftEligible(job)) throw new Error('稿件已取消或来源过期');
-          if (productionReview && (!reviewerStillSelected() || !claudeReviewKey()))
+          if (ordinaryDshReview && desiredReviewer()!=='dsh')
+            throw new DepartmentUnavailable('审稿工具已改动；本轮未启动。',this.now()+5*60_000);
+          if (productionReview && !ordinaryDshReview && (desiredReviewer()!=='claude' || !claudeReviewKey()))
             throw new DepartmentUnavailable(claudeReviewPaidUnavailable,this.now()+5*60_000);
           if (contentDigest(this.team.memories.recall(reviewerSnapshot.id, job.project_id)) !== contentDigest(reviewerSnapshot.memories))
             throw new Error('reviewer_context_changed');
@@ -3283,8 +3307,7 @@ export class Operations {
         admit: (invoke, commitLaunch, prepareLaunch) => departmentCall(this.db,this.ownerId,job.project_id,'operations.reviewer',reviewer.kind,
           undefined,invoke,()=>this.now(),signal,commitLaunch,prepareLaunch),
         invoke: async (turn, record) => {
-          // Only injected/historical DSH adapters use the legacy workspace inventory.
-          // For a new production review it cannot substitute for removing model tools.
+          // DSH reviews retain a before/after workspace proof in addition to source digests.
           const before = reviewer.kind === 'dsh' ? await folderState(cwd, 2) : undefined;
           if (before && this.config.workspaces) {
             const session = this.config.workspaces.sessionForOperation(operationId);
@@ -3294,7 +3317,8 @@ export class Operations {
               throw new ContentSessionBlocked('review_workspace_inventory_unavailable');
           }
           const reply = await (this.config.runReviewer ?? runReviewAgent)(reviewer, prompt, signal, record,
-            { ...turn, ...this.desktopLabels(job.project_id, '审稿：' + frozen.title) });
+            { ...turn, ...(dshReviewProfile ? {dshReplyProfileDigest:createHash('sha256').update(dshReviewProfile).digest('hex')} : {}),
+              ...this.desktopLabels(job.project_id, '审稿：' + frozen.title) });
           if (before) touched = changedPaths(before, await folderState(cwd, 2));
           return reply;
         },
@@ -3335,6 +3359,11 @@ export class Operations {
         return this.block(job, invalidReviewMessage);
       }
       result = evidence.result;
+      if (ordinaryDshReview && !/^#{1,6}\s+[^\n]*AI\s*味[^\n]*\n(?:[ \t]*\n)*[^#\s]/im.test(result.report)) {
+        this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
+          .run(JSON.stringify({reason:'review_style_evidence_missing',raw:raw?.slice(0,32_000)??null}),this.now(),this.ownerId,reviewId);
+        return this.block(job,'审稿报告缺少独立的 AI 味逐段检查；已保留原报告，未作为完整审稿交付。');
+      }
     } catch (error) {
       if (!started && !this.projectEligible(job.project_id)) return this.suspend(job);
       if (!this.draftCurrent(job)) {

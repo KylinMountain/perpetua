@@ -122,6 +122,30 @@ test('independent review rejects resume before invoking either a CLI or the Desk
     assert.ok(claude.includes(flag), flag);
 });
 
+test('independent DSH review uses a fresh ordinary CLI session and no fallback model',async t=>{
+  const {root,cwd}=await fixture(t,'ordinary-review-dsh');
+  const dshHome=join(root,'dsh');const desktop=join(dshHome,'profiles','desktop');
+  await mkdir(desktop,{recursive:true});
+  const old=process.env.DSH_HOME;
+  process.env.DSH_HOME=dshHome;
+  t.after(()=>{if(old===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=old;});
+  const frame=JSON.stringify({type:'final',sessionId:'fixture-review-session',reason:{kind:'completed'},text:'Independent review'});
+  const bin=await fakeCli(root,'process.stdout.write('+JSON.stringify(frame+'\n')+');');
+  const input={agent:{kind:'dsh',bin},mode:'review-dsh',cwd,prompt:'Check the supplied Markdown.',
+    connectDesktop:async()=>{throw Error('must not use an author Desktop session');}};
+  await assert.rejects(runAgentSession(input),/没有调用别的模型/);
+  await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
+  await writeFile(join(desktop,'cordis.patch.yml'),'- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: fixture\n');
+  await assert.rejects(runAgentSession({...input,turn:{sessionId:'author'}}),/fresh session/);
+  await assert.rejects(runAgentSession({...input,turn:{dshReplyProfileDigest:'a'.repeat(64)}}),/没有调用别的模型/);
+  const output=await runAgentSession(input);
+  assert.equal(output.text,'Independent review');
+  const call=JSON.parse(await readFile(join(cwd,'invocation.json'),'utf8'));
+  assert.equal(call.args[call.args.indexOf('--permission-mode')+1],'read-only');
+  assert.ok(!call.args.includes('--session-id'));
+  assert.equal(call.prompt,input.prompt);
+});
+
 async function desktopFixture(t) {
   const {root}=await fixture(t,'desktop'),storage=await Storage.open(':memory:');t.after(()=>storage.close());
   const team=new EmployeeTeam(storage.db,'owner');team.initializeDefaults();

@@ -1853,6 +1853,46 @@ test('the Owner decides after one review, and a revision he asks for comes back 
   assert.equal(run.operations.overview().publications[0].state,'published');
 });
 
+test('retrying a definitively stopped DSH revision retains the reviewed article, scope and instructions', async t => {
+  const calls=[];
+  const checkpoint={afterSeq:7,promptDigest:'e'.repeat(64)};
+  const run=await setupWithOwnerReview(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
+    observeDshTurn:async (_native,saved)=>{assert.deepEqual(saved,checkpoint);return {state:'idle'};},
+    runWriter:async (agent,directory,prompt,_signal,_record,turn)=>{
+      calls.push({directory,prompt,native:turn.sessionId});
+      nativeReceipt(agent,turn,'fixture-revision-'+calls.length);
+      if(calls.length===2){
+        turn.onDshTurn(checkpoint);
+        throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
+      }
+      await writeFile(join(directory,'final.md'),calls.length===1?'# 原稿':'# 改过的稿');
+      return calls.length===1?'{"title":"原稿"}':'{"title":"改过的稿"}';
+    }});
+  assert.equal(run.command('ActivateCharter',{purpose:'Verify revision retry',reportIntervalMs:60000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const accepted=run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+  assert.equal(accepted.status,'accepted');
+  const draftId=accepted.draftId;
+  await run.operations.writeChosenDrafts();
+  assert.equal(run.operations.draftLifecycle(draftId).review.state,'passed');
+  assert.equal(run.operations.reviseDraft({draftId,note:'保留这个老板的修改要求'}),true);
+  await run.operations.writeChosenDrafts();
+  assert.equal(await run.operations.checkUnknownDrafts(),true);
+  const blocked=run.operations.draftLifecycle(draftId);
+  assert.equal(blocked.job.reason,'writer_ended_without_verified_package');
+  assert.equal(await readFile(join(blocked.draft.directory,'final.md'),'utf8'),'# 原稿');
+  assert.deepEqual(run.operations.retryShownStoppedWrite(draftId,blocked.stoppedWriteUpdatedAt),{ok:true,stage:'write'});
+  assert.equal(run.operations.draftLifecycle(draftId).job.revision,2);
+  assert.equal(run.operations.retryShownStoppedWrite(draftId,blocked.stoppedWriteUpdatedAt).ok,false);
+  await run.operations.writeChosenDrafts();
+  assert.equal(calls[2].directory,calls[0].directory);
+  assert.equal(calls[2].native,null);
+  assert.match(calls[2].prompt,/审稿报告：/);
+  assert.match(calls[2].prompt,/保留这个老板的修改要求/);
+  assert.equal(await readFile(join(calls[2].directory,'final.md'),'utf8'),'# 改过的稿');
+  assert.equal(run.operations.overview().contentReviews.length,1);
+});
+
 test('a revision whose turn never landed is not reported as 改完了 after the department checks it stopped', async t => {
   let writeCalls = 0;
   const run = await setupWithOwnerReview(t, { runWriter: async (_agent, directory) => {
