@@ -2747,7 +2747,14 @@ export class Operations {
   private jobReport(job: DraftJob, reason: string, waiting = false) {
     return this.report(job.project_id, { factKey: 'wechat-draft-' + job.draft_id.slice(0, 32), causationId: job.draft_id,
       kind: 'blocked', urgency: waiting ? 'digest' : 'now', evidenceRefs: [job.draft_id],
-      summary: `公众号${job.stage === 'write' ? '写稿' : '独立审稿'}${waiting ? '等待恢复' : '尚未完成'}：${reason}` });
+      summary: `公众号${job.stage === 'write' ? '写稿' : '独立审稿'}${waiting ? '等待恢复' : '尚未完成'}${this.draftLabel(job.draft_id, job.title)}：${reason}` });
+  }
+
+  /** Name the ticket in a report, so a relay about one draft is never read as news about another. */
+  private draftLabel(draftId: string, title?: string | null) {
+    const key = new TicketIndex(this.db, this.ownerId, () => this.now()).forRecord('draft', draftId)?.key;
+    const name = (title ?? this.ownerBrief(draftId)?.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    return key || name ? `（${[key, name && '《' + name + '》'].filter(Boolean).join(' ')}）` : '';
   }
 
   private wait(job: DraftJob, reason: string, retryAt: number) {
