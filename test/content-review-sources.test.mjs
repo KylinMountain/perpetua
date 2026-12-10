@@ -118,3 +118,21 @@ test('review opens with actionable findings, keeping the frozen receipt schema',
   assert.match(prompt, /"status":"incomplete"/);
   assert.equal(materials(prompt).packageDigest,fx.frozen.packageDigest);
 });
+
+test('an unformatted report is adopted only when it reads this article; other answers stay rejected', async () => {
+  const { parseReviewReceipt } = await import('../dist/business/editorial/content-review.js');
+  const article = '# 下载要实名？\n\n十二月九日两位众议员提出了一项法案要求开源平台登记每一个上传或下载外国模型的人。\n\n新闻稿里一个罚款数字都没有而报道里的用户违规也没有定义。\n\n法案要登记的是第一跳也就是平台上的账户权重落到本地以后就不再经过那个账户。';
+  const frozen = { packageDigest: 'f'.repeat(64) };
+  const ownShape = JSON.stringify({ decision: 'revise', reasons: [
+    '开头“十二月九日两位众议员提出了一项法案要求开源平台登记”可以更直接。',
+    '“新闻稿里一个罚款数字都没有而报道里的用户违规也没有定义”这句要拆开说清来源。',
+    '“法案要登记的是第一跳也就是平台上的账户”应该提前到第二节。' ], notes: '整体主线成立，篇幅偏长。'.repeat(20) });
+  const adopted = parseReviewReceipt(ownShape, frozen, 'review-x', article);
+  assert.equal(adopted.status, 'completed');
+  assert.match(adopted.result.report, /没有按约定格式交回/);
+  assert.match(adopted.result.report, /\*\*decision\*\*：revise/);
+  const otherArticle = '# 审稿报告：另一篇关于价格战的文章\n\n' + '这篇文章说行业在撒谎，标题夸大，价格口径不统一，建议重写开头和结尾。'.repeat(12);
+  assert.equal(parseReviewReceipt(otherArticle, frozen, 'review-x', article), undefined);
+  assert.equal(parseReviewReceipt('How can I help you today?', frozen, 'review-x', article), undefined);
+  assert.equal(parseReviewReceipt(ownShape, frozen, 'review-x'), undefined, 'without the article the strict receipt rule applies');
+});

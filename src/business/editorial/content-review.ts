@@ -256,11 +256,48 @@ export function parseSavedContentReview(raw: string | undefined, frozen: Pick<Fr
     && (saved.data.reviewId === reviewId || (!requireBound && saved.data.reviewId === undefined))) return saved.data;
 }
 
-export function parseReviewReceipt(raw: string | undefined, frozen: Pick<FrozenSnapshot, 'packageDigest'>, reviewId: string):
+const cjkOnly = (text: string) => text.replace(/[^\p{Script=Han}]/gu, '');
+
+/** Render a model's own JSON shape as readable Markdown for the Owner, without dropping any field. */
+function reviewJsonAsMarkdown(value: unknown, depth = 0): string {
+  const pad = '  '.repeat(depth);
+  if (typeof value === 'string') return value;
+  if (typeof value !== 'object' || value === null) return String(value);
+  if (Array.isArray(value)) return value.map(item => pad + '- ' + reviewJsonAsMarkdown(item, depth + 1).replace(/\n/g, '\n' + pad + '  ')).join('\n');
+  return Object.entries(value).map(([key, item]) => typeof item === 'object' && item !== null
+    ? pad + '**' + key + '**\n' + reviewJsonAsMarkdown(item, depth + 1) : pad + '**' + key + '**：' + reviewJsonAsMarkdown(item, depth)).join('\n');
+}
+
+/** A report that ignored the receipt format is still this review's report when it comes from this exact
+ * review session (checked by the caller) and demonstrably reads this article: it quotes several of its
+ * sentences. A confused answer about another article, a greeting or an explicit refusal does not qualify. */
+function reportFromUnformattedReview(text: string, article: string) {
+  const body = text.replace(/^```(?:json|markdown|md)?\s*\r?\n([\s\S]*?)\r?\n```$/, '$1').trim();
+  if (body.length < 300) return;
+  let report = body;
+  const json = parseReviewJSON(body);
+  if (json && typeof json === 'object') {
+    if ((json as { status?: unknown }).status === 'incomplete') return;
+    report = reviewJsonAsMarkdown(json);
+  }
+  const source = cjkOnly(article), quoted = cjkOnly(report);
+  const hits = new Set<string>();
+  for (let i = 0; i + 12 <= quoted.length && hits.size < 3; i += 6) {
+    const window = quoted.slice(i, i + 12);
+    if (source.includes(window)) hits.add(window);
+  }
+  if (hits.size < 3) return;
+  return '（审稿员没有按约定格式交回，以下是它交回的原文，未改内容。）\n\n' + report.slice(0, 64 * 1024);
+}
+
+export function parseReviewReceipt(raw: string | undefined, frozen: Pick<FrozenSnapshot, 'packageDigest'>, reviewId: string, article?: string):
   { status: 'completed'; result: ContentReview } | { status: 'incomplete'; diagnostic: string } | undefined {
   const text = raw?.trim() ?? '';
   const parsed = reviewReceipt.safeParse(parseReviewJSON(text.replace(/^```json\s*\r?\n([\s\S]*?)\r?\n```$/, '$1')));
-  if (!parsed.success || parsed.data.reviewId !== reviewId || parsed.data.packageDigest !== frozen.packageDigest) return;
+  if (!parsed.success || parsed.data.reviewId !== reviewId || parsed.data.packageDigest !== frozen.packageDigest) {
+    const report = article !== undefined && !parsed.success ? reportFromUnformattedReview(text, article) : undefined;
+    return report ? { status: 'completed', result: { version: 2, reviewId, packageDigest: frozen.packageDigest, report } } : undefined;
+  }
   const receipt = parsed.data;
   return receipt.status === 'completed'
     ? { status: 'completed', result: { version: 2, reviewId, packageDigest: receipt.packageDigest, report: receipt.report } }

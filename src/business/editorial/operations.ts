@@ -3191,7 +3191,9 @@ export class Operations {
     if (changed.length) return { kind:'material_changed' as const, changed };
     const proof = await proveReadOnly();
     if (proof !== 'unchanged') return { kind:'workspace_unverified' as const, proof };
-    const receipt = parseReviewReceipt(raw,frozen,reviewId);
+    // The package was just verified unchanged, so this is the exact article the reviewer was given.
+    const article = await readFile(join(frozen.access.root, frozen.markdown.path), 'utf8').catch(() => undefined);
+    const receipt = parseReviewReceipt(raw,frozen,reviewId,article);
     return receipt?.status === 'completed' ? { kind:'completed' as const, result:receipt.result }
       : { kind:'incomplete' as const, failure:reviewOutputFailure(raw,receipt) };
   }
