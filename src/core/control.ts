@@ -126,6 +126,7 @@ export function controlServer(governance: Governance, config: {
   skills?: string;
   now?: () => number;
   runtimeHealth?: () => RuntimeHealth;
+  workStatus?: (key: string) => ReturnType<typeof import('./ticket-board.js').ticketStatus>;
   executionCapacity?: () => ReturnType<typeof executionCapacity>;
 }) {
   const agents = () => {
@@ -681,6 +682,11 @@ export function controlServer(governance: Governance, config: {
           return json(response, 200, delivery().ticketHistory({
             drafts: config.operations?.drafts(-1), ideas: config.exploration?.list(config.ownerId),
           }, filters, after));
+        }
+        const statusTicket = /^\/v1\/tickets\/([A-Z]{2,5}-\d{5,})\/status$/.exec(url.pathname);
+        if (statusTicket) {
+          const result = config.workStatus?.(statusTicket[1]!);
+          return result ? json(response, 200, result) : json(response, 404, { error: 'ticket_not_found' });
         }
         const ticket = /^\/v1\/tickets\/([A-Z]{2,5}-\d{5,})$/.exec(url.pathname);
         if (ticket) {

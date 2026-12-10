@@ -130,9 +130,17 @@ function node(tag, text, className) {
 function inline(parent, text, authored = false) {
   for (const part of text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/)) {
     if (!part) continue;
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) parent.append(node('strong', part.slice(2, -2)));
-    else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) parent.append(node('code', part.slice(1, -1)));
-    else if (authored) parent.append(document.createTextNode(part));
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      const text = part.slice(2, -2);
+      const bold = node('strong', authored ? text : undefined);
+      if (!authored) ticketLinks(bold, text);
+      parent.append(bold);
+    } else if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      const text = part.slice(1, -1);
+      const code = node('code');
+      code.append(!authored && ticketKeyPattern.test(text) ? ticketLink(text) : document.createTextNode(text));
+      parent.append(code);
+    } else if (authored) parent.append(document.createTextNode(part));
     else ticketLinks(parent, reasonWords(part));
   }
   return parent;
@@ -151,6 +159,54 @@ function ticketLink(key, text = key) {
   const link = node('a', text, 'ticket-key');
   link.href = '#/tickets/' + key;
   return link;
+}
+
+// A click on an existing ticket reference is a point read, not a new turn in the secretary's queue.
+const quickTicketStatus = byId('ticket-status-dialog');
+let quickTicketRead, quickTicketFocus;
+async function readTicketStatus(key) {
+  if (!token || !ticketKeyPattern.test(key)) return;
+  quickTicketRead?.abort();
+  const controller = new AbortController(), session = generation;
+  quickTicketRead = controller;
+  const title = byId('ticket-status-title'), result = byId('ticket-status-result');
+  title.textContent = key + ' · 工单进展';
+  result.textContent = '正在查看…';
+  byId('ticket-status-retry').onclick = () => void readTicketStatus(key);
+  if (!quickTicketStatus.open) quickTicketStatus.showModal();
+  const current = () => quickTicketStatus.open && quickTicketRead === controller && !controller.signal.aborted && session === generation;
+  try {
+    const work = await request('/v1/tickets/' + encodeURIComponent(key) + '/status', { signal: controller.signal });
+    if (!current()) return;
+    title.textContent = key + ' · ' + work.title;
+    result.replaceChildren(statusChip(work) ?? document.createTextNode('暂未读到工单状态。'));
+  } catch (error) {
+    if (current()) result.textContent = error.code === 'ticket_not_found' ? '找不到这张工单。' : '暂时读不到进展，请刷新再试。';
+  }
+}
+quickTicketStatus.addEventListener('close', () => {
+  if (quickTicketStatus.open) return;
+  quickTicketRead?.abort();
+  // Polling can replace the message bubble while the dialog is open. Restore a usable keyboard focus then too.
+  if (token && selectRoute().page === 'secretary' && quickTicketFocus && !quickTicketFocus.isConnected)
+    byId('secretary-text').focus({ preventScroll:true });
+  quickTicketFocus = undefined;
+});
+
+function addTicketStatusActions(content) {
+  const seen = new Set();
+  for (const link of content.querySelectorAll('a.ticket-key')) {
+    const key = link.getAttribute('href')?.slice('#/tickets/'.length);
+    if (!key || !ticketKeyPattern.test(key) || seen.has(key)) continue;
+    seen.add(key);
+    const check = button('查进展', () => {
+      quickTicketFocus = check;
+      void readTicketStatus(key);
+    }, 'secondary small ticket-status-action');
+    check.setAttribute('aria-label', '查工单 ' + key + ' 的进展');
+    const anchor = link.parentElement.localName === 'code' ? link.parentElement : link;
+    anchor.after(check);
+  }
 }
 
 // An article is the writer's text and is shown as written; only operational messages get their tool errors
@@ -1343,8 +1399,10 @@ const workingNotes = text => {
 function replyOf(message) {
   const reply = node('section', undefined, 'reply secretary-reply');
   const notes = workingNotes(message.reply ?? '');
-  reply.append(markdown(notes ? '秘书没有另外总结，汇报在上面。' : message.reply,
-    message.state === 'failed' || message.state === 'needs_reconciliation' || notes ? 'muted' : undefined));
+  const content = markdown(notes ? '秘书没有另外总结，汇报在上面。' : message.reply,
+    message.state === 'failed' || message.state === 'needs_reconciliation' || notes ? 'muted' : undefined);
+  addTicketStatusActions(content);
+  reply.append(content);
   // What she handed on is drawn as a relay to the person doing it; anything else stays a plain note. Nothing here waits for a click.
   reply.append(...relays(message));
   for (const action of message.actions.filter(item => !relayOf(item))) {

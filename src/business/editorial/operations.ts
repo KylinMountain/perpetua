@@ -98,6 +98,7 @@ export const selfCheckedDraft = '运营部核对了上一轮，已收到对应�
 export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
   runAgent?: AgentRun; runWriter?: WriterRun; runReviewer?: AgentRun; runPublish?: PublishRun;
   defaultWriterRuntime?: () => WriterAgent['kind']; workspaces?: WorkspaceRegistry;
+  wakeWork?: () => void;
   /** Asks DSH whether a session still works on a turn; undefined when it cannot tell. Injected in tests. */
   dshTurnRunning?: (nativeSessionId: string) => Promise<boolean | undefined>;
   dshStop?: (nativeSessionId: string) => Promise<boolean>;
@@ -318,7 +319,6 @@ export class Operations {
   private checkedAt = 0;
   /** When a scheduled round ran but produced no usable result, wait before asking the agent again. */
   private scheduledRetryAt = new Map<string, number>();
-  private requestsCheckedAt = 0;
   private retryReceiptReportAt = 0;
   private draftBusy = false;
   private activeDrafts = new Map<string,AbortController>();
@@ -565,6 +565,9 @@ export class Operations {
         (owner_id,draft_id,author_employee_id,reviewer_employee_id,author_snapshot,reviewer_snapshot,team_id,correlation_id,parent_request_id)
         VALUES (?,?,?,?,?,?,?,?,?)`).run(this.ownerId,draftId,editor.employeeId,reviewer.employeeId,JSON.stringify(editorSnapshot),JSON.stringify(reviewerSnapshot),
           editor.teamId ?? null,source.correlation_id ?? reportId,reportId);
+      new TicketIndex(this.db, this.ownerId, () => this.now()).open({
+        projectId, department: 'operations', title: String(material.goal), recordKind: 'draft', recordId: draftId,
+      });
       clearEngineeringEditorialHandoffWait(this.db, this.ownerId, reportId);
       return 'accepted';
     });
@@ -1720,9 +1723,7 @@ export class Operations {
     const research = [...new Set(input.research)];
     const urls = [...new Set(input.urls)];
     const tickets = new TicketIndex(this.db, this.ownerId, () => this.now());
-    const draftReceipt = (draftId: string) => ({
-      ...(research.length || input.operationId ? { ticketKey:tickets.forRecord('draft',draftId)?.key } : {}),
-    });
+    const draftReceipt = (draftId: string) => ({ ticketKey: tickets.forRecord('draft', draftId)?.key });
     const digest = contentDigest({ projectId: input.projectId, urls, research,
       title: input.title ?? null, angle: input.angle ?? null, note: input.note ?? null,
       ...(input.expectedResearchDigests ? { expectedResearchDigests: Object.entries(input.expectedResearchDigests).sort(([a],[b])=>a.localeCompare(b)) } : {}) });
@@ -1788,7 +1789,7 @@ export class Operations {
         this.db.prepare(`INSERT INTO operations_research_handoffs(owner_id,draft_id,ticket_key,report_id,source_digest,snapshot)
           VALUES (?,?,?,?,?,?)`).run(this.ownerId,draftId,report.ticketKey,report.reportId,report.digest,snapshots[index]!);
       }
-      if (research.length || input.operationId) tickets.open({ projectId:input.projectId, department:'operations', title, recordKind:'draft', recordId:draftId });
+      tickets.open({ projectId:input.projectId, department:'operations', title, recordKind:'draft', recordId:draftId });
       return { status: 'accepted' as const, draftId, title, links: urls.length, research, reportId: recorded.reportId, ...draftReceipt(draftId) };
     });
   }
@@ -1909,8 +1910,6 @@ export class Operations {
    * tried again later, so a restart or a busy department never silently drops what the Owner asked for. */
   async runRequestedRounds(signal?: AbortSignal): Promise<boolean> {
     if (this.roundBusy) return false;
-    if (this.now() - this.requestsCheckedAt < checkIntervalMs) return false;
-    this.requestsCheckedAt = this.now();
     // A request the previous process left running is owed again.
     this.db.prepare("UPDATE topic_round_requests SET state='pending',updated_at=? WHERE owner_id=? AND state='running'")
       .run(this.now(), this.ownerId);
@@ -2063,6 +2062,9 @@ export class Operations {
 
   /** Recent drafts, each with the Multica status the 老板 sees and the step it is on. */
   drafts(limit = 20): DraftSummary[] { return this.queryDrafts(limit); }
+
+  /** One current draft projection, without reading manuscripts, sources, or a model session. */
+  draftStatus(draftId: string): DraftSummary | undefined { return this.queryDrafts(1, draftId)[0]; }
 
   private queryDrafts(limit: number, draftId?: string): DraftSummary[] {
     // A draft row is stored as failed/pending until its writer starts; its job is what says whether it has failed.
@@ -2512,6 +2514,7 @@ export class Operations {
       });
     } finally {
       this.roundBusy = false;
+      this.config.wakeWork?.();
     }
   }
 
@@ -2752,6 +2755,8 @@ export class Operations {
             .run(this.ownerId, choice.project_id, choice.directive_id, choice.report_id, optionId, directory, this.now());
           this.db.prepare(`INSERT INTO operations_draft_jobs(owner_id,draft_id,stage,state,retry_at,reason,revision,title,updated_at)
             VALUES (?,?,'write','pending',NULL,NULL,0,NULL,?)`).run(this.ownerId, choice.directive_id, this.now());
+          new TicketIndex(this.db, this.ownerId, () => this.now()).open({ projectId: choice.project_id,
+            department: 'operations', title: this.chosenTopic(choice)?.title ?? optionId, recordKind: 'draft', recordId: choice.directive_id });
         });
         job = this.job(choice.directive_id)!;
       }

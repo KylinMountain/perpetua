@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { setImmediate as eventTurn } from 'node:timers/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ImChannels, secretaryImage, sendFeishuMessage } from '../dist/core/im-channels.js';
@@ -802,6 +803,136 @@ test('a stalled inbound image does not block a ready outgoing reply', async () =
     await gated;
     assert.equal(t.said.length,1);
   } finally { finish?.([]); await channels.stop();t.storage.close();await rm(t.folder,{recursive:true,force:true}); }
+});
+
+test('a new Feishu reply bypasses an in-flight brief and the unknown brief is never replayed', async () => {
+  const t=await setup(), attempts=[];
+  let finishBrief;
+  const pendingBrief=new Promise(resolve=>{finishBrief=resolve;});
+  let inbound;
+  const channels=t.make({transportTimeoutMs:500,connectFeishu:async (_credentials,receive)=>{
+    inbound=receive;
+    return {stop:async()=>{},send:async (text,_images,thread,signal)=>{
+      attempts.push({text,thread,signal});
+      if (text.startsWith('秘书早报')) await pendingBrief;
+    }};
+  }});
+  let first;
+  try {
+    await writeFile(t.path,JSON.stringify({feishu:{appId:'fixture',appSecret:'fake',domain:'feishu',ownerOpenId:'ou_owner',
+      boundAt:1_000,cursor:{messageAt:0,messageRowid:0,notice:0,sentNotices:[]}}}));
+    await channels.start();
+    t.advance(100);
+    t.brief(1,'morning',null);
+    first=channels.deliverNext('proactive');
+    await until(()=>attempts.length===1);
+    const db=t.storage.db;
+    const briefState=()=>db.prepare("SELECT state FROM pika_channel_deliveries WHERE kind='brief' AND fact_id='1'").get()?.state;
+    assert.equal(briefState(),'sending');
+
+    await inbound({id:'run-status',userId:'ou_owner',text:'进展呢？',threadId:'lark:original-dm',attachments:{messageId:'run-status',fileKeys:[]}});
+    const ledger=new PikaMessageStore(db), scope={ownerId:'owner',...t.said.at(-1).source};
+    const old=ledger.claimDelivery(scope,'urgent','old-thread-notice','上一条通知',1_100);
+    assert.equal(ledger.settleDelivery(scope,old,'unknown',1_101),true);
+    const answer=t.message('feishu-run-status','owner','answered',1_200,'工单已登记，执行器还没确认开工');
+    assert.equal(await channels.deliverNext('reply'),true);
+    assert.equal(briefState(),'sending','reply finished while the earlier send was still in flight');
+    assert.equal(db.prepare("SELECT state FROM pika_channel_deliveries WHERE fact_id=?").get(answer)?.state,'accepted');
+    assert.deepEqual(attempts.slice(1).map(x=>[x.text,x.thread]),[['工单已登记，执行器还没确认开工','lark:original-dm']]);
+
+    assert.equal(await first,true);
+    assert.equal(briefState(),'unknown');
+    assert.equal(attempts[0].signal.aborted,true);
+    t.brief(2,'evening',null);
+    assert.equal(await channels.deliverNext('proactive'),false,'deadline does not pile another SDK call into the same lane');
+    await inbound({id:'new-status',userId:'ou_owner',text:'现在呢？',threadId:'lark:original-dm',attachments:{messageId:'new-status',fileKeys:[]}});
+    t.message('feishu-new-status','owner','answered',1_201,'正在核对执行回执');
+    assert.equal(await channels.deliverNext('reply'),true,'unknown earlier send does not gate a subsequent reply');
+
+    finishBrief();
+    await eventTurn();
+    assert.equal(await channels.deliverNext('proactive'),true,'an unrelated brief can proceed after the SDK call unwinds');
+    assert.equal(await channels.deliverNext(),false);
+    assert.equal(briefState(),'unknown','a late result did not overwrite the immutable timeout result');
+    assert.equal(ledger.receiptFor('owner','urgent','old-thread-notice')[0].state,'unknown');
+    await channels.stop();
+    await channels.start();
+    assert.equal(await channels.deliverNext('reply'),false);
+    assert.equal(await channels.deliverNext('proactive'),false);
+    assert.equal(attempts.filter(x=>x.text.startsWith('秘书早报')).length,1);
+  } finally { finishBrief();await first;await channels.stop();t.storage.close();await rm(t.folder,{recursive:true,force:true}); }
+});
+
+test('an aborted text send cannot go on to post its attachments or image failure notice', async()=>{
+  const controller=new AbortController(), posts=[], images=[];
+  let completeText;
+  const text=new Promise(resolve=>{completeText=resolve;});
+  const send=sendFeishuMessage({
+    post:async markdown=>{posts.push(markdown);await text;},
+    image:async image=>{images.push(image);},
+    log:()=>undefined,signal:controller.signal,
+  },'正文',[{name:'chart.png',mime:'image/png',data:png}]);
+  controller.abort(new Error('binding changed'));
+  completeText();
+  await assert.rejects(send,/binding changed/);
+  assert.deepEqual(posts,['正文']);
+  assert.deepEqual(images,[]);
+});
+
+test('a replacement Feishu connection can reply before the old SDK settles, and its own capacity stays fenced', async()=>{
+  const t=await setup(), attempts=[];
+  let connectionNumber=0,finishOld,finishNew;
+  const stalledOld=new Promise(resolve=>{finishOld=resolve;});
+  const stalledNew=new Promise(resolve=>{finishNew=resolve;});
+  const channels=t.make({transportTimeoutMs:200,connectFeishu:async ()=>{
+    const number=++connectionNumber;
+    return {stop:async()=>{},send:async (text,_images,_thread,signal)=>{
+      attempts.push({number,text,signal});
+      if (text==='旧回复') await stalledOld;
+      if (text==='新连接的慢回复') await stalledNew;
+    }};
+  }});
+  let oldDelivery,newDelivery;
+  try {
+    await writeFile(t.path,JSON.stringify({feishu:{appId:'fixture',appSecret:'fake',domain:'feishu',ownerOpenId:'ou_owner',
+      boundAt:1_000,cursor:{messageAt:0,messageRowid:0,notice:0,sentNotices:[]}}}));
+    const state=(factId)=>t.storage.db.prepare("SELECT state FROM pika_channel_deliveries WHERE fact_id=?").get(factId)?.state;
+    await channels.start();
+    const old=t.message('feishu-old-reconnect','owner','answered',1_200,'旧回复');
+    oldDelivery=channels.deliverNext('reply');
+    await until(()=>attempts.length===1);
+    assert.equal(await oldDelivery,true);
+    assert.equal(state(old),'unknown');
+    assert.equal(attempts[0].signal.aborted,true);
+    assert.equal(await channels.deliverNext('reply'),false);
+
+    await channels.stop();
+    await channels.start();
+    const fast=t.message('feishu-fast-reconnect','owner','answered',1_201,'新连接的快速回复');
+    assert.equal(await channels.deliverNext('reply'),true,'the retired connection does not own the new lane');
+    assert.equal(state(fast),'accepted');
+
+    const slow=t.message('feishu-slow-reconnect','owner','answered',1_202,'新连接的慢回复');
+    newDelivery=channels.deliverNext('reply');
+    await until(()=>attempts.length===3);
+    finishOld();
+    await eventTurn();
+    assert.equal(await newDelivery,true);
+    assert.equal(state(slow),'unknown');
+    assert.equal(state(old),'unknown','a late acknowledgment cannot overwrite the old unknown attempt');
+
+    const later=t.message('feishu-later-reconnect','owner','answered',1_203,'新连接的下一条回复');
+    assert.equal(await channels.deliverNext('reply'),false,'the retired call cannot free the new connection’s busy lane');
+    assert.equal(state(later),undefined);
+    finishNew();
+    await eventTurn();
+    assert.equal(await channels.deliverNext('reply'),true);
+    assert.equal(state(later),'accepted');
+    assert.equal(await channels.deliverNext('reply'),false);
+    assert.deepEqual(attempts.map(({number,text})=>[number,text]),[
+      [1,'旧回复'],[2,'新连接的快速回复'],[2,'新连接的慢回复'],[2,'新连接的下一条回复'],
+    ]);
+  } finally { finishOld();finishNew();await oldDelivery;await newDelivery;await channels.stop();t.storage.close();await rm(t.folder,{recursive:true,force:true}); }
 });
 
 test('two observer instances cannot both hand the same outbound fact to Feishu', async () => {

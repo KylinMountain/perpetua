@@ -25,7 +25,9 @@ import type { DiscoveredWorkspace } from './project-discovery.js';
 import { pendingOwnerDecisions } from './owner-reports.js';
 import { ownerTitle, secretarySchedule } from './secretary.js';
 import { engineeringIssueStatus, type IssueStatusView } from './issue-status.js';
-import { TicketIndex } from './tickets.js';
+import { TicketIndex, ticketKeyPattern } from './tickets.js';
+import { ticketStatus } from './ticket-board.js';
+import { delegationDigest, delegationOperationId, delegationSpec, PikaDelegationStore, type DelegationCommand } from './pika-delegation.js';
 import { messageFingerprint, PikaMessageStore, scopedMessageId, webMessageSource, type MessageSource } from './pika-message-store.js';
 
 // The secretary is the Owner's always-on counterpart. It is one long-lived agent session (DSH by default) with a
@@ -44,6 +46,17 @@ const ticketNotClosable = '这张工单现在不能算完成：可能已经收�
 type ToolOutcome = {ok:boolean;output:string;domainKind?:string;domainRef?:string;domainVersion?:number;ticketKey?:string;
   noEffect?:'ticket_not_closable'};
 type IntakeSlot = {operationId:string;messageId:string;kind:IntakeKind};
+const frozenDelegation = z.discriminatedUnion('kind',[
+  z.object({version:z.literal(1),kind:z.literal('engineering'),input:dispatchInput}),
+  ...frozenIntake.options,
+]);
+type FrozenDelegation = z.infer<typeof frozenDelegation>;
+const delegationKind = (args:string[]) => {
+  const given=args[0] ?? '';
+  return (ticketCommands[given] ?? given)==='work' ? 'engineering' as const
+    : given==='research' ? 'research' as const
+    : given==='collect' && parseToolArgs(args).flags.get('write')===true ? 'draft' as const : undefined;
+};
 type MaterialPage = ReturnType<Operations['browseMaterials']>;
 type MaterialItem = MaterialPage['materials'][number];
 type MaterialChoice = Pick<MaterialItem,'ref'|'digest'> & { label:string };
@@ -68,6 +81,7 @@ export type SecretaryAgentConfig = {
   notify?: Notify;
   notificationsEnabled?: () => boolean;
   now?: () => number;
+  wakeWork?: () => void;
   /** 研发部 starts work the secretary hands over. */
   dispatch?: EngineeringDelivery['dispatch'];
   delivery?: EngineeringDelivery;
@@ -264,9 +278,10 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 # 你手里的工具
 
 在你的目录里运行 ./perpetua，可以查 Perpetua 的实时状态，也可以直接办事。./perpetua help 列出全部命令。
-- 查：./perpetua projects、./perpetua sessions 项目id、./perpetua tickets
+- 查：./perpetua projects、./perpetua sessions 项目id、./perpetua tickets。已有单号时用 ./perpetua ticket-status 单号，直接查这张单的当前状态。
 - 找人：./perpetua team。秘书协调；研发工程师写代码；运营编辑写稿、审稿人独立核查、渠道运营选题与复盘；实验室研究员调查未知。
-- 开新单：./perpetua open 项目id --goal "要做的事" --new [工具]，默认在项目下开会话，由研发 Agent 判断是否创建和管理 worktree。每条老板消息最多登记一张新的研发工单；同轮多个独立消息，用 --source-message 绑定各自原消息 ID。同一工单的后续要求用 add。老板明确指定旧会话时用 --resume 工具:会话id；旧会话已属于另一张工单时，给新单开自己的会话。老板明确指定主目录才加 --main，明确要求隔离才加 --worktree
+- 一次有多条明确的新派单时，先用一次 ./perpetua delegate --spec JSON 提交完整清单，再回老板。commands 是 [{args:[命令, 参数...],label:事项,sourceMessageId:来源消息 ID,after:必须先登记成功的前一事项序号（可省；不是等前一项做完）}]，pendingQuestions 是还不清楚的事项；支持新研发工单、research、collect --write。只在这整轮每条消息都支撑清单里的新委托、且老板只需要登记回执和待澄清问题时使用。如果还得回答查询或闲聊，不要用这个工具替代正常答复。不要把闲聊、查询或未获准的事编进清单。清单登记不等于工单已开或已开工；不要逐条再发原命令。查进展直接用 tickets。
+- 单条开新单：./perpetua open 项目id --goal "要做的事" --new [工具]，默认在项目下开会话，由研发 Agent 判断是否创建和管理 worktree。旧的单条开单工具按原消息去重；同轮有多个新任务用 delegate，有多条独立来信要标各自原消息 ID。同一工单的后续要求用 add。老板明确指定旧会话时用 --resume 工具:会话id；旧会话已属于另一张工单时，给新单开自己的会话。老板明确指定主目录才加 --main，明确要求隔离才加 --worktree
 - 派给人用 --employee 员工id，整队接单用 --team 团队id。
 - 研发部工单状态：Backlog（先放着，不开工）→ Todo（排队，进来就开工）→ In Progress（在做）→ In Review（做完了，等他看）→ Done；另有 Blocked（缺东西做不下去）、Cancelled。Done 只由他定；他说完成了，任何没收尾的状态都能直接 done 单号，不用先 start，也不要先劝他。
 - In Review：转达说明，问一句「没问题就算完成，还是接着改？」他说没问题用 done 单号；要改用 add 单号 --note "他的原话"，同一工单在原会话、原工作区接着做，做完再给他看。
@@ -279,7 +294,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
 - 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的原稿单接着走（已有完整稿就送审；确认未交稿才按他的重试要求重新排写，保留原文件）；上一轮写稿停没停由运营部自己核对，不问他；只有他自己说上一轮已经停了，才照他的话加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；老板明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
-- 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。每条原消息只登记一张新的研究工单；同轮多条独立来信使用 --source-message 各自绑定。
+- 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。旧的单条开单工具按原消息去重；同轮多个新任务用 delegate。
 - 实验室额度：可选，lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只在老板主动要求限额时办理。
 - 想法去向：idea-decide 想法id --spec JSON（expectedVersion、action=park/discard/resume/convert/close、reason，按需reviewAt/condition/evidenceDigest/target）；转化加 --shown 展示id，target必须是已建立并有授权的实际下游项目/目标/工单。暂存与放弃会停止该想法的派发，不影响其他想法；他说要结题时用 close，只收尾已经停止或有结论的研究，带上当前 reportDigest（有报告时），不代填退出证明。
 - 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明的研究：实验室会自己核对上一轮停没停，停了就自动接着研究。不要问他停没停；他又要研究时告诉他实验室在核对，核对完就接着做。只有他自己说上一轮已经停了，才照他的话用 idea-reconcile 填他说的核对证据。
@@ -444,6 +459,8 @@ export class SecretaryAgent {
   private discovery: { at: number; workspaces: DiscoveredWorkspace[] } | undefined;
   private readonly notifications: NotificationDeliveries;
   private readonly presentations: SecretaryPresentations;
+  private activeDelegationTurn: string | undefined;
+  private delegationBusy=false;
   private toolMessage: { id: string; text: string; origin: string; texts: string[]; messageIds: string[] } | undefined;
   /** Pictures of the message the current turn answers. */
   private turnImages: SecretaryImage[] = [];
@@ -757,7 +774,7 @@ export class SecretaryAgent {
     const mailbox = join(this.workspace(), '.perpetua');
     await mkdir(mailbox, { recursive: true, mode: 0o700 });
     await replaceFile(join(mailbox, 'active-turn.json'), JSON.stringify({ turnId }));
-    const serving = this.serveTools(performed, turnId);
+    const serving = this.serveTools(performed, turnId, signal);
     try { return await this.agentTurn(agent, prompt, signal,operationId); } finally {
       await serving.stop();
       await rm(join(mailbox, 'active-turn.json'), { force: true });
@@ -1079,7 +1096,7 @@ export class SecretaryAgent {
   // --- Tools -----------------------------------------------------------------------------------------------------
 
   // Answers ./perpetua requests the agent leaves in its directory while a turn is running.
-  private serveTools(performed: SecretaryAction[], turnId: string) {
+  private serveTools(performed: SecretaryAction[], turnId: string, signal?:AbortSignal) {
     const requests = join(this.workspace(), '.perpetua', 'requests');
     const responses = join(this.workspace(), '.perpetua', 'responses');
     let stopped = false, pass: Promise<void> = Promise.resolve();
@@ -1089,8 +1106,8 @@ export class SecretaryAgent {
         const path = join(requests, name);
         let result: { ok: boolean; output: string };
         try {
-          const request = z.object({ turnId: z.string(), args: z.array(z.string().max(8000)).min(1).max(64) }).parse(JSON.parse(await readFile(path, 'utf8')));
-          result = request.turnId === turnId ? await this.invokeTool(request.args, performed)
+          const request = z.object({ turnId: z.string(), args: z.array(z.string().max(95_000)).min(1).max(64).refine(items=>items[0]==='delegate' || items.every(item=>item.length<=8_000)) }).parse(JSON.parse(await readFile(path, 'utf8')));
+          result = request.turnId === turnId && !stopped && !signal?.aborted ? await this.invokeTool(request.args, performed, ()=>!stopped && !signal?.aborted)
             : { ok: false, output: '这条请求来自已经结束的对话，未执行。请先核对当前状态。' };
         } catch (error) {
           result = { ok: false, output: '命令不对：' + (error as Error).message.slice(0, 500) + '\n运行 ./perpetua help 看用法。' };
@@ -1291,10 +1308,158 @@ export class SecretaryAgent {
     return this.tool(args,performed,undefined,slot);
   }
 
-  private async invokeTool(args: string[], performed: SecretaryAction[]) {
-    const readOnly = ['projects','sessions','jobs','tickets','team','ideas','idea-detail','drafts','publication','notifications','decisions','work-requests','materials'].includes(args[0]!);
+  private async registerDelegation(args:string[], canRegister:()=>boolean):Promise<ToolOutcome> {
+    const turnId=this.activeDelegationTurn, origin=this.toolMessage;
+    if (!turnId || origin?.origin!=='owner' || !canRegister())
+      return {ok:false,output:'只在当前老板对话里登记委托；没有另开工单。'};
+    if (args.length!==3 || args[1]!=='--spec') return {ok:false,output:'用法：delegate --spec JSON。'};
+    if (Buffer.byteLength(args[2]!)>95_000) return {ok:false,output:'委托清单太大；没有登记。'};
+    let raw:unknown;
+    try { raw=JSON.parse(args[2]!); } catch { return {ok:false,output:'委托清单不是有效 JSON；未登记。'}; }
+    const parsed=delegationSpec.safeParse(raw);
+    if (!parsed.success) return {ok:false,output:'委托清单格式不对；未登记。'};
+    const spec=parsed.data, store=new PikaDelegationStore(this.db,this.ownerId);
+    const scopeKey=this.messageScopeKey(origin.id);
+    if (scopeKey.startsWith('legacy-')) return {ok:false,output:'旧消息的来源还没绑定；没有登记新委托。'};
+    const inputs=spec.commands.map((item,index)=>{
+      const source=item.sourceMessageId ?? (origin.messageIds.length===1 ? origin.id : undefined);
+      return {item,source,index,kind:delegationKind(item.args),digest:presentationDigest(toolIntent(item.args))};
+    });
+    for (const {item,source,index,kind} of inputs) {
+      if (!source || !origin.messageIds.includes(source) || this.messageScopeKey(source)!==scopeKey ||
+        parseToolArgs(item.args).flags.has('source-message') || (item.after!==undefined && item.after>index) || !kind) {
+        return {ok:false,output:`第 ${index+1} 项缺少可靠的来源、操作或前置事项。整份清单未登记。`};
+      }
+    }
+    if (origin.messageIds.some(id=>!inputs.some(input=>input.source===id)))
+      return {ok:false,output:'这轮还有其他消息需要单独回复，不能用一份登记回执代答。委托清单未登记。'};
+    if (new Set(inputs.map(i=>JSON.stringify([i.source,i.digest]))).size!==inputs.length)
+      return {ok:false,output:'同一条消息有重复事项；整份清单未登记。'};
+    const digest=delegationDigest([scopeKey,inputs.map(i=>[i.source,i.digest,i.item.label,i.item.after ?? null]),spec.pendingQuestions]);
+    const previously=store.get(turnId);
+    if (previously) return previously.digest===digest && previously.scopeKey===scopeKey
+      ? {ok:true,output:this.delegationReply(turnId)!}
+      : {ok:false,output:'原委托清单已登记，不能替换或重派。'};
+    const earlierWork=()=>{
+      const receipt=this.db.prepare('SELECT 1 FROM secretary_tool_receipts WHERE owner_id=? AND message_id=? LIMIT 1');
+      return origin.messageIds.some(messageId=>Boolean(receipt.get(this.ownerId,messageId)));
+    };
+    if (earlierWork()) return {ok:false,output:'这轮已经用单条命令办过事，不能再当新清单派发。请恢复原记录。'};
+    const commands:DelegationCommand[]=[];
+    for (const {item,source,index,kind,digest:commandDigest} of inputs) {
+      const messageId=source!,operationId=delegationOperationId(this.ownerId,turnId,index);
+      let saved:FrozenDelegation|undefined;
+      const capture=(payload:FrozenDelegation)=>{ saved=payload; return {ok:true,output:'准备登记'}; };
+      const validation=await this.tool(item.args,[],kind==='engineering'?{operationId,messageId}:undefined,
+        kind==='research' || kind==='draft'?{kind,operationId,messageId}:undefined,capture).catch(()=>undefined);
+      if (!validation?.ok || !saved)
+        return {ok:false,output:`第 ${index+1} 项不能登记${validation?.output ? '：'+validation.output : '。'} 整份清单未登记。`};
+      commands.push({operationId,messageId,label:item.label,digest:commandDigest,dependsOn:item.after===undefined?null:item.after-1,payload:saved});
+    }
+    if (!canRegister() || this.activeDelegationTurn!==turnId)
+      return {ok:false,output:'这轮对话已经结束，未登记委托。'};
+    try {
+      this.governance.departmentTransaction(()=>{
+        const membership=this.db.prepare(`SELECT 1 FROM secretary_turn_members m JOIN secretary_messages s
+          ON s.owner_id=m.owner_id AND s.id=m.message_id
+          WHERE m.owner_id=? AND m.operation_id=? AND m.message_id=? AND m.scope_key=? AND s.origin='owner' AND s.state='thinking'`);
+        if (earlierWork() || commands.some(command=>!membership.get(this.ownerId,turnId,command.messageId,scopeKey)))
+          throw new Error('delegation roster changed');
+        store.insert({turnId,scopeKey,digest,questions:spec.pendingQuestions},commands,this.now());
+        // One logical reply uses the original roster's last message ID, just like
+        // a normal round. Commit it with the bundle so a model stalled after tool
+        // use can't delay it, and a crash can't replay or replace the notice.
+        const roster=this.db.prepare(`SELECT m.message_id, m.scope_key, s.state
+          FROM secretary_turn_members m JOIN secretary_messages s ON s.owner_id=m.owner_id AND s.id=m.message_id
+          WHERE m.owner_id=? AND m.operation_id=? AND m.origin='owner' ORDER BY m.position`)
+          .all(this.ownerId,turnId);
+        if (roster.length!==origin.messageIds.length || roster.some((m,i)=>
+          m.message_id!==origin.messageIds[i] || m.scope_key!==scopeKey || m.state!=='thinking'))
+          throw new Error('delegation reply roster changed');
+        const ack=this.delegationReply(turnId)!;
+        const answer=this.db.prepare(`UPDATE secretary_messages SET state='answered',reply=?,answered_at=?
+          WHERE owner_id=? AND id=? AND state='thinking'`);
+        for (const [i,m] of roster.entries()) {
+          if (!answer.run(i===roster.length-1?ack:null,this.now(),this.ownerId,m.message_id!).changes)
+            throw new Error('delegation reply already settled');
+        }
+        this.governance.afterDepartmentCommit(()=>this.config.wakeWork?.());
+      });
+    } catch { return {ok:false,output:'未能登记这份委托清单；没有开始新操作。'}; }
+    return {ok:true,output:this.delegationReply(turnId)!};
+  }
+
+  /** Independent of the model/session and its mailbox. Only frozen, typed, idempotent
+   * domain admissions are allowed here. Their accepted rows are the recovery authority. */
+  async dispatchNextDelegation(signal?:AbortSignal):Promise<boolean> {
+    if (this.delegationBusy || signal?.aborted) return false;
+    const store=new PikaDelegationStore(this.db,this.ownerId);
+    const next=store.next(this.now());
+    if (!next) return false;
+    this.delegationBusy=true;
+    const done=(result:ToolOutcome)=>this.finishWorkIntent(next.operation_id,result);
+    try {
+      const member=this.db.prepare(`SELECT 1 FROM secretary_turn_members WHERE owner_id=? AND operation_id=?
+        AND message_id=? AND scope_key=? AND origin='owner'`).get(this.ownerId,next.turn_id,next.message_id,next.scope_key);
+      if (!member || this.messageScopeKey(next.message_id)!==next.scope_key) {
+        // A source mismatch cannot authorize a new dispatch or claim an old one completed.
+        store.defer(next.operation_id,this.now()+60_000);
+        return true;
+      }
+      if (next.depends_on!==null && next.dependency_ok!==1) {
+        done({ok:false,output:'前置事项未办成，没有派出此项。'});
+        this.config.wakeWork?.();
+        return true;
+      }
+      const parsed=frozenDelegation.safeParse(JSON.parse(next.response ?? 'null'));
+      const payload=parsed.success ? parsed.data : undefined;
+      if (!payload || ('requestId' in payload.input ? payload.input.requestId : payload.input.operationId)!==next.operation_id) {
+        store.defer(next.operation_id,this.now()+60_000);
+        return true;
+      }
+      if (payload.kind==='engineering' && (!payload.input.expectedProjectVersion || payload.input.correlationId!==next.message_id)) {
+        store.defer(next.operation_id,this.now()+60_000);
+        return true;
+      }
+      if (payload.kind==='engineering') await this.dispatchFrozenWork(payload.input,[]);
+      else this.governance.departmentTransaction(()=>this.dispatchIntake(next.operation_id,payload,[]));
+      const completed=store.list(next.turn_id).find(row=>row.operation_id===next.operation_id)?.state==='completed';
+      if (!completed) { store.defer(next.operation_id,this.now()+60_000); return true; }
+      // The domain and its observed receipt are now durable. Even a denied prerequisite
+      // wakes a dependent step so it can record that nothing was sent.
+      this.config.wakeWork?.();
+      return true;
+    } catch {
+      store.defer(next.operation_id,this.now()+60_000);
+      return true;
+    } finally { this.delegationBusy=false; }
+  }
+
+  private delegationReply(turnId:string):string|undefined {
+    const store=new PikaDelegationStore(this.db,this.ownerId);
+    const bundle=store.get(turnId);
+    if (!bundle) return;
+    const lines=['这轮委托清单已登记。以下是办单状态，不代表已开始执行：'];
+    for (const command of store.list(turnId)) {
+      const receipt=command.state==='completed' && command.response
+        ? JSON.parse(command.response) as ToolOutcome : undefined;
+      const status=receipt?.ok ? '工单已登记'+(receipt.ticketKey ? '（'+receipt.ticketKey+'）' : '')
+        : receipt?.ok===false ? '未派出：'+receipt.output
+          : command.next_check_at===null ? '无法确认是否开出工单，不会自动重派'
+          : '工单尚未确认'+(command.depends_on!==null ? '，需先核对前置事项' : '');
+      lines.push(`${command.position+1}. ${command.label}：${status}`);
+    }
+    for (const question of bundle.questions) lines.push('待你确认：'+question);
+    return lines.join('\n');
+  }
+
+  private async invokeTool(args: string[], performed: SecretaryAction[], canRegister=()=>true) {
+    const readOnly = ['projects','sessions','jobs','tickets','ticket-status','team','ideas','idea-detail','drafts','publication','notifications','decisions','work-requests','materials'].includes(args[0]!);
     if (readOnly) return this.tool(args, performed);
     if (!this.toolMessage || this.toolMessage.origin !== 'owner') return { ok: false, output: '部门汇报与定时简报没有老板的新指令，只能查询；不会据此批准或派出新工作。' };
+    if (args[0]==='delegate') return this.registerDelegation(args,canRegister);
+    if (this.activeDelegationTurn && new PikaDelegationStore(this.db,this.ownerId).get(this.activeDelegationTurn))
+      return {ok:false,output:'本轮已有正式委托清单，不再从工具另派。还没形成的事项请在回复中澄清。'};
     if ((ticketCommands[args[0] ?? ''] ?? args[0])==='work') return this.invokeEngineeringWork(args,performed);
     if (args[0]==='research') return this.invokeContextualIntake('research',args,performed);
     if (args[0]==='collect' && parseToolArgs(args).flags.get('write'))
@@ -1334,7 +1499,7 @@ export class SecretaryAgent {
     } finally { this.operationId = undefined; this.operationStartedAt=undefined; }
   }
 
-  private async tool(args: string[], performed: SecretaryAction[], workIntent?:{operationId:string;messageId:string}, intake?:IntakeSlot): Promise<ToolOutcome> {
+  private async tool(args: string[], performed: SecretaryAction[], workIntent?:{operationId:string;messageId:string}, intake?:IntakeSlot, freeze?: (payload:FrozenDelegation)=>ToolOutcome): Promise<ToolOutcome> {
     const { name: given,positional,flags } = parseToolArgs(args);
     // Ticket words (docs/29-tickets.md §10) and the older work-* names do the same things.
     const name = ticketCommands[given ?? ''] ?? given;
@@ -1342,9 +1507,9 @@ export class SecretaryAgent {
     const now = this.operationStartedAt ?? this.now();
     let projects = this.projects();
     const findProject = (projectId: string | undefined) => projects.find(project => project.id === projectId);
-    const workspaces = await this.workspaces();
-    const found = (project: Project) => workspaces.find(item => item.workspace === project.workspace);
     const fail = (output: string) => ({ ok: false, output });
+    const workspaces = freeze || name === 'ticket-status' ? [] : await this.workspaces();
+    const found = (project: Project) => workspaces.find(item => item.workspace === project.workspace);
     const operationId = this.operationId ?? 'secretary-tool-' + randomUUID();
     if (name === 'team') return { ok: true, output: JSON.stringify(new EmployeeTeam(this.db,this.ownerId).overview(),null,2) };
     if (name === 'drafts' || name === 'confirm-publication') {
@@ -1396,7 +1561,8 @@ export class SecretaryAgent {
         const project=findProject(frozen.projectId);
         if (!project || project.department!=='lab' || project.state!=='active' || project.stopped)
           return fail('没有已授权的实验室项目；未开单。');
-        return this.prepareIntake(intake,{version:1,kind:'research',input:frozen,projectVersion:project.version},args,performed);
+        const saved={version:1 as const,kind:'research' as const,input:frozen,projectVersion:project.version};
+        return freeze ? freeze(saved) : this.prepareIntake(intake,saved,args,performed);
       }
       if (name === 'idea-decide' && input.action === 'convert') {
         if (this.decisionAmbiguous()) return fail('有多个待决定事项，请指明对应的研究结论。');
@@ -1463,6 +1629,16 @@ export class SecretaryAgent {
       if (result === 'ambiguous') return fail(`工单 ${positional[0]} 上有两个仓库的 PR #${number}，加 --repo 仓库（owner/name）说是哪个。`);
       return result ? { ok: true, output: `PR #${number} 从工单 ${positional[0]} 上摘掉了，以后不会再挂回来。` }
         : fail(`工单 ${positional[0]} 上没有 PR #${number}，用 tickets 看。`);
+    }
+    if (name === 'ticket-status') {
+      const key = positional[0];
+      if (positional.length !== 1 || !key || !ticketKeyPattern.test(key)) return fail('用法：ticket-status 单号；不知道单号可用 tickets 查找。');
+      const work = ticketStatus(this.db, this.ownerId, key, this.now(), {
+        draft: draftId => this.config.operations?.draftStatus(draftId),
+        idea: ideaId => this.config.exploration?.list(this.ownerId, ideaId)[0],
+      });
+      return work ? { ok: true, output: `${work.key} · ${work.title} · ${work.statusNote ?? work.statusLabel}` }
+        : fail(`找不到工单 ${key}。`);
     }
     if (name === 'tickets') {
       const project = positional[0] ? findProject(positional[0]) : undefined;
@@ -1584,7 +1760,8 @@ export class SecretaryAgent {
           ...(text('editor') ? {employeeId:text('editor')} : {}),
           ...(text('reviewer') ? {reviewerEmployeeId:text('reviewer')} : {})}} : {})});
       if (!prepared.success) return fail('派单参数不完整或不合法；没有登记工单。');
-      const ready=this.ready(project);
+      if (freeze && project.state!=='active') return fail('成批委托只接已经启用的项目；此项目须先单独确认启动。');
+      const ready=freeze ? undefined : this.ready(project);
       if (ready) {
         const label=(backlog ? '记给研发部（先不做）：' : '交给研发部：')+project.title+'「'+goal+'」';
         performed.push({type:'work',projectId:project.id,goal,label,status:'denied',reason:ready});
@@ -1593,6 +1770,7 @@ export class SecretaryAgent {
       const current=this.projects().find(p=>p.id===project.id);
       if (!current||current.state!=='active'||current.stopped) return fail('项目状态已变化；没有登记工单。');
       const input={...prepared.data,expectedProjectVersion:current.version};
+      if (freeze) return freeze({version:1,kind:'engineering',input});
       const inserted=this.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,response,created_at)
         VALUES (?,?,?,?,'started',?,?) ON CONFLICT DO NOTHING`)
         .run(this.ownerId,workIntent.operationId,workIntent.messageId,presentationDigest(toolIntent(args)),JSON.stringify({version:1,input}),this.now());
@@ -1710,7 +1888,8 @@ export class SecretaryAgent {
       if (named && named.department !== 'operations') return fail(`「${named.title}」不归运营部。`);
       if (named?.stopped) return fail(`「${named.title}」已经不再推进。他要重新做的话，先用 continue 恢复。`);
       if (!project) return fail('用 --project 指明让哪个运营项目写稿。');
-      const ready = this.ready(project);
+      if (freeze && project.state!=='active') return fail('成批委托只接已经启用的项目；此项目须先单独确认启动。');
+      const ready = freeze ? undefined : this.ready(project);
       if (ready) return fail(ready);
       if (!intake) return fail('写稿缺少原消息绑定；未开稿。');
       const selection=selecting ? this.pickMaterials(intake.messageId,text('material-number'),text('materials'),text('list')) : undefined;
@@ -1732,7 +1911,8 @@ export class SecretaryAgent {
       if (!parsed.success) return fail('写稿材料不完整或超出长度限制；这次没开稿。');
       const active=this.projects().find(item=>item.id===project.id);
       if (!active) return fail('运营项目已经不存在；未开稿。');
-      return this.prepareIntake(intake,{version:1,kind:'draft',projectVersion:active.version,input:parsed.data},args,performed);
+      const saved={version:1 as const,kind:'draft' as const,projectVersion:active.version,input:parsed.data};
+      return freeze ? freeze(saved) : this.prepareIntake(intake,saved,args,performed);
     }
     if (name === 'topics') {
       const project = findProject(positional[0]);
@@ -2219,12 +2399,28 @@ export class SecretaryAgent {
     const dispatch=this.db.prepare(`SELECT operation_id AS operationId,state,checks,next_check_at AS nextCheckAt,lease_until AS leaseUntil
       FROM pika_explicit_work WHERE owner_id=? AND message_id=?`).get(this.ownerId,id);
     const held=dispatch?.state==='checking' && Number(dispatch.leaseUntil)>this.now();
+    const turn=this.db.prepare('SELECT operation_id FROM secretary_turn_members WHERE owner_id=? AND message_id=?').get(this.ownerId,id);
+    const delegationStore=new PikaDelegationStore(this.db,this.ownerId);
+    const bundle=turn ? delegationStore.get(String(turn.operation_id)) : undefined;
+    const delegation=bundle ? {
+      state:'registered' as const, turnId:String(turn!.operation_id),
+      commands:delegationStore.list(String(turn!.operation_id)).filter(item=>item.message_id===id).map(item=>{
+        const response=item.state==='completed' && item.response ? JSON.parse(item.response) as ToolOutcome : undefined;
+        return {position:item.position+1,operationId:item.operation_id,
+          state: response ? response.ok ? 'accepted' as const : 'denied' as const
+            : item.next_check_at===null ? 'needs_reconciliation' as const : 'registered' as const,
+          ...(response?.ticketKey ? {ticketKey:response.ticketKey}:{}),
+          ...(item.depends_on!==null ? {after:item.depends_on+1}:{}),
+        };
+      }),
+    } : undefined;
     return { ...received, ...(dispatch ? {ownerDispatch: {operationId:dispatch.operationId,
       domainTicket:this.exactEngineeringIntake(String(dispatch.operationId)),
       state:dispatch.state==='done' ? 'acknowledged' : held ? 'checking'
         : Number(dispatch.checks) ? 'acknowledgement_unknown' : 'queued',
       ...(dispatch.state==='queued' && Number(dispatch.checks) ? {nextCheckAt:dispatch.nextCheckAt}
         : dispatch.state==='checking' ? {nextCheckAt:dispatch.leaseUntil} : {})}} : {}),
+      ...(delegation ? {delegation} : {}),
       // Tool receipts describe a domain command handoff, not a verified backend launch.
       domainCommands:this.db.prepare(`SELECT operation_id AS operationId,state,created_at AS issuedAt,completed_at AS acknowledgedAt,
         json_extract(response,'$.ok') AS commandAccepted,json_extract(response,'$.domainKind') AS domainKind,
@@ -2471,6 +2667,7 @@ export class SecretaryAgent {
       // Tool actions and the turn keep the oldest message's identity, so a turn retried after more messages arrived is
       // still the same operation.
       this.toolMessage = { id: first.id, text: words, origin: first.origin, texts: batch.map(item => item.text), messageIds: batch.map(item=>item.id) };
+      this.activeDelegationTurn=operationId;
       this.pendingPresentations = [...new Map(batch.flatMap(item => JSON.parse(item.presented) as Presentation[])
         .map(item => [item.digest, item])).values()];
       try {
@@ -2478,6 +2675,12 @@ export class SecretaryAgent {
       const finish = (state: 'answered' | 'failed', reply: string, actions: SecretaryAction[] = []) => {
         this.db.exec('BEGIN IMMEDIATE');
         try {
+          const current=this.db.prepare('SELECT state FROM secretary_messages WHERE owner_id=? AND id=?')
+            .get(this.ownerId,row.id);
+          if (current?.state!=='thinking') {
+            this.db.exec('COMMIT');
+            return;
+          }
           const lists = state==='answered' ? this.materialPages.map((page,index)=>this.showMaterials(row.id,page,index)) : [];
           const shown = lists.length ? [reply.trim(),...lists].filter(Boolean).join('\n\n') : reply;
           const displayed = state === 'answered' ? this.finishPresentations(row.id,shown) : shown;
@@ -2488,6 +2691,11 @@ export class SecretaryAgent {
           this.db.exec('COMMIT');
         } catch (error) { this.db.exec('ROLLBACK'); throw error; }
       };
+      const recoveredBundle=this.delegationReply(operationId);
+      if (recoveredBundle) {
+        finish('answered',recoveredBundle);
+        return true;
+      }
       if (!this.config.agent()) {
         finish('failed', '秘书还没接上 agent：去设置里给秘书选一个本机能用的 agent。');
         return true;
@@ -2528,11 +2736,19 @@ export class SecretaryAgent {
         text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。先读当前 AGENTS.md，再直接回复他。）`, signal, performed,operationId);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy || error instanceof SessionReconciliationPending) return false;
+        const bundleReply=this.delegationReply(operationId);
+        if (bundleReply) { finish('answered',bundleReply); return true; }
         finish('failed', error instanceof SecretaryReplyLost ? this.stoppedReply(operationId,batch)
           : `秘书暂时无法处理：${(error as Error).message}`.slice(0, 2000));
         return true;
       }
       if (signal?.aborted) return false;
+      const bundleReply=this.delegationReply(operationId);
+      if (bundleReply) {
+        // Tool receipts, never a model paraphrase, are authoritative for intake.
+        finish('answered',bundleReply,performed);
+        return true;
+      }
       if ((text === undefined || workingNotes(text)) && performed.some(item => item.status === 'done')) {
         // The words were lost but the work was dispatched: say so instead of claiming nothing happened.
         finish('answered', '已经交代下去了，进展见下面的交接。', performed);
@@ -2549,6 +2765,7 @@ export class SecretaryAgent {
       return true;
       } finally {
         this.activeMessageIds = [];
+        this.activeDelegationTurn=undefined;
         this.toolMessage = undefined;
         this.turnImages = [];
         await Promise.all(this.turnImageFiles.map(path => rm(path, { force: true }))).catch(() => undefined);

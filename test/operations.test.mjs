@@ -263,7 +263,15 @@ test('a disabled channel default cannot start topics or be bypassed after asynch
 test('draft upload and existing followup retain named channel ownership while legacy rows stay unrecorded',async t=>{
   const uploads=[];
   const {operations,storage,kernel,clock,choose}=await setup(t,{
-    runWriter:async(_writer,directory)=>{await writeFile(join(directory,'final.md'),'# 渠道稿件');await writeFile(join(directory,'final.wx.html'),'<p>渠道稿件</p>');return '{"title":"渠道稿件"}';},
+    runWriter:async(_writer,directory)=>{
+      const staged=storage.db.prepare(`SELECT t.key FROM tickets t JOIN operations_drafts d
+        ON d.owner_id=t.owner_id AND d.directive_id=t.record_id
+        WHERE t.owner_id='owner' AND t.record_kind='draft' AND d.directory=?`).get(directory);
+      assert.equal(staged?.key,'WW-00001','the ticket exists before calling the writer');
+      await writeFile(join(directory,'final.md'),'# 渠道稿件');
+      await writeFile(join(directory,'final.wx.html'),'<p>渠道稿件</p>');
+      return '{"title":"渠道稿件"}';
+    },
     runPublish:async(...args)=>{uploads.push(args);return {mediaId:'named-channel-media',images:0};},
   });
   storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','channel-host','渠道主机','',1)").run();
@@ -280,7 +288,7 @@ test('draft upload and existing followup retain named channel ownership while le
   assert.deepEqual([publication.operatorEmployeeId,publication.operatorRuntime],[employeeId,'wechat-publish']);
   // Each draft is a ticket of its project; in the 草稿箱 it waits for him, published publicly it is Done.
   const tickets=new TicketIndex(storage.db,'owner');
-  assert.equal(tickets.indexDepartmentRecords(),1); assert.equal(tickets.indexDepartmentRecords(),0,'keyed once');
+  assert.equal(tickets.indexDepartmentRecords(),0,'catch-up does not add another ticket');
   const draft=()=>operations.drafts().find(row=>row.directiveId===publication.draftId);
   assert.deepEqual([draft().ticketKey,draft().statusLabel,draft().statusNote],['WW-00001','In Review','在草稿箱，等你群发（要改就说）']);
   assert.equal(operations.overview().jobs.find(row=>row.draftId===publication.draftId).ticketKey,'WW-00001');

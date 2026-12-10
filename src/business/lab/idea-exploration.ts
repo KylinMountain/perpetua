@@ -191,7 +191,7 @@ export class IdeaExploration {
   private report(ownerId: string, reportId: string | null) {
     return reportId ? this.db.prepare('SELECT * FROM idea_reports WHERE owner_id=? AND id=?').get(ownerId, reportId) as ReportRow | undefined : undefined;
   }
-  list(ownerId: string): IdeaSummary[] {
+  list(ownerId: string, ideaId?: string): IdeaSummary[] {
     return this.db.prepare(`SELECT i.id,i.text,i.state,i.version,i.source,i.related_idea_refs AS relatedIdeaRefs,
       i.proposed_project_id AS proposedProjectId,i.converted_project_id AS convertedProjectId,i.created_at AS createdAt,
       i.updated_at AS updatedAt,i.latest_report_id AS latestReportId,r.digest AS latestReportDigest,
@@ -209,7 +209,8 @@ export class IdeaExploration {
       FROM ideas i LEFT JOIN idea_decisions decision ON decision.owner_id=i.owner_id AND decision.idea_id=i.id AND decision.id=i.decision_id
       LEFT JOIN idea_reports r ON r.id=i.latest_report_id LEFT JOIN idea_explorations x ON x.id=(
         SELECT e.id FROM idea_explorations e WHERE e.owner_id=i.owner_id AND e.idea_id=i.id ORDER BY e.created_at DESC,e.rowid DESC LIMIT 1)
-      WHERE i.owner_id=? ORDER BY i.created_at,i.id`).all(id.parse(ownerId))
+      WHERE i.owner_id=? ${ideaId === undefined ? '' : 'AND i.id=?'} ORDER BY i.created_at,i.id`)
+      .all(id.parse(ownerId), ...(ideaId === undefined ? [] : [id.parse(ideaId)]))
       .map(row => ({ ...row, source: JSON.parse(String(row.source)), relatedIdeaRefs: JSON.parse(String(row.relatedIdeaRefs)),
         ...ideaIssueStatus({ state: String(row.state), phase: String(row.phase), waitReason: row.waitReason as string | null,
           attemptState: row.attemptState as string | null, stopReason: row.stopReason as string | null }) })) as IdeaSummary[];

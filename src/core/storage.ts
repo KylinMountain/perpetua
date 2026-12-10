@@ -4,6 +4,7 @@ import { backup, DatabaseSync } from 'node:sqlite';
 import { engineeringEditorialHandoffWaitMigration } from './engineering-editorial-handoff.js';
 import { executionProtocolMigration } from './execution-protocol.js';
 import { pikaMessageMigration } from './pika-message-store.js';
+import { pikaDelegationMigration } from './pika-delegation.js';
 import { operationsResearchHandoffMigration } from '../business/editorial/index.js';
 import { recoveryState } from './recovery-state.js';
 import { employeeTeamMigration } from './employee-team-schema.js';
@@ -1961,6 +1962,7 @@ const migrations = [
   ) STRICT;
   `,
   `ALTER TABLE operations_draft_jobs ADD COLUMN no_delivery_recovery_operation TEXT;`,
+  pikaDelegationMigration,
 ];
 
 export class Storage {

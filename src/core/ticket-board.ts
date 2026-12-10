@@ -21,14 +21,20 @@ type TicketHistoryFilters = { projectId?: string; department?: string; status?: 
 const isClosed = (card: IssueStatusView) => card.status === 'done' || card.status === 'cancelled';
 const newestFirst = (a: TicketHistoryCursor, b: TicketHistoryCursor) => b.updatedAt - a.updatedAt || (a.key === b.key ? 0 : a.key > b.key ? -1 : 1);
 
-function projectCards(db: DatabaseSync, owner: string, sources: Sources, now: number): ProjectedCard[] {
+function projectCards(db: DatabaseSync, owner: string, sources: Sources, now: number, key?: string): ProjectedCard[] {
   const rows = db.prepare(`SELECT t.key,t.project_id,t.department,t.record_kind,t.record_id,t.title,t.created_at,p.title AS project_title,
       j.state AS engineering_state,j.wait_reason AS engineering_wait,j.employee_id AS engineering_lead,
+      (j.state='running' AND j.actual_runtime IS NULL AND j.worker_pid IS NULL
+        AND EXISTS(SELECT 1 FROM execution_attempts a
+          WHERE a.owner_id=j.owner_id AND a.domain='engineering'
+            AND a.operation_id='engineering:' || j.report_id || ':' || j.attempt_count
+            AND a.task_id='ticket:' || t.key AND a.state IN ('launch_committed','running'))) AS engineering_start_pending,
       coalesce(j.finished_at,(SELECT max(a.started_at) FROM engineering_delivery_attempts a WHERE a.owner_id=j.owner_id AND a.report_id=j.report_id)) AS engineering_at,
       da.author_employee_id AS draft_lead,dj.updated_at AS draft_at,dj.title AS draft_title,
       (SELECT max(l.published_at) FROM article_links l WHERE l.owner_id=t.owner_id AND l.draft_id=t.record_id) AS article_at,
       x.idea_id,x.employee_id AS exploration_lead,x.created_at AS exploration_at,
-      (SELECT max(y.created_at) FROM idea_explorations y WHERE y.owner_id=x.owner_id AND y.idea_id=x.idea_id) AS latest_exploration_at
+      (SELECT y.id FROM idea_explorations y WHERE y.owner_id=x.owner_id AND y.idea_id=x.idea_id
+        ORDER BY y.created_at DESC,y.rowid DESC LIMIT 1) AS latest_exploration_id
     FROM tickets t
     LEFT JOIN projects p ON p.owner_id=t.owner_id AND p.id=t.project_id
     LEFT JOIN engineering_delivery j ON t.record_kind='engineering' AND j.owner_id=t.owner_id AND j.report_id=t.record_id
@@ -36,7 +42,8 @@ function projectCards(db: DatabaseSync, owner: string, sources: Sources, now: nu
     LEFT JOIN operations_draft_assignments da ON t.record_kind='draft' AND da.owner_id=t.owner_id AND da.draft_id=t.record_id
     LEFT JOIN operations_draft_jobs dj ON t.record_kind='draft' AND dj.owner_id=t.owner_id AND dj.draft_id=t.record_id
     LEFT JOIN idea_explorations x ON t.record_kind='exploration' AND x.owner_id=t.owner_id AND x.id=t.record_id
-    WHERE t.owner_id=? AND NOT coalesce((${inactiveEngineeringOffer}),0)`).all(owner, now) as Array<Record<string, string | number | null>>;
+    WHERE t.owner_id=? AND NOT coalesce((${inactiveEngineeringOffer}),0)
+      ${key === undefined ? '' : 'AND t.key=?'}`).all(owner, now, ...(key === undefined ? [] : [key])) as Array<Record<string, string | number | null>>;
   const drafts = new Map((sources.drafts ?? []).map(draft => [draft.directiveId, draft]));
   const ideas = new Map((sources.ideas ?? []).map(idea => [idea.id, idea]));
   return rows.flatMap(row => {
@@ -45,7 +52,9 @@ function projectCards(db: DatabaseSync, owner: string, sources: Sources, now: nu
     let view: IssueStatusView | undefined, lead: unknown = null, at: unknown = null;
     if (kind === 'engineering') {
       if (row.engineering_state === null) return [];
-      view = engineeringIssueStatus(String(row.engineering_state), row.engineering_wait == null ? null : String(row.engineering_wait)); lead = row.engineering_lead; at = row.engineering_at;
+      view = engineeringIssueStatus(String(row.engineering_state), row.engineering_wait == null ? null : String(row.engineering_wait),
+        row.engineering_start_pending === 1);
+      lead = row.engineering_lead; at = row.engineering_at;
     } else if (kind === 'draft') {
       // A draft that went out is Done from when it was published or confirmed, which can be long after its last job update.
       view = draft; lead = row.draft_lead;
@@ -53,7 +62,7 @@ function projectCards(db: DatabaseSync, owner: string, sources: Sources, now: nu
     } else {
       // An idea's status belongs to its newest research; earlier research on it is finished.
       const idea = row.idea_id === null ? undefined : ideas.get(String(row.idea_id));
-      view = row.exploration_at === row.latest_exploration_at ? idea : issueView('done', '之后又研究过');
+      view = row.record_id === row.latest_exploration_id ? idea : issueView('done', '之后又研究过');
       lead = row.exploration_lead; at = row.exploration_at;
     }
     if (!view) return [];
@@ -64,6 +73,23 @@ function projectCards(db: DatabaseSync, owner: string, sources: Sources, now: nu
       ideaId: row.idea_id === null ? null : String(row.idea_id), title: String(row.draft_title || row.title),
       leadEmployeeId: lead == null ? null : String(lead), updatedAt: Number(at ?? row.created_at) }];
   }).sort(newestFirst);
+}
+
+/** A point read of the same status as the board, without depending on a secretary turn or the board's pagination. */
+export function ticketStatus(db: DatabaseSync, owner: string, key: string, now: number, lookup: {
+  draft?(recordId: string): DraftView | undefined;
+  idea?(ideaId: string): (IssueStatusView & { id: string }) | undefined;
+}) {
+  const row = db.prepare(`SELECT t.record_kind,t.record_id,x.idea_id
+    FROM tickets t LEFT JOIN idea_explorations x ON t.record_kind='exploration'
+      AND x.owner_id=t.owner_id AND x.id=t.record_id WHERE t.owner_id=? AND t.key=?`).get(owner, key);
+  if (!row) return;
+  const draft = row.record_kind === 'draft' ? lookup.draft?.(String(row.record_id)) : undefined;
+  const idea = row.record_kind === 'exploration' && row.idea_id ? lookup.idea?.(String(row.idea_id)) : undefined;
+  const card = projectCards(db, owner, { drafts: draft ? [draft] : [], ideas: idea ? [idea] : [] }, now, key)[0];
+  if (!card) return;
+  const { projectTitle: _, ...status } = card;
+  return status;
 }
 
 function addPullRequests(db: DatabaseSync, owner: string, cards: ProjectedCard[]): BoardCard[] {

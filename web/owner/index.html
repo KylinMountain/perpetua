@@ -411,6 +411,14 @@
     </main>
   </div>
   <div id="feedback" hidden><p id="notice" role="status"></p><button id="retry" class="secondary" hidden>重试刷新</button></div>
+  <dialog id="ticket-status-dialog" aria-labelledby="ticket-status-title">
+    <h2 id="ticket-status-title">工单进展</h2>
+    <p id="ticket-status-result" role="status"></p>
+    <form method="dialog" class="actions">
+      <button class="secondary" autofocus>关闭</button>
+      <button id="ticket-status-retry" type="button" class="secondary">刷新进展</button>
+    </form>
+  </dialog>
   <dialog id="approval" aria-labelledby="approval-title">
     <h2 id="approval-title">确认动作</h2><p id="approval-summary"></p>
     <pre id="approval-preview" class="approval-preview" aria-label="发布内容预览" hidden></pre>

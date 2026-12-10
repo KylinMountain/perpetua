@@ -2,6 +2,7 @@ import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { labBriefLines } from '../business/lab/index.js';
@@ -18,7 +19,7 @@ export type ImOutboundImage =
   | { name: string; mime: string; data: Buffer }
   | { name: string; mime: string; url: string };
 /** Implementations must tell the 老板 about a picture they could not send instead of throwing it away. */
-export type ImConnection = { send(text: string, images?: readonly ImOutboundImage[], threadId?: string): Promise<void>;
+export type ImConnection = { send(text: string, images?: readonly ImOutboundImage[], threadId?: string, signal?: AbortSignal): Promise<void>;
   fetchImages?(attachment: FeishuAttachments): Promise<SecretaryImage[]>; stop(): Promise<void> };
 export type FeishuCredentials = { appId: string; appSecret: string; domain: 'feishu' | 'lark'; ownerOpenId: string };
 /** An app he created himself in the Feishu developer console. */
@@ -59,6 +60,14 @@ type Settings = z.infer<typeof settingsFile>;
 type FeishuSettings = z.infer<typeof feishuSettings>;
 type InboundEnvelope = { version: 1; thread: string; eventId?: string; resources?: FeishuAttachments; inline?: boolean };
 const ownerDM='owner-dm';
+type DeliveryLane = 'reply' | 'proactive';
+type FeishuTransport = {
+  connection: ImConnection;
+  cancelled: AbortController;
+  delivering: Set<DeliveryLane>;
+  /** A timed-out adapter may still be inside an SDK call. Do not pile calls into that lane on this connection. */
+  busy: Set<DeliveryLane>;
+};
 
 
 export type FeishuStatus = {
@@ -226,10 +235,9 @@ export class ImChannels {
   private settings: Settings = {};
   private loaded = false;
   private feishu: FeishuStatus = { state: 'off' };
-  private connection: ImConnection | undefined;
+  private transport: FeishuTransport | undefined;
   private binding: AbortController | undefined;
   private admissionRetryAt = 0;
-  private delivering = false;
   private generation = 0;
   private reconnect: ReturnType<typeof setTimeout> | undefined;
   private connectFailures = 0;
@@ -241,6 +249,16 @@ export class ImChannels {
   constructor(private readonly db: DatabaseSync, private readonly ownerId: string, private readonly config: ImChannelsConfig) {
     this.storage = new FeishuState(db);
     this.messages = new PikaMessageStore(db);
+  }
+
+  private get connection() { return this.transport?.connection; }
+
+  /** Give each established connection its own lane tokens, even if a connector reuses the same client object. */
+  private replaceTransport(connection?:ImConnection) {
+    const retired=this.transport;
+    this.transport=connection ? {connection,cancelled:new AbortController(),delivering:new Set(),busy:new Set()} : undefined;
+    retired?.cancelled.abort();
+    return retired?.connection;
   }
 
   private scope(settings: FeishuSettings) {
@@ -317,19 +335,22 @@ export class ImChannels {
     this.binding = undefined;
     clearTimeout(this.pairing?.timer);
     this.pairing = undefined;
-    const connection = this.connection;
-    this.connection = undefined;
+    const connection = this.replaceTransport();
     await connection?.stop().catch(error => this.log('warn', `stop failed: ${(error as Error).message}`));
   }
 
   private async connect(settings: FeishuSettings) {
     const generation = ++this.generation;
     this.feishu = { state: 'connecting' };
+    const retired=this.replaceTransport();
     try {
       const connect = this.config.connectFeishu ?? connectFeishu;
       const connection = await connect(settings, message => this.receive(message, generation), (level, message) => this.log(level, message));
-      if (generation !== this.generation) { await connection.stop().catch(() => undefined); return; }
-      this.connection = connection;
+      if (generation !== this.generation) {
+        if (connection!==this.connection) await connection.stop().catch(() => undefined);
+        return;
+      }
+      this.replaceTransport(connection);
       this.connectFailures = 0;
       this.feishu = { state: 'online' };
     } catch (error) {
@@ -344,6 +365,8 @@ export class ImChannels {
         if (generation === this.generation && this.settings.feishu === settings) void this.connect(settings);
       }, delay);
       this.reconnect.unref?.();
+    } finally {
+      if (retired && retired!==this.connection) void retired.stop().catch(error => this.log('warn',`stop failed: ${errorText(error)}`));
     }
   }
 
@@ -406,8 +429,11 @@ export class ImChannels {
     try {
       const connect = this.config.connectFeishu ?? connectFeishu;
       const connection = await connect({ ...app, ownerOpenId: '' }, message => this.receive(message, generation), (level, message) => this.log(level, message));
-      if (generation !== this.generation) { await connection.stop().catch(() => undefined); return this.status(); }
-      this.connection = connection;
+      if (generation !== this.generation) {
+        if (connection!==this.connection) await connection.stop().catch(() => undefined);
+        return this.status();
+      }
+      this.replaceTransport(connection);
       this.feishu = { state: 'pairing', pairing: { code, expiresAt } };
     } catch (error) {
       if (generation !== this.generation) return this.status();
@@ -424,15 +450,18 @@ export class ImChannels {
     this.pairing = undefined;
     const settings: FeishuSettings = { ...pairing.app, ownerOpenId: userId, boundAt: this.now(), bindingId:randomUUID(), cursor: this.startingCursor() };
     this.settings = { ...this.settings, feishu: settings };
-    await this.save();
-    if (generation !== this.generation || this.settings.feishu !== settings) return;
     // The pairing connection did not know whom to write to; the bound one does.
-    const pairingConnection = this.connection;
-    this.connection = undefined;
+    const pairingConnection = this.replaceTransport();
     const boundGeneration=this.generation+1;
-    await this.connect(settings);
-    void pairingConnection?.stop().catch(error => this.log('warn', `stop failed: ${(error as Error).message}`));
-    const bound = this.connection as ImConnection | undefined;
+    try {
+      await this.save();
+      if (generation !== this.generation || this.settings.feishu !== settings) return;
+      await this.connect(settings);
+    } finally {
+      if (pairingConnection && pairingConnection!==this.connection)
+        void pairingConnection.stop().catch(error => this.log('warn', `stop failed: ${errorText(error)}`));
+    }
+    const bound = this.transport as FeishuTransport | undefined;
     if (boundGeneration===this.generation && this.settings.feishu===settings && bound) {
       const scope=this.deliveryScope(settings);
       await this.sendClaimed(scope,'reply','binding:'+scope.binding,'已绑定，之后在这里直接跟秘书说话。',[],bound);
@@ -566,7 +595,7 @@ export class ImChannels {
     } finally { this.receiving.delete(lock); }
   }
 
-  private async deliverUrgent(settings: FeishuSettings, connection: ImConnection): Promise<boolean> {
+  private async deliverUrgent(settings: FeishuSettings, transport: FeishuTransport, signal?: AbortSignal): Promise<boolean> {
     const scope=this.deliveryScope(settings), now=this.now();
     const { policy } = secretarySchedule(this.db,this.ownerId);
     if (isQuiet(policy,localTime(formatter(policy.time_zone),now).minute)) return false;
@@ -581,22 +610,45 @@ export class ImChannels {
     const heading=report.decision ? '有一件事需要你决定' : '部门急事';
     return this.sendClaimed(scope,'urgent',id,`${heading}（${report.projectId}）
 ${report.summary.slice(0,800)}
-到工作台收件箱查看。`,[],connection);
+到工作台收件箱查看。`,[],transport,'proactive',signal);
   }
 
-  private async sendClaimed(scope:DeliveryScope,kind:DeliveryKind,factId:string,text:string, images:readonly ImOutboundImage[],connection:ImConnection) {
+  private async sendClaimed(scope:DeliveryScope,kind:DeliveryKind,factId:string,text:string, images:readonly ImOutboundImage[],
+    transport:FeishuTransport,lane:DeliveryLane='reply',stopping?:AbortSignal) {
+    if (this.transport!==transport || stopping?.aborted || transport.busy.has(lane)) return false;
     const external=Boolean(text || images.length);
     const fingerprint=JSON.stringify([text,images.map(image=>['data' in image ? createHash('sha256').update(image.data).digest('hex') : image.url,image.name,image.mime])]);
     const attempt=this.messages.claimDelivery(scope,kind,factId,fingerprint,this.now(),external ? 'sending' : 'suppressed');
     if (!attempt) return false;
     if (!external) return true;
+    transport.busy.add(lane);
+    const timeout=new AbortController();
+    const timer=setTimeout(()=>timeout.abort(new Error('Feishu delivery timed out')),
+      Math.min(60_000,Math.max(1,this.config.transportTimeoutMs ?? 15_000)));
+    const signal=AbortSignal.any([timeout.signal,transport.cancelled.signal,...(stopping ? [stopping] : [])]);
+    const operation=Promise.resolve().then(()=>{
+      signal.throwIfAborted();
+      return transport.connection.send(text,images,scope.thread===ownerDM ? undefined : scope.thread,signal);
+    });
+    // This closure can outlive a disconnect. It can release only its own connection's token.
+    const release=()=>{transport.busy.delete(lane);};
+    void operation.then(release,release);
     let accepted=false;
+    let onAbort: (()=>void) | undefined;
     try {
-      await this.bounded(()=>connection.send(text,images,scope.thread === ownerDM ? undefined : scope.thread));
+      const cancellation=new Promise<never>((_,reject)=>{
+        onAbort=()=>reject(signal.reason);
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort',onAbort,{once:true});
+      });
+      await Promise.race([operation,cancellation]);
       accepted=true;
     } catch {
       // A transport rejection or timeout is not proof of non-delivery. Do not replay.
       this.log('warn','Feishu delivery outcome unknown; not replaying');
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal.removeEventListener('abort',onAbort);
     }
     // An acknowledgement from an old connection settles only its old attempt and never changes a replacement binding.
     this.messages.settleDelivery(scope,attempt,accepted?'accepted':'unknown',this.now());
@@ -665,42 +717,49 @@ ${report.summary.slice(0,800)}
     return row ? this.deliverInbound(settings,row,this.generation) : false;
   }
 
-  /** Runtime observer: claims an outbound attempt in SQLite before handing it to transport. */
-  async deliverNext(): Promise<boolean> {
-    if (this.delivering) return false;
-    this.delivering = true;
+  /** Both observer lanes share the durable outbox. A slow brief cannot occupy the reply lane. */
+  async deliverNext(requestedLane?: DeliveryLane, signal?: AbortSignal): Promise<boolean> {
+    const settings=this.settings.feishu, transport=this.transport;
+    if (!settings || !transport || this.pairing || signal?.aborted) return false;
+    let lane:DeliveryLane|undefined;
     try {
-      const settings = this.settings.feishu, connection = this.connection;
-      if (!settings || !connection || this.pairing) return false;
+      const select=requestedLane ?? (this.replyReady(settings,transport) ? 'reply' : 'proactive');
+      if (transport.delivering.has(select) || transport.busy.has(select)) return false;
+      lane=select;
+      transport.delivering.add(lane);
       this.messages.recoverDeliveries(this.ownerId,'feishu',this.now());
       this.storage.recoverUrgent(this.scope(settings),this.now());
-      // Replies to the owner are not delayed by quiet hours or a backlog of proactive notifications.
-      const direct=this.nextOutbound(settings,true);
-      if (!direct && await this.deliverUrgent(settings,connection)) return true;
-      const next = direct ?? this.nextOutbound(settings);
+      if (lane==='proactive' && this.replyReady(settings,transport)) return false;
+      if (lane==='proactive' && await this.deliverUrgent(settings,transport,signal)) return true;
+      const next = this.nextOutbound(settings,lane);
       if (!next) return false;
       // A feed summary is data, not an instruction to locate and upload a markdown image from disk.
       const outbound=next.kind==='brief' ? {text:next.text,images:[]} : await this.outbound(next.text);
-      if (this.settings.feishu!==settings || this.connection!==connection) return false;
+      if (this.settings.feishu!==settings || this.transport!==transport || signal?.aborted) return false;
       // The source may have been withdrawn/replaced during attachment preparation. Observe the same fact again.
-      const current=this.nextOutbound(settings,true) ?? this.nextOutbound(settings);
+      if (lane==='proactive' && this.replyReady(settings,transport)) return false;
+      const current=this.nextOutbound(settings,lane);
       if (!current || current.kind!==next.kind || current.factId!==next.factId
         || current.text!==next.text || current.thread!==next.thread) return false;
-      return await this.sendClaimed(this.deliveryScope(settings,next.thread),next.kind,next.factId,outbound.text,outbound.images,connection);
+      return await this.sendClaimed(this.deliveryScope(settings,next.thread),next.kind,next.factId,outbound.text,outbound.images,transport,lane,signal);
     } catch (error) {
       this.log('error',`delivery failed: ${(error as Error).message}`);
       return false;
     } finally {
-      this.delivering = false;
+      if (lane) transport.delivering.delete(lane);
     }
   }
 
-  private nextOutbound(settings: FeishuSettings,directOnly=false): { text: string; kind: Exclude<DeliveryKind,'urgent'>; factId: string; thread?: string } | undefined {
+  private replyReady(settings:FeishuSettings,transport:FeishuTransport) {
+    return !transport.busy.has('reply') && Boolean(this.nextOutbound(settings,'reply'));
+  }
+
+  private nextOutbound(settings: FeishuSettings,lane:DeliveryLane): { text: string; kind: Exclude<DeliveryKind,'urgent'>; factId: string; thread?: string } | undefined {
     const { messageAt, messageRowid, notice, sentNotices } = settings.cursor;
     const { binding,account }=this.deliveryScope(settings);
     const reply = this.db.prepare(`SELECT m.id,m.reply,s.thread
       FROM secretary_messages m LEFT JOIN pika_message_sources s ON s.owner_id=m.owner_id AND s.message_id=m.id
-      WHERE m.owner_id=? AND m.answered_at IS NOT NULL AND (?=0 OR m.origin='owner')
+      WHERE m.owner_id=? AND m.answered_at IS NOT NULL AND m.origin=?
       AND ((m.answered_at>? OR (m.answered_at=? AND m.rowid>?)) AND
           (m.origin='department' AND m.state='answered' AND m.created_at>=?
             OR m.origin='owner' AND m.state IN ('answered','failed') AND s.message_id IS NULL AND m.id LIKE 'feishu-%' AND EXISTS
@@ -709,11 +768,11 @@ ${report.summary.slice(0,800)}
         OR m.origin='owner' AND m.state IN ('answered','failed') AND s.channel='feishu' AND s.binding=? AND s.account=?)
       AND NOT EXISTS(SELECT 1 FROM pika_channel_deliveries a WHERE a.owner_id=m.owner_id AND a.channel='feishu'
         AND a.kind='reply' AND a.fact_id=m.id)
-      ORDER BY m.answered_at,m.rowid LIMIT 1`).get(this.ownerId,Number(directOnly),messageAt,messageAt,messageRowid,
+      ORDER BY m.answered_at,m.rowid LIMIT 1`).get(this.ownerId,lane==='reply' ? 'owner' : 'department',messageAt,messageAt,messageRowid,
       settings.boundAt,binding,binding,account);
     if (reply) return { text:String(reply.reply ?? '').trim(),kind:'reply',factId:String(reply.id),
       ...(typeof reply.thread==='string' ? { thread:reply.thread } : {}) };
-    if (directOnly) return;
+    if (lane==='reply') return;
     const {policy}=secretarySchedule(this.db,this.ownerId);
     const now=this.now(), format=formatter(policy.time_zone);
     if (isQuiet(policy,localTime(format,now).minute)) return;
@@ -764,24 +823,33 @@ async function registerFeishu(input: { onQRCode: (url: string, expiresInSeconds:
 type ResourceDescriptor = { type: string; fileKey: string };
 type DownloadChannel = { downloadResource(messageId: string, fileKey: string, type: 'image' | 'file'): Promise<Buffer> };
 // The channel uploads the buffer through im/v1/images first and then posts a message with the returned image_key.
-type SendChannel = DownloadChannel & { send(to: string, input: { image: { source: Buffer | string } }): Promise<unknown> };
+type SendChannel = DownloadChannel & { send(to: string, input: { image: { source: Buffer | string } },
+  options?: { replyTo: string }): Promise<unknown> };
 
 /**
  * Sends a reply and its pictures. A picture that fails is announced in words; if that notice cannot be sent either,
  * the error escapes so the durable attempt records an unknown outcome and is not blindly replayed.
  */
 export async function sendFeishuMessage(deps: { post: (markdown: string) => Promise<unknown>;
-  image: (image: ImOutboundImage) => Promise<unknown>; log: ImLog }, text: string, images: readonly ImOutboundImage[] = []): Promise<void> {
-  if (text) await deps.post(text);
+  image: (image: ImOutboundImage) => Promise<unknown>; log: ImLog; signal?:AbortSignal }, text: string,
+  images: readonly ImOutboundImage[] = []): Promise<void> {
+  deps.signal?.throwIfAborted();
+  if (text) {
+    await deps.post(text);
+    deps.signal?.throwIfAborted();
+  }
   if (!images.length) return;
   const failed: string[] = [];
   for (const image of images) {
+    deps.signal?.throwIfAborted();
     try { await deps.image(image); }
     catch (error) {
+      deps.signal?.throwIfAborted();
       failed.push(`${image.name}：${errorText(error).slice(0, 200)}`);
       deps.log('warn', `image send failed: ${errorText(error)}`);
     }
   }
+  deps.signal?.throwIfAborted();
   if (!failed.length) return;
   try { await deps.post(`图片没发出去：\n${failed.map(item => '- ' + item).join('\n')}`); }
   catch (error) {
@@ -823,18 +891,36 @@ export async function connectFeishu(credentials: FeishuCredentials, receive: (me
   };
   bot.onDirectMessage(handle);
   await bot.initialize();
+  // Both observer lanes share one pacing budget for starts on this binding. Never hold it while awaiting the SDK.
+  let nextSend=0;
+  const pace=async (signal?:AbortSignal) => {
+    for (;;) {
+      signal?.throwIfAborted();
+      const wait=nextSend-performance.now();
+      if (wait<=0) { nextSend=performance.now()+250; return; }
+      await delay(Math.ceil(wait),undefined,{signal});
+    }
+  };
   return {
-    send: async (text, images = [], threadId) => {
+    send: async (text, images = [], threadId, signal) => {
+      signal?.throwIfAborted();
       const thread = threadId ?? await lark.openDM(credentials.ownerOpenId);
       const channel = images.length ? lark._getChannel() as unknown as SendChannel | null : null;
-      const to = channel ? lark.decodeThreadId(thread).chatId : '';
+      const target = channel ? lark.decodeThreadId(thread) : undefined;
       await sendFeishuMessage({
-        post: markdown => lark.postMessage(thread, { markdown }),
-        image: async image => {
-          if (!channel) throw new Error('飞书连接还没有准备好');
-          await channel.send(to, { image: { source: 'data' in image ? image.data : image.url } });
+        post: async markdown => {
+          await pace(signal);
+          signal?.throwIfAborted();
+          return lark.postMessage(thread,{markdown});
         },
-        log,
+        image: async image => {
+          if (!channel || !target) throw new Error('飞书连接还没有准备好');
+          await pace(signal);
+          signal?.throwIfAborted();
+          await channel.send(target.chatId,{image:{source:'data' in image ? image.data : image.url}},
+            target.rootId ? {replyTo:target.rootId} : undefined);
+        },
+        log,signal,
       }, text, images);
     },
     fetchImages,
