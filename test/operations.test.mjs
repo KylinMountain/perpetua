@@ -3259,6 +3259,32 @@ test('an Owner cancellation stops the exact checkpointed DSH writer without wait
   assert.deepEqual(stops, [['cancelled-dsh-writer', checkpoint]]);
 });
 
+test('a cancelled DSH writer cut off without a terminal event is confirmed stopped once DSH reports the session idle', async t => {
+  const checkpoint = { afterSeq: 9, promptDigest: 'd'.repeat(64) };
+  let running;
+  const { operations, command, choose } = await setup(t, { workspaceRegistry: true,
+    writer: { kind: 'dsh', bin: '/fixture/dsh' },
+    observeDshTurn: async () => undefined,
+    dshTurnRunning: async () => running,
+    dshStopTurn: async () => false,
+    runWriter: async (agent, _directory, _prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'cut-off-dsh-writer');
+      turn.onDshTurn?.(checkpoint);
+      return undefined;
+    },
+  });
+  assert.equal(command('ActivateCharter', { purpose: 'Cancel a cut-off DSH writer', reportIntervalMs: 60000 }).verdict, 'allow');
+  operations.pushSignals({ signals: [signal('cut-1', '2026-11-25T01:00:00Z'), signal('cut-2', '2026-11-25T02:00:00Z')] });
+  const round = await operations.topicRound('wechat'); assert.equal(round.status, 'recorded');
+  choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
+  const draft = operations.overview().drafts[0];
+  assert.equal(operations.cancelDraft({ draftId: draft.directiveId }), true);
+  assert.notEqual((await operations.draftTurnsStopped(draft.directiveId)).stopped, true, 'an unanswered probe proves nothing');
+  running = false;
+  assert.equal((await operations.draftTurnsStopped(draft.directiveId)).stopped, true);
+  assert.equal(operations.overview().jobs.find(job => job.draftId === draft.directiveId).cancellationState, 'cancelled');
+});
+
 for (const retry of ['automatic', 'manual']) {
   test(`a draft whose missed DSH turn still runs shows in progress until ${retry} recovery`, async t => {
     let running = true, writes = 0, probe;

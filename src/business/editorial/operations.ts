@@ -948,6 +948,14 @@ export class Operations {
           if (changed) terminalFailure=result.reason;
         }
         if (terminalFailure) continue;
+        // A cancelled turn that was cut off (for example by a daemon restart) never writes a terminal journal event.
+        // When DSH reports the whole session idle, no turn of it can still be writing: record the stop.
+        if (cancelled && !observations.some(({ result }) => result?.state === 'running')
+          && await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId).catch(() => undefined) === false) {
+          for (const use of uses) this.config.workspaces!.reconcileSession(session.sessionRef, { operationId: use.operationId,
+            processStopped: true, outcome: 'failed', evidence: 'Owner cancelled the draft; DSH reports the session idle.' });
+          continue;
+        }
         // Keep a proved stop separate from an unknown live turn. A generic terminal
         // cannot establish editorial success, and the exact review receipt path owns adoption.
         // In neither case should the fallback silently replace the review with a new model call.
@@ -1019,6 +1027,8 @@ export class Operations {
       }
       unmatchedExit = true;
     }
+    if ((this.assignment(directiveId)?.cancellation_state ?? 'none') !== 'none' && this.confirmDraftStopped({ draftId: directiveId }))
+      return { stopped: true, why: '已确认原写稿回合退出；此稿已取消，不会继续。' };
     if (terminalFailure) return {stopped:false,terminalFailure,writerExitReconciled,why:this.draftFailureText(this.job(directiveId)?.stage ?? 'write',terminalFailure)};
     if (runningWhy) return { stopped: false, running: true, writerExitReconciled, why: runningWhy };
     if (checkingDsh) return { stopped: false, checkingDsh: true, writerExitReconciled, why: '暂时查不到 DSH 的会话状态，运营部仍在核对；确认空闲前不会重试。' };
