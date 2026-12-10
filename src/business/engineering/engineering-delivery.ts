@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { connectDshDesktop, dshReadWorktree, type DshDesktop, type DshWorktree } from '../../core/dsh-desktop.js';
 import { readDshJournalTurn } from '../../core/dsh-journal-receipt.js';
 import { executionAdmissionWaits, executionAttempt, revokeExecution } from '../../core/execution-protocol.js';
+import { localSlotReleaseGeneration } from '../../core/work-wakeup.js';
 import { id } from '../../core/domain.js';
 import { TicketIndex } from '../../core/tickets.js';
 import { linkedKey, ticketReadyForSettlement, ticketSettlementAttempt, type PullRequest } from '../../core/ticket-pull-requests.js';
@@ -1638,6 +1639,7 @@ export class EngineeringDelivery {
     this.controllers.set(job.report_id,cancelled);
     signal = signal ? AbortSignal.any([signal,cancelled.signal]) : cancelled.signal;
     let invoked = false;
+    let slotDenialGeneration: number | undefined;
     let declaredAgent: AgentKind | undefined, localExited=false;
     const priorExitUnconfirmed=['interrupted','awaiting_worker'].includes(job.state)&&!job.exit_confirmed;
     try {
@@ -1882,6 +1884,7 @@ export class EngineeringDelivery {
         if (claim) {
           const launch=claim(callId,updateDomain);
           if (launch.status==='waiting' || launch.status==='denied' && executionAdmissionWaits(launch.reason)) {
+            if (launch.reason==='execution_slot_busy') slotDenialGeneration=localSlotReleaseGeneration(this.db,this.owner);
             throw new DepartmentUnavailable(launch.reason,this.now()+5_000);
           }
           if (launch.status!=='ready') throw new Error('工程执行尚不能启动：'+(launch.status==='replayed'?'already_recorded':launch.reason));
@@ -1967,8 +1970,14 @@ export class EngineeringDelivery {
       if (!invoked && isDepartmentUnavailable(error)) {
         try {
           this.eligible(job);
+          const now=this.now();
+          // The failed admission rolled back before this async catch. If a real
+          // slot release committed in between, don't miss it by parking after
+          // its wake was already observed. The next claim still runs the gate.
+          const latestRelease=error.reason==='execution_slot_busy' ? localSlotReleaseGeneration(this.db,this.owner) : undefined;
+          const released=slotDenialGeneration!==undefined && latestRelease!==undefined && latestRelease!==slotDenialGeneration;
           this.db.prepare("UPDATE engineering_delivery SET state='awaiting_resource',retry_at=?,wait_reason=? WHERE owner_id=? AND report_id=?")
-            .run(Math.max(this.now() + 1000, error.retryAt), error.reason, this.owner, job.report_id);
+            .run(released ? now : Math.max(now + 1000, error.retryAt), error.reason, this.owner, job.report_id);
         } catch (changed) { this.finish(job, 'blocked', String((changed as Error).message ?? changed).slice(0, 650), 'system'); }
       } else {
         if (invoked) this.db.prepare(`UPDATE engineering_delivery_attempts SET state='unknown',finished_at=?

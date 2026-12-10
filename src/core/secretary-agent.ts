@@ -29,7 +29,7 @@ import { ownerTitle, secretarySchedule } from './secretary.js';
 import { engineeringIssueStatus, type IssueStatusView } from './issue-status.js';
 import { TicketIndex, ticketKeyPattern } from './tickets.js';
 import { ticketStatus } from './ticket-board.js';
-import { delegationDigest, delegationOperationId, delegationSpec, PikaDelegationStore, type DelegationCommand } from './pika-delegation.js';
+import { delegationDigest, delegationOperationId, delegationSpec, PikaDelegationStore, type DelegationCommand, type DelegationCommandRow } from './pika-delegation.js';
 import { messageFingerprint, PikaMessageStore, scopedMessageId, webMessageSource, type MessageSource } from './pika-message-store.js';
 
 // The secretary is the Owner's always-on counterpart. It is one long-lived agent session (DSH by default) with a
@@ -468,6 +468,7 @@ export class SecretaryAgent {
   private readonly presentations: SecretaryPresentations;
   private activeDelegationTurn: string | undefined;
   private delegationBusy=false;
+  private delegationEvidenceCursor='';
   private toolMessage: { id: string; text: string; origin: string; texts: string[]; messageIds: string[] } | undefined;
   /** Pictures of the message the current turn answers. */
   private turnImages: SecretaryImage[] = [];
@@ -1411,49 +1412,136 @@ export class SecretaryAgent {
     return {ok:true,output:this.delegationReply(turnId)!};
   }
 
+  private delegatedInput(row:DelegationCommandRow):FrozenDelegation|undefined {
+    const member=this.db.prepare(`SELECT 1 FROM secretary_turn_members WHERE owner_id=? AND operation_id=?
+      AND message_id=? AND scope_key=? AND origin='owner'`).get(this.ownerId,row.turn_id,row.message_id,row.scope_key);
+    if (!member || this.messageScopeKey(row.message_id)!==row.scope_key ||
+      delegationOperationId(this.ownerId,row.turn_id,row.position)!==row.operation_id) return;
+    let frozen:unknown;
+    try { frozen=JSON.parse(row.response ?? 'null'); } catch { return; }
+    const parsed=frozenDelegation.safeParse(frozen);
+    const payload=parsed.success ? parsed.data : undefined;
+    if (!payload || ('requestId' in payload.input ? payload.input.requestId : payload.input.operationId)!==row.operation_id) return;
+    if (payload.kind==='engineering' && (!payload.input.expectedProjectVersion || payload.input.correlationId!==row.message_id)) return;
+    return payload;
+  }
+
+  /** Pure observation of canonical acceptance, never a call to a domain's admission API.
+   * Success requires exact typed content, accepted domain record, and an owner/project ticket.
+   * Ordinary worker/session receipts are not evidence that this command was accepted. */
+  private observeDelegationAcceptance(row:DelegationCommandRow,payload:FrozenDelegation):ToolOutcome|'conflict'|undefined {
+    const {input,kind}=payload;
+    let id:string, expectedKind:'engineering'|'exploration'|'draft', version:number;
+    if (kind==='engineering') {
+      const proof=this.db.prepare(`SELECT report_id,project_id,correlation_id,request_digest FROM engineering_delivery
+        WHERE owner_id=? AND operation_id=?`).get(this.ownerId,row.operation_id);
+      if (!proof) return;
+      // The immutable intake digest includes expectedProjectVersion. The delivery's
+      // mutable project_version can later change when its existing ticket is reopened.
+      if (proof.project_id!==input.projectId || proof.correlation_id!==row.message_id ||
+        proof.request_digest!==delegationDigest(input)) return 'conflict';
+      id=String(proof.report_id); expectedKind='engineering'; version=input.expectedProjectVersion!;
+    } else {
+      // These older acceptance records do not store projectVersion. If the project
+      // generation changed we cannot prove the old acceptance was authorized in
+      // that generation. Stay uncertain rather than unblocking a dependent.
+      const projectMatches=()=>Number(this.db.prepare('SELECT version FROM projects WHERE owner_id=? AND id=?')
+        .get(this.ownerId,input.projectId)?.version)===payload.projectVersion;
+      if (kind==='research') {
+        const exactId='exploration-'+delegationDigest([this.ownerId,row.operation_id]).slice(0,32);
+        const proof=this.db.prepare(`SELECT project_id,idea_id,idea_version,spec_digest FROM idea_explorations
+          WHERE owner_id=? AND id=?`).get(this.ownerId,exactId);
+        if (!proof) return;
+        if (!projectMatches() || proof.project_id!==input.projectId || proof.idea_id!==input.ideaId ||
+          proof.idea_version!==input.expectedVersion+1 || proof.spec_digest!==delegationDigest(input)) return 'conflict';
+        id=exactId; expectedKind='exploration'; version=input.expectedVersion+1;
+      } else {
+        const proof=this.db.prepare(`SELECT b.draft_id,b.project_id,b.request_digest FROM operations_owner_briefs b
+          JOIN operations_drafts d ON d.owner_id=b.owner_id AND d.directive_id=b.draft_id AND d.project_id=b.project_id
+          WHERE b.owner_id=? AND b.operation_id=?`).get(this.ownerId,row.operation_id);
+        if (!proof) return;
+        const digest=delegationDigest({projectId:input.projectId,urls:[...new Set(input.urls)],research:[...new Set(input.research)],
+          title:input.title??null,angle:input.angle??null,note:input.note??null,
+          ...(input.expectedResearchDigests ? {expectedResearchDigests:Object.entries(input.expectedResearchDigests).sort(([a],[b])=>a.localeCompare(b))} : {})});
+        if (!projectMatches() || proof.project_id!==input.projectId || proof.request_digest!==digest) return 'conflict';
+        id=String(proof.draft_id); expectedKind='draft'; version=0;
+      }
+    }
+    const ticket=new TicketIndex(this.db,this.ownerId).forRecord(expectedKind,id);
+    if (!ticket || ticket.projectId!==input.projectId) return 'conflict';
+    return {ok:true,output:'已核对原工单 '+ticket.key+'，没有另开。',domainKind:kind,domainRef:id,domainVersion:version,ticketKey:ticket.key};
+  }
+
+  /** Called before new admission: one bounded page, rotated to keep a
+   * permanently mismatched receipt from starving later correct evidence. */
+  private adoptDormantDelegation(store:PikaDelegationStore) {
+    let page=store.dormant(this.delegationEvidenceCursor);
+    if (!page.length && this.delegationEvidenceCursor) {
+      this.delegationEvidenceCursor='';
+      page=store.dormant('');
+    }
+    for (const row of page) {
+      this.delegationEvidenceCursor=row.operation_id;
+      const payload=this.delegatedInput(row);
+      if (!payload) continue;
+      const evidence=this.observeDelegationAcceptance(row,payload);
+      if (!evidence || evidence==='conflict') continue;
+      // The idle scan is read-only. Recheck under the transaction that commits
+      // adoption so an intervening scope, prerequisite or proof change cannot
+      // move another worker's row or wake the wrong child.
+      const adopted=this.governance.departmentTransaction(()=>{
+        const current=store.dormantOperation(row.operation_id);
+        const exact=current && this.delegatedInput(current);
+        const result=exact && this.observeDelegationAcceptance(current!,exact);
+        if (!result || result==='conflict') return false;
+        this.finishWorkIntent(row.operation_id,result);
+        this.governance.afterDepartmentCommit(()=>this.config.wakeWork?.());
+        return true;
+      });
+      if (adopted) return true;
+    }
+    return false;
+  }
+
   /** Independent of the model/session and its mailbox. Only frozen, typed, idempotent
    * domain admissions are allowed here. Their accepted rows are the recovery authority. */
   async dispatchNextDelegation(signal?:AbortSignal):Promise<boolean> {
     if (this.delegationBusy || signal?.aborted) return false;
     const store=new PikaDelegationStore(this.db,this.ownerId);
-    const next=store.next(this.now());
-    if (!next) return false;
     this.delegationBusy=true;
-    const done=(result:ToolOutcome)=>this.finishWorkIntent(next.operation_id,result);
     try {
-      const member=this.db.prepare(`SELECT 1 FROM secretary_turn_members WHERE owner_id=? AND operation_id=?
-        AND message_id=? AND scope_key=? AND origin='owner'`).get(this.ownerId,next.turn_id,next.message_id,next.scope_key);
-      if (!member || this.messageScopeKey(next.message_id)!==next.scope_key) {
-        // A source mismatch cannot authorize a new dispatch or claim an old one completed.
-        store.defer(next.operation_id,this.now()+60_000);
-        return true;
-      }
-      if (next.depends_on!==null && next.dependency_ok!==1) {
-        done({ok:false,output:'前置事项未办成，没有派出此项。'});
+      if (this.adoptDormantDelegation(store)) return true;
+      const next=store.next(this.now());
+      if (!next) return false;
+      const done=(result:ToolOutcome)=>this.finishWorkIntent(next.operation_id,result);
+      try {
+        const payload=this.delegatedInput(next);
+        if (!payload) { store.quarantine(next.operation_id); return true; }
+        if (next.depends_on!==null && next.dependency_ok!==1) {
+          done({ok:false,output:'前置事项未办成，没有派出此项。'});
+          this.config.wakeWork?.();
+          return true;
+        }
+        const observed=this.governance.departmentTransaction(()=>{
+          const proof=this.observeDelegationAcceptance(next,payload);
+          if (proof==='conflict') store.quarantine(next.operation_id);
+          else if (proof) done(proof);
+          if (proof) this.governance.afterDepartmentCommit(()=>this.config.wakeWork?.());
+          return proof;
+        });
+        if (observed) return true;
+        if (payload.kind==='engineering') await this.dispatchFrozenWork(payload.input,[]);
+        else this.governance.departmentTransaction(()=>this.dispatchIntake(next.operation_id,payload,[]));
+        const completed=store.list(next.turn_id).find(row=>row.operation_id===next.operation_id)?.state==='completed';
+        if (!completed) { store.defer(next.operation_id,this.now()+60_000); return true; }
+        // The domain and its observed receipt are now durable. Even a denied prerequisite
+        // wakes a dependent step so it can record that nothing was sent.
         this.config.wakeWork?.();
         return true;
-      }
-      const parsed=frozenDelegation.safeParse(JSON.parse(next.response ?? 'null'));
-      const payload=parsed.success ? parsed.data : undefined;
-      if (!payload || ('requestId' in payload.input ? payload.input.requestId : payload.input.operationId)!==next.operation_id) {
+      } catch {
         store.defer(next.operation_id,this.now()+60_000);
         return true;
       }
-      if (payload.kind==='engineering' && (!payload.input.expectedProjectVersion || payload.input.correlationId!==next.message_id)) {
-        store.defer(next.operation_id,this.now()+60_000);
-        return true;
-      }
-      if (payload.kind==='engineering') await this.dispatchFrozenWork(payload.input,[]);
-      else this.governance.departmentTransaction(()=>this.dispatchIntake(next.operation_id,payload,[]));
-      const completed=store.list(next.turn_id).find(row=>row.operation_id===next.operation_id)?.state==='completed';
-      if (!completed) { store.defer(next.operation_id,this.now()+60_000); return true; }
-      // The domain and its observed receipt are now durable. Even a denied prerequisite
-      // wakes a dependent step so it can record that nothing was sent.
-      this.config.wakeWork?.();
-      return true;
-    } catch {
-      store.defer(next.operation_id,this.now()+60_000);
-      return true;
     } finally { this.delegationBusy=false; }
   }
 
@@ -1468,7 +1556,8 @@ export class SecretaryAgent {
       const status=receipt?.ok ? '工单已登记'+(receipt.ticketKey ? '（'+receipt.ticketKey+'）' : '')
         : receipt?.ok===false ? '未派出：'+receipt.output
           : command.next_check_at===null ? '无法确认是否开出工单，不会自动重派'
-          : '工单尚未确认'+(command.depends_on!==null ? '，需先核对前置事项' : '');
+          : command.depends_on!==null && command.dependency_ok!==1 ? '等待前置事项；尚未派出'
+          : '工单尚未确认';
       lines.push(`${command.position+1}. ${command.label}：${status}`);
     }
     for (const question of bundle.questions) lines.push('待你确认：'+question);
@@ -2435,9 +2524,12 @@ export class SecretaryAgent {
         const response=item.state==='completed' && item.response ? JSON.parse(item.response) as ToolOutcome : undefined;
         return {position:item.position+1,operationId:item.operation_id,
           state: response ? response.ok ? 'accepted' as const : 'denied' as const
-            : item.next_check_at===null ? 'needs_reconciliation' as const : 'registered' as const,
+            : item.next_check_at===null ? 'needs_reconciliation' as const
+              : item.depends_on!==null && item.dependency_ok!==1 ? 'waiting_for_prerequisite' as const : 'registered' as const,
           ...(response?.ticketKey ? {ticketKey:response.ticketKey}:{}),
-          ...(item.depends_on!==null ? {after:item.depends_on+1}:{}),
+          ...(item.depends_on!==null ? {after:item.depends_on+1,
+            prerequisiteState:item.dependency_state==='completed' ? item.dependency_ok===1 ? 'accepted' as const : 'denied' as const
+              : item.dependency_check_at===null ? 'needs_reconciliation' as const : 'registered' as const}:{}),
         };
       }),
     } : undefined;

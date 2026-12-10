@@ -103,6 +103,20 @@ async function setup(t, options = {}) {
   return { root, storage, storagePath, kernel, operations, clock, prompts, writes, reviews, config, choose, command };
 }
 
+test('Work point-read keeps a draft in Todo when its reviewer has not started', async t => {
+  const run = await setup(t, { reviewer: null });
+  const draft = run.operations.startDraftFromLinks({ projectId: 'wechat', operationId: 'queued-review-fixture',
+    urls: ['https://example.test/article'], title: 'A pending independent review' });
+  assert.equal(draft.status, 'accepted');
+  assert.ok(draft.ticketKey);
+  await run.operations.writeChosenDrafts();
+  const state = run.operations.draftLifecycle(draft.draftId);
+  assert.deepEqual([state.job.stage, state.job.state], ['review', 'waiting']);
+  const status = run.operations.draftStatus(draft.draftId);
+  assert.deepEqual([status.status, status.statusNote], ['todo', '等可用审稿工具']);
+  assert.equal(run.reviews.length, 0);
+});
+
 test('reading signals are pushed idempotently and grouped by the Owner local day', async t => {
   const { operations } = await setup(t);
   assert.deepEqual(operations.pushSignals({ signals: [signal('1', '2026-11-24T17:00:00Z'), signal('2', '2026-11-25T15:59:00Z'),
@@ -2207,7 +2221,7 @@ test('a draft already in the draft box can be revised, and the next push replace
 
   // 草稿箱 != 发布：他看过之后还能改结构、换标题。
   assert.equal(run.operations.reviseDraft({ draftId, note: '标题改成《一个 PR 一夜评审了五十多轮》，结构按他追问的顺序重排' }), true);
-  assert.deepEqual([run.operations.drafts()[0].status, run.operations.drafts()[0].statusNote], ['in_progress', '改稿']);
+  assert.deepEqual([run.operations.drafts()[0].status, run.operations.drafts()[0].statusNote], ['todo', '等改稿']);
   assert.equal(await run.operations.writeChosenDrafts(), true);
   assert.match(writerPrompts[1], /标题改成《一个 PR 一夜评审了五十多轮》/);
   assert.match(run.kernel.departmentReports('owner', 0).at(-1).summary,
@@ -3012,10 +3026,10 @@ for (const retry of ['automatic', 'manual']) {
       probe = Promise.withResolvers();
       const checking = operations.checkUnknownDrafts();
       assert.equal(operations.retryDraft(draft().directiveId, true), true);
-      assert.deepEqual([draft().statusNote, draft().turnRunning], ['审稿', undefined]);
+      assert.deepEqual([draft().status, draft().statusNote, draft().turnRunning], ['todo', '等审稿', undefined]);
       probe.resolve(true);
       assert.equal(await checking, false, 'an earlier probe cannot restore a reconciled turn');
-      assert.deepEqual([draft().statusNote, draft().turnRunning], ['审稿', undefined]);
+      assert.deepEqual([draft().status, draft().statusNote, draft().turnRunning], ['todo', '等审稿', undefined]);
     }
     assert.notEqual(config.workspaces.sessions({ taskRef: 'draft:' + draft().directiveId })[0].state, 'unknown');
     await operations.writeChosenDrafts();

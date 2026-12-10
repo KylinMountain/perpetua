@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,6 +56,7 @@ async function setup(t) {
   return {agent, get lab(){return lab;}, get db(){return storage.db;}, now:()=>now, get calls(){return calls;}, get wakes(){return wakes;},
     script:fn=>{script=fn;}, command, setDispatch:fn=>{dispatchOverride=fn;}, advance:()=>{now+=61_000;},
     restart:async()=>{storage.close();storage=await Storage.open(path);return init();},
+    admitEngineering:input=>delivery.dispatch(input), admitDraft:input=>operations.startDraftFromLinks(input),
     issue, delegate:(commands,pendingQuestions=[])=>issue(['delegate','--spec',JSON.stringify({commands,pendingQuestions})]),
   };
 }
@@ -221,4 +223,109 @@ test('an unconfirmed admission backs off without hiding other work or claiming f
   assert.equal(await fx.agent.dispatchNextDelegation(),false,'automatic admission checks are bounded');
   assert.equal(count(fx.db,'engineering_delivery'),1);
   assert.deepEqual(fx.agent.messageReceipt(id).delegation.commands.map(command=>command.state),['needs_reconciliation','accepted']);
+});
+
+test('a capped admission accepts only its exact late receipt after restart and releases its dependent without redispatch',async t=>{
+  const fx=await setup(t);
+  const id=fx.agent.say('开三项：A先登记再开B，C独立。','late-delegation');
+  const tasks=[engineering('A要核对'),draft('B等到A',1),engineering('C独立')];
+  fx.script(async()=>{assert.equal((await fx.delegate(tasks)).code,0);});
+  await fx.agent.answerNext();
+  const acknowledgment=fx.agent.messages(1,id)[0].reply;
+  let called=0;
+  fx.setDispatch((input,delivery)=>{
+    if (input.goal===tasks[0].label) { called++; throw new Error('admission did not return'); }
+    return delivery.dispatch(input);
+  });
+  assert.equal(await fx.agent.dispatchNextDelegation(),true);
+  assert.equal(await fx.agent.dispatchNextDelegation(),true);
+  for (let n=0;n<5;n++) {
+    fx.advance();
+    assert.equal(await fx.agent.dispatchNextDelegation(),true);
+  }
+  const roster=turn(fx.db,id);
+  const a=new PikaDelegationStore(fx.db,'owner').list(roster)[0];
+  assert.equal(a.checks,6);
+  assert.equal(a.next_check_at,null);
+  const frozen=JSON.parse(a.response).input;
+  // First materialize an adjacent operation with the same goal. It is not evidence for A.
+  const distractor=await fx.admitEngineering({...frozen,operationId:'unrelated-late-delegation'});
+  assert.equal(distractor.status,'queued');
+  fx.advance();
+  let restarted=await fx.restart();
+  assert.equal(await restarted.dispatchNextDelegation(),false);
+  assert.equal(called,6,'dormant evidence check never performs another admission');
+  assert.equal(restarted.messageReceipt(id).delegation.commands[0].state,'needs_reconciliation');
+  const beforeBoth=restarted.messageReceipt(id).delegation.commands;
+  // Create exact canonical evidence with the real engineering handler, then simulate three
+  // mismatches independently. These fixture-only updates must never unlock B.
+  const late=await fx.admitEngineering(frozen);
+  assert.equal(late.status,'queued');
+  const snapshot=fx.db.prepare("SELECT request_digest,correlation_id FROM engineering_delivery WHERE owner_id='owner' AND operation_id=?").get(a.operation_id);
+  const proof=fx.db.prepare("UPDATE engineering_delivery SET request_digest=?,correlation_id=? WHERE owner_id='owner' AND operation_id=?");
+  const wrongVersionDigest=createHash('sha256').update(JSON.stringify({...frozen,expectedProjectVersion:frozen.expectedProjectVersion+1})).digest('hex');
+  proof.run(wrongVersionDigest,snapshot.correlation_id,a.operation_id);
+  assert.equal(await restarted.dispatchNextDelegation(),false,'wrong frozen payload/digest is not proof');
+  proof.run(snapshot.request_digest,'another-source-message',a.operation_id);
+  assert.equal(await restarted.dispatchNextDelegation(),false,'wrong source message is not proof');
+  proof.run(snapshot.request_digest,snapshot.correlation_id,a.operation_id);
+  fx.db.prepare("UPDATE pika_message_sources SET thread='unrelated' WHERE owner_id='owner' AND message_id=?").run(id);
+  assert.equal(await restarted.dispatchNextDelegation(),false,'a rebound source is not proof');
+  fx.db.prepare("UPDATE pika_message_sources SET thread='owner' WHERE owner_id='owner' AND message_id=?").run(id);
+
+  restarted=await fx.restart();
+  assert.equal(await restarted.dispatchNextDelegation(),true,'adopt exact durable A without another dispatch');
+  assert.equal(beforeBoth[1].state,'waiting_for_prerequisite');
+  assert.equal(beforeBoth[1].prerequisiteState,'needs_reconciliation');
+  assert.equal(beforeBoth[2].state,'accepted');
+  assert.equal(called,6);
+  const accepted=restarted.messageReceipt(id).delegation.commands;
+  assert.equal(accepted[0].state,'accepted');
+  assert.equal(accepted[0].ticketKey,late.ticketKey);
+  assert.equal(accepted[1].state,'registered','B now eligible, not yet admitted');
+  assert.equal(accepted[0].operationId,a.operation_id);
+  assert.equal(await restarted.dispatchNextDelegation(),true,'B can now admit once');
+  assert.equal(await restarted.dispatchNextDelegation(),false);
+  assert.equal(count(fx.db,'operations_owner_briefs'),1);
+  assert.equal(count(fx.db,'engineering_delivery'),3,'C, unrelated receipt, and the exact A');
+  assert.equal(restarted.messages(1,id)[0].reply,acknowledgment,'the original delivered acknowledgment is not rewritten');
+  assert.equal(await restarted.answerNext(),false);
+});
+
+test('dormant editorial and laboratory commands consume only their frozen exact acceptance receipts',async t=>{
+  const fx=await setup(t);
+  const id=fx.agent.say('用这段写稿，也起一个新的研究工单。','dormant-domains');
+  const research={args:['research','idea-one','--spec',JSON.stringify({projectId:'lab',
+    expectedVersion:fx.lab.detail('owner','idea-one').version,question:'这份材料怎么核对？',criteria:'区分确定信息和推测。',
+    maxUnits:1,maxAttempts:1})],label:'核查材料'};
+  fx.script(async()=>{assert.equal((await fx.delegate([draft('稿件入账'),research])).code,0);});
+  await fx.agent.answerNext();
+  const rows=new PikaDelegationStore(fx.db,'owner').list(turn(fx.db,id));
+  fx.db.prepare('UPDATE pika_delegation_commands SET next_check_at=NULL,checks=6 WHERE owner_id=? AND turn_id=?')
+    .run('owner',turn(fx.db,id));
+  const editor=fx.admitDraft(JSON.parse(rows[0].response).input);
+  const lab=fx.lab.start('owner',JSON.parse(rows[1].response).input);
+  assert.equal(editor.status,'accepted');
+  assert.equal(lab.status,'accepted');
+  const [corrupt,next]=rows.toSorted((a,b)=>a.operation_id.localeCompare(b.operation_id));
+  const restore=fx.db.prepare('UPDATE secretary_tool_receipts SET response=? WHERE owner_id=? AND operation_id=?');
+  // Simulate the sort of malformed snapshot normal schema constraints reject.
+  // Recovery must skip it and never block the other independently accepted row.
+  fx.db.exec('PRAGMA ignore_check_constraints=ON');
+  restore.run('{','owner',corrupt.operation_id);
+  fx.db.exec('PRAGMA ignore_check_constraints=OFF');
+  const restarted=await fx.restart();
+  assert.equal(await restarted.dispatchNextDelegation(),true);
+  assert.equal(fx.db.prepare('SELECT state FROM secretary_tool_receipts WHERE owner_id=? AND operation_id=?')
+    .get('owner',next.operation_id).state,'completed');
+  fx.db.prepare('UPDATE secretary_tool_receipts SET response=? WHERE owner_id=? AND operation_id=?')
+    .run(corrupt.response,'owner',corrupt.operation_id);
+  assert.equal(await restarted.dispatchNextDelegation(),true);
+  assert.equal(await restarted.dispatchNextDelegation(),false);
+  const facts=restarted.messageReceipt(id).delegation.commands;
+  assert.deepEqual(facts.map(item=>[item.state,item.ticketKey,item.operationId]),[
+    ['accepted',editor.ticketKey,rows[0].operation_id],['accepted',lab.ticketKey,rows[1].operation_id],
+  ]);
+  assert.equal(count(fx.db,'operations_owner_briefs'),1);
+  assert.equal(count(fx.db,'idea_explorations'),1);
 });

@@ -169,6 +169,42 @@ test('prepared calls may retry; a launch without a receipt remains unknown until
   assert.equal(f.storage.db.prepare('SELECT count(*) AS n FROM dispatches').get().n,0,'session reconciliation does not dispatch or settle domain work');
 });
 
+test('late reconciliation requires the output of the exact attempt even when both attempts reuse one native session',async t=>{
+  const f=await fixture(t),root=await f.project('project');
+  const input=f.input('project',root,{operationId:'exact-operation-1',attempt:1});
+  const first=ready(f.registry.beginSession(input));
+  const sessionRef=first.session.id;
+  ready(f.registry.markLaunching(sessionRef,{operationId:input.operationId}));
+  recorded(f.registry.recordNative(sessionRef,{operationId:input.operationId,nativeSessionId:'reused-native',cwd:root,capabilities}));
+  const saved=(operationId,relativePath,content)=>f.registry.saveArtifact({
+    operationId,projectId:'project',sessionRef,relativePath:'evidence/'+relativePath,content,
+  });
+  const previous=saved(input.operationId+':output','first.txt','old result from attempt 1');
+  recorded(f.registry.finishSession(sessionRef,{operationId:input.operationId,outcome:'completed',outputRef:previous.id}));
+
+  const operationId='exact-operation-2';
+  const second=ready(f.registry.beginSession({...input,operationId,attempt:2}));
+  assert.equal(second.session.id,sessionRef);
+  assert.equal(second.session.nativeSessionId,'reused-native');
+  ready(f.registry.markLaunching(sessionRef,{operationId}));
+  await f.reopen();
+  assert.equal(f.registry.recoverLaunching().recovered,1);
+  const proof={operationId,processStopped:true,outcome:'completed',evidence:'Fixture: exact terminal result for attempt 2'};
+  denied(f.registry.reconcileSession(sessionRef,{...proof,outputRef:previous.id}),'session_output_operation_mismatch');
+  const wrongKind=saved(operationId+':input','input.txt','prompt for this exact attempt, not its result');
+  denied(f.registry.reconcileSession(sessionRef,{...proof,outputRef:wrongKind.id}),'session_output_operation_mismatch');
+  const prefixOnly=saved(operationId+':other-attempt:output','mismatch.txt','unrecognized derived operation');
+  denied(f.registry.reconcileSession(sessionRef,{...proof,outputRef:prefixOnly.id}),'session_output_operation_mismatch');
+  assert.equal(f.registry.session(sessionRef).uses.find(use=>use.operationId===operationId).state,'unknown');
+  assert.equal(f.registry.session(sessionRef).uses.find(use=>use.operationId===input.operationId).receipt.outputRef,previous.id);
+
+  const current=saved(operationId+':'+sessionRef+':output','second.txt','exact result from attempt 2');
+  const accepted=recorded(f.registry.reconcileSession(sessionRef,{...proof,outputRef:current.id}));
+  assert.equal(accepted.receipt.outputRef,current.id);
+  assert.deepEqual(recorded(f.registry.reconcileSession(sessionRef,{...proof,outputRef:current.id})).receipt,accepted.receipt);
+  assert.equal(f.registry.session(sessionRef).state,'available');
+});
+
 test('known-not-started calls retry the same intent while busy and unknown calls cannot bypass their writer',async t=>{
   const f=await fixture(t),root=await f.project('project'),input=f.input('project',root,{operationId:'quota-later'});
   const first=ready(f.registry.beginSession(input));recorded(f.registry.finishSession(first.session.id,{operationId:input.operationId,outcome:'not_started',reason:'quota'}));

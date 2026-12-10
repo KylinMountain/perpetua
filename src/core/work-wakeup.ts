@@ -31,6 +31,15 @@ export class WorkWake {
   }
 }
 
+const watchedConnections = new WeakSet<DatabaseSync>();
+
+/** Used only to avoid missing a slot release between an admission failure and
+ * persisting its retry time. It cannot confer capacity or authorize work. */
+export function localSlotReleaseGeneration(db: DatabaseSync, owner: string): number | undefined {
+  if (!watchedConnections.has(db)) return;
+  return Number(db.prepare('SELECT generation FROM temp.work_slot_releases WHERE owner_id=?').get(owner)?.generation ?? 0);
+}
+
 const transitions: ReadonlyArray<readonly [table: string, event: string, condition: string]> = [
   ['dispatches', 'INSERT', "NEW.state='queued'"],
   ['dispatches', 'UPDATE OF state', "OLD.state<>NEW.state AND NEW.state IN ('queued','succeeded','failed','cancelled')"],
@@ -68,7 +77,24 @@ const transitions: ReadonlyArray<readonly [table: string, event: string, conditi
  * existing Work rows are the authority, and startup scans them directly.
  */
 export function watchWorkTransitions(db: DatabaseSync, wake: WorkWake): () => void {
-  db.exec('CREATE TEMP TABLE work_wakeup_hint (pending INTEGER PRIMARY KEY CHECK(pending=1)) STRICT');
+  db.exec(`CREATE TEMP TABLE work_wakeup_hint (pending INTEGER PRIMARY KEY CHECK(pending=1)) STRICT;
+    CREATE TEMP TABLE work_slot_releases (owner_id TEXT PRIMARY KEY, generation INTEGER NOT NULL) STRICT;`);
+  // The existing state-transition trigger already publishes the wake. This
+  // companion only makes confirmed local-slot waiters eligible in that same
+  // commit. Capacity still has to be admitted on the next worker attempt.
+  // Unknown outcomes are not proof of release; never touch their fences or
+  // accelerate a provider/daily quota, a session/resource wait or a timer.
+  db.exec(`CREATE TEMP TRIGGER work_slot_release AFTER UPDATE OF state ON main.execution_attempts
+    WHEN OLD.state IN ('launch_committed','running') AND OLD.occupies_slot=1 AND OLD.domain<>'secretary'
+      AND NEW.state IN ('not_started','stopped','completed')
+    BEGIN
+      UPDATE work_slot_releases SET generation=generation+1 WHERE owner_id=NEW.owner_id;
+      INSERT INTO work_slot_releases SELECT NEW.owner_id,1
+        WHERE NOT EXISTS (SELECT 1 FROM work_slot_releases WHERE owner_id=NEW.owner_id);
+      UPDATE engineering_delivery SET retry_at=NEW.updated_at
+        WHERE owner_id=NEW.owner_id AND state='awaiting_resource' AND wait_reason='execution_slot_busy'
+          AND retry_at>NEW.updated_at;
+    END`);
   const consume = db.prepare('DELETE FROM temp.work_wakeup_hint WHERE pending=1');
   let scheduled = false, watching = true;
   db.function('work_schedule_wakeup_hint', { directOnly: false }, () => {
@@ -91,5 +117,6 @@ export function watchWorkTransitions(db: DatabaseSync, wake: WorkWake): () => vo
         SELECT work_schedule_wakeup_hint();
       END`);
   }
-  return () => { watching = false; };
+  watchedConnections.add(db);
+  return () => { watching = false; watchedConnections.delete(db); };
 }

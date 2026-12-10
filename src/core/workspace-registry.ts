@@ -1133,6 +1133,21 @@ export class WorkspaceRegistry {
     }));
   }
 
+  /** A native session may contain several turns. Only canonical output roles
+   * of this exact operation can prove its result; an input, diagnostic, or
+   * output of another attempt is not a receipt for this use. */
+  private isExactReconciledOutput(sessionRef:string, session:Row, operationId:string, artifactOperation:string):boolean {
+    if (artifactOperation===operationId+':output' || artifactOperation===operationId+':'+sessionRef+':output') return true;
+    if (session.backend!=='dsh') return false;
+    if (session.scope_kind==='project' && operationId.startsWith('operations-writer:'))
+      return artifactOperation===operationId+':late-dsh-writer-receipt';
+    if (session.scope_kind==='project' && operationId.startsWith('operations-review:'))
+      return artifactOperation===operationId+':late-dsh-editorial-receipt';
+    if (session.scope_kind==='idea' && operationId.startsWith('idea-operation-'))
+      return artifactOperation===operationId+':late-dsh-research-receipt';
+    return false;
+  }
+
   reconcileSession(sessionRef:string,input:{operationId:string;processStopped:true;evidence:string;
     outcome?:'completed'|'failed'|'not_started';outputRef?:string;checkpoint?:unknown;failureCode?:DshTerminalFailure}) {
     return this.guard(()=>this.transaction(()=>{
@@ -1156,7 +1171,10 @@ export class WorkspaceRegistry {
       if (!['unknown','launching'].includes(String(use.state))) fail('session_not_pending_reconciliation');
       if (input.outputRef) {
         const artifact=this.artifact(input.outputRef);
-        if (!artifact || artifact.sessionRef!==sessionRef || !artifact.available) fail('session_output_scope_conflict');
+        if (!artifact || artifact.sessionRef!==sessionRef || artifact.projectId!==session.project_id || !artifact.available)
+          fail('session_output_scope_conflict');
+        if (!this.isExactReconciledOutput(sessionRef,session,input.operationId,artifact.operationId))
+          fail('session_output_operation_mismatch');
       }
       if (receipt.outcome==='completed' && !receipt.outputRef) fail('reconciled_output_required');
       if (executionAttempt(this.db,this.ownerId,input.operationId)) {

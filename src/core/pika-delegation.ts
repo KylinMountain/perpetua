@@ -39,6 +39,7 @@ export type DelegationCommandRow = {
   position:number; operation_id:string; message_id:string; label:string; state:'started'|'completed';
   response:string|null; dependency_ok:number|null; depends_on:number|null; scope_key:string; turn_id:string;
   next_check_at:number|null; checks:number;
+  dependency_state:'started'|'completed'|null; dependency_check_at:number|null;
 };
 export function delegationDigest(data:unknown) {
   return createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -74,7 +75,8 @@ export class PikaDelegationStore {
 
   private query() {
     return `SELECT c.position,c.operation_id,c.label,r.message_id,r.state,r.response,c.depends_on,c.next_check_at,c.checks,
-      b.scope_key,b.turn_id,CASE WHEN prior.state='completed' THEN json_extract(prior.response,'$.ok') END AS dependency_ok
+      b.scope_key,b.turn_id,prior.state AS dependency_state,parent.next_check_at AS dependency_check_at,
+      CASE WHEN prior.state='completed' THEN json_extract(prior.response,'$.ok') END AS dependency_ok
       FROM pika_delegation_commands c
       JOIN pika_delegation_bundles b ON b.owner_id=c.owner_id AND b.turn_id=c.turn_id
       JOIN secretary_tool_receipts r ON r.owner_id=c.owner_id AND r.operation_id=c.operation_id
@@ -91,6 +93,25 @@ export class PikaDelegationStore {
     return this.db.prepare(this.query()+` AND r.state='started' AND c.next_check_at<=?
       AND (c.depends_on IS NULL OR prior.state='completed') ORDER BY b.rowid,c.position LIMIT 1`)
       .get(this.ownerId,now) as DelegationCommandRow|undefined;
+  }
+
+  /** Bounded read-only reconciliation roster. NULL disables new admission,
+   * not the ability to observe exact durable evidence that arrives later. */
+  dormant(after:string,limit=8) {
+    return this.db.prepare(this.query()+` AND r.state='started' AND c.next_check_at IS NULL
+      AND c.operation_id>? AND (c.depends_on IS NULL OR (prior.state='completed' AND json_extract(prior.response,'$.ok')=1))
+      ORDER BY c.operation_id LIMIT ?`).all(this.ownerId,after,limit) as DelegationCommandRow[];
+  }
+
+  dormantOperation(operationId:string) {
+    return this.db.prepare(this.query()+` AND r.state='started' AND c.next_check_at IS NULL
+      AND c.operation_id=? AND (c.depends_on IS NULL OR (prior.state='completed' AND json_extract(prior.response,'$.ok')=1))`)
+      .get(this.ownerId,operationId) as DelegationCommandRow|undefined;
+  }
+
+  quarantine(operationId:string) {
+    this.db.prepare(`UPDATE pika_delegation_commands SET next_check_at=NULL
+      WHERE owner_id=? AND operation_id=?`).run(this.ownerId,operationId);
   }
 
   defer(operationId:string,nextCheckAt:number) {

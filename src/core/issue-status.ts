@@ -60,12 +60,21 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
   if (jobState && jobState !== 'complete') {
     if (jobState === 'blocked') return issueView('blocked', stage === 'review' ? '审稿卡住'
       : draftState === 'written' ? '写完了，审稿没开始' : '写稿结果不明');
+    if (jobState === 'pending' || jobState === 'waiting') {
+      if (jobReason === 'review_finalization') return issueView('todo', '等登记审稿结果');
+      if (jobReason === 'revision_finalization') return issueView('todo', '等交回改稿');
+      if (jobReason === '尚未配置本机可用的独立审稿 agent') return issueView('todo', '等可用审稿工具');
+      if (jobReason === '本机暂时找不到已选择的写稿 agent') return issueView('todo', '等可用写稿工具');
+      const step = revising ? '改稿' : stage === 'review' ? '审稿' : '写稿';
+      if (jobReason === 'daily_call_limit' || jobReason === 'provider_quota') return issueView('todo', `${step} · 等额度`);
+      return issueView('todo', '等' + step);
+    }
     if (stage === 'review' && !revising) return issueView('in_progress', '审稿');
     if (stage === 'review') return issueView('in_progress', '改稿');
     // A write that has not started yet is a chosen topic waiting for its writer.
     const started = jobState === 'running' || draftState === 'writing' || draftState === 'written' || revising
       || (draftState === 'failed' && facts.draftDetail !== 'pending');
-    if (!started) return issueView('todo', jobState === 'waiting' ? '等额度' : '等写稿');
+    if (!started) return issueView('todo', '等写稿');
     return issueView('in_progress', revising ? '改稿' : '写稿');
   }
   if (publication === 'failed') return issueView('blocked', publicationDetail === 'upload_outcome_unknown'
