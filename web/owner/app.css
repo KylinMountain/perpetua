@@ -211,14 +211,6 @@ button.small { padding:4px 10px; font-size:13px }
 #employee-review-work { display:grid; gap:10px; margin-top:20px }
 #employee-review-work input { max-width:100%; display:block; margin-top:8px }
 #lab-access { margin:16px 0; color:var(--muted); font-size:13px }
-.lab-form { border-top:1px solid var(--line); margin-top:20px; padding-top:16px }
-.lab-form fieldset { border:0; padding:0; margin:0; display:grid; gap:12px; min-width:0 }
-.lab-form fieldset.prototype-scope { border:1px solid var(--line); border-radius:10px; padding:14px }
-.lab-form label { display:grid; gap:4px }
-.lab-form label:has(input[type="checkbox"]) { grid-template-columns:auto 1fr; align-items:center }
-.lab-form input[type="checkbox"] { grid-column:1; grid-row:1 }
-.lab-form button { justify-self:start }
-.lab-form fieldset:disabled { opacity:.7 }
 .research-report, .exploration-record { margin-top:18px; padding:16px; border:1px solid var(--line); border-radius:12px }
 .research-report > p, .exploration-record > p { margin-top:6px }
 .research-section { margin-top:14px }
@@ -229,7 +221,6 @@ button.small { padding:4px 10px; font-size:13px }
 #employee-transfer-work fieldset { border:0; padding:12px 0; display:grid; gap:10px; min-width:0 }
 #employee-transfer-work label { display:grid; gap:4px }
 #employee-transfer-work button { justify-self:start }
-#lab-view-version { padding:8px 0; color:var(--attn) }
 @media (max-width:740px) {
   .default-recipient label { grid-template-columns:1fr }
   .member-row .actions { width:100% }
@@ -678,8 +669,8 @@ select option { background:var(--surface-2); color:var(--ink) }
 .lab-page-main { min-width:0 }
 .lab-page-side { padding:0 }
 .lab-page .article-top h2 { font-size:20px; line-height:1.5 }
-.lab-manual { margin:18px 0; border-top:1px solid var(--line); padding-top:12px }
-.lab-manual > summary { cursor:pointer; font-size:13px; color:var(--muted) }
+.lab-history { margin:18px 0; border-top:1px solid var(--line); padding-top:12px }
+.lab-history > summary { cursor:pointer; font-size:13px; color:var(--muted) }
 .lab-empty { margin:16px 0 }
 @media (max-width:1100px) { .lab-page { grid-template-columns:1fr } }
 @media (max-width:760px) { .lab-row { grid-template-columns:1fr; gap:6px } }

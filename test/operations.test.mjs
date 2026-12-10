@@ -22,6 +22,7 @@ import { cancelledPublicationDecisionsMigration } from '../dist/business/editori
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 import { TicketIndex } from '../dist/core/tickets.js';
+import { drainExecutionRoute } from '../dist/core/execution-protocol.js';
 
 const at = (iso) => Date.parse(iso);
 const signal = (externalId, occurredAt, extra = {}) => ({ source: 'x', externalId, action: 'repost',
@@ -3383,7 +3384,7 @@ test('image-rejected writing keeps output for checked recovery and never rewrite
 
 for (const phase of ['write', 'review']) for (const failure of ['image_unscreenable','rate_limited']) {
   test(`restart records the exact checkpointed DSH ${failure} before a ${phase} retry`, async t => {
-    let writes = 0, reviews = 0, evidence, terminalReadable = false, terminalWithoutResult = false, completed = false;
+    let writes = 0, reviews = 0, evidence, terminalReadable = false, completed = false;
     const checkpoint = { afterSeq: 20, promptDigest: 'a'.repeat(64) };
     const run = await setup(t, { workspaceRegistry: true, writer: { kind: 'dsh', bin: '/fixture/dsh' },
       reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
@@ -3391,7 +3392,6 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
       observeDshTurn: async (id, saved) => {
         assert.equal(id, phase === 'write' ? 'cold-writer' : 'cold-reviewer');
         assert.deepEqual(saved, checkpoint);
-        if (terminalWithoutResult) return { state:'idle' };
         if (completed) return { state: 'completed', text: '已有的审稿意见' };
         if (!terminalReadable) return undefined;
         evidence = true;
@@ -3425,16 +3425,8 @@ for (const phase of ['write', 'review']) for (const failure of ['image_unscreena
     assert.equal((await restored.retryDraftAfterCheck(draftId,true)).ok, false, 'manual stop alone cannot supply the exact result');
     assert.equal(await restored.writeChosenDrafts(), false);
     assert.deepEqual([writes,reviews], [1,1]);
-    // An ended-but-unaccepted review has its own footprint regression below.
-    // Keep this review pending until the typed terminal evidence is available.
-    if (phase === 'write') {
-      terminalWithoutResult = true;
-      run.clock.value += 60_000;
-      assert.equal(await restored.checkUnknownDrafts(), false, 'a generic terminal frame alone must not replay the action');
-      assert.match((await restored.retryDraftAfterCheck(draftId, true)).why, /上一轮已结束/);
-      assert.deepEqual([writes,reviews], [1,1]);
-      terminalWithoutResult = false;
-    }
+    // Leave the same operation unknown until its typed terminal record is readable.
+    // Generic exact ends are exercised independently; a terminal event cannot change its reason later.
     if (phase === 'review') {
       completed = true;
       // This journal result belongs to the old revision, so it cannot settle the current work.
@@ -3792,54 +3784,140 @@ test('cancelling an upload preserves the exact operation and late callback does 
   });
 });
 
-test('a checkpointed completed writer automatically advances only its own retained package, never replays', async t => {
-  for (const mode of ['complete package','missing layout','different manuscript title']) await t.test(mode, async t => {
+test('a checkpointed DSH writer recovers its own package or releases the slot without rewriting', async t => {
+  for (const mode of ['complete package','missing layout','different manuscript title','terminal without reply','invalid reply without files','cancelled','cancelled typed failure','stale revision','stale source','revoked route','wrong prompt','wrong session','no terminal event']) await t.test(mode, async t => {
     const retained=mode==='complete package';
+    const cancelled=mode.startsWith('cancelled');
+    const historical=['stale revision','stale source','revoked route'].includes(mode);
+    const unknown=['wrong prompt','wrong session','no terminal event'].includes(mode);
+    const noManuscript=mode==='invalid reply without files';
     const id='session-12345678-1234-4321-abcd-1234567890ab';
     const prompt='one sanitized writer request';
     const savedHome=process.env.DSH_HOME;
-    const {operations,command,config,storage}=await setup(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
+    let writes=0,reviews=0;
+    const {operations,command,config,storage,root,storagePath,clock,kernel}=await setup(t,{disk:true,workspaceRegistry:true,
+      writer:{kind:'dsh',bin:'/fixture/dsh'},
       runWriter:async (agent,directory,_prompt,_signal,_record,turn) => {
         writes++;
+        if (writes > 1) {
+          nativeReceipt(agent,turn,'session-12345678-1234-4321-abcd-1234567890ac');
+          await writeFile(join(directory,'final.md'),'# Next draft');
+          await writeFile(join(directory,'final.wx.html'),'<h1>Next draft</h1>');
+          return '{"title":"Next draft"}';
+        }
         nativeReceipt(agent,turn,id);
         turn.onDshTurn({afterSeq:3,promptDigest:createHash('sha256').update(prompt).digest('hex')});
-        await writeFile(join(directory,'final.md'), mode==='different manuscript title' ? '# Different version' : '# Retained result\n\nA bounded test.\n');
-        if(mode!=='missing layout')await writeFile(join(directory,'final.wx.html'),'<h1>Retained result</h1><p>A bounded test.</p>');
+        if (!noManuscript) await writeFile(join(directory,'final.md'), mode==='different manuscript title' ? '# Different version' : '# Retained result\n\nA bounded test.\n');
+        if(!noManuscript && mode!=='missing layout')await writeFile(join(directory,'final.wx.html'),'<h1>Retained result</h1><p>A bounded test.</p>');
         throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
       },
       runReviewer:async (_agent, reviewPrompt) => {
         reviews++;
         return reviewResult(reviewPackage(reviewPrompt));
       }});
-    let writes=0,reviews=0;
     process.env.DSH_HOME=await mkdtemp(join(tmpdir(),'perpetua-writer-journal-'));
     const home=process.env.DSH_HOME;
     t.after(async()=>{if(savedHome===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=savedHome;await rm(home,{recursive:true,force:true});});
     assert.equal(command('ActivateCharter',{purpose:'Recover the draft without rewriting it',reportIntervalMs:60000}).verdict,'allow');
     assert.equal(command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
-    const {draftId}=operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+    let startInput={projectId:'wechat',urls:['https://example.com/source']}, withdrawSource;
+    if (mode==='stale source') {
+      await mkdir(join(root,'lab'));
+      assert.equal(command('CreateProject',{title:'实验室',workspace:join(root,'lab')},'lab').verdict,'allow');
+      assert.equal(command('ActivateCharter',{purpose:'Prepare a real frozen source',reportIntervalMs:60000},'lab').verdict,'allow');
+      assert.equal(command('RecordProjectDirective',{kind:'handover',payload:{department:'lab'}},'lab').verdict,'allow');
+      const lab=new IdeaExploration(storage.db,kernel,{now:()=>clock.value,agentFor:()=>({kind:'codex',bin:'/fixture/codex'}),
+        runAgent:async()=>JSON.stringify({summary:'Frozen finding',facts:[{claim:'Test finding',source:'test source'}],
+          inferences:[],unknowns:[],counterEvidence:[],recommendation:{action:'park',reason:'Bounded result',
+            nextStep:'None',estimatedUnits:0,stopCondition:'Report ready'}})});
+      const capture=lab.capture('owner',{ideaId:'writer-source',text:'Test a source',messageId:'source-message'});
+      const started=lab.start('owner',{requestId:'writer-source-run',ideaId:'writer-source',expectedVersion:capture.version,projectId:'lab',
+        question:'Check the fixture',criteria:'One result',maxUnits:1,maxAttempts:1,deadline:clock.value+60000,reviewAt:clock.value+60000});
+      assert.equal(started.status,'accepted');
+      assert.equal(await lab.tick(),true);
+      const tickets=new TicketIndex(storage.db,'owner',()=>clock.value);
+      tickets.indexDepartmentRecords();
+      startInput={projectId:'wechat',operationId:'bound-writer',research:[tickets.forRecord('exploration',started.explorationId).key]};
+      withdrawSource=()=>{
+        const idea=lab.detail('owner','writer-source');
+        assert.equal(lab.decide('owner',{decisionId:'withdraw-test-source',ideaId:'writer-source',expectedVersion:idea.version,
+          reason:'Withdraw this fixture source',action:'park',reportDigest:idea.reports[0].digest}).status,'decided');
+      };
+    }
+    const first=operations.startDraftFromLinks(startInput);
+    assert.equal(first.status,'accepted');
+    const {draftId}=first;
     await operations.writeChosenDrafts();
-    const landing=operations.overview().drafts[0].directory;
-    assert.equal(operations.overview().jobs[0].state,'blocked');
-    assert.equal(config.workspaces.sessions({taskRef:'draft:'+draftId})[0].state,'unknown');
+    const landing=operations.draftLifecycle(draftId).draft.directory;
+    const manuscript=()=>readFile(join(landing,'final.md'),'utf8');
+    if (noManuscript) await assert.rejects(manuscript, {code:'ENOENT'});
+    const original=noManuscript ? null : await manuscript();
+    const useOf=(registry)=>registry.sessions({taskRef:'draft:'+draftId})[0].uses[0];
+    const attemptOf=(db)=>db.prepare('SELECT state FROM execution_attempts WHERE operation_id=?').get(useOf(config.workspaces).operationId).state;
+    assert.equal(operations.draftLifecycle(draftId).job.state,'blocked');
+    assert.equal(useOf(config.workspaces).state,'unknown');
+    assert.equal(attemptOf(storage.db),'unknown');
+    const second = !retained && operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/next']});
+    if (second) {
+      assert.equal(second.status,'accepted');
+      assert.equal(await operations.writeChosenDrafts(),false, 'while the original exit is unknown the shared directory stays fenced');
+    }
     const folder=join(home,'sessions','fixture',id);
     await mkdir(folder,{recursive:true});
     const user=(seq,kind,text)=>({seq,type:'user/message',data:{role:'user',source:{kind},content:[{type:'text',text}]}});
-    const frames=[{type:'session',id,version:4,seq:3},{seq:4,type:'turn/start',data:{turn:1}},
-      user(5,'user',prompt),user(6,'subagent-settled','generated notice 1'),user(7,'subagent-settled','generated notice 2'),
-      {seq:8,type:'assistant/message',data:{turn:1,message:{role:'assistant',content:[{type:'text',text:'{"title":"Retained result"}'}]}}},
-      {seq:9,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}}];
+    const frames=[{type:'session',id:mode==='wrong session' ? 'session-12345678-1234-4321-abcd-1234567890af' : id,version:4,seq:3},{seq:4,type:'turn/start',data:{turn:1}},
+      user(5,'user',mode==='wrong prompt' ? 'a different request' : prompt),
+      user(6,'subagent-settled','generated notice 1'),user(7,'subagent-settled','generated notice 2')];
+    if (mode!=='terminal without reply')
+      frames.push({seq:frames.length+3,type:'assistant/message',data:{turn:1,message:{role:'assistant',content:[{type:'text',text:noManuscript ? 'I could not finish the draft. No article was written.' : '{"title":"Retained result"}'}]}}});
+    if (mode!=='no terminal event')
+      frames.push({seq:frames.length+3,type:'turn/end',data:{turn:1,reason:mode==='cancelled typed failure'?{kind:'error',error:{code:'RATE_LIMIT',message:'one request at a time'}}:{kind:'completed'}}});
     await writeFile(join(folder,'session.v4.jsonl'),frames.map(frame=>JSON.stringify(frame)+'\n').join(''));
-    assert.equal(await operations.checkUnknownDrafts(),retained);
-    assert.equal(operations.overview().drafts[0].directory,landing);
-    assert.equal(operations.overview().jobs[0].stage,retained?'review':'write');
-    const writerUse=config.workspaces.sessions({taskRef:'draft:'+draftId})[0].uses[0];
-    if(retained){ assert.equal(writerUse.receipt.outcome,'completed'); assert.ok(writerUse.receipt.outputRef); }
-    else assert.equal(writerUse.state,'unknown');
-    assert.equal(await operations.checkUnknownDrafts(),false);
-    await operations.writeChosenDrafts();
-    assert.deepEqual([writes,reviews],[1,retained?1:0]);
-    assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_publications WHERE draft_id=? AND state<>\'waiting\'').get(draftId).n,0);
+    if (cancelled) assert.equal(operations.cancelDraft({draftId}),true);
+    if (mode==='stale revision') storage.db.prepare("UPDATE operations_draft_jobs SET revision=revision+1,reason='newer_revision' WHERE draft_id=?").run(draftId);
+    if (mode==='revoked route') assert.equal(drainExecutionRoute(storage.db,'owner','editorial',draftId+':write',1,clock.value),true);
+    withdrawSource?.();
+    const savedJob=operations.draftLifecycle(draftId).job;
+    clock.value += 60_001; // the periodic observer may already have checked before the terminal frame arrived
+    assert.equal(await operations.checkUnknownDrafts(),!unknown);
+    assert.equal(operations.draftLifecycle(draftId).draft.directory,landing);
+    if (historical) assert.deepEqual(operations.draftLifecycle(draftId).job,savedJob,'settlement cannot change the newer job or stale business status');
+    if (cancelled) assert.equal(operations.draftLifecycle(draftId).job.cancellationState,'cancelled');
+    if (noManuscript) await assert.rejects(manuscript, {code:'ENOENT'});
+    else assert.equal(await manuscript(),original);
+    const writerUse=useOf(config.workspaces);
+    if (retained) {
+      assert.equal(operations.draftLifecycle(draftId).job.stage,'review');
+      assert.equal(writerUse.receipt.outcome,'completed');
+      assert.ok(writerUse.receipt.outputRef);
+      assert.equal(attemptOf(storage.db),'completed');
+      assert.equal(await operations.writeChosenDrafts(),true);
+      assert.deepEqual([writes,reviews],[1,1]);
+    } else {
+      assert.equal(writerUse.state,unknown?'unknown':'finished');
+      assert.equal(attemptOf(storage.db),unknown?'unknown':'stopped');
+      if (!unknown) assert.equal(writerUse.receipt.outcome,'failed');
+      assert.deepEqual([writes,reviews],[1,0]);
+      const op=writerUse.operationId;
+      storage.close();
+      const reopened=await Storage.open(storagePath);
+      try {
+        const workspaces=new WorkspaceRegistry(reopened.db,'owner',{dataDirectory:join(root,'data'),now:config.now});
+        const restored=new Operations(reopened.db,new Governance(reopened,{now:config.now}),'owner',{...config,workspaces});
+        assert.equal(await restored.checkUnknownDrafts(),false,'do not retry or re-settle the first draft after restart');
+        assert.equal(restored.draftLifecycle(draftId).job.state,'blocked');
+        assert.equal(restored.draftLifecycle(draftId).review,null);
+        assert.equal(restored.draftLifecycle(draftId).publication,null);
+        if (!unknown && !cancelled && !historical) assert.match(restored.draftLifecycle(draftId).draft.statusNote,/已结束.*保留已有文件/);
+        if (!unknown && mode!=='stale revision')
+          assert.equal(reopened.db.prepare('SELECT exit_confirmed FROM operations_draft_assignments WHERE draft_id=?').get(draftId).exit_confirmed,1);
+        assert.equal(await restored.writeChosenDrafts(),!unknown);
+        assert.equal(restored.draftLifecycle(second.draftId).job.state,unknown?'pending':'complete');
+        assert.equal(reopened.db.prepare('SELECT count(*) AS count FROM execution_attempts WHERE operation_id=?').get(op).count,1);
+        assert.equal(await restored.writeChosenDrafts(),false);
+        assert.deepEqual([writes,reviews],unknown?[1,0]:[2,1]);
+      } finally { reopened.close(); }
+    }
   });
 });
 
