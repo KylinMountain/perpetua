@@ -91,7 +91,7 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
   live?: LiveJournalActivity): DshTurnObservation | undefined {
   const header = events.next().value as Frame | undefined;
   if (header?.type !== 'session' || header.version !== 4 || header.id !== id) return;
-  let turn: number | undefined, users = 0, ours = false, answer: Message | undefined;
+  let turn: number | undefined, users = 0, ours = false, answer: Message | undefined, finals: string[] = [];
   let lastAttemptImageRejected = false, priorSeq = -1, expected = checkpoint.afterSeq + 1;
   let activity = false, ambiguousActivity = false;
   for (const event of events) {
@@ -103,7 +103,7 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
     if (event.type === 'turn/start') {
       if (ours) return; // Matching admission without that turn's end is never an outcome.
       turn = Number.isSafeInteger(data?.turn) ? data!.turn : undefined;
-      users = 0; ours = false; answer = undefined; lastAttemptImageRejected = false;
+      users = 0; ours = false; answer = undefined; lastAttemptImageRejected = false; finals = [];
       activity = false; ambiguousActivity = false;
     } else if (turn !== undefined && event.type === 'user/message') {
       const message = data?.message ?? data;
@@ -128,12 +128,16 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
       else {
         answer = data.message;
         activity ||= Array.isArray(answer.content) && answer.content.length > 0;
+        // A text-only message is an answer. More than one appears when a host notice (a finished
+        // background job) continues the turn after the real answer; keep them all, in order.
+        if (Array.isArray(answer.content) && answer.content.length && answer.content.every(part => part?.type !== 'tool-call')
+          && content(answer, 'text').trim()) finals.push(content(answer, 'text'));
       }
     } else if (turn !== undefined && data?.turn === turn && event.type === 'turn/end') {
       if (ours) {
         if (users !== 1) return; // A mixed user turn is ambiguous, even if the assistant completed.
         const reason = reasonFields(data.reason);
-        const text = answer && content(answer, 'text');
+        const text = answer && (finals.length > 1 && answer.content?.at(-1)?.type === 'text' ? finals.join('\n\n') : content(answer, 'text'));
         const plain = (value: string) => value.trim().replace(/\s+/g, ' ');
         if (reason.kind === 'completed') {
           return text?.trim() && plain(text) !== plain(content(answer!, 'reasoning'))

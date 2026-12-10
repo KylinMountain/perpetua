@@ -202,3 +202,15 @@ test('a DSH repeat-tool host notice does not block an exact completed turn', asy
   await f.write([start(), user(), user(12, 'No notice metadata', 'repeat-tool-reminder'), reply(), end()]);
   assert.equal(await f.read(), undefined);
 });
+
+test('a report followed by a short note after a host job notice is returned whole', async t => {
+  const f = await fixture(t);
+  const jobs = user(14, 'Host: a background tool job has settled', 'tool-jobs');
+  jobs.data.source = { kind: 'tool-jobs', form: 'notice', summary: 'Tool settlement summary' };
+  const report = '# 审稿报告\n\n必须改三处。';
+  const working = { seq: 12, type: 'assistant/message', data: { turn: 3, message: { role: 'assistant',
+    content: [{ type: 'text', text: '我先读来源。' }, { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] } } };
+  await f.write([start(), user(), working, reply(13, 3, report), jobs, reply(15, 3, '后台任务不影响结论，报告以上一条为准。'), end(16)]);
+  assert.deepEqual(await f.read(), { state: 'completed', text: report + '\n\n后台任务不影响结论，报告以上一条为准。' },
+    'narration that carried a tool call stays out; both answers stay in');
+});

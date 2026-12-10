@@ -228,9 +228,13 @@ function finalReply(records: WaitValue['output']['records']): FinalReply {
   // A turn that stopped right after asking for a tool never got to answer: the model call failed, typically because
   // the provider takes one request at a time and another department's session was using it.
   if (message?.content?.at(-1)?.type === 'tool-call') return 'none';
-  const joined = (type: string) => (message?.content ?? []).filter(part => part.type === type && typeof part.text === 'string')
+  const joined = (type: string, from = message) => (from?.content ?? []).filter(part => part.type === type && typeof part.text === 'string')
     .map(part => part.text as string).join('');
-  const text = joined('text'), reasoning = joined('reasoning');
+  // Text-only messages of the turn are its answers; a host notice can continue the turn after the real one.
+  const finals = records.map(record => record.event?.data?.message).filter(item => item?.role === 'assistant'
+    && (item.content?.length ?? 0) > 0 && item.content!.every(part => part.type !== 'tool-call') && joined('text', item).trim())
+    .reverse().map(item => joined('text', item));
+  const text = finals.length > 1 ? finals.join('\n\n') : joined('text'), reasoning = joined('reasoning');
   if (!text.trim()) return 'none';
   // Some models copy their whole reasoning into the visible reply and stop. That is the model talking to itself,
   // not an answer for the Owner.
