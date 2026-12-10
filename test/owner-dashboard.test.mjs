@@ -19,8 +19,7 @@ test('workbench controls have unique DOM targets and preserve legacy employee li
   const source = await readFile(new URL('../web/owner/app.js',import.meta.url),'utf8');
   const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match=>match[1]);
   assert.equal(new Set(ids).size,ids.length,'duplicate IDs would route Owner actions to the wrong control');
-  const dynamicIds = new Set(['lab-view-version']);
-  for (const [,id] of source.matchAll(/\b(?:byId|bindForm)\('([^']+)'/g)) assert.ok(ids.includes(id) || dynamicIds.has(id),'missing control: ' + id);
+  for (const [,id] of source.matchAll(/\b(?:byId|bindForm)\('([^']+)'/g)) assert.ok(ids.includes(id),'missing control: ' + id);
   const sidebar = html.match(/<nav class="sidebar"[\s\S]*?<\/nav>/)[0];
   assert.equal(sidebar.includes('href="#/employees"'),false);
   assert.ok(html.includes('href="#/settings/team"'));
@@ -424,13 +423,14 @@ test('Owner manages the default team in Settings, sees a named employee work and
   await page.locator('#employee-jobs').getByText('工程复盘 · 修复导出').waitFor();
 });
 
-test('lab capture retries keep their message identity and research commands use the version the Owner opened', {skip:!playwrightModule},async t => {
+test('lab keeps capture idempotent and archives an expired exploration without a form', {skip:!playwrightModule},async t => {
   const {chromium} = await import(playwrightModule);
   const {EngineeringDelivery} = await import('../dist/business/engineering/engineering-delivery.js');
   const storage = await Storage.open(':memory:'); t.after(()=>storage.close());
   const g = new Governance(storage), owner = 'owner';
   const delivery = new EngineeringDelivery(storage.db,g,owner,()=>({kind:'codex',bin:'fixture'}));
-  const exploration = new IdeaExploration(storage.db,g);
+  let now=Date.now();
+  const exploration = new IdeaExploration(storage.db,g,{now:()=>now});
   const token = 'fixture-lab-workbench';
   const server = controlServer(g,{ownerId:owner,token,delivery,exploration}); server.listen(0,'127.0.0.1');
   await once(server,'listening'); t.after(()=>new Promise(resolve=>server.close(resolve)));
@@ -467,33 +467,25 @@ test('lab capture retries keep their message identity and research commands use 
   command('SetBudget',{units:20});
   command('RecordProjectDirective',{kind:'handover',payload:{department:'lab'}});
   assert.equal(exploration.configure(owner,{projectId:'lab',weeklyUnits:10,maxConcurrent:1}).status,'configured');
+  const initial = exploration.detail(owner,ideaId);
+  assert.equal(exploration.start(owner,{requestId:'browser-lab-expire',ideaId,expectedVersion:initial.version,projectId:'lab',
+    question:'Can local export work?',criteria:'Check a supplied local sample',deadline:now+60_000,reviewAt:now+30_000}).status,'accepted');
+  now+=120_000; await exploration.tick();
   await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
   await page.locator('#ideas a[href="#/lab/' + ideaId + '"]').click();
-  await page.locator('#lab-detail summary',{hasText:'自己填表'}).click();
-  const start = page.locator('#lab-detail form').filter({has:page.getByRole('heading',{name:'授权有限探索',exact:true})});
-  await start.getByLabel('使用哪个已授权实验室项目').selectOption('lab');
-  await start.getByLabel('怎样算完成').fill('读到一手来源，列明事实、反例和未知。');
-  assert.equal(exploration.decide(owner,{ideaId,decisionId:'elsewhere',expectedVersion:1,action:'park',reason:'Owner 在别处暂存'}).status,'decided');
-  const staleRequest = page.waitForRequest(request=>request.url().endsWith('/v1/lab/start'));
-  await start.getByRole('button',{name:'按此范围开始探索'}).click();
-  assert.equal((await staleRequest).postDataJSON().expectedVersion,1,'submit does not fetch and substitute a newer version');
-  await page.locator('#notice').getByText(/想法已变化/).waitFor();
-  assert.equal(exploration.detail(owner,ideaId).explorations.length,0);
-  await page.getByRole('button',{name:'打开最新版本'}).click();
-  await page.locator('#lab-view-version').getByText(/已打开版本 2/).waitFor();
-  const observation = page.locator('#lab-detail form').filter({has:page.getByRole('heading',{name:'补充新证据',exact:true})});
-  await observation.getByLabel('证据内容与来源').fill('来源：本地样例。已核对导出支持两种嵌套表格。');
-  await observation.getByRole('button',{name:'保存这条证据'}).click();
-  const resume = page.locator('#lab-detail form').filter({has:page.getByRole('heading',{name:'明确恢复这个想法',exact:true})});
-  await resume.getByLabel('恢复依据').fill('有了新的本地样例，授权重新明确研究范围。');
-  await resume.getByRole('button',{name:'恢复探索意图'}).click();
-  await page.locator('#lab-view-version').getByText(/已打开版本 3/).waitFor();
-  await start.getByLabel('使用哪个已授权实验室项目').selectOption('lab');
-  await start.getByLabel('怎样算完成').fill('列出已核实事实、反例和未知。');
-  const accepted = page.waitForResponse(response=>response.url().endsWith('/v1/lab/start') && response.status()===200);
-  await start.getByRole('button',{name:'按此范围开始探索'}).click(); await accepted;
-  await page.locator('#lab-detail').getByText(/最多 3 次执行/).waitFor();
-  assert.equal(exploration.detail(owner,ideaId).explorations.length,1);
+  await page.getByRole('button',{name:'关闭探索',exact:true}).waitFor();
+  assert.equal(await page.locator('#lab-detail form').count(),0);
+  assert.equal(await page.getByText('自己填表',{exact:true}).count(),0);
+  await page.locator('#lab-detail summary').getByText('执行记录 · 1 轮',{exact:true}).waitFor();
+  const snapshot = exploration.detail(owner,ideaId);
+  const request = page.waitForRequest(item=>item.url().endsWith('/v1/lab/decide'));
+  await page.getByRole('button',{name:'关闭探索',exact:true}).click();
+  assert.equal((await request).postDataJSON().expectedVersion,snapshot.version);
+  await page.locator('#lab-detail').getByText('没有形成研究结论。原材料和执行记录已保留。',{exact:true}).waitFor();
+  assert.equal(exploration.detail(owner,ideaId).phase,'closed');
+  await page.locator('.sidebar a[href="#/lab"]').click();
+  await page.locator('#ideas summary').getByText('已收尾 · 1',{exact:true}).waitFor();
+  assert.equal(await page.locator('#ideas .lab-done').evaluate(details=>details.open),false);
   assert.deepEqual(errors,[]);
 });
 
@@ -700,6 +692,9 @@ test('a verified stopped article shows its source and really retries the same wr
   p.setDefaultTimeout(8000);
   let writer = 'unknown';
   const posted = [];
+  await p.route('**/v1/operations', route => route.fulfill({json:{drafts:[],jobs:[
+    {draftId:'bare',stage:'write',state:'blocked',reason:'writer_ended_without_verified_package',title:'按两条材料比较工作流'},
+  ]}}));
   await p.route('**/v1/operations/drafts/bare/lifecycle', route => route.fulfill({ json: {
     draft: { directiveId: 'bare', state: 'failed', status: 'blocked', detail: 'writer_ended_without_verified_package' },
     job: { stage: 'write', state: writer === 'queued' ? 'pending' : 'blocked', reason: 'writer_ended_without_verified_package', ticketKey: 'WW-00015' },
@@ -713,8 +708,13 @@ test('a verified stopped article shows its source and really retries the same wr
     return route.fulfill({ json:{ok:true,stage:'write'} });
   });
   const base = 'http://127.0.0.1:' + server.address().port;
-  await p.goto(base + '/#/article/bare');
+  await p.goto(base + '/#/ops');
   await p.locator('#token').fill(token); await p.getByRole('button', { name: '连接', exact: true }).click();
+  const work = p.locator('#ops-work');
+  await work.getByRole('link',{name:'打开稿单重试'}).waitFor();
+  assert.equal(await work.getByRole('button',{name:'重试这张稿单'}).count(),0,'the stale list cannot mutate a draft');
+  await work.getByRole('link',{name:'打开稿单重试'}).click();
+  assert.equal(posted.length,0,'opening the fresh detail view is not a retry');
   await p.locator('#article-title').getByText('按两条材料比较工作流').waitFor();
   await p.locator('#article-pipeline').getByText('写稿已结束，未交付可核实的完整稿件。已有文件保留。').waitFor();
   assert.equal(await p.getByRole('button',{name:'重试这张稿单'}).count(),0,'not allowed without known exit evidence');

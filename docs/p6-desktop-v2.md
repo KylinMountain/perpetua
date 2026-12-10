@@ -214,7 +214,7 @@ P6.3 第一段（已实现）：从推入记录到初稿，由 Perpetua 自己�
   - 手动触发用 `topics 项目` 或 `POST /v1/operations/wechat-topics {projectId}`，也读取开跑前 24 小时。超时的原始记录仍可按日查询；每个项目首次检测到超时未消费收录时发一条说明。
   - 当天这一轮被误跳过或需要重跑时，管理员用 `catch-up-topics 项目` 或 `POST /v1/operations/wechat-topics/catch-up {projectId}` 手动补跑当天定时轮；当天定时轮已存在时返回 `duplicate`，不会重复出选题。
 - 写稿：Owner 在秘书页选定选题后（`choose` 指令），运营部用设置里给「写稿」选的 Claude Code、Codex 或 DSH 写稿。
-  - 稿件详情在正文出现前也显示原选题或写作委托、原始链接。只有上一轮已核实退出、未交完整稿时，才显示「重试这张稿单」；该操作绑定打开时的状态，沿用同一张稿单，优先用保留的完整稿继续审稿，否则排一轮写稿。「重新读取正文」只读取文件，不会启动写稿。验收：从一张没有正文的稿单进入，分别核对可重试和退出未核实两种状态，确认重试后没有新开稿单。
+  - 稿件详情在正文出现前也显示原选题或写作委托、原始链接。只有上一轮已核实退出、未交完整稿时，才显示「重试这张稿单」；工作列表只链接到详情；在详情确认后，该操作绑定打开时的状态，沿用同一张稿单，优先用保留的完整稿继续审稿，否则排一轮写稿。「重新读取正文」只读取文件，不会启动写稿。验收：从一张没有正文的稿单进入，分别核对可重试和退出未核实两种状态，确认重试后没有新开稿单。
   - 用的是 Owner 本机的 skill（放在 `~/.agents/skills`：Codex 和 DSH 原生读这个目录，Claude Code 通过 `~/.claude/skills` 里的软链接读到）和浏览器工具写稿：Agents 设置里给「写稿」指定了 skill 就用它，没指定就由 agent 自己从 skill 列表里挑。稿件写在项目目录的 `drafts/<日期>-<选题>/` 下写稿，产出 `final.md` 和 `final.wx.html`。
   - 写完报 `result`，失败或没生成 `final.md` 报 `blocked`。都不会发布。
 - Agent 设置：`GET /v1/agents`、`POST /v1/agents/assignments {role, agent|null}`、`POST /v1/agents/quota-refresh`。

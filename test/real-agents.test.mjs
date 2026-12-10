@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { locateAgent } from '../dist/core/agents.js';
-import { contentReviewPrompt, freezeContent, parseContentReview } from '../dist/business/editorial/content-review.js';
+import { contentReviewPrompt, freezeContent, parseReviewReceipt } from '../dist/business/editorial/content-review.js';
 import { deliveryPrompt, runDeliveryAgent } from '../dist/business/engineering/engineering-delivery.js';
 import { runReviewAgent } from '../dist/business/editorial/operations.js';
 
@@ -60,10 +60,13 @@ for (const kind of ['codex', 'claude', 'dsh']) {
       await writeFile(join(draft, 'final.md'),
         '# Node.js 24 的两处变化\n\nNode.js 24 于 2025 年 5 月发布。\n\n该版本把 npm 升级到 11。\n\n其余变化本文不展开。\n');
       const frozen = await freezeContent(draft, 'Node.js 24 的两处变化', { title: 'Node.js 24', angle: '版本变化', urls: ['https://example.com/release'] });
-      const raw = await runReviewAgent({ kind, bin: bins[kind] }, contentReviewPrompt(frozen));
+      const reviewId = `review-real-${kind}`;
+      const raw = await runReviewAgent({ kind, bin: bins[kind] }, contentReviewPrompt(frozen, reviewId));
       assert.ok(raw, 'the reviewer returned text');
-      const review = parseContentReview(raw, frozen);
-      assert.ok(review, 'the receipt matches the package digest, criteria and verbatim quotes:\n' + raw.slice(0, 2000));
-      assert.ok(['pass', 'revise', 'unknown'].includes(review.verdict));
+      const review = parseReviewReceipt(raw, frozen, reviewId);
+      assert.equal(review?.status, 'completed', 'structured root must complete this exact review and package:\n' + raw.slice(0, 2000));
+      assert.equal(review.result.reviewId, reviewId);
+      assert.equal(review.result.packageDigest, frozen.packageDigest);
+      assert.ok(review.result.report.trim());
     });
 }

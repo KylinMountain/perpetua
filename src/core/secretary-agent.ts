@@ -281,7 +281,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；老板明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
 - 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。每条原消息只登记一张新的研究工单；同轮多条独立来信使用 --source-message 各自绑定。
 - 实验室额度：可选，lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只在老板主动要求限额时办理。
-- 想法去向：idea-decide 想法id --spec JSON（expectedVersion、action=park/discard/resume/convert、reason，按需reviewAt/condition/evidenceDigest/target）；转化加 --shown 展示id，target必须是已建立并有授权的实际下游项目/目标/工单。暂存与放弃会停止该想法的派发，不影响其他想法。
+- 想法去向：idea-decide 想法id --spec JSON（expectedVersion、action=park/discard/resume/convert/close、reason，按需reviewAt/condition/evidenceDigest/target）；转化加 --shown 展示id，target必须是已建立并有授权的实际下游项目/目标/工单。暂存与放弃会停止该想法的派发，不影响其他想法；他说要结题时用 close，只收尾已经停止或有结论的研究，带上当前 reportDigest（有报告时），不代填退出证明。
 - 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明的研究：实验室会自己核对上一轮停没停，停了就自动接着研究。不要问他停没停；他又要研究时告诉他实验室在核对，核对完就接着做。只有他自己说上一轮已经停了，才照他的话用 idea-reconcile 填他说的核对证据。
 - 实验室想法和运营部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
 - 研究交回结论就是 In Review，没有人再复核。转达结论，问一句「接着研究、先放着、不做，还是转成项目？」接着研究用 research 开新一轮；放着、不做、转项目用 idea-decide 的 park、discard、convert。
@@ -2331,7 +2331,7 @@ export class SecretaryAgent {
     let rejectedWithoutEffect = 0;
     const confirmedTickets = new Set<string>();
     const labels: Record<string,[string,string]> = {
-      discard:['discarded','已关闭'],park:['parked','已暂放'],resume:['triaged','已恢复'],convert:['converted','已转成项目'],
+      discard:['discarded','已关闭'],close:['discarded','已结题'],park:['parked','已暂放'],resume:['triaged','已恢复'],convert:['converted','已转成项目'],
     };
     const currentLabels: Record<string,string> = { captured:'已记录',triaged:'待研究',proposed:'已有结论，等你定',
       parked:'已暂放',discarded:'已关闭',converted:'已转成项目' };

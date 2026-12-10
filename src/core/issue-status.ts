@@ -91,6 +91,7 @@ const labWaiting = new Set(['lab_capacity', 'local_node_grant_unavailable', 'pro
   'idea_exploration_accepted', 'research_admission_failed']);
 export function ideaIssueStatus(facts: IdeaFacts): IssueStatusView {
   const { state, phase, waitReason, attemptState } = facts;
+  if (phase === 'closed') return issueView('done', '已结题');
   if (state === 'discarded') return issueView('cancelled');
   if (state === 'converted') return issueView('done', '转成项目');
   if (state === 'parked') return issueView('backlog', '暂存');
