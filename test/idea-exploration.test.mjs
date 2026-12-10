@@ -125,6 +125,27 @@ test('closing an expired exploration archives it without manufacturing a result 
   assert.equal(state.calls.length,0);
 });
 
+test('closing an expired exploration keeps its unknown execution and reservation fenced', async t => {
+  const {lab,state,start}=await fixture(t,{workspaceRegistry:true,forceKind:'dsh',
+    agent:async (agent,_prompt,_signal,_record,turn)=>{
+      researchNativeReceipt(agent,turn,'session-aaaa9999-2222-4333-8444-555566667778');
+      turn.onDshTurn({afterSeq:3,promptDigest:digest('unknown close')});
+      return undefined;
+    }});
+  assert.equal(start('unknown-close').status,'accepted');
+  await lab.tick();
+  state.at+=120_000; await lab.tick();
+  const before=lab.detail('owner','unknown-close'), attempt=before.explorations[0].attempts[0];
+  const reservation=()=>state.storage.db.prepare('SELECT state,used FROM reservations WHERE dispatch_id=?').get(attempt.dispatch_id);
+  assert.equal(attempt.state,'unknown');
+  const held=reservation(); assert.ok(['held','pending_reconciliation'].includes(held.state));
+  assert.equal(lab.decide('owner',{decisionId:'archive-unknown',ideaId:before.id,expectedVersion:before.version,action:'close',reason:'No further research'}).status,'decided');
+  const closed=lab.detail('owner',before.id);
+  assert.equal(closed.phase,'closed'); assert.equal(closed.explorations[0].attempts[0].state,'unknown');
+  assert.deepEqual(reservation(),held);
+  assert.deepEqual(closed.reports,[]);
+});
+
 test('closing with a conclusion keeps the exact report in history and cannot skip its version check', async t => {
   const {lab,start,state}=await fixture(t);
   assert.equal(start('concluded-close').status,'accepted');
