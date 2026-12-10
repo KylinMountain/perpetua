@@ -416,6 +416,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       { id: 'engineering-patrol', step: signal => patrol.runDue(signal) },
       { id: 'engineering-answers', work: workSchedule, step: async () => patrol.applyAnswers() },
       { id: 'secretary-answer', step: signal => secretary.answerNext(signal) },
+      { id: 'secretary-live-readonly-answer', step: signal => secretary.answerNextLiveReadOnly(signal) },
       { id: 'secretary-readonly-reconciliation', step: signal => secretary.reconcileReadOnlyOwnerTurns(signal) },
       { id: 'secretary-relay', step: () => secretary.relayNext() },
       { id: 'secretary-voice', step: () => secretary.speakNext() },

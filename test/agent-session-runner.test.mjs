@@ -166,7 +166,8 @@ test('Desktop creation commits native identity before prompt submission and reta
     else if(outcome==='no_receipt')await assert.rejects(running,error=>/did not finish/.test(error.message) && error.processExited!==true);
     else result=await running;
     if(outcome==='no_reply')assert.equal(result,undefined,'a finished turn without a reply is a missing reply, not an error');
-    assert.deepEqual(order,['workspace','create','native','started','prompt']);
+    assert.deepEqual(order,['workspace','create','native','prompt',
+      ...(outcome==='completed' ? ['started'] : [])]);
     if(outcome==='completed')assert.equal(result.text,'Desktop result.');
     assert.equal(registry.session(sessionRef).nativeSessionId,'desktop-native');
     await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'},'an uncertain Desktop submission must never start a fallback CLI');

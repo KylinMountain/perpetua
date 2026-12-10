@@ -5,13 +5,14 @@ import { engineeringArtifactDigest } from '../../core/workspace-artifact-digest.
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { join, relative as relativePath, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { connectDshDesktop, dshReadWorktree, type DshDesktop, type DshWorktree } from '../../core/dsh-desktop.js';
 import { readDshJournalTurn } from '../../core/dsh-journal-receipt.js';
-import { executionAdmissionWaits, executionAttempt, revokeExecution } from '../../core/execution-protocol.js';
+import { beginExecution, executionAdmissionWaits, executionAttempt, recordExecution, revokeExecution, type ExecutionResource } from '../../core/execution-protocol.js';
 import { localSlotReleaseGeneration } from '../../core/work-wakeup.js';
 import { id } from '../../core/domain.js';
 import { TicketIndex } from '../../core/tickets.js';
@@ -21,7 +22,7 @@ import { DepartmentUnavailable, departmentCall, isDepartmentUnavailable, type Ch
 import type { Governance } from '../../core/governance.js';
 import { agentKinds, type Agent, type AgentKind } from '../../core/agents.js';
 import { worktreeBase, prepareWorktree, prepareTicketWorkspace, removeTicketWorktree, ticketWorktreeDirectory, ticketWorktreePath, freshDefaultBranch,
-  engineeringArtifact, engineeringWorktreeBaseline, defaultBranch, linkedCheckout, linkedWorktrees, type EngineeringWorktreeBaseline } from './engineering-worktree.js';
+  engineeringArtifact, engineeringWorktreeBaseline, defaultBranch, linkedCheckout, linkedWorktrees, ticketCleanupFootprint, ticketGitLayout, type EngineeringWorktreeBaseline } from './engineering-worktree.js';
 import { EmployeeTeam, type EmployeeSnapshot } from '../../core/employee-team.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from '../../core/agent-session-runner.js';
 import type { WorkspaceRegistry, SessionRecord, SessionInput } from '../../core/workspace-registry.js';
@@ -1561,29 +1562,101 @@ export class EngineeringDelivery {
         .run(this.now(),'原 worker 还没确认退出',this.owner,job.report_id).changes > 0;
     // Another ticket resumed a session in this worktree, open or closed: it would come back to this very directory, and
     // only this ticket knows how to restore it.
-    const shared = this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id<>?
+    const shared = () => Boolean(this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id<>?
       AND (json_extract(goal,'$.checkout')=? OR (worktree=? AND state NOT IN ('done','cancelled')))`)
-      .get(this.owner, job.report_id, job.worktree, job.worktree);
+      .get(this.owner, job.report_id, job.worktree, job.worktree));
     // 编辑部 hashes the delivered files again before writing, reviewing and publishing an article about them.
-    const editorial = Boolean(parseScope(job.goal).editorial) || Boolean(existingEngineeringHandoff(this.db, this.owner, job.report_id));
-    const closed = () => Boolean(this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=?
-      AND state IN ('done','cancelled')`).get(this.owner, job.report_id));
-    let result: { removed: boolean; reason?: string; branch?: string; head?: string };
-    if (shared) result = { removed: false, reason: '另一张单也在用' };
-    else if (editorial) result = { removed: false, reason: '编辑部写稿还要用这份改动' };
-    else {
-      try {
-        const path = this.config.workspaces?.resolveProjectPath(job.project_id, job.worktree!) ?? job.worktree!;
-        result = await removeTicketWorktree(realpathSync(job.root), path, closed);
-      } catch (error) { result = { removed: false, reason: String((error as Error).message ?? error).slice(0, 200) }; }
-    }
-    // A removed worktree is recorded whatever the ticket's state is now, so a reopen recreates it.
-    return this.db.prepare(`UPDATE engineering_delivery SET worktree_checked_at=?,worktree_removed_at=?,worktree_kept=?,
-      worktree_branch=CASE WHEN ? THEN ? ELSE worktree_branch END,worktree_head=CASE WHEN ? THEN ? ELSE worktree_head END
+    const editorial = () => Boolean(parseScope(job.goal).editorial)
+      || Boolean(existingEngineeringHandoff(this.db, this.owner, job.report_id));
+    const closed = () => Boolean(this.db.prepare(`SELECT 1 FROM engineering_delivery j JOIN projects p
+      ON p.owner_id=j.owner_id AND p.id=j.project_id WHERE j.owner_id=? AND j.report_id=? AND j.attempt=?
+      AND j.worktree=? AND j.goal=? AND j.worktree_removed_at IS NULL AND j.state IN ('done','cancelled')
+      AND (j.attempt_count=0 OR j.exit_confirmed=1) AND p.workspace=?`)
+      .get(this.owner, job.report_id,job.attempt,job.worktree,job.goal,job.root));
+    const outcome = (result:{ removed:boolean; reason?:string })=>this.db.prepare(`UPDATE engineering_delivery
+      SET worktree_checked_at=?,worktree_removed_at=?,worktree_kept=?
       WHERE owner_id=? AND report_id=? AND worktree_removed_at IS NULL`)
       .run(this.now(), result.removed ? this.now() : null, result.removed ? null : result.reason ?? null,
-        result.removed ? 1 : 0, result.branch ?? null, result.removed ? 1 : 0, result.head ?? null, this.owner, job.report_id)
-      .changes > 0;
+        this.owner, job.report_id).changes > 0;
+    if (shared()) return outcome({removed:false,reason:'另一张单也在用'});
+    if (editorial()) return outcome({removed:false,reason:'编辑部写稿还要用这份改动'});
+
+    let operationId:string|undefined;
+    let result:{removed:boolean;reason?:string};
+    let exitObserved=true;
+    try {
+      const root=await realpath(job.root);
+      const path=this.config.workspaces?.resolveProjectPath(job.project_id,job.worktree!) ?? job.worktree!;
+      const footprint=await ticketCleanupFootprint(root,path);
+      const paths=[...new Set([root,path,...footprint.paths])];
+      // The common gate treats parent and descendant write paths as overlapping. Keep only maximal
+      // roots, so hundreds of ordinary .worktrees/ checkouts still take just one slot in the lock spec.
+      const covered=paths.filter(path=>!paths.some(parent=>parent!==path&&path.startsWith(parent.endsWith(sep)?parent:parent+sep)));
+      const resources:ExecutionResource[]=[{kind:'git_layout_cleanup',key:footprint.layoutKey},
+        ...covered.map(key=>({kind:'write_path' as const,key})),
+        ...(footprint.gitRef?[{kind:'git_ref' as const,key:footprint.gitRef}]:[])];
+      if (resources.length>16) return outcome({removed:false,reason:'仓库外的工作树过多，无法确认可独占清理'});
+      const candidate='engineering-worktree-cleanup:'+job.report_id+':'+randomUUID();
+      const unconfirmedLegacy=()=>Boolean(this.db.prepare(`SELECT 1 FROM engineering_delivery j JOIN projects p
+        ON p.owner_id=j.owner_id AND p.id=j.project_id
+        WHERE j.owner_id=? AND j.report_id<>? AND (j.project_id=? OR p.workspace=? OR j.worktree=?)
+        AND j.attempt_count>0 AND j.exit_confirmed=0
+        AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.owner_id=j.owner_id
+          AND a.operation_id='engineering:'||j.report_id||':'||j.attempt_count)`)
+        .get(this.owner,job.report_id,job.project_id,job.root,job.worktree));
+      const authorized=()=>closed()&&!shared()&&!editorial()&&!unconfirmedLegacy();
+      if (unconfirmedLegacy()) return outcome({removed:false,reason:'原项目还有未确认退出的旧执行'});
+      const admitted=beginExecution(this.db,{ownerId:this.owner,domain:'engineering',taskId:'cleanup:'+job.report_id,
+        operationId:candidate,lane:'legacy',inputVersion:String(job.attempt),now:this.now(),occupiesSlot:false,
+        resources,authorize:authorized});
+      if (admitted.status!=='committed') return outcome({removed:false,
+        reason:admitted.status==='blocked'&&admitted.reason==='execution_not_authorized'
+          ? '工单已重开或仍在使用工作树' : '等待已登记或结果未确认的执行释放工作树'});
+      operationId=candidate;
+      const branch=parseScope(job.goal).branch;
+      const managedBranch=job.ticket_key&&branch?.startsWith(job.ticket_key+'-')?branch:undefined;
+      result=await removeTicketWorktree(root,path,footprint,managedBranch,facts=>{
+        if (!authorized() || executionAttempt(this.db,this.owner,candidate)?.state!=='launch_committed') return false;
+        // Record the exact checkout before any delete, so a crash cannot forget the delivery's restore identity.
+        if (facts) this.db.prepare(`UPDATE engineering_delivery SET worktree_branch=?,worktree_head=?
+          WHERE owner_id=? AND report_id=? AND worktree_removed_at IS NULL`)
+          .run(facts.branch??null,facts.head??null,this.owner,job.report_id);
+        return true;
+      });
+    } catch (error) {
+      const cause=error as Error&{killed?:boolean;signal?:string};
+      exitObserved=!cause.killed&&!cause.signal;
+      result={removed:false,reason:String(cause.message??error).slice(0,200)};
+    }
+    return this.governance.departmentTransaction(()=>{
+      // The Git calls here are non-detached and awaited. A daemon crash has no finally and leaves the guard
+      // in the ledger; restart moves it to unknown rather than inferring exit or replaying the removal.
+      if (operationId) recordExecution(this.db,this.owner,operationId,{kind:exitObserved?'stopped':'unknown',now:this.now(),
+        evidenceRef:exitObserved?'local-worktree-cleanup-exited':'local-worktree-cleanup-interrupted'});
+      return outcome(result);
+    });
+  }
+
+  private async withWorktreeLayout<T>(root:string,job:Job,prepare:()=>Promise<T>):Promise<T> {
+    const key=await ticketGitLayout(root);
+    const op='engineering-worktree-prepare:'+job.report_id+':'+randomUUID();
+    const admission=beginExecution(this.db,{ownerId:this.owner,domain:'engineering',taskId:'prepare:'+job.report_id,
+      operationId:op,lane:'legacy',inputVersion:String(job.attempt),now:this.now(),occupiesSlot:false,resources:[{kind:'git_layout_prepare',key}],
+      authorize:()=>Boolean(this.db.prepare(`SELECT 1 FROM engineering_delivery WHERE owner_id=? AND report_id=? AND attempt=?
+        AND state=? AND worktree IS ? AND worktree_removed_at IS ? AND cancel_requested_at IS NULL`)
+        .get(this.owner,job.report_id,job.attempt,job.state,job.worktree,job.worktree_removed_at??null))});
+    if (admission.status!=='committed')
+      throw new DepartmentUnavailable('execution_resource_busy',this.now()+5000,'等待原工作树整理退出，再启动本轮');
+    let exitObserved=true;
+    try { return await prepare(); }
+    catch (error) {
+      const cause=error as Error&{killed?:boolean;signal?:string};
+      exitObserved=!cause.killed&&!cause.signal;
+      throw error;
+    } finally {
+      recordExecution(this.db,this.owner,op,{kind:exitObserved?'stopped':'unknown',now:this.now(),
+        evidenceRef:exitObserved?'local-worktree-prepare-exited':'local-worktree-prepare-interrupted'});
+    }
   }
 
   /** How many tickets may run at once: the Owner's setting, capped by an explicit local slot count. */
@@ -1707,10 +1780,16 @@ export class EngineeringDelivery {
         }
         // A worktree removed after the ticket closed comes back for a reopened ticket, from its branch or today's default branch.
         const removed = Boolean(job.worktree_removed_at);
-        const base = removed ? (await freshDefaultBranch(canonicalRoot))?.commit ?? scope.baseCommit : scope.baseCommit;
-        workspace = await prepareTicketWorkspace(canonicalRoot, job.ticket_key, base,
-          (job.attempt_count === 0 && !recovering) || removed, (removed ? job.worktree_branch : null) ?? scope.branch,
-          removed ? job.worktree_head ?? undefined : undefined);
+        const setup=async()=>{
+          const base = removed ? (await freshDefaultBranch(canonicalRoot))?.commit ?? scope.baseCommit! : scope.baseCommit!;
+          return prepareTicketWorkspace(canonicalRoot, job.ticket_key!, base,
+            (job.attempt_count === 0 && !recovering) || removed, (removed ? job.worktree_branch : null) ?? scope.branch,
+            removed ? job.worktree_head ?? undefined : undefined,
+            Boolean(removed && job.worktree_branch && job.worktree_branch!==scope.branch));
+        };
+        // Allocation may write Git refs before the eventual native session acquires its own resource guard.
+        workspace = (job.attempt_count === 0 && !recovering) || removed
+          ? await this.withWorktreeLayout(canonicalRoot,job,setup) : await setup();
         if (job.worktree !== workspace || removed) {
           this.db.prepare('UPDATE engineering_delivery SET worktree=?,worktree_removed_at=NULL,worktree_kept=NULL WHERE owner_id=? AND report_id=?')
             .run(workspace,this.owner,job.report_id);
@@ -1727,7 +1806,8 @@ export class EngineeringDelivery {
         }
         const worktree=existingWorktree && this.config.workspaces
           ? this.config.workspaces.resolveProjectPath(job.project_id,existingWorktree) : job.worktree;
-        workspace = await prepareWorktree(workspace,worktree,scope.baseCommit,job.attempt_count === 0,scope.branch);
+        const setup=()=>prepareWorktree(workspace,worktree,scope.baseCommit!,job.attempt_count===0,scope.branch);
+        workspace = job.attempt_count===0 ? await this.withWorktreeLayout(root,job,setup) : await setup();
       }
       if (recovering && await this.recoverTaskSession(job, scope, workspace, signal)) return true;
       if (recovering && !job.exit_confirmed && (job.worktree || this.config.workspaces)) {

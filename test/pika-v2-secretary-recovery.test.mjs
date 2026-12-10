@@ -59,9 +59,9 @@ async function system(t) {
     delivery = new EngineeringDelivery(storage.db, governance, owner, () => undefined, undefined, undefined, now);
   };
   refreshStorageDependents();
-  async function reopen() {
+  async function reopen(path = dbPath) {
     storage.close();
-    storage = await Storage.open(dbPath);
+    storage = await Storage.open(path);
     governance = new Governance(storage, { now });
     refreshStorageDependents();
     return secretaryInstance();
@@ -107,6 +107,11 @@ async function system(t) {
   };
   return { get storage(){return storage;}, get workspaces(){return workspaces;},
     employeeId, calls, observations, source, say, secretaryInstance, reopen, now, advance, startDaemon,
+    snapshot: () => {
+      const file = join(root, 'crash-point.sqlite');
+      storage.db.prepare('VACUUM INTO ?').run(file);
+      return file;
+    },
     responder: impl => { respond = impl; },
     duringProbe: impl => { duringProbe = impl; },
     enqueueBrief: () => {
@@ -507,4 +512,349 @@ test('Pika v2: a natural follow-up gets the exact accepted old ticket, not unrel
   assert.deepEqual(restarted.messageReceipt(follow).domainCommands, []);
   assert.deepEqual(s.listTickets().map(row => row.key).sort(), [ticket, unrelated.ticketKey].sort());
   assert.equal(s.calls.length, 3, 'only two original turns and one read-only answer; old workflow stayed accepted but did not run again');
+});
+
+test('Pika v2: a live, still-held DSH turn cannot block a scoped natural-language status follow-up', { timeout: 15_000 }, async t => {
+  const s = await system(t);
+  const secretary = s.secretaryInstance();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const old = s.say(secretary, 'evt-live-original', '给 Alpha 开一张本地测试单，使用主工作目录。');
+  let predecessorWorkspace, facts, ticket;
+  s.responder(async (input, sessionId) => {
+    if (input.turn.allowDesktop !== false) {
+      try {
+        predecessorWorkspace = input.workspace;
+        input.turn.onDshTurn(checkpoint);
+        input.turn.onDshAccepted(checkpoint);
+        const { stdout } = await exec(join(input.workspace, 'perpetua'),
+          ['open', 'alpha', '--goal', 'QA old Work accepted before model reply', '--new', 'dsh', '--main'],
+          { cwd: input.workspace, timeout: 2500 });
+        ticket = secretary.messageReceipt(old).domainCommands.find(item => item.commandAccepted === 1)?.ticketKey;
+        assert.ok(ticket, stdout);
+        entered.resolve();
+      } catch (error) {
+        entered.reject(error);
+        throw error;
+      }
+      await release.promise;
+      return { text: '这是原模型独自交回的第一条答复。', sessionId };
+    }
+    assert.notEqual(input.workspace, predecessorWorkspace);
+    await assert.rejects(access(join(input.workspace, 'perpetua')), { code: 'ENOENT' });
+    facts = JSON.parse(input.prompt.split('\n').at(-1));
+    return { text: JSON.stringify({ kind: 'answer', text: facts.confirmedPriorTurnTickets.join('、') + ' 已登记，尚未开工。' }), sessionId };
+  });
+  let originalDone = false;
+  const original = secretary.answerNext().finally(() => { originalDone = true; });
+  try {
+    await Promise.race([entered.promise, original.then(() => assert.fail('original model did not stay alive'))]);
+    assert.equal(originalDone, false);
+    assert.equal(s.workspaces.sessionForOperation(operation(old)).uses.find(use => use.operationId === operation(old)).state, 'launching');
+    assert.deepEqual(secretary.chatState().activeMessageIds, [old]);
+
+    const differentBinding = s.say(secretary, 'evt-live-different-binding', '另一绑定的 PRIVATE_ACTIVE_REBIND。',
+      'lark:oc_pika_fixture:om_rebound', 'binding-previous');
+    const differentChat = s.say(secretary, 'evt-live-different-chat', '另一私聊的 PRIVATE_ACTIVE_OTHER_CHAT。',
+      'lark:oc_another_fixture:om_other_chat');
+    const follow = s.say(secretary, 'evt-live-follow', '刚才那件现在到哪一步了？',
+      'lark:oc_pika_fixture:om_progress');
+    assert.equal(await secretary.answerNextLiveReadOnly(), false, 'give a quick ordinary reply a chance before a second model call');
+    s.advance();
+    // Tick the independent observer while the ordinary model has not returned.
+    assert.equal(await secretary.answerNextLiveReadOnly(), true);
+    assert.equal(originalDone, false, 'natural-language follow-up must not wait for the first model to stop');
+    const message = secretary.messages(1, follow)[0];
+    assert.match(message.reply, new RegExp(ticket + ' 已登记，尚未开工。'));
+    assert.deepEqual(facts.confirmedPriorTurnTickets, [ticket]);
+    assert.deepEqual(facts.tickets.map(card => [card.key, card.status]), [[ticket, 'Todo']]);
+    assert.doesNotMatch(JSON.stringify(facts), /PRIVATE_ACTIVE_REBIND|PRIVATE_ACTIVE_OTHER_CHAT/);
+    assert.deepEqual(secretary.messageReceipt(follow).domainCommands, []);
+    assert.equal(secretary.messageReceipt(follow).sourceEventId, 'evt-live-follow');
+    assert.equal(secretary.messageReceipt(differentBinding).replyState, 'queued');
+    assert.equal(secretary.messageReceipt(differentChat).replyState, 'queued');
+    assert.deepEqual(secretary.chatState().activeMessageIds, [old]);
+    assert.equal(secretary.messages(1, old)[0].reply, null);
+    assert.equal(s.calls.length, 2);
+    const costs = () => s.storage.db.prepare('SELECT role,agent,state FROM department_calls ORDER BY rowid').all()
+      .map(row => [row.role,row.agent,row.state]);
+    assert.deepEqual(costs(), [['secretary','dsh','held'],['secretary.readonly','dsh','settled']]);
+
+    release.resolve();
+    assert.equal(await original, true);
+    assert.equal(secretary.messages(1, old)[0].reply, '这是原模型独自交回的第一条答复。');
+    assert.equal(secretary.messages(1, follow)[0].reply, message.reply);
+    assert.equal(secretary.messageReceipt(old).sourceEventId, 'evt-live-original');
+    assert.deepEqual(s.listTickets().map(row => row.key), [ticket]);
+    assert.equal(s.calls.length, 2);
+    assert.deepEqual(costs(), [['secretary','dsh','settled'],['secretary.readonly','dsh','settled']]);
+  } finally {
+    release.resolve();
+    await original;
+  }
+});
+
+test('Pika v2: a native session and checkpoint without successful prompt acceptance do not open the live reply lane', { timeout: 12_000 }, async t => {
+  const s = await system(t);
+  const secretary = s.secretaryInstance();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const old = s.say(secretary, 'evt-no-submit-yet', '这里还没收到 DSH 接收确认。');
+  s.responder(async (input, sessionId) => {
+    input.turn.onDshTurn(checkpoint);
+    entered.resolve();
+    await release.promise;
+    return { text: '原消息随后有了正常答复。', sessionId };
+  });
+  const original = secretary.answerNext();
+  try {
+    await Promise.race([entered.promise, original.then(() => assert.fail('fixture did not gate native acceptance'))]);
+    const follow = s.say(secretary, 'evt-no-submit-follow', '那现在进展呢？');
+    s.advance();
+    assert.equal(await secretary.answerNextLiveReadOnly(), false);
+    assert.equal(secretary.messageReceipt(follow).replyState, 'queued');
+    assert.equal(secretary.messageReceipt(old).replyState, 'queued');
+    assert.equal(s.calls.length, 1, 'checkpoint alone must not spend another model call');
+    assert.deepEqual(s.listTickets(), []);
+  } finally {
+    release.resolve();
+    await original;
+  }
+});
+
+test('Pika v2: finishing the original live turn does not interrupt or rerun a read-only follow-up already in progress', { timeout: 12_000 }, async t => {
+  const s = await system(t);
+  const secretary = s.secretaryInstance();
+  const olderInProvider = Promise.withResolvers(), finishOlder = Promise.withResolvers();
+  const newerInProvider = Promise.withResolvers(), finishNewer = Promise.withResolvers();
+  const old = s.say(secretary, 'evt-finish-race-old', '先回答我的第一个问题。');
+  s.responder(async (input, sessionId) => {
+    if (input.turn.allowDesktop !== false) {
+      if (input.prompt.includes('[老板说] 这是另一轮私聊。')) {
+        assert.doesNotMatch(input.prompt, /SAME_DM_AFTER_READ/);
+        return { text: '这条独立私聊不必等。', sessionId };
+      }
+      input.turn.onDshTurn(checkpoint);
+      input.turn.onDshAccepted(checkpoint);
+      olderInProvider.resolve();
+      await finishOlder.promise;
+      return { text: '原会话的第一条答复。', sessionId };
+    }
+    newerInProvider.resolve();
+    await finishNewer.promise;
+    return { text: JSON.stringify({ kind: 'answer', text: '后续问题的只读答复。' }), sessionId };
+  });
+  const older = secretary.answerNext();
+  let newer;
+  try {
+    await Promise.race([olderInProvider.promise, older.then(() => assert.fail('original fixture ended before entering provider'))]);
+    const follow = s.say(secretary, 'evt-finish-race-follow', '那第二个问题呢？');
+    s.advance();
+    newer = secretary.answerNextLiveReadOnly();
+    await Promise.race([newerInProvider.promise, newer.then(() => assert.fail('the follow-up did not enter the read-only provider'))]);
+    assert.deepEqual(secretary.chatState().activeForegroundMessageIds, [old]);
+    assert.deepEqual(secretary.chatState().activeReadOnlyMessageIds, [follow]);
+    assert.deepEqual(new Set(secretary.chatState().activeMessageIds), new Set([old, follow]));
+
+    finishOlder.resolve();
+    assert.equal(await older, true);
+    assert.equal(secretary.messages(1, old)[0].reply, '原会话的第一条答复。');
+    assert.deepEqual(secretary.chatState().activeForegroundMessageIds, []);
+    assert.deepEqual(secretary.chatState().activeReadOnlyMessageIds, [follow]);
+    const later = s.say(secretary, 'evt-finish-race-later', '这条同一私聊稍后再答 SAME_DM_AFTER_READ。',
+      'lark:oc_pika_fixture:om_later');
+    const shortcut = s.say(secretary, 'evt-finish-race-shortcut', '/状态', 'lark:oc_pika_fixture:om_shortcut');
+    assert.equal(secretary.messageReceipt(shortcut).replyState, 'answered', 'a local exact status read is independent');
+    assert.equal(await secretary.answerNext(), false, 'no replay or overtaking of an active read-only roster in the same DM');
+    assert.equal(secretary.messages(1, follow)[0].reply, null);
+    assert.equal(secretary.messageReceipt(later).replyState, 'queued');
+    assert.equal(s.calls.length, 2);
+
+    const other = s.say(secretary, 'evt-finish-race-independent', '这是另一轮私聊。', 'lark:oc_another_fixture:om_unrelated');
+    assert.equal(await secretary.answerNext(), true);
+    assert.equal(secretary.messages(1, other)[0].reply, '这条独立私聊不必等。');
+    assert.equal(secretary.messageReceipt(later).replyState, 'queued', 'the same-DM later message still has not overtaken triage');
+    assert.deepEqual(secretary.chatState().activeReadOnlyMessageIds, [follow]);
+
+    finishNewer.resolve();
+    assert.equal(await newer, true);
+    assert.match(secretary.messages(1, follow)[0].reply, /后续问题的只读答复。$/);
+    assert.equal(secretary.messages(1, old)[0].reply, '原会话的第一条答复。');
+    assert.deepEqual(secretary.chatState().activeMessageIds, []);
+    assert.deepEqual(s.listTickets(), []);
+    assert.equal(s.calls.length, 3);
+  } finally {
+    finishOlder.resolve();
+    finishNewer.resolve();
+    await Promise.allSettled([older, newer]);
+  }
+});
+
+for (const [mode, classifierReply] of [
+  ['explicit deferral', '{"kind":"needs_normal_turn"}'],
+  ['malformed output', '我只能先回答现在的进度。'],
+]) test('Pika v2: live ' + mode + ' keeps a new write request for the ordinary secretary exactly once', { timeout: 15_000 }, async t => {
+  const s = await system(t);
+  const secretary = s.secretaryInstance();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const old = s.say(secretary, 'evt-live-defers-original', '请继续回答原来的问题。');
+  const followWords = '再给 Alpha 开一张研发单，用主目录写一份本地 QA 报告。';
+  const followRoot = 'lark:oc_pika_fixture:om_next_write';
+  let normalWriteRuns = 0;
+  s.responder(async (input, sessionId) => {
+    if (input.turn.allowDesktop === false) {
+      const facts = JSON.parse(input.prompt.split('\n').at(-1));
+      assert.equal(facts.latest, followWords);
+      await assert.rejects(access(join(input.workspace, 'perpetua')), { code: 'ENOENT' });
+      return { text: classifierReply, sessionId };
+    }
+    if (input.prompt.includes('[老板说] ' + followWords)) {
+      normalWriteRuns++;
+      await exec(join(input.workspace, 'perpetua'),
+        ['open', 'alpha', '--goal', 'QA second turn writes one local report', '--new', 'dsh', '--main'],
+        { cwd: input.workspace, timeout: 2500 });
+      return { text: '我按第二条原始消息开了一张测试工单。', sessionId };
+    }
+    input.turn.onDshTurn(checkpoint);
+    input.turn.onDshAccepted(checkpoint);
+    entered.resolve();
+    await release.promise;
+    return { text: '第一条会话在这里结束。', sessionId };
+  });
+  const first = secretary.answerNext();
+  try {
+    await Promise.race([entered.promise, first.then(() => assert.fail('the original run did not stay live'))]);
+    const follow = s.say(secretary, 'evt-live-defers-follow', followWords, followRoot);
+    s.advance();
+    assert.equal(await secretary.answerNextLiveReadOnly(), true);
+    let receipt = secretary.messageReceipt(follow);
+    assert.equal(receipt.replyState, 'queued', 'read-only inference must not consume a genuine new work request');
+    assert.deepEqual(receipt.domainCommands, []);
+    assert.equal(secretary.messages(1, follow)[0].reply, null);
+    assert.equal(normalWriteRuns, 0);
+    assert.deepEqual(s.listTickets(), []);
+    assert.equal(await secretary.answerNextLiveReadOnly(), false, 'the same message does not spend another read-only call');
+    assert.equal(s.calls.filter(call => call.readOnly).length, 1);
+
+    release.resolve();
+    assert.equal(await first, true);
+    assert.equal(secretary.messages(1, old)[0].reply, '第一条会话在这里结束。');
+    assert.equal(await secretary.answerNext(), true);
+    receipt = secretary.messageReceipt(follow);
+    assert.equal(receipt.replyState, 'answered');
+    assert.equal(receipt.sourceEventId, 'evt-live-defers-follow');
+    assert.equal(receipt.channel, 'feishu');
+    assert.equal(receipt.domainCommands.length, 1);
+    const command = receipt.domainCommands[0];
+    assert.equal(command.commandAccepted, 1);
+    assert.deepEqual(s.listTickets().map(row => row.key), [command.ticketKey]);
+    const roster = s.storage.db.prepare('SELECT operation_id,scope_key FROM secretary_turn_members WHERE owner_id=? AND message_id=?').get(owner, follow);
+    assert.equal(roster.operation_id, operation(follow));
+    const resolvedSource = s.storage.db.prepare('SELECT thread FROM pika_message_sources WHERE owner_id=? AND message_id=?').get(owner, follow);
+    assert.equal(resolvedSource.thread, followRoot);
+    assert.match(secretary.messages(1, follow)[0].reply, /按第二条原始消息开了一张测试工单/);
+    assert.equal(s.say(secretary, 'evt-live-defers-follow', followWords, followRoot), follow);
+    assert.equal(await secretary.answerNext(), false);
+    assert.equal(normalWriteRuns, 1);
+    assert.deepEqual(secretary.messageReceipt(follow), receipt);
+    assert.equal(s.calls.length, 3);
+  } finally {
+    release.resolve();
+    await first;
+  }
+});
+
+test('Pika v2: persisted provisional live read at a crash point leaves the original new work queued after reopen', { timeout: 16_000 }, async t => {
+  const s = await system(t);
+  const secretary = s.secretaryInstance();
+  const olderInProvider = Promise.withResolvers(), finishOlder = Promise.withResolvers();
+  const newerInProvider = Promise.withResolvers(), finishNewer = Promise.withResolvers();
+  const old = s.say(secretary, 'evt-crash-live-old', '请等原来的回答。');
+  const followWords = '请帮我新开一张研发单，用主目录写测试报告。';
+  const followRoot = 'lark:oc_pika_fixture:om_crash_follow';
+  s.responder(async (input, sessionId) => {
+    if (input.turn.allowDesktop !== false) {
+      input.turn.onDshTurn(checkpoint);
+      input.turn.onDshAccepted(checkpoint);
+      olderInProvider.resolve();
+      await finishOlder.promise;
+      return { text: '第一轮的晚到答复：原任务并未创建工单。', sessionId };
+    }
+    newerInProvider.resolve();
+    await finishNewer.promise;
+    return { text: '{"kind":"needs_normal_turn"}', sessionId };
+  });
+  const older = secretary.answerNext();
+  let newer, follow, crashPoint;
+  try {
+    await Promise.race([olderInProvider.promise, older.then(() => assert.fail('original fixture ended before entering provider'))]);
+    follow = s.say(secretary, 'evt-crash-live-follow', followWords, followRoot);
+    s.advance();
+    newer = secretary.answerNextLiveReadOnly();
+    await Promise.race([newerInProvider.promise, newer.then(() => assert.fail('missing provisional live read'))]);
+    assert.equal(secretary.messageReceipt(follow).replyState, 'queued');
+    const pending = s.storage.db.prepare('SELECT operation_id FROM secretary_turn_members WHERE owner_id=? AND message_id=?').get(owner, follow);
+    assert.equal(pending.operation_id, 'secretary-live-readonly:' + follow);
+    // Copy the actual persisted crash point while both providers are held; releasing
+    // the original fixture afterwards cannot alter the copy opened by the next instance.
+    crashPoint = s.snapshot();
+  } finally {
+    finishOlder.resolve();
+    finishNewer.resolve();
+    await Promise.allSettled([older, newer]);
+  }
+  const restarted = await s.reopen(crashPoint);
+  s.responder(async () => assert.fail('repairing the interrupted read-only roster never calls the model'));
+  const calls = s.calls.length;
+  assert.equal(await restarted.answerNext(), true);
+  assert.equal(s.calls.length, calls);
+  assert.equal(restarted.messageReceipt(old).replyState, 'queued');
+  const receipt = restarted.messageReceipt(follow);
+  assert.equal(receipt.replyState, 'queued');
+  assert.equal(receipt.sourceEventId, 'evt-crash-live-follow');
+  assert.deepEqual(receipt.domainCommands, []);
+  assert.equal(restarted.messages(1, follow)[0].reply, null);
+  const restored = s.storage.db.prepare('SELECT operation_id FROM secretary_turn_members WHERE owner_id=? AND message_id=?').get(owner, follow);
+  assert.equal(restored.operation_id, operation(follow));
+  assert.deepEqual(s.listTickets(), []);
+});
+
+test('Pika v2: a live-deferral stays ahead in the same Feishu DM after the predecessor detaches', { timeout: 15_000 }, async t => {
+  const s = await system(t);
+  const secretary = s.secretaryInstance();
+  const entered = Promise.withResolvers(), disconnect = Promise.withResolvers();
+  const old = s.say(secretary,'evt-transition-old','先把原问题查清楚。');
+  const writeWords = '再给 Alpha 开一张工单，写测试报告。';
+  s.responder(async (input,sessionId) => {
+    if (input.turn.allowDesktop===false) {
+      const {latest}=JSON.parse(input.prompt.split('\n').at(-1));
+      return {text:latest===writeWords ? '{"kind":"needs_normal_turn"}' : '这不应越过尚未执行的写请求。',sessionId};
+    }
+    input.turn.onDshTurn(checkpoint);
+    input.turn.onDshAccepted(checkpoint);
+    entered.resolve();
+    await disconnect.promise;
+    throw new Error('synthetic DSH disconnect after acceptance');
+  });
+  const original=secretary.answerNext();
+  try {
+    await Promise.race([entered.promise,original.then(()=>assert.fail('the original model did not stay live'))]);
+    const write=s.say(secretary,'evt-transition-write',writeWords,'lark:oc_pika_fixture:om_transition_write');
+    s.advance();
+    assert.equal(await secretary.answerNextLiveReadOnly(),true);
+    const read=s.say(secretary,'evt-transition-read','这个新工单到哪了？','lark:oc_pika_fixture:om_transition_read');
+    disconnect.resolve();
+    await original;
+    assert.equal(s.workspaces.sessionForOperation(operation(old)).uses.find(use=>use.operationId===operation(old)).state,'unknown');
+    s.advance();
+    await secretary.answerNext();
+    assert.equal(secretary.messageReceipt(write).replyState,'queued');
+    assert.equal(secretary.messageReceipt(read).replyState,'queued','next read must not overtake the deferred write');
+    assert.equal(s.calls.filter(call=>call.readOnly).length,1);
+    assert.deepEqual(s.listTickets(),[]);
+    const members=s.storage.db.prepare('SELECT operation_id FROM secretary_turn_members WHERE owner_id=? AND message_id=?');
+    assert.equal(members.get(owner,write).operation_id,operation(write));
+    assert.equal(members.get(owner,read),undefined,'leave the newer message for its proper turn');
+  } finally {
+    disconnect.resolve();
+    await original;
+  }
 });

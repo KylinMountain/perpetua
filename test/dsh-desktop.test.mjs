@@ -77,6 +77,53 @@ test('desktop API: prompt queues and returns the assistant final text', async ()
   server.close();
 });
 
+test('desktop API: activity belongs to the exact prompt, not registration or a later user turn', async t => {
+  let submitted, waits = 0, reported = 0, accepted = 0;
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 10, running: false, queue: [] }),
+    'session/prompt': ({ request }) => { submitted = request.content[0].text; return { accepted: true }; },
+    'session/wait': () => {
+      waits++;
+      if (waits === 1) {
+        assert.equal(reported, 0, 'a queue acknowledgment is not native activity');
+        assert.equal(accepted, 1, 'the queue acknowledges its own checkpoint separately');
+        return { reason: 'timeout', output: { records: [messageFrame('user', submitted)] } };
+      }
+      if (waits === 2) return { reason: 'timeout', output: { records: [
+        messageFrame('assistant', 'another turn'), messageFrame('user', 'later request'), messageFrame('user', submitted),
+      ] } };
+      if (waits === 3) {
+        assert.equal(reported, 0, 'another user turn cannot prove this prompt started');
+        return { reason: 'timeout', output: { records: [messageFrame('assistant', 'in progress'), messageFrame('user', submitted)] } };
+      }
+      assert.equal(reported, 1, 'an observed response proves native activity before completion');
+      return { reason: 'idle', output: { records: [turnEnd(), messageFrame('assistant', 'done'), messageFrame('user', submitted)] } };
+    },
+  }, { echoPrompt: false });
+  t.after(() => server.close());
+  const desktop = await connectDshDesktop({ home: await fakeHome(), discover: async () => [server.address().port] });
+  assert.deepEqual(await desktop.prompt('s', 'one queued request', undefined, [], undefined,
+    { accepted: () => { accepted++; }, activity: () => { reported++; } }),
+    { text: 'done', sessionId: 's' });
+  assert.equal(reported, 1);
+});
+
+test('desktop API: successful RPC without positive queue admission does not emit an acceptance', async t => {
+  let submitted, accepted = 0, started = 0;
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({}),
+    'session/state': () => ({ cursor: 10, running: false, queue: [] }),
+    'session/prompt': ({ request }) => { submitted = request.content[0].text; return { accepted: false }; },
+    'session/wait': () => ({ reason: 'idle', output: { records: [messageFrame('user', submitted)] } }),
+  }, { echoPrompt: false });
+  t.after(() => server.close());
+  const desktop = await connectDshDesktop({ home: await fakeHome(), discover: async () => [server.address().port] });
+  assert.equal(await desktop.prompt('s', 'one queued request', undefined, [], undefined,
+    { accepted: () => { accepted++; }, activity: () => { started++; } }), undefined);
+  assert.deepEqual([accepted, started], [0, 0]);
+});
+
 test('desktop API: recovery reads only the reply for a saved turn after its cursor', async t => {
   const home = await fakeHome();
   const frame = (role, text) => ({ event: { data: { message: { role, content: [{ type: 'text', text }] } } } });

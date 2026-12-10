@@ -91,7 +91,10 @@ export type DshDesktop = {
   // Queue one prompt on an existing session and return the assistant's final text, as the CLI's `final.text`.
   // Images ride in the first prompt as DSH image parts, so an image-capable model sees them directly.
   prompt(sessionId: string, text: string, signal?: AbortSignal, images?: readonly PromptImage[],
-    rememberTurn?: (checkpoint: DshTurnCheckpoint) => void): Promise<PromptText | PromptNoReply | undefined>;
+    rememberTurn?: (checkpoint: DshTurnCheckpoint) => void, observe?: {
+      accepted?(checkpoint: DshTurnCheckpoint): void;
+      activity?(): void;
+    }): Promise<PromptText | PromptNoReply | undefined>;
   observeTurn?(sessionId: string, checkpoint?: DshTurnCheckpoint): Promise<DshTurnObservation | undefined>;
   // Whether the session is still working on a turn or has turns queued.
   running(sessionId: string): Promise<boolean>;
@@ -217,7 +220,7 @@ function finalReply(records: WaitValue['output']['records']): FinalReply {
 
 const promptDigest = (text: string) => createHash('sha256').update(text).digest('hex');
 
-function replyForTurn(records: WaitValue['output']['records'], turn: DshTurnCheckpoint) {
+function framesForTurn(records: WaitValue['output']['records'], turn: DshTurnCheckpoint) {
   // Frames are newest first. A user message newer than ours separates its answers from ours.
   const messages = records.map(record => record.event?.data?.message);
   const own = messages.findIndex(message => message?.role === 'user' && !isDshHostContext(message.source) && promptDigest(
@@ -225,11 +228,15 @@ function replyForTurn(records: WaitValue['output']['records'], turn: DshTurnChec
   ) === turn.promptDigest);
   if (own < 0) return;
   const newerUser = messages.slice(0, own).findLastIndex(message => message?.role === 'user' && !isDshHostContext(message.source));
-  const ownRecords = records.slice(newerUser + 1, own);
+  return { records: records.slice(newerUser + 1, own), superseded: newerUser >= 0 };
+}
+
+function replyForTurn(records: WaitValue['output']['records'], turn: DshTurnCheckpoint) {
+  const exact = framesForTurn(records, turn);
   // A user message proves admission, not completion. The journal may be truncated even if
   // the whole session is now idle. Never borrow the next user's end or trust a partial reply.
-  if (!ownRecords.some(isTurnEnd)) return;
-  return { reply: finalReply(ownRecords), superseded: newerUser >= 0 };
+  if (!exact?.records.some(isTurnEnd)) return;
+  return { reply: finalReply(exact.records), superseded: exact.superseded };
 }
 
 const replyAgain = '你上一条只写了自己的思考过程，他看不到也看不懂。不要再写思考，需要查的先查完，然后直接写要对他说的话。';
@@ -309,7 +316,7 @@ export async function connectDshDesktop(
       if (reply === 'image_unscreenable'||reply==='rate_limited') return { state: 'failed', reason: reply };
       return typeof reply === 'object' ? { state: 'completed', text: reply.text } : { state: 'idle' };
     },
-    async prompt(sessionId, text, signal, images = [], rememberTurn) {
+    async prompt(sessionId, text, signal, images = [], rememberTurn, observe) {
       const readState = async () => (await call('session/state', { sessionId }, signal)
         .catch(error => { throw refusedTurnEnded(error); })) as { cursor: number; running?: boolean; queue?: unknown[] | null };
       const isBusy = (state: Awaited<ReturnType<typeof readState>>) => state.running === true || (state.queue?.length ?? 0) > 0;
@@ -322,17 +329,34 @@ export async function connectDshDesktop(
         if (!Number.isSafeInteger(before.cursor) || before.cursor < 0) throw new Error('DSH did not provide a valid session cursor');
         const checkpoint = { afterSeq: before.cursor, promptDigest: promptDigest(submitted) };
         rememberTurn?.(checkpoint);
-        await call('session/prompt', { requestId, sessionId, mode: 'queue',
+        const admission = await call('session/prompt', { requestId, sessionId, mode: 'queue',
           content: [{ type: 'text', text: submitted },
             ...attached.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal)
           .catch(error => {
             if (error instanceof DshRejection && imageRejectionCode(error.message)) throw new DshImageInputRejected();
             throw refusedTurnEnded(error);
           });
+        // Successful transport alone does not prove an admission. For older
+        // response shapes, the existing exact journal checks still apply.
+        if (admission && typeof admission === 'object' && (admission as { accepted?: unknown }).accepted === true)
+          observe?.accepted?.(checkpoint);
         return checkpoint;
       };
-      let turn = await submit(text, images), askedAgain = false, interruptions = 0;
+      let turn = await submit(text, images), askedAgain = false, interruptions = 0, observedActivity = false;
       if (!turn) return undefined;
+      const markActivity = (wait: WaitValue, checkpoint: DshTurnCheckpoint) => {
+        if (!observe?.activity || observedActivity || !Array.isArray(wait.output?.records)) return;
+        const exact = framesForTurn(wait.output.records, checkpoint);
+        // A matched queue entry alone, a session-wide busy bit or a later user's
+        // assistant event cannot prove this prompt actually ran.
+        if (!exact?.records.some(({ event }) => {
+          const tag = event?.type ?? event?.kind;
+          return tag === 'assistant/attempt' || (event?.data?.message?.role === 'assistant'
+            && (event.data.message.content?.length ?? 0) > 0);
+        })) return;
+        observedActivity = true;
+        observe.activity();
+      };
       const retryFrom = async (previous: DshTurnCheckpoint, content: string, delay: number) => {
         const baseline = await readState();
         if (isBusy(baseline) || !Number.isSafeInteger(baseline.cursor) || baseline.cursor < 0) return;
@@ -348,6 +372,7 @@ export async function connectDshDesktop(
         const wait = await call('session/wait',
           { sessionId, timeoutMs: Math.min(waitPollMs, Math.max(1000, deadline - Date.now())), afterSeq: turn.afterSeq },
           signal) as WaitValue;
+        markActivity(wait, turn);
         if (wait.reason === 'idle') {
           const own = replyForTurn(wait.output.records, turn);
           if (!own) return undefined;

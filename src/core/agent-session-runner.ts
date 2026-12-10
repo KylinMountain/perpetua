@@ -20,7 +20,8 @@ export type AgentSessionTurn = { cwd?:string; sessionId?:string|null; allowDeskt
   /** Bind a non-persistent read-only answer to the selected Desktop model/provider snapshot. */
   dshReplyProfileDigest?:string;
   nativeDshWorktree?: { base:string; expectedPath?:string; desktop?:DshDesktop; record(worktree:DshWorktree):Promise<void> };
-  onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void; onDshTurn?(checkpoint:DshTurnCheckpoint):void };
+  onNative?(receipt:NativeSessionReceipt):void; onStarted?(pid?:number):void;
+  onDshTurn?(checkpoint:DshTurnCheckpoint):void; onDshAccepted?(checkpoint:DshTurnCheckpoint):void };
 export type AgentSessionReply = { text:string; sessionId:string|null; receipt:NativeSessionReceipt };
 export type AgentSessionRequest = { agent:Agent; mode:AgentSessionMode; cwd:string; prompt:string;
   /** Pictures sent with the prompt where the backend takes them (the DSH desktop); others get the paths in the prompt. */
@@ -215,13 +216,22 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
           }
         } catch (error) { throw markProcessExited(error); }
       }
-      turn?.onStarted?.();
-      const result=await desktop.prompt(sid,prompt,signal,request.images,turn?.onDshTurn);
+      let observed=false;
+      const activity=()=>{
+        if (observed) return;
+        observed=true;
+        turn?.onStarted?.();
+      };
+      const result=await desktop.prompt(sid,prompt,signal,request.images,turn?.onDshTurn,
+        {accepted:turn?.onDshAccepted, activity});
       record?.('');
       // The desktop reports no result on a polling deadline or an input request; the session may still be
       // working, so the caller must keep the outcome unknown rather than treat the turn as failed.
       if (!result) throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
       if (result.sessionId!==sid) throw new Error('DSH returned a different session');
+      // A final assistant reply is enough if the backend didn't expose earlier activity.
+      // An empty terminal record can also represent cancellation before any model work.
+      if (!('noReply' in result)) activity();
       if (managed) {
         const tree=await desktop.worktree!(sid,signal);
         if (!tree) throw new Error('没有核实到 DSH 的原生工作树，工程交付需要核对');

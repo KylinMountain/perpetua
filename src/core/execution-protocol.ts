@@ -31,7 +31,7 @@ export const executionProtocolMigration = `
 
 export type ExecutionDomain = 'secretary'|'editorial'|'lab'|'engineering';
 export type ExecutionLane = 'legacy'|'pika';
-export type ExecutionResource = {kind:'write_path'|'session'|'git_ref'|'external'|'provider';key:string};
+export type ExecutionResource = {kind:'write_path'|'session'|'git_ref'|'external'|'provider'|'git_layout_prepare'|'git_layout_cleanup';key:string};
 type State = 'launch_committed'|'running'|'unknown'|'not_started'|'stopped'|'completed';
 type Row = {owner_id:string;operation_id:string;domain:ExecutionDomain;task_id:string;lane:ExecutionLane;route_epoch:number;
   input_version:string;spec_digest:string;resources:string;cost_ref:string|null;occupies_slot:number;state:State;revoked_at:number|null;evidence_ref:string|null};
@@ -64,15 +64,21 @@ function within(root:string,path:string) {
   const rel=relative(root,path);
   return !rel || (!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+sep));
 }
+const isGitLayout=(resource:ExecutionResource)=>resource.kind==='git_layout_prepare'||resource.kind==='git_layout_cleanup';
 function overlaps(a:ExecutionResource,b:ExecutionResource) {
+  // Git serializes its short operations on independent branches/checkouts; preparation need not
+  // serialize against other preparation. Destructive cleanup alone requires the repository layout.
+  if (isGitLayout(a)||isGitLayout(b)) return isGitLayout(a)&&isGitLayout(b)&&a.key===b.key
+    && (a.kind==='git_layout_cleanup'||b.kind==='git_layout_cleanup');
   return a.kind===b.kind && a.kind!=='provider' && (a.kind==='write_path' ? within(a.key,b.key)||within(b.key,a.key) : a.key===b.key);
 }
 function resourcesFor(raw:ExecutionResource[]) {
   const byKey=new Map<string,ExecutionResource>();
   for(const r of raw) {
-    if (!r.key || r.key.length>4096 || r.key.includes('\0') || !['write_path','session','git_ref','external','provider'].includes(r.kind)) return;
-    if (r.kind==='write_path' && !isAbsolute(r.key)) return;
-    const key=r.kind==='write_path'?resolve(r.key):r.key;
+    if (!r.key || r.key.length>4096 || r.key.includes('\0') || !['write_path','session','git_ref','external','provider','git_layout_prepare','git_layout_cleanup'].includes(r.kind)) return;
+    const pathKey=r.kind==='write_path'||isGitLayout(r);
+    if (pathKey && !isAbsolute(r.key)) return;
+    const key=pathKey?resolve(r.key):r.key;
     byKey.set(r.kind+':'+key,{kind:r.kind,key});
   }
   return [...byKey].sort(([a],[b])=>a.localeCompare(b)).map(([,r])=>r);
