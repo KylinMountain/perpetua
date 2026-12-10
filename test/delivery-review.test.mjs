@@ -168,24 +168,23 @@ test('direct content review keeps original editor and binds the requested versio
   assert.match(calls.reviews.at(-1),/第二审稿人/);
 });
 
-test('over 1MB of visible evidence stays in the frozen manifest and blocks review before a model call',async t=>{
+test('over 1MB of visible evidence stays in the frozen manifest; whole sources that fit are sent and the rest are named',async t=>{
   const page='<p>这是用于核对边界的真实文本，不是图片、脚本或编码。</p>'.repeat(4_000);
   const {delivery,operations,input,calls,drafts,storage}=await fixture(t,{extraSources:{
     'page-1.html':page,'page-2.html':page,'page-3.html':page,'page-4.html':page}});
   const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   assert.equal(await operations.writeChosenDrafts(),true);
   await explicitlyReviewFirstDraft(operations,drafts);
-  assert.equal(drafts()[0].state,'blocked');
   assert.equal(calls.writes.length,1);
-  assert.equal(calls.reviews.length,0,'there is no fallback to absolute paths or a silently truncated package');
+  assert.equal(calls.reviews.length,1,'the review runs instead of stalling on oversized evidence');
+  const sent=JSON.parse(calls.reviews[0].split('\n冻结材料：\n').at(-1));
+  assert.ok(Buffer.byteLength(JSON.stringify(sent.sources))<=512*1024+8_192);
+  assert.ok(sent.sources.every(source=>!source.text.endsWith('…')),'no source is truncated');
+  assert.ok(sent.omittedSources.length>=1,'what did not fit whole is named for the reviewer');
   const review=operations.overview().contentReviews[0];
-  assert.equal(review.state,'unknown');
-  assert.equal(review.result.reason,'text_package_limit');
   const frozen=JSON.parse(storage.db.prepare('SELECT snapshot_json FROM content_reviews WHERE review_id=?').get(review.reviewId).snapshot_json);
-  assert.equal(frozen.version,2);
   assert.ok(frozen.sources.reduce((sum,source)=>sum+source.size,0)>1_200_000,'the referenced sources alone are over 1MB');
   assert.ok(frozen.sources.every(source=>source.text===undefined),'source bodies stay on disk');
-  assert.equal(storage.db.prepare("SELECT count(*) AS n FROM content_reviews WHERE state='passed'").get().n,0);
 });
 
 test('a referenced source changed during review invalidates the review and says which file changed',async t=>{

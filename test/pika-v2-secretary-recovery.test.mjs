@@ -1186,3 +1186,19 @@ test('Pika v2: a lost reply still reports the exact accepted ticket after it was
   assert.equal(message.state,'answered');
   assert.match(message.reply,new RegExp('工单 '+ticket+' 已登记'));
 });
+
+test('Pika v2: a silent turn after a refused command tells the owner what the system replied', {timeout:15_000}, async t=>{
+  const s=await system(t);
+  const secretary=s.secretaryInstance();
+  const id=s.say(secretary,'ordinary-refused','安排 WW-00099 独立审稿。');
+  s.responder(async (input,nativeSessionId)=>{
+    await exec(join(input.workspace,'perpetua'),['review-draft','draft-missing-qa'],{cwd:input.workspace,timeout:2500}).catch(()=>undefined);
+    return {text:'',sessionId:nativeSessionId};
+  });
+  assert.equal(await secretary.answerNext(),true);
+  const receipts=s.storage.db.prepare("SELECT response FROM secretary_tool_receipts WHERE message_id=?").all(id);
+  assert.ok(receipts.some(row=>JSON.parse(row.response).ok===false),'the command was refused by the department');
+  const [message]=secretary.messages(1,id);
+  assert.match(message.reply,/办理时系统回复：/);
+  assert.match(message.reply,/这轮没有重跑/);
+});

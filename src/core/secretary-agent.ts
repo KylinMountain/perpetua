@@ -2880,16 +2880,26 @@ export class SecretaryAgent {
       }
     }
     const refs=[...mentioned,...ambiguous];
+    // A department's explicit refusal is the most useful thing to say when the model wrote nothing.
+    // Quote it as the reply it was; it does not prove that nothing else in the turn took effect.
+    const refusals=(this.db.prepare(`SELECT DISTINCT json_extract(r.response,'$.output') AS output
+      FROM secretary_turn_members m JOIN secretary_tool_receipts r ON r.owner_id=m.owner_id AND r.message_id=m.message_id
+      WHERE m.owner_id=? AND m.operation_id=? AND m.origin='owner' AND r.state='completed'
+        AND json_extract(r.response,'$.ok')=0 AND json_type(r.response,'$.output')='text'
+        AND coalesce(json_extract(r.response,'$.noEffect'),'')<>'ticket_not_closable' AND json_extract(r.response,'$.output')<>?
+      ORDER BY r.rowid LIMIT 2`).all(this.ownerId,operationId,ticketNotClosable) as Array<{output:string}>)
+      .map(row=>row.output.replace(/\s+/g,' ').trim().slice(0,240)).filter(Boolean);
+    const refused=refusals.length ? '办理时系统回复：'+refusals.join('；')+(/[。！？]$/.test(refusals.at(-1)!) ? '' : '。') : '';
     if (confirmed.length) {
       const extra=confirmed.length>8 ? `，另有 ${confirmed.length-8} 项已确认` : '';
       const unresolved=[...mentioned].filter(key=>!confirmedTickets.has(key));
       const unspecified=ambiguous.size ? '没确认 '+[...ambiguous].join('、')+' 具体指哪张工单。' : '';
       const uncertainty=(unresolved.length ? unresolved.join('、')+' 的操作未确认。'
         : !ambiguous.size && confirmed.length+rejectedWithoutEffect<receipts.length ? '另有操作的结果未确认。' : '')+unspecified;
-      return '已核实：'+confirmed.slice(0,8).join('；')+extra+'。'+uncertainty+'这轮没有重跑。';
+      return '已核实：'+confirmed.slice(0,8).join('；')+extra+'。'+uncertainty+refused+'这轮没有重跑。';
     }
     const what=refs.length ? refs.join('、')+' 的操作' : batch.length>1 ? `你刚才那 ${batch.length} 条消息` : '你刚才这条消息';
-    return what+'，结果未能确认。这轮没有重跑，以免重复办事。';
+    return what+'，结果未能确认。'+refused+'这轮没有重跑，以免重复办事。';
   }
 
   private exactReadOnlyRoster(operationId:string) {

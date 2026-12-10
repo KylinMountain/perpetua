@@ -130,10 +130,21 @@ test('an empty draft is still refused with a reason the Owner can act on', async
   });
 });
 
-test('too many sources names the limit and how to get under it', async t => {
-  const files = Object.fromEntries(Array.from({ length: 33 }, (_, i) => ['sources/' + i + '.md', 'x']));
-  const root = await draft(t, { 'final.md': '正文', ...files });
-  await assert.rejects(() => freezeContent(root, '标题', { title: '标题', angle: '角度', urls: [] }), /最多 32 份/);
+test('too many sources keep one snapshot per name and the smallest 32; the rest are named, not refused', async t => {
+  const files = Object.fromEntries(Array.from({ length: 33 }, (_, i) => ['sources/' + String(i).padStart(2, '0') + '.md', 'x'.repeat(i + 1)]));
+  const root = await draft(t, { 'final.md': '正文', ...files,
+    'sources/40-bill.md': 'b'.repeat(300 * 1024), 'sources/00.html': '<p>same source as 00.md</p>' });
+  const frozen = await freezeContent(root, '标题', { title: '标题', angle: '角度', urls: [] });
+  assert.equal(frozen.sources.length, 32);
+  assert.ok(!frozen.sources.some(source => source.path === 'sources/00.html'), 'one snapshot per source name');
+  assert.equal(frozen.sources[0].path, 'sources/00.md');
+  assert.deepEqual(frozen.omittedSources.map(source => source.path), ['sources/32.md', 'sources/40-bill.md']);
+  const plain = await draft(t, { 'final.md': '正文', 'sources/a.md': 'a' });
+  assert.equal(Object.hasOwn(await freezeContent(plain, '标题', { title: '标题', angle: '角度', urls: [] }), 'omittedSources'), false,
+    'a package within budget keeps its previous shape and digest');
+  const crowded = await draft(t, { 'final.md': '正文',
+    ...Object.fromEntries(Array.from({ length: 321 }, (_, i) => ['sources/' + i + '.md', 'x'])) });
+  await assert.rejects(() => freezeContent(crowded, '标题', { title: '标题', angle: '角度', urls: [] }), /太多/);
 });
 
 test('an agent turn that exceeds the output buffer says the result is incomplete and what to do next', async t => {
