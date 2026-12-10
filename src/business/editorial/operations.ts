@@ -256,6 +256,8 @@ export function writerPrompt(topic: { title: string; angle: string; urls: string
     revision.ownerNote ? '老板的话：' + revision.ownerNote : '按审稿报告修改；未采纳的意见，在 notes.md 简短说明理由。',
     ...(revision.report ? ['审稿报告：\n' + revision.report] : []),
     ...(skill ? ['沿用已有稿件的写作方式，参考 ' + skill + ' skill。'] : []),
+    '老板说删的内容就删，不要改成带「没核到」「原帖没给出处」的保留版本；核实情况写进 notes.md，不写进正文。'
+      + '审稿报告里的示范改写只是方向：其中有来源里没有的新说法时不要照抄。结尾不要把开头的结论再说一遍。',
   ].join('\n') + '\n';
   return `${task}
 
