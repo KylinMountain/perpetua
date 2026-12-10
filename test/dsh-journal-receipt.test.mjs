@@ -143,6 +143,13 @@ test('a completed writing turn still has one initiating user prompt despite DSH 
   assert.equal(await f.read(), undefined, 'unknown sources must not be discarded as generated context');
 });
 
+test('a working-directory change notice does not count as a second human message', async t => {
+  const f = await fixture(t);
+  await f.write([start(), user(), user(12, 'The working directory changed from "/a" to "/b".', 'working-directory'),
+    user(13, 'runtime context', 'runtime-context'), end(14, 3, { kind: 'max-tokens' })]);
+  assert.deepEqual(await f.read(), { state: 'idle' }, 'a turn cut off at max tokens still ended');
+});
+
 test('a DSH compaction checkpoint does not count as a second human message', async t => {
   const f = await fixture(t);
   await f.write([start(), user(), user(12, 'Generated history checkpoint', 'compact-checkpoint'), reply(), end()]);

@@ -59,7 +59,7 @@ type DshMessageSource = { readonly kind?: string; readonly form?: unknown; reado
 // DSH V4 can encode trusted host context as a user-role message. Do not infer host provenance
 // from the text. Require the observed notice shape for in-turn tool and repeat notices.
 const dshHostContextKinds = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context',
-  'ptc-mode', 'compact-checkpoint', 'subagent-settled']);
+  'ptc-mode', 'compact-checkpoint', 'subagent-settled', 'working-directory']);
 
 export function isDshHostContext(source: DshMessageSource | undefined): boolean {
   return !!source && (dshHostContextKinds.has(source.kind ?? '')
