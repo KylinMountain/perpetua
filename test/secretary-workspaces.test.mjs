@@ -435,12 +435,12 @@ test('an unknown CLI turn settles once its recorded process is gone',async t=>{
 
 test('an unknown CLI turn without a recorded process waits until the safety deadline',async t=>{
   const context=await setup(t),{secretary,employeeId,clock}=context;
-  await oldUnknown(context,'lost-cli');clock.value+=9*60_000;
+  await oldUnknown(context,'lost-cli');clock.value+=15*60_000;
   secretary.say('Too soon.','too-soon');assert.equal(await secretary.answerNext(),false);
   assert.equal(secretary.messages(30,'too-soon')[0].state,'thinking');
   clock.value+=60_000;assert.equal(await secretary.answerNext(),true);
   const old=context.registry.sessions({employeeId}).flatMap(item=>item.uses).find(use=>use.operationId==='secretary-message:lost-cli');
-  assert.match(old.receipt.evidence.text,/超过 10 分钟没有启动进程/);
+  assert.match(old.receipt.evidence.text,/超过 16 分钟没有启动进程/);
 });
 
 test('a DSH turn stays unknown while unreachable and recovers the pending message when idle',async t=>{

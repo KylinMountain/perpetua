@@ -77,7 +77,7 @@ if (!workspace || !args.length || args[0] === 'help' || args[0] === '--help') {
 const id = randomUUID();
 let turnId: string;
 try { turnId = JSON.parse(readFileSync(join(workspace, '.perpetua', 'active-turn.json'), 'utf8')).turnId; }
-catch { process.stderr.write('秘书当前没有正在处理的对话。\n'); process.exit(1); }
+catch { process.stderr.write('这一轮对话已经结束（已回复或已超时），命令没有执行。不要再办理，也不要自己改任何文件；直接结束这轮回复，老板的要求会在下一轮重新处理。\n'); process.exit(1); }
 if (args[0]==='delegate' && args.length===3 && args[1]==='--spec' && Buffer.byteLength(args[2]!)>95_000) {
   process.stderr.write('委托清单太大；没有登记。\n'); process.exit(2);
 }

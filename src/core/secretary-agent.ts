@@ -151,7 +151,9 @@ function toolIntent(args: string[], canonical = true) {
 
 const dayMs = 86_400_000;
 const briefWindowMs = 12 * 3_600_000;
-const turnTimeoutMs = 8 * 60_000;
+// A slow relayed model can need more than a few minutes; when the daemon stops waiting, the native turn
+// continues without its tools, so give real turns room before that happens.
+const turnTimeoutMs = 14 * 60_000;
 const readOnlyTurnTimeoutMs = 25_000;
 const liveReadOnlyGraceMs = 8_000;
 type LiveDshOwnerTurn = {operationId:string;sessionRef:string;employeeId:string;
@@ -165,7 +167,7 @@ const readOnlyReply=z.discriminatedUnion('kind',[
 ]);
 const nativeOwnerHold='上一条 DSH 回复的结果还没核对到，不会重新执行。我先接着回答新消息；已办的事以工单和回执为准。';
 // Longer than any secretary turn may run, so a CLI turn of ours still unaccounted for after this has certainly stopped.
-const stuckTurnMs = 10 * 60_000;
+const stuckTurnMs = 16 * 60_000;
 // A pid alone is not an identity: after a reboot or pid reuse it may name another process. Its start time tells them apart.
 function processStart(pid:number):string|undefined {
   try { return execFileSync('ps',['-o','lstart=','-p',String(pid)],{encoding:'utf8',timeout:5_000}).trim() || undefined; }
@@ -865,7 +867,7 @@ export class SecretaryAgent {
         const result=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
           evidence:exited?`秘书自动核对：${session.backend} 进程已退出，这一轮没有在运行。`
             :idle?`秘书自动核对：${session.backend} 会话已空闲，这一轮没有在运行。`
-            :'秘书自动核对：这一轮超过 10 分钟没有启动进程，按未运行处理。'});
+            :`秘书自动核对：这一轮超过 ${stuckTurnMs/60_000} 分钟没有启动进程，按未运行处理。`});
         if (result.status!=='recorded') { console.error(`[secretary] could not settle ${use.operationId}: ${result.reason}`); continue; }
         this.forgetTurnPid(use.operationId,session.cwd);
         settled=true;
@@ -1168,7 +1170,7 @@ export class SecretaryAgent {
         try {
           const request = z.object({ turnId: z.string(), args: z.array(z.string().max(95_000)).min(1).max(64).refine(items=>items[0]==='delegate' || items.every(item=>item.length<=8_000)) }).parse(JSON.parse(await readFile(path, 'utf8')));
           result = request.turnId === turnId && !stopped && !signal?.aborted ? await this.invokeTool(request.args, performed, ()=>!stopped && !signal?.aborted)
-            : { ok: false, output: '这条请求来自已经结束的对话，未执行。请先核对当前状态。' };
+            : { ok: false, output: '这一轮对话已经结束（已回复或已超时），这条命令没有执行。不要再办理，也不要自己改任何文件；直接结束这轮回复。' };
         } catch (error) {
           result = { ok: false, output: '命令不对：' + (error as Error).message.slice(0, 500) + '\n运行 ./perpetua help 看用法。' };
         }
