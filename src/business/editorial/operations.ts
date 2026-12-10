@@ -861,7 +861,8 @@ export class Operations {
             if (current?.stage === 'write' && sessions.length === 1 && uses.length === 1 && result?.state === 'completed'
               && this.recoverCompletedWriter(current, session, use, result.text))
               return { stopped: false, dshEnded: true, writerRecovered: true };
-            const exit = this.reconcileWriterExit(directiveId, session, use, result?.state === 'failed' ? result.reason : undefined);
+            const exit = this.reconcileWriterExit(directiveId, session, use, result?.state === 'failed' ? result.reason : undefined,
+              result?.state === 'completed' || (result?.state === 'idle' && result.completedWithoutDeliverable === true));
             if (exit) {
               writerExitReconciled = true;
               writerExitWhy = exit.why ?? writerExitWhy;
@@ -1026,7 +1027,7 @@ export class Operations {
   }
 
   private reconcileWriterExit(draftId: string, session: SessionRecord, use: SessionUse,
-    failure?: DshTerminalFailure): { why?: string; failure?: DshTerminalFailure } | undefined {
+    failure?: DshTerminalFailure, completedWithoutDeliverable = false): { why?: string; failure?: DshTerminalFailure } | undefined {
     const registry = this.config.workspaces;
     if (!registry || !use.dshCheckpoint) return;
     return this.governance.departmentTransaction(() => {
@@ -1066,7 +1067,7 @@ export class Operations {
         this.blockDraftTerminalFailure(current,failure);
         return {failure};
       }
-      if (this.queueNoDeliveryRecovery(current)) return {why:writerRecoveryQueued};
+      if (completedWithoutDeliverable && this.queueNoDeliveryRecovery(current)) return {why:writerRecoveryQueued};
       this.db.prepare("UPDATE operations_drafts SET state='failed',detail='writer_ended_without_verified_package',finished_at=? WHERE owner_id=? AND directive_id=?")
         .run(this.now(),this.ownerId,draftId);
       this.block(current,writerUnverifiedPackage,'writer_ended_without_verified_package');

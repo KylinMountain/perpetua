@@ -3418,12 +3418,13 @@ test('cancelling an upload preserves the exact operation and late callback does 
 });
 
 test('a checkpointed DSH writer recovers its own package or releases the slot without rewriting', async t => {
-  for (const mode of ['complete package','missing layout','different manuscript title','terminal without reply','invalid reply without files','cancelled','cancelled typed failure','stale revision','stale source','revoked route','wrong prompt','wrong session','no terminal event']) await t.test(mode, async t => {
+  for (const mode of ['complete package','missing layout','different manuscript title','terminal without reply','invalid reply without files','native cancel without files','cancelled','cancelled typed failure','stale revision','stale source','revoked route','wrong prompt','wrong session','no terminal event']) await t.test(mode, async t => {
     const retained=mode==='complete package';
     const cancelled=mode.startsWith('cancelled');
     const historical=['stale revision','stale source','revoked route'].includes(mode);
     const unknown=['wrong prompt','wrong session','no terminal event'].includes(mode);
-    const noManuscript=mode==='invalid reply without files';
+    const retryable=mode==='invalid reply without files';
+    const noManuscript=retryable||mode==='native cancel without files';
     const id='session-12345678-1234-4321-abcd-1234567890ab';
     const prompt='one sanitized writer request';
     const savedHome=process.env.DSH_HOME;
@@ -3505,7 +3506,7 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
     if (mode!=='terminal without reply')
       frames.push({seq:frames.length+3,type:'assistant/message',data:{turn:1,message:{role:'assistant',content:[{type:'text',text:noManuscript ? 'I could not finish the draft. No article was written.' : '{"title":"Retained result"}'}]}}});
     if (mode!=='no terminal event')
-      frames.push({seq:frames.length+3,type:'turn/end',data:{turn:1,reason:mode==='cancelled typed failure'?{kind:'error',error:{code:'RATE_LIMIT',message:'one request at a time'}}:{kind:'completed'}}});
+      frames.push({seq:frames.length+3,type:'turn/end',data:{turn:1,reason:mode==='cancelled typed failure'?{kind:'error',error:{code:'RATE_LIMIT',message:'one request at a time'}}:mode==='native cancel without files'?{kind:'cancelled'}:{kind:'completed'}}});
     await writeFile(join(folder,'session.v4.jsonl'),frames.map(frame=>JSON.stringify(frame)+'\n').join(''));
     if (cancelled) assert.equal(operations.cancelDraft({draftId}),true);
     if (mode==='stale revision') storage.db.prepare("UPDATE operations_draft_jobs SET revision=revision+1,reason='newer_revision' WHERE draft_id=?").run(draftId);
@@ -3514,7 +3515,7 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
     const savedJob=operations.draftLifecycle(draftId).job;
     clock.value += 60_001; // the periodic observer may already have checked before the terminal frame arrived
     assert.equal(await operations.checkUnknownDrafts(),!unknown);
-    assert.equal(operations.draftLifecycle(draftId).draft.directory===landing,!noManuscript);
+    assert.equal(operations.draftLifecycle(draftId).draft.directory===landing,!retryable);
     if (historical) assert.deepEqual(operations.draftLifecycle(draftId).job,savedJob,'settlement cannot change the newer job or stale business status');
     if (cancelled) assert.equal(operations.draftLifecycle(draftId).job.cancellationState,'cancelled');
     if (noManuscript) await assert.rejects(manuscript, {code:'ENOENT'});
@@ -3539,16 +3540,16 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
         const workspaces=new WorkspaceRegistry(reopened.db,'owner',{dataDirectory:join(root,'data'),now:config.now});
         const restored=new Operations(reopened.db,new Governance(reopened,{now:config.now}),'owner',{...config,workspaces});
         assert.equal(await restored.checkUnknownDrafts(),false,'do not retry or re-settle the first draft after restart');
-        assert.equal(restored.draftLifecycle(draftId).job.state,noManuscript?'pending':'blocked');
+        assert.equal(restored.draftLifecycle(draftId).job.state,retryable?'pending':'blocked');
         assert.equal(restored.draftLifecycle(draftId).review,null);
         assert.equal(restored.draftLifecycle(draftId).publication,null);
-        if (!unknown && !cancelled && !historical && !noManuscript) assert.match(restored.draftLifecycle(draftId).draft.statusNote,/已结束.*保留已有文件/);
+        if (!unknown && !cancelled && !historical && !retryable) assert.match(restored.draftLifecycle(draftId).draft.statusNote,/已结束.*保留已有文件/);
         if (!unknown && mode!=='stale revision')
           assert.equal(reopened.db.prepare('SELECT exit_confirmed FROM operations_draft_assignments WHERE draft_id=?').get(draftId).exit_confirmed,1);
         assert.equal(await restored.writeChosenDrafts(),!unknown);
         assert.equal(restored.draftLifecycle(second.draftId).job.state,unknown?'pending':'complete');
         assert.equal(reopened.db.prepare('SELECT count(*) AS count FROM execution_attempts WHERE operation_id=?').get(op).count,1);
-        if (noManuscript) {
+        if (retryable) {
           assert.equal(await restored.writeChosenDrafts(),false,'the delayed replay does not run early');
           clock.value+=16_000;
           assert.equal(await restored.writeChosenDrafts(),true);
@@ -3556,7 +3557,7 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
           await assert.rejects(manuscript,{code:'ENOENT'});
         }
         assert.equal(await restored.writeChosenDrafts(),false);
-        assert.deepEqual([writes,reviews],noManuscript?[3,2]:unknown?[1,0]:[2,1]);
+        assert.deepEqual([writes,reviews],retryable?[3,2]:unknown?[1,0]:[2,1]);
       } finally { reopened.close(); }
     }
   });

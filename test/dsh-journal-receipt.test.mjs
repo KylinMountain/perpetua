@@ -79,7 +79,9 @@ test('the accepted receipt ends at its own terminal record, not at a later torn 
   assert.deepEqual(await f.read(), { state: 'completed', text: '已完成。' },
     'later growth past the read window cannot hide a previous attested reply');
   await f.write([start(), reply(11), user(12), end(13)]);
-  assert.deepEqual(await f.read(), { state: 'idle' }, 'an earlier assistant frame is not our answer');
+  assert.deepEqual(await f.read(), { state: 'idle', completedWithoutDeliverable: true }, 'an earlier assistant frame is not our answer');
+  await f.write([start(), user(), note(), end(13, 3, { kind: 'cancelled' })]);
+  assert.deepEqual(await f.read(), { state: 'idle' }, 'a cancelled DSH turn is not clean completion without a deliverable');
   await f.write([start(), user(), note(), end(14)]);
   assert.equal(await f.read(), undefined, 'a sequence gap before the matched end still prevents recovery');
 });
