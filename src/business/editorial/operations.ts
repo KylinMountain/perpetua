@@ -16,6 +16,7 @@ import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'n
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { currentWechatLayout, prepareWechatLayout } from './wechat-layout.js';
+import { importWriterStaging, prepareWriterStaging, writerStagingNote } from './writer-staging.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from '../../core/domain.js';
@@ -1607,6 +1608,8 @@ export class Operations {
   // A verified terminal writer receipt can hand over Markdown on its own. For an uncertain legacy
   // attempt, still require the extra evidence rather than treating a partial file as delivery.
   private completedArticle(directory: string, verifiedReceipt = false) {
+    // Pictures a DSH writer saved outside the protected article folder belong to the delivery being checked.
+    try { importWriterStaging(directory); } catch { /* keep staged files for the next check */ }
     try {
       const root = realpathSync(directory), final = join(root, 'final.md');
       const text = lstatSync(final);
@@ -2947,6 +2950,10 @@ export class Operations {
         });
         // He asked for this article himself: his own words about what he wants are part of the brief.
         if (brief?.note && brief.note !== brief.angle) prompt += '\n老板的原话：' + brief.note;
+        if (writer.kind === 'dsh') {
+          prepareWriterStaging(job.directory);
+          prompt += '\n\n' + writerStagingNote(job.directory);
+        }
         if (editorial && editor) {
           const sources = join(job.directory,'sources');
           await mkdir(sources,{ recursive:true });
@@ -3048,6 +3055,7 @@ export class Operations {
           && packet.data.baseDigest===contentDigest(oldBytes.content)
           && this.completedArticle(job.directory,true)===packet.data.markdown+'\n'
           && /^#\s+(.+)$/m.exec(packet.data.markdown)?.[1]?.trim()===packet.data.title;
+        try { importWriterStaging(job.directory); } catch { /* completedArticle retries the move */ }
         if (!replayedHandoff) await preserveDraftFiles(evidence, { operationId, projectId: job.project_id, employeeId: editor.id, taskRef }, job.directory, relativePath);
         if (text === undefined) throw new ContentSessionBlocked('writer_result_unknown');
         if (!this.draftCurrent(job)) return this.suspend(job);
