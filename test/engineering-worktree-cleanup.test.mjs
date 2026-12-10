@@ -133,17 +133,20 @@ test('a restarted cleanup lease defers ticket recreation until its original Git 
   assert.equal(f.calls,2);
 });
 
-test('ignored files still belong to the user and keep a real Git checkout from automatic removal',async t=>{
+test('ignored files such as dependencies and build output do not keep a closed ticket checkout',async t=>{
   const f=await fixture(t);
   const work=await f.closeTicket('first');
   const exclude=git(work.repo,'rev-parse','--path-format=absolute','--git-path','info/exclude');
   await writeFile(exclude,'*.local-notes\n');
   const ignored=join(work.tree,'private.local-notes');
   await writeFile(ignored,'still needed');
+  await mkdir(join(work.tree,'node_modules'),{recursive:true});
+  await writeFile(exclude,'*.local-notes\nnode_modules/\n');
+  await writeFile(join(work.tree,'node_modules','dep.js'),'regenerable');
   f.bump(); await f.delivery.cleanupWorktrees();
-  await access(ignored);
-  assert.equal(work.row().worktree_removed_at,null);
-  assert.match(work.row().worktree_kept,/忽略/);
+  await assert.rejects(access(work.tree),{code:'ENOENT'});
+  assert.notEqual(work.row().worktree_removed_at,null);
+  assert.equal(work.row().worktree_kept,null);
 });
 
 test('shared Git preparations coexist but fence exclusive cleanup only in their own canonical repository',async t=>{

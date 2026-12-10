@@ -35,6 +35,14 @@ export function claimDshReceiptCheck(db:DatabaseSync,owner:string,target:DshRece
   // Keep the full correlation tuple, not just a session or the parent ticket. A different checkpoint
   // must never inherit this plan. A failed compare-and-set must not cause another read/adoption.
   const key=fields(owner,target);
+  // The row is keyed by operation. If the use now points at another session or checkpoint, that
+  // older plan describes a different turn: rebind it to the current one and start counting again.
+  db.prepare(`UPDATE dsh_receipt_checks SET session_ref=?,native_session_id=?,after_seq=?,prompt_digest=?,
+    automatic_checks=0,next_check_at=?,checked_at=NULL,last_evidence=NULL,claim=NULL,claim_until=NULL
+    WHERE owner_id=? AND operation_id=? AND NOT (session_ref=? AND native_session_id=? AND after_seq=? AND prompt_digest=?)
+      AND (claim_until IS NULL OR claim_until<=?)`)
+    .run(target.sessionRef,target.nativeSessionId,target.checkpoint.afterSeq,target.checkpoint.promptDigest,now,
+      owner,target.operationId,target.sessionRef,target.nativeSessionId,target.checkpoint.afterSeq,target.checkpoint.promptDigest,now);
   db.prepare(`INSERT OR IGNORE INTO dsh_receipt_checks(owner_id,operation_id,session_ref,native_session_id,after_seq,prompt_digest,next_check_at)
     VALUES (?,?,?,?,?,?,?)`).run(...key,now);
   const row=db.prepare('SELECT * FROM dsh_receipt_checks WHERE '+scope).get(...key) as CheckRow|undefined;

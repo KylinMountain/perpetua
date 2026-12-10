@@ -1,8 +1,8 @@
-import { claudeTextArgs } from './claude-text.js';
+import { defaultSkillDirectory } from './skills.js';
 import { claudeReviewKey, claudeReviewPaidUnavailable, isolatedClaudeReviewEnvironment } from './claude-review-auth.js';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dshHeadlessArgs, dshPatch, dshReadOnlyReplyPatch, type Agent, type AgentKind } from './agents.js';
@@ -83,7 +83,9 @@ export function agentSessionArguments(kind:'claude'|'codex',mode:AgentSessionMod
   if (mode==='review') {
     if (sessionId) throw new Error('Independent review cannot resume an author or previous review session');
     if (kind!=='claude') throw new Error(independentReviewUnsupported);
-    return [...claudeTextArgs,'--disallowed-tools','*','--disable-slash-commands'];
+    // The reviewer works like any other employee: it loads its skills, reads, looks things up and takes as many turns as it needs.
+    return ['-p','--output-format','json','--permission-mode','dontAsk','--no-session-persistence',
+      '--allowedTools','Skill,Read,Glob,Grep,WebSearch,WebFetch,Bash','--max-turns','200'];
   }
   const resume=sessionId ? ['--resume',sessionId] : [];
   if (kind==='claude') {
@@ -274,10 +276,15 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     } else {
       args=agentSessionArguments(agent.kind,mode,requested);
       if (mode==='review') {
-        // Tool removal is the capability boundary. A clean directory also avoids
-        // loading author project context even if a CLI starts looking for it.
+        // A clean directory keeps the author's project context out. The Owner's skills
+        // (~/.agents/skills) are linked into the isolated Claude config so the reviewer can load them.
         scratch=await mkdtemp(join(tmpdir(),'perpetua-review-'));
         execCwd=scratch;
+        const skills=process.env.PERPETUA_AGENT_SKILLS || defaultSkillDirectory();
+        if (await stat(skills).then(info=>info.isDirectory(),()=>false)) {
+          await mkdir(join(scratch,'.claude'),{recursive:true});
+          await symlink(skills,join(scratch,'.claude','skills'),'dir');
+        }
       }
     }
     signal?.throwIfAborted();
@@ -342,12 +349,11 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       ['tool_call','tool_result','tool_use','tool-call','tool-result'].includes(String(frame.type))))
       throw markProcessExited(new Error('DSH 只读回复出现了意外工具事件，没有采用这条答复'));
     if (mode==='review') {
-      let frame:{ type?:unknown;subtype?:unknown;num_turns?:unknown;permission_denials?:unknown };
+      let frame:{ type?:unknown;subtype?:unknown };
       try { frame=JSON.parse(stdout); }
       catch(error) { throw markProcessExited(error); }
-      if (frame?.type!=='result' || frame.subtype!=='success' || frame.num_turns!==1 ||
-        !Array.isArray(frame.permission_denials) || frame.permission_denials.length!==0)
-        throw markProcessExited(new Error('审稿没有返回无工具单轮回执，未采纳报告。'));
+      if (frame?.type!=='result' || frame.subtype!=='success')
+        throw markProcessExited(new Error('审稿没有正常结束，未采纳报告。'));
     }
     const parsed=parseAgentSession(agent.kind,stdout);
     const sid=mode==='review' ? null : parsed.nativeSessionId ?? requested;

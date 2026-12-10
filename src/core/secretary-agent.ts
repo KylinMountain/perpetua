@@ -2745,8 +2745,10 @@ export class SecretaryAgent {
       if (input.operationId!==operationId || input.correlationId!==messageId || input.expectedProjectVersion===undefined) return;
       const downstream=this.db.prepare(`SELECT project_id,project_version,request_digest,correlation_id FROM engineering_delivery
         WHERE owner_id=? AND operation_id=?`).get(this.ownerId,operationId);
-      if (downstream?.project_id!==input.projectId || downstream.project_version!==input.expectedProjectVersion ||
-          downstream.correlation_id!==messageId || downstream.request_digest!==presentationDigest(input)) return;
+      // project_version is rewritten when the ticket is approved, requeued or reopened. The immutable
+      // request digest already binds expectedProjectVersion, so it alone proves this exact admission.
+      if (downstream?.project_id!==input.projectId || downstream.correlation_id!==messageId
+          || downstream.request_digest!==presentationDigest(input)) return;
       return this.existingWork(operationId);
     }
     const saved=frozenIntake.safeParse(payload);

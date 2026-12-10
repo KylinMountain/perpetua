@@ -857,6 +857,16 @@ type LarkChannel = NonNullable<ReturnType<import('@larksuite/vercel-chat-adapter
 type FeishuWire = Pick<LarkChannel['rawClient']['im']['v1']['message'],'reply'|'create'>;
 class FeishuUnconfirmedPost extends Error {}
 
+/** Feishu renders a post's single `md` element natively (bold, lists, links, code). Oversized headings are demoted. */
+export function feishuMarkdownPost(markdown:string) {
+  const fences:string[]=[];
+  let text=markdown.replace(/(^|\n)(`{3,})[^\n]*\n[\s\S]*?\n\2(?=\n|$)/g,(block,prefix='')=>
+    `${prefix}\u0000${fences.push(block.slice(String(prefix).length))-1}\u0000`);
+  if (/^#{1,3} /m.test(text)) text=text.replace(/^#{2,6} (.+)$/gm,'##### $1').replace(/^# (.+)$/gm,'#### $1');
+  text=text.replace(/\u0000(\d+)\u0000/g,(_,index:string)=>fences[Number(index)]!).replace(/\n{3,}/g,'\n\n');
+  return {zh_cn:{title:'',content:[[{tag:'md',text}]]}};
+}
+
 /** The pinned Lark adapter normalizes provider parent_id separately from root_id. */
 export function feishuDirectMessage(thread:string,message:import('chat').Message,
   fetchImages:(attachment:FeishuAttachments)=>Promise<SecretaryImage[]>):ImInbound|undefined {
@@ -871,7 +881,7 @@ export function feishuDirectMessage(thread:string,message:import('chat').Message
 /** Use the pinned node SDK's single REST operation, not LarkChannel.send, which
  * retries generic unknown errors and flattens a revoked reply to a new DM. */
 export async function postFeishuOnce(client:FeishuWire, packet:{ownerOpenId:string;replyTo?:string;uuid:string;
-  type:'text'|'image';content:Record<string,string>}) {
+  type:'text'|'image'|'post';content:Record<string,unknown>}) {
   const data={msg_type:packet.type,content:JSON.stringify(packet.content),uuid:packet.uuid};
   try {
     const result=packet.replyTo ? await client.reply({path:{message_id:packet.replyTo},data})
@@ -961,7 +971,7 @@ export async function connectFeishu(credentials: FeishuCredentials, receive: (me
     }
   };
   return {
-    send: async (text, images = [], threadId, signal, _textMode, replyTo, attemptId=randomUUID()) => {
+    send: async (text, images = [], threadId, signal, textMode, replyTo, attemptId=randomUUID()) => {
       signal?.throwIfAborted();
       const channel=lark._getChannel();
       if (!channel) throw new Error('飞书连接还没有准备好');
@@ -970,7 +980,7 @@ export async function connectFeishu(credentials: FeishuCredentials, receive: (me
         throw new Error('原飞书消息无法定位，没有改发到私聊');
       const raw=channel.rawClient.im.v1;
       let part=0, primary:string|undefined;
-      const post=async (type:'text'|'image',content:Record<string,string>)=>{
+      const post=async (type:'text'|'image'|'post',content:Record<string,unknown>)=>{
         await pace(signal);
         signal?.throwIfAborted();
         const sent=await postFeishuOnce(raw.message,{ownerOpenId:credentials.ownerOpenId,replyTo:target,uuid:attemptId+'-'+(++part),type,content});
@@ -982,7 +992,8 @@ export async function connectFeishu(credentials: FeishuCredentials, receive: (me
       const legacyLinks=images.flatMap(image=>'url' in image ? ['外链图片（未附图）：'+image.name+' '+image.url] : []);
       const body=[text,...legacyLinks].filter(Boolean).join('\n\n');
       await sendFeishuMessage({
-        post: message=>post('text',{text:message}),
+        // Ordinary replies keep Feishu's native Markdown rendering; only read-only answers are sent as plain text.
+        post: message=>textMode==='plain' ? post('text',{text:message}) : post('post',feishuMarkdownPost(message)),
         image: async image => {
           if (!('data' in image)) return;
           signal?.throwIfAborted();

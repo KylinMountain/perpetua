@@ -1590,7 +1590,7 @@ test('only a typed preflight refusal can resume automatically; a started writer 
   assert.equal(await readFile(join(uncertain.operations.overview().drafts[0].directory,'partial.md'),'utf8'),'preserve this partial result');
 });
 
-test('the writer may load its selected skill; reviewer only sees an inline evidence package', async t => {
+test('writer and reviewer both load their selected skills; reviewer gets an inline evidence package', async t => {
   const reviewPrompts = [];
   const run = await setupWithOwnerReview(t, { runReviewer: async (_agent, prompt) => { reviewPrompts.push(prompt); return reviewResult(reviewPackage(prompt)); } });
   const pinned = { 'operations.writer': 'tech-essay-writer', 'operations.reviewer': 'wechat-editorial-review' };
@@ -1599,7 +1599,8 @@ test('the writer may load its selected skill; reviewer only sees an inline evide
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
   assert.match(run.writes[0].prompt, /请用 tech-essay-writer skill 写一篇公众号文章/);
-  assert.doesNotMatch(reviewPrompts[0], /wechat-editorial-review/);
+  assert.match(reviewPrompts[0], /先加载 wechat-editorial-review skill/);
+  assert.match(reviewPrompts[0], /需要时可查公开资料核对事实/);
   const materials = reviewPackage(reviewPrompts[0]);
   assert.equal(materials.markdown.path, 'final.md');
   assert.match(materials.markdown.text,/\S/);
@@ -1612,7 +1613,8 @@ test('the writer may load its selected skill; reviewer only sees an inline evide
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
   assert.match(run.writes[1].prompt, /请用你认为合适的写作 skill/);
-  assert.match(reviewPrompts[1], /没有读文件、图片、联网、改稿或发布的工具/);
+  assert.match(reviewPrompts[1], /先加载 wechat-editorial-review skill/);
+  assert.doesNotMatch(reviewPrompts[1], /没有读文件、图片、联网/);
 });
 
 test('a review receipt must report completion for the exact review and frozen version to offer upload', async t => {

@@ -16,13 +16,13 @@ test('review authorization ignores ambient and unauthorized credentials',()=>{
 
 test('local CLI version checks get no key; approved review gets its own credential and no other provider environment',async t=>{
   const root=await mkdtemp(join(tmpdir(),'perpetua-review-auth-fixture-'));
-  const cwd=join(root,'registered'),bin=join(root,'fake-claude'),trace=join(root,'model-spawned');
-  await mkdir(cwd);
+  const cwd=join(root,'registered'),bin=join(root,'fake-claude'),trace=join(root,'model-spawned'),skills=join(root,'owner-skills');
+  await mkdir(cwd);await mkdir(join(skills,'wechat-editorial-review'),{recursive:true});
   t.after(()=>rm(root,{recursive:true,force:true}));
   const dedicated='fake-NOT-a-real-reviewer-key';
   const changes={ANTHROPIC_API_KEY:'ambient-not-authorized-key',CLAUDE_CODE_USE_VERTEX:'1',
     ANTHROPIC_BASE_URL:'https://not-used.invalid',CLAUDE_CODE_OAUTH_TOKEN:'ambient-token',
-    CLAUDE_CONFIG_DIR:'/would-not-read',PERPETUA_REVIEW_CLAUDE_API_KEY:dedicated};
+    CLAUDE_CONFIG_DIR:'/would-not-read',PERPETUA_REVIEW_CLAUDE_API_KEY:dedicated,PERPETUA_AGENT_SKILLS:skills};
   const original={...Object.fromEntries(Object.keys(changes).map(key=>[key,process.env[key]])),
     PERPETUA_REVIEW_CLAUDE_ALLOW_PAID:process.env.PERPETUA_REVIEW_CLAUDE_ALLOW_PAID};
   Object.assign(process.env,changes);
@@ -44,9 +44,10 @@ test('local CLI version checks get no key; approved review gets its own credenti
     assert.equal(e.ANTHROPIC_API_KEY,${JSON.stringify(dedicated)});
     assert.equal(e.ANTHROPIC_BASE_URL,'https://api.anthropic.com');
     assert.notEqual(process.cwd(),${JSON.stringify(cwd)});
+    assert.equal(fs.realpathSync(path.join(e.CLAUDE_CONFIG_DIR,'skills')),fs.realpathSync(${JSON.stringify(skills)}));
     fs.writeFileSync(${JSON.stringify(trace)},'one scripted invocation');
     process.stdin.resume();
-    process.stdin.on('end',()=>console.log(JSON.stringify({type:'result',subtype:'success',num_turns:1,
+    process.stdin.on('end',()=>console.log(JSON.stringify({type:'result',subtype:'success',num_turns:6,
       permission_denials:[],is_error:false,result:'fixture output '+e.ANTHROPIC_API_KEY})));
   `,{mode:0o700});
   const captured=[];

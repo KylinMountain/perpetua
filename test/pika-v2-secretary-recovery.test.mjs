@@ -1157,3 +1157,32 @@ test('Pika v2: ordinary receipt fallback neither borrows an unrelated operation 
   assert.equal(secretary.messageReceipt(uncertain).replyState,'queued');
   assert.equal(s.calls.length,2);
 });
+
+test('Pika v2: a lost reply still reports the exact accepted ticket after it was reopened', {timeout:15_000}, async t=>{
+  const s=await system(t);
+  const secretary=s.secretaryInstance();
+  const db=s.storage.db;
+  // Keep the started intake receipt as it was before the tool recorded completion, to replay a crash between the two.
+  db.exec(`CREATE TEMP TABLE qa_started (operation_id TEXT PRIMARY KEY, response TEXT);
+    CREATE TEMP TRIGGER qa_keep_started BEFORE UPDATE OF state ON main.secretary_tool_receipts WHEN OLD.state='started'
+    BEGIN INSERT OR IGNORE INTO qa_started VALUES (OLD.operation_id,OLD.response); END;`);
+  const id=s.say(secretary,'ordinary-reopened','给 Alpha 开一张测试工单。用主工作目录。');
+  s.responder(async (input,nativeSessionId)=>{
+    await exec(join(input.workspace,'perpetua'),
+      ['open','alpha','--goal','QA accepted then reopened','--new','dsh','--main'],
+      {cwd:input.workspace,timeout:2500});
+    const saved=db.prepare('SELECT operation_id,response FROM qa_started').get();
+    assert.ok(saved,'the engineering intake was registered as started first');
+    db.prepare("UPDATE secretary_tool_receipts SET state='started',response=?,completed_at=NULL WHERE owner_id=? AND operation_id=?")
+      .run(saved.response,owner,saved.operation_id);
+    // Approval, requeue or reopen rewrites the ticket's project_version; the frozen request digest does not change.
+    db.prepare('UPDATE engineering_delivery SET project_version=project_version+7 WHERE owner_id=? AND operation_id=?')
+      .run(owner,saved.operation_id);
+    return {text:'',sessionId:nativeSessionId};
+  });
+  assert.equal(await secretary.answerNext(),true);
+  const ticket=db.prepare("SELECT key FROM tickets WHERE owner_id=? AND record_kind='engineering'").get(owner).key;
+  const [message]=secretary.messages(1,id);
+  assert.equal(message.state,'answered');
+  assert.match(message.reply,new RegExp('工单 '+ticket+' 已登记'));
+});

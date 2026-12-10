@@ -1294,6 +1294,9 @@ test('user journey: an idea allocates one actual Engineering ticket, recovers it
     const update=state.storage.db.prepare('UPDATE engineering_delivery SET state=?,wait_reason=? WHERE report_id=?');
     update.run('awaiting_worker','dsh_status_unavailable',child.report_id);
     assert.equal(engineeringPrototypeStatus(state.storage.db,'owner',child.report_id).state,'unknown');
+    // DSH reporting the original turn still at work is progress, not a lost receipt.
+    update.run('awaiting_worker','dsh_still_running',child.report_id);
+    assert.equal(engineeringPrototypeStatus(state.storage.db,'owner',child.report_id).state,'running');
     update.run('running',null,child.report_id);
   } finally { allowStart();allowFinish();await worker; }
   assert.equal(engineeringPrototypeStatus(state.storage.db,'owner',child.report_id).state,'completed',

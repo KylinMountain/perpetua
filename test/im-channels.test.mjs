@@ -7,7 +7,7 @@ import { setImmediate as eventTurn } from 'node:timers/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createLarkAdapter } from '@larksuite/vercel-chat-adapter';
-import { ImChannels, feishuDirectMessage, postFeishuOnce, secretaryImage, sendFeishuMessage } from '../dist/core/im-channels.js';
+import { ImChannels, feishuDirectMessage, feishuMarkdownPost, postFeishuOnce, secretaryImage, sendFeishuMessage } from '../dist/core/im-channels.js';
 import { Storage } from '../dist/core/storage.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Governance } from '../dist/core/governance.js';
@@ -727,6 +727,12 @@ test('strict Feishu posting leaves a refused original message unknown without re
     content:{text:'已核实的状态'},uuid:'fixture-logical-id-1'}),/未确认/);
   assert.deepEqual(requests,[['reply',{path:{message_id:'om_current'},data:{msg_type:'text',
     content:JSON.stringify({text:'已核实的状态'}),uuid:'fixture-logical-id-1'}}]]);
+});
+
+test('ordinary Feishu replies keep Markdown as a native md post; headings are demoted outside code',()=>{
+  const text='# 标题\n\n**已登记**\n- PP-00012\n\n\n\n```\n# not a heading\n```';
+  assert.deepEqual(feishuMarkdownPost(text),{zh_cn:{title:'',content:[[{tag:'md',
+    text:'#### 标题\n\n**已登记**\n- PP-00012\n\n```\n# not a heading\n```'}]]}});
 });
 
 test('Feishu keeps a provider quoted parent and replies to the new message, not its ancestor',async()=>{

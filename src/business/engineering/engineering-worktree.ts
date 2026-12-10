@@ -197,11 +197,10 @@ export async function removeTicketWorktree(root: string, path: string, footprint
     if (current.registered) return {removed:false,reason:'工作树路径缺失，但 Git 仍然登记；未自动清理'};
     return authorize() ? {removed:true} : {removed:false,reason:'工单已重开或仍在使用工作树'};
   }
-  const status = await git(path, ['status','--porcelain','--untracked-files=normal','--ignored=matching']).catch(() => undefined);
+  // Ignored files (dependencies, build output, caches) are regenerable and don't keep a closed ticket's checkout.
+  const status = await git(path, ['status','--porcelain','--untracked-files=normal']).catch(() => undefined);
   if (status === undefined) return { removed: false, reason: '读不到 Git 状态' };
-  const entries=status.split('\n').filter(Boolean);
-  if (entries.some(entry=>entry.startsWith('!! '))) return {removed:false,reason:'工作树有 Git 忽略的文件，未自动清理'};
-  const dirty=entries.length;
+  const dirty=status.split('\n').filter(Boolean).length;
   if (dirty) return { removed: false, reason: dirty + ' 个文件没提交' };
   const head=await git(path,['rev-parse','--verify','HEAD']);
   const unpushed = Number(await git(path, ['rev-list','--count',head,'--not','--remotes']).catch(() => 'NaN'));

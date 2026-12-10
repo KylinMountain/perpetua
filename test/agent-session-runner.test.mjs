@@ -115,11 +115,12 @@ test('independent review rejects resume before invoking either a CLI or the Desk
     turn:{sessionId:'an-author-session'},connectDesktop:async()=>{desktopConnections++;return undefined;}}),/Independent review/);
   assert.equal(desktopConnections,0);await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
   assert.throws(() => agentSessionArguments('codex','review',null),/不能保证/);
+  // The reviewer loads its skills and looks things up freely; it is not limited to one turn.
   const claude=agentSessionArguments('claude','review',null);
-  assert.equal(claude[claude.indexOf('--tools')+1], '');
-  assert.ok(!claude.includes('--allowedTools'));
-  for(const flag of ['--restricted','--bare','--no-session-persistence','--strict-mcp-config','--no-chrome'])
-    assert.ok(claude.includes(flag), flag);
+  assert.equal(claude[claude.indexOf('--allowedTools')+1],'Skill,Read,Glob,Grep,WebSearch,WebFetch,Bash');
+  assert.notEqual(claude[claude.indexOf('--max-turns')+1],'1');
+  for(const flag of ['--restricted','--bare','--disallowed-tools']) assert.ok(!claude.includes(flag), flag);
+  assert.ok(claude.includes('--no-session-persistence'));
 });
 
 test('independent DSH review uses a fresh ordinary CLI session and no fallback model',async t=>{

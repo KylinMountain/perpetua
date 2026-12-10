@@ -55,7 +55,7 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
     recommendation: { action: 'validate', reason: '只验证本地结果', nextStep: '核对原稿',
       estimatedUnits: 0, stopCondition: '存档即结束' },
   }));
-} else if (args.includes('--tools') && args[args.indexOf('--tools') + 1] === '') {
+} else if (args.includes('Skill,Read,Glob,Grep,WebSearch,WebFetch,Bash')) {
   if (!prompt.includes('final.md') || prompt.includes('final.wx.html') || prompt.includes('QA_LAYOUT_MUST_NOT_REACH_REVIEWER')) {
     throw new Error('Reviewer did not receive Markdown-only materials');
   }

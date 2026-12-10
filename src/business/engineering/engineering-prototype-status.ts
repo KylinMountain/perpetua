@@ -16,7 +16,10 @@ export function engineeringPrototypeStatus(db:DatabaseSync,owner:string,reportId
   const completed=state==='done' && stopped && job.attempt_state==='done' && job.finished_at!=null
     && typeof job.artifact_digest==='string' && /^[a-f0-9]{64}$/.test(job.artifact_digest);
   const activity=job.native_started_at!=null || Number(job.worker_pid)>0; // confirmed CLI spawn, also on older versions
+  // DSH confirmed the original turn is still working: that is progress, not an unknown outcome.
+  const stillRunning=state==='awaiting_worker' && job.wait_reason==='dsh_still_running' && job.execution_state!=='unknown';
   const projected:PrototypeStatus['state']=completed?'completed':state==='cancelled'&&stopped?'cancelled'
+    : stillRunning ? 'running'
     : ['unknown_start','interrupted','draining','awaiting_worker','in_review'].includes(state) || job.execution_state==='unknown'
       || ((state==='done'||state==='cancelled')&&!stopped) ? 'unknown'
     : state==='running' ? activity?'running':'queued'

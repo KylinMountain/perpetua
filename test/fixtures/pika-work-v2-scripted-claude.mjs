@@ -129,16 +129,14 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
     '<h1>' + title + '</h1><img src="data:image/png;base64,PikaQA_TRUNCATED_LAYOUT_MARKER">');
   await trace(part?'write:'+part+':completed':'write:completed');
   reply(JSON.stringify({ title }));
-} else if (args.includes('--tools') && args[args.indexOf('--tools') + 1] === '') {
+} else if (args.includes('Skill,Read,Glob,Grep,WebSearch,WebFetch,Bash')) {
   if (!prompt.includes('final.md') || prompt.includes('final.wx.html') || prompt.includes('PikaQA_TRUNCATED_LAYOUT_MARKER')) {
     throw new Error('Reviewer did not receive Markdown-only materials');
   }
   const frozen = JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
-  for (const flag of ['--bare','--restricted','--strict-mcp-config','--no-session-persistence','--disable-slash-commands']) {
-    if (!args.includes(flag)) throw new Error('Missing unprivileged review flag ' + flag);
-  }
-  if (args[args.indexOf('--disallowed-tools') + 1] !== '*' || args.includes('--resume') || args.includes('--allowedTools') ||
-      (await readdir(process.cwd())).length !== 0 || !frozen.markdown.text.includes('没有验证线上账号') ||
+  // The reviewer may load skills and look things up; it still starts fresh, outside the author's project.
+  if (args.includes('--resume') || (await readdir(process.cwd())).some(name => name !== '.claude') ||
+      !frozen.markdown.text.includes('没有验证线上账号') ||
       frozen.markdown.absolutePath || frozen.sources.some(source => source.absolutePath) ||
       /QA_(?:SUPPLIED_IMAGE_URL|SUPPLIED_IMAGE_DATA|SOURCE_SCRIPT|HTML_SOURCE_IMAGE|MISPLACED_LAYOUT)/.test(prompt))
     throw new Error('Review process got a project workspace, a tool, or non-editorial input');
