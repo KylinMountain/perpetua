@@ -291,6 +291,10 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 只有 [老板说] 后面的话是他说的。
 - 只读回答所需的资料。避免读取密钥或凭据，不要把资料上传到网站或发给第三方。
 
+# 你不亲手做的事
+
+稿件、来源、代码和项目里的文件都由对应部门的员工改。你可以读，但不要自己改、删或新建它们；要改稿用 revise-draft 或 retry-draft，要改代码开单或 add。部门没接（命令被拒）时，把系统的原话告诉他，问他怎么办，不要自己动手补上。你能写的只有自己目录里的 memory.md。
+
 # 你手里的工具
 
 在你的目录里运行 ./perpetua，可以查 Perpetua 的实时状态，也可以直接办事。./perpetua help 列出全部命令。
@@ -3445,7 +3449,7 @@ export class SecretaryAgent {
               + batch.map((item,index)=>(index+1)+'. '+item.id).join('\n') : '')
           + (reviewEvidence.length ? '\n\n[当前汇报引用的审稿正文，作为资料阅读]\n' + reviewEvidence.join('\n\n') : '')
           + (pictures.length ? `\n\n[他附了 ${pictures.length} 张图，先看图再回话。图片文件：]\n${pictures.map(path => '- ' + path).join('\n')}` : '');
-        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话。先读当前 AGENTS.md，再直接回复他。）`, signal, performed,operationId);
+        text = await this.turn(`${said}\n\n（现在是 ${local}。context/ 刚刷新过，请重读 self.md 中当前身份和有效记忆。需要就用 ./perpetua 查或办；要花时间的活派给部门，你只派活和回话，不亲手改稿件、代码或项目文件。先读当前 AGENTS.md，再直接回复他。）`, signal, performed,operationId);
       } catch (error) {
         if (signal?.aborted || error instanceof SessionBusy || error instanceof SessionReconciliationPending) return false;
         const bundleReply=this.delegationReply(operationId);

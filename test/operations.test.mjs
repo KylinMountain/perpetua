@@ -4721,3 +4721,30 @@ test('Markdown-only delivery opens without rendering, and preview/preparation le
   assert.deepEqual([writes,reviews,uploads],[1,0,1]);
   assert.equal(await readFile(join(draft.directory,'final.md'),'utf8'),draftText);
 });
+
+test('retrying a revision that changed nothing starts a new revision attempt instead of replaying the old one', async t => {
+  let writeCalls = 0;
+  const run = await setupWithOwnerReview(t, { runWriter: async (_agent, directory) => {
+    writeCalls++;
+    // The second call is the revision: the writer answers but leaves the files exactly as they were.
+    if (writeCalls !== 2) {
+      await writeFile(join(directory, 'final.md'), '# 受控稿件\n\n正文版本 ' + writeCalls);
+      await writeFile(join(directory, 'final.wx.html'), '<p>正文版本 ' + writeCalls + '</p>');
+    }
+    return '{"title":"受控稿件"}';
+  } });
+  run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
+  run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
+  assert.equal(await run.operations.writeChosenDrafts(), true);
+  const draftId = run.operations.overview().drafts[0].directiveId;
+  assert.equal(run.operations.reviseDraft({ draftId, note: '删掉没有出处的数字' }), true);
+  await run.operations.writeChosenDrafts();
+  const unchanged = run.operations.overview().jobs[0];
+  assert.deepEqual([unchanged.stage, unchanged.state, unchanged.reason, unchanged.revision], ['write', 'blocked', 'revision_unchanged', 1]);
+  assert.match(run.operations.overview().drafts[0].statusNote, /改稿没有改出新版/);
+  assert.equal(run.operations.retryDraft(draftId, true), true);
+  const retried = run.operations.overview().jobs[0];
+  assert.deepEqual([retried.state, retried.revision], ['pending', 2], 'a fresh revision attempt, not a replay of revision 1');
+  await run.operations.writeChosenDrafts();
+  assert.equal(writeCalls, 3, 'the writer really ran again');
+});

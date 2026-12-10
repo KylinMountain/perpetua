@@ -1393,7 +1393,10 @@ export class Operations {
 
   private writerExitWithoutPackage(directiveId: string) {
     const job = this.job(directiveId);
-    return job?.stage === 'write' && job.state === 'blocked' && job.reason === 'writer_ended_without_verified_package'
+    // An unchanged revision also ended without a new version; a retry needs a fresh attempt, not a replay.
+    return job?.stage === 'write' && job.state === 'blocked'
+      && (job.reason === 'writer_ended_without_verified_package' || (job.revision > 0 && (job.reason === 'revision_unchanged'
+        || job.reason === '改稿 agent 结束了，但稿件和素材都没有变化，没有改成新版。')))
       && this.assignment(directiveId)?.exit_confirmed === 1
       && !(this.config.workspaces?.sessions({ taskRef: 'draft:' + directiveId }) ?? [])
         .some(session => session.state === 'busy' || session.state === 'unknown');
@@ -3122,7 +3125,7 @@ export class Operations {
           // The writer answered but changed nothing: the Owner asked for a revision and got the same article back.
           this.db.prepare("UPDATE operations_drafts SET state='failed',detail='unchanged_revision',finished_at=? WHERE owner_id=? AND directive_id=?")
             .run(this.now(), this.ownerId, job.draft_id);
-          return this.block(job, '改稿 agent 结束了，但稿件和素材都没有变化，没有改成新版。');
+          return this.block(job, '改稿 agent 结束了，但稿件和素材都没有变化，没有改成新版。', 'revision_unchanged');
         }
         const parsed = z.object({ title: z.string().trim().min(1).max(160) }).safeParse(text === undefined ? undefined : jsonObject(text));
         const title = parsed.success ? parsed.data.title : topic.title;
