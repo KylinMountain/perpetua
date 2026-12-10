@@ -18,7 +18,7 @@ async function review(t, sources, markdown='这是给读者看的 Markdown 正�
   return {frozen, refreeze:()=>freezeContent(root,topic.title,topic), prompt:()=>contentReviewPrompt(frozen,'independent-source-test')};
 }
 
-const materials=prompt=>JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
+const materials=prompt=>JSON.parse(prompt.split('\n冻结材料：\n').at(-1).split('\n\n材料到此为止')[0]);
 
 test('review ignores copied layout disguised as a text or Markdown source, not legitimate plain evidence',async t=>{
   const fx=await review(t,{'layout.txt':'<!doctype html><article data-layout="TXT_LAYOUT">RENDERED_COPY</article>',

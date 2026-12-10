@@ -61,7 +61,7 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
   }
   await trace('review');
   const report = '本次核对的是老板口述的本地实践。正文已经把个人经验和可独立验证的说法分开，没有把一次观察写成普遍结论。建议保留这个范围，并用一句具体的话说明复现条件。';
-  const frozen = JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
+  const frozen = JSON.parse(prompt.split('\n冻结材料：\n').at(-1).split('\n\n材料到此为止')[0]);
   // The system QA branch can be merged before or after the typed review receipt.
   reply(frozen.reviewId ? JSON.stringify({
     version: 1, reviewId: frozen.reviewId, packageDigest: frozen.packageDigest, status: 'completed', report,

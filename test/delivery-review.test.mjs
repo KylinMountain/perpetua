@@ -40,7 +40,7 @@ async function fixture(t,options={}) {
       if(options.extraSources) { await mkdir(join(directory,'sources'),{recursive:true});
         for (const [name,text] of Object.entries(options.extraSources)) await writeFile(join(directory,'sources',name),text); }
       return '{"title":"工程复盘"}';},
-    runReviewer:async (_agent,prompt)=>{calls.reviews.push(prompt);const frozen=JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
+    runReviewer:async (_agent,prompt)=>{calls.reviews.push(prompt);const frozen=JSON.parse(prompt.split('\n冻结材料：\n').at(-1).split('\n\n材料到此为止')[0]);
       if(options.duringReview) await options.duringReview(frozen,calls.writes.at(-1).directory);
       return JSON.stringify({version:1,reviewId:frozen.reviewId,packageDigest:frozen.packageDigest,status:'completed',report:report(frozen)});}};
   const operations=new Operations(storage.db,governance,'owner',config);
@@ -177,7 +177,7 @@ test('over 1MB of visible evidence stays in the frozen manifest; whole sources t
   await explicitlyReviewFirstDraft(operations,drafts);
   assert.equal(calls.writes.length,1);
   assert.equal(calls.reviews.length,1,'the review runs instead of stalling on oversized evidence');
-  const sent=JSON.parse(calls.reviews[0].split('\n冻结材料：\n').at(-1));
+  const sent=JSON.parse(calls.reviews[0].split('\n冻结材料：\n').at(-1).split('\n\n材料到此为止')[0]);
   assert.ok(Buffer.byteLength(JSON.stringify(sent.sources))<=512*1024+8_192);
   assert.ok(sent.sources.every(source=>!source.text.endsWith('…')),'no source is truncated');
   assert.ok(sent.omittedSources.length>=1,'what did not fit whole is named for the reviewer');

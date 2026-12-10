@@ -34,7 +34,7 @@ const topics = refs => JSON.stringify({ topics: [
   { title: '选题三', angle: '角度三', basis: refs },
 ], unread: [refs.at(-1), 'invented'] });
 const promptRefs = prompt => [...new Set(prompt.match(/"ref":"(s\d+)"/g).map(match => match.slice(7, -1)))];
-const reviewPackage = prompt => JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
+const reviewPackage = prompt => JSON.parse(prompt.split('\n冻结材料：\n').at(-1).split('\n\n材料到此为止')[0]);
 // A review is one report for the Owner; the fixture names the frozen version it read.
 const reviewMarkdown = frozen => '## 审稿报告\n\n受控审稿读了版本 ' + frozen.packageDigest.slice(0, 12) + '：第二段可以收紧。'
   + '\n\n- 开头先给场景再给数字，读者更容易进入。\n- 结尾的判断需要回扣来源里的原话，避免读者以为是作者推测。';

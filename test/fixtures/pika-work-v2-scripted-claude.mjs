@@ -133,7 +133,7 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
   if (!prompt.includes('final.md') || prompt.includes('final.wx.html') || prompt.includes('PikaQA_TRUNCATED_LAYOUT_MARKER')) {
     throw new Error('Reviewer did not receive Markdown-only materials');
   }
-  const frozen = JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
+  const frozen = JSON.parse(prompt.split('\n冻结材料：\n').at(-1).split('\n\n材料到此为止')[0]);
   // The reviewer may load skills and look things up; it still starts fresh, outside the author's project.
   if (args.includes('--resume') || (await readdir(process.cwd())).some(name => name !== '.claude') ||
       !frozen.markdown.text.includes('没有验证线上账号') ||
