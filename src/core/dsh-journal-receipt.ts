@@ -1,3 +1,4 @@
+import { withoutProviderStamp } from './provider-stamp.js';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
@@ -136,7 +137,7 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
         const plain = (value: string) => value.trim().replace(/\s+/g, ' ');
         if (reason.kind === 'completed') {
           return text?.trim() && plain(text) !== plain(content(answer!, 'reasoning'))
-            && answer!.content?.at(-1)?.type === 'text' ? { state: 'completed', text } : { state: 'idle', completedWithoutDeliverable: true };
+            && answer!.content?.at(-1)?.type === 'text' ? { state: 'completed', text: withoutProviderStamp(text) } : { state: 'idle', completedWithoutDeliverable: true };
         }
         if (dshTerminalRateLimit(data.reason)) return { state:'failed',reason:'rate_limited' };
         if (typedImageFailure(data.reason) || (!reason.error && !reason.failure && lastAttemptImageRejected))

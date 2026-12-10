@@ -497,7 +497,17 @@ export async function contentReviewPrompt(frozen: FrozenContent, reviewId: strin
   const body = JSON.stringify(reviewMaterials);
   if (Buffer.byteLength(body) > maxReviewTextBytes + 8_192)
     throw new ReviewMaterialError('text_package_limit','审稿输入序列化后超过上限，请保留必要的可核对来源摘录。');
-  return (identity ? '独立审稿员：' + cleanEvidenceText(JSON.stringify(identity)) + '\n' : '') + `独立审阅这篇公众号稿，交一份老板能做决定、编辑能照着改的报告。
+  // A reviewer that opens sources as files gets the article as plain text up front, with its place stated,
+  // so an empty working folder does not read as a missing task.
+  const article = inline ? '' : `这是一次独立审稿，任务和稿件都在这条消息里，不需要在工作目录里找文件。要审的稿件全文就在下面「稿件开始」和「稿件结束」之间，来源文件的路径在后面的冻结材料里。
+
+稿件全文（final.md，《${cleanEvidenceText(frozen.title)}》）：
+<<<稿件开始>>>
+${markdown.text}
+<<<稿件结束>>>
+
+`;
+  return (identity ? '独立审稿员：' + cleanEvidenceText(JSON.stringify(identity)) + '\n' : '') + article + `独立审阅这篇公众号稿，交一份老板能做决定、编辑能照着改的报告。
 先用一句话概括稿件想说什么，再把意见分成「必须改」和「建议改」。每条指出原句或小节、问题、依据和改法。优先核对关键事实、适用范围和主线；没有证据的说法标为未核实。没有实质问题就直说，不逐项罗列通过项。
 ${allowSourceLookup ? '先加载 ' + reviewSkill + ' skill，按它的顺序读稿。表达检查用其模式参考；若参考不可用，按下面要求完成逐段检查，不编造模式编号。' : ''}
 报告单列「AI 味」一节。按正文顺序逐段核对，不只抽两三句。每处给出小节及段落或行号、连续原句、模式名称（参考有编号时一并给）、结合上下文的问题、删合建议或一句可直接替换的写法。同类问题列齐位置，可以共用一条改法。没有命中写「逐段读过，未发现需要改的 AI 味」，不硬凑。不要把正常对比、准确术语或必要限定当成 AI 味。

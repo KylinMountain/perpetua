@@ -7,6 +7,7 @@
 // in ~/.dsh/.credentials.yaml. We read that secret, forge the same v1 cookie the app would mint for a
 // loopback authority, and call the unary RPC. The secret stays in memory and is never logged or returned.
 
+import { withoutProviderStamp } from './provider-stamp.js';
 import { execFile } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -235,7 +236,7 @@ function finalReply(records: WaitValue['output']['records']): FinalReply {
   // not an answer for the Owner.
   const plain = (value: string) => value.replace(/\s+/g, ' ').trim();
   if (reasoning && plain(reasoning) === plain(text)) return 'none';
-  return { text };
+  return { text: withoutProviderStamp(text) };
 }
 
 const promptDigest = (text: string) => createHash('sha256').update(text).digest('hex');

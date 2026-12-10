@@ -1,4 +1,5 @@
 import { defaultSkillDirectory } from './skills.js';
+import { withoutProviderStamp } from './provider-stamp.js';
 import { claudeReviewKey, claudeReviewPaidUnavailable, isolatedClaudeReviewEnvironment } from './claude-review-auth.js';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -168,9 +169,10 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     reportedReceipt=key;
   };
 
-  // Desktop has the owner's disk access. It must never receive an independent
-  // editorial review merely because it is running; read-only writes are not a read scope.
-  if (agent.kind==='dsh' && mode!=='secretary-readonly' && mode!=='review-dsh' && turn?.allowDesktop!==false) {
+  // A DSH review runs as a fresh Desktop session when the app is up: the Owner lets reviewers use their tools,
+  // and the Desktop agent keeps hold of a long review where the headless one repeatedly lost the task.
+  // The article folder is still inventoried around the review. Headless stays the fallback.
+  if (agent.kind==='dsh' && mode!=='secretary-readonly' && turn?.allowDesktop!==false) {
     const managed=turn?.nativeDshWorktree;
     const desktop=managed?.desktop ?? await (request.connectDesktop ?? (()=>connectDshDesktop({totalMs:timeout})))().catch(()=>undefined);
     if (managed?.expectedPath && !requested) {
@@ -256,7 +258,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       }
       // The session went idle without a usable reply: the turn is over, so it is a missing reply, not an unknown outcome.
       if ('noReply' in result) return;
-      return {text:result.text,sessionId:sid,receipt};
+      return {text:withoutProviderStamp(result.text),sessionId:sid,receipt};
     }
   }
 
@@ -364,7 +366,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     const sid=mode==='review' ? null : parsed.nativeSessionId ?? requested;
     report(sid,parsed.nativeWorkspaceId,false);
     if (parsed.text===undefined) return;
-    return {text:parsed.text,sessionId:sid,receipt};
+    return {text:agent.kind==='dsh' ? withoutProviderStamp(parsed.text) : parsed.text,sessionId:sid,receipt};
   } finally {
     // This directory contains only the runner's credential patch, never task artifacts or history.
     if (scratch) await rm(scratch,{recursive:true,force:true});
