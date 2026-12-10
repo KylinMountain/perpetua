@@ -45,5 +45,11 @@ Track these and the real-client runs in [#134](https://github.com/KylinMountain/
 
 ## Editorial retry and Finder metadata
 
-- A writer turn confirmed stopped without a complete package stays on its original ticket. Explicit retry first checks the retained draft: a complete package goes straight to review; otherwise the same ticket queues one writing attempt in a fresh directory. The previous files survive. Open the details from the work list; a stale detail version must return a conflict instead of retrying a different stage. Unknown execution stays fenced; nothing is retried or uploaded automatically by this action.
+- A writer turn confirmed stopped without a complete package stays on its original ticket. Explicit retry first checks the retained draft: a complete package goes straight to review; otherwise the same ticket queues one writing attempt in a fresh directory. The previous files survive. Open the details from the work list; a stale detail version must return a conflict instead of retrying a different stage. Unknown execution stays fenced; this manual action does not authorize any upload. The separately bounded no-delivery case below can queue an automatic writer call.
 - During a DSH review, let Finder update a regular `.DS_Store` at the project root and create one inside a folder. The original report is accepted if the exact frozen Markdown and sources, other project files, and execution evidence are unchanged. Modify a real project file as a negative control. Repeat for the late-receipt path with no second review or upload.
+
+## Automatic no-delivery writer recovery
+
+Keep the same draft ticket. If the exact first-version DSH turn stopped and no manuscript exists, persist one delayed recovery in a fresh DSH turn and a separate directory. Keep the previous files. Unknown execution, image rejection, an existing partial manuscript (including `draft.md`), cancellation, changed authorization and a second no-delivery never trigger this recovery. Verify the intent survives restart; only the result accepted by review can enter approval, and only a confirmed upload must be reported as in the WeChat draft box.
+
+If `final.md` or `draft.md` appears in the original directory after the recovery was queued (including across restart), stop before a new writer call, return the original files to the ticket, and require normal validation before accepting them.

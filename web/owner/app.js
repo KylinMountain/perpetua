@@ -253,6 +253,7 @@ function entry(title, detail, className = 'entry') {
 // Internal reason codes and tool output reach the Owner only as plain words.
 const rawReasons = {
   writer_ended_without_verified_package: '写稿已结束，未交付可核实的完整稿件。已有文件保留。',
+  writer_recovery_queued: '上轮未交稿，已安排一次恢复，不用再派单。',
   session_result_unknown: '会话结果待核对', draft_material_depth_limit: '稿件目录里的工具缓存太深，没能整体收进材料',
   review_interrupted: '审稿被中断（服务重启），需要重新审稿', owner_revision: '按你的意思在改', revised: '改好了，等你看', revision_finalization: '改好了，正在交给你', invalid_review_evidence: '审稿结果的证据不合格，需要重新审稿',
   requested_version_changed: '稿件版本已变化', cancelled_or_source_changed: '已取消或来源已变化', no_reply: 'agent 没有回话',
