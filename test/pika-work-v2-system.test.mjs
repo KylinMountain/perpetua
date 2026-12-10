@@ -417,7 +417,7 @@ test('Pika v2 Workbench: selecting DSH leaves a written draft waiting when the r
   });
   assert.equal(waiting.job.stage,'review');
   assert.equal(waiting.job.state,'waiting');
-  assert.match(waiting.job.reason,/本次没有调用模型、没有改稿或上传/);
+  assert.match(waiting.job.reason,/没有找到可启动的 DSH|不能原样用于审稿/);
   assert.equal(waiting.review.agent,'dsh');
   assert.equal(waiting.review.finishedAt,null);
   assert.equal(waiting.publication?.publicArticle,null);

@@ -23,6 +23,19 @@ async function draft(t, html) {
   return directory;
 }
 
+test('a text-only draft gets a reproducible approved cover without changing the body',async t=>{
+  const html='<p>这篇是纯文字。</p>',root=await draft(t,html);
+  const a=await stagePublication(root,{title:'一篇纯文字稿'}),b=await stagePublication(root,{title:'一篇纯文字稿'});
+  t.after(()=>Promise.all([rm(a,{recursive:true,force:true}),rm(b,{recursive:true,force:true})]));
+  const article=JSON.parse(await readFile(join(a,'article.json'),'utf8'));
+  assert.equal(article.cover,'images/generated-cover.png');
+  const cover=await readFile(join(a,article.cover));
+  assert.equal(cover.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
+  assert.ok(cover.length<=1024*1024);
+  assert.deepEqual(cover,await readFile(join(b,article.cover)));
+  assert.equal(await readFile(join(a,'final.wx.html'),'utf8'),html);
+});
+
 test('only local images are staged, renamed and rewritten in the html', async t => {
   const html = '<p><img src="shots/a%20b.png"><img alt="x" src=\'shots/c.png\'><img src="https://mmbiz.qpic.cn/x.png"><img src="shots/c.png"></p>';
   assert.deepEqual(localImages(html), ['shots/a%20b.png', 'shots/c.png']);

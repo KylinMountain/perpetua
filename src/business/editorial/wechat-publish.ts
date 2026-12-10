@@ -1,3 +1,4 @@
+import { textOnlyWechatCover } from './wechat-cover.js';
 import { createHash } from 'node:crypto';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -78,7 +79,9 @@ export async function stagePublication(directory: string, article: Pick<PublishA
     }
     html = html.replace(imageSource, (_match, open: string, source: string, close: string) => open + (staged.get(source) ?? source) + close);
     await writeFile(join(staging, 'final.wx.html'), html);
-    await writeFile(join(staging, 'article.json'), JSON.stringify({ title: article.title }));
+    const cover=staged.size ? undefined : 'images/generated-cover.png';
+    if (cover) await writeFile(join(staging,cover),textOnlyWechatCover(article.title));
+    await writeFile(join(staging, 'article.json'), JSON.stringify({ title: article.title,...(cover?{cover}:{}) }));
     if (article.updateMediaId || article.expectedAccountId) await writeFile(join(staging, 'update.json'),
       JSON.stringify({ mediaId: article.updateMediaId, accountId: article.expectedAccountId }));
     await copyFile(publishScript, join(staging, 'wechat_publish.py'));

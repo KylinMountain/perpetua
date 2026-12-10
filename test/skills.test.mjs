@@ -76,7 +76,7 @@ test('skills are scanned over the control API', async t => {
   assert.deepEqual([response.status, (await response.json()).error], [404, 'skills_unavailable']);
 });
 
-test('only writing can pin skill tools over the control API', async t => {
+test('writing and review can pin separate skills over the control API', async t => {
   const directory = await home(t);
   const storage = await Storage.open(':memory:');
   t.after(() => storage.close());
@@ -96,12 +96,15 @@ test('only writing can pin skill tools over the control API', async t => {
   assert.equal(saved.status, 200);
   assert.equal((await saved.json()).roles.find(item => item.role === 'operations.writer').skill, 'tech-essay-writer');
   assert.equal(roster.skill('operations.writer'), 'tech-essay-writer');
-  assert.equal((await post('operations.reviewer', 'archify')).ok, false, 'tool-less review cannot load skills');
+  const reviewer = await post('operations.reviewer', 'archify');
+  assert.equal(reviewer.status,200);
+  assert.equal(pinned('operations.reviewer').skill,'archify');
+  assert.equal(roster.skill('operations.writer'),'tech-essay-writer');
   for (const [role, skill] of [['operations.writer', 'missing'], ['operations.writer', 'no-manifest'], ['operations.writer', 'bare']]) {
     const refused = await post(role, skill);
     assert.deepEqual([refused.status, (await refused.json()).error], [409, 'skill_not_installed'], skill);
   }
-  assert.equal((await post('operations.topics', 'archify')).status, 400, 'only 写稿 takes a skill');
+  assert.equal((await post('operations.topics', 'archify')).status, 400, '选题 does not take a skill');
   assert.equal(roster.skill('operations.writer'), 'tech-essay-writer', 'a refused choice keeps the old one');
 
   assert.match(writerPrompt({ title: '题', angle: '角度', urls: [] }, roster.skill('operations.writer')), /请用 tech-essay-writer skill 写一篇公众号文章/);

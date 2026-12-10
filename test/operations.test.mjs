@@ -1853,7 +1853,9 @@ test('the Owner decides after one review, and a revision he asks for comes back 
   assert.equal(run.operations.overview().publications[0].state,'published');
 });
 
-test('retrying a definitively stopped DSH revision retains the reviewed article, scope and instructions', async t => {
+test('explicit revision retry keeps unchanged and partially edited drafts in the original review scope', async t => {
+  for(const variant of ['unchanged','changed','interrupted finalization']) await t.test(variant,async t=>{
+  const partial=variant!=='unchanged';
   const calls=[];
   const checkpoint={afterSeq:7,promptDigest:'e'.repeat(64)};
   const run=await setupWithOwnerReview(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
@@ -1862,8 +1864,16 @@ test('retrying a definitively stopped DSH revision retains the reviewed article,
       calls.push({directory,prompt,native:turn.sessionId});
       nativeReceipt(agent,turn,'fixture-revision-'+calls.length);
       if(calls.length===2){
+        if(partial)await writeFile(join(directory,'final.md'),'# 已改但未交付');
         turn.onDshTurn(checkpoint);
         throw new Error('DSH Desktop turn did not finish; its outcome needs checking');
+      }
+      if(partial&&calls.length===3){
+        const baseDigest=prompt.match(/"baseDigest":"([a-f0-9]{64})"/)?.[1];
+        assert.ok(baseDigest);
+        assert.match(prompt,/已改但未交付/);
+        assert.match(prompt,/系统会保存你交回的正文/);
+        return JSON.stringify({baseDigest,title:'改过的稿',markdown:'# 改过的稿\n\n'+'有据可查的事实。'.repeat(15)});
       }
       await writeFile(join(directory,'final.md'),calls.length===1?'# 原稿':'# 改过的稿');
       return calls.length===1?'{"title":"原稿"}':'{"title":"改过的稿"}';
@@ -1880,17 +1890,35 @@ test('retrying a definitively stopped DSH revision retains the reviewed article,
   assert.equal(await run.operations.checkUnknownDrafts(),true);
   const blocked=run.operations.draftLifecycle(draftId);
   assert.equal(blocked.job.reason,'writer_ended_without_verified_package');
-  assert.equal(await readFile(join(blocked.draft.directory,'final.md'),'utf8'),'# 原稿');
+  assert.equal(await readFile(join(blocked.draft.directory,'final.md'),'utf8'),partial?'# 已改但未交付':'# 原稿');
   assert.deepEqual(run.operations.retryShownStoppedWrite(draftId,blocked.stoppedWriteUpdatedAt),{ok:true,stage:'write'});
   assert.equal(run.operations.draftLifecycle(draftId).job.revision,2);
   assert.equal(run.operations.retryShownStoppedWrite(draftId,blocked.stoppedWriteUpdatedAt).ok,false);
+  if(variant==='interrupted finalization'){
+    const registry=run.config.workspaces;
+    const save=registry.saveArtifact.bind(registry);
+    let called=false;
+    t.mock.method(registry,'saveArtifact',input=>{
+      if(!called&&input.operationId.includes(':handed-off:file:')){
+        called=true;
+        throw new Error('fixture interrupted after new Markdown was saved');
+      }
+      return save(input);
+    });
+    await run.operations.writeChosenDrafts();
+    assert.equal(run.operations.draftLifecycle(draftId).job.state,'blocked');
+    assert.equal((await run.operations.retryDraftAfterCheck(draftId)).ok,true);
+    assert.equal(run.operations.draftLifecycle(draftId).job.reason,'retained_writer_receipt');
+  }
   await run.operations.writeChosenDrafts();
+  assert.equal(calls.length,3,'recovering a durable receipt cannot invoke the writer again');
   assert.equal(calls[2].directory,calls[0].directory);
   assert.equal(calls[2].native,null);
-  assert.match(calls[2].prompt,/审稿报告：/);
+  assert.match(calls[2].prompt,/审稿(?:报告|意见)：/);
   assert.match(calls[2].prompt,/保留这个老板的修改要求/);
-  assert.equal(await readFile(join(calls[2].directory,'final.md'),'utf8'),'# 改过的稿');
+  assert.match(await readFile(join(calls[2].directory,'final.md'),'utf8'),/^# 改过的稿/);
   assert.equal(run.operations.overview().contentReviews.length,1);
+  });
 });
 
 test('a revision whose turn never landed is not reported as 改完了 after the department checks it stopped', async t => {

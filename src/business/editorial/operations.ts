@@ -11,7 +11,7 @@ import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
 import { acquireDepartmentQuota, departmentCall, DepartmentUnavailable, isDepartmentUnavailable, nextDepartmentDay, type RecordUsage, type CheckQuota } from '../../core/resource-budget.js';
 import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, hasSameEditorialContent, parseReviewReceipt, parseSavedContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
@@ -1457,9 +1457,11 @@ export class Operations {
         if (!draft.directory) return false;
         const base=this.inputBaseline(directiveId,job.revision);
         const currentDirectory=this.projectPath(String(draft.project_id),String(draft.directory));
-        if (!base || this.folderSignature(currentDirectory)!==base) return false;
-        this.db.prepare("UPDATE operations_draft_jobs SET revision=revision+1,state='pending',reason='explicit_revision_retry',retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?")
-          .run(this.now(),this.ownerId,directiveId);
+        const amended=this.folderSignature(currentDirectory)!==base;
+        if (!base || (amended && (initiator!=='owner' || !this.completedArticle(currentDirectory,true) || !this.hasBoundReview(directiveId)))) return false;
+        const reason=amended?'explicit_revision_handoff':'explicit_revision_retry';
+        this.db.prepare("UPDATE operations_draft_jobs SET revision=revision+1,state='pending',reason=?,retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?")
+          .run(reason,this.now(),this.ownerId,directiveId);
         this.db.prepare("UPDATE operations_drafts SET state='failed',detail='pending',finished_at=NULL WHERE owner_id=? AND directive_id=?")
           .run(this.ownerId,directiveId);
         return true;
@@ -2973,7 +2975,7 @@ export class Operations {
         // These retries allocate a new article directory but keep the same ticket and project cwd.
         // A resumed DSH conversation still has the old article path in its history.
         // An already-recorded operation must replay with its original mode even after a status update.
-        const freshWriteRetry = job.reason === 'explicit_write_retry' || job.reason === 'automatic_write_recovery' || job.reason === 'explicit_revision_retry';
+        const freshWriteRetry = job.reason === 'explicit_write_retry' || job.reason === 'automatic_write_recovery' || job.reason === 'explicit_revision_retry' || job.reason === 'explicit_revision_handoff';
         const sessionMode = this.config.workspaces?.sessionModeForOperation(operationId)
           ?? (freshRecovery || freshWriteRetry ? 'new' : 'auto');
         if (freshRecovery && this.holdRecoveryIfManuscriptAppeared(job,recovery.originalDirectory)) return true;
@@ -2985,7 +2987,20 @@ export class Operations {
         const freshPlace = place && (job.revision > 0 || sessionMode === 'new' && /^retry-[a-f0-9-]+$/.test(job.directory.split(sep).at(-1) ?? ''))
           ? '从当前工作目录读取和保存本篇文件，使用相对路径：' + relative(cwd, job.directory) + '\n\n'
           : '';
-        const writerInput = freshPlace ? freshPlace + prompt : prompt + place;
+        // After a stopped revision changed the file but did not hand it off, an explicit retry
+        // can continue those edits and return Markdown without asking DSH to locate or write a path.
+        const handedOff=writer.kind==='dsh'&&job.reason==='explicit_revision_handoff' ? this.completedArticle(job.directory,true) : undefined;
+        if (job.reason==='explicit_revision_handoff' && (!handedOff || !revision?.report || Buffer.byteLength(handedOff)>64*1024))
+          return this.block(job,'没有可继续补交的改稿正文或审稿报告。');
+        const baseDigest=handedOff ? contentDigest(handedOff) : undefined;
+        const writerInput = handedOff ? [
+          '请完成这篇公众号改稿的交付。以给出的当前正文为底稿，保留已经成立的修改。',
+          '核对审稿意见，改正仍有问题的句子；去掉套话和重复总结，保留事实和必要限定。不要上传、发布或排版。系统会保存你交回的正文，不需要写文件。',
+          '老板的话：'+(revision?.ownerNote??topic.angle),
+          '审稿意见：\n'+revision!.report,
+          '当前正文：\n'+handedOff,
+          '最后只回 JSON：'+JSON.stringify({baseDigest,title:'实际文章标题',markdown:'以 # 标题 开头的完整改稿 Markdown'}),
+        ].join('\n\n') : freshPlace ? freshPlace + prompt : prompt + place;
         let launchBaseline: string | undefined;
         const text = await preservedAgentCall({ registry: this.config.workspaces,
           session: { operationId, employeeId: editor.id, scopeKind: 'project', projectId: job.project_id, taskRef,
@@ -3022,11 +3037,37 @@ export class Operations {
           invoke: (turn, record) => (this.config.runWriter ?? runWriter)(writer, job!.directory, writerInput, signal, record,
             { ...turn, ...this.desktopLabels(job!.project_id, (job!.revision ? '改稿：' : '写稿：') + topic.title) }),
         });
-        await preserveDraftFiles(this.config.workspaces, { operationId, projectId: job.project_id, employeeId: editor.id, taskRef }, job.directory, relativePath);
+        const packet=z.strictObject({baseDigest:z.string().regex(/^[a-f0-9]{64}$/),title:z.string().trim().min(1).max(160),
+          markdown:z.string().trim().min(100).max(64*1024)}).safeParse(text===undefined?undefined:jsonObject(text));
+        const evidence=this.config.workspaces;
+        const oldArticle=packet.success && job.revision>0 && earlier?.uses.some(use =>
+          use.operationId===operationId && use.receipt?.outcome==='completed')
+          ? evidence?.artifacts({taskRef}).find(file=>file.operationId===operationId+':file:'+contentDigest('final.md').slice(0,24)) : undefined;
+        const oldBytes=oldArticle ? evidence?.readArtifact(oldArticle.id) : undefined;
+        const replayedHandoff=packet.success && oldBytes?.status==='read' && oldBytes.encoding==='utf8'
+          && packet.data.baseDigest===contentDigest(oldBytes.content)
+          && this.completedArticle(job.directory,true)===packet.data.markdown+'\n'
+          && /^#\s+(.+)$/m.exec(packet.data.markdown)?.[1]?.trim()===packet.data.title;
+        if (!replayedHandoff) await preserveDraftFiles(evidence, { operationId, projectId: job.project_id, employeeId: editor.id, taskRef }, job.directory, relativePath);
         if (text === undefined) throw new ContentSessionBlocked('writer_result_unknown');
         if (!this.draftCurrent(job)) return this.suspend(job);
         if (!this.researchFilesMatch(job.draft_id,job.directory)) return this.block(job,'写稿期间冻结的研究来源发生变化；不进入审稿。');
         signal?.throwIfAborted();
+        if (handedOff) {
+          if (!packet.success || packet.data.baseDigest!==baseDigest || !launchBaseline || this.folderSignature(job.directory)!==launchBaseline
+            || this.completedArticle(job.directory,true)!==handedOff ||
+            /^#\s+(.+)$/m.exec(packet.data.markdown)?.[1]?.trim()!==packet.data.title)
+            return this.block(job,'改稿没有交回与当前版本匹配的完整 Markdown，已保留现稿。','revision_handoff_unverified');
+          const root=realpathSync(job.directory);
+          const temporary=join(root,'.handoff-'+randomUUID());
+          try {
+            writeFileSync(temporary,packet.data.markdown+'\n',{flag:'wx',mode:0o600});
+            renameSync(temporary,join(root,'final.md'));
+          } finally { try { unlinkSync(temporary); } catch { /* already moved or not written */ } }
+        }
+        if (handedOff || replayedHandoff) await preserveDraftFiles(evidence,
+          {operationId:operationId+':handed-off',projectId:job.project_id,employeeId:editor.id,taskRef},
+          job.directory,relativePath+'/handed-off');
         if (!this.completedArticle(job.directory, true)) {
           const finished = this.config.workspaces?.sessionForOperation(operationId)?.uses.find(use => use.operationId === operationId);
           if (writer.kind === 'dsh' && finished?.state === 'finished' && finished.receipt?.outcome === 'completed') {
