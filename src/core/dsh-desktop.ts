@@ -52,12 +52,25 @@ export class DshImageInputRejected extends Error {
   constructor() { super('DSH image input rejected (image_unscreenable)'); this.name = 'DshImageInputRejected'; }
 }
 
+type DshMessageSource = { readonly kind?: string; readonly form?: unknown; readonly summary?: unknown };
+
+// DSH V4 can encode trusted host context as a user-role message. Do not infer host provenance
+// from the text. Require the observed notice shape for in-turn tool and repeat notices.
+const dshHostContextKinds = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context',
+  'ptc-mode', 'compact-checkpoint', 'subagent-settled']);
+
+export function isDshHostContext(source: DshMessageSource | undefined): boolean {
+  return !!source && (dshHostContextKinds.has(source.kind ?? '')
+    || ((source.kind === 'tool-jobs' || source.kind === 'repeat-tool-reminder')
+      && source.form === 'notice' && typeof source.summary === 'string'));
+}
+
 // The desktop returns newest-first event frames; history messages are not trusted as failure statuses.
 type WaitEvent = {
   readonly type?: string;
   readonly kind?: string;
   readonly data?: {
-    readonly message?: { readonly role?: string; readonly content?: readonly { readonly type?: string; readonly text?: unknown }[] };
+    readonly message?: { readonly role?: string; readonly source?: DshMessageSource; readonly content?: readonly { readonly type?: string; readonly text?: unknown }[] };
     readonly reason?: unknown;
     readonly stream?: readonly { readonly chunk?: { readonly reason?: unknown } }[];
   };
@@ -207,11 +220,11 @@ const promptDigest = (text: string) => createHash('sha256').update(text).digest(
 function replyForTurn(records: WaitValue['output']['records'], turn: DshTurnCheckpoint) {
   // Frames are newest first. A user message newer than ours separates its answers from ours.
   const messages = records.map(record => record.event?.data?.message);
-  const own = messages.findIndex(message => message?.role === 'user' && promptDigest(
+  const own = messages.findIndex(message => message?.role === 'user' && !isDshHostContext(message.source) && promptDigest(
     (message.content ?? []).filter(part => part.type === 'text').map(part => part.text).join(''),
   ) === turn.promptDigest);
   if (own < 0) return;
-  const newerUser = messages.slice(0, own).findLastIndex(message => message?.role === 'user');
+  const newerUser = messages.slice(0, own).findLastIndex(message => message?.role === 'user' && !isDshHostContext(message.source));
   const ownRecords = records.slice(newerUser + 1, own);
   // A user message proves admission, not completion. The journal may be truncated even if
   // the whole session is now idle. Never borrow the next user's end or trust a partial reply.

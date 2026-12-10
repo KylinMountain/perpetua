@@ -190,3 +190,15 @@ test('an exact typed RATE_LIMIT terminal is failed, not idle; earlier and unrela
   await f.write([start(),user(),reply(12,3,'如何处理 429'),end(13),start(14,4),user(15,'Later'),end(16,4,limited)]);
   assert.deepEqual(await f.read(),{state:'completed',text:'如何处理 429'});
 });
+
+test('a DSH repeat-tool host notice does not block an exact completed turn', async t => {
+  const f = await fixture(t);
+  const host = user(12, 'The host reports a repeated tool call', 'repeat-tool-reminder');
+  host.data.source = { kind: 'repeat-tool-reminder', form: 'notice', summary: 'One repeat' };
+  await f.write([start(), user(), host, reply(), end()]);
+  assert.deepEqual(await f.read(), { state: 'completed', text: '已完成。' });
+  await f.write([start(), user(), host, user(13, 'A human spoke next'), reply(14), end(15)]);
+  assert.equal(await f.read(), undefined);
+  await f.write([start(), user(), user(12, 'No notice metadata', 'repeat-tool-reminder'), reply(), end()]);
+  assert.equal(await f.read(), undefined);
+});
