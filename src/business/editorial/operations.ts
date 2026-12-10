@@ -246,7 +246,7 @@ function reviewReport(saved: string) {
   return saved;
 }
 
-export function writerPrompt(topic: { title: string; angle: string; urls: string[]; research?: string[] }, skill?: string, revision?: { ownerNote?: string | null; report?: string }, engineering = false) {
+export function writerPrompt(topic: { title: string; angle: string; urls: string[]; research?: string[] }, skill?: string, revision?: { ownerNote?: string | null; report?: string; current?: string }, engineering = false) {
   const research = topic.research ?? [];
   const original = !topic.urls.length && !research.length && !engineering;
   const task = revision
@@ -256,6 +256,8 @@ export function writerPrompt(topic: { title: string; angle: string; urls: string
     revision.ownerNote ? '老板的话：' + revision.ownerNote : '按审稿报告修改；未采纳的意见，在 notes.md 简短说明理由。',
     ...(revision.report ? ['审稿报告：\n' + revision.report] : []),
     ...(skill ? ['沿用已有稿件的写作方式，参考 ' + skill + ' skill。'] : []),
+    '这一轮只改老板点到的地方（没点到具体地方时按审稿报告改），用文件工具直接改 final.md；不整理 sources/、不重拍图片。',
+    ...(revision.current ? ['当前 final.md 全文（就是要改的这篇，不用再去找文件）：\n<<<稿件开始>>>\n' + revision.current + '\n<<<稿件结束>>>'] : []),
     '老板说删的内容就删，不要改成带「没核到」「原帖没给出处」的保留版本；核实情况写进 notes.md，不写进正文。'
       + '审稿报告里的示范改写只是方向：其中有来源里没有的新说法时不要照抄。结尾不要把开头的结论再说一遍。',
   ].join('\n') + '\n';
@@ -270,7 +272,7 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 ` : ''}
 要求：
 - 所有产物交到本篇工作区（sources/、shots/、notes.md、draft.md、final.md）。
-- ${engineering ? '引用其他材料时，保留来源快照；未核实的细节不要补写。' : original ? '这是老板的原创口述或实践稿，按角度写，区分亲身经历、观点和可核查的外部说法。需要引用外部事实时自己查找一手出处；查不到就删掉该说法或标明未核实，不要冒充原始引文。若没有外部引用，不要求虚构来源。实际读到且引用的来源仍保存于 sources/。' : 'sources/ 必须保存实际读到的文本来源快照（.md/.txt/.json/.html），标明原始 URL 和读取时间；链接列表不能代替来源正文。每个信源存一份文字快照（优先 .md），不要再另存同一页的 html、txt；法案全文、论文这类长文件只摘正文用到的段落并注明页码。sources/ 合计控制在 400KB、30 份以内。独立审稿会核对正文与这些快照。'}
+- ${engineering ? '引用其他材料时，保留来源快照；未核实的细节不要补写。' : original ? '这是老板的原创口述或实践稿，按角度写，区分亲身经历、观点和可核查的外部说法。需要引用外部事实时自己查找一手出处；查不到就删掉该说法或标明未核实，不要冒充原始引文。若没有外部引用，不要求虚构来源。实际读到且引用的来源仍保存于 sources/。' : 'sources/ 必须保存实际读到的文本来源快照（.md/.txt/.json/.html），标明原始 URL 和读取时间；链接列表不能代替来源正文。独立审稿会核对正文与这些快照。' + (revision ? '' : '每个信源存一份文字快照（优先 .md），不要再另存同一页的 html、txt；法案全文、论文这类长文件只摘正文用到的段落并注明页码。sources/ 合计控制在 400KB、30 份以内。')}
 - 老板指定篇幅时按其要求写。平常依照写作 skill 取舍材料，复杂选题写到约 3000 字也合适。证据讲完即可收笔。
 - 交稿前通读正文，动手改掉空泛开场、虚空对比、重复总结和端着说话的句子。先说人、事和结果；不靠禁词表，不改文章主线。
 - 交付 final.md，核对正文长度。已有证据图可引用；非必要的示意图只留位置和图注。写稿和改稿都不做排版、HTML 导出或手机预览。
@@ -2966,8 +2968,10 @@ export class Operations {
         const skill = this.config.skillFor?.('operations.writer');
         const previous = job.revision ? this.db.prepare(`SELECT result_json FROM content_reviews WHERE owner_id=? AND draft_id=?
           AND state IN ('passed','rejected') AND result_json IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId, job.draft_id) : undefined;
+        const currentArticle = job.revision ? this.completedArticle(job.directory, true) : undefined;
         const revision = job.revision ? { ownerNote: job.owner_note,
-          report: previous ? reviewReport(String(previous.result_json)) : undefined } : undefined;
+          report: previous ? reviewReport(String(previous.result_json)) : undefined,
+          ...(currentArticle && Buffer.byteLength(currentArticle) <= 64 * 1024 ? { current: currentArticle.trimEnd() } : {}) } : undefined;
         let prompt = writerPrompt(topic, skill, revision, Boolean(editorial)) + '\n\n适用的编辑说明：' + JSON.stringify({
           name: editor.name, instructions: editor.instructions, memories: editor.memories,
         });
