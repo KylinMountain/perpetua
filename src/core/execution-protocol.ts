@@ -168,6 +168,23 @@ export function recordExecution(db:DatabaseSync,owner:string,op:string,event:Exe
     return {status:'recorded' as const,state,mayAdopt:state==='completed'&&!fenced};
   });
 }
+/** Identity/admission and native activity are distinct. Persist a matching adapter's
+ * actual activity without turning an unknown/revoked attempt back into running. */
+export function confirmExecutionActivity(db:DatabaseSync,owner:string,op:string,sessionRef:string,now:number) {
+  return tx(db,()=>{
+    const attempt=executionAttempt(db,owner,op);
+    if (!attempt || attempt.revoked_at!==null || !['launch_committed','running'].includes(attempt.state)) return false;
+    const current=route(db,owner,attempt.domain,attempt.task_id);
+    if (!current || current.epoch!==attempt.route_epoch || current.lane!==attempt.lane || current.phase!=='open') return false;
+    const ref='native-activity:'+sessionRef;
+    const result=recordExecution(db,owner,op,{kind:'running',evidenceRef:ref,now});
+    return result.status!=='blocked';
+  });
+}
+/** This marker remains separate from generic execution evidence and survives terminal settlement. */
+export const confirmedNativeActivitySql=(owner:string,operation:string)=>`(SELECT min(ev.recorded_at) FROM execution_evidence ev
+  WHERE ev.owner_id=${owner} AND ev.operation_id=${operation} AND ev.kind='running' AND ev.ref GLOB 'native-activity:*')`;
+
 export function revokeExecution(db:DatabaseSync,owner:string,op:string,now:number) {
   return tx(db,()=>Number(db.prepare('UPDATE execution_attempts SET revoked_at=?,updated_at=? WHERE owner_id=? AND operation_id=? AND revoked_at IS NULL AND '+activeSql)
     .run(now,now,owner,op).changes)>0);

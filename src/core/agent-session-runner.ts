@@ -1,3 +1,5 @@
+import { claudeTextArgs } from './claude-text.js';
+import { claudeReviewKey, claudeReviewPaidUnavailable, isolatedClaudeReviewEnvironment } from './claude-review-auth.js';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
@@ -68,11 +70,17 @@ export function nativeSessionCapabilities(nativeSessionId:string|null, desktopGr
     reason:nativeSessionId ? 'native_history_managed_by_backend' : 'native_session_id_not_reported' };
 }
 
+export const independentReviewUnsupported = '选定的审稿工具不能保证只收到冻结的正文和来源。本次没有调用模型、没有改稿或上传。当前仅支持明确选择的 Claude Code，且须单独授权并配置付费 API；不是用订阅登录。';
+
 /** Modes preserve the existing tool restrictions; persistence does not grant more tools. */
 export function agentSessionArguments(kind:'claude'|'codex',mode:AgentSessionMode,sessionId:string|null):string[] {
   if (mode==='secretary-readonly') throw new Error('Secretary read-only continuation only supports the selected DSH runtime');
   if (sessionId && !validId(sessionId)) throw new Error('Invalid native session ID');
-  if (mode==='review' && sessionId) throw new Error('Independent review cannot resume an author or previous review session');
+  if (mode==='review') {
+    if (sessionId) throw new Error('Independent review cannot resume an author or previous review session');
+    if (kind!=='claude') throw new Error(independentReviewUnsupported);
+    return [...claudeTextArgs,'--disallowed-tools','*','--disable-slash-commands'];
+  }
   const resume=sessionId ? ['--resume',sessionId] : [];
   if (kind==='claude') {
     const prefix=['-p','--output-format','json'];
@@ -84,21 +92,17 @@ export function agentSessionArguments(kind:'claude'|'codex',mode:AgentSessionMod
     if (mode==='secretary') return [...constrained,'--permission-mode','dontAsk','--setting-sources','','--disable-slash-commands',
       '--tools','Read,Glob,Grep,Edit,Write,Bash','--allowedTools','Read,Glob,Grep,Edit(./memory.md),Write(./memory.md),Bash(./perpetua:*)',
       '--max-turns','40',...resume];
-    // A review now reads the frozen material from absolute paths, so Claude needs the read-only file tools and
-    // enough turns to open the draft and its sources. No write, shell or network tools are exposed.
-    if (mode==='review') return [...constrained,'--setting-sources','','--disable-slash-commands','--tools','Read,Glob,Grep',
-      '--allowedTools','Read,Glob,Grep','--permission-mode','dontAsk','--max-turns','20'];
     return [...constrained,'--no-chrome','--tools','WebSearch,WebFetch','--allowedTools','WebSearch,WebFetch',
       '--permission-mode','dontAsk','--max-turns','20',...resume];
   }
   const prefix=['--ask-for-approval','never','exec'];
-  const isolation=mode==='review' || mode==='secretary'
+  const isolation=mode==='secretary'
     ? ['--ignore-user-config','--disable','plugins','--disable','remote_plugin','--disable','hooks'] : [];
   const write=mode==='writer' || mode==='engineering' || mode==='secretary';
   const config=['--skip-git-repo-check','-c',`sandbox_mode="${write?'workspace-write':'read-only'}"`,
     ...(mode==='writer' ? ['-c','sandbox_workspace_write.network_access=true'] : []),
     ...(mode==='secretary' ? ['-c','sandbox_workspace_write.network_access=false'] : []),
-    ...(mode==='review' || mode==='secretary' ? ['-c','web_search="disabled"'] : [])];
+    ...(mode==='secretary' ? ['-c','web_search="disabled"'] : [])];
   return [...prefix,...isolation,...config,...(sessionId ? ['resume',sessionId] : []),'--json','-'];
 }
 
@@ -130,10 +134,17 @@ export function parseAgentSession(kind:AgentKind,stdout:string) {
 export async function runAgentSession(request:AgentSessionRequest):Promise<AgentSessionReply|undefined> {
   const {agent,mode,prompt,signal,record,turn}=request;
   signal?.throwIfAborted();
-  const cwd=await realpath(turn?.cwd ?? request.cwd);
   const requested=turn?.sessionId ?? null;
   if (requested && !validId(requested)) throw new Error('Invalid native session ID');
-  if (mode==='review' && requested) throw new Error('Independent review requires a fresh session');
+  let reviewApiKey:string|undefined;
+  if (mode==='review') {
+    if (requested || request.images?.length || turn?.nativeDshWorktree)
+      throw new Error('Independent review requires a fresh text-only session');
+    if (agent.kind!=='claude') throw markProcessExited(new Error(independentReviewUnsupported));
+    reviewApiKey=claudeReviewKey();
+    if (!reviewApiKey) throw markProcessExited(new Error(claudeReviewPaidUnavailable));
+  }
+  const cwd=await realpath(turn?.cwd ?? request.cwd);
   if (mode==='secretary-readonly' && (agent.kind!=='dsh' || requested || turn?.nativeDshWorktree))
     throw new Error('Secretary read-only continuation requires a fresh DSH session');
   const timeout=request.timeoutMs ?? (mode==='engineering' || mode==='writer' ? 60*60_000 : 10*60_000);
@@ -141,18 +152,16 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
   let reportedReceipt:string|undefined;
   const report=(nativeSessionId:string|null,nativeWorkspaceId:string|null=null,desktopGrouped=false) => {
     receipt={backend:agent.kind,cwd,nativeSessionId,nativeWorkspaceId,
-      capabilities:nativeSessionCapabilities(nativeSessionId,desktopGrouped)};
+      capabilities:mode==='review' ? { persistent:false,resumable:false,historyReadable:false,openable:false,desktopGrouped:false,
+        reason:'isolated_review_audit_in_perpetua' } : nativeSessionCapabilities(nativeSessionId,desktopGrouped)};
     const key=JSON.stringify(receipt);
     if (reportedReceipt===key) return;
     turn?.onNative?.(receipt);
     reportedReceipt=key;
   };
 
-  // A running DSH desktop app executes the turn itself: it already has the Owner's disk access and owns the
-  // session locks, so a headless CLI beside it can neither enter external volumes nor resume a session the app
-  // holds. An independent review runs there too, so the Owner can watch it: it always gets a new session (a review
-  // never resumes one). The app cannot be held to read-only, so the caller checks that the review changed nothing in
-  // the project folder.
+  // Desktop has the owner's disk access. It must never receive an independent
+  // editorial review merely because it is running; read-only writes are not a read scope.
   if (agent.kind==='dsh' && mode!=='secretary-readonly' && turn?.allowDesktop!==false) {
     const managed=turn?.nativeDshWorktree;
     const desktop=managed?.desktop ?? await (request.connectDesktop ?? (()=>connectDshDesktop({totalMs:timeout})))().catch(()=>undefined);
@@ -244,6 +253,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
   }
 
   let scratch:string|undefined;
+  let execCwd=cwd;
   let codexGrouping: Promise<void> | undefined;
   try {
     let args:string[];
@@ -254,16 +264,23 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       if (profile === undefined || (mode==='secretary-readonly' && turn?.dshReplyProfileDigest &&
         turn.dshReplyProfileDigest!==createHash('sha256').update(profile).digest('hex'))) throw markProcessExited(new Error('DSH 当前桌面模型或账户无法原样用于只读回复；没有调用别的模型'));
       await writeFile(patch,profile+(mode==='secretary-readonly' ? secretaryReadOnlyDshPatch : ''),{mode:0o600});
-      // An independent review runs in the project folder beside the draft, so it may read but never write.
       args=dshHeadlessArgs(patch,requested ?? undefined,mode==='review' || mode==='secretary-readonly' ? 'read-only' : 'workspace-write');
-    } else args=agentSessionArguments(agent.kind,mode,requested);
+    } else {
+      args=agentSessionArguments(agent.kind,mode,requested);
+      if (mode==='review') {
+        // Tool removal is the capability boundary. A clean directory also avoids
+        // loading author project context even if a CLI starts looking for it.
+        scratch=await mkdtemp(join(tmpdir(),'perpetua-review-'));
+        execCwd=scratch;
+      }
+    }
     signal?.throwIfAborted();
     const stdout=await new Promise<string>((resolve,reject)=>{
       let pending='',callbackError:unknown,reported:string|null=null;
       let closed=false, settle: (()=>void)|undefined, closeTimer: ReturnType<typeof setTimeout>|undefined;
       const notify=(data:string) => {
         const parsed=parseAgentSession(agent.kind,data);
-        if (parsed.nativeSessionId && parsed.nativeSessionId!==reported) {
+        if (mode!=='review' && parsed.nativeSessionId && parsed.nativeSessionId!==reported) {
           report(parsed.nativeSessionId,parsed.nativeWorkspaceId,false);
           reported=parsed.nativeSessionId;
           const projectDirectory = turn?.projectDirectory;
@@ -273,14 +290,19 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
         }
       };
       const outputLimit=request.maxOutputBytes ?? defaultOutputBytes;
-      const child=execFile(agent.bin,args,{cwd,encoding:'utf8',signal,timeout,maxBuffer:outputLimit},(error,output)=>{
+      const env=reviewApiKey?isolatedClaudeReviewEnvironment(execCwd,reviewApiKey):undefined;
+      const child=execFile(agent.bin,args,{cwd:execCwd,...(env?{env}:{}),encoding:'utf8',signal,timeout,maxBuffer:outputLimit},(error,rawOutput)=>{
+        const output=reviewApiKey?rawOutput.replaceAll(reviewApiKey,'[redacted-review-key]'):rawOutput;
         try { record?.(output);notify(output); } catch (e) { callbackError ??=e; }
         // Node can call back on AbortSignal/execFile errors before the child's close event. A request
         // to kill the process isn't exit evidence. Allow a bounded grace period to confirm its actual close.
         settle=()=>{
           if (closeTimer) clearTimeout(closeTimer);
           const failure=callbackError ?? (error && (agentOutputLimitError(error,outputLimit,cwd) ?? error));
-          if (failure) reject(closed ? markProcessExited(failure) : failure);
+          // Supervised reviewer errors can include stderr. Do not retain the key in a failure receipt.
+          const safeFailure=reviewApiKey&&failure instanceof Error&&failure.message.includes(reviewApiKey)
+            ? new Error(failure.message.replaceAll(reviewApiKey,'[redacted-review-key]')) : failure;
+          if (safeFailure) reject(closed ? markProcessExited(safeFailure) : safeFailure);
           else if (closed) resolve(output);
           else reject(new Error('Agent close not confirmed.'));
         };
@@ -304,8 +326,16 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
     if (mode==='secretary-readonly' && frames(stdout).some(frame=>
       ['tool_call','tool_result','tool_use','tool-call','tool-result'].includes(String(frame.type))))
       throw markProcessExited(new Error('DSH 只读回复出现了意外工具事件，没有采用这条答复'));
+    if (mode==='review') {
+      let frame:{ type?:unknown;subtype?:unknown;num_turns?:unknown;permission_denials?:unknown };
+      try { frame=JSON.parse(stdout); }
+      catch(error) { throw markProcessExited(error); }
+      if (frame?.type!=='result' || frame.subtype!=='success' || frame.num_turns!==1 ||
+        !Array.isArray(frame.permission_denials) || frame.permission_denials.length!==0)
+        throw markProcessExited(new Error('审稿没有返回无工具单轮回执，未采纳报告。'));
+    }
     const parsed=parseAgentSession(agent.kind,stdout);
-    const sid=parsed.nativeSessionId ?? requested;
+    const sid=mode==='review' ? null : parsed.nativeSessionId ?? requested;
     report(sid,parsed.nativeWorkspaceId,false);
     if (parsed.text===undefined) return;
     return {text:parsed.text,sessionId:sid,receipt};

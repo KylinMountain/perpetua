@@ -1385,6 +1385,16 @@ function secretaryChat() {
       return items;
     }
     items.push([message.answeredAt ?? message.createdAt + 1, replyOf(message)]);
+    if (message.delegationResult) {
+      const result = node('section', undefined, 'reply secretary-reply');
+      for (const line of message.delegationResult.text.split('\n')) {
+        const paragraph = node('p');
+        ticketLinks(paragraph, line);
+        result.append(paragraph);
+      }
+      addTicketStatusActions(result);
+      items.push([message.delegationResult.createdAt, result]);
+    }
     return items;
   });
 }
@@ -1403,6 +1413,17 @@ function replyOf(message) {
     message.state === 'failed' || message.state === 'needs_reconciliation' || notes ? 'muted' : undefined);
   addTicketStatusActions(content);
   reply.append(content);
+  if (message.delegationProgress?.length) {
+    const progress=node('section');
+    progress.append(node('p', '办单进展（不等于开工）', 'muted'));
+    for (const line of message.delegationProgress) {
+      const paragraph=node('p');
+      ticketLinks(paragraph,line);
+      progress.append(paragraph);
+    }
+    addTicketStatusActions(progress);
+    reply.append(progress);
+  }
   // What she handed on is drawn as a relay to the person doing it; anything else stays a plain note. Nothing here waits for a click.
   reply.append(...relays(message));
   for (const action of message.actions.filter(item => !relayOf(item))) {
@@ -1614,7 +1635,7 @@ function workNow() {
     // Lab research runs as an exploration attempt, not a team job: its researcher is at work while the research is in
     // progress or queued; research whose outcome is unknown and not running is stuck, not work.
     const research = job || draft || article ? undefined : ideas.find(idea => idea.employeeId === person.id
-      && (idea.status === 'in_progress' || ['queued', 'claimed'].includes(idea.attemptState)));
+      && (idea.status === 'in_progress' || ['queued', 'claimed', 'launch_committed'].includes(idea.attemptState)));
     const doing = job ? headline(job.goal, 14) + (job.runtime ? ' · ' + agents[job.runtime] : '') : draft ? '写稿' + (draft.runtime ? ' · ' + agents[draft.runtime] : '')
       : article ? (article.stage === 'write' ? '写稿' : '审稿') + (article.actualRuntime ? ' · ' + agents[article.actualRuntime] : '')
       : research ? (research.status === 'in_progress' ? '研究 · ' : '排队研究 · ') + headline(research.text, 12) : '空闲';
@@ -2199,8 +2220,9 @@ function renderSecretaryRecovery() {
 }
 
 let chatPoll;
+const isSecretaryPending = message => message.state === 'thinking' || message.delegationPending === true;
 function pollSecretary(delay = 2000) {
-  if (chatPoll || !(snapshot.secretaryChat?.messages ?? []).some(message => message.state === 'thinking')) return;
+  if (chatPoll || !(snapshot.secretaryChat?.messages ?? []).some(isSecretaryPending)) return;
   const session = generation;
   chatPoll = setTimeout(async () => {
     chatPoll = undefined;
@@ -2210,7 +2232,7 @@ function pollSecretary(delay = 2000) {
       snapshot.secretaryChat = result;
       secretaryReadUnavailable = false;
       // A finished turn may have changed projects, ideas, work or memory through the secretary's tools.
-      if (result.messages.some(message => message.state === 'thinking')) render();
+      if (result.messages.some(isSecretaryPending)) render();
       else await refresh();
     } catch {
       if (session !== generation) return;
@@ -2737,6 +2759,20 @@ function renderTicket(key) {
   line('PR', detail.pullRequests?.length ? pullLinks(detail.pullRequests) : '');
   const tool = detail.lastAttempt?.agent;
   line('工具', tool ? agents[tool] || tool : '');
+  if (detail.receiptCheck) {
+    const check=detail.receiptCheck;
+    line('原回执', check.nextCheckAt ? '下次自动核对：'+date(check.nextCheckAt) : '自动核对已停止，结果仍待确认');
+    const recheck=button('核对原回执',async()=>{
+      recheck.disabled=true;
+      try {
+        await post('/v1/engineering/recheck-receipt',{reportId:detail.reportId,attempt:detail.attempt});
+        ticketDetails.delete(key);
+        render();
+      } catch (error) { notice(String(error.message||error),true); }
+      finally { recheck.disabled=false; }
+    });
+    facts.append(recheck);
+  }
   if (detail.pendingNoteTexts?.length) line('等这一轮交回', detail.pendingNoteTexts.join('；'));
   if (facts.childNodes.length) items.push(facts);
   const report = deliveryReport(detail);
@@ -3138,6 +3174,8 @@ function renderOperations(channel) {
   const workRows = (operations?.jobs ?? []).filter(item => item.state !== 'complete' && !cancelled.has(item.draftId)).map(item => {
     const exitPending = draftExitPending(item);
     const finalizing = item.reason === 'review_finalization';
+    const nativeWait=item.state==='running' && (item.nativePhase==='launch_committed' ? '已登记启动，等执行器确认'
+      : item.nativePhase==='unknown' ? '执行情况不明，待核对原尝试' : null);
     const reason = exitPending ? '正在核对当前执行是否已停止' : finalizing ? '审稿结论已保留'
       : item.reason === 'project_suspended' ? '等待项目恢复推进' : item.reason;
     // The title opens the article page, which holds the text, the review and the records; the row says only where it is.
@@ -3145,7 +3183,7 @@ function renderOperations(channel) {
     const title = node('a', item.title || projectName(item.projectId), 'ops-work-title');
     title.href = '#/article/' + encodeURIComponent(item.draftId);
     row.append(title, node('p', (item.stage === 'review' ? '审稿' : '写稿') + ' · '
-      + (exitPending ? '取消中' : finalizing ? '等待完成审稿后续处理' : jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
+      + (exitPending ? '取消中' : finalizing ? '等待完成审稿后续处理' : nativeWait || jobStates[item.state] || item.state) + (item.revision ? ' · 修订 ' + item.revision : '')
       + (item.retryAt ? ' · 下次 ' + date(item.retryAt) : ''), 'muted'));
     if (reason) row.append(node('p', humanize(reason), 'ops-work-reason'));
     const assigned = item.stage === 'review' ? item.reviewerEmployeeId : item.leadEmployeeId;

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -16,7 +16,9 @@ let prompt = '';
 for await (const chunk of process.stdin.setEncoding('utf8')) prompt += chunk;
 const qa = process.env.QA_WORK_V2_ROOT;
 const trace = event => appendFile(join(qa, 'trace'), event + '\n');
-const reply = result => console.log(JSON.stringify({ is_error: false, result, session_id: randomUUID() }));
+const resume = args.indexOf('--resume');
+const sessionId = resume >= 0 ? args[resume + 1] : randomUUID();
+const reply = result => console.log(JSON.stringify({ is_error: false, type: 'result', subtype: 'success', num_turns: 1, permission_denials: [], result, session_id: sessionId }));
 
 async function waitForGate(name) {
   const deadline = Date.now() + 20_000;
@@ -31,11 +33,28 @@ async function waitForGate(name) {
 }
 
 if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '40') {
-  if (prompt.includes('[老板说] 把这次亲身经验整理成一篇文章')) {
+  const competingEditorial = /\[老板说\] 记录实际体验 (QA-[ABC])/.exec(prompt)?.[1];
+  if (competingEditorial) {
+    const project=competingEditorial==='QA-B'?'qa-editorial-b':'qa-editorial-a';
+    await promisify(execFile)('./perpetua',['collect','--write','--note','隔离素材 '+competingEditorial,
+      '--title',competingEditorial,'--project',project],{timeout:4000});
+    reply('已登记：'+competingEditorial);
+  } else if (prompt.includes('[老板说] 把这次亲身经验整理成一篇文章')) {
     await trace('secretary:write-request');
     await promisify(execFile)('./perpetua', ['collect', '--write', '--note', '这是一次本地体验，不作为外部事实。',
       '--title', 'Pika QA 内容稿', '--project', 'qa-work-v2-ops'], { timeout: 4000 });
     reply('已登记这篇稿。');
+  } else if (prompt.includes('[老板说] 把实验室这份报告写成公众号')) {
+    const ticket = /\[老板说\] 把实验室这份报告写成公众号：([A-Z]+-\d+)/.exec(prompt)?.[1];
+    if (!ticket) throw new Error('Scripted owner message lacks research ticket');
+    // Record the request before dispatch. The worker can finish before the CLI returns.
+    await trace('secretary:handoff-request');
+    const { stdout } = await promisify(execFile)('./perpetua', ['collect', '--write', '--research', ticket,
+      '--title', 'Pika QA 研究转公众号', '--project', 'qa-work-v2-ops'], { timeout: 4000 }).catch(error => {
+        if (typeof error.stdout !== 'string' || !error.stdout.trim()) throw error;
+        return {stdout:error.stdout};
+      });
+    reply(stdout.trim());
   } else if (prompt.includes('[老板说] 帮我分别跟进这两件研发事')) {
     const spec = { commands: [
       { args: ['open', 'qa-command-a', '--goal', 'Pika QA ALPHA — generate first marker', '--new', 'claude', '--main'],
@@ -64,21 +83,45 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
   reply('产物已写入 qa-result.txt，请验收。\nSTATUS: IN_REVIEW');
 } else if (args.includes('Skill,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash,mcp__chrome-devtools')) {
   const directory = /（绝对路径 ([^\n]+)）。下文/.exec(prompt)?.[1] ?? process.cwd();
+  const part=/隔离素材 (QA-[ABC])/.exec(prompt)?.[1];
   await mkdir(directory, { recursive: true });
-  await writeFile(join(directory, 'final.md'), '# Pika QA 内容稿\n\n这里是在本地验证工作流，没有验证线上账号。\n');
+  const research = /实验室研究工单：([A-Z]+-\d+)/.exec(prompt)?.[1];
+  const title = research ? 'Pika QA 研究转公众号' : part ?? 'Pika QA 内容稿';
+  if (research) {
+    const record = JSON.parse(await readFile(join(directory, 'sources', 'lab-' + research + '.json'),'utf8'));
+    if (!record.digest || !record.body.summary.includes('Pika QA 研究结论')) throw new Error('Draft lacks exact frozen report');
+    await writeFile(join(directory, 'sources', 'web-evidence.html'),
+      '<h1>保留的网页证据</h1><img src="https://example.invalid/QA_HTML_SOURCE_IMAGE"><script>QA_SOURCE_SCRIPT</script>');
+    await writeFile(join(directory, 'sources', 'final.wx.html'), '<p>QA_MISPLACED_LAYOUT</p>');
+  }
+  await writeFile(join(directory, 'final.md'), '# ' + title + '\n\n这里是在本地验证工作流，没有验证线上账号。\n'
+    + '![图示](https://example.invalid/QA_SUPPLIED_IMAGE_URL)\n<img src="data:image/png;base64,QA_SUPPLIED_IMAGE_DATA" />\n');
   await writeFile(join(directory, 'final.wx.html'),
-    '<h1>Pika QA 内容稿</h1><img src="data:image/png;base64,PikaQA_TRUNCATED_LAYOUT_MARKER">');
-  await trace('write:completed');
-  reply(JSON.stringify({ title: 'Pika QA 内容稿' }));
-} else if (args.includes('Read,Glob,Grep')) {
+    '<h1>' + title + '</h1><img src="data:image/png;base64,PikaQA_TRUNCATED_LAYOUT_MARKER">');
+  await trace(part?'write:'+part+':completed':'write:completed');
+  reply(JSON.stringify({ title }));
+} else if (args.includes('--tools') && args[args.indexOf('--tools') + 1] === '') {
   if (!prompt.includes('final.md') || prompt.includes('final.wx.html') || prompt.includes('PikaQA_TRUNCATED_LAYOUT_MARKER')) {
     throw new Error('Reviewer did not receive Markdown-only materials');
   }
   const frozen = JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
-  await trace('review:completed');
+  for (const flag of ['--bare','--restricted','--strict-mcp-config','--no-session-persistence','--disable-slash-commands']) {
+    if (!args.includes(flag)) throw new Error('Missing unprivileged review flag ' + flag);
+  }
+  if (args[args.indexOf('--disallowed-tools') + 1] !== '*' || args.includes('--resume') || args.includes('--allowedTools') ||
+      (await readdir(process.cwd())).length !== 0 || !frozen.markdown.text.includes('没有验证线上账号') ||
+      frozen.markdown.absolutePath || frozen.sources.some(source => source.absolutePath) ||
+      /QA_(?:SUPPLIED_IMAGE_URL|SUPPLIED_IMAGE_DATA|SOURCE_SCRIPT|HTML_SOURCE_IMAGE|MISPLACED_LAYOUT)/.test(prompt))
+    throw new Error('Review process got a project workspace, a tool, or non-editorial input');
+  if (frozen.title === 'Pika QA 研究转公众号' && (!frozen.sources.some(source => source.text.includes('Pika QA 研究结论')) ||
+    !frozen.sources.some(source => source.text === '保留的网页证据'))) throw new Error('Exact handoff/text source missing');
+  const part=/QA-[ABC]/.exec(String(frozen.title))?.[0];
+  if (part) await trace('review:'+part+':start');
+  if (part==='QA-A') await waitForGate('review-QA-A');
+  await trace(part?'review:'+part+':completed':'review:completed');
   reply(JSON.stringify({ version: 1, reviewId: frozen.reviewId, packageDigest: frozen.packageDigest, status: 'completed',
     report: '本轮只审阅 Markdown 和已冻结材料。文章把孤立测试与线上验证明确分开，没有引入不实说法。可由负责人决定是否采用。' }));
-} else if (args.includes('--no-chrome')) {
+} else if (args.includes('--no-chrome') && !args.includes('--bare')) {
   if (!prompt.includes('Pika QA 本地研究')) throw new Error('Unexpected research fixture prompt');
   await trace('research:completed');
   reply(JSON.stringify({

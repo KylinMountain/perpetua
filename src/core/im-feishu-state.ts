@@ -19,6 +19,8 @@ export class FeishuState {
       ) STRICT;
       CREATE INDEX IF NOT EXISTS im_feishu_inbound_due
         ON im_feishu_inbound(owner_id,binding,state,next_attempt_at);
+      CREATE INDEX IF NOT EXISTS im_feishu_inbound_provider
+        ON im_feishu_inbound(owner_id,binding,json_extract(attachments,'$.eventId'));
       CREATE TABLE IF NOT EXISTS im_feishu_inbound_images (
         owner_id TEXT NOT NULL, binding TEXT NOT NULL, event_id TEXT NOT NULL, position INTEGER NOT NULL,
         mime TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY(owner_id,binding,event_id,position)
@@ -31,9 +33,24 @@ export class FeishuState {
     `);
   }
 
-  private transaction(fn: () => void) {
+  private transaction<T>(fn: () => T):T {
     this.db.exec('BEGIN IMMEDIATE');
-    try { fn(); this.db.exec('COMMIT'); } catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error; }
+    try { const value=fn();this.db.exec('COMMIT');return value; }
+    catch (error) { if (this.db.isTransaction) this.db.exec('ROLLBACK'); throw error; }
+  }
+
+  /** Feishu om_* identifies the provider message, even if the adapter later
+   * learns a different root. Keep original authorized address and payload.
+   * Older app versions used a thread-derived staging key; find that original
+   * row before trying the new stable event key. Never reinterpret conflicts. */
+  recordProviderInbound(scope:Scope,providerEvent:string,eventKey:string,text:string,metadata:string,now:number) {
+    return this.transaction(()=>{
+      const old=this.db.prepare(`SELECT event_id AS eventId,text,attachments,state,attempts,next_attempt_at AS nextAttemptAt
+        FROM im_feishu_inbound WHERE owner_id=? AND binding=? AND json_extract(attachments,'$.eventId')=?
+        ORDER BY state='dispatched' DESC,rowid LIMIT 2`).all(scope.ownerId,scope.binding,providerEvent) as unknown as InboundRow[];
+      if (old.length) return old.length===1 && old[0]!.text===text && old[0]!.attachments===metadata ? old[0] : undefined;
+      return this.recordInbound(scope,eventKey,text,metadata,now);
+    });
   }
 
   recordInbound(scope: Scope, eventId: string, text: string, attachments: string | null, now: number): InboundRow | undefined {
@@ -50,9 +67,13 @@ export class FeishuState {
   }
 
   due(scope: Scope, now: number): InboundRow | undefined {
-    return this.db.prepare(`SELECT event_id AS eventId,text,attachments,state,attempts,next_attempt_at AS nextAttemptAt FROM im_feishu_inbound
-      WHERE owner_id=? AND binding=? AND state IN ('waiting','ready') AND next_attempt_at<=?
-      ORDER BY updated_at,event_id LIMIT 1`).get(scope.ownerId, scope.binding, now) as InboundRow | undefined;
+    return this.db.prepare(`SELECT i.event_id AS eventId,i.text,i.attachments,i.state,i.attempts,i.next_attempt_at AS nextAttemptAt
+      FROM im_feishu_inbound i WHERE i.owner_id=? AND i.binding=? AND i.state IN ('waiting','ready') AND i.next_attempt_at<=?
+      AND (coalesce(json_extract(i.attachments,'$.eventId'),'') NOT GLOB 'om_*' OR NOT EXISTS (
+        SELECT 1 FROM im_feishu_inbound original WHERE original.owner_id=i.owner_id AND original.binding=i.binding
+        AND json_extract(original.attachments,'$.eventId')=json_extract(i.attachments,'$.eventId')
+        AND (original.state='dispatched' OR original.rowid<i.rowid)))
+      ORDER BY i.updated_at,i.event_id LIMIT 1`).get(scope.ownerId,scope.binding,now) as InboundRow|undefined;
   }
 
   defer(scope: Scope, eventId: string, now: number, delay: number | undefined) {

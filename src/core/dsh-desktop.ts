@@ -66,18 +66,21 @@ export function isDshHostContext(source: DshMessageSource | undefined): boolean 
 }
 
 // The desktop returns newest-first event frames; history messages are not trusted as failure statuses.
+type WaitMessage={readonly role?:string;readonly source?:DshMessageSource;readonly content?:readonly {readonly type?:string;readonly text?:unknown}[]};
 type WaitEvent = {
+  readonly seq?:number;
   readonly type?: string;
   readonly kind?: string;
-  readonly data?: {
-    readonly message?: { readonly role?: string; readonly source?: DshMessageSource; readonly content?: readonly { readonly type?: string; readonly text?: unknown }[] };
+  readonly data?: WaitMessage & {
+    readonly turn?:number;
+    readonly message?: WaitMessage;
     readonly reason?: unknown;
     readonly stream?: readonly { readonly chunk?: { readonly reason?: unknown } }[];
   };
 };
 type WaitValue = {
   readonly reason: 'idle' | 'input-required' | 'timeout';
-  readonly output: { readonly records: readonly { readonly event?: WaitEvent }[] };
+  readonly output: { readonly records: readonly { readonly seq?:number;readonly event?: WaitEvent }[] };
 };
 
 export type DshDesktop = {
@@ -102,8 +105,6 @@ export type DshDesktop = {
   rename?(target: { workspaceId: string } | { sessionId: string }, title: string): Promise<void>;
   // The session's latest assistant reply, when it has one that can be shown.
   lastReply?(sessionId: string): Promise<string | undefined>;
-  // Stop the session's active turn, keeping its queued input.
-  cancel?(sessionId: string): Promise<void>;
 };
 
 // Every LISTEN socket whose owning process command mentions DeepSeek; the desktop app's API port is among them.
@@ -142,8 +143,10 @@ function cookie(authority: string, secret: Buffer): string {
 }
 
 // One unary `/api/<endpoint>` call. Methods with a single `request` argument pass it; no-arg methods pass `{}`.
-/** DSH answered and refused the request, as opposed to a request whose fate is not known. */
-class DshRejection extends Error {}
+/** A correlated RPC error. It proves a terminal submit only for known validation failures. */
+class DshRejection extends Error {
+  constructor(endpoint:string,message:string,readonly code?:string) { super(`dsh ${endpoint}: ${message}`); }
+}
 
 /** Older desktops explicitly refuse a workspace and cwd together before creating a session. */
 export function unsupportedDshWorktreeGrouping(error: unknown): boolean {
@@ -162,18 +165,31 @@ const refusedTurnEnded = (error: unknown) => {
 
 async function unary(port: number, secret: Buffer, endpoint: string, args: object, signal?: AbortSignal): Promise<unknown> {
   const authority = `127.0.0.1:${port}`;
+  const rpcId=randomUUID();
   const response = await fetch(`http://${authority}/api/${endpoint}`, {
     method: 'POST', signal,
     headers: { cookie: cookie(authority, secret), 'content-type': 'application/json', host: authority },
-    body: JSON.stringify({ type: 'client-request', rpcId: randomUUID(), method: endpoint,
-      payload: { args } }),
+    body: JSON.stringify({ type: 'client-request', rpcId, method: endpoint, payload: { args } }),
   });
-  const envelope = await response.json() as { result?: { ok?: boolean; value?: unknown; error?: { message?: string } } };
-  if (envelope.result?.ok !== true) throw new DshRejection(`dsh ${endpoint}: ${envelope.result?.error?.message ?? response.status}`);
+  // A transport/proxy error cannot prove that a write was never accepted. Reject the
+  // response before trusting any application outcome, even if its body resembles a refusal.
+  if (!response.ok) {
+    await response.body?.cancel().catch(()=>{});
+    throw new Error(`dsh ${endpoint}: HTTP ${response.status}; RPC outcome unconfirmed`);
+  }
+  const envelope = await response.json() as { type?:unknown;rpcId?:unknown;
+    result?: { ok?: boolean; value?: unknown; error?: { code?:unknown; message?:unknown } } } | null;
+  if (envelope?.type!=='server-response' || envelope.rpcId!==rpcId || typeof envelope.result?.ok!=='boolean')
+    throw new Error(`dsh ${endpoint}: invalid RPC response; outcome unconfirmed`);
+  if (!envelope.result.ok) {
+    const error=envelope.result.error;
+    throw new DshRejection(endpoint,typeof error?.message==='string'?error.message:'unspecified RPC error',
+      typeof error?.code==='string'?error.code:undefined);
+  }
   return envelope.result.value;
 }
 
-type FinalReply = { text: string } | DshTerminalFailure | 'none' | 'reasoning_echo' | 'interrupted';
+type FinalReply = { text: string } | DshTerminalFailure | 'none';
 const isTurnEnd = (record: WaitValue['output']['records'][number]) =>
   (record.event?.type ?? record.event?.kind) === 'turn/end';
 const imageRejectionCode = (value: unknown) => typeof value === 'string' && /\bimage_unscreenable\b/i.test(value);
@@ -206,7 +222,7 @@ function finalReply(records: WaitValue['output']['records']): FinalReply {
   const message = records.find(record => record.event?.data?.message?.role === 'assistant')?.event?.data?.message;
   // A turn that stopped right after asking for a tool never got to answer: the model call failed, typically because
   // the provider takes one request at a time and another department's session was using it.
-  if (message?.content?.at(-1)?.type === 'tool-call') return 'interrupted';
+  if (message?.content?.at(-1)?.type === 'tool-call') return 'none';
   const joined = (type: string) => (message?.content ?? []).filter(part => part.type === type && typeof part.text === 'string')
     .map(part => part.text as string).join('');
   const text = joined('text'), reasoning = joined('reasoning');
@@ -214,40 +230,73 @@ function finalReply(records: WaitValue['output']['records']): FinalReply {
   // Some models copy their whole reasoning into the visible reply and stop. That is the model talking to itself,
   // not an answer for the Owner.
   const plain = (value: string) => value.replace(/\s+/g, ' ').trim();
-  if (reasoning && plain(reasoning) === plain(text)) return 'reasoning_echo';
+  if (reasoning && plain(reasoning) === plain(text)) return 'none';
   return { text };
 }
 
 const promptDigest = (text: string) => createHash('sha256').update(text).digest('hex');
 
-function framesForTurn(records: WaitValue['output']['records'], turn: DshTurnCheckpoint) {
-  // Frames are newest first. A user message newer than ours separates its answers from ours.
-  const messages = records.map(record => record.event?.data?.message);
-  const own = messages.findIndex(message => message?.role === 'user' && !isDshHostContext(message.source) && promptDigest(
-    (message.content ?? []).filter(part => part.type === 'text').map(part => part.text).join(''),
-  ) === turn.promptDigest);
-  if (own < 0) return;
-  const newerUser = messages.slice(0, own).findLastIndex(message => message?.role === 'user' && !isDshHostContext(message.source));
-  return { records: records.slice(newerUser + 1, own), superseded: newerUser >= 0 };
+function framesForTurn(records: WaitValue['output']['records'], checkpoint: DshTurnCheckpoint) {
+  // A projection with only adjacent messages cannot prove that a hidden user or
+  // a later turn did not intervene. Require the V4-style contiguous prefix from
+  // our checkpoint, an exact single human input, and numbered boundaries.
+  let expected=checkpoint.afterSeq+1, turn:number|undefined, users=0, ours=false;
+  let exact:WaitValue['output']['records'][number][]=[];
+  for (let i=records.length-1;i>=0;i--) {
+    const record=records[i]!,event=record.event,seq=event?.seq??record.seq;
+    if (!Number.isSafeInteger(seq) || (event?.seq!==undefined && record.seq!==undefined && event.seq!==record.seq)) return;
+    if (seq!<=checkpoint.afterSeq) continue;
+    if (!event || seq!==expected++ || (event.type&&event.kind&&event.type!==event.kind)) return;
+    const tag=event.type??event.kind,data=event.data;
+    if (tag==='turn/start') {
+      if (ours || !Number.isSafeInteger(data?.turn)) return;
+      turn=data!.turn;users=0;ours=false;exact=[];
+    } else if (turn!==undefined && tag==='user/message') {
+      const message=data?.message??data;
+      if (!message || message.role!=='user') return;
+      if (isDshHostContext(message.source)) continue;
+      if ((data?.turn!==undefined && data.turn!==turn) || ++users>1) {
+        if (ours) return;
+        continue;
+      }
+      if (promptDigest((message.content??[]).filter(part=>part.type==='text').map(part=>part.text).join(''))===checkpoint.promptDigest)
+        ours=true;
+    } else if (turn!==undefined && tag==='turn/end') {
+      if (data?.turn!==turn) return;
+      if (ours && users===1) return {records:[record,...exact.reverse()],terminal:true as const};
+      turn=undefined;
+    } else if (ours && (tag==='assistant/attempt'||tag==='assistant/message')) {
+      if (data?.turn!==turn || (tag==='assistant/message' && data?.message?.role!=='assistant')) return;
+      exact.push(record);
+    }
+  }
+  return ours&&users===1 ? {records:exact.reverse(),terminal:false as const} : undefined;
+}
+
+function framesShowActivity(records: WaitValue['output']['records']) {
+  return records.some(({event})=>(event?.type??event?.kind)==='assistant/attempt'
+    || (event?.data?.message?.role==='assistant' && (event.data.message.content?.length??0)>0));
 }
 
 function replyForTurn(records: WaitValue['output']['records'], turn: DshTurnCheckpoint) {
   const exact = framesForTurn(records, turn);
   // A user message proves admission, not completion. The journal may be truncated even if
   // the whole session is now idle. Never borrow the next user's end or trust a partial reply.
-  if (!exact?.records.some(isTurnEnd)) return;
-  return { reply: finalReply(exact.records), superseded: exact.superseded };
+  if (!exact?.terminal) return;
+  const terminal=exact.records[0]?.event;
+  if (!terminal) return;
+  const reply=finalReply(exact.records);
+  // A cancelled/failed turn may have emitted visible fragments. That frame can
+  // settle exit, but only an explicit completed terminal can authorize text delivery.
+  const reason=terminal.data?.reason;
+  const completed=reason && typeof reason==='object' && (reason as {kind?:unknown}).kind==='completed';
+  return typeof reply==='object' && !completed ? 'none' as const : reply;
 }
-
-const replyAgain = '你上一条只写了自己的思考过程，他看不到也看不懂。不要再写思考，需要查的先查完，然后直接写要对他说的话。';
-const carryOn = '刚才模型那边忙，这一轮没做完就断了。接着把它做完，然后直接回复。';
-/** Waits before asking an interrupted turn to carry on: the provider is usually busy with another session's turn. */
-export const interruptedBackoffMs = [15_000, 30_000, 45_000, 60_000, 60_000, 60_000];
 
 // Connect to a running DSH desktop app, or return null when none is reachable (no app, no secret, no auth).
 // `totalMs` bounds the whole prompt-and-wait round trip.
 export async function connectDshDesktop(
-  options: { home?: string; totalMs?: number; discover?: () => Promise<number[]>; backoffMs?: readonly number[] } = {},
+  options: { home?: string; totalMs?: number; discover?: () => Promise<number[]> } = {},
 ): Promise<DshDesktop | undefined> {
   const home = options.home ?? dshHome();
   const totalMs = options.totalMs ?? 8 * 60_000;
@@ -298,7 +347,6 @@ export async function connectDshDesktop(
       const reply = finalReply(wait.output.records);
       return typeof reply === 'object' ? reply.text : undefined;
     },
-    async cancel(sessionId) { await call('session/cancel', { sessionId }); },
     async running(sessionId) {
       // `active` only means the app has the session loaded (any session opened since it started); it is not a turn.
       const state = await call('session/state', { sessionId }) as { running?: boolean; queue?: unknown[] | null };
@@ -306,107 +354,98 @@ export async function connectDshDesktop(
     },
     async observeTurn(sessionId, checkpoint) {
       const state = await call('session/state', { sessionId }) as { running?: boolean; queue?: unknown[] | null };
-      if (state.running === true || (state.queue?.length ?? 0) > 0) return { state: 'running' };
-      if (!checkpoint) return { state: 'idle' };
+      const busy=state.running===true || (state.queue?.length ?? 0)>0;
+      if (!checkpoint) return {state:busy?'running':'idle'};
       const wait = await call('session/wait', { sessionId, timeoutMs: 1000, afterSeq: checkpoint.afterSeq }) as WaitValue;
-      if (wait.reason !== 'idle') return undefined;
+      if (!Array.isArray(wait.output?.records)) return undefined;
       const matched = replyForTurn(wait.output.records, checkpoint);
-      if (!matched) return undefined;
-      const reply = matched.reply;
-      if (reply === 'image_unscreenable'||reply==='rate_limited') return { state: 'failed', reason: reply };
-      return typeof reply === 'object' ? { state: 'completed', text: reply.text } : { state: 'idle' };
-    },
-    async prompt(sessionId, text, signal, images = [], rememberTurn, observe) {
-      const readState = async () => (await call('session/state', { sessionId }, signal)
-        .catch(error => { throw refusedTurnEnded(error); })) as { cursor: number; running?: boolean; queue?: unknown[] | null };
-      const isBusy = (state: Awaited<ReturnType<typeof readState>>) => state.running === true || (state.queue?.length ?? 0) > 0;
-      const submit = async (content: string, attached: readonly PromptImage[] = [], expectedCursor?: number) => {
-        const before = await readState();
-        if (expectedCursor !== undefined && (before.cursor !== expectedCursor || isBusy(before))) return;
-        const requestId = randomUUID();
-        // A repeated prompt or a later human turn must not pass as this request after a daemon restart.
-        const submitted = content + '\n\n[Perpetua 本轮回执标识：' + requestId + ']';
-        if (!Number.isSafeInteger(before.cursor) || before.cursor < 0) throw new Error('DSH did not provide a valid session cursor');
-        const checkpoint = { afterSeq: before.cursor, promptDigest: promptDigest(submitted) };
-        rememberTurn?.(checkpoint);
-        const admission = await call('session/prompt', { requestId, sessionId, mode: 'queue',
-          content: [{ type: 'text', text: submitted },
-            ...attached.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal)
-          .catch(error => {
-            if (error instanceof DshRejection && imageRejectionCode(error.message)) throw new DshImageInputRejected();
-            throw refusedTurnEnded(error);
-          });
-        // Successful transport alone does not prove an admission. For older
-        // response shapes, the existing exact journal checks still apply.
-        if (admission && typeof admission === 'object' && (admission as { accepted?: unknown }).accepted === true)
-          observe?.accepted?.(checkpoint);
-        return checkpoint;
-      };
-      let turn = await submit(text, images), askedAgain = false, interruptions = 0, observedActivity = false;
-      if (!turn) return undefined;
-      const markActivity = (wait: WaitValue, checkpoint: DshTurnCheckpoint) => {
-        if (!observe?.activity || observedActivity || !Array.isArray(wait.output?.records)) return;
-        const exact = framesForTurn(wait.output.records, checkpoint);
-        // A matched queue entry alone, a session-wide busy bit or a later user's
-        // assistant event cannot prove this prompt actually ran.
-        if (!exact?.records.some(({ event }) => {
-          const tag = event?.type ?? event?.kind;
-          return tag === 'assistant/attempt' || (event?.data?.message?.role === 'assistant'
-            && (event.data.message.content?.length ?? 0) > 0);
-        })) return;
-        observedActivity = true;
-        observe.activity();
-      };
-      const retryFrom = async (previous: DshTurnCheckpoint, content: string, delay: number) => {
-        const baseline = await readState();
-        if (isBusy(baseline) || !Number.isSafeInteger(baseline.cursor) || baseline.cursor < 0) return;
-        // A new turn might already have finished between the previous wait and this snapshot.
-        const confirm = await call('session/wait', { sessionId, timeoutMs: 1000, afterSeq: previous.afterSeq }, signal) as WaitValue;
-        if (confirm.reason !== 'idle' || replyForTurn(confirm.output.records, previous)?.superseded !== false) return;
-        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-        signal?.throwIfAborted();
-        return submit(content, [], baseline.cursor);
-      };
-      const deadline = Date.now() + totalMs;
-      while (Date.now() < deadline) {
-        const wait = await call('session/wait',
-          { sessionId, timeoutMs: Math.min(waitPollMs, Math.max(1000, deadline - Date.now())), afterSeq: turn.afterSeq },
-          signal) as WaitValue;
-        markActivity(wait, turn);
-        if (wait.reason === 'idle') {
-          const own = replyForTurn(wait.output.records, turn);
-          if (!own) return undefined;
-          const { reply, superseded } = own;
-          if (reply === 'image_unscreenable') throw new DshImageInputRejected();
-          if (reply === 'rate_limited') throw new DshRateLimited();
-          if (typeof reply === 'object') return { text: reply.text, sessionId };
-          // Ask once for the actual answer in the same conversation; a second miss ends the turn without a reply.
-          if (reply === 'reasoning_echo' && !superseded && !askedAgain) {
-            askedAgain = true;
-            const next = await retryFrom(turn, replyAgain, 0);
-            if (next) { turn = next; continue; }
-          }
-          if (reply === 'interrupted' && !superseded && interruptions < (options.backoffMs ?? interruptedBackoffMs).length
-            && Date.now() + (options.backoffMs ?? interruptedBackoffMs)[interruptions] < deadline) {
-            const next = await retryFrom(turn, carryOn, (options.backoffMs ?? interruptedBackoffMs)[interruptions++]!);
-            if (next) { turn = next; continue; }
-          }
-          return { noReply: true, sessionId };
-        }
-        if (wait.reason === 'input-required') return undefined;
+      if (matched) {
+        if (matched==='image_unscreenable' || matched==='rate_limited') return {state:'failed',reason:matched};
+        return typeof matched==='object' ? {state:'completed',text:matched.text} : {state:'idle'};
       }
-      // The cancel request is session-wide. Only this submission's terminal frame proves
-      // that its outcome is known; global idleness is not a receipt.
-      let stopped: ReturnType<typeof replyForTurn>;
+      const saved=await (await import('./dsh-journal-receipt.js')).readDshJournalTurn(sessionId,checkpoint,home);
+      if (saved) return saved;
+      const exact=framesForTurn(wait.output.records,checkpoint);
+      return busy && exact && !exact.terminal && framesShowActivity(exact.records) ? {state:'running'} : undefined;
+
+    },
+    async prompt(sessionId, text, parentSignal, images = [], rememberTurn, observe) {
+      const localDeadline=AbortSignal.timeout(totalMs);
+      const signal=parentSignal?AbortSignal.any([parentSignal,localDeadline]):localDeadline;
+      const deadline=Date.now()+totalMs;
       try {
-        await call('session/cancel', { sessionId });
-        const wait = await call('session/wait', { sessionId, timeoutMs: 10_000, afterSeq: turn.afterSeq }) as WaitValue;
-        if (wait.reason === 'idle') stopped = replyForTurn(wait.output.records, turn);
-      } catch { /* the stop is not confirmed */ }
-      if (!stopped) return undefined;
-      if (stopped.reply === 'image_unscreenable') throw new DshImageInputRejected();
-      if (stopped.reply === 'rate_limited') throw new DshRateLimited();
-      return typeof stopped.reply === 'object' ? { text: stopped.reply.text, sessionId } : { noReply: true, sessionId };
+        const readState = async () => (await call('session/state', { sessionId }, signal)
+          .catch(error => { throw refusedTurnEnded(error); })) as { cursor: number; running?: boolean; queue?: unknown[] | null };
+        const submit = async () => {
+          const before = await readState();
+          const requestId = randomUUID();
+          // A repeated prompt or a later human turn must not pass as this request after a daemon restart.
+          const submitted = text + '\n\n[Perpetua 本轮回执标识：' + requestId + ']';
+          if (!Number.isSafeInteger(before.cursor) || before.cursor < 0) throw new Error('DSH did not provide a valid session cursor');
+          const checkpoint = { afterSeq: before.cursor, promptDigest: promptDigest(submitted) };
+          rememberTurn?.(checkpoint);
+          const admission = await call('session/prompt', { requestId, sessionId, mode: 'queue',
+            content: [{ type: 'text', text: submitted },
+              ...images.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal)
+            .catch(error => {
+              if (error instanceof DshRejection) {
+                if (error.code?.toLowerCase()==='image_unscreenable' || error.message==='dsh session/prompt: image_unscreenable')
+                  throw new DshImageInputRejected();
+                // Recognize the known pre-admission image capability validator, not
+                // a generic RPC failure that could have happened after queueing.
+                if (/^dsh session\/prompt: Model "[^"\r\n]+" does not support image input\.$/.test(error.message))
+                  throw refusedTurnEnded(error);
+              }
+              throw error;
+            });
+          // Successful transport alone does not prove an admission. For older
+          // response shapes, the existing exact journal checks still apply.
+          if (admission && typeof admission === 'object' && (admission as { accepted?: unknown }).accepted === true)
+            observe?.accepted?.(checkpoint);
+          return checkpoint;
+        };
+        const turn=await submit();
+        let observedActivity=false;
+        const markActivity = (wait: WaitValue, checkpoint: DshTurnCheckpoint) => {
+          if (!observe?.activity || observedActivity || !Array.isArray(wait.output?.records)) return;
+          const exact = framesForTurn(wait.output.records, checkpoint);
+          // A matched queue entry alone, a session-wide busy bit or a later user's
+          // assistant event cannot prove this prompt actually ran.
+          if (!exact || !framesShowActivity(exact.records)) return;
+          observedActivity = true;
+          observe.activity();
+        };
+        while (Date.now() < deadline) {
+          const wait = await call('session/wait',
+            { sessionId, timeoutMs: Math.min(waitPollMs, Math.max(1000, deadline - Date.now())), afterSeq: turn.afterSeq },
+            signal) as WaitValue;
+          markActivity(wait, turn);
+          const own=Array.isArray(wait.output?.records)?replyForTurn(wait.output.records,turn):undefined;
+          if (own) {
+            if (own==='image_unscreenable') throw new DshImageInputRejected();
+            if (own==='rate_limited') throw new DshRateLimited();
+            if (typeof own==='object') return {text:own.text,sessionId};
+            // Even an exact terminal does not authorize another prompt: another
+            // user or native queue entry can race the next read-then-submit.
+            return { noReply: true, sessionId };
+          }
+          if (wait.reason==='idle' || wait.reason==='input-required') {
+            // Older/incomplete RPC projections may lack the sequence or turn.
+            // Use the separately validated journal rather than adjacency.
+            const saved=await (await import('./dsh-journal-receipt.js')).readDshJournalTurn(sessionId,turn,home);
+            signal.throwIfAborted();
+            if (saved?.state==='failed') throw saved.reason==='image_unscreenable'?new DshImageInputRejected():new DshRateLimited();
+            if (saved?.state==='completed') return {text:saved.text,sessionId};
+            return saved?.state==='idle'?{noReply:true,sessionId}:undefined;
+          }
+        }
+        return undefined; // No exact terminal and no authority to cancel the whole native session.
+      } catch (error) {
+        // Ending our wait does not end the native turn. Keep its saved checkpoint for
+        // background reconciliation. An owner/daemon abort is still propagated.
+        if (localDeadline.aborted && !parentSignal?.aborted && signal.reason===localDeadline.reason) return undefined;
+        throw error;
+      }
     },
   };
 }
@@ -449,9 +488,11 @@ export function dshSessionLastReply(sessionId: string, timeoutMs = 5_000): Promi
   return askDesktop(desktop => desktop.lastReply?.(sessionId), timeoutMs);
 }
 
-/** Ask DSH to stop a session's turn that ran past any limit. Resolves true once DSH accepted the stop. */
-export async function stopDshSession(sessionId: string, timeoutMs = 5_000): Promise<boolean> {
-  return (await askDesktop(async desktop => { if (!desktop.cancel) return false; await desktop.cancel(sessionId); return true; }, timeoutMs)) === true;
+/** DSH's session-wide cancel is not atomic with an exact turn check. A session may
+ * contain a later Owner turn, so the production adapter cannot safely request a
+ * stop through this interface. Callers retain their resource fence and reconcile. */
+export async function stopDshSession(_sessionId: string, _timeoutMs = 5_000): Promise<boolean> {
+  return false;
 }
 
 /** Inspect one engineering turn without sending or repeating a prompt. */

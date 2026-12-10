@@ -13,4 +13,5 @@ await writeFile(process.env.QA_DSH_INVOCATION, JSON.stringify({
   disabledTools: [...patch.matchAll(/^- id: (\S+)\n  disabled: true$/gm)].map(match => match[1]),
 }), { flag: 'wx' });
 console.log(JSON.stringify({ type: 'session', sessionId: 'readonly-fixture-native' }));
-console.log(JSON.stringify({ type: 'final', reason: { kind: 'completed' }, text: '这是 Web 上后一条消息的独立答复。' }));
+console.log(JSON.stringify({ type: 'final', reason: { kind: 'completed' },
+  text: process.env.QA_DSH_READONLY_REPLY ?? JSON.stringify({ kind:'answer',text:'这是 Web 上后一条消息的独立答复。' }) }));

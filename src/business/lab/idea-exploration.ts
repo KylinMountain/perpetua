@@ -1,3 +1,4 @@
+import type { PrototypeStatus } from '../../core/prototype-status.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -18,7 +19,7 @@ import { setLocalPlacementState } from '../../core/local-placement.js';
 import { ideaIssueStatus, type IssueStatusView } from '../../core/issue-status.js';
 import { dshSessionRunning, stopDshSession } from '../../core/dsh-desktop.js';
 import { readDshJournalTurn } from '../../core/dsh-journal-receipt.js';
-import { beginExecution, executionAttempt, recordExecution, revokeExecution, type ExecutionObservation } from '../../core/execution-protocol.js';
+import { beginExecution, confirmedNativeActivitySql, executionAttempt, recordExecution, revokeExecution, type ExecutionObservation } from '../../core/execution-protocol.js';
 import { TicketIndex } from '../../core/tickets.js';
 
 const natural = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -83,8 +84,7 @@ export type ResearchReport = z.infer<typeof researchReportSchema>;
 
 export type PrototypeSubmission = { ownerId: string; ideaId: string; explorationId: string; operationId: string;
   sourceProjectId: string; scope: z.infer<typeof ideaPrototypeScope>; deadline: number; signal?: AbortSignal };
-export type PrototypeStatus = { state: 'queued' | 'running' | 'completed' | 'failed' | 'unknown' | 'cancelled';
-  evidence?: unknown; usedUnits?: number; reason?: string; processStopped?: boolean };
+export type { PrototypeStatus } from '../../core/prototype-status.js';
 export type PrototypeBridge = {
   /** The receiver atomically deduplicates submit by the same owner-scoped operationId. */
   submitIdempotent?: true;
@@ -198,7 +198,15 @@ export class IdeaExploration {
       coalesce(i.converted_project_id,x.project_id) AS projectId,x.employee_id AS employeeId,
       json_extract(x.spec,'$.mode') AS mode,
       coalesce(i.parked_until,x.review_at) AS reviewAt,i.parked_condition AS condition,x.wait_reason AS waitReason,
-      x.stop_reason AS stopReason,(SELECT d.state FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
+      x.stop_reason AS stopReason,(SELECT CASE
+          WHEN d.state='running' AND e.state='unknown' THEN 'unknown'
+          WHEN d.state='running' AND e.operation_id IS NOT NULL
+            AND ((a.stage='prototype' AND e.state='launch_committed')
+              OR (a.stage<>'prototype' AND ${confirmedNativeActivitySql('e.owner_id','e.operation_id')} IS NULL))
+            THEN 'launch_committed'
+          ELSE d.state END
+        FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
+        LEFT JOIN execution_attempts e ON e.owner_id=a.owner_id AND e.operation_id=d.operation_id
         WHERE a.exploration_id=x.id AND d.state IN('queued','claimed','running','unknown') ORDER BY a.rowid DESC LIMIT 1) AS attemptState,
       CASE WHEN i.state='discarded' AND decision.action='close' THEN 'closed'
         WHEN i.state IN('parked','discarded','converted') THEN i.state
@@ -287,9 +295,11 @@ export class IdeaExploration {
       .get(ownerId, projectId);
   }
   /** Read-only acceptance proof; never start a new research round to recover a receipt. */
-  acceptedResearch(ownerId: string, requestId: string) {
+  acceptedResearch(ownerId: string, requestId: string, expected?: ExplorationStart) {
     const run = this.run(ownerId, key('exploration', ownerId, requestId));
-    if (!run) return;
+    if (!run || (expected && (expected.requestId!==requestId || run.project_id!==expected.projectId ||
+        run.idea_id!==expected.ideaId || run.idea_version!==expected.expectedVersion+1 ||
+        run.spec_digest!==digest(explorationStartRequest.parse(expected))))) return;
     const ticket = new TicketIndex(this.db, ownerId, this.now).forRecord('exploration', run.id);
     return { explorationId: run.id, version: run.idea_version, ticketKey: ticket?.key };
   }
@@ -487,11 +497,17 @@ export class IdeaExploration {
     return false;
   }
 
+  /** Receipt probes may wait on DSH; they use their own observer, not ready-work capacity. */
+  async reconcileInFlight(signal?:AbortSignal) {
+    if (signal?.aborted) return false;
+    return await this.checkUnknownAttempts(signal) || await this.pollPrototypes(signal);
+  }
+
   /** One observer step on the daemon's existing loop. It never creates a separate timer-driven work scheduler. */
-  async tick(signal?: AbortSignal): Promise<boolean> {
+  async tick(signal?: AbortSignal, ownReconciliation=true): Promise<boolean> {
     if (signal?.aborted) return false;
     if (this.recoverSavedOutputs()) return true;
-    if (await this.checkUnknownAttempts(signal)) return true;
+    if (ownReconciliation && await this.checkUnknownAttempts(signal)) return true;
     const now = this.now();
     let changed = this.transaction(() => {
       let changed = false;
@@ -524,7 +540,7 @@ export class IdeaExploration {
       }
       return changed;
     });
-    if (await this.pollPrototypes(signal)) return true;
+    if (ownReconciliation && await this.pollPrototypes(signal)) return true;
     const candidates = this.db.prepare(`SELECT a.exploration_id FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
       JOIN idea_explorations x ON x.id=a.exploration_id JOIN projects p ON p.owner_id=x.owner_id AND p.id=x.project_id
       WHERE d.state='queued' AND x.stopped_at IS NULL AND x.finished_at IS NULL AND (x.retry_at IS NULL OR x.retry_at<=?)
@@ -625,7 +641,7 @@ export class IdeaExploration {
     if (!changed) throw new Error('exploration_attempt_not_claimed');
     this.db.prepare("UPDATE tasks SET state='running',updated_at=? WHERE id=? AND state='queued'").run(this.now(), attempt.task_id);
     this.db.prepare('UPDATE idea_exploration_attempts SET started_at=?,agent=? WHERE id=?').run(this.now(), agent, attempt.id);
-    this.event(run, 'idea.execution_started', { attemptId: attempt.id, employeeId: attempt.employee_id, stage: attempt.stage, operationId: attempt.operation_id });
+    this.event(run, 'idea.execution_admitted', { attemptId: attempt.id, employeeId: attempt.employee_id, stage: attempt.stage, operationId: attempt.operation_id });
   }
   private pendingQuota = new Set<string>();
   private async admitResearch(run: Run, attempt: Attempt, agent: Agent, quotaKey: string, stopping?: AbortSignal) {
@@ -691,6 +707,8 @@ export class IdeaExploration {
         relativePath, prompt, input: material,
         sources: { references: spec.evidenceRefs.map(source => ({ kind: 'provided_excerpt', ref: source.ref, text: source.text, collectedAt: run.created_at })),
           observations },
+        onActivity:()=>this.transaction(()=>this.event(run,'idea.execution_started',
+          {attemptId:attempt.id,employeeId:attempt.employee_id,stage:attempt.stage,operationId:attempt.operation_id})),
         beforeStart: () => {
           signal.throwIfAborted();
           const live = new EmployeeTeam(this.db, run.owner_id, this.now).snapshot(attempt.employee_id, agent.kind, run.project_id);
@@ -1140,11 +1158,11 @@ export class IdeaExploration {
           this.materialPath(run, attempt) + '/prototype-receipts/' + contentDigest(material) + '.json',
           material, 'prototype-receipt-' + contentDigest(material), {storage:'registry'});
       } catch { if (this.isCurrent(run)) this.transaction(() => this.wait(run, 'prototype_material_save_failed')); continue; }
-      if (['queued', 'running'].includes(status.state)) {
+      if (['queued','running'].includes(status.state)) {
         if (status.state === 'running' && attempt.state === 'running')
           this.recordPrototypeExecution(run, attempt, 'running', 'engineering-report:' + attempt.external_ref);
-        if (attempt.state === 'unknown' && this.isCurrent(run)) {
-          const reason = status.state === 'running' ? 'prototype_running_confirmed' : 'prototype_queued_confirmed';
+        if (this.isCurrent(run)) {
+          const reason=status.state==='running'?'prototype_running_confirmed':'prototype_queued_confirmed';
           const updated = this.db.prepare('UPDATE idea_explorations SET wait_reason=?,retry_at=NULL WHERE id=? AND finished_at IS NULL AND stopped_at IS NULL AND wait_reason IS NOT ?')
             .run(reason, run.id, reason);
           changed ||= updated.changes > 0;
@@ -1154,7 +1172,7 @@ export class IdeaExploration {
         continue;
       }
       if (status.state === 'unknown' && attempt.state === 'unknown') {
-        if (['prototype_running_confirmed', 'prototype_queued_confirmed'].includes(run.wait_reason ?? '')) {
+        if (['prototype_running_confirmed','prototype_queued_confirmed'].includes(run.wait_reason ?? '')) {
           this.wait(run, 'prototype_reconciliation_required');
           changed = true;
         }

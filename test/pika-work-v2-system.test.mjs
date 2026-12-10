@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -19,12 +20,22 @@ async function system(t, options = {}) {
   await mkdir(home);
   await writeFile(join(root, 'package.json'), '{"type":"module"}');
   const binary = join(root, 'scripted-claude');
-  await writeFile(binary, '#!' + process.execPath + '\n' + await readFile(fixture, 'utf8'), { mode: 0o700 });
+  const agent=await readFile(fixture,'utf8');
+  const version=options.oldReviewCli?'2.1.247':'2.1.300';
+  const wrapper=`if(process.env.PERPETUA_REVIEW_CLAUDE_API_KEY) process.exit(9);
+  if(process.argv.includes('--version')) {
+    if(process.env.ANTHROPIC_API_KEY||process.env.PERPETUA_REVIEW_CLAUDE_API_KEY) process.exit(8);
+    console.log('${version} (Claude Code)');process.exit(0);
+  }\n`;
+  await writeFile(binary,'#!'+process.execPath+'\n'+wrapper+agent.replace('process.env.QA_WORK_V2_ROOT',JSON.stringify(root)),{mode:0o700});
   // Whitelisted environment: no model, Feishu or WeChat credentials and no existing Owner DB.
   const env = { PATH: '/usr/bin:/bin', HOME: home, TMPDIR: root, DSH_HOME: join(home, '.dsh'), QA_WORK_V2_ROOT: root,
     PERPETUA_EMPLOYEE_DB: join(root, 'data', 'employee.sqlite'), PERPETUA_NOTIFY: '0',
     PERPETUA_AGENT_CLAUDE_BIN: binary, PERPETUA_AGENT_DSH_BIN: '/usr/bin/false',
-    PERPETUA_AGENT_CODEX_BIN: '/usr/bin/false', PERPETUA_CONTROL_TOKEN: token, PERPETUA_LOCAL_SLOTS: '1',
+    PERPETUA_AGENT_CODEX_BIN: '/usr/bin/false', PERPETUA_CONTROL_TOKEN: token, PERPETUA_LOCAL_SLOTS: String(options.slots ?? 1),
+    ANTHROPIC_API_KEY:'mock-ambient-credential-never-authorized',
+    PERPETUA_REVIEW_CLAUDE_API_KEY:'mock-only-test-review-key',
+    ...(options.reviewConsent===false?{}:{PERPETUA_REVIEW_CLAUDE_ALLOW_PAID:'1'}),
     ...(options.noFallback ? { PERPETUA_WORK_RESCAN_MS: '0' } : {}) };
   let child, exited, url, stderr = '';
   const stop = async () => {
@@ -250,6 +261,9 @@ test('Pika v2 Secretary: one natural-language message yields two stable commands
   const messages = (await s.request(endpoint)).messages.filter(item => item.id === message.messageId);
   assert.equal(messages.length, 1);
   assert.match(messages[0].reply, /第三项/);
+  assert.deepEqual(messages[0].delegationResult,admitted.delegation.result);
+  assert.equal(messages[0].delegationPending,undefined);
+  for (const key of keys) assert.ok(messages[0].delegationResult.text.includes(key));
   const count = async () => (await s.request('/v1/tickets')).cards.filter(item => item.recordKind === 'engineering').length;
   assert.equal(await count(), 2);
 
@@ -264,4 +278,165 @@ test('Pika v2 Secretary: one natural-language message yields two stable commands
     'engineering:BETA:start', 'engineering:BETA:end']) {
     assert.equal(trace.filter(item => item === event).length, 1, event);
   }
+});
+
+
+test('Pika v2 Secretary: a persisted future delegation check wakes the real daemon with fallback scans disabled', { timeout: 30_000 }, async t => {
+  const s=await system(t,{noFallback:true});
+  await project(s,'qa-command-a');
+  await project(s,'qa-command-b');
+  for (const role of ['secretary','engineering']) await s.request('/v1/agents/assignments',{role,agent:'claude'});
+  await s.stop();
+  const db=new DatabaseSync(join(s.root,'data','employee.sqlite'));
+  // Freeze the durable retry time after registration to check the production
+  // wake path at a short deadline. No fake socket/observer or live provider.
+  db.exec(`CREATE TRIGGER fixture_delegation_backoff AFTER INSERT ON pika_delegation_commands
+    BEGIN UPDATE pika_delegation_commands SET next_check_at=NEW.next_check_at+2800
+      WHERE owner_id=NEW.owner_id AND operation_id=NEW.operation_id; END`);
+  db.close();
+  await s.start();
+  const messageId='qa-durable-delegation-clock';
+  const receipt='/v1/secretary/messages/'+messageId+'/receipt';
+  await s.request('/v1/secretary/messages',{messageId,text:'帮我分别跟进这两件研发事，A 和 B 各生成一个标记。'});
+  await s.until('bundle is recorded but not open yet',async()=>{
+    const data=await s.request(receipt);
+    return data.delegation?.commands.every(item=>item.state!=='accepted') && data;
+  });
+  await delay(300);
+  assert.equal((await s.request(receipt)).delegation.result,undefined);
+  assert.deepEqual((await s.request('/v1/tickets')).cards,[]);
+  // From here no external wake or write is allowed to advance the waiting rows.
+  const completed=await s.until('durable retry timestamp, independent of generic rescan',async()=>{
+    const data=await s.request(receipt);
+    return data.delegation?.result && data;
+  },6500);
+  assert.equal(completed.domainCommands.length,2);
+  const keys=completed.domainCommands.map(item=>item.ticketKey);
+  assert.equal(new Set(keys).size,2);
+  for (const key of keys) assert.ok(completed.delegation.result.text.includes(key));
+  await s.gate('ALPHA');
+  await s.gate('BETA');
+  await s.until('both worker fixtures finish',async()=> (await s.trace()).includes('engineering:BETA:end'));
+});
+
+test('Pika v2 Workbench: a committed Lab ticket crosses to a unique independently reviewed Ops draft', { timeout: 40_000 }, async t => {
+  const s = await system(t, { noFallback: true });
+  await project(s, 'qa-work-v2-lab', 'lab');
+  await project(s, 'qa-work-v2-ops', 'operations');
+  for (const role of ['secretary','operations.writer','operations.reviewer','lab'])
+    await s.request('/v1/agents/assignments', { role, agent:'claude' });
+  const messages = '/v1/secretary/messages';
+  await s.request(messages, { messageId:'qa-captured-handoff', text:'/记想法 把本地可重现结论保存起来' });
+  const [{ id }] = (await s.request('/v1/lab')).ideas;
+  assert.deepEqual(await s.trace(), [], 'recording an idea is not permission to execute it');
+  await s.request(messages, { messageId:'qa-start-handoff',
+    text:'/研究 qa-work-v2-lab ' + id + ' 1 1 | Pika QA 本地研究 | 留下结论和边界' });
+  const lab = await s.until('Lab committed assessed report', async () => {
+    const detail = await s.request('/v1/lab/ideas/' + id);
+    return detail.reports?.[0]?.digest && detail;
+  });
+  const [labTicket] = (await s.request('/v1/tickets')).cards.filter(row => row.recordKind === 'exploration');
+  assert.ok(labTicket?.key);
+  await s.request(messages,{ messageId:'qa-research-followup',text:'今天先核对这次研究有没有登记。' });
+  await s.until('prior secretary turn ends before resuming to hand off', async () =>
+    (await s.request(messages + '/qa-research-followup/receipt')).replyState === 'answered');
+  const text = '把实验室这份报告写成公众号：' + labTicket.key;
+  const message = { messageId:'qa-ops-from-lab', text };
+  await s.request(messages,message);
+  const draft = await s.until('the same report entered a fully reviewed manuscript', async () => {
+    const d = (await s.request('/v1/operations')).drafts[0];
+    if (!d) return;
+    const life = await s.request('/v1/operations/drafts/' + d.directiveId + '/lifecycle');
+    return life.review?.state === 'passed' && life.publication?.phase === 'awaiting_upload_approval' && d;
+  });
+  const saved = JSON.parse(await readFile(join(draft.directory,'sources','lab-' + labTicket.key + '.json'),'utf8'));
+  assert.equal(saved.digest,lab.reports[0].digest);
+  assert.equal(saved.body.summary,lab.reports[0].body.summary);
+  assert.match(await readFile(join(draft.directory,'final.wx.html'),'utf8'),/PikaQA_TRUNCATED_LAYOUT_MARKER/,
+    'render material is still on disk for publication tooling');
+  const receiptPath = messages + '/' + message.messageId + '/receipt';
+  const firstReceipt = await s.until('original secretary acknowledgement', async () => {
+    const receipt = await s.request(receiptPath);
+    assert.notEqual(receipt.replyState,'failed',JSON.stringify(receipt));
+    return receipt.replyState === 'answered' && receipt;
+  });
+  await s.request(messages,message);
+  await s.stop();
+  await s.start();
+  await s.request(messages,message);
+  assert.deepEqual(await s.request(receiptPath),firstReceipt);
+  assert.equal((await s.request('/v1/operations')).drafts.length,1);
+  assert.deepEqual(await s.trace(),['research:completed','secretary:handoff-request','write:completed','review:completed']);
+  const path = '/v1/operations/drafts/' + draft.directiveId;
+  assert.equal((await s.request(path + '/lifecycle')).publication.publicArticle,null);
+});
+
+test('Pika v2 Workbench: selecting DSH leaves a written draft waiting when the review capability is unverified', { timeout: 30_000 }, async t => {
+  const s = await system(t, { noFallback: true });
+  await project(s, 'qa-work-v2-ops', 'operations');
+  for (const role of ['secretary','operations.writer'])
+    await s.request('/v1/agents/assignments', { role, agent:'claude' });
+  await s.request('/v1/agents/assignments',{ role:'operations.reviewer',agent:'dsh' });
+  await s.request('/v1/secretary/messages', { messageId:'qa-unscoped-review',
+    text:'把这次亲身经验整理成一篇文章，只用我给的文字。' });
+  const waiting = await s.until('review waits without invoking an unsuitable tool',async () => {
+    const [draft] = (await s.request('/v1/operations')).drafts;
+    if (!draft) return;
+    const life = await s.request('/v1/operations/drafts/' + draft.directiveId + '/lifecycle');
+    return life.review?.state === 'waiting' && life;
+  });
+  assert.equal(waiting.job.stage,'review');
+  assert.equal(waiting.job.state,'waiting');
+  assert.match(waiting.job.reason,/本次没有调用模型、没有改稿或上传/);
+  assert.equal(waiting.review.agent,'dsh');
+  assert.equal(waiting.review.finishedAt,null);
+  assert.equal(waiting.publication,null);
+  assert.deepEqual(await s.trace(),['secretary:write-request','write:completed']);
+});
+
+test('Pika v2 daemon: a held review does not block a different editorial project or open a second writer in the same one', { timeout:40_000 },async t=>{
+  const s=await system(t,{slots:2,noFallback:true});
+  await project(s,'qa-editorial-a','operations');
+  await project(s,'qa-editorial-b','operations');
+  for (const role of ['secretary','operations.writer','operations.reviewer'])
+    await s.request('/v1/agents/assignments',{role,agent:'claude'});
+  const send=(part)=>s.request('/v1/secretary/messages',{messageId:'editorial-fixture-'+part,text:'记录实际体验 '+part});
+  await send('QA-A');
+  await s.until('native fixture starts review A',async()=> (await s.trace()).includes('review:QA-A:start'));
+  await send('QA-C');
+  await s.until('same-root C is durably queued',async()=> (await s.request('/v1/operations')).drafts.length===2);
+  await send('QA-B');
+  await s.until('independent B is written with A still held',async()=> (await s.trace()).includes('write:QA-B:completed'));
+  const held=await s.trace();
+  assert.equal(held.includes('review:QA-A:completed'),false);
+  assert.equal(held.includes('write:QA-C:completed'),false);
+  await s.gate('review-QA-A');
+  await s.until('same project C proceeds only after A releases',async()=> {
+    const trace=await s.trace();
+    return trace.includes('review:QA-C:completed')&&trace.includes('review:QA-B:completed');
+  });
+  const done=await s.trace();
+  for (const part of ['QA-A','QA-B','QA-C']) {
+    assert.equal(done.filter(x=>x==='write:'+part+':completed').length,1);
+    assert.equal(done.filter(x=>x==='review:'+part+':completed').length,1);
+  }
+});
+
+for (const {options,reason} of [
+  {options:{reviewConsent:false},reason:'review_paid_auth_not_configured'},
+  {options:{oldReviewCli:true},reason:'review_cli_unsupported'},
+]) test('Pika v2: unavailable paid reviewer does not invoke a model or reserve local review quota: '+reason,{timeout:30_000},async t=>{
+  const s=await system(t,options);
+  await project(s,'qa-work-v2-ops','operations');
+  for (const role of ['secretary','operations.writer','operations.reviewer'])
+    await s.request('/v1/agents/assignments',{role,agent:'claude'});
+  await s.request('/v1/secretary/messages',{messageId:'review-auth-negative',text:'把这次亲身经验整理成一篇文章。'});
+  const view=await s.until(reason,async()=>{
+    const data=await s.request('/v1/operations');
+    return data.contentReviews.some(r=>r.state==='waiting'&&r.result?.reason===reason)&&data;
+  });
+  assert.equal(view.calls.filter(call=>call.role==='operations.reviewer').length,0);
+  assert.equal(view.publications.length,0);
+  assert.ok((await s.trace()).includes('write:completed'));
+  assert.equal((await s.trace()).includes('review:completed'),false);
 });

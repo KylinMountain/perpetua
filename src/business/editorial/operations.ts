@@ -8,7 +8,7 @@ import { EmployeeTeam, type EmployeeSnapshot } from '../../core/employee-team.js
 import { TicketIndex } from '../../core/tickets.js';
 import { ArticleFollowup } from './article-followup.js';
 import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
-import { acquireDepartmentQuota, departmentCall, isDepartmentUnavailable, nextDepartmentDay, type RecordUsage, type CheckQuota } from '../../core/resource-budget.js';
+import { acquireDepartmentQuota, departmentCall, DepartmentUnavailable, isDepartmentUnavailable, nextDepartmentDay, type RecordUsage, type CheckQuota } from '../../core/resource-budget.js';
 import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, hasSameEditorialContent, parseReviewReceipt, parseSavedContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
@@ -23,8 +23,11 @@ import type { DepartmentReport } from '../../core/domain.js';
 import type { Governance } from '../../core/governance.js';
 import { dshText } from '../../core/agents.js';
 import { draftDigest, localImages, PublicationOutcomeUnknown, runPublication, type PublishRun } from './wechat-publish.js';
-import { runAgentSession, type AgentSessionTurn } from '../../core/agent-session-runner.js';
+import { claudeReviewKey, claudeReviewCliReady, claudeReviewCliUnavailable, claudeReviewPaidUnavailable,
+  claudeReviewSelectionRequired } from '../../core/claude-review-auth.js';
+import { independentReviewUnsupported, runAgentSession, type AgentSessionTurn } from '../../core/agent-session-runner.js';
 import type { SessionRecord, SessionUse, WorkspaceRegistry } from '../../core/workspace-registry.js';
+import { confirmedNativeActivitySql } from '../../core/execution-protocol.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from '../../core/content-session.js';
 import { draftIssueStatus, ownerHoldDetail } from '../../core/issue-status.js';
 import { DshImageInputRejected, DshRateLimited, type DshTerminalFailure, dshSessionRunning, stopDshSession } from '../../core/dsh-desktop.js';
@@ -47,6 +50,15 @@ const articleImageTargets = (text: string, layout: string) => [...new Set([
 export type ReadingSignal = { ref: string; source: string; action: string; url: string; title: string | null;
   text: string | null; occurredAt: number };
 export type Topic = { title: string; angle: string; basis: string[] };
+// The current workflow row j distinguishes versions even if the same native session is reused.
+const editorialNativePhaseSql=`(SELECT CASE WHEN e.state='unknown' THEN 'unknown'
+  WHEN ${confirmedNativeActivitySql('e.owner_id','e.operation_id')} IS NULL THEN 'launch_committed'
+  ELSE 'running' END
+  FROM execution_attempts e WHERE e.owner_id=j.owner_id AND e.domain='editorial'
+  AND e.task_id=j.draft_id||':'||(CASE WHEN j.stage='review' THEN 'review' ELSE 'write' END)
+  AND substr(e.input_version,1,instr(e.input_version,':')-1)=CAST(j.revision+1 AS TEXT)
+  AND e.state IN ('launch_committed','running','unknown') ORDER BY e.updated_at DESC LIMIT 1)`;
+
 type AgentRun = (agent: TopicAgent, prompt: string, signal?: AbortSignal, record?: RecordUsage, turn?: AgentSessionTurn) => Promise<string | undefined>;
 type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal?: AbortSignal, record?: RecordUsage, turn?: AgentSessionTurn) => Promise<string | undefined>;
 // Longer than any writer turn (an hour) may run: a turn still unaccounted for after this has stopped.
@@ -97,7 +109,7 @@ const reviewerImageRejected = 'DSH 审稿图片输入被拒，本轮已结束；
 export const selfCheckedDraft = '运营部核对了上一轮，已收到对应原生会话的结束证据。';
 export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgent; writer?: WriterAgent; reviewer?: TopicAgent;
   runAgent?: AgentRun; runWriter?: WriterRun; runReviewer?: AgentRun; runPublish?: PublishRun;
-  defaultWriterRuntime?: () => WriterAgent['kind']; workspaces?: WorkspaceRegistry;
+  defaultWriterRuntime?: () => WriterAgent['kind']; explicitlyChosenReviewer?: () => WriterAgent['kind']|undefined; workspaces?: WorkspaceRegistry;
   wakeWork?: () => void;
   /** Asks DSH whether a session still works on a turn; undefined when it cannot tell. Injected in tests. */
   dshTurnRunning?: (nativeSessionId: string) => Promise<boolean | undefined>;
@@ -205,8 +217,8 @@ const runTopicAgent: AgentRun = async (agent, prompt, signal, record, turn) => {
   return (await runAgentSession({ agent, mode: 'topics', cwd, prompt, signal, record, turn, timeoutMs: topicTimeoutMs }))?.text;
 };
 
-// A fresh, separate invocation receives only the frozen review package. It is never given the writer's session. With
-// DSH it runs in the open DSH app as a new titled session; the project folder is checked unchanged after it.
+// A fresh text-only invocation receives the server-built, verified package.
+// Production never opens an ordinary desktop coding session for new reviews.
 export const runReviewAgent: AgentRun = async (agent, prompt, signal, record, turn) => {
   const cwd = turn?.cwd ?? await mkdtemp(join(tmpdir(), 'perpetua-review-'));
   return (await runAgentSession({ agent, mode: 'review', cwd, prompt, signal, record,
@@ -313,6 +325,12 @@ export const ownerDraftRequest = z.strictObject({ projectId: id, operationId: id
       note: z.string().trim().min(1).max(ownerNoteLimit).optional() })
       .refine(input => input.urls.length || input.research.length || input.note, 'urls, research or an original brief required');
 
+const ownerDraftDigest = (input:z.output<typeof ownerDraftRequest>) => contentDigest({
+  projectId:input.projectId, urls:[...new Set(input.urls)], research:[...new Set(input.research)],
+  title:input.title ?? null, angle:input.angle ?? null, note:input.note ?? null,
+  ...(input.expectedResearchDigests ? { expectedResearchDigests:Object.entries(input.expectedResearchDigests).sort(([a],[b])=>a.localeCompare(b)) } : {}),
+});
+
 export class Operations {
   readonly followup: ArticleFollowup;
   private roundBusy = false;
@@ -320,7 +338,9 @@ export class Operations {
   /** When a scheduled round ran but produced no usable result, wait before asking the agent again. */
   private scheduledRetryAt = new Map<string, number>();
   private retryReceiptReportAt = 0;
-  private draftBusy = false;
+  // A short process-local guard for filesystem preparation before the shared
+  // execution claim. It is scoped by the existing project write footprint.
+  private draftWorkScopes = new Map<string,string>();
   private activeDrafts = new Map<string,AbortController>();
   readonly team:EmployeeTeam;
 
@@ -1303,6 +1323,7 @@ export class Operations {
     let changed = false;
     for (const id of drafts) {
       if (signal?.aborted) break;
+      if (this.activeDrafts.has(id)) continue;
       if (!registry.sessions({ taskRef: 'draft:' + id }).some(session => session.state === 'unknown')) {
         this.draftChecks.delete(id);
         continue;
@@ -1706,11 +1727,12 @@ export class Operations {
   }
 
   /** Read-only acceptance proof even if the caller lost its acknowledgment. */
-  acceptedOwnerDraft(operationId: string) {
-    const row = this.db.prepare(`SELECT b.draft_id,b.title FROM operations_owner_briefs b
-      JOIN operations_drafts d ON d.owner_id=b.owner_id AND d.directive_id=b.draft_id
+  acceptedOwnerDraft(operationId: string, expected?:z.output<typeof ownerDraftRequest>) {
+    const row = this.db.prepare(`SELECT b.draft_id,b.title,b.project_id,b.request_digest FROM operations_owner_briefs b
+      JOIN operations_drafts d ON d.owner_id=b.owner_id AND d.directive_id=b.draft_id AND d.project_id=b.project_id
       WHERE b.owner_id=? AND b.operation_id=?`).get(this.ownerId, operationId);
-    if (!row) return;
+    if (!row || (expected && (expected.operationId!==operationId || row.project_id!==expected.projectId ||
+        row.request_digest!==ownerDraftDigest(expected)))) return;
     const draftId=String(row.draft_id);
     return { draftId, title:String(row.title),
       ticketKey:new TicketIndex(this.db,this.ownerId,()=>this.now()).forRecord('draft',draftId)?.key };
@@ -1724,9 +1746,7 @@ export class Operations {
     const urls = [...new Set(input.urls)];
     const tickets = new TicketIndex(this.db, this.ownerId, () => this.now());
     const draftReceipt = (draftId: string) => ({ ticketKey: tickets.forRecord('draft', draftId)?.key });
-    const digest = contentDigest({ projectId: input.projectId, urls, research,
-      title: input.title ?? null, angle: input.angle ?? null, note: input.note ?? null,
-      ...(input.expectedResearchDigests ? { expectedResearchDigests: Object.entries(input.expectedResearchDigests).sort(([a],[b])=>a.localeCompare(b)) } : {}) });
+    const digest = ownerDraftDigest(input);
 
     return this.governance.departmentTransaction(() => {
       if (input.operationId) {
@@ -1964,7 +1984,7 @@ export class Operations {
       writer: this.agent('operations.writer')?.kind ?? null, reviewer: this.agent('operations.reviewer')?.kind ?? null,
       jobs: this.db.prepare(`SELECT j.draft_id AS draftId,(SELECT t.key FROM tickets t WHERE t.owner_id=j.owner_id AND t.record_kind='draft'
         AND t.record_id=j.draft_id) AS ticketKey,d.project_id AS projectId,j.stage,j.state,j.retry_at AS retryAt,
-        j.reason,j.revision,j.title,j.updated_at AS updatedAt,a.author_employee_id AS leadEmployeeId,a.author_employee_id AS authorEmployeeId,
+        ${editorialNativePhaseSql} AS nativePhase,j.reason,j.revision,j.title,j.updated_at AS updatedAt,a.author_employee_id AS leadEmployeeId,a.author_employee_id AS authorEmployeeId,
         (SELECT r.package_digest FROM content_reviews r WHERE r.owner_id=j.owner_id AND r.draft_id=j.draft_id ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1) AS packageDigest,
         a.reviewer_employee_id AS reviewerEmployeeId,a.team_id AS teamId,a.cancellation_state AS cancellationState,a.exit_confirmed AS exitConfirmed,
         a.correlation_id AS correlationId,a.parent_request_id AS parentRequestId,h.material_state AS materialState,
@@ -2075,6 +2095,7 @@ export class Operations {
       d.state AS draftState,d.detail AS draftDetail,j.stage,
       CASE WHEN j.execution_lane='pika' THEN 'blocked' ELSE j.state END AS jobState,
       CASE WHEN j.execution_lane='pika' THEN 'editorial_pilot_retired' ELSE j.reason END AS jobReason,j.revision,
+      ${editorialNativePhaseSql} AS nativePhase,
       a.cancellation_state AS cancellation,p.state AS publication,p.detail AS publicationDetail,
       EXISTS (SELECT 1 FROM article_links l WHERE l.owner_id=d.owner_id AND l.draft_id=d.directive_id) AS publicArticle,
       c.confirmed_at AS publicationConfirmedAt, (${confirmablePublication}) AS canConfirmPublication,
@@ -2085,10 +2106,11 @@ export class Operations {
       LEFT JOIN operations_publication_confirmations c ON c.owner_id=d.owner_id AND c.draft_id=d.directive_id
       WHERE d.owner_id=? ${draftId === undefined ? '' : 'AND d.directive_id=?'} ORDER BY d.started_at DESC LIMIT ?`)
       .all(...(draftId === undefined ? [this.ownerId, limit] : [this.ownerId, draftId, limit]))
-      .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, cancellation, publication, publicationDetail, publicArticle, canConfirmPublication, ...row }) => ({ ...row,
+      .map(({ draftState, draftDetail, stage, jobState, jobReason, revision, nativePhase, cancellation, publication, publicationDetail, publicArticle, canConfirmPublication, ...row }) => ({ ...row,
         canConfirmPublication: Boolean(canConfirmPublication && !publicArticle && row.publicationConfirmedAt === null),
         ...draftIssueStatus({ draftState: draftState as string | null, draftDetail: draftDetail as string | null, stage: stage as string | null,
           jobState: jobState as string | null, jobReason: jobReason as string | null, revision: revision as number | null,
+          nativePhase:nativePhase as string|null,
           cancellation: cancellation as string | null, publication: publication as string | null, publicationDetail: publicationDetail as string | null,
           publicArticle: Boolean(publicArticle), ownerConfirmedPublication: row.publicationConfirmedAt !== null,
           turnRunning: this.draftChecks.get(String(row.directiveId))?.running,
@@ -2699,7 +2721,7 @@ export class Operations {
     return rows.map(row=>this.job(String(row.draft_id))).find(job => {
       if (!job) return false;
       const scope=this.editorialProjectScope(job.project_id) ?? dirname(dirname(job.directory));
-      return !this.legacyScopeOccupied(scope) && !this.nativeMaterialConflict(scope);
+      return this.draftScopeAvailable(job.draft_id,scope) && !this.legacyScopeOccupied(scope) && !this.nativeMaterialConflict(scope);
     });
   }
 
@@ -2716,10 +2738,13 @@ export class Operations {
       VALUES (?,?,'review','pending',NULL,'legacy_draft_requires_review',0,?,?)`).run(this.ownerId, row.directive_id, row.detail, this.now());
   }
 
-  async writeChosenDrafts(signal?: AbortSignal): Promise<boolean> {
-    if (this.draftBusy) return false;
-    if (await this.checkUnknownDrafts(signal)) return true;
-    this.draftBusy = true;
+  private draftScopeAvailable(draftId:string,scope:string) {
+    return !this.activeDrafts.has(draftId)
+      && ![...this.draftWorkScopes.values()].some(active=>this.overlappingEditorialScopes(scope,active));
+  }
+
+  async writeChosenDrafts(signal?: AbortSignal, scheduler?: { separateRecoveryAndReview:true }): Promise<boolean> {
+    if (!scheduler && await this.checkUnknownDrafts(signal)) return true;
     let activeDraftId:string|undefined;
     let watcher:ReturnType<typeof setInterval>|undefined;
     const externalSignal = signal;
@@ -2761,16 +2786,16 @@ export class Operations {
         job = this.job(choice.directive_id)!;
       }
       const legacyRoot=this.editorialProjectScope(job.project_id) ?? dirname(dirname(job.directory));
-      if (this.legacyScopeOccupied(legacyRoot)
+      if (!this.draftScopeAvailable(job.draft_id,legacyRoot) || this.legacyScopeOccupied(legacyRoot)
           || this.nativeMaterialConflict(legacyRoot)) return false;
       activeDraftId=job.draft_id;
+      this.draftWorkScopes.set(job.draft_id,legacyRoot);
+      const stopped = new AbortController();
+      this.activeDrafts.set(job.draft_id,stopped);
+      signal = signal ? AbortSignal.any([signal,stopped.signal]) : stopped.signal;
       const assignment = this.ensureAssignment(job);
       if (!assignment) return this.block(job,'找不到不同身份的编辑与审稿员工。');
       if (!this.draftEligible(job) || !await this.currentSource(job.draft_id)) return this.suspend(job);
-      const stopped = new AbortController();
-      activeDraftId = job.draft_id;
-      this.activeDrafts.set(job.draft_id,stopped);
-      signal = signal ? AbortSignal.any([signal,stopped.signal]) : stopped.signal;
       const guardedJob = job;
       watcher = setInterval(() => { if (!this.draftCurrent(guardedJob)) stopped.abort(new Error('稿件授权或来源已变化')); },100);
       const choice = this.choiceFor(job.draft_id);
@@ -2936,18 +2961,19 @@ export class Operations {
         return this.block(job, '写稿执行结果无法确认，请先核对已有文件：' + String((error as Error).message ?? error).slice(0, 300));
       } finally { releaseQuota?.(); }
       // The writer's saved result is independent of the next stage and its local reporting.
-      return await this.reviewDraft(this.job(job.draft_id)!, topic, signal);
+      return scheduler ? true : await this.reviewDraft(this.job(job.draft_id)!, topic, signal);
     } finally {
       if (watcher) clearInterval(watcher);
       if (activeDraftId) {
         this.activeDrafts.delete(activeDraftId);
+        this.draftWorkScopes.delete(activeDraftId);
+        this.config.wakeWork?.();
         const exitConfirmed=!this.hasUnconfirmedDraftExit(activeDraftId);
         this.db.prepare(`UPDATE operations_draft_assignments SET exit_confirmed=?,
           cancellation_state=CASE WHEN cancellation_state='draining' THEN ? ELSE cancellation_state END
           WHERE owner_id=? AND draft_id=?`).run(Number(exitConfirmed),exitConfirmed?'cancelled':'unknown',this.ownerId,activeDraftId);
         if (this.assignment(activeDraftId)?.cancellation_state === 'cancelled') this.db.prepare("UPDATE operations_draft_jobs SET state='blocked',reason='cancelled',retry_at=NULL,updated_at=? WHERE owner_id=? AND draft_id=?").run(this.now(),this.ownerId,activeDraftId);
       }
-      this.draftBusy = false;
     }
   }
 
@@ -3095,8 +3121,27 @@ export class Operations {
     let releaseQuota: (() => void) | undefined;
     try {
       const operationId = 'operations-review:' + reviewId;
-      if (needsNativeCall(this.config.workspaces, taskRef, operationId))
-        releaseQuota = await acquireDepartmentQuota(this.ownerId, reviewer.kind, this.config.checkQuota, signal);
+      const nativeCall = needsNativeCall(this.config.workspaces, taskRef, operationId);
+      const productionReview=nativeCall&&!this.config.runReviewer;
+      const reviewerStillSelected=()=>{
+        const current=this.team.snapshot(assignment.reviewer_employee_id,undefined,job.project_id);
+        return (current?.runtime??this.config.explicitlyChosenReviewer?.()??
+          (!this.config.agentFor?this.config.reviewer?.kind:undefined))==='claude';
+      };
+      const waitForReviewer=(reason:string,message:string)=>{
+        this.db.prepare("UPDATE content_reviews SET state='waiting',result_json=? WHERE owner_id=? AND review_id=?")
+          .run(JSON.stringify({reason,backend:reviewer.kind}),this.ownerId,reviewId);
+        return this.wait(job,message,this.now()+5*60_000);
+      };
+      if (productionReview) {
+        if (reviewer.kind!=='claude') return waitForReviewer('review_backend_scope_unavailable',independentReviewUnsupported);
+        if (!reviewerStillSelected()) return waitForReviewer('reviewer_not_explicitly_selected',claudeReviewSelectionRequired);
+        if (!claudeReviewKey()) return waitForReviewer('review_paid_auth_not_configured',claudeReviewPaidUnavailable);
+        if (!await claudeReviewCliReady(reviewer.bin,signal)) return waitForReviewer('review_cli_unsupported',claudeReviewCliUnavailable);
+      }
+      // The dedicated pay-as-you-go route is unrelated to anybody's
+      // subscription quota. It still uses the department's local budget and Work slot.
+      if (nativeCall && !productionReview) releaseQuota = await acquireDepartmentQuota(this.ownerId, reviewer.kind, this.config.checkQuota, signal);
       reviewerSnapshot = { ...savedReviewer, memories: this.team.memories.recall(savedReviewer.id, job.project_id) };
       const scope = { operationId, projectId: job.project_id, employeeId: reviewerSnapshot.id, taskRef };
       const relativePath = 'draft-history/' + contentSegment(job.draft_id) + '/reviews/' + contentSegment(reviewId);
@@ -3107,7 +3152,8 @@ export class Operations {
       await preserveDraftFiles(this.config.workspaces, scope, job.directory, relativePath, [frozen.markdown, ...frozen.sources]);
       preserveContentMaterial(this.config.workspaces, scope, relativePath + '/frozen-package.json', frozen, 'frozen-package',
         { sourceDigest: frozen.packageDigest, storage:'registry' });
-      const prompt = contentReviewPrompt(frozen, reviewId, { reviewer: reviewerSnapshot, authorEmployeeId: assignment.author_employee_id, executionContext }, this.config.skillFor?.('operations.reviewer'));
+      const prompt = nativeCall ? await contentReviewPrompt(frozen, reviewId, { reviewer: { id:reviewerSnapshot.id,name:reviewerSnapshot.name },
+        authorEmployeeId: assignment.author_employee_id }) : '';
       const priorSession = this.config.workspaces?.sessionForOperation(operationId);
       const priorUse = priorSession?.uses.find(use => use.operationId === operationId);
       const retainedDsh = priorSession?.backend === 'dsh' && priorUse?.state === 'finished' && priorUse.receipt?.outcome === 'completed';
@@ -3127,6 +3173,8 @@ export class Operations {
         beforeStart: () => {
           signal?.throwIfAborted();
           if (!this.draftEligible(job)) throw new Error('稿件已取消或来源过期');
+          if (productionReview && (!reviewerStillSelected() || !claudeReviewKey()))
+            throw new DepartmentUnavailable(claudeReviewPaidUnavailable,this.now()+5*60_000);
           if (contentDigest(this.team.memories.recall(reviewerSnapshot.id, job.project_id)) !== contentDigest(reviewerSnapshot.memories))
             throw new Error('reviewer_context_changed');
           started = true;
@@ -3138,8 +3186,8 @@ export class Operations {
         admit: (invoke, commitLaunch, prepareLaunch) => departmentCall(this.db,this.ownerId,job.project_id,'operations.reviewer',reviewer.kind,
           undefined,invoke,()=>this.now(),signal,commitLaunch,prepareLaunch),
         invoke: async (turn, record) => {
-          // A DSH review may run in the DSH app, which cannot be held to read-only: anything it changes in the
-          // project folder means the review does not count.
+          // Only injected/historical DSH adapters use the legacy workspace inventory.
+          // For a new production review it cannot substitute for removing model tools.
           const before = reviewer.kind === 'dsh' ? await folderState(cwd, 2) : undefined;
           if (before && this.config.workspaces) {
             const session = this.config.workspaces.sessionForOperation(operationId);
@@ -3201,6 +3249,11 @@ export class Operations {
       if (!started && isDepartmentUnavailable(error)) {
         this.db.prepare("UPDATE content_reviews SET state='waiting' WHERE owner_id=? AND review_id=?").run(this.ownerId, reviewId);
         return this.wait(job, error.reason, error.retryAt);
+      }
+      if (error instanceof ReviewMaterialError) {
+        this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
+          .run(JSON.stringify({reason:error.code}),this.now(),this.ownerId,reviewId);
+        return this.block(job, '独立审稿没有启动：' + error.message);
       }
       if (error instanceof DshImageInputRejected||error instanceof DshRateLimited)
         return this.governance.departmentTransaction(()=>this.blockDraftTerminalFailure(job,error.code));

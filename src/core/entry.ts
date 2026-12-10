@@ -1,5 +1,6 @@
+import { captureDaemonClaudeReviewAuthorization } from './claude-review-auth.js';
 import { executionCapacity } from './execution-protocol.js';
-import { EngineeringDelivery } from '../business/engineering/index.js';
+import { EngineeringDelivery, engineeringPrototypeStatus } from '../business/engineering/index.js';
 import { maxRunningLimit } from '../business/engineering/index.js';
 import { TicketPullRequestWatcher } from './ticket-pull-requests.js';
 import { TicketIndex } from './tickets.js';
@@ -154,6 +155,7 @@ function desktopControlToken(directory: string): string {
 }
 
 async function start(path: string, port: number, ownerId: string, configuredToken: string | undefined, desktop = false): Promise<void> {
+  captureDaemonClaudeReviewAuthorization();
   if (await isBundleDatabase(path)) throw new Error('Use restore-backup to stage an Employee backup bundle');
   const slots = Number(process.env.PERPETUA_LOCAL_SLOTS ?? '2');
   if (!Number.isInteger(slots) || slots < 1 || slots > 16) throw new Error('PERPETUA_LOCAL_SLOTS must be an integer from 1 to 16');
@@ -266,7 +268,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     const checkQuota = (kind: string, signal?: AbortSignal) => agents.checkQuota(kind, signal);
     const operations = new Operations(storage.db, governance, ownerId, {
       workspaces:workspaceRegistry, checkQuota, wakeWork: workTransitions.wake, agentFor: (step, preferred) => agents.agentFor(step, preferred), skillFor: step => agents.skill(step),
-      defaultWriterRuntime: () => agents.chosen('operations.writer') });
+      defaultWriterRuntime: () => agents.chosen('operations.writer'),
+      explicitlyChosenReviewer:()=>agents.explicitChoice('operations.reviewer') });
     const ownWorkspaces = async () => {
       const settings = governance.workspaceSettings(ownerId);
       return (await discover(settings.roots, governance.projectWorkspaces(ownerId).map(project => project.workspace))).workspaces;
@@ -324,22 +327,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       },
       inspect: (owner,reportId) => {
         if (owner !== ownerId) return { state: 'unknown', reason: 'prototype_owner_mismatch' };
-        const job = storage!.db.prepare(`SELECT * FROM engineering_delivery WHERE owner_id=? AND report_id=?
-          AND json_extract(goal,'$.parentExplorationId') IS NOT NULL`).get(ownerId,reportId);
-        if (!job) return { state: 'unknown', reason: 'prototype_receipt_missing' };
-        const state = String(job.state), stopped=Boolean(job.exit_confirmed);
-        const attempt=storage!.db.prepare(`SELECT state,finished_at FROM engineering_delivery_attempts
-          WHERE owner_id=? AND report_id=? AND attempt=?`).get(ownerId,reportId,Number(job.attempt_count));
-        const completed = state === 'done' && stopped && attempt?.state==='done' && attempt.finished_at!=null
-          && typeof job.artifact_digest==='string' && /^[a-f0-9]{64}$/.test(job.artifact_digest);
-        const cancelled = state === 'cancelled' && stopped;
-        return { state: completed ? 'completed' : cancelled ? 'cancelled' : ['unknown_start','interrupted','draining'].includes(state)
-            || ((state==='done'||state==='cancelled')&&!stopped) ? 'unknown'
-          : ['running','awaiting_worker'].includes(state) ? 'running' : ['queued','awaiting_resource'].includes(state) ? 'queued' : 'failed',
-          usedUnits: Number(job.attempt_count), reason: job.detail == null ? undefined : String(job.detail),
-          processStopped: Boolean(job.exit_confirmed),
-          evidence: { reportId, attempt: Number(job.attempt), state, artifactDigest: job.artifact_digest ?? null,
-            detail: job.detail ?? null } };
+        return engineeringPrototypeStatus(storage!.db,owner,reportId);
       },
       stop: (owner,reportId,reason) => {
         if (owner !== ownerId) throw new Error('prototype_owner_mismatch');
@@ -356,7 +344,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       workspace: join(directory, 'secretary'), discover: ownWorkspaces, wakeWork: workTransitions.wake,
       delivery, operations, exploration,
       notificationsEnabled: () => process.env.PERPETUA_NOTIFY !== '0',
-      dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId) });
+      dispatch: (input,recordAcceptance) => delivery.dispatch(input,recordAcceptance), deliveries: projectId => delivery.overview(projectId) });
     // The speech key lives beside the database, not in it, so backups do not carry it.
     const voice = new Voice({ path: join(dirname(path), 'voice.json') });
     // The app secret lives beside the database, not in it, so backups do not carry it.
@@ -403,10 +391,17 @@ async function start(path: string, port: number, ownerId: string, configuredToke
         return governance.departmentTransaction(() => ticketIndex.indexDepartmentRecords()) > 0;
       } },
       { id: 'wechat-stats', step: signal => governance.synchronizeWechat(ownerId, statsReader, signal) },
-      { id: 'idea-exploration', work: workSchedule, step: signal => exploration.tick(signal) },
+      { id: 'idea-exploration', work: workSchedule, step: signal => exploration.tick(signal,false) },
+      { id: 'idea-reconciliation', work: workSchedule, step: signal => exploration.reconcileInFlight(signal) },
       { id: 'scheduled-topics', step: signal => operations.runDueRounds(signal) },
       { id: 'requested-topics', work: workSchedule, step: signal => operations.runRequestedRounds(signal) },
-      { id: 'draft-writing', work: workSchedule, step: signal => operations.writeChosenDrafts(signal) },
+      // Scope fences and the shared admission gate still serialize conflicting writes. More than one
+      // picker keeps a provider preflight or another project's review from owning this entire department.
+      ...Array.from({length:Math.max(2,Math.min(slots,4))},(_,i):RuntimeObserver=>({
+        id:'draft-writing-'+(i+1),work:workSchedule,
+        step:signal=>operations.writeChosenDrafts(signal,{separateRecoveryAndReview:true}),
+      })),
+      { id: 'draft-reconciliation',work:workSchedule,step:signal=>operations.checkUnknownDrafts(signal) },
       { id: 'draft-upload', work: workSchedule, step: signal => operations.publishApproved(signal) },
       { id: 'article-followup', step: signal => operations.followup.due(statsReader, signal) },
       ...Array.from({ length: maxRunningLimit }, (_, slot): RuntimeObserver => ({
@@ -423,7 +418,8 @@ async function start(path: string, port: number, ownerId: string, configuredToke
       { id: 'secretary-brief', step: signal => secretary.writeBrief(signal) },
       { id: 'desktop-notifications', step: () => secretary.notifyNext() },
       { id: 'owner-dispatch', step: signal => secretary.dispatchNextExplicitWork(signal) },
-      { id: 'pika-delegated-commands', work: workSchedule, step: signal => secretary.dispatchNextDelegation(signal) },
+      { id: 'pika-delegated-commands', work: { ...workSchedule, nextWakeAt: () => secretary.nextDelegationCheckAt() },
+        step: signal => secretary.dispatchNextDelegation(signal) },
       { id: 'im-intake', step: () => channels!.admitNext() },
       { id: 'im-reply-delivery', step: signal => channels!.deliverNext('reply',signal) },
       { id: 'im-proactive-delivery', step: signal => channels!.deliverNext('proactive',signal) },

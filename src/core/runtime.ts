@@ -160,7 +160,7 @@ export async function recoverModelTextCompletions(governance: Governance, ownerI
   }
 }
 
-type WorkSchedule = { wake: WorkWake; fallbackMs: number | null };
+type WorkSchedule = { wake: WorkWake; fallbackMs: number | null; nextWakeAt?: () => number | undefined };
 export type RuntimeObserver = { id: string; step(signal: AbortSignal): Promise<boolean>; work?: WorkSchedule };
 export type RuntimeHealth = {
   state: 'starting' | 'ready' | 'degraded' | 'fatal' | 'stopping' | 'stopped';
@@ -337,9 +337,10 @@ export class Runtime {
       try {
         while (!stopping.aborted) {
           const scannedAt = schedule?.wake.snapshot();
-          let ready: boolean;
+          let ready: boolean, scheduledAt: number | undefined;
           try {
             ready = await step();
+            if (!ready && !stopping.aborted) scheduledAt=schedule?.nextWakeAt?.();
           } catch (error) {
             if (stopping.aborted) return; // Shutdown is not another observer error.
             const sqlite = sqlitePrimaryError(error);
@@ -362,8 +363,16 @@ export class Runtime {
           if (failures > 0) { failures = 0; this.degraded.delete(id); }
           if (!ready) {
             readyBatch = 0;
-            if (schedule && scannedAt !== undefined) await schedule.wake.wait(scannedAt, stopping, schedule.fallbackMs);
-            else await delay(250, undefined, { signal: stopping });
+            if (schedule && scannedAt !== undefined) {
+              // A committed future row needs its own wake even with the generic
+              // rescan disabled. A deadline that became due during the scan is
+              // retried promptly, not with a zero-delay hot loop.
+              const dueDelay = scheduledAt===undefined || !Number.isSafeInteger(scheduledAt) ? null
+                : Math.max(25,Math.min(2_147_483_647,scheduledAt-Date.now()));
+              const fallback=schedule.fallbackMs;
+              const timed=dueDelay!==null && (fallback===null || dueDelay<fallback);
+              await schedule.wake.wait(scannedAt,stopping,timed ? dueDelay : fallback,timed);
+            } else await delay(250, undefined, { signal: stopping });
           } else if (++readyBatch >= readyBatchSize) {
             readyBatch = 0;
             await yieldTurn(undefined, { signal: stopping });

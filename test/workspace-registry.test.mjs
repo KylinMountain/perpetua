@@ -686,6 +686,8 @@ test('the native launch and domain authorization share a transaction; a rejected
   assert.equal(f.registry.markLaunching(ref,{operationId:input.operationId}).status,'waiting');
   assert.equal(calls,1);
   recorded(f.registry.recordNative(ref,{operationId:input.operationId,nativeSessionId:'verified-thread',cwd,backend:'codex',capabilities}));
+  assert.equal(db.prepare('SELECT state FROM execution_attempts WHERE operation_id=?').get(input.operationId).state,'launch_committed');
+  assert.equal(f.registry.recordNativeActivity(ref,input.operationId,123),true);
   assert.equal(db.prepare('SELECT state FROM execution_attempts WHERE operation_id=?').get(input.operationId).state,'running');
 });
 
@@ -728,4 +730,29 @@ test('a pre-protocol unknown native worker is still charged against the proper p
     lane:'legacy',inputVersion:'1',resources:[],now:f.at,parallelLimit:2};
   assert.equal(beginExecution(db,{...args,provider:{key:'codex',limit:1}}).reason,'execution_provider_capacity_unconfirmed');
   assert.equal(beginExecution(db,{...args,provider:{key:'claude',limit:1}}).status,'committed');
+});
+
+test('native workspace identity, DSH checkpoint, and actual prompt activity are separate durable facts',async t=>{
+  const f=await fixture(t),root=await f.project('project');
+  const input=f.input('project',root,{operationId:'status-only-dsh-op',backend:'dsh'});
+  const session=ready(f.registry.beginSession(input)).session;
+  const attempt=()=>f.storage.db.prepare("SELECT state FROM execution_attempts WHERE owner_id='owner' AND operation_id=?").get(input.operationId).state;
+  const proof=()=>f.storage.db.prepare("SELECT count(*) AS count FROM execution_evidence WHERE owner_id='owner' AND operation_id=? AND kind='running'").get(input.operationId).count;
+  ready(f.registry.markLaunching(session.id,{operationId:input.operationId}));
+  recorded(f.registry.recordNative(session.id,{operationId:input.operationId,nativeSessionId:'dsh-fixture-id',cwd:root,capabilities}));
+  assert.equal(attempt(),'launch_committed');
+  assert.equal(f.registry.recordNativeActivity(session.id,input.operationId),false,'native ID alone cannot confirm DSH activity');
+  f.registry.recordDshCheckpoint(session.id,input.operationId,{afterSeq:17,promptDigest:hash('original')});
+  assert.equal(attempt(),'launch_committed');
+  assert.equal(proof(),0);
+  assert.equal(f.registry.recordNativeActivity(session.id,input.operationId),true);
+  assert.equal(f.registry.recordNativeActivity(session.id,input.operationId),true);
+  assert.equal(attempt(),'running');
+  assert.equal(proof(),1);
+  await f.reopen();
+  f.registry.recoverLaunching();
+  assert.equal(attempt(),'unknown');
+  assert.equal(proof(),1,'history retains the activity without claiming the worker is still running');
+  assert.equal(f.registry.recordNativeActivity(session.id,input.operationId),false,'late callback cannot resurrect an unknown attempt');
+  assert.equal(f.registry.beginSession(input).status,'waiting');
 });

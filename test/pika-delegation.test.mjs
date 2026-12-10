@@ -14,6 +14,7 @@ import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { SecretaryAgent } from '../dist/core/secretary-agent.js';
 import { Storage } from '../dist/core/storage.js';
 import { PikaDelegationStore } from '../dist/core/pika-delegation.js';
+import { PikaMessageStore, scopedMessageId } from '../dist/core/pika-message-store.js';
 
 const run = promisify(execFile);
 async function setup(t) {
@@ -29,7 +30,7 @@ async function setup(t) {
     lab=new IdeaExploration(storage.db,g,{now:()=>now});
     new EmployeeTeam(storage.db,'owner',()=>now).initializeDefaults();
     return new SecretaryAgent(storage.db,g,'owner',{now:()=>now,workspace:root,delivery,operations,exploration:lab,
-      dispatch: input=>dispatchOverride ? dispatchOverride(input,delivery) : delivery.dispatch(input),
+      dispatch: (input,recordAcceptance)=>dispatchOverride ? dispatchOverride(input,delivery,recordAcceptance) : delivery.dispatch(input,recordAcceptance),
       wakeWork:()=>wakes++, agent:()=>({ kind:'codex',bin:'scripted' }),
       turn:async()=>{calls++;if(script) await script();return {text:'这份测试文案故意说：全都干完了。',sessionId:'fixture'};},
     });
@@ -162,7 +163,7 @@ test('an admitted bundle does not wait for an engineer placement or an observed 
   await registered;
   assert.equal(fx.agent.messages(10,id)[0].state,'answered','the original reply is externally readable while the model is still blocked');
   let release;
-  fx.setDispatch(async(input,delivery)=>{await new Promise(resolve=>{release=resolve;});return delivery.dispatch(input);});
+  fx.setDispatch(async(input,delivery,recordAcceptance)=>{await new Promise(resolve=>{release=resolve;});return delivery.dispatch(input,recordAcceptance);});
   const handling=fx.agent.dispatchNextDelegation();
   assert.equal(await fx.agent.dispatchNextDelegation(),false,'only one local admission starts for a frozen command');
   assert.match(fx.agent.messages(10,id)[0].reply,/尚未确认/);
@@ -208,9 +209,9 @@ test('an unconfirmed admission backs off without hiding other work or claiming f
   const tasks=[engineering('等不到位置回执'),engineering('独立工单')];
   fx.script(async()=>{assert.equal((await fx.delegate(tasks)).code,0);});
   await fx.agent.answerNext();
-  fx.setDispatch((input,delivery)=>{
+  fx.setDispatch((input,delivery,recordAcceptance)=>{
     if (input.goal===tasks[0].label) throw new Error('local admission did not return');
-    return delivery.dispatch(input);
+    return delivery.dispatch(input,recordAcceptance);
   });
   assert.equal(await fx.agent.dispatchNextDelegation(),true,'deferring the first row does not stop the observer');
   assert.equal(await fx.agent.dispatchNextDelegation(),true);
@@ -233,9 +234,9 @@ test('a capped admission accepts only its exact late receipt after restart and r
   await fx.agent.answerNext();
   const acknowledgment=fx.agent.messages(1,id)[0].reply;
   let called=0;
-  fx.setDispatch((input,delivery)=>{
+  fx.setDispatch((input,delivery,recordAcceptance)=>{
     if (input.goal===tasks[0].label) { called++; throw new Error('admission did not return'); }
-    return delivery.dispatch(input);
+    return delivery.dispatch(input,recordAcceptance);
   });
   assert.equal(await fx.agent.dispatchNextDelegation(),true);
   assert.equal(await fx.agent.dispatchNextDelegation(),true);
@@ -257,6 +258,13 @@ test('a capped admission accepts only its exact late receipt after restart and r
   assert.equal(called,6,'dormant evidence check never performs another admission');
   assert.equal(restarted.messageReceipt(id).delegation.commands[0].state,'needs_reconciliation');
   const beforeBoth=restarted.messageReceipt(id).delegation.commands;
+  const webBefore=restarted.messages(1,id)[0];
+  assert.equal(webBefore.delegationPending,undefined,'do not continue fast polling a capped bundle');
+  assert.equal(webBefore.delegationResult,undefined,'partial proof is not a final report');
+  assert.match(webBefore.delegationProgress.join('\n'),/A要核对：工单是否开出还无法确认，不会自动重派/);
+  assert.match(webBefore.delegationProgress.join('\n'),/B等到A：等前置事项核对，尚未派出/);
+  assert.ok(webBefore.delegationProgress.some(line=>line.includes(beforeBoth[2].ticketKey)),
+    'the owner retains the independent work already admitted, even when A is capped');
   // Create exact canonical evidence with the real engineering handler, then simulate three
   // mismatches independently. These fixture-only updates must never unlock B.
   const late=await fx.admitEngineering(frozen);
@@ -284,11 +292,15 @@ test('a capped admission accepts only its exact late receipt after restart and r
   assert.equal(accepted[0].ticketKey,late.ticketKey);
   assert.equal(accepted[1].state,'registered','B now eligible, not yet admitted');
   assert.equal(accepted[0].operationId,a.operation_id);
+  assert.equal(restarted.messages(1,id)[0].delegationPending,true);
+  assert.ok(restarted.messages(1,id)[0].delegationProgress.some(line=>line.includes(late.ticketKey)));
   assert.equal(await restarted.dispatchNextDelegation(),true,'B can now admit once');
   assert.equal(await restarted.dispatchNextDelegation(),false);
   assert.equal(count(fx.db,'operations_owner_briefs'),1);
   assert.equal(count(fx.db,'engineering_delivery'),3,'C, unrelated receipt, and the exact A');
   assert.equal(restarted.messages(1,id)[0].reply,acknowledgment,'the original delivered acknowledgment is not rewritten');
+  assert.equal(restarted.messages(1,id)[0].delegationProgress,undefined,'the final result replaces the inline partial status');
+  assert.match(restarted.messages(1,id)[0].delegationResult.text,/工单已登记/);
   assert.equal(await restarted.answerNext(),false);
 });
 
@@ -328,4 +340,86 @@ test('dormant editorial and laboratory commands consume only their frozen exact 
   ]);
   assert.equal(count(fx.db,'operations_owner_briefs'),1);
   assert.equal(count(fx.db,'idea_explorations'),1);
+});
+
+test('an engineering admission rolls back its ticket if recording its original delegation receipt fails', async t=>{
+  const fx=await setup(t);
+  const id=fx.agent.say('新开一张研发工单。','atomic-engineering-delegation');
+  fx.script(async()=>{assert.equal((await fx.delegate([engineering('验证工程派单事务')])).code,0);});
+  await fx.agent.answerNext();
+  const originalAck=fx.agent.messages(1,id)[0].reply;
+  const operation=fx.agent.messageReceipt(id).delegation.commands[0].operationId;
+  fx.db.exec(`CREATE TRIGGER break_delegated_receipt BEFORE UPDATE OF state ON secretary_tool_receipts
+    WHEN NEW.operation_id='${operation}' AND NEW.state='completed'
+    BEGIN SELECT RAISE(ABORT,'fixture interruption at receipt'); END;`);
+  assert.equal(await fx.agent.dispatchNextDelegation(),true);
+  const accepted=()=>fx.db.prepare('SELECT report_id,ticket_key FROM engineering_delivery WHERE owner_id=? AND operation_id=?')
+    .get('owner',operation);
+  assert.equal(accepted(),undefined,'ticket and receipt must be visible atomically');
+  assert.equal(fx.agent.messageReceipt(id).delegation.commands[0].state,'registered');
+
+  const restarted=await fx.restart();
+  fx.db.exec('DROP TRIGGER break_delegated_receipt');
+  fx.advance();
+  assert.equal(await restarted.dispatchNextDelegation(),true);
+  assert.equal(count(fx.db,'engineering_delivery'),1);
+  assert.equal(restarted.messageReceipt(id).delegation.commands[0].ticketKey,accepted().ticket_key);
+  assert.equal(restarted.messageReceipt(id).delegation.commands[0].operationId,operation);
+  assert.equal(restarted.messages(1,id)[0].reply,originalAck);
+  assert.equal(await restarted.answerNext(),false,'recovery did not repeat the original model turn');
+  assert.equal(await restarted.dispatchNextDelegation(),false);
+});
+
+
+test('one original source gets a separate completed bundle result without rewriting its first reply', async t=>{
+  const fx=await setup(t);
+  const source={channel:'feishu',account:'bound-owner',binding:'generation-1',thread:'lark:oc_test:om_exact_root',eventId:'event-exact'};
+  const id=fx.agent.say('涉及两个部门，都登记好告诉我。',scopedMessageId(source),[],source);
+  assert.ok(id);
+  fx.script(async()=>{assert.equal((await fx.delegate([engineering('保留研发原单'),draft('登记公众号原稿',1)])).code,0);});
+  await fx.agent.answerNext();
+  const initial=fx.agent.messages(1,id)[0];
+  assert.match(initial.reply,/工单尚未确认/);
+  assert.equal(initial.delegationPending,true);
+  assert.equal(initial.delegationResult,undefined);
+  assert.equal(await fx.agent.dispatchNextDelegation(),true);
+  assert.equal(fx.agent.messageReceipt(id).delegation.result,undefined,'one accepted command is not the whole bundle');
+
+  const restarted=await fx.restart();
+  assert.equal(await restarted.dispatchNextDelegation(),true);
+  const completed=restarted.messageReceipt(id).delegation;
+  const keys=completed.commands.map(item=>item.ticketKey);
+  assert.ok(keys.every(Boolean));
+  assert.equal(new Set(keys).size,2);
+  assert.equal(await restarted.answerNext(),false);
+  assert.equal(restarted.messages(1,id)[0].reply,initial.reply);
+  assert.deepEqual(restarted.messages(1,id)[0].delegationResult,completed.result);
+  assert.equal(restarted.messages(1,id)[0].delegationPending,undefined);
+  assert.match(completed.result.text,/不是开工或完成通知/);
+  for (const key of keys) assert.ok(completed.result.text.includes(key));
+  assert.equal(completed.result.factId,'delegation-result:'+turn(fx.db,id));
+
+  const store=new PikaDelegationStore(fx.db,'owner');
+  const since=initial.createdAt-1;
+  assert.equal(store.nextResultForChannel(source,since),undefined,'initial acknowledgment has not been sent');
+  const outbox=new PikaMessageStore(fx.db);
+  const scope={...source,ownerId:'owner'};
+  const attempt=outbox.claimDelivery(scope,'reply',id,initial.reply,fx.now());
+  assert.ok(attempt);
+  assert.equal(store.nextResultForChannel(source,since),undefined,'do not overtake a pending first acknowledgment');
+  assert.equal(outbox.settleDelivery(scope,attempt,'unknown',fx.now()),true);
+  assert.equal(store.nextResultForChannel({...source,binding:'new-generation'},since),undefined);
+  assert.equal(store.nextResultForChannel({...source,account:'other-account'},since),undefined);
+  const result=store.nextResultForChannel(source,since);
+  assert.equal(result.factId,completed.result.factId);
+  assert.equal(result.sourceMessageId,id);
+  assert.equal(result.thread,source.thread);
+  assert.equal(result.text,completed.result.text);
+  const second=outbox.claimDelivery(scope,'reply',result.factId,result.text,fx.now());
+  assert.ok(second);
+  assert.equal(outbox.settleDelivery(scope,second,'unknown',fx.now()),true);
+  const reopened=await fx.restart();
+  assert.equal(new PikaDelegationStore(fx.db,'owner').nextResultForChannel(source,since),undefined,'neither unknown reply is sent again');
+  assert.deepEqual(reopened.messageReceipt(id).delegation.result,completed.result);
+  assert.equal(reopened.messages(1,id)[0].reply,initial.reply);
 });

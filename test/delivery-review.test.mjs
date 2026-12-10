@@ -41,7 +41,7 @@ async function fixture(t,options={}) {
         for (const [name,text] of Object.entries(options.extraSources)) await writeFile(join(directory,'sources',name),text); }
       return '{"title":"工程复盘"}';},
     runReviewer:async (_agent,prompt)=>{calls.reviews.push(prompt);const frozen=JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
-      if(options.duringReview) await options.duringReview(frozen);
+      if(options.duringReview) await options.duringReview(frozen,calls.writes.at(-1).directory);
       return JSON.stringify({version:1,reviewId:frozen.reviewId,packageDigest:frozen.packageDigest,status:'completed',report:report(frozen)});}};
   const operations=new Operations(storage.db,governance,'owner',config);
   const input={projectId:'eng',goal:'修复value',session:{mode:'new',tool:'codex'},workspace:'main',
@@ -159,28 +159,34 @@ test('direct content review keeps original editor and binds the requested versio
   assert.match(calls.reviews.at(-1),/第二审稿人/);
 });
 
-test('a source package over 1MB is reviewed from paths and completes without copying its content',async t=>{
-  const page='x'.repeat(300*1024);
+test('over 1MB of visible evidence stays in the frozen manifest and blocks review before a model call',async t=>{
+  const page='<p>这是用于核对边界的真实文本，不是图片、脚本或编码。</p>'.repeat(4_000);
   const {delivery,operations,input,calls,drafts,storage}=await fixture(t,{extraSources:{
-    'page-1.html':page,'page-2.html':'y'.repeat(300*1024),'page-3.html':'z'.repeat(300*1024),'page-4.html':'w'.repeat(300*1024)}});
+    'page-1.html':page,'page-2.html':page,'page-3.html':page,'page-4.html':page}});
   const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   assert.equal(await operations.writeChosenDrafts(),true);
-  assert.equal(drafts()[0].state,'complete');
-  assert.equal(calls.reviews.length,1);
-  const frozen=JSON.parse(storage.db.prepare('SELECT snapshot_json FROM content_reviews ORDER BY created_at DESC,rowid DESC LIMIT 1').get().snapshot_json);
+  assert.equal(drafts()[0].state,'blocked');
+  assert.equal(calls.writes.length,1);
+  assert.equal(calls.reviews.length,0,'there is no fallback to absolute paths or a silently truncated package');
+  const review=operations.overview().contentReviews[0];
+  assert.equal(review.state,'unknown');
+  assert.equal(review.result.reason,'text_package_limit');
+  const frozen=JSON.parse(storage.db.prepare('SELECT snapshot_json FROM content_reviews WHERE review_id=?').get(review.reviewId).snapshot_json);
   assert.equal(frozen.version,2);
   assert.ok(frozen.sources.reduce((sum,source)=>sum+source.size,0)>1_200_000,'the referenced sources alone are over 1MB');
   assert.ok(frozen.sources.every(source=>source.text===undefined),'source bodies stay on disk');
-  assert.match(calls.reviews[0],new RegExp(frozen.sources.find(source=>source.path==='sources/page-1.html').absolutePath.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
-  assert.match(calls.reviews[0],/只读，不许改稿，只给意见/);
-  assert.ok(Buffer.byteLength(calls.reviews[0])<20_000,'the prompt carries a reference list, not 1.2MB of source text');
+  assert.equal(storage.db.prepare("SELECT count(*) AS n FROM content_reviews WHERE state='passed'").get().n,0);
 });
 
 test('a referenced source changed during review invalidates the review and says which file changed',async t=>{
-  let changed;
   const {delivery,operations,input,drafts,calls,storage}=await fixture(t,{extraSources:{'page.html':'原始来源'},
-    duringReview:async frozen=>{changed=frozen.sources.find(source=>source.path==='sources/page.html').absolutePath;
-      await writeFile(changed,'审稿期间被替换的来源');}});
+    duringReview:async (frozen,writerDirectory)=>{
+      const scope=frozen.sources.find(source=>source.path==='sources/page.html');
+      assert.equal(scope.absolutePath,undefined,'the review process gets the text, not the writer-owned path');
+      assert.equal(scope.text,'原始来源');
+      // Mutate outside the reviewer through the writer-side fixture, after projection.
+      await writeFile(join(writerDirectory,'sources','page.html'),'审稿期间被替换的来源');
+    }});
   const assigned=await delivery.dispatch(input); await delivery.next(); assert.ok(delivery.close({reportId:assigned.reportId}));
   await operations.writeChosenDrafts();
   const review=operations.overview().contentReviews[0];

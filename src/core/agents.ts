@@ -37,7 +37,7 @@ export const agentRoles = {
 export type AgentRole = keyof typeof agentRoles;
 
 // Steps where the Owner may pin a skill from ~/.agents/skills. Without one, the agent picks from its own list.
-export const skillRoles = ['operations.writer', 'operations.reviewer'] as const satisfies readonly AgentRole[];
+export const skillRoles = ['operations.writer'] as const satisfies readonly AgentRole[];
 const skillRequest = z.strictObject({ role: z.enum(skillRoles), skill: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,99}$/i).nullable() });
 
 export const assignmentRequest = z.strictObject({
@@ -280,10 +280,14 @@ export class AgentRoster {
     return configured && (agentRoles[role].supported as readonly AgentKind[]).includes(configured) ? configured : agentRoles[role].fallback;
   }
 
+  explicitChoice(role:AgentRole):AgentKind|undefined {
+    const row=this.db.prepare('SELECT agent FROM agent_assignments WHERE owner_id=? AND role=?').get(this.ownerId,role);
+    const agent=row?.agent as AgentKind|undefined;
+    return agent&&(agentRoles[role].supported as readonly AgentKind[]).includes(agent)?agent:undefined;
+  }
+
   chosen(role: AgentRole): AgentKind {
-    const row = this.db.prepare('SELECT agent FROM agent_assignments WHERE owner_id=? AND role=?').get(this.ownerId, role);
-    const agent = row?.agent as AgentKind | undefined;
-    return agent && (agentRoles[role].supported as readonly AgentKind[]).includes(agent) ? agent : this.defaultFor(role);
+    return this.explicitChoice(role)??this.defaultFor(role);
   }
 
   // The agent to run for a step, or undefined when its CLI is not on this machine.

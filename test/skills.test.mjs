@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AgentRoster } from '../dist/core/agents.js';
-import { contentReviewPrompt } from '../dist/business/editorial/content-review.js';
 import { controlServer } from '../dist/core/control.js';
 import { Governance } from '../dist/core/governance.js';
 import { writerPrompt } from '../dist/business/editorial/operations.js';
@@ -77,7 +76,7 @@ test('skills are scanned over the control API', async t => {
   assert.deepEqual([response.status, (await response.json()).error], [404, 'skills_unavailable']);
 });
 
-test('写稿 and 审稿 can pin an installed skill over the control API, and the prompts name it', async t => {
+test('only writing can pin skill tools over the control API', async t => {
   const directory = await home(t);
   const storage = await Storage.open(':memory:');
   t.after(() => storage.close());
@@ -97,34 +96,16 @@ test('写稿 and 审稿 can pin an installed skill over the control API, and the
   assert.equal(saved.status, 200);
   assert.equal((await saved.json()).roles.find(item => item.role === 'operations.writer').skill, 'tech-essay-writer');
   assert.equal(roster.skill('operations.writer'), 'tech-essay-writer');
-  assert.equal((await post('operations.reviewer', 'archify')).status, 200);
+  assert.equal((await post('operations.reviewer', 'archify')).ok, false, 'tool-less review cannot load skills');
   for (const [role, skill] of [['operations.writer', 'missing'], ['operations.writer', 'no-manifest'], ['operations.writer', 'bare']]) {
     const refused = await post(role, skill);
     assert.deepEqual([refused.status, (await refused.json()).error], [409, 'skill_not_installed'], skill);
   }
-  assert.equal((await post('operations.topics', 'archify')).status, 400, 'only 写稿 and 审稿 take a skill');
+  assert.equal((await post('operations.topics', 'archify')).status, 400, 'only 写稿 takes a skill');
   assert.equal(roster.skill('operations.writer'), 'tech-essay-writer', 'a refused choice keeps the old one');
 
   assert.match(writerPrompt({ title: '题', angle: '角度', urls: [] }, roster.skill('operations.writer')), /请用 tech-essay-writer skill 写一篇公众号文章/);
   assert.match(writerPrompt({ title: '题', angle: '角度', urls: [] }), /请用你认为合适的写作 skill/);
-  const frozen = { version: 2, title: '题', topic: { title: '题', angle: '角度', urls: [] },
-    standards: { version: 2, report: '审稿' }, standardsDigest: 'a'.repeat(64),
-    access: { root: '/tmp/draft', mode: 'read_only', instruction: '只读' },
-    markdown: { path: 'final.md', absolutePath: '/tmp/draft/final.md', digest: 'a'.repeat(64), size: 1, mtimeMs: 0 },
-    html: { path: 'final.wx.html', absolutePath: '/tmp/draft/final.wx.html', digest: 'b'.repeat(64), size: 100, mtimeMs: 0 },
-    sources: [], uploadDigest: 'b'.repeat(64), packageDigest: 'a'.repeat(64) };
-  assert.match(contentReviewPrompt(frozen, 'review-test', undefined, roster.skill('operations.reviewer')), /用 archify skill，写一份给老板看的完整审稿报告/);
-  assert.match(contentReviewPrompt(frozen, 'review-test'), /用你认为合适的审稿 skill/);
-  const review = contentReviewPrompt(frozen, 'review-test', undefined, roster.skill('operations.reviewer'));
-  assert.match(review, /仅审下面列出的正文 Markdown 和核对事实所需的来源/);
-  assert.match(review, /即使审稿 skill 要求看排版，也跳过该步骤/);
-  assert.match(review, /\/tmp\/draft\/final\.md/);
-  assert.doesNotMatch(review, /final\.wx\.html|uploadDigest|排版未核验/);
-  const reviewerInput = JSON.parse(review.split('\n冻结材料：\n').at(-1));
-  assert.equal(Object.hasOwn(reviewerInput, 'html'), false);
-  assert.equal(reviewerInput.packageDigest, frozen.packageDigest);
-  assert.equal(reviewerInput.reviewId, 'review-test');
-
   assert.equal((await post('operations.writer', null)).status, 200);
   assert.equal(roster.skill('operations.writer'), undefined, 'clearing lets the agent pick again');
 });

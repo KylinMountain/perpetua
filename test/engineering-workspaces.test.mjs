@@ -12,6 +12,7 @@ import { EngineeringDelivery } from '../dist/business/engineering/engineering-de
 import { EngineeringPatrol } from '../dist/business/engineering/engineering.js';
 import { engineeringArtifactDigest, engineeringArtifactDigestSync } from '../dist/core/workspace-artifact-digest.js';
 import { beginExecution, executionAttempt, recordExecution, revokeExecution } from '../dist/core/execution-protocol.js';
+import { dshReceiptBackoffMs } from '../dist/core/dsh-receipt-checks.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -38,7 +39,7 @@ async function fixture(t) {
     const registry = new WorkspaceRegistry(state.storage.db, 'owner', { dataDirectory: join(root, 'data'), now });
     const delivery = new EngineeringDelivery(state.storage.db, g, 'owner', (kind = 'codex') => ({ kind, bin: 'fixture-' + kind }),
       kind => state.quota(kind), async (agent, workspace, prompt, signal, record, turn) => {
-        turn.started?.();
+        if (state.autoStart!==false) turn.started?.();
         state.turns.push({ agent, workspace, prompt, turn });
         record('{"type":"turn.completed","usage":{"input_tokens":9,"output_tokens":4}}');
         return state.run(workspace, { agent, prompt, signal, turn });
@@ -383,7 +384,7 @@ test('a restarted engineering DSH turn polls by session and finishes its origina
   observed = { state: 'running' };
   assert.equal(await restarted.delivery.next(), true);
   assert.equal(restarted.delivery.board({})[0].statusNote, 'DSH 还在跑');
-  state.at += 5_001;
+  state.at += dshReceiptBackoffMs[1]+1;
   observed = { state: 'completed', text: '这是本轮工程交回。' };
   restarted = await reopen();
   assert.equal(await restarted.delivery.next(), true);
@@ -616,6 +617,90 @@ test('a cancelled desktop turn holds its work across restart until an exact stop
   assert.equal(await restarted.delivery.next(), false);
 });
 
+test('an exact DSH receipt is probed finitely across a restart and can be rechecked without replay', async t => {
+  const { state, delivery, input, row, reopen } = await fixture(t);
+  const checkpoint={afterSeq:42,promptDigest:hash('one native receipt')};
+  let checks=0, observed;
+  state.run=async (workspace,{turn})=>{
+    turn.onNative({backend:'dsh',cwd:turn.cwd,nativeSessionId:'native-bounded',capabilities});
+    turn.onDshTurn(checkpoint);
+    await writeFile(join(workspace,'value.mjs'),'export default 3;');
+    throw new Error('fixture disconnected after admission');
+  };
+  state.observeDsh=async (nativeId,exact)=>{
+    assert.equal(nativeId,'native-bounded');
+    assert.deepEqual(exact,checkpoint);
+    checks++;
+    return observed;
+  };
+  const work=await delivery.dispatch({...input,session:{mode:'new',tool:'dsh'}});
+  await delivery.next();
+  assert.equal(row(work.reportId).state,'awaiting_worker');
+  assert.equal(checks,0);
+  const operation=`engineering:${work.reportId}:1`;
+  state.at+=5_000;
+  await delivery.next();
+  const first=delivery.ticketDetail(work.ticketKey).receiptCheck;
+  assert.equal(first.automaticChecks,1);
+  assert.equal(first.lastEvidence,'unavailable');
+  const restarted=await reopen();
+  assert.deepEqual(restarted.delivery.ticketDetail(work.ticketKey).receiptCheck,first);
+  assert.equal(await restarted.delivery.next(),false);
+  assert.equal(checks,1,'restart must not reset due time or automatically read again');
+  for (const delay of dshReceiptBackoffMs) {
+    state.at+=delay;
+    assert.equal(await restarted.delivery.next(),true);
+  }
+  assert.equal(checks,dshReceiptBackoffMs.length+1);
+  const exhausted=restarted.delivery.ticketDetail(work.ticketKey);
+  assert.equal(exhausted.status,'blocked');
+  assert.equal(exhausted.receiptCheck.nextCheckAt,null);
+  assert.equal(exhausted.receiptCheck.lastEvidence,'unavailable');
+  assert.equal(row(work.reportId).exit_confirmed,0);
+  assert.equal(executionAttempt(state.storage.db,'owner',operation).state,'unknown');
+  assert.equal(restarted.registry.sessionForOperation(operation).uses[0].state,'unknown');
+  state.at+=48*60*60_000;
+  assert.equal(await restarted.delivery.next(),false);
+  assert.equal(checks,dshReceiptBackoffMs.length+1,'time alone never retries or settles the old work');
+  assert.deepEqual(await restarted.delivery.recheckDshReceipt({reportId:work.ticketKey,attempt:2}),{ok:false});
+  observed={state:'completed',text:'Verified exact final engineering delivery.'};
+  const repaired=await restarted.delivery.recheckDshReceipt({reportId:work.ticketKey,attempt:1});
+  assert.equal(repaired.ok,true);
+  assert.equal(repaired.receiptCheck.lastEvidence,'terminal_output');
+  assert.equal(repaired.receiptCheck.automaticChecks,dshReceiptBackoffMs.length+1);
+  assert.equal(row(work.reportId).state,'in_review');
+  assert.equal(restarted.registry.sessionForOperation(operation).uses[0].state,'finished');
+  assert.equal(state.turns.length,1);
+  assert.deepEqual(await restarted.delivery.recheckDshReceipt({reportId:work.ticketKey,attempt:1}),{ok:false});
+  assert.equal(checks,dshReceiptBackoffMs.length+2);
+});
+
+test('a Done ticket can settle the old exact native exit without adopting its late text', async t => {
+  const {state,delivery,input,row,registry}=await fixture(t);
+  const checkpoint={afterSeq:12,promptDigest:hash('old done execution')};
+  state.run=async (_workspace,{turn})=>{
+    turn.onNative({backend:'dsh',cwd:turn.cwd,nativeSessionId:'native-done-receipt',capabilities});
+    turn.onDshTurn(checkpoint);
+    throw new Error('fixture disconnected after submit');
+  };
+  state.observeDsh=async (native,saved)=>{
+    assert.equal(native,'native-done-receipt');
+    assert.deepEqual(saved,checkpoint);
+    return {state:'completed',text:'late result must not be credited'};
+  };
+  const work=await delivery.dispatch({...input,session:{mode:'new',tool:'dsh'}});
+  assert.equal(await delivery.next(),true);
+  assert.equal(delivery.close({reportId:work.reportId}),true);
+  assert.deepEqual([row(work.reportId).state,row(work.reportId).exit_confirmed],['done',0]);
+  assert.equal(await delivery.next(),true);
+  const stopped=registry.sessionForOperation(`engineering:${work.reportId}:1`).uses[0];
+  assert.deepEqual([row(work.reportId).state,row(work.reportId).exit_confirmed],['done',1]);
+  assert.equal(stopped.state,'finished');
+  assert.notEqual(stopped.receipt.outcome,'completed');
+  assert.equal(row(work.reportId).artifact_digest,null);
+  assert.equal(state.turns.length,1);
+});
+
 test('a recovered journal reply only releases a revoked engineering operation; it never becomes the handback', async t => {
   const { state, delivery, input, row, reopen } = await fixture(t);
   const controller = new AbortController();
@@ -675,6 +760,7 @@ test('explicit main checkout records new nested and modified files, without blam
 
 test('a held checkout does not spend quota or start an engineering attempt; admission binds one cost receipt before native execution', async t => {
   const { repo, state, delivery, input, row, reopen } = await fixture(t);
+  state.autoStart=false; // Inspect the committed claim before the fixture announces native activity.
   const held = beginExecution(state.storage.db, { ownerId: 'owner', domain: 'lab', taskId: 'lab-holding-checkout',
     operationId: 'prior-native-run', lane: 'legacy', inputVersion: '1', now: state.at,
     resources: [{ kind: 'write_path', key: repo }] });
@@ -703,6 +789,9 @@ test('a held checkout does not spend quota or start an engineering attempt; admi
     assert.equal(domain.state, 'running');
     assert.equal(domain.attempt, 1);
     native(turn, 'one-admitted-operation');
+    assert.equal(executionAttempt(state.storage.db, 'owner', operation).state,'launch_committed');
+    turn.started?.();
+    assert.equal(executionAttempt(state.storage.db, 'owner', operation).state,'running');
     await writeFile(join(workspace, 'value.mjs'), 'export default 1;');
     return 'Done.';
   };
@@ -758,4 +847,53 @@ test('a ticket closed mid-run and reopened adopts its next attempt instead of tr
   assert.equal(row(work.reportId).attempt_count, 2);
   assert.equal(row(work.reportId).state, 'in_review', String(row(work.reportId).detail));
   assert.equal(executionAttempt(state.storage.db, 'owner', 'engineering:' + work.reportId + ':2').revoked_at, null);
+});
+
+
+test('an engineering launch intent and native ID cannot announce work before real adapter activity',async t=>{
+  const {state,delivery,input}=await fixture(t);
+  state.autoStart=false;
+  let ready,allowStart,finish;
+  const registered=new Promise(resolve=>{ready=resolve;});
+  const begin=new Promise(resolve=>{allowStart=resolve;});
+  const handback=new Promise(resolve=>{finish=resolve;});
+  state.run=async (_workspace,{turn})=>{
+    native(turn,'engineering-native-only'); ready();
+    await begin; turn.started?.();
+    await handback; return 'fixture work completed';
+  };
+  const work=await delivery.dispatch({...input,operationId:'exact-start-engineering'});
+  const running=delivery.next();
+  try {
+  await registered;
+  const queued=delivery.ticketDetail(work.ticketKey);
+  assert.equal(queued.status,'todo');
+  assert.equal(queued.events.filter(event=>event.kind==='start').length,0);
+  assert.equal(queued.statusTimeline.filter(event=>event.to==='in_progress').length,0);
+  allowStart();
+  for(let i=0;i<100&&delivery.ticketDetail(work.ticketKey).status!=='in_progress';i++) await new Promise(r=>setTimeout(r,10));
+  const active=delivery.ticketDetail(work.ticketKey);
+  assert.equal(active.status,'in_progress');
+  assert.equal(active.events.filter(event=>event.kind==='start').length,1);
+  assert.equal(active.statusTimeline.filter(event=>event.to==='in_progress').length,1);
+  } finally { allowStart();finish();await running; }
+  assert.equal(delivery.ticketDetail(work.ticketKey).status,'in_review');
+});
+
+test('historical launch registration is not a start; an exact old result remains visible without inventing its start time',async t=>{
+  const {state,delivery,input}=await fixture(t);
+  const work=await delivery.dispatch({...input,operationId:'historical-activity-fixture'});
+  await delivery.next();
+  const db=state.storage.db,op='engineering:'+work.reportId+':1';
+  assert.equal(executionAttempt(db,'owner',op).state,'completed');
+  // Model a previous build: it recorded the final accepted receipt and a status transition
+  // at registration, but not today's separate evidence of actual activity.
+  db.prepare("DELETE FROM execution_evidence WHERE owner_id='owner' AND operation_id=? AND kind='running'").run(op);
+  const detail=delivery.ticketDetail(work.ticketKey);
+  assert.equal(detail.events.some(event=>event.kind==='start'),false);
+  assert.ok(detail.events.some(event=>event.kind==='backfill'&&/有已核实的执行结果/.test(event.text)));
+  assert.ok(detail.statusTimeline.some(event=>event.kind==='backfill'&&/登记了启动/.test(event.reason)));
+  assert.ok(detail.events.some(event=>event.kind==='handback'));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM ticket_status_events WHERE owner_id='owner' AND ticket_key=? AND to_status='in_progress'")
+    .get(work.ticketKey).n,1,'the audit row is not deleted');
 });

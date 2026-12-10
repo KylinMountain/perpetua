@@ -14,7 +14,7 @@ let prompt = '';
 for await (const chunk of process.stdin.setEncoding('utf8')) prompt += chunk;
 const tool = async (...argv) => (await promisify(execFile)('./perpetua', argv, { timeout: 4000 })).stdout;
 const reply = result => console.log(JSON.stringify({
-  result, is_error: false, session_id: args.includes('--resume') ? args[args.indexOf('--resume') + 1] : randomUUID(),
+  result, is_error: false, type: 'result', subtype: 'success', num_turns: 1, permission_denials: [], session_id: args.includes('--resume') ? args[args.indexOf('--resume') + 1] : randomUUID(),
 }));
 async function trace(stage) {
   await appendFile(process.env.QA_TRACE, stage + '\n');
@@ -44,7 +44,7 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
   await writeFile(join(process.cwd(), 'qa-delivery.txt'), 'QA real workspace change\n');
   await trace('engineering');
   reply('已写入 qa-delivery.txt。\nSTATUS: IN_REVIEW');
-} else if (args.includes('--no-chrome')) {
+} else if (args.includes('--no-chrome') && !args.includes('--bare')) {
   if (!prompt.includes('QA研究是否能归档')) throw new Error('Unexpected research scope');
   await trace('research');
   reply(JSON.stringify({
@@ -54,7 +54,7 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
     recommendation: { action: 'validate', reason: '只验证本地结果', nextStep: '核对原稿',
       estimatedUnits: 0, stopCondition: '存档即结束' },
   }));
-} else if (args.includes('Read,Glob,Grep')) {
+} else if (args.includes('--tools') && args[args.indexOf('--tools') + 1] === '') {
   if (!prompt.includes('final.md') || prompt.includes('final.wx.html') || prompt.includes('QA_LAYOUT_MUST_NOT_REACH_REVIEWER')) {
     throw new Error('Reviewer did not receive Markdown-only materials');
   }

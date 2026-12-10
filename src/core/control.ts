@@ -594,6 +594,10 @@ export function controlServer(governance: Governance, config: {
         return result ? json(response,result.status === 'denied' ? 409 : 200,result)
           : json(response,404,{ error: 'not_found' });
       }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/recheck-receipt') {
+        const result=await delivery().recheckDshReceipt(await body(request));
+        return json(response,result.ok?200:409,result);
+      }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/confirm-stopped') {
         const ok = delivery().confirmStopped(await body(request));
         return json(response, ok ? 200 : 409, { ok });

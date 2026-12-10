@@ -89,10 +89,14 @@ test('the secretary calls its adapter only after the same operation durably owns
       FROM execution_attempts a JOIN department_calls b ON b.id=a.cost_ref
       JOIN workspace_session_uses u ON u.owner_id=a.owner_id AND u.operation_id=a.operation_id
       WHERE a.owner_id=? AND a.operation_id=?`).get('owner','secretary-message:cost-linked');
-    assert.equal(saved.state,'running','native-session proof has been recorded by the injected adapter');
+    assert.equal(saved.state,'launch_committed','binding the native session does not prove it started');
     assert.equal(saved.cost_ref,input.record.callId);
     assert.equal(saved.cost_state,'held');
     assert.equal(saved.use_state,'launching');
+    input.turn.onStarted();
+    const active=storage.db.prepare('SELECT state,cost_ref FROM execution_attempts WHERE owner_id=? AND operation_id=?')
+      .get('owner','secretary-message:cost-linked');
+    assert.deepEqual({...active},{state:'running',cost_ref:input.record.callId});
     return {text:'Exact call acknowledged.',sessionId:call.nativeSessionId};
   });
   secretary.say('Check the cost identity.','cost-linked');

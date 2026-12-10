@@ -14,7 +14,7 @@ export class WorkWake {
     for (const resume of this.sleeping) resume();
   };
 
-  wait(seen: number, signal: AbortSignal, fallbackMs: number | null): Promise<void> {
+  wait(seen: number, signal: AbortSignal, fallbackMs: number | null, unrefTimer = false): Promise<void> {
     if (this.generation !== seen || signal.aborted) return Promise.resolve();
     return new Promise(resolve => {
       let fallback: ReturnType<typeof setTimeout> | undefined;
@@ -26,7 +26,10 @@ export class WorkWake {
       };
       const abort = addAbortListener(signal, resume);
       this.sleeping.add(resume);
-      if (fallbackMs !== null) fallback = setTimeout(resume, fallbackMs);
+      if (fallbackMs !== null) {
+        fallback = setTimeout(resume, fallbackMs);
+        if (unrefTimer) fallback.unref();
+      }
     });
   }
 }
@@ -45,7 +48,7 @@ const transitions: ReadonlyArray<readonly [table: string, event: string, conditi
   ['dispatches', 'UPDATE OF state', "OLD.state<>NEW.state AND NEW.state IN ('queued','succeeded','failed','cancelled')"],
   ['engineering_delivery', 'INSERT', "NEW.state='queued'"],
   ['engineering_delivery', 'UPDATE OF state,exit_confirmed,pending_notes',
-    "(OLD.state<>NEW.state AND NEW.state IN ('queued','in_review','done','blocked','cancelled'))"
+    "(OLD.state<>NEW.state AND NEW.state IN ('queued','in_review','done','blocked','cancelled','awaiting_worker','interrupted','unknown_start','draining'))"
       + " OR (NEW.exit_confirmed=1 AND OLD.exit_confirmed=0)"
       + " OR (NEW.pending_notes IS NOT NULL AND NEW.pending_notes IS NOT OLD.pending_notes)"],
   ['engineering_settings', 'INSERT', '1'],
@@ -60,7 +63,7 @@ const transitions: ReadonlyArray<readonly [table: string, event: string, conditi
   ['operations_publications', 'UPDATE OF state,report_id',
     "NEW.state='waiting' AND (OLD.state<>NEW.state OR OLD.report_id<>NEW.report_id)"],
   ['execution_attempts', 'UPDATE OF state',
-    "OLD.state<>NEW.state AND NEW.state IN ('unknown','not_started','stopped','completed')"],
+    "OLD.state<>NEW.state AND NEW.state IN ('running','unknown','not_started','stopped','completed')"],
   ['workspace_session_uses', 'UPDATE OF state', "OLD.state<>NEW.state AND NEW.state='finished'"],
   ['reservations', 'UPDATE OF state', "OLD.state<>NEW.state AND NEW.state IN ('settled','released')"],
   ['wakeups', 'INSERT', '1'],

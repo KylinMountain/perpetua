@@ -50,11 +50,14 @@ async function setup(t, options = {}) {
   let agent = options.agent === undefined ? { kind: 'dsh', bin: '/bin/dsh' } : options.agent;
   let sessions = 0;
   // A scripted reply may be a function that uses the secretary's real ./perpetua tool, as the agent would.
-  const tool = (...args) => new Promise(resolve => execFile(join(workspace, 'perpetua'), args, { cwd: workspace, encoding: 'utf8' },
+  const toolDir=options.track?join(workspace,'secretary'):workspace;
+  const tool = (...args) => new Promise(resolve => execFile(join(toolDir, 'perpetua'), args, { cwd: toolDir, encoding: 'utf8' },
     (error, stdout, stderr) => resolve({ code: error ? error.code : 0, out: (stdout + stderr).trim() })));
+  if (options.track) new EmployeeTeam(storage.db,'owner',now).initializeDefaults();
   const delivery = new EngineeringDelivery(storage.db, kernel, 'owner', options.deliveryAgent ?? (() => undefined), undefined,
     options.run, now);
   const secretaryConfig = { now, agent: () => agent, workspace,
+    ...(options.track ? {workspaces:new WorkspaceRegistry(storage.db,'owner',{dataDirectory:workspace,now})} : {}),
     dispatch: input => delivery.dispatch(input), deliveries: projectId => delivery.overview(projectId), delivery,
     discover: async () => [{ workspace: '/work/alpha', title: 'alpha', lastActiveAt: null, sources: [], git: { remote: null, branch: 'main' },
       sessions: [{ tool: 'codex', sessionId: 's1', title: '修登录', lastActiveAt: clock.value - 2 * 3_600_000 }] }],
@@ -63,9 +66,12 @@ async function setup(t, options = {}) {
       images.push(input.images ?? []);
       turns.push({ sessionId: input.sessionId, agent: input.agent.kind, workspace: input.workspace });
       const scripted = replies.shift();
+      const nativeId=input.sessionId ?? (options.track ? 'fixture-dsh-'+ ++sessions : undefined);
+      if (options.track) input.turn?.onNative?.({backend:input.agent.kind,cwd:input.workspace,nativeSessionId:nativeId,
+        capabilities:{persistent:true,historyReadable:false,resumable:true,openable:false}});
       const reply = typeof scripted === 'function' ? await scripted(tool) : scripted;
       if (reply === undefined || reply === null) return;
-      return { text: reply, sessionId: input.sessionId ?? 'sess-' + ++sessions };
+      return { text: reply, sessionId: nativeId ?? 'sess-' + ++sessions };
     },
     ...(options.operations ? { operations: typeof options.operations === "function" ? options.operations(storage,kernel,now) : options.operations } : {}),
     ...(options.exploration ? { exploration: typeof options.exploration === "function" ? options.exploration(storage,kernel,now) : options.exploration } : {}),
@@ -1991,4 +1997,91 @@ test('a department refusal does not use up the message slot, so the secretary ca
   const commands=secretary.messageReceipt('refused-then-fixed').domainCommands;
   assert.equal(commands.length,1);
   assert.equal(commands[0].commandAccepted,1);
+});
+
+for (const [kind, corruption, noAgent] of [
+  ['engineering',null,true],['engineering','digest',false],['engineering','version',false],
+  ['research',null,false],['research','digest',false],['draft',null,false],['draft','digest',false],['draft','version',false],
+]) test('ordinary terminal owner reply reconciles a started '+kind+' intake: '+(corruption??'exact')+(noAgent?' with no model configured':''), {timeout:15_000}, async t=>{
+  let lab;
+  const s=await setup(t,{track:true,
+    operations:(db,kernel,now)=>new Operations(db.db,kernel,'owner',{now}),
+    exploration:(db,kernel,now)=>lab=new IdeaExploration(db.db,kernel,{now,agentFor:()=>undefined,checkQuota:async()=>{}}),
+  });
+  const {storage,secretary,replies,workspace,kernel}=s;
+  storage.db.prepare("UPDATE projects SET workspace=? WHERE id='alpha'").run(workspace);
+  if (kind==='draft') storage.db.prepare("INSERT INTO project_department(owner_id,project_id,department) VALUES ('owner','alpha','operations')").run();
+  if (kind==='research') {
+    for (const [type,payload] of [
+      ['CreateProject',{title:'Fixture Lab',workspace}],
+      ['ActivateCharter',{purpose:'Fixture work',reportIntervalMs:60_000}],
+      ['RecordProjectDirective',{kind:'handover',payload:{department:'lab'}}],
+    ]) {
+      const version=kernel.status('owner').find(p=>p.id==='fixture-lab')?.version;
+      const result=kernel.command('owner',{version:1,commandId:'ack-'+type,projectId:'fixture-lab',type,payload,
+        ...(version ? {expectedVersion:version} : {})});
+      assert.equal(result.verdict,'allow',result.reason);
+    }
+    assert.equal(lab.capture('owner',{ideaId:'fixture-idea',messageId:'ack-idea',text:'研究回执'}).status,'captured');
+  }
+  const command=kind==='engineering' ? ['open','alpha','--goal','核对回执','--new','dsh','--main']
+    : kind==='draft' ? ['collect','https://example.test/source','--project','alpha','--write','--title','核对回执']
+      : ['research','fixture-idea','--spec',JSON.stringify({expectedVersion:lab.detail('owner','fixture-idea').version,
+          projectId:'fixture-lab',question:'研究一下回执',criteria:'核对回执证据',maxUnits:1,maxAttempts:1})];
+  const id='ack-started-fixture';
+  assert.equal(secretary.say('只登记本地回执测试，不运行。',id),id);
+  storage.db.exec(`CREATE TEMP TRIGGER qa_lose_receipt BEFORE UPDATE OF response ON secretary_tool_receipts
+    WHEN OLD.message_id='${id}' BEGIN SELECT RAISE(ABORT,'fixture ack lost after commit'); END;
+    CREATE TEMP TRIGGER qa_lose_reply BEFORE UPDATE OF reply ON secretary_messages
+    WHEN OLD.id='${id}' BEGIN SELECT RAISE(ABORT,'fixture stopped after native terminal'); END;`);
+  let key;
+  replies.push(async tool=>{
+    const res=await tool(...command);
+    assert.equal(res.code,1,res.out);
+    assert.match(res.out,/fixture ack lost after commit/);
+    const row=storage.db.prepare('SELECT key FROM tickets WHERE owner_id=?').get('owner');
+    assert.ok(row);
+    key=row.key;
+    return undefined;
+  });
+  await assert.rejects(secretary.answerNext(),/fixture stopped after native terminal/);
+  storage.db.exec('DROP TRIGGER qa_lose_receipt; DROP TRIGGER qa_lose_reply');
+  assert.equal(secretary.messageReceipt(id).domainCommands[0].state,'started');
+  assert.equal(secretary.messageReceipt(id).replyState,'queued');
+  if (corruption) {
+    const {response}=storage.db.prepare('SELECT response FROM secretary_tool_receipts WHERE message_id=?').get(id);
+    const frozen=JSON.parse(response);
+    if (corruption==='version') {
+      if (kind==='engineering') frozen.input.expectedProjectVersion++;
+      else frozen.projectVersion++;
+    } else if (kind==='engineering') frozen.input.goal+=' changed';
+    else if (kind==='research') frozen.input.question+=' changed';
+    else frozen.input.expectedResearchDigests={ 'QA-00001':'f'.repeat(64) };
+    storage.db.prepare('UPDATE secretary_tool_receipts SET response=? WHERE message_id=?').run(JSON.stringify(frozen),id);
+  }
+  if (noAgent) s.setAgent(null);
+  const restarted=s.restartSecretary();
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(restarted.messageReceipt(id).replyState,corruption?'failed':'answered');
+  const reply=restarted.messages(1,id)[0].reply;
+  if (corruption) assert.doesNotMatch(reply,new RegExp(key+' 已登记'));
+  else assert.match(reply,new RegExp(key+' 已登记'));
+  assert.equal(s.turns.length,1);
+  assert.equal(storage.db.prepare('SELECT count(*) AS n FROM tickets WHERE owner_id=?').get('owner').n,1);
+  assert.equal(await restarted.answerNext(),false);
+});
+
+test('a terminal secretary local idea action does not claim a delegation when its text is lost',async t=>{
+  const { secretary, replies }=await setup(t,{track:true});
+  const id=secretary.say('记一下这条想法。','qa-no-dispatch-claim');
+  replies.push(async tool=>{
+    const result=await tool('idea','把回执事实和派活分开');
+    assert.equal(result.code,0,result.out);
+    return undefined;
+  });
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messageReceipt(id).replyState,'answered');
+  const {reply,actions}=secretary.messages(1,id)[0];
+  assert.doesNotMatch(reply,/交代下去|派给|派单|工单/);
+  assert.ok(actions.some(action=>action.type==='idea'&&action.status==='done'));
 });

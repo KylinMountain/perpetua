@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
-import { beginExecution, recordExecution } from '../dist/core/execution-protocol.js';
+import { beginExecution, confirmExecutionActivity, recordExecution } from '../dist/core/execution-protocol.js';
 import { ticketBoard, ticketStatus } from '../dist/core/ticket-board.js';
 import { Runtime } from '../dist/core/runtime.js';
 import { Storage } from '../dist/core/storage.js';
@@ -120,4 +120,28 @@ test('Work board and exact ticket status do not turn a launch intent or a native
   assert.equal(state().status, 'in_progress');
   db.exec("UPDATE engineering_delivery SET state='cancelled' WHERE owner_id='owner' AND report_id='row'");
   assert.equal(state().status, 'cancelled', 'an old execution cannot overwrite the ticket state');
+});
+
+
+test('committed native activity wakes child observers while queue admission alone does not',async t=>{
+  const store=await Storage.open(':memory:'),wake=new WorkWake();
+  const stop=watchWorkTransitions(store.db,wake);
+  t.after(()=>{stop();store.close();});
+  const {db}=store;
+  assert.equal(beginExecution(db,{ownerId:'owner',domain:'engineering',taskId:'ticket:PP-00001',
+    operationId:'op',inputVersion:'1',lane:'legacy',resources:[],now:1}).status,'committed');
+  await flush();
+  assert.equal(wake.snapshot(),0);
+  assert.throws(()=>store.transaction(()=>{
+    assert.equal(confirmExecutionActivity(db,'owner','op','session',2),true);
+    throw Error('rollback activity');
+  }),/rollback/);
+  await flush();
+  assert.equal(wake.snapshot(),0);
+  assert.equal(confirmExecutionActivity(db,'owner','op','session',2),true);
+  await flush();
+  assert.equal(wake.snapshot(),1);
+  assert.equal(confirmExecutionActivity(db,'owner','op','session',3),true);
+  await flush();
+  assert.equal(wake.snapshot(),1,'retrying the same proof does not wake a second time');
 });

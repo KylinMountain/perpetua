@@ -22,6 +22,7 @@ const owner = 'owner';
 const agent = { kind: 'dsh', bin: 'unused-local-test' };
 const capabilities = { persistent: true, historyReadable: false, resumable: true, openable: false };
 const checkpoint = { afterSeq: 104, promptDigest: 'd'.repeat(64) };
+const readOnlyAnswer = text => JSON.stringify({ kind:'answer',text });
 
 async function system(t) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'pika-recovery-v2-'));
@@ -68,7 +69,7 @@ async function system(t) {
   }
   let firstSettled = false;
   const calls = [], observations = [];
-  let respond, duringProbe;
+  let respond, duringProbe, quota, selectedAgent=agent;
   function recordTurn(input, readOnly) {
     const nativeSessionId = input.sessionId ?? 'pika-fixture-dsh-' + (calls.length + 1);
     calls.push({ sessionId: input.sessionId, nativeSessionId, workspace: input.workspace,
@@ -78,7 +79,7 @@ async function system(t) {
   }
   function secretaryInstance() {
     return new SecretaryAgent(storage.db, governance, owner, { workspace, now, workspaces, delivery, dispatch: request => delivery.dispatch(request),
-      agent: () => agent, notify: async () => {},
+      agent: () => selectedAgent, notify: async () => {}, checkQuota: () => quota?.(),
       // Both adapters are explicit fixture ports; nothing reads an actual user's DSH history.
       observeDshTurn: async (sessionId, exact) => {
         observations.push({ sessionId, checkpoint: exact });
@@ -113,6 +114,8 @@ async function system(t) {
       return file;
     },
     responder: impl => { respond = impl; },
+    agent: next => { selectedAgent = next; },
+    quota: impl => { quota = impl; },
     duringProbe: impl => { duringProbe = impl; },
     enqueueBrief: () => {
       const reportId = 'qa-brief-report';
@@ -180,7 +183,7 @@ for (const [label, followThread] of [
     assert.equal(input.turn?.allowDesktop, false);
     const offset = relative(started.cwd, input.workspace);
     assert.ok(isAbsolute(offset) || offset === '..' || offset.startsWith('..' + sep), 'successor scratch is disjoint from predecessor write root');
-    return { text: '是青色。只是聊天，没开工单。', sessionId };
+    return { text:readOnlyAnswer('是青色。只是聊天，没开工单。'), sessionId };
   });
   // The observer may park/reconcile once before answering the new event, but must not
   // require the old receipt to become knowable or launch a second copy of it.
@@ -263,7 +266,7 @@ test('Pika v2: the fresh read-only answer never activates the uncertain predeces
     await assert.rejects(exec(join(input.workspace, 'perpetua'), ['projects'], { cwd: input.workspace, timeout: 2500 }),
       error => error.code === 1 || error.code === 'ENOENT');
     successorWithNoActions = true;
-    return { text: '这次只是一个自然语言回复，不开工单。', sessionId };
+    return { text:readOnlyAnswer('这次只是一个自然语言回复，不开工单。'), sessionId };
   });
   for (let i = 0; i < 4 && restarted.messageReceipt(fresh).replyState !== 'answered'; i++) {
     await restarted.answerNext();
@@ -277,7 +280,7 @@ test('Pika v2: the fresh read-only answer never activates the uncertain predeces
   assert.equal(s.calls.length, 2);
 });
 
-async function localRecoveryDaemon(root, dbPath, { selectedModel = true } = {}) {
+async function localRecoveryDaemon(root, dbPath, { selectedModel = true, readOnlyReply } = {}) {
   const home = join(root, 'fixture-home'), file = join(root, 'fixture-dsh-invocation.json');
   await mkdir(home);
   const modelDirectory = join(home, '.dsh', 'profiles', 'desktop');
@@ -304,7 +307,8 @@ async function localRecoveryDaemon(root, dbPath, { selectedModel = true } = {}) 
   const env = { HOME: home, TMPDIR: root, DSH_HOME: join(home, '.dsh'), PATH: '/usr/bin:/bin',
     PERPETUA_EMPLOYEE_DB: dbPath, PERPETUA_AGENT_DSH_BIN: dsh, PERPETUA_AGENT_CLAUDE_BIN: '/usr/bin/false',
     PERPETUA_AGENT_CODEX_BIN: '/usr/bin/false', PERPETUA_NOTIFY: '0', PERPETUA_CONTROL_TOKEN: token,
-    QA_DSH_INVOCATION: file };
+    QA_DSH_INVOCATION: file,
+    ...(readOnlyReply===undefined ? {} : {QA_DSH_READONLY_REPLY:readOnlyReply}) };
   const processHandle = spawn(process.execPath, [cli, 'employee', 'start', '0'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const exited = once(processHandle, 'exit');
   const lines = createInterface({ input: processHandle.stdout });
@@ -408,7 +412,7 @@ test('Pika v2: a different chat and a due brief cannot arm the old mailbox while
   const restarted = await s.reopen();
   s.advance();
   const whileWaiting = s.say(restarted, 'evt-different-follow', '先聊两句，原来的先放着。');
-  s.responder(async (_input, sessionId) => ({ text: '好的，原任务不重跑。', sessionId }));
+  s.responder(async (_input, sessionId) => ({ text:readOnlyAnswer('好的，原任务不重跑。'), sessionId }));
   await restarted.answerNext();
   assert.equal(restarted.messageReceipt(whileWaiting).replyState, 'answered');
   const unmatched = s.say(restarted, 'evt-different-chat', '这条来自另一个聊天。', 'lark:oc_another_fixture:om_other_root');
@@ -439,7 +443,7 @@ test('Pika v2: a different chat and a due brief cannot arm the old mailbox while
   assert.deepEqual(s.listTickets(), []);
 });
 
-test('Pika v2 loopback: without a verified selected Desktop model the old DSH turn stays unknown, with no substitute model call', { timeout: 25_000 }, async t => {
+test('Pika v2 loopback: without the selected DSH model, new work stays queued without a substitute call', { timeout: 25_000 }, async t => {
   const s = await system(t);
   const primer = s.secretaryInstance();
   const lost = 'qa-missing-profile-old';
@@ -454,15 +458,52 @@ test('Pika v2 loopback: without a verified selected Desktop model the old DSH tu
   const server = await s.startDaemon({ selectedModel: false });
   await server.request('/v1/agents/assignments', { role: 'secretary', agent: 'dsh' });
   const path = '/v1/secretary/messages';
-  const message = { messageId: 'qa-missing-profile-follow', text: '那换个话题吧。' };
+  const message = { messageId: 'qa-missing-profile-follow', text: '先说一下旧单进展，再给 Alpha 开一张新的测试工单。' };
   await server.request(path, message);
-  await server.until('honest configuration fallback', async () =>
-    (await server.request(path + '/' + message.messageId + '/receipt')).replyState === 'answered');
-  assert.match((await server.request(path)).messages.find(row => row.id === message.messageId).reply,
-    /当前选用的 DSH 模型无法在只读模式启动，没有改用别的模型/);
-  assert.notEqual((await server.request(path + '/' + lost + '/receipt')).replyState, 'answered');
+  await server.until('the old round is held', async () =>
+    (await server.request(path + '/' + lost + '/receipt')).replyState === 'needs_reconciliation');
+  const receipt=await server.request(path + '/' + message.messageId + '/receipt');
+  assert.equal(receipt.replyState,'queued');
+  assert.deepEqual(receipt.domainCommands,[]);
+  const chat=await server.request(path);
+  assert.equal(chat.messages.find(row => row.id === message.messageId).reply,null);
+  assert.match(chat.waiting,/新消息仍排在原对话里/);
+  const status=await server.request(path,{messageId:'qa-missing-profile-status',text:'/状态'});
+  assert.equal(status.receipt.replyState,'answered');
   await assert.rejects(server.invocation(), { code: 'ENOENT' });
   assert.deepEqual((await server.request('/v1/tickets')).cards, []);
+});
+
+test('Pika v2 loopback: the selected DSH subprocess defers mixed work without acknowledging or replaying it', { timeout: 25_000 }, async t => {
+  const s=await system(t), primer=s.secretaryInstance();
+  const lost='qa-mixed-web-old';
+  s.responder(async input=>{
+    input.turn.onDshTurn(checkpoint);
+    throw new Error('synthetic uncertain DSH receipt');
+  });
+  assert.equal(primer.say('先看旧事项。',lost),lost);
+  await primer.answerNext();
+  const server=await s.startDaemon({readOnlyReply:'{"kind":"needs_normal_turn"}'});
+  await server.request('/v1/agents/assignments',{role:'secretary',agent:'dsh'});
+  const path='/v1/secretary/messages';
+  const message={messageId:'qa-mixed-web-follow',text:'先给我旧单进展，再给 Alpha 开一张本地测试单。'};
+  await server.request(path,message);
+  const invocation=await server.until('selected subprocess classified the new Web message',()=>{
+    return server.invocation().catch(error=>error.code==='ENOENT'?undefined:Promise.reject(error));
+  });
+  assert.match(invocation.prompt,/needs_normal_turn/);
+  assert.equal(invocation.hasMailbox,false);
+  assert.equal(invocation.permission,'read-only');
+  await server.until('the classification finished',async ()=>
+    !(await server.request(path)).activeReadOnlyMessageIds.length);
+  const target=path+'/'+message.messageId+'/receipt';
+  const receipt=await server.request(target);
+  assert.equal(receipt.replyState,'queued');
+  assert.deepEqual(receipt.domainCommands,[]);
+  assert.equal((await server.request(path+'/'+lost+'/receipt')).replyState,'needs_reconciliation');
+  assert.deepEqual((await server.request('/v1/tickets')).cards,[]);
+  assert.equal((await server.request(path,message)).id,message.messageId);
+  assert.deepEqual(await server.request(target),receipt);
 });
 
 test('Pika v2: a natural follow-up gets the exact accepted old ticket, not unrelated tickets or a revoked old reply', { timeout: 15_000 }, async t => {
@@ -502,7 +543,7 @@ test('Pika v2: a natural follow-up gets the exact accepted old ticket, not unrel
   let facts;
   s.responder(async (input, sessionId) => {
     facts = JSON.parse(input.prompt.split('\n').at(-1));
-    return { text: '工单 ' + facts.confirmedPriorTurnTickets.join('、') + ' 已登记，还没开工。', sessionId };
+    return { text:readOnlyAnswer('工单 ' + facts.confirmedPriorTurnTickets.join('、') + ' 已登记，还没开工。'), sessionId };
   });
   await restarted.answerNext();
   assert.deepEqual(facts.confirmedPriorTurnTickets, [ticket]);
@@ -857,4 +898,262 @@ test('Pika v2: a live-deferral stays ahead in the same Feishu DM after the prede
     disconnect.resolve();
     await original;
   }
+});
+
+for (const mode of ['new action', 'mixed action and status', 'malformed output', 'throws', 'no output', 'unknown prior cost', 'quota unavailable'])
+  test('Pika v2: detached read-only '+mode+' preserves the original request for normal processing', { timeout: 15_000 }, async t => {
+    const s=await system(t), primer=s.secretaryInstance();
+    const old=s.say(primer,'detached-keep-old','先看看原事项。');
+    s.responder(async input=>{
+      input.turn.onDshTurn(checkpoint);
+      throw new Error('isolated DSH disconnect');
+    });
+    await primer.answerNext();
+    assert.equal(s.workspaces.sessionForOperation(operation(old)).uses.at(-1).state,'unknown');
+    const secretary=await s.reopen();
+    s.advance();
+    if (mode==='unknown prior cost') {
+      s.storage.db.prepare("INSERT INTO department_calls VALUES (?,?,NULL,'secretary.readonly','dsh','unknown',?,NULL,?,?)")
+        .run('previous-unknown-call',owner,s.now(),s.now(),'2026-12-04');
+    }
+    if (mode==='quota unavailable') s.quota(()=>{ throw new Error('isolated provider admission unavailable'); });
+    const writeWords=(mode==='mixed action and status' ? '先告诉我上一单的进展，再' : '')+'给 Alpha 开一张本地测试工单。';
+    const writeRoot='lark:oc_pika_fixture:om_detached_write';
+    const write=s.say(secretary,'detached-keep-write',writeWords,writeRoot);
+    const laterWords='这个新工单进展怎样？';
+    const later=s.say(secretary,'detached-keep-later',laterWords,'lark:oc_pika_fixture:om_after_detached_write');
+    let normalWrites=0, normalReads=0;
+    s.responder(async (input,sessionId)=>{
+      if (input.turn.allowDesktop===false) {
+        assert.equal(JSON.parse(input.prompt.split('\n').at(-1)).latest,writeWords);
+        assert.match(input.prompt,/needs_normal_turn/);
+        await assert.rejects(access(join(input.workspace,'perpetua')),{code:'ENOENT'});
+        if (mode==='throws') throw new Error('isolated read-only transport failure');
+        if (mode==='no output') return undefined;
+        return {text:mode==='malformed output' ? '我只能先回答进展。' : '{"kind":"needs_normal_turn"}',sessionId};
+      }
+      if (input.prompt.includes('[老板说] '+writeWords)) {
+        const original=s.workspaces.sessionForOperation(operation(old)).uses.find(use=>use.operationId===operation(old));
+        assert.equal(original.state,'finished');
+        normalWrites++;
+        await exec(join(input.workspace,'perpetua'),
+          ['open','alpha','--goal','QA detached request preserved','--new','dsh','--main'],
+          {cwd:input.workspace,timeout:2500});
+        return {text:'已登记这次的新工单。',sessionId};
+      }
+      assert.match(input.prompt,/\[老板说\] 这个新工单进展怎样/);
+      assert.equal(normalWrites,1);
+      normalReads++;
+      return {text:'新工单现在已登记。',sessionId};
+    });
+    assert.equal(await secretary.answerNext(),true);
+    s.quota(undefined);
+    assert.equal(secretary.messageReceipt(write).replyState,'queued','read-only triage cannot consume a new action');
+    assert.equal(secretary.messages(1,write)[0].reply,null);
+    assert.deepEqual(secretary.messageReceipt(write).domainCommands,[]);
+    const roster=s.storage.db.prepare('SELECT operation_id FROM secretary_turn_members WHERE owner_id=? AND message_id=?');
+    assert.equal(roster.get(owner,write).operation_id,operation(write));
+    const status=s.say(secretary,'detached-independent-point','/状态','lark:oc_pika_fixture:om_detached_point');
+    assert.equal(secretary.messageReceipt(status).replyState,'answered','explicit local status stays available');
+    s.advance();
+    await secretary.answerNext();
+    assert.equal(secretary.messageReceipt(later).replyState,'queued','no later same-chat message overtakes the write');
+    assert.deepEqual(s.listTickets(),[]);
+    assert.equal(normalWrites,0);
+    const reads=s.calls.filter(call=>call.readOnly);
+    assert.equal(reads.length,mode==='unknown prior cost'||mode==='quota unavailable'?0:1);
+    if (reads.length) assert.match(reads[0].prompt,/needs_normal_turn/);
+
+    s.releaseReceipt();
+    s.advance();
+    assert.equal(await secretary.reconcileReadOnlyOwnerTurns(),true);
+    assert.equal(secretary.messageReceipt(old).replyState,'answered');
+    assert.equal(await secretary.answerNext(),true);
+    const receipt=secretary.messageReceipt(write);
+    assert.equal(receipt.replyState,'answered');
+    assert.equal(receipt.sourceEventId,'detached-keep-write');
+    assert.equal(receipt.channel,'feishu');
+    assert.equal(receipt.domainCommands.length,1);
+    assert.equal(receipt.domainCommands[0].commandAccepted,1);
+    assert.deepEqual(s.listTickets().map(row=>row.key),[receipt.domainCommands[0].ticketKey]);
+    assert.equal(s.storage.db.prepare('SELECT thread FROM pika_message_sources WHERE owner_id=? AND message_id=?').get(owner,write).thread,writeRoot);
+    assert.equal(await secretary.answerNext(),true);
+    assert.equal(secretary.messageReceipt(later).replyState,'answered');
+    assert.equal(s.say(secretary,'detached-keep-write',writeWords,writeRoot),write);
+    assert.equal(await secretary.answerNext(),false);
+    assert.equal(normalWrites,1);
+    assert.equal(normalReads,1);
+    assert.deepEqual(secretary.messageReceipt(write),receipt);
+    const calls=s.storage.db.prepare("SELECT state FROM department_calls WHERE role='secretary.readonly'").all();
+    assert.equal(calls.length,mode==='quota unavailable'?0:1,'no extra side reservation after the initial call or existing hold');
+    if (calls.length) assert.equal(calls[0].state,mode==='throws'||mode==='unknown prior cost'?'unknown':'settled');
+  });
+
+test('Pika v2: restart while detached triage is in flight keeps new work queued', { timeout: 15_000 }, async t => {
+  const s=await system(t), primer=s.secretaryInstance();
+  const old=s.say(primer,'detach-crash-old','先看原事项。');
+  s.responder(async input=>{
+    input.turn.onDshTurn(checkpoint);
+    throw new Error('isolated DSH disconnect');
+  });
+  await primer.answerNext();
+  const secretary=await s.reopen();
+  s.advance();
+  const write=s.say(secretary,'detach-crash-write','再给 Alpha 开一张本地测试工单。');
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  s.responder(async(input,sessionId)=>{
+    assert.equal(input.turn.allowDesktop,false);
+    entered.resolve();
+    await release.promise;
+    return {text:'{"kind":"needs_normal_turn"}',sessionId};
+  });
+  const side=secretary.answerNext();
+  let copy;
+  try {
+    await Promise.race([entered.promise,side.then(()=>assert.fail('expected an in-flight detached classifier'))]);
+    const provisional=s.storage.db.prepare('SELECT operation_id FROM secretary_turn_members WHERE owner_id=? AND message_id=?').get(owner,write);
+    assert.equal(provisional.operation_id,'secretary-readonly:'+write);
+    copy=s.snapshot();
+  } finally {
+    release.resolve();
+    await side;
+  }
+  const restarted=await s.reopen(copy);
+  s.responder(async()=>assert.fail('recovery of provisional claim must not rerun a model'));
+  assert.equal(await restarted.answerNext(),true);
+  assert.equal(restarted.messageReceipt(old).replyState,'needs_reconciliation');
+  assert.equal(restarted.messageReceipt(write).replyState,'queued');
+  assert.equal(restarted.messages(1,write)[0].reply,null);
+  assert.deepEqual(restarted.messageReceipt(write).domainCommands,[]);
+  assert.equal(s.calls.filter(call=>call.readOnly).length,1);
+  const pending=s.storage.db.prepare('SELECT operation_id FROM secretary_turn_members WHERE owner_id=? AND message_id=?').get(owner,write);
+  assert.equal(pending.operation_id,operation(write));
+  s.advance();
+  assert.equal(await restarted.answerNext(),false,'old receipt still fences work');
+  assert.equal(s.calls.filter(call=>call.readOnly).length,1);
+  assert.deepEqual(s.listTickets(),[]);
+});
+
+for (const mode of ['withdrawn memory','expired memory','disabled secretary','changed runtime mapping'])
+  test('Pika v2: '+mode+' invalidates an in-flight read-only answer before it is published', { timeout: 15_000 }, async t => {
+    const s=await system(t), primer=s.secretaryInstance();
+    const marker='QA_SYNTHETIC_WITHDRAWABLE_NOTE';
+    const memoryId='test-in-flight-memory';
+    const initialTeam=new EmployeeTeam(s.storage.db,owner,s.now);
+    assert.equal(initialTeam.memories.record({employeeId:s.employeeId,memoryId,text:marker,
+      sourceRef:'isolated recovery fixture',sourceDigest:'e'.repeat(64),validUntil:s.now()+100_000}).status,'recorded');
+    s.say(primer,'qa-auth-known','先把刚才的备注读给我。');
+    s.responder(async(_input,sessionId)=>({text:marker,sessionId}));
+    assert.equal(await primer.answerNext(),true);
+    const old=s.say(primer,'qa-auth-old','原来的问题先继续核对。');
+    s.responder(async input=>{
+      input.turn.onDshTurn(checkpoint);
+      throw new Error('isolated DSH detaches');
+    });
+    await primer.answerNext();
+    const secretary=await s.reopen();
+    s.advance();
+    const follow=s.say(secretary,'qa-auth-follow','刚才那条备注是什么？');
+    const entered=Promise.withResolvers(),release=Promise.withResolvers();
+    s.responder(async(_input,sessionId)=>{
+      entered.resolve();
+      await release.promise;
+      return {text:readOnlyAnswer(marker),sessionId};
+    });
+    const side=secretary.answerNext();
+    try {
+      await Promise.race([entered.promise,side.then(()=>assert.fail('read-only answer never started'))]);
+      assert.ok(s.calls.at(-1).readOnly);
+      assert.match(s.calls.at(-1).prompt,new RegExp(marker),'the already-started read-only prompt contains authorized history');
+      const team=new EmployeeTeam(s.storage.db,owner,s.now);
+      if (mode==='withdrawn memory') assert.equal(team.memories.withdraw({employeeId:s.employeeId,memoryId,expectedVersion:1}),true);
+      if (mode==='expired memory') for (let i=0;i<6;i++) s.advance();
+      if (mode==='disabled secretary') assert.equal(team.setRoleDefault({role:'secretary',employeeId:null,enabled:false}),true);
+      if (mode==='changed runtime mapping') s.agent({...agent,bin:'different-fixture-dsh'});
+      release.resolve();
+      assert.equal(await side,true);
+      assert.equal(s.workspaces.sessionForOperation(operation(old)).uses.at(-1).state,'unknown');
+      assert.equal(secretary.messageReceipt(follow).replyState,'queued');
+      assert.equal(secretary.messages(1,follow)[0].reply,null);
+      assert.deepEqual(secretary.messageReceipt(follow).channelDeliveries,[]);
+      assert.deepEqual(secretary.messageReceipt(follow).domainCommands,[]);
+      const pending=s.storage.db.prepare('SELECT operation_id FROM secretary_turn_members WHERE owner_id=? AND message_id=?').get(owner,follow);
+      assert.equal(pending.operation_id,operation(follow));
+      assert.equal(s.calls.filter(call=>call.readOnly).length,1);
+      assert.equal(s.storage.db.prepare("SELECT count(*) AS n FROM department_calls WHERE role='secretary.readonly'").get().n,1);
+    } finally {
+      release.resolve();
+      await side;
+    }
+  });
+
+for (const crash of [false,true]) test('Pika v2: ordinary turn acknowledges exact accepted ticket without final text'+(crash?' after restart':''), {timeout:15_000}, async t=>{
+  const s=await system(t);
+  let secretary=s.secretaryInstance();
+  const words='给 Alpha 开一张测试工单。明确用主工作目录。';
+  const id=s.say(secretary,'ordinary-accepted-no-text',words);
+  let ticket;
+  s.responder(async input=>{
+    const result=await exec(join(input.workspace,'perpetua'),
+      ['open','alpha','--goal','QA exact accepted even with no reply','--new','dsh','--main'],
+      {cwd:input.workspace,timeout:2500});
+    const accepted=secretary.messageReceipt(id).domainCommands.find(row=>row.commandAccepted===1);
+    assert.ok(accepted?.ticketKey,result.stdout);
+    ticket=accepted.ticketKey;
+    if (crash) s.storage.db.exec(`CREATE TRIGGER qa_reply_crash BEFORE UPDATE OF reply ON secretary_messages
+      WHEN NEW.id='${id}' BEGIN SELECT RAISE(ABORT,'synthetic crash before publishing reply'); END`);
+    return undefined;
+  });
+  if (crash) {
+    await assert.rejects(secretary.answerNext(),/synthetic crash before publishing reply/);
+    assert.equal(secretary.messageReceipt(id).replyState,'queued');
+    s.storage.db.exec('DROP TRIGGER qa_reply_crash');
+    secretary=await s.reopen();
+    s.responder(()=>assert.fail('a persisted terminal native receipt must not relaunch the ordinary model'));
+    s.advance();
+  }
+  assert.equal(await secretary.answerNext(),true);
+  const receipt=secretary.messageReceipt(id);
+  assert.equal(receipt.replyState,'answered');
+  assert.match(secretary.messages(1,id)[0].reply,new RegExp(ticket+' 已登记'));
+  assert.doesNotMatch(secretary.messages(1,id)[0].reply,/已经开工|已经完成/);
+  const accepted=s.listTickets().filter(row=>row.key===ticket);
+  assert.equal(accepted.length,1);
+  assert.equal(s.say(secretary,'ordinary-accepted-no-text',words),id);
+  assert.equal(await secretary.answerNext(),false);
+  assert.deepEqual(secretary.messageReceipt(id),receipt);
+  assert.equal(s.calls.length,1);
+});
+
+test('Pika v2: ordinary receipt fallback neither borrows an unrelated operation nor acts before native terminal evidence', {timeout:15_000}, async t=>{
+  const s=await system(t);
+  let secretary=s.secretaryInstance();
+  const orphan=await s.unrelatedTicket();
+  const wrong=s.say(secretary,'ordinary-wrong-operation','给 Alpha 开一张新的测试工单。');
+  s.storage.db.prepare(`INSERT INTO secretary_tool_receipts(owner_id,operation_id,message_id,request_digest,state,response,created_at,completed_at)
+    VALUES (?,?,?,?,'completed',?,?,?)`).run(owner,'external-qa-ticket',wrong,'0'.repeat(64),
+    JSON.stringify({ok:true,domainKind:'engineering',domainRef:orphan.reportId,ticketKey:orphan.ticketKey}),s.now(),s.now());
+  s.responder(async()=>undefined);
+  assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messageReceipt(wrong).replyState,'failed');
+  assert.doesNotMatch(secretary.messages(1,wrong)[0].reply,new RegExp(orphan.ticketKey+' 已登记'));
+  const uncertain=s.say(secretary,'ordinary-accepted-uncertain','给 Alpha 开一张测试工单。用主工作目录。');
+  s.responder(async input=>{
+    input.turn.onDshTurn(checkpoint);
+    await exec(join(input.workspace,'perpetua'),
+      ['open','alpha','--goal','QA acceptance before unknown receipt','--new','dsh','--main'],
+      {cwd:input.workspace,timeout:2500});
+    throw new Error('isolated uncertain native end after acceptance');
+  });
+  const result=await secretary.answerNext();
+  assert.equal(result,false);
+  assert.equal(secretary.messageReceipt(uncertain).replyState,'queued');
+  assert.equal(secretary.messageReceipt(uncertain).domainCommands[0].commandAccepted,1);
+  assert.equal(s.workspaces.sessionForOperation(operation(uncertain)).uses.find(row=>row.operationId===operation(uncertain)).state,'unknown');
+  assert.equal(secretary.messages(1,uncertain)[0].reply,null);
+  secretary=await s.reopen();
+  s.advance();
+  assert.equal(await secretary.answerNext(),false);
+  assert.equal(secretary.messageReceipt(uncertain).replyState,'queued');
+  assert.equal(s.calls.length,2);
 });

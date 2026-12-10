@@ -1472,7 +1472,7 @@ test('only a typed preflight refusal can resume automatically; a started writer 
   assert.equal(await readFile(join(uncertain.operations.overview().drafts[0].directory,'partial.md'),'utf8'),'preserve this partial result');
 });
 
-test('a skill pinned in settings is named to the writer and the reviewer; otherwise they pick their own', async t => {
+test('the writer may load its selected skill; reviewer only sees an inline evidence package', async t => {
   const reviewPrompts = [];
   const run = await setup(t, { runReviewer: async (_agent, prompt) => { reviewPrompts.push(prompt); return reviewResult(reviewPackage(prompt)); } });
   const pinned = { 'operations.writer': 'tech-essay-writer', 'operations.reviewer': 'wechat-editorial-review' };
@@ -1481,9 +1481,11 @@ test('a skill pinned in settings is named to the writer and the reviewer; otherw
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
   assert.match(run.writes[0].prompt, /请用 tech-essay-writer skill 写一篇公众号文章/);
-  assert.match(reviewPrompts[0], /用 wechat-editorial-review skill，写一份给老板看的完整审稿报告/);
+  assert.doesNotMatch(reviewPrompts[0], /wechat-editorial-review/);
   const materials = reviewPackage(reviewPrompts[0]);
-  assert.match(materials.markdown.absolutePath, /final\.md$/);
+  assert.equal(materials.markdown.path, 'final.md');
+  assert.match(materials.markdown.text,/\S/);
+  assert.equal(Object.hasOwn(materials.markdown, 'absolutePath'),false);
   assert.ok(materials.sources.some(source => source.hasText));
   assert.equal(Object.hasOwn(materials, 'html'), false);
   assert.doesNotMatch(reviewPrompts[0], /final\.wx\.html|uploadDigest/);
@@ -1492,7 +1494,7 @@ test('a skill pinned in settings is named to the writer and the reviewer; otherw
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
   assert.match(run.writes[1].prompt, /请用你认为合适的写作 skill/);
-  assert.match(reviewPrompts[1], /用你认为合适的审稿 skill/);
+  assert.match(reviewPrompts[1], /没有读文件、图片、联网、改稿或发布的工具/);
 });
 
 test('a review receipt must report completion for the exact review and frozen version to offer upload', async t => {
@@ -3757,7 +3759,10 @@ test('a withdrawn Lab source does not retain a verified stopped reviewer footpri
   assert.ok(observations>0,'the exit is proved for the exact old turn, not merely an idle process');
   assert.equal(workspaces.sessionForOperation(op).uses.find(u=>u.operationId===op).receipt.outcome,'failed');
   assert.equal(reopened.db.prepare('SELECT state FROM execution_attempts WHERE operation_id=?').get(op).state,'stopped');
-  assert.deepEqual(restored.overview().jobs.find(j=>j.draftId===result.draftId),before);
+  const after=restored.overview().jobs.find(j=>j.draftId===result.draftId);
+  assert.equal(before.nativePhase,'unknown');
+  assert.equal(after.nativePhase,null);
+  assert.deepEqual({...after},{...before,nativePhase:null},'only the separately reported execution phase changes');
   assert.equal(oldReports(),previousReports,'only the physical receipt is settled');
   assert.equal(restored.overview().contentReviews.find(r=>r.reviewId===reviewId).state,'unknown');
   assert.equal(restored.overview().publications.length,0);
@@ -4325,4 +4330,57 @@ test('only unresolved archived trial claims fence the ordinary writer',async t=>
   db.prepare("UPDATE operations_draft_jobs SET route_epoch=2 WHERE draft_id=?").run(old.draftId);
   assert.equal(run.operations.eligibleJob(),undefined,'a different route cannot prove this claim exited');
   assert.equal(db.prepare("SELECT count(*) AS n FROM operations_pika_attempts").get().n,1,'checking never erases history');
+});
+
+test('editorial point status waits for distinct writer and reviewer native activity', {timeout:15_000},async t=>{
+  const gate=()=>{
+    let enter,exit;
+    const entered=new Promise(resolve=>{enter=resolve;});
+    const leave=new Promise(resolve=>{exit=resolve;});
+    return {enter,exit,entered,leave};
+  };
+  const writer=gate(),writerDone=gate(),reviewer=gate(),reviewerDone=gate();
+  const options={workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},reviewer:{kind:'dsh',bin:'/fixture/dsh'}};
+  const waiting=async (agent,turn,stage,stageDone,id)=>{
+    nativeReceipt(agent,turn,id);
+    turn.onDshTurn?.({afterSeq:8,promptDigest:createHash('sha256').update(id).digest('hex')});
+    stage.enter();await stage.leave;
+    turn.onStarted?.();stageDone.enter();await stageDone.leave;
+  };
+  const f=await setup(t,{...options,
+    runWriter:async(agent,directory,_prompt,_signal,_record,turn)=>{
+      await waiting(agent,turn,writer,writerDone,'ops-writer');
+      await writeFile(join(directory,'final.md'),'# Article\n\nCurrent material.\n');
+      return '{"title":"Article"}';
+    },
+    runReviewer:async(agent,prompt,_signal,_record,turn)=>{
+      await waiting(agent,turn,reviewer,reviewerDone,'ops-reviewer');
+      return reviewResult(reviewPackage(prompt));
+    },
+  });
+  assert.equal(f.command('ActivateCharter',{purpose:'Editorial activity fixture',reportIntervalMs:60_000}).verdict,'allow');
+  assert.equal(f.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const draft=f.operations.startDraftFromLinks({projectId:'wechat',operationId:'exact-editorial-activity',
+    title:'Exact editorial activity',urls:[],note:'This is fixture-first firsthand material.'});
+  assert.equal(draft.status,'accepted',draft.reason);
+  const step=()=>f.operations.writeChosenDrafts(undefined,{separateRecoveryAndReview:true});
+  const phase=()=>f.operations.draftStatus(draft.draftId);
+  let writing,reviewing;
+  try {
+    writing=step();
+    await Promise.race([writer.entered, writing.then(()=>assert.fail(f.operations.draftLifecycle(draft.draftId)?.job?.reason??'Writer did not enter'))]);
+    assert.deepEqual([phase().status,phase().statusNote],['todo','已登记启动，等执行器确认']);
+    writer.exit();await writerDone.entered;
+    assert.deepEqual([phase().status,phase().statusNote],['in_progress','写稿']);
+    writerDone.exit();await writing;
+    assert.deepEqual([phase().status,phase().statusNote],['todo','等审稿']);
+    reviewing=step();
+    await Promise.race([reviewer.entered, reviewing.then(()=>assert.fail(f.operations.draftLifecycle(draft.draftId)?.job?.reason??'Reviewer did not enter'))]);
+    assert.deepEqual([phase().status,phase().statusNote],['todo','已登记启动，等执行器确认']);
+    reviewer.exit();await reviewerDone.entered;
+    assert.deepEqual([phase().status,phase().statusNote],['in_progress','审稿']);
+  } finally {
+    writer.exit();writerDone.exit();reviewer.exit();reviewerDone.exit();
+    await Promise.allSettled([writing,reviewing]);
+  }
 });

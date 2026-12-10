@@ -114,13 +114,12 @@ test('independent review rejects resume before invoking either a CLI or the Desk
   for(const kind of ['codex','claude','dsh']) await assert.rejects(runAgentSession({agent:{kind,bin},mode:'review',cwd,prompt:'Review only.',
     turn:{sessionId:'an-author-session'},connectDesktop:async()=>{desktopConnections++;return undefined;}}),/Independent review/);
   assert.equal(desktopConnections,0);await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
-  const codex=agentSessionArguments('codex','review',null),claude=agentSessionArguments('claude','review',null);
-  assert.ok(codex.includes('sandbox_mode="read-only"'));assert.ok(codex.includes('--ignore-user-config'));
-  assert.deepEqual(claude[claude.indexOf('--tools')+1].split(','),['Read','Glob','Grep']);
-  assert.deepEqual(claude[claude.indexOf('--allowedTools')+1].split(','),['Read','Glob','Grep']);
-  assert.ok(Number(claude[claude.indexOf('--max-turns')+1])>1,'reading several source files needs more than one turn');
-  assert.ok(!/Write|Edit|Bash|WebSearch|WebFetch/.test(claude[claude.indexOf('--tools')+1]),'review cannot write or go online');
-  assert.ok(claude.includes('--strict-mcp-config'));
+  assert.throws(() => agentSessionArguments('codex','review',null),/不能保证/);
+  const claude=agentSessionArguments('claude','review',null);
+  assert.equal(claude[claude.indexOf('--tools')+1], '');
+  assert.ok(!claude.includes('--allowedTools'));
+  for(const flag of ['--restricted','--bare','--no-session-persistence','--strict-mcp-config','--no-chrome'])
+    assert.ok(claude.includes(flag), flag);
 });
 
 async function desktopFixture(t) {
@@ -199,20 +198,15 @@ test('a department DSH turn resumes its session in the running Desktop app inste
   await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'},'the headless CLI is not started beside the Desktop app');
 });
 
-test('independent review of a DSH reviewer runs in the open DSH app as a new titled session, and on the CLI without it',async t=>{
-  const {cwd}=await fixture(t,'desktop-review');
-  const bin=await fakeCli(cwd,"process.stdout.write(JSON.stringify({type:'final',sessionId:'session-review',reason:{kind:'completed'},text:'ok'})+'\\n');");
-  const created=[],renames=[];
-  const desktop={workspaceFor:async()=> 'wechat-workspace',create:async target=>{created.push(target);return 'review-session';},
-    rename:async(target,title)=>{renames.push([target,title]);},prompt:async sessionId=>({sessionId,text:'审稿报告'})};
-  const result=await runAgentSession({agent:{kind:'dsh',bin},mode:'review',cwd,prompt:'Review.',connectDesktop:async()=>desktop,
-    turn:{sessionId:null,title:'审稿：AI 写完代码之后'}});
-  assert.deepEqual([result.text,result.sessionId],['审稿报告','review-session']);
-  assert.deepEqual(created,[{workspaceId:'wechat-workspace'}],'always a new session');
-  assert.deepEqual(renames,[[{sessionId:'review-session'},'审稿：AI 写完代码之后']]);
-  await assert.rejects(stat(join(cwd,'invocation.json')),'the CLI was not used');
-  await runAgentSession({agent:{kind:'dsh',bin},mode:'review',cwd,prompt:'Review.',connectDesktop:async()=>undefined});
-  await stat(join(cwd,'invocation.json'));
+test('an unbounded DSH or Codex reviewer stops before invoking either Desktop or a process',async t=>{
+  const {cwd}=await fixture(t,'review-no-tools');
+  const bin=await fakeCli(cwd,"throw new Error('unexpected review process')");
+  let desktopCalls=0;
+  for (const kind of ['dsh', 'codex'])
+    await assert.rejects(runAgentSession({agent:{kind,bin},mode:'review',cwd,prompt:'Review.',
+      connectDesktop:async()=>{desktopCalls++;throw new Error('unexpected Desktop call');}}),/没有调用模型/);
+  assert.equal(desktopCalls,0);
+  await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
 });
 
 test('a new Desktop session is titled and grouped under the titled workspace; a refused title never stops the turn',async t=>{
