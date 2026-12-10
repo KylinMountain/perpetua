@@ -3433,7 +3433,8 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
       runWriter:async (agent,directory,_prompt,_signal,_record,turn) => {
         writes++;
         if (writes > 1) {
-          nativeReceipt(agent,turn,'session-12345678-1234-4321-abcd-1234567890ac');
+          assert.equal(turn.sessionId,null,'an independent draft or bounded recovery starts in a fresh native session');
+          nativeReceipt(agent,turn,'session-12345678-1234-4321-abcd-1234567890a'+(writes+10).toString(16));
           await writeFile(join(directory,'final.md'),'# Next draft');
           await writeFile(join(directory,'final.wx.html'),'<h1>Next draft</h1>');
           return '{"title":"Next draft"}';
@@ -3513,7 +3514,7 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
     const savedJob=operations.draftLifecycle(draftId).job;
     clock.value += 60_001; // the periodic observer may already have checked before the terminal frame arrived
     assert.equal(await operations.checkUnknownDrafts(),!unknown);
-    assert.equal(operations.draftLifecycle(draftId).draft.directory,landing);
+    assert.equal(operations.draftLifecycle(draftId).draft.directory===landing,!noManuscript);
     if (historical) assert.deepEqual(operations.draftLifecycle(draftId).job,savedJob,'settlement cannot change the newer job or stale business status');
     if (cancelled) assert.equal(operations.draftLifecycle(draftId).job.cancellationState,'cancelled');
     if (noManuscript) await assert.rejects(manuscript, {code:'ENOENT'});
@@ -3538,22 +3539,56 @@ test('a checkpointed DSH writer recovers its own package or releases the slot wi
         const workspaces=new WorkspaceRegistry(reopened.db,'owner',{dataDirectory:join(root,'data'),now:config.now});
         const restored=new Operations(reopened.db,new Governance(reopened,{now:config.now}),'owner',{...config,workspaces});
         assert.equal(await restored.checkUnknownDrafts(),false,'do not retry or re-settle the first draft after restart');
-        assert.equal(restored.draftLifecycle(draftId).job.state,'blocked');
+        assert.equal(restored.draftLifecycle(draftId).job.state,noManuscript?'pending':'blocked');
         assert.equal(restored.draftLifecycle(draftId).review,null);
         assert.equal(restored.draftLifecycle(draftId).publication,null);
-        if (!unknown && !cancelled && !historical) assert.match(restored.draftLifecycle(draftId).draft.statusNote,/已结束.*保留已有文件/);
+        if (!unknown && !cancelled && !historical && !noManuscript) assert.match(restored.draftLifecycle(draftId).draft.statusNote,/已结束.*保留已有文件/);
         if (!unknown && mode!=='stale revision')
           assert.equal(reopened.db.prepare('SELECT exit_confirmed FROM operations_draft_assignments WHERE draft_id=?').get(draftId).exit_confirmed,1);
         assert.equal(await restored.writeChosenDrafts(),!unknown);
         assert.equal(restored.draftLifecycle(second.draftId).job.state,unknown?'pending':'complete');
         assert.equal(reopened.db.prepare('SELECT count(*) AS count FROM execution_attempts WHERE operation_id=?').get(op).count,1);
+        if (noManuscript) {
+          assert.equal(await restored.writeChosenDrafts(),false,'the delayed replay does not run early');
+          clock.value+=16_000;
+          assert.equal(await restored.writeChosenDrafts(),true);
+          assert.equal(restored.draftLifecycle(draftId).job.state,'complete');
+          await assert.rejects(manuscript,{code:'ENOENT'});
+        }
         assert.equal(await restored.writeChosenDrafts(),false);
-        assert.deepEqual([writes,reviews],unknown?[1,0]:[2,1]);
+        assert.deepEqual([writes,reviews],noManuscript?[3,2]:unknown?[1,0]:[2,1]);
       } finally { reopened.close(); }
     }
   });
 });
 
+
+test('a returned DSH plan without a manuscript tries once, in a fresh session, on the same ticket', async t => {
+  const starts=[];
+  const run=await setup(t,{workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},runWriter:async (agent,dir,_prompt,_signal,_record,turn)=>{
+    starts.push({dir,session:turn.sessionId});
+    nativeReceipt(agent,turn,'session-12345678-1234-4321-abcd-1234567890b'+starts.length);
+    await writeFile(join(dir,'plan.md'),'This is not a manuscript.');
+    return 'I will write after collecting the sources.';
+  }});
+  assert.equal(run.command('ActivateCharter',{purpose:'Verify bounded retry',reportIntervalMs:60000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const {draftId}=run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+  assert.equal(await run.operations.writeChosenDrafts(),true);
+  const queued=run.operations.draftLifecycle(draftId);
+  assert.equal(queued.job.reason,'writer_recovery_queued');
+  assert.equal(await run.operations.writeChosenDrafts(),false);
+  run.clock.value+=16_000;
+  assert.equal(await run.operations.writeChosenDrafts(),true);
+  assert.deepEqual(starts.map(x=>x.session),[null,null]);
+  assert.notEqual(starts[0].dir,starts[1].dir);
+  assert.equal(await readFile(join(starts[0].dir,'plan.md'),'utf8'),'This is not a manuscript.');
+  assert.equal(run.operations.draftLifecycle(draftId).job.reason,'writer_ended_without_verified_package');
+  run.clock.value+=600_000;
+  assert.equal(await run.operations.writeChosenDrafts(),false,'a second no-delivery must not loop');
+  assert.equal(run.operations.overview().drafts.length,1);
+  assert.equal(run.operations.overview().publications.length,0);
+});
 
 test('a changed account on the same host invalidates the captured approval and first upload sends the explicitly approved account', async t => {
   const second = 'wx0000000000000002', incoming = [];

@@ -1960,6 +1960,7 @@ const migrations = [
     reason TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(owner_id,message_id)
   ) STRICT;
   `,
+  `ALTER TABLE operations_draft_jobs ADD COLUMN no_delivery_recovery_operation TEXT;`,
 ];
 
 export class Storage {

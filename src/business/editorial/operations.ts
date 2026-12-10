@@ -75,6 +75,8 @@ const folderStateDigest = (state: Map<string, string>) => contentDigest([...stat
 const reviewBaselineKind = 'dsh-review-workspace-before';
 
 /** Evidence recorded when the department itself found the last turn stopped. */
+const writerRecoveryDelay = 15_000;
+const writerRecoveryQueued = '写稿已退出但没有正文，已在原稿单安排一次恢复，旧目录保留。';
 const writerUnverifiedPackage = 'DSH 写稿已结束，但未能核实完整稿件。已有文件保留，其他稿件可以继续；本稿不会自动重写。';
 const writerRateLimited = 'DSH 限流，本轮写稿已结束，未确认成稿。已有材料保留；不会自动重写。';
 const reviewerRateLimited = 'DSH 限流，本轮审稿已结束，未生成可用审稿报告。现稿保留；不会自动重审或上传。';
@@ -268,7 +270,7 @@ const engineeringHandoffInput = z.strictObject({ reportId:id,projectId:id,
 const retiredEditorialPilot = '旧试点已停用；工单和文件已保留，不会转给 DSH 重跑。';
 type DraftJob = { draft_id: string; stage: 'write' | 'review'; state: string; retry_at: number | null; reason: string | null;
   revision: number; title: string | null; directory: string; originalDirectory?: string; project_id: string; owner_note?: string | null;
-  execution_lane: DraftLane };
+  execution_lane: DraftLane; no_delivery_recovery_operation?: string | null };
 
 const uploadUnknownDetails = ['upload_outcome_unknown', 'cancelled_upload_outcome_unknown'];
 const uploadReconciliationInput = z.strictObject({
@@ -1000,6 +1002,29 @@ export class Operations {
         .get(this.ownerId, attempt.task_id, attempt.route_epoch)));
   }
 
+  /** Called only with an exact stopped writer receipt. Persist the one recovery
+   * and its destination in the same transaction as the business state change. */
+  private queueNoDeliveryRecovery(job: DraftJob) {
+    if (job.stage !== 'write' || job.revision !== 0 || job.no_delivery_recovery_operation
+      || !this.draftEligible(job) || this.hasUnconfirmedDraftExit(job.draft_id)
+      || this.isPublicDraft(job.draft_id) || this.uploadNeedsReconciliation(job.draft_id)) return false;
+    // An existing manuscript, even if incomplete, is not permission to overwrite it.
+    try { lstatSync(join(job.directory, 'final.md')); return false; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false; }
+    const path = join(dirname(job.directory), 'recover-' + randomUUID());
+    const operation = 'operations-writer:' + job.draft_id + ':0:' + contentDigest(path).slice(0,16);
+    const now = this.now();
+    const inserted = this.db.prepare(`UPDATE operations_draft_jobs
+      SET no_delivery_recovery_operation=?,state='pending',reason='writer_recovery_queued',retry_at=?,updated_at=?
+      WHERE owner_id=? AND draft_id=? AND stage='write' AND revision=0 AND no_delivery_recovery_operation IS NULL`)
+      .run(operation,now+writerRecoveryDelay,now,this.ownerId,job.draft_id);
+    if (!inserted.changes) return false;
+    this.db.prepare("UPDATE operations_drafts SET state='failed',directory=?,started_at=?,finished_at=NULL,detail='pending' WHERE owner_id=? AND directive_id=?")
+      .run(path,now,this.ownerId,job.draft_id);
+    this.supersedeDraftReports(job.draft_id);
+    return true;
+  }
+
   private reconcileWriterExit(draftId: string, session: SessionRecord, use: SessionUse,
     failure?: DshTerminalFailure): { why?: string; failure?: DshTerminalFailure } | undefined {
     const registry = this.config.workspaces;
@@ -1041,6 +1066,7 @@ export class Operations {
         this.blockDraftTerminalFailure(current,failure);
         return {failure};
       }
+      if (this.queueNoDeliveryRecovery(current)) return {why:writerRecoveryQueued};
       this.db.prepare("UPDATE operations_drafts SET state='failed',detail='writer_ended_without_verified_package',finished_at=? WHERE owner_id=? AND directive_id=?")
         .run(this.now(),this.ownerId,draftId);
       this.block(current,writerUnverifiedPackage,'writer_ended_without_verified_package');
@@ -2725,6 +2751,7 @@ export class Operations {
         const root = this.config.workspaces?.projectFolder(job.project_id)?.path;
         // A writer turn already started keeps its own folder, so its saved receipt can be replayed.
         const earlier = this.config.workspaces?.sessionForOperation(operationId);
+        const freshRecovery = job.no_delivery_recovery_operation === operationId;
         const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
           : root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
         const place = cwd === job.directory ? '' : '本篇的工作目录是 ' + relative(cwd, job.directory) + '/（绝对路径 ' + job.directory
@@ -2733,7 +2760,7 @@ export class Operations {
         const text = await preservedAgentCall({ registry: this.config.workspaces,
           session: { operationId, employeeId: editor.id, scopeKind: 'project', projectId: job.project_id, taskRef,
             executionRef: operationId, attempt: job.revision + 1, backend: writer.kind, cwd,
-            contextDigest: contentDigest(material), contextSnapshot: material, mode: 'auto' },
+            contextDigest: contentDigest(material), contextSnapshot: material, mode: freshRecovery ? 'new' : 'auto' },
           relativePath, prompt: place + prompt + revision, input: material,
           sources: editorial ? [{ kind: 'managed_artifact', value: JSON.parse(editorial.material) }]
             : [...topic.urls.map(ref => ({ kind: 'external_reference', ref })),
@@ -2769,6 +2796,15 @@ export class Operations {
         if (!this.researchFilesMatch(job.draft_id,job.directory)) return this.block(job,'写稿期间冻结的研究来源发生变化；不进入审稿。');
         signal?.throwIfAborted();
         if (!existsSync(join(job.directory, 'final.md')) || !statSync(join(job.directory, 'final.md')).size) {
+          const finished = this.config.workspaces?.sessionForOperation(operationId)?.uses.find(use => use.operationId === operationId);
+          if (writer.kind === 'dsh' && finished?.state === 'finished' && finished.receipt?.outcome === 'completed') {
+            return this.governance.departmentTransaction(() => {
+              if (this.queueNoDeliveryRecovery(job!)) return true;
+              this.db.prepare("UPDATE operations_drafts SET state='failed',detail='writer_ended_without_verified_package',finished_at=? WHERE owner_id=? AND directive_id=?")
+                .run(this.now(),this.ownerId,job!.draft_id);
+              return this.block(job!,writerUnverifiedPackage,'writer_ended_without_verified_package');
+            });
+          }
           this.db.prepare("UPDATE operations_drafts SET state='failed',detail='missing_final',finished_at=? WHERE owner_id=? AND directive_id=?")
             .run(this.now(), this.ownerId, job.draft_id);
           return this.block(job, '写稿 agent 结束了，但没有生成非空的 final.md。');

@@ -18,3 +18,8 @@ Record the channel and owner message, its one work ticket, department, expected 
 | Project change → revision → accepted | In a no-remote disposable repository, ask for one exact file. Compare the native reply, real Git status and Workbench diff. Request a revision in the same ticket, then accept. | Correct workspace and attempt-to-session association; exact two output versions and changed files. In Review is not Done; acceptance moves it to Done once. No push, PR, or change in another directory. |
 
 Treat each case as Passed, Failed, or Blocked, with one concrete observation. Keep old failures intact and validate fixes with new markers and tickets.
+
+
+### A writer returns a plan instead of an article
+
+Keep the same draft ticket. If the exact first-version DSH turn stopped and no manuscript exists, persist one delayed recovery in a fresh DSH turn and a separate directory. Keep the previous files. Unknown execution, image rejection, an existing partial manuscript, cancellation, changed authorization and a second no-delivery never trigger this recovery. Verify the intent survives restart; only the result accepted by review can enter approval, and only a confirmed upload must be reported as in the WeChat draft box.
