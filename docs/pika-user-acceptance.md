@@ -2,6 +2,10 @@
 
 Run on the actual Workbench, existing DSH client, and an isolated test project. Use one recognizable marker per case. A code-level fixture is useful regression evidence, not the result of this acceptance run. Do not manually move a failed ticket forward to claim the automatic path passed.
 
+## 公众号审稿完成回执（#133）
+
+从工作台秘书提交一篇具备素材的稿件，让独立审稿器接收冻结的 Markdown 和信源。分别让测试审稿器返回长中文失败说明、明确的 `incomplete`、旧审稿 ID（摘要相同）、旧稿件摘要，确认现稿保留、工单显示审稿未交回报告、没有上传选项；原始诊断不出现在正式报告里。用同轮 ID 与摘要返回一条短 Markdown 意见，确认全文可读，Owner 才得到上传草稿箱的选项。模拟 DSH 等待超时或 daemon 重启后才出现本轮回执；另模拟本机已保存原始回复、但审稿还没入账就重启。有效报告只采纳一次，工作目录或冻结材料变化、缺少证据时不能采纳，不自动重审或上传。撤回实验室信源后给旧审稿送达同轮退出回执，旧单状态不改，下张稿单能启动。第一次审稿没交报告就让编辑修改，修改版仍须通过自己的首次独立审稿才能给出上传选项；已有完整报告后要求修改则不做第二次审稿。
+
 ## What to collect for each action
 
 Record the channel and owner message, its one work ticket, department, expected project folder and visible DSH workspace, native session and turn, actual agent reply, actual files or report, and the Workbench ticket timeline. For a handoff, keep separate **admitted**, **dispatched**, **native execution started**, and **verified result adopted** evidence. Include the expected effect, current version and whether cancellation was requested or confirmed. Photograph or quote only your disposable test material. A tool error, queued card, or local file alone is not a verified receipt.
@@ -19,8 +23,32 @@ Record the channel and owner message, its one work ticket, department, expected 
 
 Treat each case as Passed, Failed, or Blocked, with one concrete observation. Keep old failures intact and validate fixes with new markers and tickets.
 
+## System regressions from historical PRs
 
-### A writer returns a plan instead of an article
+Run `pnpm build && node --test test/system-regression.test.mjs` to rerun the system tier. The file is included in the existing Core P1 job through `pnpm test`; it is not another required CI check. Each case starts the production CLI on an ephemeral loopback port and uses the Workbench HTTP contract, real SQLite, and real scheduled observers. Only the model executable and its quota response are scripted. The fixture never reads production credentials or sends to Feishu or WeChat.
+
+| Historical PRs | Automated system assertion |
+| --- | --- |
+| #127 (archive intake), #112 and #121 (review inputs and recovery) | An older saved source appears in the archive without a scheduled topic round. A no-link oral brief writes a real Markdown file, exposes only Markdown and approved sources to the scripted independent reviewer, and does not run the writer or reviewer again when the same admission is replayed across restart. |
+| #124 and #126 (secretary identity and safe recovery) | A repeated message ID still resolves to one captured idea and one reply after restart; different text on that ID is refused. |
+| #124 and #125 (Lab execution and report handling) | Capturing an idea starts no exploration. Explicit research files a report; replay after daemon restart does not spend a second call or run a second reviewer. |
+| #124 (shared execution and department hand-back) | A real Engineering output file is visible before Owner review. Restart and replay retain the same ticket and attempt rather than reporting accepted or doing the work again. |
+
+The next system cases are **not covered by this suite yet**. Keep the current narrower tests, then transfer each to the system tier without making a known bug look like a pass:
+
+- **#108, #112, #121, #128, and #132:** supply exact native terminal evidence, a late reply, and an unrelated-turn negative control. A verified ended review with no report must release the directory without accepting the draft (#128). The equivalent writer case still needs #132; test the writer's missing deliverable and a second queued draft as separate observations. These require a native protocol fixture, not the scripted Claude adapter used above.
+- **#55, #124, and #126:** replay a Feishu envelope and lose its outbound acknowledgment. Check channel/thread identity and no duplicate send. Run transport simulation separately from live Feishu acceptance.
+- **#106, #121, and #127:** reject a stale publication/revision approval and do not upload when the owner only asks to edit. Check the design with an explicitly approved test draft box for live acceptance.
+- **#124:** extend the Lab case through the current research report's transfer to editorial and reject a stale report. Extend Engineering through an actual revision and the explicit Owner-acceptance step.
+
+Track these and the real-client runs in [#134](https://github.com/KylinMountain/perpetua/issues/134). A scripted model is not evidence that a real model interprets arbitrary language the same way, and an HTTP test is not a browser or native-app UI test.
+
+## Editorial retry and Finder metadata
+
+- A writer turn confirmed stopped without a complete package stays on its original ticket. Explicit retry first checks the retained draft: a complete package goes straight to review; otherwise the same ticket queues one writing attempt in a fresh directory. The previous files survive. Open the details from the work list; a stale detail version must return a conflict instead of retrying a different stage. Unknown execution stays fenced; this manual action does not authorize any upload. The separately bounded no-delivery case below can queue an automatic writer call.
+- During a DSH review, let Finder update a regular `.DS_Store` at the project root and create one inside a folder. The original report is accepted if the exact frozen Markdown and sources, other project files, and execution evidence are unchanged. Modify a real project file as a negative control. Repeat for the late-receipt path with no second review or upload.
+
+## Automatic no-delivery writer recovery
 
 Keep the same draft ticket. If the exact first-version DSH turn stopped and no manuscript exists, persist one delayed recovery in a fresh DSH turn and a separate directory. Keep the previous files. Unknown execution, image rejection, an existing partial manuscript (including `draft.md`), cancellation, changed authorization and a second no-delivery never trigger this recovery. Verify the intent survives restart; only the result accepted by review can enter approval, and only a confirmed upload must be reported as in the WeChat draft box.
 

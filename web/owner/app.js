@@ -17,6 +17,8 @@ const reportKinds = { accepted: '员工已接单', review: '待你评审', decis
 const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const actions = { PauseProject: '暂停项目', ResumeProject: '恢复项目', SetBudget: '设置项目预算', UpdatePriority: '调整项目优先级' };
 const reasons = {
+  draft_write_retry_state_changed: '稿单状态或材料已变化；没有提交重试。请核对当前状态。',
+  idea_not_closable: '这项研究还在执行，或已经收尾。打开最新状态再看。',
   draft_not_confirmable_for_publication: '目前无法确认这篇稿件已发表。请检查是否已进草稿箱，以及是否还有改稿或上传正在处理。',
   active_secretary_required_for_charter: '秘书不在岗，先在团队设置里恢复秘书，再选一次文件夹。',
   employee_inactive: '该成员已停用，请选择在岗成员。', employee_version_conflict: '成员档案已变化，请重新打开后再操作。',
@@ -112,7 +114,7 @@ const ownText = new Map();
 let discoveryTask, discoveryCheckedAt = null, discoveryError = '';
 let token = '', generation = 0, snapshot = {}, refreshTask, proposal, reachKey, failed = false;
 let runtimeStatusUnavailable = false, secretaryReadUnavailable = false;
-let teamProfileId, teamRenderKey, teamRosterKey, employeeProfileEdit, labDetail, labDetailTask, labDetailKey, labRequestedId, labCapture, employeeMemoryKey;
+let teamProfileId, teamRenderKey, teamRosterKey, employeeProfileEdit, labDetail, labDetailTask, labRequestedId, labCapture, employeeMemoryKey;
 let workspaceFormSnapshot, workspaceEditing=null;
 const employeeMemories = new Map();
 const employeeMemoryRequests = new Map();
@@ -250,6 +252,7 @@ function entry(title, detail, className = 'entry') {
 
 // Internal reason codes and tool output reach the Owner only as plain words.
 const rawReasons = {
+  writer_ended_without_verified_package: '写稿已结束，未交付可核实的完整稿件。已有文件保留。',
   writer_recovery_queued: '上轮未交稿，已安排一次恢复，不用再派单。',
   session_result_unknown: '会话结果待核对', draft_material_depth_limit: '稿件目录里的工具缓存太深，没能整体收进材料',
   review_interrupted: '审稿被中断（服务重启），需要重新审稿', owner_revision: '按你的意思在改', revised: '改好了，等你看', revision_finalization: '改好了，正在交给你', invalid_review_evidence: '审稿结果的证据不合格，需要重新审稿',
@@ -1749,14 +1752,14 @@ function articleCancellation({draft, job}) {
   return cancelledDraft(draft, job) ? '已取消' : draftExitPending(job) ? '取消中 · 等待确认已停止' : '';
 }
 
-function readableArticleTitle(draft, job, confirmation, markdownText) {
+function readableArticleTitle(draft, job, confirmation, markdownText, source) {
   // A failed draft's detail is also used to store an internal execution reason.
   const heading = (markdownText ?? '').trimStart().split(/\r?\n/, 1)[0]
     ?.match(/^#[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/)?.[1]?.trim().slice(0, 160);
   const saved = draft?.detail?.trim();
   const isExecutionCode = draft?.state === 'failed'
     && (saved === job?.reason || /^(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|pending|interrupted|cancelled|failed)$/i.test(saved ?? ''));
-  return heading || job?.title || confirmation?.title || (isExecutionCode ? '' : saved) || '稿件';
+  return heading || job?.title || confirmation?.title || (isExecutionCode ? '' : saved) || source?.title || '稿件';
 }
 
 function articleFacts(draftId) {
@@ -1825,7 +1828,7 @@ function loadArticle(draftId, version, retry = false) {
   const session = generation;
   request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/article')
     .then(data => { entry.data = data; entry.error = null; })
-    .catch(error => { entry.error = error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message; entry.failedAt = Date.now(); })
+    .catch(error => { entry.missing = error.code === 'draft_text_not_found'; entry.error = entry.missing ? '还没写出稿子。' : error.message; entry.failedAt = Date.now(); })
     .finally(() => { entry.loading = false; if (session === generation && selectRoute().draftId === draftId) render(); });
   return entry;
 }
@@ -1910,6 +1913,40 @@ function reconcileArticleUpload(draftId, title, pending) {
   dialog.showModal();
 }
 
+function renderArticleSources(source) {
+  const container = byId('article-sources');
+  const links = (source?.urls ?? []).flatMap(raw => {
+    let url;
+    try { url = new URL(raw); } catch { return []; }
+    if (!['https:', 'http:'].includes(url.protocol)) return [];
+    const label = url.hostname + url.pathname;
+    const link = node('a', label.length <= 108 ? label : label.slice(0, 105) + '…');
+    link.href = url.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    return [link];
+  });
+  container.hidden = !links.length;
+  container.replaceChildren(...(links.length ? [node('span', '原始素材 · '), ...links.flatMap((link, index) => index ? [' · ', link] : [link])] : []));
+}
+
+async function retryArticleWriting(draftId, expectedStoppedWriteUpdatedAt) {
+  const lifecycle = activeArticleLifecycle(draftId);
+  if (lifecycle?.stoppedWriteUpdatedAt !== expectedStoppedWriteUpdatedAt) return;
+  const session = generation;
+  try {
+    const result = await post('/v1/operations/retry-draft', { draftId, expectedStoppedWriteUpdatedAt });
+    if (session === generation) notice(result.stage === 'review' ? '已把现稿排入审稿队列。' : '已在原稿单安排重试写稿。');
+  } finally {
+    if (session === generation) {
+      articleLifecycleRevision++;
+      boardState.at = 0;
+      render();
+      await refresh();
+    }
+  }
+}
+
 function renderArticle(draftId) {
   const lifecycle = loadArticleLifecycle(draftId);
   const summary = articleFacts(draftId);
@@ -1917,7 +1954,8 @@ function renderArticle(draftId) {
   const { draft, job, review } = facts;
   const version = [draft?.state, draft?.finishedAt, job?.stage, job?.state, job?.revision, review?.reviewId].join('|');
   const loaded = loadArticle(draftId, version, articleShown?.draftId !== draftId), data = loaded.data;
-  const title = readableArticleTitle(draft, job, facts.confirmation, data?.text);
+  const title = readableArticleTitle(draft, job, facts.confirmation, data?.text, facts.source);
+  renderArticleSources(facts.source);
   byId('article-title').textContent = title;
   if (job?.ticketKey) byId('article-title').prepend(node('span', job.ticketKey, 'ticket-key article-ticket'), ' ');
   byId('article-back').href = '#/ops';
@@ -1962,12 +2000,27 @@ function renderArticle(draftId) {
 
   // The text is redrawn only when a new version arrives, so a refresh keeps the selection and the reading position.
   const textBox = byId('article-text'), phone = byId('article-phone');
-  if (articleShown?.draftId !== draftId || articleShown.data !== data || articleShown.error !== loaded.error) {
+  const stoppedAt = !status ? lifecycle.data?.stoppedWriteUpdatedAt : undefined;
+  const waiting = job?.stage === 'write' && ['pending', 'waiting'].includes(job.state);
+  const emptyState = stoppedAt !== undefined ? 'stopped' : status || (waiting ? 'queued' : '');
+  if (articleShown?.draftId !== draftId || articleShown.data !== data || articleShown.error !== loaded.error
+    || articleShown.stoppedAt !== stoppedAt || articleShown.emptyState !== emptyState) {
     if (articleShown?.draftId !== draftId) { articleMode = 'read'; articleQuote = ''; byId('article-say').value = ''; }
-    articleShown = { draftId, data, error: loaded.error };
-    const failed = node('p', loaded.error ?? '正在读取稿子…', 'muted');
-    if (loaded.error) failed.append(' ', button('重试', () => { loadArticle(draftId, version, true); render(); }, 'secondary small'));
+    articleShown = { draftId, data, error: loaded.error, stoppedAt, emptyState };
+    const failed = node('p', waiting ? '写稿已排队，还没有正文。' : loaded.error ?? '正在读取稿子…', 'muted');
+    if (!status && !waiting && loaded.error && !loaded.missing)
+      failed.append(' ', button('重新读取正文', () => { loadArticle(draftId, version, true); render(); }, 'secondary small'));
+    const retryWriter = stoppedAt === undefined ? null : actionButton('重试这张稿单', () => retryArticleWriting(draftId, stoppedAt), 'secondary small');
+    if (!data && retryWriter) {
+      failed.textContent = '上次写稿已结束，但没有交付完整稿件。';
+      failed.append(' ', retryWriter);
+    }
     textBox.replaceChildren(data ? markdown(text, 'article-text', data.images, true) : failed);
+    if (data && retryWriter) {
+      const recovery = node('p', '下面是上次保留下来的内容，还没有交齐。', 'muted');
+      recovery.append(' ', retryWriter);
+      textBox.prepend(recovery);
+    }
     const screen = byId('article-screen');
     (screen.shadowRoot ?? screen.attachShadow({ mode: 'open' })).replaceChildren(data?.layout ? layoutPreview(data.layout, data.images) : document.createTextNode(''));
   }
@@ -3039,7 +3092,12 @@ function renderOperations(channel) {
     if (reason) row.append(node('p', humanize(reason), 'ops-work-reason'));
     const assigned = item.stage === 'review' ? item.reviewerEmployeeId : item.leadEmployeeId;
     if (assigned) { const member = node('p',item.stage === 'review' ? '审稿 · ' : '执笔 · ','muted'); member.append(employeeLink(assigned)); row.append(member); }
-    if (item.state === 'blocked' && !exitPending) row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
+    if (item.state === 'blocked' && !exitPending && item.reason === 'writer_ended_without_verified_package') {
+      const open = node('a', '打开稿单重试');
+      open.href = title.href;
+      row.append(open);
+    }
+    else if (item.state === 'blocked' && !exitPending) row.append(button('检查后重试', () => approve('已检查「' + (item.title || item.draftId)
       + '」的现有产物和上次执行结果？确认后从保留的作业阶段重试。', () => post('/v1/operations/retry-draft', { draftId: item.draftId, checked: true }))));
     return row;
   });
@@ -3121,7 +3179,7 @@ function renderOperations(channel) {
 }
 
 const labPhases = {captured:'已记录',research:'研究中',review:'等你决定',prototype:'原型验证',conclusion:'等你决定',
-  stopped:'已停止，待核对',parked:'暂存',discarded:'已放弃',converted:'已转入项目',triaged:'范围已明确',proposed:'等待决定'};
+  stopped:'研究已停止',closed:'已结题',parked:'暂存',discarded:'已放弃',converted:'已转入项目',triaged:'范围已明确',proposed:'等待决定'};
 const labWaits = {execution_unknown:'执行情况不明，实验室在核对',dsh_still_running:'DSH 还在跑，跑完自动取结果',lab_weekly_budget:'本周实验室预算已用完',lab_concurrency:'等待实验室执行名额',
   exploration_budget:'本次探索预算已用完',exploration_attempts:'本次执行次数已用完',reconciled_requires_new_evidence:'已核对退出，等待新证据',agent_unavailable:'执行工具暂不可用',
   no_new_evidence:'尚无新证据',exploration_deadline_expired:'探索授权已到期'};
@@ -3140,20 +3198,6 @@ function labField(form, label, name, type = 'text', value = '', options = {}) {
   if (type === 'checkbox') input.checked = Boolean(value); else input.value = value;
   wrapper.append(input); form.append(wrapper); return input;
 }
-function labForm(title, label, submit) {
-  const form = node('form', undefined, 'dialog-form lab-form'); form.append(node('h3',title));
-  const fields = node('fieldset'); fields.dataset.versionSensitive = 'true'; form.append(fields);
-  const control = node('button',label); fields.append(control);
-  form.onsubmit = async event => {
-    event.preventDefault(); if (fields.disabled) return;
-    const session = generation; fields.disabled = true; fields.dataset.pending = 'true';
-    try { await submit(form); }
-    catch (error) { if (session === generation) notice(error.message,true); }
-    finally { if (session === generation && form.isConnected) { delete fields.dataset.pending; updateLabStaleness(); } }
-  };
-  // Insert fields before the submit control while retaining the form's named controls.
-  return {form,fields,control,field:(...args) => { const input = labField(fields,...args); fields.append(control); return input; }};
-}
 async function loadLabDetail(ideaId, force = false) {
   if (!force && labDetailTask?.id === ideaId) return labDetailTask.promise;
   const session = generation; labRequestedId = ideaId;
@@ -3162,31 +3206,21 @@ async function loadLabDetail(ideaId, force = false) {
     if (session !== generation || selectRoute().ideaId !== ideaId) return;
     if (!detail?.id) throw new Error('这个想法暂不可用。');
     if (snapshot.lab) snapshot.lab.ideas = snapshot.lab.ideas.map(idea => idea.id === ideaId ? {...idea,...detail} : idea);
-    labDetail = detail; labDetailKey = undefined; renderLabDetail(detail); updateLabStaleness();
+    labDetail = detail; renderLabDetail(detail);
   }).catch(error => {
     if (session !== generation || selectRoute().ideaId !== ideaId) return;
     byId('lab-detail').replaceChildren(node('p',error.message,'muted'),actionButton('重新读取', () => loadLabDetail(ideaId,true)));
   }).finally(() => { if (session === generation && labDetailTask?.id === ideaId) labDetailTask = undefined; });
   labDetailTask = {id:ideaId,promise:task}; return task;
 }
-function updateLabStaleness() {
-  const opened = labDetail; if (!opened || selectRoute().ideaId !== opened.id) return;
-  const current = snapshot.lab?.ideas?.find(idea => idea.id === opened.id);
-  const stale = !current || current.version !== opened.version || current.latestReportId !== opened.latestReportId
-    || current.updatedAt !== opened.updatedAt || current.phase !== opened.phase || current.waitReason !== opened.waitReason;
-  const status = byId('lab-view-version');
-  if (status) status.textContent = '已打开版本 ' + opened.version + (opened.latestReportDigest ? ' · 报告 ' + opened.latestReportDigest.slice(0,12) : '')
-    + (stale ? ' · 记录已有更新，请先打开最新版本。' : ' · 操作绑定此版本');
-  for (const fieldset of byId('lab-detail').querySelectorAll('fieldset[data-version-sensitive]')) fieldset.disabled = stale || fieldset.dataset.pending === 'true';
-}
 // 想法 → 调研 → 验证 → 等你决定 → 结果: where an idea is, from its recorded phase only.
 const labSteps = ['想法', '调研', '验证', '等你决定', '结果'];
-const labOutcomes = { parked: '暂存', discarded: '放弃', converted: '已立项' };
+const labOutcomes = { parked: '暂存', discarded: '放弃', converted: '已立项', closed: '已结题' };
 function labStage(idea) {
   const phase = idea.phase || idea.state || (idea.convertedProjectId ? 'converted' : 'captured');
   const at = Object.hasOwn(labOutcomes, phase) ? 4 : ['conclusion','stopped','proposed'].includes(phase) ? 3
     : ['review','prototype','validation'].includes(phase) || phase === 'research' && idea.mode === 'validation' ? 2 : phase === 'research' ? 1 : 0;
-  return { phase, at, wait: idea.waitReason ? labWaits[idea.waitReason] || '等待条件满足' : '' };
+  return { phase, at, wait: at < 4 && phase !== 'stopped' && idea.waitReason ? labWaits[idea.waitReason] || '等待条件满足' : '' };
 }
 function labRow(idea) {
   const { phase, at, wait } = labStage(idea);
@@ -3216,14 +3250,14 @@ function renderLab(ideas) {
   const byNewest = (a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
   for (const idea of [...ideas].sort(byNewest)) groups[statusTier(idea)].push(labRow(idea));
   const list = [];
-  for (const [key, label] of [['needs', '需要你'], ['working', '进行中'], ['parked', 'Backlog']]) {
+  for (const [key, label] of [['needs', '需要你'], ['working', '进行中'], ['parked', '先放着']]) {
     if (!groups[key].length) continue;
     list.push(node('h2', label + ' · ' + groups[key].length, 'lab-group'), ...groups[key]);
   }
   if (groups.done.length) {
     const opened = byId('ideas').querySelector('details.lab-done')?.open ?? false;
     const done = node('details', undefined, 'lab-done'); done.open = opened;
-    done.append(node('summary', 'Done 与 Cancelled · ' + groups.done.length), ...groups.done);
+    done.append(node('summary', '已收尾 · ' + groups.done.length), ...groups.done);
     list.push(done);
   }
   fill('ideas', list, '暂无想法。');
@@ -3234,7 +3268,6 @@ function renderLab(ideas) {
   byId('idea-form').querySelector('button').disabled = !snapshot.lab;
   byId('lab-summary').textContent = '共 ' + ideas.length + ' 个想法 · 已转入项目 ' + ideas.filter(idea => idea.state === 'converted' || idea.convertedProjectId).length + ' 个';
   if (ideaId && labDetail?.id !== ideaId && labRequestedId !== ideaId) void loadLabDetail(ideaId);
-  if (ideaId && labDetail?.id === ideaId) updateLabStaleness();
   if (ideaId) renderLabTalk(ideas.find(idea => idea.id === ideaId) ?? (labDetail?.id === ideaId ? labDetail : null));
 }
 
@@ -3253,7 +3286,7 @@ function renderLabTalk(idea) {
     return turn;
   }));
   const { phase, at } = labStage(idea);
-  const chips = at === 0 ? ['调研一下：'] : at === 3 ? ['转成项目', '再验证一下'] : at === 4 ? (phase === 'converted' ? [] : ['恢复这个想法']) : ['现在进展如何？'];
+  const chips = at === 0 ? ['调研一下：'] : at === 3 ? (phase === 'stopped' && !idea.latestReportId ? ['再研究一下'] : ['转成项目', '再验证一下']) : at === 4 ? (phase === 'converted' ? [] : ['恢复这个想法']) : ['现在进展如何？'];
   if (at < 4) chips.push('先放着', '放弃');
   byId('lab-chips').replaceChildren(...chips.map(words => button(words, () => {
     const say = byId('lab-say');
@@ -3276,7 +3309,7 @@ function reportList(title, values, render = value => node('li',value)) {
   return section;
 }
 function renderLabDetail(detail) {
-  const target = byId('lab-detail'), wasOpen = target.dataset.idea === detail.id && Boolean(target.querySelector('details.lab-manual[open]'));
+  const target = byId('lab-detail'), wasOpen = target.dataset.idea === detail.id && Boolean(target.querySelector('details.lab-history[open]'));
   target.dataset.idea = detail.id; target.hidden = false;
   const panel = document.createDocumentFragment();
   const { phase, at, wait } = labStage(detail);
@@ -3298,7 +3331,26 @@ function renderLabDetail(detail) {
   if (detail.condition) panel.append(entry('恢复条件', detail.condition));
   const runs = detail.explorations ?? [], latest = (detail.reports ?? []).find(report => report.id === detail.latestReportId);
   if (!runs.length && !(detail.reports ?? []).length) panel.append(node('p', '还没开始调研。跟秘书说要查什么就行。', 'muted lab-empty'));
-  const reconciles = [];
+  const lastRun = runs.at(-1);
+  if (phase === 'closed') panel.append(entry('结题结果', latest?.body?.summary || '没有形成研究结论。原材料和执行记录已保留。'));
+  else if (lastRun && (lastRun.stopped_at != null || lastRun.finished_at != null) && !['parked','discarded','converted'].includes(phase)) {
+    const note = phase === 'stopped' && !latest ? '这轮已停止，没有交回结论。' : '保留现有结论，结束这个想法，不再等待决定。';
+    const finish = node('section', undefined, 'exploration-record lab-finish');
+    const title = latest ? '保留结论并结题' : '关闭探索';
+    const pending = runs.some(run => run.attempts.some(attempt => ['claimed','running','unknown'].includes(attempt.state)));
+    const payload = { ideaId:detail.id, expectedVersion:detail.version, action:'close', reason:latest ? '保留现有研究结论并结题' : '结束未形成结论的探索',
+      ...(latest ? {reportDigest:latest.digest} : {}) };
+    const control = actionButton(title, async () => {
+      try { await applyLab('decide', {...payload,decisionId:stableRequestId(control,payload)}, '已结题，历史记录仍可查看。', detail.id); }
+      catch (error) { await loadLabDetail(detail.id,true); throw error; }
+    });
+    finish.append(node('p', note), control);
+    if (pending) finish.append(node('p','结题不会把尚未核实的执行标成已退出，系统继续核对。','muted'));
+    panel.append(finish);
+  }
+  const history = node('details', undefined, 'lab-history');
+  history.open = wasOpen;
+  history.append(node('summary', '执行记录' + (runs.length ? ' · ' + runs.length + ' 轮' : '')));
   for (const run of runs) {
     const section = node('section',undefined,'exploration-record');
     const heading = node('h3',run.question);
@@ -3307,7 +3359,7 @@ function renderLabDetail(detail) {
     const person = node('p','牵头 · '); person.append(employeeLink(run.employee_id)); section.append(person);
     section.append(node('p','预算已使用或预留 ' + run.budget.committedUnits + ' / ' + run.budget.limitUnits + ' 单位 · 最多 ' + run.max_attempts
       + ' 次执行 · 截止 ' + date(run.deadline),'muted'));
-    if (run.wait_reason || run.stop_reason) section.append(node('p',labWaits[run.wait_reason] || ({parked:'老板已暂存',discarded:'老板已放弃'}[run.stop_reason]) || '执行已停止或等待条件满足。','muted'));
+    if (run.wait_reason || run.stop_reason) section.append(node('p',labWaits[run.wait_reason] || ({parked:'已暂存',discarded:'已放弃',deadline:'到期停止',budget_limit:'预算用完，已停止',attempt_limit:'次数用完，已停止'}[run.stop_reason]) || '执行已停止或等待条件满足。','muted'));
     const timeline = node('ol',undefined,'work-timeline');
     for (const attempt of run.attempts) {
       const actual = agents[attempt.agent] ? attempt.agent : attempt.stage==='prototype'
@@ -3318,19 +3370,9 @@ function renderLabDetail(detail) {
       if (attempt.started_at) step.append(node('p',date(attempt.started_at) + (attempt.finished_at ? ' — ' + date(attempt.finished_at) : ''),'muted'));
       if (attempt.external_ref) step.append(node('p','关联研发工单 · ' + attempt.external_ref,'muted'));
       timeline.append(step);
-      if (attempt.state === 'unknown' || attempt.state === 'running' && attempt.stop_requested_at != null) {
-        const reconcile = labForm('核对本次执行退出','记录退出核对',async form => {
-          const payload = {ideaId:detail.id,attemptId:attempt.id,processStopped:true,usedUnits:Number(form.elements.usedUnits.value),
-            evidenceDigest:await textDigest(form.elements.evidence.value.trim())};
-          await applyLab('reconcile',payload,'已记录本次执行退出与实际消耗。',detail.id);
-        });
-        reconcile.field('实际消耗单位','usedUnits','number','0',{required:true,min:0,max:run.max_units});
-        reconcile.field('退出核对依据（进程、日志或主机核对结果）','evidence','textarea','',{required:true,maxLength:4000});
-        reconcile.field('我已确认这个执行进程停止','stopped','checkbox',false,{required:true});
-        reconciles.push(reconcile.form);
-      }
     }
-    section.append(timeline); panel.append(section);
+    if (run.attempts.length) section.append(timeline);
+    history.append(section);
   }
   for (const report of detail.reports ?? []) {
     const body = report.body, section = node('section',undefined,'research-report');
@@ -3342,106 +3384,14 @@ function renderLabDetail(detail) {
     const recommendation = body.recommendation;
     section.append(entry('建议 · ' + ({proceed:'继续推进',validate:'继续验证',park:'暂存',discard:'放弃'}[recommendation.action] || recommendation.action),recommendation.reason),
       node('p','最小下一步 · ' + recommendation.nextStep),node('p','预计 ' + recommendation.estimatedUnits + ' 单位 · 停止条件 · ' + recommendation.stopCondition,'muted'));
-    panel.append(section);
+    (report.id === latest?.id ? panel : history).append(section);
   }
+  if (runs.length || (detail.reports?.length ?? 0) > 1) panel.append(history);
   if (detail.observations?.length) panel.append(reportList('新增证据',detail.observations,observation => {
     const item = node('li',observation.summary); item.append(node('p',date(observation.createdAt) + (observation.satisfiedCondition ? ' · 已核对条件：' + observation.satisfiedCondition : ''),'muted')); return item;
   }));
-  // Decisions go through the secretary; the forms stay for the Owner who wants to fill them in himself.
-  const manual = node('details', undefined, 'lab-manual'); manual.open = wasOpen;
-  const version = node('p',undefined,'muted'); version.id = 'lab-view-version';
-  manual.append(node('summary', '自己填表'), version, actionButton('打开最新版本', () => loadLabDetail(detail.id,true), 'secondary small'), ...reconciles);
-  renderLabStart(manual,detail);
-  renderLabDecisions(manual,detail,latest);
-  panel.append(manual);
   target.replaceChildren(panel);
-  updateLabStaleness();
   renderLabTalk(detail);
-}
-
-function renderLabStart(panel, detail) {
-  if (!['captured','triaged','proposed'].includes(detail.state) || detail.explorations.some(run => run.stopped_at == null && run.finished_at == null)) return;
-  const policies = (snapshot.lab?.policies ?? []).filter(policy => policy.authorized);
-  if (!policies.length) { panel.append(node('p','还没有实验室预算，先在实验室页底部配置。','muted')); return; }
-  const start = labForm('授权有限探索','按此范围开始探索', async form => {
-    const fields = form.elements, mode = fields.mode.value;
-    const payload = {ideaId:detail.id,expectedVersion:detail.version,projectId:fields.projectId.value,
-      ...(fields.employeeId.value ? {employeeId:fields.employeeId.value} : {}),question:fields.question.value.trim(),criteria:fields.criteria.value.trim(),
-      mode,maxUnits:Number(fields.maxUnits.value),maxAttempts:Number(fields.maxAttempts.value),deadline:new Date(fields.deadline.value).getTime(),
-      reviewAt:new Date(fields.reviewAt.value).getTime(),
-      stopCondition:fields.stopCondition.value.trim(),evidenceRefs:fields.evidenceRef.value.trim() && fields.evidenceText.value.trim()
-        ? [{ref:fields.evidenceRef.value.trim(),text:fields.evidenceText.value.trim()}] : [],
-      ...(mode === 'prototype' ? {prototype:{projectId:fields.prototypeProject.value,goal:fields.prototypeGoal.value.trim(),
-        maxUnits:Number(fields.prototypeUnits.value)}} : {})};
-    await applyLab('start',{...payload,requestId:stableRequestId(form,payload)},'探索已交给具名研究成员，按范围、预算和期限推进。',detail.id);
-  });
-  start.field('使用哪个已授权实验室项目','projectId','select','',{required:true,choices:[['','明确选择项目'],...policies.map(policy => [policy.projectId,projectName(policy.projectId)])]});
-  start.field('牵头研究成员','employeeId','select','',{choices:[['','使用研究岗位默认成员'],...availablePeople('researcher').map(person => [person.id,person.name])]});
-  const mode = start.field('本次意图','mode','select','research',{choices:[['research','研究问题与不确定性'],['validation','有限验证'],['prototype','明确授权代码原型']]});
-  start.field('要回答的问题','question','textarea',detail.text.slice(0,2000),{required:true,maxLength:2000});
-  start.field('怎样算完成','criteria','textarea','',{required:true,maxLength:2000});
-  start.field('最多调用单位（含研究与原型）','maxUnits','number','3',{required:true,min:1,max:10000});
-  start.field('最多执行次数','maxAttempts','number','3',{required:true,min:1,max:20});
-  start.field('完成期限','deadline','datetime-local',localDateInput(Date.now()+dayMs).slice(0,16),{required:true});
-  start.field('约定复查时间','reviewAt','datetime-local',localDateInput(Date.now()+12*60*60_000).slice(0,16),{required:true});
-  start.field('停止条件','stopCondition','textarea','问题得到回答，或预算、次数、期限任一到达时停止。',{required:true,maxLength:1000});
-  start.field('授权材料来源（可选）','evidenceRef','text','',{maxLength:500});
-  start.field('授权材料内容（填写来源时请一起填写）','evidenceText','textarea','',{maxLength:4000});
-  const prototypeFields = node('fieldset',undefined,'prototype-scope'); prototypeFields.hidden = true; prototypeFields.disabled = true;
-  prototypeFields.append(node('legend','代码原型的独立授权范围'));
-  const targets = projects().filter(project => project.state === 'active' && project.responsibility
-    && project.departmentStatus?.department === 'engineering' && project.departmentStatus.stoppedAt == null);
-  labField(prototypeFields,'研发项目','prototypeProject','select','',{required:true,choices:[['','选择已授权研发项目'],...targets.map(project=>[project.id,project.title])]});
-  labField(prototypeFields,'原型交付目标','prototypeGoal','textarea','',{required:true,maxLength:500});
-  labField(prototypeFields,'原型最多调用单位','prototypeUnits','number','1',{required:true,min:1,max:10000});
-  start.fields.insertBefore(prototypeFields,start.control);
-  mode.onchange = () => { prototypeFields.hidden = mode.value !== 'prototype'; prototypeFields.disabled = mode.value !== 'prototype'; };
-  panel.append(start.form);
-}
-
-function renderLabDecisions(panel,detail,report) {
-  const active = detail.explorations.some(run => run.attempts.some(attempt => ['queued','claimed','running','unknown'].includes(attempt.state)));
-  if (detail.state === 'converted') { panel.append(entry('已转入项目',projectName(detail.convertedProjectId))); return; }
-  const evidence = labForm('补充新证据','保存这条证据',async form => {
-    const summary = form.elements.summary.value.trim();
-    const payload = {ideaId:detail.id,summary,evidenceDigest:await textDigest(summary),
-      ...(form.elements.conditionSatisfied?.checked && detail.condition ? {satisfiedCondition:detail.condition} : {})};
-    await applyLab('observe',{...payload,eventId:stableRequestId(form,payload)},'新证据已保存。仅在约定条件或复查时间满足时按原授权恢复。',detail.id);
-  });
-  evidence.field('证据内容与来源','summary','textarea','',{required:true,maxLength:4000});
-  if (detail.condition) evidence.field('我已核对原恢复条件：' + detail.condition,'conditionSatisfied','checkbox',false);
-  panel.append(evidence.form);
-  if (['parked','discarded'].includes(detail.state)) {
-    const resume = labForm('明确恢复这个想法','恢复探索意图',async form => {
-      const payload = {ideaId:detail.id,expectedVersion:detail.version,action:'resume',reason:form.elements.reason.value.trim(),
-        ...(detail.evidenceDigest ? {evidenceDigest:detail.evidenceDigest} : {})};
-      await applyLab('decide',{...payload,decisionId:stableRequestId(form,payload)},'恢复决定已记录；若原授权已到期，请重新授权范围与预算。',detail.id);
-    });
-    resume.field('恢复依据','reason','textarea','',{required:true,maxLength:2000});
-    resume.form.append(node('p','原执行需先确认退出；约定复查时间未到或没有新证据时会继续暂存。已到期的预算不会被重新使用。','muted'));
-    panel.append(resume.form);
-  } else if (!active) {
-    const convert = labForm('接入已授权项目','确认转入这个项目',async form => {
-      const payload = {ideaId:detail.id,expectedVersion:detail.version,action:'convert',reason:form.elements.reason.value.trim(),
-        ...(report ? {reportDigest:report.digest} : {}),target:{projectId:form.elements.projectId.value}};
-      await applyLab('decide',{...payload,decisionId:stableRequestId(form,payload)},'想法已关联到目标项目，后续工作沿用该项目的权限与责任。',detail.id);
-    });
-    convert.field('目标项目','projectId','select','',{required:true,choices:[['','明确选择目标项目'],...projects().filter(project=>project.state==='active').map(project=>[project.id,project.title])]});
-    convert.field('转入依据与范围','reason','textarea','',{required:true,maxLength:2000}); panel.append(convert.form);
-  }
-  const stop = labForm('暂存或放弃','记录决定并停止相关探索',async form => {
-    const fields = form.elements, action = fields.action.value;
-    const payload = {ideaId:detail.id,expectedVersion:detail.version,action,reason:fields.reason.value.trim(),
-      ...(report ? {reportDigest:report.digest} : {}),...(action === 'park' && fields.reviewAt.value ? {reviewAt:new Date(fields.reviewAt.value).getTime()} : {}),
-      ...(action === 'park' && fields.condition.value.trim() ? {condition:fields.condition.value.trim()} : {})};
-    await applyLab('decide',{...payload,decisionId:stableRequestId(form,payload)},action === 'park' ? '想法已暂存；在办探索进入安全停止与核对。' : '想法已放弃；在办探索进入安全停止与核对。',detail.id);
-  });
-  const stopAction = stop.field('决定','action','select','park',{choices:[['park','暂存，保留后续复查'],['discard','放弃这次探索']]});
-  stop.field('原因','reason','textarea','',{required:true,maxLength:2000});
-  const revisit = stop.field('何时复查（可选）','reviewAt','datetime-local','');
-  const condition = stop.field('满足什么条件才恢复（可选）','condition','textarea','',{maxLength:1000});
-  stopAction.onchange = () => { for (const input of [revisit,condition]) { input.disabled = stopAction.value !== 'park'; input.parentElement.hidden = input.disabled; } };
-  panel.append(stop.form);
 }
 
 function renderLabPolicy() {
@@ -4167,7 +4117,7 @@ bindForm('article-form', async (form, session) => {
   const { draftId } = selectRoute();
   const lifecycle = activeArticleLifecycle(draftId);
   if (!lifecycle) return;
-  const title = readableArticleTitle(lifecycle.draft, lifecycle.job, articleFacts(draftId).confirmation, articleCache.get(draftId)?.data?.text);
+  const title = readableArticleTitle(lifecycle.draft, lifecycle.job, articleFacts(draftId).confirmation, articleCache.get(draftId)?.data?.text, lifecycle.source);
   const text = articlePrefix(title) + (articleQuote ? '「' + articleQuote + '」' : '') + say;
   const messageId = stableRequestId(form, { text }, 'message');
   const result = await post('/v1/secretary/messages', { text, messageId });
@@ -4582,7 +4532,7 @@ byId('disconnect').onclick = () => {
   byId('employee-profile').reset();
   byId('team-member-management').hidden = true; byId('team-member-management').open = false;
   labDetail = undefined; labDetailTask = undefined;
-  labDetailKey = undefined; labRequestedId = undefined; labCapture = undefined; employeeMemoryKey = undefined; employeeMemories.clear(); employeeMemoryRequests.clear(); projectDeliveries.clear();
+  labRequestedId = undefined; labCapture = undefined; employeeMemoryKey = undefined; employeeMemories.clear(); employeeMemoryRequests.clear(); projectDeliveries.clear();
   clearTimeout(chatPoll);
   chatPoll = undefined;
   ownText.clear();

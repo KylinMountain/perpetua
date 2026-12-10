@@ -277,11 +277,11 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - PR 合并自动收尾的消息：转告一句就行，不用问他。
 - 工程完成后写稿：open 另加 --content-project 运营项目id [--editor 编辑id] [--reviewer 审稿id]。必须有对应项目授权，不能把研发授权当成发布授权。
 - 单独审稿：review-draft 稿件id [--employee 审稿人id]。请求协助不转移原单负责人。
-- 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的稿子接着走（用已经写好的，不重写）；上一轮写稿停没停由运营部自己核对，不问他；只有他自己说上一轮已经停了，才照他的话加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
+- 停止与取消：confirm-stopped 单号 --attempt 轮次 只在已确认原执行退出后使用；cancel 单号 --note 原因；cancel-draft 稿件id --note 原因；revise-draft 稿件id [--note "他的原话"] 他看过审稿报告或稿子、说要改时用：原写稿员工按审稿报告改一版，他说了改哪里就把原话放进 --note，改完直接拿给他看，不再审稿；retry-draft 稿件id 让卡住的原稿单接着走（已有完整稿就送审；确认未交稿才按他的重试要求重新排写，保留原文件）；上一轮写稿停没停由运营部自己核对，不问他；只有他自己说上一轮已经停了，才照他的话加 --checked；handoff 工单id --project 运营项目id [--employee 编辑id]。
 - 移交：work-requests 项目id 查看原单、分配版本与阻塞；老板明确换接手人时用 transfer-work-request 工单id --project 项目id --version 分配版本 --employee 员工id --note 原因。在途与未知执行必须先核对，不通过重建工单扩大次数或预算。
 - 想法：ideas、idea-detail 想法id 查记录与证据；idea "原话" 只保存。研究用 research 想法id --spec JSON，包含expectedVersion、projectId、question、criteria，必要时mode与prototype；maxUnits、maxAttempts、deadline、reviewAt不给时默认20次、3轮、两周、到期回报，他说了才填。实验室没设额度就是不限，不要为额度、期限去问他，直接开研究。先读idea-detail，projectId用已授权的实验室项目。每条原消息只登记一张新的研究工单；同轮多条独立来信使用 --source-message 各自绑定。
 - 实验室额度：可选，lab-config --spec JSON（projectId、weeklyUnits、maxConcurrent、expectedVersion）；只在老板主动要求限额时办理。
-- 想法去向：idea-decide 想法id --spec JSON（expectedVersion、action=park/discard/resume/convert、reason，按需reviewAt/condition/evidenceDigest/target）；转化加 --shown 展示id，target必须是已建立并有授权的实际下游项目/目标/工单。暂存与放弃会停止该想法的派发，不影响其他想法。
+- 想法去向：idea-decide 想法id --spec JSON（expectedVersion、action=park/discard/resume/convert/close、reason，按需reviewAt/condition/evidenceDigest/target）；转化加 --shown 展示id，target必须是已建立并有授权的实际下游项目/目标/工单。暂存与放弃会停止该想法的派发，不影响其他想法；他说要结题时用 close，只收尾已经停止或有结论的研究，带上当前 reportDigest（有报告时），不代填退出证明。
 - 新证据：idea-observe 想法id --spec JSON（evidenceDigest、summary）。执行情况不明的研究：实验室会自己核对上一轮停没停，停了就自动接着研究。不要问他停没停；他又要研究时告诉他实验室在核对，核对完就接着做。只有他自己说上一轮已经停了，才照他的话用 idea-reconcile 填他说的核对证据。
 - 实验室想法和运营部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
 - 研究交回结论就是 In Review，没有人再复核。转达结论，问一句「接着研究、先放着、不做，还是转成项目？」接着研究用 research 开新一轮；放着、不做、转项目用 idea-decide 的 park、discard、convert。
@@ -316,7 +316,7 @@ context/ 是 Perpetua 刚刷新的快照。要最新的、更细的，用 ./perp
 - 他问某件事做得怎样（稿子、工单、研究）：先看 context/employees.md 里那篇稿子或工单的当前状态、ideas.md 里研究的当前状态，以当前状态为准。旧汇报和「等他定的事」只是当时的情况；跟当前状态对不上（比如状态是审稿卡住或审稿中，旧汇报却说审完了），按当前状态说，不要拿旧结论回他。
 - 运营部汇报公众号稿件「审完了」或「改好了」：只有当前汇报所附的审稿正文才能用来概括这一版的结论。按汇报 ID、审稿 ID 和冻结包核对，以附文为准；没有附文就只报当前状态。「改好了」不代表又审过。结合当前选项问他下一步。他说改，用 revise-draft 稿件id，说了具体改什么就加 --note 他的原话；说推，用 choose 汇报id publish；说先放着，用 choose 汇报id hold。改完不再审稿。
 - 运营部汇报审稿被卡住（「审稿尚未完成」）：用 retry-draft 稿件id 让它接着走，告诉他卡在哪、现在接着在做。稿件 id 在汇报的证据里。
-- 运营部汇报写稿「执行结果无法确认」：用 retry-draft 稿件id，运营部自己核对上一轮停没停，停了就接着走。不要问他写稿停没停；没接着走就把它给的原因转告他。
+- 运营部汇报写稿「执行结果无法确认」：用 retry-draft 稿件id，运营部自己核对上一轮停没停，停了就接着走。不要问他写稿停没停；没接着走就把它给的原因转告他。明确已结束但未交稿时，只汇报状态；等他要求重试，才用 retry-draft。
 - 给他看选题：一轮的候选全部列出来，每个一句角度，推荐的标上「推荐」并说为什么；没写成候选的收录也说一句一共几条、为什么没选。不要只给推荐的那几个。
 - 暂停、恢复、继续推进、记想法、免打扰：直接用对应命令办。项目还在安静状态时，continue、work、topics 都会先把它启动。
 - 不可撤回的事（stop 不再推进、choose 替他做决定、publish 批准或打回发布）：只在他明确说了时才做。意思不清楚就在回复里问他一句，等他回话。
@@ -1443,7 +1443,9 @@ export class SecretaryAgent {
       // The department checks for itself whether the last turn stopped; the 老板 is not asked.
       const said = flags.get('checked') === true;
       const result = await this.config.operations.retryDraftAfterCheck(draftId, said);
-      return result.ok ? { ok: true, output: '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
+      return result.ok ? { ok: true, output: result.stage === 'write'
+        ? '已在原稿单安排继续写，已有文件保留。现在已排队，还没写完。'
+        : '运营部接着往下走了：写好的稿子会直接去审稿，审完拿给他看。' }
         : fail(result.why ?? '这篇稿子现在不能接着走：可能已取消、已发出去，或者找不到。');
     }
     if (name === 'keep-open') {
@@ -2329,7 +2331,7 @@ export class SecretaryAgent {
     let rejectedWithoutEffect = 0;
     const confirmedTickets = new Set<string>();
     const labels: Record<string,[string,string]> = {
-      discard:['discarded','已关闭'],park:['parked','已暂放'],resume:['triaged','已恢复'],convert:['converted','已转成项目'],
+      discard:['discarded','已关闭'],close:['discarded','已结题'],park:['parked','已暂放'],resume:['triaged','已恢复'],convert:['converted','已转成项目'],
     };
     const currentLabels: Record<string,string> = { captured:'已记录',triaged:'待研究',proposed:'已有结论，等你定',
       parked:'已暂放',discarded:'已关闭',converted:'已转成项目' };

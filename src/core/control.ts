@@ -500,7 +500,13 @@ export function controlServer(governance: Governance, config: {
         return json(response, ok ? 200 : 409, { ok });
       }
       if (request.method === 'POST' && url.pathname === '/v1/operations/retry-draft') {
-        const { draftId, checked } = z.strictObject({ draftId: id, checked: z.literal(true).optional() }).parse(await body(request));
+        const { draftId, checked, expectedStoppedWriteUpdatedAt } = z.strictObject({
+          draftId: id, checked: z.literal(true).optional(), expectedStoppedWriteUpdatedAt: z.number().int().nonnegative().optional(),
+        }).parse(await body(request));
+        if (expectedStoppedWriteUpdatedAt !== undefined) {
+          const result = operations().retryShownStoppedWrite(draftId, expectedStoppedWriteUpdatedAt);
+          return json(response, result.ok ? 200 : 409, result.ok ? result : { ...result, error: 'draft_write_retry_state_changed' });
+        }
         const { ok, why } = await operations().retryDraftAfterCheck(draftId, checked === true);
         return json(response, ok ? 200 : 409, { ok, ...(!ok && why ? { why } : {}) });
       }
