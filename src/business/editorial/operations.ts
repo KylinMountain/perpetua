@@ -251,7 +251,7 @@ export function writerPrompt(topic: { title: string; angle: string; urls: string
   const original = !topic.urls.length && !research.length && !engineering;
   const task = revision
     ? '老板要你修改本篇。以现有 final.md 为起点，保留成立的主线和信源，按本轮意见改出可验收的新版本。'
-    : `请用${skill ? ' ' + skill + ' skill' : '你认为合适的写作 skill'} 写一篇公众号文章。开头让读者知道这篇要回答什么问题，正文用可核对的材料把它讲清楚。`;
+    : `请用${skill ? ' ' + skill + ' skill' : '你认为合适的写作 skill'} 写一篇公众号文章。从这件事本身讲起，让读者一读开头就知道发生了什么、跟他有什么关系，不写「这篇想回答…」「本文将…」这类预告；正文用可核对的材料讲清楚。`;
   const revisionBrief = !revision ? '' : [
     revision.ownerNote ? '老板的话：' + revision.ownerNote : '按审稿报告修改；未采纳的意见，在 notes.md 简短说明理由。',
     ...(revision.report ? ['审稿报告：\n' + revision.report] : []),
