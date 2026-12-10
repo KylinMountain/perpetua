@@ -1187,6 +1187,15 @@ export class Operations {
         .some(session => session.state === 'busy' || session.state === 'unknown');
   }
 
+  /** The detail page retries the exact stopped attempt it showed, not a later attempt or another stage. */
+  retryShownStoppedWrite(draftId: string, expectedUpdatedAt: number) {
+    const current = this.db.prepare('SELECT updated_at FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?')
+      .get(this.ownerId, draftId);
+    if (current?.updated_at !== expectedUpdatedAt || !this.writerExitWithoutPackage(draftId)) return { ok: false as const };
+    if (!this.retryDraft(draftId)) return { ok: false as const };
+    return { ok: true as const, stage: this.job(draftId)?.stage };
+  }
+
   /** A checked retry records exit evidence, supplied by the owner or verified by the department. The
    * initiator is separate: the owner may request recovery without claiming to have checked the exit. */
   retryDraft(directiveId: string, checked = false, evidence = '老板核对了稿件目录，确认写稿已经结束。',
@@ -1861,7 +1870,7 @@ export class Operations {
       ORDER BY received_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
     const previousUploadCheck = this.db.prepare(`SELECT report_id AS reportId,outcome,recorded_at AS recordedAt
       FROM operations_upload_reconciliations WHERE owner_id=? AND draft_id=? ORDER BY recorded_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
-    const job = this.db.prepare(`SELECT j.stage,j.state,j.reason,j.title,j.revision,j.route_epoch AS routeEpoch,j.execution_lane AS executionLane,
+    const job = this.db.prepare(`SELECT j.stage,j.state,j.reason,j.title,j.revision,j.updated_at AS updatedAt,j.route_epoch AS routeEpoch,j.execution_lane AS executionLane,
         a.cancellation_state AS cancellationState,a.author_employee_id AS leadEmployeeId,
         CASE WHEN j.stage='write' THEN a.writer_runtime ELSE
           (SELECT r.agent FROM content_reviews r WHERE r.owner_id=j.owner_id AND r.draft_id=j.draft_id
@@ -1873,12 +1882,20 @@ export class Operations {
         reviewer_employee_id AS reviewerEmployeeId,result_json
       FROM content_reviews WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId);
     const { result_json, ...reviewSummary } = review ?? {};
+    const brief = this.ownerBrief(draftId), choice = brief ? undefined : this.choiceFor(draftId);
+    const topic = brief ?? (choice ? this.chosenTopic(choice) : undefined);
+    const ticket = new TicketIndex(this.db,this.ownerId).forRecord('draft',draftId);
+    const source = topic ? { title: topic.title, urls: topic.urls } : ticket ? { title: ticket.title, urls: [] } : null;
+    const stoppedWriteUpdatedAt = job && this.writerExitWithoutPackage(draftId) && draft.state === 'failed'
+      && (job.cancellationState ?? 'none') === 'none' && !unknownUpload && !this.isPublicDraft(draftId)
+      ? Number(job.updatedAt) : undefined;
     const executionStatus=job?.executionLane==='pika'?'retired':undefined;
     const attempt = job?.executionLane === 'pika' ? this.db.prepare(`SELECT operation_id AS operationId,
       route_epoch AS routeEpoch, revision, stage, state, created_at AS claimedAt, launched_at AS launchCommittedAt,
       finished_at AS finishedAt, input_digest AS inputDigest, output_digest AS outputDigest FROM operations_pika_attempts
       WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId) : undefined;
-    return { draft, ...(attempt ? { attempt } : {}), job: job ? { ...job, ...(executionStatus ? { executionStatus, reason:retiredEditorialPilot } : {}), ticketKey: draft.ticketKey } : null,
+    return { draft, source, ...(stoppedWriteUpdatedAt === undefined ? {} : { stoppedWriteUpdatedAt }),
+      ...(attempt ? { attempt } : {}), job: job ? { ...job, ...(executionStatus ? { executionStatus, reason:retiredEditorialPilot } : {}), ticketKey: draft.ticketKey } : null,
       publication: publication ? this.draftPublicationView(draftId, publication) : null,
       ...(unknownUpload ? { pendingUploadCheck: { reportId:unknownUpload.reportId,host:unknownUpload.host,
         accountId:unknownUpload.priorAccountId, mediaId:unknownUpload.priorMediaId, attempt:this.uploadAttempt(draftId,unknownUpload) } } : {}),

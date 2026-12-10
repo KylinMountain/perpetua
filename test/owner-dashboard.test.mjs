@@ -686,3 +686,47 @@ test('a blocked article uses the saved markdown heading, never its provider erro
   assert.doesNotMatch(await p.locator('#article-title').textContent(), /image_unscreenable/);
   await p.locator('#article-pipeline').getByText('DSH 图片输入被拒').waitFor();
 });
+
+
+test('a verified stopped article shows its source and really retries the same writing job', { skip: !playwrightModule }, async t => {
+  const { chromium } = await import(playwrightModule);
+  const storage = await Storage.open(':memory:');
+  const token = 'fixture-article-retry';
+  const server = controlServer(new Governance(storage), { ownerId: 'owner', token });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const browser = await chromium.launch({ executablePath: process.env.PERPETUA_BROWSER_EXECUTABLE });
+  t.after(async () => { await browser.close(); await new Promise(resolve => server.close(resolve)); storage.close(); });
+  const p = await browser.newPage();
+  p.setDefaultTimeout(8000);
+  let writer = 'unknown';
+  const posted = [];
+  await p.route('**/v1/operations/drafts/bare/lifecycle', route => route.fulfill({ json: {
+    draft: { directiveId: 'bare', state: 'failed', status: 'blocked', detail: 'writer_ended_without_verified_package' },
+    job: { stage: 'write', state: writer === 'queued' ? 'pending' : 'blocked', reason: 'writer_ended_without_verified_package', ticketKey: 'WW-00015' },
+    source: { title: '按两条材料比较工作流', urls: ['https://example.test/read-first', 'javascript:alert(1)'] },
+    ...(writer === 'stopped' ? { stoppedWriteUpdatedAt: 500 } : {}),
+  } }));
+  await p.route('**/v1/operations/drafts/bare/article', route => route.fulfill({ status:404, json:{error:'draft_text_not_found'} }));
+  await p.route('**/v1/operations/retry-draft', route => {
+    posted.push(route.request().postDataJSON());
+    writer = 'queued';
+    return route.fulfill({ json:{ok:true,stage:'write'} });
+  });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  await p.goto(base + '/#/article/bare');
+  await p.locator('#token').fill(token); await p.getByRole('button', { name: '连接', exact: true }).click();
+  await p.locator('#article-title').getByText('按两条材料比较工作流').waitFor();
+  await p.locator('#article-pipeline').getByText('写稿已结束，未交付可核实的完整稿件。已有文件保留。').waitFor();
+  assert.equal(await p.getByRole('button',{name:'重试这张稿单'}).count(),0,'not allowed without known exit evidence');
+  assert.equal(posted.length,0);
+  writer='stopped';
+  await p.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await p.getByRole('button',{name:'重试这张稿单'}).waitFor();
+  assert.match(await p.locator('#article-title').textContent(), /WW-00015.*按两条材料比较工作流/);
+  assert.equal(await p.locator('#article-sources a').count(),1,'untrusted non-HTTP links never become actions');
+  assert.equal(await p.locator('#article-sources a').getAttribute('href'),'https://example.test/read-first');
+  await p.getByRole('button',{name:'重试这张稿单'}).click();
+  await p.locator('#article-text').getByText('写稿已排队，还没有正文。').waitFor();
+  assert.deepEqual(posted,[{ draftId:'bare',expectedStoppedWriteUpdatedAt:500 }]);
+  assert.equal(await p.getByRole('button',{name:'重试这张稿单'}).count(),0);
+});

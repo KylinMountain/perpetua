@@ -1345,10 +1345,18 @@ test('an explicit retry keeps the same ticket after a known unverified writer ex
       await writeFile(join(dir,'final.wx.html'),'<h1>Recovered original article</h1>');
     }
     assert.equal(await run.operations.writeChosenDrafts(),false,'no automatic rewrite');
-    const retry=await run.operations.retryDraftAfterCheck(draftId);
+    const shown=run.operations.draftLifecycle(draftId);
+    assert.equal(shown.stoppedWriteUpdatedAt, shown.job.updatedAt);
+    assert.deepEqual(shown.source, { title:'按你发的这条链接写一篇', urls:['https://example.com/source'] });
+    assert.equal(run.operations.retryShownStoppedWrite(draftId,shown.stoppedWriteUpdatedAt+1).ok,false,'stale page cannot queue writing');
+    const retry=complete ? await run.operations.retryDraftAfterCheck(draftId)
+      : run.operations.retryShownStoppedWrite(draftId, shown.stoppedWriteUpdatedAt);
+
     assert.deepEqual([retry.ok,retry.stage],[true,complete?'review':'write']);
     assert.equal((await run.operations.retryDraftAfterCheck(draftId)).ok,false,'repeated clicks do not requeue');
+    assert.equal(run.operations.retryShownStoppedWrite(draftId,shown.stoppedWriteUpdatedAt).ok,false,'the old detail does not queue a second attempt');
     const after=run.operations.draftLifecycle(draftId);
+    assert.equal(after.stoppedWriteUpdatedAt,undefined);
     assert.equal(after.job.state,'pending');
     assert.equal(after.draft.directory===dir,complete,'only a fresh writing attempt gets a new directory');
     assert.equal(await readFile(join(dir,'partial.md'),'utf8'),'previous evidence');

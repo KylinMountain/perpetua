@@ -17,6 +17,7 @@ const reportKinds = { accepted: '员工已接单', review: '待你评审', decis
 const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const actions = { PauseProject: '暂停项目', ResumeProject: '恢复项目', SetBudget: '设置项目预算', UpdatePriority: '调整项目优先级' };
 const reasons = {
+  draft_write_retry_state_changed: '稿单状态或材料已变化；没有提交重试。请核对当前状态。',
   draft_not_confirmable_for_publication: '目前无法确认这篇稿件已发表。请检查是否已进草稿箱，以及是否还有改稿或上传正在处理。',
   active_secretary_required_for_charter: '秘书不在岗，先在团队设置里恢复秘书，再选一次文件夹。',
   employee_inactive: '该成员已停用，请选择在岗成员。', employee_version_conflict: '成员档案已变化，请重新打开后再操作。',
@@ -1749,14 +1750,14 @@ function articleCancellation({draft, job}) {
   return cancelledDraft(draft, job) ? '已取消' : draftExitPending(job) ? '取消中 · 等待确认已停止' : '';
 }
 
-function readableArticleTitle(draft, job, confirmation, markdownText) {
+function readableArticleTitle(draft, job, confirmation, markdownText, source) {
   // A failed draft's detail is also used to store an internal execution reason.
   const heading = (markdownText ?? '').trimStart().split(/\r?\n/, 1)[0]
     ?.match(/^#[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/)?.[1]?.trim().slice(0, 160);
   const saved = draft?.detail?.trim();
   const isExecutionCode = draft?.state === 'failed'
     && (saved === job?.reason || /^(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|pending|interrupted|cancelled|failed)$/i.test(saved ?? ''));
-  return heading || job?.title || confirmation?.title || (isExecutionCode ? '' : saved) || '稿件';
+  return heading || job?.title || confirmation?.title || (isExecutionCode ? '' : saved) || source?.title || '稿件';
 }
 
 function articleFacts(draftId) {
@@ -1825,7 +1826,7 @@ function loadArticle(draftId, version, retry = false) {
   const session = generation;
   request('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/article')
     .then(data => { entry.data = data; entry.error = null; })
-    .catch(error => { entry.error = error.message === 'draft_text_not_found' ? '还没写出稿子。' : error.message; entry.failedAt = Date.now(); })
+    .catch(error => { entry.missing = error.code === 'draft_text_not_found'; entry.error = entry.missing ? '还没写出稿子。' : error.message; entry.failedAt = Date.now(); })
     .finally(() => { entry.loading = false; if (session === generation && selectRoute().draftId === draftId) render(); });
   return entry;
 }
@@ -1910,6 +1911,40 @@ function reconcileArticleUpload(draftId, title, pending) {
   dialog.showModal();
 }
 
+function renderArticleSources(source) {
+  const container = byId('article-sources');
+  const links = (source?.urls ?? []).flatMap(raw => {
+    let url;
+    try { url = new URL(raw); } catch { return []; }
+    if (!['https:', 'http:'].includes(url.protocol)) return [];
+    const label = url.hostname + url.pathname;
+    const link = node('a', label.length <= 108 ? label : label.slice(0, 105) + '…');
+    link.href = url.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    return [link];
+  });
+  container.hidden = !links.length;
+  container.replaceChildren(...(links.length ? [node('span', '原始素材 · '), ...links.flatMap((link, index) => index ? [' · ', link] : [link])] : []));
+}
+
+async function retryArticleWriting(draftId, expectedStoppedWriteUpdatedAt) {
+  const lifecycle = activeArticleLifecycle(draftId);
+  if (lifecycle?.stoppedWriteUpdatedAt !== expectedStoppedWriteUpdatedAt) return;
+  const session = generation;
+  try {
+    const result = await post('/v1/operations/retry-draft', { draftId, expectedStoppedWriteUpdatedAt });
+    if (session === generation) notice(result.stage === 'review' ? '已把现稿排入审稿队列。' : '已在原稿单安排重试写稿。');
+  } finally {
+    if (session === generation) {
+      articleLifecycleRevision++;
+      boardState.at = 0;
+      render();
+      await refresh();
+    }
+  }
+}
+
 function renderArticle(draftId) {
   const lifecycle = loadArticleLifecycle(draftId);
   const summary = articleFacts(draftId);
@@ -1917,7 +1952,8 @@ function renderArticle(draftId) {
   const { draft, job, review } = facts;
   const version = [draft?.state, draft?.finishedAt, job?.stage, job?.state, job?.revision, review?.reviewId].join('|');
   const loaded = loadArticle(draftId, version, articleShown?.draftId !== draftId), data = loaded.data;
-  const title = readableArticleTitle(draft, job, facts.confirmation, data?.text);
+  const title = readableArticleTitle(draft, job, facts.confirmation, data?.text, facts.source);
+  renderArticleSources(facts.source);
   byId('article-title').textContent = title;
   if (job?.ticketKey) byId('article-title').prepend(node('span', job.ticketKey, 'ticket-key article-ticket'), ' ');
   byId('article-back').href = '#/ops';
@@ -1962,12 +1998,27 @@ function renderArticle(draftId) {
 
   // The text is redrawn only when a new version arrives, so a refresh keeps the selection and the reading position.
   const textBox = byId('article-text'), phone = byId('article-phone');
-  if (articleShown?.draftId !== draftId || articleShown.data !== data || articleShown.error !== loaded.error) {
+  const stoppedAt = !status ? lifecycle.data?.stoppedWriteUpdatedAt : undefined;
+  const waiting = job?.stage === 'write' && ['pending', 'waiting'].includes(job.state);
+  const emptyState = stoppedAt !== undefined ? 'stopped' : status || (waiting ? 'queued' : '');
+  if (articleShown?.draftId !== draftId || articleShown.data !== data || articleShown.error !== loaded.error
+    || articleShown.stoppedAt !== stoppedAt || articleShown.emptyState !== emptyState) {
     if (articleShown?.draftId !== draftId) { articleMode = 'read'; articleQuote = ''; byId('article-say').value = ''; }
-    articleShown = { draftId, data, error: loaded.error };
-    const failed = node('p', loaded.error ?? '正在读取稿子…', 'muted');
-    if (loaded.error) failed.append(' ', button('重试', () => { loadArticle(draftId, version, true); render(); }, 'secondary small'));
+    articleShown = { draftId, data, error: loaded.error, stoppedAt, emptyState };
+    const failed = node('p', waiting ? '写稿已排队，还没有正文。' : loaded.error ?? '正在读取稿子…', 'muted');
+    if (!status && !waiting && loaded.error && !loaded.missing)
+      failed.append(' ', button('重新读取正文', () => { loadArticle(draftId, version, true); render(); }, 'secondary small'));
+    const retryWriter = stoppedAt === undefined ? null : actionButton('重试这张稿单', () => retryArticleWriting(draftId, stoppedAt), 'secondary small');
+    if (!data && retryWriter) {
+      failed.textContent = '上次写稿已结束，但没有交付完整稿件。';
+      failed.append(' ', retryWriter);
+    }
     textBox.replaceChildren(data ? markdown(text, 'article-text', data.images, true) : failed);
+    if (data && retryWriter) {
+      const recovery = node('p', '下面是上次保留下来的内容，还没有交齐。', 'muted');
+      recovery.append(' ', retryWriter);
+      textBox.prepend(recovery);
+    }
     const screen = byId('article-screen');
     (screen.shadowRoot ?? screen.attachShadow({ mode: 'open' })).replaceChildren(data?.layout ? layoutPreview(data.layout, data.images) : document.createTextNode(''));
   }
@@ -4169,7 +4220,7 @@ bindForm('article-form', async (form, session) => {
   const { draftId } = selectRoute();
   const lifecycle = activeArticleLifecycle(draftId);
   if (!lifecycle) return;
-  const title = readableArticleTitle(lifecycle.draft, lifecycle.job, articleFacts(draftId).confirmation, articleCache.get(draftId)?.data?.text);
+  const title = readableArticleTitle(lifecycle.draft, lifecycle.job, articleFacts(draftId).confirmation, articleCache.get(draftId)?.data?.text, lifecycle.source);
   const text = articlePrefix(title) + (articleQuote ? '「' + articleQuote + '」' : '') + say;
   const messageId = stableRequestId(form, { text }, 'message');
   const result = await post('/v1/secretary/messages', { text, messageId });
