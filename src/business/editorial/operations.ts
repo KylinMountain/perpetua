@@ -1219,7 +1219,7 @@ export class Operations {
         else if (sourceCurrent || (observed?.state !== 'idle' && observed?.state !== 'failed')) continue;
       }
       const evidence = sourceCurrent ? await this.reviewEvidence(raw,frozen,String(review.review_id),
-        () => this.reviewWorkspaceProof(session,operationId,frozen)) : undefined;
+        () => this.reviewWorkspaceProof(session,operationId,frozen,job!.directory)) : undefined;
       if (signal?.aborted || (evidence?.kind === 'material_changed' && use.state === 'finished' && !retained)) continue;
       const recover = () => this.governance.departmentTransaction(() => {
         const current = this.job(id), saved = latest(id), currentAssignment = this.assignment(id);
@@ -3158,7 +3158,7 @@ export class Operations {
     }
   }
 
-  private async reviewWorkspaceProof(session: SessionRecord | undefined, operationId: string, frozen: FrozenContent) {
+  private async reviewWorkspaceProof(session: SessionRecord | undefined, operationId: string, frozen: FrozenContent, articleDirectory?: string) {
     const registry = this.config.workspaces;
     if (!registry || !session?.projectId || !session.taskRef || session.backend !== 'dsh') return 'unverified';
     const artifact = registry.artifacts({ taskRef: session.taskRef, sessionRef: session.sessionRef })
@@ -3167,9 +3167,11 @@ export class Operations {
     if (baseline?.status !== 'read' || baseline.encoding !== 'utf8') return 'unverified';
     try {
       const value = JSON.parse(baseline.content);
-      if ((value.version !== 1 && value.version !== 2) || !/^[a-f0-9]{64}$/.test(value.digest)) return 'unverified';
-      return folderStateDigest(await folderState(this.projectPath(session.projectId, session.cwd), value.version)) === value.digest
-        ? 'unchanged' : 'changed';
+      if (![1,2,3].includes(value.version) || !/^[a-f0-9]{64}$/.test(value.digest)) return 'unverified';
+      // Version 3 watches the article's own folder; older baselines covered the whole project folder.
+      if (value.version === 3 && !articleDirectory) return 'unverified';
+      const root = value.version === 3 ? articleDirectory! : this.projectPath(session.projectId, session.cwd);
+      return folderStateDigest(await folderState(root, value.version === 1 ? 1 : 2)) === value.digest ? 'unchanged' : 'changed';
     } catch { return 'unverified'; }
   }
 
@@ -3378,18 +3380,20 @@ export class Operations {
           undefined,invoke,()=>this.now(),signal,commitLaunch,prepareLaunch),
         invoke: async (turn, record) => {
           // DSH reviews retain a before/after workspace proof in addition to source digests.
-          const before = reviewer.kind === 'dsh' ? await folderState(cwd, 2) : undefined;
+          // Watch the article's own folder. The project folder is the Owner's whole archive, where other
+          // work legitimately changes files while a review runs; that is not a change to this draft.
+          const before = reviewer.kind === 'dsh' ? await folderState(job.directory, 2) : undefined;
           if (before && this.config.workspaces) {
             const session = this.config.workspaces.sessionForOperation(operationId);
             if (!session || !preserveContentMaterial(this.config.workspaces, { ...scope, sessionRef: session.sessionRef },
-              relativePath + '/dsh-readonly-baseline.json', { version: 2, digest: folderStateDigest(before) },
+              relativePath + '/dsh-readonly-baseline.json', { version: 3, digest: folderStateDigest(before) },
               reviewBaselineKind, { storage: 'registry', sourceDigest: frozen.packageDigest }))
               throw new ContentSessionBlocked('review_workspace_inventory_unavailable');
           }
           const reply = await (this.config.runReviewer ?? runReviewAgent)(reviewer, prompt, signal, record,
             { ...turn, ...(dshReviewProfile ? {dshReplyProfileDigest:createHash('sha256').update(dshReviewProfile).digest('hex')} : {}),
               ...this.desktopLabels(job.project_id, '审稿：' + frozen.title) });
-          if (before) touched = changedPaths(before, await folderState(cwd, 2));
+          if (before) touched = changedPaths(before, await folderState(job.directory, 2));
           return reply;
         },
       });
@@ -3409,7 +3413,7 @@ export class Operations {
         const session = this.config.workspaces.sessionForOperation(operationId);
         const use = session?.uses.find(item => item.operationId === operationId);
         return session && use && this.isCurrentDraftTurn(job,session,use)
-          ? this.reviewWorkspaceProof(session,operationId,frozen) : 'unverified';
+          ? this.reviewWorkspaceProof(session,operationId,frozen,job.directory) : 'unverified';
       });
       if (evidence.kind === 'material_changed') {
         this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")

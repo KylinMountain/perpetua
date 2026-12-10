@@ -3368,16 +3368,19 @@ test('DSH review timeout blocks the current review without restarting or duplica
   assert.equal(publishCalls,0);
 });
 
-test('a DSH review that changes anything in the project folder does not count', async t => {
-  let stray = true, reviewerCalls = 0;
+test('a DSH review that changes the article folder does not count; other work in the archive does not void it', async t => {
+  let stray = true, reviewerCalls = 0, ops;
   const { operations, storage, command, choose } = await setupWithOwnerReview(t, { workspaceRegistry: true,
     reviewer: { kind: 'dsh', bin: '/fixture/dsh' },
     runReviewer: async (_agent, prompt, _signal, _record, turn) => {
       reviewerCalls++;
-      if (stray) { stray = false; await writeFile(join(turn.cwd, 'stray-note.md'), 'written by a review'); }
+      // Unrelated work elsewhere in the Owner's archive happens all the time and is not a change to this draft.
+      await writeFile(join(turn.cwd, 'other-project-' + reviewerCalls + '.png'), 'someone else');
+      if (stray) { stray = false; await writeFile(join(ops.overview().drafts[0].directory, 'stray-note.md'), 'written by a review'); }
       return reviewResult(reviewPackage(prompt));
     },
   });
+  ops = operations;
   assert.equal(command('ActivateCharter', { purpose: 'Bounded writing with a DSH review', reportIntervalMs: 60000 }).verdict, 'allow');
   operations.pushSignals({ signals: [signal('review-1', '2026-11-25T01:00:00Z'), signal('review-2', '2026-11-25T02:00:00Z')] });
   const round = await operations.topicRound('wechat'); assert.equal(round.status, 'recorded');
@@ -3887,7 +3890,7 @@ test('retained DSH output after restart still needs exact output, frozen materia
         calls++;
         nativeReceipt(agent,turn,'restart-retained-dsh-review'); turn.onDshTurn(checkpoint);
         if (mode==='changed workspace' || mode==='manual retry')
-          await writeFile(join(turn.cwd,'reviewer-wrote.txt'),'An unapproved project change.');
+          await writeFile(join(run.operations.overview().drafts[0].directory,'reviewer-wrote.txt'),'An unapproved change to the article folder.');
         return reviewResult(reviewPackage(prompt),'这轮审稿有明确意见。');
       },
       runPublish:async()=>{ uploads++; return {mediaId:'unexpected-upload',images:0}; },
@@ -4076,8 +4079,9 @@ test('a late exact DSH review needs an unchanged Markdown package and pre-call p
           entries.sort(([a],[b])=>a < b ? -1 : a > b ? 1 : 0);
           oldInventoryDigest=createHash('sha256').update(JSON.stringify(entries)).digest('hex');
         }
-        if (mode === 'Finder non-file entry') await mkdir(join(turn.cwd, '.DS_Store'));
-        if (mode === 'changed project file') await writeFile(join(turn.cwd, 'stray-review-notes.md'), 'Unapproved edit');
+        const article = run.operations.overview().drafts[0].directory;
+        if (mode === 'Finder non-file entry') await mkdir(join(article, '.DS_Store'));
+        if (mode === 'changed project file') await writeFile(join(article, 'stray-review-notes.md'), 'Unapproved edit');
         if (finder) {
           // An existing nested directory is restamped when Finder creates metadata beside a normal file.
           await writeFile(join(turn.cwd, 'fixture-notes', '.DS_Store'), 'nested finder metadata');
