@@ -2,6 +2,10 @@
 
 Run on the actual Workbench, existing DSH client, and an isolated test project. Use one recognizable marker per case. A code-level fixture is useful regression evidence, not the result of this acceptance run. Do not manually move a failed ticket forward to claim the automatic path passed.
 
+## 公众号审稿完成回执（#133）
+
+从工作台秘书提交一篇具备素材的稿件，让独立审稿器接收冻结的 Markdown 和信源。分别让测试审稿器返回长中文失败说明、明确的 `incomplete`、旧审稿 ID（摘要相同）、旧稿件摘要，确认现稿保留、工单显示审稿未交回报告、没有上传选项；原始诊断不出现在正式报告里。用同轮 ID 与摘要返回一条短 Markdown 意见，确认全文可读，Owner 才得到上传草稿箱的选项。模拟 DSH 等待超时或 daemon 重启后才出现本轮回执；另模拟本机已保存原始回复、但审稿还没入账就重启。有效报告只采纳一次，工作目录或冻结材料变化、缺少证据时不能采纳，不自动重审或上传。撤回实验室信源后给旧审稿送达同轮退出回执，旧单状态不改，下张稿单能启动。第一次审稿没交报告就让编辑修改，修改版仍须通过自己的首次独立审稿才能给出上传选项；已有完整报告后要求修改则不做第二次审稿。
+
 ## What to collect for each action
 
 Record the channel and owner message, its one work ticket, department, expected project folder and visible DSH workspace, native session and turn, actual agent reply, actual files or report, and the Workbench ticket timeline. For a handoff, keep separate **admitted**, **dispatched**, **native execution started**, and **verified result adopted** evidence. Include the expected effect, current version and whether cancellation was requested or confirmed. Photograph or quote only your disposable test material. A tool error, queued card, or local file alone is not a verified receipt.

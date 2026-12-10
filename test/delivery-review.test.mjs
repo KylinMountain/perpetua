@@ -8,10 +8,10 @@ import { Storage } from '../dist/core/storage.js';
 import { Governance } from '../dist/core/governance.js';
 import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
 import { Operations } from '../dist/business/editorial/operations.js';
-import { freezeContent, parseContentReview } from '../dist/business/editorial/content-review.js';
+import { freezeContent, parseSavedContentReview } from '../dist/business/editorial/content-review.js';
 import { IdeaExploration, PrototypeNotStarted } from '../dist/business/lab/idea-exploration.js';
 
-const result = frozen => '## 审稿报告\n\n核对了来源 ' + frozen.sources[0].id + ' 与冻结稿件 ' + frozen.packageDigest.slice(0,12) + '。'
+const report = frozen => '## 审稿报告\n\n核对了来源 ' + frozen.sources[0].id + ' 与冻结稿件 ' + frozen.packageDigest.slice(0,12) + '。'
   + '\n\n- 工程复盘的结论与交付记录一致，测试与评审过程交代清楚，可以给 Owner 决定。';
 
 async function fixture(t,options={}) {
@@ -42,7 +42,7 @@ async function fixture(t,options={}) {
       return '{"title":"工程复盘"}';},
     runReviewer:async (_agent,prompt)=>{calls.reviews.push(prompt);const frozen=JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
       if(options.duringReview) await options.duringReview(frozen);
-      return result(frozen);}};
+      return JSON.stringify({version:1,reviewId:frozen.reviewId,packageDigest:frozen.packageDigest,status:'completed',report:report(frozen)});}};
   const operations=new Operations(storage.db,governance,'owner',config);
   const input={projectId:'eng',goal:'修复value',session:{mode:'new',tool:'codex'},workspace:'main',
     editorial:{projectId:'ops'},operationId:'owner-request-1',correlationId:'commission-1'};
@@ -208,7 +208,7 @@ test('a legacy inline review record stays readable and re-reviewing the draft fr
     VALUES ('owner',?,'review-legacy','passed','codex',?,NULL,?,?,0,0)`).run(draft.draftId,legacyDigest,JSON.stringify(legacy),JSON.stringify(legacyReport));
   const saved=operations.overview().contentReviews.find(review=>review.reviewId==='review-legacy');
   assert.equal(saved.state,'passed'); assert.match(saved.result.report,/历史版本/);
-  assert.equal(parseContentReview(JSON.stringify(legacyReport),legacy)?.packageDigest,legacyDigest,
+  assert.equal(parseSavedContentReview(JSON.stringify(legacyReport),legacy,'review-legacy')?.packageDigest,legacyDigest,
     'a report saved against the legacy inline package still parses');
   const requested=await operations.requestReview({draftId:draft.draftId});
   assert.equal(requested.status,'queued'); assert.notEqual(requested.packageDigest,legacyDigest);
