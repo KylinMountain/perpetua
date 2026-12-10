@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, truncate, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, truncate, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -3490,6 +3490,28 @@ test('an explicit independent review keeps the Markdown version when generated l
   assert.ok(artifacts.some(item => item.relativePath.endsWith('/final.md')));
   assert.ok(artifacts.some(item => item.relativePath.includes('/sources/')));
   assert.ok(artifacts.every(item => !/final[.]wx[.]html|[/]shots[/]/.test(item.relativePath)));
+});
+
+test('persisted Finder-aware v2 workspace evidence remains readable when new reviews still use v1', async t => {
+  const cwd = await mkdtemp(join(tmpdir(),'review-proof-v2-'));
+  t.after(() => rm(cwd,{recursive:true,force:true}));
+  const nested = join(cwd,'notes'), entry = join(nested,'keep.md');
+  await mkdir(nested); await writeFile(entry,'original');
+  const ds = await lstat(nested), f = await lstat(entry);
+  const inventory = [['notes',[ds.ino,ds.mode].join(':')],
+    ['notes/keep.md',[f.ino,f.mode,f.size,f.mtimeMs,f.ctimeMs].join(':')]];
+  const digest = createHash('sha256').update(JSON.stringify(inventory)).digest('hex');
+  const operations = Object.create(Operations.prototype);
+  operations.config = {workspaces:{
+    artifacts:()=>[{id:'record',operationId:'review-op:dsh-review-workspace-before',sourceDigest:'bundle'}],
+    readArtifact:()=>({status:'read',encoding:'utf8',content:JSON.stringify({version:2,digest})}),
+    resolveProjectPath:(_id,path)=>path,
+  }};
+  const session = {projectId:'wechat',taskRef:'draft:fixture',sessionRef:'fixture',backend:'dsh',cwd};
+  await writeFile(join(nested,'.DS_Store'),'Finder');
+  assert.equal(await operations.reviewWorkspaceProof(session,'review-op',{packageDigest:'bundle'}),'unchanged');
+  await writeFile(entry,'real content changed');
+  assert.equal(await operations.reviewWorkspaceProof(session,'review-op',{packageDigest:'bundle'}),'changed');
 });
 
 test('retained DSH output after restart still needs exact output, frozen material and read-only evidence', async t=>{

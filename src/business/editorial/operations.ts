@@ -53,16 +53,21 @@ type WriterRun = (writer: WriterAgent, directory: string, prompt: string, signal
 const staleDraftTurnMs = 90 * 60_000;
 /** Bounded metadata inventory for a review that runs where read-only cannot be enforced.
  * An unreadable or incomplete inventory is not evidence that the project stayed unchanged. */
-async function folderState(root: string): Promise<Map<string, string>> {
+async function folderState(root: string, version: 1 | 2 = 1): Promise<Map<string, string>> {
   const state = new Map<string, string>();
   const skip = new Set(['draft-history', '.git', 'node_modules']);
   const walk = async (folder: string) => {
     for (const entry of await readdir(folder, { withFileTypes: true })) {
       if (folder === root && skip.has(entry.name)) continue;
-      if (state.size >= 50_000) throw new Error('review_workspace_inventory_limit');
       const path = join(folder, entry.name);
       const info = await lstat(path);
-      state.set(relative(root, path), [info.ino, info.mode, info.size, info.mtimeMs, info.ctimeMs].join(':'));
+      // Existing v2 baselines ignore regular Finder files and directory timestamp noise.
+      // v1 inventories and new v1 baselines keep their original comparison semantics.
+      if (version === 2 && entry.name === '.DS_Store' && info.isFile()) continue;
+      if (state.size >= 50_000) throw new Error('review_workspace_inventory_limit');
+      const stamp = version === 2 && info.isDirectory()
+        ? [info.ino, info.mode] : [info.ino, info.mode, info.size, info.mtimeMs, info.ctimeMs];
+      state.set(relative(root, path), stamp.join(':'));
       if (info.isDirectory()) await walk(path);
     }
   };
@@ -2850,8 +2855,8 @@ export class Operations {
     if (baseline?.status !== 'read' || baseline.encoding !== 'utf8') return 'unverified';
     try {
       const value = JSON.parse(baseline.content);
-      if (value.version !== 1 || !/^[a-f0-9]{64}$/.test(value.digest)) return 'unverified';
-      return folderStateDigest(await folderState(this.projectPath(session.projectId, session.cwd))) === value.digest
+      if ((value.version !== 1 && value.version !== 2) || !/^[a-f0-9]{64}$/.test(value.digest)) return 'unverified';
+      return folderStateDigest(await folderState(this.projectPath(session.projectId, session.cwd), value.version)) === value.digest
         ? 'unchanged' : 'changed';
     } catch { return 'unverified'; }
   }
