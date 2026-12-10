@@ -25,7 +25,7 @@ import { dshReadOnlyReplyPatch, dshText } from '../../core/agents.js';
 import { draftDigest, localImages, PublicationOutcomeUnknown, runPublication, type PublishRun } from './wechat-publish.js';
 import { claudeReviewKey, claudeReviewCliReady, claudeReviewCliUnavailable, claudeReviewPaidUnavailable,
   claudeReviewSelectionRequired } from '../../core/claude-review-auth.js';
-import { independentReviewUnsupported, runAgentSession, type AgentSessionTurn } from '../../core/agent-session-runner.js';
+import { DshReviewTimedOut, independentReviewUnsupported, runAgentSession, type AgentSessionTurn } from '../../core/agent-session-runner.js';
 import type { SessionRecord, SessionUse, WorkspaceRegistry } from '../../core/workspace-registry.js';
 import { confirmedNativeActivitySql } from '../../core/execution-protocol.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from '../../core/content-session.js';
@@ -3424,6 +3424,11 @@ export class Operations {
       }
       if (error instanceof DshImageInputRejected||error instanceof DshRateLimited)
         return this.governance.departmentTransaction(()=>this.blockDraftTerminalFailure(job,error.code));
+      if (error instanceof DshReviewTimedOut) {
+        this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
+          .run(JSON.stringify({reason:'dsh_review_timeout'}),this.now(),this.ownerId,reviewId);
+        return this.block(job,'DSH 审稿超时，没有收到最终结果；原会话和稿件已保留，不会自动重审或上传。');
+      }
       this.db.prepare("UPDATE content_reviews SET state='unknown',result_json=?,finished_at=? WHERE owner_id=? AND review_id=?")
         .run(JSON.stringify({ reason: 'review_failed', detail: String((error as Error).message ?? error).slice(0, 500) }),
           this.now(), this.ownerId, reviewId);

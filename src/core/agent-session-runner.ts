@@ -50,6 +50,10 @@ const validId = (value:unknown):value is string => typeof value==='string' && /^
 // pass, and execFile then failed the whole turn with a bare "stdout maxBuffer length exceeded" (PP-00011).
 const defaultOutputBytes = 64 * 1024 * 1024;
 const closeAfterAbortGraceMs = 2_000;
+
+export class DshReviewTimedOut extends Error {
+  constructor() { super('DSH review timed out without a final result'); }
+}
 // The DSH headless read-only phase must not inherit execution, network tools,
 // jobs, skills, MCP or subagents from the normal secretary profile.
 const secretaryReadOnlyDshPatch = [
@@ -293,14 +297,23 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       };
       const outputLimit=request.maxOutputBytes ?? defaultOutputBytes;
       const env=reviewApiKey?isolatedClaudeReviewEnvironment(execCwd,reviewApiKey):undefined;
-      const child=execFile(agent.bin,args,{cwd:execCwd,...(env?{env}:{}),encoding:'utf8',signal,timeout,maxBuffer:outputLimit},(error,rawOutput)=>{
+      // execFile's timeout only sends SIGTERM; its callback can still wait indefinitely
+      // for an unresponsive CLI. An abort delivers a callback even without a close event.
+      const deadline=mode==='review-dsh' ? AbortSignal.timeout(timeout) : undefined;
+      const childSignal=deadline && signal ? AbortSignal.any([signal,deadline]) : deadline ?? signal;
+      let settled=false;
+      const child=execFile(agent.bin,args,{cwd:execCwd,...(env?{env}:{}),encoding:'utf8',signal:childSignal,
+        ...(deadline?{}:{timeout}),maxBuffer:outputLimit},(error,rawOutput)=>{
         const output=reviewApiKey?rawOutput.replaceAll(reviewApiKey,'[redacted-review-key]'):rawOutput;
         try { record?.(output);notify(output); } catch (e) { callbackError ??=e; }
         // Node can call back on AbortSignal/execFile errors before the child's close event. A request
         // to kill the process isn't exit evidence. Allow a bounded grace period to confirm its actual close.
         settle=()=>{
+          if (settled) return;
+          settled=true;
           if (closeTimer) clearTimeout(closeTimer);
-          const failure=callbackError ?? (error && (agentOutputLimitError(error,outputLimit,cwd) ?? error));
+          const timedOut=deadline?.aborted && error?.name==='AbortError' && error.cause===deadline.reason;
+          const failure=callbackError ?? (timedOut ? new DshReviewTimedOut() : error && (agentOutputLimitError(error,outputLimit,cwd) ?? error));
           // Supervised reviewer errors can include stderr. Do not retain the key in a failure receipt.
           const safeFailure=reviewApiKey&&failure instanceof Error&&failure.message.includes(reviewApiKey)
             ? new Error(failure.message.replaceAll(reviewApiKey,'[redacted-review-key]')) : failure;
@@ -314,7 +327,7 @@ export async function runAgentSession(request:AgentSessionRequest):Promise<Agent
       child.once('close',()=>{closed=true;settle?.();});
       child.once('spawn',()=>{try{turn?.onStarted?.(child.pid);}catch(error){callbackError=error;child.kill();}});
       child.stdout?.on('data',(chunk:string)=>{
-        if (callbackError || agent.kind==='claude') return;
+        if (settled || callbackError || agent.kind==='claude') return;
         pending+=chunk;
         let newline:number;
         while ((newline=pending.indexOf('\n'))>=0) {

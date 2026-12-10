@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { agentSessionArguments, runAgentSession } from '../dist/core/agent-session-runner.js';
+import { agentSessionArguments, processExited, runAgentSession } from '../dist/core/agent-session-runner.js';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { Storage } from '../dist/core/storage.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
@@ -144,6 +144,27 @@ test('independent DSH review uses a fresh ordinary CLI session and no fallback m
   assert.equal(call.args[call.args.indexOf('--permission-mode')+1],'read-only');
   assert.ok(!call.args.includes('--session-id'));
   assert.equal(call.prompt,input.prompt);
+});
+
+test('DSH review times out even when its CLI ignores SIGTERM, retaining the native session',async t=>{
+  const {root,cwd}=await fixture(t,'review-deadline');
+  const desktop=join(root,'dsh','profiles','desktop');
+  await mkdir(desktop,{recursive:true});
+  const old=process.env.DSH_HOME;
+  process.env.DSH_HOME=join(root,'dsh');
+  t.after(()=>{if(old===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=old;});
+  await writeFile(join(desktop,'cordis.patch.yml'),'- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: fixture\n');
+  const bin=await fakeCli(root,[
+    "process.on('SIGTERM',()=>{});",
+    'process.stdout.write('+JSON.stringify(JSON.stringify({type:'session_started',sessionId:'review-stalled-native'})+'\n')+');',
+    'setTimeout(()=>process.exit(13),4_500);',
+  ].join('\n'));
+  const native=[];
+  await assert.rejects(runAgentSession({agent:{kind:'dsh',bin},mode:'review-dsh',cwd,prompt:'Read only.',
+    timeoutMs:750,turn:{onNative:value=>native.push(value)}}),error=>
+      error.message==='DSH review timed out without a final result' && !processExited(error));
+  assert.equal(native.length,1);
+  assert.equal(native[0].nativeSessionId,'review-stalled-native');
 });
 
 async function desktopFixture(t) {

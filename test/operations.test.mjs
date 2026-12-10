@@ -13,6 +13,7 @@ import { IdeaExploration } from '../dist/business/lab/idea-exploration.js';
 import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
 import { agentText, Operations, parseTopics } from '../dist/business/editorial/operations.js';
+import { DshReviewTimedOut } from '../dist/core/agent-session-runner.js';
 import { ContentSessionBlocked } from '../dist/core/content-session.js';
 import { DshImageInputRejected } from '../dist/core/dsh-desktop.js';
 import { acquireDepartmentQuota, callLimits, DepartmentUnavailable, setCallLimit } from '../dist/core/resource-budget.js';
@@ -3310,6 +3311,35 @@ for (const complete of [true, false]) {
     }
   });
 }
+
+test('DSH review timeout blocks the current review without restarting or duplicating work', async t => {
+  let reviewerCalls=0, publishCalls=0;
+  const { operations, storage, config, command, choose } = await setupWithOwnerReview(t, { workspaceRegistry:true,
+    reviewer:{kind:'dsh',bin:'/fixture/dsh'},
+    runReviewer:async (agent,_prompt,_signal,_record,turn)=>{
+      reviewerCalls++;
+      nativeReceipt(agent,turn,'review-stalled-native');
+      throw new DshReviewTimedOut();
+    },
+    runPublish:async ()=>{publishCalls++;throw new Error('unexpected upload');},
+  });
+  assert.equal(command('ActivateCharter',{purpose:'Review timeout',reportIntervalMs:60000}).verdict,'allow');
+  operations.pushSignals({signals:[signal('timeout-1','2026-11-25T01:00:00Z'),signal('timeout-2','2026-11-25T02:00:00Z')]});
+  const round=await operations.topicRound('wechat');
+  choose(round.report.reportId,'topic-1');
+  await operations.writeChosenDrafts();
+  const draft=operations.overview().drafts[0];
+  assert.equal(draft.status,'blocked');
+  const review=storage.db.prepare('SELECT state,result_json FROM content_reviews').get();
+  assert.equal(review.state,'unknown');
+  assert.equal(JSON.parse(review.result_json).reason,'dsh_review_timeout');
+  const session=config.workspaces.sessions({taskRef:'draft:'+draft.directiveId})
+    .find(item=>item.nativeSessionId==='review-stalled-native');
+  assert.equal(session.uses.find(use=>use.operationId.startsWith('operations-review:')).state,'unknown');
+  await operations.writeChosenDrafts();
+  assert.equal(reviewerCalls,1);
+  assert.equal(publishCalls,0);
+});
 
 test('a DSH review that changes anything in the project folder does not count', async t => {
   let stray = true, reviewerCalls = 0;
