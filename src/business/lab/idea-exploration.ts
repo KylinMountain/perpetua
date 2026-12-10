@@ -62,7 +62,7 @@ export function freezeExplorationStart(raw:unknown, now:number):ExplorationStart
   return {...spec,deadline,reviewAt:spec.reviewAt ?? deadline};
 }
 export const ideaDecisionRequest = z.strictObject({
-  decisionId: id, ideaId: id, expectedVersion: positive, action: z.enum(['park', 'discard', 'resume', 'convert']),
+  decisionId: id, ideaId: id, expectedVersion: positive, action: z.enum(['park', 'discard', 'resume', 'convert', 'close']),
   reason: text.max(2000), reportDigest: hash.optional(), reviewAt: positive.optional(), condition: text.max(1000).optional(),
   evidenceDigest: hash.optional(),
   target: z.strictObject({ projectId: id, goalId: id.optional(), workRequestId: id.optional(), engineeringReportId: id.optional() }).optional(),
@@ -200,12 +200,14 @@ export class IdeaExploration {
       coalesce(i.parked_until,x.review_at) AS reviewAt,i.parked_condition AS condition,x.wait_reason AS waitReason,
       x.stop_reason AS stopReason,(SELECT d.state FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
         WHERE a.exploration_id=x.id AND d.state IN('queued','claimed','running','unknown') ORDER BY a.rowid DESC LIMIT 1) AS attemptState,
-      CASE WHEN i.state IN('parked','discarded','converted') THEN i.state
+      CASE WHEN i.state='discarded' AND decision.action='close' THEN 'closed'
+        WHEN i.state IN('parked','discarded','converted') THEN i.state
         WHEN x.finished_at IS NOT NULL THEN 'conclusion' WHEN x.stopped_at IS NOT NULL THEN 'stopped'
         ELSE coalesce((SELECT a.stage FROM idea_exploration_attempts a JOIN dispatches d ON d.id=a.dispatch_id
           WHERE a.exploration_id=x.id AND d.state IN('queued','claimed','running','unknown') ORDER BY a.rowid DESC LIMIT 1),
           CASE WHEN i.latest_report_id IS NOT NULL THEN 'review' ELSE 'captured' END) END AS phase
-      FROM ideas i LEFT JOIN idea_reports r ON r.id=i.latest_report_id LEFT JOIN idea_explorations x ON x.id=(
+      FROM ideas i LEFT JOIN idea_decisions decision ON decision.owner_id=i.owner_id AND decision.idea_id=i.id AND decision.id=i.decision_id
+      LEFT JOIN idea_reports r ON r.id=i.latest_report_id LEFT JOIN idea_explorations x ON x.id=(
         SELECT e.id FROM idea_explorations e WHERE e.owner_id=i.owner_id AND e.idea_id=i.id ORDER BY e.created_at DESC,e.rowid DESC LIMIT 1)
       WHERE i.owner_id=? ORDER BY i.created_at,i.id`).all(id.parse(ownerId))
       .map(row => ({ ...row, source: JSON.parse(String(row.source)), relatedIdeaRefs: JSON.parse(String(row.relatedIdeaRefs)),
@@ -1224,19 +1226,25 @@ export class IdeaExploration {
       }
       if (attempt.task_state === 'verifying') this.db.prepare("UPDATE tasks SET state='cancelled',updated_at=? WHERE id=?").run(now, attempt.task_id);
     }
-    if (cancelCommitment) {
-      this.db.prepare(`INSERT INTO commitment_dispositions(owner_id,project_id,commitment_id,disposition,reason,decided_at)
-        SELECT owner_id,project_id,id,'cancelled',?,? FROM open_commitments WHERE owner_id=? AND project_id=? AND id=?`)
-        .run(reason, now, run.owner_id, run.project_id, run.commitment_id);
-      this.db.prepare('UPDATE work_requests SET cancelled_at=coalesce(cancelled_at,?),cancel_reason=coalesce(cancel_reason,?) WHERE owner_id=? AND project_id=? AND id=? AND evaluation_id IS NULL')
-        .run(now, reason, run.owner_id, run.project_id, run.work_request_id);
-    }
-    this.db.prepare('UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND project_id=? AND superseded_at IS NULL AND json_extract(body,\'$.causationId\')=?')
-      .run(now, run.owner_id, run.project_id, run.id);
+    if (cancelCommitment) this.cancelRunCommitment(run, reason, now);
+    this.supersedeRunReports(run, now);
     this.event(run, 'idea.exploration_stopped', { reason, cancelCommitment });
     const stopped = this.run(run.owner_id, run.id)!;
     this.emit(stopped, 'stopped-' + String(stopped.version), `探索已停止：${reason}。${cancelCommitment ? '未兑现承诺已取消' : '未兑现承诺与已有证据保留'}；在途执行未核清的占用继续保留。`,
       reason === 'parked' || reason === 'discarded' ? 'result' : 'blocked');
+  }
+
+  private cancelRunCommitment(run: Run, reason: string, now: number) {
+    this.db.prepare(`INSERT INTO commitment_dispositions(owner_id,project_id,commitment_id,disposition,reason,decided_at)
+      SELECT owner_id,project_id,id,'cancelled',?,? FROM open_commitments WHERE owner_id=? AND project_id=? AND id=?`)
+      .run(reason, now, run.owner_id, run.project_id, run.commitment_id);
+    this.db.prepare('UPDATE work_requests SET cancelled_at=coalesce(cancelled_at,?),cancel_reason=coalesce(cancel_reason,?) WHERE owner_id=? AND project_id=? AND id=? AND evaluation_id IS NULL')
+      .run(now, reason, run.owner_id, run.project_id, run.work_request_id);
+  }
+
+  private supersedeRunReports(run: Run, now: number) {
+    this.db.prepare(`UPDATE department_reports SET superseded_at=? WHERE owner_id=? AND project_id=?
+      AND superseded_at IS NULL AND json_extract(body,'$.causationId')=?`).run(now, run.owner_id, run.project_id, run.id);
   }
 
   observe(ownerId: string, raw: unknown) {
@@ -1265,7 +1273,24 @@ export class IdeaExploration {
       if (!idea || idea.version !== data.expectedVersion) return denied('idea_version_conflict');
       const run = this.lastRun(ownerId, idea.id), report = this.report(ownerId, idea.latest_report_id), now = this.now();
       if (data.reportDigest && report?.digest !== data.reportDigest) return denied('idea_report_version_conflict');
-      if (data.action === 'park' || data.action === 'discard') {
+      if (data.action === 'close') {
+        // Closing the business decision is not evidence that an unfinished worker exited.
+        // Keep the original stop reason, report, attempts, and any held reservations.
+        if (['discarded','converted'].includes(idea.state) || !run || (run.stopped_at === null && run.finished_at === null))
+          return denied('idea_not_closable');
+        if (report && !data.reportDigest) return denied('idea_report_version_conflict');
+        const runs = this.db.prepare('SELECT * FROM idea_explorations WHERE owner_id=? AND idea_id=?').all(ownerId, idea.id) as unknown as Run[];
+        if (runs.some(item => item.stopped_at === null && item.finished_at === null)) return denied('idea_not_closable');
+        for (const item of runs) {
+          this.cancelRunCommitment(item, 'closed_by_owner', now);
+          this.supersedeRunReports(item, now);
+          if (item.stopped_at !== null) this.db.prepare("UPDATE goals SET state='abandoned',updated_at=? WHERE owner_id=? AND project_id=? AND id=? AND state='paused'")
+            .run(now, ownerId, item.project_id, item.goal_id);
+        }
+        // Reuse the existing terminal storage state; the immutable decision distinguishes close from discard.
+        this.db.prepare("UPDATE ideas SET state='discarded',version=version+1,decision_id=?,parked_until=NULL,parked_condition=NULL,updated_at=? WHERE owner_id=? AND id=?")
+          .run(data.decisionId, now, ownerId, idea.id);
+      } else if (data.action === 'park' || data.action === 'discard') {
         if (idea.state === 'converted') return denied('converted_idea_owned_by_downstream');
         const runs = this.db.prepare('SELECT * FROM idea_explorations WHERE owner_id=? AND idea_id=? AND stopped_at IS NULL AND finished_at IS NULL').all(ownerId, idea.id) as unknown as Run[];
         for (const item of runs) this.stopRun(item, data.action === 'park' ? 'parked' : 'discarded', data.action === 'discard');
