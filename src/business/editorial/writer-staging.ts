@@ -31,7 +31,7 @@ export function prepareWriterStaging(articleDirectory: string) {
 export function writerStagingNote(articleDirectory: string) {
   const root = writerStagingDirectory(articleDirectory);
   return '本机沙箱里，命令行、浏览器和脚本进程读写不了本篇交付目录（文件工具可以）。截图、下载的图片和抓取的来源文件先存到暂存目录：'
-    + root + '/shots/ 和 ' + root + '/sources/，文件名就是最终文件名；正文里仍按 shots/NN-描述.png 引用。'
+    + root + '/shots/ 和 ' + root + '/sources/，文件名就是最终文件名；正文里仍按 shots/NN-描述.png 引用。试拍和原始大图放在暂存目录别处，shots/ 只放正文要用的图。'
     + 'final.md、notes.md 等文字文件直接用文件工具写进交付目录。交稿时系统会把暂存目录里的文件搬进交付目录。'
     + '这一轮无人值守，不要申请提升沙箱权限，也不要等待批准。';
 }
