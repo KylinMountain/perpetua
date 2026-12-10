@@ -5,14 +5,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { zstdDecompressSync } from 'node:zlib';
-import { dshTerminalRateLimit, type DshTurnCheckpoint, type DshTurnObservation } from './dsh-desktop.js';
+import { dshTerminalRateLimit, isDshHostContext, type DshTurnCheckpoint, type DshTurnObservation } from './dsh-desktop.js';
 
 const maxJournalBytes = 16 * 1024 * 1024;
 const maxDecodedBytes = 64 * 1024 * 1024;
-// DSH represents these host/tool injections as user-role frames. Other sources still
-// count as potentially independent input rather than silently weakening the match.
-const injectedDshContext = new Set(['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context', 'ptc-mode', 'compact-checkpoint', 'subagent-settled']);
-
 type Message = { role?: string; source?: { kind?: string; form?: unknown; summary?: unknown }; content?: Array<{ type?: string; text?: string }> };
 type Frame = {
   seq: number; type: string; id?: string; version?: number;
@@ -72,14 +68,6 @@ function content(message: Message, type: string) {
   return (message.content ?? []).filter(part => part.type === type && typeof part.text === 'string').map(part => part.text).join('');
 }
 
-function isHostContext(source: Message['source']): boolean {
-  if (!source) return false;
-  if (injectedDshContext.has(source.kind ?? '')) return true;
-  // DSH V4 stores a tool-job settlement notice as a user-role frame even though
-  // it came from the host inbox. Only the observed notice shape is exempt.
-  return source.kind === 'tool-jobs' && source.form === 'notice' && typeof source.summary === 'string';
-}
-
 function reasonFields(reason: unknown): { kind?: string; error?: unknown; failure?: unknown } {
   return reason && typeof reason === 'object' ? reason as { kind?: string; error?: unknown; failure?: unknown } : {};
 }
@@ -113,7 +101,7 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
       users = 0; ours = false; answer = undefined; lastAttemptImageRejected = false;
     } else if (turn !== undefined && event.type === 'user/message') {
       const message = data?.message ?? data;
-      if (message?.role !== 'user' || isHostContext(message.source)) continue;
+      if (message?.role !== 'user' || isDshHostContext(message.source)) continue;
       users++;
       if (createHash('sha256').update(content(message, 'text')).digest('hex') === checkpoint.promptDigest) {
         // The Perpetua prompt includes a unique receipt ID. A repeated match is ambiguous.
