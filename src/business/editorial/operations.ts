@@ -15,7 +15,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSyn
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { currentWechatLayout, prepareWechatLayout } from './wechat-layout.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from '../../core/domain.js';
@@ -244,14 +244,6 @@ function reviewReport(saved: string) {
   return saved;
 }
 
-const writerImagePreviewRule = '原始配图有需要时可以逐张看。自己生成的整页或长图预览只保存到 shots/，不要作为图片读回会话；用文本、画面尺寸和排版结构核对。确实还要目视检查时，只读一张缩略图或局部裁图，不要反复读同一张图。';
-const writerHtmlInspectionRule = [
-  '检查 final.wx.html 时，不要用 head、cat、read 或 grep 把原始 HTML 或属性值回显到工具结果。内嵌图片（data URL）会被截断；不要输出其中任何片段。',
-  '排版后在本篇目录运行结构检查，不加参数：',
-  JSON.stringify(process.execPath) + ' ' + JSON.stringify(fileURLToPath(new URL('../../inspect-wechat-layout.js', import.meta.url))),
-  '报告检查结果即可。检查器不可用时说明原因，不回显 HTML。',
-].join('\n');
-
 export function writerPrompt(topic: { title: string; angle: string; urls: string[]; research?: string[] }, skill?: string, revision?: { ownerNote?: string | null; report?: string }, engineering = false) {
   const research = topic.research ?? [];
   const original = !topic.urls.length && !research.length && !engineering;
@@ -261,7 +253,7 @@ export function writerPrompt(topic: { title: string; angle: string; urls: string
   const revisionBrief = !revision ? '' : [
     revision.ownerNote ? '老板的话：' + revision.ownerNote : '按审稿报告修改；未采纳的意见，在 notes.md 简短说明理由。',
     ...(revision.report ? ['审稿报告：\n' + revision.report] : []),
-    ...(skill ? ['沿用已有稿件的写作和排版方式，参考 ' + skill + ' skill。'] : []),
+    ...(skill ? ['沿用已有稿件的写作方式，参考 ' + skill + ' skill。'] : []),
   ].join('\n') + '\n';
   return `${task}
 
@@ -276,9 +268,7 @@ ${topic.urls.map(url => '- ' + url).join('\n')}
 - 所有产物交到本篇工作区（sources/、shots/、notes.md、draft.md、final.md）。
 - ${engineering ? '引用其他材料时，保留来源快照；未核实的细节不要补写。' : original ? '这是老板的原创口述或实践稿，按角度写，区分亲身经历、观点和可核查的外部说法。需要引用外部事实时自己查找一手出处；查不到就删掉该说法或标明未核实，不要冒充原始引文。若没有外部引用，不要求虚构来源。实际读到且引用的来源仍保存于 sources/。' : 'sources/ 必须保存实际读到的文本来源快照（.md/.txt/.json/.html），标明原始 URL 和读取时间；链接列表不能代替来源正文。独立审稿会核对正文与这些快照。'}
 - 老板指定篇幅时按其要求写。平常依照写作 skill 取舍材料，复杂选题写到约 3000 字也合适。证据讲完即可收笔。
-- 交付 final.md，核对正文长度。${engineering ? '需要排版时，按 skill 生成 final.wx.html。' : '按 skill 生成 final.wx.html。'}
-- ${writerImagePreviewRule}
-- ${writerHtmlInspectionRule}
+- 交付 final.md，核对正文长度。已有证据图可引用；非必要的示意图只留位置和图注。写稿和改稿都不做排版、HTML 导出或手机预览。
 - 读不到的信源如实写明，不得编造事实。
 - 本轮止于交付文件。最后回一个 JSON 标题：{"title":"文章标题"}`;
 }
@@ -538,7 +528,7 @@ export class Operations {
       .get(this.ownerId, draftId)?.attempts ?? 0) + 1;
     const where = this.publishHost(projectId);
     const recorded = this.report(projectId, { factKey: 'wechat-publish-' + draftId.slice(0, 32), causationId: causationId.slice(0, 128),
-      kind: 'decision', urgency: 'now', evidenceRefs: [draftId.slice(0,128), ...(writerSignature ? ['writer-version-'+writerSignature] : [])],
+      kind: 'decision', urgency: 'now', evidenceRefs: [draftId.slice(0,128), ...(writerSignature ? [writerSignature] : [])],
       summary: `《${title}》第 ${attempts} 次推送公众号草稿箱没成功：${reason} 要重新推送吗？`,
       decision: {
         options: [
@@ -1035,7 +1025,7 @@ export class Operations {
           || registry.sessions({ taskRef: 'draft:' + job.draft_id }).some(item => item.state === 'busy'
             || (item.state === 'unknown' && item.sessionRef !== saved.sessionRef))) return false;
         if (!this.researchFilesMatch(current.draft_id,current.directory)) return false;
-        const article = this.completedArticle(current.directory);
+        const article = this.completedArticle(current.directory, true);
         const heading = article?.match(/^#\s+(.+)$/m)?.[1]?.trim();
         if (heading !== response.data.title) return false;
         const receipt = preserveContentMaterial(registry, { operationId: use.operationId, projectId: current.project_id,
@@ -1046,7 +1036,7 @@ export class Operations {
         const reconciled = registry.reconcileSession(saved.sessionRef, { operationId: use.operationId, processStopped: true,
           outcome: 'completed', outputRef: receipt.id, evidence: 'Verified exact DSH writer reply and retained draft.' });
         if (reconciled.status !== 'recorded' || reconciled.receipt.outcome !== 'completed'
-          || !this.finishedArticle(job.draft_id)) throw new DraftNotClosed();
+          || !this.finishedArticle(job.draft_id, true)) throw new DraftNotClosed();
         return true;
       });
     } catch (error) { if (error instanceof DraftNotClosed || error instanceof ContentSessionBlocked) return false; throw error; }
@@ -1503,13 +1493,13 @@ export class Operations {
 
   private now() { return (this.config.now ?? Date.now)(); }
   // A write whose result was unknown but whose folder holds a finished article: review that article, do not write again.
-  private finishedArticle(directiveId: string) {
+  private finishedArticle(directiveId: string, verifiedReceipt = false) {
     return this.governance.departmentTransaction(() => {
       const draft = this.db.prepare('SELECT project_id,directory,state FROM operations_drafts WHERE owner_id=? AND directive_id=?')
         .get(this.ownerId, directiveId) as { project_id: string; directory: string | null; state: string } | undefined;
       const job = this.db.prepare('SELECT stage,state,title,revision FROM operations_draft_jobs WHERE owner_id=? AND draft_id=?').get(this.ownerId, directiveId) as { stage: string; state: string; title: string | null; revision: number } | undefined;
       if (!draft?.directory || draft.state !== 'failed' || job?.stage !== 'write' || job.state !== 'blocked') return false;
-      const article = this.completedArticle(this.projectPath(draft.project_id, draft.directory));
+      const article = this.completedArticle(this.projectPath(draft.project_id, draft.directory), verifiedReceipt);
       if (article === undefined) return false;
       // A revision has to leave something new behind. Compare with the folder this turn started from; a draft written
       // before baselines were recorded falls back to the text the reviewer read.
@@ -1530,7 +1520,7 @@ export class Operations {
   }
 
   /** What the writer was given and could change: the article, its layout and the saved sources, by content. */
-  private folderSignature(directory: string) {
+  private folderSignature(directory: string, includeLayout = true) {
     const hash = createHash('sha256');
     const read = (name: string) => {
       try {
@@ -1539,7 +1529,7 @@ export class Operations {
         return bytes;
       } catch { hash.update(name + '\0absent\0'); }
     };
-    const targets = articleImageTargets(read('final.md')?.toString('utf8') ?? '', read('final.wx.html')?.toString('utf8') ?? '');
+    const targets = articleImageTargets(read('final.md')?.toString('utf8') ?? '', includeLayout ? read('final.wx.html')?.toString('utf8') ?? '' : '');
     const root = realpathSync(directory);
     for (const target of targets.sort()) {
       try {
@@ -1598,16 +1588,19 @@ export class Operations {
     } catch { return false; }
   }
 
-  // final.md counts as finished only once the writer went on to lay it out: final.wx.html is written after it.
-  // A turn cut off while writing final.md leaves no newer layout, so that draft is written again instead.
-  private completedArticle(directory: string) {
+  // A verified terminal writer receipt can hand over Markdown on its own. For an uncertain legacy
+  // attempt, still require the extra evidence rather than treating a partial file as delivery.
+  private completedArticle(directory: string, verifiedReceipt = false) {
     try {
-      const root = realpathSync(directory), final = join(root, 'final.md'), layout = join(root, 'final.wx.html');
-      const text = lstatSync(final), html = lstatSync(layout);
-      if (!text.isFile() || !html.isFile() || !text.size || !html.size || text.size > 1024 * 1024) return;
-      if (html.mtimeMs < text.mtimeMs) return;
-      if (!realpathSync(final).startsWith(root + sep)) return;
-      return readFileSync(final, 'utf8');
+      const root = realpathSync(directory), final = join(root, 'final.md');
+      const text = lstatSync(final);
+      if (!text.isFile() || !text.size || text.size > 1024 * 1024 || realpathSync(final) !== final) return;
+      if (!verifiedReceipt) {
+        const html = lstatSync(join(root,'final.wx.html'));
+        if (!html.isFile() || !html.size || html.mtimeMs < text.mtimeMs) return;
+      }
+      const article = readFileSync(final, 'utf8');
+      if (article.trim()) return article;
     } catch { return; }
   }
 
@@ -1642,11 +1635,7 @@ export class Operations {
       if (!metadata.isFile() || metadata.size > limit || !(await realpath(path)).startsWith(root + sep)) throw new Error('outside');
       return { path, metadata };
     };
-    let layout: string | null = null;
-    try {
-      const html = await inside('final.wx.html', 12 * 1024 * 1024), text = await lstat(join(root, article.name));
-      if (html.metadata.mtimeMs >= text.mtimeMs) layout = await readFile(html.path, 'utf8');
-    } catch { /* not laid out yet */ }
+    const layout = article.name === 'final.md' ? await currentWechatLayout(root, article.text) : null;
     const types: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
     const images: Record<string, string> = {};
     // Pictures the text names and pictures only the layout names (publishing uploads those from the same folder).
@@ -1658,6 +1647,22 @@ export class Operations {
       catch { /* a missing or outside picture is shown as its caption */ }
     }
     return { ...article, layout, images };
+  }
+
+  async prepareDraftLayout(draftId: string, stillAuthorized: () => boolean = () => true) {
+    const job = this.job(draftId);
+    if (!job) throw new Error('找不到稿件。');
+    const stillCurrent = () => {
+      const current = this.job(draftId);
+      return current?.state === 'complete' && current.stage === 'review' && current.revision === job.revision
+        && current.directory === job.directory && this.draftEligible(current) && stillAuthorized();
+    };
+    if (!stillCurrent()) throw new Error('写稿或审稿还没交付、或稿件已停止，暂不能排版。');
+    await prepareWechatLayout(job.directory, stillCurrent);
+    if (!stillCurrent()) throw new Error('稿件状态已变化，请重新打开。');
+    const result = await this.draftArticle(draftId);
+    if (!result?.layout) throw new Error('当前版本还没有可用的排版。');
+    return result;
   }
 
   private projectPath(projectId: string, path: string) { return this.config.workspaces?.resolveProjectPath(projectId, path) ?? path; }
@@ -2240,12 +2245,13 @@ export class Operations {
     const replacedVersion = row.uploaded_revision == null ? null : Number(row.uploaded_revision);
     const option = String(JSON.parse(row.payload).optionId);
     const evidenceRefs = JSON.parse(row.evidence_refs ?? '[]') as string[];
-    const signature = evidenceRefs.find(ref => ref.startsWith('writer-version-'))?.slice('writer-version-'.length);
+    const signature = evidenceRefs.find(ref => ref.startsWith('writer-content-') || ref.startsWith('writer-version-'));
+    const legacySignature = signature?.startsWith('writer-version-') ?? false;
     const versionStillShown = () => {
-      try { return !signature || this.folderSignature(this.projectPath(row.project_id,row.directory)) === signature; }
+      try { return !signature || this.folderSignature(this.projectPath(row.project_id,row.directory), legacySignature) === signature.slice(15); }
       catch { return false; }
     };
-    if (['publish','review'].includes(option) && !versionStillShown()) {
+    if (['publish','review','prepare_layout'].includes(option) && !versionStillShown()) {
       return this.governance.departmentTransaction(() => {
         hold('稿件或来源在你确认后有变化，未调用审稿或上传。');
         const current = this.job(row.draft_id);
@@ -2259,6 +2265,29 @@ export class Operations {
     }
     if (this.isPublicDraft(row.draft_id)) {
       hold('已登记公开文章回执。');
+      return true;
+    }
+    if (option === 'prepare_layout') {
+      const activeOffer = () => versionStillShown() &&
+        this.db.prepare(`SELECT 1 FROM operations_publications
+          WHERE owner_id=? AND draft_id=? AND report_id=? AND state='waiting'`).get(this.ownerId,row.draft_id,row.report_id) !== undefined;
+      try {
+        if (!signature && !this.hasReview(row.draft_id)) throw new Error('缺少已交稿版本。');
+        if (!await this.currentSource(row.draft_id) || this.uploadNeedsReconciliation(row.draft_id)) throw new Error('来源或上次上传结果待核对。');
+        await this.prepareDraftLayout(row.draft_id, activeOffer);
+        if (!activeOffer()) return true;
+        this.governance.departmentTransaction(() => {
+          const current = this.job(row.draft_id);
+          if (!current || current.revision !== version || !this.draftEligible(current)) return;
+          hold('排版已生成，未上传。');
+          this.updateJob(current,'pending','writer_handoff');
+        });
+      } catch (error) {
+        if (hold('排版未完成，未上传。').changes) this.report(row.project_id, {
+          kind:'blocked', urgency:'now', factKey:'wechat-layout-'+contentDigest(row.report_id).slice(0,32),
+          causationId:row.report_id, evidenceRefs:[row.draft_id], summary:`《${title}》排版未完成：` + String((error as Error).message).slice(0,180),
+        });
+      }
       return true;
     }
     if (option === 'review') {
@@ -2972,7 +3001,7 @@ export class Operations {
         if (!this.draftCurrent(job)) return this.suspend(job);
         if (!this.researchFilesMatch(job.draft_id,job.directory)) return this.block(job,'写稿期间冻结的研究来源发生变化；不进入审稿。');
         signal?.throwIfAborted();
-        if (!existsSync(join(job.directory, 'final.md')) || !statSync(join(job.directory, 'final.md')).size) {
+        if (!this.completedArticle(job.directory, true)) {
           const finished = this.config.workspaces?.sessionForOperation(operationId)?.uses.find(use => use.operationId === operationId);
           if (writer.kind === 'dsh' && finished?.state === 'finished' && finished.receipt?.outcome === 'completed') {
             return this.governance.departmentTransaction(() => {
@@ -2991,7 +3020,7 @@ export class Operations {
           // The writer answered but changed nothing: the Owner asked for a revision and got the same article back.
           this.db.prepare("UPDATE operations_drafts SET state='failed',detail='unchanged_revision',finished_at=? WHERE owner_id=? AND directive_id=?")
             .run(this.now(), this.ownerId, job.draft_id);
-          return this.block(job, '改稿 agent 结束了，但正文、排版和素材都没有变化，没有改成新版。');
+          return this.block(job, '改稿 agent 结束了，但稿件和素材都没有变化，没有改成新版。');
         }
         const parsed = z.object({ title: z.string().trim().min(1).max(160) }).safeParse(text === undefined ? undefined : jsonObject(text));
         const title = parsed.success ? parsed.data.title : topic.title;
@@ -3369,12 +3398,13 @@ export class Operations {
     if (this.uploadNeedsReconciliation(job.draft_id)) return this.block(job, '须先核对公众号草稿箱的上次上传结果。');
     // This is a new, separate owner approval of the actual publishable bytes. A missing or
     // invalid layout is not an editorial failure and does not trigger another reviewer.
-    const layout = await lstat(join(job.directory, 'final.wx.html')).catch(() => undefined);
-    const layoutReady = layout?.isFile() && layout.size > 0 && layout.size <= 12 * 1024 * 1024;
-    const signature = writerHandoff ? this.folderSignature(job.directory) : undefined;
+    const manuscript = this.completedArticle(job.directory, true);
+    const layout = manuscript ? await currentWechatLayout(job.directory, manuscript) : null;
+    const textSignature = writerHandoff ? this.folderSignature(job.directory, false) : undefined;
+    const fullSignature = writerHandoff && layout ? this.folderSignature(job.directory) : undefined;
     const sourcesReady = !writerHandoff || ((frozen.topic.ownerBrief || frozen.sources.some(source => source.hasText))
       && this.reviewResearchMatches(job.draft_id,frozen) && this.researchFilesMatch(job.draft_id,job.directory));
-    let uploadDigest = layoutReady && sourcesReady ? await draftDigest(job.directory, frozen.title).catch(() => null) : null;
+    let uploadDigest = layout && sourcesReady ? await draftDigest(job.directory, frozen.title).catch(() => null) : null;
     if (uploadDigest && (await verifyFrozenContent(frozen)).length) uploadDigest = null;
     const current = this.job(job.draft_id);
     if (!current || !this.draftEligible(current) || current.revision !== job.revision || current.directory !== job.directory) return false;
@@ -3382,7 +3412,8 @@ export class Operations {
     const host = this.publishHost(job.project_id);
     const revised = reviewId === null;
     const layoutMissing = !layout;
-    if (signature && this.folderSignature(job.directory) !== signature) {
+    const signature = uploadDigest ? fullSignature : textSignature;
+    if (signature && this.folderSignature(job.directory, Boolean(uploadDigest)) !== signature) {
       this.updateJob(job,'waiting','writer_handoff',this.now()+60_000);
       return true;
     }
@@ -3394,21 +3425,22 @@ export class Operations {
       const opening = writerHandoff ? `《${frozen.title}》${job.revision > 0 ? '改好了' : '写好了'}。稿件在 ${where}。`
         : revised ? `《${frozen.title}》按你的意思改好了，没有再审稿。稿件在 ${where}。`
         : `《${frozen.title}》审完了，审稿报告在文章页。稿件在 ${where}。`;
-      const question = writerHandoff ? (uploadDigest ? '先看稿。你可以安排独立审稿、告诉我怎么改，或确认推到草稿箱。'
-        : '先看稿。还不能推草稿箱，可以安排独立审稿，或告诉我怎么改。')
-        : !uploadDigest ? (layoutMissing ? '还没有排版版，推不到草稿箱。要按审稿意见改一版吗？'
-        : '排版文件或引用图片不存在、超限或无法读取，暂不提供上传。要按审稿意见改一版吗？')
-        : revised ? '要推到公众号草稿箱，还是再改一版？' : '要按审稿意见改一版，还是直接推到公众号草稿箱？';
+      const question = uploadDigest
+        ? (writerHandoff ? '先看稿。你可以安排独立审稿、告诉我怎么改，或确认推到草稿箱。' : revised ? '要推到公众号草稿箱，还是再改一版？' : '要按审稿意见改一版，还是直接推到公众号草稿箱？')
+        : (layoutMissing && sourcesReady ? '可以先看 Markdown，也可以准备排版；这一步不会上传。'
+          : '来源、排版或引用图片还不满足推草稿箱的条件，可以先看稿。');
       const options = [
+        ...(layoutMissing && sourcesReady ? [{ id: 'prepare_layout', label: '准备公众号排版', cost: '本地转换，不用模型',
+          consequence: '只生成排版，生成后再由你确认是否推到草稿箱。' }] : []),
         ...(uploadDigest ? [{ id: 'publish', label: '推到公众号草稿箱', cost: host?.accountId ? `经 ${host.label} 上传到 ${host.accountId}` : '先在设置里绑定发布主机和公众号 AppID',
           consequence: '只进草稿箱，不群发。你在公众号后台预览确认后再群发。' }] : []),
         ...(writerHandoff ? [{ id: 'review', label: '安排独立审稿', cost: '一次独立审稿', consequence: '只审这版正文和来源，不上传。' }]
           : [{ id: 'revise', label: '按审稿意见改一版', cost: '写稿员工再写一轮', consequence: '改完拿给你看，不再审稿。' }]),
         { id: 'hold', label: '先不发', cost: '无', consequence: '稿件留在本地目录，不上传。' },
       ];
-      const recorded = this.report(job.project_id, { factKey: (writerHandoff ? 'wechat-ready-' + job.draft_id + '-' + job.revision + '-' + (signature ?? frozen.packageDigest).slice(0,16)
+      const recorded = this.report(job.project_id, { factKey: (writerHandoff ? 'wechat-ready-' + contentDigest([job.draft_id, job.revision, signature, uploadDigest]).slice(0,32)
           : 'wechat-draft-' + job.draft_id.slice(0,32) + '-' + job.revision + (reviewId ? '-' + reviewId : '')).slice(0,96),
-        causationId: job.draft_id, evidenceRefs: [job.draft_id, ...(reviewId ? [reviewId] : []), ...(signature ? ['writer-version-'+signature] : [])], urgency: 'now', kind: 'decision',
+        causationId: job.draft_id, evidenceRefs: [job.draft_id, ...(reviewId ? [reviewId] : []), ...(signature ? [(uploadDigest ? 'writer-version-' : 'writer-content-')+signature] : [])], urgency: 'now', kind: 'decision',
         summary: opening + question,
         decision: { options, recommendedOptionId: writerHandoff ? 'hold' : revised && uploadDigest ? 'publish' : 'revise',
           expiresAt: this.now() + 3 * 86_400_000, safeDefault: 'defer' } });

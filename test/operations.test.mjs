@@ -1047,8 +1047,8 @@ test('choosing a topic starts one draft and reports the result to the secretary'
   const result = kernel.departmentReports('owner', 0).at(-1);
   assert.deepEqual([result.kind, result.urgency], ['decision', 'now']);
   assert.match(result.summary, /成稿标题/);
-  assert.match(result.summary, /写好了.*还不能推草稿箱/);
-  assert.deepEqual(result.decision.options.map(option => option.id), ['review', 'hold'], 'no upload option without layout');
+  assert.match(result.summary, /写好了.*准备排版.*不会上传/);
+  assert.deepEqual(result.decision.options.map(option => option.id), ['prepare_layout', 'review', 'hold'], 'layout preparation is offered, not upload');
   assert.equal(operations.overview().drafts[0].state, 'written');
 });
 
@@ -1209,7 +1209,7 @@ test('a written draft whose layout references a missing image stays written and 
   const report = broken.kernel.departmentReports('owner', 0).at(-1);
   assert.equal(report.kind, 'decision');
   assert.deepEqual(report.decision.options.map(option => option.id), ['review', 'hold']);
-  assert.match(report.summary, /写好了.*还不能推草稿箱/);
+  assert.match(report.summary, /写好了.*引用图片.*推草稿箱/);
   assert.equal(broken.storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n, 0);
   assert.equal(broken.operations.overview().drafts[0].state, 'written');
 });
@@ -2305,7 +2305,7 @@ test('the Owner can ask for a revision in his own words through the secretary', 
   assert.match(writerPrompts[1],/老板的话：开头太长，砍掉一半/);
   assert.match(writerPrompts[1],/审稿报告：/);
   assert.equal(reviewCalls,1);
-  assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/改好了，没有再审稿.*还没有排版版/);
+  assert.match(run.kernel.departmentReports('owner',0).at(-1).summary,/改好了，没有再审稿.*准备排版/);
   assert.equal(run.operations.reviseDraft({draftId}),true,'he can ask for another round after reading it');
 });
 
@@ -3563,8 +3563,7 @@ test('image-rejected writing keeps output for checked recovery and never rewrite
       runWriter:async(agent,directory,prompt,_signal,_record,turn)=>{
       writes++;
       nativeReceipt(agent,turn,'permanent-image-writer');
-      assert.match(prompt,/原始配图有需要时可以逐张看/);
-      assert.match(prompt,/长图预览只保存到 shots\/，不要作为图片读回会话/);
+      assert.match(prompt,/写稿和改稿都不做排版、HTML 导出或手机预览/);
       await writeFile(join(directory,'final.md'),'# 已落盘\n\n这部分必须原样保留。');
       if(hasLayout)await writeFile(join(directory,'final.wx.html'),'<p>排版已就绪</p>');
       throw new DshImageInputRejected();
@@ -4067,7 +4066,7 @@ test('cancelling an upload preserves the exact operation and late callback does 
 
 test('a checkpointed DSH writer recovers its own package or releases the slot without rewriting', async t => {
   for (const mode of ['complete package','missing layout','different manuscript title','terminal without reply','invalid reply without files','native cancel without files','cancelled','cancelled typed failure','stale revision','stale source','revoked route','wrong prompt','wrong session','no terminal event']) await t.test(mode, async t => {
-    const retained=mode==='complete package';
+    const retained=['complete package','missing layout'].includes(mode);
     const cancelled=mode.startsWith('cancelled');
     const historical=['stale revision','stale source','revoked route'].includes(mode);
     const unknown=['wrong prompt','wrong session','no terminal event'].includes(mode);
@@ -4517,4 +4516,57 @@ test('editorial point status waits for distinct writer and reviewer native activ
     writer.exit();writerDone.exit();reviewer.exit();reviewerDone.exit();
     await Promise.allSettled([writing,reviewing]);
   }
+});
+
+test('Markdown-only delivery opens without rendering, and preview/preparation leave uploading to a separate choice', async t => {
+  const draftText = '# 样稿\n\n导语。\n\n## 第一节\n\n1. 正文。\n\n| 项 | 值 |\n| --- | --- |\n| 苹果 | 一 |\n';
+  let uploads = 0, writes = 0, reviews = 0;
+  const { operations, kernel, choose, storage } = await setup(t, {
+    runWriter: async (_agent, directory, prompt) => {
+      writes++;
+      assert.match(prompt, /不做排版、HTML 导出或手机预览/);
+      assert.doesNotMatch(prompt, /final\.wx\.html|inspect-wechat-layout\.js/);
+      await writeFile(join(directory, 'final.md'), draftText);
+      return '{"title":"样稿"}';
+    },
+    runReviewer: async () => { reviews++; throw new Error('unexpected model review'); },
+    runPublish: async () => { uploads++; return { mediaId:'draft-fixture', images:0, accountId:fixturePublishAccount }; },
+  });
+  storage.db.prepare("INSERT INTO hosts(owner_id,alias,label,note,added_at) VALUES ('owner','test','Test','',1)").run();
+  operations.setPublishHost('wechat', 'test', fixturePublishAccount);
+  const { draftId } = operations.startDraftFromLinks({ projectId:'wechat', title:'样稿', note:'我是作者，这篇写我的口述经验。', urls: [] });
+  assert.equal(await operations.writeChosenDrafts(), true);
+  const draft = operations.draftLifecycle(draftId).draft;
+  const path = join(draft.directory,'final.wx.html');
+  assert.equal(draft.status,'in_review');
+  await assert.rejects(readFile(path),{ code:'ENOENT' });
+  const report = () => kernel.departmentReports('owner',0).filter(item => item.decision?.options?.some(option => ['prepare_layout','publish'].includes(option.id))).at(-1);
+  const written = report();
+  assert.ok(written.decision.options.some(option => option.id === 'prepare_layout'));
+  assert.ok(!written.decision.options.some(option => option.id === 'publish'));
+  const server = controlServer(kernel,{ ownerId:'owner', token:'fixture-layout', operations });
+  server.listen(0,'127.0.0.1'); await once(server,'listening'); t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port + '/v1/operations/drafts/' + draftId;
+  const auth = { Authorization:'Bearer fixture-layout' };
+  assert.equal((await (await fetch(url+'/article',{headers:auth})).json()).layout, null);
+  await assert.rejects(readFile(path),{ code:'ENOENT' },'the ordinary article read is side-effect-free');
+  assert.equal((await fetch(url+'/layout',{method:'POST'})).status,401);
+  const preview = await fetch(url+'/layout',{method:'POST',headers:auth});
+  assert.equal(preview.status,200);
+  const shown = await preview.json();
+  assert.match(shown.layout,/第一节/);
+  assert.match(shown.layout,/<table/);
+  assert.equal(shown.text,draftText);
+  assert.equal(uploads,0);
+  assert.equal(choose(written.reportId,'prepare_layout').verdict,'allow','preview does not invalidate the unchanged Markdown handoff');
+  assert.equal(await operations.publishApproved(),true);
+  assert.equal(uploads,0,'layout preparation is not permission to upload');
+  assert.equal(await operations.writeChosenDrafts(),true);
+  const ready = report();
+  assert.notEqual(ready.reportId,written.reportId);
+  assert.ok(ready.decision.options.some(option => option.id === 'publish'));
+  assert.equal(choose(ready.reportId,'publish').verdict,'allow');
+  assert.equal(await operations.publishApproved(),true);
+  assert.deepEqual([writes,reviews,uploads],[1,0,1]);
+  assert.equal(await readFile(join(draft.directory,'final.md'),'utf8'),draftText);
 });

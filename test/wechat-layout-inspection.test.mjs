@@ -37,7 +37,6 @@ test('layout checker returns only structure and inline image counts without echo
     tags: { h1: 0, h2: 1, h3: 1, h4: 0, h5: 0, h6: 0, img: 2, table: 1 }, inlineImageRefs: 1 });
   assert.doesNotMatch(output, /Distinct private title|data:image|base64|sentinel-name|<h2|QUFBQUFB/);
   assert.equal(await readFile(layout, 'utf8'), html, 'the checker must not rewrite the layout');
-  assert.match(writerPrompt({ title: 'fixture', angle: 'fixture', urls: [] }), /inspect-wechat-layout\.js/);
 });
 
 test('layout checker never dumps incomplete inline image data or exception/argument text', async t => {
@@ -77,8 +76,8 @@ test('writing and revision prompts open with different tasks and retain delivery
   assert.match(revision, /老板的话：修正标题[\s\S]*审稿报告：\n核对事实/);
   for (const prompt of [writing, revision]) {
     assert.match(prompt, /sources\/.*来源/);
-    assert.match(prompt, /inspect-wechat-layout\.js/);
-    assert.match(prompt, /不要输出其中任何片段/);
+    assert.match(prompt, /写稿和改稿都不做排版、HTML 导出或手机预览/);
+    assert.doesNotMatch(prompt, /inspect-wechat-layout\.js|final\.wx\.html/);
     assert.match(prompt, /\{"title":"文章标题"\}/);
   }
 });

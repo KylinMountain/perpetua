@@ -1697,8 +1697,8 @@ function topicStatus(report) {
   const facts = articleFacts(draft.directiveId);
   const cancellation = articleCancellation(facts);
   if (cancellation) return [cancellation, 'answered'];
-  const progress = articleProgress(facts, draft.state === 'written');
-  return progress.stuck ? ['卡在' + articleSteps[progress.at], 'stuck'] : progress.at >= 7 ? ['已发表', 'answered'] : [articleSteps[progress.at] + '中', 'answered'];
+  const progress = articleProgress(facts);
+  return progress.stuck ? ['卡在' + articleSteps[progress.at], 'stuck'] : progress.at >= articleSteps.length ? ['已发表', 'answered'] : [articleSteps[progress.at] + '中', 'answered'];
 }
 // The round's summary is the only record of the readings left out; each is "name（reason）" separated by "；".
 function topicLeftOut(summary) {
@@ -1772,13 +1772,13 @@ function renderTopics(reportId) {
     if (basis) card.append(node('small', basis, 'muted'));
     if (draft) {
       // The chosen topic carries its article's progress, and the whole strip opens the article.
-      const facts = articleFacts(draft.directiveId), progress = articleProgress(facts, draft.state === 'written');
+      const facts = articleFacts(draft.directiveId), progress = articleProgress(facts);
       const cancellation = articleCancellation(facts);
       const strip = node('a', undefined, 'topic-draft' + (!cancellation && progress.stuck ? ' stuck' : ''));
       strip.href = '#/article/' + encodeURIComponent(draft.directiveId);
       const bar = node('span', undefined, 'draft-steps');
       articleSteps.forEach((step, at) => bar.append(node('i', '', at < progress.at ? 'done' : at === progress.at ? 'current' : '')));
-      const where = progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : progress.at >= 7 ? '已发表' : articleSteps[progress.at] + '中';
+      const where = progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : progress.at >= articleSteps.length ? '已发表' : articleSteps[progress.at] + '中';
       const top = node('span', undefined, 'topic-draft-top');
       top.append(node('strong', facts.title), node('span', '看稿 →'));
       strip.append(top);
@@ -1812,7 +1812,7 @@ byId('topic-day-pick').onchange = event => {
 }
 
 // ---- 看稿：one article on its own page, read as text or as the WeChat layout, with the review and a line to the secretary.
-const articleSteps = ['选题', '写稿', '排版', '审稿', '你确认', '草稿箱', '发表'];
+const articleSteps = ['选题', '写稿', '审稿（可选）', '你确认', '草稿箱', '发表'];
 const reviewCriteria = { factual_support: '事实有据', scope: '不越出选题', uncertainty: '不确定处写明', readability: '好读', editorial_style: '空话与重复' };
 const reviewVerdicts = { pass: ['通过', 'pass'], revise: ['要改', 'revise'], unknown: ['没有结论', 'unknown'] };
 const articleCache = new Map();
@@ -1853,18 +1853,18 @@ function articleFacts(draftId) {
 }
 
 // Where the article is in 选题 → 发表; a stuck step says why.
-function articleProgress({ draft, job, review, publication }, laidOut) {
-  if (draft?.publicationConfirmedAt || publication?.phase === 'public_published') return { at: 7, stuck: '' };
+function articleProgress({ draft, job, review, publication }) {
+  if (draft?.publicationConfirmedAt || publication?.phase === 'public_published') return { at: 6, stuck: '' };
   if (publication && !(job?.stage === 'write' && job.state !== 'complete')) {
-    const at = { waiting_review: 3, awaiting_upload_approval: 4, uploading_draft: 5, draft_uploaded: 6 }[publication.phase] ?? 5;
+    const at = { waiting_review: 2, awaiting_upload_approval: 3, uploading_draft: 4, draft_uploaded: 5 }[publication.phase] ?? 4;
     if (publication.phase === 'upload_outcome_unknown') return { at, stuck: '上传结果待核对' };
     return { at, stuck: ['failed', 'held'].includes(publication.phase) ? (publication.phase === 'held' ? '暂缓上传' : '上传失败') : '' };
   }
-  if (job?.stage === 'write') return { at: laidOut ? 2 : 1, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
-  if (job?.stage === 'review' && job.reason === 'revision_finalization') return { at: 4, stuck: '' };
-  if (job?.stage === 'review' && job.state !== 'complete') return { at: 3, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
-  if (review?.result?.verdict === 'pass' || review?.state === 'passed') return { at: 4, stuck: '' };
-  return { at: laidOut ? 3 : 1, stuck: '' };
+  if (job?.stage === 'write') return { at: 1, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
+  if (job?.stage === 'review' && job.reason === 'revision_finalization') return { at: 3, stuck: '' };
+  if (job?.stage === 'review' && job.state !== 'complete') return { at: 2, stuck: job.state === 'blocked' ? humanize(job.reason ?? '') || '需要处理' : '' };
+  if (review?.result?.verdict === 'pass' || review?.state === 'passed') return { at: 3, stuck: '' };
+  return { at: draft?.state === 'written' ? 3 : 1, stuck: '' };
 }
 
 // The WeChat layout is shown as the reader's phone would, without running anything in it: only text, layout tags,
@@ -2054,7 +2054,7 @@ function renderArticle(draftId) {
   const cancellation = articleCancellation(facts);
   const unavailable = !lifecycle.data;
   const status = unavailable ? (lifecycle.error ? '未能核实稿件状态' : '正在核实稿件状态…') : cancellation;
-  const progress = articleProgress(facts, Boolean(data?.layout));
+  const progress = articleProgress(facts);
   byId('article-pipeline').replaceChildren(...(status ? [node('li', status, 'muted')] : articleSteps.map((step, index) => {
     const item = node('li', undefined, index < progress.at ? 'done' : index === progress.at ? (progress.stuck ? 'current stuck' : 'current') : '');
     item.append(node('i'), node('span', step));
@@ -2104,8 +2104,8 @@ function renderArticle(draftId) {
     (screen.shadowRoot ?? screen.attachShadow({ mode: 'open' })).replaceChildren(data?.layout ? layoutPreview(data.layout, data.images) : document.createTextNode(''));
   }
   const layoutTab = document.querySelector('.article-modes [data-mode="layout"]');
-  layoutTab.disabled = !data?.layout;
-  layoutTab.title = data?.layout ? '' : '还没排版';
+  layoutTab.disabled = !data?.layout && (Boolean(status) || data?.name !== 'final.md' || job?.stage !== 'review' || job?.state !== 'complete');
+  layoutTab.title = data?.layout ? '' : '按当前稿件生成排版预览，不会上传';
   if (!data?.layout) articleMode = 'read';
   for (const tab of document.querySelectorAll('.article-modes [data-mode]')) tab.setAttribute('aria-selected', String(tab.dataset.mode === articleMode));
   textBox.hidden = articleMode !== 'read';
@@ -2177,7 +2177,7 @@ function renderArticleTalk({ title, review, job }, progress, cancellation) {
   }));
   const chips = [];
   if (!cancellation && progress.at < articleSteps.length) {
-    if (progress.at === 4) chips.push('可以，传到草稿箱');
+    if (progress.at === 3) chips.push('可以，传到草稿箱');
     if (review?.result?.report || review?.result?.issues?.length || review?.result?.styleFindings?.length) chips.push('按审稿意见改一版');
     if (job?.state === 'blocked' && job.stage === 'review') chips.push('重新审一遍');
     chips.push('这篇先放着');
@@ -2193,7 +2193,29 @@ function renderArticleTalk({ title, review, job }, progress, cancellation) {
   pollSecretary();
 }
 
-for (const tab of document.querySelectorAll('.article-modes [data-mode]')) tab.onclick = () => { articleMode = tab.dataset.mode; render(); };
+for (const tab of document.querySelectorAll('.article-modes [data-mode]')) tab.onclick = async () => {
+  const draftId = selectRoute().draftId;
+  const cached = articleCache.get(draftId);
+  if (tab.dataset.mode === 'layout' && !cached?.data?.layout) {
+    const session = generation;
+    tab.disabled = true;
+    tab.textContent = '正在排版…';
+    try {
+      const data = await post('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/layout', {});
+      if (session !== generation || selectRoute().draftId !== draftId) return;
+      if (articleCache.get(draftId) !== cached || !data?.layout) return;
+      cached.data = data;
+    } catch (error) {
+      if (session === generation && selectRoute().draftId === draftId) notice(error.message,true);
+      return;
+    } finally {
+      tab.textContent = '公众号排版';
+      if (session === generation && selectRoute().draftId === draftId) render();
+    }
+  }
+  articleMode = tab.dataset.mode;
+  render();
+};
 byId('article-quoted').querySelector('button').onclick = () => { articleQuote = ''; render(); };
 // Selecting a passage offers to talk about exactly that passage.
 byId('article-text').addEventListener('mouseup', () => {
@@ -3217,7 +3239,7 @@ function renderOperations(channel) {
   const draftStates = { written: '已写完', queued: '排队写稿', running: '写稿中', failed: '没写成' };
   const draftOrder = ['needs', 'working', 'parked', 'done'];
   fill('ops-drafts', [...(operations?.drafts ?? [])].sort((a, b) => draftOrder.indexOf(statusTier(a)) - draftOrder.indexOf(statusTier(b))).map(item => {
-    const facts = articleFacts(item.directiveId), progress = articleProgress(facts, item.state === 'written');
+    const facts = articleFacts(item.directiveId), progress = articleProgress(facts);
     const isCancelled = cancelled.has(item.directiveId);
     const card = node('a', undefined, 'draft-tile' + (!isCancelled && progress.stuck ? ' stuck' : ''));
     card.href = '#/article/' + encodeURIComponent(item.directiveId);
@@ -3230,7 +3252,7 @@ function renderOperations(channel) {
     const chip = statusChip(item);
     if (chip) card.append(chip);
     card.append(node('strong', facts.title), bar,
-      node('small', (progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : articleSteps[Math.min(progress.at, 6)] + (progress.at >= 7 ? ' · 已完成' : ''))
+      node('small', (progress.stuck ? '卡在' + articleSteps[progress.at] + '：' + progress.stuck : articleSteps[Math.min(progress.at, articleSteps.length - 1)] + (progress.at >= articleSteps.length ? ' · 已完成' : ''))
         + ' · ' + (draftStates[item.state] ?? item.state) + ' · ' + date(item.finishedAt ?? item.startedAt)));
     return card;
   }), '还没有稿件。');

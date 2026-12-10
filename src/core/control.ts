@@ -567,6 +567,12 @@ export function controlServer(governance: Governance, config: {
         const result = delivery().revise(await body(request));
         return json(response,result ? 200 : 409,result || { ok: false });
       }
+      const draftLayout = /^\/v1\/operations\/drafts\/([^/]+)\/layout$/.exec(url.pathname);
+      if (request.method === 'POST' && draftLayout) {
+        const draftId = id.parse(decodeURIComponent(draftLayout[1]));
+        try { return json(response, 200, await operations().prepareDraftLayout(draftId)); }
+        catch (error) { return json(response, 409, { error: 'draft_layout_unavailable', detail: (error as Error).message }); }
+      }
       if (request.method === 'POST' && url.pathname === '/v1/operations/review') {
         const result = await operations().requestReview(await body(request));
         return json(response,result.status === 'denied' ? 409 : 200,result);
