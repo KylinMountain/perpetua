@@ -3591,6 +3591,37 @@ test('a returned DSH plan without a manuscript tries once, in a fresh session, o
   assert.equal(run.operations.overview().publications.length,0);
 });
 
+test('recovery after restart holds a late original manuscript instead of spending another writer call', async t => {
+  let writers=0;
+  const run=await setup(t,{disk:true,workspaceRegistry:true,writer:{kind:'dsh',bin:'/fixture/dsh'},
+    runWriter:async (agent,_dir,_prompt,_signal,_record,turn)=>{
+      writers++;
+      nativeReceipt(agent,turn,'session-12345678-1234-4321-abcd-1234567890cc');
+      return 'The manuscript is not ready.';
+    }});
+  assert.equal(run.command('ActivateCharter',{purpose:'Verify recovery last-mile guard',reportIntervalMs:60000}).verdict,'allow');
+  assert.equal(run.command('RecordProjectDirective',{kind:'handover',payload:{department:'operations'}}).verdict,'allow');
+  const {draftId}=run.operations.startDraftFromLinks({projectId:'wechat',urls:['https://example.com/source']});
+  const previous=run.operations.draftLifecycle(draftId).draft.directory;
+  assert.equal(await run.operations.writeChosenDrafts(),true);
+  assert.equal(run.operations.draftLifecycle(draftId).job.reason,'writer_recovery_queued');
+  run.storage.close();
+  const db=await Storage.open(run.storagePath); t.after(()=>db.close());
+  const registry=new WorkspaceRegistry(db.db,'owner',{dataDirectory:join(run.root,'data'),now:run.config.now});
+  const restored=new Operations(db.db,new Governance(db,{now:run.config.now}),'owner',{...run.config,workspaces:registry});
+  await writeFile(join(previous,'final.md'),'# Late material');
+  await writeFile(join(previous,'final.wx.html'),'<h1>Late material</h1>');
+  run.clock.value+=16_000;
+  assert.equal(await restored.writeChosenDrafts(),true);
+  assert.equal(await restored.writeChosenDrafts(),false);
+  assert.equal(writers,1);
+  const lifecycle=restored.draftLifecycle(draftId);
+  assert.equal(lifecycle.job.reason,'writer_ended_without_verified_package');
+  assert.equal(lifecycle.draft.directory,previous,'the visible ticket points to the copy that appeared');
+  assert.equal(lifecycle.review,null);
+  assert.equal(lifecycle.publication,null);
+});
+
 test('a changed account on the same host invalidates the captured approval and first upload sends the explicitly approved account', async t => {
   const second = 'wx0000000000000002', incoming = [];
   const run = await setup(t, {runWriter:async (_agent,dir)=>{

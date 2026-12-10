@@ -1018,12 +1018,35 @@ export class Operations {
     const inserted = this.db.prepare(`UPDATE operations_draft_jobs
       SET no_delivery_recovery_operation=?,state='pending',reason='writer_recovery_queued',retry_at=?,updated_at=?
       WHERE owner_id=? AND draft_id=? AND stage='write' AND revision=0 AND no_delivery_recovery_operation IS NULL`)
-      .run(operation,now+writerRecoveryDelay,now,this.ownerId,job.draft_id);
+      .run(JSON.stringify({operation, originalDirectory:job.originalDirectory??job.directory}),now+writerRecoveryDelay,now,this.ownerId,job.draft_id);
     if (!inserted.changes) return false;
     this.db.prepare("UPDATE operations_drafts SET state='failed',directory=?,started_at=?,finished_at=NULL,detail='pending' WHERE owner_id=? AND directive_id=?")
       .run(path,now,this.ownerId,job.draft_id);
     this.supersedeDraftReports(job.draft_id);
     return true;
+  }
+
+  private recoveryIntent(job: DraftJob): {operation:string;originalDirectory?:string} | undefined {
+    const saved=job.no_delivery_recovery_operation;
+    if (!saved) return;
+    // The earliest build wrote a bare operation ID. It still gets a fresh session.
+    if (saved.startsWith('operations-writer:')) return {operation:saved};
+    const value=z.object({operation:z.string(),originalDirectory:z.string().min(1)}).safeParse(jsonObject(saved));
+    return value.success ? value.data : undefined;
+  }
+
+  private holdRecoveryIfManuscriptAppeared(job: DraftJob, originalDirectory?: string) {
+    if (!originalDirectory) return false;
+    try { lstatSync(join(this.projectPath(job.project_id,originalDirectory),'final.md')); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code==='ENOENT') return false; else throw error; }
+    return this.governance.departmentTransaction(() => {
+      const current=this.job(job.draft_id);
+      if (!current || current.stage!=='write' || !['pending','waiting'].includes(current.state)
+        || current.directory!==job.directory || !this.draftEligible(current)) return false;
+      this.db.prepare("UPDATE operations_drafts SET state='failed',directory=?,finished_at=?,detail='writer_ended_without_verified_package' WHERE owner_id=? AND directive_id=?")
+        .run(originalDirectory,this.now(),this.ownerId,job.draft_id);
+      return this.block(current,'原写稿目录找到正文，已停止自动重写。保留原稿，核对完整后再送审。','writer_ended_without_verified_package');
+    });
   }
 
   private reconcileWriterExit(draftId: string, session: SessionRecord, use: SessionUse,
@@ -2752,7 +2775,9 @@ export class Operations {
         const root = this.config.workspaces?.projectFolder(job.project_id)?.path;
         // A writer turn already started keeps its own folder, so its saved receipt can be replayed.
         const earlier = this.config.workspaces?.sessionForOperation(operationId);
-        const freshRecovery = job.no_delivery_recovery_operation === operationId;
+        const recovery = this.recoveryIntent(job);
+        const freshRecovery = recovery?.operation === operationId;
+        if (freshRecovery && this.holdRecoveryIfManuscriptAppeared(job,recovery.originalDirectory)) return true;
         const cwd = earlier?.uses.some(use => use.operationId === operationId) ? this.projectPath(job.project_id, earlier.cwd)
           : root && job.directory.startsWith(root.replace(/\/+$/, '') + '/') ? root : job.directory;
         const place = cwd === job.directory ? '' : '本篇的工作目录是 ' + relative(cwd, job.directory) + '/（绝对路径 ' + job.directory
@@ -2767,6 +2792,8 @@ export class Operations {
             : [...topic.urls.map(ref => ({ kind: 'external_reference', ref })),
               ...researchSources.map(source => ({ kind: 'committed_research_report', ref:source.ticketKey, reportId:source.reportId, digest:source.digest }))],
           prepareLaunch: async () => {
+            if (freshRecovery && this.holdRecoveryIfManuscriptAppeared(job!,recovery.originalDirectory))
+              throw new ContentSessionBlocked('writer_recovery_material_found');
             if (!this.researchFilesMatch(job!.draft_id,job!.directory)) throw new Error('research_snapshot_changed');
             launchBaseline=this.folderSignature(job!.directory);
           },
@@ -2827,6 +2854,7 @@ export class Operations {
           this.finishWrite(job!, title);
         });
       } catch (error) {
+        if (error instanceof ContentSessionBlocked && error.reason==='writer_recovery_material_found') return true;
         try { if (started) await preserveDraftFiles(this.config.workspaces, { operationId, projectId: job.project_id, employeeId: editor.id, taskRef }, job.directory, relativePath); }
         catch { /* Keep the live directory when its material snapshot cannot be saved. */ }
         if (!this.draftCurrent(job)) return this.suspend(job);

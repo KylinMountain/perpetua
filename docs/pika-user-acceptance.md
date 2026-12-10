@@ -23,3 +23,5 @@ Treat each case as Passed, Failed, or Blocked, with one concrete observation. Ke
 ### A writer returns a plan instead of an article
 
 Keep the same draft ticket. If the exact first-version DSH turn stopped and no manuscript exists, persist one delayed recovery in a fresh DSH turn and a separate directory. Keep the previous files. Unknown execution, image rejection, an existing partial manuscript, cancellation, changed authorization and a second no-delivery never trigger this recovery. Verify the intent survives restart; only the result accepted by review can enter approval, and only a confirmed upload must be reported as in the WeChat draft box.
+
+If a manuscript appears in the original directory after the recovery was queued (including across restart), stop before a new writer call, return the original files to the ticket, and require normal validation before accepting them.
