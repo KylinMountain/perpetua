@@ -147,3 +147,16 @@ test('a reviewer whose provider drops long messages gets the article inline and 
   assert.match(prompt,/来源快照没有随本消息附上/);
   assert.doesNotMatch(prompt,/已冻结的第一手来源/);
 });
+
+test('a plain Markdown report is taken as written; a reply cut off in tool-call markup is not', async () => {
+  const { parseReviewReceipt } = await import('../dist/business/editorial/content-review.js');
+  const article = '# 下载要实名？\n\n十二月九日两位众议员提出了一项法案要求开源平台登记每一个上传或下载外国模型的人。\n\n新闻稿里一个罚款数字都没有而报道里的用户违规也没有定义。\n\n法案要登记的是第一跳也就是平台上的账户权重落到本地以后就不再经过那个账户。';
+  const frozen = { packageDigest: 'f'.repeat(64) };
+  const report = '# 审稿报告\n\n## 必须改\n\n1. “十二月九日两位众议员提出了一项法案要求开源平台登记”这句要补出处。\n2. “新闻稿里一个罚款数字都没有而报道里的用户违规也没有定义”拆成两句。\n3. “法案要登记的是第一跳也就是平台上的账户”提前。\n\n' + '整体主线成立，篇幅偏长，建议压缩中段。'.repeat(12);
+  const adopted = parseReviewReceipt(report, frozen, 'review-x', article);
+  assert.equal(adopted.status, 'completed');
+  assert.equal(adopted.result.report, report, 'the requested format carries no label');
+  const cutOff = report + '\n"].join("\\n");\nvoid report;\n<​/｜DSML｜ parameter>\n<​/｜DSML｜ invoke>';
+  assert.equal(parseReviewReceipt(cutOff, frozen, 'review-x', article), undefined);
+  assert.equal(parseReviewReceipt('无法完成：来源文件打不开。' + report, frozen, 'review-x', article), undefined);
+});
