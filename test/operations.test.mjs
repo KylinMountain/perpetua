@@ -1210,7 +1210,7 @@ test('a written draft whose layout references a missing image stays written and 
   const report = broken.kernel.departmentReports('owner', 0).at(-1);
   assert.equal(report.kind, 'decision');
   assert.deepEqual(report.decision.options.map(option => option.id), ['review', 'hold']);
-  assert.match(report.summary, /写好了.*引用图片.*推草稿箱/);
+  assert.match(report.summary, /写好了.*还不能推草稿箱：稿件引用的图片不存在/);
   assert.equal(broken.storage.db.prepare('SELECT count(*) AS n FROM draft_approvals').get().n, 0);
   assert.equal(broken.operations.overview().drafts[0].state, 'written');
 });

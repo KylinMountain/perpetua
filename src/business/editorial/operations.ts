@@ -3548,8 +3548,11 @@ export class Operations {
     const fullSignature = writerHandoff && layout ? this.folderSignature(job.directory) : undefined;
     const sourcesReady = !writerHandoff || ((frozen.topic.ownerBrief || frozen.sources.some(source => source.hasText))
       && this.reviewResearchMatches(job.draft_id,frozen) && this.researchFilesMatch(job.draft_id,job.directory));
-    let uploadDigest = layout && sourcesReady ? await draftDigest(job.directory, frozen.title).catch(() => null) : null;
-    if (uploadDigest && (await verifyFrozenContent(frozen)).length) uploadDigest = null;
+    // Say exactly what blocks the upload, so the Owner and the secretary act on the real cause.
+    let uploadBlocker: string | undefined = !sourcesReady ? '来源快照和送审时不一致' : undefined;
+    let uploadDigest = layout && sourcesReady ? await draftDigest(job.directory, frozen.title)
+      .catch(error => { uploadBlocker = String((error as Error).message ?? error).slice(0, 200); return null; }) : null;
+    if (uploadDigest && (await verifyFrozenContent(frozen)).length) { uploadDigest = null; uploadBlocker = '来源文件在送审后被改动'; }
     const current = this.job(job.draft_id);
     if (!current || !this.draftEligible(current) || current.revision !== job.revision || current.directory !== job.directory) return false;
     if (this.uploadNeedsReconciliation(job.draft_id)) return this.block(job, '须先核对公众号草稿箱的上次上传结果。');
@@ -3572,7 +3575,7 @@ export class Operations {
       const question = uploadDigest
         ? (writerHandoff ? '先看稿。你可以安排独立审稿、告诉我怎么改，或确认推到草稿箱。' : revised ? '要推到公众号草稿箱，还是再改一版？' : '要按审稿意见改一版，还是直接推到公众号草稿箱？')
         : (layoutMissing && sourcesReady ? '可以先看 Markdown，也可以准备排版；这一步不会上传。'
-          : '来源、排版或引用图片还不满足推草稿箱的条件，可以先看稿。');
+          : (uploadBlocker ? '还不能推草稿箱：' + uploadBlocker + '。可以先看稿，或让写稿员改一版。' : '来源、排版或引用图片还不满足推草稿箱的条件，可以先看稿。'));
       const options = [
         ...(layoutMissing && sourcesReady ? [{ id: 'prepare_layout', label: '准备公众号排版', cost: '本地转换，不用模型',
           consequence: '只生成排版，生成后再由你确认是否推到草稿箱。' }] : []),
