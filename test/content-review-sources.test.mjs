@@ -136,3 +136,14 @@ test('an unformatted report is adopted only when it reads this article; other an
   assert.equal(parseReviewReceipt('How can I help you today?', frozen, 'review-x', article), undefined);
   assert.equal(parseReviewReceipt(ownShape, frozen, 'review-x'), undefined, 'without the article the strict receipt rule applies');
 });
+
+test('a reviewer whose provider drops long messages gets the article inline and sources as read-only files',async t=>{
+  const fx=await review(t,{'primary.txt':'已冻结的第一手来源。'},'先记住一句话。');
+  const prompt=await contentReviewPrompt(fx.frozen,'files-review',undefined,true,'wechat-editorial-review',{inlineSources:false});
+  const sent=materials(prompt);
+  assert.equal(sent.markdown.text,'先记住一句话。');
+  assert.ok(sent.sources.length>=1);
+  assert.ok(sent.sources.every(source=>source.text===undefined && source.file.startsWith(fx.frozen.access.root)));
+  assert.match(prompt,/来源快照没有随本消息附上/);
+  assert.doesNotMatch(prompt,/已冻结的第一手来源/);
+});

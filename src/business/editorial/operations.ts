@@ -3346,7 +3346,8 @@ export class Operations {
       preserveContentMaterial(this.config.workspaces, scope, relativePath + '/frozen-package.json', frozen, 'frozen-package',
         { sourceDigest: frozen.packageDigest, storage:'registry' });
       const prompt = nativeCall ? await contentReviewPrompt(frozen, reviewId, { reviewer: { id:reviewerSnapshot.id,name:reviewerSnapshot.name },
-        authorEmployeeId: assignment.author_employee_id }, true, this.config.skillFor?.('operations.reviewer')) : '';
+        authorEmployeeId: assignment.author_employee_id }, true, this.config.skillFor?.('operations.reviewer'),
+        { inlineSources: reviewer.kind !== 'dsh' }) : '';
       const priorSession = this.config.workspaces?.sessionForOperation(operationId);
       const priorUse = priorSession?.uses.find(use => use.operationId === operationId);
       const retainedDsh = priorSession?.backend === 'dsh' && priorUse?.state === 'finished' && priorUse.receipt?.outcome === 'completed';
