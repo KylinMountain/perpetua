@@ -85,7 +85,7 @@ async function setup(t, options = {}) {
     workspaces: options.workspaceRegistry ? new WorkspaceRegistry(storage.db, 'owner', { dataDirectory: join(root, 'data'), now }) : undefined,
     runAgent: options.runAgent ?? (async (_agent, prompt) => { prompts.push(prompt); return topics(promptRefs(prompt)); }),
     runPublish: options.runPublish && (async (...args) => ({ accountId: fixturePublishAccount, ...await options.runPublish(...args) })),
-    dshTurnRunning: options.dshTurnRunning, dshStop: options.dshStop, observeDshTurn: options.observeDshTurn,
+    dshTurnRunning: options.dshTurnRunning, dshStop: options.dshStop, dshStopTurn: options.dshStopTurn, observeDshTurn: options.observeDshTurn,
     runReviewer: options.runReviewer ?? (async (_agent, prompt) => { reviews.push(reviewPackage(prompt)); return reviewResult(reviewPackage(prompt)); }),
     runWriter: async (writer, directory, prompt, signal, record, turn) => {
       if (options.sources !== false) {
@@ -3209,6 +3209,31 @@ test('a DSH writer turn still running past any writer turn is stopped by the dep
   assert.deepEqual(await operations.draftTurnsStopped(draft.directiveId), { stopped: true });
   assert.equal(operations.retryDraft(draft.directiveId, true), true);
   assert.notEqual(config.workspaces.sessions({ taskRef: 'draft:' + draft.directiveId })[0].state, 'unknown');
+});
+
+test('an unattended checkpointed DSH writer past its deadline is stopped only through its exact turn', async t => {
+  const stops = [], checkpoint = { afterSeq: 41, promptDigest: 'e'.repeat(64) };
+  const { operations, command, choose, clock } = await setup(t, { workspaceRegistry: true,
+    writer: { kind: 'dsh', bin: '/fixture/dsh' },
+    observeDshTurn: async () => undefined,
+    dshStop: async () => { throw new Error('a session-wide stop must not be used for a checkpointed turn'); },
+    dshStopTurn: async (id, exact) => { stops.push([id, exact]); return true; },
+    runWriter: async (agent, _directory, _prompt, _signal, _record, turn) => {
+      nativeReceipt(agent, turn, 'wandering-dsh-writer');
+      turn.onDshTurn?.(checkpoint);
+      return undefined;
+    },
+  });
+  assert.equal(command('ActivateCharter', { purpose: 'Bounded writing with a wandering DSH turn', reportIntervalMs: 60000 }).verdict, 'allow');
+  operations.pushSignals({ signals: [signal('wander-1', '2026-11-25T01:00:00Z'), signal('wander-2', '2026-11-25T02:00:00Z')] });
+  const round = await operations.topicRound('wechat'); assert.equal(round.status, 'recorded');
+  choose(round.report.reportId, 'topic-1'); await operations.writeChosenDrafts();
+  const draft = operations.overview().drafts[0];
+  assert.equal((await operations.draftTurnsStopped(draft.directiveId)).checkingDsh, true);
+  assert.deepEqual(stops, [], 'an unproven turn inside its deadline is only checked');
+  clock.value += 91 * 60_000;
+  assert.match((await operations.draftTurnsStopped(draft.directiveId)).why, /已经让它停下/);
+  assert.deepEqual(stops, [['wandering-dsh-writer', checkpoint]]);
 });
 
 for (const retry of ['automatic', 'manual']) {

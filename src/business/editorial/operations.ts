@@ -31,7 +31,7 @@ import type { SessionRecord, SessionUse, WorkspaceRegistry } from '../../core/wo
 import { confirmedNativeActivitySql } from '../../core/execution-protocol.js';
 import { ContentSessionBlocked, contentDigest, contentExecutionDirectory, contentSegment, needsNativeCall, preserveContentMaterial, preserveDraftFiles, preservedAgentCall } from '../../core/content-session.js';
 import { draftIssueStatus, ownerHoldDetail } from '../../core/issue-status.js';
-import { DshImageInputRejected, DshRateLimited, type DshTerminalFailure, dshSessionRunning, stopDshSession } from '../../core/dsh-desktop.js';
+import { DshImageInputRejected, DshRateLimited, type DshTerminalFailure, type DshTurnCheckpoint, dshSessionRunning, stopDshSession, stopDshTurn } from '../../core/dsh-desktop.js';
 import { readDshJournalTurn } from '../../core/dsh-journal-receipt.js';
 import { resolveLabEditorialReport, type LabEditorialReport } from '../../core/lab-report-handoff.js';
 import { executionAttempt, revokeExecution } from '../../core/execution-protocol.js';
@@ -115,6 +115,7 @@ export type OperationsConfig = { checkQuota?: CheckQuota; topicAgent?: TopicAgen
   /** Asks DSH whether a session still works on a turn; undefined when it cannot tell. Injected in tests. */
   dshTurnRunning?: (nativeSessionId: string) => Promise<boolean | undefined>;
   dshStop?: (nativeSessionId: string) => Promise<boolean>;
+  dshStopTurn?: (nativeSessionId: string, checkpoint: DshTurnCheckpoint) => Promise<boolean>;
   observeDshTurn?: (id: string, checkpoint: Parameters<typeof readDshJournalTurn>[1]) => ReturnType<typeof readDshJournalTurn>;
   agentFor?: (step: Step, preferred?: WriterAgent['kind']) => { kind: string; bin: string } | undefined; now?: () => number;
   /** The skill the Owner pinned for a step in settings; undefined lets the agent pick from its own list. */
@@ -983,14 +984,27 @@ export class Operations {
             : observations.every(({ result }) => result?.state === 'completed') ? false : undefined)
           : await (this.config.dshTurnRunning ?? dshSessionRunning)(session.nativeSessionId).catch(() => undefined);
         if (running === false) continue;
+        // Past its deadline, an unattended turn would hold the whole project forever. Stop it, but only
+        // when DSH proves the active turn is this exact checkpointed one (never a later Owner turn).
+        const stopExact = async () => {
+          for (const use of checkpointed) {
+            if (await (this.config.dshStopTurn ?? stopDshTurn)(session.nativeSessionId!, use.dshCheckpoint!).catch(() => false)) return true;
+          }
+          return false;
+        };
         if (running === undefined) {
+          if (left <= 0 && checkpointed.length && await stopExact()) {
+            runningWhy = '上一轮在 DSH 里跑过了时限，已经让它停下；确认空闲后再接着走。';
+            continue;
+          }
           checkingDsh = true;
           continue;
         }
         if (left > 0) {
           runningWhy ??= '上一轮还在 DSH 里跑，跑完运营部会接着走。';
         } else {
-          const requested = await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
+          const requested = checkpointed.length ? await stopExact()
+            : await (this.config.dshStop ?? stopDshSession)(session.nativeSessionId).catch(() => false);
           runningWhy = requested
             ? '上一轮在 DSH 里跑过了时限，已经让它停下；确认空闲后再接着走。'
             : '上一轮在 DSH 里跑过了时限，但没能发出停止请求；确认空闲前不会重试。';
@@ -2950,7 +2964,7 @@ export class Operations {
         });
         // He asked for this article himself: his own words about what he wants are part of the brief.
         if (brief?.note && brief.note !== brief.angle) prompt += '\n老板的原话：' + brief.note;
-        if (writer.kind === 'dsh') {
+        if (writer.kind === 'dsh' && !this.config.runWriter) {
           prepareWriterStaging(job.directory);
           prompt += '\n\n' + writerStagingNote(job.directory);
         }

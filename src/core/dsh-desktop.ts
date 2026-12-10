@@ -107,6 +107,8 @@ export type DshDesktop = {
   rename?(target: { workspaceId: string } | { sessionId: string }, title: string): Promise<void>;
   // The session's latest assistant reply, when it has one that can be shown.
   lastReply?(sessionId: string): Promise<string | undefined>;
+  // Stop the active turn only when it is provably the exact checkpointed turn; queued input stays queued.
+  cancelTurn?(sessionId: string, checkpoint: DshTurnCheckpoint): Promise<boolean>;
 };
 
 // Every LISTEN socket whose owning process command mentions DeepSeek; the desktop app's API port is among them.
@@ -355,6 +357,21 @@ export async function connectDshDesktop(
       const reply = finalReply(wait.output.records);
       return typeof reply === 'object' ? reply.text : undefined;
     },
+    async cancelTurn(sessionId, checkpoint) {
+      // session/cancel is session-wide, so first prove the active turn is ours: the session is running,
+      // and the exact contiguous frames or the verified journal show our checkpointed turn still open.
+      const state = await call('session/state', { sessionId }) as { running?: boolean };
+      if (state.running !== true) return false;
+      const wait = await call('session/wait', { sessionId, timeoutMs: 1000, afterSeq: checkpoint.afterSeq }) as WaitValue;
+      const records = Array.isArray(wait.output?.records) ? wait.output.records : [];
+      if (replyForTurn(records, checkpoint)) return false;
+      const exact = framesForTurn(records, checkpoint);
+      const saved = exact && !exact.terminal ? undefined : await (await import('./dsh-journal-receipt.js'))
+        .readDshJournalTurn(sessionId, checkpoint, home, openJournalWindow(wait, checkpoint));
+      if (!(exact && !exact.terminal) && saved?.state !== 'running') return false;
+      await call('session/cancel', { sessionId });
+      return true;
+    },
     async running(sessionId) {
       // `active` only means the app has the session loaded (any session opened since it started); it is not a turn.
       const state = await call('session/state', { sessionId }) as { running?: boolean; queue?: unknown[] | null };
@@ -507,6 +524,11 @@ export function dshSessionLastReply(sessionId: string, timeoutMs = 5_000): Promi
  * stop through this interface. Callers retain their resource fence and reconcile. */
 export async function stopDshSession(_sessionId: string, _timeoutMs = 5_000): Promise<boolean> {
   return false;
+}
+
+/** Ask DSH to stop one overrunning turn. Refuses unless that exact checkpointed turn is the active one. */
+export async function stopDshTurn(sessionId: string, checkpoint: DshTurnCheckpoint, timeoutMs = 10_000): Promise<boolean> {
+  return (await askDesktop(desktop => desktop.cancelTurn?.(sessionId, checkpoint), timeoutMs)) === true;
 }
 
 /** Inspect one engineering turn without sending or repeating a prompt. */
