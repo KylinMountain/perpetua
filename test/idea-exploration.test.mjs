@@ -97,6 +97,72 @@ test('capture preserves the original utterance and source, deduplicates delivery
   assert.equal(state.storage.db.prepare('SELECT count(*) AS n FROM idea_explorations').get().n, 0);
 });
 
+test('closing an expired exploration archives it without manufacturing a result or another attempt', async t => {
+  const {lab,g,state,start,reopen}=await fixture(t);
+  const receipt=start('expired-close'); assert.equal(receipt.status,'accepted');
+  const active=lab.detail('owner','expired-close');
+  const close={decisionId:'archive-expired',ideaId:active.id,expectedVersion:active.version,action:'close',reason:'No more work needed'};
+  assert.equal(lab.decide('owner',close).reason,'idea_not_closable');
+  state.at += 120_000;
+  await lab.tick();
+  const expired=lab.detail('owner',active.id), run=expired.explorations[0], db=state.storage.db;
+  assert.equal(expired.phase,'stopped'); assert.equal(run.stop_reason,'deadline');
+  assert.ok(db.prepare('SELECT 1 FROM open_commitments WHERE id=?').get(run.commitment_id));
+  assert.deepEqual(expired.reports,[]);
+  const requested={...close,expectedVersion:expired.version};
+  const result=lab.decide('owner',requested);
+  assert.equal(result.status,'decided');
+  assert.deepEqual(lab.decide('owner',requested),result,'one decision even when the answer was lost');
+  assert.equal(lab.decide('owner',{...requested,decisionId:'old-view-again'}).reason,'idea_version_conflict');
+  assert.equal(db.prepare('SELECT 1 FROM open_commitments WHERE id=?').get(run.commitment_id),undefined);
+  assert.equal(g.departmentReports('owner',0).filter(item=>item.causationId===run.id && item.state!=='superseded').length,0);
+  const restored=(await reopen()).lab.detail('owner',active.id);
+  assert.equal(restored.phase,'closed');
+  assert.equal(restored.status,'done'); assert.equal(restored.statusNote,'已结题');
+  assert.equal(restored.explorations[0].stop_reason,'deadline');
+  assert.deepEqual(restored.reports,[]);
+  assert.equal(restored.explorations[0].attempts.length,run.attempts.length);
+  assert.equal(state.calls.length,0);
+});
+
+test('closing an expired exploration keeps its unknown execution and reservation fenced', async t => {
+  const {lab,state,start}=await fixture(t,{workspaceRegistry:true,forceKind:'dsh',
+    agent:async (agent,_prompt,_signal,_record,turn)=>{
+      researchNativeReceipt(agent,turn,'session-aaaa9999-2222-4333-8444-555566667778');
+      turn.onDshTurn({afterSeq:3,promptDigest:digest('unknown close')});
+      return undefined;
+    }});
+  assert.equal(start('unknown-close').status,'accepted');
+  await lab.tick();
+  state.at+=120_000; await lab.tick();
+  const before=lab.detail('owner','unknown-close'), attempt=before.explorations[0].attempts[0];
+  const reservation=()=>state.storage.db.prepare('SELECT state,used FROM reservations WHERE dispatch_id=?').get(attempt.dispatch_id);
+  assert.equal(attempt.state,'unknown');
+  const held=reservation(); assert.ok(['held','pending_reconciliation'].includes(held.state));
+  assert.equal(lab.decide('owner',{decisionId:'archive-unknown',ideaId:before.id,expectedVersion:before.version,action:'close',reason:'No further research'}).status,'decided');
+  const closed=lab.detail('owner',before.id);
+  assert.equal(closed.phase,'closed'); assert.equal(closed.explorations[0].attempts[0].state,'unknown');
+  assert.deepEqual(reservation(),held);
+  assert.deepEqual(closed.reports,[]);
+});
+
+test('closing with a conclusion keeps the exact report in history and cannot skip its version check', async t => {
+  const {lab,start,state}=await fixture(t);
+  assert.equal(start('concluded-close').status,'accepted');
+  await lab.tick();
+  const before=lab.detail('owner','concluded-close');
+  assert.equal(before.phase,'conclusion'); assert.ok(before.latestReportDigest);
+  const close={decisionId:'archive-concluded',ideaId:before.id,expectedVersion:before.version,action:'close',reason:'Keep this conclusion'};
+  assert.equal(lab.decide('owner',close).reason,'idea_report_version_conflict');
+  assert.equal(lab.decide('owner',{...close,reportDigest:'0'.repeat(64)}).reason,'idea_report_version_conflict');
+  assert.equal(lab.decide('owner',{...close,reportDigest:before.latestReportDigest}).status,'decided');
+  const after=lab.detail('owner',before.id);
+  assert.equal(after.phase,'closed'); assert.equal(after.latestReportId,before.latestReportId);
+  assert.deepEqual(after.reports,before.reports);
+  assert.equal(after.convertedProjectId,null);
+  assert.equal(state.calls.length,1);
+});
+
 test('research uses named employees and core reservations; its conclusion goes straight to In Review and converts once', async t => {
   const { lab, g, state, start, team, reopen } = await fixture(t);
   const receipt = start('export'); assert.equal(receipt.status, 'accepted');
