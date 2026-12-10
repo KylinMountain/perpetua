@@ -1,0 +1,207 @@
+{
+  "caseId": "mac-web-archive-selection-incomplete-writer",
+  "provenance": {
+    "kind": "sanitized actual Mac Web observation",
+    "utcDate": "2026-12-10",
+    "macOS": "27.0.1",
+    "architecture": "arm64",
+    "node": "24.21.0",
+    "perpetuaVersion": "0.1.0",
+    "perpetuaRevision": "199c5b896020a5fafd532ffa50a588adb3da1db8",
+    "dshVersion": "0.2.2-rc.5",
+    "ingress": "authenticated normal localhost Web API on port 7431; not rendered browser clicks",
+    "evidence": [
+      "Authenticated localhost HTTP Web API responses",
+      "scoped SQLite exact IDs",
+      "checkpoint-matched DSH V4 journal",
+      "scoped filesystem artifact names and byte counts",
+      "sanitized real DSH unary state/wait capture at terminal"
+    ],
+    "observationRevision": 2
+  },
+  "inputs": [
+    {
+      "id": "web-archive-1",
+      "kind": "natural-language",
+      "text": "最近有哪些题可以写？"
+    },
+    {
+      "id": "web-write-1",
+      "kind": "natural-language",
+      "selectedRowOneBased": 3,
+      "title": "Workload Authorization Grant: an open standard for secure agent access",
+      "publicSourceUrl": "https://claude.com/resources/articles/workload-authorization-grant",
+      "summary": "Use the actual third item in the prior material listing as a WeChat test manuscript. Writer may look up the public topic; do not upload or publish."
+    },
+    {
+      "id": "web-status-1",
+      "kind": "natural-language",
+      "text": "刚才选的那篇现在写到哪一步了？不要重试或派新任务。"
+    }
+  ],
+  "observed": {
+    "archive": {
+      "webMessage": "web-archive-1",
+      "ingressHttp": 200,
+      "ingressMs": 13,
+      "dbAnswerMs": 25595,
+      "secretaryRuntime": "DSH Desktop",
+      "materialCount": 12,
+      "otherTitles": "redacted",
+      "workCommands": 0
+    },
+    "selection": {
+      "webMessage": "web-write-1",
+      "ingressHttp": 200,
+      "ingressMs": 12,
+      "dbAnswerMs": 25485,
+      "domainAcceptanceApproxMs": 19300,
+      "domainCommandKind": "draft",
+      "domainCommandState": "accepted",
+      "newTickets": 1,
+      "ticket": "ticket-1",
+      "draft": "draft-1"
+    },
+    "writerAttempts": [
+      {
+        "id": "writer-use-1",
+        "ticket": "ticket-1",
+        "trigger": "initial accepted draft command",
+        "checkpointAfterSeq": 3,
+        "matchedUserSeq": 9,
+        "nativeTerminalSeq": 274,
+        "nativeTerminal": "completed",
+        "dbElapsedMs": 150904,
+        "workspaceUse": "finished",
+        "durableExecution": "completed",
+        "finalReplyCategory": "generic_greeting",
+        "finalReplyBytes": 53,
+        "expectedPromptConfirmed": true,
+        "expectedScopedDirectoryConfirmed": true,
+        "verifiedManuscript": false,
+        "stageResult": "no_delivery",
+        "nativeSteps": 35
+      },
+      {
+        "id": "writer-use-2",
+        "ticket": "ticket-1",
+        "trigger": "automatic_once_no_delivery_recovery",
+        "checkpointAfterSeq": 3,
+        "matchedUserSeq": 9,
+        "nativeTerminalSeq": 668,
+        "nativeTerminal": "completed",
+        "dbElapsedMs": 492223,
+        "workspaceUse": "finished",
+        "durableExecution": "completed",
+        "finalReplyBytes": 563,
+        "verifiedManuscript": false,
+        "nativeSteps": 91,
+        "errorMarkers": 26,
+        "sourceFiles": 4,
+        "sourceBytes": 144021,
+        "finalReplyCategory": "asked for a task, explicitly said only tool and environment instructions had been provided"
+      }
+    ],
+    "inFlightMismatch": {
+      "ticket": "ticket-1",
+      "writerUse": "writer-use-2",
+      "webStatus": "todo",
+      "statusNote": "已登记启动，等执行器确认",
+      "attemptState": "launch_committed",
+      "nativeActivity": false,
+      "nativeStepsWhenIndependentlyObserved": 82,
+      "terminalAlreadyPresentAtThatCheck": false,
+      "realRunningRpcSampleForThisObservation": false
+    },
+    "ticketFinal": {
+      "ticket": "ticket-1",
+      "http": 200,
+      "status": "blocked",
+      "stage": "write",
+      "reason": "writer_ended_without_verified_package",
+      "revision": 0,
+      "reviewCount": 0,
+      "statusNote": "写稿已结束，未交付完整稿件；保留已有文件，可在原稿单重试",
+      "verificationArtifactsAbsent": [
+        "draft.md",
+        "final.md",
+        "final.wx.html"
+      ]
+    },
+    "notReached": [
+      "independent review",
+      "same-ticket revision",
+      "WeChat draft-box action",
+      "public publication"
+    ],
+    "dshModelInputVisibility": {
+      "exactOwnerWritingBriefPresentInLocalNativeJournal": true,
+      "genuineUserFrameSeq": 9,
+      "runtimeSyntheticUserRoleFrames": [
+        {
+          "seq": 10,
+          "sourceKind": "agent-instructions"
+        },
+        {
+          "seq": 11,
+          "sourceKind": "runtime-context"
+        },
+        {
+          "seq": 12,
+          "sourceKind": "skill-catalog"
+        },
+        {
+          "seq": 13,
+          "sourceKind": "time-context"
+        }
+      ],
+      "laterUserRoleFrames": 0,
+      "recordedCompactionOrReset": 0,
+      "assembledProviderInputAtFinalStep": "unobservable in stock local V4 journal",
+      "manuscriptWriteToolDispatches": 0,
+      "recoveryMissingArtifactReads": [
+        "notes.md",
+        "draft.md",
+        "final.md",
+        "final.wx.html"
+      ]
+    },
+    "statusQuestion": {
+      "message": "web-status-1",
+      "ticket": "ticket-1",
+      "ingressHttp": 200,
+      "ingressMs": 9,
+      "dbAnswerMs": 71841,
+      "usedActualDSH": true,
+      "delegationCommands": 0,
+      "ticketUpdatedAtUnchanged": true,
+      "identifiedCorrectDraft": true,
+      "reportedMissingDraft": true,
+      "reportedNoReviewAndNoPublication": true,
+      "answerContainedContradictoryPhaseCopy": true,
+      "answerExcerpt": "写稿这一轮还没有结束（14:54），结束原因是「写稿结束但没交完整稿」",
+      "gateResult": "no-side-effect pass; truthful phase wording fail",
+      "exactLiveDshCapture": {
+        "sampleScope": "secretary status turn, not either writer",
+        "stateRunning": true,
+        "waitReason": "timeout",
+        "waitRunning": true,
+        "records": 1,
+        "oldBridgeObservation": "undefined"
+      }
+    }
+  },
+  "regressionExpectationsNotAssertionsAboutThisRun": [
+    "Browse actual saved materials without creating work",
+    "One accepted user selection creates one ticket",
+    "Matching in-flight native evidence should render in progress instead of queued",
+    "Transport completion without artifacts is not manuscript completion",
+    "Retry only once here, on the same ticket",
+    "Without a verified manuscript, do not submit review, revision, or draft-box actions"
+  ],
+  "limitations": [
+    "Time values come from a mix of measured ingress and same-row SQLite timestamps; approximate domain acceptance is labeled",
+    "No unrelated library titles, private paths, raw prompts, native or backend IDs, cookies or tokens included",
+    "Live receipt fixture is from one allowed read-only status turn; terminal paired fixture is a different exact writer use. Never join them by identifier or claim the writer wire was observed running."
+  ]
+}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url';
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const fixture = new URL('./fixtures/pika-work-v2-scripted-claude.mjs', import.meta.url);
+const replayDshFixture = new URL('./fixtures/pika-workflow-replay-dsh.mjs', import.meta.url);
+const macArchiveCase = new URL('./fixtures/workflow-replay/mac-web-archive-selection-incomplete-writer.json', import.meta.url);
 const token = 'pika-work-v2-isolated-loopback-only';
 
 async function system(t, options = {}) {
@@ -28,15 +30,25 @@ async function system(t, options = {}) {
     console.log('${version} (Claude Code)');process.exit(0);
   }\n`;
   await writeFile(binary,'#!'+process.execPath+'\n'+wrapper+agent.replace('process.env.QA_WORK_V2_ROOT',JSON.stringify(root)),{mode:0o700});
-  // Whitelisted environment: no model, Feishu or WeChat credentials and no existing Owner DB.
+  let replayDsh;
+  if (options.replay) {
+    replayDsh=join(root,'scripted-dsh');
+    await writeFile(replayDsh,'#!'+process.execPath+'\n'+await readFile(replayDshFixture,'utf8'),{mode:0o700});
+    // Only aliases, sanitized text, observed markers and public URLs. No
+    // customer directory, real identity, credential or live target is mounted.
+    await writeFile(join(root,'workflow-replay.json'),JSON.stringify(options.replay),{mode:0o600});
+  }
+  // Whitelisted environment: no live model, Feishu or WeChat credentials and no existing Owner DB.
   const env = { PATH: '/usr/bin:/bin', HOME: home, TMPDIR: root, DSH_HOME: join(home, '.dsh'), QA_WORK_V2_ROOT: root,
     PERPETUA_EMPLOYEE_DB: join(root, 'data', 'employee.sqlite'), PERPETUA_NOTIFY: '0',
-    PERPETUA_AGENT_CLAUDE_BIN: binary, PERPETUA_AGENT_DSH_BIN: '/usr/bin/false',
+    PERPETUA_AGENT_CLAUDE_BIN: binary, PERPETUA_AGENT_DSH_BIN: replayDsh ?? '/usr/bin/false',
     PERPETUA_AGENT_CODEX_BIN: '/usr/bin/false', PERPETUA_CONTROL_TOKEN: token, PERPETUA_LOCAL_SLOTS: String(options.slots ?? 1),
-    ANTHROPIC_API_KEY:'mock-ambient-credential-never-authorized',
-    PERPETUA_REVIEW_CLAUDE_API_KEY:'mock-only-test-review-key',
-    ...(options.reviewConsent===false?{}:{PERPETUA_REVIEW_CLAUDE_ALLOW_PAID:'1'}),
-    ...(options.noFallback ? { PERPETUA_WORK_RESCAN_MS: '0' } : {}) };
+    ...(options.replay?{}:{
+      ANTHROPIC_API_KEY:'mock-ambient-credential-never-authorized',
+      PERPETUA_REVIEW_CLAUDE_API_KEY:'mock-only-test-review-key',
+      ...(options.reviewConsent===false?{}:{PERPETUA_REVIEW_CLAUDE_ALLOW_PAID:'1'}),
+    }),
+    ...(options.noFallback ? { PERPETUA_WORK_RESCAN_MS: '0' } : options.replay ? { PERPETUA_WORK_RESCAN_MS: '250' } : {}) };
   let child, exited, url, stderr = '';
   const stop = async () => {
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -439,4 +451,147 @@ for (const {options,reason} of [
   assert.equal(view.publications.length,0);
   assert.ok((await s.trace()).includes('write:completed'));
   assert.equal((await s.trace()).includes('review:completed'),false);
+});
+
+test('Mac Web observation replay: archive → shown source → same draft and bounded no-delivery recovery', { timeout: 45_000 }, async t => {
+  const observedCase=JSON.parse(await readFile(macArchiveCase,'utf8'));
+  assert.equal(observedCase.provenance.kind,'sanitized actual Mac Web observation');
+  const {inputs,observed}=observedCase;
+  const selection=inputs[1];
+  // Exact list question; the write instruction is a marked translation of
+  // the captured summary, not the private original user/model transcript.
+  const replayText='写刚才素材清单第 '+selection.selectedRowOneBased+' 条公众号稿《'+selection.title+'》。可以查这一条公开资料；不要推送或发布。';
+  const replay={...observedCase,inputs:[inputs[0],{...selection,replayText},...inputs.slice(2)]};
+  const s=await system(t,{replay});
+  await project(s,'qa-replay-ops','operations');
+  for (const [role,agent] of [['secretary','claude'],['operations.writer','dsh'],['operations.reviewer','claude']])
+    await s.request('/v1/agents/assignments',{role,agent});
+
+  // Only the selected source is observed. Other list rows and their older,
+  // already archived dates are synthetic, never copied from the user's shelf.
+  const signals=Array.from({length:observed.archive.materialCount},(_,index)=>{
+    const selected=index+1===selection.selectedRowOneBased;
+    return {source:'mac-replay',externalId:'archive-row-'+(index+1),action:'share',
+      title:selected?selection.title:'Synthetic archive row '+(index+1),
+      url:selected?selection.publicSourceUrl:'https://example.invalid/archive-placeholder-'+(index+1),
+      occurredAt:Date.now()-3*86_400_000};
+  }).reverse();
+  assert.equal((await s.request('/v1/reading-signals',{signals})).received,observed.archive.materialCount);
+  const messages='/v1/secretary/messages';
+  const receiptPath=id=>messages+'/'+id+'/receipt';
+  const work=async()=>(await s.request('/v1/tickets')).cards.filter(card=>card.recordKind==='draft');
+  const archive={messageId:inputs[0].id,text:inputs[0].text};
+  await s.request(messages,archive,{status:observed.archive.ingressHttp});
+  const shown=await s.until('archive displayed',async()=>{
+    const reply=(await s.request(messages)).messages.find(item=>item.id===archive.messageId);
+    return reply?.state==='answered' && reply;
+  });
+  assert.match(shown.reply,/素材清单 M-/);
+  const rows=Array.from(shown.reply.matchAll(/^(\d+)\. .+（(s\d+)）\n(https?:\/\/[^\n]+)$/gm));
+  assert.equal(rows.length,observed.archive.materialCount);
+  assert.equal(rows[selection.selectedRowOneBased-1][3],selection.publicSourceUrl);
+  const archiveReceipt=await s.request(receiptPath(archive.messageId));
+  assert.equal(archiveReceipt.sourceEventId,archive.messageId);
+  assert.equal(archiveReceipt.domainCommands.length,observed.archive.workCommands);
+  assert.deepEqual(await work(),[]);
+  assert.deepEqual((await s.request('/v1/topic-rounds')).rounds,[],'archive browsing did not start daily topic selection');
+
+  // Synthetic guard: a newly saved source must not silently shift the previously shown row.
+  await s.request('/v1/reading-signals',{signals:[{source:'mac-replay',externalId:'unshown',
+    action:'share',url:'https://example.invalid/not-on-captured-page',occurredAt:Date.now()}]});
+  const posted={messageId:selection.id,text:replayText};
+  await s.request(messages,posted,{status:observed.selection.ingressHttp});
+  const acknowledged=await s.until('one original owner acknowledgment and draft receipt',async()=>{
+    const receipt=await s.request(receiptPath(selection.id));
+    return receipt.replyState==='answered' && receipt.domainCommands.length===observed.selection.newTickets && receipt;
+  });
+  assert.equal(acknowledged.sourceEventId,selection.id);
+  assert.equal(acknowledged.channel,'web');
+  assert.equal(acknowledged.domainCommands[0].domainKind,observed.selection.domainCommandKind);
+  assert.equal(acknowledged.domainCommands[0].commandAccepted,1);
+  assert.deepEqual(acknowledged.channelDeliveries,[],'Web acceptance is not a Feishu delivery receipt');
+  const {ticketKey,domainRef:draftId}=acknowledged.domainCommands[0];
+  const workStatus='/v1/tickets/'+ticketKey+'/status';
+  const lifePath='/v1/operations/drafts/'+draftId+'/lifecycle';
+  const registry='/v1/workspaces?taskRef='+encodeURIComponent('draft:'+draftId);
+  const assertScope=async()=>{
+    assert.deepEqual((await work()).map(item=>item.key),[ticketKey]);
+    const life=await s.request(lifePath);
+    assert.deepEqual(life.source.urls,[selection.publicSourceUrl]);
+    assert.equal(life.source.title,selection.title);
+    assert.equal(life.job.ticketKey,ticketKey);
+    assert.equal(life.job.revision,observed.ticketFinal.revision);
+    assert.equal(life.review,null);
+    assert.equal(life.publication,null);
+    return life;
+  };
+
+  await s.until('first scripted DSH process started',async()=> (await s.trace()).includes('replay:writer:started:1'));
+  // The actual Mac manifest records a wrong queued label during Desktop
+  // activity. Here a proved headless start must not inherit that bug. The
+  // actual Desktop evidence path is independently tested in the native replay.
+  await s.until('known fixture process displayed as in progress',async()=> (await s.request(workStatus)).status==='in_progress');
+  const original=await assertScope();
+  await s.gate('replay-writer-1');
+  await s.until('durable same-draft recovery queued after narrow no-delivery condition',async()=>{
+    const life=await s.request(lifePath);
+    return life.job.reason==='writer_recovery_queued' && life;
+  });
+  assert.deepEqual((await s.trace()).filter(event=>event.startsWith('replay:writer:started:')),['replay:writer:started:1']);
+  // Crash/restart is an additional contract check, not a claim about how the
+  // historical Mac run completed. Normal delivery has not consumed a second owner message.
+  await s.stop();
+  await s.start();
+  await s.request(messages,archive);
+  await s.request(messages,posted);
+  assert.deepEqual(await s.request(receiptPath(selection.id)),acknowledged);
+  assert.equal((await s.request(receiptPath(archive.messageId))).sourceEventId,archive.messageId);
+  await s.until('only automatic recovery starts after restart',async()=> (await s.trace()).includes('replay:writer:started:2'),22_000);
+  const retry=await assertScope();
+  assert.notEqual(retry.draft.directory,original.draft.directory,'the retry keeps initial files and writes to a new scoped directory');
+  assert.ok((await readdir(original.draft.directory)).every(name=>!observed.ticketFinal.verificationArtifactsAbsent.includes(name)));
+  await s.gate('replay-writer-2');
+  await s.until('known terminal without manuscript blocks the original draft',async()=>{
+    const [life,status]=await Promise.all([s.request(lifePath),s.request(workStatus)]);
+    return life.job.reason===observed.ticketFinal.reason && status.status===observed.ticketFinal.status;
+  });
+  const final=await assertScope();
+  assert.equal(final.job.stage,observed.ticketFinal.stage);
+  for (const name of observed.ticketFinal.verificationArtifactsAbsent)
+    await assert.rejects(stat(join(final.draft.directory,name)),{code:'ENOENT'});
+  assert.equal((await readdir(join(final.draft.directory,'sources'))).length,observed.writerAttempts[1].sourceFiles,
+    'source-only files are not a verified draft');
+  const {sessions}=await s.request(registry);
+  const uses=sessions.flatMap(session=>session.uses.map(use=>({use,backend:session.backend,nativeId:session.nativeSessionId})));
+  assert.equal(uses.length,observed.writerAttempts.length);
+  assert.equal(new Set(uses.map(item=>item.use.operationId)).size,uses.length);
+  assert.equal(new Set(uses.map(item=>item.nativeId)).size,uses.length);
+  for (const {use,backend} of uses) {
+    assert.equal(backend,'dsh');
+    assert.equal(use.state,'finished');
+    assert.equal(use.receipt.outcome,'completed');
+  }
+  await s.stop();
+  await s.start();
+  await s.request(messages,posted);
+  assert.equal((await assertScope()).job.reason,observed.ticketFinal.reason);
+  assert.deepEqual(await s.request(receiptPath(selection.id)),acknowledged);
+  const statusQuestion=replay.inputs[2];
+  const beforeRead=await s.request(workStatus);
+  await s.request(messages,{...archive,messageId:statusQuestion.id,text:statusQuestion.text});
+  const readReceipt=await s.until('natural question sees canonical ticket status without another delegation',async()=>{
+    const receipt=await s.request(receiptPath(statusQuestion.id));
+    return receipt.replyState==='answered' && receipt;
+  });
+  const readText=(await s.request(messages)).messages.find(item=>item.id===statusQuestion.id)?.reply;
+  assert.equal(readText,`${ticketKey} · ${beforeRead.title} · ${beforeRead.statusNote ?? beforeRead.statusLabel}`);
+  assert.match(readText,/写稿已结束.*未交付完整稿件/);
+  assert.doesNotMatch(readText,/写稿这一轮还没有结束/);
+  assert.equal(readReceipt.domainCommands.length,observed.statusQuestion.delegationCommands);
+  assert.deepEqual(readReceipt.channelDeliveries,[]);
+  assert.deepEqual(await s.request(workStatus),beforeRead);
+  assert.equal((await assertScope()).job.updatedAt,final.job.updatedAt);
+  assert.deepEqual((await s.trace()).filter(event=>event.startsWith('replay:')),
+    ['replay:archive','replay:selection','replay:writer:started:1','replay:writer:terminal:1','replay:writer:started:2','replay:writer:terminal:2','replay:status']);
+  assert.equal((await s.trace()).filter(event=>event.startsWith('review:')).length,observed.ticketFinal.reviewCount);
 });

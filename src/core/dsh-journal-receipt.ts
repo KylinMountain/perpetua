@@ -84,11 +84,15 @@ function typedImageFailure(reason: unknown): boolean {
   return imageRejection(reason) || [fields.error, fields.failure].some(imageRejection);
 }
 
-function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnCheckpoint): DshTurnObservation | undefined {
+type LiveJournalActivity = { readonly minimumSeq: number };
+
+function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnCheckpoint,
+  live?: LiveJournalActivity): DshTurnObservation | undefined {
   const header = events.next().value as Frame | undefined;
   if (header?.type !== 'session' || header.version !== 4 || header.id !== id) return;
   let turn: number | undefined, users = 0, ours = false, answer: Message | undefined;
   let lastAttemptImageRejected = false, priorSeq = -1, expected = checkpoint.afterSeq + 1;
+  let activity = false, ambiguousActivity = false;
   for (const event of events) {
     if (!Number.isSafeInteger(event.seq) || event.seq <= priorSeq) return;
     priorSeq = event.seq;
@@ -97,22 +101,33 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
     const data = event.data;
     if (event.type === 'turn/start') {
       if (ours) return; // Matching admission without that turn's end is never an outcome.
-      turn = data?.turn;
+      turn = Number.isSafeInteger(data?.turn) ? data!.turn : undefined;
       users = 0; ours = false; answer = undefined; lastAttemptImageRejected = false;
+      activity = false; ambiguousActivity = false;
     } else if (turn !== undefined && event.type === 'user/message') {
       const message = data?.message ?? data;
-      if (message?.role !== 'user' || isDshHostContext(message.source)) continue;
+      if (message?.role !== 'user') { ambiguousActivity = true; continue; }
+      if (isDshHostContext(message.source)) continue;
       users++;
+      if (data?.turn !== undefined && data.turn !== turn) ambiguousActivity = true;
       if (createHash('sha256').update(content(message, 'text')).digest('hex') === checkpoint.promptDigest) {
         // The Perpetua prompt includes a unique receipt ID. A repeated match is ambiguous.
         if (ours) return;
         ours = true;
       }
-    } else if (ours && turn !== undefined && data?.turn === turn && event.type === 'assistant/attempt') {
-      lastAttemptImageRejected = Array.isArray(data.stream)
-        && data.stream.some(part => typedImageFailure(part?.chunk?.reason));
-    } else if (ours && turn !== undefined && data?.turn === turn && event.type === 'assistant/message') {
-      if (data.message?.role === 'assistant') answer = data.message;
+    } else if (ours && turn !== undefined && event.type === 'assistant/attempt') {
+      if (data?.turn !== turn) ambiguousActivity = true;
+      else {
+        activity ||= Array.isArray(data.stream) && data.stream.length > 0;
+        lastAttemptImageRejected = Array.isArray(data.stream)
+          && data.stream.some(part => typedImageFailure(part?.chunk?.reason));
+      }
+    } else if (ours && turn !== undefined && event.type === 'assistant/message') {
+      if (data?.turn !== turn || data.message?.role !== 'assistant') ambiguousActivity = true;
+      else {
+        answer = data.message;
+        activity ||= Array.isArray(answer.content) && answer.content.length > 0;
+      }
     } else if (turn !== undefined && data?.turn === turn && event.type === 'turn/end') {
       if (ours) {
         if (users !== 1) return; // A mixed user turn is ambiguous, even if the assistant completed.
@@ -130,14 +145,18 @@ function exactReceipt(events: Generator<Frame>, id: string, checkpoint: DshTurnC
         return { state: 'idle' };
       }
       turn = undefined;
-    }
+    } else if (ours && turn !== undefined && event.type === 'turn/end') ambiguousActivity = true;
   }
+  // Only the clean, whole read of the same in-flight turn supports activity.
+  // Never reuse a partial reply, or let it settle exit/release/retry.
+  if (live && turn !== undefined && ours && users === 1 && activity && !ambiguousActivity
+    && priorSeq >= live.minimumSeq) return { state: 'running' };
 }
 
-/** Recover a checkpointed reply from the same user's DSH journal. Never start a DSH process, use a login credential,
- * submit anything, or infer completion from an idle process or a missing log. V4 only; unsupported logs stay unknown. */
+/** Recover a checkpointed reply from the same user's DSH journal. Callers with a positive live Desktop wait can
+ * explicitly ask for in-flight activity too. No process launch, credential, submission, or inference from missing logs. */
 export async function readDshJournalTurn(id: string, checkpoint?: DshTurnCheckpoint,
-  home = process.env.DSH_HOME || join(homedir(), '.dsh')): Promise<DshTurnObservation | undefined> {
+  home = process.env.DSH_HOME || join(homedir(), '.dsh'), live?: LiveJournalActivity): Promise<DshTurnObservation | undefined> {
   if (!/^session-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) || !checkpoint
       || !Number.isSafeInteger(checkpoint.afterSeq) || checkpoint.afterSeq < 0 || !/^[0-9a-f]{64}$/.test(checkpoint.promptDigest)) return;
   try {
@@ -167,7 +186,12 @@ export async function readDshJournalTurn(id: string, checkpoint?: DshTurnCheckpo
       const bytes = Buffer.alloc(Math.min(stat.size, maxJournalBytes));
       const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
       if (bytesRead !== bytes.length) return;
-      return exactReceipt(frames(bytes, path.endsWith('.zstd')), id, checkpoint);
+      const result = exactReceipt(frames(bytes, path.endsWith('.zstd')), id, checkpoint,
+        stat.size <= maxJournalBytes ? live : undefined);
+      // A terminal is stable regardless of what follows. Open activity requires a
+      // complete snapshot; if the file grew during the read, wait for another probe.
+      if (result?.state === 'running' && (await file.stat()).size !== stat.size) return;
+      return result;
     } finally { await file.close(); }
   } catch { return undefined; }
 }

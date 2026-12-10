@@ -32,9 +32,37 @@ async function waitForGate(name) {
   throw new Error('Timed out waiting for ' + name);
 }
 
+const replay = await readFile(join(qa,'workflow-replay.json'),'utf8').then(JSON.parse,error=>{
+  if (error.code!=='ENOENT') throw error;
+});
+
 if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '40') {
   const competingEditorial = /\[老板说\] 记录实际体验 (QA-[ABC])/.exec(prompt)?.[1];
-  if (competingEditorial) {
+  if (replay && prompt.includes('[老板说] '+replay.inputs[0].text)) {
+    // Record the owner question, run the real material browser and let the
+    // secretary tool append its actual archived page to the model reply.
+    await promisify(execFile)('./perpetua',['materials'],{timeout:4000});
+    await trace('replay:archive');
+    reply('按素材库原顺序列给你，没有开稿。');
+  } else if (replay && prompt.includes('[老板说] '+replay.inputs[1].replayText)) {
+    const selected=replay.inputs[1];
+    // Critically use a page ordinal, not the known URL. The real tool must bind
+    // it to the already displayed source, even if newer archive data appeared.
+    // Record entry to the command, not CLI return; the worker doesn't wait for reply text.
+    await trace('replay:selection');
+    await promisify(execFile)('./perpetua',['collect','--write','--material-number',String(selected.selectedRowOneBased),
+      '--title',selected.title,'--note',selected.summary,'--project','qa-replay-ops'],{timeout:4000});
+    reply('这一条素材已经登记成稿单。');
+  } else if (replay?.inputs[2]?.text && prompt.includes('[老板说] '+replay.inputs[2].text)) {
+    // The fixture is a deterministic renderer of the real read tools, not
+    // proof that the real model reproduces this wording.
+    const {stdout:list}=await promisify(execFile)('./perpetua',['drafts','qa-replay-ops'],{timeout:4000});
+    const key=/^([A-Z][A-Z0-9]*-\d+) {2}qa-replay-ops ·/m.exec(list)?.[1];
+    if (!key) throw new Error('No originating draft in read-only replay');
+    const {stdout:status}=await promisify(execFile)('./perpetua',['ticket-status',key],{timeout:4000});
+    await trace('replay:status');
+    reply(status.trim());
+  } else if (competingEditorial) {
     const project=competingEditorial==='QA-B'?'qa-editorial-b':'qa-editorial-a';
     await promisify(execFile)('./perpetua',['collect','--write','--note','隔离素材 '+competingEditorial,
       '--title',competingEditorial,'--project',project],{timeout:4000});

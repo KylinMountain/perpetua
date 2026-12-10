@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { zstdCompressSync } from 'node:zlib';
+import { gunzipSync, zstdCompressSync } from 'node:zlib';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { connectDshDesktop, DshImageInputRejected, DshRateLimited } from '../dist/core/dsh-desktop.js';
 
@@ -709,4 +710,213 @@ test('desktop API: a repeat-tool notice is not a newer human message', async t =
   assert.equal(await desktop.observeTurn('session-x', checkpoint), undefined);
   extra.event.data.message.source = { kind: 'repeat-tool-reminder', form: 'notice' };
   assert.equal(await desktop.observeTurn('session-x', checkpoint), undefined);
+});
+
+// Exact rc.5 session/wait returns assistant-only records even during a running turn.
+const activitySession='session-12345678-1234-1234-abcd-1234567890ab';
+async function liveJournal(home) {
+  const folder=join(home,'sessions','fixture',activitySession);
+  await mkdir(folder,{recursive:true});
+  const header={type:'session',version:4,id:activitySession};
+  return (events,options={})=>{
+    const bytes=Buffer.concat([options.header??header,...events].map(frame=>zstdCompressSync(Buffer.from(JSON.stringify(frame)+'\n'))));
+    writeFileSync(join(folder,'session.v4.jsonl.zstd'),options.torn?bytes.subarray(0,-3):bytes);
+  };
+}
+const activityFrame=(seq,type,data={})=>({seq,type,data});
+const fixtureWriterFrames=(submitted)=>[
+  activityFrame(4,'agent/inbox/spliced'),
+  activityFrame(5,'turn/start',{turn:7}),
+  activityFrame(6,'step/start',{turn:7}),
+  activityFrame(7,'system/message'),
+  activityFrame(8,'request/header'),
+  activityFrame(9,'user/message',{role:'user',source:{kind:'user'},content:[{type:'text',text:submitted}]}),
+  activityFrame(10,'user/message',{message:{role:'user',source:{kind:'skill-catalog'},content:[{type:'text',text:'redacted host context'}]}}),
+  activityFrame(11,'assistant/message',{turn:7,message:{role:'assistant',content:[{type:'tool-call',name:'run_code'}]}}),
+  activityFrame(12,'tool/call',{turn:7,step:1}),
+];
+const assistantOnlyOutput=frames=>({records:frames.filter(frame=>frame.type==='assistant/message')
+  .reverse().map(event=>({seq:event.seq,event})),truncated:false});
+
+test('DSH rc.5 assistant-only wait falls back to exact V4 activity before writer terminal',async t=>{
+  const home=await fakeHome();
+  t.after(()=>rm(home,{recursive:true,force:true}));
+  const write=await liveJournal(home);
+  let waits=0,starts=0,acceptances=0,prompts=0,cancelCalls=0,frames;
+  const server=await fakeDsh({
+    'session/modelCatalog':()=>({}),
+    'session/state':()=>({cursor:3,running:false,queue:[]}),
+    'session/prompt':({request})=>{
+      prompts++;
+      frames=fixtureWriterFrames(request.content[0].text);
+      return {accepted:true};
+    },
+    'session/wait':()=>{
+      waits++;
+      if(waits===1) {
+        assert.deepEqual([acceptances,starts],[1,0], 'accepted queue entry does not mean started');
+        write(frames);
+        return {reason:'timeout',state:{cursor:12,running:true},output:assistantOnlyOutput(frames)};
+      }
+      assert.equal(starts,1,'running is confirmed before waiting for the native terminal');
+      const finished=[...frames,
+        activityFrame(13,'assistant/message',{turn:7,message:{role:'assistant',content:[{type:'text',text:'fixture final'}]}}),
+        activityFrame(14,'turn/end',{turn:7,reason:{kind:'completed'}})];
+      write(finished);
+      return {reason:'idle',state:{cursor:14,running:false},output:assistantOnlyOutput(finished)};
+    },
+    'session/cancel':()=>{cancelCalls++;},
+  },{echoPrompt:false,proveFrames:false});
+  t.after(()=>server.close());
+  const desktop=await connectDshDesktop({home,discover:async()=>[server.address().port]});
+  assert.deepEqual(await desktop.prompt(activitySession,'fixture writer',undefined,[],undefined,
+    {accepted:()=>{acceptances++;},activity:()=>{starts++;}}),{sessionId:activitySession,text:'fixture final'});
+  assert.deepEqual([starts,prompts,cancelCalls],[1,1,0]);
+});
+
+test('DSH rc.5 assistant-only observation proves active exact V4 but not a corrupted or foreign turn',async t=>{
+  const home=await fakeHome();
+  t.after(()=>rm(home,{recursive:true,force:true}));
+  const write=await liveJournal(home);
+  const text='fixture unique receipt marker';
+  const checkpoint={afterSeq:3,promptDigest:createHash('sha256').update(text).digest('hex')};
+  const frames=fixtureWriterFrames(text);
+  let wireRunning=true, wireCursor=12;
+  const server=await fakeDsh({
+    'session/modelCatalog':()=>({}),
+    'session/state':()=>({cursor:12,running:wireRunning,queue:[]}),
+    'session/wait':()=>({reason:wireRunning?'timeout':'idle',state:{cursor:wireCursor,running:wireRunning},output:assistantOnlyOutput(frames)}),
+  },{echoPrompt:false,proveFrames:false});
+  t.after(()=>server.close());
+  const desktop=await connectDshDesktop({home,discover:async()=>[server.address().port]});
+  write(frames);
+  assert.deepEqual(await desktop.observeTurn(activitySession,checkpoint),{state:'running'});
+  wireRunning=false;
+  assert.equal(await desktop.observeTurn(activitySession,checkpoint),undefined,'an old unfinished journal cannot make an idle Desktop active');
+  wireRunning=true;
+  wireCursor=3;
+  assert.equal(await desktop.observeTurn(activitySession,checkpoint),undefined,'the live wait cursor must advance past the checkpoint');
+  wireCursor=13;
+  assert.equal(await desktop.observeTurn(activitySession,checkpoint),undefined,'journal must reach the freshly sampled running cursor');
+  wireCursor=12;
+  write(frames.slice(0,7));
+  assert.equal(await desktop.observeTurn(activitySession,checkpoint),undefined,'prompt or host messages are not native start');
+  write(frames.filter(frame=>frame.seq!==8));
+  assert.equal(await desktop.observeTurn(activitySession,checkpoint),undefined,'an event gap can hide a second prompt');
+  write(frames,{torn:true});
+  assert.equal(await desktop.observeTurn(activitySession,checkpoint),undefined,'a torn append cannot prove the current turn');
+  write(frames,{header:{type:'session',version:4,id:'another session'}});
+  assert.equal(await desktop.observeTurn(activitySession,checkpoint),undefined);
+  write([...frames,activityFrame(13,'turn/start',{turn:8})]);
+  assert.equal(await desktop.observeTurn(activitySession,checkpoint),undefined,'a later turn does not prove that this turn runs');
+  write([...frames,activityFrame(13,'user/message',{role:'user',source:{kind:'user'},content:[{type:'text',text:'different user prompt'}]})]);
+  assert.equal(await desktop.observeTurn(activitySession,checkpoint),undefined,'a second user makes attribution ambiguous');
+  write([...frames,activityFrame(13,'user/message',{role:'assistant',content:[]})]);
+  assert.equal(await desktop.observeTurn(activitySession,checkpoint),undefined,'a malformed user message may hide another input');
+  write(frames.map(frame=>frame.type==='assistant/message'?{...frame,data:{...frame.data,turn:8}}:frame));
+  assert.equal(await desktop.observeTurn(activitySession,checkpoint),undefined,'an assistant frame from a different turn is not activity');
+});
+
+// Only the localhost transport and synthetic fixture cookie are regenerated.
+// Both authenticated RPC responses and native event shapes came from the same
+// real Mac read-only status turn. No provider call and no new prompt in replay.
+async function macCapture(running) {
+  const name=running?'rc5-mac-live-redacted.json':'rc5-mac-terminal-redacted.json.gz';
+  const bytes=await readFile(new URL('./fixtures/dsh/'+name,import.meta.url));
+  if (running) assert.equal(createHash('sha256').update(bytes).digest('hex'),
+    '2077ea76369b1dfe457bbdecd524634ddab87f14473d37c2a42b59d983b7d0c9');
+  const capture=JSON.parse(running?bytes:gunzipSync(bytes));
+  assert.equal(capture.provenance.dshVersion,'0.2.2-rc.5');
+  assert.equal(capture.wait.body.type,'server-response');
+  assert.equal(capture.state.body.type,'server-response');
+  const wait=capture.wait.body.result.value;
+  assert.equal(wait.reason,running?'timeout':'idle');
+  assert.equal(wait.state.running,running);
+  assert.equal(wait.output.truncated,!running);
+  assert.equal(wait.output.records.length,running?1:50);
+  assert.ok(wait.output.records.every(r=>r.type==='event'&&r.event.type==='assistant/message'));
+  const exact=capture.native.frames.find(frame=>frame.seq===capture.native.firstExactUserSeq);
+  const message=exact.data.message??exact.data;
+  assert.equal(message.role,'user');
+  assert.equal(createHash('sha256').update(message.content.filter(p=>p.type==='text').map(p=>p.text).join('')).digest('hex'),
+    capture.checkpoint.promptDigest);
+  assert.equal(capture.native.frames.at(-1).seq,wait.state.cursor);
+  assert.equal(capture.native.frames.some(e=>e.type==='turn/end'),!running);
+  return capture;
+}
+
+async function macSnapshotReplay(t, capture, { torn=false }={}) {
+  const home=await fakeHome();
+  t.after(()=>rm(home,{recursive:true,force:true}));
+  const folder=join(home,'sessions','mac-capture-fixture',capture.sessionId);
+  await mkdir(folder,{recursive:true});
+  // Private header values were discarded on the Mac; reconstruct only public
+  // journal format and the already pseudonymized session identifier.
+  const header={type:'session',version:4,id:capture.sessionId};
+  const bytes=Buffer.concat([header,...capture.native.frames]
+    .map(frame=>zstdCompressSync(Buffer.from(JSON.stringify(frame)+'\n'))));
+  await writeFile(join(folder,'session.v4.jsonl.zstd'),torn?bytes.subarray(0,-4):bytes);
+  const calls=[];
+  const replay=(captured,rpcId)=>({status:captured.http,body:JSON.stringify({...captured.body,rpcId})});
+  const make=key=>({request})=>{
+    assert.equal(request.sessionId,capture.sessionId);
+    if (key==='wait') assert.equal(request.afterSeq,capture.checkpoint.afterSeq);
+    calls.push('session/'+key);
+    return {[rawDshReply]:rpcId=>replay(capture[key],rpcId)};
+  };
+  const server=await fakeDsh({
+    'session/modelCatalog':()=>{calls.push('session/modelCatalog');return {};},
+    'session/state':make('state'),
+    'session/wait':make('wait'),
+    'session/prompt':()=>{calls.push('forbidden-prompt');},
+    'session/cancel':()=>{calls.push('forbidden-cancel');},
+  },{echoPrompt:false,proveFrames:false});
+  t.after(()=>server.close());
+  const desktop=await connectDshDesktop({home,discover:async()=>[server.address().port]});
+  assert.ok(desktop);
+  const result=await desktop.observeTurn(capture.sessionId,capture.checkpoint);
+  assert.deepEqual(calls,['session/modelCatalog','session/state','session/wait']);
+  return result;
+}
+
+test('genuine Mac DSH rc.5 replay: live status confirms the exact turn started, not a terminal or a reissue',async t=>{
+  const live=await macCapture(true);
+  assert.equal(live.bridgeObservation,null,'original installed adapter could not confirm activity');
+  assert.equal(live.state.body.result.value.cursor,7608);
+  assert.equal(live.wait.body.result.value.state.cursor,7609);
+  assert.equal(live.wait.body.result.value.output.records[0].event.seq,7607);
+  assert.equal(live.native.firstExactUserSeq,7606);
+  assert.deepEqual(await macSnapshotReplay(t,live),{state:'running'});
+});
+
+for(const [name,mutate] of [
+  ['a missing event',d=>{d.native.frames=d.native.frames.filter(e=>e.seq!==d.checkpoint.afterSeq+1);}],
+  ['different user digest',d=>{d.checkpoint.promptDigest='0'.repeat(64);}],
+  ['idle at sampled cursor',d=>{d.wait.body.result.value.state.running=false;}],
+  ['a journal behind the sampled cursor',d=>{d.wait.body.result.value.state.cursor++;}],
+  ['assistant evidence from a foreign turn',d=>{d.native.frames.find(e=>e.type==='assistant/message').data.turn+=1;}],
+  ['a later turn',d=>{d.native.frames.push({seq:d.native.frames.at(-1).seq+1,type:'turn/start',data:{turn:999999}});}],
+  ['a torn journal',()=>({torn:true})],
+]) test('derived Mac DSH rc.5 live negative: '+name+' is not started',async t=>{
+  const live=await macCapture(true);
+  const options=mutate(live);
+  assert.equal(await macSnapshotReplay(t,live,options),undefined);
+});
+
+test('genuine Mac DSH rc.5 replay: idle writer has exact terminal, not a fabricated redacted deliverable',async t=>{
+  const saved=await macCapture(false);
+  assert.equal(saved.bridgeObservation,'completed');
+  // Mac sanitization assigned the same token to reasoning and final text.
+  // The exact terminal is valid, but that placeholder is not a deliverable.
+  assert.deepEqual(await macSnapshotReplay(t,saved),{state:'idle',completedWithoutDeliverable:true});
+});
+
+test('derived Mac DSH rc.5 terminal replay: separating final-text markers preserves exact terminal adoption',async t=>{
+  const saved=await macCapture(false);
+  const answer=saved.native.frames.findLast(e=>e.type==='assistant/message').data.message;
+  for(const part of answer.content) {
+    if(part.type==='reasoning') part.text='synthetic redacted reasoning';
+    if(part.type==='text') part.text='synthetic redacted final';
+  }
+  assert.deepEqual(await macSnapshotReplay(t,saved),{state:'completed',text:'synthetic redacted final'});
 });

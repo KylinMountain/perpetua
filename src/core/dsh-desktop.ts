@@ -18,6 +18,7 @@ const base64url = (data: Buffer | string) => Buffer.from(data).toString('base64u
 
 // One pending RPC must not outlive the whole turn; `wait` is polled with a shorter server-side timeout.
 const waitPollMs = 25_000;
+const liveJournalPollMs = 5_000;
 
 export type DshWorktree = { path: string; branch: string; baseCommit: string; repositoryRoot: string };
 export type PromptImage = { readonly mime: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; readonly data: Uint8Array };
@@ -80,6 +81,7 @@ type WaitEvent = {
 };
 type WaitValue = {
   readonly reason: 'idle' | 'input-required' | 'timeout';
+  readonly state?: { readonly cursor?: number; readonly running?: boolean };
   readonly output: { readonly records: readonly { readonly seq?:number;readonly event?: WaitEvent }[] };
 };
 
@@ -278,6 +280,12 @@ function framesShowActivity(records: WaitValue['output']['records']) {
     || (event?.data?.message?.role==='assistant' && (event.data.message.content?.length??0)>0));
 }
 
+function openJournalWindow(wait: WaitValue, checkpoint: DshTurnCheckpoint) {
+  const cursor = wait.state?.cursor;
+  if ((wait.reason === 'timeout' || wait.reason === 'input-required') && wait.state?.running === true
+    && typeof cursor === 'number' && Number.isSafeInteger(cursor) && cursor > checkpoint.afterSeq) return { minimumSeq: cursor };
+}
+
 function replyForTurn(records: WaitValue['output']['records'], turn: DshTurnCheckpoint) {
   const exact = framesForTurn(records, turn);
   // A user message proves admission, not completion. The journal may be truncated even if
@@ -357,15 +365,16 @@ export async function connectDshDesktop(
       const busy=state.running===true || (state.queue?.length ?? 0)>0;
       if (!checkpoint) return {state:busy?'running':'idle'};
       const wait = await call('session/wait', { sessionId, timeoutMs: 1000, afterSeq: checkpoint.afterSeq }) as WaitValue;
-      if (!Array.isArray(wait.output?.records)) return undefined;
-      const matched = replyForTurn(wait.output.records, checkpoint);
+      const records = Array.isArray(wait.output?.records) ? wait.output.records : [];
+      const matched = replyForTurn(records, checkpoint);
       if (matched) {
         if (matched==='image_unscreenable' || matched==='rate_limited') return {state:'failed',reason:matched};
         return typeof matched==='object' ? {state:'completed',text:matched.text} : {state:'idle'};
       }
-      const saved=await (await import('./dsh-journal-receipt.js')).readDshJournalTurn(sessionId,checkpoint,home);
+      const saved=await (await import('./dsh-journal-receipt.js')).readDshJournalTurn(sessionId,checkpoint,home,
+        openJournalWindow(wait, checkpoint));
       if (saved) return saved;
-      const exact=framesForTurn(wait.output.records,checkpoint);
+      const exact=framesForTurn(records,checkpoint);
       return busy && exact && !exact.terminal && framesShowActivity(exact.records) ? {state:'running'} : undefined;
 
     },
@@ -405,13 +414,9 @@ export async function connectDshDesktop(
           return checkpoint;
         };
         const turn=await submit();
-        let observedActivity=false;
-        const markActivity = (wait: WaitValue, checkpoint: DshTurnCheckpoint) => {
-          if (!observe?.activity || observedActivity || !Array.isArray(wait.output?.records)) return;
-          const exact = framesForTurn(wait.output.records, checkpoint);
-          // A matched queue entry alone, a session-wide busy bit or a later user's
-          // assistant event cannot prove this prompt actually ran.
-          if (!exact || !framesShowActivity(exact.records)) return;
+        let observedActivity=false, nextLiveJournalRead=0;
+        const markActivity = () => {
+          if (!observe?.activity || observedActivity) return;
           observedActivity = true;
           observe.activity();
         };
@@ -419,8 +424,10 @@ export async function connectDshDesktop(
           const wait = await call('session/wait',
             { sessionId, timeoutMs: Math.min(waitPollMs, Math.max(1000, deadline - Date.now())), afterSeq: turn.afterSeq },
             signal) as WaitValue;
-          markActivity(wait, turn);
-          const own=Array.isArray(wait.output?.records)?replyForTurn(wait.output.records,turn):undefined;
+          const records=Array.isArray(wait.output?.records)?wait.output.records:[];
+          const exact=!observedActivity&&observe?.activity ? framesForTurn(records,turn) : undefined;
+          if (exact && framesShowActivity(exact.records)) markActivity();
+          const own=replyForTurn(records,turn);
           if (own) {
             if (own==='image_unscreenable') throw new DshImageInputRejected();
             if (own==='rate_limited') throw new DshRateLimited();
@@ -429,11 +436,18 @@ export async function connectDshDesktop(
             // user or native queue entry can race the next read-then-submit.
             return { noReply: true, sessionId };
           }
-          if (wait.reason==='idle' || wait.reason==='input-required') {
-            // Older/incomplete RPC projections may lack the sequence or turn.
-            // Use the separately validated journal rather than adjacency.
-            const saved=await (await import('./dsh-journal-receipt.js')).readDshJournalTurn(sessionId,turn,home);
-            signal.throwIfAborted();
+          const open = !observedActivity && observe?.activity && Date.now() >= nextLiveJournalRead
+            ? openJournalWindow(wait, turn) : undefined;
+          if (open) nextLiveJournalRead=Date.now()+liveJournalPollMs;
+          const ending = wait.reason==='idle' || wait.reason==='input-required';
+          // rc.5 session/wait output is an assistant-only projection; it cannot prove
+          // a full turn. A bounded local journal probe can prove exact open activity.
+          const saved = open || ending
+            ? await (await import('./dsh-journal-receipt.js')).readDshJournalTurn(sessionId,turn,home,open)
+            : undefined;
+          signal.throwIfAborted();
+          if (saved?.state==='running') markActivity();
+          if (ending) {
             if (saved?.state==='failed') throw saved.reason==='image_unscreenable'?new DshImageInputRejected():new DshRateLimited();
             if (saved?.state==='completed') return {text:saved.text,sessionId};
             return saved?.state==='idle'?{noReply:true,sessionId}:undefined;
