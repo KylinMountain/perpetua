@@ -12,6 +12,16 @@ ChannelStrategy 是 Charter 可选版本子配置：账号/渠道、AudienceProf
 开源关注真实采用/安装障碍、访客、clone、下载、贡献、Stars；公众号/自媒体关注曝光、阅读、互动、分享、关注；游戏/SaaS 关注激活、留存、流失、收入。候选指标依数据能力，代理指标不等于真实用户。用户支持见 19。
 ## 创作、发布、测量分离
 Content 管理草稿、审核和不可变 ContentRevision；一稿可多 Publication，每个账号/目标/计划动作有独立 intent 与授权。Publication 状态按 04；授权绑定 revision hash、目标账号、时间、策略；修改重新裁决。发布前最终 gate→action intent→外部调用→回执或 unknown。未知先 reconcile，不盲重发；明确未发生且重新授权才可新 intent。撤回/编辑是新动作，不删除历史。人工发布包保留 hash，Owner 回执或平台证据核对后确认。Campaign 组合内容与渠道、预算、受众、护栏、指标；不替代 Publication。
+### 跨平台草稿（知乎、掘金、小红书长文）
+
+公众号排版、发布主机、草稿箱与发表确认保持不变。运营部 → 已交付的稿件 → 选择「存到掘金草稿」「存到知乎草稿」或「存到小红书长文草稿」，核对版本、渠道和标题后确认。它们共享这篇稿件，不新开写稿工单；也可以让秘书先定位「刚写好的那篇」，只有指代不清才需要选稿。小红书接的是已开通的长文模式，不会另做笔记图卡；确认框会展示该渠道的缩短标题。
+
+在运行 Perpetua daemon 的同一台 Mac 上，用自己的专用 Chrome/Edge 配置登录目标账号、安装并配对 [Wechatsync 扩展](https://github.com/wechatsync/Wechatsync)，并给 daemon 配置 `PERPETUA_WECHATSYNC_BIN`，指向已安装、经过审核的 `@wechatsync/cli` 1.2.0 可执行文件的绝对路径。不自动安装扩展或 CLI，不把浏览器凭证交给秘书或写稿 agent。当前使用浏览器登录的账号，切换账号前确认配置。未经配置就不显示同步按钮。Wechatsync 是单独安装的 GPL-3.0 外部工具，仓库不复制它的实现。扩展和 CLI 必须实际识别并支持三个渠道；小红书账号没有长文入口时，不降级为公开发笔记。
+
+每次确认只调用一个渠道，绑定 Markdown、标题和本地图片内容；回执独立存储。同内容重复确认返回同一回执。只有明确的草稿回执才显示成功；发送后网络中断或缺回执，保留为待核对，不自动重发。回执无草稿链接时请去平台创作中心查看。草稿动作不改变公众号状态，也不把工单标为已发表。已存稿件的新内容会独立建草稿，不覆盖在网页端改过的旧稿。
+
+验收：用已公开、含本地图片与代码块的测试稿，三个渠道分别确认并核对平台草稿箱；重复确认不多一条；断开浏览器确认不误报，模拟响应丢失确认不重发。仓库测试使用本机 CLI 替身，不等同于真实账号验收。
+
 ## Measurement Commitment
 每次确认 published 或活动实际发生，按配置窗口（例如24h/72h/7d，非统一强制值）及 metricVersion 建立普通 Commitment subtype+MeasurementSpec，唯一键 subject/window/metricVersion。确认回执、承诺及唤醒同事务（13）。窗口结束是最早可采集时间，Commitment 的 dueAt 是兑现期限，retryDeadline 是自动补测期限，三者按此顺序冻结。到期未验收即显示 overdue，允许在 retryDeadline 前继续受控补测。超过补测期限时报告缺口，等待新数据事件或 Owner 裁决。通过冻结标准才可标 fulfilled，Owner 可明确 waive/cancel。已 fulfilled 的历史承诺遇到平台修订时追加 Outcome/report 更正，必要时创建有依据的重评承诺。活动取消后保留已发生的发布和测量义务。
 ## Channel Adapter

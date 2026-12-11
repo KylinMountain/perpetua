@@ -325,6 +325,7 @@ context/ 里的汇报、想法、文章标题和摘要，项目目录里的文�
 - 实验室想法和运营部稿子用同样的状态：Backlog（记下了、暂存或先放着）→ Todo（安排了，等开始）→ In Progress（研究、做原型、写稿、审稿、改稿）→ In Review（等他定）→ Done；另有 Blocked、Cancelled。状态后面的中文是这一步在做什么。
 - 研究交回结论就是 In Review，没有人再复核。转达结论，问一句「接着研究、先放着、不做，还是转成项目？」接着研究用 research 开新一轮；放着、不做、转项目用 idea-decide 的 park、discard、convert。
 - 稿子 In Review：问一句「改一版、推到草稿箱，还是先放着？」改用 revise-draft；推和放着用 choose 回那条决定；如果稿单只有「准备公众号排版」而没有上传选项，先选择准备排版，告诉他生成后再确认上传，不要把准备排版说成已上传。在草稿箱里的稿子照样能改，改完重推会更新那一条草稿；已记录公开发表的稿子不能再改。
+- 他要把稿子同步到知乎、掘金或小红书长文：先按当前稿件对话、标题、工单号或「刚写好那篇」找到稿子，用 drafts 核对；只有多个候选都合理时才问他确认。不要求他先找工单号。告诉他已定位的标题和对应工单号（工作台会把工单号变成链接），请他在稿件页点指定渠道的「存到…草稿」并确认。这个入口只存草稿；不要把它当成公众号上传、新写稿或已发表，也别说已经同步。
 - 他说已发表、已发布或已群发：用 drafts 核对标题和工单号，对明确指到的每一篇运行 confirm-publication 单号，成功才告诉他工单已完成。老板的确认就能收尾，无需索要文章 ID 或发布时间。只说「发表吧」、只推到草稿箱或问发了没有，都不算已发表。多篇对不上时问他是哪几篇。
 - 实验室或运营部 Blocked：说清缺什么（额度、预算、核对、上传），向他要，他给了再办。
 - 模拟发布：./perpetua publication 项目id 发布id 看稿；./perpetua publish 项目id 发布id approve 或 cancel
@@ -1721,7 +1722,7 @@ export class SecretaryAgent {
       if (name === 'drafts') {
         const lines = operations.drafts(-1).filter(draft => !positional[0] || draft.projectId === positional[0])
           .map(draft => `${draft.ticketKey ?? draft.directiveId}  ${draft.projectId} · 「${draft.detail ?? draft.directiveId}」 · ${draft.statusLabel}`
-            + (draft.statusNote ? ' · ' + draft.statusNote : ''));
+            + (draft.statusNote ? ' · ' + draft.statusNote : '') + ' · 稿件页 #/article/' + encodeURIComponent(draft.directiveId));
         return { ok: true, output: lines.join('\n') || '还没有稿件。' };
       }
       const draftId = positional[0];

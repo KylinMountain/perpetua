@@ -1697,6 +1697,7 @@ function topicStatus(report) {
   const facts = articleFacts(draft.directiveId);
   const cancellation = articleCancellation(facts);
   if (cancellation) return [cancellation, 'answered'];
+  renderChannelDrafts(draftId,lifecycle.data,!status && data?.name === 'final.md' && job?.stage === 'review' && job?.state === 'complete');
   const progress = articleProgress(facts);
   return progress.stuck ? ['卡在' + articleSteps[progress.at], 'stuck'] : progress.at >= articleSteps.length ? ['已发表', 'answered'] : [articleSteps[progress.at] + '中', 'answered'];
 }
@@ -2026,6 +2027,41 @@ async function retryArticleWriting(draftId, expectedStoppedWriteUpdatedAt) {
   }
 }
 
+const channelDraftLabels = { juejin:'掘金', zhihu:'知乎', xiaohongshu:'小红书长文' };
+function renderChannelDrafts(draftId, lifecycle, ready) {
+  const box = byId('article-channel-drafts');
+  box.hidden = !lifecycle?.channelDraftsConfigured && !lifecycle?.channelDrafts?.length;
+  box.replaceChildren();
+  if (box.hidden) return;
+  for (const [platform,label] of Object.entries(channelDraftLabels)) {
+    const rows = (lifecycle.channelDrafts ?? []).filter(row => row.platform === platform);
+    const pending = rows.find(row => row.state === 'pending_receipt');
+    const last = pending ?? rows[0];
+    if (ready && lifecycle.channelDraftsConfigured && !pending) {
+      box.append(actionButton('存到' + label + '草稿', async () => {
+        const session = generation;
+        const path = '/v1/operations/drafts/' + encodeURIComponent(draftId) + '/channel-drafts';
+        const preview = await request(path + '?platform=' + encodeURIComponent(platform));
+        if (session !== generation || selectRoute().draftId !== draftId) return;
+        approve('把第 ' + (preview.revision + 1) + ' 版《' + preview.title + '》存到' + label + '草稿？不会公开发布。', async () => {
+          try {
+            await post(path,{ platform, digest:preview.digest, revision:preview.revision });
+          } finally {
+            if (session === generation && selectRoute().draftId === draftId) { articleLifecycleRevision++; render(); }
+          }
+        });
+      }, 'secondary small'));
+    }
+    if (last) {
+      const message = label + ' · 第 ' + (last.revision + 1) + ' 版' + (last.state === 'saved' ? '已存草稿' : '结果待核对');
+      const receipt = node(last.url ? 'a' : 'span',message,'small muted');
+      if (last.url) { receipt.href = last.url; receipt.target = '_blank'; receipt.rel = 'noopener noreferrer'; }
+      if (pending) receipt.title = '请先在平台草稿箱检查，不会自动重试。';
+      box.append(receipt);
+    }
+  }
+}
+
 function renderArticle(draftId) {
   const lifecycle = loadArticleLifecycle(draftId);
   const summary = articleFacts(draftId);
@@ -2054,6 +2090,7 @@ function renderArticle(draftId) {
   const cancellation = articleCancellation(facts);
   const unavailable = !lifecycle.data;
   const status = unavailable ? (lifecycle.error ? '未能核实稿件状态' : '正在核实稿件状态…') : cancellation;
+  renderChannelDrafts(draftId,lifecycle.data,!status && data?.name === 'final.md' && job?.stage === 'review' && job?.state === 'complete');
   const progress = articleProgress(facts);
   byId('article-pipeline').replaceChildren(...(status ? [node('li', status, 'muted')] : articleSteps.map((step, index) => {
     const item = node('li', undefined, index < progress.at ? 'done' : index === progress.at ? (progress.stuck ? 'current stuck' : 'current') : '');

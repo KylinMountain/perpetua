@@ -567,6 +567,16 @@ export function controlServer(governance: Governance, config: {
         const result = delivery().revise(await body(request));
         return json(response,result ? 200 : 409,result || { ok: false });
       }
+      const draftChannel = /^\/v1\/operations\/drafts\/([^/]+)\/channel-drafts$/.exec(url.pathname);
+      if (draftChannel && ['GET','POST'].includes(request.method ?? '')) {
+        const draftId = id.parse(decodeURIComponent(draftChannel[1]!));
+        try {
+          const result = request.method === 'GET'
+            ? operations().channelDraftPreview(draftId,url.searchParams.get('platform'))
+            : await operations().saveChannelDraft(draftId,await body(request));
+          return json(response,200,result);
+        } catch (error) { return json(response,409,{ error:'channel_draft_unavailable',detail:(error as Error).message }); }
+      }
       const draftLayout = /^\/v1\/operations\/drafts\/([^/]+)\/layout$/.exec(url.pathname);
       if (request.method === 'POST' && draftLayout) {
         const draftId = id.parse(decodeURIComponent(draftLayout[1]));

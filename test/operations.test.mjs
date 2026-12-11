@@ -4832,3 +4832,71 @@ test('a rewrite folder keeps the article name and numbers the attempt', () => {
   assert.ok(isRetryDirectory('2026-12-11-owner-ec2ddd61-retry-3') && isRetryDirectory('retry-6d32385c-4dac'));
   assert.ok(!isRetryDirectory('2026-12-11-owner-ec2ddd61'));
 });
+
+test('channel draft HTTP action is owner-approved, version-bound, isolated from WeChat and deduped', async t => {
+  const { root, kernel, operations } = await setup(t, { reviewer: null });
+  const oldBin = process.env.PERPETUA_WECHATSYNC_BIN;
+  t.after(() => oldBin === undefined ? delete process.env.PERPETUA_WECHATSYNC_BIN : process.env.PERPETUA_WECHATSYNC_BIN = oldBin);
+  const bin=join(root,'wechatsync-fixture'), log=join(root,'channel-calls');
+  process.env.PERPETUA_WECHATSYNC_BIN=bin;
+  await writeFile(bin, '#!' + process.execPath + '\n' + `
+    const fs=require('node:fs'), p=require('node:path');
+    const a=process.argv.slice(2);
+    if(a[0]==='auth') { console.log(JSON.stringify({isAuthenticated:true,username:'fixture'})); process.exit(0); }
+    const platform=a[a.indexOf('-p')+1];
+    if (a[0]!=='sync' || !a.includes('--json') || a.includes('--publish')) process.exit(3);
+    const source=fs.readFileSync(a[1],'utf8');
+    if (!source.includes('shots/photo.png') || fs.readFileSync(p.join(p.dirname(a[1]),'shots/photo.png'),'utf8')!=='fixture-image'
+      || fs.existsSync(p.join(p.dirname(a[1]),'sources'))) process.exit(4);
+    fs.appendFileSync(${JSON.stringify(log)},platform+'\\n');
+    if(platform==='zhihu') { console.log('transport disconnected'); process.exit(1); }
+    if(platform==='xiaohongshu' && [...a[a.indexOf('-t')+1]].length>20) process.exit(5);
+    const postUrl=platform==='juejin'?'https://juejin.cn/editor/drafts/123':'https://creator.xiaohongshu.com/publish/publish?draftId=456';
+    console.log(JSON.stringify({success:true,results:[{platform,success:true,draftOnly:true,postUrl}]}));
+  `,{mode:0o700});
+  const started=operations.startDraftFromLinks({projectId:'wechat',note:'写一篇测试文章',urls:[]});
+  assert.equal(started.status,'accepted');
+  assert.equal(await operations.writeChosenDrafts(),true);
+  const draftId=started.draftId, {directory}=operations.overview().drafts[0];
+  const final=join(directory,'final.md');
+  const article='# 这是一篇足够长的稿件标题，用来测试小红书长文标题显示和确认\n\n![示意](shots/photo.png)\n';
+  await mkdir(join(directory,'shots'),{recursive:true});
+  await writeFile(join(directory,'shots/photo.png'),'fixture-image');
+  await writeFile(final,article);
+  const token='channel-test', server=controlServer(kernel,{ownerId:'owner',token,operations});
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>server.close());
+  const address='http://127.0.0.1:'+server.address().port+'/v1/operations/drafts/'+draftId;
+  const call=(path,body,authenticated=true)=>fetch(address+path,{method:body?'POST':'GET',headers:{
+    ...(authenticated?{Authorization:'Bearer '+token}:{}),...(body?{'Content-Type':'application/json'}:{})
+  },...(body?{body:JSON.stringify(body)}:{})});
+  const route='/channel-drafts';
+  const preview=async platform=>{
+    const r=await call(route+'?platform='+platform);
+    assert.equal(r.status,200);
+    return { platform,...await r.json() };
+  };
+  const save=({platform,digest,revision})=>call(route,{platform,digest,revision});
+  assert.equal((await call(route+'?platform=juejin',null,false)).status,401);
+  assert.equal((await call(route+'?platform=weixin')).status,409);
+  const stale=await preview('juejin');
+  await writeFile(join(directory,'shots/photo.png'),'changed-image');
+  assert.equal((await save(stale)).status,409);
+  await writeFile(join(directory,'shots/photo.png'),'fixture-image');
+  const jj=await preview('juejin'), xhs=await preview('xiaohongshu'), zh=await preview('zhihu');
+  assert.equal([...xhs.title].length,20);
+  assert.equal((await save(jj)).status,200);
+  assert.equal((await save(jj)).status,200);
+  assert.equal((await save(xhs)).status,200);
+  assert.equal((await save(zh)).status,409);
+  assert.equal((await save(zh)).status,409);
+  assert.deepEqual((await readFile(log,'utf8')).trim().split('\n'),['juejin','xiaohongshu','zhihu']);
+  const view=await (await call('/lifecycle')).json();
+  assert.deepEqual(Object.fromEntries(view.channelDrafts.map(r=>[r.platform,r.state])),{
+    juejin:'saved',zhihu:'pending_receipt',xiaohongshu:'saved'
+  });
+  assert.equal(view.publication.state,'waiting');
+  await writeFile(final,article+'\n![escape](../../outside.png)\n');
+  assert.equal((await call(route+'?platform=juejin')).status,409);
+});

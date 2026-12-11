@@ -1,3 +1,4 @@
+import { channelDraftsMigration } from '../business/editorial/channel-drafts.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { backup, DatabaseSync } from 'node:sqlite';
@@ -1968,6 +1969,7 @@ const migrations = [
   pikaProviderReceiptMigration,
   dshReceiptChecksMigration,
   pikaWebOnlyRelayMigration,
+  channelDraftsMigration,
 ];
 
 export class Storage {
