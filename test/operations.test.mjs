@@ -12,7 +12,7 @@ import { EngineeringDelivery } from '../dist/business/engineering/engineering-de
 import { IdeaExploration } from '../dist/business/lab/idea-exploration.js';
 import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
-import { agentText, Operations, parseTopics } from '../dist/business/editorial/operations.js';
+import { agentText, isRetryDirectory, Operations, parseTopics, retryDirectory } from '../dist/business/editorial/operations.js';
 import { DshReviewTimedOut } from '../dist/core/agent-session-runner.js';
 import { ContentSessionBlocked } from '../dist/core/content-session.js';
 import { DshImageInputRejected } from '../dist/core/dsh-desktop.js';
@@ -1055,7 +1055,7 @@ test('choosing a topic starts one draft and reports the result to the secretary'
 });
 
 test('a first draft without a JSON reply takes its title from the article heading', async t => {
-  const { operations } = await setup(t, { runWriter: async (_writer, directory) => {
+  const { operations, storage } = await setup(t, { runWriter: async (_writer, directory) => {
     await writeFile(join(directory, 'final.md'), '# 工单回执不能靠猜\n\n正文。');
     return '写好了，审过一遍也排好了。';
   } });
@@ -1063,6 +1063,8 @@ test('a first draft without a JSON reply takes its title from the article headin
   assert.equal(started.status, 'accepted');
   assert.equal(await operations.writeChosenDrafts(), true);
   assert.equal(operations.overview().drafts[0].detail, '工单回执不能靠猜');
+  assert.equal(storage.db.prepare("SELECT title FROM tickets WHERE record_id=?").get(started.draftId).title, '工单回执不能靠猜',
+    'the ticket opened as 按你交代 takes the article title once it is written');
 });
 
 test('a written draft asks the Owner before it is pushed to the draft box on the project publish host', async t => {
@@ -1473,7 +1475,7 @@ test('an explicit retry keeps the same ticket after a known unverified writer ex
         starts.push(turn.sessionId);
         if (writers === 2) {
           const fromProject=dir.slice(turn.cwd.length+1);
-          assert.match(fromProject,/^drafts\/retry-[a-f0-9-]+$/);
+          assert.match(fromProject,/^drafts\/[^/]+-retry-1$/);
           assert.ok(prompt.startsWith('从当前工作目录读取和保存本篇文件，使用相对路径：'+fromProject+'\n'));
           assert.ok(!prompt.includes(originalDirectory),'second attempt must not instruct the writer to use old folder');
           nativeReceipt(agent,turn,turn.sessionId ?? 'stopped-writer-fresh');
@@ -4805,4 +4807,13 @@ test('retrying a revision that changed nothing starts a new revision attempt ins
   assert.deepEqual([retried.state, retried.revision], ['pending', 2], 'a fresh revision attempt, not a replay of revision 1');
   await run.operations.writeChosenDrafts();
   assert.equal(writeCalls, 3, 'the writer really ran again');
+});
+
+test('a rewrite folder keeps the article name and numbers the attempt', () => {
+  const taken = new Set(['/p/drafts/2026-12-11-owner-ec2ddd61-retry-1']);
+  assert.equal(retryDirectory('/p/drafts/2026-12-11-owner-ec2ddd61', path => taken.has(path)), '/p/drafts/2026-12-11-owner-ec2ddd61-retry-2');
+  assert.equal(retryDirectory('/p/drafts/2026-12-11-owner-ec2ddd61-retry-2', () => false), '/p/drafts/2026-12-11-owner-ec2ddd61-retry-1');
+  assert.equal(retryDirectory('/p/drafts/retry-6d32385c-4dac-459d-8da3-6eae9f9e8150', () => false), '/p/drafts/draft-retry-1');
+  assert.ok(isRetryDirectory('2026-12-11-owner-ec2ddd61-retry-3') && isRetryDirectory('retry-6d32385c-4dac'));
+  assert.ok(!isRetryDirectory('2026-12-11-owner-ec2ddd61'));
 });

@@ -11,10 +11,10 @@ import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
 import { acquireDepartmentQuota, departmentCall, DepartmentUnavailable, isDepartmentUnavailable, nextDepartmentDay, type RecordUsage, type CheckQuota } from '../../core/resource-budget.js';
 import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, hasSameEditorialContent, parseReviewReceipt, parseSavedContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { currentWechatLayout, prepareWechatLayout } from './wechat-layout.js';
 import { importWriterStaging, needsWriterStaging, prepareWriterStaging, writerStagingNote } from './writer-staging.js';
 import type { DatabaseSync } from 'node:sqlite';
@@ -244,6 +244,22 @@ function reviewReport(saved: string) {
     if (value.version === 2 && typeof value.report === 'string') return value.report;
   } catch { /* stored as text */ }
   return saved;
+}
+
+/** A rewrite keeps the article's own folder name and numbers the attempt: 2026-12-11-owner-ec2ddd61-retry-1. */
+export function retryDirectory(current: string, exists: (path: string) => boolean = existsSync) {
+  const base = basename(current).replace(/-retry-\d+$/, '').replace(/^retry-[a-f0-9-]+$/, 'draft');
+  for (let attempt = 1; ; attempt++) {
+    const candidate = join(dirname(current), base + '-retry-' + attempt);
+    if (candidate !== current && !exists(candidate)) return candidate;
+  }
+}
+
+export const isRetryDirectory = (name: string) => /^retry-[a-f0-9-]+$/.test(name) || /-retry-\d+$/.test(name);
+
+function removeIfEmpty(directory: string) {
+  try { if (readdirSync(directory).length) return false; rmdirSync(directory); return true; }
+  catch { return false; }
 }
 
 const defaultBriefAngles = new Set(['按他给的链接写成一篇公众号文章，围绕他提到的重点', '把实验室做过的这项研究写成一篇公众号文章']);
@@ -1546,10 +1562,12 @@ export class Operations {
       // Recovery found no finished result. Keep the old directory and report who initiated the rewrite.
       const reason = initiator === 'department' ? 'automatic_write_recovery' : 'explicit_write_retry';
       const provenance = initiator === 'department' ? '运营部确认上一轮结束后，已另起目录重写' : '已按老板要求另起目录重写';
-      const directory = join(dirname(currentDirectory), 'retry-' + randomUUID());
+      const directory = retryDirectory(currentDirectory);
+      // An attempt that left nothing behind is not worth keeping as a folder of its own; anything in it stays.
+      const removed = removeIfEmpty(currentDirectory);
       const recorded = this.report(String(draft.project_id), { factKey: 'wechat-draft-retry-' + randomUUID(),
         causationId: directiveId, evidenceRefs: [directiveId], kind: 'result', urgency: 'digest',
-        summary: `${provenance}。上次状态：${draft.detail}；上次目录完整保留：${draft.directory}` });
+        summary: `${provenance}。上次状态：${draft.detail}；` + (removed ? '上次目录是空的，已删除' : `上次目录完整保留：${draft.directory}`) });
       if (recorded.status !== 'recorded' && recorded.status !== 'duplicate') return false;
       this.db.prepare("UPDATE operations_drafts SET state='failed',directory=?,started_at=?,finished_at=NULL,detail='pending' WHERE owner_id=? AND directive_id=?")
         .run(directory,this.now(),this.ownerId,directiveId);
@@ -3065,7 +3083,7 @@ export class Operations {
         const place = cwd === job.directory ? '' : '\n\n本篇交付目录：' + job.directory + '\n从这里读取和保存本篇文件。';
         // A retry still uses the project workspace. Give the writer one path relative to the
         // actual tool working directory instead of asking it to reconstruct a long absolute path.
-        const freshPlace = place && (job.revision > 0 || sessionMode === 'new' && /^retry-[a-f0-9-]+$/.test(job.directory.split(sep).at(-1) ?? ''))
+        const freshPlace = place && (job.revision > 0 || sessionMode === 'new' && isRetryDirectory(job.directory.split(sep).at(-1) ?? ''))
           ? '从当前工作目录读取和保存本篇文件，使用相对路径：' + relative(cwd, job.directory) + '\n\n'
           : '';
         // After a stopped revision changed the file but did not hand it off, an explicit retry
@@ -3178,6 +3196,7 @@ export class Operations {
         this.governance.departmentTransaction(() => {
           this.db.prepare("UPDATE operations_drafts SET state='written',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
             .run(title, this.now(), this.ownerId, job!.draft_id);
+          new TicketIndex(this.db, this.ownerId).retitle('draft', job!.draft_id, title);
           // Commit the next step with the written draft. An Owner revision skips another review only
           // after a complete report exists; handoff retries never repeat the writer.
           this.finishWrite(job!, title);
