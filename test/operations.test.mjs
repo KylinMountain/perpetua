@@ -4839,8 +4839,11 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
   t.after(() => oldBin === undefined ? delete process.env.PERPETUA_WECHATSYNC_BIN : process.env.PERPETUA_WECHATSYNC_BIN = oldBin);
   const bin=join(root,'wechatsync-fixture'), log=join(root,'channel-calls');
   process.env.PERPETUA_WECHATSYNC_BIN=bin;
+  process.env.PERPETUA_CHANNEL_FIXTURE_SECRET='never pass other daemon credentials';
+  t.after(() => delete process.env.PERPETUA_CHANNEL_FIXTURE_SECRET);
   await writeFile(bin, '#!' + process.execPath + '\n' + `
     const fs=require('node:fs'), p=require('node:path');
+    if (process.env.PERPETUA_CHANNEL_FIXTURE_SECRET) process.exit(6);
     const a=process.argv.slice(2);
     if(a[0]==='auth') { console.log(JSON.stringify({isAuthenticated:true,username:'fixture'})); process.exit(0); }
     const platform=a[a.indexOf('-p')+1];
@@ -4852,7 +4855,8 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
     if(platform==='zhihu') { console.log('transport disconnected'); process.exit(1); }
     if(platform==='xiaohongshu' && [...a[a.indexOf('-t')+1]].length>20) process.exit(5);
     const postUrl=platform==='juejin'?'https://juejin.cn/editor/drafts/123':'https://creator.xiaohongshu.com/publish/publish?draftId=456';
-    console.log(JSON.stringify({success:true,results:[{platform,success:true,draftOnly:true,postUrl}]}));
+    console.log(platform==='xiaohongshu'?'  ✗ 失败: shots/photo.png - fixture CDN failure':'  ✓ 上传: shots/photo.png');
+    console.log(JSON.stringify({success:true,results:[{platform,success:true,draftOnly:true,postUrl}]},null,2));
   `,{mode:0o700});
   const started=operations.startDraftFromLinks({projectId:'wechat',note:'写一篇测试文章',urls:[]});
   assert.equal(started.status,'accepted');
@@ -4897,6 +4901,19 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
   assert.deepEqual(Object.fromEntries(view.channelDrafts.map(r=>[r.platform,r.state])),{
     juejin:'saved',zhihu:'pending_receipt',xiaohongshu:'saved'
   });
+  assert.equal(view.channelDrafts.find(x=>x.platform==='xiaohongshu').imageWarning,1);
+  assert.equal(view.channelDrafts.find(x=>x.platform==='juejin').imageWarning,0);
+  const unknown = view.channelDrafts.find(x=>x.platform==='zhihu');
+  const reconcile=body=>call(route+'/reconcile',body);
+  assert.equal((await reconcile({ attemptId:unknown.attemptId,outcome:'not_saved',checkedRemoteAndStopped:false })).status,409);
+  assert.equal((await reconcile({ attemptId:unknown.attemptId,outcome:'not_saved',checkedRemoteAndStopped:true })).status,200);
+  assert.equal((await reconcile({ attemptId:unknown.attemptId,outcome:'not_saved',checkedRemoteAndStopped:true })).status,409);
+  assert.equal((await save(zh)).status,409,'a fresh approval may try again after a no-effect check');
+  const following = (await (await call('/lifecycle')).json()).channelDrafts.find(x=>x.platform==='zhihu' && x.state==='pending_receipt');
+  assert.notEqual(following.attemptId,unknown.attemptId);
+  assert.equal((await reconcile({ attemptId:following.attemptId,outcome:'owner_verified',checkedRemoteAndStopped:true })).status,200);
+  assert.equal((await save(zh)).status,200,'an existing verified draft does not write again');
+  assert.deepEqual((await readFile(log,'utf8')).trim().split('\n'),['juejin','xiaohongshu','zhihu','zhihu']);
   assert.ok(originalWechat);
   assert.deepEqual(view.publication,originalWechat);
   await writeFile(final,article+'\n![escape](../../outside.png)\n');

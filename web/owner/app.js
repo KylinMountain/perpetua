@@ -2053,11 +2053,21 @@ function renderChannelDrafts(draftId, lifecycle, ready) {
       }, 'secondary small'));
     }
     if (last) {
-      const message = label + ' · 第 ' + (last.revision + 1) + ' 版' + (last.state === 'saved' ? '已存草稿' : '结果待核对');
+      const state = { saved:'已存草稿', owner_verified:'已核对有草稿', not_saved:'已核对未存', pending_receipt:'结果待核对' };
+      const message = label + ' · 第 ' + (last.revision + 1) + ' 版' + state[last.state] + (last.imageWarning ? ' · 配图需核对' : '');
       const receipt = node(last.url ? 'a' : 'span',message,'small muted');
       if (last.url) { receipt.href = last.url; receipt.target = '_blank'; receipt.rel = 'noopener noreferrer'; }
-      if (pending) receipt.title = '请先在平台草稿箱检查，不会自动重试。';
       box.append(receipt);
+      if (pending) {
+        const reconcile = (outcome, caption) => button(caption, () => approve(
+          '确认 Wechatsync 这笔同步已结束，并到' + label + '草稿箱查过这一版？只登记核对结果，不会发起同步。', async () => {
+            const session = generation;
+            await post('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/channel-drafts/reconcile',
+              { attemptId:pending.attemptId, outcome, checkedRemoteAndStopped:true });
+            if (session === generation && selectRoute().draftId === draftId) { articleLifecycleRevision++; render(); }
+          }, caption), 'secondary small');
+        box.append(reconcile('owner_verified','确认' + label + '已存'),reconcile('not_saved','确认' + label + '未存'));
+      }
     }
   }
 }

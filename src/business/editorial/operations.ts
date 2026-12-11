@@ -1778,9 +1778,9 @@ export class Operations {
     if (!bin) throw new Error('本机尚未配置 Wechatsync。');
     const input = this.channelDraftInput(draftId,platform);
     if (input.package.digest !== digest || input.job.revision !== revision) throw new Error('稿件已变化，请重新预览再确认。');
-    const previous = this.db.prepare(`SELECT state,post_id AS postId,url FROM operations_channel_drafts
-      WHERE owner_id=? AND draft_id=? AND platform=? AND digest=?`).get(this.ownerId,draftId,platform,digest);
-    if (previous?.state === 'saved') return previous;
+    const previous = this.db.prepare(`SELECT state,post_id AS postId,url,image_warning AS imageWarning FROM operations_channel_drafts
+      WHERE owner_id=? AND draft_id=? AND platform=? AND digest=? AND state IN ('saved','owner_verified')`).get(this.ownerId,draftId,platform,digest);
+    if (previous) return previous;
     const unresolved = () => this.db.prepare(`SELECT 1 FROM operations_channel_drafts
       WHERE owner_id=? AND draft_id=? AND platform=? AND state='pending_receipt'`).get(this.ownerId,draftId,platform);
     if (unresolved()) throw new Error('上次结果待核对，未重复建稿。请先到目标平台检查。');
@@ -1792,23 +1792,35 @@ export class Operations {
         const current = this.channelDraftInput(draftId,platform);
         if (current.job.revision !== revision || current.package.digest !== digest
           || current.job.directory !== input.job.directory) throw new Error('稿件已变化，请重新预览再确认。');
+        const attemptId = randomUUID();
         this.governance.departmentTransaction(() => {
           if (unresolved()) throw new Error('上次结果待核对，未重复建稿。');
           this.db.prepare(`INSERT INTO operations_channel_drafts
-            (owner_id,draft_id,platform,digest,revision,state,updated_at) VALUES (?,?,?,?,?,'pending_receipt',?)`)
-            .run(this.ownerId,draftId,platform,digest,revision,this.now());
+            (owner_id,draft_id,platform,attempt_id,digest,revision,state,updated_at) VALUES (?,?,?,?,?,?,'pending_receipt',?)`)
+            .run(this.ownerId,draftId,platform,attemptId,digest,revision,this.now());
         });
         try {
           const result = await syncChannelDraft(bin,file,input.package.title,platform);
-          this.db.prepare(`UPDATE operations_channel_drafts SET state='saved',post_id=?,url=?,updated_at=?
-            WHERE owner_id=? AND draft_id=? AND platform=? AND digest=?`)
-            .run(result.postId,result.url,this.now(),this.ownerId,draftId,platform,digest);
+          this.db.prepare(`UPDATE operations_channel_drafts SET state='saved',post_id=?,url=?,image_warning=?,updated_at=?
+            WHERE owner_id=? AND draft_id=? AND attempt_id=? AND state='pending_receipt'`)
+            .run(result.postId,result.url,Number(result.imageWarning),this.now(),this.ownerId,draftId,attemptId);
           return { state:'saved', ...result };
         } catch {
           throw new Error('未收到可核实的草稿回执。请到目标平台核对；系统不会自动再建一份。');
         }
       });
     } finally { this.channelDraftBusy = false; }
+  }
+
+  reconcileChannelDraft(draftId: string, raw: unknown) {
+    const { attemptId, outcome } = z.strictObject({ attemptId:z.string().uuid(),
+      outcome:z.enum(['owner_verified','not_saved']), checkedRemoteAndStopped:z.literal(true) }).parse(raw);
+    if (this.channelDraftBusy) throw new Error('本机同步还没停止，不能登记结果。');
+    const result = this.db.prepare(`UPDATE operations_channel_drafts SET state=?,updated_at=?
+      WHERE owner_id=? AND draft_id=? AND attempt_id=? AND state='pending_receipt'`)
+      .run(outcome,this.now(),this.ownerId,draftId,attemptId);
+    if (!result.changes) throw new Error('这笔待核对的同步已变化，请重新打开稿件。');
+    return { state:outcome };
   }
 
   async prepareDraftLayout(draftId: string, stillAuthorized: () => boolean = () => true) {
@@ -2262,7 +2274,7 @@ export class Operations {
       route_epoch AS routeEpoch, revision, stage, state, created_at AS claimedAt, launched_at AS launchCommittedAt,
       finished_at AS finishedAt, input_digest AS inputDigest, output_digest AS outputDigest FROM operations_pika_attempts
       WHERE owner_id=? AND draft_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(this.ownerId,draftId) : undefined;
-    const channelDrafts = this.db.prepare(`SELECT platform,revision,state,post_id AS postId,url,updated_at AS updatedAt
+    const channelDrafts = this.db.prepare(`SELECT platform,revision,state,attempt_id AS attemptId,post_id AS postId,url,image_warning AS imageWarning,updated_at AS updatedAt
       FROM operations_channel_drafts WHERE owner_id=? AND draft_id=? ORDER BY updated_at DESC,rowid DESC`)
       .all(this.ownerId,draftId);
     return { draft, source, channelDrafts, channelDraftsConfigured:Boolean(channelDraftBin()), ...(stoppedWriteUpdatedAt === undefined ? {} : { stoppedWriteUpdatedAt }),
