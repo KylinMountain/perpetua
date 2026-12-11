@@ -4880,6 +4880,7 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
   const save=({platform,digest,revision})=>call(route,{platform,digest,revision});
   assert.equal((await call(route+'?platform=juejin',null,false)).status,401);
   assert.equal((await call(route+'?platform=weixin')).status,409);
+  const originalWechat=(await (await call('/lifecycle')).json()).publication;
   const stale=await preview('juejin');
   await writeFile(join(directory,'shots/photo.png'),'changed-image');
   assert.equal((await save(stale)).status,409);
@@ -4896,7 +4897,8 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
   assert.deepEqual(Object.fromEntries(view.channelDrafts.map(r=>[r.platform,r.state])),{
     juejin:'saved',zhihu:'pending_receipt',xiaohongshu:'saved'
   });
-  assert.equal(view.publication.state,'waiting');
+  assert.ok(originalWechat);
+  assert.deepEqual(view.publication,originalWechat);
   await writeFile(final,article+'\n![escape](../../outside.png)\n');
   assert.equal((await call(route+'?platform=juejin')).status,409);
 });
