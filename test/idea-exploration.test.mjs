@@ -10,6 +10,7 @@ import { Governance } from '../dist/core/governance.js';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { IdeaExploration, PrototypeNotStarted, runResearchAgent } from '../dist/business/lab/idea-exploration.js';
 import { EngineeringDelivery } from '../dist/business/engineering/engineering-delivery.js';
+import { engineeringPrototypeStatus } from '../dist/business/engineering/engineering-prototype-status.js';
 import { DepartmentUnavailable } from '../dist/core/resource-budget.js';
 import { localFixtureNode } from '../dist/core/local-placement.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
@@ -373,7 +374,10 @@ test('a minimal prototype uses one durable engineering operation and shares the 
   start('prototype', { mode: 'prototype', maxUnits: 4, maxAttempts: 3,
     prototype: { projectId: 'engineering', goal: 'Export one document.', maxUnits: 2 } });
   assert.equal(g.claimExecution(), undefined);
-  await lab.tick(); assert.equal(submitted.length, 1); assert.equal(await lab.tick(), false);
+  await lab.tick(); assert.equal(submitted.length,1);
+  assert.equal(await lab.tick(),true,'the first confirmed child activity publishes a status change');
+  assert.equal(lab.detail('owner','prototype').status,'in_progress');
+  assert.equal(await lab.tick(),false,'the same child observation is not another status change');
   const waiting = lab.detail('owner', 'prototype').explorations[0];
   assert.equal(waiting.budget.committedUnits, 2);
   assert.equal(waiting.attempts[0].execution.operationId, submitted[0].operationId);
@@ -1235,29 +1239,28 @@ test('user journey: an idea allocates one actual Engineering ticket, recovers it
       const row=state.storage.db.prepare('SELECT report_id FROM engineering_delivery WHERE owner_id=? AND operation_id=?').get(owner,op);
       return row ? {reportId:row.report_id} : undefined;
     },
-    inspect(owner,id) {
-      const row=state.storage.db.prepare('SELECT state,exit_confirmed,attempt_count,artifact_digest FROM engineering_delivery WHERE owner_id=? AND report_id=?').get(owner,id);
-      const attempt=state.storage.db.prepare('SELECT state,finished_at FROM engineering_delivery_attempts WHERE owner_id=? AND report_id=? AND attempt=?')
-        .get(owner,id,row.attempt_count);
-      if (row.state==='done' && row.exit_confirmed===1 && attempt?.state==='done' && attempt.finished_at!=null && row.artifact_digest)
-        return {state:'completed',usedUnits:row.attempt_count,processStopped:true,evidence:{id,artifactDigest:row.artifact_digest}};
-      if (row.state==='queued') return {state:'queued'};
-      throw new Error('Engineering not yet verified: '+JSON.stringify({row,attempt}));
-    },
+    inspect(owner,id) { return engineeringPrototypeStatus(state.storage.db,owner,id); },
     stop(owner,reportId,note) { delivery.cancel({reportId,attempt:1,note}); }
   };
   const {lab,state,start,directory,g,reopen}=await fixture(t,{prototype,workspaceRegistry:true});
   const repo=join(directory,'engineering');
   const git=(...args)=>execFileSync('git',['-C',repo,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',...args],{encoding:'utf8'});
   git('init','-q'); await writeFile(join(repo,'value.mjs'),'export default 0;\n'); git('add','.'); git('commit','-qm','Seed');
-  let engineeringRuns=0;
+  let engineeringRuns=0,enter,allowStart,confirmActivity,allowFinish;
+  const entered=new Promise(resolve=>{enter=resolve;});
+  const startGate=new Promise(resolve=>{allowStart=resolve;});
+  const activity=new Promise(resolve=>{confirmActivity=resolve;});
+  const finishGate=new Promise(resolve=>{allowFinish=resolve;});
   const openDelivery=governance=>new EngineeringDelivery(state.storage.db,governance,'owner',
     ()=>({kind:'codex',bin:'fixture-codex'}), async()=>{}, async(_agent,cwd,prompt,_signal,_record,turn)=>{
       assert.notEqual(cwd,repo, 'prototype edits only an isolated worktree');
       assert.doesNotMatch(prompt,/推送分支并开 PR/);
       engineeringRuns++;
+      turn.onNative?.({backend:'codex',nativeSessionId:'exact-prototype-native',cwd:turn.cwd});
+      enter();await startGate;
+      turn.started?.(); confirmActivity();
+      await finishGate;
       await writeFile(join(cwd,'value.mjs'),'export default 1;\n');
-      turn.started?.();
       return '原型将值改为 1。\n执行目录：'+cwd;
     },()=>state.at,{workspaces:state.registry});
   delivery=openDelivery(g);
@@ -1274,13 +1277,95 @@ test('user journey: an idea allocates one actual Engineering ticket, recovers it
   assert.equal(replay.status,'duplicate'); assert.equal(replay.reportId,child.report_id);
   await restarted.lab.tick();
   assert.equal(restarted.lab.detail('owner','journey-prototype').explorations[0].attempts[0].external_ref,child.report_id);
-  await delivery.next();
+  const view=()=>restarted.lab.detail('owner','journey-prototype');
+  await restarted.lab.reconcileInFlight();
+  assert.equal(view().status,'todo','linked child is not active merely because it was accepted');
+  const worker=delivery.next();
+  try {
+    await Promise.race([entered,worker.then(()=>assert.fail('Child exited before fixture gate'))]);
+    await restarted.lab.reconcileInFlight();
+    assert.equal(engineeringPrototypeStatus(state.storage.db,'owner',child.report_id).state,'queued');
+    assert.equal(view().status,'todo','native session identity is not actual activity');
+    allowStart();await activity;
+    await restarted.lab.reconcileInFlight();
+    assert.equal(engineeringPrototypeStatus(state.storage.db,'owner',child.report_id).state,'running');
+    assert.equal(view().status,'in_progress');
+    // Even a previously active child is not still progressing if the current receipt is absent.
+    const update=state.storage.db.prepare('UPDATE engineering_delivery SET state=?,wait_reason=? WHERE report_id=?');
+    update.run('awaiting_worker','dsh_status_unavailable',child.report_id);
+    assert.equal(engineeringPrototypeStatus(state.storage.db,'owner',child.report_id).state,'unknown');
+    // DSH reporting the original turn still at work is progress, not a lost receipt.
+    update.run('awaiting_worker','dsh_still_running',child.report_id);
+    assert.equal(engineeringPrototypeStatus(state.storage.db,'owner',child.report_id).state,'running');
+    update.run('running',null,child.report_id);
+  } finally { allowStart();allowFinish();await worker; }
+  assert.equal(engineeringPrototypeStatus(state.storage.db,'owner',child.report_id).state,'completed',
+    'a local prototype hands its verified result directly back to Lab');
   for (let step=0;step<4;step++) await restarted.lab.tick();
-  const ready=restarted.lab.detail('owner','journey-prototype');
+  const ready=view();
   assert.equal(engineeringRuns,1);
   assert.equal(ready.explorations[0].attempts[0].execution.state,'completed');
   assert.equal(ready.explorations[0].budget.committedUnits,2);
   assert.equal(ready.reports.length,1);
   assert.equal(resolveLabEditorialReport(state.storage.db,'owner',first.ticketKey)?.reportId,ready.reports[0].id);
   assert.match(await readFile(join(repo,'value.mjs'),'utf8'),/default 0/);
+});
+
+test('Lab leaves a queued research turn in Todo until exact native activity and does not block new work behind its old probe',{timeout:15_000},async t=>{
+  const {state,lab,start,send,directory}=await fixture(t,{workspaceRegistry:true,forceKind:'dsh',backgroundTurns:true});
+  const separate=join(directory,'second-lab');
+  await mkdir(separate);
+  send('second-lab','CreateProject',{title:'Second laboratory',workspace:separate});
+  send('second-lab','ActivateCharter',{purpose:'Independent second test',reportIntervalMs:60_000});
+  send('second-lab','RecordProjectDirective',{kind:'handover',payload:{department:'lab'}});
+  let turnA,allowActivity,allowFinish,probeStarted,resolveProbe;
+  const activityGate=new Promise(resolve=>{allowActivity=resolve;});
+  const finishGate=new Promise(resolve=>{allowFinish=resolve;});
+  const probeGate=new Promise(resolve=>{resolveProbe=resolve;});
+  const probeEntry=new Promise(resolve=>{probeStarted=resolve;});
+  t.after(()=>{allowActivity();allowFinish();resolveProbe(undefined);});
+  const until=async(check)=>{
+    for(let n=0;n<150;n++){
+      if (check()) return;
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    assert.fail('Lab fixture did not reach expected stage');
+  };
+  let callCount=0;
+  state.agent=async (_agent,_prompt,_signal,_record,turn)=>{
+    const n=++callCount;
+    turn.onNative?.({nativeSessionId:'lab-activity-'+n,backend:'dsh',cwd:turn.cwd});
+    turn.onDshTurn?.({afterSeq:12,promptDigest:digest('Lab activity '+n)});
+    if(n===1){turnA=turn;await activityGate;turn.onStarted?.();await finishGate;return undefined;}
+    turn.onStarted?.();return JSON.stringify(report);
+  };
+  state.observeDshTurn=async()=>{probeStarted();return probeGate;};
+  assert.equal(start('old-probe').status,'accepted');
+  // Do not occupy an idea-specific Work lane or claim activity while quota has not cleared.
+  let releaseQuota;
+  state.quota=()=>new Promise(resolve=>{releaseQuota=resolve;});
+  await lab.tick(undefined,false);
+  await until(()=>releaseQuota);
+  assert.equal(lab.detail('owner','old-probe').status,'todo');
+  assert.equal(callCount,0);
+  releaseQuota();state.quota=async()=>{};
+  await until(()=>turnA);
+  const before=lab.detail('owner','old-probe');
+  assert.equal(before.status,'todo');
+  assert.equal(before.attemptState,'launch_committed');
+  allowActivity();
+  await until(()=>lab.detail('owner','old-probe').status==='in_progress');
+  allowFinish();
+  await until(()=>lab.detail('owner','old-probe').attemptState==='unknown');
+  const priorCheck=lab.reconcileInFlight();
+  await Promise.race([probeEntry,priorCheck.then(()=>assert.fail('Expected the exact old DSH probe to still be pending'))]);
+  assert.equal(start('new-ready',{projectId:'second-lab'}).status,'accepted');
+  assert.equal(await lab.tick(undefined,false),true);
+  await until(()=>callCount===2);
+  assert.equal(await lab.tick(undefined,false),false);
+  resolveProbe(undefined);
+  await priorCheck;
+  await until(()=>lab.detail('owner','new-ready').status==='in_review');
+  assert.equal(lab.detail('owner','old-probe').status,'blocked');
+  assert.equal(callCount,2,'background probe did not redispatch the old turn');
 });

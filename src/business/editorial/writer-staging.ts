@@ -1,0 +1,62 @@
+import { createHash } from 'node:crypto';
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// The DSH Desktop sandbox lets its file tools write the article folder, but its shell, browser and
+// Node children cannot reach a TCC-protected folder such as ~/Documents. Screenshots and downloaded
+// pictures therefore land in a temporary folder the sandbox may write; the daemon moves them into the
+// article folder before anyone reads the delivery.
+const folders = ['shots', 'sources'] as const;
+const maxFiles = 200, maxBytes = 25 * 1024 * 1024;
+const safeName = /^[\p{L}\p{N}_-][\p{L}\p{N} _.()-]{0,159}$/u;
+
+function stagingRoot() {
+  if (process.env.PERPETUA_WRITER_STAGING) return process.env.PERPETUA_WRITER_STAGING;
+  // DSH's sandbox allows the system temp area, not the per-user TMPDIR of whichever process started the daemon.
+  return process.platform === 'darwin' ? '/private/tmp/perpetua-writer' : join(tmpdir(), 'perpetua-writer');
+}
+
+/** One staging folder per article folder, so a fresh retry directory never inherits stale files. */
+export function writerStagingDirectory(articleDirectory: string) {
+  return join(stagingRoot(), createHash('sha256').update(articleDirectory).digest('hex').slice(0, 24));
+}
+
+export function prepareWriterStaging(articleDirectory: string) {
+  const root = writerStagingDirectory(articleDirectory);
+  for (const folder of folders) mkdirSync(join(root, folder), { recursive: true, mode: 0o700 });
+  return root;
+}
+
+export function writerStagingNote(articleDirectory: string) {
+  const root = writerStagingDirectory(articleDirectory);
+  return '本机沙箱里，命令行、浏览器和脚本进程读写不了本篇交付目录（文件工具可以）。截图、下载的图片和抓取的来源文件先存到暂存目录：'
+    + root + '/shots/ 和 ' + root + '/sources/，文件名就是最终文件名；正文里仍按 shots/NN-描述.png 引用。试拍和原始大图放在暂存目录别处，shots/ 只放正文要用的图。'
+    + 'final.md、notes.md 等文字文件直接用文件工具写进交付目录。交稿时系统会把暂存目录里的文件搬进交付目录。'
+    + '这一轮无人值守，不要申请提升沙箱权限，也不要等待批准。';
+}
+
+/** Move staged shots/sources into the article folder. Regular files only; the newest staged copy wins. */
+export function importWriterStaging(articleDirectory: string) {
+  const root = writerStagingDirectory(articleDirectory);
+  let moved = 0;
+  for (const folder of folders) {
+    let names: string[];
+    try { names = readdirSync(join(root, folder)); } catch { continue; }
+    for (const name of names.sort()) {
+      if (moved >= maxFiles) return moved;
+      if (!safeName.test(name)) continue;
+      const source = join(root, folder, name);
+      const info = lstatSync(source, { throwIfNoEntry: false });
+      if (!info?.isFile() || info.size === 0 || info.size > maxBytes) continue;
+      const target = join(articleDirectory, folder, name);
+      mkdirSync(join(articleDirectory, folder), { recursive: true });
+      const existing = lstatSync(target, { throwIfNoEntry: false });
+      if (existing && !existing.isFile()) continue;
+      if (!existing || existing.size !== info.size || !readFileSync(target).equals(readFileSync(source))) copyFileSync(source, target);
+      unlinkSync(source);
+      moved++;
+    }
+  }
+  return moved;
+}

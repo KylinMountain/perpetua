@@ -5,6 +5,7 @@ import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { approvedClaudeReviewKey,claudeReviewCliReady } from '../dist/core/claude-review-auth.js';
 import { locateAgent } from '../dist/core/agents.js';
 import { contentReviewPrompt, freezeContent, parseReviewReceipt } from '../dist/business/editorial/content-review.js';
 import { deliveryPrompt, runDeliveryAgent } from '../dist/business/engineering/engineering-delivery.js';
@@ -51,7 +52,9 @@ for (const kind of ['codex', 'claude', 'dsh']) {
     });
 
   test(`${kind}: the independent reviewer returns a receipt that verifies against the frozen package`,
-    { skip: skip(kind), timeout: 10 * 60_000 }, async t => {
+    { skip: kind==='claude' ? skip(kind) || (!approvedClaudeReviewKey() && 'Dedicated paid reviewer route not authorized')
+      : 'Selected backend has no verified tool-less editorial runner', timeout:10*60_000 },async t=>{
+      if (!await claudeReviewCliReady(bins[kind])) return t.skip('Installed Claude does not support isolated reviewer mode');
       const draft = await mkdtemp(join(tmpdir(), `perpetua-real-review-${kind}-`));
       t.after(() => rm(draft, { recursive: true, force: true }));
       await mkdir(join(draft, 'sources'));
@@ -61,7 +64,7 @@ for (const kind of ['codex', 'claude', 'dsh']) {
         '# Node.js 24 的两处变化\n\nNode.js 24 于 2025 年 5 月发布。\n\n该版本把 npm 升级到 11。\n\n其余变化本文不展开。\n');
       const frozen = await freezeContent(draft, 'Node.js 24 的两处变化', { title: 'Node.js 24', angle: '版本变化', urls: ['https://example.com/release'] });
       const reviewId = `review-real-${kind}`;
-      const raw = await runReviewAgent({ kind, bin: bins[kind] }, contentReviewPrompt(frozen, reviewId));
+      const raw = await runReviewAgent({ kind, bin: bins[kind] }, await contentReviewPrompt(frozen, reviewId));
       assert.ok(raw, 'the reviewer returned text');
       const review = parseReviewReceipt(raw, frozen, reviewId);
       assert.equal(review?.status, 'completed', 'structured root must complete this exact review and package:\n' + raw.slice(0, 2000));

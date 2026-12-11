@@ -39,3 +39,33 @@ perpetua authorize-plan user goal-issue-42 3600
 在支持这些工具的 DSH 会话中，`perpetua_propose` 接收稳定的 `eventId` 和任务规格，返回任务 ID 和待审批状态。任务规格中的项目和任务 ID 由服务端分配。重复调用 `perpetua_status` 可查询同一事件的状态。桥只接受回环地址和最多 32 KiB 的提案。团队仍使用原来的审批入口。
 
 原 Super Agent Bundle 可同载，保留其原生 Ticket 和会话权限边界。若要复现同载测试，先构建 [固定版本的 Super Agent](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4)，再用 `PERPETUA_TEST_DSH_BIN=/absolute/path/to/dsh PERPETUA_TEST_SUPERAGENT_DIR=/absolute/path/to/superagent pnpm test` 运行。
+
+### Desktop receipt compatibility
+
+The adapter requires a well-formed `server-response` envelope with the original
+RPC ID. The [upstream RPC contract][dsh-rpc-contract] and [turn end reason types][dsh-end-reasons]
+were checked at the 0.2.3-alpha.4 source commit; this is not a check of the owner's
+installed Desktop. The P2 CI CLI package is pinned separately. If an older Desktop
+reply lacks the envelope or RPC ID, the adapter leaves the submitted turn unknown
+instead of falling back, retrying or assuming refusal.
+
+One invocation submits one prompt. A cancelled, truncated or reasoning-only terminal
+may prove that a turn is over, but not that it delivered a result. A deadline ends
+Perpetua's wait only; never issue a session-wide cancel that could stop a newer turn.
+
+[dsh-rpc-contract]: https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/.agents/notes/archived/architecture/2026-07-19-gui-layering-and-rpc-protocol.md#L205
+[dsh-end-reasons]: https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/session/src/types.ts#L193-L209
+
+### Engineering receipt rechecks
+
+Exact Engineering journal checks persist their last evidence and next check time.
+After six attempts (5s, 15s, 1m, 3m, then 10m between checks; a busy observer may
+run later), a missing terminal stays **unconfirmed** and is not retried automatically.
+The owner can select **核对原回执** on its ticket, or POST
+`/v1/engineering/recheck-receipt` with the ticket's `reportId` and displayed
+`attempt`. This reads that same native turn once, never dispatches or asserts a
+stop. A process may still be writing; the workspace remains held until exact
+exit evidence settles it. Uncertain provider usage is reconciled independently.
+A closed or cancelled ticket applies proof of exit only, never its old output.
+This check schedule is
+implemented for Engineering; the Editorial and Lab checks are unchanged.

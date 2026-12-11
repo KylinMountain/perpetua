@@ -89,10 +89,14 @@ test('the secretary calls its adapter only after the same operation durably owns
       FROM execution_attempts a JOIN department_calls b ON b.id=a.cost_ref
       JOIN workspace_session_uses u ON u.owner_id=a.owner_id AND u.operation_id=a.operation_id
       WHERE a.owner_id=? AND a.operation_id=?`).get('owner','secretary-message:cost-linked');
-    assert.equal(saved.state,'running','native-session proof has been recorded by the injected adapter');
+    assert.equal(saved.state,'launch_committed','binding the native session does not prove it started');
     assert.equal(saved.cost_ref,input.record.callId);
     assert.equal(saved.cost_state,'held');
     assert.equal(saved.use_state,'launching');
+    input.turn.onStarted();
+    const active=storage.db.prepare('SELECT state,cost_ref FROM execution_attempts WHERE owner_id=? AND operation_id=?')
+      .get('owner','secretary-message:cost-linked');
+    assert.deepEqual({...active},{state:'running',cost_ref:input.record.callId});
     return {text:'Exact call acknowledged.',sessionId:call.nativeSessionId};
   });
   secretary.say('Check the cost identity.','cost-linked');
@@ -431,12 +435,12 @@ test('an unknown CLI turn settles once its recorded process is gone',async t=>{
 
 test('an unknown CLI turn without a recorded process waits until the safety deadline',async t=>{
   const context=await setup(t),{secretary,employeeId,clock}=context;
-  await oldUnknown(context,'lost-cli');clock.value+=9*60_000;
+  await oldUnknown(context,'lost-cli');clock.value+=15*60_000;
   secretary.say('Too soon.','too-soon');assert.equal(await secretary.answerNext(),false);
   assert.equal(secretary.messages(30,'too-soon')[0].state,'thinking');
   clock.value+=60_000;assert.equal(await secretary.answerNext(),true);
   const old=context.registry.sessions({employeeId}).flatMap(item=>item.uses).find(use=>use.operationId==='secretary-message:lost-cli');
-  assert.match(old.receipt.evidence.text,/超过 10 分钟没有启动进程/);
+  assert.match(old.receipt.evidence.text,/超过 16 分钟没有启动进程/);
 });
 
 test('a DSH turn stays unknown while unreachable and recovers the pending message when idle',async t=>{

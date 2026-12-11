@@ -1,4 +1,4 @@
-import { beginExecution, executionAttempt, recordExecution, recoverExecutions, type ExecutionDomain } from './execution-protocol.js';
+import { beginExecution, confirmExecutionActivity, executionAttempt, recordExecution, recoverExecutions, type ExecutionDomain } from './execution-protocol.js';
 import type { DshTerminalFailure, DshTurnCheckpoint } from './dsh-desktop.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -757,6 +757,12 @@ export class WorkspaceRegistry {
     return rows.map(row=>this.session(String(row.id))!);
   }
 
+  /** Preserve the exact launch intent when a business job advances to another status. */
+  sessionModeForOperation(operationId:string):SessionInput['mode'] {
+    const row=this.use(operationId);
+    return row ? (JSON.parse(String(row.payload)) as SessionInput).mode : undefined;
+  }
+
   sessionForOperation(operationId:string):SessionRecord|undefined {
     const use=this.use(operationId);
     return use ? this.session(String(use.session_ref)) : undefined;
@@ -1020,10 +1026,6 @@ export class WorkspaceRegistry {
           .get(session.node_id as string,session.backend as string,session.integration_ref as string,nativeId);
         if (other && other.id!==sessionRef) fail('native_session_scope_conflict');
       }
-      if (nativeId && use.state==='launching' && executionAttempt(this.db,this.ownerId,receipt.operationId)) {
-        const observed=recordExecution(this.db,this.ownerId,receipt.operationId,{kind:'running',evidenceRef:sessionRef+':'+nativeId,now:this.now()});
-        if (observed.status==='blocked') fail(observed.reason);
-      }
       const caps=capabilitiesSchema.parse(receipt.capabilities ?? JSON.parse(String(session.capabilities)));
       if (!nativeId) { caps.resumable=false;caps.historyReadable=false;caps.openable=false; }
       const openTarget=receipt.openTarget ?? session.open_target as string|null;
@@ -1034,6 +1036,18 @@ export class WorkspaceRegistry {
         WHERE owner_id=? AND id=?`).run(nativeId,receipt.nativeWorkspaceId ?? session.native_workspace_id as string|null,JSON.stringify(caps),
           openTarget,this.now(),this.ownerId,sessionRef);
       return {status:'recorded' as const,session:this.session(sessionRef)!};
+    }));
+  }
+
+  recordNativeActivity(sessionRef:string,operationId:string,pid?:number) {
+    return this.guard(()=>this.transaction(()=>{
+      const use=this.use(token.parse(operationId)),session=this.sessionRow(sessionRef);
+      if (!use || !session || use.session_ref!==sessionRef) fail('session_operation_mismatch');
+      // CLI spawn can precede a native conversation ID. DSH activity requires the original
+      // Desktop session and checkpoint; the bridge matches actual activity to that exact prompt.
+      if (use.state!=='launching' || (session.backend==='dsh' && !pid && (!session.native_session_id || !use.dsh_checkpoint)))
+        return false;
+      return confirmExecutionActivity(this.db,this.ownerId,operationId,sessionRef,this.now());
     }));
   }
 
@@ -1133,6 +1147,21 @@ export class WorkspaceRegistry {
     }));
   }
 
+  /** A native session may contain several turns. Only canonical output roles
+   * of this exact operation can prove its result; an input, diagnostic, or
+   * output of another attempt is not a receipt for this use. */
+  private isExactReconciledOutput(sessionRef:string, session:Row, operationId:string, artifactOperation:string):boolean {
+    if (artifactOperation===operationId+':output' || artifactOperation===operationId+':'+sessionRef+':output') return true;
+    if (session.backend!=='dsh') return false;
+    if (session.scope_kind==='project' && operationId.startsWith('operations-writer:'))
+      return artifactOperation===operationId+':late-dsh-writer-receipt';
+    if (session.scope_kind==='project' && operationId.startsWith('operations-review:'))
+      return artifactOperation===operationId+':late-dsh-editorial-receipt';
+    if (session.scope_kind==='idea' && operationId.startsWith('idea-operation-'))
+      return artifactOperation===operationId+':late-dsh-research-receipt';
+    return false;
+  }
+
   reconcileSession(sessionRef:string,input:{operationId:string;processStopped:true;evidence:string;
     outcome?:'completed'|'failed'|'not_started';outputRef?:string;checkpoint?:unknown;failureCode?:DshTerminalFailure}) {
     return this.guard(()=>this.transaction(()=>{
@@ -1156,7 +1185,10 @@ export class WorkspaceRegistry {
       if (!['unknown','launching'].includes(String(use.state))) fail('session_not_pending_reconciliation');
       if (input.outputRef) {
         const artifact=this.artifact(input.outputRef);
-        if (!artifact || artifact.sessionRef!==sessionRef || !artifact.available) fail('session_output_scope_conflict');
+        if (!artifact || artifact.sessionRef!==sessionRef || artifact.projectId!==session.project_id || !artifact.available)
+          fail('session_output_scope_conflict');
+        if (!this.isExactReconciledOutput(sessionRef,session,input.operationId,artifact.operationId))
+          fail('session_output_operation_mismatch');
       }
       if (receipt.outcome==='completed' && !receipt.outputRef) fail('reconciled_output_required');
       if (executionAttempt(this.db,this.ownerId,input.operationId)) {

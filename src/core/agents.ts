@@ -36,8 +36,8 @@ export const agentRoles = {
 } as const satisfies Record<string, { supported: readonly AgentKind[]; fallback: AgentKind; wired: boolean } & Record<string, unknown>>;
 export type AgentRole = keyof typeof agentRoles;
 
-// Steps where the Owner may pin a skill from ~/.agents/skills. Without one, the agent picks from its own list.
-export const skillRoles = ['operations.writer', 'operations.reviewer'] as const satisfies readonly AgentRole[];
+// Editorial steps where the Owner may pin a skill from ~/.agents/skills.
+export const skillRoles = ['operations.writer','operations.reviewer'] as const satisfies readonly AgentRole[];
 const skillRequest = z.strictObject({ role: z.enum(skillRoles), skill: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,99}$/i).nullable() });
 
 export const assignmentRequest = z.strictObject({
@@ -68,10 +68,24 @@ export function desktopModelEntries(patch: string) {
   return [providers, known ? model : undefined].filter(Boolean).map(entry => entry!.trimEnd() + '\n').join('');
 }
 
-export function dshPatch(home = process.env.DSH_HOME || join(homedir(), '.dsh')) {
+function dshDesktopEntries(home = process.env.DSH_HOME || join(homedir(), '.dsh')) {
   let desktop = '';
   try { desktop = readFileSync(join(home, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8'); } catch { /* no desktop app */ }
-  return dshCredentialsPatch + desktopModelEntries(desktop);
+  return desktopModelEntries(desktop);
+}
+
+export function dshPatch(home?:string) { return dshCredentialsPatch + dshDesktopEntries(home); }
+
+/** Optional fallback must never silently switch accounts or select headless's
+ * built-in paid default when the Desktop account/model cannot be mapped. */
+export function dshReadOnlyReplyPatch(home?:string):string|undefined {
+  const copied=dshDesktopEntries(home);
+  const entry=copied.split(/^(?=- )/m).find(item=>/^- id:\s*["']?agent-default-model(?:["']|[\r\n])/m.test(item));
+  if (!entry) return;
+  const provider=[...entry.matchAll(/^ +provider:[ \t]+["']?([\w.-]+)["']?[ \t]*$/gm)];
+  const model=[...entry.matchAll(/^ +model:[ \t]+["']?([\w./:@+~-]+)["']?[ \t]*$/gm)];
+  if (provider.length!==1 || model.length!==1) return;
+  return dshCredentialsPatch+copied;
 }
 
 // Nobody answers approval prompts in an unattended run, so requests outside the working directory sandbox
@@ -266,10 +280,14 @@ export class AgentRoster {
     return configured && (agentRoles[role].supported as readonly AgentKind[]).includes(configured) ? configured : agentRoles[role].fallback;
   }
 
+  explicitChoice(role:AgentRole):AgentKind|undefined {
+    const row=this.db.prepare('SELECT agent FROM agent_assignments WHERE owner_id=? AND role=?').get(this.ownerId,role);
+    const agent=row?.agent as AgentKind|undefined;
+    return agent&&(agentRoles[role].supported as readonly AgentKind[]).includes(agent)?agent:undefined;
+  }
+
   chosen(role: AgentRole): AgentKind {
-    const row = this.db.prepare('SELECT agent FROM agent_assignments WHERE owner_id=? AND role=?').get(this.ownerId, role);
-    const agent = row?.agent as AgentKind | undefined;
-    return agent && (agentRoles[role].supported as readonly AgentKind[]).includes(agent) ? agent : this.defaultFor(role);
+    return this.explicitChoice(role)??this.defaultFor(role);
   }
 
   // The agent to run for a step, or undefined when its CLI is not on this machine.

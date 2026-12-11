@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { agentSessionArguments, runAgentSession } from '../dist/core/agent-session-runner.js';
+import { agentSessionArguments, processExited, runAgentSession } from '../dist/core/agent-session-runner.js';
 import { EmployeeTeam } from '../dist/core/employee-team.js';
 import { Storage } from '../dist/core/storage.js';
 import { WorkspaceRegistry } from '../dist/core/workspace-registry.js';
@@ -114,13 +114,62 @@ test('independent review rejects resume before invoking either a CLI or the Desk
   for(const kind of ['codex','claude','dsh']) await assert.rejects(runAgentSession({agent:{kind,bin},mode:'review',cwd,prompt:'Review only.',
     turn:{sessionId:'an-author-session'},connectDesktop:async()=>{desktopConnections++;return undefined;}}),/Independent review/);
   assert.equal(desktopConnections,0);await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
-  const codex=agentSessionArguments('codex','review',null),claude=agentSessionArguments('claude','review',null);
-  assert.ok(codex.includes('sandbox_mode="read-only"'));assert.ok(codex.includes('--ignore-user-config'));
-  assert.deepEqual(claude[claude.indexOf('--tools')+1].split(','),['Read','Glob','Grep']);
-  assert.deepEqual(claude[claude.indexOf('--allowedTools')+1].split(','),['Read','Glob','Grep']);
-  assert.ok(Number(claude[claude.indexOf('--max-turns')+1])>1,'reading several source files needs more than one turn');
-  assert.ok(!/Write|Edit|Bash|WebSearch|WebFetch/.test(claude[claude.indexOf('--tools')+1]),'review cannot write or go online');
-  assert.ok(claude.includes('--strict-mcp-config'));
+  assert.throws(() => agentSessionArguments('codex','review',null),/不能保证/);
+  // The reviewer loads its skills and looks things up freely; it is not limited to one turn.
+  const claude=agentSessionArguments('claude','review',null);
+  assert.equal(claude[claude.indexOf('--allowedTools')+1],'Skill,Read,Glob,Grep,WebSearch,WebFetch,Bash');
+  assert.notEqual(claude[claude.indexOf('--max-turns')+1],'1');
+  for(const flag of ['--restricted','--bare','--disallowed-tools']) assert.ok(!claude.includes(flag), flag);
+  assert.ok(claude.includes('--no-session-persistence'));
+});
+
+test('independent DSH review uses a fresh ordinary CLI session and no fallback model',async t=>{
+  const {root,cwd}=await fixture(t,'ordinary-review-dsh');
+  const dshHome=join(root,'dsh');const desktop=join(dshHome,'profiles','desktop');
+  await mkdir(desktop,{recursive:true});
+  const old=process.env.DSH_HOME;
+  process.env.DSH_HOME=dshHome;
+  t.after(()=>{if(old===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=old;});
+  const frame=JSON.stringify({type:'final',sessionId:'fixture-review-session',reason:{kind:'completed'},text:'Independent review'});
+  const captured=join(root,'review-invocation.json');
+  const bin=await fakeCli(root,"writeFileSync("+JSON.stringify(captured)+",JSON.stringify({cwd:process.cwd(),args:process.argv.slice(2),prompt}));"
+    +'process.stdout.write('+JSON.stringify(frame+'\n')+');');
+  const input={agent:{kind:'dsh',bin},mode:'review-dsh',cwd,prompt:'Check the supplied Markdown.',
+    connectDesktop:async()=>{throw Error('must not use an author Desktop session');}};
+  await assert.rejects(runAgentSession(input),/没有调用别的模型/);
+  await assert.rejects(stat(captured),{code:'ENOENT'});
+  await writeFile(join(desktop,'cordis.patch.yml'),'- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: fixture\n');
+  await assert.rejects(runAgentSession({...input,turn:{sessionId:'author'}}),/fresh session/);
+  await assert.rejects(runAgentSession({...input,turn:{dshReplyProfileDigest:'a'.repeat(64)}}),/没有调用别的模型/);
+  const output=await runAgentSession(input);
+  assert.equal(output.text,'Independent review');
+  const call=JSON.parse(await readFile(captured,'utf8'));
+  assert.notEqual(call.cwd,cwd,'the reviewer does not start inside the project folder');
+  assert.equal(output.receipt.cwd,cwd,'the recorded session keeps its project folder');
+  assert.equal(call.args[call.args.indexOf('--permission-mode')+1],'read-only');
+  assert.ok(!call.args.includes('--session-id'));
+  assert.equal(call.prompt,input.prompt);
+});
+
+test('DSH review times out even when its CLI ignores SIGTERM, retaining the native session',async t=>{
+  const {root,cwd}=await fixture(t,'review-deadline');
+  const desktop=join(root,'dsh','profiles','desktop');
+  await mkdir(desktop,{recursive:true});
+  const old=process.env.DSH_HOME;
+  process.env.DSH_HOME=join(root,'dsh');
+  t.after(()=>{if(old===undefined)delete process.env.DSH_HOME;else process.env.DSH_HOME=old;});
+  await writeFile(join(desktop,'cordis.patch.yml'),'- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: fixture\n');
+  const bin=await fakeCli(root,[
+    "process.on('SIGTERM',()=>{});",
+    'process.stdout.write('+JSON.stringify(JSON.stringify({type:'session_started',sessionId:'review-stalled-native'})+'\n')+');',
+    'setTimeout(()=>process.exit(13),4_500);',
+  ].join('\n'));
+  const native=[];
+  await assert.rejects(runAgentSession({agent:{kind:'dsh',bin},mode:'review-dsh',cwd,prompt:'Read only.',
+    timeoutMs:750,turn:{onNative:value=>native.push(value)}}),error=>
+      error.message==='DSH review timed out without a final result' && !processExited(error));
+  assert.equal(native.length,1);
+  assert.equal(native[0].nativeSessionId,'review-stalled-native');
 });
 
 async function desktopFixture(t) {
@@ -166,7 +215,8 @@ test('Desktop creation commits native identity before prompt submission and reta
     else if(outcome==='no_receipt')await assert.rejects(running,error=>/did not finish/.test(error.message) && error.processExited!==true);
     else result=await running;
     if(outcome==='no_reply')assert.equal(result,undefined,'a finished turn without a reply is a missing reply, not an error');
-    assert.deepEqual(order,['workspace','create','native','started','prompt']);
+    assert.deepEqual(order,['workspace','create','native','prompt',
+      ...(outcome==='completed' ? ['started'] : [])]);
     if(outcome==='completed')assert.equal(result.text,'Desktop result.');
     assert.equal(registry.session(sessionRef).nativeSessionId,'desktop-native');
     await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'},'an uncertain Desktop submission must never start a fallback CLI');
@@ -198,20 +248,15 @@ test('a department DSH turn resumes its session in the running Desktop app inste
   await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'},'the headless CLI is not started beside the Desktop app');
 });
 
-test('independent review of a DSH reviewer runs in the open DSH app as a new titled session, and on the CLI without it',async t=>{
-  const {cwd}=await fixture(t,'desktop-review');
-  const bin=await fakeCli(cwd,"process.stdout.write(JSON.stringify({type:'final',sessionId:'session-review',reason:{kind:'completed'},text:'ok'})+'\\n');");
-  const created=[],renames=[];
-  const desktop={workspaceFor:async()=> 'wechat-workspace',create:async target=>{created.push(target);return 'review-session';},
-    rename:async(target,title)=>{renames.push([target,title]);},prompt:async sessionId=>({sessionId,text:'审稿报告'})};
-  const result=await runAgentSession({agent:{kind:'dsh',bin},mode:'review',cwd,prompt:'Review.',connectDesktop:async()=>desktop,
-    turn:{sessionId:null,title:'审稿：AI 写完代码之后'}});
-  assert.deepEqual([result.text,result.sessionId],['审稿报告','review-session']);
-  assert.deepEqual(created,[{workspaceId:'wechat-workspace'}],'always a new session');
-  assert.deepEqual(renames,[[{sessionId:'review-session'},'审稿：AI 写完代码之后']]);
-  await assert.rejects(stat(join(cwd,'invocation.json')),'the CLI was not used');
-  await runAgentSession({agent:{kind:'dsh',bin},mode:'review',cwd,prompt:'Review.',connectDesktop:async()=>undefined});
-  await stat(join(cwd,'invocation.json'));
+test('an unbounded DSH or Codex reviewer stops before invoking either Desktop or a process',async t=>{
+  const {cwd}=await fixture(t,'review-no-tools');
+  const bin=await fakeCli(cwd,"throw new Error('unexpected review process')");
+  let desktopCalls=0;
+  for (const kind of ['dsh', 'codex'])
+    await assert.rejects(runAgentSession({agent:{kind,bin},mode:'review',cwd,prompt:'Review.',
+      connectDesktop:async()=>{desktopCalls++;throw new Error('unexpected Desktop call');}}),/没有调用模型/);
+  assert.equal(desktopCalls,0);
+  await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
 });
 
 test('a new Desktop session is titled and grouped under the titled workspace; a refused title never stops the turn',async t=>{
@@ -297,4 +342,54 @@ test('a moved operations directory gets a distinct DSH title without moving olde
   names.length=0;
   await runAgentSession({...req,turn:{...req.turn,sessionId:'new-content-session'}});
   assert.deepEqual(names,[],'resuming a session never renames the workspace');
+});
+
+test('the live read-only secretary runner uses a fresh headless DSH call and does not grant application tools',async t=>{
+  const {root,cwd}=await fixture(t,'readonly-secretary');
+  const bin=await fakeCli(root,
+    "const args=process.argv.slice(2);const patch=await import('node:fs').then(fs=>fs.readFileSync(args[args.indexOf('--patch')+1],'utf8'));" +
+    "writeFileSync(join(process.cwd(),'captured.patch'),patch);" +
+    "if (prompt==='Unexpected tools.') console.log(JSON.stringify({type:'tool_call',name:'unexpected'}));" +
+    "console.log(JSON.stringify({type:'final',sessionId:'separate-readonly',reason:{kind:'completed'},text:'只读答复。'}));");
+  let desktopCalls=0;
+  const previous=process.env.DSH_HOME;
+  const profiles=join(root,'private-dsh','profiles','desktop');
+  process.env.DSH_HOME=join(root,'private-dsh');
+  t.after(()=>{if(previous===undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME=previous;});
+  await mkdir(profiles,{recursive:true});
+  const providerSettings=join(profiles,'cordis.patch.yml');
+  const config=provider=>`- id: llm-pi-ai
+  config:
+    providers:
+      fixture-gateway:
+        api: openai-completions
+        baseURL: http://127.0.0.1:4000/v1
+- id: agent-default-model
+  config:
+    provider: ${provider}
+    model: fixture-model
+`;
+  const req={agent:{kind:'dsh',bin},mode:'secretary-readonly',cwd,prompt:'Only explain the known state.',
+    // Even if the caller supplies a Desktop connector without an opt-out, mode itself fences it.
+    connectDesktop:async()=>{desktopCalls++;throw new Error('this runtime must not touch Desktop');}};
+  await assert.rejects(runAgentSession(req),/没有调用别的模型/);
+  await writeFile(providerSettings,config('deepseek-account'));
+  await assert.rejects(runAgentSession(req),/没有调用别的模型/);
+  await assert.rejects(stat(join(cwd,'invocation.json')),{code:'ENOENT'});
+  await writeFile(providerSettings,config('fixture-gateway'));
+  const out=await runAgentSession(req);
+  assert.equal(out.text,'只读答复。');
+  assert.equal(desktopCalls,0);
+  const invocation=JSON.parse(await readFile(join(cwd,'invocation.json'),'utf8'));
+  assert.equal(invocation.args[invocation.args.indexOf('--profile')+1],'headless');
+  assert.equal(invocation.args[invocation.args.indexOf('--permission-mode')+1],'read-only');
+  assert.equal(invocation.args[invocation.args.indexOf('--approval-policy')+1],'never');
+  assert.equal(invocation.args.includes('--session-id'),false);
+  const patch=await readFile(join(cwd,'captured.patch'),'utf8');
+  assert.match(patch,/provider: fixture-gateway/);
+  assert.match(patch,/model: fixture-model/);
+  for (const plugin of ['tool-bash','tool-fs','tool-jobs','tool-web','mcp-resources','tool-subagent'])
+    assert.match(patch,new RegExp('^- id: '+plugin+'\n  disabled: true$','m'));
+  await assert.rejects(runAgentSession({...req,turn:{sessionId:'original-writable-session'}}),/fresh DSH session/);
+  await assert.rejects(runAgentSession({...req,prompt:'Unexpected tools.'}),/意外工具事件/);
 });

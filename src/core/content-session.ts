@@ -98,7 +98,7 @@ export async function preserveDraftFiles(registry: WorkspaceRegistry | undefined
  * A replay reads the saved output before entering departmentCall again. */
 export async function preservedAgentCall(options: {
   registry?: WorkspaceRegistry; session: SessionInput; relativePath: string; prompt: string; input: unknown; sources?: unknown;
-  beforeStart?: () => void; prepareLaunch?:()=>Promise<void>; onSession?: (session: SessionRecord) => void;
+  beforeStart?: () => void; onActivity?: () => void; prepareLaunch?:()=>Promise<void>; onSession?: (session: SessionRecord) => void;
   admit: (invoke: (record: RecordUsage) => Promise<string | undefined>, commitLaunch?: (callId:string)=>void,
     prepareLaunch?: ()=>Promise<void>) => Promise<string | undefined>;
   invoke: (turn: AgentSessionTurn, record: RecordUsage) => Promise<string | undefined>;
@@ -107,7 +107,7 @@ export async function preservedAgentCall(options: {
   if (!registry) return options.admit(async record => {
     await options.prepareLaunch?.();
     options.beforeStart?.();
-    return options.invoke({ cwd: input.cwd, sessionId: null }, record);
+    return options.invoke({ cwd: input.cwd, sessionId: null, onStarted:options.onActivity }, record);
   });
   // Returning an old output is not resuming its context. Changed current memory
   // does not erase a completed receipt, and must not cause the same task call twice.
@@ -163,7 +163,15 @@ export async function preservedAgentCall(options: {
       callId = (record as RecordUsage & { callId?: string }).callId;
       // Test/local adapters that do not use the department budget hook still must register a launch.
       if (!launchCommitted) commitLaunch(callId);
+      let activity=false;
       const turn: AgentSessionTurn = { cwd: input.cwd,
+        onStarted:pid=>{
+          if (activity) return;
+          const observed=registry.recordNativeActivity(session.sessionRef,input.operationId,pid);
+          if (observed!==true) return;
+          activity=true;
+          options.onActivity?.();
+        },
         sessionId: input.independentReview ? null : session.nativeSessionId,
         ...(input.backend === 'dsh' ? {
           onDshTurn: checkpoint => registry.recordDshCheckpoint(session.sessionRef, input.operationId, checkpoint),

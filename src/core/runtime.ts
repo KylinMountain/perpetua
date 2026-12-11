@@ -15,6 +15,7 @@ import { captureWorkspaceSnapshot, snapshotText, verifiedWorkspaceSnapshot } fro
 import type { WorkspaceSnapshotConfig } from './workspace-snapshot.js';
 import { verifyCodexText } from './codex-text.js';
 import type { CodexQuotaReading } from './codex-quota.js';
+import type { WorkWake } from './work-wakeup.js';
 
 type Snapshot = { goals: Goal[]; reasons: string[]; authorizedGoalIds: string[]; observations: SourceObservation[];
   memories: ProjectMemory[] };
@@ -159,7 +160,8 @@ export async function recoverModelTextCompletions(governance: Governance, ownerI
   }
 }
 
-export type RuntimeObserver = { id: string; step(signal: AbortSignal): Promise<boolean> };
+type WorkSchedule = { wake: WorkWake; fallbackMs: number | null; nextWakeAt?: () => number | undefined };
+export type RuntimeObserver = { id: string; step(signal: AbortSignal): Promise<boolean>; work?: WorkSchedule };
 export type RuntimeHealth = {
   state: 'starting' | 'ready' | 'degraded' | 'fatal' | 'stopping' | 'stopped';
   degraded: Array<{ worker: string; failures: number; retryAt: number; code: 'observer_failed' }>;
@@ -324,19 +326,21 @@ export class Runtime {
     return true;
   }
 
-  async run(signal: AbortSignal, observeSources: RuntimeObserver[] = [], onFatal?: () => void): Promise<void> {
+  async run(signal: AbortSignal, observeSources: RuntimeObserver[] = [], onFatal?: () => void, work?: WorkSchedule): Promise<void> {
     if (this.phase !== 'starting') throw new RuntimeInvariantError('runtime_already_started');
     const failure = new AbortController();
     const stopping = AbortSignal.any([signal, failure.signal]);
     this.phase = stopping.aborted ? 'stopping' : 'ready';
     const listener = addAbortListener(stopping, () => { if (!this.fatal) this.phase = 'stopping'; });
-    const worker = async (id: string, step: () => Promise<boolean>, isolate = false) => {
+    const worker = async (id: string, step: () => Promise<boolean>, isolate = false, schedule?: WorkSchedule) => {
       let readyBatch = 0, failures = 0;
       try {
         while (!stopping.aborted) {
-          let ready: boolean;
+          const scannedAt = schedule?.wake.snapshot();
+          let ready: boolean, scheduledAt: number | undefined;
           try {
             ready = await step();
+            if (!ready && !stopping.aborted) scheduledAt=schedule?.nextWakeAt?.();
           } catch (error) {
             if (stopping.aborted) return; // Shutdown is not another observer error.
             const sqlite = sqlitePrimaryError(error);
@@ -359,7 +363,16 @@ export class Runtime {
           if (failures > 0) { failures = 0; this.degraded.delete(id); }
           if (!ready) {
             readyBatch = 0;
-            await delay(250, undefined, { signal: stopping });
+            if (schedule && scannedAt !== undefined) {
+              // A committed future row needs its own wake even with the generic
+              // rescan disabled. A deadline that became due during the scan is
+              // retried promptly, not with a zero-delay hot loop.
+              const dueDelay = scheduledAt===undefined || !Number.isSafeInteger(scheduledAt) ? null
+                : Math.max(25,Math.min(2_147_483_647,scheduledAt-Date.now()));
+              const fallback=schedule.fallbackMs;
+              const timed=dueDelay!==null && (fallback===null || dueDelay<fallback);
+              await schedule.wake.wait(scannedAt,stopping,timed ? dueDelay : fallback,timed);
+            } else await delay(250, undefined, { signal: stopping });
           } else if (++readyBatch >= readyBatchSize) {
             readyBatch = 0;
             await yieldTurn(undefined, { signal: stopping });
@@ -384,12 +397,12 @@ export class Runtime {
           const secretary = this.governance.produceDueSecretary();
           return brief || attention || secretary || await this.plan(stopping);
         }),
-        worker('planning', () => this.plan(stopping)),
-        ...Array.from({ length: this.executionWorkers }, (_, slot) => worker('execution-' + (slot + 1), () => this.execute(stopping))),
-        worker('verification', () => this.verify()),
+        worker('planning', () => this.plan(stopping), false, work),
+        ...Array.from({ length: this.executionWorkers }, (_, slot) => worker('execution-' + (slot + 1), () => this.execute(stopping), false, work)),
+        worker('verification', () => this.verify(), false, work),
         worker('publication-reconciliation', () => this.reconcilePublication()),
         worker('deployment-reconciliation', () => this.reconcileDeployment()),
-        ...observeSources.map(source => worker(source.id, () => source.step(stopping), true)),
+        ...observeSources.map(source => worker(source.id, () => source.step(stopping), true, source.work)),
       ]);
       if (this.fatal) throw new RuntimeInvariantError(this.fatal.code);
     } finally {

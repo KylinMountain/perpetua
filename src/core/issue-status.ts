@@ -15,9 +15,15 @@ const engineeringStatus: Record<string, IssueStatus> = { backlog: 'backlog', off
   in_review: 'in_review', done: 'done', blocked: 'blocked', cancelled: 'cancelled' };
 const engineeringNotes: Record<string, string> = { offered: '等你批准', awaiting_resource: '等额度', awaiting_worker: '等原进程退出',
   interrupted: '中断，待核对', draining: '正在停', unknown_start: '启动情况不明，确认原进程已停后用 confirm-stopped' };
-export function engineeringIssueStatus(state: string, waitReason?: string | null): IssueStatusView {
-  const observingDsh = state === 'awaiting_worker' && waitReason === 'dsh_still_running' ? 'DSH 还在跑'
-    : state === 'awaiting_worker' && waitReason === 'dsh_status_unavailable' ? '暂未查到 DSH 状态，稍后再查' : undefined;
+export function engineeringIssueStatus(state: string, waitReason?: string | null, startPending = false): IssueStatusView {
+  if (state === 'running' && startPending) return issueView('todo', '已登记启动，等执行器确认');
+  if (state==='awaiting_worker' && waitReason==='dsh_receipt_needs_attention')
+    return issueView('blocked','结果仍未确认，已停止自动核对；可重新核对原回执');
+  if (state==='awaiting_worker' && waitReason==='dsh_receipt_checkpoint_missing')
+    return issueView('blocked','缺少本轮 DSH 回执定位信息，不能确认结果或重新运行');
+  if (state==='awaiting_worker' && waitReason==='dsh_status_unavailable')
+    return issueView('blocked','执行结果未确认，后台稍后核对');
+  const observingDsh = state === 'awaiting_worker' && waitReason === 'dsh_still_running' ? 'DSH 还在跑' : undefined;
   return issueView(engineeringStatus[state] ?? 'in_progress', observingDsh ?? engineeringNotes[state]);
 }
 
@@ -27,6 +33,7 @@ export type DraftFacts = { draftState: string | null; draftDetail?: string | nul
   /** article_links has the public article: it went out, which is Done (docs/29-tickets.md §8). */
   publicArticle?: boolean;
   ownerConfirmedPublication?: boolean;
+  nativePhase?: string|null;
   /** Its last turn's end was missed, but DSH reports that turn still running. */
   turnRunning?: boolean;
   checkingDsh?: boolean;
@@ -48,27 +55,45 @@ export function draftIssueStatus(facts: DraftFacts): IssueStatusView & { turnRun
   if (jobState==='blocked' && jobReason==='rate_limited')
     return issueView('blocked',stage==='review'?'DSH 限流，审稿已结束':'DSH 限流，本轮未确认成稿');
   if (stage === 'write' && jobReason === 'writer_recovery_queued') return issueView('todo', '未交稿，已安排一次恢复');
+  if (stage === 'write' && jobState === 'blocked' && jobReason === 'revision_unchanged')
+    return issueView('blocked', '改稿没有改出新版，现稿保留；可在原稿单重试');
   if (stage === 'write' && jobState === 'blocked' && jobReason === 'writer_ended_without_verified_package')
     return issueView('blocked', '写稿已结束，未交付完整稿件；保留已有文件，可在原稿单重试');
+  if (jobReason === 'writer_handoff')
+    return issueView('in_review', revising ? '改好了，等你看稿' : '写好了，等你看稿');
   if (facts.turnRunning) return {
     ...issueView('in_progress', (stage === 'review' && !revising ? '审稿' : revising ? '改稿' : '写稿') + ' · DSH 还在跑'),
     turnRunning: true,
   };
   if (facts.checkingDsh) return issueView('blocked', '运营部仍在核对 DSH 会话是否已停');
   if (facts.dshEnded) return issueView('blocked', 'DSH 已结束，结果待确认');
+  if (jobState==='running' && facts.nativePhase==='launch_committed') return issueView('todo','已登记启动，等执行器确认');
+  if (jobState==='running' && facts.nativePhase==='unknown') return issueView('blocked','执行情况不明，待核对原尝试');
+
   if (jobState && jobState !== 'complete') {
     if (jobState === 'blocked') return issueView('blocked', stage === 'review' ? '审稿卡住'
       : draftState === 'written' ? '写完了，审稿没开始' : '写稿结果不明');
+    if (jobState === 'pending' || jobState === 'waiting') {
+      if (jobReason === 'review_finalization') return issueView('todo', '等登记审稿结果');
+      if (jobReason === 'revision_finalization') return issueView('todo', '等交回改稿');
+      if (jobReason === '尚未配置本机可用的独立审稿 agent') return issueView('todo', '等可用审稿工具');
+      if (jobReason === '本机暂时找不到已选择的写稿 agent') return issueView('todo', '等可用写稿工具');
+      const step = revising ? '改稿' : stage === 'review' ? '审稿' : '写稿';
+      if (jobReason === 'daily_call_limit' || jobReason === 'provider_quota') return issueView('todo', `${step} · 等额度`);
+      return issueView('todo', '等' + step);
+    }
     if (stage === 'review' && !revising) return issueView('in_progress', '审稿');
     if (stage === 'review') return issueView('in_progress', '改稿');
     // A write that has not started yet is a chosen topic waiting for its writer.
     const started = jobState === 'running' || draftState === 'writing' || draftState === 'written' || revising
       || (draftState === 'failed' && facts.draftDetail !== 'pending');
-    if (!started) return issueView('todo', jobState === 'waiting' ? '等额度' : '等写稿');
+    if (!started) return issueView('todo', '等写稿');
     return issueView('in_progress', revising ? '改稿' : '写稿');
   }
   if (publication === 'failed') return issueView('blocked', publicationDetail === 'upload_outcome_unknown'
     ? '草稿箱上传结果待核对，不会重推' : '上传失败');
+  if (jobReason === 'owner_draft_ready' && (!publication || publication === 'waiting'))
+    return issueView('in_review', revising ? '改好了，等你看稿' : '写好了，等你看稿');
   if (publication === 'waiting') return issueView('in_review', revising ? '改完了，等你定' : '审完了，等你定');
   if (publication === 'held' && publicationDetail === 'upload_reconciled_not_applied') return issueView('in_review', '已核对未写入，未安排重推');
   if (publication === 'held') return publicationDetail === ownerHoldDetail ? issueView('backlog', '先放着')
@@ -101,14 +126,15 @@ export function ideaIssueStatus(facts: IdeaFacts): IssueStatusView {
   if (phase === 'captured' && state === 'captured') return issueView('backlog', '记下了');
   // A turn whose end was missed while DSH still works on it is research in progress, not stuck work.
   if (attemptState === 'unknown' && waitReason === 'dsh_still_running') return issueView('in_progress', '研究 · DSH 还在跑');
-  if (phase === 'prototype' && attemptState === 'unknown') {
-    if (waitReason === 'prototype_running_confirmed') return issueView('in_progress', '做原型');
-    if (waitReason === 'prototype_queued_confirmed') return issueView('todo', '等研发开始做原型');
-    return issueView('blocked', labBlocked[waitReason ?? ''] ?? '原型执行需核对');
+  if (phase==='prototype') {
+    if (waitReason==='prototype_running_confirmed') return issueView('in_progress','做原型');
+    if (waitReason==='prototype_queued_confirmed') return issueView('todo','等研发开始做原型');
+    if (attemptState==='unknown') return issueView('blocked',labBlocked[waitReason??'']??'原型执行需核对');
   }
   if (attemptState === 'unknown') return issueView('blocked', labBlocked.execution_unknown);
   if (waitReason && labBlocked[waitReason]) return issueView('blocked', labBlocked[waitReason]);
   if (phase === 'research' || phase === 'prototype') {
+    if (attemptState === 'launch_committed') return issueView('todo','已登记启动，等执行器确认');
     if (attemptState === 'running') return issueView('in_progress', phase === 'prototype' ? '做原型' : '研究');
     return issueView('todo', waitReason && !labWaiting.has(waitReason) ? '等开始：' + waitReason : '等开始');
   }

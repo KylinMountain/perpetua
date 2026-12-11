@@ -1,3 +1,4 @@
+import { confirmedNativeActivitySql } from './execution-protocol.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { engineeringIssueStatus, issueStatusLabels, type IssueStatus } from './issue-status.js';
 
@@ -60,18 +61,28 @@ export class TicketTimeline {
   }
 
   list(ticketKey: string): TicketTimelineEvent[] {
-    return this.db.prepare(`SELECT * FROM ticket_status_events WHERE owner_id=? AND ticket_key=? ORDER BY created_at,id`)
-      .all(this.owner, ticketKey).map(row => ({
-        id: Number(row.id), ticketKey: String(row.ticket_key), kind: row.kind as TicketTimelineKind,
-        from: row.from_status === null ? null : row.from_status as IssueStatus,
-        to: row.to_status === null ? null : row.to_status as IssueStatus,
-        actor: row.actor as TicketActor, reason: row.reason === null ? null : String(row.reason),
+    return this.db.prepare(`SELECT t.*,a.operation_id AS managed_operation,
+        ${confirmedNativeActivitySql('a.owner_id','a.operation_id')} AS native_started_at
+      FROM ticket_status_events t LEFT JOIN execution_attempts a ON a.owner_id=t.owner_id
+        AND a.operation_id='engineering:'||t.report_id||':'||t.attempt
+      WHERE t.owner_id=? AND t.ticket_key=? ORDER BY t.created_at,t.id`)
+      .all(this.owner,ticketKey).map(row=>{
+        // Prior writers logged “第 N 轮开始” at launch registration. Preserve that historical fact
+        // in place without presenting it as a proved start. Genuine native activity follows its own clock.
+        const oldClaim=!!(row.managed_operation && row.native_started_at===null && row.kind==='status'
+          && row.actor==='employee' && row.to_status==='in_progress' && /^第 \d+ 轮开始/.test(String(row.reason??'')));
+        return {
+        id:Number(row.id),ticketKey:String(row.ticket_key),kind:oldClaim?'backfill':row.kind as TicketTimelineKind,
+        from:oldClaim||row.from_status===null?null:row.from_status as IssueStatus,
+        to:oldClaim||row.to_status===null?null:row.to_status as IssueStatus,
+        actor:row.actor as TicketActor,reason:oldClaim?'登记了启动，实际开工时间未核实':row.reason===null?null:String(row.reason),
         reportId: row.report_id === null ? null : String(row.report_id),
         attempt: row.attempt === null ? null : Number(row.attempt),
         prNumber: row.pr_number === null ? null : Number(row.pr_number),
         prRepo: row.pr_repo === null ? null : String(row.pr_repo),
-        at: Number(row.created_at), backfilled: Number(row.backfilled) === 1, historyMissing: Number(row.history_missing) === 1,
-      }));
+        at:Number(row.created_at),backfilled:oldClaim||Number(row.backfilled)===1,historyMissing:oldClaim||Number(row.history_missing)===1,
+        };
+      });
   }
 
   /** One pass over engineering tickets that have no events yet. Existing work is reconstructed from its attempts,
@@ -91,13 +102,18 @@ export class TicketTimeline {
   private backfillTicket(ticket: Record<string, unknown>) {
     const key = String(ticket.key), reportId = String(ticket.record_id), createdAt = Number(ticket.created_at);
     const jobState = String(ticket.job_state);
-    const current = ticketStatusOf(jobState)!;
+    let current = ticketStatusOf(jobState)!;
     const candidate: BackfillCandidate[] = [];
     const add = (event: BackfillCandidate) => candidate.push(event);
 
-    const attempts = this.db.prepare(`SELECT attempt,agent,owner_notes,started_at,finished_at,state FROM engineering_delivery_attempts
-      WHERE owner_id=? AND report_id=? ORDER BY attempt`).all(this.owner, reportId) as unknown as Array<{
-        attempt: number; started_at: number; finished_at: number | null }>;
+    const attempts = this.db.prepare(`SELECT d.attempt,d.started_at,d.finished_at,a.operation_id AS managed_operation,
+      ${confirmedNativeActivitySql('d.owner_id','a.operation_id')} AS native_started_at
+      FROM engineering_delivery_attempts d LEFT JOIN execution_attempts a ON a.owner_id=d.owner_id
+        AND a.operation_id='engineering:'||d.report_id||':'||d.attempt
+      WHERE d.owner_id=? AND d.report_id=? ORDER BY d.attempt`).all(this.owner,reportId) as unknown as Array<{
+        attempt:number;started_at:number;finished_at:number|null;managed_operation:string|null;native_started_at:number|null}>;
+    if (jobState==='running' && attempts.at(-1)?.managed_operation && attempts.at(-1)?.native_started_at===null)
+      current='todo';
     const history = this.db.prepare(`SELECT attempt,evidence,finished_at FROM engineering_attempt_history
       WHERE owner_id=? AND report_id=? ORDER BY attempt`).all(this.owner, reportId) as unknown as Array<{
         attempt: number; evidence: string | null; finished_at: number | null }>;
@@ -135,12 +151,15 @@ export class TicketTimeline {
     const startOf = new Map<number, number>();
     for (const attempt of attempts) {
       const number = Number(attempt.attempt);
-      startOf.set(number, Number(attempt.started_at));
-      add({ at: Number(attempt.started_at), kind: 'status', from: 'todo', to: 'in_progress', actor: 'employee',
-        reason: '第 ' + number + ' 轮开始', reportId, attempt: number, prNumber: null, prRepo: null, historyMissing: false });
+      const startedAt=attempt.native_started_at??(attempt.managed_operation?null:attempt.started_at);
+      if (startedAt!==null) {
+        startOf.set(number, startedAt);
+        add({ at:startedAt,kind:'status',from:'todo',to:'in_progress',actor:'employee',
+          reason:'第 '+number+' 轮开始',reportId,attempt:number,prNumber:null,prRepo:null,historyMissing:false });
+      }
       const report = reportFor(number);
       const outcome = report ? outcomeOf(report.kind) : null;
-      if (report && outcome) add({ at: Number(report.received_at), kind: 'status', from: 'in_progress', to: outcome,
+      if (report && outcome) add({ at: Number(report.received_at), kind: 'status', from: startedAt===null?'todo':'in_progress', to: outcome,
         actor: 'employee', reason: report.summary, reportId: report.report_id, attempt: number, prNumber: null, prRepo: null,
         historyMissing: false });
     }

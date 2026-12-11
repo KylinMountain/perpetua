@@ -6,6 +6,7 @@ import { EngineeringDelivery } from '../dist/business/engineering/engineering-de
 import { Governance } from '../dist/core/governance.js';
 import { issueView } from '../dist/core/issue-status.js';
 import { Storage } from '../dist/core/storage.js';
+import { ticketStatus } from '../dist/core/ticket-board.js';
 
 const key = n => 'PP-' + String(n).padStart(5, '0');
 const closed = card => ['done', 'cancelled'].includes(card.status);
@@ -33,7 +34,10 @@ async function fixture(t) {
   ticket.run('other', key(105), 'private-other', 105, 'engineering', 'Other owner secret', 'engineering', 'foreign');
   engineering.run('other', 'foreign', 'private-other', JSON.stringify({ projectId: 'private-other', goal: '其他所有者工单' }), 'done', 1000);
   const operations = { drafts: () => drafts, overview: () => ({ drafts }), timeZone: () => 'UTC', signals: () => [] };
-  const server = controlServer(governance, { ownerId:'owner', token, delivery, operations });
+  const server = controlServer(governance, { ownerId:'owner', token, delivery, operations,
+    workStatus: ticketKey => ticketStatus(storage.db, 'owner', ticketKey, Date.now(), {
+      draft: recordId => drafts.find(draft => draft.directiveId === recordId),
+    }) });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(async () => { await new Promise(resolve => server.close(resolve)); storage.close(); });
@@ -73,6 +77,22 @@ test('ticket history filters all retained closed work before bounded tie-safe cu
   const byKey = await (await read(path + '?status=done&q=pp-00001')).json();
   assert.deepEqual(byKey.cards.map(card => card.key), [key(1)]);
   assert.equal((await (await read(path + '?projectId=private-other')).json()).cards.length, 0);
+});
+
+test('exact status reads queued work and older draft tickets without widening owner scope', async t => {
+  const { base } = await fixture(t);
+  const path = n => base + '/v1/tickets/' + key(n) + '/status';
+  const get = n => fetch(path(n), { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal((await fetch(path(101))).status, 401);
+  assert.equal((await get(105)).status, 404);
+  assert.equal((await get(999)).status, 404);
+  const queued = await (await get(101)).json();
+  assert.equal(queued.status, 'todo');
+  assert.equal(queued.key, key(101));
+  const oldDraft = await (await get(10)).json();
+  assert.equal(oldDraft.title, '稿件 Needle 10');
+  assert.equal(oldDraft.recordKind, 'draft');
+  assert.equal(oldDraft.status, 'cancelled');
 });
 
 const playwrightModule = process.env.PERPETUA_PLAYWRIGHT_MODULE;

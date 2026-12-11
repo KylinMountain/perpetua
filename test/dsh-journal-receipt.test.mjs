@@ -143,6 +143,13 @@ test('a completed writing turn still has one initiating user prompt despite DSH 
   assert.equal(await f.read(), undefined, 'unknown sources must not be discarded as generated context');
 });
 
+test('a working-directory change notice does not count as a second human message', async t => {
+  const f = await fixture(t);
+  await f.write([start(), user(), user(12, 'The working directory changed from "/a" to "/b".', 'working-directory'),
+    user(13, 'runtime context', 'runtime-context'), end(14, 3, { kind: 'max-tokens' })]);
+  assert.deepEqual(await f.read(), { state: 'idle' }, 'a turn cut off at max tokens still ended');
+});
+
 test('a DSH compaction checkpoint does not count as a second human message', async t => {
   const f = await fixture(t);
   await f.write([start(), user(), user(12, 'Generated history checkpoint', 'compact-checkpoint'), reply(), end()]);
@@ -201,4 +208,16 @@ test('a DSH repeat-tool host notice does not block an exact completed turn', asy
   assert.equal(await f.read(), undefined);
   await f.write([start(), user(), user(12, 'No notice metadata', 'repeat-tool-reminder'), reply(), end()]);
   assert.equal(await f.read(), undefined);
+});
+
+test('a report followed by a short note after a host job notice is returned whole', async t => {
+  const f = await fixture(t);
+  const jobs = user(14, 'Host: a background tool job has settled', 'tool-jobs');
+  jobs.data.source = { kind: 'tool-jobs', form: 'notice', summary: 'Tool settlement summary' };
+  const report = '# 审稿报告\n\n必须改三处。';
+  const working = { seq: 12, type: 'assistant/message', data: { turn: 3, message: { role: 'assistant',
+    content: [{ type: 'text', text: '我先读来源。' }, { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] } } };
+  await f.write([start(), user(), working, reply(13, 3, report), jobs, reply(15, 3, '后台任务不影响结论，报告以上一条为准。'), end(16)]);
+  assert.deepEqual(await f.read(), { state: 'completed', text: report + '\n\n后台任务不影响结论，报告以上一条为准。' },
+    'narration that carried a tool call stays out; both answers stay in');
 });

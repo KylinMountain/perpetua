@@ -9,6 +9,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const usage = `./perpetua 命令
 
+  delegate --spec JSON              一次登记本轮所有明确的新委托（最多 8 项）；返回登记状态，不等后端启动
+                                    commands: [{args:[命令,参数…],label,sourceMessageId?,after?}]
+                                    支持 open、research、collect --write；after 是须先登记成功的事项序号（从 1 开始，不等执行完成）
+                                    pendingQuestions: 未明确而要问老板的事项，不会自动派出
   projects                         所有项目：id、状态、部门、目录、分支、最近汇报
   sessions 项目id                   这个项目最近的 Claude Code / Codex / DSH 会话：工具、会话 id、标题、时间
   team                             员工、岗位、部门团队与在办工单
@@ -23,6 +27,7 @@ const usage = `./perpetua 命令
                                    加 --backlog 只记下不开工（Backlog）
                                    做完是 In Review：他说没问题用 done，要改用 add；缺东西是 Blocked
   tickets [项目id]                  工单：单号、标题、状态、负责人、第几轮、当前工单、追加；已收尾的在后面
+  ticket-status 单号                只查这张工单的当前状态，不派活、不找执行器
   jobs [项目id]                     研发部的工单和进度，每行开头是工单 id
   work-requests [项目id]            通用工单、牵头人、分配版本及可移交状态
   transfer-work-request 工单id --project 项目id --version N (--employee 员工id | --team 团队id) --note "原因"
@@ -72,7 +77,10 @@ if (!workspace || !args.length || args[0] === 'help' || args[0] === '--help') {
 const id = randomUUID();
 let turnId: string;
 try { turnId = JSON.parse(readFileSync(join(workspace, '.perpetua', 'active-turn.json'), 'utf8')).turnId; }
-catch { process.stderr.write('秘书当前没有正在处理的对话。\n'); process.exit(1); }
+catch { process.stderr.write('这一轮对话已经结束（已回复或已超时），命令没有执行。不要再办理，也不要自己改任何文件；直接结束这轮回复，老板的要求会在下一轮重新处理。\n'); process.exit(1); }
+if (args[0]==='delegate' && args.length===3 && args[1]==='--spec' && Buffer.byteLength(args[2]!)>95_000) {
+  process.stderr.write('委托清单太大；没有登记。\n'); process.exit(2);
+}
 const requests = join(workspace, '.perpetua', 'requests');
 const responses = join(workspace, '.perpetua', 'responses');
 mkdirSync(requests, { recursive: true, mode: 0o700 });

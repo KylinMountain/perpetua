@@ -37,7 +37,6 @@ test('layout checker returns only structure and inline image counts without echo
     tags: { h1: 0, h2: 1, h3: 1, h4: 0, h5: 0, h6: 0, img: 2, table: 1 }, inlineImageRefs: 1 });
   assert.doesNotMatch(output, /Distinct private title|data:image|base64|sentinel-name|<h2|QUFBQUFB/);
   assert.equal(await readFile(layout, 'utf8'), html, 'the checker must not rewrite the layout');
-  assert.match(writerPrompt({ title: 'fixture', angle: 'fixture', urls: [] }), /inspect-wechat-layout\.js/);
 });
 
 test('layout checker never dumps incomplete inline image data or exception/argument text', async t => {
@@ -65,4 +64,20 @@ test('layout checker will not read a symbolic link instead of the article layout
   await writeFile(target, '<h3>secret text</h3>');
   await symlink(target, layout);
   assert.deepEqual(run(cwd).result, { status: 'not_a_regular_file' });
+});
+
+test('writing and revision prompts open with different tasks and retain delivery guards', () => {
+  const topic = { title: 'fixture', angle: '主题角度', urls: ['https://example.invalid/source'] };
+  const writing = writerPrompt(topic, 'tech-essay-writer');
+  assert.match(writing, /^请用 tech-essay-writer skill 写一篇公众号文章/);
+  const revision = writerPrompt(topic, 'tech-essay-writer', { ownerNote: '修正标题', report: '核对事实' });
+  assert.match(revision, /^老板要你修改本篇。以现有 final\.md 为起点/);
+  assert.doesNotMatch(revision, /写一篇公众号文章/);
+  assert.match(revision, /老板的话：修正标题[\s\S]*审稿报告：\n核对事实/);
+  for (const prompt of [writing, revision]) {
+    assert.match(prompt, /sources\/.*来源/);
+    assert.match(prompt, /写稿和改稿都不做排版、HTML 导出或手机预览/);
+    assert.doesNotMatch(prompt, /inspect-wechat-layout\.js|final\.wx\.html/);
+    assert.match(prompt, /\{"title":"文章标题"\}/);
+  }
 });

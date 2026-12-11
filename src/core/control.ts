@@ -126,6 +126,7 @@ export function controlServer(governance: Governance, config: {
   skills?: string;
   now?: () => number;
   runtimeHealth?: () => RuntimeHealth;
+  workStatus?: (key: string) => ReturnType<typeof import('./ticket-board.js').ticketStatus>;
   executionCapacity?: () => ReturnType<typeof executionCapacity>;
 }) {
   const agents = () => {
@@ -566,6 +567,12 @@ export function controlServer(governance: Governance, config: {
         const result = delivery().revise(await body(request));
         return json(response,result ? 200 : 409,result || { ok: false });
       }
+      const draftLayout = /^\/v1\/operations\/drafts\/([^/]+)\/layout$/.exec(url.pathname);
+      if (request.method === 'POST' && draftLayout) {
+        const draftId = id.parse(decodeURIComponent(draftLayout[1]));
+        try { return json(response, 200, await operations().prepareDraftLayout(draftId)); }
+        catch (error) { return json(response, 409, { error: 'draft_layout_unavailable', detail: (error as Error).message }); }
+      }
       if (request.method === 'POST' && url.pathname === '/v1/operations/review') {
         const result = await operations().requestReview(await body(request));
         return json(response,result.status === 'denied' ? 409 : 200,result);
@@ -592,6 +599,10 @@ export function controlServer(governance: Governance, config: {
           : url.pathname === '/v1/lab/reconcile' ? lab.reconcile(owner,input) : undefined;
         return result ? json(response,result.status === 'denied' ? 409 : 200,result)
           : json(response,404,{ error: 'not_found' });
+      }
+      if (request.method === 'POST' && url.pathname === '/v1/engineering/recheck-receipt') {
+        const result=await delivery().recheckDshReceipt(await body(request));
+        return json(response,result.ok?200:409,result);
       }
       if (request.method === 'POST' && url.pathname === '/v1/engineering/confirm-stopped') {
         const ok = delivery().confirmStopped(await body(request));
@@ -681,6 +692,11 @@ export function controlServer(governance: Governance, config: {
           return json(response, 200, delivery().ticketHistory({
             drafts: config.operations?.drafts(-1), ideas: config.exploration?.list(config.ownerId),
           }, filters, after));
+        }
+        const statusTicket = /^\/v1\/tickets\/([A-Z]{2,5}-\d{5,})\/status$/.exec(url.pathname);
+        if (statusTicket) {
+          const result = config.workStatus?.(statusTicket[1]!);
+          return result ? json(response, 200, result) : json(response, 404, { error: 'ticket_not_found' });
         }
         const ticket = /^\/v1\/tickets\/([A-Z]{2,5}-\d{5,})$/.exec(url.pathname);
         if (ticket) {

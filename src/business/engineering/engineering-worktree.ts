@@ -94,9 +94,22 @@ async function ticketBranchSource(root: string, branch: string) {
 // was removed. The work comes back from the ticket's branch (local, or origin when the remote still has it), else from
 // the commit recorded when the worktree was removed (it may have been pushed to another remote only). Work the default
 // branch already holds restarts from `base`, so a follow-up PR does not carry the merged changes again.
-async function addWorktree(root: string, path: string, base: string, branch?: string, head?: string) {
+async function addWorktree(root: string, path: string, base: string, branch?: string, head?: string, keepBranch=false) {
   const unmerged = async (ref: string | undefined) => Boolean(ref) && await hasRef(root, ref!) && !await holds(root, base, ref!);
-  if (!branch) return git(root, ['worktree','add','--detach',path,await unmerged(head) ? head! : base]);
+  const detached=async()=>git(root,['worktree','add','--detach',path,await unmerged(head)?head!:base]);
+  if (!branch) return detached();
+  // Never use add -B on the repository's designated primary branch, even if it once belonged to the ticket.
+  const primary=(head||keepBranch)?await defaultBranch(root):undefined;
+  if (head&&primary?.name===branch) return detached();
+  if (keepBranch) {
+    // A delivered checkout may have switched to an owner's local branch. Reuse that branch only without any
+    // reset, and only if it still describes this exact unmerged delivery. Otherwise recover a detached checkout.
+    const local=await git(root,['rev-parse','--verify','-q','refs/heads/'+branch]).catch(()=>undefined);
+    const list=await git(root,['worktree','list','--porcelain','-z']);
+    if (head&&local===head&&primary&&branch!==primary.name&&!list.split('\0').includes('branch refs/heads/'+branch)&&await unmerged(head))
+      return git(root,['worktree','add',path,branch]);
+    return detached();
+  }
   const source = await ticketBranchSource(root, branch);
   const delivered = await unmerged(head);
   // A branch is the place to continue only when it has what was delivered; an older copy of it (pushed before the
@@ -109,7 +122,7 @@ async function addWorktree(root: string, path: string, base: string, branch?: st
 }
 
 export async function prepareTicketWorkspace(root: string, key: string, base: string, allowCreate: boolean, branch?: string,
-  head?: string) {
+  head?: string, keepBranch=false) {
   if (!/^[A-Z]{2,5}-\d{5,}$/.test(key)) throw new Error('工单工作区的编号无效');
   const parent = join(root, ticketWorktreeDirectory), path = join(parent, key);
   if (allowCreate) await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -125,8 +138,9 @@ export async function prepareTicketWorkspace(root: string, key: string, base: st
   const info = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
   if (!info) {
     if (!allowCreate) throw new Error('执行工作区缺失，请先核对已有交付。');
-    await git(root, ['worktree','prune']).catch(() => undefined);
-    await addWorktree(root, path, base, branch, head);
+    // Do not prune unrelated registrations to make one ticket's path reusable. A stale registration needs
+    // its own recovery evidence; Git will refuse to allocate it again.
+    await addWorktree(root, path, base, branch, head, keepBranch);
   }
   return prepareWorktree(root, path, base, false, branch);
 }
@@ -141,43 +155,77 @@ export async function freshDefaultBranch(root: string) {
   return remote ? { name: 'origin/' + local.name, commit: remote } : local;
 }
 
-// Whether the default branch already holds everything this checkout changed (a squash-merged PR).
-async function containedInDefault(root: string, checkout: string) {
-  const target = await freshDefaultBranch(root);
-  const head = await git(checkout, ['rev-parse','HEAD']).catch(() => '');
-  return Boolean(target && head) && holds(root, target!.commit, head);
+type CleanupFootprint = { paths:string[]; registered:boolean; layoutKey:string; branch?:string; gitRef?:string };
+const gitCommonDirectory=async(root:string)=>realpath(await git(root,['rev-parse','--path-format=absolute','--git-common-dir']));
+export const ticketGitLayout = gitCommonDirectory;
+
+async function registeredPaths(root: string) {
+  const listed = (await git(root,['worktree','list','--porcelain','-z'])).split('\0');
+  const paths = listed.filter(line => line.startsWith('worktree ')).map(line=>line.slice(9));
+  if (!paths.length || paths.some(path=>!isAbsolute(path))) throw new Error('无法核实仓库登记的工作树');
+  const canonical = await Promise.all(paths.map(path=>realpath(path).catch(error=>{
+    if (error.code==='ENOENT') return resolve(path);
+    throw error;
+  })));
+  return [...new Set(canonical)].sort();
 }
 
-/** Removes a closed ticket's worktree when nothing in it would be lost: no uncommitted or untracked files, and every
- * commit either on a remote or already in the default branch (a squash-merged PR). Its local branch goes with it under
- * the same rule. Anything else keeps the worktree and says why. */
-export async function removeTicketWorktree(root: string, path: string, stillClosed: () => boolean = () => true):
+/** All current sibling checkouts can act on the same local refs. Include them even when Git put them outside
+ * the project root; project path overlap alone cannot fence a competing managed worker there. */
+export async function ticketCleanupFootprint(root:string,path:string):Promise<CleanupFootprint> {
+  const [paths,commonRoot]=await Promise.all([registeredPaths(root),gitCommonDirectory(root)]);
+  const layoutKey=commonRoot;
+  const registered=paths.includes(path);
+  const info=await lstat(path).catch(error=>{ if(error.code!=='ENOENT') throw error; return null; });
+  if (!info) return {paths,registered,layoutKey};
+  if (!registered || path===root || !info.isDirectory() || info.isSymbolicLink() || await realpath(path)!==path)
+    throw new Error('不是这个项目登记的 worktree');
+  const head=await git(path,['rev-parse','--symbolic-full-name','HEAD']);
+  if (head==='HEAD') return {paths,registered,layoutKey};
+  if (!head.startsWith('refs/heads/')) throw new Error('无法核实工作树分支');
+  return {paths,registered,layoutKey,branch:head.slice('refs/heads/'.length),gitRef:JSON.stringify([commonRoot,head])};
+}
+
+/** Must run within the common execution resource gate. Never prune all worktrees to recover one missing path. */
+export async function removeTicketWorktree(root: string, path: string, footprint:CleanupFootprint, managedBranch:string|undefined,
+  authorize: (facts?:{branch?:string;head?:string}) => boolean):
   Promise<{ removed: true; branch?: string; head?: string } | { removed: false; reason: string }> {
+  const current=await ticketCleanupFootprint(root,path);
+  if (JSON.stringify(current)!==JSON.stringify(footprint)) return {removed:false,reason:'工作树或分支登记已变更'};
   const info = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
   if (!info) {
-    await git(root, ['worktree','prune']).catch(() => undefined);
-    return { removed: true };
+    if (current.registered) return {removed:false,reason:'工作树路径缺失，但 Git 仍然登记；未自动清理'};
+    return authorize() ? {removed:true} : {removed:false,reason:'工单已重开或仍在使用工作树'};
   }
-  const canonical = info.isDirectory() && !info.isSymbolicLink() ? await realpath(path) : '';
-  const linked = canonical && (await git(root, ['worktree','list','--porcelain','-z']).catch(() => ''))
-    .split('\0').includes('worktree ' + canonical);
-  if (!linked || canonical === await realpath(root)) return { removed: false, reason: '不是这个项目登记的 worktree' };
-  const status = await git(canonical, ['status','--porcelain','--untracked-files=normal']).catch(() => undefined);
+  // Ignored files (dependencies, build output, caches) are regenerable and don't keep a closed ticket's checkout.
+  const status = await git(path, ['status','--porcelain','--untracked-files=normal']).catch(() => undefined);
   if (status === undefined) return { removed: false, reason: '读不到 Git 状态' };
-  const dirty = status.split('\n').filter(Boolean).length;
+  const dirty=status.split('\n').filter(Boolean).length;
   if (dirty) return { removed: false, reason: dirty + ' 个文件没提交' };
-  const branch = await git(canonical, ['symbolic-ref','--short','-q','HEAD']).catch(() => '');
-  const unpushed = Number(await git(canonical, ['rev-list','--count','HEAD','--not','--remotes']).catch(() => 'NaN'));
+  const head=await git(path,['rev-parse','--verify','HEAD']);
+  const unpushed = Number(await git(path, ['rev-list','--count',head,'--not','--remotes']).catch(() => 'NaN'));
   if (!Number.isFinite(unpushed)) return { removed: false, reason: '读不到提交记录' };
-  if (unpushed && !await containedInDefault(root, canonical)) return { removed: false, reason: unpushed + ' 个提交还没推送' };
-  // The checks above took a while; the ticket may have been reopened meanwhile.
-  if (!stillClosed()) return { removed: false, reason: '工单已重开' };
-  // The branch the agent actually ended on (it may have switched) and its commit: a reopened ticket comes back there,
-  // not on the branch it was first given, even when that commit was pushed only to another remote.
-  const head = await git(canonical, ['rev-parse','HEAD']).catch(() => '');
-  await git(root, ['worktree','remove',canonical]);
-  if (branch) await git(root, ['branch','-D',branch]).catch(() => undefined);
-  return { removed: true, ...(branch ? { branch } : {}), ...(head ? { head } : {}) };
+  const target=unpushed ? await freshDefaultBranch(root) : undefined;
+  if (unpushed && (!target || !await holds(root,target.commit,head))) return { removed: false, reason: unpushed + ' 个提交还没推送' };
+  const latest = await ticketCleanupFootprint(root,path);
+  if (JSON.stringify(latest)!==JSON.stringify(footprint) || await git(path,['rev-parse','--verify','HEAD'])!==head)
+    return {removed:false,reason:'工作树或分支登记已变更'};
+  const branch=current.branch;
+  // The caller rechecks authority and persists restore data synchronously, immediately before starting Git.
+  if (!authorize({branch,head})) return { removed:false,reason:'工单已重开或仍在使用工作树' };
+  await git(root, ['worktree','remove','--',path]);
+  const primary = branch && branch===managedBranch ? await defaultBranch(root).catch(()=>undefined) : undefined;
+  if (branch && branch===managedBranch && primary && branch!==primary.name && authorize()) {
+    const ref='refs/heads/'+branch;
+    // Retain a checked-out, renamed or advanced branch. A ref CAS cannot drop commits created after the check.
+    const checkouts=await git(root,['worktree','list','--porcelain','-z']).catch(()=>undefined);
+    if (checkouts && !checkouts.split('\0').includes('branch '+ref) && authorize())
+      await git(root,['update-ref','--no-deref','-d',ref,head]).catch(error=>{
+        if (error.killed||error.signal) throw error;
+        // A failed compare-and-delete retains the ref rather than deleting an advanced branch.
+      });
+  }
+  return {removed:true,...(branch ? {branch} : {}),head};
 }
 
 export type EngineeringWorktreeBaseline = { workspace: string; head: string; files: Array<[string, string]> };

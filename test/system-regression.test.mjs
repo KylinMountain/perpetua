@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -17,16 +17,19 @@ async function system(t) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'perpetua-system-'));
   const home = join(root, 'home');
   await mkdir(home);
-  const agent = join(root, 'scripted-claude');
-  await writeFile(agent, '#!' + process.execPath + '\n' + await readFile(fake, 'utf8'));
+  await copyFile(new URL('./fixtures/writer-destination.mjs',import.meta.url),join(root,'writer-destination.mjs'));
+  const agent = join(root, 'scripted-claude'),trace=join(root,'trace');
+  const version="if(process.env.PERPETUA_REVIEW_CLAUDE_API_KEY)process.exit(9); if(process.argv.includes('--version')){console.log('2.1.300 (Claude Code)');process.exit(0)}\n";
+  const script=(await readFile(fake,'utf8')).replace('process.env.QA_TRACE',JSON.stringify(trace));
+  await writeFile(agent,'#!'+process.execPath+'\n'+version+script);
   await chmod(agent, 0o700);
   // The executable has no .mjs extension; a private package scope makes it ESM.
   await writeFile(join(root, 'package.json'), '{"type":"module"}');
-  const trace = join(root, 'trace');
   const env = { PATH: '/usr/bin:/bin', HOME: home, TMPDIR: root, DSH_HOME: join(home, '.dsh'),
     PERPETUA_EMPLOYEE_DB: join(root, 'data', 'employee.sqlite'), PERPETUA_NOTIFY: '0',
     PERPETUA_AGENT_CLAUDE_BIN: agent, PERPETUA_AGENT_DSH_BIN: '/usr/bin/false',
-    PERPETUA_AGENT_CODEX_BIN: '/usr/bin/false', PERPETUA_CONTROL_TOKEN: token, QA_TRACE: trace };
+    PERPETUA_AGENT_CODEX_BIN: '/usr/bin/false', PERPETUA_CONTROL_TOKEN:token,QA_TRACE:trace,PERPETUA_REVIEW_CLAUDE_ALLOW_PAID:'1',
+    PERPETUA_REVIEW_CLAUDE_API_KEY:'mock-only-test-review-key' };
   let child, exited, address, log = '';
   const stop = async () => {
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -123,6 +126,18 @@ test('PR #127, #112 and #121: archive browsing does not open topics; replayed or
     return drafts.length ? drafts : undefined;
   });
   const path = '/v1/operations/drafts/' + draft.directiveId;
+  await s.poll('writer stops for the Owner',async()=>{
+    const life=await s.request(path+'/lifecycle');
+    return life.job?.reason==='owner_draft_ready' && life.review===null;
+  });
+  assert.deepEqual((await readFile(s.trace,'utf8')).trim().split('\n'),['write']);
+  const feed=await s.request('/v1/secretary/feed?recent=1');
+  const evidence = [...feed.entries.flatMap(entry=>entry.reports??[]),...(feed.olderPending??[])]
+    .filter(report=>report.causationId===draft.directiveId && report.factKey.startsWith('wechat-ready-'));
+  assert.equal(evidence.length,1,'the secretary has one owner-facing writer delivery');
+  assert.match(evidence[0].summary,/写好了/);
+  const review=await s.request('/v1/operations/review',{draftId:draft.directiveId,operationId:'qa-independent-from-owner'});
+  assert.equal(review.status,'queued');
   await s.poll('writer and independent reviewer to finish', async () => {
     const { job } = await s.request(path + '/lifecycle');
     return job?.state === 'complete';

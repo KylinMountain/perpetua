@@ -63,7 +63,7 @@
 
 Perpetua 业务数据库默认在 `~/.perpetua/employee.sqlite`，可用 `PERPETUA_EMPLOYEE_DB` 改位置；这里保存成员与记忆、工单、秘书问答、工作区映射、会话引用和结构化证据。材料文件另存其已登记目录，数据库备份不包含这些文件或后端完整 transcript。项目发现读取 Claude 的 `~/.claude/projects/`、Codex 的线程索引，以及 DSH 的 `sessions/` 与 `storages/`；DSH 默认根为 `~/.dsh/`，支持 `DSH_HOME`。发现记录不能仅因 cwd 相同就被认领为某员工的历史。[会话发现](../src/core/project-discovery.ts)
 
-共享 [会话运行器](../src/core/agent-session-runner.ts) 回报实际 cwd、backend、原生 ID 和能力；Claude／Codex 不再为这些持久任务默认关闭会话保存。DSH 开着时，选了 DSH 的岗位（秘书、写稿、研究、工程、独立审稿）都在 DSH Desktop 里跑，用它的工作区查找／注册和会话接口，老板能在应用里看到；Desktop 不在时走 headless CLI。内容运营的工作区在 Desktop 里叫「运营部·项目名」（和「实验室」一样），会话标题是「选题：日期」「写稿：标题」「改稿：标题」「审稿：标题」。Claude Code 和 Codex 没有这种分组接口，只保存各自的原生会话。独立审稿在 Desktop 里每次都是新会话；应用没法强制只读，所以审稿前后对比整个项目目录（不含 Perpetua 自己的 `draft-history/`）和稿件包摘要，有任何改动这份审稿都不算，要重新审。Desktop 创建已取得原生 ID 后先登记再提交 prompt；提交结果未知时不再自动回退为第二次 headless 执行。完整 transcript 读取、导出和原生会话打开入口尚未实现，当前明确显示 `historyReadable=false`、`openable=false`；可见原生 ID 不代表完整历史已被备份。[DSH Desktop 接入](../src/core/dsh-desktop.ts)
+共享 [会话运行器](../src/core/agent-session-runner.ts) 回报项目归属、backend、原生 ID 和能力。DSH 开着时，选择 DSH 的秘书、写稿、研究与工程走 Desktop，内容工作区叫「运营部·项目名」；Desktop 不在时走 headless。**新独立审稿是例外**：只接收冻结的内联正文与来源文字，不开放工具；不进普通 DSH Desktop 工作区，也不打开作者会话。当前需明确选择受限 Claude Code；不能证明同等输入及工具范围时，工单说明等可用审稿工具、不自动切换。审稿绑定回执仍在 Perpetua 留档，不宣称临时审稿调用拥有原生可打开会话。旧 DSH 的精确回执仍按历史证据结清。Desktop 已取得原生 ID 后先登记再提交 prompt；提交结果未知时不再自动回退为第二次 headless 执行。完整 transcript 读取、导出和原生打开仍未实现。[DSH Desktop 接入](../src/core/dsh-desktop.ts)
 
 员工、项目、工程／内容工单和 Idea 详情提供统一的目录、会话及材料面板。`GET /v1/workspaces` 与会话／材料详情均为只读；按员工、项目、工单或会话过滤时不混入其他项目根目录。项目设置通过 `/v1/projects/:id/workspace` 登记，首次版本为 0；`/workspace/migrate` 使用冻结版本和操作 ID 显式复制或关联目标目录。`/v1/workspaces/sessions/:id/reconcile` 提供未知会话核对，后续执行仍回到原业务入口。[工作台](../web/owner/app.js)、[控制接口](../src/core/control.ts)
 

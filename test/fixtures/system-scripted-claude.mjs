@@ -1,3 +1,4 @@
+import { fixtureWriterDirectory } from './writer-destination.mjs';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
@@ -14,7 +15,7 @@ let prompt = '';
 for await (const chunk of process.stdin.setEncoding('utf8')) prompt += chunk;
 const tool = async (...argv) => (await promisify(execFile)('./perpetua', argv, { timeout: 4000 })).stdout;
 const reply = result => console.log(JSON.stringify({
-  result, is_error: false, session_id: args.includes('--resume') ? args[args.indexOf('--resume') + 1] : randomUUID(),
+  result, is_error: false, type: 'result', subtype: 'success', num_turns: 1, permission_denials: [], session_id: args.includes('--resume') ? args[args.indexOf('--resume') + 1] : randomUUID(),
 }));
 async function trace(stage) {
   await appendFile(process.env.QA_TRACE, stage + '\n');
@@ -33,7 +34,7 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
     reply('测试秘书已收到。');
   }
 } else if (args.includes('Skill,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash,mcp__chrome-devtools')) {
-  const directory = /（绝对路径 ([^\n]+)）。下文/.exec(prompt)?.[1] ?? process.cwd();
+  const directory = await fixtureWriterDirectory(prompt);
   await mkdir(directory, { recursive: true });
   await writeFile(join(directory, 'final.md'), '# QA原稿\n\n这是一次本地实践。\n');
   await writeFile(join(directory, 'final.wx.html'), '<h1>QA原稿</h1><p>QA_LAYOUT_MUST_NOT_REACH_REVIEWER</p>');
@@ -44,7 +45,7 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
   await writeFile(join(process.cwd(), 'qa-delivery.txt'), 'QA real workspace change\n');
   await trace('engineering');
   reply('已写入 qa-delivery.txt。\nSTATUS: IN_REVIEW');
-} else if (args.includes('--no-chrome')) {
+} else if (args.includes('--no-chrome') && !args.includes('--bare')) {
   if (!prompt.includes('QA研究是否能归档')) throw new Error('Unexpected research scope');
   await trace('research');
   reply(JSON.stringify({
@@ -54,13 +55,13 @@ if (args.includes('--max-turns') && args[args.indexOf('--max-turns') + 1] === '4
     recommendation: { action: 'validate', reason: '只验证本地结果', nextStep: '核对原稿',
       estimatedUnits: 0, stopCondition: '存档即结束' },
   }));
-} else if (args.includes('Read,Glob,Grep')) {
+} else if (args.includes('Skill,Read,Glob,Grep,WebSearch,WebFetch,Bash')) {
   if (!prompt.includes('final.md') || prompt.includes('final.wx.html') || prompt.includes('QA_LAYOUT_MUST_NOT_REACH_REVIEWER')) {
     throw new Error('Reviewer did not receive Markdown-only materials');
   }
   await trace('review');
   const report = '本次核对的是老板口述的本地实践。正文已经把个人经验和可独立验证的说法分开，没有把一次观察写成普遍结论。建议保留这个范围，并用一句具体的话说明复现条件。';
-  const frozen = JSON.parse(prompt.split('\n冻结材料：\n').at(-1));
+  const frozen = JSON.parse(prompt.split('\n冻结材料：\n').at(-1).split('\n\n材料到此为止')[0]);
   // The system QA branch can be merged before or after the typed review receipt.
   reply(frozen.reviewId ? JSON.stringify({
     version: 1, reviewId: frozen.reviewId, packageDigest: frozen.packageDigest, status: 'completed', report,
