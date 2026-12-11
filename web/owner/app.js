@@ -1697,7 +1697,6 @@ function topicStatus(report) {
   const facts = articleFacts(draft.directiveId);
   const cancellation = articleCancellation(facts);
   if (cancellation) return [cancellation, 'answered'];
-  renderChannelDrafts(draftId,lifecycle.data,!status && data?.name === 'final.md' && job?.stage === 'review' && job?.state === 'complete');
   const progress = articleProgress(facts);
   return progress.stuck ? ['卡在' + articleSteps[progress.at], 'stuck'] : progress.at >= articleSteps.length ? ['已发表', 'answered'] : [articleSteps[progress.at] + '中', 'answered'];
 }

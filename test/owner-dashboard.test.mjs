@@ -742,6 +742,16 @@ test('article page exposes three channel drafts and posts only after explicit co
   const page=await browser.newPage({viewport:{width:390,height:736}});
   const calls = [], digest='ab'.repeat(32);
   const receipts = [];
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/v1/operations', route => route.fulfill({json:{
+    drafts:[{directiveId:'fixture',reportId:'chosen-round',optionId:'chosen',state:'written',detail:'完整文章标题'}],
+    jobs:[{draftId:'fixture',stage:'write',state:'running'}],
+  }}));
+  await page.route('**/v1/topic-rounds', route => route.fulfill({json:{rounds:[{
+    reportId:'chosen-round',chosenOptionId:'chosen',projectId:'wechat',factKey:'wechat-topics-2026-12-11',
+    state:'answered',evidenceRefs:[],decision:{options:[{id:'chosen',label:'已选栏目'}]},
+  }]}}));
   await page.route('**/v1/operations/drafts/fixture/lifecycle', route => route.fulfill({json:{
     draft:{directiveId:'fixture',state:'written',detail:'完整文章标题'},
     job:{stage:'review',state:'complete',revision:0,ticketKey:'WW-00019'},
@@ -757,9 +767,17 @@ test('article page exposes three channel drafts and posts only after explicit co
     receipts.push({platform:body.platform,revision:0,state:'saved',url:'https://creator.xiaohongshu.com/publish/publish?draftId=123'});
     await route.fulfill({json:{state:'saved'}});
   });
-  await page.goto('http://127.0.0.1:'+server.address().port+'/#/article/fixture');
+  await page.goto('http://127.0.0.1:'+server.address().port+'/#/topics/chosen-round');
   await page.locator('#token').fill(token);
   await page.getByRole('button',{name:'连接',exact:true}).click();
+  const chip=page.locator('#topic-days').getByText('写稿中',{exact:true});
+  try { await chip.waitFor({timeout:4000}); } catch (error) {
+    assert.deepEqual(errors,[],'rendering a selected topic with a live draft must not throw');
+    assert.doesNotMatch(await page.locator('#notice').textContent(), /draftId is not defined/);
+    throw error;
+  }
+  assert.deepEqual(calls,[]);
+  await page.locator('.topic-draft').filter({hasText:'完整文章标题'}).click();
   await page.getByRole('button',{name:'存到掘金草稿'}).waitFor();
   await page.getByRole('button',{name:'存到知乎草稿'}).waitFor();
   const xhs=page.getByRole('button',{name:'存到小红书长文草稿'});
@@ -775,4 +793,5 @@ test('article page exposes three channel drafts and posts only after explicit co
   await link.waitFor();
   assert.deepEqual(calls,[{platform:'xiaohongshu',digest,revision:0}]);
   assert.match(await link.getAttribute('href'),/^https:\/\/creator\.xiaohongshu\.com\//);
+  assert.deepEqual(errors,[]);
 });
