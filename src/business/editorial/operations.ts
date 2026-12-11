@@ -11,12 +11,12 @@ import { wechatAppId, wechatReaderOnHost } from './wechat-article-reader.js';
 import { acquireDepartmentQuota, departmentCall, DepartmentUnavailable, isDepartmentUnavailable, nextDepartmentDay, type RecordUsage, type CheckQuota } from '../../core/resource-budget.js';
 import { ReviewMaterialError, contentReviewPrompt, describeReviewMaterialProblems, freezeContent, hasSameEditorialContent, parseReviewReceipt, parseSavedContentReview, verifyFrozenContent, type ContentReview, type FrozenContent } from './content-review.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { currentWechatLayout, prepareWechatLayout } from './wechat-layout.js';
-import { importWriterStaging, prepareWriterStaging, writerStagingNote } from './writer-staging.js';
+import { importWriterStaging, needsWriterStaging, prepareWriterStaging, writerStagingNote } from './writer-staging.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from '../../core/domain.js';
@@ -244,6 +244,53 @@ function reviewReport(saved: string) {
     if (value.version === 2 && typeof value.report === 'string') return value.report;
   } catch { /* stored as text */ }
   return saved;
+}
+
+/** A rewrite keeps the article's own folder name and numbers the attempt: 2026-12-11-owner-ec2ddd61-retry-1. */
+export function retryDirectory(current: string, exists: (path: string) => boolean = existsSync) {
+  const name = basename(current);
+  const base = name.replace(/-retry-\d+$/, '').replace(/^retry-[a-f0-9-]+$/, 'draft');
+  // Attempt numbers only go up: an earlier attempt's folder may have been removed while empty, and reusing its
+  // path would reuse its writer operation id.
+  for (let attempt = Number(/-retry-(\d+)$/.exec(name)?.[1] ?? 0) + 1; ; attempt++) {
+    const candidate = join(dirname(current), base + '-retry-' + attempt);
+    if (candidate !== current && !exists(candidate)) return candidate;
+  }
+}
+
+export const isRetryDirectory = (name: string) => /^retry-[a-f0-9-]+$/.test(name) || /-retry-\d+$/.test(name);
+
+function removeIfEmpty(directory: string) {
+  try { if (readdirSync(directory).length) return false; rmdirSync(directory); return true; }
+  catch { return false; }
+}
+
+const defaultBriefAngles = new Set(['按他给的链接写成一篇公众号文章，围绕他提到的重点', '把实验室做过的这项研究写成一篇公众号文章']);
+const defaultBriefTitle = /^(按你发的这条链接写一篇|按你发来的 \d+ 条链接写一篇|按实验室研究 .+ 写一篇)$/;
+
+/** What he asked for, in his own words: his note, plus a title or angle he gave that the note does not already say.
+ * The defaults filled in for a bare link are not his words and are left out. */
+export function ownerWords(brief: { title: string; angle: string; note?: string }) {
+  const note = brief.note?.trim() ?? '';
+  const own = (text: string) => text && !note.includes(text);
+  return [
+    own(brief.title) && !defaultBriefTitle.test(brief.title) ? '标题：' + brief.title : '',
+    note,
+    own(brief.angle) && !defaultBriefAngles.has(brief.angle) ? brief.angle : '',
+  ].filter(Boolean).join('\n') || '写一篇公众号';
+}
+
+/** A first draft carries only his request and the links. The skills decide how to write, review, revise and lay it
+ * out, all in this one session; there is no separate review turn. */
+export function briefPrompt(input: { words: string; urls: string[]; research?: string[] }, skills: { writer?: string; reviewer?: string } = {}) {
+  const research = input.research ?? [];
+  return [
+    input.words,
+    ...input.urls,
+    ...(research.length ? ['实验室研究工单：' + research.join('、'), '报告是交接时冻结的，在 sources/lab-<工单号>.json。'] : []),
+    '成稿存为本篇目录里的 final.md。',
+    `用${skills.writer ? ' ' + skills.writer + ' skill ' : '写作 skill '}写，写完用${skills.reviewer ? ' ' + skills.reviewer + ' skill ' : '审稿 skill '}审一遍，按审稿意见改好，再排版。`,
+  ].join('\n');
 }
 
 export function writerPrompt(topic: { title: string; angle: string; urls: string[]; research?: string[] }, skill?: string, revision?: { ownerNote?: string | null; report?: string; current?: string }, engineering = false) {
@@ -1519,10 +1566,12 @@ export class Operations {
       // Recovery found no finished result. Keep the old directory and report who initiated the rewrite.
       const reason = initiator === 'department' ? 'automatic_write_recovery' : 'explicit_write_retry';
       const provenance = initiator === 'department' ? '运营部确认上一轮结束后，已另起目录重写' : '已按老板要求另起目录重写';
-      const directory = join(dirname(currentDirectory), 'retry-' + randomUUID());
+      const directory = retryDirectory(currentDirectory);
+      // An attempt that left nothing behind is not worth keeping as a folder of its own; anything in it stays.
+      const empty = (() => { try { return readdirSync(currentDirectory).length === 0; } catch { return false; } })();
       const recorded = this.report(String(draft.project_id), { factKey: 'wechat-draft-retry-' + randomUUID(),
         causationId: directiveId, evidenceRefs: [directiveId], kind: 'result', urgency: 'digest',
-        summary: `${provenance}。上次状态：${draft.detail}；上次目录完整保留：${draft.directory}` });
+        summary: `${provenance}。上次状态：${draft.detail}；` + (empty ? '上次目录是空的，已删除' : `上次目录完整保留：${draft.directory}`) });
       if (recorded.status !== 'recorded' && recorded.status !== 'duplicate') return false;
       this.db.prepare("UPDATE operations_drafts SET state='failed',directory=?,started_at=?,finished_at=NULL,detail='pending' WHERE owner_id=? AND directive_id=?")
         .run(directory,this.now(),this.ownerId,directiveId);
@@ -1530,6 +1579,7 @@ export class Operations {
         VALUES (?,?,'write','pending',NULL,?,0,NULL,?) ON CONFLICT(owner_id,draft_id) DO UPDATE SET
         state='pending',retry_at=NULL,reason=excluded.reason,title=NULL,updated_at=excluded.updated_at`)
         .run(this.ownerId,directiveId,reason,this.now());
+      if (empty) removeIfEmpty(currentDirectory);
       return true;
     });
   }
@@ -2987,12 +3037,17 @@ export class Operations {
         const revision = job.revision ? { ownerNote: job.owner_note,
           report: previous ? reviewReport(String(previous.result_json)) : undefined,
           ...(currentArticle && Buffer.byteLength(currentArticle) <= 64 * 1024 ? { current: currentArticle.trimEnd() } : {}) } : undefined;
-        let prompt = writerPrompt(topic, skill, revision, Boolean(editorial)) + '\n\n适用的编辑说明：' + JSON.stringify({
+        const firstDraft = !revision && !editorial;
+        let prompt = firstDraft
+          ? briefPrompt({ words: brief ? ownerWords(brief) : '写一篇公众号：' + topic.title + '\n' + topic.angle,
+            urls: topic.urls, research: brief?.research }, { writer: skill, reviewer: this.config.skillFor?.('operations.reviewer') })
+          : writerPrompt(topic, skill, revision, Boolean(editorial));
+        if (!firstDraft || editor.instructions?.trim() || editor.memories?.length) prompt += '\n\n适用的编辑说明：' + JSON.stringify({
           name: editor.name, instructions: editor.instructions, memories: editor.memories,
         });
         // He asked for this article himself: his own words about what he wants are part of the brief.
-        if (brief?.note && brief.note !== brief.angle) prompt += '\n老板的原话：' + brief.note;
-        if (writer.kind === 'dsh' && !this.config.runWriter) {
+        if (!firstDraft && brief?.note && brief.note !== brief.angle) prompt += '\n老板的原话：' + brief.note;
+        if (writer.kind === 'dsh' && !this.config.runWriter && needsWriterStaging(job.directory)) {
           prepareWriterStaging(job.directory);
           prompt += '\n\n' + writerStagingNote(job.directory);
         }
@@ -3033,7 +3088,7 @@ export class Operations {
         const place = cwd === job.directory ? '' : '\n\n本篇交付目录：' + job.directory + '\n从这里读取和保存本篇文件。';
         // A retry still uses the project workspace. Give the writer one path relative to the
         // actual tool working directory instead of asking it to reconstruct a long absolute path.
-        const freshPlace = place && (job.revision > 0 || sessionMode === 'new' && /^retry-[a-f0-9-]+$/.test(job.directory.split(sep).at(-1) ?? ''))
+        const freshPlace = place && (job.revision > 0 || sessionMode === 'new' && isRetryDirectory(job.directory.split(sep).at(-1) ?? ''))
           ? '从当前工作目录读取和保存本篇文件，使用相对路径：' + relative(cwd, job.directory) + '\n\n'
           : '';
         // After a stopped revision changed the file but did not hand it off, an explicit retry
@@ -3140,10 +3195,13 @@ export class Operations {
           return this.block(job, '改稿 agent 结束了，但稿件和素材都没有变化，没有改成新版。', 'revision_unchanged');
         }
         const parsed = z.object({ title: z.string().trim().min(1).max(160) }).safeParse(text === undefined ? undefined : jsonObject(text));
-        const title = parsed.success ? parsed.data.title : topic.title;
+        // The article's own heading names it when the writer gives no JSON title (first drafts are not asked for one).
+        const heading = /^#\s+(.+)$/m.exec((this.completedArticle(job.directory, true) ?? '').replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, ''))?.[1]?.trim().slice(0, 160);
+        const title = parsed.success ? parsed.data.title : heading || topic.title;
         this.governance.departmentTransaction(() => {
           this.db.prepare("UPDATE operations_drafts SET state='written',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
             .run(title, this.now(), this.ownerId, job!.draft_id);
+          new TicketIndex(this.db, this.ownerId).retitle('draft', job!.draft_id, title);
           // Commit the next step with the written draft. An Owner revision skips another review only
           // after a complete report exists; handoff retries never repeat the writer.
           this.finishWrite(job!, title);
@@ -3546,8 +3604,8 @@ export class Operations {
     const layout = manuscript ? await currentWechatLayout(job.directory, manuscript) : null;
     const textSignature = writerHandoff ? this.folderSignature(job.directory, false) : undefined;
     const fullSignature = writerHandoff && layout ? this.folderSignature(job.directory) : undefined;
-    const sourcesReady = !writerHandoff || ((frozen.topic.ownerBrief || frozen.sources.some(source => source.hasText))
-      && this.reviewResearchMatches(job.draft_id,frozen) && this.researchFilesMatch(job.draft_id,job.directory));
+    // Saved source text is for review and revision to look back at; pushing to the 草稿箱 does not wait for it.
+    const sourcesReady = !writerHandoff || (this.reviewResearchMatches(job.draft_id,frozen) && this.researchFilesMatch(job.draft_id,job.directory));
     // Say exactly what blocks the upload, so the Owner and the secretary act on the real cause.
     let uploadBlocker: string | undefined = !sourcesReady ? '来源快照和送审时不一致' : undefined;
     let uploadDigest = layout && sourcesReady ? await draftDigest(job.directory, frozen.title)

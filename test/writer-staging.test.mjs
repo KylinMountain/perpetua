@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { importWriterStaging, prepareWriterStaging, writerStagingDirectory, writerStagingNote } from '../dist/business/editorial/writer-staging.js';
+import { importWriterStaging, needsWriterStaging, prepareWriterStaging, writerStagingDirectory, writerStagingNote } from '../dist/business/editorial/writer-staging.js';
 
 test('pictures staged outside a protected article folder move into its shots and sources', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'writer-staging-')));
@@ -30,4 +30,15 @@ test('pictures staged outside a protected article folder move into its shots and
   assert.deepEqual((await readdir(join(article, 'shots'))).sort(), ['01-tweet.png', '02-截图.png']);
   assert.equal(importWriterStaging(article), 0, 'moved files are not imported twice');
   assert.notEqual(writerStagingDirectory(article + '-retry'), staging, 'a retry folder gets its own staging');
+});
+
+test('only an article folder under a protected macOS folder is staged', () => {
+  const home = '/Users/owner';
+  assert.equal(needsWriterStaging('/Users/owner/Documents/笔记/公众号/drafts/a', home, 'darwin'), true);
+  assert.equal(needsWriterStaging('/Users/owner/Desktop/公众号', home, 'darwin'), true);
+  assert.equal(needsWriterStaging('/Users/owner/Library/Mobile Documents/com~apple~CloudDocs/公众号', home, 'darwin'), true);
+  assert.equal(needsWriterStaging('/Users/owner/公众号/drafts/a', home, 'darwin'), false, 'a folder he moved out is written directly');
+  assert.equal(needsWriterStaging('/Volumes/mdata/公众号/drafts/a', home, 'darwin'), false);
+  assert.equal(needsWriterStaging('/Users/owner/Documents-old/a', home, 'darwin'), false);
+  assert.equal(needsWriterStaging('/Users/owner/Documents/a', home, 'linux'), false);
 });

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, relative, sep } from 'node:path';
 
 // The DSH Desktop sandbox lets its file tools write the article folder, but its shell, browser and
 // Node children cannot reach a TCC-protected folder such as ~/Documents. Screenshots and downloaded
@@ -15,6 +15,22 @@ function stagingRoot() {
   if (process.env.PERPETUA_WRITER_STAGING) return process.env.PERPETUA_WRITER_STAGING;
   // DSH's sandbox allows the system temp area, not the per-user TMPDIR of whichever process started the daemon.
   return process.platform === 'darwin' ? '/private/tmp/perpetua-writer' : join(tmpdir(), 'perpetua-writer');
+}
+
+// macOS folders whose privacy protection keeps sandboxed DSH children out even when they are the session's cwd.
+const protectedFolders = ['Documents', 'Desktop', 'Downloads', join('Library', 'Mobile Documents')];
+
+/** Staging is only for an article folder the Owner keeps under a protected macOS folder; any other folder he
+ * sets for the project is written directly. */
+export function needsWriterStaging(articleDirectory: string, home = homedir(), platform = process.platform) {
+  if (platform !== 'darwin') return false;
+  // macOS volumes are case-insensitive by default, and a project path may reach a protected folder through a link.
+  const real = (path: string) => { try { return realpathSync(path); } catch { return path; } };
+  const article = real(articleDirectory).toLowerCase(), root = real(home).toLowerCase();
+  return protectedFolders.some(folder => {
+    const path = relative(join(root, folder.toLowerCase()), article);
+    return path === '' || (!!path && !path.startsWith('..') && !path.startsWith(sep));
+  });
 }
 
 /** One staging folder per article folder, so a fresh retry directory never inherits stale files. */

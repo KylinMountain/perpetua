@@ -60,6 +60,14 @@ export class TicketIndex {
     return this.get(key)!;
   }
 
+  /** A draft ticket opened before the article had a title takes the title the article ended up with. */
+  retitle(recordKind: TicketRecordKind, recordId: string, title: string) {
+    const name = title.trim().slice(0, 200);
+    if (!name) return false;
+    return this.db.prepare('UPDATE tickets SET title=? WHERE owner_id=? AND record_kind=? AND record_id=? AND title<>?')
+      .run(name, this.owner, recordKind, recordId, name).changes > 0;
+  }
+
   get(key: string) {
     const row = this.db.prepare('SELECT * FROM tickets WHERE owner_id=? AND key=?').get(this.owner, key);
     return row ? ticket(row) : undefined;

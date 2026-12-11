@@ -12,7 +12,7 @@ import { EngineeringDelivery } from '../dist/business/engineering/engineering-de
 import { IdeaExploration } from '../dist/business/lab/idea-exploration.js';
 import { Governance } from '../dist/core/governance.js';
 import { knowLeafSignals } from '../dist/core/knowleaf.js';
-import { agentText, Operations, parseTopics } from '../dist/business/editorial/operations.js';
+import { agentText, isRetryDirectory, Operations, parseTopics, retryDirectory } from '../dist/business/editorial/operations.js';
 import { DshReviewTimedOut } from '../dist/core/agent-session-runner.js';
 import { ContentSessionBlocked } from '../dist/core/content-session.js';
 import { DshImageInputRejected } from '../dist/core/dsh-desktop.js';
@@ -268,7 +268,8 @@ test('daily topics keep their window while old used materials lead to the existi
   assert.equal(await operations.writeChosenDrafts(),true);
   await assert.rejects(readFile(join(writes[0].directory,'collection-materials.json')), {code:'ENOENT'});
   assert.match(writes[0].prompt,/https:\/\/x.com\/a\/status\/401/);
-  assert.match(writes[0].prompt,/角度：写为什么工单回执不能靠猜/);
+  assert.match(writes[0].prompt,/写为什么工单回执不能靠猜/);
+  assert.doesNotMatch(writes[0].prompt,/角度：|选题：|sources\/ 必须|不要发布/,'a first draft carries only his words and the links');
   assert.equal(storage.db.prepare('SELECT count(*) AS n FROM operations_owner_briefs').get().n,1);
   operations.pushSignals({signals:Array.from({length:13},(_,i)=>signal('page-'+i,'2026-11-20T23:00:00Z',{title:'分页素材 '+i}))});
   const page=operations.browseMaterials({query:'分页素材'});
@@ -288,7 +289,7 @@ test('an original owner brief without a link goes through writing and independen
   assert.equal(draft.status,'accepted',draft.reason);
   assert.equal(await run.operations.writeChosenDrafts(),true);
   assert.equal(run.writes.length,1);
-  assert.match(run.writes[0].prompt,/引用外部说法时归给说的人/);
+  assert.match(run.writes[0].prompt,/写完用审稿 skill 审一遍，按审稿意见改好，再排版/);
   assert.ok(run.writes[0].prompt.includes(note));
   assert.equal(run.reviews.length,1);
   assert.equal(run.reviews[0].topic.ownerBrief,note);
@@ -1041,16 +1042,43 @@ test('choosing a topic starts one draft and reports the result to the secretary'
   assert.equal(writes.length, 1);
   assert.equal(writes[0].directory, join(root, 'drafts', '2026-11-26-topic-2'));
   assert.doesNotMatch(writes[0].prompt, /wechat-news-writer/, 'the writer picks its own skill');
-  assert.match(writes[0].prompt, /合适的写作 skill/);
+  assert.match(writes[0].prompt, /用写作 skill 写/);
   assert.match(writes[0].prompt, /选题二/);
   assert.match(writes[0].prompt, /x\.com\/a\/status\/2/);
-  assert.match(writes[0].prompt, /本轮止于交付文件/);
+  assert.doesNotMatch(writes[0].prompt, /本轮止于交付文件|\{"title"/, "a first draft is not asked for a JSON reply");
   const result = kernel.departmentReports('owner', 0).at(-1);
   assert.deepEqual([result.kind, result.urgency], ['decision', 'now']);
   assert.match(result.summary, /成稿标题/);
   assert.match(result.summary, /写好了.*准备排版.*不会上传/);
   assert.deepEqual(result.decision.options.map(option => option.id), ['prepare_layout', 'review', 'hold'], 'layout preparation is offered, not upload');
   assert.equal(operations.overview().drafts[0].state, 'written');
+});
+
+test('a first draft without a JSON reply takes its title from the article heading', async t => {
+  const { operations, storage } = await setup(t, { runWriter: async (_writer, directory) => {
+    await writeFile(join(directory, 'final.md'), '> 引言\n\n```bash\n# install deps\n```\n\n# 工单回执不能靠猜\n\n正文。');
+    return '写好了，审过一遍也排好了。';
+  } });
+  const started = operations.startDraftFromLinks({ projectId: 'wechat', note: '写写我们为什么不靠猜工单回执', urls: [] });
+  assert.equal(started.status, 'accepted');
+  assert.equal(await operations.writeChosenDrafts(), true);
+  assert.equal(operations.overview().drafts[0].detail, '工单回执不能靠猜');
+  assert.equal(storage.db.prepare("SELECT title FROM tickets WHERE record_id=?").get(started.draftId).title, '工单回执不能靠猜',
+    'the ticket opened as 按你交代 takes the article title once it is written');
+});
+
+test('a link draft can be pushed without saved source text', async t => {
+  const { operations, kernel } = await setup(t, { runWriter: async (_writer, directory) => {
+    await writeFile(join(directory, 'final.md'), '# 链接稿\n\n正文。');
+    await writeFile(join(directory, 'final.wx.html'), '<p>正文。</p>');
+    await rm(join(directory, 'sources'), { recursive: true, force: true });
+    return '写好了。';
+  } });
+  const started = operations.startDraftFromLinks({ projectId: 'wechat', note: '写这条', urls: ['https://x.com/a/status/901'] });
+  assert.equal(started.status, 'accepted', started.reason);
+  assert.equal(await operations.writeChosenDrafts(), true);
+  const report = kernel.departmentReports('owner', 0).at(-1);
+  assert.deepEqual(report.decision.options.map(option => option.id), ['publish', 'review', 'hold'], report.summary);
 });
 
 test('a written draft asks the Owner before it is pushed to the draft box on the project publish host', async t => {
@@ -1461,7 +1489,7 @@ test('an explicit retry keeps the same ticket after a known unverified writer ex
         starts.push(turn.sessionId);
         if (writers === 2) {
           const fromProject=dir.slice(turn.cwd.length+1);
-          assert.match(fromProject,/^drafts\/retry-[a-f0-9-]+$/);
+          assert.match(fromProject,/^drafts\/[^/]+-retry-1$/);
           assert.ok(prompt.startsWith('从当前工作目录读取和保存本篇文件，使用相对路径：'+fromProject+'\n'));
           assert.ok(!prompt.includes(originalDirectory),'second attempt must not instruct the writer to use old folder');
           nativeReceipt(agent,turn,turn.sessionId ?? 'stopped-writer-fresh');
@@ -1598,7 +1626,7 @@ test('writer and reviewer both load their selected skills; reviewer gets an inli
   run.operations.pushSignals({ signals: [signal('1', '2026-11-25T01:00:00Z')] });
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
-  assert.match(run.writes[0].prompt, /请用 tech-essay-writer skill 写一篇公众号文章/);
+  assert.match(run.writes[0].prompt, /用 tech-essay-writer skill 写，写完用 wechat-editorial-review skill 审一遍/);
   assert.match(reviewPrompts[0], /先加载 wechat-editorial-review skill/);
   assert.match(reviewPrompts[0], /需要时可以看原帖、原文和评论区/);
   const materials = reviewPackage(reviewPrompts[0]);
@@ -1612,7 +1640,7 @@ test('writer and reviewer both load their selected skills; reviewer gets an inli
   run.operations.pushSignals({ signals: [signal('2', '2026-11-26T00:20:00Z')] });
   run.choose((await run.operations.topicRound('wechat')).report.reportId, 'topic-1');
   await run.operations.writeChosenDrafts();
-  assert.match(run.writes[1].prompt, /请用你认为合适的写作 skill/);
+  assert.match(run.writes[1].prompt, /用写作 skill 写，写完用审稿 skill 审一遍/);
   assert.match(reviewPrompts[1], /先加载 wechat-editorial-review skill/);
   assert.doesNotMatch(reviewPrompts[1], /没有读文件、图片、联网/);
 });
@@ -2052,9 +2080,7 @@ test('links the Owner sends with 写这篇 become one draft without a topic roun
   assert.equal(await run.operations.writeChosenDrafts(), true);
   assert.equal(prompts.length, 1, 'three links are material for one article, not one article each');
   for (const slug of ['a', 'b', 'c']) assert.match(prompts[0], new RegExp('mp\\.weixin\\.qq\\.com/s/' + slug));
-  assert.match(prompts[0], /选题：AI 之后/);
-  assert.match(prompts[0], /角度：讲验证为什么是瓶颈/);
-  assert.match(prompts[0], /老板的原话：写这三个链接，重点讲验证/);
+  assert.match(prompts[0], /^标题：AI 之后\n写这三个链接，重点讲验证\n讲验证为什么是瓶颈\n/);
   assert.equal(run.operations.overview().drafts[0].directiveId, started.draftId);
   // A first draft is still reviewed before he sees it; that is the department's check, not a question to him.
   assert.deepEqual([run.operations.overview().jobs[0].stage, run.operations.overview().jobs[0].state], ['review', 'complete']);
@@ -3762,7 +3788,7 @@ test('image-rejected writing keeps output for checked recovery and never rewrite
       runWriter:async(agent,directory,prompt,_signal,_record,turn)=>{
       writes++;
       nativeReceipt(agent,turn,'permanent-image-writer');
-      assert.match(prompt,/写稿和改稿都不做排版、HTML 导出或手机预览/);
+      assert.match(prompt,/再排版/);
       await writeFile(join(directory,'final.md'),'# 已落盘\n\n这部分必须原样保留。');
       if(hasLayout)await writeFile(join(directory,'final.wx.html'),'<p>排版已就绪</p>');
       throw new DshImageInputRejected();
@@ -4724,7 +4750,6 @@ test('Markdown-only delivery opens without rendering, and preview/preparation le
   const { operations, kernel, choose, storage } = await setup(t, {
     runWriter: async (_agent, directory, prompt) => {
       writes++;
-      assert.match(prompt, /不做排版、HTML 导出或手机预览/);
       assert.doesNotMatch(prompt, /final\.wx\.html|inspect-wechat-layout\.js/);
       await writeFile(join(directory, 'final.md'), draftText);
       return '{"title":"样稿"}';
@@ -4796,4 +4821,14 @@ test('retrying a revision that changed nothing starts a new revision attempt ins
   assert.deepEqual([retried.state, retried.revision], ['pending', 2], 'a fresh revision attempt, not a replay of revision 1');
   await run.operations.writeChosenDrafts();
   assert.equal(writeCalls, 3, 'the writer really ran again');
+});
+
+test('a rewrite folder keeps the article name and numbers the attempt', () => {
+  const taken = new Set(['/p/drafts/2026-12-11-owner-ec2ddd61-retry-1']);
+  assert.equal(retryDirectory('/p/drafts/2026-12-11-owner-ec2ddd61', path => taken.has(path)), '/p/drafts/2026-12-11-owner-ec2ddd61-retry-2');
+  assert.equal(retryDirectory('/p/drafts/2026-12-11-owner-ec2ddd61-retry-2', () => false), '/p/drafts/2026-12-11-owner-ec2ddd61-retry-3',
+    'an earlier attempt removed while empty is never reused');
+  assert.equal(retryDirectory('/p/drafts/retry-6d32385c-4dac-459d-8da3-6eae9f9e8150', () => false), '/p/drafts/draft-retry-1');
+  assert.ok(isRetryDirectory('2026-12-11-owner-ec2ddd61-retry-3') && isRetryDirectory('retry-6d32385c-4dac'));
+  assert.ok(!isRetryDirectory('2026-12-11-owner-ec2ddd61'));
 });
