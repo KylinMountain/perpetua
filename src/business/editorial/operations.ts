@@ -16,7 +16,7 @@ import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from 'n
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { currentWechatLayout, prepareWechatLayout } from './wechat-layout.js';
-import { importWriterStaging, prepareWriterStaging, writerStagingNote } from './writer-staging.js';
+import { importWriterStaging, needsWriterStaging, prepareWriterStaging, writerStagingNote } from './writer-staging.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { id } from '../../core/domain.js';
@@ -3024,7 +3024,7 @@ export class Operations {
         });
         // He asked for this article himself: his own words about what he wants are part of the brief.
         if (!firstDraft && brief?.note && brief.note !== brief.angle) prompt += '\n老板的原话：' + brief.note;
-        if (writer.kind === 'dsh' && !this.config.runWriter) {
+        if (writer.kind === 'dsh' && !this.config.runWriter && needsWriterStaging(job.directory)) {
           prepareWriterStaging(job.directory);
           prompt += '\n\n' + writerStagingNote(job.directory);
         }
