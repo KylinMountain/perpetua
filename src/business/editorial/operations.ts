@@ -248,8 +248,11 @@ function reviewReport(saved: string) {
 
 /** A rewrite keeps the article's own folder name and numbers the attempt: 2026-12-11-owner-ec2ddd61-retry-1. */
 export function retryDirectory(current: string, exists: (path: string) => boolean = existsSync) {
-  const base = basename(current).replace(/-retry-\d+$/, '').replace(/^retry-[a-f0-9-]+$/, 'draft');
-  for (let attempt = 1; ; attempt++) {
+  const name = basename(current);
+  const base = name.replace(/-retry-\d+$/, '').replace(/^retry-[a-f0-9-]+$/, 'draft');
+  // Attempt numbers only go up: an earlier attempt's folder may have been removed while empty, and reusing its
+  // path would reuse its writer operation id.
+  for (let attempt = Number(/-retry-(\d+)$/.exec(name)?.[1] ?? 0) + 1; ; attempt++) {
     const candidate = join(dirname(current), base + '-retry-' + attempt);
     if (candidate !== current && !exists(candidate)) return candidate;
   }
@@ -285,6 +288,7 @@ export function briefPrompt(input: { words: string; urls: string[]; research?: s
     input.words,
     ...input.urls,
     ...(research.length ? ['实验室研究工单：' + research.join('、'), '报告是交接时冻结的，在 sources/lab-<工单号>.json。'] : []),
+    '成稿存为本篇目录里的 final.md。',
     `用${skills.writer ? ' ' + skills.writer + ' skill ' : '写作 skill '}写，写完用${skills.reviewer ? ' ' + skills.reviewer + ' skill ' : '审稿 skill '}审一遍，按审稿意见改好，再排版。`,
   ].join('\n');
 }
@@ -1564,10 +1568,10 @@ export class Operations {
       const provenance = initiator === 'department' ? '运营部确认上一轮结束后，已另起目录重写' : '已按老板要求另起目录重写';
       const directory = retryDirectory(currentDirectory);
       // An attempt that left nothing behind is not worth keeping as a folder of its own; anything in it stays.
-      const removed = removeIfEmpty(currentDirectory);
+      const empty = (() => { try { return readdirSync(currentDirectory).length === 0; } catch { return false; } })();
       const recorded = this.report(String(draft.project_id), { factKey: 'wechat-draft-retry-' + randomUUID(),
         causationId: directiveId, evidenceRefs: [directiveId], kind: 'result', urgency: 'digest',
-        summary: `${provenance}。上次状态：${draft.detail}；` + (removed ? '上次目录是空的，已删除' : `上次目录完整保留：${draft.directory}`) });
+        summary: `${provenance}。上次状态：${draft.detail}；` + (empty ? '上次目录是空的，已删除' : `上次目录完整保留：${draft.directory}`) });
       if (recorded.status !== 'recorded' && recorded.status !== 'duplicate') return false;
       this.db.prepare("UPDATE operations_drafts SET state='failed',directory=?,started_at=?,finished_at=NULL,detail='pending' WHERE owner_id=? AND directive_id=?")
         .run(directory,this.now(),this.ownerId,directiveId);
@@ -1575,6 +1579,7 @@ export class Operations {
         VALUES (?,?,'write','pending',NULL,?,0,NULL,?) ON CONFLICT(owner_id,draft_id) DO UPDATE SET
         state='pending',retry_at=NULL,reason=excluded.reason,title=NULL,updated_at=excluded.updated_at`)
         .run(this.ownerId,directiveId,reason,this.now());
+      if (empty) removeIfEmpty(currentDirectory);
       return true;
     });
   }
@@ -3191,7 +3196,7 @@ export class Operations {
         }
         const parsed = z.object({ title: z.string().trim().min(1).max(160) }).safeParse(text === undefined ? undefined : jsonObject(text));
         // The article's own heading names it when the writer gives no JSON title (first drafts are not asked for one).
-        const heading = /^#\s+(.+)$/m.exec(this.completedArticle(job.directory, true) ?? '')?.[1]?.trim().slice(0, 160);
+        const heading = /^#\s+(.+)$/m.exec((this.completedArticle(job.directory, true) ?? '').replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, ''))?.[1]?.trim().slice(0, 160);
         const title = parsed.success ? parsed.data.title : heading || topic.title;
         this.governance.departmentTransaction(() => {
           this.db.prepare("UPDATE operations_drafts SET state='written',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
@@ -3599,8 +3604,8 @@ export class Operations {
     const layout = manuscript ? await currentWechatLayout(job.directory, manuscript) : null;
     const textSignature = writerHandoff ? this.folderSignature(job.directory, false) : undefined;
     const fullSignature = writerHandoff && layout ? this.folderSignature(job.directory) : undefined;
-    const sourcesReady = !writerHandoff || ((frozen.topic.ownerBrief || frozen.sources.some(source => source.hasText))
-      && this.reviewResearchMatches(job.draft_id,frozen) && this.researchFilesMatch(job.draft_id,job.directory));
+    // Saved source text is for review and revision to look back at; pushing to the 草稿箱 does not wait for it.
+    const sourcesReady = !writerHandoff || (this.reviewResearchMatches(job.draft_id,frozen) && this.researchFilesMatch(job.draft_id,job.directory));
     // Say exactly what blocks the upload, so the Owner and the secretary act on the real cause.
     let uploadBlocker: string | undefined = !sourcesReady ? '来源快照和送审时不一致' : undefined;
     let uploadDigest = layout && sourcesReady ? await draftDigest(job.directory, frozen.title)

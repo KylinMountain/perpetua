@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 
@@ -24,8 +24,11 @@ const protectedFolders = ['Documents', 'Desktop', 'Downloads', join('Library', '
  * sets for the project is written directly. */
 export function needsWriterStaging(articleDirectory: string, home = homedir(), platform = process.platform) {
   if (platform !== 'darwin') return false;
+  // macOS volumes are case-insensitive by default, and a project path may reach a protected folder through a link.
+  const real = (path: string) => { try { return realpathSync(path); } catch { return path; } };
+  const article = real(articleDirectory).toLowerCase(), root = real(home).toLowerCase();
   return protectedFolders.some(folder => {
-    const path = relative(join(home, folder), articleDirectory);
+    const path = relative(join(root, folder.toLowerCase()), article);
     return path === '' || (!!path && !path.startsWith('..') && !path.startsWith(sep));
   });
 }

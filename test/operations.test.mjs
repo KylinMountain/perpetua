@@ -1056,7 +1056,7 @@ test('choosing a topic starts one draft and reports the result to the secretary'
 
 test('a first draft without a JSON reply takes its title from the article heading', async t => {
   const { operations, storage } = await setup(t, { runWriter: async (_writer, directory) => {
-    await writeFile(join(directory, 'final.md'), '# 工单回执不能靠猜\n\n正文。');
+    await writeFile(join(directory, 'final.md'), '> 引言\n\n```bash\n# install deps\n```\n\n# 工单回执不能靠猜\n\n正文。');
     return '写好了，审过一遍也排好了。';
   } });
   const started = operations.startDraftFromLinks({ projectId: 'wechat', note: '写写我们为什么不靠猜工单回执', urls: [] });
@@ -1065,6 +1065,20 @@ test('a first draft without a JSON reply takes its title from the article headin
   assert.equal(operations.overview().drafts[0].detail, '工单回执不能靠猜');
   assert.equal(storage.db.prepare("SELECT title FROM tickets WHERE record_id=?").get(started.draftId).title, '工单回执不能靠猜',
     'the ticket opened as 按你交代 takes the article title once it is written');
+});
+
+test('a link draft can be pushed without saved source text', async t => {
+  const { operations, kernel } = await setup(t, { runWriter: async (_writer, directory) => {
+    await writeFile(join(directory, 'final.md'), '# 链接稿\n\n正文。');
+    await writeFile(join(directory, 'final.wx.html'), '<p>正文。</p>');
+    await rm(join(directory, 'sources'), { recursive: true, force: true });
+    return '写好了。';
+  } });
+  const started = operations.startDraftFromLinks({ projectId: 'wechat', note: '写这条', urls: ['https://x.com/a/status/901'] });
+  assert.equal(started.status, 'accepted', started.reason);
+  assert.equal(await operations.writeChosenDrafts(), true);
+  const report = kernel.departmentReports('owner', 0).at(-1);
+  assert.deepEqual(report.decision.options.map(option => option.id), ['publish', 'review', 'hold'], report.summary);
 });
 
 test('a written draft asks the Owner before it is pushed to the draft box on the project publish host', async t => {
@@ -4812,7 +4826,8 @@ test('retrying a revision that changed nothing starts a new revision attempt ins
 test('a rewrite folder keeps the article name and numbers the attempt', () => {
   const taken = new Set(['/p/drafts/2026-12-11-owner-ec2ddd61-retry-1']);
   assert.equal(retryDirectory('/p/drafts/2026-12-11-owner-ec2ddd61', path => taken.has(path)), '/p/drafts/2026-12-11-owner-ec2ddd61-retry-2');
-  assert.equal(retryDirectory('/p/drafts/2026-12-11-owner-ec2ddd61-retry-2', () => false), '/p/drafts/2026-12-11-owner-ec2ddd61-retry-1');
+  assert.equal(retryDirectory('/p/drafts/2026-12-11-owner-ec2ddd61-retry-2', () => false), '/p/drafts/2026-12-11-owner-ec2ddd61-retry-3',
+    'an earlier attempt removed while empty is never reused');
   assert.equal(retryDirectory('/p/drafts/retry-6d32385c-4dac-459d-8da3-6eae9f9e8150', () => false), '/p/drafts/draft-retry-1');
   assert.ok(isRetryDirectory('2026-12-11-owner-ec2ddd61-retry-3') && isRetryDirectory('retry-6d32385c-4dac'));
   assert.ok(!isRetryDirectory('2026-12-11-owner-ec2ddd61'));
