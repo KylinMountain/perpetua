@@ -246,6 +246,33 @@ function reviewReport(saved: string) {
   return saved;
 }
 
+const defaultBriefAngles = new Set(['按他给的链接写成一篇公众号文章，围绕他提到的重点', '把实验室做过的这项研究写成一篇公众号文章']);
+const defaultBriefTitle = /^(按你发的这条链接写一篇|按你发来的 \d+ 条链接写一篇|按实验室研究 .+ 写一篇)$/;
+
+/** What he asked for, in his own words: his note, plus a title or angle he gave that the note does not already say.
+ * The defaults filled in for a bare link are not his words and are left out. */
+export function ownerWords(brief: { title: string; angle: string; note?: string }) {
+  const note = brief.note?.trim() ?? '';
+  const own = (text: string) => text && !note.includes(text);
+  return [
+    own(brief.title) && !defaultBriefTitle.test(brief.title) ? '标题：' + brief.title : '',
+    note,
+    own(brief.angle) && !defaultBriefAngles.has(brief.angle) ? brief.angle : '',
+  ].filter(Boolean).join('\n') || '写一篇公众号';
+}
+
+/** A first draft carries only his request and the links. The skills decide how to write, review, revise and lay it
+ * out, all in this one session; there is no separate review turn. */
+export function briefPrompt(input: { words: string; urls: string[]; research?: string[] }, skills: { writer?: string; reviewer?: string } = {}) {
+  const research = input.research ?? [];
+  return [
+    input.words,
+    ...input.urls,
+    ...(research.length ? ['实验室研究工单：' + research.join('、'), '报告是交接时冻结的，在 sources/lab-<工单号>.json。'] : []),
+    `用${skills.writer ? ' ' + skills.writer + ' skill ' : '写作 skill '}写，写完用${skills.reviewer ? ' ' + skills.reviewer + ' skill ' : '审稿 skill '}审一遍，按审稿意见改好，再排版。`,
+  ].join('\n');
+}
+
 export function writerPrompt(topic: { title: string; angle: string; urls: string[]; research?: string[] }, skill?: string, revision?: { ownerNote?: string | null; report?: string; current?: string }, engineering = false) {
   const research = topic.research ?? [];
   const original = !topic.urls.length && !research.length && !engineering;
@@ -2987,11 +3014,16 @@ export class Operations {
         const revision = job.revision ? { ownerNote: job.owner_note,
           report: previous ? reviewReport(String(previous.result_json)) : undefined,
           ...(currentArticle && Buffer.byteLength(currentArticle) <= 64 * 1024 ? { current: currentArticle.trimEnd() } : {}) } : undefined;
-        let prompt = writerPrompt(topic, skill, revision, Boolean(editorial)) + '\n\n适用的编辑说明：' + JSON.stringify({
+        const firstDraft = !revision && !editorial;
+        let prompt = firstDraft
+          ? briefPrompt({ words: brief ? ownerWords(brief) : '写一篇公众号：' + topic.title + '\n' + topic.angle,
+            urls: topic.urls, research: brief?.research }, { writer: skill, reviewer: this.config.skillFor?.('operations.reviewer') })
+          : writerPrompt(topic, skill, revision, Boolean(editorial));
+        if (!firstDraft || editor.instructions?.trim() || editor.memories?.length) prompt += '\n\n适用的编辑说明：' + JSON.stringify({
           name: editor.name, instructions: editor.instructions, memories: editor.memories,
         });
         // He asked for this article himself: his own words about what he wants are part of the brief.
-        if (brief?.note && brief.note !== brief.angle) prompt += '\n老板的原话：' + brief.note;
+        if (!firstDraft && brief?.note && brief.note !== brief.angle) prompt += '\n老板的原话：' + brief.note;
         if (writer.kind === 'dsh' && !this.config.runWriter) {
           prepareWriterStaging(job.directory);
           prompt += '\n\n' + writerStagingNote(job.directory);
@@ -3140,7 +3172,9 @@ export class Operations {
           return this.block(job, '改稿 agent 结束了，但稿件和素材都没有变化，没有改成新版。', 'revision_unchanged');
         }
         const parsed = z.object({ title: z.string().trim().min(1).max(160) }).safeParse(text === undefined ? undefined : jsonObject(text));
-        const title = parsed.success ? parsed.data.title : topic.title;
+        // The article's own heading names it when the writer gives no JSON title (first drafts are not asked for one).
+        const heading = /^#\s+(.+)$/m.exec(this.completedArticle(job.directory, true) ?? '')?.[1]?.trim().slice(0, 160);
+        const title = parsed.success ? parsed.data.title : heading || topic.title;
         this.governance.departmentTransaction(() => {
           this.db.prepare("UPDATE operations_drafts SET state='written',detail=?,finished_at=? WHERE owner_id=? AND directive_id=?")
             .run(title, this.now(), this.ownerId, job!.draft_id);
