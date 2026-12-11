@@ -1,6 +1,6 @@
 # ADR 008: WeChat layout is an on-demand export
 
-**Status:** Accepted
+**Status:** Accepted. First drafts are superseded by [ADR 009](009-one-session-first-draft.md): the writer session lays out its own first draft.
 
 Preparing HTML, drawing optional illustrations and checking the mobile layout were delaying an otherwise readable draft. The DSH receipt must confirm delivery of Markdown, not that a visual export exists.
 
