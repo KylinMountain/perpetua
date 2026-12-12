@@ -1,4 +1,4 @@
-import { channelDraftBin, channelDraftPackage, checkChannelDraftAuth, draftChannel, syncChannelDraft, withChannelDraftFiles, type DraftChannel } from './channel-drafts.js';
+import { channelDraftBin, channelDraftPackage, checkChannelDraftAuth, draftChannel, markdownTitle, syncChannelDraft, withChannelDraftFiles, type DraftChannel } from './channel-drafts.js';
 import { acceptedEngineeringSource, currentEngineeringMaterial, boundEngineeringWorkspace, markReplacedEngineeringSources,
   dueEngineeringEditorialHandoffs, deferEngineeringEditorialHandoff, clearEngineeringEditorialHandoffWait,
   waitingEngineeringEditorialHandoffs } from '../../core/engineering-editorial-handoff.js';
@@ -1758,11 +1758,12 @@ export class Operations {
       throw new Error('稿件尚未交付，或已经停止。');
     const article = this.completedArticle(job.directory,true);
     if (!article) throw new Error('找不到有效的 final.md。');
-    const title = (/^#[ 	]+(.+)$/m.exec(article)?.[1] ?? job.title ?? '').trim();
+    const title = (markdownTitle(article) || job.title || '').trim();
     return { job, package:channelDraftPackage(job.directory,article,title,platform) };
   }
 
-  private channelDraftBusy = false;
+  // One Wechatsync run at a time per daemon; the article page shows which channel is still running.
+  private channelDraftSyncing: { draftId: string; platform: DraftChannel } | undefined;
 
   channelDraftPreview(draftId: string, rawPlatform: unknown) {
     if (!channelDraftBin()) throw new Error('本机尚未配置 Wechatsync。');
@@ -1783,9 +1784,11 @@ export class Operations {
     if (previous) return previous;
     const unresolved = () => this.db.prepare(`SELECT 1 FROM operations_channel_drafts
       WHERE owner_id=? AND draft_id=? AND platform=? AND state='pending_receipt'`).get(this.ownerId,draftId,platform);
+    const syncing = this.channelDraftSyncing;
+    if (syncing?.draftId === draftId && syncing.platform === platform) throw new Error('这一版正在存到草稿，等这次同步结束再看结果。');
+    if (syncing) throw new Error('本机正在同步另一份草稿，请稍后再试。');
     if (unresolved()) throw new Error('上次结果待核对，未重复建稿。请先到目标平台检查。');
-    if (this.channelDraftBusy) throw new Error('本机正在同步另一份草稿，请稍后再试。');
-    this.channelDraftBusy = true;
+    this.channelDraftSyncing = { draftId, platform };
     try {
       await checkChannelDraftAuth(bin,platform);
       return await withChannelDraftFiles(input.package, async file => {
@@ -1800,7 +1803,7 @@ export class Operations {
             .run(this.ownerId,draftId,platform,attemptId,digest,revision,this.now());
         });
         try {
-          const result = await syncChannelDraft(bin,file,input.package.title,platform);
+          const result = await syncChannelDraft(bin,file,input.package.title,platform,input.package.ignoredRefs);
           this.db.prepare(`UPDATE operations_channel_drafts SET state='saved',post_id=?,url=?,image_warning=?,updated_at=?
             WHERE owner_id=? AND draft_id=? AND attempt_id=? AND state='pending_receipt'`)
             .run(result.postId,result.url,Number(result.imageWarning),this.now(),this.ownerId,draftId,attemptId);
@@ -1809,13 +1812,13 @@ export class Operations {
           throw new Error('未收到可核实的草稿回执。请到目标平台核对；系统不会自动再建一份。');
         }
       });
-    } finally { this.channelDraftBusy = false; }
+    } finally { this.channelDraftSyncing = undefined; }
   }
 
   reconcileChannelDraft(draftId: string, raw: unknown) {
     const { attemptId, outcome } = z.strictObject({ attemptId:z.string().uuid(),
       outcome:z.enum(['owner_verified','not_saved']), checkedRemoteAndStopped:z.literal(true) }).parse(raw);
-    if (this.channelDraftBusy) throw new Error('本机同步还没停止，不能登记结果。');
+    if (this.channelDraftSyncing) throw new Error('本机同步还没停止，不能登记结果。');
     const result = this.db.prepare(`UPDATE operations_channel_drafts SET state=?,updated_at=?
       WHERE owner_id=? AND draft_id=? AND attempt_id=? AND state='pending_receipt'`)
       .run(outcome,this.now(),this.ownerId,draftId,attemptId);
@@ -2277,7 +2280,8 @@ export class Operations {
     const channelDrafts = this.db.prepare(`SELECT platform,revision,state,attempt_id AS attemptId,post_id AS postId,url,image_warning AS imageWarning,updated_at AS updatedAt
       FROM operations_channel_drafts WHERE owner_id=? AND draft_id=? ORDER BY updated_at DESC,rowid DESC`)
       .all(this.ownerId,draftId);
-    return { draft, source, channelDrafts, channelDraftsConfigured:Boolean(channelDraftBin()), ...(stoppedWriteUpdatedAt === undefined ? {} : { stoppedWriteUpdatedAt }),
+    const channelDraftSyncing = this.channelDraftSyncing?.draftId === draftId ? this.channelDraftSyncing.platform : null;
+    return { draft, source, channelDrafts, channelDraftsConfigured:Boolean(channelDraftBin()), channelDraftSyncing, ...(stoppedWriteUpdatedAt === undefined ? {} : { stoppedWriteUpdatedAt }),
       ...(attempt ? { attempt } : {}), job: job ? { ...job, ...(executionStatus ? { executionStatus, reason:retiredEditorialPilot } : {}), ticketKey: draft.ticketKey } : null,
       publication: publication ? this.draftPublicationView(draftId, publication) : null,
       ...(unknownUpload ? { pendingUploadCheck: { reportId:unknownUpload.reportId,host:unknownUpload.host,

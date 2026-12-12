@@ -2027,25 +2027,41 @@ async function retryArticleWriting(draftId, expectedStoppedWriteUpdatedAt) {
 }
 
 const channelDraftLabels = { juejin:'掘金', zhihu:'知乎', xiaohongshu:'小红书长文' };
+// draftId → platform this page has asked to save and is still waiting on.
+const channelDraftsSaving = new Map();
+let channelDraftRecheck;
 function renderChannelDrafts(draftId, lifecycle, ready) {
   const box = byId('article-channel-drafts');
   box.hidden = !lifecycle?.channelDraftsConfigured && !lifecycle?.channelDrafts?.length;
   box.replaceChildren();
   if (box.hidden) return;
+  // A save can take minutes. While one runs, say so and offer nothing that would only be refused.
+  const saving = channelDraftsSaving.get(draftId) ?? lifecycle.channelDraftSyncing ?? null;
+  // A save started before this page was opened: look again until the daemon reports it finished.
+  if (saving && !channelDraftsSaving.has(draftId) && !channelDraftRecheck) {
+    channelDraftRecheck = setTimeout(() => {
+      channelDraftRecheck = undefined;
+      if (selectRoute().draftId === draftId) { articleLifecycleRevision++; render(); }
+    }, 5000);
+  }
   for (const [platform,label] of Object.entries(channelDraftLabels)) {
     const rows = (lifecycle.channelDrafts ?? []).filter(row => row.platform === platform);
     const pending = rows.find(row => row.state === 'pending_receipt');
     const last = pending ?? rows[0];
-    if (ready && lifecycle.channelDraftsConfigured && !pending) {
+    if (saving === platform) { box.append(node('span','正在存到' + label + '草稿…','small muted')); continue; }
+    if (ready && lifecycle.channelDraftsConfigured && !pending && !saving) {
       box.append(actionButton('存到' + label + '草稿', async () => {
         const session = generation;
         const path = '/v1/operations/drafts/' + encodeURIComponent(draftId) + '/channel-drafts';
         const preview = await request(path + '?platform=' + encodeURIComponent(platform));
         if (session !== generation || selectRoute().draftId !== draftId) return;
         approve('把第 ' + (preview.revision + 1) + ' 版《' + preview.title + '》存到' + label + '草稿？不会公开发布。', async () => {
+          channelDraftsSaving.set(draftId, platform);
+          if (selectRoute().draftId === draftId) render();
           try {
             await post(path,{ platform, digest:preview.digest, revision:preview.revision });
           } finally {
+            channelDraftsSaving.delete(draftId);
             if (session === generation && selectRoute().draftId === draftId) { articleLifecycleRevision++; render(); }
           }
         });
@@ -2057,7 +2073,7 @@ function renderChannelDrafts(draftId, lifecycle, ready) {
       const receipt = node(last.url ? 'a' : 'span',message,'small muted');
       if (last.url) { receipt.href = last.url; receipt.target = '_blank'; receipt.rel = 'noopener noreferrer'; }
       box.append(receipt);
-      if (pending) {
+      if (pending && !saving) {
         const reconcile = (outcome, caption) => button(caption, () => approve(
           '确认 Wechatsync 这笔同步已结束，并到' + label + '草稿箱查过这一版？只登记核对结果，不会发起同步。', async () => {
             const session = generation;

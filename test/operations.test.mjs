@@ -4855,6 +4855,7 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
     if(platform==='zhihu') { console.log('transport disconnected'); process.exit(1); }
     if(platform==='xiaohongshu' && [...a[a.indexOf('-t')+1]].length>20) process.exit(5);
     const postUrl=platform==='juejin'?'https://juejin.cn/editor/drafts/123':'https://creator.xiaohongshu.com/publish/publish?draftId=456';
+    if (source.includes('<img src="logo.svg">')) console.log('  \x1b[33m⚠ 跳过: logo.svg (文件不存在或格式不支持)\x1b[39m');
     console.log(platform==='xiaohongshu'?'  ✗ 失败: shots/photo.png - fixture CDN failure':'  ✓ 上传: shots/photo.png');
     console.log(JSON.stringify({success:true,results:[{platform,success:true,draftOnly:true,postUrl}]},null,2));
   `,{mode:0o700});
@@ -4863,7 +4864,7 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
   assert.equal(await operations.writeChosenDrafts(),true);
   const draftId=started.draftId, {directory}=operations.overview().drafts[0];
   const final=join(directory,'final.md');
-  const article='# 这是一篇足够长的稿件标题，用来测试小红书长文标题显示和确认\n\n![示意](shots/photo.png)\n';
+  const article='# 这是一篇足够长的稿件标题，用来测试小红书长文标题显示和确认\n\n![示意](shots/photo.png)\n\n```html\n<img src="logo.svg">\n```\n';
   await mkdir(join(directory,'shots'),{recursive:true});
   await writeFile(join(directory,'shots/photo.png'),'fixture-image');
   await writeFile(final,article);
@@ -4883,7 +4884,7 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
   };
   const save=({platform,digest,revision})=>call(route,{platform,digest,revision});
   assert.equal((await call(route+'?platform=juejin',null,false)).status,401);
-  assert.equal((await call(route+'?platform=weixin')).status,409);
+  assert.equal((await call(route+'?platform=weixin')).status,400);
   const originalWechat=(await (await call('/lifecycle')).json()).publication;
   const stale=await preview('juejin');
   await writeFile(join(directory,'shots/photo.png'),'changed-image');
@@ -4902,10 +4903,11 @@ test('channel draft HTTP action is owner-approved, version-bound, isolated from 
     juejin:'saved',zhihu:'pending_receipt',xiaohongshu:'saved'
   });
   assert.equal(view.channelDrafts.find(x=>x.platform==='xiaohongshu').imageWarning,1);
-  assert.equal(view.channelDrafts.find(x=>x.platform==='juejin').imageWarning,0);
+  assert.equal(view.channelDrafts.find(x=>x.platform==='juejin').imageWarning,0,'a skipped code example is not a missing picture');
+  assert.equal(view.channelDraftSyncing,null);
   const unknown = view.channelDrafts.find(x=>x.platform==='zhihu');
   const reconcile=body=>call(route+'/reconcile',body);
-  assert.equal((await reconcile({ attemptId:unknown.attemptId,outcome:'not_saved',checkedRemoteAndStopped:false })).status,409);
+  assert.equal((await reconcile({ attemptId:unknown.attemptId,outcome:'not_saved',checkedRemoteAndStopped:false })).status,400);
   assert.equal((await reconcile({ attemptId:unknown.attemptId,outcome:'not_saved',checkedRemoteAndStopped:true })).status,200);
   assert.equal((await reconcile({ attemptId:unknown.attemptId,outcome:'not_saved',checkedRemoteAndStopped:true })).status,409);
   assert.equal((await save(zh)).status,409,'a fresh approval may try again after a no-effect check');
