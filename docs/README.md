@@ -3,6 +3,8 @@
 
 实现与目标的差异、有限持续推进和恢复契约见 [25：持续责任闭环的当前实现](25-responsibility-loops.md)。该文记录实际行为及验证边界，不将目标规范视为已交付能力。
 
+[讨论室使用说明与截图](24-secretary-departments.md#8-讨论室) · [PP-00129 接手指南（Claude Code / Dot / Codex）](reviews/PP-00129-handoff.md)
+
 ## 阅读顺序
 - [愿景](00-vision.md) / [产品需求](01-requirements.md)
 - [架构](03-architecture.md) / [领域模型与权威状态](04-domain-model.md)
