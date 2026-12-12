@@ -3312,6 +3312,8 @@ function openDesign(project,previous,key='idea',invite) {
     const size=Math.min(5,Math.max(2,invite.people.length||3));
     const defaults=subjectInfo(subject.value).seats;
     meetingSeats=Array.from({length:size},(_,i)=>({id:invite.people[i]?.id,focus:defaults[i]||['risk','operations'][i-3]}));
+    // Named people keep their seats; with no unmatched names the rest come from the default team.
+    if(!invite.unknown?.length && !invite.ambiguities?.length)castSeats();
     selectedSeat=Math.max(0,meetingSeats.findIndex(m=>!m.id));
     paintSeats();
     const issue=(invite.people.length>5?'最多五人，以下仅列出前五位。':'')+

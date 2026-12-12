@@ -626,6 +626,12 @@ test('secretary invitation seats named people and replays the five-person discus
     assert.equal(await page.locator('#design-confirm').isDisabled(),true);
     await page.keyboard.press('Escape');
     assert.match(await text.inputValue(),/陌生人/);
+    await text.fill('开个研讨会，聊聊首页改版');
+    await text.press('Enter');
+    await page.locator('#design-dialog').waitFor();
+    assert.equal(await page.locator('#design-confirm').isDisabled(),false,'no names needed: the default team is seated');
+    assert.equal(await page.locator('#design-count').textContent(),'3 / 3');
+    await page.keyboard.press('Escape');
     const request='开个研讨会，邀请方宁、林晓、陈墨、阿禾、小乔出席，林晓主持，聊聊产品试用后为什么用户很少回来。';
     await text.fill(request);
     await page.locator('#rt-invite-preview').waitFor();
