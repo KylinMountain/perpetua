@@ -38,19 +38,19 @@ test('fresh owners receive seven durable identities and three teams, without a l
   const state = await fixture(t);
   const team = state.team();
   const first = team.initializeDefaults();
-  assert.equal(first.employees.length,7);
+  assert.equal(first.employees.length,8);
   assert.deepEqual(first.teams.map(value => value.id),['engineering','lab','operations']);
   assert.equal(first.teams.find(value => value.id === 'lab').memberIds.length,1);
   assert.equal(person(team,'researcher').name,'阿禾');
   state.project('product');
-  assert.equal(team.overview().employees.length,7);
+  assert.equal(team.overview().employees.length,8);
   assert.equal(state.storage.db.prepare('SELECT employee_id FROM responsibilities WHERE project_id=?').get('product').employee_id,
     person(team,'secretary').id);
   const repeated = (await state.reopen()).initializeDefaults();
   assert.deepEqual(repeated.employees,first.employees);
   assert.deepEqual(repeated.teams,first.teams);
   const other = new EmployeeTeam(state.storage.db,'another',() => state.at);
-  assert.equal(other.initializeDefaults().employees.length,7);
+  assert.equal(other.initializeDefaults().employees.length,8);
   assert.equal(other.employee(first.employees[0].id),undefined);
 });
 
@@ -62,7 +62,7 @@ test('initialization preserves historical identity, explicit role claims, names,
   let team = state.team();
   const editor = team.save({ name:'阿禾',department:'operations',role:'editor',instructions:'保留原有风格',runtime:'claude' });
   const initialized = team.initializeDefaults();
-  assert.equal(initialized.employees.length,8,'the unnamed-role historical owner is kept in addition to seven explicit roles');
+  assert.equal(initialized.employees.length,9,'the unnamed-role historical owner is kept in addition to eight explicit roles');
   assert.equal(team.employee('legacy').role,null);
   assert.deepEqual(team.employee('legacy').roles,[]);
   assert.equal(person(team,'editor').id,editor,'reuse only an explicitly assigned role');
@@ -142,7 +142,7 @@ test('retirement first stops new work and retains live responsibilities until th
   assert.equal(retired.status,'updated');
   assert.equal(team.resolveRecipient({ teamId:'lab' }).reason,'employee_retired');
   team.initializeDefaults();
-  assert.equal(team.overview().employees.length,7,'a retired default is not resurrected or silently replaced');
+  assert.equal(team.overview().employees.length,8,'a retired default is not resurrected or silently replaced');
   assert.equal(team.setStatus({ employeeId:researcher.id,status:'active',expectedVersion:retired.employee.version }).reason,'employee_retired');
 });
 

@@ -41,10 +41,11 @@ export const planKinds = {
   ops:{name:'运营计划',hint:'目标人群、渠道节奏、成本、衡量指标'},
   outline:{name:'内容大纲',hint:'读者、核心观点、章节结构、素材与待核实点'},
   upkeep:{name:'维护方案',hint:'症状与根因假设、处理顺序、监控、回退'},
+  roadmap:{name:'阶段计划',hint:'目标、押注与放弃、各项目优先级、里程碑、复盘时间'},
 } as const;
 export type PlanKind=keyof typeof planKinds;
 export const planKindSchema=z.enum(Object.keys(planKinds) as [PlanKind,...PlanKind[]]);
-export const defaultPlanKind:Record<Subject,PlanKind>={idea:'creative',content:'outline',growth:'ops',upkeep:'upkeep',product:'product'};
+export const defaultPlanKind:Record<Subject,PlanKind>={idea:'creative',content:'outline',growth:'ops',upkeep:'upkeep',product:'product',strategy:'roadmap'};
 
 // A shared-record entry. Notes are the owner's words; everything else is an accepted model reply.
 export type WorkshopEntry =

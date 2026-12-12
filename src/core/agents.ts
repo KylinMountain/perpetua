@@ -37,7 +37,7 @@ export const agentRoles = {
 export type AgentRole = keyof typeof agentRoles;
 // The step whose tool a person follows until their own profile names one.
 export const employeeAgentStep: Record<string,AgentRole> = {
-  secretary:'secretary', engineer:'engineering', qa:'engineering', editor:'operations.writer',
+  secretary:'secretary', product:'secretary', engineer:'engineering', qa:'engineering', editor:'operations.writer',
   reviewer:'operations.reviewer', channel_operator:'operations.topics', researcher:'lab',
 };
 

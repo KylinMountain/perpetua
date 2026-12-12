@@ -498,6 +498,11 @@ test('open discussion UI supports five perspectives, standalone notes and option
   try{
     await page.goto(base+'/#/discussions');await page.locator('#token').fill(token);await click('连接');
     await page.getByText('想聊点什么？').waitFor();await shot('home');
+    await page.getByRole('button',{name:/战略规划/}).click();
+    assert.equal(await page.locator('#design-count').textContent(),'5 / 5','the strategy committee is seated out of the box');
+    assert.match(await page.locator('#design-seats .rt-person').first().textContent(),/程远/);
+    await shot('strategy-invite');
+    await page.keyboard.press('Escape');
     await page.getByRole('button',{name:/打磨想法/}).click();
     await page.locator('#design-request').fill(thoughtInput(f).request);
     await click('增加一人');await click('增加一人');

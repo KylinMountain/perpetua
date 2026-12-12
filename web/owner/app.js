@@ -9,7 +9,7 @@ const departments = { secretary: '秘书', engineering: '研发部', operations:
 // The 工单 board's cards and filters; render() reads it on every page, for the sidebar count.
 const boardState = { at: 0, cards: null, loading: false, project: '', department: '' };
 let ticketHistoryState;
-const memberRoles = { secretary: ['秘书', 'secretary'], engineer: ['研发工程师', 'engineering'], qa: ['QA', 'engineering'],
+const memberRoles = { secretary: ['秘书', 'secretary'], product: ['产品负责人', 'secretary'], engineer: ['研发工程师', 'engineering'], qa: ['QA', 'engineering'],
   editor: ['内容编辑', 'operations'], reviewer: ['内容审稿人', 'operations'], channel_operator: ['渠道运营', 'operations'], researcher: ['研究／探索员', 'lab'] };
 const memberStatuses = { active: '在岗', suspended: '已停用', retired: '已离职' };
 const directives = { choose: '选择方案', continue: '继续推进', pause: '暂停', stop: '不再推进', handover: '转交部门' };
@@ -1500,7 +1500,7 @@ function teamMember(id) { return id ? (snapshot.team?.employees ?? []).find(pers
 function ownerTitle() { return snapshot.ownerTitle?.title || '老板'; }
 function secretaryName() {
   const people = snapshot.team?.employees ?? [];
-  return (people.find(person => person.id === snapshot.team?.secretaryId) ?? people.find(person => person.department === 'secretary'))?.name || '秘书';
+  return (people.find(person => person.id === snapshot.team?.secretaryId) ?? people.find(person => person.role === 'secretary'))?.name || '秘书';
 }
 // A choice names the report it answers; the report says which project it belongs to.
 function actionProject(action) {
@@ -2380,6 +2380,7 @@ byId('secretary-check-status').onclick = () => refresh();
 const subjectInfo = key => snapshot.inbox?.designRoster?.subjects?.[key] || {name:'比较方案',question:'有哪些明确选项和取舍？',seats:['product','experience','architecture']};
 const subjectKeys = () => [...Object.keys(snapshot.inbox?.designRoster?.subjects ?? {}),'compare'];
 const topicIcons = {
+  strategy:'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18ZM15.5 8.5l-2 5-5 2 2-5Z',
   idea:'M9 18h6M10 21h4M9 15c0-3-4-3-4-7a7 7 0 0 1 14 0c0 4-4 4-4 7Z',
   content:'M4 20h4L20 8l-4-4L4 16ZM13 7l4 4M4 5h6M4 9h3',
   growth:'M3 18l6-7 4 4 8-10M14 5h7v7M3 21h18',
@@ -3759,7 +3760,7 @@ const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 // A project keeps working in its own session, whatever tool that session belongs to. The engineering
 // setting only names the tool for a new session, when there is nothing recent to continue.
 // A person runs on their own tool, or follows their department step until one is set.
-const memberSteps = { secretary:'secretary', engineer:'engineering', qa:'engineering', editor:'operations.writer',
+const memberSteps = { secretary:'secretary', product:'secretary', engineer:'engineering', qa:'engineering', editor:'operations.writer',
   reviewer:'operations.reviewer', channel_operator:'operations.topics', researcher:'lab' };
 function personAgent(person, explain) {
   if (person.runtime) return agents[person.runtime];

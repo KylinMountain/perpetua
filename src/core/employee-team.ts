@@ -12,7 +12,7 @@ export const inactiveEngineeringOffer = `j.state='offered' AND (r.report_id IS N
   OR EXISTS (SELECT 1 FROM project_directives x WHERE x.owner_id=j.owner_id AND x.source_report_id=j.report_id
     AND json_extract(x.payload,'$.optionId')!='continue'))`;
 
-export const employeeRoles = ['secretary','engineer','qa','editor','reviewer','channel_operator','researcher'] as const;
+export const employeeRoles = ['secretary','product','engineer','qa','editor','reviewer','channel_operator','researcher'] as const;
 export type EmployeeRole = typeof employeeRoles[number];
 export const employeeDepartments = ['secretary','engineering','operations','lab'] as const;
 export type EmployeeDepartment = typeof employeeDepartments[number];
@@ -23,6 +23,8 @@ export type EmployeeStatus = typeof employeeStatuses[number];
 // title is the earlier role-title name; untouched profiles that still carry it are renamed once.
 export const defaultEmployeeProfiles: ReadonlyArray<{ role:EmployeeRole; department:EmployeeDepartment; name:string; title?:string; instructions:string }> = [
   { role:'secretary',department:'secretary',name:'秘书',instructions:'按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。' },
+  // Sits with the secretary because priorities span every department. Ranks and recommends only.
+  { role:'product',department:'secretary',name:'程远',instructions:'跨研发、运营和实验室排定项目优先级，说清为谁做、值不值得、先做什么和不做什么，把老板的想法整理成能执行的需求；只提建议和排序，不派工、不批准，方向与取舍交老板决定。' },
   { role:'engineer',department:'engineering',name:'陈墨',title:'研发工程师',instructions:'复现问题、实现修复并自测；做完说清改了什么、怎么看效果、还有什么没做完。' },
   { role:'qa',department:'engineering',name:'小乔',title:'QA',instructions:'在独立上下文核查冻结版本和验收标准，记录通过、失败与未覆盖项；不得修改受检产物或代替作者自验收。' },
   { role:'editor',department:'operations',name:'林晓',title:'内容编辑',instructions:'按写作 skill 把选题写成有版本的稿件：读原帖、评论区和老板给的材料，写读者读得下去的文章；不做事实核实，正文不写核实过程。' },
@@ -41,7 +43,7 @@ const defaultTeams = [
 const profile = z.strictObject({
   id: id.optional(), name: z.string().trim().min(1).max(64).regex(/^[^\p{Cc}]*$/u, 'single_line'), department: z.enum(employeeDepartments),
   instructions: z.string().trim().max(2000), runtime: z.enum(agentKinds).nullable(),
-  role: z.enum(employeeRoles).nullable().optional(), roles: z.array(z.enum(employeeRoles)).max(7).optional(),
+  role: z.enum(employeeRoles).nullable().optional(), roles: z.array(z.enum(employeeRoles)).max(8).optional(),
   expectedVersion: z.number().int().positive().optional(),
 });
 type TeamJob = { id: string; projectId: string; employeeId: string; goal: string; ticketKey: string | null; state: string;

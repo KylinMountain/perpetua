@@ -2,7 +2,7 @@ import {z} from 'zod';
 
 export const subjects = {
   idea: {name:'打磨想法', question:'这个想法对谁有价值？最值得保留的是什么？',
-    seats:['product','experience','evidence'], cast:['researcher','channel_operator','engineer'], instruction:'拆出真实需求、假设和不同方向。用一个具体使用场景说明这件事是否值得继续。'},
+    seats:['product','experience','evidence'], cast:['product','channel_operator','researcher'], instruction:'拆出真实需求、假设和不同方向。用一个具体使用场景说明这件事是否值得继续。'},
   content: {name:'内容创作', question:'写给谁看？有什么素材、想传达什么？',
     seats:['editorial','reader','evidence'], cast:['editor','reviewer','researcher'], instruction:'从读者、选题切口、论据和叙事入手，给出有区别的角度和可展开的提纲。不要代写全文或发布。'},
   growth: {name:'运营增长', question:'现在卡在哪里？希望哪类用户有什么变化？',
@@ -10,7 +10,10 @@ export const subjects = {
   upkeep: {name:'项目维护', question:'哪些问题总是反复出现？有哪些限制？',
     seats:['delivery','reliability','risk'], cast:['engineer','qa','researcher'], instruction:'区分症状和可能根因，比较维护负担、影响面和核实顺序，不声称已检查代码或线上状态。'},
   product: {name:'产品设计', question:'用户想完成什么？现在的体验哪里不顺？',
-    seats:['product','experience','architecture'], cast:['engineer','channel_operator','qa'], instruction:'沿一条用户路径找出摩擦点、边缘场景和简化空间，保留有分歧的判断。'},
+    seats:['product','experience','architecture'], cast:['product','channel_operator','engineer'], instruction:'沿一条用户路径找出摩擦点、边缘场景和简化空间，保留有分歧的判断。'},
+  strategy: {name:'战略规划', question:'接下来最该押注什么？要放弃什么？',
+    seats:['product','architecture','growth','evidence','risk'], cast:['product','engineer','channel_operator','researcher','qa'],
+    instruction:'像战略委员会一样讨论：在研发、运营和实验室的现有项目与新想法之间比较投入和回报，明确押注、暂停和放弃的理由。风险与验证视角负责唱反调，找出失败方式和止损条件。只给选项和建议，由老板决定。'},
 };
 export type Subject=keyof typeof subjects;
 export const subjectSchema=z.enum(Object.keys(subjects) as [Subject,...Subject[]]);
