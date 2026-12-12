@@ -107,15 +107,18 @@ Owner 用 `RecordExperienceCandidate` 从已验收的同项目成果记录经验
 SQLite WAL 单写者，迁移、备份与失败停止。权威表按 04 聚合建立；另有 inbox,outbox,wakeups,command_receipts,audit_events,action_intents,usage_ledger,resource_grants,schema_migrations,publication_receipts,measurement_specs,control_incarnations,node_enrollment_tokens,node_event_receipts,service_observations,report_revisions。避免重复权威字段；投影可重建。项目/owner 复合 FK；idempotency、source/eventId、dispatch task/attempt、event identity tuple、approval consumption、publication intent、measurement subject/window/metricVersion、usage provider/account/receipt、artifact scope/digest 唯一；active responsibility accountable owner、active cycle generation 唯一。指标 key 必含 subjectRef、窗口、维度、源 revision；读取最新有效版本不累加更正。账本整数非负上限，退款/更正独立类型。秘密仅 secretRef。
 完整机器可读 JSON Schema、SQL migrations、状态转换 guard 与 contract fixtures 是 M0/对应专业阶段交付，不声称此文已是可运行 schema。
 
-## 方案协商
+## 讨论室
 
-工作台使用现有 Owner 控制令牌。项目、员工身份、权限、修订与来源由服务端核对。入口只接收以下严格字段，客户端不能构造作者、评审结果、接纳回执或派工参数。
+使用本机 Owner 控制令牌。用户指定想邀请的人，服务端按当前 Owner 核验在岗状态、员工版本、执行工具、互斥身份及项目权限。客户端不能指定回复、执行身份、费用或接纳结果。
 
-| 请求 | 约束 |
+| 入口 | 请求与行为 |
 | --- | --- |
-| POST /v1/designs | project、source、request，选填 reviewers、calls、hours。同一 Owner、项目和来源只创建一次，载荷不同返回冲突。 |
-| GET /v1/inbox | designs 汇总进度。只有 decision 存在时计入待决定。 |
-| GET /v1/designs?project=… | 本项目各版材料、记录、当前阶段、用量和交接结果，首轮未收齐时不返回首席意见。 |
-| POST /v1/designs/actions | room、version、kind。decide 另需 revision、issue、selection，authorize 另需 revision，replace 另需 request 与新 source。withdraw、resume、cancel 不接受多余字段。 |
+| GET /v1/inbox | designRoster 包含可选员工、执行器、主题和视角。designs 返回讨论摘要及工单链接，只有 decision 进入决定队列。 |
+| POST /v1/designs | source、request、project（可空）、panel。subject 为 idea、content、growth、upkeep 或 product 时走开放讨论。省略 subject 走比较模式。可给 calls 和 hours。按 Owner、项目或独立范围、来源去重，载荷冲突拒绝。 |
+| GET /v1/designs?room=… | 返回一间讨论室的轮次、纪要、人员、阶段、观点和关联工单。用 project=… 可按项目查询。 |
+| POST /v1/designs/actions | room、version、kind。followup 提交 message，replace 提交新 source、request 和 panel。比较模式 decide 还要 revision、issue 和 selection。resume、cancel 不接受额外字段。历史研发授权走原 authorize 和 withdraw，不能用于新成员列表。 |
+| POST /v1/designs/tickets | room、version、revision、kind（lab、engineering 或 operations）、project、projectVersion、title、brief、criteria、confirmed=true。仅 lab 另需 units（1–20）。确认后返回 ticket。 |
 
-执行尝试和费用预留同事务登记。接纳结果时核验原生会话唯一性、当前项目责任、人员版本和执行状态。原始答复、执行结算与业务接纳同事务提交。未知调用不自动重投。授权与交接意图共同入账，在研发工单事务内复核两席回执、版本、授权与材料摘要，失败回滚。参见 [ADR 011](adr/011-design-decisions.md)。
+panel 每项包含 id、version、kind 和 focus，均取自名册。第一位主持，其余独立发言。开放模式 2–5 人，比较模式 3 人。旧版 reviewers 与 panel 互斥。任务标题最多 160 字，说明最多 1700 字，交付要求最多 1000 字。调研需求和想法同时提交，失败一起回滚。研发在异步准备后再核验一次。每个来源轮次、每种类型只转出一单。重放完全相同的确认返回原工单号，不重复调用部门。
+
+design_work 的 project 可空，独立话题有独立的唯一索引。discussion_rounds 保存每轮问题和版本，design_turns 用执行尝试绑定回复。discussion_handoffs 保存转单载荷和目标单号。新工作台按用户确认创建业务记录，不修改历史轮次。进程退出、模型回复、业务接纳分别判断。旧有比较流程的研发授权和交接记录继续保留。
