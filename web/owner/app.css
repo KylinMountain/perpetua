@@ -856,3 +856,41 @@ select option { background:var(--surface-2); color:var(--ink) }
   .sample-room .topbar { padding:8px 14px; min-height:46px }
   .sample-room .topbar #page-subtitle { display:inline; font-size:11px }
 }
+
+#design-project-new { margin-bottom:16px }
+#design-dialog { width:min(560px,calc(100vw - 24px)); padding:22px }
+#design-dialog p { margin:0 }
+#design-error { color:var(--red) }
+#design-form select { width:100% }
+#design-progress summary { cursor:pointer; font-weight:600 }
+.design-link { display:grid; gap:3px; padding:10px 0; text-decoration:none; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
+.design-link small { color:var(--muted) }
+.proposal-track .actions { margin-top:14px }
+.proposal-track .design-body { margin:10px 0; white-space:pre-wrap; color:var(--ink) }
+.proposal-history details { padding:9px 0; border-bottom:1px solid var(--line) }
+#design-new { white-space:nowrap; color:var(--accent); flex:none }
+@media(max-width:740px) {
+  .composer-bar:has(#design-new:not([hidden])) .composer-hint { visibility:hidden; font-size:0 }
+  #design-form textarea { font-size:16px }
+  #design-dialog button, .proposal-track .actions button { min-height:44px }
+}
+
+.design-diff { padding:10px 12px; margin:10px 0; background:var(--surface-2); border-left:2px solid var(--muted) }
+.design-diff + .design-diff { border-color:var(--accent) }
+.design-diff + .design-diff strong { color:var(--accent) }
+.design-project-status { display:inline-block; margin:6px 0; text-decoration:none; font-size:13px }
+#design-people summary { cursor:pointer }
+#design-people label { margin:10px 0 }
+.proposal-heading small { text-wrap:balance }
+@media(max-width:740px) {
+  #workspace:not(.sample-room) .sidebar { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:2px; padding:6px 8px }
+  #workspace:not(.sample-room) .sidebar p, #workspace:not(.sample-room) .sidebar .brand { display:none }
+  #workspace:not(.sample-room) .sidebar a { padding:6px 2px; margin:0; justify-content:center; min-height:44px; gap:4px; font-size:13px; border:0; border-radius:8px }
+  #workspace:not(.sample-room) .sidebar .nav-icon { display:none }
+  #workspace:not(.sample-room) .sidebar a span { margin:0; padding:1px 4px }
+  #project .article-main, #project .article-side { padding:16px 12px }
+  #project .article-top .article-meta { overflow-wrap:anywhere; font-size:12px }
+  .proposal-track .actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .proposal-track .actions > :first-child { grid-column:1/-1 }
+  .proposal-track .actions:empty { display:none }
+}

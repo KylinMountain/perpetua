@@ -17,6 +17,14 @@ const reportKinds = { accepted: '员工已接单', review: '待你评审', decis
 const agents = { codex: 'Codex', claude: 'Claude Code', dsh: 'DSH' };
 const actions = { PauseProject: '暂停项目', ResumeProject: '恢复项目', SetBudget: '设置项目预算', UpdatePriority: '调整项目优先级' };
 const reasons = {
+  design_changed:'方案或项目状态已变化，请刷新后核对。',
+  design_project_unavailable:'项目未启用或负责人不可用，请核对项目状态。',
+  design_missing_engineer:'缺少可用的研发工程师，请在团队设置中指定。',
+  design_missing_editor:'缺少可用的内容编辑，请在团队设置中指定。',
+  design_missing_qa:'缺少独立 QA，请在团队设置中指定。',
+  design_missing_researcher:'缺少独立研究员，请在团队设置中指定。',
+  design_agent_unavailable:'参与者的执行工具不可用，请检查工具配置。',
+  design_source_conflict:'此请求已经登记，不能覆盖原问题。',
   draft_write_retry_state_changed: '稿单状态或材料已变化；没有提交重试。请核对当前状态。',
   idea_not_closable: '这项研究还在执行，或已经收尾。打开最新状态再看。',
   draft_not_confirmable_for_publication: '目前无法确认这篇稿件已发表。请检查是否已进草稿箱，以及是否还有改稿或上传正在处理。',
@@ -2348,13 +2356,189 @@ function pollSecretary(delay = 2000) {
 }
 byId('secretary-check-status').onclick = () => refresh();
 
+const designSteps = {
+  draft:'负责人拟定方案', repair:'负责人修复阻塞', first:'独立初审', second:'独立初审', rebut:'核对分歧', fact:'核验事实',
+  resolve:'整理取舍', decide:'待你决定', revise:'负责人修订', checkA:'独立复核', checkB:'独立复核',
+  ready:'复核通过', authorized:'等待交接', sent:'已交接', cancelled:'已结束', unresolved:'证据不足',
+};
+const designProblems = {
+  changed:'项目权限、责任人或参与者已变化。请按当前范围重新发起。',
+  invalid:'回复格式或材料不符合要求。可重新请求本次评审。',
+  unknown:'执行结果尚未确认。为防止重复扣费，已停止自动重试。',
+  failed:'这一步没有完成。请检查执行工具或交接条件。',
+  session:'评审会话重复或缺少凭据，未采纳。',
+  expired:'已到截止时间，未自动通过。', budget:'已用完本轮调用次数，尚未完成。',
+  quota:'执行额度不足，恢复后可以继续。',
+};
+const designCards = () => [...(snapshot.inbox?.decisionPreview ?? []),
+  ...(snapshot.inbox?.designs ?? []).flatMap(row => row.decision ? [row.decision] : [])];
+let replacingDesign;
+function openDesign(project, previous) {
+  const form = byId('design-form');
+  replacingDesign = previous;
+  const menu = byId('design-project');
+  menu.replaceChildren(new Option('选择一个进行中的项目', ''));
+  for (const item of projects().filter(p => p.state === 'active' && p.departmentStatus?.stoppedAt == null)) {
+    menu.add(new Option(item.title, item.id));
+  }
+  menu.value = project || '';
+  menu.disabled = Boolean(previous);
+  byId('design-people').hidden = Boolean(previous);
+  byId('design-people').open = false;
+  menu.onchange = () => {
+    const peer = projectDepartment(menu.value)==='lab' ? 'engineer' : 'researcher';
+    for(const [field,role] of [['design-qa','qa'],['design-peer',peer]]) {
+      const options=availablePeople(role).map(person=>new Option(person.name,person.id));
+      byId(field).replaceChildren(new Option('按团队设置选择',''),...options);
+    }
+  };
+  menu.onchange();
+  const draft = byId(project ? 'project-say' : 'secretary-text').value;
+  byId('design-request').value = previous?.request ?? draft;
+  byId('design-note').textContent = previous ? '原协商将结束，旧决定和授权不会沿用。' : '只使用你填写的文字，不读取项目文件。实施和发布需要另外授权。';
+  byId('design-error').textContent = menu.options.length <= 1 ? '请先启用一个项目。' : '';
+  form.querySelector('button[type=submit]').disabled = menu.options.length <= 1 || Boolean(previous && !menu.value);
+  byId('design-dialog').showModal();
+}
+byId('design-new').onclick = () => openDesign();
+byId('design-project-new').onclick = () => openDesign(selectRoute().projectId);
+byId('design-close').onclick = () => byId('design-dialog').close();
+byId('design-form').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget, session = generation, submit = form.querySelector('button[type=submit]');
+  if (submit.disabled) return;
+  const project = byId('design-project').value, request = byId('design-request').value.trim();
+  if (!project || request.length < 5) { byId('design-error').textContent = '请选择项目，并写下具体问题。'; return; }
+  const previous = replacingDesign;
+  const reviewers = [byId('design-qa').value || null,byId('design-peer').value || null];
+  const source = stableRequestId(form,{project,request,reviewers,previous:previous?.room});
+  submit.disabled = true;
+  try {
+    if (previous) await post('/v1/designs/actions',{kind:'replace',room:previous.room,version:previous.version,source,request});
+    else await post('/v1/designs',{project,source,request,reviewers});
+    if (session !== generation) return;
+    byId('design-dialog').close();
+    const origin = byId(selectRoute().page==='secretary' ? 'secretary-text' : 'project-say');
+    if (!previous && origin.value.trim()===request) { origin.value=''; origin.dispatchEvent(new Event('input')); }
+    delete form.dataset.requestPayload;
+    await refreshTask;
+    if (session !== generation) return;
+    await refresh();
+    if (session === generation) location.hash = '#/project/' + encodeURIComponent(project);
+  } catch (error) {
+    if (session === generation) byId('design-error').textContent = error.message;
+  } finally { submit.disabled = false; }
+};
+
+function designStatus(row) {
+  if (row.error) return '已暂停';
+  return row.rejection && row.stage === 'revise' ? '复核退回' : designSteps[row.stage];
+}
+function designSummary() {
+  const rooms = snapshot.inbox?.designs;
+  byId('design-new').hidden = !rooms;
+  const panel = byId('design-progress');
+  panel.hidden = !rooms?.length;
+  if (!rooms) { panel.replaceChildren(); return; }
+  const sorted = [...rooms].sort((a,b)=>Number(Boolean(b.decision))-Number(Boolean(a.decision)) || b.updated-a.updated);
+  const details = node('details');
+  details.open = Boolean(panel.querySelector('details[open]'));
+  details.append(node('summary','方案进展 · ' + rooms.length));
+  for (const row of sorted) {
+    const link = node('a',undefined,'design-link');
+    link.href = '#/project/' + encodeURIComponent(row.project);
+    link.append(node('strong',row.question),node('small',projectName(row.project)+' · '+row.lead+' · '+designStatus(row)));
+    details.append(link);
+  }
+  panel.replaceChildren(details);
+}
+
+function workCard(row) {
+  const card = node('article',undefined,'card proposal-track');
+  const heading = node('div',undefined,'proposal-heading');
+  const status = node('span',designStatus(row),'proposal-phase');
+  status.dataset.phase = row.stage;
+  const version = row.materials.length ? '第 '+row.materials.length+' 版 · ' : '';
+  heading.append(node('small',version + row.lead+' 负责 · '+row.members.slice(1).join('、')+' 评审'),status);
+  card.append(heading,node('h3',row.question));
+  if (row.previousRequest) card.append(node('p','原问题 · '+row.previousRequest,'muted'));
+  if (row.chosen) card.append(node('p','你的选择 · '+row.chosen,'proposal-selection'));
+  const finished = ['sent','cancelled'].includes(row.stage);
+  const action = (kind,extra={}) => post('/v1/designs/actions',{kind,room:row.room,version:row.version,...extra});
+  const controls = node('div',undefined,'actions');
+  if (row.ticket) {
+    const link = node('a','查看工单 '+row.ticket);
+    link.href='#/tickets/'+encodeURIComponent(row.ticket);
+    card.append(link);
+  } else if (row.error) {
+    card.append(node('p',designProblems[row.error],'proposal-rejection'));
+    if (!row.active && !row.granted && ['budget','quota','invalid','expired','failed'].includes(row.error))
+      controls.append(button('继续协商',()=>approve('继续当前方案，期限延长到 24 小时后。'+(row.remaining ? '剩余 '+row.remaining+' 次调用。':'追加 8 次调用。'),()=>action('resume'))));
+  } else if (row.decision) {
+    controls.append(button('比较方案并选择',()=>{
+      byId('decision-list').replaceChildren(decisionCard(row.decision));
+      byId('decision-title').textContent='待你决定';
+      byId('decision-result').textContent='';
+      decisionCenter.showModal();
+    },''));
+  } else if (row.stage==='ready') {
+    card.append(node('p',row.canDispatch?'两人已独立复核，尚未派工。':'复核完成。此部门的执行授权仍按原流程办理。','proposal-next'));
+    if (row.canDispatch) controls.append(button('审核并授权实施',()=>approve('授权「'+projectName(row.project)+'」由'+row.lead+'执行第 '+row.materials.length+' 版？确认后将创建研发工单并启动执行。',
+      ()=>action('authorize',{revision:row.revision}),row.request+'\n\n'+row.materials.at(-1)+'\n\n验收要求 · '+row.acceptance),''));
+  } else if(row.stage==='unresolved') card.append(node('p',row.reason || '尚有未解决的事实问题，请补充依据后重新评审。','proposal-rejection'));
+  else if (!finished) card.append(node('p',row.rejection || '团队处理中，无需你转述材料。','proposal-next'));
+  if(row.granted && !finished) controls.append(button('撤回实施授权',()=>approve('撤回尚未交接的授权？',()=>action('withdraw'))));
+  if (!finished) {
+    card.append(node('p','剩余 '+row.remaining+' 次调用 · '+date(row.due)+' 到期','muted'));
+    if (!row.active) controls.append(button('修改问题',()=>openDesign(row.project,row)));
+    controls.append(button('结束协商',()=>approve('结束本次协商？已发生的调用会保留，后续回复不会再推进方案。',()=>action('cancel'))));
+  }
+  card.append(controls);
+  const detail=node('details',undefined,'proposal-history');
+  detail.dataset.key=row.room;
+  detail.append(node('summary','查看方案与评审记录'),node('p','原始问题 · '+row.request));
+  if(row.acceptance) detail.append(node('p','验收要求 · '+row.acceptance));
+  if(row.materials.length>1) {
+    const delta=node('details');
+    delta.dataset.key=row.room+'-changes';
+    delta.append(node('summary','对比最近两版'));
+    const [before,after]=row.materials.slice(-2).map(body=>body.split(/(?<=[。！？])|\n/).map(s=>s.trim()).filter(Boolean));
+    for(const [title,lines,other] of [['上一版',before,after],['这一版',after,before]]) {
+      const change=node('section',undefined,'design-diff');
+      change.append(node('strong',title),node('p',lines.filter(line=>!other.includes(line)).join(' ') || '没有变化'));
+      delta.append(change);
+    }
+    detail.append(delta);
+  }
+  row.materials.forEach((body,index)=>{
+    const entry=node('details');
+    entry.dataset.key=row.room+'-'+index;
+    entry.open=index===row.materials.length-1;
+    entry.append(node('summary','第 '+(index+1)+' 版'),node('p',body,'design-body'));
+    detail.append(entry);
+  });
+  const usage = (row.usage ?? []).reduce((sum,u)=>sum+Number(u.input_tokens||0)+Number(u.output_tokens||0),0);
+  detail.append(node('p','已调用 '+row.calls+' 次 · '+(usage ? '已记录 '+usage.toLocaleString()+' 个输入及输出 token' : '暂无用量回执'),'muted'));
+  const list=node('ol');
+  for(const event of [...(row.history ?? [])].reverse()) {
+    const item=node('li');
+    item.dataset.kind=event.kind;
+    item.append(node('small','第 '+event.version+' 版','proposal-version'),
+      node('strong',event.actor+' · '+historyNames[event.kind]),node('p',event.detail));
+    list.append(item);
+  }
+  detail.append(list);
+  card.append(detail);
+  return card;
+}
+
 const decisionCenter = byId('decision-center');
 let decisionSignature;
 function waitingCount() {
   const inbox = snapshot.inbox;
   return (snapshot.secretary?.pendingCount ?? 0) + (inbox ? inbox.pendingDecisions.length + inbox.pendingSupportReviews.length
     + inbox.pendingOwnerMessages.filter(message => message.proposal).length
-    + (inbox.decisionPreview ?? []).filter(card => card.selected == null).length : 0);
+    + designCards().filter(card => card.selected == null).length : 0);
 }
 
 function decisionCard(item) {
@@ -2412,14 +2596,15 @@ function decisionCard(item) {
     for (const control of form.elements) control.disabled = true;
     status.textContent = '正在保存…';
     try {
-      await post('/v1/secretary/decision-preview', {key:item.key, revision:item.revision, issue:item.issue, selection});
+      if (item.workVersion) await post('/v1/designs/actions',{kind:'decide',room:item.key,version:item.workVersion,revision:item.revision,issue:item.issue,selection});
+      else await post('/v1/secretary/decision-preview', {key:item.key, revision:item.revision, issue:item.issue, selection});
       if (session !== generation) return;
       if (selectRoute().page === 'project') decisionCenter.close();
       status.textContent = '已记录，正在更新进展…';
       byId('decision-result').textContent = '已选「' + terms.options[selection] + '」，等待' + lead + '修订。';
     } catch (error) {
       if (session !== generation) return;
-      if (error.code === 'decision_changed') {
+      if (error.code === 'decision_changed' || error.code === 'design_changed') {
         byId('decision-result').textContent = '方案已更新，原选择未提交。请核对最新内容。';
       } else {
         status.textContent = '未能确认保存结果，请重试。';
@@ -2435,7 +2620,7 @@ function decisionCard(item) {
 }
 
 function renderDecisions() {
-  const cards = snapshot.inbox?.decisionPreview ?? [];
+  const cards = designCards();
   const targets = () => [...byId('secretary-feed').querySelectorAll('.decision, .topic-report.open')];
   const titles = targets().map(target => {
     const title = target.querySelector('h3,strong')?.textContent || '待确认事项';
@@ -2500,6 +2685,7 @@ function renderSecretary(active) {
     timeline.push([item.createdAt ?? 0, publicationCard(item, 'reply card decision')]);
   }
   fill('secretary-feed', timeline.sort((a, b) => a[0] - b[0]).map(([, item]) => item), '暂无简报或待决定事项。');
+  designSummary();
   const preview = Boolean(inbox?.decisionPreview);
   byId('secretary-form').hidden = preview;
   byId('secretary-text').placeholder = '告诉' + secretaryName() + '你想完成什么，或粘贴截图';
@@ -2516,6 +2702,7 @@ function renderSecretary(active) {
         ['记想法','帮我记一个想法：'], ['比较方案','帮我比较两个方案，先说各自的代价，暂不实施。']]) {
         intro.append(button(title, () => {
           const input = byId('secretary-text');
+          if (title==='比较方案' && inbox?.designs) { openDesign(); return; }
           if (!input.value.trim()) input.value = draft;
           input.focus();
           fitComposer();
@@ -2762,6 +2949,12 @@ function renderDevelopment(engineering, active) {
     const main = node('div'), title = node('h3');
     title.append(projectPageLink(project), node('span', tierLabels[tier], 'tier ' + tier));
     main.append(title);
+    const design = snapshot.inbox?.designs?.find(item=>item.project===project.id && !['sent','cancelled'].includes(item.stage));
+    if (design) {
+      const link = node('a', '方案 · '+designStatus(design)+' · '+headline(design.question,40), 'design-project-status');
+      link.href = '#/project/' + encodeURIComponent(project.id);
+      main.append(link);
+    }
     const summary = projectSummary(open.length ? null : delivery, brief, found);
     if (summary) main.append(node('p', summary, 'project-summary'));
     // What stops it, in words, right where the Owner sees that it stopped.
@@ -3268,8 +3461,8 @@ const phaseNames = {
   revising:'等待修订', verification:'独立复核中', ready:'复核通过',
 };
 const historyNames = {
-  freeze:'冻结方案', review:'独立意见', rebut:'补充证据', closeDiscussion:'核对分歧',
-  decide:'决定', revise:'提交修订', verify:'复核通过', reject:'退回修订', authorizeImplementation:'实施授权',
+  freeze:'冻结方案', repair:'修复阻塞', review:'独立意见', rebut:'补充证据', closeDiscussion:'核对分歧',
+  decide:'决定', revise:'提交修订', verify:'复核通过', reject:'退回修订', withdraw:'撤回授权', authorizeImplementation:'实施授权',
 };
 
 function timelineCard(item, simulation) {
@@ -3341,8 +3534,10 @@ let timelineRequest;
 function renderTimelines(projectId) {
   const panel = byId('project-deliberations');
   const inbox = snapshot.inbox;
-  const enabled = Boolean(projectId && inbox?.decisionPreview);
-  byId('project').classList.toggle('preview-project',enabled);
+  const live = Boolean(projectId && inbox?.designs);
+  byId('design-project-new').hidden = !live || projects().find(p=>p.id===projectId)?.state!=='active';
+  const enabled = Boolean(projectId && (inbox?.decisionPreview || live));
+  byId('project').classList.toggle('preview-project',enabled && !live);
   if (!enabled || timelineRequest?.projectId !== projectId) {
     panel.hidden = true;
     panel.replaceChildren();
@@ -3351,12 +3546,13 @@ function renderTimelines(projectId) {
   if (!enabled || timelineRequest?.inbox === inbox) return;
   const pending = timelineRequest = {projectId,inbox};
   const active = () => timelineRequest === pending && selectRoute().projectId === projectId && snapshot.inbox === inbox;
-  request('/v1/secretary/decision-preview?project=' + encodeURIComponent(projectId)).then(result => {
+  request((live ? '/v1/designs?project=' : '/v1/secretary/decision-preview?project=') + encodeURIComponent(projectId)).then(result => {
     if (!active()) return;
-    const expanded = new Set([...panel.querySelectorAll('details[open]')].map(detail => detail.dataset.key));
-    const items = result.timelines.map(item => timelineCard(item,result.simulation));
+    const expanded = new Map([...panel.querySelectorAll('details')].map(detail => [detail.dataset.key,detail.open]));
+    const priority = row => row.decision ? 0 : ['cancelled','sent'].includes(row.stage) ? 2 : 1;
+    const items = live ? result.rooms.sort((a,b)=>priority(a)-priority(b) || b.updated-a.updated).map(workCard) : result.timelines.map(item => timelineCard(item,result.simulation));
     panel.replaceChildren(...items);
-    for (const detail of panel.querySelectorAll('details')) detail.open = expanded.has(detail.dataset.key);
+    for (const detail of panel.querySelectorAll('details')) if (expanded.has(detail.dataset.key)) detail.open = expanded.get(detail.dataset.key);
     panel.hidden = !items.length;
   }).catch(error => {
     if (!active()) return;
@@ -4979,6 +5175,11 @@ byId('disconnect').onclick = () => {
   byId('preview-project-link').textContent = '';
   byId('workspace').classList.remove('sample-room');
   byId('project-deliberations').replaceChildren();
+  byId('design-progress').replaceChildren();
+  byId('design-form').reset();
+  for (const field of ['design-project','design-qa','design-peer']) byId(field).replaceChildren();
+  delete byId('design-form').dataset.requestPayload;
+  replacingDesign = undefined;
   byId('decision-list').replaceChildren();
   byId('decision-result').textContent = '';
   token = ''; proposal = undefined; refreshTask = undefined; snapshot = {}; reachKey = undefined; failed = false;

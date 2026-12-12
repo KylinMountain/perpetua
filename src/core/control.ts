@@ -126,12 +126,15 @@ export function controlServer(governance: Governance, config: {
   skills?: string;
   now?: () => number;
   simulateReview?: (key:string, sequence:number) => Promise<boolean>;
+  designWork?: import('./design-work.js').DesignWork;
   decisionPreview?: import('./design-deliberation.js').OwnerDecisionPreview;
   runtimeHealth?: () => RuntimeHealth;
   workStatus?: (key: string) => ReturnType<typeof import('./ticket-board.js').ticketStatus>;
   executionCapacity?: () => ReturnType<typeof executionCapacity>;
 }) {
   const ownerPreview = config.decisionPreview;
+  const designs = config.designWork;
+  if (designs && (designs.owner !== config.ownerId || ownerPreview)) throw new Error('Invalid design work scope');
   if (ownerPreview && ownerPreview.owner !== config.ownerId) throw new Error('Decision preview owner mismatch');
   const agents = () => {
     if (!config.agents) throw new RequestError(404, 'agents_unavailable');
@@ -438,6 +441,12 @@ export function controlServer(governance: Governance, config: {
         return agents().assign(await body(request))
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
       }
+      if (designs && url.pathname === '/v1/designs') {
+        if (request.method === 'GET') return json(response,200,{rooms:designs.list(id.parse(url.searchParams.get('project')))});
+        if (request.method === 'POST') return json(response,200,designs.create(await body(request)));
+      }
+      if (designs && request.method === 'POST' && url.pathname === '/v1/designs/actions')
+        return json(response,200,designs.act(await body(request)));
       if (ownerPreview && request.method === 'GET' && url.pathname === '/v1/secretary/decision-preview') {
         const project = url.searchParams.get('project') ?? '';
         const timelines = ownerPreview.timelines(project);
@@ -829,7 +838,7 @@ export function controlServer(governance: Governance, config: {
             return json(response, 200, { ideas: governance.ideas(config.ownerId) });
           case '/v1/inbox':
             return json(response, 200, { ...governance.inbox(config.ownerId),
-              ...(ownerPreview ? { decisionPreview: ownerPreview.cards() } : {}) });
+              ...(designs ? { designs:designs.list() } : {}), ...(ownerPreview ? { decisionPreview: ownerPreview.cards() } : {}) });
           case '/v1/schema/owner-command':
             return json(response, 200, ownerCommandJsonSchema());
           case '/v1/schema/owner-message':

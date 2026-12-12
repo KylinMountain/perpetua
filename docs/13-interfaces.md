@@ -106,3 +106,16 @@ Owner 用 `RecordExperienceCandidate` 从已验收的同项目成果记录经验
 ## 存储
 SQLite WAL 单写者，迁移、备份与失败停止。权威表按 04 聚合建立；另有 inbox,outbox,wakeups,command_receipts,audit_events,action_intents,usage_ledger,resource_grants,schema_migrations,publication_receipts,measurement_specs,control_incarnations,node_enrollment_tokens,node_event_receipts,service_observations,report_revisions。避免重复权威字段；投影可重建。项目/owner 复合 FK；idempotency、source/eventId、dispatch task/attempt、event identity tuple、approval consumption、publication intent、measurement subject/window/metricVersion、usage provider/account/receipt、artifact scope/digest 唯一；active responsibility accountable owner、active cycle generation 唯一。指标 key 必含 subjectRef、窗口、维度、源 revision；读取最新有效版本不累加更正。账本整数非负上限，退款/更正独立类型。秘密仅 secretRef。
 完整机器可读 JSON Schema、SQL migrations、状态转换 guard 与 contract fixtures 是 M0/对应专业阶段交付，不声称此文已是可运行 schema。
+
+## 方案协商
+
+工作台使用现有 Owner 控制令牌。项目、员工身份、权限、修订与来源由服务端核对。入口只接收以下严格字段，客户端不能构造作者、评审结果、接纳回执或派工参数。
+
+| 请求 | 约束 |
+| --- | --- |
+| POST /v1/designs | project、source、request，选填 reviewers、calls、hours。同一 Owner、项目和来源只创建一次，载荷不同返回冲突。 |
+| GET /v1/inbox | designs 汇总进度。只有 decision 存在时计入待决定。 |
+| GET /v1/designs?project=… | 本项目各版材料、记录、当前阶段、用量和交接结果，首轮未收齐时不返回首席意见。 |
+| POST /v1/designs/actions | room、version、kind。decide 另需 revision、issue、selection，authorize 另需 revision，replace 另需 request 与新 source。withdraw、resume、cancel 不接受多余字段。 |
+
+执行尝试和费用预留同事务登记。接纳结果时核验原生会话唯一性、当前项目责任、人员版本和执行状态。原始答复、执行结算与业务接纳同事务提交。未知调用不自动重投。授权与交接意图共同入账，在研发工单事务内复核两席回执、版本、授权与材料摘要，失败回滚。参见 [ADR 011](adr/011-design-decisions.md)。

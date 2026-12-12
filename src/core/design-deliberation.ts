@@ -1,3 +1,4 @@
+import { designEvents } from './design-work-schema.js';
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { beginExecution, recordExecution } from './execution-protocol.js';
@@ -7,7 +8,7 @@ import { z } from 'zod';
 // owner/project scope and use the existing task/attempt and mandate mechanisms.
 const label = z.string().trim().min(1).max(250);
 const sha = z.string().regex(/^[0-9a-f]{64}$/);
-const terms = z.object({
+export const designTerms = z.object({
   kind: z.enum(['fact', 'tradeoff']),
   question: label,
   scope: label,
@@ -15,31 +16,33 @@ const terms = z.object({
   evidence: label,
   options: z.tuple([label, label]).refine(([a, b]) => a !== b),
 }).strict();
-const proposal = z.object({ artifact: sha, terms }).strict();
+const proposal = z.object({ artifact: sha, terms:designTerms }).strict();
 const choice = z.union([z.literal(0), z.literal(1)]);
-const escalation = z.strictObject({
+export const designEscalation = z.strictObject({
   recommended: choice, reason: label, consequence: label,
   due: z.number().int().positive().max(8640000000000000).optional(),
 });
-const initialReview = z.strictObject({kind:z.literal('review'), revision:sha, choice, evidence:label});
+const initialReview = z.strictObject({kind:z.literal('review'), revision:sha, choice, evidence:label, blocker:z.string().max(250).optional()});
 const verification = z.strictObject({kind:z.literal('verify'), revision:sha, accepted:z.boolean(), evidence:label});
 const seatReceipt = z.strictObject({session:sha, result:z.union([initialReview,verification])});
 type SeatInput = {kind:'review'|'verify'; session:string; reviewer:string; revision:string; proposal:Proposal; expected?:Choice};
 const command = z.union([
   z.object({kind:z.literal('freeze'), proposal, lead:label, reviewers:z.tuple([label,label])}).strict(),
   initialReview,
+  z.object({kind:z.literal('repair'),revision:sha,proposal}).strict(),
   z.object({kind:z.literal('rebut'), revision:sha, evidence:label}).strict(),
-  z.object({kind:z.literal('closeDiscussion'), revision:sha, evidence:label, verifiedChoice:choice.optional(), escalation:escalation.optional()}).strict(),
+  z.object({kind:z.literal('closeDiscussion'), revision:sha, evidence:label, verifiedChoice:choice.optional(), escalation:designEscalation.optional()}).strict(),
   z.object({kind:z.literal('decide'), revision:sha, issue:sha, choice}).strict(),
   z.object({kind:z.literal('revise'), revision:sha, proposal, appliedChoice:choice.optional()}).strict(),
   verification,
+  z.object({kind:z.literal('withdraw'),revision:sha}).strict(),
   z.object({kind:z.literal('authorizeImplementation'), revision:sha}).strict(),
 ]);
 type Command = z.infer<typeof command>;
 type Proposal = z.infer<typeof proposal>;
 type Choice = z.infer<typeof choice>;
 
-type Review = { reviewer:string; revision:string; choice:Choice; evidence:string };
+type Review = { reviewer:string; revision:string; choice:Choice; evidence:string; blocker?:string };
 type Contribution = { reviewer:string; revision:string; evidence:string };
 type Decision = { issue:string; revision:string; choice:Choice; authority:string };
 type Room = {
@@ -52,7 +55,7 @@ type Room = {
   reviews:Review[];
   rebuttals:Contribution[];
   discussionEvidence?:string;
-  escalation?:z.infer<typeof escalation>;
+  escalation?:z.infer<typeof designEscalation>;
   teamChoice?:Choice;
   decision?:Decision;
   verifications:Contribution[];
@@ -87,7 +90,7 @@ function transition(owner:string, previous:Room|undefined, actor:string, c:Comma
     case 'review':
       requireCondition(next.phase==='independentReview' && isReviewer,'Only independent reviewers may submit an initial review');
       requireCondition(!next.reviews.some(r=>r.reviewer===actor),'Initial review already recorded');
-      next.reviews=[...next.reviews,{reviewer:actor,revision:c.revision,choice:c.choice,evidence:c.evidence}];
+      next.reviews=[...next.reviews,{reviewer:actor,revision:c.revision,choice:c.choice,evidence:c.evidence,blocker:c.blocker}];
       if (next.reviews.length===next.reviewers.length) {
         const first=next.reviews[0].choice;
         if (next.reviews.every(r=>r.choice===first)) {
@@ -96,6 +99,13 @@ function transition(owner:string, previous:Room|undefined, actor:string, c:Comma
         } else next.phase='discussion';
       }
       break;
+    case 'repair': {
+      requireCondition(actor===next.lead && next.phase==='discussion' && next.reviews.some(r=>r.blocker),
+        'Only the lead can repair blocked alternatives');
+      const corrected=freeze(c.proposal,next.revision);
+      requireCondition(corrected.proposal.artifact!==next.proposal.artifact,'Repair requires new material');
+      return {lead:next.lead,reviewers:next.reviewers,...corrected,phase:'independentReview',reviews:[],rebuttals:[],verifications:[]};
+    }
     case 'rebut':
       requireCondition(next.phase==='discussion' && isReviewer,'Only the reviewers may rebut a disputed finding');
       requireCondition(!next.rebuttals.some(r=>r.reviewer===actor),'One rebuttal per reviewer');
@@ -113,6 +123,7 @@ function transition(owner:string, previous:Room|undefined, actor:string, c:Comma
         next.phase='revising';
       } else {
         requireCondition(actor===next.lead && next.proposal.terms.kind==='tradeoff','Only unresolved trade-offs may go to the owner');
+        requireCondition(!next.reviews.some(r=>r.blocker),'Hard blockers cannot be decided by the owner');
         next.escalation=c.escalation;
         next.phase='awaitingOwner';
       }
@@ -147,6 +158,10 @@ function transition(owner:string, previous:Room|undefined, actor:string, c:Comma
         delete next.lastRejection;
       }
       break;
+    case 'withdraw':
+      requireCondition(actor===owner && next.authorization,'No implementation grant');
+      delete next.authorization;
+      break;
     case 'authorizeImplementation':
       requireCondition(actor===owner && next.phase==='ready','Separate owner authorization requires verified revision');
       requireCondition(!next.authorization,'Implementation authorization already recorded');
@@ -160,15 +175,9 @@ function transition(owner:string, previous:Room|undefined, actor:string, c:Comma
 // is not registered as a live coordinator or able to launch a provider/task.
 export class DesignDeliberation {
   private readonly scope:Scope;
-  constructor(private readonly db:DatabaseSync, scope:Scope) {
+  constructor(private readonly db:DatabaseSync, scope:Scope, initialize=true) {
     this.scope={owner:label.parse(scope.owner),project:label.parse(scope.project)};
-    this.db.exec(`CREATE TABLE IF NOT EXISTS design_deliberation_events (
-      owner TEXT NOT NULL, project TEXT NOT NULL, room TEXT NOT NULL,
-      sequence INTEGER NOT NULL, operation TEXT NOT NULL, fingerprint TEXT NOT NULL,
-      actor TEXT NOT NULL, command TEXT NOT NULL CHECK(json_valid(command)),
-      snapshot TEXT NOT NULL CHECK(json_valid(snapshot)),
-      PRIMARY KEY (owner,project,room,sequence), UNIQUE(owner,project,room,operation)
-    ) STRICT`);
+    if (initialize) this.db.exec(designEvents);
   }
 
   get(room:string, actor:string) {
@@ -235,18 +244,20 @@ export class DesignDeliberation {
     const history = rows.flatMap(row => {
       const action = JSON.parse(row.command) as Command;
       const state = JSON.parse(row.snapshot) as Room;
-      if (action.kind === 'freeze' || action.kind === 'revise') version++;
+      if (action.kind === 'freeze' || action.kind === 'repair' || action.kind === 'revise') version++;
       if (action.kind === 'review' && current.phase === 'independentReview' && state.revision === current.revision) return [];
       const options = state.proposal.terms.options;
       const detail = (() => {
         switch (action.kind) {
+          case 'repair': return '修复阻塞后重新独立评审';
           case 'freeze': return state.proposal.terms.question;
-          case 'review': return options[action.choice] + ' · ' + action.evidence;
+          case 'review': return options[action.choice] + ' · ' + action.evidence + (action.blocker ? ' · 阻塞：' + action.blocker : '');
           case 'rebut': return action.evidence;
           case 'closeDiscussion': return action.verifiedChoice == null ? action.evidence : options[action.verifiedChoice] + ' · ' + action.evidence;
           case 'decide': return options[action.choice];
           case 'revise': return action.appliedChoice == null ? '条件已变，重新独立评审' : '按「' + options[action.appliedChoice] + '」修订';
           case 'verify': return action.evidence;
+          case 'withdraw': return '已撤回实施授权';
           case 'authorizeImplementation': return '已单独记录授权';
         }
       })();
@@ -263,7 +274,7 @@ export class DesignDeliberation {
     requireCondition(owner === this.scope.owner, 'Owner context requires the room owner');
     const key = [owner, this.scope.project, label.parse(room)] as const;
     const {version} = this.db.prepare(`SELECT COUNT(*) AS version FROM design_deliberation_events
-      WHERE owner=? AND project=? AND room=? AND json_extract(command,'$.kind') IN ('freeze','revise')`)
+      WHERE owner=? AND project=? AND room=? AND json_extract(command,'$.kind') IN ('freeze','repair','revise')`)
       .get(...key) as {version:number};
     const last = this.db.prepare(`SELECT snapshot FROM design_deliberation_events
       WHERE owner=? AND project=? AND room=? AND json_extract(command,'$.kind')='decide'

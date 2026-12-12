@@ -78,9 +78,9 @@ export async function runCodexText(directory: string, bin: string, execution: Ex
 export async function runModelText(directory: string, bin: string, execution: Execution, adapter: {
   kind: ModelTextKind; args: string[]; env: (cwd: string) => NodeJS.ProcessEnv;
   parse: (stdout: string, operationId: string) => z.infer<typeof receiptSchema> | undefined;
-}, stopping?: AbortSignal, snapshotText?: string): Promise<ExecutionResult> {
+}, stopping?: AbortSignal, snapshotText?: string, timeoutMs = 24_000): Promise<ExecutionResult> {
   const cwd = await mkdtemp(join(tmpdir(), 'perpetua-model-text-'));
-  const timeout = AbortSignal.timeout(24_000);
+  const timeout = AbortSignal.timeout(timeoutMs);
   const signal = stopping ? AbortSignal.any([stopping, timeout]) : timeout;
   let localStopped = true;
   let closed: Promise<void> | undefined;
