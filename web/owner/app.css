@@ -894,3 +894,6 @@ select option { background:var(--surface-2); color:var(--ink) }
   .proposal-track .actions > :first-child { grid-column:1/-1 }
   .proposal-track .actions:empty { display:none }
 }
+.choice-jump small { display:block; margin-top:6px; font-weight:400; color:var(--attn) }
+#secretary-feed :is(.decision,.topic-report.open) { scroll-margin-top:92px }
+#secretary-feed :is(.decision,.topic-report.open):focus { outline:2px solid var(--accent); outline-offset:4px }

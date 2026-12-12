@@ -120,10 +120,17 @@ test('regular secretary keeps drafts, jumps to a real report and exposes no prev
     decision:{options:[{id:'repair',label:'先修复',cost:'一天',consequence:'完成修复'},
       {id:'review',label:'先核查',cost:'半天',consequence:'确认原因'}],recommendedOptionId:'repair',
       expiresAt:createdAt+900000,safeDefault:'defer'}}).status,'recorded');
+  assert.equal(governance.reportFromDepartment('owner',{projectId:'garden',department:'engineering',reportId:'urgent',
+    factKey:'urgent-step',causationId:'cycle2',createdAt:createdAt+1,kind:'decision',urgency:'now',summary:'优先确认范围',evidenceRefs:[],
+    decision:{options:[{id:'all',label:'全部',cost:'一天',consequence:'覆盖全部'},
+      {id:'some',label:'部分',cost:'半天',consequence:'限于本周'}],recommendedOptionId:'some',
+      expiresAt:createdAt+300000,safeDefault:'defer'}}).status,'recorded');
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await page.getByRole('button',{name:'待你决定 · 1'}).click();
-  await page.getByRole('button',{name:/决定下一步/}).click();
-  assert.ok(await page.locator('#secretary-feed .decision').evaluate(el => document.activeElement === el));
+  await page.getByRole('button',{name:'待你决定 · 2'}).click();
+  const first = page.locator('#decision-list .choice-jump').first();
+  assert.match(await first.innerText(),/优先确认范围/);
+  await first.click();
+  assert.ok(await page.locator('#secretary-feed .decision').filter({hasText:'优先确认范围'}).evaluate(el => document.activeElement === el));
   assert.equal(await text.inputValue(),'手写草稿');
   assert.deepEqual(writes,[]);
 });

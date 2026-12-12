@@ -1246,13 +1246,18 @@ function topicReportCard(report) {
 const isTopicReport = report => report.department === 'operations' && report.factKey?.startsWith('wechat-topics-');
 
 function reportCard(report) {
-  if (isTopicReport(report)) return topicReportCard(report);
+  if (isTopicReport(report)) {
+    const topic = topicReportCard(report);
+    if (report.state === 'open') topic.dataset.due = report.decision.expiresAt;
+    return topic;
+  }
   const subject = departments[report.department] + ' · ' + projectName(report.projectId);
   const card = entry(subject + ' · ' + reportKinds[report.kind], report.summary, 'card' + (report.state === 'open' ? ' decision' : ''));
   card.append(node('p', '上报于 ' + date(report.createdAt), 'muted'));
   const work = snapshot.team?.jobs.find(job => job.id === report.causationId || job.id === report.reportId);
   if (work) card.append(employeeLink(work.employeeId));
   if (report.state === 'open') {
+    card.dataset.due = report.decision.expiresAt;
     // The Owner answers in conversation; the secretary records his choice. Nothing here waits for a click.
     const options = node('ol', undefined, 'report-options');
     for (const option of report.decision.options) {
@@ -1307,6 +1312,7 @@ const openDrafts = new Map();
 function publicationCard(item, className) {
   const card = entry('模拟发布待审批 · ' + projectName(item.projectId),
     item.channelId + ' · ' + item.publicationId + ' · 有效至 ' + date(item.expiresAt), className);
+  card.dataset.due = item.expiresAt;
   // The Owner can read the exact draft here; approving or sending it back is said to the secretary.
   // Refreshes redraw the card, so an open draft and its text are remembered by publication.
   const key = item.projectId + '/' + item.publicationId + '/' + item.digest;
@@ -2622,25 +2628,37 @@ function decisionCard(item) {
 function renderDecisions() {
   const cards = designCards();
   const targets = () => [...byId('secretary-feed').querySelectorAll('.decision, .topic-report.open')];
-  const titles = targets().map(target => {
+  const entries = targets().map(target => {
     const title = target.querySelector('h3,strong')?.textContent || '待确认事项';
     const detail = target.querySelector('p')?.textContent;
-    return detail ? title + ' · ' + headline(detail, 55) : title;
+    return {title:detail ? title + ' · ' + headline(detail, 55) : title, due:Number(target.dataset.due) || null};
   });
-  const signature = JSON.stringify([cards, titles]);
+  const signature = JSON.stringify([cards, entries]);
   if (decisionSignature === signature) return;
   decisionSignature = signature;
-  const links = titles.map((title, index) => button(title + '  →', () => {
-    const target = targets()[index];
-    if (!target) return;
-    decisionCenter.close();
-    if (!target.matches('a')) target.tabIndex = -1;
-    target.focus({preventScroll:true});
-    target.scrollIntoView({block:'center'});
-  }, 'secondary choice-jump'));
+  // Resolve against the current feed, in feed order. Sorting the index must never redirect a jump.
+  const pending = entries.map(({title, due}, index) => {
+    const jump = button(title + '  →', () => {
+      const target = targets()[index];
+      if (!target) return;
+      decisionCenter.close();
+      if (!secretaryWide.matches && byId('secretary').dataset.panel === 'open') {
+        secretaryPanelOpen = false;
+        renderSecretaryPanel();
+      }
+      if (!target.matches('a')) target.tabIndex = -1;
+      target.focus({preventScroll:true});
+      target.scrollIntoView({block:'start'});
+    }, 'secondary choice-jump');
+    if (due) jump.append(node('small', '截止 ' + date(due)));
+    return {due, element:jump};
+  });
+  for (const card of cards) {
+    if (card.selected == null) pending.push({due:card.escalation.due, element:decisionCard(card)});
+  }
   const list = byId('decision-list');
-  list.replaceChildren(...cards.filter(c => c.selected == null).map(decisionCard), ...links,
-    ...cards.filter(c => c.selected != null).map(decisionCard));
+  pending.sort((a,b) => (a.due || Infinity) - (b.due || Infinity));
+  list.replaceChildren(...pending.map(row => row.element), ...cards.filter(c => c.selected != null).map(decisionCard));
   if (!list.childElementCount) list.append(node('p', '暂无待决定事项。'));
   byId('decision-title').textContent = waitingCount() ? '待你决定 · ' + waitingCount() : '方案进展';
 }
@@ -2669,6 +2687,7 @@ function renderSecretary(active) {
     if (text) timeline.push([message.createdAt, node('p', text, 'owner-message')]);
     if (message.state === 'awaiting_confirmation') {
       const item = entry('需要你确认', describe(message), 'reply card decision');
+      item.dataset.due = message.expiresAt;
       item.append(button('查看并确认', () => confirmMessage(message), ''));
       timeline.push([message.createdAt, item]);
     } else {
