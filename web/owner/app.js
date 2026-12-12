@@ -541,7 +541,7 @@ function render() {
   const inbox = snapshot.inbox;
   const ideas = snapshot.lab?.ideas ?? snapshot.ideas?.ideas;
   const active = projects().filter(project => project.state === 'active');
-  byId('page-title').textContent = names[page];
+  byId('page-title').textContent = page === 'secretary' ? secretaryName() : names[page];
   byId('page-title').dataset.page = page;
   renderRuntimeHealth();
   byId('page-subtitle').textContent = {
@@ -1455,7 +1455,7 @@ function teamMember(id) { return id ? (snapshot.team?.employees ?? []).find(pers
 function ownerTitle() { return snapshot.ownerTitle?.title || '老板'; }
 function secretaryName() {
   const people = snapshot.team?.employees ?? [];
-  return (people.find(person => person.id === snapshot.team?.secretaryId) ?? people.find(person => person.department === 'secretary'))?.name || '秘书';
+  return people.find(person => person.id === snapshot.team?.secretaryId)?.name || '秘书';
 }
 // A choice names the report it answers; the report says which project it belongs to.
 function actionProject(action) {

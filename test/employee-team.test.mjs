@@ -39,6 +39,7 @@ test('fresh owners receive seven durable identities and three teams, without a l
   const team = state.team();
   const first = team.initializeDefaults();
   assert.equal(first.employees.length,7);
+  assert.equal(person(team,'secretary').name,'Pika');
   assert.deepEqual(first.teams.map(value => value.id),['engineering','lab','operations']);
   assert.equal(first.teams.find(value => value.id === 'lab').memberIds.length,1);
   assert.equal(person(team,'researcher').name,'研究／探索员');
@@ -61,11 +62,14 @@ test('initialization preserves historical identity, explicit role claims, names,
   state.project('existing');
   let team = state.team();
   const editor = team.save({ name:'阿禾',department:'operations',role:'editor',instructions:'保留原有风格',runtime:'claude' });
+  const secretary = team.save({ name:'阿宁',department:'secretary',role:'secretary',instructions:'保留原有称呼',runtime:null });
   const initialized = team.initializeDefaults();
   assert.equal(initialized.employees.length,8,'the unnamed-role historical owner is kept in addition to seven explicit roles');
   assert.equal(team.employee('legacy').role,null);
   assert.deepEqual(team.employee('legacy').roles,[]);
   assert.equal(person(team,'editor').id,editor,'reuse only an explicitly assigned role');
+  assert.equal(person(team,'secretary').id,secretary);
+  assert.equal(person(team,'secretary').name,'阿宁');
   assert.equal(state.storage.db.prepare('SELECT employee_id FROM responsibilities WHERE project_id=?').get('existing').employee_id,'legacy');
   const engineer = person(team,'engineer');
   assert.ok(team.save({ ...saved(engineer),name:'小林',instructions:'先看失败样例',runtime:'codex' }));

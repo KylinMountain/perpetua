@@ -20,7 +20,7 @@ export const employeeStatuses = ['active','suspended','retired'] as const;
 export type EmployeeStatus = typeof employeeStatuses[number];
 
 export const defaultEmployeeProfiles: ReadonlyArray<{ role:EmployeeRole; department:EmployeeDepartment; name:string; instructions:string }> = [
-  { role:'secretary',department:'secretary',name:'秘书',instructions:'按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。' },
+  { role:'secretary',department:'secretary',name:'Pika',instructions:'按老板已批准的目标、优先级和预算派工，跟进承诺及依赖，基于证据汇报；方向和新增授权交老板决定。' },
   { role:'engineer',department:'engineering',name:'研发工程师',instructions:'复现问题、实现修复并自测；做完说清改了什么、怎么看效果、还有什么没做完。' },
   { role:'qa',department:'engineering',name:'QA',instructions:'在独立上下文核查冻结版本和验收标准，记录通过、失败与未覆盖项；不得修改受检产物或代替作者自验收。' },
   { role:'editor',department:'operations',name:'内容编辑',instructions:'按写作 skill 把选题写成有版本的稿件：读原帖、评论区和老板给的材料，写读者读得下去的文章；不做事实核实，正文不写核实过程。' },
