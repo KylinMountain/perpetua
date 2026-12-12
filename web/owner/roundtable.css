@@ -178,3 +178,61 @@
 #design-form .rt-issue textarea { min-height:56px }
 .rt-stage .rt-figure:not(:hover) { will-change:transform }
 @media(max-width:610px){.rt-bubble:before{display:none}}
+
+/* Workshop v2: floor, whiteboard and detailed plans. */
+#design-form .rt-rounds { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:12px; margin-right:auto; white-space:nowrap }
+#design-form .rt-rounds[hidden] { display:none }
+#design-form .rt-rounds select { padding:3px 8px; min-height:30px; font-size:12px }
+.workshop .ws-tabs { display:none }
+.workshop .ws-panes { display:grid; grid-template-columns:minmax(0,1fr) minmax(250px,320px); gap:16px; align-items:start; margin-top:16px }
+.workshop .ws-pane[data-pane="plan"] { grid-column:1/-1 }
+.ws-board { position:sticky; top:12px; display:grid; gap:10px; padding:14px; border-radius:14px; background:#f3efe2; color:#1d2530;
+  box-shadow:inset 0 0 0 6px #2b3442, 0 10px 24px rgba(0,0,0,.25) }
+.ws-board-head { display:flex; align-items:baseline; justify-content:space-between; gap:8px }
+.ws-board-head small,.ws-zone small { color:#5d6672; font-size:12px }
+.ws-zone { padding:8px 10px; border-radius:8px; background:rgba(255,255,255,.6); border-left:3px solid #7a8594 }
+.ws-zone[data-zone="agreed"] { border-color:#27a37c } .ws-zone[data-zone="split"] { border-color:#d9822b }
+.ws-zone[data-zone="verify"] { border-color:#7665d8 } .ws-zone[data-zone="next"] { border-color:#2f7fd1 }
+.ws-zone ul { margin:4px 0 0; padding-left:18px } .ws-zone p { margin:4px 0 0 }
+.ws-board .muted { color:#5d6672 }
+.ws-board-note { margin:0; font-size:11px; color:#5d6672 }
+.ws-live { display:grid; gap:9px; margin:14px 0; padding:14px; border-radius:12px; background:var(--surface-2) }
+.ws-live textarea { width:100% }
+.ws-tools,.ws-meta,.ws-seats { display:flex; flex-wrap:wrap; align-items:center; gap:7px }
+.ws-meta small { margin-right:auto }
+.ws-seats .chip { border:1px solid var(--line-strong); background:none; color:var(--ink); border-radius:20px; padding:3px 11px; font-size:12px }
+.ws-seats .chip[aria-pressed="true"] { background:var(--accent-soft); color:var(--accent); border-color:var(--accent-line) }
+.ws-ask { padding:10px 12px; border-radius:10px; background:var(--attn-bg); border:1px solid var(--attn-line) }
+.ws-ask small { display:block; color:var(--attn) }
+.ws-record-box summary { cursor:pointer; color:var(--muted); font-size:13px }
+.ws-record { list-style:none; margin:10px 0 0; padding:0; display:grid; gap:8px }
+.ws-record li { padding:10px 12px; border-radius:10px; background:var(--surface); border:1px solid var(--line); transition:box-shadow .3s }
+.ws-record li[data-kind="note"],.ws-record li[data-kind="called"] { background:var(--blue-bg); border-color:transparent }
+.ws-record li[data-kind="facilitate"],.ws-record li[data-kind="summary"] { border-left:3px solid var(--accent) }
+.ws-record li.ws-flash { box-shadow:0 0 0 2px var(--accent) }
+.ws-record p { margin:4px 0 0 } .ws-who { display:flex; gap:8px; align-items:baseline } .ws-who small { color:var(--muted); font-size:12px }
+.ws-refs { display:flex; gap:10px; margin-top:4px }
+.ws-plans { display:grid; gap:12px; margin-top:8px }
+.ws-plan-form { display:grid; grid-template-columns:auto minmax(0,1fr) auto; gap:8px; align-items:start; padding:14px; border-radius:12px; background:var(--surface-2) }
+.ws-plan-form small { grid-column:1/-1 }
+.ws-plan { padding:16px; border-radius:14px; border:1px solid var(--line-strong); background:var(--surface) }
+.ws-plan[data-status="confirmed"] { border-color:var(--accent-line) }
+.ws-plan .actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center }
+.ws-doc h3 { margin:12px 0 4px } .ws-doc h4 { margin:12px 0 2px; font-size:13px; color:var(--muted) }
+.ws-doc ul,.ws-doc ol { margin:4px 0; padding-left:20px }
+.ws-audits { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); gap:8px; margin-top:12px }
+.ws-audit { padding:10px 12px; border-radius:10px; background:var(--green-bg) } .ws-audit[data-accepted="false"] { background:var(--red-bg) }
+.ws-audit p { margin:4px 0 0 }
+.ws-after { margin-top:8px }
+@media (max-width:760px) {
+  .workshop .ws-tabs { display:flex; gap:4px; margin-top:12px; padding:3px; border-radius:10px; background:var(--surface-2) }
+  .workshop .ws-tabs button { flex:1; background:none; border:0; color:var(--muted); padding:7px; border-radius:8px }
+  .workshop .ws-tabs button[aria-selected="true"] { background:var(--surface-3); color:var(--ink) }
+  .workshop .ws-panes { display:block }
+  .workshop .ws-panes:not([data-pane="table"]) > [data-pane="table"],
+  .workshop .ws-panes:not([data-pane="board"]) > [data-pane="board"],
+  .workshop .ws-panes:not([data-pane="plan"]) > [data-pane="plan"] { display:none }
+  .ws-board { position:static }
+  .ws-plan-form { grid-template-columns:1fr }
+}
+@media (prefers-reduced-motion: reduce) { .ws-record li { transition:none } }

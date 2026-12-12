@@ -20,6 +20,9 @@ const reasons = {
   discussion_target_changed:'接收项目或授权已变化，请刷新后重新确认。',
   discussion_ticket_conflict:'这轮讨论已生成此类工单，请查看已关联的工单。',
   design_discussion_only:'讨论不能直接执行任务，请确认后转为工单。',
+  workshop_round_limit:'公开回应轮次已用完，请收尾或在纪要后继续讨论。',
+  plan_changed:'方案已有新版或尚未通过复核，请刷新后核对。',
+  design_invalid_seat:'只能点名本场的讨论者。',
   design_dispatch_failed:'未能登记工单，请核对接收项目和负责人。',
   design_duplicate_member:'参会人不能重复。',
   design_member_unavailable:'参会人已不可用，请重新选人。',
@@ -2581,6 +2584,7 @@ function roundNotes(row,round) {
   return group;
 }
 function openRoom(row) {
+  if(row.workshop) return workshopRoom(row);
   const card=node('article',undefined,'open-room');
   const header=node('div',undefined,'proposal-heading');
   header.append(node('small',subjectInfo(row.subject).name+' · '+(row.project?projectName(row.project):'独立话题')+' · 第 '+row.roundCount+' 轮'),
@@ -2627,6 +2631,326 @@ function openRoom(row) {
   card.append(controls);
   return card;
 }
+// Workshop v2: one shared floor, a whiteboard and separate detailed plans.
+// Model text and names are always text nodes. Only the owner's own words are sent back.
+let workshopPane='table';
+const seatName=(row,i)=>row.panel[i]?.name ?? '成员';
+const seatNames=(row,list)=>list.map(i=>seatName(row,i)).join('、');
+function workshopRecord(row,round) {
+  const list=node('ol',undefined,'ws-record');
+  const anchors=new Map();
+  round.record.forEach((entry,index)=>{
+    const item=node('li');
+    item.id='ws-'+row.room.slice(0,8)+'-'+round.number+'-'+index;
+    const who=entry.seat!=null?seatName(row,entry.seat):'你';
+    let label,text,extra;
+    if(entry.kind==='frame') [label,text,extra]=['开场',entry.value.goal,entry.value.assumptions.join(' · ')];
+    else if(entry.kind==='voice') [label,text,extra]=['独立观点',entry.value.insight,entry.value.reason+'\n'+entry.value.question];
+    else if(entry.kind==='facilitate') [label,text,extra]=[entry.value.action==='call'?'请 '+seatNames(row,entry.value.seats)+' 回应':entry.value.action==='ask'?'问你':'准备收尾',
+      entry.value.question,entry.value.reason];
+    else if(entry.kind==='reply') [label,text,extra]=['公开回应 · 第 '+entry.round+' 轮',entry.value.point,entry.value.reason];
+    else if(entry.kind==='summary') [label,text,extra]=['本轮小结',entry.value.takeaway,entry.value.next];
+    else if(entry.kind==='called') [label,text]=['点名 '+seatNames(row,entry.seats)+' · 第 '+entry.round+' 轮',entry.message||'请回应目前的讨论'];
+    else [label,text]=[{note:'插话',call:'点名（未生效）',wrap:'要求收尾'}[entry.note],entry.message||(entry.note==='wrap'?'请整理纪要':'')];
+    item.dataset.kind=entry.kind;
+    const head=node('div',undefined,'ws-who');
+    head.append(node('strong',who),node('small',label));
+    item.append(head,node('p',text));
+    if(extra) item.append(node('p',extra,'muted'));
+    if(entry.kind==='reply' && entry.value.to.length) {
+      const refs=node('div',undefined,'ws-refs');
+      for(const seat of entry.value.to) {
+        const target=seat===entry.seat?undefined:anchors.get(seat);
+        if(!target) continue;
+        refs.append(button('↩ '+seatName(row,seat)+' 的原话',()=>{
+          const el=document.getElementById(target);
+          el?.scrollIntoView({block:'center',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});
+          el?.classList.add('ws-flash');setTimeout(()=>el?.classList.remove('ws-flash'),1200);
+        },'link small'));
+      }
+      item.append(refs);
+    }
+    if(entry.seat!=null) anchors.set(entry.seat,item.id);
+    list.append(item);
+  });
+  return list;
+}
+function workshopBoard(row,round) {
+  const box=node('section',undefined,'ws-board');
+  const last=[...round.record].reverse().find(e=>(e.kind==='facilitate' && e.value.action==='call') || e.kind==='called');
+  const heading=node('div',undefined,'ws-board-head');
+  heading.append(node('strong','白板'),node('small',(row.workshop.used?'第 '+row.workshop.used+' / '+row.workshop.max+' 轮':'独立发言')+
+    (last?' · 获邀 '+seatNames(row,last.kind==='called'?last.seats:last.value.seats):'')));
+  box.append(heading);
+  const board=round.board;
+  if(!board) { box.append(node('p','独立发言收齐后，主持人会在这里梳理。','muted')); return box; }
+  for(const [key,title] of [['agreed','已有共识'],['split','仍有分歧'],['verify','待查证']]) {
+    const zone=node('div',undefined,'ws-zone');
+    zone.dataset.zone=key;
+    zone.append(node('small',title));
+    if(!board[key].length) zone.append(node('p','—','muted'));
+    else { const ul=node('ul'); for(const v of board[key]) ul.append(node('li',v)); zone.append(ul); }
+    box.append(zone);
+  }
+  const next=node('div',undefined,'ws-zone');
+  next.dataset.zone='next';
+  next.append(node('small','下一问'),node('p',board.next));
+  box.append(next,node('p','主持人整理，不代表你的决定。','ws-board-note'));
+  return box;
+}
+// Clear the field before the refresh re-renders it, and put the words back if the send fails.
+async function sendClearing(field,send) {
+  const text=field.value;
+  field.value='';
+  try { await send(text); } catch(err) { field.value=text; notice(err.message,true); }
+}
+function workshopLive(row) {
+  const live=node('form',undefined,'ws-live');
+  const floor=row.workshop;
+  if(row.stage==='clarify') {
+    const ask=node('div',undefined,'ws-ask');
+    ask.append(node('small',seatName(row,0)+' 问你'),node('strong',floor.ask||''));
+    live.append(ask);
+  }
+  const field=node('textarea');
+  field.rows=2;field.maxLength=1200;field.name='ws-note';
+  field.placeholder=row.stage==='clarify'?'回答主持人，或点名请人继续':'补充约束或新信息，下一位发言时读到';
+  field.setAttribute('aria-label','插话');
+  const picks=new Set();
+  const seats=node('div',undefined,'ws-seats');
+  seats.setAttribute('role','group');seats.setAttribute('aria-label','点名');
+  row.panel.forEach((person,i)=>{
+    if(!i)return;
+    const chip=button(person.name,()=>{
+      if(picks.has(i))picks.delete(i); else if(picks.size<2)picks.add(i);
+      for(const b of seats.children)b.setAttribute('aria-pressed',String(picks.has(Number(b.dataset.seat))));
+      callButton.disabled=!picks.size || floor.used>=floor.max;
+    },'chip');
+    chip.dataset.seat=i;chip.setAttribute('aria-pressed','false');
+    seats.append(chip);
+  });
+  const say=(kind,extra)=>{
+    const payload={kind,room:row.room,...extra};
+    const source=stableRequestId(live,payload,'note');
+    const send=()=>mutation('/v1/designs/actions',{...payload,source},kind==='wrap'?'已请主持人收尾。':kind==='call'?'已点名。':'已加入讨论记录。')
+      .then(()=>{delete live.dataset.notePayload;});
+    return kind==='wrap' ? send().catch(err=>notice(err.message,true)) : sendClearing(field,send);
+  };
+  const send=node('button',row.stage==='clarify'?'回答':'插话');send.type='submit';
+  const callButton=button('点名回应',()=>say('call',{seats:[...picks],message:field.value.trim()}),'secondary');
+  callButton.disabled=true;
+  live.onsubmit=e=>{e.preventDefault();if(field.value.trim())say('note',{message:field.value.trim()});};
+  const tools=node('div',undefined,'ws-tools');
+  tools.append(send,callButton,seats);
+  const meta=node('div',undefined,'ws-meta');
+  meta.append(node('small','公开回应 '+floor.used+'/'+floor.max+' 轮 · 剩余 '+row.remaining+' 次调用','muted'));
+  const act=kind=>mutation('/v1/designs/actions',{kind,room:row.room,version:row.version},kind==='pause'?'已暂停，进行中的发言会照常记录。':'继续讨论。').catch(err=>notice(err.message,true));
+  if(!row.error) meta.append(button(floor.paused?'继续':'暂停',()=>act(floor.paused?'continue':'pause'),'secondary small'));
+  meta.append(button('收尾',()=>say('wrap',{}),'secondary small'));
+  live.append(field,tools,meta);
+  return live;
+}
+function workshopMinutes(round) {
+  const group=node('section',undefined,'round-notes');
+  if(round.number>1)group.append(node('p','你补充了 · '+round.message,'round-input'));
+  const m=round.minutes;
+  if(!m) return group;
+  const outcome=node('div',undefined,'thought-outcome');
+  outcome.append(node('small','目前的判断'),node('h3',m.takeaway));
+  const columns=node('div',undefined,'thought-columns');
+  for(const [title,values] of [['可探索的方向',m.directions],['还不确定',m.unknowns]]){
+    if(!values.length)continue;
+    const col=node('div'),list=node('ul');
+    for(const value of values)list.append(node('li',value));
+    col.append(node('strong',title),list);columns.append(col);
+  }
+  group.append(outcome,columns,node('p','下一步建议 · '+m.next,'thought-next'));
+  return group;
+}
+function downloadText(name,text) {
+  const link=node('a');
+  link.href=URL.createObjectURL(new Blob([text],{type:'text/markdown;charset=utf-8'}));
+  link.download=name;
+  document.body.append(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+}
+const planStatus={working:'撰写或复核中',passed:'复核通过，待你确认',confirmed:'已确认',blocked:'复核未通过',failed:'未生成'};
+function planView(row,plan) {
+  const card=node('article',undefined,'ws-plan');
+  card.dataset.status=plan.status;
+  const kinds=snapshot.inbox.designRoster.plans ?? [];
+  const head=node('div',undefined,'proposal-heading');
+  head.append(node('small',(kinds.find(k=>k.id===plan.kind)?.name ?? plan.kind)+(plan.brief?' · '+shortChoice(plan.brief,40):'')),node('span',planStatus[plan.status],'proposal-phase'));
+  card.append(head);
+  if(!plan.versions.length) {
+    card.append(node('p',plan.status==='working'?seatName(row,0)+' 正在撰写…':'没有生成可用的版本。','muted'));
+    return card;
+  }
+  const picker=node('select');
+  picker.setAttribute('aria-label','方案版本');
+  for(const v of plan.versions) picker.append(new Option('第 '+v.number+' 版'+(v.passed?' · 通过':v.audits.length?' · 退回':''),String(v.number-1)));
+  const body=node('div');
+  const show=index=>{
+    const v=plan.versions[index];
+    const doc=node('div',undefined,'ws-doc');
+    doc.append(node('h3',v.plan.title),node('p',v.plan.goal),node('p','边界 · '+v.plan.scope,'muted'));
+    for(const [key,title] of [['tradeoffs','关键取舍'],['steps','具体步骤'],['risks','风险'],['validation','验证办法'],['open','未决问题'],['confirmed','已确认事项'],['basis','讨论依据']]) {
+      if(!v.plan[key].length)continue;
+      const list=node(key==='steps'?'ol':'ul');
+      for(const item of v.plan[key]) list.append(node('li',item));
+      doc.append(node('h4',title),list);
+    }
+    const audits=node('div',undefined,'ws-audits');
+    for(const a of v.audits) {
+      const item=node('div',undefined,'ws-audit');
+      item.dataset.accepted=String(a.accepted);
+      item.append(node('strong',seatName(row,a.seat)+(a.accepted?' · 通过':' · 退回')),node('p',a.reason));
+      for(const issue of a.issues) item.append(node('p','· '+issue,'muted'));
+      audits.append(item);
+    }
+    if(!v.audits.length && plan.status==='working') audits.append(node('p','等待其他成员独立复核。','muted'));
+    body.replaceChildren(doc,audits);
+  };
+  picker.onchange=()=>show(Number(picker.value));
+  picker.value=String(plan.versions.length-1);
+  show(plan.versions.length-1);
+  const latest=plan.versions.at(-1);
+  const tools=node('div',undefined,'actions');
+  tools.append(picker);
+  if(plan.markdown) tools.append(button('导出 Markdown',()=>downloadText(latest.plan.title.replace(/[\\/:*?"<>|]/g,'_').slice(0,60)+'.md',plan.markdown),'secondary small'));
+  if(plan.status==='passed') tools.append(button('确认此版',()=>approve('确认第 '+latest.number+' 版方案？确认不会启动执行。',
+    ()=>mutation('/v1/designs/actions',{kind:'confirmPlan',room:row.room,plan:plan.id,digest:latest.digest},'方案已确认。'))));
+  if(plan.confirmed && plan.confirmed!==latest.digest) tools.append(node('small','旧版曾确认，当前版需要重新确认','muted'));
+  card.append(tools,body);
+  for(const f of plan.feedback) card.append(node('p','你要求修改 · '+f.message,'round-input'));
+  if(['passed','blocked','confirmed'].includes(plan.status) && row.stage==='concluded' && !row.error && plan.revision===row.revision) {
+    const form=node('form',undefined,'followup-form'),field=node('textarea');
+    field.rows=2;field.maxLength=1200;field.required=true;field.name='plan-fix-'+plan.id;
+    field.placeholder='要改哪里？';field.setAttribute('aria-label','要求修改方案');
+    const send=node('button','要求修改','secondary');send.type='submit';
+    form.append(field,send,node('small','最多 '+row.workshop.planCalls+' 次调用','muted'));
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      const payload={kind:'revisePlan',room:row.room,version:row.version,plan:plan.id,digest:latest.digest,message:field.value.trim()};
+      const source=stableRequestId(form,payload,'fix');
+      await sendClearing(field,()=>mutation('/v1/designs/actions',{...payload,source},'已请主持人修订。'));
+    };
+    card.append(form);
+  }
+  return card;
+}
+function workshopPlans(row) {
+  const box=node('section',undefined,'ws-plans');
+  box.append(node('h3','详细方案'));
+  const plans=[...(row.plans??[])].reverse();
+  const busy=plans.some(p=>p.status==='working');
+  const round=row.rounds.at(-1);
+  if(row.stage==='concluded' && round.minutes && !row.error && !busy) {
+    const kinds=snapshot.inbox.designRoster.plans ?? [];
+    const form=node('form',undefined,'ws-plan-form');
+    const kind=node('select');kind.setAttribute('aria-label','方案类型');
+    for(const k of kinds) kind.append(new Option(k.name,k.id));
+    kind.value=kinds.find(k=>k.subjects.includes(row.subject))?.id ?? kinds[0]?.id;
+    const hint=node('small','','muted');
+    const brief=node('textarea');brief.rows=2;brief.maxLength=1200;brief.name='plan-brief';
+    brief.setAttribute('aria-label','方案要求');
+    const describe=()=>{const k=kinds.find(x=>x.id===kind.value);brief.placeholder='要求（可选）· '+(k?.hint??'');};
+    kind.onchange=describe;describe();
+    hint.textContent='最多 '+row.workshop.planCalls+' 次调用 · 其他成员独立复核 · 不会派工';
+    const go=node('button','写详细方案');go.type='submit';
+    form.append(kind,brief,go,hint);
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      const payload={kind:'plan',room:row.room,revision:row.revision,plan:kind.value,brief:brief.value.trim()};
+      const source=stableRequestId(form,payload,'plan');
+      await sendClearing(brief,()=>mutation('/v1/designs/actions',{...payload,version:row.version,source},'已请主持人撰写方案。'));
+    };
+    box.append(form);
+  } else if(!plans.length) box.append(node('p','纪要完成后可以写详细方案。','muted'));
+  for(const plan of plans) box.append(planView(row,plan));
+  return box;
+}
+function followupForm(row,round,calls) {
+  const form=node('form',undefined,'followup-form'),field=node('textarea');
+  field.rows=2;field.placeholder='补充一个细节，或问一个新问题…';field.maxLength=1200;field.required=true;field.name='followup';
+  field.setAttribute('aria-label','继续讨论');
+  for(const q of round.minutes?.questions ?? []) form.append(button(q,()=>{field.value=q;field.focus();},'secondary small'));
+  const send=node('button','继续讨论');send.type='submit';
+  form.append(field,send,node('small','本轮最多 '+calls+' 次调用','muted'));
+  form.onsubmit=async e=>{
+    e.preventDefault();
+    if(!field.value.trim() || send.disabled)return;
+    send.disabled=true;
+    const message=field.value.trim();
+    try {await sendClearing(field,()=>mutation('/v1/designs/actions',{kind:'followup',room:row.room,version:row.version,message},'已交给原班成员继续讨论。'));}
+    finally{send.disabled=false;}
+  };
+  return form;
+}
+function workshopRoom(row) {
+  const card=node('article',undefined,'open-room workshop');
+  const round=row.rounds.at(-1);
+  const header=node('div',undefined,'proposal-heading');
+  header.append(node('small',subjectInfo(row.subject).name+' · '+(row.project?projectName(row.project):'独立话题')+' · 第 '+row.roundCount+' 轮'),
+    node('span',row.workshop.paused&&!row.error?'已暂停':designStatus(row),'proposal-phase'));
+  header.lastChild.dataset.phase=row.stage;
+  card.append(header,node('h2',shortChoice(row.question,110)));
+  const tabs=node('div',undefined,'ws-tabs');
+  tabs.setAttribute('role','tablist');
+  const panes=node('div',undefined,'ws-panes');
+  panes.dataset.pane=workshopPane;
+  for(const [key,label] of [['table','圆桌'],['board','白板'],['plan','方案']]) {
+    const tab=button(label,()=>{
+      workshopPane=key;panes.dataset.pane=key;
+      for(const t of tabs.children)t.setAttribute('aria-selected',String(t.dataset.pane===key));
+    },'');
+    tab.setAttribute('role','tab');tab.dataset.pane=key;tab.setAttribute('aria-selected',String(key===workshopPane));
+    tabs.append(tab);
+  }
+  const table=node('section',undefined,'ws-pane');table.dataset.pane='table';
+  table.append(Roundtable.discussion(row,round));
+  if(round.minutes) table.append(workshopMinutes(round));
+  else if(round.number>1) table.append(node('p','你补充了 · '+round.message,'round-input'));
+  const running=!['concluded','cancelled'].includes(row.stage) && !planStage(row.stage);
+  if(running && !row.error) table.append(workshopLive(row));
+  if(row.error) table.append(node('p',designProblems[row.error],'proposal-rejection'));
+  const record=node('details',undefined,'ws-record-box');
+  record.dataset.key=row.room+'-record-'+round.number;
+  record.append(node('summary','完整记录 · '+round.record.length+' 条'),workshopRecord(row,round));
+  table.append(record);
+  const board=node('section',undefined,'ws-pane');board.dataset.pane='board';
+  board.append(workshopBoard(row,round));
+  const plan=node('section',undefined,'ws-pane');plan.dataset.pane='plan';
+  plan.append(workshopPlans(row));
+  panes.append(table,board,plan);
+  card.append(tabs,panes);
+  const after=node('section',undefined,'ws-after');
+  if(row.stage==='concluded' && !row.error) after.append(ticketFromDiscussion(row),followupForm(row,round,row.workshop.roundCalls));
+  else after.append(ticketDestinations(row));
+  if(row.rounds.length>1) {
+    const history=node('details',undefined,'rounds-history');
+    history.dataset.key=row.room+'-history';
+    history.append(node('summary','之前的讨论 · '+(row.rounds.length-1)+' 轮'));
+    for(const past of row.rounds.slice(0,-1).reverse()) {
+      const old=node('details');old.dataset.key=row.room+'-past-'+past.number;
+      old.append(node('summary','第 '+past.number+' 轮 · '+(past.minutes?.takeaway ?? '')),workshopMinutes(past),workshopRecord(row,past));
+      history.append(old);
+    }
+    after.append(history);
+  }
+  const controls=node('div',undefined,'actions');
+  const act=kind=>post('/v1/designs/actions',{kind,room:row.room,version:row.version});
+  if(!row.active && ['budget','invalid','failed','quota','expired'].includes(row.error))
+    controls.append(button('继续本轮',()=>approve(row.remaining?'继续本轮讨论，期限延长至 24 小时后？':'增加 8 次调用并继续本轮？',()=>act('resume'))));
+  if(row.stage!=='cancelled') {
+    if(!row.active) controls.append(button('调整话题或人员',()=>openDesign(row.project,row,row.subject)));
+    controls.append(button('结束讨论',()=>approve('结束讨论并保留记录？已转出的工单不受影响。',()=>act('cancel'))));
+  }
+  after.append(controls);
+  card.append(after);
+  return card;
+}
+const planStage=stage=>stage==='compose'||stage==='amend'||/^audit\d$/.test(stage);
 let discussionView;
 function renderDiscussion(room) {
   const target=byId('discussion-content'),inbox=snapshot.inbox;
@@ -2648,7 +2972,7 @@ function renderDiscussion(room) {
     if(discussionView!==view)return;
     const row=rooms[0];
     if(!row)return target.replaceChildren(back,node('p','找不到这次讨论。'));
-    if(!row.error && !['concluded','decide','sent','ready','unresolved','cancelled'].includes(row.stage)){
+    if(!row.error && !['concluded','decide','sent','ready','unresolved','cancelled','clarify'].includes(row.stage)){
       const poll=async()=>{
         if(discussionView!==view || !token || selectRoute().roomId!==room)return;
         if(!document.hidden){
@@ -2667,10 +2991,11 @@ function renderDiscussion(room) {
       setTimeout(poll,2500);
     }
     const expanded=new Set([...target.querySelectorAll('details[open]')].map(d=>d.dataset.key));
-    const prior=target.querySelector('.followup-form textarea');
+    // Keep what the owner was typing across live refreshes.
+    const typed=new Map([...target.querySelectorAll('textarea')].map((t,i)=>[t.name||'#'+i,t.value]));
     const card=row.subject?openRoom(row):workCard(row);
     target.replaceChildren(back,card);
-    if(prior && card.querySelector('textarea'))card.querySelector('textarea').value=prior.value;
+    [...card.querySelectorAll('textarea')].forEach((t,i)=>{const v=typed.get(t.name||'#'+i);if(v)t.value=v;});
     for(const details of card.querySelectorAll('details'))if(expanded.has(details.dataset.key))details.open=true;
   }).catch(()=>{
     if(discussionView!==view)return;
@@ -2681,6 +3006,8 @@ function renderDiscussion(room) {
 const designSteps = {
   frame:'梳理问题', voice1:'独立观点',voice2:'独立观点',voice3:'独立观点',voice4:'独立观点',
   challenge:'交叉讨论',synthesize:'整理纪要',concluded:'已有纪要',
+  facilitate:'主持梳理',reply1:'公开回应',reply2:'公开回应',reply3:'公开回应',reply4:'公开回应',summary:'整理纪要',clarify:'等你回答',
+  compose:'撰写方案',audit1:'独立复核',audit2:'独立复核',audit3:'独立复核',audit4:'独立复核',amend:'修订方案',
   draft:'负责人拟定方案', repair:'负责人修复阻塞', first:'独立初审', second:'独立初审', rebut:'核对分歧', fact:'核验事实',
   resolve:'整理取舍', decide:'待你决定', revise:'负责人修订', checkA:'独立复核', checkB:'独立复核',
   ready:'复核通过', authorized:'等待交接', sent:'已交接', cancelled:'已结束', unresolved:'证据不足',
@@ -2717,6 +3044,7 @@ function inviteAt(index,id) {
   if(taken===index)return;
   if(taken>=0) meetingSeats[taken].id=meetingSeats[index].id;
   meetingSeats[index].id=id;
+  for(const slot of meetingSeats) slot.auto=false;
   const unfilled=meetingSeats.findIndex(s=>!s.id);
   selectedSeat=unfilled<0?index:unfilled;
   paintSeats();
@@ -2784,9 +3112,25 @@ function paintSeats() {
   byId('seat-less').hidden=byId('seat-more').hidden=comparison;
   byId('seat-less').disabled=meetingSeats.length<=2;
   byId('seat-more').disabled=meetingSeats.length>=5 || meetingSeats.length>=people.filter(p=>p.kind).length;
-  byId('meeting-limit').textContent=comparison?'最多 12 次调用 · 24 小时后暂停':'本轮最多 '+(meetingSeats.length+2)+' 次调用 · 只讨论，不开单';
+  byId('rt-rounds-field').hidden=comparison;
+  byId('meeting-limit').textContent=comparison?'最多 12 次调用 · 24 小时后暂停':'本轮最多 '+roundCalls(meetingSeats.length,Number(byId('design-rounds').value))+' 次调用 · 只讨论，不开单';
   error.textContent=shortage?'可用成员不足，请减少人数或检查团队的工具设置。':'';
   byId('design-confirm').disabled=count!==meetingSeats.length;
+}
+// Seat the default team out of the box: by the topic's role order first, then anyone else
+// who can take part. The secretary organises the meeting and is not seated by default.
+function castSeats(only) {
+  const {people}=meetingRoster;
+  const subject=byId('design-subject').value;
+  const order=subject==='compare'?['engineer','qa','researcher']:subjectInfo(subject).cast??[];
+  const taken=new Set(meetingSeats.map(s=>s.id).filter(Boolean));
+  const ready=people.filter(p=>p.kind && !taken.has(p.id) && !(p.roles??[]).every(r=>r==='secretary'));
+  const pool=[...order.flatMap(role=>ready.filter(p=>p.roles?.includes(role))),...ready];
+  meetingSeats.forEach((slot,i)=>{
+    if(slot.id || (only!==undefined && i!==only))return;
+    const next=pool.find(p=>!taken.has(p.id));
+    if(next){slot.id=next.id;slot.auto=true;taken.add(next.id);}
+  });
 }
 function startSeats(previous) {
   meetingRoster=snapshot.inbox.designRoster;
@@ -2796,6 +3140,7 @@ function startSeats(previous) {
     const old=previous?.panel?.[i];
     return {id:meetingRoster.people.find(p=>p.kind && p.id===old?.id)?.id,focus:old?.focus ?? fallback};
   });
+  if(!previous)castSeats();
   selectedSeat=Math.max(0,meetingSeats.findIndex(slot=>!slot.id));
   paintSeats();
 }
@@ -2803,6 +3148,7 @@ byId('seat-more').onclick=()=>{
   if(meetingSeats.length>=5)return;
   selectedSeat=meetingSeats.length;
   meetingSeats.push({focus:meetingSeats.length===3?'risk':'operations'});
+  castSeats(meetingSeats.length-1);
   paintSeats();
 };
 byId('seat-less').onclick=()=>{
@@ -2900,10 +3246,13 @@ function meetingOverview(row) {
 }
 
 let replacingDesign,invitationDraft;
+const roundCalls=(size,rounds)=>size+2+3*rounds;
+byId('design-rounds').onchange=()=>paintSeats();
 function openDesign(project,previous,key='idea',invite) {
   const subject=byId('design-subject'),menu=byId('design-project'),field=byId('design-request');
   replacingDesign=previous;
   invitationDraft=invite?.source;
+  byId('design-rounds').value=String(previous?.workshop?.max ?? 3);
   subject.value=previous?(previous.subject||'compare'):key;
   const available=projects().filter(p=>p.state==='active' && p.departmentStatus?.stoppedAt==null);
   menu.value=project||'';
@@ -2946,7 +3295,8 @@ function openDesign(project,previous,key='idea',invite) {
       describe();
       const old=meetingSeats;
       const defaults=subjectInfo(k).seats;
-      meetingSeats=Array.from({length:k==='compare'?3:old.length},(_,i)=>({id:old[i]?.id,focus:defaults[i]||old[i]?.focus||'risk'}));
+      meetingSeats=Array.from({length:k==='compare'?3:old.length},(_,i)=>({id:old[i]?.auto?undefined:old[i]?.id,focus:defaults[i]||old[i]?.focus||'risk'}));
+      if(!previous)castSeats();
       selectedSeat=Math.max(0,meetingSeats.findIndex(m=>!m.id));
       paintSeats();
     },'');
@@ -2990,11 +3340,13 @@ byId('design-form').onsubmit = async event => {
     const {version,kind}=meetingRoster.people.find(p=>p.id===id);
     return {id,focus,version,kind};
   });
-  const source = stableRequestId(form,{project,subject,request,panel,previous:previous?.room});
+  const rounds = subject ? Number(byId('design-rounds').value) : undefined;
+  const source = stableRequestId(form,{project,subject,request,panel,rounds,previous:previous?.room});
   submit.disabled = true;
   try {
-    const result = previous ? await post('/v1/designs/actions',{kind:'replace',room:previous.room,version:previous.version,source,request,panel})
-      : await post('/v1/designs',{project,source,request,panel,subject,calls:subject?panel.length+2:12});
+    const result = previous ? await post('/v1/designs/actions',{kind:'replace',room:previous.room,version:previous.version,source,request,panel,
+        ...(subject ? {rounds} : {})})
+      : await post('/v1/designs',{project,source,request,panel,subject,rounds,calls:subject?roundCalls(panel.length,rounds):12});
     if (session !== generation) return;
     byId('design-dialog').close();
     const origin = byId(selectRoute().page==='secretary' ? 'secretary-text' : 'project-say');

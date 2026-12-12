@@ -1,8 +1,16 @@
-# PP-00129 讨论室交接 · 2026-12-12
+# PP-00129 讨论室交接 · 2026-12-13
 
 给接手的 Claude Code、Dot、Codex 和开发者。只靠这个仓库就能继续，无需之前的聊天记录、原机器工作目录或临时测试库。
 
-## 最近更新 · 圆桌与秘书召集
+## 最近更新 · 研讨室第二版
+
+- 设计见 [RFC 第 8 节](../proposals/multi-agent-deliberation.md#8-研讨室第二版--共享发言白板与详细方案) 和 [ADR 012](../adr/012-workshop.md)，用法见 [操作说明](../24-secretary-departments.md#会中引导白板和详细方案)。
+- 纯函数在 [workshop.ts](../../src/core/workshop.ts)：白板、主持动作、公开回应、纪要、方案和复核的 schema，提示词，Markdown 导出。状态在 [design-work.ts](../../src/core/design-work.ts)：advance 决定下一步，route 在安全边界处理收尾、用户点名和迟到插话，live 处理插话类动作，plans 从回执还原方案各版。迁移是 [design-work-schema.ts](../../src/core/design-work-schema.ts) 的 workshopMigration。
+- 有 floor 的房间才是第二版；旧单轮房间和比较模式走原路径。新工作台发起开放讨论时一律带 rounds。
+- 界面在 [app.js](../../web/owner/app.js) 的 workshopRoom、workshopLive、workshopBoard、workshopPlans；回放顺序在 [roundtable.js](../../web/owner/roundtable.js) 的 discussion；样式在 roundtable.css 末尾。
+- 验证：`node --test test/workshop.test.mjs`，加上启用 Chrome 后的 design-work 浏览器场景（`--test-name-pattern='workshop floor'`）。只用模拟回执。下一步是用独立库和明确预算做真实多模型实测，重点看回应是否真的引用他人、主持人是否过早收尾、方案长度和耗时。
+
+## 此前更新 · 圆桌与秘书召集
 
 - [操作说明与动画](../24-secretary-departments.md#8-讨论室)。工作台秘书文字入口由 [app.js](../../web/owner/app.js) 的 secretaryInvitePreview 和 secretary-form 提交处理器接入。命中后先拟定席位，确认才调用原有创建接口。不要同时投递普通消息。此路径未覆盖飞书或直接调用消息 API。
 - [roundtable.js](../../web/owner/roundtable.js) 负责本地矢量场景、排座、姓名识别和回放；[roundtable.css](../../web/owner/roundtable.css) 负责响应式布局、动作和减少动态效果。新增静态资源在 [owner-dashboard.ts](../../src/core/owner-dashboard.ts) 显式注册。模型文字与用户姓名通过 textContent 渲染。

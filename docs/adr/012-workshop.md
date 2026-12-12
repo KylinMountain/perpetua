@@ -1,6 +1,6 @@
 # ADR 012 公开研讨与方案交付的边界
 
-状态为实施前决策。对应 [研讨室第二版](../proposals/multi-agent-deliberation.md#8-研讨室第二版--共享发言白板与详细方案)。
+状态为已采用，实现见 [PR #129](https://github.com/KylinMountain/perpetua/pull/129)，尚未部署。对应 [研讨室第二版](../proposals/multi-agent-deliberation.md#8-研讨室第二版--共享发言白板与详细方案)。
 
 ## 背景
 

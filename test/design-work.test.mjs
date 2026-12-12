@@ -197,9 +197,14 @@ test('workbench intake, decision, independent checks and explicit handoff on a t
     assert.equal(await page.locator('#design-request').inputValue(),request);
     await click('＋ 关联项目');
     await page.locator('#rt-projects').getByText('选题列表',{exact:true}).click();
-    assert.ok(await page.locator('#design-confirm').isDisabled());
+    // Out of the box the comparison seats the default engineer, QA and researcher.
+    assert.equal(await page.locator('#design-count').textContent(),'3 / 3');
+    assert.match(await page.locator('#design-seats .rt-person').first().textContent(),/陈墨/);
+    assert.equal(await page.locator('#design-confirm').isDisabled(),false);
     await click('邀请林晓');
+    await page.getByRole('button',{name:/^讨论者 1，/}).click();
     await click('邀请方宁');
+    await page.getByRole('button',{name:/^讨论者 2，/}).click();
     await click('邀请陈墨');
     await click('与方宁交换席位');
     await click('与陈墨交换席位');
@@ -378,6 +383,11 @@ const thoughts={
   challenge:{tension:'如果任务本身只需做一次，优化召回就解决不了问题。',alternative:'把周期性任务和偶发任务分开看，再决定是否需要提醒。'},
   synthesize:{takeaway:'先找到会反复发生的需求，再考虑用提醒找回用户。',directions:['首页提供「继续上次任务」入口','观察每周重复的使用场景'],unknowns:['用户回来后是否能找到上次的结果？','哪些任务天然只做一次？'],questions:['如果只面向周更作者呢？'],next:'找三位周更作者，回看他们上次从选题到交稿的过程。'},
 };
+// Workshop rooms (the default for new open discussions in the workbench) close after the blind voices.
+thoughts.facilitate={board:{agreed:['重复需求是前提'],split:['先提醒还是先找场景'],verify:['周更作者占比'],next:'谁会每周回来？'},
+  action:'close',reason:'观点已经足够整理',question:'谁会每周回来？',seats:[]};
+thoughts.summary={...thoughts.synthesize,board:thoughts.facilitate.board};
+for(const n of [1,2,3,4]) thoughts['reply'+n]={to:[1],point:'先从每周都要交稿的人看起。',reason:'他们的需求一定会重复。'};
 const thoughtInput=f=>({source:'thought',subject:'idea',panel:invitedPanel(f),request:'产品试用后很少有人回来，怎么想这件事？'});
 function conversion(f,row,kind,project) {
   return {room:row.room,revision:row.revision,version:row.version,kind,project,
@@ -492,8 +502,10 @@ test('open discussion UI supports five perspectives, standalone notes and option
     await page.locator('#design-request').fill(thoughtInput(f).request);
     await click('增加一人');await click('增加一人');
     assert.equal(await page.locator('.meeting-seat').count(),5);
+    assert.equal(await page.locator('#design-count').textContent(),'5 / 5','added seats are filled from the default team');
     await click('减少一人');await click('减少一人');
-    await click('邀请林晓');await click('邀请方宁');await click('邀请陈墨');
+    assert.equal(await page.locator('#design-count').textContent(),'3 / 3');
+    assert.equal(await page.locator('#design-confirm').isDisabled(),false,'no one has to be picked by hand');
     await shot('invite');await click('确认发起讨论');
     await page.locator('.open-room').waitFor();
     await f.drain();await refresh();await page.locator('.thought-outcome').waitFor();
@@ -662,4 +674,96 @@ test('secretary invitation seats named people and replays the five-person discus
     assert.deepEqual(writes,['/v1/designs']);
     assert.deepEqual(errors,[]);
   }catch(error){await shot('five-problem');console.log(errors,await page.locator('body').innerText().then(x=>x.slice(-600)));throw error;}
+});
+
+test('workshop floor in the workbench: note, whiteboard, clarification, owner call, plan review, Markdown and phone tabs',{skip:!playwright},async t=>{
+  const hosts=[
+    {...thoughts.facilitate,action:'call',seats:[1,3],question:'方宁和阿禾，先建项目还是先试用？',reason:'两人意见相反'},
+    {...thoughts.facilitate,action:'ask',question:'目标用户是谁？',reason:'缺少只有你知道的信息'},
+    thoughts.facilitate,
+  ];
+  const plan={title:'先试后建的首次体验',goal:'让第一次试用的人愿意第二次回来。',scope:'只改首次体验。',tradeoffs:['先试后建降低门槛'],
+    steps:['首次直接试用','第二次打开提示建项目'],risks:['提示被忽略'],validation:['访谈三位周更作者'],open:[],basis:['阿禾的公开回应'],confirmed:['先看周更作者']};
+  const f=await fixture(t,{answer:({stage})=>stage==='facilitate'?hosts.shift()??thoughts.facilitate
+    :stage==='compose'?plan:stage.startsWith('audit')?{accepted:true,issues:[],reason:'可以执行'}:thoughts[stage]});
+  for(const [role,name,runtime] of [['editor','林晓','codex'],['channel_operator','方宁','claude'],['engineer','陈墨','dsh'],
+    ['researcher','阿禾','codex'],['qa','小乔','claude']]) {
+    const {id,department,instructions,version}=f.delivery.team.resolveRecipient({role}).employee;
+    f.delivery.team.save({id,department,instructions,role,expectedVersion:version,name,runtime});
+  }
+  const {token,base}=await discussionServer(f,t);
+  const people=f.service.roster().people;
+  const panel=['林晓','方宁','陈墨','阿禾','小乔'].map((name,i)=>{const p=people.find(x=>x.name===name);
+    return {id:p.id,version:p.version,kind:p.kind,focus:['product','experience','architecture','growth','evidence'][i]};});
+  const {room}=f.service.create({source:'ws-ui',subject:'product',panel,request:'试用后很少有人回来，怎么办？',rounds:3,calls:16});
+  await f.service.next(f.signal);await f.service.next(f.signal);
+  const {chromium}=await import(playwright);
+  const browser=await chromium.launch({executablePath:process.env.PERPETUA_BROWSER_EXECUTABLE});
+  t.after(()=>browser.close());
+  const context=await browser.newContext({viewport:{width:1360,height:960},acceptDownloads:true});
+  const page=await context.newPage();
+  page.setDefaultTimeout(6000);
+  const errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  const out=process.env.PERPETUA_SCREENSHOT_DIR;
+  const shot=async name=>{if(out)await page.screenshot({path:out+'/'+name+'.png',fullPage:true,animations:'disabled'});};
+  const click=async name=>page.getByRole('button',{name,exact:true}).click();
+  const refresh=async()=>page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  const get=()=>f.service.list(undefined,room)[0];
+  try{
+    await page.goto(base+'/#/discussions/'+room);await page.locator('#token').fill(token);await click('连接');
+    await page.locator('.ws-live').waitFor();
+    await page.locator('.ws-board').getByText('独立发言收齐后').waitFor();
+    await page.locator('.ws-live textarea').fill('先看周更作者');
+    await click('插话');
+    await page.locator('.ws-record li[data-kind="note"]').getByText('先看周更作者').waitFor({state:'attached'});
+    assert.equal(await page.locator('.ws-live textarea').inputValue(),'','a sent note leaves the field empty');
+    await f.drain();await refresh();
+    await page.locator('.ws-ask').getByText('目标用户是谁？').waitFor();
+    assert.equal(get().stage,'clarify');
+    await page.locator('.ws-board').getByText('先提醒还是先找场景').waitFor();
+    assert.match(await page.locator('.ws-board-head').textContent(),/获邀 方宁、阿禾/);
+    const calls=f.calls.length;
+    assert.ok(f.calls.find(c=>c.stage==='reply1').prompt.includes('先看周更作者'));
+    assert.equal(f.calls.filter(c=>c.stage==='reply2'||c.stage==='reply4').length,0);
+    await shot('workshop-clarify');
+    await page.locator('.ws-seats').getByRole('button',{name:'陈墨'}).click();
+    await page.locator('.ws-live textarea').fill('陈墨，周更作者第一次会建项目吗？');
+    await click('点名回应');
+    await page.locator('.ws-record li[data-kind="called"]').waitFor({state:'attached'});
+    assert.equal(get().stage,'reply2');
+    assert.equal(f.calls.length,calls);
+    await f.drain();await refresh();
+    await page.locator('.thought-outcome').waitFor();
+    assert.deepEqual(f.calls.slice(calls).map(c=>c.stage),['reply2','facilitate','summary']);
+    assert.ok(f.calls[calls].prompt.includes('周更作者第一次会建项目吗'));
+    await page.locator('.ws-record-box summary').click();
+    await page.locator('.ws-refs button').first().click();
+    await shot('workshop-concluded');
+    await click('写详细方案');
+    await page.locator('.ws-plan').waitFor();
+    await f.drain();await refresh();
+    await page.locator('.ws-plan').getByText('复核通过，待你确认').waitFor();
+    assert.equal(await page.locator('.ws-audit').count(),4);
+    const [download]=await Promise.all([page.waitForEvent('download'),click('导出 Markdown')]);
+    const {readFile}=await import('node:fs/promises');
+    const markdown=await readFile(await download.path(),'utf8');
+    assert.match(markdown,/^# 先试后建的首次体验/);
+    assert.match(markdown,/## 已确认事项\n\n- 先看周更作者/);
+    await click('确认此版');await page.locator('#approval').getByRole('button',{name:'确认执行'}).click();
+    await page.locator('.ws-plan').getByText('已确认',{exact:true}).waitFor();
+    await shot('workshop-plan');
+    await page.setViewportSize({width:375,height:812});
+    await page.locator('.ws-tabs').getByRole('tab',{name:'白板'}).click();
+    assert.equal(await page.locator('.ws-board').isVisible(),true);
+    assert.equal(await page.locator('.ws-pane[data-pane="table"]').isVisible(),false);
+    await shot('workshop-phone-board');
+    await page.locator('.ws-tabs').getByRole('tab',{name:'方案'}).click();
+    assert.equal(await page.locator('.ws-plan').isVisible(),true);
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    await shot('workshop-phone-plan');
+    assert.equal(f.count(),0);
+    assert.equal(f.db.prepare('SELECT count(*) AS n FROM tickets').get().n,0);
+    assert.deepEqual(errors,[]);
+  }catch(error){await shot('workshop-problem');console.log(errors,await page.locator('body').innerText().then(x=>x.slice(-900)));throw error;}
 });

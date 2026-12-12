@@ -196,11 +196,24 @@ window.Roundtable = (()=>{
     const box=element('section','rt-stage');
     const lines=[];
     const add=(index,label,text,extra)=>{if(text)lines.push({index,label,text,extra});};
-    add(0,'开场',round.frame?.goal,round.frame?.assumptions.join(' · '));
-    for(const {seat,value} of round.voices)add(seat,'观点',value.insight,[value.reason,value.question].join('\n'));
-    add(round.challenge?.seat??1,round.challenge?.seat!=null?'复核退回':'换个角度',round.challenge?.tension,round.challenge?.alternative);
-    add(0,'本轮小结',round.minutes?.takeaway,round.minutes?.next);
-    const active=row.stage.startsWith('voice')?Number(row.stage.slice(5)):['challenge','first','checkA','rebut'].includes(row.stage)?1:['second','checkB','fact'].includes(row.stage)?2:0;
+    const names=list=>list.map(i=>row.panel[i]?.name).filter(Boolean).join('、');
+    if(round.record) {
+      // Workshop rooms replay the shared record in the order it was actually spoken.
+      for(const e of round.record) {
+        if(e.kind==='frame') add(0,'开场',e.value.goal,e.value.assumptions.join(' · '));
+        else if(e.kind==='voice') add(e.seat,'独立观点',e.value.insight,[e.value.reason,e.value.question].join('\n'));
+        else if(e.kind==='facilitate') add(0,e.value.action==='call'?'请 '+names(e.value.seats)+' 回应':e.value.action==='ask'?'问你':'准备收尾',e.value.question,e.value.reason);
+        else if(e.kind==='reply') add(e.seat,e.value.to.length?'回应 '+names(e.value.to):'公开回应',e.value.point,e.value.reason);
+        else if(e.kind==='summary') add(0,'本轮小结',e.value.takeaway,e.value.next);
+      }
+    } else {
+      add(0,'开场',round.frame?.goal,round.frame?.assumptions.join(' · '));
+      for(const {seat,value} of round.voices)add(seat,'观点',value.insight,[value.reason,value.question].join('\n'));
+      add(round.challenge?.seat??1,round.challenge?.seat!=null?'复核退回':'换个角度',round.challenge?.tension,round.challenge?.alternative);
+      add(0,'本轮小结',round.minutes?.takeaway,round.minutes?.next);
+    }
+    const numbered=/^(voice|reply|audit)\d$/.test(row.stage);
+    const active=numbered?Number(row.stage.slice(-1)):['challenge','first','checkA','rebut'].includes(row.stage)?1:['second','checkB','fact'].includes(row.stage)?2:0;
     const working=row.active&&!row.error&&row.stage!=='cancelled';
     let timer,position=-1;
     const {wrap,spotlight,buttons}=scene(row.panel,{pick:i=>{
@@ -217,7 +230,7 @@ window.Roundtable = (()=>{
     bubble.setAttribute('aria-live','polite');
     bubble.append(caption,phrase);
     const toolbar=element('div','rt-toolbar');
-    const status=element('span','rt-status',row.error?'已暂停':row.stage==='cancelled'?'已结束':row.decision?'待你决定':round.minutes?'本轮已结束':working?'正在思考':'等待下一步');
+    const status=element('span','rt-status',row.error||row.workshop?.paused?'已暂停':row.stage==='cancelled'?'已结束':row.stage==='clarify'?'等你回答':row.decision?'待你决定':round.minutes?'本轮已结束':working?'正在发言':'等待下一步');
     const back=control('rt-arrow','上一条观点',()=>{stop();show(position<1?lines.length-1:position-1);});
     const forward=control('rt-arrow','下一条观点',()=>{stop();show((position+1)%lines.length);});
     const play=control('rt-play','回放讨论',()=>{

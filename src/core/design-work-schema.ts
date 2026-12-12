@@ -57,3 +57,25 @@ export const discussionMigration = `
     FOREIGN KEY(owner,ticket) REFERENCES tickets(owner_id,key)
   ) STRICT;
 `;
+
+// Workshop v2. The floor holds the live facilitation state; notes are the owner's own words
+// with their own request ids; plans are separate artifacts whose versions are accepted turns.
+export const workshopMigration = `
+  ALTER TABLE design_work ADD COLUMN floor TEXT CHECK(floor IS NULL OR json_valid(floor));
+  CREATE TABLE discussion_notes (
+    owner TEXT NOT NULL, room TEXT NOT NULL, source TEXT NOT NULL, round INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('note','call','wrap','plan')), message TEXT NOT NULL,
+    seats TEXT NOT NULL CHECK(json_valid(seats)), position INTEGER NOT NULL, applied INTEGER,
+    plan TEXT, fingerprint TEXT NOT NULL,
+    PRIMARY KEY(owner,room,source),
+    FOREIGN KEY(owner,room) REFERENCES design_work(owner,room),
+    FOREIGN KEY(owner,room,round) REFERENCES discussion_rounds(owner,room,number)
+  ) STRICT;
+  CREATE TABLE discussion_plans (
+    owner TEXT NOT NULL, room TEXT NOT NULL, plan TEXT NOT NULL, revision TEXT NOT NULL, kind TEXT NOT NULL,
+    brief TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL, confirmed TEXT,
+    PRIMARY KEY(owner,room,plan), UNIQUE(owner,room,source),
+    FOREIGN KEY(owner,room) REFERENCES design_work(owner,room),
+    FOREIGN KEY(owner,room,revision) REFERENCES discussion_rounds(owner,room,revision)
+  ) STRICT;
+`;
