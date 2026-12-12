@@ -184,7 +184,7 @@ test('workbench intake, decision, independent checks and explicit handoff on a t
   const errors=[];
   page.on('pageerror',e=>errors.push(e.message));
   const out=process.env.PERPETUA_SCREENSHOT_DIR;
-  const shot=async name=>{if(out)await page.screenshot({path:out+'/'+name+'.png',fullPage:true});};
+  const shot=async name=>{if(out)await page.screenshot({path:out+'/'+name+'.png',fullPage:true,animations:'disabled'});};
   const refresh=async()=>page.evaluate(()=>window.dispatchEvent(new Event('focus')));
   const click=async name=>page.getByRole('button',{name,exact:true}).click();
   try {
@@ -193,17 +193,19 @@ test('workbench intake, decision, independent checks and explicit handoff on a t
     await click('连接');
     await page.locator('#secretary-text').fill(request);
     await click('发起讨论');
-    await page.locator('#design-subject').selectOption('compare');
+    await page.locator('#rt-subjects').getByRole('button',{name:'比较方案'}).click();
     assert.equal(await page.locator('#design-request').inputValue(),request);
-    await page.locator('#design-project').selectOption(project);
+    await click('＋ 关联项目');
+    await page.locator('#rt-projects').getByText('选题列表',{exact:true}).click();
     assert.ok(await page.locator('#design-confirm').isDisabled());
     await click('邀请林晓');
     await click('邀请方宁');
     await click('邀请陈墨');
     await click('与方宁交换席位');
     await click('与陈墨交换席位');
-    await page.getByLabel('讨论者 1的视角').selectOption('risk');
-    await page.getByLabel('讨论者 1的视角').selectOption('experience');
+    await click('讨论者 1，方宁');
+    await click('风险与验证');
+    await click('交互体验');
     assert.ok(await page.getByRole('button',{name:'邀请方宁，已入会'}).isDisabled());
     await page.setViewportSize({width:375,height:812});
     assert.ok(await page.locator('#design-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth));
@@ -480,7 +482,7 @@ test('open discussion UI supports five perspectives, standalone notes and option
   const errors=[];
   page.on('pageerror',e=>errors.push(e.message));
   const out=process.env.PERPETUA_SCREENSHOT_DIR;
-  const shot=async name=>{if(out)await page.screenshot({path:out+'/'+name+'.png',fullPage:true});};
+  const shot=async name=>{if(out)await page.screenshot({path:out+'/'+name+'.png',fullPage:true,animations:'disabled'});};
   const click=async name=>page.getByRole('button',{name,exact:true}).click();
   const refresh=async()=>page.evaluate(()=>window.dispatchEvent(new Event('focus')));
   try{
@@ -574,4 +576,90 @@ test('standalone comparison still requires two independent reviewers before conv
   await f.drain();
   assert.equal(f.service.list(undefined,room)[0].stage,'ready');
   assert.equal(f.count(),0);
+});
+
+test('secretary invitation seats named people and replays the five-person discussion without new model calls',{skip:!playwright},async t=>{
+  const f=await fixture(t,{answer:({stage})=>thoughts[stage]});
+  for(const [role,name,runtime] of [['editor','林晓','codex'],['channel_operator','方宁','claude'],['engineer','陈墨','dsh'],
+    ['researcher','阿禾','codex'],['qa','小乔','claude']]) {
+    const {id,department,instructions,version}=f.delivery.team.resolveRecipient({role}).employee;
+    f.delivery.team.save({id,department,instructions,role,expectedVersion:version,name,runtime});
+  }
+  const {token,base}=await discussionServer(f,t);
+  const {chromium}=await import(playwright);
+  const browser=await chromium.launch({executablePath:process.env.PERPETUA_BROWSER_EXECUTABLE});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:1360,height:910}});
+  page.setDefaultTimeout(6000);
+  const errors=[],writes=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  page.on('request',req=>{if(req.method()==='POST')writes.push(new URL(req.url()).pathname);});
+  const out=process.env.PERPETUA_SCREENSHOT_DIR;
+  const shot=async name=>{if(out)await page.screenshot({path:out+'/'+name+'.png',animations:'disabled'});};
+  const click=async name=>page.getByRole('button',{name,exact:true}).click();
+  const text=page.locator('#secretary-text');
+  try{
+    await page.goto(base+'/#/secretary');await page.locator('#token').fill(token);await click('连接');
+    const matching=await page.evaluate(()=>{
+      const roster=['林晓','林晓','小乔','方宁'].map((name,id)=>({name,id:String(id),kind:'codex'}));
+      const draft=window.Roundtable.invitation('开个研讨会，邀请林晓、小乔，讨论方宁的产品建议',roster,[]);
+      return [draft.people.map(p=>p.name),draft.ambiguities,draft.topic];
+    });
+    assert.deepEqual(matching,[['小乔'],['林晓'],'方宁的产品建议']);
+    await text.fill('怎么开个研讨会？');assert.equal(await page.locator('#rt-invite-preview').isHidden(),true);
+    await text.fill('今天先不开会，邀请林晓的事以后再说');assert.equal(await page.locator('#rt-invite-preview').isHidden(),true);
+    await text.fill('开个研讨会，邀请林晓、陌生人出席');
+    await text.press('Enter');
+    await page.locator('#rt-invitation').getByText(/陌生人/).waitFor();
+    assert.equal(await page.locator('#design-confirm').isDisabled(),true);
+    await page.keyboard.press('Escape');
+    assert.match(await text.inputValue(),/陌生人/);
+    const request='开个研讨会，邀请方宁、林晓、陈墨、阿禾、小乔出席，林晓主持，聊聊产品试用后为什么用户很少回来。';
+    await text.fill(request);
+    await page.locator('#rt-invite-preview').waitFor();
+    await shot('secretary');
+    await text.press('Enter');
+    await page.locator('#design-dialog').waitFor();
+    assert.equal(await page.locator('#design-seats .rt-person').count(),5);
+    assert.match(await page.locator('#design-seats .rt-person').first().textContent(),/林晓/);
+    assert.equal(await page.locator('#design-project').inputValue(),'');
+    assert.equal(await page.locator('#design-subject').inputValue(),'product');
+    assert.deepEqual(writes,[]);
+    assert.equal(f.calls.length,0);
+    await shot('five-invite');
+    assert.equal(await page.locator('#design-request').inputValue(),'产品试用后为什么用户很少回来。');
+    const from=page.locator('#design-seats .rt-person').nth(1),to=page.locator('#design-seats .rt-person').nth(2);
+    await from.dragTo(to);
+    assert.match(await to.textContent(),/方宁/);
+    await to.dragTo(from);
+    assert.match(await from.textContent(),/方宁/);
+    await click('确认发起讨论');
+    await page.locator('.rt-stage').waitFor();
+    assert.deepEqual(writes,['/v1/designs']);
+    assert.equal(f.service.list()[0].members.length,5);
+    await f.service.next(f.signal);
+    await page.locator('.rt-bubble').getByText(thoughts.frame.goal).waitFor();
+    await f.drain();
+    await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+    await page.locator('.thought-outcome').waitFor();
+    const stage=page.locator('.rt-stage');
+    assert.equal(await stage.locator('.rt-person').count(),5);
+    assert.equal(f.calls.length,7);
+    await stage.getByRole('button',{name:'方宁',exact:true}).click();
+    await stage.getByText(thoughts.voice1.insight,{exact:true}).waitFor();
+    await shot('five');
+    await click('回放讨论');
+    await stage.getByText(thoughts.frame.goal).waitFor();
+    await click('暂停回放');
+    await click('下一条观点');
+    await stage.getByText(thoughts.voice1.insight,{exact:true}).waitFor();
+    await page.setViewportSize({width:375,height:812});
+    await stage.getByRole('button',{name:'小乔',exact:true}).click();
+    await stage.getByText(thoughts.voice4.insight,{exact:true}).waitFor();
+    await shot('five-mobile');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    assert.equal(f.calls.length,7);
+    assert.deepEqual(writes,['/v1/designs']);
+    assert.deepEqual(errors,[]);
+  }catch(error){await shot('five-problem');console.log(errors,await page.locator('body').innerText().then(x=>x.slice(-600)));throw error;}
 });

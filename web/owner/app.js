@@ -607,6 +607,7 @@ function render() {
   if (page === 'article') renderArticle(selectRoute().draftId);
   else articleLifecycle = null;
   if (page === 'topics') renderTopics(selectRoute().topicReportId);
+  Roundtable.roster(inbox?.designRoster?.people ?? []);
   byId('discussion-nav').hidden=!inbox?.designRoster;
   if(page==='discussions' && inbox?.designRoster) renderDiscussion(selectRoute().roomId);
   else discussionView=undefined;
@@ -2408,8 +2409,16 @@ function discussionList(rooms) {
     tile.append(topicIcon(key),node('strong',info.name),node('small',info.question));
     types.append(tile);
   }
-  wrapper.append(types,node('h3','最近讨论'));
-  if(!rooms.length) wrapper.append(node('p','选一个话题，邀请同事一起想。','muted'));
+  const eligible=snapshot.inbox.designRoster.people.filter(p=>p.kind).slice(0,5);
+  const roster=eligible.length>=2?eligible:[...eligible,undefined,undefined].slice(0,3);
+  const entry=node('div',undefined,'rt-welcome');
+  const start=i=>openDesign(undefined,undefined,'idea',i==null || !roster[i] ? undefined : {people:[roster[i]]});
+  const table=Roundtable.scene(roster,{pick:start});
+  const launch=button('＋  召集一场讨论',()=>start(),'rt-start');
+  table.wrap.append(launch);
+  entry.append(table.wrap,node('p','可邀请的同事 · 点击人物请他主持，或从下方选择话题。','rt-welcome-note'));
+  wrapper.append(entry,types,node('h3','最近讨论'));
+  if(!rooms.length) wrapper.append(node('p','开会后，发言回放和纪要会保存在这里。','muted'));
   for(const row of [...rooms].sort((a,b)=>b.updated-a.updated)) {
     const link=meetingLink(row);
     link.className='discussion-row';
@@ -2550,11 +2559,14 @@ function roundNotes(row,round) {
     }
     ideas.append(cell);
   }
-  group.append(ideas);
+  const recap=node('details',undefined,'rt-recap');
+  recap.dataset.key=row.room+'-speeches-'+round.number;
+  recap.append(node('summary','查看每个人的发言与追问'),ideas);
+  group.append(recap);
   if(challenge){
     const tension=node('div',undefined,'thought-tension');
     tension.append(node('strong','换个角度看 · '+row.panel[1].name),node('p',challenge.tension),node('p',challenge.alternative,'muted'));
-    group.append(tension);
+    recap.append(tension);
   }
   if(minutes){
     const columns=node('div',undefined,'thought-columns');
@@ -2576,15 +2588,7 @@ function openRoom(row) {
   const round=row.rounds.at(-1);
   header.lastChild.dataset.phase=row.stage;
   card.append(header,node('h2',shortChoice(row.question,110)));
-  const flow=node('ol',undefined,'meeting-steps thought-steps');
-  const at=row.stage==='concluded'?4:row.stage==='synthesize'?3:row.stage==='challenge'?2:row.stage==='frame'?0:1;
-  ['梳理问题','独立观点','相互质疑','形成纪要'].forEach((text,index)=>{
-    const step=node('li');
-    step.dataset.state=index<at?'done':index===at?(row.error?'hold':'current'):'later';
-    step.append(node('span',index<at?'✓':String(index+1)),node('small',text));
-    flow.append(step);
-  });
-  if(row.stage!=='cancelled')card.append(flow);
+  card.append(Roundtable.discussion(row,round));
   if(row.stage==='concluded' && !row.error) card.append(ticketFromDiscussion(row));
   card.append(roundNotes(row,round));
   if(row.error)card.append(node('p',designProblems[row.error],'proposal-rejection'));
@@ -2644,6 +2648,24 @@ function renderDiscussion(room) {
     if(discussionView!==view)return;
     const row=rooms[0];
     if(!row)return target.replaceChildren(back,node('p','找不到这次讨论。'));
+    if(!row.error && !['concluded','decide','sent','ready','unresolved','cancelled'].includes(row.stage)){
+      const poll=async()=>{
+        if(discussionView!==view || !token || selectRoute().roomId!==room)return;
+        if(!document.hidden){
+          try {
+            const next=await request('/v1/designs?room='+encodeURIComponent(room));
+            if(discussionView!==view)return;
+            if(row.version!==next.rooms[0]?.version || row.error!==next.rooms[0]?.error) {
+              await refreshTask;
+              if(discussionView===view) await refresh();
+              if(discussionView!==view)return;
+            }
+          } catch { /* Keep the last receipt visible until the next successful read. */ }
+        }
+        if(discussionView===view)setTimeout(poll,2500);
+      };
+      setTimeout(poll,2500);
+    }
     const expanded=new Set([...target.querySelectorAll('details[open]')].map(d=>d.dataset.key));
     const prior=target.querySelector('.followup-form textarea');
     const card=row.subject?openRoom(row):workCard(row);
@@ -2688,61 +2710,72 @@ function seatBadge(person, index) {
   badge.setAttribute('aria-hidden','true');
   return badge;
 }
+function inviteAt(index,id) {
+  const {people}=meetingRoster;
+  if(!people.some(p=>p.id===id && p.kind))return;
+  const taken=meetingSeats.findIndex(s=>s.id===id);
+  if(taken===index)return;
+  if(taken>=0) meetingSeats[taken].id=meetingSeats[index].id;
+  meetingSeats[index].id=id;
+  const unfilled=meetingSeats.findIndex(s=>!s.id);
+  selectedSeat=unfilled<0?index:unfilled;
+  paintSeats();
+}
 function paintSeats() {
   const {people,perspectives}=meetingRoster;
-  const names = meetingSeats.map(slot=>people.find(p=>p.id===slot.id));
+  const names=meetingSeats.map(slot=>people.find(p=>p.id===slot.id));
   const count=names.filter(Boolean).length;
-  byId('design-seats').replaceChildren(...names.map((person,i)=>{
-    const cell=node('div',undefined,'meeting-seat');
-    cell.dataset.active=String(i===selectedSeat);
-    const choose=button('',()=>{selectedSeat=i;paintSeats();byId('design-list').querySelector('button:not(:disabled)')?.focus({preventScroll:true});},'seat-pick');
-    choose.setAttribute('aria-label',seatTitles[i]+'，'+(person?.name || '请选择成员'));
-    choose.setAttribute('aria-pressed',String(i===selectedSeat));
-    const label=node('span');
-    label.append(node('small',seatTitles[i]),node('strong',person?.name || '选择成员'),node('small',person?agents[person.kind]:'从下方邀请'));
-    choose.append(seatBadge(person,i),label);
-    const focus=node('select');
-    focus.setAttribute('aria-label',seatTitles[i]+'的视角');
-    for(const option of perspectives) focus.add(new Option(option.name,option.id));
-    focus.value=meetingSeats[i].focus;
-    focus.onchange=()=>{
-      meetingSeats[i].focus=focus.value;
-      if(selectedSeat!==i) {
-        selectedSeat=i;
-        paintSeats();
-        byId('design-seats').querySelectorAll('select')[i].focus({preventScroll:true});
-        return;
-      }
-      focus.title=perspectives.find(p=>p.id===focus.value).description;
-      byId('design-lens').textContent=focus.title;
-    };
-    focus.title=perspectives.find(p=>p.id===focus.value).description;
-    cell.append(choose,focus);
-    return cell;
+  const desk=byId('design-seats');
+  const pick=i=>{
+    selectedSeat=i;
+    paintSeats();
+    byId('design-seats').querySelectorAll('.rt-person')[i].focus({preventScroll:true});
+  };
+  const table=Roundtable.scene(names,{selected:selectedSeat,pick,drop:inviteAt});
+  table.buttons.forEach((b,i)=>{
+    b.classList.add('meeting-seat');
+    b.setAttribute('aria-label',seatTitles[i]+'，'+(names[i]?.name||'空位'));
+    if(names[i]) {
+      b.draggable=true;
+      b.ondragstart=event=>event.dataTransfer.setData('application/x-perpetua-seat',names[i].id);
+    }
+  });
+  desk.replaceChildren(table.wrap);
+  const active=meetingSeats[selectedSeat];
+  const label=names[selectedSeat]?.name||seatTitles[selectedSeat];
+  byId('rt-focus-title').textContent=label+' · '+(selectedSeat?'讨论者':'主持人');
+  const lenses=byId('rt-lenses');
+  const display=()=>{
+    byId('design-lens').textContent=perspectives.find(p=>p.id===active.focus).description;
+    for(const chip of lenses.children)chip.setAttribute('aria-pressed',String(chip.dataset.focus===active.focus));
+  };
+  lenses.replaceChildren(...perspectives.map(item=>{
+    const chip=button(item.name,()=>{active.focus=item.id;display();},'');
+    chip.dataset.focus=item.id;
+    chip.title=item.description;
+    return chip;
   }));
-  byId('design-lens').textContent=perspectives.find(p=>p.id===meetingSeats[selectedSeat].focus).description;
+  display();
   byId('design-count').textContent=count+' / '+meetingSeats.length;
-  byId('design-who').textContent=(count===meetingSeats.length?'更换':'选择')+seatTitles[selectedSeat];
+  byId('design-who').textContent=(names[selectedSeat]?'替换 '+label+'，或点其他人交换位置':'选择'+seatTitles[selectedSeat])+' · 也可以拖到座位上';
   const list=byId('design-list');
   list.replaceChildren(...people.map(person=>{
     const taken=meetingSeats.findIndex(slot=>slot.id===person.id);
     const item=button('',()=>{
-      if(taken>=0) meetingSeats[taken].id=meetingSeats[selectedSeat].id;
-      meetingSeats[selectedSeat].id=person.id;
-      const unfilled=meetingSeats.findIndex(slot=>!slot.id);
-      if(unfilled>=0) selectedSeat=unfilled;
-      paintSeats();
-      if(unfilled<0) byId('design-confirm').focus({preventScroll:true});
-      else list.querySelector('button:not(:disabled)')?.focus({preventScroll:true});
+      inviteAt(selectedSeat,person.id);
+      list.querySelector('button:not(:disabled)')?.focus({preventScroll:true});
     },'roster-member');
     const swap=taken>=0 && taken!==selectedSeat && count===meetingSeats.length;
     item.disabled=(taken>=0 && !swap) || !person.kind;
     item.setAttribute('aria-label',swap?'与'+person.name+'交换席位':'邀请'+person.name+(taken>=0?'，已入会':''));
-    if(swap) item.title='与'+person.name+'交换席位';
-    item.dataset.joined=String(taken>=0);
+    item.draggable=Boolean(person.kind);
+    item.ondragstart=event=>event.dataTransfer.setData('application/x-perpetua-seat',person.id);
+    item.title=item.getAttribute('aria-label');
     const name=node('span');
-    name.append(node('strong',person.name),node('small',person.kind?agents[person.kind]:'执行工具不可用'));
-    item.append(seatBadge(person,taken),name,node('span',swap?'⇄':taken>=0?'✓':person.kind?'+':'—','roster-sign'));
+    name.append(node('strong',person.name),node('small',person.kind?agents[person.kind]:'工具不可用'));
+    const face=Roundtable.portrait(Roundtable.faceIndex(person));
+    face.classList.add('rt-mini');
+    item.append(face,name,node('span',swap?'⇄':taken>=0?'✓':person.kind?'+':'—','roster-sign'));
     return item;
   }));
   const error=byId('design-error');
@@ -2752,7 +2785,6 @@ function paintSeats() {
   byId('seat-less').disabled=meetingSeats.length<=2;
   byId('seat-more').disabled=meetingSeats.length>=5 || meetingSeats.length>=people.filter(p=>p.kind).length;
   byId('meeting-limit').textContent=comparison?'最多 12 次调用 · 24 小时后暂停':'本轮最多 '+(meetingSeats.length+2)+' 次调用 · 只讨论，不开单';
-  byId('design-seats').dataset.size=meetingSeats.length;
   error.textContent=shortage?'可用成员不足，请减少人数或检查团队的工具设置。':'';
   byId('design-confirm').disabled=count!==meetingSeats.length;
 }
@@ -2798,24 +2830,15 @@ function meetingOverview(row) {
   if(at>=0) view.append(progress);
   const compare=row.comparison;
   const all=row.panel;
-  const seats=node('div',undefined,'discussion-seats');
-  all.forEach((person,index)=>{
-    const opinion=compare?.opinions.find(op=>op.seat===index);
-    const check=compare?.checks.find(c=>c.seat===index);
-    const rejected=compare?.rejectedBy===index;
-    const speaker=node('div',undefined,'speaker');
-    const text=node('div');
-    const role=!index?(person.focus?'主笔 · '+person.perspective:'主笔'):person.perspective;
-    text.append(node('small',role),node('strong',person.name),node('small',agents[person.kind]));
-    const state=rejected?'退回':check?'已复核':compare?.rejectedBy!=null && index?'待重新复核':opinion?'建议 '+(opinion.choice?'B':'A'):!index?(row.materials.length?'第 '+row.materials.length+' 版':'拟案中'):row.stage==='draft'?'待初审':'独立审阅';
-    const flag=node('small',state,'speaker-state');
-    flag.dataset.tone=rejected?'warning':check?'pass':opinion?(opinion.choice?'b':'a'):'neutral';
-    text.append(flag);
-    speaker.append(seatBadge(person,index),text);
-    seats.append(speaker);
+  const room=Roundtable.discussion(row,{
+    frame:compare ? {goal:row.question,assumptions:compare.options} : undefined,
+    voices:(compare?.opinions??[]).map(op=>({seat:op.seat,value:{
+      insight:'我建议 '+(op.choice?'B':'A')+'。'+op.evidence,reason:op.blocker,question:''}})),
+    challenge:row.rejection && compare?.rejectedBy!=null?{seat:compare.rejectedBy,tension:row.rejection}:undefined,
+    minutes:row.stage==='ready'?{takeaway:shortChoice(row.materials.at(-1),100)}:undefined,
   });
-  view.append(seats);
-  if (!compare) return view;
+  view.append(room);
+  if(!compare)return view;
   const split=new Set(compare.opinions.map(o=>o.choice)).size>1;
   const summary=node('div',undefined,'comparison-head');
   summary.append(node('strong',compare.opinions.length<2?'备选方案':split?'意见有分歧':'两人都建议 '+(compare.opinions[0].choice?'B':'A')),
@@ -2876,41 +2899,81 @@ function meetingOverview(row) {
   return view;
 }
 
-let replacingDesign;
-function openDesign(project, previous, key='idea') {
-  const subject=byId('design-subject');
-  subject.replaceChildren(...subjectKeys().map(k=>new Option(subjectInfo(k).name,k)));
-  subject.value=previous?(previous.subject || 'compare'):key;
-  subject.disabled=Boolean(previous);
-  replacingDesign = previous;
-  const menu = byId('design-project');
-  menu.replaceChildren(new Option('暂不关联项目', ''));
-  for (const item of projects().filter(p => p.state === 'active' && p.departmentStatus?.stoppedAt == null)) {
-    menu.add(new Option(item.title, item.id));
-  }
-  menu.value = project || '';
-  menu.disabled = Boolean(previous);
-  menu.onchange = paintSeats;
-  const describe=()=>{
-    const comparison=subject.value==='compare';
-    menu.options[0].textContent='暂不关联项目';
-    byId('design-request').placeholder=subjectInfo(subject.value).question;
-    byId('design-request').minLength=comparison?5:1;
+let replacingDesign,invitationDraft;
+function openDesign(project,previous,key='idea',invite) {
+  const subject=byId('design-subject'),menu=byId('design-project'),field=byId('design-request');
+  replacingDesign=previous;
+  invitationDraft=invite?.source;
+  subject.value=previous?(previous.subject||'compare'):key;
+  const available=projects().filter(p=>p.state==='active' && p.departmentStatus?.stoppedAt==null);
+  menu.value=project||'';
+  const projectButton=byId('rt-link-project'),picker=byId('rt-project-picker'),search=byId('rt-project-search');
+  const setProject=id=>{
+    menu.value=id;
+    projectButton.textContent=id?'◈ '+projectName(id):'＋ 关联项目';
+    picker.hidden=true;
   };
+  const results=()=>{
+    const matches=available.filter(p=>p.title.toLowerCase().includes(search.value.trim().toLowerCase()));
+    byId('rt-projects').replaceChildren(...[{id:'',title:'不关联项目'},...matches].map(item=>{
+      const b=button(item.title,()=>setProject(item.id),'');
+      b.setAttribute('aria-pressed',String(item.id===menu.value));
+      return b;
+    }));
+  };
+  projectButton.disabled=Boolean(previous);
+  setProject(menu.value);
+  projectButton.onclick=()=>{
+    picker.hidden=!picker.hidden;
+    if(!picker.hidden){search.value='';results();search.focus();}
+  };
+  search.oninput=results;
+  search.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();byId('rt-projects').querySelectorAll('button')[1]?.click();}};
+  const topics=byId('rt-subjects');
+  const describe=()=>{
+    field.placeholder=subjectInfo(subject.value).question;
+    field.minLength=subject.value==='compare'?5:1;
+    for(const btn of topics.children)btn.setAttribute('aria-pressed',String(btn.dataset.subject===subject.value));
+  };
+  topics.replaceChildren(...subjectKeys().map(k=>{
+    const btn=button(subjectInfo(k).name,()=>{
+      if(subject.value===k)return;
+      if(k==='compare' && meetingSeats.length>3 && meetingSeats.slice(3).some(s=>s.id)){
+        byId('design-error').textContent='比较方案限三位，请先移除多余席位。';
+        return;
+      }
+      subject.value=k;
+      describe();
+      const old=meetingSeats;
+      const defaults=subjectInfo(k).seats;
+      meetingSeats=Array.from({length:k==='compare'?3:old.length},(_,i)=>({id:old[i]?.id,focus:defaults[i]||old[i]?.focus||'risk'}));
+      selectedSeat=Math.max(0,meetingSeats.findIndex(m=>!m.id));
+      paintSeats();
+    },'');
+    btn.dataset.subject=k;
+    btn.disabled=Boolean(previous);
+    return btn;
+  }));
   describe();
-  subject.onchange=()=>{
-    describe();
-    const old=meetingSeats;
-    startSeats();
-    meetingSeats.forEach((m,i)=>{m.id=old[i]?.id;});
+  startSeats(previous);
+  const hint=byId('rt-invitation');
+  hint.hidden=!invite?.source;
+  if(invite) {
+    const size=Math.min(5,Math.max(2,invite.people.length||3));
+    const defaults=subjectInfo(subject.value).seats;
+    meetingSeats=Array.from({length:size},(_,i)=>({id:invite.people[i]?.id,focus:defaults[i]||['risk','operations'][i-3]}));
     selectedSeat=Math.max(0,meetingSeats.findIndex(m=>!m.id));
     paintSeats();
-  };
-  startSeats(previous);
-  const draft = selectRoute().page==='discussions'?'':byId(project ? 'project-say' : 'secretary-text').value;
-  byId('design-request').value = previous?.request ?? draft;
-  byId('design-note').textContent = previous ? '原协商将结束，旧决定和授权不会沿用。' : '只使用你填写的文字，不读取项目文件。实施和发布需要另外授权。';
+    const issue=(invite.people.length>5?'最多五人，以下仅列出前五位。':'')+
+      (invite.ambiguities?.length?'需核对同名或不可用成员：'+invite.ambiguities.join('、')+'。':'')+
+      (invite.unknown?.length?'请核对未匹配的名字：'+invite.unknown.join('、')+'。':'');
+    hint.textContent=issue+'按姓名匹配了 '+invite.people.length+' 位同事，请核对出席名单、主持人和议题。';
+  }
+  const draft=selectRoute().page==='discussions'?'':byId(selectRoute().page==='project'?'project-say':'secretary-text').value;
+  field.value=previous?.request ?? invite?.topic ?? draft;
+  byId('design-note').textContent=previous?'调整会结束原讨论，旧授权不会沿用。':'只分享议题文字。点桌边的人可以换座或换视角。';
   byId('design-dialog').showModal();
+  field.focus({preventScroll:true});
 }
 byId('design-new').onclick = () => openDesign();
 byId('design-project-new').onclick = () => openDesign(selectRoute().projectId);
@@ -2935,7 +2998,7 @@ byId('design-form').onsubmit = async event => {
     if (session !== generation) return;
     byId('design-dialog').close();
     const origin = byId(selectRoute().page==='secretary' ? 'secretary-text' : 'project-say');
-    if (!previous && selectRoute().page!=='discussions' && origin.value.trim()===request) { origin.value=''; origin.dispatchEvent(new Event('input')); }
+    if (!previous && selectRoute().page!=='discussions' && (origin.value.trim()===request || origin.value.trim()===invitationDraft)) { origin.value=''; origin.dispatchEvent(new Event('input')); }
     delete form.dataset.requestPayload;
     await refreshTask;
     if (session !== generation) return;
@@ -3225,7 +3288,7 @@ function renderSecretary(active) {
   designSummary();
   const preview = Boolean(inbox?.decisionPreview);
   byId('secretary-form').hidden = preview;
-  byId('secretary-text').placeholder = '告诉' + secretaryName() + '你想完成什么，或粘贴截图';
+  byId('secretary-text').placeholder = '告诉' + secretaryName() + '你想做什么，或说「开个研讨会，邀请小林、阿禾讨论新选题」';
   if (!timeline.length && (preview || snapshot.secretaryChat)) {
     const intro = node('section', undefined, 'secretary-welcome');
     const heading = preview ? (waitingCount() ? '有方案需要你定方向' : '查看方案的下一步') : '今天想推进什么？';
@@ -5212,6 +5275,7 @@ let composerImages = [];
 const imageTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'], maxImages = 4, maxImageBytes = 5 * 1024 * 1024;
 
 function renderComposerImages() {
+  secretaryInvitePreview();
   const box = byId('secretary-images');
   box.replaceChildren(...composerImages.map((image, index) => {
     const item = node('div', undefined, 'composer-image');
@@ -5241,6 +5305,22 @@ async function addComposerImages(files) {
   renderComposerImages();
 }
 
+let sendAsChat=false;
+function secretaryInvitePreview() {
+  const box=byId('rt-invite-preview'),text=byId('secretary-text').value.trim();
+  box.replaceChildren();
+  const draft=!sendAsChat && !composerImages.length && snapshot.inbox?.designRoster &&
+    Roundtable.invitation(text,snapshot.inbox.designRoster.people,projects());
+  box.hidden=!draft;
+  if(!draft)return;
+  box.append(node('strong','准备开会'));
+  for(const person of draft.people.slice(0,5)){
+    const icon=Roundtable.portrait(Roundtable.faceIndex(person));
+    icon.setAttribute('aria-label',person.name);box.append(icon);
+  }
+  box.append(node('small',draft.people.length?draft.people.map(p=>p.name).join('、'):'回车选择出席人'),
+    button('当作普通消息',()=>{sendAsChat=true;secretaryInvitePreview();byId('secretary-text').focus();}));
+}
 function fitComposer() {
   const input = byId('secretary-text');
   input.style.height = 'auto';
@@ -5250,6 +5330,7 @@ function fitComposer() {
 {
   const form = byId('secretary-form'), input = byId('secretary-text'), file = byId('secretary-file');
   input.addEventListener('input', fitComposer);
+  input.addEventListener('input',()=>{sendAsChat=false;secretaryInvitePreview();});
   input.addEventListener('keydown', event => {
     // Enter sends; Shift+Enter is a new line; Enter that confirms an input-method candidate does neither.
     if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -5281,12 +5362,20 @@ function fitComposer() {
 bindForm('secretary-form', async (form, session) => {
   const text = byId('secretary-text').value.trim();
   if (!text && !composerImages.length) return;
+  if (!composerImages.length && snapshot.inbox?.designRoster && !sendAsChat) {
+    const invite=Roundtable.invitation(text,snapshot.inbox.designRoster.people,projects());
+    if(invite) {
+      openDesign(invite.project,undefined,invite.subject,{...invite,source:text,topic:invite.topic||text});
+      return;
+    }
+  }
   const images = composerImages.map(({ mime, data }) => ({ mime, data }));
   const messageId = stableRequestId(form,{text,images:images.map(image => image.data.length + ':' + image.data.slice(-32))},'message');
   const result = await post('/v1/secretary/messages', { text,messageId,images });
   if (session !== generation) return;
   form.reset();
   composerImages = [];
+  sendAsChat=false;
   renderComposerImages();
   fitComposer();
   delete form.dataset.messagePayload;
@@ -5720,8 +5809,15 @@ byId('disconnect').onclick = () => {
   byId('convert-project').replaceChildren();
   byId('convert-targets').replaceChildren();
   byId('convert-kind').onchange=null;
+  Roundtable.roster([]);
   meetingRoster=undefined; meetingSeats=[];
-  for (const field of ['design-project','design-seats','design-list']) byId(field).replaceChildren();
+  for (const field of ['design-seats','design-list','rt-projects','rt-lenses','rt-subjects']) byId(field).replaceChildren();
+  byId('rt-link-project').textContent='';
+  byId('rt-invitation').textContent='';
+  invitationDraft=undefined;
+  sendAsChat=false;
+  byId('rt-invite-preview').replaceChildren();
+  byId('rt-invite-preview').hidden=true;
   delete byId('design-form').dataset.requestPayload;
   replacingDesign = undefined;
   byId('decision-list').replaceChildren();

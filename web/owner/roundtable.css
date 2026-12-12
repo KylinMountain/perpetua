@@ -1,0 +1,180 @@
+/* A local, responsive 2.5D meeting room. No remote artwork or fonts. */
+.rt-scene { position:relative; aspect-ratio:1000/480; overflow:hidden; isolation:isolate; border-radius:20px; background:#182736; container-type:inline-size; box-shadow:inset 0 0 0 1px #ffffff15 }
+.rt-interior { display:block; width:100%; height:100%; position:absolute; inset:0; pointer-events:none }
+.rt-person { position:absolute; transform:translate(-50%,-50%); width:15%; padding:0; border:none; background:none; display:flex; flex-direction:column; align-items:center; color:white; gap:0; min-width:0; cursor:pointer; z-index:1; transition:filter .2s; -webkit-tap-highlight-color:transparent }
+.rt-person:focus-visible,.rt-person:hover { z-index:3; outline:none; filter:brightness(1.12) }
+.rt-person:focus-visible .rt-name { outline:2px solid #fff; outline-offset:2px }
+.rt-figure { position:relative; display:grid; place-items:center; aspect-ratio:140/156; width:100%; transform-origin:50% 85%; transition:transform .3s cubic-bezier(.2,.7,.3,1.6); filter:drop-shadow(0 6px 5px #0b1b2b66) }
+.rt-person:is(:hover,:focus-visible,.rt-over) .rt-figure { transform:translateY(-5px) scale(1.09) }
+.rt-person[aria-pressed=true] .rt-figure { transform:translateY(-4px) scale(1.06) }
+.rt-figure>svg { position:relative; width:100%; overflow:visible; animation:rt-arrive .45s cubic-bezier(.15,.8,.28,1.3) both }
+.rt-figure:before { content:""; position:absolute; width:90%; aspect-ratio:1; top:1%; border-radius:50%; background:#73ffe2; box-shadow:0 0 30px #59ffd3b5; opacity:0; transition:opacity .3s }
+.rt-person[aria-pressed=true] .rt-figure:before,.rt-over .rt-figure:before { opacity:.86 }
+.rt-person[data-filled=false] .rt-figure:before { display:none }
+.rt-person[data-filled=false] .rt-figure { filter:none }
+.rt-empty { width:55%; aspect-ratio:1; border:2px dashed #c6e6ed9c; border-radius:50%; background:#112637cf; display:grid; place-items:center; font-size:4cqw; color:#e1f7f8; line-height:1 }
+.rt-person[aria-pressed=true] .rt-empty { border-color:#64ffe0; background:#164845; color:#66ffe3; animation:rt-pulse 1.9s ease-in-out infinite }
+.rt-name { margin-top:-1.3cqw; z-index:1; background:#111f2fed; border:1px solid #c2d6dc4a; font-size:clamp(11px,1.52cqw,15px); padding:.16em .8em; border-radius:100px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; max-width:122%; box-shadow:0 4px 10px #0d233742 }
+.rt-person[aria-pressed=true] .rt-name { background:#80efd7; color:#102d32; border-color:#b9fff0 }
+.rt-host { color:#fbc66a }
+.rt-person[aria-pressed=true] .rt-host { color:#35534f }
+.rt-body,.rt-head,.rt-mouth,.rt-eyes,.rt-arm { transform-box:fill-box; transform-origin:center; animation-delay:var(--rt-delay) }
+.rt-body { animation:rt-breathe 4.2s ease-in-out var(--rt-delay) infinite; transform-origin:bottom }
+.rt-head { animation:rt-tilt 6s ease-in-out var(--rt-delay) infinite; transform-origin:50% 87% }
+.rt-eyes { animation:rt-blink 4.4s ease-in-out var(--rt-delay) infinite }
+.rt-speaking .rt-head { animation:rt-nod 1.6s ease-in-out 2 }
+.rt-speaking .rt-arm,.rt-person:hover .rt-arm { transform-origin:6% 40%; animation:rt-hand 1.7s ease-in-out 2 }
+.rt-speaking .rt-mouth { animation:rt-talk .5s ease-out 7 }
+.rt-steam { animation:rt-drift 3.7s ease-in-out infinite }
+.rt-star { animation:rt-star 3s ease-in-out infinite alternate }
+.rt-star:nth-child(3n) { animation-delay:-2s }
+.rt-wave { display:none; align-items:center; position:absolute; top:15%; right:-5%; gap:3px; padding:5px 7px; height:24px; border-radius:20px; background:#113637 }
+:is(.rt-speaking,.rt-thinking) .rt-wave { display:flex }
+.rt-wave i { display:block; width:3px; height:12px; background:var(--accent); border-radius:4px; animation:rt-wave .8s .15s ease-in-out 5 alternate }
+.rt-thinking .rt-wave i { animation:rt-bounce 1s infinite; height:4px; width:4px }
+.rt-wave i:nth-child(2) { animation-delay:-.42s }
+.rt-wave i:nth-child(3) { animation-delay:-.24s }
+@keyframes rt-arrive { from{transform:translateY(-13px) scale(.92)}to{transform:translateY(0) scale(1)} }
+@keyframes rt-pulse { 50%{box-shadow:0 0 0 6px #78ffee30} }
+@keyframes rt-breathe { 50%{transform:translateY(-2px) scaleY(1.018)} }
+@keyframes rt-tilt { 35%,72%{transform:rotate(0)}46%,58%{transform:rotate(5deg)} }
+@keyframes rt-blink { 0%,91%,97%,100%{transform:scaleY(1)}94%{transform:scaleY(.09)} }
+@keyframes rt-nod { 30%,70%{transform:rotate(4deg) translateY(3px)}50%{transform:rotate(-4deg) translateY(-3px)} }
+@keyframes rt-hand { 25%,65%{transform:rotate(-64deg)}45%{transform:rotate(-37deg)} }
+@keyframes rt-talk { 35%{transform:scale(1.1,1.7)}75%{transform:scale(.9,.7)} }
+@keyframes rt-drift { 0%{transform:translateY(2px);opacity:0}45%{opacity:.46}100%{transform:translateY(-15px);opacity:0} }
+@keyframes rt-star { 0%{opacity:.28}100%{opacity:.95} }
+@keyframes rt-wave { 0%,100%{transform:scaleY(.3)}50%{transform:scaleY(1.25)} }
+@keyframes rt-bounce { 40%{transform:translateY(-3px)} }
+.rt-stage { margin:18px 0; border:1px solid var(--line-strong); border-radius:20px; overflow:hidden; background:#13232e }
+.rt-stage .rt-scene { border-radius:0 }
+.rt-bubble { position:absolute; left:25.5%; bottom:6%; width:49%; padding:1.4cqw 2cqw; border-radius:1.6cqw; background:#fff8e8; color:#203142; box-shadow:0 8px 20px #0b223d52; z-index:2 }
+.rt-caption,.rt-toolbar { display:flex; gap:10px; align-items:center }
+.rt-caption strong { font-size:clamp(13px,1.65cqw,17px) }
+.rt-caption small { color:#61727b; font-size:clamp(11px,1.4cqw,13px) }
+.rt-bubble p { font-weight:550; margin:4px 0 0; font-size:clamp(13px,1.8cqw,18px); line-height:1.45; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere }
+.rt-toolbar { padding:10px 18px; gap:7px; color:#afc5ce }
+.rt-toolbar .rt-status { margin-right:auto; display:flex; align-items:center; gap:8px; font-size:13px }
+.rt-status:before { content:""; width:7px; height:7px; background:#70ddc4; border-radius:50% }
+.rt-toolbar button { display:grid; place-items:center; line-height:1; background:#253945; color:#e5f7f5; height:34px; border-radius:30px; padding:0 14px; font-size:13px }
+.rt-toolbar .rt-arrow { font-size:22px; width:34px; padding:0 }
+.rt-toolbar button:disabled { cursor:default; opacity:.38 }
+.rt-count { font:12px var(--mono); margin-right:6px }
+.rt-stage details { padding:0 20px 12px; font-size:13px }
+.rt-stage details summary { cursor:pointer; color:#91cbbb }
+.rt-stage details p { white-space:pre-wrap; margin:6px 0 }
+.rt-welcome { margin:12px 0 22px; position:relative }
+.rt-welcome .rt-scene { aspect-ratio:1000/420 }
+.rt-welcome .rt-interior { height:115%; top:-6% }
+.rt-welcome .rt-person { cursor:pointer }
+.rt-welcome .rt-person .rt-name { color:#fff }
+.rt-start { position:absolute; left:50%; bottom:15%; transform:translateX(-50%); padding:12px 24px; background:#fff3d4; color:#22323e; border-radius:28px; box-shadow:0 6px 18px #151b3370; font-size:16px; z-index:3; white-space:nowrap }
+.rt-welcome-note { font-size:12px; color:var(--muted); margin-top:6px }
+.rt-topics { display:flex; flex-wrap:wrap; gap:6px; margin:0 }
+.rt-topics button { border:1px solid var(--line-strong); color:var(--muted); background:var(--surface-2); border-radius:24px; padding:6px 12px; font-size:13px }
+.rt-topics button[aria-pressed=true] { background:var(--accent-soft); border-color:var(--accent-line); color:var(--accent) }
+#design-dialog { width:min(1080px,96vw); max-height:96dvh; padding:20px 24px }
+#design-form { gap:10px }
+#design-form .rt-prep { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(0,1fr); gap:16px; align-items:start }
+#design-form .rt-seat-room { min-width:0 }
+#design-form .rt-cast { display:grid; gap:10px; min-width:0 }
+#design-form .rt-chair { display:flex; align-items:center; gap:8px; min-height:32px }
+.rt-chair > strong { font-size:14px; margin-right:auto }
+#design-form .rt-chair button { padding:4px 9px; border-radius:20px; min-height:30px; font-size:12px }
+#design-form .rt-desk .rt-scene { aspect-ratio:1000/480; border-radius:14px }
+.rt-desk .rt-interior { object-fit:cover; background:#192633 }
+#design-form #design-list { grid-template-columns:repeat(2,minmax(0,1fr)); max-height:248px }
+#design-form #design-list .roster-member { padding:7px; gap:7px }
+#design-list .rt-mini { width:34px; height:38px; flex:none; overflow:visible }
+#design-list .rt-mini * { animation:none }
+#design-list .roster-member:disabled { opacity:.68 }
+#design-form .rt-lenses { display:flex; gap:5px; flex-wrap:wrap }
+#design-form .rt-lenses button { background:transparent; color:var(--muted); border:1px solid var(--line-strong); font-size:12px; border-radius:18px; padding:4px 10px; min-height:28px }
+#design-form .rt-lenses button[aria-pressed=true] { background:var(--accent-soft); color:var(--accent); border-color:var(--accent-line) }
+#design-form .rt-issue { display:grid; gap:5px }
+#design-form .rt-invite-line { display:flex; align-items:center; gap:6px; flex-wrap:wrap }
+#design-form .rt-invite-line button { min-height:32px; padding:4px 9px }
+#design-form .rt-projects { display:flex; gap:7px; flex-wrap:wrap; max-height:102px; overflow:auto }
+.rt-projects button { background:var(--surface-2); color:var(--ink); font-size:12px; border:1px solid var(--line-strong); border-radius:16px }
+.rt-projects button[aria-pressed=true] { color:var(--accent); border-color:var(--accent) }
+#design-form .rt-room-label { color:var(--muted); font-size:12px; margin:6px 0 }
+#design-form .rt-hint { color:#f5cb82; background:var(--attn-bg); font-size:13px; padding:8px 12px; border-radius:10px }
+.rt-new-dialog #design-title { font-size:21px }
+#design-form .rt-seat-person { display:block; font-size:12px; color:var(--muted) }
+.rt-recap { border-top:1px solid var(--line-strong); margin:14px 0; padding:12px 0 }
+.rt-recap>summary { cursor:pointer; color:var(--muted); font-size:14px }
+.rt-stage .rt-person:focus-visible { outline:none }
+@media(max-width:850px) {
+  #design-form .rt-prep { grid-template-columns:1fr }
+  #design-dialog { padding:14px }
+  #design-form #design-list { grid-template-columns:repeat(3,minmax(0,1fr)); max-height:174px }
+  #design-form .rt-chair { flex-wrap:wrap }
+  #design-form .meeting-footer { position:sticky; bottom:-16px; z-index:5; padding:8px 0 14px; background:var(--surface) }
+}
+@media(max-width:610px) {
+  .rt-person { width:18% }
+  .rt-scene { aspect-ratio:1000/610 }
+  .rt-interior { width:127%; left:-13.5% }
+  .rt-name { padding:2px 5px; line-height:1.3; font-size:10px; max-width:125% }
+  .rt-person .rt-wave { transform:scale(.7); right:-13%; top:4% }
+  .rt-bubble { position:relative; width:auto; left:auto; bottom:auto; border-radius:0; min-height:80px; padding:12px 16px }
+  .rt-stage .rt-scene { padding-bottom:0; overflow:visible; aspect-ratio:1000/610 }
+  .rt-stage .rt-bubble { position:absolute; top:100%; left:0; width:100%; height:108px; min-height:0 }
+  .rt-stage .rt-toolbar { margin-top:108px; padding:9px; gap:5px }
+  .rt-toolbar .rt-count { margin-right:0 }
+  .rt-toolbar button { font-size:12px; padding:0 9px }
+  .rt-toolbar .rt-status { font-size:11px; gap:4px }
+  .rt-toolbar .rt-arrow { width:30px; font-size:20px }
+  .rt-start { padding:7px 12px; font-size:13px; bottom:9% }
+  .rt-welcome .rt-scene { aspect-ratio:1000/575 }
+  .rt-welcome .rt-interior { top:-4%; height:107% }
+  #design-form #design-list { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  #design-form .rt-topics button { min-height:32px; font-size:12px; padding:5px 9px }
+  #design-form .rt-desk .rt-scene { aspect-ratio:1000/590 }
+}
+@media (prefers-reduced-motion:reduce) {
+  .rt-scene *,.rt-stage *,.rt-scene *::before { animation:none !important; transition:none !important }
+}
+
+#design-form #design-seats { display:block; width:100% }
+#design-form #design-list .roster-member { display:flex }
+#design-form .rt-person.meeting-seat { padding:0; border:none; background:none; text-align:center; display:flex; gap:0 }
+.rt-person>.rt-figure { pointer-events:none }
+.rt-person[data-filled=false] .rt-name { max-width:150% }
+.rt-room-label { min-height:1.5em }
+#rt-project-search { width:100%; margin-bottom:8px }
+#rt-link-project { max-width:62%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#rt-invite-preview { display:flex; gap:8px; align-items:center; flex-wrap:wrap; color:var(--accent); font-size:13px; padding:6px 2px; border-bottom:1px solid var(--line) }
+#rt-invite-preview svg { width:30px; height:34px; margin-right:-10px }
+#rt-invite-preview small { margin-left:8px; color:var(--muted) }
+#rt-invite-preview button { margin-left:auto; font-size:12px }
+.rt-stage .rt-person[aria-pressed=true] { z-index:2 }
+.rt-stage .rt-person[aria-pressed=true] .rt-name { color:#123e3d }
+.rt-stage .rt-person[data-side=left] .rt-head { transform-origin:60% 85% }
+.rt-stage .rt-figure::before { top:0 }
+.rt-stage .rt-wave { pointer-events:none }
+.rt-stage .rt-person.rt-listen .rt-arm { animation:none }
+#design-form .rt-chair .muted { text-align:right }
+#design-form .rt-desk { margin-bottom:10px }
+#design-form #design-list .roster-member > span:nth-child(2) { min-width:0 }
+#design-form #design-list .roster-member:not(:disabled) { cursor:grab }
+@media(max-width:610px){
+  .rt-scene[data-count="5"] .rt-person { width:17% }
+  .rt-person .rt-name { max-width:140%; padding:1px 4px }
+  .rt-stage .rt-toolbar { margin-top:114px }
+  .rt-stage .rt-bubble { height:114px }
+  .rt-stage .rt-caption small { font-size:11px }
+  .rt-welcome .rt-start { bottom:7% }
+  #design-form .rt-seat-room .rt-chair { margin:0 }
+  #design-form .rt-seat-room .rt-chair strong { font-size:13px }
+  #design-form #design-list .roster-member { padding:5px }
+}
+
+.rt-bubble:before { content:""; position:absolute; top:-10px; left:calc(50% - 10px); border:11px solid transparent; border-bottom-color:#fff8e8; border-top:0 }
+.rt-bubble[data-from=left]:before { left:9%; transform:skewX(32deg) }
+.rt-bubble[data-from=right]:before { left:86%; transform:skewX(-32deg) }
+.rt-figure>svg { animation-duration:.28s }
+.meeting-overview .rt-stage { margin:0 }
+#design-form .rt-issue textarea { min-height:56px }
+.rt-stage .rt-figure:not(:hover) { will-change:transform }
+@media(max-width:610px){.rt-bubble:before{display:none}}

@@ -2,6 +2,12 @@
 
 给接手的 Claude Code、Dot、Codex 和开发者。只靠这个仓库就能继续，无需之前的聊天记录、原机器工作目录或临时测试库。
 
+## 最近更新 · 圆桌与秘书召集
+
+- [操作说明与动画](../24-secretary-departments.md#8-讨论室)。工作台秘书文字入口由 [app.js](../../web/owner/app.js) 的 secretaryInvitePreview 和 secretary-form 提交处理器接入。命中后先拟定席位，确认才调用原有创建接口。不要同时投递普通消息。此路径未覆盖飞书或直接调用消息 API。
+- [roundtable.js](../../web/owner/roundtable.js) 负责本地矢量场景、排座、姓名识别和回放；[roundtable.css](../../web/owner/roundtable.css) 负责响应式布局、动作和减少动态效果。新增静态资源在 [owner-dashboard.ts](../../src/core/owner-dashboard.ts) 显式注册。模型文字与用户姓名通过 textContent 渲染。
+- 启用 Chrome 后运行下方三份测试，当前 37 项通过。五人流程可以用 --test-name-pattern='secretary invitation' 过滤。仅测试回执，无真实模型调用。历史 36 项记录属于改版前的提交。
+
 ## 先恢复到正确位置
 
 - 仓库为 `KylinMountain/perpetua`，GitHub 使用个人账号 `KylinMountain`。从 [实现 PR #129](https://github.com/KylinMountain/perpetua/pull/129) 的最新 head 接手，分支为 `PP-00129-deliberation-phase-a`。本轮功能提交为 `a344a92`，包含远端此前的待办排序修复 `61b7ddc`。基线为 `c4e5c55`。先看远端，后续可能已有新提交。
