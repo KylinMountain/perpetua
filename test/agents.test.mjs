@@ -180,7 +180,7 @@ test('the operations department runs whichever agent the Owner picked for each s
     } });
   const dshRound = await viaDsh.topicRound('wechat');
   assert.equal(dshRound.status, 'recorded');
-  assert.match(kernel.departmentReports('owner', 0).at(-1).summary, /渠道运营（DSH） 读了/);
+  assert.match(kernel.departmentReports('owner', 0).at(-1).summary, /方宁（DSH） 读了/);
   assert.deepEqual(used.at(-1), ['topics', 'dsh']);
   withDsh.assign({ role: 'operations.topics', agent: 'codex' });
 

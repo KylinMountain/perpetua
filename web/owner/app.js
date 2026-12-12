@@ -3100,7 +3100,8 @@ function paintSeats() {
     item.ondragstart=event=>event.dataTransfer.setData('application/x-perpetua-seat',person.id);
     item.title=item.getAttribute('aria-label');
     const name=node('span');
-    name.append(node('strong',person.name),node('small',person.kind?agents[person.kind]:'工具不可用'));
+    const title=(person.roles??[]).map(r=>memberRoles[r]?.[0]).filter(Boolean)[0];
+    name.append(node('strong',person.name),node('small',[title,person.kind?agents[person.kind]:'工具不可用'].filter(Boolean).join(' · ')));
     const face=Roundtable.portrait(Roundtable.faceIndex(person));
     face.classList.add('rt-mini');
     item.append(face,name,node('span',swap?'⇄':taken>=0?'✓':person.kind?'+':'—','roster-sign'));

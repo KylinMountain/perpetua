@@ -41,7 +41,7 @@ test('fresh owners receive seven durable identities and three teams, without a l
   assert.equal(first.employees.length,7);
   assert.deepEqual(first.teams.map(value => value.id),['engineering','lab','operations']);
   assert.equal(first.teams.find(value => value.id === 'lab').memberIds.length,1);
-  assert.equal(person(team,'researcher').name,'研究／探索员');
+  assert.equal(person(team,'researcher').name,'阿禾');
   state.project('product');
   assert.equal(team.overview().employees.length,7);
   assert.equal(state.storage.db.prepare('SELECT employee_id FROM responsibilities WHERE project_id=?').get('product').employee_id,
