@@ -7,6 +7,7 @@ import {Storage} from '../dist/core/storage.js';
 import {Governance} from '../dist/core/governance.js';
 import {EngineeringDelivery} from '../dist/business/engineering/engineering-delivery.js';
 import {DesignWork} from '../dist/core/design-work.js';
+import {historicalDatabase,currentSchemaVersion} from './helpers/historical-storage.mjs';
 
 // Workshop v2 with a temporary database and scripted receipts. No real model, project or ticket.
 const owner='owner';
@@ -334,4 +335,119 @@ test('a confirmed plan comes back for review, and the lessons become each member
   const next=f.open({source:'next'});
   await f.drain();
   assert.ok(f.calls.filter(c=>c.stage==='frame').at(-1).prompt.includes('提示时机太早'));
+});
+
+// Regressions reported in review of f6cfd94.
+test('a database that already ran the first workshop migration upgrades in place',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'workshop-upgrade-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const path=join(dir,'old.sqlite');
+  (await historicalDatabase(path,(await currentSchemaVersion())-1)).close();
+  const storage=await Storage.open(path);
+  t.after(()=>storage.close());
+  assert.deepEqual(storage.db.prepare('SELECT review_at,reviewed,outcome,reviewers FROM discussion_plans').all(),[]);
+});
+
+async function reviewedRoom(t,script) {
+  const f=await fixture(t,async(call,g)=>{
+    if(call.stage.startsWith('audit')) return {accepted:true,issues:[],reason:'OK'};
+    return (await script?.(call,g)) ?? answer([])(call,g);
+  });
+  const room=f.open({panel:f.panel.slice(0,3),calls:14});
+  await f.drain();
+  const row=f.get(room);
+  f.service.act({kind:'plan',room,version:row.version,revision:row.revision,source:'plan',plan:'product'});
+  await f.drain();
+  const plan=f.get(room).plans[0];
+  f.service.act({kind:'confirmPlan',room,plan:plan.id,digest:plan.versions.at(-1).digest});
+  f.service.act({kind:'review',room,version:f.get(room).version,plan:plan.id});
+  return {f,room,plan};
+}
+
+test('a late correction during a review summary keeps the stale lesson out of memory',async t=>{
+  let release,started,count=0;
+  const busy=new Promise(r=>started=r);
+  const {f,room}=await reviewedRoom(t,async call=>{
+    if(call.stage!=='summary' || !call.prompt.includes('决策复盘')) return;
+    if(!count++) await new Promise(r=>{release=r;started();});
+    const statement=count===1?'STALE':'CURRENT';
+    return {...said.summary,takeaway:statement,lessons:[{seat:0,text:statement}]};
+  });
+  while(f.get(room).stage!=='summary') if(!await f.step()) assert.fail(f.get(room).error);
+  const pending=f.step();
+  await busy;
+  f.service.act({kind:'note',room,source:'late',message:'数据有误，不能说有效'});
+  release();await pending;
+  assert.deepEqual(f.team.memories.recall(f.panel[0].id),[],'nothing is learned before the round closes');
+  await f.drain();
+  const row=f.get(room);
+  assert.equal(row.stage,'concluded');
+  assert.equal(row.plans[0].outcome,'CURRENT');
+  assert.deepEqual(f.team.memories.recall(f.panel[0].id).map(m=>m.text),['CURRENT']);
+});
+
+test('lessons enter memory as unconfirmed judgments; the owner confirms or voids each one',async t=>{
+  const {f,room}=await reviewedRoom(t,call=>call.stage==='summary' && call.prompt.includes('决策复盘') ?
+    {...said.summary,takeaway:'有效',lessons:[{seat:0,text:'提示要晚一点'},{seat:1,text:'先建项目更好'}]} : undefined);
+  await f.drain();
+  let lessons=f.get(room).plans[0].lessons;
+  assert.deepEqual(lessons.map(l=>[l.text,l.state]),[['提示要晚一点','pending'],['先建项目更好','pending']]);
+  const [good,bad]=lessons;
+  f.service.act({kind:'lesson',room,employee:good.employee,memory:good.memory,verdict:'confirm'});
+  f.service.act({kind:'lesson',room,employee:good.employee,memory:good.memory,verdict:'confirm'});
+  f.service.act({kind:'lesson',room,employee:bad.employee,memory:bad.memory,verdict:'void'});
+  lessons=f.get(room).plans[0].lessons;
+  assert.deepEqual(lessons.map(l=>l.state),['confirmed','void']);
+  assert.deepEqual(f.team.memories.recall(f.panel[1].id),[],'a voided lesson is forgotten');
+  const kept=f.team.memories.recall(f.panel[0].id);
+  assert.deepEqual(kept.map(m=>[m.text,m.confidence]),[['提示要晚一点','verified']]);
+  // The next meeting labels memory by how sure it is.
+  const next=f.open({source:'after',panel:f.panel.slice(0,3),calls:14});
+  await f.drain();
+  assert.ok(f.calls.filter(c=>c.stage==='frame').at(-1).prompt.includes('【老板确认的经验】提示要晚一点'));
+});
+
+test('a project meeting reads its own project and decisions, not the rest of the portfolio',async t=>{
+  const f=await fixture(t,c=>c.stage.startsWith('audit')?{accepted:true,issues:[],reason:'ok'}:answer([])(c));
+  for(let i=0;i<13;i++) for(const cmd of [{type:'CreateProject',payload:{title:'p'+String(i).padStart(2,'0'),workspace:'/tmp/workshop-fake-'+i}},
+    {type:'ActivateCharter',expectedVersion:1,payload:{purpose:'fixture',reportIntervalMs:60000}}])
+    f.governance.command(owner,{version:1,commandId:'create'+i+cmd.type,projectId:'p'+i,...cmd});
+  const room=f.open({project:'p0',request:'SCOPE_A_ONLY'});
+  await f.drain();
+  const row=f.get(room);
+  f.service.act({kind:'plan',room,version:row.version,revision:row.revision,source:'a',plan:'product'});
+  await f.drain();
+  const plan=f.get(room).plans[0];
+  f.service.act({kind:'confirmPlan',room,plan:plan.id,digest:plan.versions.at(-1).digest});
+  f.open({project:'p12'});
+  await f.drain();
+  const prompt=f.calls.find(c=>c.projectId==='p12' && c.stage==='frame').prompt;
+  assert.ok(!prompt.includes('SCOPE_A_ONLY'),'another project\'s decision stays out');
+  assert.ok(prompt.includes('"title":"p12"'),'the 13th project still sees itself');
+  assert.ok(!prompt.includes('"title":"p03"'),'no portfolio for a project meeting');
+  f.open({subject:'strategy',source:'s',panel:f.panel.slice(0,3),calls:14});
+  await f.drain();
+  const strategy=f.calls.filter(c=>c.stage==='frame').at(-1).prompt;
+  assert.ok(strategy.includes('SCOPE_A_ONLY') && strategy.includes('"title":"p12"'),'strategy sees every project and decision');
+});
+
+test('an architecture RFC gets a second independent reviewer, and so does an explicit request',async t=>{
+  const f=await fixture(t,async(call,g)=>call.stage.startsWith('audit')?{accepted:true,issues:[],reason:'ok'}:answer([])(call,g));
+  const room=f.open();
+  await f.drain();
+  let row=f.get(room);
+  const before=f.calls.length;
+  f.service.act({kind:'plan',room,version:row.version,revision:row.revision,source:'rfc',plan:'rfc'});
+  await f.drain();
+  row=f.get(room);
+  assert.deepEqual(row.plans[0].reviewers,[4,3],'risk seat first, then evidence');
+  assert.deepEqual(f.calls.slice(before).map(c=>c.stage),['compose','audit4','audit3']);
+  assert.ok(!f.calls.at(-1).prompt.includes('"reviews"'),'the second reviewer does not see the first verdict');
+  assert.equal(row.plans[0].status,'passed');
+  f.service.act({kind:'plan',room,version:row.version,revision:row.revision,source:'ops',plan:'ops',second:false});
+  await f.drain();
+  assert.deepEqual(f.get(room).plans[1].reviewers,[4]);
+  f.service.act({kind:'plan',room,version:f.get(room).version,revision:row.revision,source:'ops2',plan:'ops',second:true});
+  await f.drain();
+  assert.deepEqual(f.get(room).plans[2].reviewers,[4,3]);
 });

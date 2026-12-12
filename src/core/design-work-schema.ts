@@ -74,9 +74,17 @@ export const workshopMigration = `
   CREATE TABLE discussion_plans (
     owner TEXT NOT NULL, room TEXT NOT NULL, plan TEXT NOT NULL, revision TEXT NOT NULL, kind TEXT NOT NULL,
     brief TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL, confirmed TEXT,
-    review_at INTEGER, reviewed TEXT, outcome TEXT,
     PRIMARY KEY(owner,room,plan), UNIQUE(owner,room,source),
     FOREIGN KEY(owner,room) REFERENCES design_work(owner,room),
     FOREIGN KEY(owner,room,revision) REFERENCES discussion_rounds(owner,room,revision)
   ) STRICT;
+`;
+
+// Decision follow-up and targeted review. A separate step so databases that already ran
+// workshopMigration upgrade in place.
+export const workshopReviewMigration = `
+  ALTER TABLE discussion_plans ADD COLUMN review_at INTEGER;
+  ALTER TABLE discussion_plans ADD COLUMN reviewed TEXT;
+  ALTER TABLE discussion_plans ADD COLUMN outcome TEXT;
+  ALTER TABLE discussion_plans ADD COLUMN reviewers TEXT CHECK(reviewers IS NULL OR json_valid(reviewers));
 `;

@@ -22,6 +22,7 @@ const reasons = {
   design_discussion_only:'讨论不能直接执行任务，请确认后转为工单。',
   workshop_round_limit:'公开回应轮次已用完，请收尾或在纪要后继续讨论。',
   plan_changed:'方案已有新版或尚未通过复核，请刷新后核对。',
+  lesson_changed:'这条经验已变化，请刷新后核对。',
   design_invalid_seat:'只能点名本场的讨论者。',
   design_dispatch_failed:'未能登记工单，请核对接收项目和负责人。',
   design_duplicate_member:'参会人不能重复。',
@@ -2775,7 +2776,7 @@ function workshopMinutes(round,row) {
   group.append(outcome,columns,node('p','下一步建议 · '+m.next,'thought-next'));
   if(m.lessons?.length){
     const lessons=node('div',undefined,'ws-lessons');
-    lessons.append(node('strong','记入成员经验'));
+    lessons.append(node('strong','建议记入的经验 · 在方案卡片里确认或作废'));
     for(const l of m.lessons) lessons.append(node('p',(row?.panel[l.seat]?.name ?? '成员')+' · '+l.text));
     group.append(lessons);
   }
@@ -2794,7 +2795,7 @@ function planView(row,plan) {
   card.dataset.status=plan.status;
   const kinds=snapshot.inbox.designRoster.plans ?? [];
   const head=node('div',undefined,'proposal-heading');
-  head.append(node('small',(kinds.find(k=>k.id===plan.kind)?.name ?? plan.kind)+(plan.brief?' · '+shortChoice(plan.brief,40):'')),node('span',planStatus[plan.status],'proposal-phase'));
+  head.append(node('small',(kinds.find(k=>k.id===plan.kind)?.name ?? plan.kind)+' · 复核 '+seatNames(row,plan.reviewers ?? [])+(plan.brief?' · '+shortChoice(plan.brief,40):'')),node('span',planStatus[plan.status],'proposal-phase'));
   card.append(head);
   if(!plan.versions.length) {
     card.append(node('p',plan.status==='working'?seatName(row,0)+' 正在撰写…':'没有生成可用的版本。','muted'));
@@ -2841,6 +2842,23 @@ function planView(row,plan) {
   }
   if(plan.reviewing) tools.append(node('small','复盘中','muted'));
   if(plan.outcome) card.append(node('p','复盘结论 · '+plan.outcome,'thought-next'));
+  if(plan.lessons?.length) {
+    // Lessons are a model's judgment until the owner confirms them; voided ones are forgotten.
+    const box=node('div',undefined,'ws-lessons');
+    box.append(node('strong','复盘经验'));
+    for(const lesson of plan.lessons) {
+      const item=node('div',undefined,'ws-lesson');
+      item.dataset.state=lesson.state;
+      const who=row.panel.find(p=>p.id===lesson.employee)?.name ?? '成员';
+      item.append(node('p',who+' · '+(lesson.text ?? '已作废')),node('small',{pending:'未确认，只作参考',confirmed:'你已确认',void:'已作废，不再使用'}[lesson.state],'muted'));
+      const judge=verdict=>mutation('/v1/designs/actions',{kind:'lesson',room:row.room,employee:lesson.employee,memory:lesson.memory,verdict},
+        verdict==='confirm'?'已确认，记为可靠经验。':'已作废。').catch(err=>notice(err.message,true));
+      if(lesson.state==='pending') item.append(button('确认',()=>judge('confirm'),'secondary small'));
+      if(lesson.state!=='void') item.append(button('作废',()=>judge('void'),'secondary small'));
+      box.append(item);
+    }
+    card.append(box);
+  }
   if(plan.confirmed && plan.confirmed!==latest.digest) tools.append(node('small','旧版曾确认，当前版需要重新确认','muted'));
   card.append(tools,body);
   for(const f of plan.feedback) card.append(node('p','你要求修改 · '+f.message,'round-input'));
@@ -2875,14 +2893,21 @@ function workshopPlans(row) {
     const hint=node('small','','muted');
     const brief=node('textarea');brief.rows=2;brief.maxLength=1200;brief.name='plan-brief';
     brief.setAttribute('aria-label','方案要求');
-    const describe=()=>{const k=kinds.find(x=>x.id===kind.value);brief.placeholder='要求（可选）· '+(k?.hint??'');};
-    kind.onchange=describe;describe();
-    hint.textContent='最多 '+row.workshop.planCalls+' 次调用 · '+seatName(row,row.workshop.reviewer)+' 独立复核 · 不会派工';
+    const second=node('input');second.type='checkbox';
+    const secondLabel=node('label',undefined,'ws-second');secondLabel.append(second,node('span','加一位复核'));
+    secondLabel.hidden=row.panel.length<3;
+    const describe=()=>{
+      const k=kinds.find(x=>x.id===kind.value);brief.placeholder='要求（可选）· '+(k?.hint??'');
+      second.checked=['rfc','roadmap'].includes(kind.value);count();
+    };
+    const count=()=>{const n=second.checked && row.panel.length>2?2:1;
+      hint.textContent='最多 '+(2+2*n)+' 次调用 · '+(n>1?'两位成员':seatName(row,row.workshop.reviewer))+' 独立复核 · 不会派工';};
+    kind.onchange=describe;second.onchange=count;describe();
     const go=node('button','写详细方案');go.type='submit';
-    form.append(kind,brief,go,hint);
+    form.append(kind,brief,go,secondLabel,hint);
     form.onsubmit=async e=>{
       e.preventDefault();
-      const payload={kind:'plan',room:row.room,revision:row.revision,plan:kind.value,brief:brief.value.trim()};
+      const payload={kind:'plan',room:row.room,revision:row.revision,plan:kind.value,brief:brief.value.trim(),second:second.checked};
       const source=stableRequestId(form,payload,'plan');
       await sendClearing(brief,()=>mutation('/v1/designs/actions',{...payload,version:row.version,source},'已请主持人撰写方案。'));
     };

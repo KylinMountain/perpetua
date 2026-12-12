@@ -695,8 +695,9 @@ test('workshop floor in the workbench: note, whiteboard, clarification, owner ca
   ];
   const plan={title:'先试后建的首次体验',goal:'让第一次试用的人愿意第二次回来。',scope:'只改首次体验。',tradeoffs:['先试后建降低门槛'],
     steps:['首次直接试用','第二次打开提示建项目'],risks:['提示被忽略'],validation:['访谈三位周更作者'],open:[],basis:['阿禾的公开回应'],confirmed:['先看周更作者']};
-  const f=await fixture(t,{answer:({stage})=>stage==='facilitate'?hosts.shift()??thoughts.facilitate
-    :stage==='compose'?plan:stage.startsWith('audit')?{accepted:true,issues:[],reason:'可以执行'}:thoughts[stage]});
+  const f=await fixture(t,{answer:({stage,prompt})=>stage==='facilitate'?hosts.shift()??thoughts.facilitate
+    :stage==='compose'?plan:stage.startsWith('audit')?{accepted:true,issues:[],reason:'可以执行'}
+    :stage==='summary' && prompt.includes('决策复盘')?{...thoughts.summary,takeaway:'先试后建有效',lessons:[{seat:0,text:'提示要等第二次打开'}]}:thoughts[stage]});
   for(const [role,name,runtime] of [['editor','林晓','codex'],['channel_operator','方宁','claude'],['engineer','陈墨','dsh'],
     ['researcher','阿禾','codex'],['qa','小乔','claude']]) {
     const {id,department,instructions,version}=f.delivery.team.resolveRecipient({role}).employee;
@@ -751,6 +752,11 @@ test('workshop floor in the workbench: note, whiteboard, clarification, owner ca
     await page.locator('.ws-record-box summary').click();
     await page.locator('.ws-refs button').first().click();
     await shot('workshop-concluded');
+    const planKind=page.locator('.ws-plan-form select');
+    await planKind.selectOption('rfc');
+    assert.equal(await page.locator('.ws-second input').isChecked(),true,'an RFC gets a second reviewer by default');
+    await planKind.selectOption('product');
+    assert.equal(await page.locator('.ws-second input').isChecked(),false);
     await click('写详细方案');
     await page.locator('.ws-plan').waitFor();
     await f.drain();await refresh();
@@ -765,6 +771,15 @@ test('workshop floor in the workbench: note, whiteboard, clarification, owner ca
     await page.locator('.ws-plan').getByText('已确认',{exact:true}).waitFor();
     await page.locator('.ws-plan').getByText(/^复盘日 /).waitFor();
     assert.equal(await page.getByRole('button',{name:'提前复盘'}).count(),1);
+    await click('提前复盘');await page.locator('#approval').getByRole('button',{name:'确认执行'}).click();
+    for(let i=0;i<100 && get().rounds.length<2;i++) await new Promise(r=>setTimeout(r,30));
+    assert.equal(get().rounds.length,2,'the review opened a new round');
+    await f.drain();await refresh();
+    const lesson=page.locator('.ws-lesson').filter({hasText:'提示要等第二次打开'});
+    await lesson.getByText('未确认，只作参考').waitFor();
+    await lesson.getByRole('button',{name:'确认'}).click();
+    await lesson.getByText('你已确认').waitFor();
+    await page.locator('.ws-plan').getByText('复盘结论 · 先试后建有效').waitFor();
     await shot('workshop-plan');
     await page.setViewportSize({width:375,height:812});
     await page.locator('.ws-tabs').getByRole('tab',{name:'白板'}).click();
