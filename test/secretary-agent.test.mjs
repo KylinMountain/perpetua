@@ -1341,7 +1341,7 @@ test('what the secretary calls the Owner is a setting, 老板 by default', async
   const turn = async () => { secretary.say('在吗'); replies.push('在。'); await secretary.answerNext(); return context('settings.md'); };
 
   assert.deepEqual(await (await fetch(url, { headers })).json(), { title: '老板' });
-  assert.match(await turn(), /- 你的名字: 秘书\n- 称呼他: 老板/);
+  assert.match(await turn(), /- 你的名字: Pika\n- 称呼他: 老板/);
   assert.deepEqual(await (await save(' 老总 ')).json(), { title: '老总' });
   assert.equal(kernel.ownerTitle('owner'), '老总');
   const team = new EmployeeTeam(storage.db, 'owner', () => clock.value);
