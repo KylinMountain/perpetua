@@ -1,3 +1,5 @@
+import { DesignWork } from './design-work.js';
+import { designAdapter } from './design-adapter.js';
 import { captureDaemonClaudeReviewAuthorization } from './claude-review-auth.js';
 import { executionCapacity } from './execution-protocol.js';
 import { EngineeringDelivery, engineeringPrototypeStatus } from '../business/engineering/index.js';
@@ -355,7 +357,15 @@ async function start(path: string, port: number, ownerId: string, configuredToke
         if (state !== 'ready' && state !== 'degraded') throw new Error('runtime_not_ready');
         return secretary.say(text, messageId, images, origin);
       } });
-    const control = { ownerId, token, dsh, wechat, discover, operations, agents, hosts, secretary, voice, channels, delivery, rootProjects, exploration,
+    const designWork = new DesignWork({db:storage.db,owner:ownerId,governance,team:delivery.team,
+      agent:preferred=>{
+        const kind=preferred ?? agents.chosen('engineering');
+        return kind==='claude' ? (claude ? {kind,bin:claude.bin} : undefined) : agents.agentFor('engineering',kind);
+      },
+      invoke:designAdapter(claude),checkQuota,slots,wake:workTransitions.wake,
+      dispatch:(input,accept)=>delivery.dispatch(input,accept)});
+    designWork.recover();
+    const control = { ownerId, token, designWork, dsh, wechat, discover, operations, agents, hosts, secretary, voice, channels, delivery, rootProjects, exploration,
       workStatus: (key: string) => ticketStatus(storage!.db, ownerId, key, Date.now(), {
         draft: draftId => operations.draftStatus(draftId), idea: ideaId => exploration.list(ownerId, ideaId)[0],
       }),
@@ -382,6 +392,7 @@ async function start(path: string, port: number, ownerId: string, configuredToke
     const ticketIndex = new TicketIndex(storage.db, ownerId);
     let indexedAt = -Infinity;
     const observers: RuntimeObserver[] = [
+      { id:'design-work',work:workSchedule,step:signal=>designWork.next(signal) },
       { id: 'github-releases', step: signal => observeGitHubReleases(governance, ownerId, signal) },
       { id: 'root-projects', step: () => rootProjects.due() },
       { id: 'pull-request-watch', step: signal => pullRequests.next(signal) },

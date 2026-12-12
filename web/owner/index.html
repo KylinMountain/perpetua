@@ -17,8 +17,11 @@
   <div id="workspace" hidden>
     <nav class="sidebar" aria-label="工作台">
       <strong class="brand"><i class="brand-mark" aria-hidden="true"></i>Perpetua</strong>
+      <p id="preview-label" hidden>方案协商演示</p>
+      <a id="preview-project-link" hidden>项目进展</a>
       <p>办公室</p>
       <a href="#/secretary"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"/><path d="M8.5 11h7M8.5 14h4"/></svg>秘书 <span class="badge" id="secretary-count" hidden></span></a>
+      <a id="discussion-nav" href="#/discussions" hidden><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h15v10H9l-4 3v-3H3ZM19 9h2v10h-2v2l-4-2h-5v-2"/></svg>讨论室</a>
       <a href="#/tickets"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16M5.5 8h2M11.5 8h2M17.5 8h1M11.5 12h2"/></svg>工单 <span class="badge" id="board-count" hidden></span></a>
       <p>部门</p>
       <a href="#/dev"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/></svg>研发部 <span id="dev-count" hidden></span></a>
@@ -28,7 +31,8 @@
       <a class="settings-link" href="#/settings"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>设置</a>
     </nav>
     <main>
-      <header class="topbar"><h1 id="page-title" tabindex="-1">秘书</h1><span id="page-subtitle" class="muted"></span><span id="runtime-health" class="runtime-health" role="status" hidden></span></header>
+      <header class="topbar"><h1 id="page-title" tabindex="-1">秘书</h1><span id="page-subtitle" class="muted"></span><span id="runtime-health" class="runtime-health" role="status" hidden></span><button type="button" id="decision-open" aria-haspopup="dialog" hidden></button></header>
+      <div class="route" id="discussions" hidden><div id="discussion-content"></div></div>
       <div class="route" id="secretary">
         <div class="primary conversation">
           <div id="secretary-feed" class="feed"></div>
@@ -42,6 +46,7 @@
               <label class="sr-only" for="secretary-text">跟秘书说</label>
               <textarea id="secretary-text" rows="1" placeholder="跟秘书说，比如：某某项目先停一周，那篇稿子推了吧" maxlength="4000" autocomplete="off"></textarea>
               <div class="composer-bar">
+                <button type="button" id="design-new" class="secondary small" hidden>发起讨论</button>
                 <button type="button" id="secretary-attach" class="icon-button" title="添加图片" aria-label="添加图片"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-9 9"/></svg></button>
                 <button type="button" id="secretary-speak" class="icon-button" title="朗读回复" aria-label="朗读回复" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg></button>
                 <input type="file" id="secretary-file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
@@ -52,6 +57,7 @@
           </div>
         </div>
         <aside id="secretary-panel"><button type="button" id="secretary-panel-toggle" class="secondary small panel-toggle" aria-controls="secretary-panel"></button>
+          <section id="design-progress" hidden></section>
           <section class="overview" aria-labelledby="overview-greeting"><h2 id="overview-greeting" class="greeting"></h2>
             <p id="overview-line" class="overview-line"></p><div id="overview-stats" class="stats"></div></section>
           <section><h2>公司此刻</h2><div id="team-now" class="team-now"></div></section>
@@ -93,6 +99,8 @@
             <h2 id="project-title"></h2>
             <p id="project-meta" class="article-meta"></p>
           </header>
+          <button type="button" id="design-project-new" class="secondary" hidden>发起讨论</button>
+          <section id="project-deliberations" aria-label="方案协商" aria-live="polite" hidden></section>
           <section class="card project-tickets"><h2>工单</h2><div id="project-job"></div><details id="project-earlier-panel" class="project-closed" hidden><summary id="project-earlier-summary">已收尾</summary><div id="project-earlier"></div></details></section>
           <section class="card" id="project-brief-panel" hidden><h2>简报</h2><div id="project-brief"></div></section>
         </div>
@@ -418,6 +426,42 @@
     <form method="dialog" class="actions">
       <button class="secondary" autofocus>关闭</button>
       <button id="ticket-status-retry" type="button" class="secondary">刷新进展</button>
+    </form>
+  </dialog>
+  <dialog id="decision-center" aria-labelledby="decision-title">
+    <div class="choice-header"><h2 id="decision-title">待你决定</h2><button id="decision-close" class="secondary small" type="button">关闭</button></div>
+    <div id="decision-list"></div>
+    <div id="decision-result" role="status"></div>
+  </dialog>
+  <dialog id="convert-dialog" aria-labelledby="convert-heading">
+    <form id="convert-form" class="dialog-form" method="post">
+      <h2 id="convert-heading">转为工单</h2>
+      <select id="convert-kind" hidden aria-label="任务类型"></select>
+      <div id="convert-targets" role="group" aria-label="选择工单类型"></div>
+      <label>接收项目<select id="convert-project" required></select></label>
+      <label>工单标题<input id="convert-title" maxlength="160" required></label>
+      <label><span id="convert-purpose"></span><textarea id="convert-brief" rows="6" required></textarea><small id="brief-size" class="muted"></small></label>
+      <label>交付要求<textarea id="convert-criteria" rows="2" maxlength="1000" required></textarea></label>
+      <label id="convert-limit">最多调用次数<input id="convert-units" type="number" min="1" max="20" required></label>
+      <p id="convert-hint" class="muted"></p><p id="convert-error" role="alert"></p>
+      <div class="actions"><button type="button" id="convert-close" class="secondary">返回讨论</button><button id="convert-submit">确认创建工单</button></div>
+    </form>
+  </dialog>
+  <dialog id="design-dialog" aria-labelledby="design-title">
+    <form id="design-form" class="dialog-form" method="post">
+      <h2 id="design-title">发起讨论</h2>
+      <div class="discussion-fields"><label>讨论主题<select id="design-subject"></select></label>
+        <label>关联项目<select id="design-project"></select></label></div>
+      <label>你想聊什么？<textarea id="design-request" rows="3" minlength="1" maxlength="1200" required placeholder="写下目标、不能改变的条件和已有依据。比如，列表默认显示 7 天还是 30 天？搜索必须覆盖全部历史。"></textarea></label>
+      <div class="meeting-label"><strong>参会人员</strong><span id="design-count" aria-live="polite"></span><small>点席位换人，按话题选择视角</small>
+      <button type="button" class="secondary small" id="seat-less">减少一人</button><button type="button" class="secondary small" id="seat-more">增加一人</button></div>
+      <div id="design-seats"></div>
+      <div class="meeting-label"><strong id="design-who"></strong><small id="design-lens"></small></div>
+      <div id="design-list"></div>
+      <p id="design-note" class="muted"></p>
+      <p role="alert" id="design-error"></p>
+      <div class="meeting-footer"><small id="meeting-limit"></small>
+        <button type="button" class="secondary" id="design-close">返回</button><button type="submit" id="design-confirm">确认发起讨论</button></div>
     </form>
   </dialog>
   <dialog id="approval" aria-labelledby="approval-title">

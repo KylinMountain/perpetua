@@ -557,7 +557,7 @@ test('the secretary page shows a lab researcher busy while the research attempt 
   await page.route('**/v1/employees', route => route.fulfill({ json: { employees, jobs: [], drafts: [] } }));
   let attemptState = 'running';
   await page.route('**/v1/lab', route => route.fulfill({ json: { policies: [], ideas: [
-    { id: 'idea-1', text: '研究如何在本机部署 Qwen4 35B', state: 'proposed', employeeId: 'lab-1', attemptState, phase: 'research' }] } }));
+    { id: 'idea-1', text: '研究如何在本机部署 Qwen4 35B', state: 'proposed', employeeId: 'lab-1', attemptState, status: attemptState ? 'in_progress' : 'backlog', phase: 'research' }] } }));
   await page.goto('http://127.0.0.1:' + server.address().port + '/');
   await page.locator('#token').fill(token);
   await page.locator('#connect button').click();
