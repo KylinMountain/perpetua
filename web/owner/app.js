@@ -769,7 +769,7 @@ function renderTeam() {
     const row = node('div', undefined, 'entry');
     const open = jobs.filter(job => job.employeeId === person.id && !['backlog','in_review','done','closed','cancelled'].includes(job.state));
     row.append(employeeLink(person.id), node('p', [departments[person.department] || '待补档案', roleBesideName(person),
-      memberStatuses[person.status] || '待补档案', open.length ? open.length + ' 张工单在办' : ''].filter(Boolean).join(' · ')));
+      personAgent(person), memberStatuses[person.status] || '待补档案', open.length ? open.length + ' 张工单在办' : ''].filter(Boolean).join(' · ')));
     return row;
   }), '暂无员工。');
   byId('employee-detail').hidden = !selected;
@@ -777,7 +777,7 @@ function renderTeam() {
   if (!selected) return;
   byId('employee-title').textContent = selected.name || '待补档案';
   byId('employee-description').textContent = rolesText(selected) + ' · ' + (memberStatuses[selected.status] || '待补档案') + ' · '
-    + (selected.instructions || '尚未填写工作指令') + ' · 默认工具：' + (agents[selected.runtime] || '沿用部门设置');
+    + (selected.instructions || '尚未填写工作指令') + ' · 工具：' + (personAgent(selected,true) || '沿用部门设置');
   const personal=snapshot.workspaces?.personalSpaces?.find(item=>item.employeeId===selected.id);
   byId('employee-workspace-summary').replaceChildren(node('p',personal ? '个人空间 · '+personal.canonicalPath : '个人空间尚未登记。','muted'));
   const assignments = jobs.filter(job => job.employeeId === selected.id).map(teamJob);
@@ -3758,6 +3758,15 @@ const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 
 // A project keeps working in its own session, whatever tool that session belongs to. The engineering
 // setting only names the tool for a new session, when there is nothing recent to continue.
+// A person runs on their own tool, or follows their department step until one is set.
+const memberSteps = { secretary:'secretary', engineer:'engineering', qa:'engineering', editor:'operations.writer',
+  reviewer:'operations.reviewer', channel_operator:'operations.topics', researcher:'lab' };
+function personAgent(person, explain) {
+  if (person.runtime) return agents[person.runtime];
+  const step = snapshot.agents?.roles.find(item => item.role === memberSteps[person.role]);
+  if (!step) return '';
+  return agents[step.agent] + (explain ? '（跟随' + (departments[step.department] ?? '') + step.label + '设置）' : '');
+}
 function defaultAgent(role) { return snapshot.agents?.roles.find(item => item.role === role)?.agent; }
 
 // DSH sessions live in the DeepSeek Harness desktop app: its `desktop` profile cannot be booted from the

@@ -37,7 +37,7 @@ import { configuredWorkspaceSnapshot, workspaceSnapshotNode } from './workspace-
 import { codexTextNode, configuredCodexText, modelTextNode, runCodexText } from './codex-text.js';
 import { claudeTextArgs, configuredClaudeText, runClaudeText } from './claude-text.js';
 import { readCodexQuota } from './codex-quota.js';
-import { AgentRoster, locateAgent } from './agents.js';
+import { AgentRoster, employeeAgentStep, locateAgent } from './agents.js';
 import { HostRegistry } from './hosts.js';
 import { EngineeringPatrol } from '../business/engineering/index.js';
 import { SecretaryAgent } from './secretary-agent.js';
@@ -358,9 +358,10 @@ async function start(path: string, port: number, ownerId: string, configuredToke
         return secretary.say(text, messageId, images, origin);
       } });
     const designWork = new DesignWork({db:storage.db,owner:ownerId,governance,team:delivery.team,
-      agent:preferred=>{
-        const kind=preferred ?? agents.chosen('engineering');
-        return kind==='claude' ? (claude ? {kind,bin:claude.bin} : undefined) : agents.agentFor('engineering',kind);
+      agent:(preferred,role)=>{
+        const step=employeeAgentStep[role ?? ''] ?? 'engineering';
+        const kind=preferred ?? agents.chosen(step);
+        return kind==='claude' ? (claude ? {kind,bin:claude.bin} : undefined) : agents.agentFor(step,kind);
       },
       invoke:designAdapter(claude),checkQuota,slots,wake:workTransitions.wake,
       dispatch:(input,accept)=>delivery.dispatch(input,accept)});

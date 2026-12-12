@@ -25,14 +25,14 @@ const said={
 const board=(next='B 和 D 谁对？')=>({agreed:['重复场景是前提'],split:['B 要先建项目，D 担心流失'],verify:[],next});
 const host=(action,extra={})=>({board:board(),action,reason:'B 与 D 意见相反',question:'请回应对方的理由',seats:action==='call'?[1,3]:[],...extra});
 
-async function fixture(t,script) {
+async function fixture(t,script,agent=(kind='codex')=>({kind,bin:'fixture'})) {
   const dir=await mkdtemp(join(tmpdir(),'workshop-'));
   const storage=await Storage.open(join(dir,'work.sqlite'));
   t.after(async()=>{storage.close();await rm(dir,{recursive:true,force:true});});
   const db=storage.db, governance=new Governance(storage);
   const delivery=new EngineeringDelivery(db,governance,owner,()=>({kind:'codex',bin:'fixture'}));
   const f={calls:[],now:Date.now(),signal:new AbortController().signal,db};
-  f.service=new DesignWork({db,owner,governance,team:delivery.team,now:()=>f.now,agent:(kind='codex')=>({kind,bin:'fixture'}),
+  f.service=new DesignWork({db,owner,governance,team:delivery.team,now:()=>f.now,agent,
     invoke:async call=>{
       f.calls.push(call);
       const value=await script(call,f);
@@ -251,4 +251,12 @@ test('an unknown reply on the floor is never reissued and resuming needs an expl
   await f.drain();
   assert.equal(f.calls.filter(c=>c.stage==='reply1').length,1);
   assert.throws(()=>f.service.act({kind:'resume',room,version:f.get(room).version}),/changed/);
+});
+
+test('each person follows their own department step for a tool until their profile names one',async t=>{
+  const {employeeAgentStep}=await import('../dist/core/agents.js');
+  const steps={engineering:'codex','operations.writer':'dsh','operations.reviewer':'claude','operations.topics':'dsh',lab:'claude',secretary:'dsh'};
+  const f=await fixture(t,()=>assert.fail('no call'),(preferred,role)=>({kind:preferred ?? steps[employeeAgentStep[role] ?? 'engineering'],bin:'fixture'}));
+  const kinds=Object.fromEntries(f.service.roster().people.map(p=>[p.name,p.kind]));
+  assert.deepEqual(kinds,{陈墨:'codex',小乔:'codex',林晓:'dsh',许言:'claude',方宁:'dsh',阿禾:'claude',秘书:'dsh'});
 });

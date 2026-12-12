@@ -35,6 +35,11 @@ export const agentRoles = {
   lab: { label: '研究与验证', department: 'lab', step: null, supported: ['claude', 'codex', 'dsh'], fallback: 'claude', wired: true },
 } as const satisfies Record<string, { supported: readonly AgentKind[]; fallback: AgentKind; wired: boolean } & Record<string, unknown>>;
 export type AgentRole = keyof typeof agentRoles;
+// The step whose tool a person follows until their own profile names one.
+export const employeeAgentStep: Record<string,AgentRole> = {
+  secretary:'secretary', engineer:'engineering', qa:'engineering', editor:'operations.writer',
+  reviewer:'operations.reviewer', channel_operator:'operations.topics', researcher:'lab',
+};
 
 // Editorial steps where the Owner may pin a skill from ~/.agents/skills.
 export const skillRoles = ['operations.writer','operations.reviewer'] as const satisfies readonly AgentRole[];

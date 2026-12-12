@@ -107,7 +107,7 @@ type Row = {owner:string;room:string;project:string|null;subject:Subject|null;so
   floor:string|null};
 type Config = {
   db:DatabaseSync; governance:Governance; owner:string; team:EmployeeTeam;
-  agent:(preferred?:AgentKind)=>Agent|undefined; invoke:DesignAdapter; checkQuota?:CheckQuota;
+  agent:(preferred?:AgentKind,role?:string)=>Agent|undefined; invoke:DesignAdapter; checkQuota?:CheckQuota;
   dispatch:(input:EngineeringDispatchInput,accepted:()=>void)=>Promise<{status:string;reason?:string;ticketKey?:string}>;
   wake?:()=>void; slots?:number; now?:()=>number;
 };
@@ -143,11 +143,12 @@ export class DesignWork {
       .get(this.owner,project) as {version:number;employee_id:string;generation:number;charter_revision:number;department:string}|undefined;
   }
   roster() {
-    const rows=this.db.prepare(`SELECT id,name,preferred_runtime AS runtime,version FROM employees
+    const rows=this.db.prepare(`SELECT id,name,preferred_runtime AS runtime,role,version FROM employees
       WHERE owner_id=? AND status='active' AND name IS NOT NULL ORDER BY created_at,id`).all(this.owner);
     return {
       people:rows.filter(r=>String(r.name).trim() && r.id!==this.owner).map(r=>({
-        id:r.id,name:r.name,version:r.version,kind:this.config.agent((r.runtime ?? undefined) as AgentKind|undefined)?.kind ?? null,
+        id:r.id,name:r.name,version:r.version,kind:this.config.agent((r.runtime ?? undefined) as AgentKind|undefined,(r.role ?? undefined) as string|undefined)?.kind ?? null,
+        own:Boolean(r.runtime),
         roles:this.config.team.employee(String(r.id))?.roles ?? [],
       })),
       subjects,
@@ -162,7 +163,7 @@ export class DesignWork {
       const result=this.config.team.resolveRecipient({employeeId:invite.id});
       if(result.status!=='resolved' || invite.id===this.owner) return fail('design_member_unavailable');
       const employee=result.employee;
-      const runtime=this.config.agent(employee.runtime ?? undefined);
+      const runtime=this.config.agent(employee.runtime ?? undefined,employee.role ?? undefined);
       if(employee.version!==invite.version || runtime?.kind!==invite.kind) return fail('design_member_changed');
       return {id:employee.id,name:employee.name!,version:employee.version,kind:runtime.kind,focus:invite.focus};
     }) as Members;
@@ -180,7 +181,7 @@ export class DesignWork {
       const recipient=team.resolveRecipient({role,employeeId,excludeEmployeeIds:selected.map(m=>m.id)});
       if (recipient.status!=='resolved') return fail('design_missing_'+role);
       const employee=recipient.employee;
-      const runtime=agent(employee.runtime ?? undefined) ?? fail('design_agent_unavailable');
+      const runtime=agent(employee.runtime ?? undefined,employee.role ?? undefined) ?? fail('design_agent_unavailable');
       selected.push({pinned:Boolean(pinned),id:employee.id,name:employee.name!,version:employee.version,kind:runtime.kind});
     }
     return selected as Members;
