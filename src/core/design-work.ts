@@ -67,7 +67,8 @@ const action = z.discriminatedUnion('kind',[
   z.strictObject({...target,kind:z.literal('continue')}),
   z.strictObject({...target,kind:z.literal('plan'),revision:id,source:id,plan:planKindSchema,brief:z.string().trim().max(1200).default('')}),
   z.strictObject({...target,kind:z.literal('revisePlan'),plan:id,digest:id,source:id,message:z.string().trim().min(1).max(1200)}),
-  z.strictObject({room:id,kind:z.literal('confirmPlan'),plan:id,digest:id}),
+  z.strictObject({room:id,kind:z.literal('confirmPlan'),plan:id,digest:id,review:z.number().int().min(7).max(180).default(30)}),
+  z.strictObject({...target,kind:z.literal('review'),plan:id}),
 ]);
 const evidence = z.string().trim().min(1).max(250);
 const choice = z.union([z.literal(0),z.literal(1)]);
@@ -94,7 +95,7 @@ const instructions = {
 type Stage = keyof typeof instructions | keyof typeof discussionSteps | WorkshopStep;
 // The live floor of a workshop room. max is the number of public response rounds per discussion round.
 type Floor = {max:number;used:number;queue:number[];seen:number;paused?:boolean;ask?:string;
-  call?:{question:string;reason:string;by:'host'|'owner'};plan?:{id:string;auto:boolean}};
+  call?:{question:string;reason:string;by:'host'|'owner'};plan?:{id:string;auto:boolean;reviewer?:number};review?:string};
 type Proposal = {to:'call';seats:number[];call:NonNullable<Floor['call']>} | {to:'summary'|'facilitate'|'concluded'} | {to:'clarify';ask:string};
 type Note = {source:string;round:number;kind:'note'|'call'|'wrap'|'plan';message:string;seats:string;position:number;applied:number|null;plan:string|null};
 const floorOf = (r:{floor:string|null}):Floor|undefined => r.floor ? JSON.parse(r.floor) : undefined;
@@ -344,8 +345,8 @@ export class DesignWork {
 
   private plans(row:Row) {
     const people=participants(row);
-    const rows=this.db.prepare('SELECT plan,revision,kind,brief,confirmed FROM discussion_plans WHERE owner=? AND room=? ORDER BY rowid')
-      .all(this.owner,row.room) as {plan:string;revision:string;kind:PlanKind;brief:string;confirmed:string|null}[];
+    const rows=this.db.prepare('SELECT plan,revision,kind,brief,confirmed,review_at,reviewed,outcome FROM discussion_plans WHERE owner=? AND room=? ORDER BY rowid')
+      .all(this.owner,row.room) as {plan:string;revision:string;kind:PlanKind;brief:string;confirmed:string|null;review_at:number|null;reviewed:string|null;outcome:string|null}[];
     const turns=this.db.prepare(`SELECT stage,receipt,revision,actor FROM design_turns WHERE owner=? AND room=? AND accepted=1
       AND (stage IN ('compose','amend') OR stage LIKE 'audit_') ORDER BY rowid`).all(this.owner,row.room) as {stage:string;receipt:string;revision:string;actor:string}[];
     const floor=floorOf(row);
@@ -354,12 +355,14 @@ export class DesignWork {
         const value=planSchema.parse(decode(t.receipt));
         const key=digest([p.plan,i+1,value]);
         const audits=turns.filter(a=>a.revision===key && a.stage.startsWith('audit')).map(a=>({seat:Number(a.stage.at(-1)),...auditSchema.parse(decode(a.receipt))}));
-        return {number:i+1,digest:key,plan:value,audits,amended:t.stage==='amend',passed:audits.length===people.length-1 && audits.every(a=>a.accepted)};
+        return {number:i+1,digest:key,plan:value,audits,amended:t.stage==='amend',passed:audits.length>0 && audits.every(a=>a.accepted)};
       });
       const feedback=this.notes(row.room).filter(n=>n.kind==='plan' && n.plan===p.plan).map(n=>({message:n.message,after:n.position}));
       const working=floor?.plan?.id===p.plan && planStep(row.stage) && !row.error && row.stage!=='cancelled';
       const last=versions.at(-1);
       return {id:p.plan,revision:p.revision,kind:p.kind,brief:p.brief,versions,feedback,confirmed:p.confirmed,
+        reviewAt:p.review_at,reviewing:Boolean(p.reviewed) && !p.outcome,outcome:p.outcome,
+        reviewDue:Boolean(p.confirmed && p.review_at && !p.reviewed && this.now()>=p.review_at),
         status:working?'working':!last?'failed':last.passed?(p.confirmed===last.digest?'confirmed':'passed'):'blocked',
         markdown:last ? planMarkdown(last.plan,{kind:p.kind,version:last.number,request:row.request,members:people.map(m=>m.name),
           passed:last.passed,confirmed:p.confirmed===last.digest}) : undefined};
@@ -379,17 +382,18 @@ export class DesignWork {
     const perspective=member.focus ? perspectives[member.focus] : null;
     const direction=perspective ? '本次讨论视角：'+perspective[0]+'。'+perspective[1] : '';
     const lenses=()=>participants(row).map(p=>perspectives[p.focus!][0]);
-    if(discussionStep(stage)) return discussionPrompt(row.subject!,stage,direction,row.request,this.rounds(row),lenses());
+    const brief=row.floor ? this.briefing(row,seat(stage)) : undefined;
+    if(discussionStep(stage)) return discussionPrompt(row.subject!,stage,direction,row.request,this.rounds(row),lenses(),brief);
     if(workshopStep(stage)) {
       const floor=floorOf(row)!, rounds=this.rounds(row) as unknown as (WorkshopRound&{revision:string})[];
       if(!planStep(stage)) return workshopPrompt({topic:row.subject!,stage:stage as 'facilitate',lens:direction,request:row.request,
-        rounds,perspectives:lenses(),roundsLeft:Math.max(0,floor.max-floor.used),call:floor.call});
+        rounds,perspectives:lenses(),roundsLeft:Math.max(0,floor.max-floor.used),call:floor.call,...brief});
       const current=this.plans(row).find(p=>p.id===floor.plan?.id) ?? fail('design_changed');
       const last=current.versions.at(-1);
       const since=current.feedback.filter(f=>f.after===current.versions.length).map(f=>f.message);
       return planPrompt({stage:stage as 'compose',topic:row.subject!,kind:current.kind,brief:current.brief,request:row.request,
         rounds:rounds.slice(0,rounds.findIndex(r=>r.revision===current.revision)+1),
-        perspectives:lenses(),lens:direction,current:last?.plan,audits:last?.audits,feedback:since});
+        perspectives:lenses(),lens:direction,current:last?.plan,audits:last?.audits,feedback:since,facts:brief?.facts,memory:brief?.memory});
     }
     const state=this.store(row).get(row.room,this.owner);
     const input:Record<string,unknown>={request:row.request};
@@ -440,13 +444,15 @@ export class DesignWork {
       }
       return this.route(row,{...next,call:undefined},{to:floor.used>=floor.max?'summary':'facilitate'},stage);
     }
-    if(stage==='summary') { summarySchema.parse(value); return this.route(row,floor,{to:'concluded'},stage); }
-    if(stage==='compose' || stage==='amend') { planSchema.parse(value); return {stage:'audit1',floor}; }
-    const verdict=auditSchema.parse(value), seatNo=workshopSeat(stage as WorkshopStep);
-    if(seatNo+1<size) return {stage:'audit'+(seatNo+1),floor};
-    const current=this.plans(row).find(p=>p.id===floor.plan?.id)!;
-    const passed=verdict.accepted && current.versions.at(-1)!.audits.every(a=>a.accepted);
-    if(passed || floor.plan!.auto) return {stage:'concluded',floor};
+    if(stage==='summary') {
+      const result=summarySchema.parse(value);
+      if(floor.review) this.learn(row,floor.review,result);
+      return this.route(row,floor,{to:'concluded'},stage);
+    }
+    if(stage==='compose' || stage==='amend') { planSchema.parse(value); return {stage:'audit'+this.reviewer(row),floor}; }
+    const verdict=auditSchema.parse(value);
+    if(workshopSeat(stage as WorkshopStep)!==this.reviewer(row)) fail('design_changed');
+    if(verdict.accepted || floor.plan!.auto) return {stage:'concluded',floor};
     return {stage:'amend',floor:{...floor,plan:{...floor.plan!,auto:true}}};
   }
 
@@ -612,9 +618,9 @@ export class DesignWork {
     const result=this.config.governance.departmentTransaction(()=>{
       const row=this.row(cmd.room) ?? fail('design_not_found');
       if(cmd.kind==='note' || cmd.kind==='call' || cmd.kind==='wrap' || cmd.kind==='confirmPlan') return this.live(row,cmd);
-      if(row.subject && !['cancel','resume','replace','followup','pause','continue','plan','revisePlan'].includes(cmd.kind))
+      if(row.subject && !['cancel','resume','replace','followup','pause','continue','plan','revisePlan','review'].includes(cmd.kind))
         return fail('design_discussion_only');
-      if(!row.floor && ['pause','continue','plan','revisePlan'].includes(cmd.kind)) return fail('design_discussion_only');
+      if(!row.floor && ['pause','continue','plan','revisePlan','review'].includes(cmd.kind)) return fail('design_discussion_only');
       const store=row.subject?undefined:this.store(row),state=store?.get(row.room,this.owner);
       if(!['sent','cancelled'].includes(row.stage) && cmd.kind==='decide' && state?.revision===cmd.revision && state.issue===cmd.issue &&
         state.decision?.choice===cmd.selection && this.current(row)) return {room:row.room};
@@ -655,9 +661,20 @@ export class DesignWork {
         const plan=randomUUID(), size=participants(row).length, floor=floorOf(row)!;
         this.db.prepare('INSERT INTO discussion_plans(owner,room,plan,revision,kind,brief,source,fingerprint) VALUES(?,?,?,?,?,?,?,?)')
           .run(this.owner,row.room,plan,cmd.revision,cmd.plan,cmd.brief,cmd.source,intent);
-        this.save(row,{stage:'compose',remaining:2*size,due:this.now()+86400000,floor:JSON.stringify({...floor,paused:false,plan:{id:plan,auto:false}})});
+        this.save(row,{stage:'compose',remaining:4,due:this.now()+86400000,floor:JSON.stringify({...floor,paused:false,plan:{id:plan,auto:false}})});
         this.config.wake?.();
         return {room:row.room,plan};
+      } else if(cmd.kind==='review') {
+        // Look back at a confirmed decision as a new round of the same room, with the plan and today's facts.
+        const current=this.plans(row).find(p=>p.id===cmd.plan);
+        if(current?.reviewing || current?.outcome) return {room:row.room};
+        if(row.stage!=='concluded' || row.active || this.blocked(row) || !current?.confirmed) return fail('plan_changed');
+        const version=current.versions.find(v=>v.digest===current.confirmed)!;
+        this.addRound(row.room,'复盘：'+version.plan.title);
+        const revision=this.rounds(row).at(-1)!.revision, floor=floorOf(row)!, size=participants(row).length;
+        this.db.prepare('UPDATE discussion_plans SET reviewed=? WHERE owner=? AND room=? AND plan=?').run(revision,this.owner,row.room,cmd.plan);
+        this.save(row,{stage:'frame',remaining:roundBudget(size,floor.max),due:this.now()+86400000,
+          floor:JSON.stringify({max:floor.max,used:0,queue:[],seen:0,review:cmd.plan})});
       } else if(cmd.kind==='revisePlan') {
         const current=this.plans(row).find(p=>p.id===cmd.plan), last=current?.versions.at(-1);
         if(row.stage!=='concluded' || row.active || this.blocked(row) || !current || !last || last.digest!==cmd.digest ||
@@ -666,7 +683,7 @@ export class DesignWork {
           VALUES(?,?,?,?,'plan',?,'[]',?,?,?)`).run(this.owner,row.room,cmd.source,this.roundNumber(row.room),cmd.message,
           current.versions.length,cmd.plan,digest(cmd));
         const size=participants(row).length, floor=floorOf(row)!;
-        this.save(row,{stage:'amend',remaining:2*size,due:this.now()+86400000,floor:JSON.stringify({...floor,paused:false,plan:{id:cmd.plan,auto:false}})});
+        this.save(row,{stage:'amend',remaining:4,due:this.now()+86400000,floor:JSON.stringify({...floor,paused:false,plan:{id:cmd.plan,auto:false}})});
       } else if(cmd.kind==='withdraw' && row.stage==='authorized') {
         withdraw();
         this.save(row,{stage:'ready',grant:null,error:null});
@@ -694,13 +711,14 @@ export class DesignWork {
 
   // The owner's words during a meeting. Each has its own id, never rewrites a sent prompt,
   // and takes effect at the next safe boundary; an idle floor reacts at once.
-  private live(row:Row, cmd:{kind:'note'|'call'|'wrap'|'confirmPlan';room:string;source?:string;message?:string;seats?:number[];plan?:string;digest?:string}) {
+  private live(row:Row, cmd:{kind:'note'|'call'|'wrap'|'confirmPlan';room:string;source?:string;message?:string;seats?:number[];plan?:string;digest?:string;review?:number}) {
     if(!row.floor) return fail('design_discussion_only');
     if(cmd.kind==='confirmPlan') {
       const current=this.plans(row).find(p=>p.id===cmd.plan), last=current?.versions.at(-1);
       if(current?.confirmed===cmd.digest && last?.digest===cmd.digest) return {room:row.room};
       if(!current || !last || last.digest!==cmd.digest || !last.passed || current.status==='working') return fail('plan_changed');
-      this.db.prepare('UPDATE discussion_plans SET confirmed=? WHERE owner=? AND room=? AND plan=?').run(cmd.digest,this.owner,row.room,cmd.plan!);
+      this.db.prepare('UPDATE discussion_plans SET confirmed=?,review_at=? WHERE owner=? AND room=? AND plan=?')
+        .run(cmd.digest!,this.now()+(cmd.review ?? 30)*86400000,this.owner,row.room,cmd.plan!);
       this.save(row,{});
       return {room:row.room};
     }
@@ -724,6 +742,62 @@ export class DesignWork {
     } else this.save(row,{});
     this.config.wake?.();
     return {room:row.room};
+  }
+
+  // The one independent reviewer of a plan: the risk seat, else the evidence seat, else the last seat.
+  private reviewer(row:Row) {
+    const people=participants(row);
+    const pick=(focus:string)=>people.findIndex((p,i)=>i>0 && p.focus===focus);
+    const found=[pick('risk'),pick('evidence')].find(i=>i>0);
+    return found ?? people.length-1;
+  }
+
+  // What the room knows before anyone speaks: system records, prior decisions and the speaker's own memory.
+  // Nothing here is model output, and missing data is named instead of guessed.
+  private briefing(row:Row, seatNo:number) {
+    const day=(t:number|null|undefined)=>t ? new Date(t).toISOString().slice(0,10) : undefined;
+    const projects=this.db.prepare(`SELECT p.id,p.title,p.state,coalesce(d.department,'engineering') AS department,
+      (SELECT count(*) FROM tickets t WHERE t.owner_id=p.owner_id AND t.project_id=p.id) AS tickets,
+      (SELECT json_extract(r.body,'$.summary') FROM department_reports r WHERE r.owner_id=p.owner_id AND r.project_id=p.id
+        AND r.superseded_at IS NULL ORDER BY r.sequence DESC LIMIT 1) AS latest
+      FROM projects p LEFT JOIN project_department d ON d.owner_id=p.owner_id AND d.project_id=p.id
+      WHERE p.owner_id=? AND p.state IN ('active','paused') ORDER BY p.title LIMIT 12`).all(this.owner) as Record<string,unknown>[];
+    const facts:Record<string,unknown>={today:day(this.now())};
+    if(row.project) {
+      facts.project=projects.find(p=>p.id===row.project);
+      facts.tickets=this.db.prepare(`SELECT key,title,department FROM tickets WHERE owner_id=? AND project_id=?
+        ORDER BY created_at DESC LIMIT 8`).all(this.owner,row.project);
+      facts.reports=(this.db.prepare(`SELECT department,json_extract(body,'$.summary') AS summary,received_at FROM department_reports
+        WHERE owner_id=? AND project_id=? AND superseded_at IS NULL ORDER BY sequence DESC LIMIT 5`).all(this.owner,row.project) as Record<string,unknown>[])
+        .map(r=>({...r,received_at:day(r.received_at as number)}));
+    } else facts.projects=projects.map(({id:_,...p})=>p);
+    facts.decisions=(this.db.prepare(`SELECT p.kind,w.request,p.review_at,p.outcome FROM discussion_plans p JOIN design_work w
+      ON w.owner=p.owner AND w.room=p.room WHERE p.owner=? AND p.confirmed IS NOT NULL ORDER BY p.rowid DESC LIMIT 5`).all(this.owner) as Record<string,unknown>[])
+      .map(d=>({kind:planKinds[d.kind as PlanKind]?.name,question:d.request,review:day(d.review_at as number),outcome:d.outcome ?? undefined}));
+    facts.unavailable=['用户行为数据','收入与成本账目','渠道流量明细'];
+    const floor=floorOf(row);
+    let review:unknown;
+    if(floor?.review) {
+      const p=this.plans(row).find(x=>x.id===floor.review);
+      const version=p?.versions.find(v=>v.digest===p.confirmed);
+      review={kind:p && planKinds[p.kind].name,plan:version?.plan,reviewAt:day(p?.reviewAt)};
+    }
+    const person=participants(row)[seatNo];
+    const memory=person ? this.config.team.memories.recall(person.id,row.project ?? undefined,6).flatMap(m=>m.text?[m.text]:[]) : [];
+    return {facts,memory,review};
+  }
+
+  // A review round's lessons become each seat's own memory, tied to this decision.
+  private learn(row:Row, planId:string, result:{takeaway:string;lessons?:{seat:number;text:string}[]}) {
+    const people=participants(row), now=this.now();
+    for(const [i,lesson] of (result.lessons ?? []).entries()) {
+      const person=people[lesson.seat];
+      if(!person) continue;
+      this.config.team.memories.record({employeeId:person.id,memoryId:'decision-'+digest([row.room,planId,i]).slice(0,40),
+        projectId:row.project,kind:'experience',text:lesson.text,sourceRef:'discussion:'+row.room+':'+planId,
+        sourceDigest:digest([row.room,planId,lesson]),validUntil:now+365*86400000});
+    }
+    this.db.prepare('UPDATE discussion_plans SET outcome=? WHERE owner=? AND room=? AND plan=?').run(result.takeaway,this.owner,row.room,planId);
   }
 
   private verifyEvidence(fresh:Row,state:NonNullable<ReturnType<DesignDeliberation['get']>>) {
@@ -865,7 +939,9 @@ export class DesignWork {
             const plans=roomId||project ? this.plans(row) : undefined;
             const size=people.length;
             return {workshop:{max,used,queue,paused:Boolean(paused),ask,call,plan:plan?.id,
-              roundCalls:roundBudget(size,max),planCalls:2*size},plans,
+              roundCalls:roundBudget(size,max),planCalls:4,reviewer:this.reviewer(row),review:floorOf(row)!.review},plans,
+              reviewDue:Number(this.db.prepare(`SELECT count(*) AS n FROM discussion_plans WHERE owner=? AND room=? AND confirmed IS NOT NULL
+                AND review_at<=? AND reviewed IS NULL`).get(this.owner,row.room,this.now())!.n),
               planStatus:plans?.at(-1)?.status};
           })() : {})};
       }

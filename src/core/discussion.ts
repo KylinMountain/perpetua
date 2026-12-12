@@ -12,7 +12,7 @@ export const subjects = {
   product: {name:'产品设计', question:'用户想完成什么？现在的体验哪里不顺？',
     seats:['product','experience','architecture'], cast:['product','channel_operator','engineer'], instruction:'沿一条用户路径找出摩擦点、边缘场景和简化空间，保留有分歧的判断。'},
   strategy: {name:'战略规划', question:'接下来最该押注什么？要放弃什么？',
-    seats:['product','architecture','growth','evidence','risk'], cast:['product','engineer','channel_operator','researcher','qa'],
+    seats:['product','architecture','risk'], more:['growth','evidence'], cast:['product','engineer','qa','channel_operator','researcher'],
     instruction:'像战略委员会一样讨论：在研发、运营和实验室的现有项目与新想法之间比较投入和回报，明确押注、暂停和放弃的理由。风险与验证视角负责唱反调，找出失败方式和止损条件。只给选项和建议，由老板决定。'},
 };
 export type Subject=keyof typeof subjects;
@@ -51,11 +51,11 @@ export function afterDiscussionTurn(stage:Step,size:number,raw:unknown) {
   const next=discussionSeat(stage)+1;
   return next<size?'voice'+next:'challenge';
 }
-export function discussionPrompt(topic:Subject,stage:Step,lens:string,request:string,rounds:DiscussionRound[],perspectives:string[]) {
+export function discussionPrompt(topic:Subject,stage:Step,lens:string,request:string,rounds:DiscussionRound[],perspectives:string[],extra?:Record<string,unknown>) {
   const current=rounds.at(-1)!;
   const common={request,previous:rounds.at(-2)?.minutes,followup:current.number>1?current.message:undefined};
   let instruction:string;
-  const context:Record<string,unknown>={...common};
+  const context:Record<string,unknown>={...common,...extra};
   if(stage==='frame') {
     instruction='主持讨论，提炼一个不超过 24 字的标题、真实目标和待验证假设。不要预选结论。返回 {"title":"标题","goal":"目标","assumptions":["假设"]}';
   } else {

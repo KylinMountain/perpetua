@@ -236,3 +236,7 @@
   .ws-plan-form { grid-template-columns:1fr }
 }
 @media (prefers-reduced-motion: reduce) { .ws-record li { transition:none } }
+.ws-lessons { padding:12px 16px; border-radius:12px; background:var(--purple-bg) } .ws-lessons p { margin:4px 0 0 }
+.ws-due { color:var(--attn) }
+.ws-due-list { display:grid; gap:8px; margin:16px 0; padding:14px; border-radius:14px; border:1px solid var(--attn-line); background:var(--attn-bg) }
+.ws-due-list h3 { margin:0; color:var(--attn) }

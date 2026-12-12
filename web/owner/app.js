@@ -1,5 +1,5 @@
 const byId = id => document.getElementById(id);
-const names = { discussions:'讨论室', secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单', board: '工单', history: '工单历史' };
+const names = { discussions:'战略委员会', secretary: '秘书', employees: '员工', dev: '研发部', ops: '运营部', lab: '实验室', settings: '设置', article: '看稿', topics: '选题', project: '项目', tickets: '工单', board: '工单', history: '工单历史' };
 const settingsTabs = ['projects', 'content', 'lab', 'team', 'attention', 'agents', 'skills', 'hosts', 'channels', 'voice', 'connection'];
 const channels = {
   wechat: { title: '公众号', available: true }, bilibili: { title: 'B 站' },
@@ -2421,6 +2421,13 @@ function discussionList(rooms) {
   const launch=button('＋  召集一场讨论',()=>start(),'rt-start');
   table.wrap.append(launch);
   entry.append(table.wrap,node('p','可邀请的同事 · 点击人物请他主持，或从下方选择话题。','rt-welcome-note'));
+  const due=rooms.filter(r=>r.reviewDue);
+  if(due.length){
+    const box=node('section',undefined,'ws-due-list');
+    box.append(node('h3','到期复盘 · '+due.length));
+    for(const row of due){const link=meetingLink(row,shortChoice(row.question,58));link.className='discussion-row';box.append(link);}
+    wrapper.append(box);
+  }
   wrapper.append(entry,types,node('h3','最近讨论'));
   if(!rooms.length) wrapper.append(node('p','开会后，发言回放和纪要会保存在这里。','muted'));
   for(const row of [...rooms].sort((a,b)=>b.updated-a.updated)) {
@@ -2649,7 +2656,7 @@ function workshopRecord(row,round) {
     else if(entry.kind==='voice') [label,text,extra]=['独立观点',entry.value.insight,entry.value.reason+'\n'+entry.value.question];
     else if(entry.kind==='facilitate') [label,text,extra]=[entry.value.action==='call'?'请 '+seatNames(row,entry.value.seats)+' 回应':entry.value.action==='ask'?'问你':'准备收尾',
       entry.value.question,entry.value.reason];
-    else if(entry.kind==='reply') [label,text,extra]=['公开回应 · 第 '+entry.round+' 轮',entry.value.point,entry.value.reason];
+    else if(entry.kind==='reply') [label,text,extra]=[(entry.value.pass?'无新增':'公开回应')+' · 第 '+entry.round+' 轮',entry.value.pass?entry.value.reason:entry.value.point,entry.value.pass?'':entry.value.reason];
     else if(entry.kind==='summary') [label,text,extra]=['本轮小结',entry.value.takeaway,entry.value.next];
     else if(entry.kind==='called') [label,text]=['点名 '+seatNames(row,entry.seats)+' · 第 '+entry.round+' 轮',entry.message||'请回应目前的讨论'];
     else [label,text]=[{note:'插话',call:'点名（未生效）',wrap:'要求收尾'}[entry.note],entry.message||(entry.note==='wrap'?'请整理纪要':'')];
@@ -2751,7 +2758,7 @@ function workshopLive(row) {
   live.append(field,tools,meta);
   return live;
 }
-function workshopMinutes(round) {
+function workshopMinutes(round,row) {
   const group=node('section',undefined,'round-notes');
   if(round.number>1)group.append(node('p','你补充了 · '+round.message,'round-input'));
   const m=round.minutes;
@@ -2766,6 +2773,12 @@ function workshopMinutes(round) {
     col.append(node('strong',title),list);columns.append(col);
   }
   group.append(outcome,columns,node('p','下一步建议 · '+m.next,'thought-next'));
+  if(m.lessons?.length){
+    const lessons=node('div',undefined,'ws-lessons');
+    lessons.append(node('strong','记入成员经验'));
+    for(const l of m.lessons) lessons.append(node('p',(row?.panel[l.seat]?.name ?? '成员')+' · '+l.text));
+    group.append(lessons);
+  }
   return group;
 }
 function downloadText(name,text) {
@@ -2809,7 +2822,7 @@ function planView(row,plan) {
       for(const issue of a.issues) item.append(node('p','· '+issue,'muted'));
       audits.append(item);
     }
-    if(!v.audits.length && plan.status==='working') audits.append(node('p','等待其他成员独立复核。','muted'));
+    if(!v.audits.length && plan.status==='working') audits.append(node('p','等待 '+seatName(row,row.workshop.reviewer)+' 独立复核。','muted'));
     body.replaceChildren(doc,audits);
   };
   picker.onchange=()=>show(Number(picker.value));
@@ -2819,8 +2832,15 @@ function planView(row,plan) {
   const tools=node('div',undefined,'actions');
   tools.append(picker);
   if(plan.markdown) tools.append(button('导出 Markdown',()=>downloadText(latest.plan.title.replace(/[\\/:*?"<>|]/g,'_').slice(0,60)+'.md',plan.markdown),'secondary small'));
-  if(plan.status==='passed') tools.append(button('确认此版',()=>approve('确认第 '+latest.number+' 版方案？确认不会启动执行。',
-    ()=>mutation('/v1/designs/actions',{kind:'confirmPlan',room:row.room,plan:plan.id,digest:latest.digest},'方案已确认。'))));
+  if(plan.status==='passed') tools.append(button('确认此版',()=>approve('确认第 '+latest.number+' 版方案？30 天后提醒复盘。确认不会启动执行。',
+    ()=>mutation('/v1/designs/actions',{kind:'confirmPlan',room:row.room,plan:plan.id,digest:latest.digest,review:30},'方案已确认，30 天后复盘。'))));
+  if(plan.confirmed && !plan.outcome && !plan.reviewing) {
+    tools.append(node('small','复盘日 '+new Date(plan.reviewAt).toLocaleDateString(),plan.reviewDue?'ws-due':'muted'));
+    if(row.stage==='concluded' && !row.error) tools.append(button(plan.reviewDue?'开始复盘':'提前复盘',()=>approve('召集原班成员复盘这项决定？会读取当前项目记录，结论记入成员经验。',
+      ()=>mutation('/v1/designs/actions',{kind:'review',room:row.room,version:row.version,plan:plan.id},'已开始复盘。')),plan.reviewDue?'':'secondary small'));
+  }
+  if(plan.reviewing) tools.append(node('small','复盘中','muted'));
+  if(plan.outcome) card.append(node('p','复盘结论 · '+plan.outcome,'thought-next'));
   if(plan.confirmed && plan.confirmed!==latest.digest) tools.append(node('small','旧版曾确认，当前版需要重新确认','muted'));
   card.append(tools,body);
   for(const f of plan.feedback) card.append(node('p','你要求修改 · '+f.message,'round-input'));
@@ -2857,7 +2877,7 @@ function workshopPlans(row) {
     brief.setAttribute('aria-label','方案要求');
     const describe=()=>{const k=kinds.find(x=>x.id===kind.value);brief.placeholder='要求（可选）· '+(k?.hint??'');};
     kind.onchange=describe;describe();
-    hint.textContent='最多 '+row.workshop.planCalls+' 次调用 · 其他成员独立复核 · 不会派工';
+    hint.textContent='最多 '+row.workshop.planCalls+' 次调用 · '+seatName(row,row.workshop.reviewer)+' 独立复核 · 不会派工';
     const go=node('button','写详细方案');go.type='submit';
     form.append(kind,brief,go,hint);
     form.onsubmit=async e=>{
@@ -2910,7 +2930,7 @@ function workshopRoom(row) {
   }
   const table=node('section',undefined,'ws-pane');table.dataset.pane='table';
   table.append(Roundtable.discussion(row,round));
-  if(round.minutes) table.append(workshopMinutes(round));
+  if(round.minutes) table.append(workshopMinutes(round,row));
   else if(round.number>1) table.append(node('p','你补充了 · '+round.message,'round-input'));
   const running=!['concluded','cancelled'].includes(row.stage) && !planStage(row.stage);
   if(running && !row.error) table.append(workshopLive(row));
@@ -2934,7 +2954,7 @@ function workshopRoom(row) {
     history.append(node('summary','之前的讨论 · '+(row.rounds.length-1)+' 轮'));
     for(const past of row.rounds.slice(0,-1).reverse()) {
       const old=node('details');old.dataset.key=row.room+'-past-'+past.number;
-      old.append(node('summary','第 '+past.number+' 轮 · '+(past.minutes?.takeaway ?? '')),workshopMinutes(past),workshopRecord(row,past));
+      old.append(node('summary','第 '+past.number+' 轮 · '+(past.minutes?.takeaway ?? '')),workshopMinutes(past,row),workshopRecord(row,past));
       history.append(old);
     }
     after.append(history);
@@ -3149,7 +3169,8 @@ function startSeats(previous) {
 byId('seat-more').onclick=()=>{
   if(meetingSeats.length>=5)return;
   selectedSeat=meetingSeats.length;
-  meetingSeats.push({focus:meetingSeats.length===3?'risk':'operations'});
+  const more=subjectInfo(byId('design-subject').value).more??[];
+  meetingSeats.push({focus:more[meetingSeats.length-3]??(meetingSeats.length===3?'risk':'operations')});
   castSeats(meetingSeats.length-1);
   paintSeats();
 };
@@ -3378,7 +3399,9 @@ function designSummary() {
   const sorted = [...rooms].sort((a,b)=>Number(Boolean(b.decision))-Number(Boolean(a.decision)) || b.updated-a.updated);
   const details = node('details');
   details.open = Boolean(panel.querySelector('details[open]'));
-  details.append(node('summary','讨论进展 · ' + rooms.length));
+  const due = rooms.reduce((n,r)=>n+(r.reviewDue||0),0);
+  details.open ||= due>0;
+  details.append(node('summary','战略委员会 · ' + rooms.length + (due ? ' · ' + due + ' 项待复盘' : '')));
   for (const row of sorted) {
     const link = node('a',undefined,'design-link');
     link.href = discussionUrl(row);

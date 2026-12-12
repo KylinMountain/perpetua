@@ -31,7 +31,7 @@ async function fixture(t,script,agent=(kind='codex')=>({kind,bin:'fixture'})) {
   t.after(async()=>{storage.close();await rm(dir,{recursive:true,force:true});});
   const db=storage.db, governance=new Governance(storage);
   const delivery=new EngineeringDelivery(db,governance,owner,()=>({kind:'codex',bin:'fixture'}));
-  const f={calls:[],now:Date.now(),signal:new AbortController().signal,db};
+  const f={calls:[],now:Date.now(),signal:new AbortController().signal,db,governance,team:delivery.team};
   f.service=new DesignWork({db,owner,governance,team:delivery.team,now:()=>f.now,agent,
     invoke:async call=>{
       f.calls.push(call);
@@ -183,7 +183,7 @@ test('owner calls are validated, count as rounds and the round limit leads to mi
 test('a detailed plan is reviewed blind, revised once, confirmed by digest and exported without dispatch',async t=>{
   let rejectOnce=true;
   const f=await fixture(t,async(call,g)=>{
-    if(call.stage==='audit2' && rejectOnce) { rejectOnce=false; return {accepted:false,issues:['没有写放弃条件'],reason:'验证不完整'}; }
+    if(call.stage.startsWith('audit') && rejectOnce) { rejectOnce=false; return {accepted:false,issues:['没有写放弃条件'],reason:'验证不完整'}; }
     if(call.stage.startsWith('audit')) return {accepted:true,issues:[],reason:'可以执行'};
     return answer([host('close')])(call,g);
   });
@@ -191,17 +191,17 @@ test('a detailed plan is reviewed blind, revised once, confirmed by digest and e
   await f.drain();
   let row=f.get(room);
   assert.equal(row.stage,'concluded');
-  assert.equal(row.workshop.planCalls,6);
+  assert.equal(row.workshop.planCalls,4);
+  assert.equal(row.workshop.reviewer,2,'without a risk or evidence seat the last seat reviews');
   const before=f.calls.length;
   assert.equal(await f.step(),false,'minutes alone never spend writing calls');
   const request={kind:'plan',room,version:row.version,revision:row.revision,source:'p1',plan:'product',brief:'写给研发'};
   const {plan}=f.service.act(request);
   assert.equal(f.service.act({...request,version:f.get(room).version}).plan,plan,'replayed request returns the same plan');
   await f.drain();
-  assert.deepEqual(f.calls.slice(before).map(c=>c.stage),['compose','audit1','audit2','amend','audit1','audit2']);
+  assert.deepEqual(f.calls.slice(before).map(c=>c.stage),['compose','audit2','amend','audit2'],'one designated reviewer, not everyone');
   const audits=f.calls.slice(before);
-  assert.ok(!audits[2].prompt.includes('可以执行'),'the second reviewer cannot see the first verdict');
-  assert.ok(audits[3].prompt.includes('没有写放弃条件'),'the author revises from the rejection');
+  assert.ok(audits[2].prompt.includes('没有写放弃条件'),'the author revises from the rejection');
   row=f.get(room);
   const current=row.plans[0];
   assert.equal(current.status,'passed');
@@ -259,4 +259,79 @@ test('each person follows their own department step for a tool until their profi
   const f=await fixture(t,()=>assert.fail('no call'),(preferred,role)=>({kind:preferred ?? steps[employeeAgentStep[role] ?? 'engineering'],bin:'fixture'}));
   const kinds=Object.fromEntries(f.service.roster().people.map(p=>[p.name,p.kind]));
   assert.deepEqual(kinds,{秘书:'dsh',程远:'dsh',陈墨:'codex',小乔:'codex',林晓:'dsh',许言:'claude',方宁:'dsh',阿禾:'claude'});
+});
+
+test('a seat with nothing new passes, and a late speaker reads a slimmed record while the host reads everything',async t=>{
+  const hosts=[host('call',{seats:[1,2],question:'最早的问题'}),host('call',{seats:[1,2],question:'第二个问题'}),host('call',{seats:[3],question:'第三个问题'})];
+  let second=0;
+  const f=await fixture(t,(call,g)=>{
+    if(call.stage==='reply2' && ++second===2) return {to:[],point:'无新增',reason:'B 已经说清楚了',pass:true};
+    return answer(hosts)(call,g);
+  });
+  const room=f.open();
+  await f.drain();
+  const reply3=f.calls.find(c=>c.stage==='reply3').prompt;
+  assert.ok(reply3.includes('第三个问题') && reply3.includes(said.voice1.insight));
+  assert.ok(!reply3.includes('最早的问题'),'an old exchange that did not involve this seat is left out');
+  assert.ok(f.calls.filter(c=>c.stage==='facilitate').at(-1).prompt.includes('最早的问题'),'the host still reads the whole record');
+  const passed=f.get(room).rounds[0].record.filter(e=>e.kind==='reply' && e.value.pass);
+  assert.equal(passed.length,1);
+});
+
+test('the room is briefed from system records and each speaker\'s own memory, and names what data is missing',async t=>{
+  const f=await fixture(t,answer([host('close')]));
+  for(const cmd of [{type:'CreateProject',payload:{title:'KnowLeaf',workspace:'/tmp/knowleaf'}},
+    {type:'ActivateCharter',expectedVersion:1,payload:{purpose:'知识整理',reportIntervalMs:60000}}])
+    assert.equal(f.governance.command(owner,{...cmd,projectId:'knowleaf',commandId:'k'+cmd.type,version:1}).verdict,'allow');
+  f.db.prepare(`INSERT INTO tickets(owner_id,key,project_id,seq,department,title,record_kind,record_id,created_at)
+    VALUES ('owner','KL-1','knowleaf',1,'engineering','导入书签失败','engineering_delivery','r1',1)`).run();
+  const engineer=f.panel[1].id;
+  assert.equal(f.team.memories.record({employeeId:engineer,projectId:'knowleaf',text:'书签导入上次因编码问题返工两次',
+    sourceRef:'test',sourceDigest:'a'.repeat(64),validUntil:f.now+86400000}).status,'recorded');
+  const room=f.open({project:'knowleaf'});
+  await f.drain();
+  assert.equal(f.get(room).stage,'concluded');
+  const frame=f.calls.find(c=>c.stage==='frame').prompt;
+  assert.ok(frame.includes('导入书签失败') && frame.includes('KnowLeaf') && frame.includes('用户行为数据'));
+  assert.ok(f.calls.find(c=>c.stage==='voice1').prompt.includes('编码问题返工'),'the engineer brings his own memory');
+  assert.ok(!f.calls.find(c=>c.stage==='voice2').prompt.includes('编码问题返工'),'other seats do not see it');
+});
+
+test('a confirmed plan comes back for review, and the lessons become each member\'s memory',async t=>{
+  const f=await fixture(t,async(call,g)=>{
+    if(call.stage.startsWith('audit')) return {accepted:true,issues:[],reason:'可以执行'};
+    if(call.stage==='summary' && call.prompt.includes('决策复盘'))
+      return {...said.summary,takeaway:'先试后建有效，但提示时机太早',lessons:[{seat:0,text:'首次体验的提示要等第二次打开'},{seat:2,text:'留存要按周看'}]};
+    return answer([])(call,g);
+  });
+  const room=f.open({panel:f.panel.slice(0,3),calls:14});
+  await f.drain();
+  let row=f.get(room);
+  f.service.act({kind:'plan',room,version:row.version,revision:row.revision,source:'p',plan:'product'});
+  await f.drain();
+  row=f.get(room);
+  const plan=row.plans[0];
+  f.service.act({kind:'confirmPlan',room,plan:plan.id,digest:plan.versions.at(-1).digest,review:30});
+  assert.equal(f.get(room).reviewDue,0);
+  f.now+=31*86400000;
+  row=f.get(room);
+  assert.equal(row.reviewDue,1);
+  assert.equal(row.plans[0].reviewDue,true);
+  f.service.act({kind:'review',room,version:row.version,plan:plan.id});
+  assert.equal(f.service.act({kind:'review',room,version:f.get(room).version,plan:plan.id}).room,room,'a repeated request starts nothing new');
+  await f.drain();
+  row=f.get(room);
+  assert.equal(row.rounds.length,2);
+  assert.match(row.rounds[1].message,/^复盘：先试后建/);
+  assert.ok(f.calls.find(c=>c.stage==='frame' && c.prompt.includes('"review"')),'the review round reads the confirmed plan');
+  assert.equal(row.plans[0].outcome,'先试后建有效，但提示时机太早');
+  assert.equal(row.reviewDue,0);
+  const host=f.team.memories.recall(f.panel[0].id).map(m=>m.text);
+  assert.deepEqual(host,['首次体验的提示要等第二次打开']);
+  assert.deepEqual(f.team.memories.recall(f.panel[2].id).map(m=>m.text),['留存要按周看']);
+  assert.deepEqual(f.team.memories.recall(f.panel[1].id),[]);
+  // The next meeting sees the reviewed decision among past decisions.
+  const next=f.open({source:'next'});
+  await f.drain();
+  assert.ok(f.calls.filter(c=>c.stage==='frame').at(-1).prompt.includes('提示时机太早'));
 });

@@ -203,7 +203,7 @@ window.Roundtable = (()=>{
         if(e.kind==='frame') add(0,'开场',e.value.goal,e.value.assumptions.join(' · '));
         else if(e.kind==='voice') add(e.seat,'独立观点',e.value.insight,[e.value.reason,e.value.question].join('\n'));
         else if(e.kind==='facilitate') add(0,e.value.action==='call'?'请 '+names(e.value.seats)+' 回应':e.value.action==='ask'?'问你':'准备收尾',e.value.question,e.value.reason);
-        else if(e.kind==='reply') add(e.seat,e.value.to.length?'回应 '+names(e.value.to):'公开回应',e.value.point,e.value.reason);
+        else if(e.kind==='reply') add(e.seat,e.value.pass?'无新增':e.value.to.length?'回应 '+names(e.value.to):'公开回应',e.value.pass?e.value.reason:e.value.point,e.value.pass?'':e.value.reason);
         else if(e.kind==='summary') add(0,'本轮小结',e.value.takeaway,e.value.next);
       }
     } else {

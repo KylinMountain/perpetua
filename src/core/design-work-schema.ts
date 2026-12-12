@@ -74,6 +74,7 @@ export const workshopMigration = `
   CREATE TABLE discussion_plans (
     owner TEXT NOT NULL, room TEXT NOT NULL, plan TEXT NOT NULL, revision TEXT NOT NULL, kind TEXT NOT NULL,
     brief TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL, confirmed TEXT,
+    review_at INTEGER, reviewed TEXT, outcome TEXT,
     PRIMARY KEY(owner,room,plan), UNIQUE(owner,room,source),
     FOREIGN KEY(owner,room) REFERENCES design_work(owner,room),
     FOREIGN KEY(owner,room,revision) REFERENCES discussion_rounds(owner,room,revision)

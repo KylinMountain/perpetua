@@ -499,7 +499,7 @@ test('open discussion UI supports five perspectives, standalone notes and option
     await page.goto(base+'/#/discussions');await page.locator('#token').fill(token);await click('连接');
     await page.getByText('想聊点什么？').waitFor();await shot('home');
     await page.getByRole('button',{name:/战略规划/}).click();
-    assert.equal(await page.locator('#design-count').textContent(),'5 / 5','the strategy committee is seated out of the box');
+    assert.equal(await page.locator('#design-count').textContent(),'3 / 3','the strategy committee seats three by default');
     assert.match(await page.locator('#design-seats .rt-person').first().textContent(),/程远/);
     await shot('strategy-invite');
     await page.keyboard.press('Escape');
@@ -755,7 +755,7 @@ test('workshop floor in the workbench: note, whiteboard, clarification, owner ca
     await page.locator('.ws-plan').waitFor();
     await f.drain();await refresh();
     await page.locator('.ws-plan').getByText('复核通过，待你确认').waitFor();
-    assert.equal(await page.locator('.ws-audit').count(),4);
+    assert.equal(await page.locator('.ws-audit').count(),1,'one designated reviewer');
     const [download]=await Promise.all([page.waitForEvent('download'),click('导出 Markdown')]);
     const {readFile}=await import('node:fs/promises');
     const markdown=await readFile(await download.path(),'utf8');
@@ -763,6 +763,8 @@ test('workshop floor in the workbench: note, whiteboard, clarification, owner ca
     assert.match(markdown,/## 已确认事项\n\n- 先看周更作者/);
     await click('确认此版');await page.locator('#approval').getByRole('button',{name:'确认执行'}).click();
     await page.locator('.ws-plan').getByText('已确认',{exact:true}).waitFor();
+    await page.locator('.ws-plan').getByText(/^复盘日 /).waitFor();
+    assert.equal(await page.getByRole('button',{name:'提前复盘'}).count(),1);
     await shot('workshop-plan');
     await page.setViewportSize({width:375,height:812});
     await page.locator('.ws-tabs').getByRole('tab',{name:'白板'}).click();
