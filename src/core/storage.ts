@@ -1,4 +1,4 @@
-import { designWorkMigration } from './design-work-schema.js';
+import { designWorkMigration, discussionMigration } from './design-work-schema.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { backup, DatabaseSync } from 'node:sqlite';
@@ -1971,6 +1971,7 @@ const migrations = [
   pikaWebOnlyRelayMigration,
   channelDraftsMigration,
   designWorkMigration,
+  discussionMigration,
 ];
 
 export class Storage {

@@ -442,8 +442,30 @@ export function controlServer(governance: Governance, config: {
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
       }
       if (designs && url.pathname === '/v1/designs') {
-        if (request.method === 'GET') return json(response,200,{rooms:designs.list(id.parse(url.searchParams.get('project')))});
+        if (request.method === 'GET') {
+          const room=url.searchParams.get('room'), project=url.searchParams.get('project');
+          return json(response,200,{rooms:designs.list(project!==null || !room?id.parse(project):undefined,room?id.parse(room):undefined)});
+        }
         if (request.method === 'POST') return json(response,200,designs.create(await body(request)));
+      }
+      if (designs && request.method==='POST' && url.pathname==='/v1/designs/tickets') {
+        const receipt=await designs.convert(await body(request),(input,operationId)=>{
+          const {title,brief,criteria,project:projectId}=input;
+          if(input.kind==='operations') {
+            const result=operations().startDraftFromLinks({projectId,operationId,title,note:brief+'\n\n交稿要求：'+criteria});
+            if(result.status!=='accepted') throw new RequestError(409,result.reason);
+            return result.ticketKey ?? '';
+          }
+          if(input.kind!=='lab') throw new RequestError(400,'invalid_command');
+          const lab=exploration();
+          const idea=lab.capture(config.ownerId,{messageId:operationId,source:'discussion',text:title+'\n'+brief});
+          if(idea.status!=='captured') throw new RequestError(409,idea.reason);
+          const result=lab.start(config.ownerId,{projectId,ideaId:idea.ideaId,expectedVersion:idea.version,
+            requestId:operationId,mode:'research',question:title+'\n'+brief,criteria,maxUnits:input.units,maxAttempts:1});
+          if(result.status!=='accepted') throw new RequestError(409,result.reason);
+          return result.ticketKey;
+        });
+        return json(response,200,receipt);
       }
       if (designs && request.method === 'POST' && url.pathname === '/v1/designs/actions')
         return json(response,200,designs.act(await body(request)));
@@ -838,7 +860,7 @@ export function controlServer(governance: Governance, config: {
             return json(response, 200, { ideas: governance.ideas(config.ownerId) });
           case '/v1/inbox':
             return json(response, 200, { ...governance.inbox(config.ownerId),
-              ...(designs ? { designs:designs.list() } : {}), ...(ownerPreview ? { decisionPreview: ownerPreview.cards() } : {}) });
+              ...(designs ? { designs:designs.list(),designRoster:designs.roster() } : {}), ...(ownerPreview ? { decisionPreview: ownerPreview.cards() } : {}) });
           case '/v1/schema/owner-command':
             return json(response, 200, ownerCommandJsonSchema());
           case '/v1/schema/owner-message':

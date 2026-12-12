@@ -1,4 +1,4 @@
-import {designWorkMigration} from '../../dist/core/design-work-schema.js';
+import {designWorkMigration,discussionMigration} from '../../dist/core/design-work-schema.js';
 import assert from 'node:assert/strict';
 import {readFile,rm} from 'node:fs/promises';
 import {DatabaseSync} from 'node:sqlite';
@@ -27,7 +27,7 @@ export async function historicalMigrations() {
     const values=runInNewContext(expression,{employeeTeamMigration,deliveryReviewMigration,ideaExplorationMigration,
       secretaryTeamMigration,workRequestAssignmentMigration,workspaceRegistryMigration,
       cancelledPublicationDecisionsMigration,operationsPublicationMigration,uploadReconciliationMigration,
-      executionProtocolMigration,dshReceiptChecksMigration,pikaMessageMigration,pikaMessageQuoteMigration,pikaProviderReceiptMigration,pikaWebOnlyRelayMigration,pikaDelegationMigration,operationsResearchHandoffMigration,engineeringEditorialHandoffWaitMigration,channelDraftsMigration,designWorkMigration},{timeout:1000});
+      executionProtocolMigration,dshReceiptChecksMigration,pikaMessageMigration,pikaMessageQuoteMigration,pikaProviderReceiptMigration,pikaWebOnlyRelayMigration,pikaDelegationMigration,operationsResearchHandoffMigration,engineeringEditorialHandoffWaitMigration,channelDraftsMigration,designWorkMigration,discussionMigration},{timeout:1000});
     assert.ok(Array.isArray(values) && values.every(value=>typeof value==='string'));
     return Object.freeze(Array.from(values));
   });
