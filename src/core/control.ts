@@ -125,6 +125,7 @@ export function controlServer(governance: Governance, config: {
   channels?: ImChannels;
   skills?: string;
   now?: () => number;
+  simulateReview?: (key:string, sequence:number) => Promise<boolean>;
   decisionPreview?: import('./design-deliberation.js').OwnerDecisionPreview;
   runtimeHealth?: () => RuntimeHealth;
   workStatus?: (key: string) => ReturnType<typeof import('./ticket-board.js').ticketStatus>;
@@ -436,6 +437,17 @@ export function controlServer(governance: Governance, config: {
       if (request.method === 'POST' && url.pathname === '/v1/agents/assignments') {
         return agents().assign(await body(request))
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
+      }
+      if (ownerPreview && request.method === 'GET' && url.pathname === '/v1/secretary/decision-preview') {
+        const project = url.searchParams.get('project') ?? '';
+        const timelines = ownerPreview.timelines(project);
+        if (!timelines.length) return json(response,404,{error:'not_found'});
+        return json(response,200,{timelines, simulation:Boolean(config.simulateReview)});
+      }
+      if (ownerPreview && config.simulateReview && request.method === 'POST' && url.pathname === '/v1/secretary/decision-preview/simulate') {
+        const {key,sequence} = z.strictObject({key:z.string().regex(/^[a-f0-9]{64}$/),sequence:z.number().int().positive()}).parse(await body(request));
+        return await config.simulateReview(key,sequence) ? json(response,200,{recorded:true})
+          : json(response,409,{error:'decision_changed'});
       }
       if (ownerPreview && request.method === 'POST' && url.pathname === '/v1/secretary/decision-preview') {
         return ownerPreview.choose(await body(request)) ? json(response, 200, { recorded: true })

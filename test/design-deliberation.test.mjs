@@ -141,3 +141,76 @@ test('store binds a validated scope once, independently of caller mutations',t=>
   assert.equal(new DesignDeliberation(db,input).get('room','owner'),undefined);
   assert.equal(new DesignDeliberation(db,scope).get('room','owner').phase,'independentReview');
 });
+
+async function trackedRoom(t) {
+  const {Storage} = await import('../dist/core/storage.js');
+  const storage = await Storage.open(':memory:');
+  t.after(() => storage.close());
+  const store = new DesignDeliberation(storage.db,scope);
+  const {revision} = store.apply('room','lead','freeze',{kind:'freeze',lead:'lead',reviewers:['one','two'],proposal:proposal()});
+  const run = (actor,invoke,authorize=()=>true) => store.runSeat('room',actor,revision,authorize,invoke);
+  return {db:storage.db,store,revision,run};
+}
+const reviewReceipt = (input,choice=0) => ({session:input.session,result:{
+  kind:'review',revision:input.revision,choice,evidence:'review-'+input.reviewer,
+}});
+
+test('tracked seats use different sessions, hide the first receipt and bind adopted evidence to execution',async t=>{
+  const {db,store,run} = await trackedRoom(t);
+  let first;
+  assert.equal((await run('one',async input => {
+    first = input;
+    return reviewReceipt(input);
+  })).status,'accepted');
+  assert.equal((await run('one',async () => assert.fail('a retry cannot launch again'))).status,'replayed');
+  assert.equal(store.ownerTimeline('room',scope.owner).history.length,1);
+  assert.throws(()=>store.ownerTimeline('room','one'),/Only the owner/);
+  assert.equal((await run('two',async input => {
+    assert.notEqual(input.session,first.session);
+    assert.deepEqual(input.proposal,first.proposal);
+    assert.equal(JSON.stringify(input).includes('review-one'),false);
+    return reviewReceipt(input,1);
+  })).status,'accepted');
+  const history = store.ownerTimeline('room',scope.owner).history;
+  assert.equal(history.filter(row=>row.kind==='review').length,2);
+  const adopted = db.prepare(`SELECT count(*) AS n FROM design_deliberation_events d JOIN execution_attempts a
+    ON a.owner_id=d.owner AND a.operation_id=d.operation AND a.input_version=json_extract(d.command,'$.revision')
+    JOIN execution_evidence e ON e.owner_id=a.owner_id AND e.operation_id=a.operation_id AND e.ref=a.evidence_ref
+    WHERE a.state='completed' AND e.kind='completed'`).get();
+  assert.equal(adopted.n,2);
+});
+
+test('a revoked or mismatched receipt never advances an independent seat',async t=>{
+  const {revokeExecution} = await import('../dist/core/execution-protocol.js');
+  const {db,store,run} = await trackedRoom(t);
+  assert.equal((await run('one',async()=>assert.fail('denied'),()=>false)).status,'blocked');
+  const result = await run('one',async input => {
+    const op = db.prepare('SELECT operation_id FROM execution_attempts').get().operation_id;
+    assert.ok(revokeExecution(db,scope.owner,op,Date.now()));
+    return reviewReceipt(input);
+  });
+  assert.equal(result.status,'discarded');
+  assert.equal((await run('two',async input=>({...reviewReceipt(input),session:'a'.repeat(64)}))).status,'discarded');
+  assert.equal(store.get('room','one').reviews.length,0);
+  assert.equal(store.get('room','two').reviews.length,0);
+  assert.equal(store.get('room','lead').phase,'independentReview');
+});
+
+test('an ambiguous exit is fenced and permissions are checked again when results arrive',async t=>{
+  const {store,run} = await trackedRoom(t);
+  await assert.rejects(run('one',async()=>{throw new Error('lost reply');}),/lost reply/);
+  assert.equal((await run('one',async()=>assert.fail('unknown seat was rerun'))).state,'unknown');
+  let allowed = true;
+  assert.equal((await run('two',async input => {
+    allowed=false;
+    return reviewReceipt(input);
+  },()=>allowed)).status,'discarded');
+  assert.equal(store.get('room','two').reviews.length,0);
+});
+
+test('a single reviewer cannot convert an unresolved product disagreement into a verified fact',async t=>{
+  const room=fixture(t);
+  const {revision}=await dispute(room);
+  assert.throws(()=>room.apply('two','override',{kind:'closeDiscussion',revision,evidence:'I prefer this',verifiedChoice:1}),/factual/);
+  assert.equal(room.get('lead').phase,'discussion');
+});

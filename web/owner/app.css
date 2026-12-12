@@ -812,3 +812,47 @@ select option { background:var(--surface-2); color:var(--ink) }
   .choice-card button { min-height:44px }
 }
 .choice-change { color:var(--attn) }
+
+.choice-project { display:block; width:fit-content; margin:0 0 12px; font-size:13px; text-decoration:none }
+.choice-project:hover { text-decoration:underline }
+#project.preview-project { display:block }
+.preview-project .article-main { max-width:840px; margin:auto }
+.preview-project .article-side, .preview-project .project-tickets, .preview-project #project-meta { display:none }
+.proposal-track { padding:clamp(16px,3vw,28px); overflow-wrap:anywhere }
+.proposal-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; color:var(--muted) }
+.proposal-phase { border-radius:24px; padding:3px 10px; font-size:12px; white-space:nowrap; color:var(--attn); background:var(--attn-bg) }
+.proposal-phase[data-phase=ready] { color:var(--accent); background:var(--accent-soft) }
+.proposal-track h3 { margin:12px 0; font-size:clamp(18px,3vw,23px) }
+.proposal-selection { color:var(--accent); font-weight:600 }
+.proposal-next { margin:6px 0 12px }
+.proposal-rejection { border-left:3px solid var(--attn); padding:8px 12px; margin:12px 0; background:var(--attn-bg) }
+.proposal-history { border-top:1px solid var(--line-strong); padding-top:16px; margin-top:22px }
+.proposal-history summary { cursor:pointer; color:var(--muted) }
+.proposal-history ol { list-style:none; padding:0 0 0 6px; margin:18px 0 0 }
+.proposal-history li { position:relative; border-left:1px solid var(--line-strong); padding:0 0 16px 18px }
+.proposal-history li::before { content:""; position:absolute; top:7px; left:-4px; width:7px; height:7px; border-radius:100%; background:var(--muted) }
+.proposal-history li[data-kind=reject]::before { background:var(--attn) }
+.proposal-history li:is([data-kind=decide],[data-kind=verify])::before { background:var(--accent) }
+.proposal-history li:last-child { padding-bottom:0; border-color:transparent }
+.proposal-history p { font-size:13px; margin:2px 0 0; color:var(--muted) }
+.proposal-version { float:right; color:var(--muted) }
+@media(max-width:600px) {
+  .preview-project .article-main { padding:16px 12px }
+  .proposal-track button { width:100%; min-height:44px }
+}
+
+/* The isolated fixture has no departments, chat runtime or real tickets. */
+.sample-room .sidebar > :not(.brand, #preview-label, #preview-project-link, [href="#/secretary"]) { display:none }
+.sample-room #preview-project-link { order:1 }
+.sample-room #secretary { grid-template-columns:minmax(0,1fr) }
+.sample-room #secretary-panel { display:none }
+.sample-room .secretary-welcome { max-width:42rem }
+@media (max-width:740px) {
+  .sample-room .sidebar { padding:6px 10px; justify-content:space-between; flex-wrap:nowrap }
+  .sample-room .sidebar .brand { padding:0; font-size:13px }
+  .sample-room .sidebar #preview-label { display:none }
+  .sample-room .sidebar a { min-height:44px; padding:6px 9px; gap:5px }
+  .sample-room .sidebar .nav-icon { display:none }
+  .sample-room .topbar { padding:8px 14px; min-height:46px }
+  .sample-room .topbar #page-subtitle { display:inline; font-size:11px }
+}

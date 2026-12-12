@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { beginExecution, recordExecution } from './execution-protocol.js';
 import { z } from 'zod';
 
 // Isolated Phase A store. The future production caller must supply an authenticated
@@ -20,14 +21,18 @@ const escalation = z.strictObject({
   recommended: choice, reason: label, consequence: label,
   due: z.number().int().positive().max(8640000000000000).optional(),
 });
+const initialReview = z.strictObject({kind:z.literal('review'), revision:sha, choice, evidence:label});
+const verification = z.strictObject({kind:z.literal('verify'), revision:sha, accepted:z.boolean(), evidence:label});
+const seatReceipt = z.strictObject({session:sha, result:z.union([initialReview,verification])});
+type SeatInput = {kind:'review'|'verify'; session:string; reviewer:string; revision:string; proposal:Proposal; expected?:Choice};
 const command = z.union([
   z.object({kind:z.literal('freeze'), proposal, lead:label, reviewers:z.tuple([label,label])}).strict(),
-  z.object({kind:z.literal('review'), revision:sha, choice, evidence:label}).strict(),
+  initialReview,
   z.object({kind:z.literal('rebut'), revision:sha, evidence:label}).strict(),
   z.object({kind:z.literal('closeDiscussion'), revision:sha, evidence:label, verifiedChoice:choice.optional(), escalation:escalation.optional()}).strict(),
   z.object({kind:z.literal('decide'), revision:sha, issue:sha, choice}).strict(),
   z.object({kind:z.literal('revise'), revision:sha, proposal, appliedChoice:choice.optional()}).strict(),
-  z.object({kind:z.literal('verify'), revision:sha, accepted:z.boolean(), evidence:label}).strict(),
+  verification,
   z.object({kind:z.literal('authorizeImplementation'), revision:sha}).strict(),
 ]);
 type Command = z.infer<typeof command>;
@@ -100,6 +105,7 @@ function transition(owner:string, previous:Room|undefined, actor:string, c:Comma
       requireCondition(next.phase==='discussion' && next.rebuttals.length,'Discussion requires a recorded rebuttal');
       next.discussionEvidence=c.evidence;
       if (c.verifiedChoice !== undefined) {
+        requireCondition(next.proposal.terms.kind==='fact' && !c.escalation,'Only a factual dispute can be closed by a verified result');
         requireCondition(isReviewer,'The lead cannot independently close a contested finding');
         requireCondition(next.rebuttals.some(reply=>reply.reviewer!==actor),
           'A different reviewer must check the rebuttal');
@@ -170,6 +176,89 @@ export class DesignDeliberation {
     return state && this.view(JSON.parse(state.snapshot) as Room,label.parse(actor));
   }
 
+  // Only the trusted adapter gets this call. Its input contains no other reviewer's
+  // response, even when both callbacks run at different times.
+  async runSeat(room: string, reviewer: string, revision: string, authorize: () => boolean,
+    invoke: (input: SeatInput) => Promise<unknown>) {
+    const {owner, project} = this.scope;
+    requireCondition(!this.db.isTransaction, 'Launch requires a committed execution intent');
+    room = label.parse(room);
+    reviewer = label.parse(reviewer);
+    const state = this.get(room, reviewer);
+    requireCondition(state?.revision === revision && state.reviewers.includes(reviewer), 'Invalid reviewer or version');
+    const kind = state.phase === 'independentReview' ? 'review' : 'verify';
+    requireCondition(kind === 'review' || state.phase === 'verification', 'No open review round');
+    const taskId = 'design:' + hash([project, room, revision, kind, reviewer]);
+    const operationId = taskId;
+    const session = hash([owner, operationId]);
+    const begin = beginExecution(this.db, {ownerId:owner, domain:'engineering', lane:'pika', taskId, operationId,
+      inputVersion:revision, resources:[{kind:'session',key:session}], now:Date.now(), authorize});
+    if (begin.status !== 'committed') return begin;
+    let raw: unknown;
+    try {
+      raw = await invoke({kind, revision, session, reviewer, proposal:state.proposal,
+        ...(kind === 'verify' ? {expected:state.decision?.choice ?? state.teamChoice} : {})});
+    } catch (error) {
+      recordExecution(this.db, owner, operationId, {kind:'unknown',evidenceRef:'adapter-interrupted',now:Date.now()});
+      throw error;
+    }
+    const receipt = seatReceipt.safeParse(raw);
+    const valid = receipt.success && receipt.data.session === session && receipt.data.result.kind === kind
+      && receipt.data.result.revision === revision;
+    const evidenceRef = valid ? hash(receipt.data) : 'invalid-review-receipt';
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const settled = recordExecution(this.db, owner, operationId, {
+        kind:valid ? 'completed' : 'stopped', evidenceRef, now:Date.now()
+      });
+      const current = this.get(room,reviewer);
+      const adopt = valid && settled.status === 'recorded' && settled.mayAdopt && authorize()
+        && current?.revision === revision && current.phase === state.phase
+        && !(kind === 'review' ? current.reviews : current.verifications).some(row => row.reviewer === reviewer);
+      if (adopt) this.apply(room,reviewer,operationId,receipt.data.result);
+      this.db.exec('COMMIT');
+      return {status:adopt ? 'accepted' as const : 'discarded' as const};
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  ownerTimeline(room: string, owner: string) {
+    requireCondition(owner === this.scope.owner, 'Only the owner may inspect the timeline');
+    const current = this.get(room,owner);
+    if (!current) return;
+    const rows = this.db.prepare(`SELECT sequence,actor,command,snapshot FROM design_deliberation_events
+      WHERE owner=? AND project=? AND room=? ORDER BY sequence`)
+      .all(owner,this.scope.project,label.parse(room)) as {sequence:number;actor:string;command:string;snapshot:string}[];
+    let version = 0;
+    const history = rows.flatMap(row => {
+      const action = JSON.parse(row.command) as Command;
+      const state = JSON.parse(row.snapshot) as Room;
+      if (action.kind === 'freeze' || action.kind === 'revise') version++;
+      if (action.kind === 'review' && current.phase === 'independentReview' && state.revision === current.revision) return [];
+      const options = state.proposal.terms.options;
+      const detail = (() => {
+        switch (action.kind) {
+          case 'freeze': return state.proposal.terms.question;
+          case 'review': return options[action.choice] + ' · ' + action.evidence;
+          case 'rebut': return action.evidence;
+          case 'closeDiscussion': return action.verifiedChoice == null ? action.evidence : options[action.verifiedChoice] + ' · ' + action.evidence;
+          case 'decide': return options[action.choice];
+          case 'revise': return action.appliedChoice == null ? '条件已变，重新独立评审' : '按「' + options[action.appliedChoice] + '」修订';
+          case 'verify': return action.evidence;
+          case 'authorizeImplementation': return '已单独记录授权';
+        }
+      })();
+      return [{version,actor:row.actor === owner ? '你' : row.actor, detail,
+        kind:action.kind === 'verify' && !action.accepted ? 'reject' : action.kind}];
+    });
+    return {version, history, phase:current.phase, lead:current.lead, question:current.proposal.terms.question,
+      sequence:rows.at(-1)!.sequence, revision:current.revision, authorized:Boolean(current.authorization),
+      verificationCount:current.verifications.length, rejection:current.lastRejection?.evidence,
+      choice:current.decision ? current.proposal.terms.options[current.decision.choice] : undefined};
+  }
+
   ownerContext(room: string, owner: string) {
     requireCondition(owner === this.scope.owner, 'Owner context requires the room owner');
     const key = [owner, this.scope.project, label.parse(room)] as const;
@@ -238,6 +327,14 @@ export class OwnerDecisionPreview {
       const key = hash([owner, project, room]);
       this.rooms.set(key, { store: new DesignDeliberation(db, {owner, project}), project, room });
     }
+  }
+
+  timelines(project: string) {
+    return [...this.rooms].flatMap(([key, entry]) => {
+      if (entry.project !== project) return [];
+      const timeline = entry.store.ownerTimeline(entry.room,this.owner);
+      return timeline ? [{key,...timeline}] : [];
+    });
   }
 
   cards() {
