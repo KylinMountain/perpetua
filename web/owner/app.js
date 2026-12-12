@@ -2026,6 +2026,67 @@ async function retryArticleWriting(draftId, expectedStoppedWriteUpdatedAt) {
   }
 }
 
+const channelDraftLabels = { juejin:'掘金', zhihu:'知乎', xiaohongshu:'小红书长文' };
+// draftId → platform this page has asked to save and is still waiting on.
+const channelDraftsSaving = new Map();
+let channelDraftRecheck;
+function renderChannelDrafts(draftId, lifecycle, ready) {
+  const box = byId('article-channel-drafts');
+  box.hidden = !lifecycle?.channelDraftsConfigured && !lifecycle?.channelDrafts?.length;
+  box.replaceChildren();
+  if (box.hidden) return;
+  // A save can take minutes. While one runs, say so and offer nothing that would only be refused.
+  const saving = channelDraftsSaving.get(draftId) ?? lifecycle.channelDraftSyncing ?? null;
+  // A save started before this page was opened: look again until the daemon reports it finished.
+  if (saving && !channelDraftsSaving.has(draftId) && !channelDraftRecheck) {
+    channelDraftRecheck = setTimeout(() => {
+      channelDraftRecheck = undefined;
+      if (selectRoute().draftId === draftId) { articleLifecycleRevision++; render(); }
+    }, 5000);
+  }
+  for (const [platform,label] of Object.entries(channelDraftLabels)) {
+    const rows = (lifecycle.channelDrafts ?? []).filter(row => row.platform === platform);
+    const pending = rows.find(row => row.state === 'pending_receipt');
+    const last = pending ?? rows[0];
+    if (saving === platform) { box.append(node('span','正在存到' + label + '草稿…','small muted')); continue; }
+    if (ready && lifecycle.channelDraftsConfigured && !pending && !saving) {
+      box.append(actionButton('存到' + label + '草稿', async () => {
+        const session = generation;
+        const path = '/v1/operations/drafts/' + encodeURIComponent(draftId) + '/channel-drafts';
+        const preview = await request(path + '?platform=' + encodeURIComponent(platform));
+        if (session !== generation || selectRoute().draftId !== draftId) return;
+        approve('把第 ' + (preview.revision + 1) + ' 版《' + preview.title + '》存到' + label + '草稿？不会公开发布。', async () => {
+          channelDraftsSaving.set(draftId, platform);
+          if (selectRoute().draftId === draftId) render();
+          try {
+            await post(path,{ platform, digest:preview.digest, revision:preview.revision });
+          } finally {
+            channelDraftsSaving.delete(draftId);
+            if (session === generation && selectRoute().draftId === draftId) { articleLifecycleRevision++; render(); }
+          }
+        });
+      }, 'secondary small'));
+    }
+    if (last) {
+      const state = { saved:'已存草稿', owner_verified:'已核对有草稿', not_saved:'已核对未存', pending_receipt:'结果待核对' };
+      const message = label + ' · 第 ' + (last.revision + 1) + ' 版' + state[last.state] + (last.imageWarning ? ' · 配图需核对' : '');
+      const receipt = node(last.url ? 'a' : 'span',message,'small muted');
+      if (last.url) { receipt.href = last.url; receipt.target = '_blank'; receipt.rel = 'noopener noreferrer'; }
+      box.append(receipt);
+      if (pending && !saving) {
+        const reconcile = (outcome, caption) => button(caption, () => approve(
+          '确认 Wechatsync 这笔同步已结束，并到' + label + '草稿箱查过这一版？只登记核对结果，不会发起同步。', async () => {
+            const session = generation;
+            await post('/v1/operations/drafts/' + encodeURIComponent(draftId) + '/channel-drafts/reconcile',
+              { attemptId:pending.attemptId, outcome, checkedRemoteAndStopped:true });
+            if (session === generation && selectRoute().draftId === draftId) { articleLifecycleRevision++; render(); }
+          }, caption), 'secondary small');
+        box.append(reconcile('owner_verified','确认' + label + '已存'),reconcile('not_saved','确认' + label + '未存'));
+      }
+    }
+  }
+}
+
 function renderArticle(draftId) {
   const lifecycle = loadArticleLifecycle(draftId);
   const summary = articleFacts(draftId);
@@ -2054,6 +2115,7 @@ function renderArticle(draftId) {
   const cancellation = articleCancellation(facts);
   const unavailable = !lifecycle.data;
   const status = unavailable ? (lifecycle.error ? '未能核实稿件状态' : '正在核实稿件状态…') : cancellation;
+  renderChannelDrafts(draftId,lifecycle.data,!status && data?.name === 'final.md' && job?.stage === 'review' && job?.state === 'complete');
   const progress = articleProgress(facts);
   byId('article-pipeline').replaceChildren(...(status ? [node('li', status, 'muted')] : articleSteps.map((step, index) => {
     const item = node('li', undefined, index < progress.at ? 'done' : index === progress.at ? (progress.stuck ? 'current stuck' : 'current') : '');

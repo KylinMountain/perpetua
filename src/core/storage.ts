@@ -6,7 +6,7 @@ import { executionProtocolMigration } from './execution-protocol.js';
 import { dshReceiptChecksMigration } from './dsh-receipt-checks.js';
 import { pikaMessageMigration, pikaMessageQuoteMigration, pikaProviderReceiptMigration, pikaWebOnlyRelayMigration } from './pika-message-store.js';
 import { pikaDelegationMigration } from './pika-delegation.js';
-import { operationsResearchHandoffMigration } from '../business/editorial/index.js';
+import { channelDraftsMigration, operationsResearchHandoffMigration } from '../business/editorial/index.js';
 import { recoveryState } from './recovery-state.js';
 import { employeeTeamMigration } from './employee-team-schema.js';
 import { deliveryReviewMigration } from './delivery-review-schema.js';
@@ -1968,6 +1968,7 @@ const migrations = [
   pikaProviderReceiptMigration,
   dshReceiptChecksMigration,
   pikaWebOnlyRelayMigration,
+  channelDraftsMigration,
 ];
 
 export class Storage {

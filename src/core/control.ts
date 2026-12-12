@@ -567,6 +567,29 @@ export function controlServer(governance: Governance, config: {
         const result = delivery().revise(await body(request));
         return json(response,result ? 200 : 409,result || { ok: false });
       }
+      const channelReconciliation = /^\/v1\/operations\/drafts\/([^/]+)\/channel-drafts\/reconcile$/.exec(url.pathname);
+      if (request.method === 'POST' && channelReconciliation) {
+        const draftId = id.parse(decodeURIComponent(channelReconciliation[1]!));
+        try { return json(response,200,operations().reconcileChannelDraft(draftId,await body(request))); }
+        catch (error) {
+          if (error instanceof RequestError || error instanceof ZodError) throw error;
+          return json(response,409,{ error:'channel_draft_reconciliation_unavailable',detail:(error as Error).message });
+        }
+      }
+      const draftChannel = /^\/v1\/operations\/drafts\/([^/]+)\/channel-drafts$/.exec(url.pathname);
+      if (draftChannel && ['GET','POST'].includes(request.method ?? '')) {
+        const draftId = id.parse(decodeURIComponent(draftChannel[1]!));
+        try {
+          const result = request.method === 'GET'
+            ? operations().channelDraftPreview(draftId,url.searchParams.get('platform'))
+            : await operations().saveChannelDraft(draftId,await body(request));
+          return json(response,200,result);
+        } catch (error) {
+          // Fencing, missing services and malformed requests keep the codes every other route returns.
+          if (error instanceof RequestError || error instanceof ZodError) throw error;
+          return json(response,409,{ error:'channel_draft_unavailable',detail:(error as Error).message });
+        }
+      }
       const draftLayout = /^\/v1\/operations\/drafts\/([^/]+)\/layout$/.exec(url.pathname);
       if (request.method === 'POST' && draftLayout) {
         const draftId = id.parse(decodeURIComponent(draftLayout[1]));

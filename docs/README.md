@@ -9,7 +9,7 @@
 - [员工与责任](14-employee.md) / [自主经营](10-stewardship.md) / [组织](19-organization.md)
 - [治理](05-governance.md) / [资源预算](11-budget.md) / [记忆及验收](12-memory-evaluation.md)
 - [感知](15-observation.md) / [运行时](06-runtime.md) / [执行适配器](07-agent-adapters.md)
-- [运营](20-operations.md) / [ADR 006 素材库浏览与开稿](adr/006-secretary-materials.md) / [ADR 009 首稿一次会话写完](adr/009-one-session-first-draft.md) / [分析与实验](21-analytics-experiment.md)
+- [运营](20-operations.md) / [ADR 006 素材库浏览与开稿](adr/006-secretary-materials.md) / [ADR 009 首稿一次会话写完](adr/009-one-session-first-draft.md) / [ADR 010 跨平台草稿边界](adr/010-channel-drafts-through-wechatsync.md) / [分析与实验](21-analytics-experiment.md)
 - [基础设施](22-infrastructure.md) / [多节点协议](23-distributed-execution.md)
 - [Owner 体验](16-owner-experience.md) / [接口与事务](13-interfaces.md)
 - [员工 daemon 使用指南](employee-operations.md)

@@ -730,3 +730,68 @@ test('a verified stopped article shows its source and really retries the same wr
   assert.deepEqual(posted,[{ draftId:'bare',expectedStoppedWriteUpdatedAt:500 }]);
   assert.equal(await p.getByRole('button',{name:'重试这张稿单'}).count(),0);
 });
+
+test('article page exposes three channel drafts and posts only after explicit confirmation', { skip: !playwrightModule }, async t => {
+  const { chromium } = await import(playwrightModule);
+  const storage = await Storage.open(':memory:');
+  const token = 'fixture-channel-drafts';
+  const server = controlServer(new Governance(storage), { ownerId:'owner', token });
+  server.listen(0,'127.0.0.1'); await once(server,'listening');
+  const browser = await chromium.launch({ executablePath:process.env.PERPETUA_BROWSER_EXECUTABLE });
+  t.after(async () => { await browser.close(); await new Promise(resolve => server.close(resolve)); storage.close(); });
+  const page=await browser.newPage({viewport:{width:390,height:736}});
+  const calls = [], digest='ab'.repeat(32);
+  const receipts = [];
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/v1/operations', route => route.fulfill({json:{
+    drafts:[{directiveId:'fixture',reportId:'chosen-round',optionId:'chosen',state:'written',detail:'完整文章标题'}],
+    jobs:[{draftId:'fixture',stage:'write',state:'running'}],
+  }}));
+  await page.route('**/v1/topic-rounds', route => route.fulfill({json:{rounds:[{
+    reportId:'chosen-round',chosenOptionId:'chosen',projectId:'wechat',factKey:'wechat-topics-2026-12-11',
+    state:'answered',evidenceRefs:[],decision:{options:[{id:'chosen',label:'已选栏目'}]},
+  }]}}));
+  await page.route('**/v1/operations/drafts/fixture/lifecycle', route => route.fulfill({json:{
+    draft:{directiveId:'fixture',state:'written',detail:'完整文章标题'},
+    job:{stage:'review',state:'complete',revision:0,ticketKey:'WW-00019'},
+    channelDraftsConfigured:true,channelDrafts:receipts,
+  }}));
+  await page.route('**/v1/operations/drafts/fixture/article', route => route.fulfill({json:{
+    name:'final.md',text:'# 完整文章标题\n\n这一版正文',layout:null,images:{},
+  }}));
+  await page.route('**/v1/operations/drafts/fixture/channel-drafts**', async route => {
+    if (route.request().method()==='GET') return route.fulfill({json:{title:'小红书短标题',revision:0,digest}});
+    const body = route.request().postDataJSON();
+    calls.push(body);
+    receipts.push({platform:body.platform,revision:0,state:'saved',url:'https://creator.xiaohongshu.com/publish/publish?draftId=123'});
+    await route.fulfill({json:{state:'saved'}});
+  });
+  await page.goto('http://127.0.0.1:'+server.address().port+'/#/topics/chosen-round');
+  await page.locator('#token').fill(token);
+  await page.getByRole('button',{name:'连接',exact:true}).click();
+  const chip=page.locator('#topic-days').getByText('写稿中',{exact:true});
+  try { await chip.waitFor({timeout:4000}); } catch (error) {
+    assert.deepEqual(errors,[],'rendering a selected topic with a live draft must not throw');
+    assert.doesNotMatch(await page.locator('#notice').textContent(), /draftId is not defined/);
+    throw error;
+  }
+  assert.deepEqual(calls,[]);
+  await page.locator('.topic-draft').filter({hasText:'完整文章标题'}).click();
+  await page.getByRole('button',{name:'存到掘金草稿'}).waitFor();
+  await page.getByRole('button',{name:'存到知乎草稿'}).waitFor();
+  const xhs=page.getByRole('button',{name:'存到小红书长文草稿'});
+  await xhs.click();
+  const approve=page.getByRole('dialog',{name:'确认动作'});
+  await approve.getByText(/小红书短标题.*不会公开发布/).waitFor();
+  assert.deepEqual(calls,[]);
+  await approve.getByRole('button',{name:'返回'}).click();
+  assert.deepEqual(calls,[]);
+  await xhs.click();
+  await approve.getByRole('button',{name:'确认执行'}).click();
+  const link=page.getByRole('link',{name:'小红书长文 · 第 1 版已存草稿'});
+  await link.waitFor();
+  assert.deepEqual(calls,[{platform:'xiaohongshu',digest,revision:0}]);
+  assert.match(await link.getAttribute('href'),/^https:\/\/creator\.xiaohongshu\.com\//);
+  assert.deepEqual(errors,[]);
+});

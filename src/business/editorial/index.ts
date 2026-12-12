@@ -9,6 +9,7 @@ export { topicRequest } from './operations.js';
 export { cancelledPublicationDecisionsMigration } from './operations-publication-schema.js';
 export { operationsPublicationMigration } from './operations-publication-schema.js';
 export { uploadReconciliationMigration } from './operations-publication-schema.js';
+export { channelDraftsMigration } from './channel-drafts-schema.js';
 export { operationsResearchHandoffMigration } from './operations-source-schema.js';
 export { diagnosePublicationReach } from './publication-reach.js';
 export { publicationReachReports } from './publication-reach.js';
