@@ -28,7 +28,7 @@
       <a class="settings-link" href="#/settings"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>设置</a>
     </nav>
     <main>
-      <header class="topbar"><h1 id="page-title" tabindex="-1">秘书</h1><span id="page-subtitle" class="muted"></span><span id="runtime-health" class="runtime-health" role="status" hidden></span></header>
+      <header class="topbar"><h1 id="page-title" tabindex="-1">秘书</h1><span id="page-subtitle" class="muted"></span><span id="runtime-health" class="runtime-health" role="status" hidden></span><button type="button" id="decision-open" aria-haspopup="dialog" hidden></button></header>
       <div class="route" id="secretary">
         <div class="primary conversation">
           <div id="secretary-feed" class="feed"></div>
@@ -419,6 +419,11 @@
       <button class="secondary" autofocus>关闭</button>
       <button id="ticket-status-retry" type="button" class="secondary">刷新进展</button>
     </form>
+  </dialog>
+  <dialog id="decision-center" aria-labelledby="decision-title">
+    <div class="choice-header"><h2 id="decision-title">待你决定</h2><button id="decision-close" class="secondary small" type="button">关闭</button></div>
+    <div id="decision-list"></div>
+    <div id="decision-result" role="status"></div>
   </dialog>
   <dialog id="approval" aria-labelledby="approval-title">
     <h2 id="approval-title">确认动作</h2><p id="approval-summary"></p>

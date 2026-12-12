@@ -125,10 +125,13 @@ export function controlServer(governance: Governance, config: {
   channels?: ImChannels;
   skills?: string;
   now?: () => number;
+  decisionPreview?: import('./design-deliberation.js').OwnerDecisionPreview;
   runtimeHealth?: () => RuntimeHealth;
   workStatus?: (key: string) => ReturnType<typeof import('./ticket-board.js').ticketStatus>;
   executionCapacity?: () => ReturnType<typeof executionCapacity>;
 }) {
+  const ownerPreview = config.decisionPreview;
+  if (ownerPreview && ownerPreview.owner !== config.ownerId) throw new Error('Decision preview owner mismatch');
   const agents = () => {
     if (!config.agents) throw new RequestError(404, 'agents_unavailable');
     return config.agents;
@@ -433,6 +436,10 @@ export function controlServer(governance: Governance, config: {
       if (request.method === 'POST' && url.pathname === '/v1/agents/assignments') {
         return agents().assign(await body(request))
           ? json(response, 200, agents().overview()) : json(response, 409, { error: 'agent_not_supported' });
+      }
+      if (ownerPreview && request.method === 'POST' && url.pathname === '/v1/secretary/decision-preview') {
+        return ownerPreview.choose(await body(request)) ? json(response, 200, { recorded: true })
+          : json(response, 409, { error: 'decision_changed' });
       }
       if (request.method === 'POST' && url.pathname === '/v1/secretary/messages') {
         const data = z.strictObject({ text: z.string().max(4000), messageId: id.optional(),
@@ -809,7 +816,8 @@ export function controlServer(governance: Governance, config: {
           case '/v1/ideas':
             return json(response, 200, { ideas: governance.ideas(config.ownerId) });
           case '/v1/inbox':
-            return json(response, 200, governance.inbox(config.ownerId));
+            return json(response, 200, { ...governance.inbox(config.ownerId),
+              ...(ownerPreview ? { decisionPreview: ownerPreview.cards() } : {}) });
           case '/v1/schema/owner-command':
             return json(response, 200, ownerCommandJsonSchema());
           case '/v1/schema/owner-message':
