@@ -196,7 +196,10 @@ const localIdeaRequest = /^\/(?:idea|记(?:个)?想法)(?:[：:]\s*|\s+)([\s\S]+
 const localExplicitRequest = /^\/(research|研究|draft|写稿|work|派单)(?:\s+([\s\S]+))?$/i;
 const localSlash = /^\/(?:status|状态|cancel|取消|idea|记(?:个)?想法|research|研究|draft|写稿|work|派单|work-status|派单状态)(?:\s|$)/i;
 const busyError = /already owned by an active write handle|session.*(is )?(locked|in use)/i;
-const missingSession = /(?:session|thread|conversation).{0,40}(?:not found|does not exist|no longer exists)|(?:no such|unknown) (?:session|thread|conversation)/i;
+// A native session that can no longer be resumed: gone, or (DSH 0.3) recorded under an agent preset the one-shot
+// runner refuses, e.g. after it was opened in the DSH app. Either way the secretary retires it and starts fresh.
+const missingSession = /(?:session|thread|conversation).{0,40}(?:not found|does not exist|no longer exists)|(?:no such|unknown) (?:session|thread|conversation)|runs under agent preset .{0,60}does not compose/i;
+export const nativeSessionUnusable = (message: string) => missingSession.test(message);
 class SessionBusy extends Error { constructor() { super('秘书的会话正在另一个窗口里打开着'); } }
 class SessionReconciliationPending extends Error { constructor() { super('秘书正在核对上一轮，会自动重试'); } }
 class SecretaryReplyLost extends Error {}
@@ -1120,7 +1123,15 @@ export class SecretaryAgent {
   private async agentTurn(agent: TopicAgent, prompt: string, armMailbox:()=>Promise<void>, signal?: AbortSignal,operationId='secretary-turn:'+randomUUID()): Promise<string | undefined> {
     if (this.busySince !== null && this.now() - this.busyCheckedAt < busyRetryMs) throw new SessionBusy();
     if (this.reconciliationCheckedAt !== null && this.now() - this.reconciliationCheckedAt < busyRetryMs) throw new SessionReconciliationPending();
-    if (this.config.workspaces) return this.trackedAgentTurn(agent,prompt,operationId,armMailbox,signal);
+    if (this.config.workspaces) {
+      try { return await this.trackedAgentTurn(agent,prompt,operationId,armMailbox,signal); }
+      catch (error) {
+        // The failed turn has already retired a session that can no longer be resumed; answer him from a fresh one
+        // now instead of making him send the message again.
+        if (signal?.aborted || !processExited(error) || !nativeSessionUnusable(String((error as Error)?.message))) throw error;
+        return this.trackedAgentTurn(agent,prompt,'secretary-turn:'+randomUUID(),armMailbox,signal);
+      }
+    }
     const saved = this.db.prepare('SELECT agent,session_id,turns FROM secretary_sessions WHERE owner_id=?').get(this.ownerId) as
       { agent: string; session_id: string; turns: number } | undefined;
     const current = saved && saved.agent === agent.kind ? saved.session_id : null;

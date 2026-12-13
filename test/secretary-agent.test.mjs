@@ -2085,3 +2085,11 @@ test('a terminal secretary local idea action does not claim a delegation when it
   assert.doesNotMatch(reply,/交代下去|派给|派单|工单/);
   assert.ok(actions.some(action=>action.type==='idea'&&action.status==='done'));
 });
+
+test('a DSH session recorded under another agent preset counts as no longer resumable', async () => {
+  const { nativeSessionUnusable } = await import('../dist/core/secretary-agent.js');
+  assert.equal(nativeSessionUnusable('Command failed: dsh --json --session-id session-a\ndsh: session "session-a" runs under agent preset "ptc", which the one-shot runner does not compose'), true);
+  assert.equal(nativeSessionUnusable('dsh: session "session-a" not found'), true);
+  assert.equal(nativeSessionUnusable('rate limited, retry later'), false);
+  assert.equal(nativeSessionUnusable('agent preset "ptc" selected'), false);
+});

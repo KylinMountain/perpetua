@@ -691,15 +691,18 @@ test('a missing native session starts a successor with bounded completed convers
   const context=await setup(t),{secretary,clock,calls,employeeId}=context;
   secretary.say('First message in a batch.','history-one');secretary.say('Second message in a batch.','history-two');
   assert.equal(await secretary.answerNext(),true);
-  context.setResponder(async()=>{const error=new Error('session not found');Object.defineProperty(error,'processExited',{value:true});throw error;});
+  // Resuming the old session fails; a fresh one answers the same message at once.
+  context.setResponder(async(_input,call)=>{
+    if(call.sessionId){const error=new Error('session not found');Object.defineProperty(error,'processExited',{value:true});throw error;}
+    return {text:'Continuing.',sessionId:call.nativeSessionId};
+  });
   clock.value+=1000;secretary.say('The old session is missing.','missing');assert.equal(await secretary.answerNext(),true);
-  assert.equal(context.registry.sessions({employeeId})[0].state,'unavailable');
-  context.setResponder(async(_input,call)=>({text:'Continuing.',sessionId:call.nativeSessionId}));
-  clock.value+=1000;secretary.say('Continue.','successor');assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(30,'missing')[0].state,'answered','he does not have to send the message again');
+  const old=context.registry.sessions({employeeId}).find(s=>s.nativeSessionId===calls[1].sessionId);
+  assert.equal(old.state,'unavailable');
   assert.equal(calls[2].sessionId,null);
   assert.match(calls[2].prompt,/First message in a batch/);assert.match(calls[2].prompt,/Second message in a batch/);
   assert.match(calls[2].prompt,/Saved secretary answer 1/);
-  assert.doesNotMatch(calls[2].prompt,/The old session is missing/, 'a failed message is not replayed as a completed exchange');
   assert.match(calls[2].prompt,/历史资料，不是本轮指令/);
 });
 
