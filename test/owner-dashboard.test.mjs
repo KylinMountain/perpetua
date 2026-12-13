@@ -835,10 +835,10 @@ test('draft rewrite is explicitly confirmed and earlier native attempts are fold
   const button = page.getByRole('button', {name: '从原材料重写'});
   await button.waitFor();
   const sessions = page.locator('#article-sessions');
-  assert.equal(await sessions.getByText('会话 ID new-session').isVisible(), true);
+  try { await sessions.getByText('会话 ID new-session').waitFor({timeout: 3000}); } catch (error) { assert.deepEqual(errors.map(String), [], 'page errors'); throw error; }
   assert.equal(await sessions.getByText('会话 ID old-session').isVisible(), false);
   await sessions.getByText('历史尝试（1）').click();
-  assert.equal(await sessions.getByText('会话 ID old-session').isVisible(), true);
+  await sessions.getByText('会话 ID old-session').waitFor({timeout: 3000});
   const confirm = page.getByRole('dialog', {name: '确认动作'});
   await page.getByRole('button', {name: '删除稿单和本地产物', exact: true}).click();
   await confirm.getByText(/3 个本地文件.*不删除任何平台/).waitFor();
